@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -970,39 +971,80 @@ Append Txn:
 	           s----------------------p         No, schema at s is not same with schema at p
 */
 func (entry *TableEntry) ApplyCommit(id string) (err error) {
-	db := entry.GetDB()
-	db.Lock()
-	if undo := db.renameUndo[entry.ID]; undo != nil && undo.txnID != id {
-		db.Unlock()
-		return moerr.NewInternalErrorNoCtx("rename commit transaction mismatch")
-	}
-	err = entry.BaseEntryImpl.ApplyCommit(id)
-	if err == nil {
-		delete(db.renameUndo, entry.ID)
-	}
-	db.Unlock()
-	if err != nil {
-		return
-	}
-	// It is not wanted that a block spans across different schemas
-	if entry.isColumnChangedInSchema() {
-		entry.FreezeAppend()
-	}
 	entry.RLock()
-	lastestNode := entry.GetLatestNodeLocked()
-	schema := lastestNode.BaseNode.Schema
+	schema := entry.GetLatestNodeLocked().BaseNode.Schema
+	evolved := schema.Version > 0 && schema.Extra.ColumnChanged && features.IsSchemaEvolved(schema.Extra.FeatureFlag)
 	entry.RUnlock()
-	// update the shortcut to the lastest schema
-	entry.TableNode.schema.Store(schema)
+
+	var table data.Table
+	if evolved {
+		table = entry.GetTableData()
+		if table != nil {
+			table.LockAppend()
+		}
+	}
+	schema, dropped, err := entry.applySchemaCommit(id, evolved)
+	var snapshot ObjectListSnapshot
+	if err == nil && evolved {
+		// A new-layout appender can only select a carrier after old
+		// carriers have been frozen and the candidate lock is released.
+		snapshot = entry.MakeDataObjectSnapshot()
+		visitAppendableDataObjects(snapshot, func(object data.Object) { object.FreezeAppend() })
+	}
+	if table != nil {
+		table.UnlockAppend()
+	}
+	if err != nil {
+		return err
+	}
+
+	if evolved {
+		// Sealing can wait on object writers. Candidate selection is
+		// already closed on these carriers, so no table lock is needed.
+		visitAppendableDataObjects(snapshot, func(object data.Object) {
+			if sealable, ok := object.(interface{ SealAppend() }); ok {
+				sealable.SealAppend()
+			}
+		})
+	} else {
+		if schema.Version > 0 && schema.Extra.ColumnChanged {
+			entry.FreezeAppend()
+		}
+		entry.TableNode.schema.Store(schema)
+	}
 
 	// create table commit
-	if lastestNode.DeletedAt.IsEmpty() {
+	if !dropped {
 		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
 			notifier.OnCreateTableCommit(ToMergeTable(entry))
 		}
 	}
 
 	return
+}
+
+func (entry *TableEntry) applySchemaCommit(id string, publishLayout bool) (*Schema, bool, error) {
+	db := entry.GetDB()
+	db.Lock()
+	defer db.Unlock()
+	if undo := db.renameUndo[entry.ID]; undo != nil && undo.txnID != id {
+		return nil, false, moerr.NewInternalErrorNoCtx("rename commit transaction mismatch")
+	}
+
+	entry.Lock()
+	defer entry.Unlock()
+	latest := entry.GetLatestNodeLocked()
+	if err := latest.ApplyCommit(id); err != nil {
+		return nil, false, err
+	}
+	schema := latest.BaseNode.Schema
+	if publishLayout {
+		// Snapshot readers can bind this MVCC node as soon as entry.mu
+		// is released. Publish the matching admission layout first.
+		entry.TableNode.schema.Store(schema)
+	}
+	delete(db.renameUndo, entry.ID)
+	return schema, latest.HasDropCommitted(), nil
 }
 
 // deprecated: handle column change in CN
@@ -1022,6 +1064,18 @@ func (entry *TableEntry) isColumnChangedInSchema() bool {
 	entry.RLock()
 	defer entry.RUnlock()
 	return entry.isColumnChangedInSchemaLocked()
+}
+
+func visitAppendableDataObjects(snapshot ObjectListSnapshot, visit func(data.Object)) {
+	visitEntry := func(entry *ObjectEntry) bool {
+		if object := entry.GetObjectData(); object != nil {
+			visit(object)
+		}
+		return true
+	}
+	snapshot.ScanGroup(ObjectListGroupAppendableCreate, visitEntry)
+	// A pending drop may roll back and put an old carrier back into selection.
+	snapshot.ScanGroup(ObjectListGroupAppendableCreateWithDrop, visitEntry)
 }
 
 func (entry *TableEntry) FreezeAppend() {

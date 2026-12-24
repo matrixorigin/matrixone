@@ -177,6 +177,15 @@ func TestSequenceRetryArbitrationAdmissionProbesEveryNewIdentity(t *testing.T) {
 		"the tightest statement-deadline observation caps the single conjunctive window")
 }
 
+func TestSequenceRetryArbitrationSetvalAfterObservationDeclines(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	state := process.NewSequenceRetryState()
+	proc.GetSessionInfo().SeqRetry = state
+	state.SetPending(tier2WatchID, tier2Pending(time.Time{}))
+	state.MarkSetvalCommitted()
+	require.False(t, requireArbAdmission(t, &Compile{proc: proc}, state, state.ConsumePendings(), moerr.NewTxnNeedRetryNoCtx()))
+}
+
 // The publish-after-observation barrier oracle (G1/F1, deterministic
 // choreography; executed under -race in the ladder): the pre-filter recorded
 // a conversion while the flag was unset, then one batch entered the client
@@ -697,10 +706,15 @@ func TestSequenceRetryAdmissionKeepsEarliestLockDeadline(t *testing.T) {
 	c := &Compile{proc: proc}
 	id := tier2WatchID
 	deadline := time.Now().Add(time.Second).UnixNano()
+	var signal *moerr.Error
 	for _, d := range []int64{deadline, deadline + 1, 0} {
 		p := tier2Pending(time.Time{})
 		p.LockDeadline = d
-		state.SetPending(id, p)
+		p.Signal = moerr.NewTxnNeedRetryNoCtx()
+		if signal == nil {
+			signal = p.Signal
+		}
+		require.Same(t, signal, state.SetPending(id, p).Signal)
 	}
 	items := state.ConsumePendings()
 	require.Zero(t, state.LockDeadline(id.DBName, id.TblName))
@@ -708,4 +722,67 @@ func TestSequenceRetryAdmissionKeepsEarliestLockDeadline(t *testing.T) {
 	require.Equal(t, deadline, state.LockDeadline(id.DBName, id.TblName))
 	require.Zero(t, state.LockDeadline(id.DBName+"2", id.TblName))
 	require.Zero(t, state.LockDeadline(id.DBName, id.TblName+"2"))
+}
+
+func TestDeclinedSequenceRetryError(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	c := &Compile{proc: proc}
+	parent, child := process.NewSequenceRetryState(), process.NewSequenceRetryState()
+	child.InheritRetryEpisode(parent)
+	proc.ReplaceSequenceRetryState(child)
+	pending := tier2Pending(time.Time{})
+	pending.Signal = moerr.NewTxnNeedRetryNoCtx()
+	child.SetPending(tier2WatchID, pending)
+	require.Same(t, pending.Signal, c.declinedSequenceRetryError(pending.Signal))
+
+	population := internalSequenceState{parentRetry: parent}
+	population.finishRetry(child, pending.Signal)
+	proc.ReplaceSequenceRetryState(parent)
+	require.Same(t, pending.Original, c.declinedSequenceRetryError(pending.Signal))
+
+	// A sibling's generic RC conflict has the same error code but is not
+	// the converted allocation failure. Never mask it or a timeout.
+	parent.SetPending(tier2WatchID, pending)
+	timeout := moerr.NewLockWaitTimeoutNoCtx()
+	require.Same(t, timeout, c.declinedSequenceRetryError(timeout))
+	other := moerr.NewTxnNeedRetryNoCtx()
+	require.Same(t, other, c.declinedSequenceRetryError(other))
+
+	parent.SetPending(tier2WatchID, pending)
+	ctx, cancel := context.WithCancel(t.Context())
+	proc.ReplaceTopCtx(ctx)
+	cancel()
+	require.ErrorIs(t, c.declinedSequenceRetryError(pending.Signal), context.Canceled)
+}
+
+func TestCTASPopulationRetryKeepsLockDeadline(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	parent := process.NewSequenceRetryState()
+	proc.GetSessionInfo().SeqRetry = parent
+	outer := &Compile{proc: proc}
+	state := &internalSequenceState{parentRetry: parent}
+	id := tier2WatchID
+	deadline := time.Now().Add(time.Minute).UnixNano()
+	for _, d := range []int64{deadline, deadline + 1000} {
+		child := process.NewSequenceRetryState()
+		child.InheritRetryEpisode(parent)
+		child.MarkPublished()
+		p := tier2Pending(time.Time{})
+		p.LockDeadline = d
+		child.SetPending(id, p)
+		err := moerr.NewTxnNeedRetryNoCtx()
+		state.finishRetry(child, err)
+		require.False(t, parent.Published())
+		items := parent.ConsumePendings()
+		require.Len(t, items, 1)
+		require.True(t, requireArbAdmission(t, outer, parent, items, err))
+		next := process.NewSequenceRetryState()
+		next.InheritRetryEpisode(parent)
+		require.Equal(t, deadline, next.LockDeadline(id.DBName, id.TblName))
+		require.Zero(t, next.LockDeadline(id.DBName+"2", id.TblName))
+	}
+	child := process.NewSequenceRetryState()
+	child.InheritRetryEpisode(parent)
+	child.FinishLockWait(id.DBName, id.TblName, deadline)
+	require.Zero(t, parent.LockDeadline(id.DBName, id.TblName))
 }

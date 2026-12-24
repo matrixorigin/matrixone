@@ -1934,6 +1934,16 @@ func provisionalExactNumericSource(expr *plan.Expr) (*Expr, bool) {
 // otherwise a BIT peer widened to UINT64 acquires checked unsigned semantics
 // that the equivalent directly bound BIT expression does not have.
 func restorePreparedIntegerArithmeticOperands(name string, args []*Expr) {
+	if name == "div" {
+		// PREPARE chose the number type of an ENUM next to an unknown marker.
+		// The value of the marker decides it again, or DIV refuses the pair.
+		for i, arg := range args {
+			if enum := implicitlyCastEnum(arg); enum != nil {
+				args[i] = enum
+			}
+		}
+		return
+	}
 	if name != "+" && name != "-" && name != "*" {
 		return
 	}
@@ -1950,6 +1960,23 @@ func restorePreparedIntegerArithmeticOperands(name string, args []*Expr) {
 			}
 			arg = fn.Args[0]
 			args[i] = arg
+		}
+	}
+}
+
+// implicitlyCastEnum returns the ENUM below the implicit casts of expr, or nil.
+func implicitlyCastEnum(expr *Expr) *Expr {
+	for {
+		fn := expr.GetF()
+		if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || fn.SyntaxExplicitCast || len(fn.Args) == 0 {
+			return nil
+		}
+		if _, overload := planfunction.DecodeOverloadID(fn.Func.Obj); overload != 0 {
+			return nil
+		}
+		expr = fn.Args[0]
+		if expr != nil && types.T(expr.Typ.Id) == types.T_enum {
+			return expr
 		}
 	}
 }
@@ -2824,7 +2851,7 @@ func preparedExecutionExprType(
 		}
 		return preparedType, false, false, nil
 	case *plan.Expr_Col:
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+		if source := stringDomainWitness(expr); source != nil {
 			return preparedExecutionExprType(ctx, source, lookup)
 		}
 		return preparedType, false, false, nil
@@ -2927,7 +2954,7 @@ func preparedRegexpMarkerOperand(expr *Expr) bool {
 	if _, marker := preparedParamPosition(expr); marker {
 		return true
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+	if source := stringDomainWitness(expr); source != nil {
 		_, marker := preparedParamPosition(source)
 		return marker
 	}
@@ -5375,6 +5402,9 @@ func preserveReboundFunctionMetadata(original, rebound *plan.Function) {
 	}
 	rebound.AggConfig = DeepCopyAggregateConfig(original.AggConfig)
 	if original.Func != nil && rebound.Func != nil {
+		if plan.IsGuardedLiteralCase(original) && rebound.Func.GetObjName() == "case" && len(rebound.Args) == 2 {
+			rebound.Func.Obj = original.Func.Obj
+		}
 		// DISTINCT is encoded in the high bit of the function object ID, not in
 		// the aggregate config. Binding from a name recreates only the base
 		// overload, so keep this semantic flag when a prepared expression is

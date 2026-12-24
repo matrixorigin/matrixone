@@ -478,6 +478,83 @@ func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 	require.Less(t, targetScan.Stats.Rowsize, probe.Stats.Rowsize)
 }
 
+func TestUpdateNextvalAssignmentIsAboveLimit(t *testing.T) {
+	newOptimizer := func() Optimizer {
+		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		addIndexHintChoiceTableForTest(mock)
+		mock.ctxt.tables["index_hint_t"].Indexes = nil
+		return mock
+	}
+	logicPlan, err := runOneStmt(newOptimizer(), t, "UPDATE index_hint_t SET a = NEXTVAL('s') LIMIT 1")
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	require.NotNil(t, query)
+
+	assignmentNodes := make([]int32, 0, 1)
+	limitNodes := make([]int32, 0, 1)
+	nextvalCalls := 0
+	for nodeID, node := range query.Nodes {
+		if node.Limit != nil {
+			limitNodes = append(limitNodes, int32(nodeID))
+		}
+		nodeHasNextval := false
+		for _, expr := range node.ProjectList {
+			require.NoError(t, planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
+				if fn := expr.GetF(); fn != nil && fn.Func.GetObjName() == "nextval" {
+					nextvalCalls++
+					nodeHasNextval = true
+				}
+				return nil
+			}))
+		}
+		if nodeHasNextval {
+			assignmentNodes = append(assignmentNodes, int32(nodeID))
+		}
+	}
+	require.Len(t, assignmentNodes, 1)
+	require.Len(t, limitNodes, 1)
+	require.Equal(t, 1, nextvalCalls, "the plan must contain exactly one volatile assignment evaluation")
+	assignmentNodeID := assignmentNodes[0]
+	limitNodeID := limitNodes[0]
+	require.NotEqual(t, assignmentNodeID, limitNodeID,
+		"the volatile assignment must not be evaluated by the LIMIT-owning projection")
+
+	var reachesLimit func(int32) bool
+	reachesLimit = func(nodeID int32) bool {
+		if nodeID == limitNodeID {
+			return true
+		}
+		for _, childID := range query.Nodes[nodeID].Children {
+			if reachesLimit(childID) {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, reachesLimit(assignmentNodeID),
+		"the assignment projection must consume only rows admitted by LIMIT")
+}
+
+func TestUpdateNextvalGeneratedColumnUsesMaterializedAssignment(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		generated string
+	}{
+		{name: "dependent", generated: "g bigint generated always as (n + 1) stored"},
+		{name: "independent", generated: "g bigint generated always as (42) stored"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := admissionPrefixFixtureContext(t,
+				"create table constraint_test.t_on_update_gen (id int primary key,n bigint,"+test.generated+")")
+			logicPlan := admissionPrefixBuildPlan(t, ctx,
+				"update constraint_test.t_on_update_gen set n=nextval('s') order by id limit 1")
+			calls := admissionPrefixFuncCounts(t, logicPlan)["nextval"]
+			require.Equal(t, 1, calls,
+				"generated recomputation must consume the materialized assignment, not a second volatile RHS")
+		})
+	}
+}
+
 func TestSequentialUpdateProjectionLimit(t *testing.T) {
 	require.True(t, withinSequentialUpdateProjectionLimit(3, 3))
 	require.True(t, withinSequentialUpdateProjectionLimit(4096, 31))

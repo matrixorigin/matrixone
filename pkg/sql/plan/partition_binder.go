@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // DecodePartitionExpressions restores a stored predicate once when loading
@@ -53,7 +54,7 @@ func DecodePartitionExpressions(ctx context.Context, data []byte) (*plan.Expr, *
 
 func NewPartitionBinder(builder *QueryBuilder, ctx *BindContext) *PartitionBinder {
 	p := &PartitionBinder{}
-	p.sysCtx = builder.GetContext()
+	p.sysCtx = function.WithStoredUnaryOperandBinding(builder.GetContext())
 	p.builder = builder
 	p.ctx = ctx
 	p.impl = p
@@ -82,6 +83,10 @@ func (p *PartitionBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (*pl
 
 func (p *PartitionBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(p.GetContext(), "cannot bind time window functions '%s'", funcName)
+}
+
+func (p *PartitionBinder) BindDefaultFunc(_ *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	return nil, moerr.NewInvalidInput(p.GetContext(), "partition expression cannot contain DEFAULT function")
 }
 
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {

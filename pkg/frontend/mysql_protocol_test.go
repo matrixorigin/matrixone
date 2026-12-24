@@ -81,6 +81,58 @@ func newObservedProtocolSession() (*Session, *observer.ObservedLogs) {
 	return ses, logs
 }
 
+func TestMysqlProtocolReceiveExtraInfoFragmentedGreeting(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	info := proxy.ExtraInfo{ConnectionID: 99, Salt: []byte("12345678901234567890")}
+	wire, err := info.Encode()
+	require.NoError(t, err)
+	require.NoError(t, client.SetWriteDeadline(time.Now().Add(3*time.Second)))
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Write(wire[:1])
+		if err == nil {
+			time.Sleep(defaultSaltReadTimeout + 50*time.Millisecond)
+			_, err = client.Write(wire[1:])
+		}
+		done <- err
+	}()
+	conn := &Conn{conn: server}
+	ses, _ := newObservedProtocolSession()
+	proto := &MysqlProtocolImpl{
+		ctx: context.Background(), ses: ses, tcpConn: conn, connectionID: 42,
+		io: gIO, SV: &config.FrontendParameters{},
+	}
+	require.NoError(t, proto.receiveExtraInfo(conn))
+	require.Equal(t, info.ConnectionID, proto.connectionID)
+	require.NoError(t, <-done)
+	require.True(t, ses.fromProxy)
+	require.Equal(t, info.Salt, proto.GetSalt())
+	greeting, err := proto.makeHandshakeV10Payload()
+	require.NoError(t, err)
+	end := bytes.IndexByte(greeting[1:], 0)
+	require.GreaterOrEqual(t, end, 0)
+	require.Equal(t, info.ConnectionID, binary.LittleEndian.Uint32(greeting[end+2:]))
+}
+
+func TestMysqlProtocolReceiveExtraInfoStalledFrame(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Write([]byte{1})
+		done <- err
+	}()
+	ses, _ := newObservedProtocolSession()
+	proto := &MysqlProtocolImpl{ctx: context.Background(), ses: ses}
+	err := proto.receiveExtraInfo(&Conn{conn: server})
+	require.Error(t, err)
+	require.NoError(t, <-done)
+	require.False(t, ses.fromProxy)
+}
+
 func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 	t.Run("timeout is debug", func(t *testing.T) {
 		clientConn, serverConn := net.Pipe()
@@ -92,7 +144,7 @@ func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 			ctx: context.Background(),
 			ses: ses,
 		}
-		proto.receiveExtraInfo(&Conn{conn: serverConn})
+		require.NoError(t, proto.receiveExtraInfo(&Conn{conn: serverConn}))
 
 		entries := logs.FilterMessage("cannot get salt, maybe not use proxy").All()
 		require.Len(t, entries, 1)
@@ -126,7 +178,7 @@ func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 			ctx: context.Background(),
 			ses: ses,
 		}
-		proto.receiveExtraInfo(&Conn{conn: serverConn})
+		require.Error(t, proto.receiveExtraInfo(&Conn{conn: serverConn}))
 		require.NoError(t, <-writeErr)
 
 		entries := logs.FilterMessage("failed to get extra info").All()
@@ -168,13 +220,15 @@ func TestMysqlProtocolReceiveExtraInfoSaltValidation(t *testing.T) {
 				SV:           &config.FrontendParameters{},
 			}
 
-			proto.receiveExtraInfo(conn)
+			err := proto.receiveExtraInfo(conn)
 			if tc.validSalt {
+				require.NoError(t, err)
 				require.Equal(t, tc.info.Salt, proto.GetSalt())
 				require.Equal(t, tc.info.ConnectionID, proto.connectionID)
 				require.True(t, ses.fromProxy)
 				require.Equal(t, ConnTypeInternal, ses.connType)
 			} else {
+				require.Error(t, err)
 				require.Equal(t, originalSalt, proto.GetSalt())
 				require.Equal(t, uint32(42), proto.connectionID)
 				require.False(t, ses.fromProxy)
@@ -5496,8 +5550,8 @@ func Test_appendResultSet4(t *testing.T) {
 					})
 					defer bhStub2.Reset()
 				case defines.MYSQL_TYPE_DECIMAL:
-					bhStub := gostub.Stub(&GetDecimal, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid decimal slice")
+					bhStub := gostub.Stub(&AppendDecimal, func(dst []byte, slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
+						return dst, moerr.NewInternalError(context.TODO(), "invalid decimal slice")
 					})
 					defer bhStub.Reset()
 				case defines.MYSQL_TYPE_UUID:
@@ -5700,8 +5754,8 @@ func Test_appendResultSet5(t *testing.T) {
 					})
 					defer bhStub2.Reset()
 				case defines.MYSQL_TYPE_DECIMAL:
-					bhStub := gostub.Stub(&GetDecimal, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid decimal slice")
+					bhStub := gostub.Stub(&AppendDecimal, func(dst []byte, slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
+						return dst, moerr.NewInternalError(context.TODO(), "invalid decimal slice")
 					})
 					defer bhStub.Reset()
 				case defines.MYSQL_TYPE_UUID:

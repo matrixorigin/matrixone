@@ -158,6 +158,13 @@ func TestNew_MyErrorCode(t *testing.T) {
 	require.Equal(t, "Prepared statement needs to be re-prepared", err.Error())
 }
 
+func TestCheckRecursiveLevelUsesMySQLCTELimitCode(t *testing.T) {
+	err := NewCheckRecursiveLevel(context.Background())
+	require.Equal(t, ErrCheckRecursiveLevel, err.ErrorCode())
+	require.Equal(t, ER_CTE_MAX_RECURSION_DEPTH, err.MySQLCode())
+	require.Equal(t, MySQLDefaultSqlState, err.SqlState())
+}
+
 func TestCollationErrorCodeContracts(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {

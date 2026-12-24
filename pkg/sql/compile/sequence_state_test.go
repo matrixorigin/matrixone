@@ -155,6 +155,25 @@ func TestInternalSequenceStateInitialization(t *testing.T) {
 	}
 }
 
+func TestLocalSetvalBelongsToOnePopulation(t *testing.T) {
+	parent := process.NewSequenceRetryState()
+	child := process.NewSequenceRetryState()
+	child.InheritRetryEpisode(parent)
+	child.MarkLocalSetval()
+	state := &internalSequenceState{parentRetry: parent}
+	state.finishRetry(child, nil)
+	require.True(t, state.localSetval)
+	require.False(t, child.ReplayBlocked())
+	require.False(t, parent.ReplayBlocked())
+	require.False(t, parent.LocalSetval())
+
+	// After statement rollback the new population shares the retry window,
+	// not the first attempt's workspace effects.
+	next := process.NewSequenceRetryState()
+	next.InheritRetryEpisode(parent)
+	require.False(t, next.LocalSetval())
+}
+
 func TestInternalSequenceStateIsolatesNestedAttempts(t *testing.T) {
 	parent := testutil.NewProcess(t)
 	defer parent.Free()

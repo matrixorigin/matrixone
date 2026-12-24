@@ -55,11 +55,56 @@ func grantDatabaseOwnershipAfterCreate(
 	})
 }
 
+// openStatementExport initializes the export owner with the wrapped query's
+// schema. The caller supplies mrs because EXPLAIN has a distinct client schema.
+func openStatementExport(ses *Session, execCtx *ExecCtx, mrs *MysqlResultSet) (err error) {
+	ep := ses.GetExportConfig()
+	columns, err := execCtx.cw.GetColumns(execCtx.reqCtx)
+	if err != nil {
+		ses.Error(execCtx.reqCtx,
+			"Failed to get columns from computation handler",
+			zap.Error(err))
+		return err
+	}
+	for _, c := range columns {
+		mysqlc := c.(Column)
+		mrs.AddColumn(mysqlc)
+	}
+	freezeResultMetadata(execCtx.runner)
+
+	ep.DefaultBufSize = getPu(ses.GetService()).SV.ExportDataDefaultFlushSize
+	initExportFileParam(ep, mrs)
+	ep.mrs = mrs
+	ep.ctx = execCtx.reqCtx
+	ep.init()
+	ep.service = ses.GetService()
+	return openNewFile(ep.ctx, ep, mrs)
+}
+
+// finishStatementExport is the sole terminal owner for a statement export.
+func finishStatementExport(ses *Session, ep *ExportConfig, completed bool, err error) error {
+	// A producer panic skips the ordered drain. Abort before joining abandoned
+	// publishers; the panic continues to the outer recovery boundary.
+	cause := err
+	if !completed && cause == nil {
+		cause = context.Canceled
+	}
+	err = ep.finish(cause)
+	if ep.auditEnabled && ses.tStmt != nil {
+		ses.tStmt.UpdateOutfileReceipt(
+			outfileFormat(ep.userConfig),
+			ep.auditBytesWritten,
+			ep.auditRowsWritten,
+			completed && err == nil,
+		)
+	}
+	return err
+}
+
 // executeStatusStmt run the statement that responses status t
 func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	var loadLocalErrGroup *errgroup.Group
 	var loadLocalWaited bool
-	var columns []interface{}
 
 	mrs := ses.GetMysqlResultSet()
 	ep := ses.GetExportConfig()
@@ -116,8 +161,17 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			}
 			runBegin := time.Now()
 			if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
+				if execCtx.runResult != nil {
+					execCtx.runResult.AffectRows = 0
+				}
 				return
 			}
+			if execCtx.runResult == nil {
+				execCtx.runResult = &util.RunResult{}
+			}
+			// The engine result is not authoritative for SELECT ... INTO. Clear
+			// it until the collector has validated and applied the captured row.
+			execCtx.runResult.AffectRows = 0
 			if execCtx.selectInto == nil {
 				return moerr.NewInternalError(execCtx.reqCtx, "SELECT INTO user-variable collector is not initialized")
 			}
@@ -128,6 +182,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			if err = execCtx.selectInto.apply(execCtx.reqCtx, ses, execCtx.sqlOfStmt, resultIsBin); err != nil {
 				return
 			}
+			execCtx.runResult.AffectRows = execCtx.selectInto.rowCount
 			appendSelectIntoDeprecatedWarning(ses, st.DeprecatedInto)
 			if time.Since(runBegin) > time.Second {
 				ses.Infof(execCtx.reqCtx, "time of Exec.Run : %s", time.Since(runBegin).String())
@@ -137,44 +192,9 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		if ep.needExportToFile() {
 			exportCompleted := false
 			defer func() {
-				// A producer panic skips the ordered drain. Abort before joining
-				// abandoned publishers; the panic continues to the existing outer
-				// recovery boundary without changing its payload.
-				cause := err
-				if !exportCompleted && cause == nil {
-					cause = context.Canceled
-				}
-				err = ep.finish(cause)
-				if ep.auditEnabled && ses.tStmt != nil {
-					ses.tStmt.UpdateOutfileReceipt(
-						outfileFormat(ep.userConfig),
-						ep.auditBytesWritten,
-						ep.auditRowsWritten,
-						exportCompleted && err == nil,
-					)
-				}
+				err = finishStatementExport(ses, ep, exportCompleted, err)
 			}()
-			columns, err = execCtx.cw.GetColumns(execCtx.reqCtx)
-			if err != nil {
-				ses.Error(execCtx.reqCtx,
-					"Failed to get columns from computation handler",
-					zap.Error(err))
-				return
-			}
-			for _, c := range columns {
-				mysqlc := c.(Column)
-				mrs.AddColumn(mysqlc)
-			}
-			freezeResultMetadata(execCtx.runner)
-
-			// open new file
-			ep.DefaultBufSize = getPu(ses.GetService()).SV.ExportDataDefaultFlushSize
-			initExportFileParam(ep, mrs)
-			ep.mrs = mrs
-			ep.ctx = execCtx.reqCtx
-			ep.init()
-			ep.service = ses.GetService()
-			if err = openNewFile(ep.ctx, ep, mrs); err != nil {
+			if err = openStatementExport(ses, execCtx, mrs); err != nil {
 				return
 			}
 
@@ -405,19 +425,10 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
 		case *tree.Insert:
-			isODKU := len(st.OnDuplicateUpdate) > 0 &&
-				!(len(st.OnDuplicateUpdate) == 1 && st.OnDuplicateUpdate[0] == nil)
-			if isODKU && execCtx.cw != nil && execCtx.cw.Plan().GetQuery().HasODKUResultTracking() {
-				lastInsertID, generated := execCtx.proc.GetODKUProtocolIDForSource(st.IsValuesSource())
-				res.lastInsertId = lastInsertID
-				if generated {
-					ses.SetLastInsertID(res.lastInsertId)
-				}
-			} else {
-				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-				if res.lastInsertId != 0 {
-					ses.SetLastInsertID(res.lastInsertId)
-				}
+			var generated bool
+			res.lastInsertId, generated = insertStatementLastInsertID(execCtx, st)
+			if generated {
+				ses.SetLastInsertID(res.lastInsertId)
 			}
 		case *tree.Replace:
 			// REPLACE uses the same PRE_INSERT auto-increment pipeline as INSERT,
@@ -473,9 +484,13 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+			if len(st.MCAPMappings) <= 1 || multiInsertHasUniqueAutoIncrTarget(execCtx) {
+				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+				if res.lastInsertId != 0 {
+					ses.SetLastInsertID(res.lastInsertId)
+				}
+			} else {
+				execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 			}
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
@@ -536,4 +551,16 @@ func multiInsertHasUniqueAutoIncrTarget(execCtx *ExecCtx) bool {
 		}
 	}
 	return targets == 1
+}
+
+// insertStatementLastInsertID distinguishes the value sent in an INSERT OK
+// packet from a newly generated key that updates the client's session state.
+func insertStatementLastInsertID(execCtx *ExecCtx, stmt *tree.Insert) (uint64, bool) {
+	isODKU := len(stmt.OnDuplicateUpdate) > 0 &&
+		!(len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil)
+	if isODKU && execCtx.cw != nil && execCtx.cw.Plan().GetQuery().HasODKUResultTracking() {
+		return execCtx.proc.GetODKUProtocolIDForSource(stmt.IsValuesSource())
+	}
+	id := execCtx.proc.GetStatementLastInsertID()
+	return id, id != 0
 }

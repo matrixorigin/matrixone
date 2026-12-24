@@ -298,6 +298,56 @@ func TestApplyUsesParameterizedSourceLifecycle(t *testing.T) {
 	require.Equal(t, 2, source.starts)
 }
 
+// A recursive CTE ends each round with a batch that has no rows to apply and
+// other columns than the rows. The source ends only after the last round.
+func TestApplyPassesEndOfRecursiveRound(t *testing.T) {
+	proc := testutil.NewProc(t)
+	round := func(values ...int32) *batch.Batch {
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.MakeInt32Vector(values, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeInt32Vector(values, nil, proc.Mp())
+		bat.SetRowCount(len(values))
+		return bat
+	}
+	marker := func() *batch.Batch {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = testutil.MakeVarcharVector([]string{"check recursive status"}, nil, proc.Mp())
+		bat.SetRowCount(1)
+		bat.SetLast()
+		return bat
+	}
+	source := &scriptedAppliedSource{}
+	arg := NewArgument()
+	arg.Source = source
+	arg.Result = []colexec.ResultPos{{Rel: 0, Pos: 1}, {Rel: 1, Pos: 0}}
+	arg.Typs = []types.Type{types.T_int64.ToType()}
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{round(1, 2), marker(), round(3), marker()})
+	arg.AppendChild(child)
+	t.Cleanup(func() {
+		arg.Reset(proc, false, nil)
+		arg.Free(proc, false, nil)
+		child.Free(proc, false, nil)
+		arg.Release()
+		proc.Free()
+	})
+
+	require.NoError(t, arg.Prepare(proc))
+	for _, want := range [][]int32{{1, 2}, {3}} {
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		require.Equal(t, want, vector.MustFixedColWithTypeCheck[int32](result.Batch.Vecs[0]))
+		result, err = arg.Call(proc)
+		require.NoError(t, err)
+		require.True(t, result.Batch.Last())
+		require.Zero(t, source.ends)
+	}
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch)
+	require.Equal(t, 1, source.ends)
+	require.Equal(t, 3, source.starts)
+}
+
 type boundedAppliedSource struct{ scriptedAppliedSource }
 
 func (*boundedAppliedSource) ApplyPreserveBatch() bool { return true }

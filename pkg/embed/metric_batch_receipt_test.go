@@ -69,6 +69,16 @@ func TestMetricBatchReceiptSQL(t *testing.T) {
 		require.NoError(t, err)
 		defer pool.Close()
 
+		// Each cleanup statement gets the same independent budget as a
+		// receipt delete. A slow row delete must not starve later receipts.
+		deleteRows := func(t *testing.T, relation, node string) {
+			t.Helper()
+			require.NoError(t, dbholder.WithMetricBatchTimeout(context.Background(), func(ctx context.Context) error {
+				_, err := pool.ExecContext(ctx, "delete from "+relation+" where node = ?", node)
+				return err
+			}))
+		}
+
 		var receiptTableID uint64
 		require.NoError(t, pool.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='system_metrics' and relname='metric_batch_receipt'").Scan(&receiptTableID))
 		locks := lockservice.GetLockServiceByServiceID(cn.ServiceID())
@@ -97,12 +107,9 @@ func TestMetricBatchReceiptSQL(t *testing.T) {
 				receiptKey := bytes.Clone(packer.Bytes())
 				packer.Close()
 				t.Cleanup(func() {
-					cleanup, stop := context.WithTimeoutCause(context.Background(), 5*time.Second, moerr.CauseWriteRowRecords)
-					defer stop()
-					_, err := pool.ExecContext(cleanup, "delete from "+relation+" where node = ?", node)
-					require.NoError(t, err)
+					deleteRows(t, relation, node)
 					for _, id := range []uuid.UUID{batchID, otherID} {
-						require.NoError(t, dbholder.DeleteMetricBatchReceipt(cleanup, pool, id))
+						require.NoError(t, dbholder.DeleteMetricBatchReceipt(context.Background(), pool, id))
 					}
 				})
 				loadSQL := fmt.Sprintf("LOAD DATA INLINE FORMAT='csv', DATA='%s' INTO TABLE %s FIELDS TERMINATED BY ','", fixture.csv(node), relation)
@@ -219,11 +226,8 @@ func TestMetricBatchReceiptSQL(t *testing.T) {
 			id := uuid.New()
 			const relation = "system_metrics.sql_statement_cu"
 			t.Cleanup(func() {
-				cleanup, stop := context.WithTimeoutCause(context.Background(), 5*time.Second, moerr.CauseWriteRowRecords)
-				defer stop()
-				_, err := pool.ExecContext(cleanup, "delete from "+relation+" where node = ?", node)
-				require.NoError(t, err)
-				require.NoError(t, dbholder.DeleteMetricBatchReceipt(cleanup, pool, id))
+				deleteRows(t, relation, node)
+				require.NoError(t, dbholder.DeleteMetricBatchReceipt(context.Background(), pool, id))
 			})
 			const rowCount = 32
 			row := fmt.Sprintf("sys,2026-11-25 09:36:01.123456,2,%s,CN,internal_sql\n", node)
@@ -262,13 +266,10 @@ func TestMetricBatchReceiptSQL(t *testing.T) {
 				{uuid.NewString() + strings.Repeat("n", 894), math.NaN()},
 			}
 			t.Cleanup(func() {
-				cleanup, stop := context.WithTimeoutCause(context.Background(), 5*time.Second, moerr.CauseWriteRowRecords)
-				defer stop()
 				for _, fixture := range wideRows {
-					_, err := pool.ExecContext(cleanup, "delete from "+relation+" where node = ?", fixture.node)
-					require.NoError(t, err)
+					deleteRows(t, relation, fixture.node)
 				}
-				require.NoError(t, dbholder.DeleteMetricBatchReceipt(cleanup, pool, wideBatch))
+				require.NoError(t, dbholder.DeleteMetricBatchReceipt(context.Background(), pool, wideBatch))
 			})
 			var widePayload strings.Builder
 			for _, fixture := range wideRows {
@@ -319,11 +320,8 @@ func TestMetricBatchReceiptSQL(t *testing.T) {
 			node := uuid.NewString()
 			id := uuid.New()
 			t.Cleanup(func() {
-				cleanup, stop := context.WithTimeoutCause(context.Background(), 5*time.Second, moerr.CauseWriteRowRecords)
-				defer stop()
-				_, err := pool.ExecContext(cleanup, "delete from system_metrics.sql_statement_cu where node = ?", node)
-				require.NoError(t, err)
-				require.NoError(t, dbholder.DeleteMetricBatchReceipt(cleanup, pool, id))
+				deleteRows(t, "system_metrics.sql_statement_cu", node)
+				require.NoError(t, dbholder.DeleteMetricBatchReceipt(context.Background(), pool, id))
 			})
 			row := fmt.Appendf(nil, "sys,2026-11-25 09:36:01.123456,2,%s,CN,internal_sql\n", node)
 			restart := &mysql.MySQLError{Number: moerr.ErrNewTxnInCNRollingRestart}

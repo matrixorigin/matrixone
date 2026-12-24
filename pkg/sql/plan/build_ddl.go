@@ -60,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/stage"
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
@@ -2915,7 +2916,24 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 // NullMap this payload keeps, so the statement keeps its expressions and the
 // property strips them on a copy.
 func marshalExternalTableParam(param *tree.ExternParam) (string, error) {
+	if err := ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+		return "", err
+	}
 	copied := *param
+	if param.HasMCAPOptions() {
+		// Persist the user source, never a resolved Stage or execution handle.
+		copied.Filepath = GetFilePathFromParam(param)
+		if strings.HasPrefix(copied.Filepath, stage.STAGE_PROTOCOL+"://") {
+			copied.ScanType = tree.INFILE
+		}
+		copied.StageFilepath = ""
+		copied.S3Param = nil
+		copied.FileService = nil
+		copied.Ctx = nil
+		copied.FileSize = 0
+		copied.FileStartOff = 0
+		copied.Format = tree.MCAP
+	}
 	if copied.HiveStageAccountID != nil {
 		// Old coordinators and readers reject the unknown option rather than
 		// rebinding a publisher's Stage in another account.
@@ -3430,9 +3448,23 @@ func buildCreateTable(
 			},
 		})
 	} else if stmt.Param != nil {
+		if err := ValidateExternalMCAPOptions(ctx.GetContext(), stmt.Param); err != nil {
+			return nil, err
+		}
+		if stmt.Param.HasMCAPOptions() {
+			stmt.Param.Format = tree.MCAP
+			for _, col := range createTable.TableDef.Cols {
+				if col.Hidden {
+					continue
+				}
+				if err := ValidateMCAPColumn(ctx.GetContext(), strings.ToLower(col.Name), col.Typ); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for i := 0; i < len(stmt.Param.Option); i += 2 {
 			switch strings.ToLower(stmt.Param.Option[i]) {
-			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
+			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", "topic", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
 			default:
 				return nil, moerr.NewBadConfigf(ctx.GetContext(), "the keyword '%s' is not support", strings.ToLower(stmt.Param.Option[i]))
 			}
@@ -3892,6 +3924,13 @@ func createsExternalTable(stmt *tree.CreateTable) bool {
 		stmt.DataStreamParam != nil || stmt.ForeignParam != nil || stmt.KafkaParam != nil
 }
 
+// PRIMARY KEY implies NOT NULL for each part, including columns without
+// an explicit NOT NULL attribute. DEFAULT(col) reads the Default metadata.
+func markPrimaryKeyNotNull(col *ColDef) {
+	col.NotNull = true
+	col.Default.NullAbility = false
+}
+
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	columnLimit := TableColumnCountLimit
 	columnLimit = max(columnLimit, defines.AlterCopyColumnLimit(ctx.GetContext(), createTable.Database, string(stmt.Table.ObjectName)))
@@ -3931,6 +3970,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	fullTextIndexInfos := make([]*tree.FullTextIndex, 0)
 	secondaryIndexInfos := make([]*tree.Index, 0)
 	fkDatasOfFKSelfRefer := make([]*FkData, 0)
+	type declaredFk struct {
+		def  *plan.ForeignKeyDef
+		cols []string
+	}
+	var allDeclaredFks []declaredFk
 	dedupFkName := make(UnorderedSet[string])
 	type pendingCheckDef struct {
 		name       string
@@ -4006,6 +4050,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 	// a copied expression stays bound to the source's column types
 	typeChanges := replay.typeChanges(allColDefs)
+
+	type pendingGenColDef struct {
+		idx           int
+		def           *tree.ColumnTableDef
+		colType       plan.Type
+		colName       string
+		colNameOrigin string
+		preserved     *replayedColumnExpressions
+		changedResult *plan.Type
+	}
+	var pendingGenCols []pendingGenColDef
 
 	genColIdx := 0 // tracks the current column's position in allColDefs
 	// The legacy implicit-TIMESTAMP exception belongs to the first TIMESTAMP
@@ -4138,36 +4193,26 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 
 			if isGenerated {
-				// Build generated column expression using the full column list
-				// so that base columns defined later can be referenced (forward reference).
-				if preserved != nil && preserved.generated != nil {
-					generatedCol = proto.Clone(preserved.generated).(*plan.GeneratedCol)
-					if generatedCol.Expr, err = adaptReplayedExpr(ctx.GetContext(), generatedCol.Expr, typeChanges, changedResult); err != nil {
-						return err
-					}
-				} else {
-					if replay != nil && replay.target != nil &&
-						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
-						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
-					}
-					bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
-					source := crc32CopyColumn(replay, colName)
-					generatedCol, err = buildGeneratedExpr(bindCtx, def, colType, allColDefs, ctx.GetProcess(), source)
-					if err == nil {
-						err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), generatedCol)
+				var isStored bool
+				for _, attr := range def.Attributes {
+					if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+						isStored = ga.Stored
+						break
 					}
 				}
-				if err != nil {
-					return err
-				}
-				// Self-reference is still invalid even though base-column forward references are allowed.
-				if exprReferencesColumn(generatedCol.Expr, colName, allColDefs) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", colNameOrigin)
-				}
-				// Validate: no forward reference to generated columns defined later
-				if err := validateNoForwardGenRef(ctx.GetContext(), generatedCol.Expr, genColIdx, allColDefs, isGeneratedCol); err != nil {
-					return err
-				}
+				// Placeholder keeps GeneratedCol != nil and IsStored accurate while
+				// deferring expression binding until every non-generated column's
+				// Default has been populated in allColDefs (for forward DEFAULT(col)).
+				generatedCol = &plan.GeneratedCol{IsStored: isStored}
+				pendingGenCols = append(pendingGenCols, pendingGenColDef{
+					idx:           genColIdx,
+					def:           def,
+					colType:       colType,
+					colName:       colName,
+					colNameOrigin: colNameOrigin,
+					preserved:     preserved,
+					changedResult: changedResult,
+				})
 				// Generated columns preserve declared nullability but use no default expr for storage layer compatibility
 				defaultValue = &plan.Default{
 					NullAbility:  getColumnNullAbility(def),
@@ -4181,6 +4226,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				} else {
+					if replay != nil && replay.target != nil &&
+						retainedDefaultBinary(FindColumn(replay.target.Cols, colName)) {
+						return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					}
 					explicitOnUpdate := false
 					for _, attr := range def.Attributes {
 						if _, ok := attr.(*tree.AttributeOnUpdate); ok {
@@ -4452,6 +4501,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			dedupFkName.Insert(fkData.Def.Name)
 
+			if fkData.Cols != nil {
+				allDeclaredFks = append(allDeclaredFks, declaredFk{def: fkData.Def, cols: fkData.Cols.Cols})
+			}
 			if fkData.ForwardRefer {
 				createTable.UnresolvedFkParents = append(createTable.UnresolvedFkParents, &plan.ObjectRef{
 					DbName: fkData.ParentDbName, ObjName: fkData.ParentTableName,
@@ -4502,7 +4554,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	if stmt.IsAsSelect {
-		// add as select cols
+		// Explicit CTAS columns can replace SELECT slots. Register them
+		// before resolving key names, but remap expressions after binding.
 		for _, col := range asSelectCols {
 			if err := validateCreateColumnName(ctx.GetContext(), col.Name, col.GetOriginCaseName()); err != nil {
 				return err
@@ -4510,6 +4563,54 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			colMap[col.Name] = col
 			createTable.TableDef.Cols = append(createTable.TableDef.Cols, col)
 		}
+	}
+
+	// Generated expressions can fold DEFAULT(col) to a constant. Apply the
+	// key constraint before that happens, even for forward references.
+	for _, name := range primaryKeys {
+		if col := colMap[name]; col != nil {
+			markPrimaryKeyNotNull(col)
+		}
+	}
+
+	for _, pg := range pendingGenCols {
+		var boundGenCol *plan.GeneratedCol
+		var err error
+		if pg.preserved != nil && pg.preserved.generated != nil {
+			boundGenCol = proto.Clone(pg.preserved.generated).(*plan.GeneratedCol)
+			if boundGenCol.Expr, err = adaptReplayedExpr(ctx.GetContext(), boundGenCol.Expr, typeChanges, pg.changedResult); err != nil {
+				return err
+			}
+		} else {
+			if replay != nil && replay.target != nil {
+				targetCol := FindColumn(replay.target.Cols, pg.colName)
+				if retainedGeneratedBinary(targetCol) {
+					return retainedGeneratedBinaryReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+				if retainedGeneratedPower(targetCol) {
+					return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+			}
+			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
+			source := crc32CopyColumn(replay, pg.colName)
+			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
+			if err == nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if exprReferencesColumn(boundGenCol.Expr, pg.colName, allColDefs) {
+			return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", pg.colNameOrigin)
+		}
+		if err := validateNoForwardGenRef(ctx.GetContext(), boundGenCol.Expr, pg.idx, allColDefs, isGeneratedCol); err != nil {
+			return err
+		}
+		allColDefs[pg.idx].GeneratedCol = boundGenCol
+	}
+
+	if stmt.IsAsSelect {
 		remapCTASColumnExprsToTableOrder(
 			createTable.TableDef.Cols,
 			allColDefs,
@@ -4762,10 +4863,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			createTable.TableDef.Pkey = pkeyDef
 		}
-		for _, primaryKey := range primaryKeys {
-			colMap[primaryKey].Default.NullAbility = false
-			colMap[primaryKey].NotNull = true
-		}
 	} else {
 		// If table does not have a explicit primary key in the ddl statement, a new hidden primary key column will be add,
 		// which will not be sorted or used for any other purpose, but will only be used to add
@@ -4883,10 +4980,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				"native Unicode unique indexes require ordinary persistent tables",
 			)
 		}
-		if len(secondaryIndexInfos) != 0 || len(fullTextIndexInfos) != 0 {
+		if len(fullTextIndexInfos) != 0 || hasUnsupportedNativeUnicodeSecondaryIndex(secondaryIndexInfos) {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
-				"native Unicode unique indexes cannot be combined with secondary or fulltext indexes yet",
+				"native Unicode unique indexes can only be combined with regular B-tree secondary indexes",
 			)
 		}
 		if err := RequirePersistedProtocolVersionForAuthoring(
@@ -5011,6 +5108,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				return err
 			}
 		}
+		for _, dfk := range allDeclaredFks {
+			if err := checkFkGeneratedColumns(ctx.GetContext(), createTable.TableDef.Cols, dfk.def, dfk.cols, false); err != nil {
+				return err
+			}
+		}
 	}
 
 	if replay == nil && !trustedForeignKeyLayoutRebuild(ctx.GetContext()) {
@@ -5019,6 +5121,27 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	return nil
+}
+
+func hasUnsupportedNativeUnicodeSecondaryIndex(indexInfos []*tree.Index) bool {
+	for _, indexInfo := range indexInfos {
+		if indexInfo == nil {
+			return true
+		}
+		switch indexInfo.KeyType {
+		case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+		default:
+			return true
+		}
+		if indexInfo.IndexOption != nil {
+			switch indexInfo.IndexOption.IType {
+			case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+			default:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // trustedForeignKeyLayoutRebuild reports whether the current CREATE physically
@@ -5307,16 +5430,8 @@ func bindCheckDef(
 // (including a SET member list) is unchanged. Every other root, including an
 // explicitly authored conversion, is returned untouched.
 func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colNames []string, colTypes []plan.Type) (*plan.Expr, bool) {
-	name := astRoot
-	for {
-		paren, isParen := name.(*tree.ParenExpr)
-		if !isParen {
-			break
-		}
-		name = paren.Expr
-	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
+	col := mysqlSpecialSourceColumn(astRoot)
+	if col == nil || col.NumParts > 1 {
 		return bound, false
 	}
 	index := -1
@@ -5333,50 +5448,20 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 	if !validMySQLSpecialDisplayCall(fn) {
 		return bound, false
 	}
-	if fn.Args[1].Typ.Enumvalues != colTypes[index].Enumvalues ||
-		fn.Args[1].Typ.Charset != colTypes[index].Charset || fn.Args[1].Typ.EnumCollation != colTypes[index].EnumCollation {
+	if !mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, &colTypes[index]) {
 		return bound, false
 	}
-	colRef := fn.Args[1].GetCol()
-	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
-		return bound, false
+	if _, ok := unwrapParenExpr(astRoot).(*tree.DefaultFunc); ok {
+		if fn.Args[1].GetLit() == nil {
+			return bound, false
+		}
+	} else {
+		colRef := fn.Args[1].GetCol()
+		if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+			return bound, false
+		}
 	}
 	return DeepCopyExpr(fn.Args[1]), true
-}
-
-// bareEnumSetSourceSharesDeclaration reports whether the bare generated
-// expression root references the owning column with exactly the generated
-// target's ENUM/SET declaration. The raw stored reference then carries the
-// target's semantics directly, preserving bitmaps 0 and 1 unchanged; a
-// differing declaration keeps the displayed label so member mapping stays
-// explicit.
-func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, colNames []string, colTypes []plan.Type) bool {
-	if !isEnumOrSetPlanType(&target) {
-		return false
-	}
-	name := astRoot
-	for {
-		paren, isParen := name.(*tree.ParenExpr)
-		if !isParen {
-			break
-		}
-		name = paren.Expr
-	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
-		return false
-	}
-	colMatch := col.ColName()
-	for i, c := range colNames {
-		if c != colMatch {
-			continue
-		}
-		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
-			return false
-		}
-		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
-	}
-	return false
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {
@@ -5743,7 +5828,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			nameOrigin := keyPart.ColName.ColNameOrigin()
 			name := keyPart.ColName.ColName()
 			if _, ok := colMap[name]; !ok {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", nameOrigin)
+				return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), nameOrigin)
 			}
 			if err := checkIndexColumnSupportabilityWithKeyFormat(
 				ctx.GetContext(), colMap[name], keyPart, "unique", tableDef.KeyFormat,
@@ -5831,6 +5916,10 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			indexDef.Comment = ""
 		}
 		indexDef.IndexAlgoParams, err = addIndexPrefixLengthsToParams(ctx, indexDef.IndexAlgoParams, indexInfo.KeyParts)
+		if err != nil {
+			return err
+		}
+		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
 		if err != nil {
 			return err
 		}
@@ -6121,10 +6210,11 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	indexParts := make([]string, 0)
 
 	isPkAlreadyPresentInIndexParts := false
+	hasPrefixedPkInIndexParts := false
 	for _, keyPart := range indexInfo.KeyParts {
 		name := keyPart.ColName.ColName()
 		if _, ok := colMap[name]; !ok {
-			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", keyPart.ColName.ColNameOrigin())
+			return nil, nil, moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), keyPart.ColName.ColNameOrigin())
 		}
 		indexKind := "secondary"
 		if indexInfo.KeyType == tree.INDEX_TYPE_RTREE {
@@ -6135,12 +6225,21 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		}
 
 		if strings.Compare(name, pkeyName) == 0 || catalog.IsAlias(name) {
-			isPkAlreadyPresentInIndexParts = true
+			if keyFormat == collation.KeyFormatV1 && keyPart.Length > 0 && !catalog.IsAlias(name) {
+				hasPrefixedPkInIndexParts = true
+			} else {
+				isPkAlreadyPresentInIndexParts = true
+			}
 		}
 		indexParts = append(indexParts, name)
 	}
 
-	if !isPkAlreadyPresentInIndexParts {
+	// On V1 tables, a prefixed primary-key column truncates base-row identity,
+	// and prefix lengths in IndexAlgoParams apply by logical column name across
+	// non-alias parts. Append the unprefixed PK alias so hidden secondary rows
+	// remain uniquely keyed by the full primary key. Keep legacy KeyFormat == 0
+	// metadata unchanged for rolling-upgrade compatibility.
+	if !isPkAlreadyPresentInIndexParts || hasPrefixedPkInIndexParts {
 		indexParts = append(indexParts, catalog.CreateAlias(pkeyName))
 	}
 
@@ -6256,6 +6355,12 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	indexDef.IndexAlgoParams, err = addIndexPrefixLengthsToParams(ctx, indexDef.IndexAlgoParams, indexInfo.KeyParts)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !spatialIndex {
+		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return []*plan.IndexDef{indexDef}, []*TableDef{tableDef}, nil
 }
@@ -8090,6 +8195,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				if err = checkFkSetNullColumnsRequireNullable(ctx.GetContext(), currentTableDef.Cols, fkData.Def, fkData.Cols.Cols); err != nil {
 					return nil, err
 				}
+				if err = checkFkGeneratedColumns(ctx.GetContext(), currentTableDef.Cols, fkData.Def, fkData.Cols.Cols, true); err != nil {
+					return nil, err
+				}
 				currentTableDef.Fkeys = append(currentTableDef.Fkeys, fkData.Def)
 				alterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AddFk{
@@ -8612,6 +8720,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			updateSqls = append(updateSqls,
 				getSqlForRenameColumn(tableDef.DbName,
 					alterTable.TableDef.Name,
+					oldColName,
 					oldColNameOrigin,
 					newColNameOrigin)...)
 
@@ -8629,6 +8738,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					},
 				},
 			)
+
+		case *tree.AlterTableAlterColumnClause:
+			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
+				return nil, err
+			}
+			if alterTable.CopyTableDef == nil {
+				alterTable.CopyTableDef = currentTableDef
+			}
+			if _, err := AlterColumn(ctx, alterTable, opt, &AlterTableContext{}); err != nil {
+				return nil, err
+			}
+			alterTable.Actions[i] = nil
 
 		default:
 			return nil, moerr.NewInvalidInputf(
@@ -8688,6 +8809,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	}
 
 	if alterTable.CopyTableDef != nil {
+		if err := validateDefaultColumnDependencies(ctx.GetContext(), alterTable.CopyTableDef.Cols); err != nil {
+			return nil, err
+		}
 		alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
 			Action: &plan.AlterTable_Action_AlterReplaceDef{
 				AlterReplaceDef: &plan.AlterReplaceDef{},
@@ -9263,6 +9387,145 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 	return nil
 }
 
+func fkGeneratedColumnActionStatus(fkDef *plan.ForeignKeyDef) (disallowedGenClause string, mutatesStoredBase bool) {
+	if fkDef == nil {
+		return "", false
+	}
+	switch fkDef.OnUpdate {
+	case plan.ForeignKeyDef_CASCADE:
+		return "ON UPDATE CASCADE", true
+	case plan.ForeignKeyDef_SET_NULL:
+		return "SET NULL", true
+	case plan.ForeignKeyDef_SET_DEFAULT:
+		return "ON UPDATE SET DEFAULT", true
+	}
+	switch fkDef.OnDelete {
+	case plan.ForeignKeyDef_SET_NULL:
+		return "SET NULL", true
+	case plan.ForeignKeyDef_SET_DEFAULT:
+		return "ON DELETE SET DEFAULT", true
+	case plan.ForeignKeyDef_CASCADE:
+		return "", true
+	}
+	return "", false
+}
+
+// columnsBaseOfStoredGenerated returns a slice aligned with tableCols where
+// result[i] is true iff tableCols[i] is referenced directly or transitively as
+// a base column of a STORED generated column (including another STORED column
+// feeding a downstream STORED column, e.g. pid -> VIRTUAL v -> STORED s1 -> STORED s2).
+func columnsBaseOfStoredGenerated(tableCols []*plan.ColDef) []bool {
+	baseOfStored := make([]bool, len(tableCols))
+	for _, col := range tableCols {
+		if col == nil || col.GeneratedCol == nil || !col.GeneratedCol.IsStored || col.GeneratedCol.Expr == nil {
+			continue
+		}
+		for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
+			if pos >= 0 && int(pos) < len(tableCols) {
+				baseOfStored[pos] = true
+			}
+		}
+	}
+	for expanded := true; expanded; {
+		expanded = false
+		for i, col := range tableCols {
+			if !baseOfStored[i] || col == nil || col.GeneratedCol == nil || col.GeneratedCol.Expr == nil {
+				continue
+			}
+			for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
+				if pos >= 0 && int(pos) < len(tableCols) && !baseOfStored[pos] {
+					baseOfStored[pos], expanded = true, true
+				}
+			}
+		}
+	}
+	return baseOfStored
+}
+
+// checkFkGeneratedColumns enforces MySQL 8.0.46 rules on child FKs touching
+// generated columns: error 3104 on generated FK columns (except ON DELETE
+// CASCADE/RESTRICT), and error 3192 (INPLACE) / 1215 (CREATE/COPY/forward) on
+// any column feeding a STORED generated column (evaluated independently so a
+// STORED column feeding another STORED column also rejects ON DELETE CASCADE).
+func checkFkGeneratedColumns(gctx context.Context, tableCols []*plan.ColDef, fkDef *plan.ForeignKeyDef, fkColNames []string, inplaceAddFk bool) error {
+	disallowedGenClause, mutatesStoredBase := fkGeneratedColumnActionStatus(fkDef)
+	if disallowedGenClause == "" && !mutatesStoredBase {
+		return nil
+	}
+	name2Idx := make(map[string]int, len(tableCols))
+	for i, col := range tableCols {
+		if col != nil {
+			name2Idx[strings.ToLower(col.Name)] = i
+		}
+	}
+	baseOfStored := columnsBaseOfStoredGenerated(tableCols)
+	for _, colName := range fkColNames {
+		idx, ok := name2Idx[strings.ToLower(colName)]
+		if !ok || tableCols[idx] == nil {
+			continue
+		}
+		if tableCols[idx].GeneratedCol != nil && disallowedGenClause != "" {
+			return moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, disallowedGenClause)
+		}
+		if mutatesStoredBase && baseOfStored[idx] {
+			if inplaceAddFk {
+				return moerr.NewErrCannotAddForeignBaseColStored(gctx)
+			}
+			return moerr.NewErrCannotAddForeign(gctx)
+		}
+	}
+	return nil
+}
+
+// checkAlterSurvivingFkGeneratedColumns rejects an ALTER that newly turns a
+// surviving mutating FK's child column into a generated column or a base column
+// of a STORED generated column (MySQL 3104 / 1215), exempting pre-existing
+// legacy violations by ColId identity and historical recovery replay.
+func checkAlterSurvivingFkGeneratedColumns(cctx CompilerContext, tableName string, droppedFks map[string]bool, oldDef, newDef *plan.TableDef) error {
+	if ddlReplayForTable(cctx.GetContext(), tableName) != nil || trustedForeignKeyLayoutRebuild(cctx.GetContext()) || len(newDef.Fkeys) == 0 {
+		return nil
+	}
+	oldBase, newBase := columnsBaseOfStoredGenerated(oldDef.Cols), columnsBaseOfStoredGenerated(newDef.Cols)
+	colIdxByID := func(cols []*plan.ColDef) map[uint64]int {
+		m := make(map[uint64]int, len(cols))
+		for i, c := range cols {
+			if c != nil {
+				m[c.ColId] = i
+			}
+		}
+		return m
+	}
+	oldIdxByID, newIdxByID := colIdxByID(oldDef.Cols), colIdxByID(newDef.Cols)
+	for _, fk := range newDef.Fkeys {
+		if fk == nil || droppedFks[strings.ToLower(fk.Name)] {
+			continue
+		}
+		disallowedGenClause, mutatesStoredBase := fkGeneratedColumnActionStatus(fk)
+		if disallowedGenClause == "" && !mutatesStoredBase {
+			continue
+		}
+		for _, id := range fk.Cols {
+			newIdx, ok := newIdxByID[id]
+			if !ok || newDef.Cols[newIdx] == nil {
+				continue
+			}
+			newCol := newDef.Cols[newIdx]
+			oldIdx, hasOld := oldIdxByID[id]
+			if newCol.GeneratedCol != nil && disallowedGenClause != "" {
+				if !hasOld || oldDef.Cols[oldIdx].GeneratedCol == nil {
+					return moerr.NewErrWrongFkOptionForGeneratedColumn(cctx.GetContext(), disallowedGenClause)
+				}
+			}
+			if mutatesStoredBase && newBase[newIdx] {
+				if !hasOld || !oldBase[oldIdx] {
+					return moerr.NewErrCannotAddForeign(cctx.GetContext())
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef *TableDef) error {
 	// colId in parent table-> position in parent table
 	columnIdPos := make(map[uint64]int)
@@ -9295,8 +9558,15 @@ func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef 
 		// a column stored as RuneX matches the CHAR / VARCHAR it stands for,
 		// so a new table can reference a table created before the remap
 		parentTyp := makeTypeByPlan2Type(parentTableDef.Cols[columnIdPos[colID]].Typ).DeclaredType()
-		if parentTyp.Oid != makeTypeByPlan2Type(*fkData.ColTyps[i]).DeclaredType().Oid {
-			return moerr.NewInternalErrorf(ctx, "type of reference column '%v' is not match for column '%v'", referredColName, fkData.Cols.Cols[i])
+		childTyp := makeTypeByPlan2Type(*fkData.ColTyps[i]).DeclaredType()
+		if parentTyp.Oid != childTyp.Oid {
+			family, mixed := foreignKeyMixedEndpointFamily(childTyp.Oid, parentTyp.Oid)
+			// Only newly admitted mixed nonbinary text pairs need this guard.
+			// Exact-type and binary-family admissions retain their existing rules.
+			if !mixed || (family == types.T_char &&
+				(childTyp.Charset != parentTyp.Charset || childTyp.CollationVersion != parentTyp.CollationVersion)) {
+				return moerr.NewInternalErrorf(ctx, "type of reference column '%v' is not match for column '%v'", referredColName, fkData.Cols.Cols[i])
+			}
 		}
 		matchCols[i] = colID
 	}
@@ -9379,7 +9649,8 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// Only trusted reconstruction of an existing FK layout is exempt.
 	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
-		if colDef, has := name2ColDef[fkDef.Col]; has {
+		// Deferred catalog rows retain display spelling; table definitions use normalized column identity.
+		if colDef, has := name2ColDef[strings.ToLower(fkDef.Col)]; has {
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
 			}
@@ -9400,9 +9671,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for i, def := range fkDefs {
 		fkData.ColsReferred.Cols[i] = def.ReferCol
 	}
+	// Validate with normalized parent identity while retaining display spelling; Def remains shared for the selected IDs/index.
+	validationData := fkData
+	validationData.ColsReferred = &plan.FkColName{Cols: make([]string, len(fkDefs))}
+	for i, def := range fkDefs {
+		validationData.ColsReferred.Cols[i] = strings.ToLower(def.ReferCol)
+	}
 
 	// 3. check fk valid or not
-	if err := checkForeignKeyColumns(ctx, &fkData, parentTableDef); err != nil {
+	if err := checkForeignKeyColumns(ctx, &validationData, parentTableDef); err != nil {
 		return nil, err
 	}
 	// #30282 forward-binding parity: an unresolved declaration admitted under
@@ -9411,6 +9688,11 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// could never write NULL there.
 	if err := checkFkSetNullColumnsRequireNullable(ctx, childTableDef.Cols, fkData.Def, fkData.Cols.Cols); err != nil {
 		return nil, err
+	}
+	if !trustedForeignKeyLayoutRebuild(ctx) {
+		if err := checkFkGeneratedColumns(ctx, childTableDef.Cols, fkData.Def, fkData.Cols.Cols, false); err != nil {
+			return nil, err
+		}
 	}
 	return &fkData, nil
 }

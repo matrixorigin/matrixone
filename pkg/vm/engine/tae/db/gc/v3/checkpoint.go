@@ -1030,6 +1030,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 
 	sourcer := window.MakeFilesReader(ctx, c.fs)
+	defer sourcer.Close()
 	bf, err := BuildBloomfilter(
 		ctx,
 		c.config.estimateRows,
@@ -1784,7 +1785,7 @@ func (c *checkpointCleaner) Process(
 	now := time.Now()
 
 	// Start mutation task first to acquire the lock
-	// This ensures backup protection operations wait for GC to complete
+	// Backup registration cannot succeed until this cycle finishes deleting.
 	c.StartMutationTask("gc-process")
 	defer c.StopMutationTask()
 
@@ -2576,12 +2577,15 @@ func (c *checkpointCleaner) RemoveChecker(key string) error {
 	return nil
 }
 
-// SetBackupProtection sets the backup protection timestamp
-// protectedTS is the timestamp that should be protected from GC
-// This method only acquires the backupProtection lock, not the mutation lock.
-// GC consistency is ensured by Process() which creates a snapshot of protection
-// state at GC start, so ongoing GC won't be affected by protection changes.
-func (c *checkpointCleaner) SetBackupProtection(protectedTS types.TS) {
+// SetBackupProtection serializes registration and renewal with Process, which
+// snapshots protection under mutation and keeps it through the last delete.
+// Reject a busy cleaner instead of installing protection after an RPC timeout.
+func (c *checkpointCleaner) SetBackupProtection(protectedTS types.TS) error {
+	if !c.mutation.TryLock() {
+		return moerr.NewInternalErrorNoCtx("checkpoint cleaner busy, retry backup")
+	}
+	defer c.mutation.Unlock()
+
 	c.backupProtection.Lock()
 	defer c.backupProtection.Unlock()
 	c.backupProtection.protectedTS = protectedTS
@@ -2592,6 +2596,7 @@ func (c *checkpointCleaner) SetBackupProtection(protectedTS types.TS) {
 		zap.String("protected-ts", protectedTS.ToString()),
 		zap.Time("last-update-time", c.backupProtection.lastUpdateTime),
 	)
+	return nil
 }
 
 // UpdateBackupProtection updates the backup protection timestamp

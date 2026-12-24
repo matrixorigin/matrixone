@@ -1574,7 +1574,8 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	}
 
 	now := time.Now()
-	if isBoundedRetryLockError(err) && retryState.backendRetryDeadline.IsZero() {
+	first := retryState.backendRetryDeadline.IsZero()
+	if isBoundedRetryLockError(err) && first {
 		retryState.backendRetryDeadline = now.Add(defaultMaxWaitTimeOnRetryBackendLock)
 	}
 	if retryState.backendRetryDeadline.IsZero() {
@@ -1595,6 +1596,11 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 			return remaining, true
 		}
 		return lockRetryMemoryBackoff, true
+	}
+	// One immediate attempt on a known replacement. Further changes use
+	// the original deadline and backoff, even if the route keeps moving.
+	if first && err == lockservice.ErrLockRouteRefreshed {
+		return 0, true
 	}
 	if remaining < defaultWaitTimeOnRetryLock {
 		return remaining, true

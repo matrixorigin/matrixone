@@ -42,9 +42,9 @@ count(*)
 select count(*) from acc_test04.index03;
 count(*)
 2
+drop snapshot if exists sp04;
 drop account if exists acc01;
 drop account if exists acc02;
-drop snapshot if exists sp04;
 drop account if exists acc01;
 create account acc01 admin_name = 'test_account' identified by '111';
 drop account if exists acc02;

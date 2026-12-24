@@ -32,6 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -50,6 +52,84 @@ func TestCSVPipelineErrorKeepsNonCanceledRootCause(t *testing.T) {
 	assert.ErrorIs(t, csvPipelineError(root, context.Canceled), root)
 	assert.ErrorIs(t, csvPipelineError(context.Canceled, context.Canceled), context.Canceled)
 	assert.NoError(t, csvPipelineError(nil, nil))
+}
+
+func TestCheckpointIndexDirectionRoundTrip(t *testing.T) {
+	params, err := catalog.AddIndexKeyPartOrderToParams("", []*tree.KeyPart{{}, {Direction: tree.Descending}})
+	require.NoError(t, err)
+	alias := catalog.CreateAlias("id")
+	constraint := &engine.ConstraintDef{Cts: []engine.Constraint{&engine.IndexDef{Indexes: []*plan.IndexDef{
+		{IndexName: "k", Parts: []string{"a", "b", alias}, IndexAlgoParams: params},
+	}}}}
+	raw, err := constraint.MarshalBinary()
+	require.NoError(t, err)
+	schema := &TableSchema{
+		TableName:  "t",
+		Columns:    []TableColumn{{Name: "a", SQLType: "INT", Position: 1}, {Name: "b", SQLType: "INT", Position: 2}},
+		UniqueKeys: decodeUniqueKeysFromMoTablesConstraint(string(raw)),
+	}
+	create := RenderCreateTableDDLFromSchema(schema)
+	indexes := &LogicalTableView{Headers: []string{"object", "block", "row", "table_id", "name", "column_name", "ordinal_position", catalog.IndexAlgoParams},
+		Rows: [][]string{
+			{"o", "0", "0", "42", "k", "b", "2", params},
+			{"o", "0", "1", "42", "k", alias, "3", params},
+			{"o", "0", "2", "42", "k", "a", "1", params},
+		}}
+	alters, err := buildCreateIndexStatementsFromMoIndexes(indexes, 42, "t")
+	require.NoError(t, err)
+	require.Len(t, alters, 1)
+	for _, tc := range []struct{ name, ddl string }{{"mo_tables", create}, {"mo_indexes", alters[0]}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ddl := tc.ddl
+			require.Contains(t, ddl, "KEY `k`(`a`, `b` DESC)")
+			stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			var index *tree.Index
+			switch st := stmt.(type) {
+			case *tree.CreateTable:
+				index = st.Defs[2].(*tree.Index)
+			case *tree.AlterTable:
+				index = st.Options[0].(*tree.AlterOptionAdd).Def.(*tree.Index)
+			}
+			require.NotNil(t, index)
+			restored, err := catalog.AddIndexKeyPartOrderToParams("", index.KeyParts)
+			require.NoError(t, err)
+			require.Equal(t, params, restored)
+		})
+	}
+}
+
+func TestCheckpointDescendingIndexPrefixRoundTrip(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "create table t(s varchar(20), key k(s(3) desc))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	parts := stmt.(*tree.CreateTable).Defs[1].(*tree.Index).KeyParts
+	params, err := catalog.AddIndexPrefixLengthsToParams("", parts)
+	require.NoError(t, err)
+	params, err = catalog.AddIndexKeyPartOrderToParams(params, parts)
+	require.NoError(t, err)
+
+	constraint := &engine.ConstraintDef{Cts: []engine.Constraint{&engine.IndexDef{Indexes: []*plan.IndexDef{
+		{IndexName: "k", Parts: []string{"s"}, IndexAlgoParams: params},
+	}}}}
+	raw, err := constraint.MarshalBinary()
+	require.NoError(t, err)
+	schema := &TableSchema{
+		TableName:  "t",
+		Columns:    []TableColumn{{Name: "s", SQLType: "VARCHAR(20)", Position: 1}},
+		UniqueKeys: decodeUniqueKeysFromMoTablesConstraint(string(raw)),
+	}
+	const want = "KEY `k`(`s`(3) DESC)"
+	require.Contains(t, RenderCreateTableDDLFromSchema(schema), want)
+
+	indexes := &LogicalTableView{
+		Headers: []string{"object", "block", "row", "table_id", "name", "column_name", "ordinal_position", catalog.IndexAlgoParams},
+		Rows:    [][]string{{"o", "0", "0", "42", "k", "s", "1", params}},
+	}
+	alters, err := buildCreateIndexStatementsFromMoIndexes(indexes, 42, "t")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ALTER TABLE `t` ADD " + want + ";"}, alters)
 }
 
 func TestFunctionalIndexCheckpointDDL(t *testing.T) {

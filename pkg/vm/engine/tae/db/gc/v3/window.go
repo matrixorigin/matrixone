@@ -235,6 +235,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	}
 	w.files = filesNotGC
 	sourcer = w.MakeFilesReader(ctx, fs)
+	defer sourcer.Close()
 	bf, err = BuildBloomfilter(
 		ctx,
 		estimateRows,

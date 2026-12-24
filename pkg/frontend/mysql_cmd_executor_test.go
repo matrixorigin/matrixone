@@ -46,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -3389,7 +3390,14 @@ func Test_mce(t *testing.T) {
 		}).AnyTimes()
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		eng.EXPECT().Database(ctx, gomock.Any(), txnOperator).Return(nil, nil).AnyTimes()
+		eng.EXPECT().Database(gomock.Any(), gomock.Any(), txnOperator).Do(
+			func(stmtCtx context.Context, _ string, _ txnclient.TxnOperator) {
+				accountID, err := defines.GetAccountId(stmtCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(sysAccountID), accountID)
+				require.NotNil(t, stmtCtx.Done())
+				require.NoError(t, stmtCtx.Err())
+			}).Return(nil, nil).MinTimes(1)
 
 		txnOperator.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
 		txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
@@ -5901,6 +5909,7 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	ses.SetTenantInfo(killTestIdentity("sys", 0, "root", 0, "moadmin"))
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.Equal(t, "sys", proc.Base.SessionInfo.Account)
+	require.Same(t, ses.GetTimeZone(), proc.Base.SessionInfo.TimeZone)
 	require.Equal(t, "root", proc.Base.SessionInfo.User)
 	require.Equal(t, "moadmin", proc.Base.SessionInfo.Role)
 	// Statements within one request reuse proc, including prepared EXECUTE.
@@ -5917,8 +5926,11 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.Empty(t, proc.Base.SessionInfo.Role)
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
+	updatedTimeZone := time.FixedZone("UTC+8", 8*60*60)
+	ses.timeZone = updatedTimeZone
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.False(t, proc.Base.SessionInfo.MatrixOneNativeMode)
+	require.Same(t, updatedTimeZone, proc.Base.SessionInfo.TimeZone)
 	require.Equal(t, uint64(1), proc.Base.SessionInfo.AutoIncrementIncrement)
 	require.Equal(t, uint64(1), proc.Base.SessionInfo.AutoIncrementOffset)
 
@@ -5931,6 +5943,102 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES,MATRIXONE_NATIVE"))
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.True(t, proc.Base.SessionInfo.MatrixOneNativeMode)
+}
+
+func TestPreparedSQLModeScope(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	const callerMode = "MATRIXONE_NATIVE,NO_AUTO_VALUE_ON_ZERO"
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", callerMode))
+	proc := ses.GetProc()
+	top := context.WithValue(ctx, defines.InSp{}, false)
+	proc.ReplaceTopCtx(top)
+	refreshStatementScopedSessionInfo(ses, proc)
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, proc: proc}
+	compiler := ses.GetTxnCompileCtx()
+	compiler.SetExecCtx(execCtx)
+
+	for _, mode := range []string{"", "TIME_TRUNCATE_FRACTIONAL"} {
+		func() {
+			defer execCtx.bindPreparedSQLMode(mode)()
+			// Nested client SQL rebuilds the entire SessionInfo.
+			proc.Base.SessionInfo = process.SessionInfo{}
+			refreshStatementScopedSessionInfo(ses, proc)
+			require.Equal(t, mode, proc.GetSessionInfo().SqlMode)
+			require.False(t, proc.GetSessionInfo().MatrixOneNativeMode)
+			resolved, err := compiler.ResolveVariable("sql_mode", true, false)
+			require.NoError(t, err)
+			require.Equal(t, mode, resolved)
+			noAuto, ok := ses.GetSqlModeNoAutoValueOnZero()
+			require.True(t, ok)
+			require.False(t, noAuto)
+
+			// The retry builder also sees the same binding when its input
+			// context predates the scoped request.
+			wantErr := moerr.NewInternalErrorNoCtx("retry plan error")
+			rebuild := withPreparedRetrySQLMode(ses, mode, func(retryCtx context.Context) (*plan0.Plan, error) {
+				require.Equal(t, mode, preparedBindingSQLMode(retryCtx, ses))
+				require.Equal(t, mode, proc.GetSessionInfo().SqlMode)
+				return nil, wantErr
+			})
+			_, err = rebuild(ctx)
+			require.ErrorIs(t, err, wantErr)
+		}()
+		require.Same(t, ctx, execCtx.reqCtx)
+		require.Same(t, top, proc.GetTopContext())
+		require.Equal(t, callerMode, proc.GetSessionInfo().SqlMode)
+		require.True(t, proc.GetSessionInfo().MatrixOneNativeMode)
+		mode, err := compiler.ResolveVariable("sql_mode", true, false)
+		require.NoError(t, err)
+		require.Equal(t, callerMode, mode)
+		noAuto, ok := ses.GetSqlModeNoAutoValueOnZero()
+		require.True(t, ok)
+		require.True(t, noAuto)
+	}
+}
+
+func TestDispatchStoredSQLMode(t *testing.T) {
+	doStmt := &tree.Do{}
+	selStmt := &tree.Select{}
+
+	mode, ok := dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		doStmt,
+		nil,
+	)
+	require.True(t, ok)
+	require.Equal(t, "TIME_TRUNCATE_FRACTIONAL", mode)
+
+	mode, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: ""}},
+		doStmt,
+		nil,
+	)
+	require.True(t, ok)
+	require.Equal(t, "", mode)
+
+	_, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: false, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		doStmt,
+		nil,
+	)
+	require.False(t, ok)
+
+	_, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		selStmt,
+		nil,
+	)
+	require.False(t, ok)
+
+	mode, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: ""}},
+		&tree.Execute{},
+		&PrepareStmt{storedSQLMode: true, schedulingSQLMode: "ANSI_QUOTES"},
+	)
+	require.True(t, ok)
+	require.Equal(t, "ANSI_QUOTES", mode)
 }
 
 func TestBackgroundSessionInheritsUpstreamSQLMode(t *testing.T) {
@@ -6593,6 +6701,360 @@ func TestPreparedCursorLimitHonorsExplicitZero(t *testing.T) {
 	require.ErrorContains(t, err, "memory limit")
 	require.Zero(t, ses.preparedCursorBytes.Load())
 	stmt.closeCursor()
+}
+
+func TestPreparedCursorReuseAfterOversizeRejection(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(1)
+	defer bat.Clean(mp)
+
+	newStatement := func() *PrepareStmt {
+		return &PrepareStmt{cursor: &preparedStmtCursor{
+			result:      &MysqlResultSet{Columns: []Column{&MysqlColumn{}}},
+			maxBytes:    preparedCursorBytesPerMegabyte,
+			maxBytesSet: true,
+			maxRows:     preparedCursorMaxRows,
+		}}
+	}
+	ses := &Session{}
+	stmt := newStatement()
+	defer stmt.closeCursor()
+	ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+	large := []byte(strings.Repeat("x", 2*int(preparedCursorBytesPerMegabyte)))
+	require.NoError(t, vector.AppendBytes(vec, large, false, mp))
+	err := capturePreparedCursorBatch(ses, ctx, bat)
+	require.ErrorContains(t, err, "prepared cursor result exceeds")
+	require.Empty(t, stmt.cursor.result.Data)
+	require.Zero(t, ses.preparedCursorBytes.Load())
+
+	// Expression reset retains the old allocation for reuse, but the cursor
+	// retains only values extracted from the current batch, not that capacity.
+	retained := bat.Allocated()
+	require.Greater(t, retained, int(preparedCursorBytesPerMegabyte))
+	vec.CleanOnlyData()
+	require.Equal(t, retained, bat.Allocated())
+	require.NoError(t, vector.AppendBytes(vec, []byte("1"), false, mp))
+	bat.SetRowCount(1)
+
+	smallEstimate, err := estimatePreparedCursorBatchBytes(bat)
+	require.NoError(t, err)
+	require.NoError(t, capturePreparedCursorBatch(ses, ctx, bat))
+	require.Less(t, smallEstimate, uint64(preparedCursorBytesPerMegabyte))
+	require.Equal(t, smallEstimate, stmt.cursor.bytes)
+	require.Equal(t, smallEstimate, ses.preparedCursorBytes.Load())
+
+	other := newStatement()
+	defer other.closeCursor()
+	otherCtx := &ExecCtx{reqCtx: context.Background(), prepareStmt: other}
+	require.NoError(t, capturePreparedCursorBatch(ses, otherCtx, bat))
+	require.Equal(t, stmt.cursor.bytes+other.cursor.bytes, ses.preparedCursorBytes.Load())
+
+	// fillResultSet clones variable-width values. Mutating the reusable source
+	// after capture must not change either retained result.
+	vec.GetBytesAt(0)[0] = 'x'
+	require.Equal(t, []byte("1"), stmt.cursor.result.Data[0][0])
+	require.Equal(t, []byte("1"), other.cursor.result.Data[0][0])
+
+	otherBytes := other.cursor.bytes
+	stmt.cursor.resetAttempt()
+	require.Zero(t, stmt.cursor.bytes)
+	require.Zero(t, stmt.cursor.result.GetRowCount())
+	require.Equal(t, otherBytes, ses.preparedCursorBytes.Load())
+	stmt.closeCursor()
+	require.Equal(t, otherBytes, ses.preparedCursorBytes.Load(), "close after reset must not release twice")
+	other.closeCursor()
+	require.Zero(t, ses.preparedCursorBytes.Load())
+}
+
+func TestEstimatePreparedCursorBatchBytesChargesConstByteCopies(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	payload := []byte(strings.Repeat("x", 600000))
+	vec, err := vector.NewConstBytes(types.T_varchar.ToType(), payload, 2, mp)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(2)
+	defer bat.Clean(mp)
+
+	ses := &Session{}
+	stmt := &PrepareStmt{cursor: &preparedStmtCursor{
+		result:      &MysqlResultSet{Columns: []Column{&MysqlColumn{}}},
+		maxBytes:    preparedCursorBytesPerMegabyte,
+		maxBytesSet: true,
+		maxRows:     preparedCursorMaxRows,
+	}}
+	defer stmt.closeCursor()
+	ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+	// safeRefSlice=false clones the same constant payload once per logical row.
+	// Charging its single physical area once would admit more than 1 MB of rows.
+	err = capturePreparedCursorBatch(ses, ctx, bat)
+	require.ErrorContains(t, err, "prepared cursor result exceeds")
+	require.Empty(t, stmt.cursor.result.Data)
+	require.Zero(t, ses.preparedCursorBytes.Load())
+
+	estimated, err := estimatePreparedCursorBatchBytes(bat)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, estimated, uint64(2*len(payload)))
+}
+
+func TestPreparedCursorConstJSONCopiesStayWithinBudget(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	value, err := types.ParseStringToByteJson("\"" + strings.Repeat("x", 600000) + "\"")
+	require.NoError(t, err)
+	encoded, err := value.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, bytejson.TpCodeString, encoded[0])
+	require.Len(t, value.GetString(), 600000)
+	require.NoError(t, bytejson.ValidateStoredJSONDocument(types.DecodeJson(encoded)))
+
+	vec, err := vector.NewConstBytes(types.T_json.ToType(), encoded, 2, mp)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(2)
+	defer bat.Clean(mp)
+
+	ses := &Session{}
+	stmt := &PrepareStmt{cursor: &preparedStmtCursor{
+		result:      &MysqlResultSet{Columns: []Column{&MysqlColumn{}}},
+		maxBytes:    preparedCursorBytesPerMegabyte,
+		maxBytesSet: true,
+		maxRows:     preparedCursorMaxRows,
+	}}
+	defer stmt.closeCursor()
+	ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+	// DecodeJson retains the cloned input buffer. Two logical rows therefore
+	// retain two encoded payloads although the constant vector stores only one.
+	err = capturePreparedCursorBatch(ses, ctx, bat)
+	require.ErrorContains(t, err, "prepared cursor result exceeds")
+	require.Empty(t, stmt.cursor.result.Data)
+	require.Zero(t, ses.preparedCursorBytes.Load())
+
+	extra, err := estimatePreparedCursorMaterializedBytes(bat)
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(encoded)), extra)
+	estimated, err := estimatePreparedCursorBatchBytes(bat)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, estimated, uint64(2*len(encoded)))
+
+	stmt.cursor.maxBytes = estimated
+	require.NoError(t, capturePreparedCursorBatch(ses, ctx, bat))
+	require.Len(t, stmt.cursor.result.Data, 2)
+	first := stmt.cursor.result.Data[0][0].(bytejson.ByteJson)
+	second := stmt.cursor.result.Data[1][0].(bytejson.ByteJson)
+	firstEncoded, err := first.Marshal()
+	require.NoError(t, err)
+	secondEncoded, err := second.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, encoded, firstEncoded)
+	require.Equal(t, encoded, secondEncoded)
+	first.Data[len(first.Data)-1] = 'y'
+	require.NotEqual(t, first.Data[len(first.Data)-1], second.Data[len(second.Data)-1],
+		"constant JSON rows must not share their retained clone")
+	stmt.closeCursor()
+	require.Zero(t, ses.preparedCursorBytes.Load())
+}
+
+func TestPreparedCursorDictByteCopiesStayWithinBudget(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	encode := func(rows, nullEvery int, values ...[]byte) (*vector.Vector, *vector.Vector) {
+		src := vector.NewVec(types.T_varchar.ToType(), mp)
+		for row := 0; row < rows; row++ {
+			isNull := nullEvery > 0 && row%nullEvery == 0
+			require.NoError(t, vector.AppendBytes(src, values[row%len(values)], isNull, mp))
+		}
+		dict := vector.NewVec(types.T_varchar.ToType(), mp)
+		ok, err := vector.EncodeDict(dict, src, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, dict.IsDict())
+		require.Equal(t, len(values), dict.DictLen())
+		require.Len(t, dict.DictCodes(), rows)
+		require.Equal(t, rows+len(dict.GetArea()), dict.Size())
+		return src, dict
+	}
+	newStatement := func() *PrepareStmt {
+		return &PrepareStmt{cursor: &preparedStmtCursor{
+			result:      &MysqlResultSet{Columns: []Column{&MysqlColumn{}}},
+			maxBytes:    preparedCursorBytesPerMegabyte,
+			maxBytesSet: true,
+			maxRows:     preparedCursorMaxRows,
+		}}
+	}
+
+	payload := []byte(strings.Repeat("x", 30000))
+	t.Run("oversize_rejected_before_retention", func(t *testing.T) {
+		const rows = 51
+		src, dict := encode(rows, 0, payload)
+		defer src.Free(mp)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = dict
+		bat.SetRowCount(rows)
+		defer bat.Clean(mp)
+		ses := &Session{}
+		stmt := newStatement()
+		defer stmt.closeCursor()
+		ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+		err := capturePreparedCursorBatch(ses, ctx, bat)
+		require.ErrorContains(t, err, "prepared cursor result exceeds")
+		require.Empty(t, stmt.cursor.result.Data)
+		require.Zero(t, ses.preparedCursorBytes.Load())
+		extra, err := estimatePreparedCursorMaterializedBytes(bat)
+		require.NoError(t, err)
+		require.Equal(t, uint64((rows-1)*len(payload)), extra)
+	})
+
+	t.Run("dictionary_nulls_below_limit", func(t *testing.T) {
+		const rows = 51
+		src, dict := encode(rows, 2, payload)
+		defer src.Free(mp)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = dict
+		bat.SetRowCount(rows)
+		defer bat.Clean(mp)
+		ses := &Session{}
+		stmt := newStatement()
+		defer stmt.closeCursor()
+		ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+		require.NoError(t, capturePreparedCursorBatch(ses, ctx, bat))
+		require.Len(t, stmt.cursor.result.Data, rows)
+		for row := 0; row < rows; row++ {
+			if row%2 == 0 {
+				require.Nil(t, stmt.cursor.result.Data[row][0])
+			} else {
+				require.Equal(t, payload, stmt.cursor.result.Data[row][0])
+			}
+		}
+		// Twenty-five non-NULL rows need twenty-four copies beyond the one
+		// dictionary entry already represented by Size.
+		extra, err := estimatePreparedCursorMaterializedBytes(bat)
+		require.NoError(t, err)
+		require.Equal(t, uint64(24*len(payload)), extra)
+		stmt.closeCursor()
+		require.Zero(t, ses.preparedCursorBytes.Load())
+	})
+
+	t.Run("multiple_entries_not_double_charged", func(t *testing.T) {
+		const rows = 102
+		first := []byte(strings.Repeat("a", 1000))
+		second := []byte(strings.Repeat("b", 1000))
+		src, dict := encode(rows, 0, first, second)
+		defer src.Free(mp)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = dict
+		bat.SetRowCount(rows)
+		defer bat.Clean(mp)
+		ses := &Session{}
+		stmt := newStatement()
+		defer stmt.closeCursor()
+		ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+		require.NoError(t, capturePreparedCursorBatch(ses, ctx, bat))
+		extra, err := estimatePreparedCursorMaterializedBytes(bat)
+		require.NoError(t, err)
+		// Only the second and later uses of either code are additional to Size.
+		require.Equal(t, uint64((rows-2)*1000), extra)
+		rowBytes := uint64(len(bat.Vecs))*32 + 64
+		require.Equal(t, uint64(bat.Size())+uint64(rows)*rowBytes+extra, stmt.cursor.bytes)
+		stmt.closeCursor()
+		require.Zero(t, ses.preparedCursorBytes.Load())
+	})
+}
+
+func TestPreparedCursorMaterializedCopyControls(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	newStatement := func() *PrepareStmt {
+		return &PrepareStmt{cursor: &preparedStmtCursor{
+			result:      &MysqlResultSet{Columns: []Column{&MysqlColumn{}}},
+			maxBytes:    preparedCursorBytesPerMegabyte,
+			maxBytesSet: true,
+			maxRows:     preparedCursorMaxRows,
+		}}
+	}
+
+	t.Run("const_null_has_no_copies", func(t *testing.T) {
+		vec := vector.NewConstNull(types.T_json.ToType(), 2, mp)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vec
+		bat.SetRowCount(2)
+		defer bat.Clean(mp)
+		ses := &Session{}
+		stmt := newStatement()
+		defer stmt.closeCursor()
+		ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+		require.NoError(t, capturePreparedCursorBatch(ses, ctx, bat))
+		require.Len(t, stmt.cursor.result.Data, 2)
+		require.Nil(t, stmt.cursor.result.Data[0][0])
+		require.Nil(t, stmt.cursor.result.Data[1][0])
+		extra, err := estimatePreparedCursorMaterializedBytes(bat)
+		require.NoError(t, err)
+		require.Zero(t, extra)
+	})
+
+	t.Run("ordinary_flat_json_unchanged", func(t *testing.T) {
+		value, err := types.ParseStringToByteJson("\"" + strings.Repeat("x", 600000) + "\"")
+		require.NoError(t, err)
+		encoded, err := value.Marshal()
+		require.NoError(t, err)
+		vec := vector.NewVec(types.T_json.ToType(), mp)
+		require.NoError(t, vector.AppendBytes(vec, encoded, false, mp))
+		require.NoError(t, vector.AppendBytes(vec, encoded, false, mp))
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vec
+		bat.SetRowCount(2)
+		defer bat.Clean(mp)
+		ses := &Session{}
+		stmt := newStatement()
+		defer stmt.closeCursor()
+		ctx := &ExecCtx{reqCtx: context.Background(), prepareStmt: stmt}
+
+		extra, err := estimatePreparedCursorMaterializedBytes(bat)
+		require.NoError(t, err)
+		require.Zero(t, extra)
+		rowBytes := uint64(len(bat.Vecs))*32 + 64
+		estimated, err := estimatePreparedCursorBatchBytes(bat)
+		require.NoError(t, err)
+		require.Equal(t, uint64(bat.Size())+2*rowBytes, estimated)
+		err = capturePreparedCursorBatch(ses, ctx, bat)
+		require.ErrorContains(t, err, "prepared cursor result exceeds")
+		require.Empty(t, stmt.cursor.result.Data)
+		require.Zero(t, ses.preparedCursorBytes.Load())
+	})
+
+	t.Run("constant_json_copy_overflow", func(t *testing.T) {
+		value, err := types.ParseStringToByteJson("\"x\"")
+		require.NoError(t, err)
+		encoded, err := value.Marshal()
+		require.NoError(t, err)
+		require.Len(t, encoded, 3)
+		vec, err := vector.NewConstBytes(types.T_json.ToType(), encoded, math.MaxInt, mp)
+		require.NoError(t, err)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vec
+		bat.SetRowCount(math.MaxInt)
+		defer bat.Clean(mp)
+		_, err = estimatePreparedCursorMaterializedBytes(bat)
+		require.ErrorContains(t, err, "overflow")
+		_, err = estimatePreparedCursorBatchBytes(bat)
+		require.ErrorContains(t, err, "overflow")
+	})
 }
 
 func TestEstimatePreparedCursorBatchBytesIncludesArrayDisplay(t *testing.T) {
@@ -7377,6 +7839,50 @@ func Test_statement_type(t *testing.T) {
 		convey.So(NeedToBeCommittedInActiveTransaction(&tree.CreateAccount{}), convey.ShouldBeTrue)
 		convey.So(NeedToBeCommittedInActiveTransaction(nil), convey.ShouldBeFalse)
 	})
+}
+
+func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(0)))
+	ses.SetDatabaseName("mo_catalog")
+
+	op := newTestTxnOp()
+	op.meta = txn.TxnMeta{ID: []byte{1, 2, 3, 4}, Status: txn.TxnStatus_Active}
+	client := mock_frontend.NewMockTxnClient(ctrl)
+	client.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil)
+	pu := getPu(ses.GetService())
+	previous := pu.TxnClient
+	defer func() { pu.TxnClient = previous }()
+	pu.TxnClient = client
+	storage := mock_frontend.NewMockEngine(ctrl)
+	storage.EXPECT().New(gomock.Any(), op).Return(nil)
+	storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	handler := ses.GetTxnHandler()
+	handler.storage = storage
+	handler.initAutocommit(false)
+	require.False(t, handler.InActiveTxn())
+
+	sql := "alter table rn rename to rn2"
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	execCtx := &ExecCtx{
+		reqCtx: ctx, stmt: stmt, ses: ses, proc: ses.GetProc(),
+		input: &UserInput{sql: sql}, sqlOfStmt: sql,
+	}
+	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+	execCtx.txnOpt.activeTxnAtStartKnown = true
+	require.NoError(t, handler.Create(execCtx))
+	require.True(t, handler.InActiveTxn())
+	err = finishTxnFunc(ses, compile.ErrSequenceRenameInTxn, execCtx)
+	require.ErrorIs(t, err, compile.ErrSequenceRenameInTxn)
+	require.Equal(t, 1, op.rollbackCalls)
+	require.False(t, handler.InActiveTxn())
+	require.Nil(t, handler.GetTxn())
 }
 
 func TestLockTablesSessionState(t *testing.T) {
@@ -13883,6 +14389,65 @@ func TestShowVariablesWherePreparedMarker(t *testing.T) {
 	require.True(t, ok)
 	_, escMarker := escComparison.Escape.(*tree.ParamExpr)
 	require.True(t, escMarker)
+}
+
+func TestShowLikeEscapedWildcards(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+	originalMode, err := ses.GetSessionSysVar("sql_mode")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", originalMode))
+	})
+
+	rows := func(sql string) [][]interface{} {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		switch st := stmt.(type) {
+		case *tree.ShowVariables:
+			require.NoError(t, doShowVariables(ses, ec, st), sql)
+		case *tree.ShowCollation:
+			require.NoError(t, handleShowCollation(ses, ec, st), sql)
+		default:
+			t.Fatalf("%s: unexpected statement %T", sql, stmt)
+		}
+		return ses.GetMysqlResultSet().Data
+	}
+
+	cases := []struct {
+		sql, name                    string
+		wantDefault, wantNoBackslash []string
+	}{
+		{`show variables like 'max\_allowed\_packet'`, "session escaped underscore", []string{"max_allowed_packet"}, []string{}},
+		{`show variables like 'max_allowed_packet'`, "session ordinary exact", []string{"max_allowed_packet"}, []string{"max_allowed_packet"}},
+		{`show collation like 'utf8mb4\_bin'`, "collation escaped underscore", []string{"utf8mb4_bin"}, []string{}},
+		{`show collation like '%4\_bin'`, "prior-percent backtracking", []string{"utf8mb4_bin"}, []string{}},
+		{`show collation like 'utf8mb4\%'`, "escaped percent nonmatch", []string{}, []string{}},
+		{`show collation like 'utf8mb4\_bix'`, "escaped underscore nonmatch", []string{}, []string{}},
+		{`show collation like 'utf8mb4%'`, "ordinary percent", []string{"utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}, []string{"utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}},
+		{`show collation`, "no LIKE", []string{"binary", "utf8_bin", "utf8_general_ci", "utf8_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}, []string{"binary", "utf8_bin", "utf8_general_ci", "utf8_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}},
+	}
+	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES", ""} {
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", mode))
+		for _, tc := range cases {
+			gotRows := rows(tc.sql)
+			gotNames := make([]string, 0, len(gotRows))
+			for _, row := range gotRows {
+				gotNames = append(gotNames, row[0].(string))
+			}
+			want := tc.wantDefault
+			if mode == "NO_BACKSLASH_ESCAPES" {
+				want = tc.wantNoBackslash
+			}
+			require.Equal(t, want, gotNames, "%s in mode %q", tc.name, mode)
+		}
+	}
 }
 
 // The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL

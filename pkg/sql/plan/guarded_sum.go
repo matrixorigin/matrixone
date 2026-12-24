@@ -36,7 +36,7 @@ func sameGuardedDecimalDomain(left, right plan.Type) bool {
 // total measure once, and apply each original guard to the subtotal after the
 // unique lookup. SQL NULL, not zero, is the neutral unselected branch.
 func (builder *QueryBuilder) factorDimGuardedSums(agg, dim, fact *plan.Node, factTags map[int32]bool) ([]*plan.Expr, []dimSumGuard) {
-	if len(agg.AggList) < 2 || len(dim.FilterList) != 0 || len(dim.BlockFilterList) != 0 || !boundedGuardedSumInput(fact) {
+	if len(agg.AggList) < 2 || len(dim.FilterList) != 0 || len(dim.BlockFilterList) != 0 || (fact.NodeType != plan.Node_UNION_ALL && guardedScanUnits(fact) == 0) {
 		return nil, nil
 	}
 	var partials []*plan.Expr
@@ -114,32 +114,99 @@ func (builder *QueryBuilder) factorDimGuardedSums(agg, dim, fact *plan.Node, fac
 	return partials, guards
 }
 
-// A subtotal also sees rows the original guards may never select. A base
-// relation with at most 64 bits of non-null integer PK has at most 2^64
-// rows. The additional 20 coefficient digits required by canPreaggregateMeasure
-// therefore suffice even if every row goes into one group, with the same sign.
-// NDV or a small estimated join output cannot prove that.
-func boundedGuardedSumInput(fact *plan.Node) bool {
+// canPreaggregateMeasure reserves 20 coefficient digits for the number of
+// rows. All allowed PK domains are multiples of 256, so count exact units of
+// 256 rows to represent 10^20 without overflow. Zero means no proof.
+const guardedSumUnits = 100_000_000_000_000_000_000 / 256
+
+func guardedScanUnits(fact *plan.Node) uint64 {
 	if fact == nil || fact.NodeType != plan.Node_TABLE_SCAN || fact.TableDef == nil ||
 		(fact.TableDef.TableType != "" && fact.TableDef.TableType != catalog.SystemOrdinaryRel) ||
 		fact.IndexScanInfo.IsIndexScan || fact.IndexSearchScan != nil || fact.ExternScan != nil {
-		return false
+		return 0
 	}
 	key, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(fact.TableDef)
 	if !ok || len(key) == 0 {
-		return false
+		return 0
 	}
 	bytes := 0
 	for _, pos := range key {
 		col := fact.TableDef.Cols[pos]
 		t := types.T(col.Typ.Id)
 		if !col.Typ.NotNullable || !t.IsInteger() {
-			return false
+			return 0
 		}
 		bytes += t.TypeLen()
 		if bytes > 8 {
-			return false
+			return 0
 		}
 	}
-	return true
+	return uint64(1) << (8 * (bytes - 1))
+}
+
+// guardedFactKey carries two different facts through concatenation. The
+// cardinality limit is a proof from integer PK domains and is never
+// estimated. Key NDV is only a cost estimate; summing arm NDVs errs on the
+// side of rejecting the rewrite when the arms overlap.
+func (builder *QueryBuilder) guardedFactKey(n *plan.Node, pos int32, seen map[int32]bool) (uint64, float64) {
+	if n == nil || pos < 0 || len(n.BindingTags) != 1 || seen[n.NodeId] || n.Limit != nil || n.Offset != nil || n.FilterIsBarrier || n.SampleFunc != nil {
+		return 0, 0
+	}
+	seen[n.NodeId] = true
+	switch n.NodeType {
+	case plan.Node_TABLE_SCAN:
+		if n.ParentObjRef != nil || n.IndexReaderParam != nil || n.ClusterTable != nil || n.TableDef == nil || int(pos) >= len(n.TableDef.Cols) {
+			return 0, 0
+		}
+		units := guardedScanUnits(n)
+		if units == 0 {
+			return 0, 0
+		}
+		return units, builder.getColNdv(&plan.ColRef{RelPos: n.BindingTags[0], ColPos: pos})
+	case plan.Node_PROJECT:
+		if len(n.Children) != 1 || int(pos) >= len(n.ProjectList) {
+			return 0, 0
+		}
+		for _, e := range n.ProjectList {
+			if e.GetCol() == nil {
+				return 0, 0
+			}
+		}
+		child := builder.qry.Nodes[n.Children[0]]
+		c := n.ProjectList[pos].GetCol()
+		if child == nil || len(child.BindingTags) != 1 || child.BindingTags[0] != c.RelPos {
+			return 0, 0
+		}
+		return builder.guardedFactKey(child, c.ColPos, seen)
+	case plan.Node_UNION_ALL:
+		if len(n.Children) != 2 || int(pos) >= len(n.ProjectList) {
+			return 0, 0
+		}
+		var rows uint64
+		var ndv float64
+		for _, id := range n.Children {
+			arm := builder.qry.Nodes[id]
+			if arm == nil || len(arm.ProjectList) != len(n.ProjectList) {
+				return 0, 0
+			}
+			for i, v := range n.ProjectList {
+				src := arm.ProjectList[i]
+				if v.GetCol() == nil || src.GetCol() == nil {
+					return 0, 0
+				}
+				a, z := v.Typ, src.Typ
+				if a.Id != z.Id || a.Width != z.Width || a.Scale != z.Scale || a.Enumvalues != z.Enumvalues || !a.SameCollation(z) {
+					return 0, 0
+				}
+			}
+			m, d := builder.guardedFactKey(arm, pos, seen)
+			if m == 0 || m > guardedSumUnits-rows || !(d >= 1) {
+				return 0, 0
+			}
+			rows += m
+			ndv += d
+		}
+		return rows, ndv
+	}
+	return 0, 0
 }

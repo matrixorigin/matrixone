@@ -58,7 +58,7 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 
 func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
 	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) {
-		return vm.CancelResult, nil
+		return vm.CancelResult, process.ResolvePipelineSendError(proc, connector.Reg)
 	}
 
 	if connector.ctr.ended {
@@ -79,23 +79,24 @@ func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
 		return result, nil
 	}
 	// batch with no data, no need to send.
-	if result.Batch.IsEmpty() {
+	if result.Batch.IsEmpty() && !result.Batch.IsListHasRowMark() { // the mark has no rows and is passed on
 		result.Batch = batch.EmptyBatch
 		return result, nil
 	}
-	_, err = connector.send(proc, result.Batch)
-	return result, err
+	return result, connector.send(proc, result.Batch)
 }
 
 // send hands bat to the receiver. The spool copies it, so the caller keeps
-// bat. done reports that the query no longer wants data.
-func (connector *Connector) send(proc *process.Process, bat *batch.Batch) (done bool, err error) {
-	done, err = connector.ctr.sp.SendBatch(proc.Ctx, 0, bat, nil)
-	if done || err != nil {
-		return done, err
+// bat. The next capacity check handles an edge that ended normally.
+func (connector *Connector) send(proc *process.Process, bat *batch.Batch) error {
+	done, err := connector.ctr.sp.SendBatch(proc.Ctx, 0, bat, nil)
+	if err != nil {
+		return err
 	}
-	connector.Reg.SendData(proc.Ctx, connector.ctr.sp, 0)
-	return false, nil
+	if done || !connector.Reg.SendData(proc.Ctx, connector.ctr.sp, 0) {
+		return process.ResolvePipelineSendError(proc, connector.Reg)
+	}
+	return nil
 }
 
 // mergeSmallBatch merges batches below the usual batch size before sending
@@ -122,7 +123,7 @@ func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.Cal
 	// A child may return its last rows with ExecStop: the pipeline then calls
 	// no more, so the merged rows go out now.
 	last := result.Status == vm.ExecStop
-	if bat.IsEmpty() {
+	if bat.IsEmpty() && !bat.IsListHasRowMark() { // the mark has no rows and is sent as it is below
 		result.Batch = batch.EmptyBatch
 		if last {
 			return result, connector.sendPending(proc)
@@ -135,8 +136,7 @@ func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.Cal
 		if err := connector.sendPending(proc); err != nil {
 			return result, err
 		}
-		_, err := connector.send(proc, bat)
-		return result, err
+		return result, connector.send(proc, bat)
 	}
 	if ctr.pending != nil && ctr.pending.RowCount()+rows > mergeRows {
 		if err := connector.sendPending(proc); err != nil {
@@ -162,7 +162,7 @@ func (connector *Connector) sendPending(proc *process.Process) error {
 	if pending == nil || pending.IsEmpty() {
 		return nil
 	}
-	_, err := connector.send(proc, pending)
+	err := connector.send(proc, pending)
 	pending.CleanOnlyData()
 	return err
 }

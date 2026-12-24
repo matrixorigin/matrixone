@@ -120,8 +120,8 @@ func (builder *QueryBuilder) attachTopScanMessages(nodeID int32, singleConsumer 
 		return
 	}
 	scanNode := builder.qry.Nodes[scanID]
-	// Readers resolve qualified names by their last component. A literal dot
-	// in the column name is ambiguous; keep the full scan in that case.
+	// Readers find the column by its qualified name, which can be ambiguous if
+	// the column name has a dot. Keep the full scan in that case.
 	colPos := int(scanOrderByCol.ColPos)
 	if def := scanNode.TableDef; def != nil && colPos >= 0 && colPos < len(def.Cols) &&
 		strings.Contains(def.Cols[colPos].Name, ".") {

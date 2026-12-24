@@ -110,6 +110,10 @@ Download from [MySQL Community Downloads](https://dev.mysql.com/downloads/mysql)
 
 Install via the [official CMake documentation](https://cmake.org/download).
 
+**6. Install bzip2, patch, curl and shasum**
+
+These are pre-installed on macOS. See [BUILD.md](BUILD.md#prerequisites) for the Linux packages.
+
 ### Build Steps
 
 **Step 1: Clone repository**
@@ -178,7 +182,22 @@ mysql -h 127.0.0.1 -P 6001 -u root -p111
 
 ### Docker Compose
 
-For production deployment with persistent storage:
+For a new deployment, mount the host directory `./data` at `/mo-data` in the
+container. The image's default quickstart configuration stores data there.
+If you supply your own configuration, mount the data directories it uses.
+
+Set `hostname` before the first start and keep it unchanged when recreating
+the container with the same data directory. The quickstart LogService uses
+the hostname to locate persisted state. `container_name` alone does not
+set the hostname.
+
+> **Existing deployments:** Record and reuse the original hostname, not
+> necessarily `matrixone`. Before removing the container, run
+> `docker inspect --format '{{.Config.Hostname}}' matrixone` (substitute your
+> container name) and use the result as `hostname` below.
+> If you mounted `/var/lib/matrixone` instead, back up
+> your data before recreating the container. Changing the mount does not migrate
+> data from the old container.
 
 ```yaml
 version: '3'
@@ -186,10 +205,11 @@ services:
   matrixone:
     image: matrixorigin/matrixone:latest
     container_name: matrixone
+    hostname: matrixone
     ports:
       - "6001:6001"
     volumes:
-      - ./data:/var/lib/matrixone
+      - ./data:/mo-data
     restart: unless-stopped
 ```
 

@@ -82,7 +82,7 @@ func growHashBuildSpillSlice[T any](
 	capacityClass mpool.AllocationCapacityClass,
 ) ([]T, error) {
 	if length < 0 || account == nil {
-		return nil, mpool.ErrAllocationAccountInvalid
+		return values, mpool.ErrAllocationAccountInvalid
 	}
 	if length <= cap(values) {
 		return values[:length], nil
@@ -107,7 +107,9 @@ func growHashBuildSpillSlice[T any](
 		capacityClass,
 	)
 	if err != nil {
-		return nil, err
+		// The caller keeps owning values: its field still points to the
+		// charged slice, so the scratch release frees it (#35684).
+		return values, err
 	}
 	copy(next, values)
 	if cap(values) > 0 {
@@ -423,6 +425,9 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 	// Reuse hashValues buffer
 	hashes := ctr.spillHashValues[:rows]
 	computeXXHash(keyVecs, hashes)
+	if ctr.spillBundle != nil && ctr.spillBundle.keyFilter != nil {
+		ctr.spillBundle.keyFilter.Add(hashes)
+	}
 	if err := checkHashBuildCanceled(proc); err != nil {
 		return err
 	}
@@ -562,6 +567,7 @@ func (ctr *container) reclaimOptionalSpillBuffers(
 	files []*os.File,
 	analyzer process.Analyzer,
 ) error {
+	ctr.spillBundle.dropKeyFilter()
 	for bucket, buffer := range ctr.spillAccountedBuckets {
 		if buffer == nil {
 			continue

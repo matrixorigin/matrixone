@@ -3528,3 +3528,30 @@ func TestSequenceLockDeadlineAcrossRefresh(t *testing.T) {
 	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start)
 	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
 }
+
+func TestRefreshedLockRouteBackoff(t *testing.T) {
+	old := getLockRetryMemoryPressureLevel
+	defer func() { getLockRetryMemoryPressureLevel = old }()
+	level := lockRetryMemoryPressureNormal
+	getLockRetryMemoryPressureLevel = func() lockRetryMemoryPressureLevel { return level }
+	var state lockRetryState
+	wait, ok := getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &state)
+	require.True(t, ok)
+	require.Zero(t, wait)
+	deadline := state.backendRetryDeadline
+	require.False(t, deadline.IsZero())
+	wait, ok = getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &state)
+	require.True(t, ok)
+	require.Positive(t, wait)
+	require.Equal(t, deadline, state.backendRetryDeadline)
+	wait, ok = getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &lockRetryState{})
+	require.True(t, ok)
+	require.Positive(t, wait)
+	level = lockRetryMemoryPressureHigh
+	wait, ok = getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &lockRetryState{})
+	require.True(t, ok)
+	require.Positive(t, wait)
+	level = lockRetryMemoryPressureCritical
+	_, ok = getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &lockRetryState{})
+	require.False(t, ok)
+}

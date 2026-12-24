@@ -328,6 +328,125 @@ func TestParseExecuteDataReusesStringParamStorage(t *testing.T) {
 	require.Equal(t, "z", stmt.params.GetStringAt(0))
 }
 
+func TestParseExecuteDataUUIDParam(t *testing.T) {
+	const canonicalUUID = "00112233-4455-6677-8899-aabbccddeeff"
+	ctx := context.Background()
+	cachedStringPacket := func(value string) []byte {
+		packet := make([]byte, 0, 8+len(value))
+		packet = append(packet, 0, 1, 0, 0, 0, 0, 0, byte(len(value)))
+		return append(packet, value...)
+	}
+	uuidTypes := []byte{byte(defines.MYSQL_TYPE_UUID), 0}
+
+	t.Run("fresh value and adjacent parameters", func(t *testing.T) {
+		proto, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select ?, ?, ?")
+		defer stmt.Close()
+		packet := buildStringExecutePacketForParams(proto,
+			[]defines.MysqlType{
+				defines.MYSQL_TYPE_VAR_STRING,
+				defines.MYSQL_TYPE_UUID,
+				defines.MYSQL_TYPE_VAR_STRING,
+			},
+			[]string{"left", canonicalUUID, "right"})
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt, packet, 0))
+		require.Equal(t, []byte{
+			byte(defines.MYSQL_TYPE_VAR_STRING), 0,
+			byte(defines.MYSQL_TYPE_UUID), 0,
+			byte(defines.MYSQL_TYPE_VAR_STRING), 0,
+		}, stmt.ParamTypes)
+		for i, want := range []string{"left", canonicalUUID, "right"} {
+			require.Equal(t, want, stmt.params.GetStringAt(i))
+		}
+	})
+
+	t.Run("null then cached uuid and var string reuse", func(t *testing.T) {
+		proto, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select ?")
+		defer stmt.Close()
+
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			buildNullExecutePacket(defines.MYSQL_TYPE_UUID), 0))
+		require.True(t, stmt.params.GetNulls().Contains(0))
+		require.Equal(t, uuidTypes, stmt.ParamTypes)
+
+		// No new type vector: the cached UUID type must decode this value.
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			cachedStringPacket(canonicalUUID), 0))
+		require.False(t, stmt.params.GetNulls().Contains(0))
+		require.Equal(t, canonicalUUID, stmt.params.GetStringAt(0))
+		require.Equal(t, uuidTypes, stmt.ParamTypes)
+
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			buildStringExecutePacket(proto, defines.MYSQL_TYPE_VAR_STRING, "fresh text"), 0))
+		require.Equal(t, "fresh text", stmt.params.GetStringAt(0))
+		require.Equal(t, []byte{byte(defines.MYSQL_TYPE_VAR_STRING), 0}, stmt.ParamTypes)
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			cachedStringPacket("cached text"), 0))
+		require.Equal(t, "cached text", stmt.params.GetStringAt(0))
+		require.Equal(t, []byte{byte(defines.MYSQL_TYPE_VAR_STRING), 0}, stmt.ParamTypes)
+	})
+
+	t.Run("invalid uuid is preserved for downstream validation", func(t *testing.T) {
+		proto, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select cast(? as uuid)")
+		defer stmt.Close()
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			buildStringExecutePacket(proto, defines.MYSQL_TYPE_UUID, "not-a-uuid"), 0))
+		require.Equal(t, "not-a-uuid", stmt.params.GetStringAt(0))
+		require.Equal(t, uuidTypes, stmt.ParamTypes)
+	})
+}
+
+func TestParseExecuteDataUUIDDecodeErrorsPreserveCachedTypes(t *testing.T) {
+	const canonicalUUID = "00112233-4455-6677-8899-aabbccddeeff"
+	ctx := context.Background()
+	varStringTypes := []byte{byte(defines.MYSQL_TYPE_VAR_STRING), 0}
+
+	for _, test := range []struct {
+		name    string
+		encoded []byte
+	}{
+		{
+			name:    "truncated payload",
+			encoded: append([]byte{byte(len(canonicalUUID))}, canonicalUUID[:len(canonicalUUID)-1]...),
+		},
+		{
+			name:    "truncated length",
+			encoded: []byte{0xfc, 0x24},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proto, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select ?")
+			defer stmt.Close()
+			require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+				buildStringExecutePacket(proto, defines.MYSQL_TYPE_VAR_STRING, "before"), 0))
+
+			packet := append([]byte{0, 1, 0, 0, 0, 0, 1, byte(defines.MYSQL_TYPE_UUID), 0}, test.encoded...)
+			err := proto.ParseExecuteData(ctx, proc, stmt, packet, 0)
+			require.ErrorContains(t, err, "mysql protocol error, malformed packet")
+			require.Equal(t, varStringTypes, stmt.ParamTypes)
+
+			// The last successful type remains usable after a malformed UUID value.
+			require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+				[]byte{0, 1, 0, 0, 0, 0, 0, 5, 'a', 'f', 't', 'e', 'r'}, 0))
+			require.Equal(t, "after", stmt.params.GetStringAt(0))
+			require.Equal(t, varStringTypes, stmt.ParamTypes)
+		})
+	}
+
+	t.Run("unsupported type remains rejected", func(t *testing.T) {
+		proto, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select ?")
+		defer stmt.Close()
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			buildStringExecutePacket(proto, defines.MYSQL_TYPE_VAR_STRING, "before"), 0))
+		err := proto.ParseExecuteData(ctx, proc, stmt,
+			[]byte{0, 1, 0, 0, 0, 0, 1, byte(defines.MYSQL_TYPE_INVALID), 0}, 0)
+		require.ErrorContains(t, err, "unsupport parameter type")
+		require.Equal(t, varStringTypes, stmt.ParamTypes)
+		require.NoError(t, proto.ParseExecuteData(ctx, proc, stmt,
+			[]byte{0, 1, 0, 0, 0, 0, 0, 5, 'a', 'f', 't', 'e', 'r'}, 0))
+		require.Equal(t, "after", stmt.params.GetStringAt(0))
+	})
+}
+
 // requireNoBinaryParamValues checks that a command left no parameter values
 // behind; the statement may keep the emptied storage for its next execution.
 func requireNoBinaryParamValues(t *testing.T, stmt *PrepareStmt) {

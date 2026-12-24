@@ -33,9 +33,6 @@ import (
 func TestDataBranchPick(t *testing.T) {
 	embed.RunBaseClusterTests(t,
 		func(c embed.Cluster) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*360)
-			defer cancel()
-
 			cn1, err := c.GetCNService(0)
 			require.NoError(t, err)
 
@@ -48,48 +45,32 @@ func TestDataBranchPick(t *testing.T) {
 
 			dbName := testutils.GetDatabaseName(t)
 			defer cleanupTestDatabases(t, sqlDB, dbName)
-			execSQLDB(t, ctx, sqlDB, fmt.Sprintf("create database `%s`", dbName))
-			execSQLDB(t, ctx, sqlDB, fmt.Sprintf("use `%s`", dbName))
+			func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 360*time.Second)
+				defer cancel()
+				execSQLDB(t, ctx, sqlDB, fmt.Sprintf("create database `%s`", dbName))
+				execSQLDB(t, ctx, sqlDB, fmt.Sprintf("use `%s`", dbName))
+			}()
 
-			t.Run("key_values_and_consecutive_pick", func(t *testing.T) {
-				runPickByKeyValues(t, ctx, sqlDB)
-			})
-			t.Run("conflict_policies", func(t *testing.T) {
-				runPickConflictMatrix(t, ctx, sqlDB)
-			})
-			t.Run("accept_mixed_update_and_insert", func(t *testing.T) {
-				runPickAcceptMixedUpdateAndInsert(t, ctx, sqlDB)
-			})
-			t.Run("subquery_keys", func(t *testing.T) {
-				runPickSubqueryKeys(t, ctx, sqlDB)
-			})
-			t.Run("subquery_key_coercion", func(t *testing.T) {
-				runPickSubqueryKeyCoercion(t, ctx, sqlDB)
-			})
-			t.Run("subquery_rejects_null_key", func(t *testing.T) {
-				runPickSubqueryRejectsNullKey(t, ctx, sqlDB)
-			})
-			t.Run("subquery_rejects_invalid_coercion", func(t *testing.T) {
-				runPickSubqueryRejectsInvalidCoercion(t, ctx, sqlDB)
-			})
-			t.Run("varchar_primary_key", func(t *testing.T) {
-				runPickVarcharPK(t, ctx, sqlDB)
-			})
-			t.Run("varchar_escaped_lca_conflict", func(t *testing.T) {
-				runPickVarcharPKLCAEscapedDeleteUpdate(t, ctx, sqlDB)
-			})
-			t.Run("non_overlapping_destination_data", func(t *testing.T) {
-				runPickIntoExistingData(t, ctx, sqlDB)
-			})
-			t.Run("mixed_insert_update_delete", func(t *testing.T) {
-				runPickMixedOperations(t, ctx, sqlDB)
-			})
-			t.Run("rejects_destination_snapshot", func(t *testing.T) {
-				runPickRejectDstSnapshot(t, ctx, sqlDB)
-			})
-			t.Run("rejects_explicit_transaction", func(t *testing.T) {
-				runPickRejectExplicitTransaction(t, ctx, sqlDB)
-			})
+			// Share the database, but start each scenario's budget in its own subtest.
+			run := func(name string, scenario func(*testing.T, context.Context, *sql.DB)) {
+				t.Run(name, func(t *testing.T) {
+					scenario(t, t.Context(), sqlDB)
+				})
+			}
+			run("key_values_and_consecutive_pick", runPickByKeyValues)
+			run("conflict_policies", runPickConflictMatrix)
+			run("accept_mixed_update_and_insert", runPickAcceptMixedUpdateAndInsert)
+			run("subquery_keys", runPickSubqueryKeys)
+			run("subquery_key_coercion", runPickSubqueryKeyCoercion)
+			run("subquery_rejects_null_key", runPickSubqueryRejectsNullKey)
+			run("subquery_rejects_invalid_coercion", runPickSubqueryRejectsInvalidCoercion)
+			run("varchar_primary_key", runPickVarcharPK)
+			run("varchar_escaped_lca_conflict", runPickVarcharPKLCAEscapedDeleteUpdate)
+			run("non_overlapping_destination_data", runPickIntoExistingData)
+			run("mixed_insert_update_delete", runPickMixedOperations)
+			run("rejects_destination_snapshot", runPickRejectDstSnapshot)
+			run("rejects_explicit_transaction", runPickRejectExplicitTransaction)
 		})
 }
 
@@ -222,10 +203,8 @@ func runPickByKeyValues(t *testing.T, parentCtx context.Context, db *sql.DB) {
 // sharing the branch construction required by every shape.
 func runPickConflictMatrix(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	t.Helper()
-	// The parent already provides the suite's 360-second hang guard. Reuse it
-	// for the whole matrix rather than giving the 12 cases a tighter aggregate
-	// deadline than they had on slower CI runners.
-	ctx, cancel := context.WithCancel(parentCtx)
+	// All twelve checks share one fixture and its original 360-second limit.
+	ctx, cancel := context.WithTimeout(parentCtx, 360*time.Second)
 	defer cancel()
 
 	execSQLDB(t, ctx, db, "create table conflict_base (a int primary key, b int)")

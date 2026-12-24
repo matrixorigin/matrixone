@@ -38,6 +38,7 @@ type memoryCacheBacking interface {
 	// Unreserve gives back what no entry claimed.
 	Reserve(n, limit int64) bool
 	Unreserve(n int64)
+	EvictAndReserve(ctx context.Context, n int64) bool
 }
 
 type MemCache struct {
@@ -441,25 +442,19 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 	want := int64(bytes)
 	for {
 		capacity := m.cache.Capacity()
-		if m.cache.Reserve(want, capacity) {
-			m.reservedBytes.Add(want)
-			m.backingBytes.Add(want)
-			return &memoryCacheReservation{cache: m, bytes: want}
+		if !m.cache.Reserve(want, capacity) {
+			// Idle buffers keep their reservations in Used without being cached.
+			// Release them before evicting live cache entries.
+			if m.releaseIdleCacheData() > 0 {
+				continue
+			}
+			if want > capacity || !m.cache.EvictAndReserve(withoutEventLogger(ctx), want) {
+				return nil
+			}
 		}
-
-		// Idle buffers keep their reservations in Used without being cached.
-		// Release them before evicting live cache entries.
-		if m.releaseIdleCacheData() > 0 {
-			continue
-		}
-
-		target := capacity - want
-		if target < 0 {
-			return nil
-		}
-		if m.cache.EvictToTargetWithWait(withoutEventLogger(ctx), target) > target {
-			return nil
-		}
+		m.reservedBytes.Add(want)
+		m.backingBytes.Add(want)
+		return &memoryCacheReservation{cache: m, bytes: want}
 	}
 }
 
@@ -719,7 +714,7 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 			return false
 		}
 		entry := &vector.Entries[i]
-		key, eligible := vector.cacheKey(path.File, i, true)
+		key, eligible := vector.cacheKeyClean(path.File, i, true)
 		if !eligible {
 			return false
 		}
@@ -757,18 +752,19 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 		}, m.counterSets...)
 	}()
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := vector.cachePath()
 	if err != nil {
 		return err
 	}
 	path.File = cleanObjectPath(path.File)
 
-	for i, entry := range vector.Entries {
+	for i := range vector.Entries {
+		entry := &vector.Entries[i]
 		// A stream entry takes its bytes as a stream, which the memory cache does not give.
 		if entry.done || entry.streams() {
 			continue
 		}
-		key, eligible := vector.cacheKey(path.File, i, cacheOnly)
+		key, eligible := vector.cacheKeyClean(path.File, i, cacheOnly)
 		if !eligible {
 			continue
 		}
@@ -825,7 +821,7 @@ func (m *MemCache) Update(
 		return nil
 	}
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := vector.cachePath()
 	if err != nil {
 		return err
 	}
@@ -839,7 +835,7 @@ func (m *MemCache) Update(
 		if entry.fromCache == m {
 			continue
 		}
-		key, eligible := vector.cacheKey(path.File, i, true)
+		key, eligible := vector.cacheKeyClean(path.File, i, true)
 		if !eligible {
 			continue
 		}

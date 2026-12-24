@@ -287,6 +287,11 @@ class TestDiffTableBranch:
         with pytest.raises(ValueError, match="non-negative integer"):
             diff_table_branch('t1').against('t2').output_limit('abc')
 
+    @pytest.mark.parametrize("limit", [True, False])
+    def test_boolean_limit_raises(self, limit):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            diff_table_branch('t1').against('t2').output_limit(limit)
+
     def test_empty_file_path_raises(self):
         with pytest.raises(ValueError, match="path"):
             diff_table_branch('t1').against('t2').output_file('')

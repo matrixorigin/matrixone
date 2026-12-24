@@ -1,0 +1,100 @@
+drop database if exists issue35085;
+create database issue35085;
+use issue35085;
+create sequence d as int increment by -1 minvalue 1 maxvalue 3 start with 1 no cycle;
+select nextval('d');
+➤ nextval(d)[12,65535,0]  𝄀
+1
+select nextval('d');
+internal error: Reached minimum value of sequence d
+select last_seq_num,is_called from d;
+➤ last_seq_num[4,32,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+create sequence a as int increment by 1 minvalue 1 maxvalue 3 start with 3 no cycle;
+select nextval('a');
+➤ nextval(a)[12,65535,0]  𝄀
+3
+select nextval('a');
+internal error: Reached maximum value of sequence a
+select last_seq_num,is_called from a;
+➤ last_seq_num[4,32,0]  ¦  is_called[-7,1,0]  𝄀
+3  ¦  1
+create sequence d_smallint_step as smallint increment by -11 minvalue -10 maxvalue 10 start with 0 no cycle;
+select nextval('d_smallint_step');
+➤ nextval(d_smallint_step)[12,65535,0]  𝄀
+0
+select nextval('d_smallint_step');
+internal error: Reached minimum value of sequence d_smallint_step
+select last_seq_num,is_called from d_smallint_step;
+➤ last_seq_num[5,16,0]  ¦  is_called[-7,1,0]  𝄀
+0  ¦  1
+create sequence d_bigint_underflow as bigint increment by -2 minvalue -9223372036854775808 maxvalue 10 start with -9223372036854775807 no cycle;
+select nextval('d_bigint_underflow');
+➤ nextval(d_bigint_underflow)[12,65535,0]  𝄀
+-9223372036854775807
+select nextval('d_bigint_underflow');
+internal error: Reached minimum value of sequence d_bigint_underflow
+select last_seq_num,is_called from d_bigint_underflow;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+-9223372036854775807  ¦  1
+create sequence d_uint16_step as smallint unsigned increment by -65536 minvalue 1 maxvalue 20 start with 10 no cycle;
+select nextval('d_uint16_step');
+➤ nextval(d_uint16_step)[12,65535,0]  𝄀
+10
+select nextval('d_uint16_step');
+internal error: Reached minimum value of sequence d_uint16_step
+select last_seq_num,is_called from d_uint16_step;
+➤ last_seq_num[5,16,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1
+create sequence d_uint32_step as int unsigned increment by -4294967296 minvalue 1 maxvalue 20 start with 10 no cycle;
+select nextval('d_uint32_step');
+➤ nextval(d_uint32_step)[12,65535,0]  𝄀
+10
+select nextval('d_uint32_step');
+internal error: Reached minimum value of sequence d_uint32_step
+select last_seq_num,is_called from d_uint32_step;
+➤ last_seq_num[4,32,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1
+create sequence d_uint64_underflow as bigint unsigned increment by -11 minvalue 1 maxvalue 20 start with 10 no cycle;
+select nextval('d_uint64_underflow');
+➤ nextval(d_uint64_underflow)[12,65535,0]  𝄀
+10
+select nextval('d_uint64_underflow');
+internal error: Reached minimum value of sequence d_uint64_underflow
+select last_seq_num,is_called from d_uint64_underflow;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1
+create sequence c as int increment by -1 minvalue 1 maxvalue 3 start with 1 cycle;
+select nextval('c');
+➤ nextval(c)[12,65535,0]  𝄀
+1
+select nextval('c');
+➤ nextval(c)[12,65535,0]  𝄀
+3
+select nextval('c');
+➤ nextval(c)[12,65535,0]  𝄀
+2
+select last_seq_num,is_called from c;
+➤ last_seq_num[4,32,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence c_uint16_step as smallint unsigned increment by -65536 minvalue 1 maxvalue 20 start with 10 cycle;
+select nextval('c_uint16_step');
+➤ nextval(c_uint16_step)[12,65535,0]  𝄀
+10
+select nextval('c_uint16_step');
+➤ nextval(c_uint16_step)[12,65535,0]  𝄀
+20
+select last_seq_num,is_called from c_uint16_step;
+➤ last_seq_num[5,16,0]  ¦  is_called[-7,1,0]  𝄀
+20  ¦  1
+create sequence alter_direction as bigint increment by 1 minvalue 1 maxvalue 3 start with 1 no cycle;
+select nextval('alter_direction');
+➤ nextval(alter_direction)[12,65535,0]  𝄀
+1
+alter sequence alter_direction increment by -1;
+select nextval('alter_direction');
+internal error: Reached minimum value of sequence alter_direction
+select last_seq_num,is_called from alter_direction;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+drop database issue35085;

@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -268,6 +267,14 @@ func getOrInitDBConn(ctx context.Context, forceNewConn, randomCN, metric bool) (
 }
 
 func WriteRowRecords(records [][]string, tbl *table.Table, timeout time.Duration) (int, error) {
+	return writeRowRecordsContext(context.Background(), records, tbl, timeout, false)
+}
+
+func WriteRowRecordsContext(parent context.Context, records [][]string, tbl *table.Table, timeout time.Duration) (int, error) {
+	return writeRowRecordsContext(parent, records, tbl, timeout, true)
+}
+
+func writeRowRecordsContext(parent context.Context, records [][]string, tbl *table.Table, timeout time.Duration, replay bool) (int, error) {
 	if len(records) == 0 {
 		return 0, nil
 	}
@@ -291,10 +298,16 @@ func WriteRowRecords(records [][]string, tbl *table.Table, timeout time.Duration
 		return 0, err
 	}
 
-	ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, moerr.CauseWriteRowRecords)
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, moerr.CauseWriteRowRecords)
 	defer cancel()
 
-	err = bulkInsert(ctx, dbConn, records, tbl)
+	if IsStatementInfo(tbl.Database, tbl.Table) {
+		err = writeStatementBatch(ctx, dbConn, records[0], tbl.Columns, replay, func(tx *sql.Tx) error {
+			return bulkInsert(ctx, tx, records, tbl)
+		})
+	} else {
+		err = bulkInsert(ctx, dbConn, records, tbl)
+	}
 	if err != nil {
 		err = moerr.AttachCause(ctx, err)
 		_ = DBConnErrCount.Count()
@@ -393,7 +406,12 @@ func (w *CSVWriter) Release() {
 	w.release = nil
 }
 
-func bulkInsert(ctx context.Context, sqlDb *sql.DB, records [][]string, tbl *table.Table) error {
+type rowRecordExecutor interface {
+	Exec(string, ...any) (sql.Result, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func bulkInsert(ctx context.Context, sqlDb rowRecordExecutor, records [][]string, tbl *table.Table) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -408,22 +426,23 @@ func bulkInsert(ctx context.Context, sqlDb *sql.DB, records [][]string, tbl *tab
 
 	// Write each record of the chunk to the CSVWriter
 	for _, record := range records {
+		escaped := append([]string(nil), record...)
 		if diagnosticColumns[0] >= 0 {
 			if len(record) != len(tbl.Columns) {
 				return moerr.NewInternalErrorNoCtx("invalid statement_info record width")
 			}
 			for _, idx := range diagnosticColumns[:2] {
-				record[idx] = CapStatementInfoText(record[idx], StatementInfoTextLimit)
+				escaped[idx] = CapStatementInfoText(record[idx], StatementInfoTextLimit)
 			}
 			idx := diagnosticColumns[2]
 			if len(record[idx]) > StatementInfoTextLimit {
-				record[idx] = string(StatementInfoPlanSummary(len(record[idx])))
+				escaped[idx] = string(StatementInfoPlanSummary(len(record[idx])))
 			}
 		}
-		for i, col := range record {
-			record[i] = strings.ReplaceAll(strings.ReplaceAll(col, "\\", "\\\\"), "'", "''")
+		for i, col := range escaped {
+			escaped[i] = strings.ReplaceAll(strings.ReplaceAll(col, "\\", "\\\\"), "'", "''")
 		}
-		if err := csvWriter.WriteStrings(record); err != nil {
+		if err := csvWriter.WriteStrings(escaped); err != nil {
 			return err
 		}
 	}
@@ -433,8 +452,10 @@ func bulkInsert(ctx context.Context, sqlDb *sql.DB, records [][]string, tbl *tab
 	loadSQL := fmt.Sprintf("LOAD DATA INLINE FORMAT='csv', DATA='%s' INTO TABLE %s.%s FIELDS TERMINATED BY ','", csvData, tbl.Database, tbl.Table)
 	v2.TraceMOLoggerExportSqlHistogram.Observe(float64(len(loadSQL)))
 
-	// Use the transaction to execute the SQL command
-
+	if IsStatementInfo(tbl.Database, tbl.Table) {
+		_, execErr := sqlDb.ExecContext(ctx, loadSQL)
+		return execErr
+	}
 	_, execErr := sqlDb.Exec(loadSQL)
 
 	return execErr
@@ -443,55 +464,21 @@ func bulkInsert(ctx context.Context, sqlDb *sql.DB, records [][]string, tbl *tab
 
 type DBConnProvider func(forceNewConn bool, randomCN bool) (*sql.DB, error)
 
+// IsRecordExisted is an advisory precheck for ETL. Any file that needs
+// importing must still check again while holding the transaction fence.
 func IsRecordExisted(ctx context.Context, record []string, tbl *table.Table, getDBConn DBConnProvider) (bool, error) {
-	if tbl.Table == "statement_info" {
-		const stmtIDIndex = 0
-		const statusIndex = 16    // Replace with actual index for status (shifted by 1 due to account_id)
-		const requestAtIndex = 13 // Replace with actual index for request_at (shifted by 1 due to account_id)
-		accountIdIndex := 4
-		statusFieldIndex := statusIndex
-		requestAtFieldIndex := requestAtIndex
-		if len(tbl.Columns) > 0 {
-			if len(record) != len(tbl.Columns) {
-				return false, ErrIncompatibleStatementInfoRecord
-			}
-			for i, column := range tbl.Columns {
-				switch column.Name {
-				case "account_id":
-					accountIdIndex = i
-				case "status":
-					statusFieldIndex = i
-				case "request_at":
-					requestAtFieldIndex = i
-				}
-			}
-		}
-		if accountIdIndex >= len(record) || statusFieldIndex >= len(record) || requestAtFieldIndex >= len(record) {
-			return false, nil
-		}
-		accountIdStr := record[accountIdIndex]
-		accountId, err := strconv.ParseUint(accountIdStr, 10, 32)
-		if err != nil {
-			return false, ErrIncompatibleStatementInfoRecord
-		}
-		dbConn, err := getDBConn(false, false)
-		if err != nil {
-			return false, err
-		}
-		return isStatementExisted(ctx, dbConn, record[stmtIDIndex], record[statusFieldIndex], record[requestAtFieldIndex], uint32(accountId))
+	if tbl.Table != "statement_info" {
+		return false, nil
 	}
-
-	return false, nil
-}
-
-func isStatementExisted(ctx context.Context, db *sql.DB, stmtId string, status string, request_at string, accountId uint32) (bool, error) {
-	var exists bool
-	query := "SELECT EXISTS(SELECT 1 FROM `system`.statement_info WHERE statement_id = ? AND status = ? AND request_at = ? AND account_id = ?)"
-	err := db.QueryRowContext(ctx, query, stmtId, status, request_at, accountId).Scan(&exists)
+	key, err := statementRecordKey(record, tbl.Columns)
 	if err != nil {
 		return false, err
 	}
-	return exists, nil
+	dbConn, err := getDBConn(false, false)
+	if err != nil {
+		return false, err
+	}
+	return isStatementRecordExisted(ctx, dbConn, key)
 }
 
 var gLabels map[string]string = nil

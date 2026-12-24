@@ -29,6 +29,33 @@ import (
 	"time"
 )
 
+func readExportLifecycleCSV(t *testing.T, path string) ([]byte, [][]string) {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	require.NoError(t, err)
+	rows, err := csv.NewReader(strings.NewReader(string(contents))).ReadAll()
+	require.NoError(t, err)
+	return contents, rows
+}
+
+func queryExportLifecyclePlan(t *testing.T, query func() (*sql.Rows, error)) []string {
+	t.Helper()
+	rows, err := query()
+	require.NoError(t, err)
+	defer rows.Close()
+	columns, err := rows.Columns()
+	require.NoError(t, err)
+	require.Len(t, columns, 1, "inner SELECT columns must not leak into the EXPLAIN response")
+	var lines []string
+	for rows.Next() {
+		var line string
+		require.NoError(t, rows.Scan(&line))
+		lines = append(lines, line)
+	}
+	require.NoError(t, rows.Err())
+	return lines
+}
+
 // Public SQL control for successful content, destination failure and session reuse.
 // Cancellation phase synchronization is covered in frontend's real statement tests.
 func TestExportLifecyclePublicSQL(t *testing.T) {
@@ -75,5 +102,72 @@ func TestExportLifecyclePublicSQL(t *testing.T) {
 		var count int
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t").Scan(&count))
 		require.Equal(t, 2, count)
+
+		mustExec(t, ctx, conn, "create table explain_base(id int primary key, note varchar(16))")
+		mustExec(t, ctx, conn, "insert into explain_base values (1,'a'),(2,'b'),(3,'c')")
+		for round := 0; round < 2; round++ {
+			roundDir := t.TempDir()
+			plainPath := filepath.Join(roundDir, "plain.csv")
+			directPath := filepath.Join(roundDir, "direct.csv")
+			analyzePath := filepath.Join(roundDir, "analyze.csv")
+			textPreparePath := filepath.Join(roundDir, "text-prepare.csv")
+			binaryPreparePath := filepath.Join(roundDir, "binary-prepare.csv")
+			analyzeSQL := func(path string) string {
+				return fmt.Sprintf("explain analyze select id,note into outfile '%s' from explain_base where id<=3 order by id", path)
+			}
+
+			plainLines := queryExportLifecyclePlan(t, func() (*sql.Rows, error) {
+				return conn.QueryContext(ctx, fmt.Sprintf("explain select id,note into outfile '%s' from explain_base where id<=3 order by id", plainPath))
+			})
+			require.NotEmpty(t, plainLines)
+			require.NoFileExists(t, plainPath)
+
+			mustExec(t, ctx, conn, fmt.Sprintf("select id,note into outfile '%s' from explain_base where id<=3 order by id", directPath))
+			wantBytes, wantRows := readExportLifecycleCSV(t, directPath)
+			require.Equal(t, [][]string{{"id", "note"}, {"1", "a"}, {"2", "b"}, {"3", "c"}}, wantRows)
+			checkAnalyze := func(lines []string, path string) {
+				require.NotEmpty(t, lines)
+				require.Contains(t, strings.Join(lines, "\n"), "outputRows=3")
+				for _, line := range lines {
+					for _, innerValue := range []string{"1", "2", "3", "a", "b", "c"} {
+						require.NotEqual(t, innerValue, line, "inner SELECT row leaked into EXPLAIN response")
+					}
+				}
+				gotBytes, gotRows := readExportLifecycleCSV(t, path)
+				require.Equal(t, wantBytes, gotBytes)
+				require.Equal(t, wantRows, gotRows)
+			}
+			checkAnalyze(queryExportLifecyclePlan(t, func() (*sql.Rows, error) {
+				return conn.QueryContext(ctx, analyzeSQL(analyzePath))
+			}), analyzePath)
+
+			prepareName := fmt.Sprintf("explain_outfile_%d", round)
+			prepareSQL := strings.ReplaceAll(analyzeSQL(textPreparePath), "'", "''")
+			mustExec(t, ctx, conn, fmt.Sprintf("prepare %s from '%s'", prepareName, prepareSQL))
+			func() {
+				defer func() {
+					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cleanupCancel()
+					_, err := conn.ExecContext(cleanupCtx, "deallocate prepare "+prepareName)
+					require.NoError(t, err)
+				}()
+				checkAnalyze(queryExportLifecyclePlan(t, func() (*sql.Rows, error) {
+					return conn.QueryContext(ctx, "execute "+prepareName)
+				}), textPreparePath)
+			}()
+
+			func() {
+				stmt, err := conn.PrepareContext(ctx, analyzeSQL(binaryPreparePath))
+				require.NoError(t, err)
+				defer stmt.Close()
+				checkAnalyze(queryExportLifecyclePlan(t, func() (*sql.Rows, error) {
+					return stmt.QueryContext(ctx)
+				}), binaryPreparePath)
+			}()
+
+			var note string
+			require.NoError(t, conn.QueryRowContext(ctx, "select note from explain_base where id=3").Scan(&note))
+			require.Equal(t, "c", note)
+		}
 	})
 }

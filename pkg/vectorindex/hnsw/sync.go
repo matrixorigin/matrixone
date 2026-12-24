@@ -731,6 +731,18 @@ func (s *HnswSync[T]) nextTimestamp() int64 {
 }
 
 func (s *HnswSync[T]) Save(sqlproc *sqlexec.SqlProcess) error {
+	invalidate, err := s.SaveInTxn(sqlproc)
+	if err == nil && invalidate != nil {
+		invalidate()
+	}
+	return err
+}
+
+// SaveInTxn writes dirty models into the caller's transaction. Run the returned
+// invalidation only after commit, so readers cannot refill the cache from the
+// previous generation while the new files and watermark are still uncommitted.
+// A no-op save returns no invalidation.
+func (s *HnswSync[T]) SaveInTxn(sqlproc *sqlexec.SqlProcess) (func(), error) {
 	s.ts = s.nextTimestamp()
 	provenance := sqlexec.HasProvenanceColumns(sqlproc, s.tblcfg.DbName, s.tblcfg.MetadataTable, catalog.Hnsw_TblCol_Metadata_Build_Ts)
 	dirty := make([]*HnswModel[T], 0, len(s.indexes))
@@ -739,12 +751,12 @@ func (s *HnswSync[T]) Save(sqlproc *sqlexec.SqlProcess) error {
 			continue
 		}
 		if err := idx.PreparePersistence(); err != nil {
-			return err
+			return nil, err
 		}
 		dirty = append(dirty, idx)
 	}
 	if len(dirty) == 0 {
-		return nil
+		return nil, nil
 	}
 	err := runTxn(sqlproc, func(exec executor.TxnExecutor) error {
 		stmt := sqlproc.StatementOption()
@@ -785,10 +797,18 @@ func (s *HnswSync[T]) Save(sqlproc *sqlexec.SqlProcess) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	veccache.Cache.RemoveWithReason(s.tblcfg.IndexTable, veccache.ReasonGenerationChanged)
-	return nil
+	key := s.tblcfg.IndexTable
+	return func() {
+		if sqlproc != nil && sqlproc.SqlCtx != nil {
+			if txnOp := sqlproc.SqlCtx.Txn(); txnOp != nil {
+				veccache.Cache.InvalidateCommitted(key, txnOp.Txn().CommitTS)
+				return
+			}
+		}
+		veccache.Cache.RemoveWithReason(key, veccache.ReasonGenerationChanged)
+	}, nil
 }
 
 func (s *HnswSync[T]) getModelId() string {

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
-	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -42,6 +42,8 @@ import (
 const keepBindGraceFactor = 2
 
 const (
+	// Only rebinds blocked by a commit consume a slot, never ordinary GetBind requests.
+	maxPendingRebinds       = 256
 	getActiveTxnMaxAttempts = 3
 	getActiveTxnRetryDelay  = 100 * time.Millisecond
 )
@@ -56,6 +58,7 @@ type lockTableAllocator struct {
 	service         string
 	logger          *log.MOLogger
 	stopper         *stopper.Stopper
+	rebindSlots     chan struct{}
 	keepBindTimeout time.Duration
 	clock           clock.Clock
 	address         string
@@ -134,6 +137,7 @@ func NewLockTableAllocator(
 		stopper: stopper.NewStopper(tag,
 			stopper.WithLogger(logger.RawLogger().Named(tag))),
 		keepBindTimeout: keepBindTimeout,
+		rebindSlots:     make(chan struct{}, maxPendingRebinds),
 		clock:           rt.Clock(),
 		allocatorID:     uuid.New().String(),
 		version:         uint64(time.Now().UnixNano()),
@@ -180,15 +184,26 @@ func (l *lockTableAllocator) Get(
 	tableID uint64,
 	originTableID uint64,
 	sharding pb.Sharding) pb.LockTable {
+	req := pb.GetBindRequest{ServiceID: serviceID, Group: group, Table: tableID, OriginTable: originTableID, Sharding: sharding}
+	binds := l.bindRequester(serviceID)
+	for {
+		bind, pending := l.registerBind(binds, req)
+		if pending == nil {
+			return bind
+		}
+		<-pending
+	}
+}
+
+func (l *lockTableAllocator) bindRequester(serviceID string) *serviceBinds {
 	binds := l.getServiceBinds(serviceID)
 	if binds == nil {
 		binds = l.registerService(serviceID)
 	}
-	if binds == nil {
-		return pb.LockTable{}
+	if binds != nil {
+		l.markServicePresent(serviceID)
 	}
-	l.markServicePresent(serviceID)
-	return l.registerBind(binds, group, tableID, originTableID, sharding)
+	return binds
 }
 
 func (l *lockTableAllocator) KeepLockTableBind(serviceID string) bool {
@@ -219,14 +234,33 @@ func (l *lockTableAllocator) AddCannotCommit(values []pb.OrphanTxn) [][]byte {
 
 func (l *lockTableAllocator) addCannotCommitLocked(values []pb.OrphanTxn) [][]byte {
 	var committing [][]byte
+	var clockOffset int64
+	if l.clock != nil {
+		if offset := l.clock.MaxOffset(); offset > 0 {
+			clockOffset = int64(offset)
+		}
+	}
 	for _, v := range values {
 		c := l.getCtl(v.Service)
+		expiresAt := v.ExpireAtUnixNano
+		// TN admits a Commit while now < DeadlineUnixNano + TN.MaxOffset.
+		// Extending the CN-supplied persistent fence expiry by TN's own
+		// clock offset guarantees the allocator fence strictly outlives TN
+		// commit admission even when CN and TN configure different MaxOffset
+		// values.
+		if v.Persist && expiresAt > 0 && clockOffset > 0 {
+			if expiresAt <= math.MaxInt64-clockOffset {
+				expiresAt += clockOffset
+			} else {
+				expiresAt = math.MaxInt64
+			}
+		}
 		for _, txn := range v.Txn {
 			state := c.tryCannotCommit(
 				util.UnsafeBytesToString(txn),
 				commitFence{
 					persist:        v.Persist,
-					expiresAt:      v.ExpireAtUnixNano,
+					expiresAt:      expiresAt,
 					commitSequence: v.CommitSequence,
 				},
 			)
@@ -238,20 +272,20 @@ func (l *lockTableAllocator) addCannotCommitLocked(values []pb.OrphanTxn) [][]by
 	return committing
 }
 
-func (l *lockTableAllocator) FinishCommit(serviceID string, txnID []byte) {
+func (l *lockTableAllocator) FinishCommit(serviceID string, txnID []byte, binds []pb.LockTable) {
 	l.ctlMu.RLock()
 	defer l.ctlMu.RUnlock()
 
 	value, ok := l.ctl.Load(serviceID)
-	if !ok {
+	if ok {
+		c := value.(*commitCtl)
+		if !c.finishCommit(util.UnsafeBytesToString(txnID), binds) {
+			l.logger.Warn("finish unregistered commit",
+				zap.String("serviceID", serviceID),
+				zap.Binary("txn", txnID))
+		}
+	} else {
 		l.logger.Warn("finish commit without control state",
-			zap.String("serviceID", serviceID),
-			zap.Binary("txn", txnID))
-		return
-	}
-	c := value.(*commitCtl)
-	if !c.finishCommit(util.UnsafeBytesToString(txnID)) {
-		l.logger.Warn("finish unregistered commit",
 			zap.String("serviceID", serviceID),
 			zap.Binary("txn", txnID))
 	}
@@ -324,6 +358,9 @@ func (l *lockTableAllocator) markServiceInactiveAtGenerationLocked(
 func (l *lockTableAllocator) markServiceAbsent(serviceID string) {
 	l.inactiveMu.Lock()
 	defer l.inactiveMu.Unlock()
+	if _, inactive := l.inactiveService.Load(serviceID); inactive {
+		return
+	}
 	l.ownerAbsentSince.LoadOrStore(serviceID, time.Now())
 }
 
@@ -401,7 +438,10 @@ func (l *lockTableAllocator) Valid(
 		commitMeta = commitMetas[0]
 	}
 	c := l.getCtl(serviceID)
-	state := c.beginCommit(util.UnsafeBytesToString(txnID), commitMeta)
+	state := c.beginCommitWithBinds(util.UnsafeBytesToString(txnID), commitMeta, binds)
+	if state == expiredCommitState {
+		return nil, moerr.NewTxnNotActiveNoCtx("commit request expired")
+	}
 	if state == cannotCommitState {
 		return nil, moerr.NewCannotCommitOrphanNoCtx()
 	}
@@ -852,26 +892,30 @@ func (l *lockTableAllocator) registerService(
 	return b
 }
 
-func (l *lockTableAllocator) registerBind(
-	binds *serviceBinds,
-	group uint32,
-	tableID uint64,
-	originTableID uint64,
-	sharding pb.Sharding) pb.LockTable {
+// registerBind returns a completion signal only when reassignment must wait.
+// Retry with the original requester so that retirement during the wait wins.
+func (l *lockTableAllocator) registerBind(binds *serviceBinds, req pb.GetBindRequest) (pb.LockTable, <-chan struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// GetBind's admission check and Get are separate calls. A drain or
-	// retirement may have won between them; never return even an existing
-	// binding through that stale request.
-	if l.mu.services[binds.serviceID] != binds ||
+	if binds == nil || l.mu.services[binds.serviceID] != binds ||
 		!binds.isStatus(pb.Status_ServiceLockEnable) {
-		return pb.LockTable{}
+		return pb.LockTable{}, nil
 	}
+	if old, ok := l.getLockTablesLocked(req.Group)[req.Table]; ok {
+		return l.tryRebindLocked(binds, req.Group, old, req.Table)
+	}
+	return l.createBindLocked(binds, req.Group, req.Table, req.OriginTable, req.Sharding), nil
+}
 
-	if old, ok := l.getLockTablesLocked(group)[tableID]; ok {
-		return l.tryRebindLocked(binds, group, old, tableID)
-	}
-	return l.createBindLocked(binds, group, tableID, originTableID, sharding)
+// The committing CN may differ from the owner. Valid holds l.mu through
+// registration, so no admission can slip between this scan and publication.
+func (l *lockTableAllocator) waitForBindCommit(bind pb.LockTable) <-chan struct{} {
+	var pending <-chan struct{}
+	l.ctl.Range(func(_, value any) bool {
+		pending = value.(*commitCtl).waitForBind(bind)
+		return pending == nil
+	})
+	return pending
 }
 
 // parseServiceID parses a serviceID into timestamp and uuid parts
@@ -888,36 +932,22 @@ func (l *lockTableAllocator) tryRebindLocked(
 	binds *serviceBinds,
 	group uint32,
 	old pb.LockTable,
-	tableID uint64) pb.LockTable {
-	// Compare serviceIDs to check if the new service is a newer version of the same service
-	oldTimestamp, oldUUID := parseServiceID(old.ServiceID)
-	newTimestamp, newUUID := parseServiceID(binds.serviceID)
-
-	// If the new service has a newer timestamp and same UUID, update the binding
-	if newTimestamp > oldTimestamp && oldUUID == newUUID {
-		old.Valid = false
-
-		l.logger.Info("bind updated with newer service version",
-			zap.Uint64("table", tableID),
-			zap.Uint64("version", old.Version),
-			zap.String("service", binds.serviceID),
-			zap.Int64("old timestamp", oldTimestamp),
-			zap.Int64("new timestamp", newTimestamp))
-	}
-	// find a valid table and service bind
+	tableID uint64) (pb.LockTable, <-chan struct{}) {
 	if old.Valid {
-		return old
+		oldTimestamp, oldUUID := parseServiceID(old.ServiceID)
+		newTimestamp, newUUID := parseServiceID(binds.serviceID)
+		if oldUUID != newUUID || newTimestamp <= oldTimestamp {
+			return old, nil
+		}
 	}
-
-	// reaches here, it means that the original table and service bindings have
-	// been invalidated, and the current service has also been invalidated, so
-	// there is no need for any re-bind operation here, and the invalid bind
-	// information is directly returned to the service.
+	if pending := l.waitForBindCommit(old); pending != nil {
+		return pb.LockTable{}, pending
+	}
 	if !binds.bind(group, tableID) {
-		return old
+		old.Valid = false
+		return old, nil
 	}
 
-	// If not a newer version of the same service, create new binding
 	old.ServiceID = binds.serviceID
 	if old.AllocatorID == "" {
 		old.AllocatorID = l.allocatorID
@@ -930,7 +960,7 @@ func (l *lockTableAllocator) tryRebindLocked(
 		zap.Uint64("table", tableID),
 		zap.Uint64("version", old.Version),
 		zap.String("service", binds.serviceID))
-	return old
+	return old, nil
 }
 
 func (l *lockTableAllocator) createBindLocked(
@@ -1106,6 +1136,7 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		ctl.mu.Lock()
 		snapshots[key.(string)] = commitCleanupSnapshot{
 			ctl: ctl, generation: ctl.generation, recoveryEpoch: ctl.recoveryEpoch,
+			hasRejected: len(ctl.rejected) > 0,
 		}
 		ctl.mu.Unlock()
 		return true
@@ -1131,89 +1162,109 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		if ctx.Err() != nil {
 			return
 		}
-		if snapshot.ctl == nil {
-			continue
-		}
-
-		for attempt := 1; attempt <= getActiveTxnMaxAttempts; attempt++ {
-			valid, actives, err := getActiveTxnFunc(ctx, sid)
-			if err == nil {
-				if !valid {
-					// A recovery endpoint can have been reassigned to another CN
-					// after a later hot recreate. That CN legitimately replies
-					// Valid=false for this incarnation, but the response came from
-					// the wrong process. Refresh the endpoint once before treating
-					// a successful negative response as authoritative.
-					if attempt == 1 {
-						if l.resetActiveTxnBackend(ctx, sid) == backendResetSucceeded {
-							continue
+		if snapshot.hasRejected {
+			// Probe only controllers that have orphan tombstones. Controllers
+			// without rejected state still reach applyCommitCleanup below.
+			resetSucceeded := false
+			resetUnsupported := false
+			for attempt := 1; attempt <= getActiveTxnMaxAttempts; attempt++ {
+				valid, actives, err := getActiveTxnFunc(ctx, sid)
+				if err == nil {
+					if !valid {
+						// A recovery endpoint can have been reassigned to another CN
+						// after a later hot recreate. That CN legitimately replies
+						// Valid=false for this incarnation, but the response came from
+						// the wrong process. Only treat a negative response as
+						// authoritative after an authoritative endpoint refresh has
+						// actually succeeded in this sweep.
+						if !resetSucceeded {
+							if !resetUnsupported && attempt < getActiveTxnMaxAttempts {
+								switch l.resetActiveTxnBackend(ctx, sid) {
+								case backendResetSucceeded:
+									resetSucceeded = true
+									continue
+								case backendResetUnsupported:
+									resetUnsupported = true
+								}
+							}
+							// Reset failure, unsupported reset, or an unconfirmed final
+							// negative response leaves the observation tied to a
+							// potentially stale endpoint. Preserve unknown state instead
+							// of deleting cannot-commit tombstones.
+							break
 						}
-						// Reset failure and unsupported reset both leave the
-						// observation tied to a potentially stale endpoint. Its
-						// negative reply is not evidence that the service is inactive.
-						break
+						activeTxnMap[sid] = nil
+						l.markServicePresent(sid)
+					} else {
+						m := make(map[string]struct{}, len(actives))
+						for _, txn := range actives {
+							m[util.UnsafeBytesToString(txn)] = struct{}{}
+						}
+						activeTxnMap[sid] = m
+						l.markServicePresent(sid)
 					}
-					activeTxnMap[sid] = nil
-					l.markServicePresent(sid)
-				} else {
-					m := make(map[string]struct{}, len(actives))
-					for _, txn := range actives {
-						m[util.UnsafeBytesToString(txn)] = struct{}{}
+					break
+				}
+
+				// The parent was cancelled while the RPC was in flight. Shutdown must
+				// not reset connections or change admission state based on an
+				// incomplete observation.
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, errActiveTxnOwnerAbsent) {
+					// Membership absence is an unknown observation. It may be the
+					// startup gap between allocator admission and HAKeeper's first
+					// inventory publication, so it must not create an inactive fence.
+					l.markServiceAbsent(sid)
+					// A confirmed bind retirement records the fence atomically in
+					// disableTableBindsAtGeneration; existing markers remain intact.
+					// Membership is checked again next sweep. Do not retry/reset an
+					// endpoint that does not exist, or emit the same error each sweep.
+					break
+				}
+
+				if !morpc.IsConnectionError(err) {
+					// The service state is unknown. Leave both the admission state and
+					// cannot-commit tombstones unchanged and retry on the next cycle.
+					l.logger.Error("check active txn state failed",
+						zap.String("serviceID", sid),
+						zap.String("errorType", lockserviceRemoteRPCErrorType(err)),
+						zap.Error(err))
+					break
+				}
+				// Classify and reset after getActiveTxnFunc returns. The production
+				// getter attaches its context cause, and some MORPC failures are only
+				// recognizable through that wrapped error. Resetting inside the getter
+				// can therefore miss exactly the BackendClosed path we are recovering.
+				if !resetSucceeded && !resetUnsupported {
+					switch l.resetActiveTxnBackend(ctx, sid) {
+					case backendResetSucceeded:
+						resetSucceeded = true
+					case backendResetUnsupported:
+						resetUnsupported = true
 					}
-					activeTxnMap[sid] = m
-					l.markServicePresent(sid)
 				}
-				break
-			}
 
-			// The parent was cancelled while the RPC was in flight. Shutdown must
-			// not reset connections or change admission state based on an
-			// incomplete observation.
-			if ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, errActiveTxnOwnerAbsent) {
-				// Membership absence is an unknown observation. It may be the
-				// startup gap between allocator admission and HAKeeper's first
-				// inventory publication, so it must not create an inactive fence.
-				l.markServiceAbsent(sid)
-				// A confirmed bind retirement records the fence atomically in
-				// disableTableBindsAtGeneration; existing markers remain intact.
-				// Membership is checked again next sweep. Do not retry/reset an
-				// endpoint that does not exist, or emit the same error each sweep.
-				break
-			}
-
-			if !morpc.IsConnectionError(err) {
-				// The service state is unknown. Leave both the admission state and
-				// cannot-commit tombstones unchanged and retry on the next cycle.
-				l.logger.Error("check active txn state failed",
-					zap.String("serviceID", sid), zap.Error(err))
-				break
-			}
-			// Classify and reset after getActiveTxnFunc returns. The production
-			// getter attaches its context cause, and some MORPC failures are only
-			// recognizable through that wrapped error. Resetting inside the getter
-			// can therefore miss exactly the BackendClosed path we are recovering.
-			l.resetActiveTxnBackend(ctx, sid)
-
-			l.logger.Error("get active txn failed",
-				zap.String("serviceID", sid),
-				zap.Int("attempt", attempt),
-				zap.Error(err))
-			if attempt == getActiveTxnMaxAttempts {
-				l.markServiceInactive(sid, snapshot.ctl, snapshot.recoveryEpoch, true)
-				continue
-			}
-
-			timer := time.NewTimer(getActiveTxnRetryDelay)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
+				l.logger.Error("get active txn failed",
+					zap.String("serviceID", sid),
+					zap.Int("attempt", attempt),
+					zap.String("errorType", lockserviceRemoteRPCErrorType(err)),
+					zap.Error(err))
+				if attempt == getActiveTxnMaxAttempts {
+					l.markServiceAbsent(sid)
+					continue
 				}
-				return
-			case <-timer.C:
+
+				timer := time.NewTimer(getActiveTxnRetryDelay)
+				select {
+				case <-ctx.Done():
+					if !timer.Stop() {
+						<-timer.C
+					}
+					return
+				case <-timer.C:
+				}
 			}
 		}
 	}
@@ -1249,6 +1300,7 @@ type commitCleanupSnapshot struct {
 	ctl           *commitCtl
 	generation    uint64
 	recoveryEpoch uint64
+	hasRejected   bool
 	inactiveAt    time.Time
 	ownerAbsentAt time.Time
 }
@@ -1581,18 +1633,69 @@ func (l *lockTableAllocator) handleGetBind(
 	if l.options.afterGetBindAdmission != nil {
 		l.options.afterGetBindAdmission()
 	}
-	resp.GetBind.LockTable = l.Get(
-		req.GetBind.ServiceID,
-		req.GetBind.Group,
-		req.GetBind.Table,
-		req.GetBind.OriginTable,
-		req.GetBind.Sharding)
-	// Admission can be revoked between canGetBind and Get. In that case Get
-	// returns an invalid bind; it must never be sent as a successful binding.
-	if !resp.GetBind.LockTable.Valid || resp.GetBind.LockTable.ServiceID == "" {
+	if err := ctx.Err(); err != nil {
+		writeResponse(l.logger, cancel, resp, err, cs)
+		return
+	}
+	// The RPC worker releases req on return. Keep only the bind parameters.
+	params := req.GetBind
+	binds := l.bindRequester(params.ServiceID)
+	bind, pending := l.registerBind(binds, params)
+	if pending == nil {
+		l.writeBindResponse(cancel, resp, cs, bind)
+		return
+	}
+
+	// A slow commit must not consume the workers serving heartbeats and
+	// unrelated binds. Bound the number of outstanding deferred responses.
+	select {
+	case l.rebindSlots <- struct{}{}:
+	default:
+		writeResponse(l.logger, cancel, resp, moerr.NewServiceUnavailable(ctx, "too many pending lock table rebinds"), cs)
+		return
+	}
+	err := l.stopper.RunTask(func(stop context.Context) {
+		defer func() { <-l.rebindSlots }()
+		session := cs.SessionCtx()
+		if session == nil {
+			session = context.Background()
+		}
+		wait := pending
+		for {
+			select {
+			case <-ctx.Done():
+			case <-stop.Done():
+			case <-session.Done():
+			case <-wait:
+			}
+			if err := ctx.Err(); err != nil {
+				writeResponse(l.logger, cancel, resp, err, cs)
+				return
+			}
+			if stop.Err() != nil || session.Err() != nil {
+				writeResponse(l.logger, cancel, resp, context.Canceled, cs)
+				return
+			}
+			var next pb.LockTable
+			next, wait = l.registerBind(binds, params)
+			if wait == nil {
+				l.writeBindResponse(cancel, resp, cs, next)
+				return
+			}
+		}
+	})
+	if err != nil {
+		<-l.rebindSlots
+		writeResponse(l.logger, cancel, resp, err, cs)
+	}
+}
+
+func (l *lockTableAllocator) writeBindResponse(cancel context.CancelFunc, resp *pb.Response, cs morpc.ClientSession, bind pb.LockTable) {
+	if !bind.Valid || bind.ServiceID == "" {
 		writeResponse(l.logger, cancel, resp, ErrLockTableBindChanged, cs)
 		return
 	}
+	resp.GetBind.LockTable = bind
 	writeResponse(l.logger, cancel, resp, nil, cs)
 }
 
@@ -1888,8 +1991,9 @@ func validateServiceWithContext(
 type ctlState int
 
 var (
-	committingState   = ctlState(0)
-	cannotCommitState = ctlState(1)
+	committingState    = ctlState(0)
+	cannotCommitState  = ctlState(1)
+	expiredCommitState = ctlState(2)
 )
 
 // A frontier entry is retained only until its Commit admission deadline. A
@@ -1904,13 +2008,18 @@ type commitCtl struct {
 	generation       uint64
 	recoveryEpoch    uint64
 	persistentFences []persistentCommitFence
-	states           map[string]commitState
+	// Disjoint under mu. Rebinding only visits live requests. Cleanup only
+	// visits cannot-commit tombstones, ordered by their observation generation.
+	committing map[string]commitAttempt
+	rejected   map[string]uint64
 }
 
-type commitState struct {
-	state      ctlState
-	inflight   refs.LockedCount
-	generation uint64
+// The first attempt lives inline. Only overlapping requests for the same
+// transaction need another entry. Each request owns its binds until FinishCommit.
+type commitAttempt struct {
+	binds []pb.LockTable
+	done  chan struct{}
+	next  *commitAttempt
 }
 
 type commitFence struct {
@@ -1929,50 +2038,101 @@ type persistentCommitFence struct {
 	commitSequence uint64
 }
 
-func (c *commitCtl) beginCommit(
+func (c *commitCtl) beginCommitWithBinds(
 	txnID string,
-	commitMetas ...CommitRequestMeta,
+	commitMeta CommitRequestMeta,
+	binds []pb.LockTable,
 ) ctlState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ensureStatesLocked()
 
-	var commitMeta CommitRequestMeta
-	if len(commitMetas) > 0 {
-		commitMeta = commitMetas[0]
+	now := time.Now()
+	// Re-check the absolute commit deadline inside the admission critical
+	// section using the same clock-offset semantics as TN pre-checks. A Commit
+	// can pass TN's outer expiry check and pause before acquiring allocator
+	// locks while CN's unknown-commit fence expires and Resume runs.
+	if commitMeta.DeadlineUnixNano > 0 &&
+		!now.Before(time.Unix(0, commitMeta.DeadlineUnixNano).Add(commitMeta.ClockOffset)) {
+		return expiredCommitState
 	}
-	if c.hasPersistentFenceLocked(time.Now().UnixNano(), commitMeta.Sequence) {
+
+	if c.hasPersistentFenceLocked(now.UnixNano(), commitMeta.Sequence) {
 		return cannotCommitState
 	}
 
-	state, ok := c.states[txnID]
-	if ok && state.state == cannotCommitState {
-		state.generation = c.nextGenerationLocked()
-		c.states[txnID] = state
+	if _, rejected := c.rejected[txnID]; rejected {
+		c.rejectLocked(txnID)
 		return cannotCommitState
 	}
-	state.state = committingState
-	state.inflight.Retain()
-	state.generation = c.nextGenerationLocked()
-	c.states[txnID] = state
+	if c.committing == nil {
+		c.committing = make(map[string]commitAttempt)
+	}
+	attempt, ok := c.committing[txnID]
+	if ok {
+		attempt.next = &commitAttempt{binds: binds, next: attempt.next}
+	} else {
+		attempt.binds = binds
+	}
+	c.committing[txnID] = attempt
 	return committingState
 }
 
-func (c *commitCtl) finishCommit(txnID string) bool {
+func (c *commitCtl) finishCommit(txnID string, binds []pb.LockTable) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	state, ok := c.states[txnID]
-	if !ok || state.state != committingState || state.inflight == 0 {
+	head, ok := c.committing[txnID]
+	if !ok {
 		return false
 	}
-	if state.inflight.Release() {
-		delete(c.states, txnID)
+	// A retry may finish out of order. Remove exactly its borrowed slice,
+	// even if another request supplied identical bindings.
+	var prev *commitAttempt
+	attempt := &head
+	for len(attempt.binds) != len(binds) || (len(binds) > 0 && &attempt.binds[0] != &binds[0]) {
+		prev, attempt = attempt, attempt.next
+		if attempt == nil {
+			return false
+		}
+	}
+	if attempt.done != nil {
+		close(attempt.done)
+	}
+	if head.next == nil {
+		delete(c.committing, txnID)
 		return true
 	}
-	state.generation = c.nextGenerationLocked()
-	c.states[txnID] = state
+	if prev == nil {
+		head = *attempt.next
+	} else {
+		prev.next = attempt.next
+	}
+	// The finishing request can recycle its txn ID before the last retry ends.
+	c.committing[strings.Clone(txnID)] = head
 	return true
+}
+
+// Only replacement needs a reverse lookup. Compare against the actual
+// admitted bindings, including Changed's optional allocator ID semantics.
+func (c *commitCtl) waitForBind(old pb.LockTable) <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, head := range c.committing {
+		for attempt := &head; attempt != nil; attempt = attempt.next {
+			for i := range attempt.binds {
+				b := &attempt.binds[i]
+				if b.Table != old.Table || b.Group != old.Group || old.Changed(*b) {
+					continue
+				}
+				if attempt.done == nil {
+					attempt.done = make(chan struct{})
+					c.committing[id] = head
+				}
+				return attempt.done
+			}
+		}
+	}
+	return nil
 }
 
 func (c *commitCtl) tryCannotCommit(txnID string, fences ...commitFence) ctlState {
@@ -1982,45 +2142,42 @@ func (c *commitCtl) tryCannotCommit(txnID string, fences ...commitFence) ctlStat
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ensureStatesLocked()
 
-	state, ok := c.states[txnID]
-	if ok && state.state == committingState && state.inflight > 0 {
+	// Always record a persistent sequence fence even when txnID is currently
+	// in c.committing so any delayed or retried Commit at or below this
+	// sequence remains blocked after the in-flight commit settles.
+	if fence.persist {
+		c.addPersistentFenceLocked(time.Now().UnixNano(), fence)
+	}
+	if _, ok := c.committing[txnID]; ok {
 		return committingState
 	}
 	if fence.persist {
-		c.addPersistentFenceLocked(time.Now().UnixNano(), fence)
 		return cannotCommitState
 	}
-	if ok && state.state == cannotCommitState {
-		state.generation = c.nextGenerationLocked()
-		c.states[txnID] = state
-		return cannotCommitState
-	}
-	state.state = cannotCommitState
-	state.inflight = 0
-	state.generation = c.nextGenerationLocked()
-	c.states[txnID] = state
+	c.rejectLocked(txnID)
 	return cannotCommitState
 }
 
-func (c *commitCtl) getCtlState(
-	txnID string,
-) (ctlState, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	state, ok := c.states[txnID]
-	if ok {
-		return state.state, true
+// The ID aliases RPC storage. A map assignment can replace the stored key
+// even on refresh, and a tombstone must outlive both kinds of request.
+func (c *commitCtl) rejectLocked(txnID string) {
+	if c.rejected == nil {
+		c.rejected = make(map[string]uint64)
 	}
-	return ctlState(0), false
+	c.rejected[strings.Clone(txnID)] = c.nextGenerationLocked()
 }
 
-func (c *commitCtl) getCommitState(txnID string) (commitState, bool) {
+func (c *commitCtl) getCtlState(txnID string) (ctlState, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	state, ok := c.states[txnID]
-	return state, ok
+	if _, ok := c.committing[txnID]; ok {
+		return committingState, true
+	}
+	if _, ok := c.rejected[txnID]; ok {
+		return cannotCommitState, true
+	}
+	return 0, false
 }
 
 func (c *commitCtl) clean(
@@ -2033,21 +2190,19 @@ func (c *commitCtl) clean(
 	defer c.mu.Unlock()
 	now := time.Now().UnixNano()
 	c.removeExpiredPersistentFencesLocked(now)
-	for txnID, state := range c.states {
-		// A newer state was created or refreshed while GetActiveTxn was in
-		// flight, so the response cannot be used to remove it.
-		if state.generation == math.MaxUint64 || state.generation > maxGeneration {
+	if preserveCannotCommit {
+		return
+	}
+	for txnID, generation := range c.rejected {
+		// A newer tombstone was created or refreshed while GetActiveTxn was in flight.
+		if generation == math.MaxUint64 || generation > maxGeneration {
 			continue
 		}
-		_, active := activeTxns[txnID]
-		if active || state.inflight > 0 ||
-			(preserveCannotCommit && state.state == cannotCommitState) {
+		if _, active := activeTxns[txnID]; active {
 			continue
 		}
-		if state.state == cannotCommitState {
-			logCleanCannotCommitTxn(logger, txnID, int(state.state))
-		}
-		delete(c.states, txnID)
+		logCleanCannotCommitTxn(logger, txnID, int(cannotCommitState))
+		delete(c.rejected, txnID)
 	}
 }
 
@@ -2055,13 +2210,13 @@ func (c *commitCtl) empty() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.removeExpiredPersistentFencesLocked(time.Now().UnixNano())
-	return len(c.states) == 0 && len(c.persistentFences) == 0
+	return len(c.committing)+len(c.rejected) == 0 && len(c.persistentFences) == 0
 }
 
 func (c *commitCtl) size() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.states)
+	return len(c.committing) + len(c.rejected)
 }
 
 func (c *commitCtl) hasPersistentFenceLocked(now int64, commitSequence uint64) bool {
@@ -2156,12 +2311,6 @@ func (c *commitCtl) removeExpiredPersistentFencesLocked(now int64) {
 		}
 	}
 	c.persistentFences = values
-}
-
-func (c *commitCtl) ensureStatesLocked() {
-	if c.states == nil {
-		c.states = make(map[string]commitState)
-	}
 }
 
 func (c *commitCtl) nextGenerationLocked() uint64 {

@@ -153,6 +153,13 @@ func stringPrefixRange(ctx context.Context, fn *plan.Function) (*plan.Expr, bool
 	return expr, err == nil
 }
 
+// byteRangeDescribes reports whether a sample was taken from this column with its
+// present type and this version of the table.
+func byteRangeDescribes(d *statspb.ByteRangeDistribution, table *plan.TableDef, col *plan.ColDef) bool {
+	return d != nil && d.TypeId == uint32(col.Typ.Id) && d.Charset == col.Typ.Charset &&
+		d.CollationVersion == col.Typ.CollationVersion && d.TableVersion == table.Version && d.ColumnSeqnum == uint32(col.Seqnum)
+}
+
 // A distribution describes the analyzed snapshot, not a min/max interpolation.
 // Reject mismatched identities and populations before using it for access cost.
 func stringPrefixSelectivity(fn *plan.Function, stats *statspb.StatsInfo, node *plan.Node) (float64, bool) {
@@ -167,7 +174,7 @@ func stringPrefixSelectivity(fn *plan.Function, stats *statspb.StatsInfo, node *
 	}
 	col := table.Cols[fn.Args[0].GetCol().ColPos]
 	d := stats.ByteRangeMap[col.Name]
-	if d == nil || d.TypeId != uint32(col.Typ.Id) || d.Charset != col.Typ.Charset || d.CollationVersion != col.Typ.CollationVersion || d.TableVersion != table.Version || d.ColumnSeqnum != uint32(col.Seqnum) || d.PopulationRows > 1<<53 || float64(d.PopulationRows) != stats.TableCnt {
+	if !byteRangeDescribes(d, table, col) || d.PopulationRows > 1<<53 || float64(d.PopulationRows) != stats.TableCnt {
 		return 0, false
 	}
 	lower, upper, _ := logicalStringPrefix(fn)

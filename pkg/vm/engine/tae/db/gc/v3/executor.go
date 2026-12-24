@@ -228,10 +228,8 @@ func (exec *GCExecutor) Run(
 	}
 	canGCObjects, canGCMemTable := canGCSinker.GetResult()
 	defer func() {
-		if err = DeleteObjects(ctx, exec.fs, canGCObjects); err != nil {
-			//TODO: handle error
-			err = nil
-		}
+		// Best-effort spill cleanup must preserve any scan or sync error.
+		_ = DeleteObjects(ctx, exec.fs, canGCObjects)
 	}()
 
 	fineSourcer, release := MakeLoadFunc(

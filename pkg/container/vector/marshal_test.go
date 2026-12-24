@@ -356,6 +356,32 @@ func TestVarlenaWindowMarshalKeepsReorderedRows(t *testing.T) {
 	require.Equal(t, append(bytes.Clone(values[2]), values[0]...), decoded.GetArea())
 }
 
+func TestReaderReusesNullBitmapAcrossPlainBatches(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	}()
+	src := NewVec(types.T_int64.ToType(), mp)
+	defer src.Free(mp)
+	require.NoError(t, AppendFixed(src, int64(1), false, mp))
+	plain, err := src.MarshalBinary()
+	require.NoError(t, err)
+	src.GetNulls().Add(0)
+	nullable, err := src.MarshalBinary()
+	require.NoError(t, err)
+	dst := NewVec(types.T_int64.ToType(), mp)
+	defer dst.Free(mp)
+	require.NoError(t, dst.UnmarshalWithReader(bytes.NewReader(nullable), mp))
+	before := mp.Stats().NumAlloc.Load()
+	require.NoError(t, dst.UnmarshalWithReader(bytes.NewReader(plain), mp))
+	require.Zero(t, dst.GetNulls().Len())
+	require.False(t, dst.IsNull(0))
+	require.NoError(t, dst.UnmarshalWithReader(bytes.NewReader(nullable), mp))
+	require.True(t, dst.IsNull(0))
+	require.Equal(t, before, mp.Stats().NumAlloc.Load())
+}
+
 func TestMarshalAndUnMarshal(t *testing.T) {
 	mp := mpool.MustNewZero()
 	v := NewVec(types.T_int8.ToType(), mp)

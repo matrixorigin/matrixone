@@ -582,9 +582,6 @@ func (c *Controller) handleToStartGC(cmd *controlCmd) {
 		err   error
 		start time.Time = time.Now()
 	)
-	if c.db.Opts.GCCfg.DisableGC {
-		return
-	}
 
 	logger := logutil.Info
 	logger(
@@ -604,12 +601,7 @@ func (c *Controller) handleToStartGC(cmd *controlCmd) {
 			zap.Error(err),
 		)
 	}()
-	if err = AddCronJob(
-		c.db, CronJobs_Name_GCDisk, true,
-	); err != nil {
-		// Rollback
-		return
-	}
+	err = AddCronJob(c.db, CronJobs_Name_GCDisk, true)
 }
 
 func (c *Controller) Start() {

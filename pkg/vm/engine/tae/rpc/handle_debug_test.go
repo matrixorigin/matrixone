@@ -23,14 +23,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -282,6 +285,62 @@ func TestGetChangedListFromCheckpointsPropagatesDataReadError(t *testing.T) {
 	require.ErrorContains(t, err, "checkpoint data read failure")
 }
 
+func TestHandleDiskCleanerStartGC(t *testing.T) {
+	ioutil.Start("")
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{{"enabled", false}, {"disabled", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &options.Options{GCCfg: &options.GCCfg{DisableGC: tc.disabled}}
+			engine, err := db.Open(t.Context(), t.TempDir(), opts)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, engine.Close()) }()
+			h := &Handle{db: engine}
+			diskJob := func() *tasks.CancelableJob { return engine.CronJobs.GetJob(db.CronJobs_Name_GCDisk) }
+			checkpointJob := engine.CronJobs.GetJob(db.CronJobs_Name_GCCheckpoint)
+			require.NotNil(t, checkpointJob)
+			runCommand := func(op string) error {
+				t.Helper()
+				resp := &api.TNStringResponse{}
+				done := make(chan error, 1)
+				go func() {
+					cb, err := h.HandleDiskCleaner(t.Context(), txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: op}, resp)
+					if cb != nil {
+						cb()
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if err == nil {
+						require.Equal(t, "OK", resp.ReturnStr)
+					}
+					return err
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s did not complete", op)
+					return nil
+				}
+			}
+			require.Equal(t, !tc.disabled, diskJob() != nil)
+			require.NoError(t, runCommand(cmd_util.StopGC))
+			require.Nil(t, diskJob())
+			require.NoError(t, runCommand(cmd_util.StartGC))
+			if tc.disabled {
+				require.NoError(t, runCommand(cmd_util.StartGC))
+				require.Nil(t, diskJob())
+			} else {
+				job := diskJob()
+				require.NotNil(t, job)
+				require.ErrorIs(t, runCommand(cmd_util.StartGC), tasks.DuplicateJobErr)
+				require.Same(t, job, diskJob())
+			}
+			require.Same(t, checkpointJob, engine.CronJobs.GetJob(db.CronJobs_Name_GCCheckpoint))
+			require.NoError(t, db.CheckCronJobs(engine, db.DBTxnMode_Write))
+		})
+	}
+}
+
 func TestHandleDiskCleaner_AddCheckerTTL(t *testing.T) {
 	h := mockTAEHandle(context.Background(), t, &options.Options{})
 
@@ -341,4 +400,28 @@ func TestHandleDiskCleaner_AddCheckerMinTS(t *testing.T) {
 	req.Value = "1234567890-invalid"
 	_, err = h.HandleDiskCleaner(context.Background(), txn.TxnMeta{}, req, resp)
 	require.Error(t, err)
+}
+
+func TestHandleBackupProtectionBusy(t *testing.T) {
+	h := mockTAEHandle(t.Context(), t, &options.Options{})
+	defer h.HandleClose(context.Background())
+	require.NoError(t, h.db.DiskCleaner.FlushQueue(t.Context()))
+	c := h.db.DiskCleaner.GetCleaner()
+	ts := types.BuildTS(100, 0)
+	require.NoError(t, c.SetBackupProtection(ts))
+	defer c.RemoveBackupProtection()
+
+	// An active lease must not let add_checker bypass the mutation barrier.
+	tasks := c.(interface {
+		StartMutationTask(string)
+		StopMutationTask()
+	})
+	tasks.StartMutationTask("gc-process")
+	defer tasks.StopMutationTask()
+	req := &cmd_util.DiskCleaner{Op: cmd_util.AddChecker, Key: cmd_util.CheckerKeyBackup, Value: "200-0"}
+	_, err := h.HandleDiskCleaner(t.Context(), txn.TxnMeta{}, req, &api.TNStringResponse{})
+	require.ErrorContains(t, err, "retry backup")
+	got, _, active := c.GetBackupProtection()
+	require.True(t, active)
+	require.Equal(t, ts, got)
 }

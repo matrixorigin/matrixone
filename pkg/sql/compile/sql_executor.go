@@ -195,6 +195,7 @@ func (s *sqlExecutor) Exec(
 			},
 			opts.WithSQL(sql))
 		if err != nil {
+			res.Close()
 			return executor.Result{}, err
 		}
 		return res, nil
@@ -431,32 +432,60 @@ func (exec *txnExecutor) exec(
 	// Seal before returning to an owned or borrowed callback, even if it
 	// suppresses this error. Cleanup waits on the existing SQL-drain owner.
 	ownerTxn := exec.opts.Txn()
-	if exec.opts.ExistsTxn() && ownerTxn != nil && ownerTxn.Txn().IsPessimistic() {
-		if _, ok := ownerTxn.(client.DeferredTxnRollback); !ok {
-			return executor.Result{}, moerr.NewInternalError(exec.ctx, "borrowed pessimistic executor lacks deferred rollback ownership")
-		}
+	rollbackOwner, _ := ownerTxn.(client.DeferredTxnRollback)
+	if exec.opts.ExistsTxn() && ownerTxn != nil && ownerTxn.Txn().IsPessimistic() && rollbackOwner == nil {
+		return executor.Result{}, moerr.NewInternalError(exec.ctx, "borrowed pessimistic executor lacks deferred rollback ownership")
 	}
 	var sqlToken uint64
+	var statementCtx context.Context
+	var cancel context.CancelCauseFunc
+	var batches []*batch.Batch
 	if ownerTxn != nil {
-		statementCtx, cancel := context.WithCancel(exec.ctx)
+		statementCtx, cancel = context.WithCancelCause(exec.ctx)
 		var err error
-		sqlToken, err = client.TryEnterRunSqlWithTokenAndSQL(ownerTxn, cancel, sql)
+		sqlToken, err = client.EnterExecutorSQL(ownerTxn, cancel, sql)
 		if err != nil {
-			cancel()
+			cancel(err)
 			return executor.Result{}, err
 		}
 		originalCtx := exec.ctx
 		exec.ctx = statementCtx
-		defer func() { cancel(); exec.ctx = originalCtx }()
+		defer func() { cancel(nil); exec.ctx = originalCtx }()
 	}
 	defer func() {
-		if moerr.MustRollbackTxn(retErr) && ownerTxn != nil {
-			if owner, ok := ownerTxn.(client.DeferredTxnRollback); ok {
-				owner.RollbackAfterRunningSQL(retErr)
+		if statementCtx != nil && statementCtx.Err() != nil {
+			if cause := context.Cause(statementCtx); cause != nil {
+				if moerr.FindTxnUnknown(retErr) == nil && !moerr.MustRollbackTxn(retErr) {
+					replace := moerr.MustRollbackTxn(cause)
+					if !replace &&
+						errors.Is(statementCtx.Err(), context.Canceled) &&
+						!errors.Is(cause, context.Canceled) {
+						replace = retErr == nil ||
+							errors.Is(retErr, context.Canceled) ||
+							moerr.IsMoErrCode(retErr, moerr.ErrQueryInterrupted)
+					}
+					if replace {
+						retErr = cause
+					}
+				}
 			}
 		}
 		if ownerTxn != nil {
-			ownerTxn.ExitRunSqlWithToken(sqlToken)
+			fatal := moerr.MustRollbackTxn(retErr)
+			if fatal && rollbackOwner != nil {
+				rollbackOwner.RollbackAfterRunningSQL(retErr)
+			}
+			cause := client.ExitRunSQLWithCause(ownerTxn, sqlToken, !fatal)
+			if !fatal && moerr.MustRollbackTxn(cause) && moerr.FindTxnUnknown(retErr) == nil {
+				retErr = cause
+			}
+		}
+		if retErr != nil {
+			for _, bat := range batches {
+				bat.Clean(exec.s.mp)
+			}
+			batches = nil
+			execResult = executor.Result{}
 		}
 	}()
 
@@ -469,14 +498,14 @@ func (exec *txnExecutor) exec(
 		exec.ctx = parentCtx
 	}()
 
-	// A lock-free internal statement stays lock-free through the SQL it
-	// triggers on the same transaction: the nested service executors inherit
-	// the policy from the statement context instead of re-arming catalog
-	// locks for private-preparation catalog rows.
-	if statementOption.DisableLock() {
-		exec.ctx = context.WithValue(exec.ctx, lockFreeStatementTree{}, true)
-	} else if _, ok := exec.ctx.Value(lockFreeStatementTree{}).(bool); ok {
-		statementOption = statementOption.WithDisableLock()
+	// Only private writes on the same transaction inherit lock suppression.
+	// An autonomous sequence allocation inherits the context, not the txn.
+	if ownerTxn != nil {
+		if statementOption.DisableLock() {
+			exec.ctx = context.WithValue(exec.ctx, lockFreeStatementTree{}, string(ownerTxn.Txn().ID))
+		} else if id, _ := exec.ctx.Value(lockFreeStatementTree{}).(string); id != "" && id == string(ownerTxn.Txn().ID) {
+			statementOption = statementOption.WithDisableLock()
+		}
 	}
 
 	// NOTE: This code is to restore tenantID information in the Context when temporarily switching tenants
@@ -774,6 +803,11 @@ func (exec *txnExecutor) exec(
 	c.prePipelineLockTableID = statementOption.PrePipelineLockTable()
 
 	defer c.Release()
+	if sequenceState != nil && sequenceState.parentRetry != nil {
+		child := proc.GetSequenceRetryState()
+		child.InheritRetryEpisode(sequenceState.parentRetry)
+		defer func() { sequenceState.finishRetry(child, retErr) }()
+	}
 
 	if prepared {
 		c.SetBuildPlanFunc(func(ctx context.Context) (*plan.Plan, error) {
@@ -804,16 +838,8 @@ func (exec *txnExecutor) exec(
 		}
 	}
 
-	var batches []*batch.Batch
 	var resultBytes uint64
 	resultLimit := statementOption.MaxResultBytes()
-	defer func() {
-		if retErr != nil {
-			for _, bat := range batches {
-				bat.Clean(exec.s.mp)
-			}
-		}
-	}()
 	err = c.Compile(
 		exec.ctx,
 		pn,
@@ -883,7 +909,7 @@ func (exec *txnExecutor) exec(
 		)
 	}
 
-	if sequenceState != nil {
+	if sequenceState != nil && sequenceState.input != nil {
 		state := captureSequenceStatementState(proc)
 		sequenceState.output = &state
 	}

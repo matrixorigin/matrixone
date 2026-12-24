@@ -242,6 +242,10 @@ func WithPrefetchOnSubscribed(th []string) EngineOptions {
 	}
 }
 
+func WithSchemaCache(c cache.SchemaCacheConfig) EngineOptions {
+	return func(e *Engine) { e.config.schemaCache = c }
+}
+
 func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	return func(e *Engine) {
 		e.config.ieFactory = f
@@ -288,6 +292,7 @@ type Engine struct {
 
 		ieFactory            func() ie.InternalExecutor
 		statsConf            MoTableStatsConfig
+		schemaCache          cache.SchemaCacheConfig
 		moServerStateChecker func() bool
 	}
 

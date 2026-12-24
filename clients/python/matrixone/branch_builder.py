@@ -165,7 +165,7 @@ class DiffTableBranch(BranchStatement):
 
     def output_limit(self, limit: int) -> 'DiffTableBranch':
         """Limit returned difference rows."""
-        if not isinstance(limit, int) or limit < 0:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("limit must be a non-negative integer")
         self._output_type = DiffOutputOption.LIMIT
         self._output_value = limit

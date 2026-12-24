@@ -3,7 +3,6 @@ SELECT 3 UNION ALL SELECT 1 UNION ALL SELECT 2;
 3  𝄀
 1  𝄀
 2
-
 drop table if exists t1;
 drop table if exists t2;
 create table t1(a int, b int);
@@ -11,46 +10,59 @@ insert into t1 values (1, 10),(2, 20);
 create table t2(aa int, bb varchar(20));
 insert into t2 values (11, "aa"),(22, "bb");
 (select a from t1) order by b desc;
-a
-2
+➤ a[4,32,0]  𝄀
+2  𝄀
 1
 (((select a from t1) order by b desc));
-a
-2
+➤ a[4,32,0]  𝄀
+2  𝄀
 1
 (((select a from t1))) order by b desc;
-a
-2
+➤ a[4,32,0]  𝄀
+2  𝄀
 1
 (((select a from t1 order by b desc) limit 1));
-a
+➤ a[4,32,0]  𝄀
 2
 (((select a from t1 order by b desc))) limit 1;
-a
+➤ a[4,32,0]  𝄀
 2
 (select a from t1 union select aa from t2) order by a desc;
-a
-22
-11
-2
+➤ a[4,32,0]  𝄀
+22  𝄀
+11  𝄀
+2  𝄀
 1
 (select a from t1 order by a) order by a;
-SQL syntax error: multiple ORDER BY clauses not allowed
+➤ a[4,32,0]  𝄀
+1  𝄀
+2
 (((select a from t1 order by a))) order by a;
-SQL syntax error: multiple ORDER BY clauses not allowed
+➤ a[4,32,0]  𝄀
+1  𝄀
+2
 (((select a from t1) order by a)) order by a;
-SQL syntax error: multiple ORDER BY clauses not allowed
+➤ a[4,32,0]  𝄀
+1  𝄀
+2
 (select a from t1 limit 1) limit 1;
-SQL syntax error: multiple LIMIT clauses not allowed
+➤ a[4,32,0]  𝄀
+1
 (((select a from t1 limit 1))) limit 1;
-SQL syntax error: multiple LIMIT clauses not allowed
+➤ a[4,32,0]  𝄀
+1
 (((select a from t1) limit 1)) limit 1;
-SQL syntax error: multiple LIMIT clauses not allowed
+➤ a[4,32,0]  𝄀
+1
+select a from t1 order by a order by a;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near " order by a;";
+select a from t1 limit 1 limit 1;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 30 near " limit 1;";
 (select a from t1 union select aa from t2) order by aa;
 invalid input: column aa does not exist
 select a from t1 union select a from t1;
-a
-1
+➤ a[4,32,0]  𝄀
+1  𝄀
 2
 drop table if exists t3;
 create table t3(
@@ -70,14 +82,14 @@ insert into t4 values(500, 100, 0.0, 0);
 insert into t4 values(200, 35, 127.0, 1);
 insert into t4 values(200, 35, 127.44, 1);
 select a from t3 union select col3 from t4 order by a;
-a
--10
-0
-1
-10
-20
-30
-127
+➤ a[7,23,31]  𝄀
+-10.0  𝄀
+0.0  𝄀
+1.0  𝄀
+10.0  𝄀
+20.0  𝄀
+30.0  𝄀
+127.0  𝄀
 127.44
 drop table if exists t7;
 CREATE TABLE t7 (
@@ -86,9 +98,9 @@ b char (10) not null
 );
 insert into t7 values(1,'a'),(2,'b'),(3,'c'),(3,'c');
 select * from (select * from t7 union all select * from t7 limit 2) a;
-a	b
-1	a
-2	b
+➤ a[4,32,0]  ¦  b[1,10,0]  𝄀
+1  ¦  a  𝄀
+2  ¦  b
 drop table if exists t2;
 CREATE TABLE t2 ( id int(3) unsigned default '0', id_master int(5) default '0', text1 varchar(5) default NULL, text2 varchar(5) default NULL);
 INSERT INTO t2 (id, id_master, text1, text2) VALUES("1", "1", "foo1", "bar1");
@@ -96,12 +108,12 @@ INSERT INTO t2 (id, id_master, text1, text2) VALUES("2", "1", "foo2", "bar2");
 INSERT INTO t2 (id, id_master, text1, text2) VALUES("3", "1", NULL, "bar3");
 INSERT INTO t2 (id, id_master, text1, text2) VALUES("4", "1", "foo4", "bar4");
 SELECT 1 AS id_master, 1 AS id, NULL AS text1, 'ABCDE' AS text2 UNION SELECT id_master, id, text1, text2 FROM t2 order by id;
-id_master	id	text	text2
-1	1	null	ABCDE
-1	1	foo1	bar1
-1	2	foo2	bar2
-1	3	null	bar3
-1	4	foo4	bar4
+➤ id_master[-5,64,0]  ¦  id[-5,64,0]  ¦  text1[12,5,0]  ¦  text2[12,5,0]  𝄀
+1  ¦  1  ¦  null  ¦  ABCDE  𝄀
+1  ¦  1  ¦  foo1  ¦  bar1  𝄀
+1  ¦  2  ¦  foo2  ¦  bar2  𝄀
+1  ¦  3  ¦  null  ¦  bar3  𝄀
+1  ¦  4  ¦  foo4  ¦  bar4
 DROP TABLE IF EXISTS t1;
 DROP TABLE IF EXISTS t2;
 CREATE TABLE t1(id INT NOT NULL, name CHAR(20) NOT NULL, sex CHAR(4) NOT NULL, PRIMARY KEY (id));
@@ -109,14 +121,14 @@ CREATE TABLE t2(id VARCHAR(10) NOT NULL, name VARCHAR(20) NOT NULL, nation VARCH
 INSERT INTO t1() VALUES(1,'ronaldo','F'), (2,'kante','M'), (3,'noyer','F'),(4,'modrici','M');
 INSERT INTO t2() VALUES(1,'ronaldo','American'), (2,'kante','Franch'), (3,'noyer','Germany'),(4,'modrici','UK');
 (SELECT * FROM t1 WHERE id BETWEEN 1 AND 2 ORDER BY name) UNION ALL (SELECT * FROM t2 WHERE nation BETWEEN 'A' AND 'F' ORDER BY id DESC);
-id	name	sex
-2	kante	M
-1	ronaldo	F
-1	ronaldo	American
+➤ id[12,65535,0]  ¦  name[12,20,0]  ¦  sex[12,20,0]  𝄀
+1  ¦  ronaldo  ¦  American  𝄀
+2  ¦  kante  ¦  M  𝄀
+1  ¦  ronaldo  ¦  F
 select * from (SELECT * FROM t1 UNION ALL SELECT * FROM t2) a where id > 1 and sex > 'F' order by id;
-id	name	sex
-2	kante	M
-2	kante	Franch
-3	noyer	Germany
-4	modrici	M
-4	modrici	UK
+➤ id[12,65535,0]  ¦  name[12,20,0]  ¦  sex[12,20,0]  𝄀
+2  ¦  kante  ¦  Franch  𝄀
+2  ¦  kante  ¦  M  𝄀
+3  ¦  noyer  ¦  Germany  𝄀
+4  ¦  modrici  ¦  UK  𝄀
+4  ¦  modrici  ¦  M

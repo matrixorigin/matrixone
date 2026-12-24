@@ -635,7 +635,7 @@ func TestCreateTablesInformationSchemaPublishesDeclaredMetadataUnconditionally(t
 
 	require.NoError(t, createTablesInInformationSchemaOfGeneralTenant(ctx, bh))
 	require.Contains(t, executed, sysview.InformationSchemaColumnsDDL)
-	require.Contains(t, executed, sysview.InformationSchemaStatisticsPrefixSubPartDDL)
+	require.Contains(t, executed, sysview.InformationSchemaStatisticsIndexOrderDDL)
 	// A fresh publication never installs the predecessor templates; they are
 	// recognized only for reading state older binaries persisted (historical
 	// snapshots), never authored here.
@@ -12682,6 +12682,7 @@ func Test_doDropAccount(t *testing.T) {
 			{uint64(1), "acc", "open", uint64(1), nil},
 		})
 		bh.sql2result[sql] = mrs
+		bh.sql2result[getSqlForAccountRecoveryObjects(1)] = newMrsForRestoreStringRows([]string{"1"}, nil)
 
 		sql, _ = getSqlForDeleteAccountFromMoAccount(context.TODO(), mustUnboxExprStr(stmt.Name))
 		bh.sql2result[sql] = nil
@@ -12853,6 +12854,7 @@ func TestDoDropAccountSQLTaskCleanupFailureRollsBack(t *testing.T) {
 	bh.sql2result[checkSQL] = newMrsForGetAllAccounts([][]interface{}{
 		{uint64(42), "task_cleanup_failure", "open", uint64(1), nil},
 	})
+	bh.sql2result[getSqlForAccountRecoveryObjects(42)] = newMrsForRestoreStringRows([]string{"1"}, nil)
 
 	cleanupSQL := getSqlForDropAccountSQLTasks(42)
 	cleanupErr := errors.New("injected SQL task cleanup failure")
@@ -12867,6 +12869,7 @@ func TestDoDropAccountSQLTaskCleanupFailureRollsBack(t *testing.T) {
 		databranchutils.LineageOwnerLifecycleLockSQL(),
 		lockSQL,
 		checkSQL,
+		getSqlForAccountRecoveryObjects(42),
 		cleanupSQL[0],
 		cleanupSQL[1],
 		cleanupSQL[2],
@@ -12913,6 +12916,7 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 				{uint64(1), "test_acc", "open", uint64(1), nil},
 			})
 			bh.sql2result[sql] = mrs
+			bh.sql2result[getSqlForAccountRecoveryObjects(1)] = newMrsForRestoreStringRows([]string{"1"}, nil)
 
 			sql, _ = getSqlForDeleteAccountFromMoAccount(context.TODO(), "test_acc")
 			bh.sql2result[sql] = nil
@@ -12945,6 +12949,7 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(bh.hasExecuted("begin;"), convey.ShouldBeTrue)
+			convey.So(bh.hasExecuted(getSqlForAccountRecoveryObjects(1)), convey.ShouldBeTrue)
 			require.GreaterOrEqual(t, len(bh.executedSqls), 3)
 			require.Equal(t, "begin;", bh.executedSqls[0])
 			require.Equal(t, databranchutils.LineageOwnerLifecycleLockSQL(), bh.executedSqls[1])
@@ -13019,6 +13024,7 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(bh.hasExecuted("begin;"), convey.ShouldBeFalse)
+			convey.So(bh.hasExecuted(getSqlForAccountRecoveryObjects(1)), convey.ShouldBeFalse)
 			convey.So(
 				bh.hasExecuted(databranchutils.LineageOwnerLifecycleLockSQL()),
 				convey.ShouldBeFalse,
@@ -13082,6 +13088,7 @@ func Test_doDropAccount_AccountOwnedMetadataCleanupError(t *testing.T) {
 	bh.sql2result[sql] = newMrsForGetAllAccounts([][]interface{}{
 		{uint64(1), "acc", "open", uint64(1), nil},
 	})
+	bh.sql2result[getSqlForAccountRecoveryObjects(1)] = newMrsForRestoreStringRows([]string{"1"}, nil)
 
 	sql, _ = getSqlForDeleteAccountFromMoAccount(context.TODO(), "acc")
 	bh.sql2result[sql] = nil
@@ -13614,6 +13621,11 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 	result, ok := bt.sql2result[bt.currentSql]
 	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL {
 		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
+	}
+	if !ok && (strings.Contains(bt.currentSql, "extra_info from mo_catalog.mo_tables where ") ||
+		strings.HasPrefix(bt.currentSql, "select pub_name, database_name, coalesce(table_list, '')") ||
+		strings.HasPrefix(bt.currentSql, "select task_name, tables, coalesce(filters, '') from mo_catalog.mo_cdc_task where ")) {
+		return []interface{}{newMrsForRestoreStringRows(nil, nil)}
 	}
 	// Legacy fixture databases have no persisted charset/collation row.
 	// Tests of the new metadata contract provide explicit results/errors.
@@ -19998,6 +20010,43 @@ func TestStoredProcedureRadixDefinitionPolicy(t *testing.T) {
 			// Released catalog text remains marker-free.
 			_, historicalMagnitude := function.DecodeSQLRadixBody(tc.body)
 			require.False(t, historicalMagnitude)
+		})
+	}
+}
+
+type sqlUDFArgumentCompiler struct{ *plan2.MockCompilerContext }
+
+func (c *sqlUDFArgumentCompiler) ResolveUdf(name string, args []*plan.Expr) (*function.Udf, error) {
+	if name == "f_discard" {
+		return &function.Udf{Body: "1", Language: string(tree.SQL)}, nil
+	}
+	return c.MockCompilerContext.ResolveUdf(name, args)
+}
+
+func TestSQLUDFArgumentSelectPrivilege(t *testing.T) {
+	for _, sql := range []string{
+		"select f_discard((select r_regionkey from region))",
+		"select exists(select f_discard((select r_regionkey from region)) from nation)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			compiler := &sqlUDFArgumentCompiler{plan2.NewMockCompilerContext(true, newPlanTestProcess(t))}
+			query, err := plan2.NewBaseOptimizer(compiler).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			tips, err := extractPrivilegeTipsFromPlan(&plan.Plan{Plan: &plan.Plan_Query{Query: query}})
+			require.NoError(t, err)
+			found := false
+			for _, tip := range tips {
+				if tip.tableName == "region" {
+					require.Equal(t, PrivilegeTypeSelect, tip.typ)
+					require.Equal(t, objectTypeTable, tip.objType)
+					require.Equal(t, "tpch", tip.databaseName)
+					found = true
+				}
+			}
+			require.True(t, found)
 		})
 	}
 }

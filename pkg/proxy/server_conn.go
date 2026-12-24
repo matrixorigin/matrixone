@@ -822,6 +822,8 @@ func nextServerConnID() uint32 {
 // CNServer represents the backend CN server, including salt, tenant, uuid and address.
 // When there is a new client connection, a new CNServer will be created.
 type CNServer struct {
+	reservation *connManager
+	loadUser    string
 	// connID is the backend CN server's connection ID, which is global unique
 	// and is tracked in connManager.
 	connID uint32
@@ -838,6 +840,10 @@ type CNServer struct {
 	hash LabelHash
 	// uuid of the CN server.
 	uuid string
+	// healthGeneration and healthAttemptID identify this connection's health
+	// admission so late results cannot mutate a newer breaker state.
+	healthGeneration uint64
+	healthAttemptID  uint64
 	// admissionGeneration distinguishes same-UUID process replacements. A
 	// cached backend from generation N cannot be reused for generation N+1.
 	admissionGeneration uint64
@@ -885,6 +891,21 @@ func (s *CNServer) connectContext(
 	if err != nil {
 		return nil, newConnectErr(err)
 	}
+	// Prepare the preface before dialing: the CN starts its probe on accept.
+	if len(s.salt) != 20 {
+		return nil, moerr.NewInternalErrorNoCtx("salt is empty")
+	}
+	info := pb.ExtraInfo{
+		Salt:         s.salt,
+		InternalConn: s.internalConn,
+		ConnectionID: s.connID,
+		Label:        s.reqLabel.allLabels(),
+		ClientAddr:   s.clientAddr,
+	}
+	data, err := info.Encode()
+	if err != nil {
+		return nil, err
+	}
 	raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
 	if err != nil {
 		eventProxyBackendDialFailed.ErrorLazy(func() []zap.Field {
@@ -908,20 +929,6 @@ func (s *CNServer) connectContext(
 	}()
 	joinInterrupt := interruptConnectionOnDone(ctx, raw)
 	defer joinInterrupt()
-	if len(s.salt) != 20 {
-		return nil, moerr.NewInternalErrorNoCtx("salt is empty")
-	}
-	info := pb.ExtraInfo{
-		Salt:         s.salt,
-		InternalConn: s.internalConn,
-		ConnectionID: s.connID,
-		Label:        s.reqLabel.allLabels(),
-		ClientAddr:   s.clientAddr,
-	}
-	data, err := info.Encode()
-	if err != nil {
-		return nil, err
-	}
 	// When build connection with backend server, proxy send its salt, request
 	// labels and other information to the backend server.
 	writeStartedAt := time.Now()

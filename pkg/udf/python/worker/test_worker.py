@@ -2953,23 +2953,23 @@ except Exception:
 
             try:
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and not marker.exists():
+                # The handler publishes the child first. Only the live relay can
+                # complete the marker with the watchdog PID before we kill it.
+                while time.monotonic() < deadline:
+                    if marker.exists():
+                        observed = json.loads(marker.read_text())
+                        if "watchdog_pid" in observed:
+                            break
                     if relay.poll() is not None:
                         break
                     time.sleep(0.01)
-                self.assertTrue(marker.exists(), "handler did not exit after creating its descendant")
-                observed = json.loads(marker.read_text())
+                self.assertIsNotNone(observed, "handler did not publish its descendant")
+                self.assertIn("watchdog_pid", observed, "relay did not publish the watchdog PID")
                 self.assertTrue(process_is_running(observed["child_pid"]))
                 relay.kill()
                 relay.wait(timeout=2)
 
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and "watchdog_pid" not in observed:
-                    if marker.exists():
-                        observed = json.loads(marker.read_text())
-                    if "watchdog_pid" not in observed:
-                        time.sleep(0.01)
-                self.assertIn("watchdog_pid", observed, "watchdog did not register before leader exit")
                 while time.monotonic() < deadline and any(
                     process_is_running(observed[key])
                     for key in ("child_pid", "watchdog_pid")
@@ -4755,7 +4755,14 @@ class ProtocolVersion2Test(unittest.TestCase):
                 flight.Action("GetCapabilities", b'{"protocol_version":2}')
             ))).body.to_pybytes())
             self.assertIn(2, capabilities["protocol_versions"])
-            v1, returns = self._three_value_payload("def f(ctx, x): return (x + 1, str(x), x * 2)")
+            # Reuse a single list across calls. The client must still see
+            # each row's own values in the requested output order.
+            v1, returns = self._three_value_payload("""
+row = [None] * 3
+def f(ctx, x):
+    row[:] = x + 1, str(x), x * 2
+    return row
+""")
             fence = {
                 "account_id": 1, "statement_id": "v2", "group_id": _test_group_id("v2-group"),
                 "group_epoch": 1, "invocation_id": "v2-want", "lease_epoch": 1,
@@ -4815,6 +4822,79 @@ class ProtocolVersion2Test(unittest.TestCase):
 class MultiValueContractTest(unittest.TestCase):
     INT64 = {"type_id": worker.INT64, "offset_width": 32}
     TEXT = {"type_id": worker.VARCHAR, "width": 20, "offset_width": 32}
+
+    def _scalar_batch(self, source, arg, inputs, returns):
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array(inputs, type=worker._arrow_type(arg))],
+            schema=worker._schema_from_descriptors([arg], "arg"),
+        )
+        request = {
+            "source": source, "handler": "f", "mode": worker.MODE_SCALAR,
+            "null_policy": worker.NULL_RETURN, "sdk_version": worker.SDK_VERSION,
+            "args": [arg], "return": returns[0], "max_batch_bytes": 1 << 20,
+            "input": worker._serialize_record_batch(batch),
+        }
+        if len(returns) > 1:
+            request.update(returns=returns, value_index=1, want=[0, 1], result_names=["a", "b"])
+        return worker._deserialize_record_batch(worker._execute_handler_batch(request))
+
+    def test_scalar_rows_keep_the_list_returned_at_each_call(self):
+        source = """
+row = [None, None]
+def f(ctx, x):
+    row[:] = (int(x), str(x))
+    return row
+"""
+        n = worker.SCALAR_MATERIALIZATION_MIN_ROWS
+        for arg, size in ((self.INT64, 3), (self.INT64, n), (self.TEXT, n)):
+            with self.subTest(arg=arg, size=size):
+                numbers = [1, None] + list(range(3, size + 1))
+                labels = [None if x is None else str(x) for x in numbers]
+                inputs = labels if arg == self.TEXT else numbers
+                result = self._scalar_batch(source, arg, inputs, [self.INT64, self.TEXT])
+                self.assertEqual(result.to_pydict(), {"a": numbers, "b": labels})
+
+    def test_later_call_cannot_repair_an_invalid_scalar_row(self):
+        source = """
+row = []
+def f(ctx, x):
+    row.append(x)
+    return row
+"""
+        with self.assertRaisesRegex(ValueError, "TYPE_CONTRACT: handler must return a tuple"):
+            self._scalar_batch(source, self.INT64, [1, 2], [self.INT64, self.INT64])
+
+    def test_scalar_vector_keeps_readonly_views_of_reused_storage(self):
+        vector = {"type_id": worker.VECF32, "width": 2, "offset_width": 0}
+        source = """
+import struct
+storage = bytearray(8)
+def f(ctx, x):
+    struct.pack_into("ff", storage, 0, x, x + 1)
+    view = memoryview(storage).toreadonly()
+"""
+        for ret, descriptors in (("view", [vector]), ("(view, x)", [vector, self.INT64])):
+            with self.subTest(ret=ret):
+                result = self._scalar_batch(
+                    source + "    return " + ret, self.INT64, [1, None, 3], descriptors
+                )
+                self.assertEqual(result.column(0).to_pylist(), [[1.0, 2.0], None, [3.0, 4.0]])
+
+    def test_scalar_double_vector_keeps_precision_and_null_positions(self):
+        vector = {"type_id": worker.VECF64, "width": 2, "offset_width": 0}
+        source = """
+import struct
+storage = bytearray(16)
+def f(ctx, x):
+    struct.pack_into("dd", storage, 0, x + 0.125, -x - 0.25)
+    return memoryview(storage).toreadonly(), x
+"""
+        values = [16777217, None, 16777219]
+        result = self._scalar_batch(source, self.INT64, values, [vector, self.INT64])
+        self.assertEqual(result.to_pydict(), {
+            "a": [[16777217.125, -16777217.25], None, [16777219.125, -16777219.25]],
+            "b": values,
+        })
 
     def test_definition_validation_takes_returns_in_place_of_return(self):
         payload = complete_definition_validation_payload()

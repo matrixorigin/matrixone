@@ -30,6 +30,7 @@ func TestUncorrelatedExistsWitnessPlanning(t *testing.T) {
 		bound     bool
 	}{
 		{"scalar count", outer + "exists (select count(*) from lineitem)", true, false},
+		{"scalar count string literal", outer + "exists (select count('*') from lineitem)", true, false},
 		{"nullable witness", outer + "exists (select l_comment from lineitem)", false, true},
 		{"literal witness", outer + "exists (select 1 from lineitem)", false, true},
 		{"having", outer + "exists (select count(*) from lineitem having count(*) > 0)", false, false},

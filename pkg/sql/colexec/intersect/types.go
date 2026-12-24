@@ -37,6 +37,8 @@ type Intersect struct {
 	colexec.SetOperationAllocation
 	ctr      container
 	KeyExprs []*plan.Expr
+	// SharedProbe prevents one owner from cancelling a producer used by its peers.
+	SharedProbe bool
 
 	vm.OperatorBase
 }
@@ -79,7 +81,8 @@ type container struct {
 
 	// unmatched records whether a build-side key has already been emitted.
 	// INTERSECT has set semantics, so one boolean per key is sufficient.
-	unmatched []bool
+	unmatched      []bool
+	unmatchedCount int
 
 	// Hash table for checking duplicate data
 	hashTable *hashmap.StrHashMap
@@ -105,6 +108,7 @@ func (intersect *Intersect) Reset(proc *process.Process, pipelineFailed bool, er
 		mpool.FreeSlice(proc.Mp(), ctr.unmatched)
 	}
 	ctr.unmatched = nil
+	ctr.unmatchedCount = 0
 	if ctr.buf != nil {
 		ctr.buf.CleanOnlyData()
 	}
@@ -118,6 +122,7 @@ func (intersect *Intersect) Free(proc *process.Process, pipelineFailed bool, err
 		mpool.FreeSlice(proc.Mp(), ctr.unmatched)
 	}
 	ctr.unmatched = nil
+	ctr.unmatchedCount = 0
 	if ctr.buf != nil {
 		intersect.CleanBatch(proc, ctr.buf)
 		ctr.buf = nil

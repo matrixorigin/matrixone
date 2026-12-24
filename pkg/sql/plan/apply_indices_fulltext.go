@@ -112,7 +112,7 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		}
 	}
 
-	idxID, filter_node_ids, proj_node_ids, served, err := builder.applyJoinFullTextIndices(nodeID, projNode, scanNode,
+	idxID, _, proj_node_ids, served, err := builder.applyJoinFullTextIndices(nodeID, projNode, scanNode,
 		internalLimit, internalOffset, filterids, filterIndexDefs, projids, projIndexDef,
 		wrappedExprs, wrappedIndexDefs, eqmap, colRefCnt, idxColMap)
 	if err != nil {
@@ -136,74 +136,17 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		// create sort node with order by score DESC
 
 		var orderByScore []*OrderBySpec
-		for _, id := range filter_node_ids {
-			// A json probe is a PREFILTER the optimizer injected; its score is a
-			// constant and nothing selects it, so ordering by it would sort the
-			// whole result on noise. It is also unreachable from here: the probe
-			// is consumed through the GROUP BY above it, which does not re-expose
-			// the scan's score column.
-			if builder.jsonProbeFtNodes[id] {
-				continue
-			}
-			ftnode := builder.qry.Nodes[id]
-			orderByScore = append(orderByScore, &OrderBySpec{
-				Expr: &Expr{
-					Typ: ftnode.TableDef.Cols[1].Typ, // score column
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: ftnode.BindingTags[0],
-							ColPos: 1, // score column
-						},
-					},
-				},
-				Flag: plan.OrderBySpec_DESC,
-			})
-		}
-
-		for i, id := range proj_node_ids {
-			if _, ok := eqmap[int32(i)]; ok {
-				// duplicate fulltext_match() found and skip it
-				continue
-			}
-
-			ftnode := builder.qry.Nodes[id]
-			orderByScore = append(orderByScore, &OrderBySpec{
-				Expr: &Expr{
-					Typ: ftnode.TableDef.Cols[1].Typ, // score column
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: ftnode.BindingTags[0],
-							ColPos: 1, // score column
-						},
-					},
-				},
-				Flag: plan.OrderBySpec_DESC,
-			})
-		}
-
-		// A stream built for a WRAPPED-only match appears in neither list -- there is no bare
-		// MATCH position to record it against -- so `where match(...) > 0.5` reached this point
-		// with no keys at all and built a SORT node that sorts by nothing: wasted buffering,
-		// and rows in join order while the identical query with a bare MATCH comes back by
-		// relevance. Order by every stream's score, skipping those the loops above added.
-		ordered := make(map[int32]bool, len(orderByScore))
-		for _, id := range filter_node_ids {
-			ordered[id] = true
-		}
-		for i, id := range proj_node_ids {
-			if _, ok := eqmap[int32(i)]; !ok {
-				ordered[id] = true
-			}
-		}
+		// Streams are built in filter, projection, then wrapped-match order.
+		// Order once per stream even when several outputs share its score.
 		for _, s := range served {
-			if s.nodeID < 0 || ordered[s.nodeID] || builder.jsonProbeFtNodes[s.nodeID] {
+			// JSON probes are prefilters whose scores are not exposed.
+			if builder.jsonProbeFtNodes[s.nodeID] {
 				continue
 			}
 			scoreExpr := builder.fullTextScoreColRef(s.nodeID)
 			if scoreExpr == nil {
 				continue
 			}
-			ordered[s.nodeID] = true
 			orderByScore = append(orderByScore, &OrderBySpec{
 				Expr: scoreExpr,
 				Flag: plan.OrderBySpec_DESC,
@@ -212,9 +155,7 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 
 		if len(orderByScore) == 0 {
 			// Every stream was a json probe: an injected PREFILTER has no
-			// relevance to rank on, and a SORT with no keys is pure buffering —
-			// the same trap the wrapped-only MATCH note above describes. Keep the
-			// pagination on the projection, where it was.
+			// relevance to rank on. Leave pagination on the projection.
 			projNode.Children[0] = idxID
 		} else {
 			sortLimit, sortOffset := paginationLimit, paginationOffset
@@ -589,32 +530,27 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 
 	indexDefs = append(indexDefs, filter_indexDefs...)
 
-	// Check Equal fulltext_match function
-	ret_proj_node_ids_map := make(map[int32]int32)
-
-	proj_offset := len(filterids)
+	// Map each projection to its stream. A reverse map loses all but the
+	// last projection when several copies refer to the same WHERE match.
+	projStreams := make([]int, len(projids))
 	for i, id := range projids {
-
-		eqfid, ok := eqmap[int32(i)]
-		if ok {
-			// equivalent filter found
-			ret_proj_node_ids_map[eqfid] = int32(i)
-		} else {
-			// proj filter not match with filter list so add to ft_filters
-			// and append the corresponding ret_proj_node_ids position
-			ftlen := len(ft_filters)
-			ret_proj_node_ids_map[int32(ftlen)] = int32(i)
-			ft_filters = append(ft_filters, projNode.ProjectList[id])
+		if filter, ok := eqmap[int32(i)]; ok {
+			projStreams[i] = int(filter)
+			continue
+		}
+		match := projNode.ProjectList[id]
+		stream := len(filterids)
+		for stream < len(ft_filters) && !builder.equalsFullTextMatchFunc(match.GetF(), ft_filters[stream].GetF()) {
+			stream++
+		}
+		projStreams[i] = stream
+		if stream == len(ft_filters) {
+			ft_filters = append(ft_filters, match)
 			indexDefs = append(indexDefs, proj_indexDefs[i])
 		}
 	}
 
-	// Wrapped MATCHes that no bare match already covers get a stream of their own. They are
-	// recorded nowhere else: unlike the filter and projection matches they have no position to
-	// map a node id back to, because the expression holding them is rewritten by argument
-	// (served) rather than replaced wholesale. Appending them last keeps the filter/projection
-	// index arithmetic above untouched.
-	extraStart := len(ft_filters)
+	// Wrapped matches and grouping keys are resolved by expression identity.
 	ft_filters = append(ft_filters, wrappedExprs...)
 	indexDefs = append(indexDefs, wrapped_indexDefs...)
 
@@ -743,26 +679,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		// this scan answers ft_filters[i]; wrapped MATCHes equal to it now resolve to its score
 		served[i].nodeID = curr_ftnode_id
 
-		// save the created fulltext node to either filter or projection
-		// check equal fulltext_match() and return node id to correct project position
-		if i >= extraStart {
-			// a wrapped-only match: served[i] above is its whole record
-		} else if i < proj_offset {
-			v, ok := ret_proj_node_ids_map[int32(i)]
-			if ok {
-				// equal fulltext_match() in proj and filter
-				ret_proj_node_ids[v] = curr_ftnode_id
-			}
+		if i < len(filterids) {
 			ret_filter_node_ids[i] = curr_ftnode_id
-		} else {
-			v, ok := ret_proj_node_ids_map[int32(i)]
-			if ok {
-				// remaining fulltext_match() should have its position from reverse_eqmap too
-				ret_proj_node_ids[v] = curr_ftnode_id
-
-			} else {
-				return -1, nil, nil, nil, moerr.NewInternalError(builder.GetContext(), "Invalid ret_proj_node_ids_map")
-			}
 		}
 
 		curr_ftnode := builder.qry.Nodes[curr_ftnode_id]
@@ -846,6 +764,10 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		}
 		last_ftnode_pkcol = DeepCopyExpr(curr_ftnode_pkcol)
 
+	}
+
+	for i, stream := range projStreams {
+		ret_proj_node_ids[i] = served[stream].nodeID
 	}
 
 	// Determine join structure based on whether scanNode still has non-fulltext filters.
@@ -1478,15 +1400,15 @@ func isProjIndexPosition(projids []int32, i int32) bool {
 
 // coveredFulltext2ScoreLimit is called only after exact predicate and projection
 // coverage has been proved. OFFSET remains on the outer sort; the search keeps
-// LIMIT+OFFSET score-ranked candidates, including legal arbitrary cutoff ties. Keys after
-// a leading score DESC key only order those candidates.
+// LIMIT+OFFSET score-ranked candidates, including legal arbitrary cutoff ties. A sort
+// with any key after score DESC declines, because that key picks among the ties.
 func (builder *QueryBuilder) coveredFulltext2ScoreLimit(nodeID int32, projNode, sortNode, scanNode *plan.Node,
 	projids []int32, limit, offset *plan.Expr) *plan.Expr {
 	if limit == nil || builder.sqlCalcFoundRows || projNode.RankOption != nil || scanNode.RankOption != nil {
 		return nil
 	}
 	if sortNode != nil {
-		if sortNode.RankOption != nil || len(sortNode.OrderBy) == 0 || !fulltext2ScoreDescending(sortNode.OrderBy[0]) {
+		if sortNode.RankOption != nil || !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 			return nil
 		}
 		col := sortNode.OrderBy[0].Expr.GetCol()
@@ -1504,7 +1426,7 @@ func (builder *QueryBuilder) coveredFulltext2ScoreLimit(nodeID int32, projNode, 
 }
 
 // pushCoveredFulltext2ScoreLimitFromSort handles the bound SQL shape where the
-// explicit ORDER BY score DESC [, more keys] LIMIT is above the covered projection. Only a direct
+// explicit ORDER BY score DESC LIMIT is above the covered projection. Only a direct
 // column projection and, when present, an equivalent implicit score sort may
 // separate the outer sort from the search; joins and residual filters decline.
 func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *plan.Node) {
@@ -1513,7 +1435,7 @@ func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *pl
 		return
 	}
 	bound, ok := buildCandidateLimit(sortNode.Limit, sortNode.Offset)
-	if !ok || !fulltext2ScoreDescending(sortNode.OrderBy[0]) {
+	if !ok || !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 		return
 	}
 	keyCol := sortNode.OrderBy[0].Expr.GetCol()
@@ -1567,8 +1489,8 @@ func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *pl
 
 // pushJoinFulltext2ScoreLimitFromSort bounds the fulltext2 search under an explicit
 // `ORDER BY score DESC LIMIT k` that sits above the fulltext rewrite's base-table join, by
-// the same rule the rewrite applies to the implicit relevance order. The first ORDER BY key
-// must be the score DESC; later keys only order the bounded candidates. Only plain PROJECT
+// the same rule the rewrite applies to the implicit relevance order. The score DESC must be
+// the only ORDER BY key; a later key picks among cutoff ties, so it declines. Only plain PROJECT
 // and SORT nodes may separate the sort from that join; a user join, filter, aggregate or
 // second match declines.
 func (builder *QueryBuilder) pushJoinFulltext2ScoreLimitFromSort(sortNode *plan.Node) {
@@ -1576,7 +1498,7 @@ func (builder *QueryBuilder) pushJoinFulltext2ScoreLimitFromSort(sortNode *plan.
 		len(sortNode.Children) != 1 || len(sortNode.OrderBy) == 0 || len(sortNode.FilterList) != 0 {
 		return
 	}
-	if !fulltext2ScoreDescending(sortNode.OrderBy[0]) {
+	if !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 		return
 	}
 	keyCol := sortNode.OrderBy[0].Expr.GetCol()
@@ -1639,6 +1561,15 @@ func (builder *QueryBuilder) probeSpineNodeIDs(nodeID int32) map[int32]bool {
 		}
 		nodeID = n.Children[0]
 	}
+}
+
+// fulltext2ScoreOnlyOrder reports whether orderBy is exactly one score DESC key. The
+// fulltext2 search breaks ties at its LIMIT cutoff arbitrarily, which is legal only when
+// nothing else orders the rows. A later key such as `ORDER BY score DESC, id` decides which
+// of the tied rows the page keeps, so bounding the search could drop the row that key
+// selects (#34344).
+func fulltext2ScoreOnlyOrder(orderBy []*plan.OrderBySpec) bool {
+	return len(orderBy) == 1 && fulltext2ScoreDescending(orderBy[0])
 }
 
 func fulltext2ScoreDescending(key *plan.OrderBySpec) bool {
@@ -3031,7 +2962,7 @@ func constValueAsFloat(expr *plan.Expr) (float64, bool) {
 //
 // Returned exprs are the MATCH calls themselves; the caller appends them to ft_filters, where
 // each becomes its own index scan and every wrapped reference to it is resolved by argument.
-func (builder *QueryBuilder) getWrappedFullTextMatches(projNode, scanNode *plan.Node,
+func (builder *QueryBuilder) getWrappedFullTextMatches(consumer, scanNode *plan.Node,
 	filterids, projids []int32) ([]*plan.Expr, []*plan.IndexDef) {
 
 	if scanNode == nil {
@@ -3057,8 +2988,15 @@ func (builder *QueryBuilder) getWrappedFullTextMatches(projNode, scanNode *plan.
 		// impose a restriction the query never asked for.
 		candidates = collectDrivingFullTextMatches(expr, candidates)
 	}
-	if projNode != nil {
-		for i, expr := range projNode.ProjectList {
+	if consumer != nil {
+		// DISTINCT is lowered to GROUP BY before index selection. A score key
+		// uses the same hits as grouping an already projected score. Do not
+		// collect AggList here: aggregate arguments alone cannot filter rows.
+		keys := consumer.ProjectList
+		if consumer.NodeType == plan.Node_AGG {
+			keys = consumer.GroupBy
+		}
+		for i, expr := range keys {
 			if isBarePos(projids, i) {
 				continue
 			}
@@ -3076,9 +3014,9 @@ func (builder *QueryBuilder) getWrappedFullTextMatches(projNode, scanNode *plan.
 			seen = append(seen, fn)
 		}
 	}
-	if projNode != nil {
+	if consumer != nil {
 		for _, id := range projids {
-			if fn := projNode.ProjectList[id].GetF(); fn != nil {
+			if fn := consumer.ProjectList[id].GetF(); fn != nil {
 				seen = append(seen, fn)
 			}
 		}

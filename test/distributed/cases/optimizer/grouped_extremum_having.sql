@@ -32,4 +32,37 @@ execute bound using @edge;
 set @edge=0;
 execute bound using @edge;
 deallocate prepare bound;
+create table any_value_keys(k bigint primary key, d bigint);
+select d from any_value_keys group by d having any_value(d) > 0 order by d;
+insert into any_value_keys values (1,null),(2,null);
+select d from any_value_keys group by d having any_value(d) > 0 order by d;
+insert into any_value_keys values (3,-9223372036854775808),(4,-1),(5,0),(6,1),(7,1),(8,255),(9,256),(10,9223372036854775807);
+select d from any_value_keys group by d having any_value(d) > 0 order by d;
+select d from any_value_keys group by d having d > 0 order by d;
+select count(*) n, coalesce(sum(d),0) total from (select d from any_value_keys group by d having any_value(d) > 256) q;
+
+prepare any_value_bound from 'select d from any_value_keys group by d having any_value(d) > ? order by d';
+set @edge=-1;
+execute any_value_bound using @edge;
+set @edge=0;
+execute any_value_bound using @edge;
+set @edge=255;
+execute any_value_bound using @edge;
+set @edge=256;
+execute any_value_bound using @edge;
+set @edge=null;
+execute any_value_bound using @edge;
+set @edge=0;
+execute any_value_bound using @edge;
+
+begin;
+delete from any_value_keys where d = 255;
+insert into any_value_keys values (11,2);
+execute any_value_bound using @edge;
+rollback;
+execute any_value_bound using @edge;
+deallocate prepare any_value_bound;
+
+select d from t group by d with rollup having any_value(d) > 0 order by d;
+select d from t group by d having any_value(d + 1) > 1 and d = 1;
 drop database grouped_extremum_having;

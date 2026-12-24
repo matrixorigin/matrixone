@@ -187,6 +187,12 @@ const (
 	ErrBadNullError           uint16 = 20353
 	ErrDupValueInType         uint16 = 20354
 	ErrUnsupportedPS          uint16 = 20355
+	ErrNoDefaultForField      uint16 = 20356
+	ErrDefaultAsValGenerated  uint16 = 20358
+
+	// Match the 4.2-dev codes without changing legacy ErrInvalidTypeForJSON callers.
+	ErrInvalidJSONTextInParam  uint16 = 20366
+	ErrInvalidTypeForJSONParam uint16 = 20368
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -288,6 +294,17 @@ const (
 	ErrWrongAutoKey    uint16 = 20486
 	// MySQL error 3104 for a foreign key action that writes a generated child key.
 	ErrWrongFkOptionForGeneratedColumn uint16 = 20487
+	// ErrCannotAddForeign reports MySQL error 1215 (ER_CANNOT_ADD_FOREIGN),
+	// including a mutating foreign key on a base column of a STORED generated
+	// column during CREATE TABLE or COPY ALTER.
+	ErrCannotAddForeign uint16 = 20488
+	// ErrCannotAddForeignBaseColStored reports MySQL error 3192
+	// (ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED) when an INPLACE ALTER adds a
+	// mutating foreign key on a base column of a STORED generated column.
+	ErrCannotAddForeignBaseColStored uint16 = 20489
+
+	// DROP COLUMN cannot remove a column referenced by a generated column.
+	ErrDependentByGeneratedColumn uint16 = 20490
 
 	// Group 5: rpc errors
 	//
@@ -517,6 +534,8 @@ type moErrorMsgItem struct {
 	errorMsgOrFormat string
 }
 
+const invalidTypeForJSONMessage = "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."
+
 var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// OK code not in this table.  They do not have a mysql code, as
 	// they are OK -- should not leak back to client.
@@ -592,7 +611,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUnsupportedDML:          {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported DML: %s"},
 	ErrOperandColumns:          {ER_OPERAND_COLUMNS, []string{"21000"}, "Operand should contain %d column(s)"},
 	ErrSubqueryNo1Row:          {ER_SUBQUERY_NO_1_ROW, []string{"21000"}, "Subquery returns more than 1 row"},
-	ErrInvalidTypeForJSON:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."},
+	ErrInvalidTypeForJSON:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, invalidTypeForJSONMessage},
+	ErrInvalidTypeForJSONParam: {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
+	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
 	ErrInvalidJSONCharset:      {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
 	ErrUnknownStmtHandler:      {ER_UNKNOWN_STMT_HANDLER, []string{MySQLDefaultSqlState}, "Unknown prepared statement handler (%s) given to %s"},
 	ErrViewWrongList:           {ER_VIEW_WRONG_LIST, []string{MySQLDefaultSqlState}, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"},
@@ -620,6 +641,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrWrongParamCountToNativeFct:          {ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameter count in the call to native function '%-.192s'"},
 	ErrAESInvalidIV:                        {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
 	ErrUserLockWrongName:                   {ER_USER_LOCK_WRONG_NAME, []string{"42000"}, "Incorrect user-level lock name '%-.192s'."},
+	ErrNoDefaultForField:                   {ER_NO_DEFAULT_FOR_FIELD, []string{MySQLDefaultSqlState}, "Field '%-.192s' doesn't have a default value"},
+	ErrDefaultAsValGenerated:               {ER_DEFAULT_AS_VAL_GENERATED, []string{MySQLDefaultSqlState}, "DEFAULT function cannot be used with default value expressions"},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -686,6 +709,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrForeignKeyColumnCannotChange:             {ER_FK_COLUMN_CANNOT_CHANGE, []string{MySQLDefaultSqlState}, "Cannot change column '%-.192s': used in a foreign key constraint '%-.192s'"},
 	ErrFkColumnNotNull:                          {ER_FK_COLUMN_NOT_NULL, []string{MySQLDefaultSqlState}, "Column '%-.192s' cannot be NOT NULL: needed in a foreign key constraint '%-.192s' SET NULL"},
 	ErrWrongFkOptionForGeneratedColumn:          {ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, MysqlErrorMsgRefer[ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN].ErrorMsgOrFormat},
+	ErrCannotAddForeign:                         {ER_CANNOT_ADD_FOREIGN, []string{MySQLDefaultSqlState}, "Cannot add foreign key constraint"},
+	ErrCannotAddForeignBaseColStored:            {ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED, []string{MySQLDefaultSqlState}, "Cannot add foreign key on the base column of stored column."},
 	ErrForeignKeyOnPartitioned:                  {ER_FOREIGN_KEY_ON_PARTITIONED, []string{MySQLDefaultSqlState}, "Foreign keys are not yet supported in conjunction with partitioning"},
 	ErrKeyColumnDoesNotExist:                    {ER_KEY_COLUMN_DOES_NOT_EXIST, []string{"42000"}, "Key column '%-.192s' doesn't exist in table"},
 	ErrKeyDoesNotExist:                          {ER_KEY_DOES_NOT_EXIST, []string{"42000"}, "Key '%-.192s' doesn't exist in table '%-.192s'"},
@@ -696,6 +721,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrFkColumnCannotDropChild:                  {ER_FK_COLUMN_CANNOT_DROP_CHILD, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s' of table '%-.192s'"},
 	ErrDependentByPartitionFunction:             {ER_DEPENDENT_BY_PARTITION_FUNC, []string{MySQLDefaultSqlState}, "Column '%s' has a partitioning function dependency and cannot be dropped or renamed"},
 	ErrDependentByCheckConstraint:               {ER_DEPENDENT_BY_CHECK_CONSTRAINT, []string{MySQLDefaultSqlState}, "Check constraint '%-.192s' uses column '%-.192s', hence column cannot be dropped or renamed."},
+	ErrDependentByGeneratedColumn:               {ER_DEPENDENT_BY_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, "invalid input: Cannot modify column '%s': generated column '%s' depends on it"},
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
@@ -807,7 +833,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUniqueKeyNeedAllFieldsInPf:          {ER_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF, []string{MySQLDefaultSqlState}, "A %-.192s must include all columns in the table's partitioning function"},
 	ErrPartitionMaxvalue:                   {ER_PARTITION_MAXVALUE_ERROR, []string{MySQLDefaultSqlState}, "MAXVALUE can only be used in last partition definition"},
 	ErrRangeNotIncreasing:                  {ER_RANGE_NOT_INCREASING_ERROR, []string{MySQLDefaultSqlState}, "VALUES LESS THAN value must be strictly increasing for each partition"},
-	ErrCheckRecursiveLevel:                 {ErrCheckRecursiveLevel, []string{MySQLDefaultSqlState}, "recursive level out of range"},
+	ErrCheckRecursiveLevel:                 {ER_CTE_MAX_RECURSION_DEPTH, []string{MySQLDefaultSqlState}, "recursive level out of range"},
 	ErrSameNamePartitionField:              {ER_SAME_NAME_PARTITION_FIELD, []string{MySQLDefaultSqlState}, "Duplicate partition field name '%-.192s'"},
 	ErrMaxvalueInValuesIn:                  {ER_MAXVALUE_IN_VALUES_IN, []string{MySQLDefaultSqlState}, "Cannot use MAXVALUE as value in VALUES IN"},
 	ErrRowSinglePartitionField:             {ER_ROW_SINGLE_PARTITION_FIELD_ERROR, []string{MySQLDefaultSqlState}, "Row expressions in VALUES IN only allowed for multi-field column partitioning"},
@@ -1452,6 +1478,14 @@ func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *
 	return newError(ctx, ErrInvalidTypeForJSON, argument, function)
 }
 
+func NewInvalidTypeForJSONParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidTypeForJSONParam, argument, function)
+}
+
+func NewInvalidJSONTextInParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidJSONTextInParam, argument, function)
+}
+
 func NewInvalidJSONCharset(ctx context.Context, charset string) *Error {
 	return newError(ctx, ErrInvalidJSONCharset, charset)
 }
@@ -2065,6 +2099,14 @@ func NewErrWrongFkOptionForGeneratedColumn(ctx context.Context, action string) *
 	return newError(ctx, ErrWrongFkOptionForGeneratedColumn, action)
 }
 
+func NewErrCannotAddForeign(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeign)
+}
+
+func NewErrCannotAddForeignBaseColStored(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeignBaseColStored)
+}
+
 func NewErrTableMustHaveColumns(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveColumns)
 }
@@ -2083,6 +2125,10 @@ func NewErrFkColumnCannotDrop(ctx context.Context, colName any, fKName any) *Err
 
 func NewErrDependentByCheckConstraint(ctx context.Context, checkName any, colName any) *Error {
 	return newError(ctx, ErrDependentByCheckConstraint, checkName, colName)
+}
+
+func NewErrDependentByGeneratedColumn(ctx context.Context, colName, generatedColName string) *Error {
+	return newError(ctx, ErrDependentByGeneratedColumn, colName, generatedColName)
 }
 
 func NewErrAlterOperationNotSupportedReasonFkRename(ctx context.Context) *Error {
@@ -2194,6 +2240,14 @@ func NewChangeWatchCapacity(ctx context.Context, detail string) *Error {
 // transaction is in READ ONLY access mode.
 func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
 	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewNoDefaultForField(ctx context.Context, field string) *Error {
+	return newError(ctx, ErrNoDefaultForField, field)
+}
+
+func NewDefaultAsValGenerated(ctx context.Context) *Error {
+	return newError(ctx, ErrDefaultAsValGenerated)
 }
 
 var contextFunc atomic.Value

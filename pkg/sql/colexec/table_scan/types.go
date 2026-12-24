@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
@@ -45,13 +46,17 @@ type container struct {
 	filterExecutors           []colexec.ExpressionExecutor
 	runtimeFilterExecutors    []colexec.ExpressionExecutor
 	allFilterExecutors        []colexec.ExpressionExecutor // runtime + static; elements owned by above slices
+	filterRetry               colexec.FilterRetry
 	earlyColumns              []int
 	lateColumns               []int
 	filterReadMetrics         bool
 	filterLateMaterialized    bool
 	membershipPrepared        bool
 	membershipApplied         bool
+	freeGathered              bool // the output batch holds rows a domain-only request gathered
+	domainOnlyReader          bool // readerFilter exists only to test the domains of a scan without filters
 	readerFilter              *engine.ReaderFilterRequest
+	parkedExact               *objectio.ExactScanState // exact program held back while a reader membership is live
 	columnUses                []engine.ReaderColumnUse
 	columnUsesReady           bool
 	metricView                *batch.Batch
@@ -64,6 +69,8 @@ type container struct {
 	domainEmpty               bool
 	// selection is the scan's selected-output machinery (selection.go).
 	selection selectionState
+	having    groupHavingState
+	collect   collectState
 }
 
 type TableScan struct {
@@ -85,6 +92,11 @@ type TableScan struct {
 	ReadPolicy         fileservice.Policy // added to the read context's fileservice policy
 
 	PreferSmallExtentReads bool
+	// DictOutput keeps dictionary-coded columns coded in the batches the
+	// scan returns: set when its consumer reads DICT vectors natively.
+	DictOutput bool
+	// GroupHaving drops the rows of groups that fail the HAVING above.
+	GroupHaving *GroupHaving
 
 	vm.OperatorBase
 	colexec.Projection
@@ -221,6 +233,7 @@ func (tableScan *TableScan) Release() {
 func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	tableScan.ctr.readerStartupMeasured = false
 	tableScan.releaseLocalDomains()
+	tableScan.resetGroupHaving()
 	allocSize := int64(0)
 	allocSize += int64(tableScan.ctr.maxAllocSize)
 	if tableScan.ProjectList != nil {
@@ -244,13 +257,12 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
-	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
-		tableScan.ctr.readerFilter.Exact.Close()
-	}
+	tableScan.closeExactScan()
 	// The scan lends its output batch's borrowed columns: once the request is
 	// dropped nothing reads that batch, so release the cache pins.
 	tableScan.ctr.readerFilter.ReleasePins()
 	tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
+	tableScan.endDomainOnlyReader()
 	tableScan.ctr.readerFilter = nil
 	tableScan.ctr.membershipPrepared = false
 	tableScan.ctr.membershipApplied = false
@@ -269,6 +281,10 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 		tableScan.ctr.buf.FreeSelection()
 	}
 	tableScan.ctr.selection.reset()
+	if n := tableScan.ctr.collect.collected; n > 0 && tableScan.OpAnalyzer != nil {
+		tableScan.OpAnalyzer.GetOpStats().AddExtraStat("ScanCollectedBatches", n)
+	}
+	tableScan.ctr.collect.reset()
 	if tableScan.allocationAccount != nil {
 		tableScan.Free(proc, pipelineFailed, err)
 	}
@@ -280,15 +296,20 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.columnUsesReady = false
 
 	tableScan.releaseLocalDomains()
+	tableScan.ctr.having.freeKeys()
 	tableScan.ctr.selection.free(tableScan.mp(proc))
+	tableScan.ctr.collect.free()
 	if tableScan.ctr.buf != nil {
 		// The output vectors were created with the scan's output pool.
 		tableScan.ctr.buf.Clean(tableScan.mp(proc))
 		tableScan.ctr.buf = nil
+		tableScan.ctr.freeGathered = false
 	}
 	if tableScan.ctr.scanMP != nil {
-		// The reader fills buf through scanMP; close it before the pool goes.
+		// The reader fills buf through scanMP, and the request of a scan
+		// without filters keeps its scratch there; both end before the pool.
 		tableScan.closeReader()
+		tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 		colexec.FreeOperatorMPool(&tableScan.ctr.scanMP)
 	}
 
@@ -315,9 +336,7 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.lateColumns = nil
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
-	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
-		tableScan.ctr.readerFilter.Exact.Close()
-	}
+	tableScan.closeExactScan()
 	// The scan lends its output batch's borrowed columns: once the request is
 	// dropped nothing reads that batch, so release the cache pins.
 	tableScan.ctr.readerFilter.ReleasePins()

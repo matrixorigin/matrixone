@@ -116,6 +116,7 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	hashBuild.ctr.hashmapBuilder.DedupKeyExprs = hashBuild.DedupKeyExprs
 	hashBuild.ctr.hashmapBuilder.AuxiliaryRowIdColIdx = hashBuild.AuxiliaryRowIdColIdx
 	hashBuild.ctr.hashmapBuilder.TrackNullKeys = hashBuild.TrackNullKeys
+	hashBuild.ctr.hashmapBuilder.RecordNullKeyRows = hashBuild.NullAwareOuter
 	hashBuild.ctr.hashmapBuilder.joinDiagnostic = hashBuild.JoinDiagnostic
 	if hashBuild.JoinDiagnostic != nil {
 		hashBuild.JoinDiagnostic.Prepare(proc)
@@ -209,6 +210,10 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 			err := builder.BuildHashmap(hashBuild.HashOnPK, hashBuild.NeedAllocateSels, false, proc)
 			return err == nil, err
 		}
+		if input.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
+			continue
+		}
 		if input.Batch.IsEmpty() {
 			continue
 		}
@@ -293,9 +298,11 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				return err
 			}
 			payload := message.SpillBuildPayload{
+				KeyFilter: ctr.spillBundle.keyFilter,
 				Files:     files,
 				BudgetRef: ctr.hashmapBuilder.budget,
 			}
+			ctr.spillBundle.keyFilter = nil
 			if err := jm.SetSpillBuildPayload(payload); err != nil {
 				_ = payload.Close()
 				return moerr.NewInternalError(proc.Ctx, err.Error())
@@ -442,6 +449,16 @@ func (hashBuild *HashBuild) build(
 		if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
 			return err
 		}
+		// Start before draining ANY retained input. A later allocation
+		// would miss earlier keys and could cause false negatives.
+		if hashBuild.LocalSpillKeyFilter && ctr.autoSpillTriggered && hashBuild.IsShuffle && !hashBuild.IsDedup && hashBuild.JoinDiagnostic == nil {
+			filter := message.NewSpillKeyFilter(proc.Mp(), ctr.hashmapBuilder.mapAllocationAccount,
+				HashBuildSpillAllocationSiteKeyFilter, ctr.autoSpillLimitAtTrigger)
+			if filter != nil {
+				ctr.spillBundle = &spillFileBundle{writeWindow: ctr.spillWriteWindow(), keyFilter: filter}
+				analyzer.GetOpStats().AddExtraStat("HashBuildSpillKeyFilters", 1)
+			}
+		}
 		// Drain retained copies oldest-first.  Each successful partition is
 		// followed immediately by reservation and mpool release, so the source
 		// batch and one partition scratch are the only simultaneous peaks.
@@ -508,6 +525,9 @@ func (hashBuild *HashBuild) build(
 		}
 		if result.Batch == nil {
 			break
+		}
+		if result.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
 		}
 		if result.Batch.IsEmpty() {
 			continue

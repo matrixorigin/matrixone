@@ -17,6 +17,8 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
+	"hash/maphash"
 	"os"
 	"os/signal"
 	"runtime"
@@ -30,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
@@ -277,6 +280,9 @@ type StaleChecker interface {
 
 // base VectorIndex Search structure for VectorIndexSearchIf (see HnswSearch)
 type VectorIndexSearch struct {
+	// Immutable from the moment this entry is published in IndexMap.
+	// Warm reads need no lookup in the cache-wide commit map.
+	commitFloor *timestamp.Timestamp
 	Mutex       sync.RWMutex
 	ExpireAt    atomic.Int64
 	LastUpdate  atomic.Int64
@@ -711,6 +717,8 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 // implementation of VectorIndexCache
 type VectorIndexCache struct {
 	IndexMap       sync.Map
+	committedMu    sync.RWMutex
+	committedAt    map[uint16]commitSlot
 	TickerInterval time.Duration
 	ticker         *time.Ticker
 	done           chan bool
@@ -1232,6 +1240,9 @@ func (c *VectorIndexCache) checkStale() {
 
 // destroy the cache
 func (c *VectorIndexCache) Destroy() {
+	c.committedMu.Lock()
+	clear(c.committedAt)
+	c.committedMu.Unlock()
 	if c.started.Load() {
 		//c.ticker.Stop()
 		if !c.exited.Load() {
@@ -1293,8 +1304,37 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
 		// load) must not be judged on the previous attempt's generation.
 		emptyGen = false
-		s := newVectorIndexSearch(newalgo)
-		value, loaded := c.IndexMap.LoadOrStore(key, s)
+		value, loaded := c.IndexMap.Load(key)
+		var floor *timestamp.Timestamp
+		if loaded {
+			floor = value.(*VectorIndexSearch).commitFloor
+		} else {
+			c.committedMu.RLock()
+			floor = c.commitFloor(key, newalgo)
+			c.committedMu.RUnlock()
+		}
+		if floor != nil {
+			if snapshot, ok := sqlproc.ReadSnapshotTS(); ok && snapshot.Less(*floor) {
+				return c.useUncached(sqlproc, key, newalgo, rt, use)
+			}
+		}
+		if !loaded {
+			// Snapshot lookup can block. Revalidate the immutable floor before
+			// publishing so an intervening commit cannot miss this loader.
+			entry := newVectorIndexSearch(newalgo)
+			entry.commitFloor = floor
+			c.committedMu.RLock()
+			if c.commitFloor(key, newalgo) != floor {
+				c.committedMu.RUnlock()
+				continue
+			}
+			value, loaded = c.IndexMap.LoadOrStore(key, entry)
+			c.committedMu.RUnlock()
+			if loaded {
+				// The winner may have a different floor.
+				continue
+			}
+		}
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
 			// Measure first, reclaim room for what it will cost, then load. The reclaim
@@ -1404,6 +1444,32 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		c.retireEmptyGeneration(key, algo, loaded, emptyGen)
 		return keys, distances, nil
 	}
+}
+
+// useUncached serves a pre-commit snapshot without making its model visible to
+// another query. Keep the governor's load reservation until the private model is
+// destroyed, since it is never counted as a resident in IndexMap.
+func (c *VectorIndexCache) useUncached(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
+	rt vectorindex.RuntimeConfig, use func(*VectorIndexSearch, vectorindex.RuntimeConfig) (any, []float64, error)) (any, []float64, error) {
+	entry := newVectorIndexSearch(newalgo)
+	if err := entry.Preload(sqlproc); err != nil {
+		entry.Destroy()
+		return nil, nil, err
+	}
+	privateKey := fmt.Sprintf("%s@uncached-%p", key, entry)
+	release, err := c.gov().makeRoom(sqlproc, privateKey, entry)
+	if err != nil {
+		entry.Destroy()
+		return nil, nil, err
+	}
+	defer func() {
+		entry.Destroy()
+		release()
+	}()
+	if err := entry.Load(sqlproc); err != nil {
+		return nil, nil, err
+	}
+	return use(entry, rt)
 }
 
 // SearchInto is the box-free twin of Search: it fills the caller-owned out SearchResult
@@ -1547,6 +1613,77 @@ func (c *VectorIndexCache) RemoveWithReason(key, reason string) {
 	c.evictEntry(key, nil, reason)
 }
 
+// Each slot retains one exact key and a conservative high-water mark for
+// displaced keys. Even if DROP runs on another CN, metadata is bounded by
+// 2^16 slots. Expiring a floor by time alone would let a long transaction
+// refill the live cache with an old model.
+type commitSlot struct {
+	key                string
+	current, displaced *timestamp.Timestamp
+}
+
+var commitSeed = maphash.MakeSeed()
+
+func commitBucket(key string) uint16 { return uint16(maphash.String(commitSeed, key)) }
+
+// Only algorithms that publish commit floors need the collision fallback.
+// A collision can force a private load, never an unsafe shared load.
+func (c *VectorIndexCache) commitFloor(key string, algo VectorIndexSearchIf) *timestamp.Timestamp {
+	slot := c.committedAt[commitBucket(key)]
+	if slot.key == key {
+		return slot.current
+	}
+	if slot.displaced != nil && !IsSnapshotKey(key) {
+		if _, ok := algo.(interface{ UsesCommitFloor() }); ok {
+			return slot.displaced
+		}
+	}
+	return nil
+}
+
+// InvalidateCommitted records the newest locally committed generation before
+// evicting the old one. A load under an earlier transaction snapshot may still
+// serve that snapshot, but cannot install its old model as the live cache entry.
+func (c *VectorIndexCache) InvalidateCommitted(key string, commitTS timestamp.Timestamp) {
+	if !commitTS.IsEmpty() {
+		c.committedMu.Lock()
+		if c.committedAt == nil {
+			c.committedAt = make(map[uint16]commitSlot)
+		}
+		id := commitBucket(key)
+		slot := c.committedAt[id]
+		if slot.key != key {
+			if slot.current != nil && (slot.displaced == nil || slot.displaced.Less(*slot.current)) {
+				slot.displaced = slot.current
+			}
+			// This key may have been displaced before, and callbacks can arrive out of order.
+			slot.key, slot.current = key, slot.displaced
+		}
+		if slot.current == nil || slot.current.Less(commitTS) {
+			slot.current = &commitTS
+		}
+		c.committedAt[id] = slot
+		c.committedMu.Unlock()
+	}
+	c.RemoveWithReason(key, ReasonGenerationChanged)
+}
+
+// ForgetDroppedIndex retires the local commit floor only after DROP commits.
+// A delayed callback must not forget a newer generation of the same key.
+func (c *VectorIndexCache) ForgetDroppedIndex(key string, dropTS timestamp.Timestamp) {
+	c.committedMu.Lock()
+	defer c.committedMu.Unlock()
+	id := commitBucket(key)
+	slot := c.committedAt[id]
+	if slot.key == key && slot.current != nil && !dropTS.Less(*slot.current) {
+		if slot.displaced == nil {
+			delete(c.committedAt, id)
+		} else {
+			c.committedAt[id] = commitSlot{displaced: slot.displaced}
+		}
+	}
+}
+
 // RemoveIdle drops the cached entry for key ONLY if no search is in flight on it,
 // so the next Search reloads the post-append generation. Unlike Remove it never
 // evicts a busy entry: a concurrent reader keeps the warm object and RemoveIdle
@@ -1582,6 +1719,7 @@ func (c *VectorIndexCache) RemoveIdle(key, reason string) bool {
 // from the append path threw away every snapshot generation on every flush, so a workload that
 // both writes and reads snapshots reloaded them continuously.
 func (c *VectorIndexCache) RemoveAllGenerations(key, reason string) {
+	// Eviction can precede DDL rollback. Only a committed drop retires the floor.
 	c.RemoveWithReason(key, reason)
 	if !IsSnapshotKey(key) {
 		c.removeSnapshotGenerations(key, reason)

@@ -154,6 +154,9 @@ func (c *Compile) Compile(
 	execTopContext context.Context,
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
+	// A pooled Compile may be reused after any previous terminal path.
+	c.releaseAdaptiveDOPSlot()
+	c.queryNCPU = 0
 	// statistical information record and trace.
 	compileStart := time.Now()
 	hasUnresolvedFullTextPlan := false
@@ -168,6 +171,7 @@ func (c *Compile) Compile(
 		}
 		if err != nil {
 			c.discardLoadPromotionRanges()
+			c.releaseAdaptiveDOPSlot()
 		}
 		c.loadPromotionRangeRetry = nil
 		task.End()
@@ -264,6 +268,9 @@ func (c *Compile) Compile(
 	topContext := context.WithValue(execTopContext, defines.EngineKey{}, c.e)
 	topContext = perfcounter.WithCounterSet(topContext, c.counterSet)
 	c.proc.ReplaceTopCtx(topContext)
+	if qryPlan := queryPlan.GetQuery(); qryPlan != nil {
+		c.admitAdaptiveDOP(topContext, qryPlan, c.classifyQueryExecType(qryPlan))
+	}
 	// Resolve an ordinary statement's session row cap only after optimization,
 	// but before Sirius can export the logical plan. This preserves optimizer
 	// estimates while ensuring both native and offloaded execution see the same
@@ -289,7 +296,10 @@ func (c *Compile) Compile(
 	if restorePreparedLimit != nil {
 		defer restorePreparedLimit()
 	}
-	if offloaded, offloadErr := c.tryCompileSiriusRead(execTopContext, queryPlan); offloadErr != nil {
+	if restore := c.clearNullAwareWithoutFullConsumer(queryPlan.GetQuery()); restore != nil {
+		defer restore()
+	}
+	if offloaded, offloadErr := c.tryCompileSiriusRead(c.proc.GetTopContext(), queryPlan); offloadErr != nil {
 		return offloadErr
 	} else if offloaded {
 		return c.proc.GetQueryContextError()
@@ -465,6 +475,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
+	defer c.releaseAdaptiveDOPSlot()
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
 	defer c.discardLoadPromotionRanges()
 	if err = validateTemporalResultContracts(c.pn); err != nil {
@@ -489,16 +500,38 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 
 	var txnOperator = c.proc.GetTxnOperator()
 
+	// Keep one statement-scoped cancellable parent across RC auto-retries and
+	// Sirius reads. Retry compilation calls ResetQueryContext and rebuilds a
+	// fresh per-attempt query context under the current top context; pinning the
+	// txn tracker's cancel callback to this stable statement context ensures
+	// retries and Sirius executions still cancel promptly on CN fence.
+	var stmtCancel context.CancelCauseFunc
+	if c.runSqlToken == 0 && txnOperator != nil {
+		origTopCtx := c.proc.GetTopContext()
+		parentCtx := origTopCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		var stmtCtx context.Context
+		stmtCtx, stmtCancel = context.WithCancelCause(parentCtx)
+		c.proc.ReplaceTopCtx(stmtCtx)
+		defer func() {
+			c.proc.ReplaceTopCtx(origTopCtx)
+			c.proc.ResetQueryContext()
+			stmtCancel(nil)
+		}()
+	}
+
 	// init context for pipeline.
 	c.proc.ResetQueryContext()
 	c.InitPipelineContextToExecuteQuery()
 
 	// record this query to compile service.
 	if c.runSqlToken == 0 {
-		if err = TryMarkQueryRunning(c, txnOperator); err != nil {
+		if err = tryMarkQueryRunningWithCancel(c, txnOperator, stmtCancel); err != nil {
 			return nil, err
 		}
-		defer MarkQueryDone(c, txnOperator)
+		defer finishQuery(c, txnOperator, &err)
 	} else {
 		// The internal executor admitted this same statement before workspace
 		// preparation. Its owner exits after all statement cleanup.
@@ -744,6 +777,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		warnings.sealFailure(canRetry)
 		c.fatalLog(retryTimes, err)
 		if !canRetry {
+			// A plan-level veto bypasses arbitration. Resolve the sequence
+			// signal before joining cleanup errors or notifying the sink.
+			err = c.declinedSequenceRetryError(err)
 			// runOnce may return after a local or coordinator branch fails while a
 			// remote branch is still unwinding. Quiesce every producer before the
 			// attempt-owned sink releases its file and reservations; a generation
@@ -827,6 +863,10 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 					err = abortSinkAttempt(cause)
 					return nil, err
 				}
+			} else if retryState.SetvalCommitted() {
+				// A generic retry can also replay an autonomous assignment.
+				finishCurrentAttempt(false)
+				return nil, abortSinkAttempt(moerr.NewInternalErrorf(c.proc.Ctx, "cannot retry statement after committed SETVAL: %v", err))
 			}
 		}
 		if c.resultSink != nil {

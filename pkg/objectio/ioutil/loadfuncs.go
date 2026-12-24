@@ -50,6 +50,7 @@ func LoadColumnsData(
 		return
 	}
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, columns, meta, policy)
 	release, fromCache, err = LoadColumnsDataFromMeta(
 		ctx, dataMeta, columns, typs, fs, location, cacheBat, m, policy,
 	)
@@ -152,6 +153,7 @@ func readColumnsData(
 	}
 	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, readColumns, meta, policy)
 	ioVectors, err = objectio.ReadOneBlock(
 		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy, objectio.ShareInFlightArray,
 	)
@@ -193,19 +195,17 @@ func LoadColumnsDataInto(
 		rows, visibilityTS, m, policy, false, nil, nil)
 }
 
-type dictOutputKey struct{}
-
-// WithDictOutput marks the whole-block reads made under ctx to keep
-// dictionary-coded columns coded: LoadColumnsDataIntoReadonly copies a DICT
-// cache entry as an owned DICT vector instead of expanding its rows. Only
-// readers whose consumers take DICT vectors natively set it.
+// WithDictOutput marks the reads made under ctx to keep dictionary-coded
+// columns coded: LoadColumnsDataIntoReadonly copies a DICT cache entry as an
+// owned DICT vector instead of expanding its rows, and the exact-scan filter
+// compacts a DICT column's codes. Only readers whose consumers take DICT
+// vectors natively set it.
 func WithDictOutput(ctx context.Context) context.Context {
-	return context.WithValue(ctx, dictOutputKey{}, true)
+	return objectio.WithDictOutput(ctx)
 }
 
 func dictOutput(ctx context.Context) bool {
-	keep, _ := ctx.Value(dictOutputKey{}).(bool)
-	return keep
+	return objectio.DictOutput(ctx)
 }
 
 // LoadColumnsDataIntoReadonly materializes complete, non-appendable columns

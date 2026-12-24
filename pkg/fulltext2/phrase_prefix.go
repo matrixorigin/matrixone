@@ -41,6 +41,7 @@ type prefixSlotCursor struct {
 	seg        *Segment
 	terms      []string // build-side view of Segment.sortedTerms
 	subs       []prefixPostingCursor
+	first      int // index of the next document (heap root for large unions)
 	df         int
 	posDoc     int64
 	posScratch []int32
@@ -50,12 +51,19 @@ type prefixSlotCursor struct {
 const maxPrefixPostingCursors = 1024
 
 func (s *Segment) newPrefixSlotCursor(prefix string) *prefixSlotCursor {
+	return s.newPrefixSlotCursorUntil(prefix, nil)
+}
+
+func (s *Segment) newPrefixSlotCursorUntil(prefix string, stop func() bool) *prefixSlotCursor {
 	c := &prefixSlotCursor{seg: s, posDoc: -1}
 	if s.dict == nil {
 		c.terms = s.PrefixRange(prefix)
 		c.subs = make([]prefixPostingCursor, 0, min(len(c.terms), maxPrefixPostingCursors))
 	}
 	ok := s.forEachPrefixCursor(prefix, c.terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+		if stop != nil && stop() {
+			return false
+		}
 		sub.skipTo(s, tp, 0)
 		if sub.curDoc == math.MaxInt64 {
 			return true
@@ -114,10 +122,10 @@ func (c *prefixSlotCursor) currentDoc() int64 {
 	if len(c.subs) == 0 {
 		return math.MaxInt64
 	}
-	return c.subs[0].curDoc
+	return c.subs[c.first].curDoc
 }
 
-func (c *prefixSlotCursor) advance() { c.skipTo(c.subs[0].curDoc + 1) }
+func (c *prefixSlotCursor) advance() { c.skipTo(c.currentDoc() + 1) }
 
 func (c *prefixSlotCursor) posting(sub *prefixPostingCursor) *termPostings {
 	if c.seg.dict == nil {
@@ -126,7 +134,26 @@ func (c *prefixSlotCursor) posting(sub *prefixPostingCursor) *termPostings {
 	return nil
 }
 
+// For small unions, advance all postings at the previous document in place.
+// Repeatedly moving a whole posting cursor down a heap costs more than
+// comparing a few ordinals, especially when the postings overlap.
+const linearPrefixLimit = 4
+
 func (c *prefixSlotCursor) skipTo(target int64) {
+	if len(c.subs) > 1 && len(c.subs) <= linearPrefixLimit {
+		first := 0
+		for i := range c.subs {
+			sub := &c.subs[i]
+			if sub.curDoc < target {
+				sub.skipTo(c.seg, c.posting(sub), target)
+			}
+			if sub.curDoc < c.subs[first].curDoc {
+				first = i
+			}
+		}
+		c.first = first
+		return
+	}
 	for len(c.subs) > 0 && c.subs[0].curDoc < target {
 		sub := &c.subs[0]
 		sub.skipTo(c.seg, c.posting(sub), target)
@@ -245,14 +272,37 @@ func (c *prefixSlotCursor) positions() []int32 {
 	if d == c.posDoc {
 		return c.posScratch
 	}
-	c.posScratch = c.posScratch[:0]
-	if len(c.subs) == 1 {
-		c.appendPositions(&c.subs[0])
-	} else if len(c.subs) > 1 && c.appendMatchingPositions(0, d) > 1 {
+	c.posDoc = d
+	c.posScratch = c.positionsInto(c.posScratch)
+	return c.posScratch
+}
+
+// positionsInto consumes the current posting positions once. DAAT lends
+// this cursor a buffer only for the duration of one aligned document.
+func (c *prefixSlotCursor) positionsInto(dst []int32) []int32 {
+	d := c.currentDoc()
+	if len(c.subs) <= linearPrefixLimit {
+		pos := dst[:0]
+		matched := 0
+		for i := range c.subs {
+			sub := &c.subs[i]
+			if sub.curDoc == d && d != math.MaxInt64 {
+				pos = sub.appendPositions(c.seg, c.posting(sub), pos)
+				matched++
+			}
+		}
+		if matched > 1 {
+			slices.Sort(pos)
+		}
+		return pos
+	}
+	c.posScratch = dst[:0]
+	if c.appendMatchingPositions(0, d) > 1 {
 		slices.Sort(c.posScratch) // terms are ordered by document, not by byte position
 	}
-	c.posDoc = d
-	return c.posScratch
+	pos := c.posScratch
+	c.posScratch = nil
+	return pos
 }
 
 // Only descendants equal to the root ordinal can contribute. Walk them without
@@ -282,6 +332,10 @@ func (sub *prefixPostingCursor) appendPositions(s *Segment, tp *termPostings, ds
 	for int(sub.nextPosSlot) < slot {
 		data = skipDocPositions(data)
 		sub.nextPosSlot++
+	}
+	if singleByteDocPosition(data) {
+		sub.posOff, sub.nextPosSlot = sub.posEnd-len(data)+2, uint8(slot+1)
+		return append(dst, int32(data[1]))
 	}
 	count, data := docPositionCount(data)
 	start := len(dst)
@@ -330,6 +384,32 @@ func (s *Segment) newWidePrefixCursor(prefix string, terms []string) *widePrefix
 
 func (c *widePrefixCursor) currentDoc() int64 { return c.doc }
 func (c *widePrefixCursor) advance()          { c.skipTo(c.doc + 1) }
+
+func (c *widePrefixCursor) liveDF(live docBitset) int {
+	if live == nil {
+		return c.df
+	}
+	df := 0
+	for i, word := range c.docs {
+		df += bits.OnesCount64(word & live[i])
+	}
+	return df
+}
+
+func (s *Segment) singlePrefixPhraseDF(prefix string, live docBitset) int {
+	c := s.newPrefixSlotCursor(prefix)
+	if c.wide {
+		return s.newWidePrefixCursor(prefix, c.terms).liveDF(live)
+	}
+	df := 0
+	for d := c.currentDoc(); d != math.MaxInt64; d = c.currentDoc() {
+		if live.live(d) {
+			df++
+		}
+		c.advance()
+	}
+	return df
+}
 
 func (c *widePrefixCursor) skipTo(target int64) {
 	if target <= c.doc {

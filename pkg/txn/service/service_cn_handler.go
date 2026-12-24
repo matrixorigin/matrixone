@@ -201,6 +201,7 @@ func (s *service) Commit(ctx context.Context, request *txn.TxnRequest, response 
 	if request.CommitRequest != nil {
 		commitMeta.DeadlineUnixNano = request.CommitRequest.DeadlineUnixNano
 		commitMeta.Sequence = request.CommitRequest.CommitSequence
+		commitMeta.ClockOffset = s.commitDeadlineClockOffset()
 	}
 	// MORPC transports the timeout as a duration. A request delayed in a
 	// server queue would otherwise receive a fresh relative timeout when it is
@@ -232,7 +233,11 @@ func (s *service) Commit(ctx context.Context, request *txn.TxnRequest, response 
 			response.TxnError = txn.WrapError(moerr.NewLockTableBindChanged(ctx), 0)
 			return nil
 		}
-		defer s.allocator.FinishCommit(request.Txn.LockService, request.Txn.ID)
+		defer s.allocator.FinishCommit(
+			request.Txn.LockService,
+			request.Txn.ID,
+			request.Txn.LockTables,
+		)
 	}
 
 	txnID := request.Txn.ID

@@ -19,11 +19,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// AddPrimaryKey will add a new column to the table.
+// AddPrimaryKey applies a primary key to the COPY target.
 func AddPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, spec *tree.PrimaryKeyIndex, alterCtx *AlterTableContext) error {
 	tableDef := alterPlan.CopyTableDef
 	if tableDef.Pkey != nil && tableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
@@ -34,7 +35,7 @@ func AddPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, spec *tree.P
 	}
 
 	primaryKeys := make([]string, 0)
-	pksMap := map[string]bool{}
+	keyCols := make(map[string]*ColDef, len(spec.KeyParts))
 	for _, key := range spec.KeyParts {
 		colName := key.ColName.ColName() // name of primary key column
 		col := FindColumn(tableDef.Cols, colName)
@@ -48,43 +49,26 @@ func AddPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, spec *tree.P
 			return err
 		}
 
-		if _, ok := pksMap[colName]; ok {
+		if _, ok := keyCols[colName]; ok {
 			return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate column name '%s' in primary key", colName)
 		}
 
 		primaryKeys = append(primaryKeys, colName)
-		pksMap[colName] = true
+		keyCols[colName] = col
 	}
 
-	pkeyName := ""
+	for _, col := range keyCols {
+		markPrimaryKeyNotNull(col)
+	}
 	if len(primaryKeys) == 1 {
-		pkeyName = primaryKeys[0]
-		for _, col := range tableDef.Cols {
-			if col.Name == pkeyName {
-				col.Primary = true
-				col.NotNull = true
-				col.Default.NullAbility = false
-				tableDef.Pkey = &PrimaryKeyDef{
-					Names:       primaryKeys,
-					PkeyColName: pkeyName,
-				}
-				break
-			}
+		pkeyName := primaryKeys[0]
+		keyCols[pkeyName].Primary = true
+		tableDef.Pkey = &PrimaryKeyDef{
+			Names:       primaryKeys,
+			PkeyColName: pkeyName,
 		}
 	} else {
-		for _, coldef := range tableDef.Cols {
-			if coldef.Hidden {
-				continue
-			}
-
-			for _, primaryKey := range primaryKeys {
-				if coldef.Name == primaryKey {
-					coldef.NotNull = true
-					coldef.Default.NullAbility = true
-				}
-			}
-		}
-		pkeyName = catalog.CPrimaryKeyColName
+		pkeyName := catalog.CPrimaryKeyColName
 		colDef := MakeHiddenColDefByName(pkeyName)
 		colDef.Primary = true
 		tableDef.Cols = append(tableDef.Cols, colDef)
@@ -125,7 +109,28 @@ func DropPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, alterCtx *A
 			return coldef.Hidden && pkey.PkeyColName == coldef.Name
 		})
 	}
-	tableDef.Pkey = nil
+	// Keep the intermediate COPY schema in the same keyless form used by
+	// CREATE TABLE. Later clauses and index builders require a bound key payload.
+	pkeyName := catalog.FakePrimaryKeyColName
+	colDef := &ColDef{
+		ColId:  nextAlterCopyColumnID(tableDef.Cols),
+		Name:   pkeyName,
+		Hidden: true,
+		Typ: Type{
+			Id:       int32(types.T_uint64),
+			AutoIncr: true,
+		},
+		Default: &plan.Default{
+			NullAbility: false,
+		},
+		NotNull: true,
+		Primary: true,
+	}
+	tableDef.Cols = append(tableDef.Cols, colDef)
+	tableDef.Pkey = &PrimaryKeyDef{
+		Names:       []string{pkeyName},
+		PkeyColName: pkeyName,
+	}
 	return nil
 }
 

@@ -174,9 +174,15 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 			break
 		}
 	}
-	// The dimension's unique domain bounds the complete fact join-key tuple,
-	// even when independent sampled column NDVs overestimate that domain.
+	// Legacy estimate: the dimension's unique domain stands in for the fact
+	// join-key tuple. It does not count orphan, NULL or dimension-filtered
+	// fact keys, so it is only used with the original equal-cost gate.
 	groups := estimateNDVAfterSelection(dim.Stats.Outcnt, fact.Stats)
+	// The join-aware estimate counts the partial groups from the fact keys.
+	partialGroups, partialOK := builder.groupedJoinKeyTupleNdv(keys[:joinKeyCount])
+	if partialOK {
+		partialGroups = estimateNDVAfterSelection(partialGroups, fact.Stats)
+	}
 	for _, key := range keys[joinKeyCount:] {
 		ndv := getExprNdv(key, builder)
 		if builder.groupedSumKeyIsConstant(fact.NodeId, key) {
@@ -186,6 +192,7 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 			return 0, false
 		}
 		groups *= ndv
+		partialGroups *= ndv
 	}
 	var wideTypes, keyTypes []plan.Type
 	for _, group := range agg.GroupBy {
@@ -194,9 +201,17 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 	if guards != nil {
 		// Orphans also enter a group before the lookup; the dimension's size
 		// cannot stand in for distinct fact keys here.
+		partialOK = false
 		groups = 1
 		for _, key := range keys {
 			ndv := getExprNdv(key, builder)
+			if fact.NodeType == plan.Node_UNION_ALL {
+				units, d := builder.guardedFactKey(fact, key.GetCol().ColPos, make(map[int32]bool))
+				if units == 0 {
+					return 0, false
+				}
+				ndv = d
+			}
 			if !(ndv >= 1) || math.IsInf(ndv, 0) {
 				return 0, false
 			}
@@ -221,9 +236,13 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 	}
 	wide, wideOK := MaterializedDeclaredRowSize(wideTypes)
 	narrow, narrowOK := MaterializedDeclaredRowSize(keyTypes)
-	if !wideOK || !narrowOK || groups <= 0 || groups >= fact.Stats.Outcnt ||
-		math.IsNaN(groups) || math.IsInf(groups, 0) ||
-		(fact.Stats.Outcnt-groups)*wide <= fact.Stats.Outcnt*narrow {
+	legacyGroups, ok := groupedLegacyGroups(agg, groups, partialGroups, partialOK)
+	if !wideOK || !narrowOK || !ok {
+		return 0, false
+	}
+	if !groupedPreaggregationPays(fact.Stats.Outcnt, legacyGroups, wide, narrow) &&
+		(!partialOK || !groupedDimensionUnfiltered(dim) || join.Stats == nil ||
+			!groupedJoinAwarePreaggregationPays(fact.Stats.Outcnt, partialGroups, join.Stats.Outcnt, wide, narrow)) {
 		return 0, false
 	}
 
@@ -256,15 +275,25 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 				return 0, false
 			}
 		}
-		merged[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), measure.GetF().Func.ObjName,
-			[]*plan.Expr{arg})
+		merge, isCount := groupedMeasureMergeName(measure)
+		merged[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), merge, []*plan.Expr{arg})
 		if err != nil {
 			return 0, false
 		}
-		restored, err := appendCastBeforeExpr(builder.GetContext(),
-			GetColExpr(merged[i].Typ, finalTags[1], int32(i)), measure.Typ)
+		restored, err := builder.scalarTotalValue(GetColExpr(merged[i].Typ, finalTags[1], int32(i)), measure.Typ)
 		if err != nil {
 			return 0, false
+		}
+		if isCount {
+			// SUM widens COUNT's BIGINT and is nullable. The merged sum equals
+			// the original count and every final group has a partial count, so
+			// COALESCE never applies; it lets later passes derive NOT NULL.
+			restored, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce",
+				[]*plan.Expr{restored, makePlan2Int64ConstExprWithType(0)})
+			if err != nil || types.T(restored.Typ.Id) != types.T_int64 || !restored.Typ.NotNullable {
+				return 0, false
+			}
+			restored.Typ = measure.Typ
 		}
 		project = append(project, restored)
 		localRefs[[2]int32{agg.BindingTags[1], int32(i)}] = restored
@@ -298,6 +327,87 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 	return projectID, true
 }
 
+// groupedJoinKeyTupleNdv bounds the distinct fact join-key tuples by the
+// product of the per-key NDVs. Any unknown or non-finite NDV gives no bound.
+func (builder *QueryBuilder) groupedJoinKeyTupleNdv(keys []*plan.Expr) (float64, bool) {
+	if len(keys) == 0 {
+		return 0, false
+	}
+	product := 1.0
+	for _, key := range keys {
+		ndv := getExprNdv(key, builder)
+		if !finitePositive(ndv) {
+			return 0, false
+		}
+		product *= ndv
+	}
+	return product, finitePositive(product)
+}
+
+// groupedPreaggregationPays is the original gate. With G partial groups out
+// of F fact rows, it requires the saved final-aggregate work on wide keys to
+// exceed the partial aggregate's work on narrow keys.
+func groupedPreaggregationPays(factRows, groups, wide, narrow float64) bool {
+	if groups <= 0 || groups >= factRows || math.IsNaN(groups) || math.IsInf(groups, 0) {
+		return false
+	}
+	return (factRows-groups)*wide > factRows*narrow
+}
+
+// groupedLegacyGroups returns the partial-group estimate for the legacy gate.
+// SUM/MIN/MAX keep the dimension bound. COUNT is new to this rewrite, and the
+// dimension bound misses orphan, NULL and dimension-filtered fact keys, so
+// COUNT requires the fact-key estimate and uses the larger of the two. It
+// reports false when COUNT has no fact-key estimate, which rejects both rules.
+func groupedLegacyGroups(agg *plan.Node, groups, partialGroups float64, partialOK bool) (float64, bool) {
+	for _, measure := range agg.AggList {
+		if fn := measure.GetF(); fn != nil && IsBuiltinFunction(fn, function.COUNT, function.STARCOUNT) {
+			if !partialOK {
+				return 0, false
+			}
+			return max(groups, partialGroups), true
+		}
+	}
+	return groups, true
+}
+
+// groupedJoinAwarePreaggregationPays also prices the join. With F fact rows,
+// J join output rows and Gp partial groups estimated from the fact keys:
+//
+//	before: probe F (narrow) + final aggregate J (wide)
+//	after:  partial aggregate F (narrow) + probe Gp (narrow) + final aggregate <= Gp (wide)
+//
+// so the rewrite pays iff (J-Gp)*wide > Gp*narrow. A complete-PK INNER join
+// outputs at most F rows, so J is clamped to F.
+func groupedJoinAwarePreaggregationPays(factRows, partialGroups, joinRows, wide, narrow float64) bool {
+	if !finitePositive(factRows) || !finitePositive(partialGroups) || partialGroups >= factRows ||
+		!finitePositive(joinRows) || !finitePositive(wide) || !finitePositive(narrow) {
+		return false
+	}
+	joinRows = min(joinRows, factRows)
+	return (joinRows-partialGroups)*wide > partialGroups*narrow
+}
+
+// groupedDimensionUnfiltered reports whether the join can drop fact rows only
+// through orphan keys. A filtered dimension can prune fact rows through the
+// join and its runtime filters, which preaggregating every fact row would lose.
+// Zero selectivity means unknown.
+func groupedDimensionUnfiltered(dim *plan.Node) bool {
+	return len(dim.FilterList) == 0 && len(dim.BlockFilterList) == 0 &&
+		dim.Stats != nil && dim.Stats.Selectivity >= 1
+}
+
+// groupedMeasureMergeName returns the function that merges partial results of
+// an admitted measure. COUNT merges with SUM and reports true so that the
+// caller restores COUNT's result type.
+func groupedMeasureMergeName(measure *plan.Expr) (string, bool) {
+	fn := measure.GetF()
+	if IsBuiltinFunction(fn, function.COUNT, function.STARCOUNT) {
+		return "sum", true
+	}
+	return fn.Func.ObjName, false
+}
+
 func (builder *QueryBuilder) canPreaggregateMeasure(measure *plan.Expr, factTags map[int32]bool) bool {
 	fn := measure.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0] == nil ||
@@ -322,6 +432,19 @@ func (builder *QueryBuilder) canPreaggregateMeasure(measure *plan.Expr, factTags
 			!(types.T(arg.Typ.Id).IsInteger() || validDecimalPlanType(arg.Typ)) {
 			return false
 		}
+	case function.COUNT, function.STARCOUNT:
+		// Partial counts merge with SUM. Only a constant row marker or a
+		// direct fact column is evaluated on unmatched fact rows.
+		if types.T(measure.Typ.Id) != types.T_int64 || arg.PreparedNumeric != nil || arg.AuxId < 0 {
+			return false
+		}
+		if fid == function.STARCOUNT {
+			if lit := arg.GetLit(); lit == nil || lit.Isnull || lit.Src != nil {
+				return false
+			}
+		} else if col := arg.GetCol(); col == nil || !factTags[col.RelPos] {
+			return false
+		}
 	default:
 		return false
 	}
@@ -333,11 +456,12 @@ func (builder *QueryBuilder) groupedSumKeyIsConstant(id int32, key *plan.Expr) b
 	if n.NodeType == plan.Node_TABLE_SCAN {
 		for _, pred := range n.FilterList {
 			fn := pred.GetF()
-			if fn == nil || fn.Func == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
+			if fn == nil || fn.Func == nil || !IsEqualFunc(fn.Func.Obj) || len(fn.Args) != 2 ||
+				fn.Args[0] == nil || fn.Args[1] == nil || !sqlEqualityJoinUsesOneIdentityDomain(fn.Args[0].Typ, fn.Args[1].Typ) {
 				continue
 			}
 			for i, arg := range fn.Args {
-				if col := arg.GetCol(); col != nil && col.RelPos == key.GetCol().RelPos && col.ColPos == key.GetCol().ColPos {
+				if col := arg.GetCol(); col != nil && sqlEqualityJoinUsesOneIdentityDomain(arg.Typ, key.Typ) && col.RelPos == key.GetCol().RelPos && col.ColPos == key.GetCol().ColPos {
 					if lit := fn.Args[1-i].GetLit(); lit != nil && !lit.Isnull && lit.Src == nil {
 						return true
 					}

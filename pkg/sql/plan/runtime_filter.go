@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"math"
@@ -102,9 +103,14 @@ func analyzeRuntimeFilterJoinPolicy(node *plan.Node) runtimeFilterJoinPolicy {
 		}
 
 	case plan.Node_ANTI:
+		// A RIGHT ANTI join's filter drops list rows whose key the outer side
+		// lacks, NULL keys included. A null-aware join must see a NULL list
+		// key (x NOT IN (list) is then never TRUE), so a list key that is not
+		// proven NOT NULL gets no filter; the local domains follow this policy.
+		eligible := node.IsRightJoin && !node.NullAwareList
 		return runtimeFilterJoinPolicy{
-			eligible:              node.IsRightJoin,
-			requiresLocalDelivery: node.IsRightJoin,
+			eligible:              eligible,
+			requiresLocalDelivery: eligible,
 		}
 
 	case plan.Node_DEDUP:
@@ -502,9 +508,84 @@ func (builder *QueryBuilder) makeSerializedExactRuntimeFilterPair(
 	return probeSpec, buildSpec, true
 }
 
+// runtimeFilterOnCompositeKey reports whether a join's keys are the columns of
+// the probe scan's composite primary key, so they can filter it as that key.
+func runtimeFilterOnCompositeKey(scan *plan.Node, probeExprs []*plan.Expr) bool {
+	tableDef := scan.TableDef
+	if tableDef == nil || tableDef.Pkey == nil || len(scan.BindingTags) == 0 ||
+		tableDef.Pkey.PkeyColName != catalog.CPrimaryKeyColName ||
+		len(tableDef.Pkey.Names) != len(probeExprs) {
+		return false
+	}
+	for _, expr := range probeExprs {
+		col := serializedRuntimeFilterComponentCol(expr)
+		if col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(tableDef.Cols) ||
+			!slices.Contains(tableDef.Pkey.Names, tableDef.Cols[col.ColPos].Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// runtimeFilterKeySlot picks the one join key that filters a scan when the keys
+// together are not its primary key: the column the scan is sorted on first. A
+// filter on it skips whole blocks; on any other column it tests every row of
+// the scan, which costs more than it saves when the join's other keys already
+// leave few rows. It returns -1 if no key is that column.
+func runtimeFilterKeySlot(scan *plan.Node, probeExprs []*plan.Expr) int {
+	if scan.TableDef == nil || len(scan.BindingTags) == 0 {
+		return -1
+	}
+	for i, expr := range probeExprs {
+		col := expr.GetCol()
+		if col != nil && col.RelPos == scan.BindingTags[0] && sqlutil.GetSortOrder(scan.TableDef, col.ColPos) == 0 {
+			return i
+		}
+	}
+	return -1
+}
+
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	point := &pointRuntimeFilterContext{root: nodeID}
 	builder.generateRuntimeFiltersInTree(nodeID, newDeepRuntimeFilterTree(builder.qry, nodeID), point)
+	builder.orderRuntimeFilterProbes()
+}
+
+// orderRuntimeFilterProbes puts the runtime filters of each scan in the order
+// of their expected selectivity, the most selective first. A scan evaluates
+// its row filters in order, each on the rows the ones before it kept, so a
+// weak filter first tests every row that a strong one would have removed.
+// The expected selectivity is the build side's rows over the probe key's
+// distinct values; a filter whose either count is unknown goes last.
+func (builder *QueryBuilder) orderRuntimeFilterProbes() {
+	buildRows := make(map[int32]float64)
+	for _, node := range builder.qry.Nodes {
+		if node == nil || node.Stats == nil || node.Stats.HashmapStats == nil {
+			continue
+		}
+		for _, spec := range node.RuntimeFilterBuildList {
+			buildRows[spec.Tag] = node.Stats.HashmapStats.HashmapSize
+		}
+	}
+	for _, node := range builder.qry.Nodes {
+		if node == nil || node.NodeType != plan.Node_TABLE_SCAN || len(node.RuntimeFilterProbeList) < 2 {
+			continue
+		}
+		selectivity := make(map[*plan.RuntimeFilterSpec]float64, len(node.RuntimeFilterProbeList))
+		for _, spec := range node.RuntimeFilterProbeList {
+			selectivity[spec] = 1
+			rows, ok := buildRows[spec.Tag]
+			if !ok || spec.Expr == nil || rows <= 0 {
+				continue
+			}
+			if ndv := getExprNdv(spec.Expr, builder); ndv > 0 {
+				selectivity[spec] = min(rows/ndv, 1)
+			}
+		}
+		slices.SortStableFunc(node.RuntimeFilterProbeList, func(a, b *plan.RuntimeFilterSpec) int {
+			return cmp.Compare(selectivity[a], selectivity[b])
+		})
+	}
 }
 
 func (builder *QueryBuilder) generateRuntimeFiltersInTree(nodeID int32, deepTree *deepRuntimeFilterTree, point *pointRuntimeFilterContext) {
@@ -573,7 +654,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 
 	deep := leftChild.NodeType != plan.Node_TABLE_SCAN
 	if leftChild.Limit != nil || leftChild.Offset != nil ||
-		(deep && (deepTree == nil || node.JoinType != plan.Node_INNER || node.IsRightJoin)) {
+		(deep && (deepTree == nil || !deepRuntimeFilterJoin(node))) {
 		return
 	}
 
@@ -634,11 +715,28 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 	if probeExprs == nil {
 		return
 	}
+
+	// The build side's key slot that a single-key filter reads.
+	buildSlot := 0
+	if !deep && len(probeExprs) > 1 && !runtimeFilterOnCompositeKey(leftChild, probeExprs) {
+		// A probe row whose value of one key is missing from the build side
+		// cannot match all keys, so one key still filters soundly. DML keeps
+		// its own index-maintenance filters.
+		if builder.qry.StmtType != plan.Query_SELECT {
+			return
+		}
+		buildSlot = runtimeFilterKeySlot(leftChild, probeExprs)
+		if buildSlot < 0 {
+			return
+		}
+		probeExprs = probeExprs[buildSlot : buildSlot+1]
+		buildExprs = buildExprs[buildSlot : buildSlot+1]
+	}
 	if deep {
 		if len(probeExprs) != 1 || probeExprs[0].GetCol() == nil || buildExprs[0].GetCol() == nil {
 			return
 		}
-		leftChild = builder.deepRuntimeFilterScan(deepTree, node.Children[0], probeExprs[0].GetCol())
+		leftChild, probeExprs[0] = builder.deepRuntimeFilterScan(deepTree, node.Children[0], probeExprs[0])
 		if leftChild == nil {
 			return
 		}
@@ -658,11 +756,6 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 
 	if len(probeExprs) > 1 {
 		tableDef := leftChild.TableDef
-		if tableDef == nil || tableDef.Pkey == nil || len(leftChild.BindingTags) == 0 ||
-			tableDef.Pkey.PkeyColName != catalog.CPrimaryKeyColName ||
-			len(tableDef.Pkey.Names) != len(probeExprs) {
-			return
-		}
 		cpkeyPos, ok := tableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
 		if !ok || cpkeyPos < 0 || int(cpkeyPos) >= len(tableDef.Cols) {
 			return
@@ -789,7 +882,11 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 			// The candidate keys of a vector search bound its row fetch, which reads the
 			// candidate rows' vectors: the filter is kept whatever the candidate count.
 			vectorRowFetch := builder.isVectorRowFetchScan(leftChild.NodeId)
-			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !vectorRowFetch {
+			// Like DEDUP, a one-row conflict lookup probes a complete stored
+			// key. Small stale NDV must not suppress its exact IN filter.
+			pointOnDup := node.JoinType == plan.Node_RIGHT && builder.singleRowOnDupProbes[nodeID] &&
+				sortOrder == 0 && probeCol.Name == tableDef.Pkey.PkeyColName
+			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !vectorRowFetch && !pointOnDup {
 				if keyBound == 0 && sortOrder == 0 {
 					pointLimit = builder.pointRuntimeFilterCandidate(point, nodeID, node, leftChild, probeExprs[0])
 					if pointLimit > 0 {
@@ -812,6 +909,9 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				}
 			}
 			if sortOrder != 0 {
+				if keyBound == 0 {
+					buildSize = builder.runtimeFilterBuildRows(node)
+				}
 				if buildSize/probeNdv >= 0.1*probeNdv/leftChild.Stats.TableCnt {
 					if keyBound == 0 {
 						builder.recordDeleteIndexCostRejection(node, leftChild)
@@ -822,7 +922,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				componentFilter = len(tableDef.Pkey.Names) > 1 && probeCol.Name != catalog.CPrimaryKeyColName
 				// Newly admit component filtering only without a placement
 				// downgrade or suppressing fallible/volatile scan predicates.
-				if componentFilter && (policy.requiresLocalDelivery || !areTruncationSafePredicates(leftChild.FilterList)) {
+				if componentFilter && (policy.requiresLocalDelivery && !deep || !areTruncationSafePredicates(leftChild.FilterList)) {
 					return
 				}
 			}
@@ -873,7 +973,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
 					RelPos: -1,
-					ColPos: 0,
+					ColPos: int32(buildSlot),
 				},
 			},
 		}
@@ -895,6 +995,23 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		}
 		return
 	}
+}
+
+// runtimeFilterBuildRows is the build size that decides whether an exact
+// filter on a column the probe is not sorted by pays: the larger of the join's
+// hashmap size and the build rows join ordering estimated
+// (QueryBuilder.capacityRows). Such a filter prunes no blocks, so it pays only
+// by rejecting rows, and it takes its scan from the join's build domain, which
+// rejects the same rows for less. Admitted on too small an estimate, it costs
+// more than it saves: JOB 7c's cast_info.movie_id filter, admitted for 6,666
+// build rows (ordering: 53,297; actual 14,194), took the scan from 134 ms to
+// 550 ms. A filter on a sort key prunes blocks, and keeps the final estimate.
+func (builder *QueryBuilder) runtimeFilterBuildRows(join *plan.Node) float64 {
+	rows := join.Stats.HashmapStats.HashmapSize
+	if len(join.Children) == 2 {
+		rows = max(rows, builder.capacityRows[builder.qry.Nodes[join.Children[1]]])
+	}
+	return rows
 }
 
 // exactRuntimeFilterExpectedToPass reports whether the planner expects a join's

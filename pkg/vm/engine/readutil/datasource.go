@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -57,6 +58,9 @@ type RemoteDataSource struct {
 	// columnPrefetchCursor is the block the column prefetches reach.
 	columnPrefetchCursor int
 	prefetch             ScanPrefetch
+	// singleBlockScan is true when the full scan reliably has only one persisted
+	// block, so whole-column object prefetch is skipped while exact reads remain.
+	singleBlockScan bool
 
 	orderBy  []*plan.OrderBySpec
 	readSpec *objectio.ColumnReadSpec
@@ -141,12 +145,29 @@ func (rs *RemoteDataSource) Next(
 	rs.batchPrefetch(ctx, seqNums)
 	cur := rs.blockAt(rs.cursor)
 	// An ordered scan reads blocks of objects in zone-map order and may read one block of
-	// an object; it asks for no object's columns, ahead of it or when it enters the object.
-	if rs.orderedBlocks == nil && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+	// an object; a confirmed single-block point scan likewise reads only one block.
+	// Neither asks for an object's whole column ranges, ahead of it or when entering it.
+	if rs.columnPrefetchAllowed(ctx) {
 		rs.prefetch.Reach(ctx, rs.fs, &cur, seqNums)
 	}
 	rs.cursor++
 	return &cur, engine.Persisted, nil
+}
+
+func (rs *RemoteDataSource) SetSingleBlockScan(single bool) {
+	rs.singleBlockScan = single
+}
+
+func (rs *RemoteDataSource) PrefetchInitializedForTest() bool {
+	return rs.prefetch.InitializedForTest()
+}
+
+func (rs *RemoteDataSource) columnPrefetchAllowed(ctx context.Context) bool {
+	return rs.orderedBlocks == nil && !rs.singleBlockScan && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch)
+}
+
+func (rs *RemoteDataSource) BoundedColumnPrefetch(ctx context.Context) bool {
+	return rs.singleBlockScan && len(rs.orderBy) == 0 && rs.orderedBlocks == nil && !IsPartialScanScope(ctx)
 }
 
 func (rs *RemoteDataSource) blockAt(i int) objectio.BlockInfo {
@@ -157,8 +178,7 @@ func (rs *RemoteDataSource) blockAt(i int) objectio.BlockInfo {
 }
 
 func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16) {
-	policy := fileservice.GetFileServicePolicy(ctx)
-	if policy.Any(fileservice.ColumnPrefetch) && rs.orderedBlocks == nil {
+	if rs.columnPrefetchAllowed(ctx) {
 		rs.prefetchColumns(ctx, seqNums)
 	}
 	// TODO: remove proc and don't GetService
@@ -183,9 +203,15 @@ func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16)
 		bids[idx-begin] = blk.BlockID
 	}
 
+	policy := fileservice.GetFileServicePolicy(ctx)
 	if !ioutil.PrefetchSkipped(ctx, rs.fs, policy, blks[0]) {
-		err := ioutil.PrefetchWithPolicy(
-			rs.proc.GetService(), rs.fs, blks[0].MetaLocation(), policy&fileservice.IndexFileObject)
+		var err error
+		if skip, needMeta := SparseDataPrefetch(ctx, blks[0]); needMeta {
+			err = ioutil.PrefetchMeta(rs.proc.GetService(), rs.fs, blks[0].MetaLocation())
+		} else if !skip {
+			err = ioutil.PrefetchWithPolicy(
+				rs.proc.GetService(), rs.fs, blks[0].MetaLocation(), policy&fileservice.IndexFileObject)
+		}
 		if err != nil {
 			logutil.Errorf("pefetch block data: %s", err.Error())
 		}
@@ -325,23 +351,16 @@ func (rs *RemoteDataSource) SetFilterZM(zm objectio.ZoneMap) {
 }
 
 func (rs *RemoteDataSource) orderBlocks(ctx context.Context, cols []string, colTypes []types.Type, seqNums []uint16) error {
-	// A literal dotted column can alias another column's qualified name.
-	// Without an unambiguous mapping, never use either column's zonemap.
-	if slices.ContainsFunc(cols, func(name string) bool { return strings.Contains(name, ".") }) {
-		rs.orderBy = nil
-		rs.filterZM = nil
-		return nil
-	}
 	orderExpr := rs.orderBy[0].Expr
-	name := strings.ToLower(orderExpr.GetCol().Name)
 	// ColPos is relative to the compiled projection, not the storage schema.
 	// Match the schema's lower-case normalization, not broader Unicode folding.
-	col := slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
-	if col < 0 {
-		name = name[strings.LastIndex(name, ".")+1:]
-		col = slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
-	}
-	if col < 0 || col >= len(seqNums) || col >= len(colTypes) || int32(colTypes[col].Oid) != orderExpr.Typ.Id {
+	pos, ok := sqlutil.ResolveColumnName(orderExpr.GetCol().Name, func(name string) (int32, bool) {
+		pos := slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
+		return int32(pos), pos >= 0
+	})
+	col := int(pos)
+	// Without an unambiguous column, never use a zone map.
+	if !ok || col >= len(seqNums) || col >= len(colTypes) || int32(colTypes[col].Oid) != orderExpr.Typ.Id {
 		rs.orderBy = nil
 		rs.filterZM = nil
 		return nil

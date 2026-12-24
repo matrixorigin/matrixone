@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/cespare/xxhash/v2"
@@ -508,6 +509,31 @@ func (plan *distinctFixedPreflightPlan) addN(chunk int, n uint64) error {
 	return nil
 }
 
+// A fixed index doubles its uint64 slot array at 70% occupancy. Its last
+// representable array can fill before the operator reaches its byte budget.
+// Reject the uncommitted work unit as capacity pressure only when draining
+// the resident COUNT(DISTINCT) keys can make the same unit fit on retry.
+func (ae *aggExec) preflightFixedIndex(index *distinctFixedIndex, extra uint64) error {
+	if extra != 0 && ae.aggId == AggIdOfCountColumn && ae.allocation != nil {
+		limit := distinctFixedKeyLimit(mpool.MaxAllocationSize())
+		if extra > limit {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		if uint64(index.count) > limit-extra {
+			return mpool.ErrAllocationAccountCapacity
+		}
+	}
+	return index.ensureCapacityFor(ae.mp, ae.allocation, extra)
+}
+
+func distinctFixedKeyLimit(maxBytes int64) uint64 {
+	if maxBytes < distinctFixedIndexInitialSlots*8 {
+		return 0
+	}
+	slots := uint64(1) << (bits.Len64(uint64(maxBytes)/8) - 1)
+	return (slots*distinctFixedIndexLoadNumerator - 1) / distinctFixedIndexLoadDenominator
+}
+
 func (plan *distinctFixedPreflightPlan) apply(ae *aggExec) error {
 	if plan == nil || plan.count == 0 {
 		return nil
@@ -520,8 +546,7 @@ func (plan *distinctFixedPreflightPlan) apply(ae *aggExec) error {
 		if state == nil || !state.distinctFixedDeferred {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		if err := state.distinctIndex.ensureCapacityFor(
-			ae.mp, ae.allocation, plan.counts[i]); err != nil {
+		if err := ae.preflightFixedIndex(&state.distinctIndex, plan.counts[i]); err != nil {
 			return err
 		}
 	}
@@ -1044,7 +1069,7 @@ func (ae *aggExec) addDistinctArgumentCapacity(
 		}
 		// Production admission supplies a batch plan. Keep a safe fallback for
 		// any future single-row caller that does not carry one.
-		return state.distinctIndex.ensureCapacityFor(ae.mp, ae.allocation, 1)
+		return ae.preflightFixedIndex(&state.distinctIndex, 1)
 	}
 	if state.distinctFixedIndexContains(key) {
 		return nil
@@ -1129,6 +1154,19 @@ func (ae *aggExec) preflightDistinctBatchFillArgs(
 	groups []uint64,
 	vectors []*vector.Vector,
 ) error {
+	// The scalar output cardinality says nothing about the number of input
+	// probes. Use the existing exact index for vectorized scalar counts too,
+	// but only before publishing a key and under the normal merge budget.
+	if ae.chunkSize == 1 && ae.aggId == AggIdOfCountColumn &&
+		len(ae.state) == 1 && !ae.state[0].distinctFixedDeferred &&
+		len(groups) == hashmap.UnitLimit && len(ae.state[0].argCnt) == 1 &&
+		ae.state[0].argCnt[0] == 0 && ae.allocation != nil && ae.allocation.account != nil &&
+		ae.allocation.account.Snapshot().Limit >= distinctFixedIndexMinAccountLimit {
+		if width := distinctFixedKeyWidth(&ae.aggInfo); width != 0 {
+			ae.state[0].distinctKeyWidth = width
+			ae.state[0].distinctFixedDeferred = true
+		}
+	}
 	err := ae.preflightDistinctBatchFillArgsOnce(offset, groups, vectors)
 	if errors.Is(err, mpool.ErrAllocationAccountCapacity) &&
 		ae.disableEmptyDistinctFixedStates() {
@@ -1682,8 +1720,7 @@ func (ae *aggExec) preflightFixedDistinctBatchMergeArgs(
 			if state == nil {
 				return mpool.ErrAllocationAccountInvariant
 			}
-			return state.distinctIndex.ensureCapacityFor(
-				ae.mp, ae.allocation, targetCounts[i])
+			return ae.preflightFixedIndex(&state.distinctIndex, targetCounts[i])
 		}
 		if targetCount >= len(targetChunks) {
 			return mpool.ErrAllocationAccountInvalid
@@ -1695,8 +1732,7 @@ func (ae *aggExec) preflightFixedDistinctBatchMergeArgs(
 		if state == nil {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		return state.distinctIndex.ensureCapacityFor(
-			ae.mp, ae.allocation, extra)
+		return ae.preflightFixedIndex(&state.distinctIndex, extra)
 	}
 	for i, group := range groups {
 		if group == GroupNotMatched {

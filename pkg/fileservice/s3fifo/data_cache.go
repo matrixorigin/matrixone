@@ -17,6 +17,7 @@ package s3fifo
 import (
 	"context"
 	"hash/maphash"
+	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
@@ -48,8 +49,17 @@ var _ fscache.DataCacheWithPinAdmission = (*DataCache)(nil)
 
 var keySeed = maphash.MakeSeed()
 
+// hashKey mixes the hashes of the key's two strings with its numbers. It is
+// what maphash.Comparable gave before, several times cheaper: every lookup
+// of a cached column hashes its key here.
 func hashKey(key fscache.CacheKey) uint64 {
-	return maphash.Comparable(keySeed, key)
+	h := bits.RotateLeft64(maphash.String(keySeed, key.Path), 23)
+	if key.Representation != "" {
+		h ^= maphash.String(keySeed, key.Representation)
+	}
+	h ^= uint64(key.Offset)*0x9E3779B97F4A7C15 + uint64(key.Sz)*0xC2B2AE3D27D4EB4F
+	h ^= h >> 32
+	return h * 0xD6E8FEB86659FD93
 }
 
 // NewDataCache returns a DataCache configured by opts.
@@ -154,6 +164,11 @@ func (d *DataCache) Evict(ctx context.Context, done chan int64) {
 
 func (d *DataCache) EvictToTargetWithWait(ctx context.Context, target int64) int64 {
 	return d.c.EvictTo(ctx, min(target, d.c.Capacity()))
+}
+
+// EvictAndReserve evicts cached data and charges bytes for a caller's allocation.
+func (d *DataCache) EvictAndReserve(ctx context.Context, n int64) bool {
+	return d.c.EvictAndReserve(ctx, n)
 }
 
 // EvictForPressure admits new batches only while the pressure walk is live.

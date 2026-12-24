@@ -211,7 +211,8 @@ type JoinMap struct {
 	runtimeFilter_In bool
 	valid            bool
 	hasNullKey       bool
-	rowCnt           int64 // for debug purpose
+	nullKeyRows      *bitmap.Bitmap // owned: the build rows with a NULL key (RecordNullKeyRows)
+	rowCnt           int64          // for debug purpose
 	refCnt           refs.Count
 	mpool            *mpool.MPool
 	// batchesMP is the pool the retained batches were created with; nil means
@@ -237,6 +238,11 @@ type JoinMap struct {
 	payloadCheckLimit   int64
 	payloadColumnChecks []uint8
 
+	// columnSources[c] is column c of batches prepared for gathers, once for
+	// all consumers; see ColumnSources.
+	columnSourcesOnce sync.Once
+	columnSources     []columnSources
+
 	// A resident JoinMap may be broadcast to multiple consumers, but a spill
 	// payload is move-only. Keep the complete payload behind one lock so files
 	// and the producer budget generation cannot be claimed by different
@@ -256,11 +262,63 @@ var (
 	ErrSpillBuildShared       = moerr.NewInternalErrorNoCtx("spill build payload requires exactly one consumer")
 )
 
+// SpillKeyFilter is a local, move-only summary of every key written by a
+// spilling build. It shares the spill hash, not the partition bits. A match
+// only allows a row through to the regular exact join.
+type SpillKeyFilter struct {
+	mp    *mpool.MPool
+	words []uint64
+}
+
+// NewSpillKeyFilter takes at most 1/16 of the spilling lane's last grant.
+// Optional memory never borrows recovery capacity.
+func NewSpillKeyFilter(mp *mpool.MPool, account *mpool.AllocationAccount, site mpool.AllocationSite, limit uint64) *SpillKeyFilter {
+	n := 2 << 20
+	for uint64(n) > limit/16 {
+		n /= 2
+	}
+	if n < 4096 {
+		return nil
+	}
+	words, err := mpool.MakeSliceAccounted[uint64](n/8, mp, account, mpool.AllocationOwnerHashBuild, site)
+	if err != nil {
+		return nil
+	}
+	clear(words)
+	return &SpillKeyFilter{mp: mp, words: words}
+}
+
+func (f *SpillKeyFilter) Free() {
+	if f != nil && f.words != nil {
+		mpool.FreeSlice(f.mp, f.words)
+		f.words = nil
+	}
+}
+
+// Both bits share a word, so a probe incurs one random load. Neither bit
+// nor the word address uses the low bits used for the spill buckets.
+func spillKeyMask(h uint64) uint64 {
+	return uint64(1)<<(h>>58) | uint64(1)<<((h>>52)&63)
+}
+
+func (f *SpillKeyFilter) Add(hashes []uint64) {
+	mask := uint64(len(f.words) - 1)
+	for _, h := range hashes {
+		f.words[(h>>16)&mask] |= spillKeyMask(h)
+	}
+}
+
+func (f *SpillKeyFilter) MayContain(h uint64) bool {
+	bits := spillKeyMask(h)
+	return f.words[(h>>16)&uint64(len(f.words)-1)]&bits == bits
+}
+
 // SpillBuildPayload is the complete move-only build-side spill dependency.
 // BudgetRef is deliberately opaque because message cannot import process; the
 // receiving join type-checks this borrowed generation reference before
 // transferring the files to SpillEngine.
 type SpillBuildPayload struct {
+	KeyFilter *SpillKeyFilter
 	Files     []*SpillFile
 	BudgetRef any
 }
@@ -272,6 +330,8 @@ func (p *SpillBuildPayload) Close() error {
 	if p == nil {
 		return nil
 	}
+	p.KeyFilter.Free()
+	p.KeyFilter = nil
 	var firstErr error
 	for i, file := range p.Files {
 		if file != nil {
@@ -522,6 +582,43 @@ func (jm *JoinMap) BuildPayloadExceeds(column int, limit int64) bool {
 	return jm.payloadColumnChecks[column] == exceeds
 }
 
+type columnSources struct {
+	once    sync.Once
+	sources *vector.RowSources
+}
+
+// ColumnSources returns one column of the retained batches prepared for
+// gathers, or nil when a gather from it needs the general path (see
+// vector.RowSources.Add). The first consumer that asks prepares the column and
+// the others share it: it takes a few words per batch, and the batches do not
+// change once the map is published. A caller must hold its JoinMap reference
+// while it uses the result.
+func (jm *JoinMap) ColumnSources(column int) *vector.RowSources {
+	if jm == nil || column < 0 {
+		return nil
+	}
+	jm.columnSourcesOnce.Do(func() {
+		if len(jm.batches) != 0 {
+			jm.columnSources = make([]columnSources, len(jm.batches[0].Vecs))
+		}
+	})
+	if column >= len(jm.columnSources) {
+		return nil
+	}
+	c := &jm.columnSources[column]
+	c.once.Do(func() {
+		vecs := make([]*vector.Vector, len(jm.batches))
+		for i, bat := range jm.batches {
+			if column >= len(bat.Vecs) {
+				return
+			}
+			vecs[i] = bat.Vecs[column]
+		}
+		c.sources, _ = vector.NewRowSources(vecs)
+	})
+	return c.sources
+}
+
 // SetBatchRowEnds transfers the allocation-accounted directory to the map
 // before broadcast. It is immutable after publication.
 func (jm *JoinMap) SetBatchRowEnds(ends []int64) {
@@ -584,6 +681,22 @@ func (jm *JoinMap) SetHasNullKey(hasNull bool) {
 
 func (jm *JoinMap) HasNullKey() bool {
 	return jm != nil && jm.hasNullKey
+}
+
+// SetNullKeyRows hands over the bitmap of the build rows whose key is NULL,
+// for a null-aware RIGHT ANTI join; FreeMemory frees it.
+func (jm *JoinMap) SetNullKeyRows(rows *bitmap.Bitmap) {
+	if jm != nil {
+		jm.nullKeyRows = rows
+	}
+}
+
+// NullKeyRows returns the build rows whose key is NULL, or nil.
+func (jm *JoinMap) NullKeyRows() *bitmap.Bitmap {
+	if jm == nil {
+		return nil
+	}
+	return jm.nullKeyRows
 }
 
 func (jm *JoinMap) GetGroupCount() uint64 {
@@ -718,6 +831,8 @@ func (jm *JoinMap) FreeMemory() {
 	// The join map owns delRows, which the hash builder handed over.
 	jm.delRows.Free()
 	jm.delRows = nil
+	jm.nullKeyRows.Free()
+	jm.nullKeyRows = nil
 	if jm.ihm != nil {
 		jm.ihm.Free()
 		jm.ihm = nil
@@ -742,6 +857,7 @@ func (jm *JoinMap) FreeMemory() {
 		jm.ownedPool = nil
 	}
 	jm.payloadColumnChecks = nil
+	jm.columnSources = nil
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false

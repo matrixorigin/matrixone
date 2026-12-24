@@ -78,6 +78,9 @@ func AddColumn(
 		}
 	}
 
+	if newCol.Primary {
+		markPrimaryKeyNotNull(newCol)
+	}
 	return newCol.Primary, nil
 }
 
@@ -471,6 +474,74 @@ func checkVisibleColumnCnt(ctx context.Context, tblInfo *TableDef, addCount, dro
 	return moerr.NewErrCantRemoveAllFields(ctx)
 }
 
+// dropIndexColumnPart removes the key and its associated direction and
+// prefix metadata. The implicit primary-key alias has no direction.
+func dropIndexColumnPart(index *IndexDef, colName string) error {
+	isDropped := func(part string) bool {
+		return catalog.ResolveAlias(part) == colName
+	}
+	if !slices.ContainsFunc(index.Parts, isDropped) {
+		return nil
+	}
+
+	if index.IndexAlgoParams != "" && catalog.IsRegularIndexAlgo(index.IndexAlgo) {
+		params, err := catalog.IndexParamsStringToMap(index.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+		if order, ok := params[catalog.IndexAlgoParamKeyPartOrder]; ok {
+			surviving := make([]byte, 0, len(order))
+			ordinal := 0
+			for _, part := range index.Parts {
+				if catalog.IsAlias(part) {
+					continue
+				}
+				if !isDropped(part) {
+					direction := byte('A')
+					if ordinal < len(order) {
+						direction = order[ordinal]
+					}
+					surviving = append(surviving, direction)
+				}
+				ordinal++
+			}
+			if len(surviving) == 0 {
+				delete(params, catalog.IndexAlgoParamKeyPartOrder)
+			} else {
+				params[catalog.IndexAlgoParamKeyPartOrder] = string(surviving)
+			}
+		}
+		if params[catalog.IndexAlgoParamPrefixLengths] != "" || params[catalog.IndexAlgoParamPrefixLengthsV2] != "" {
+			prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+			if err != nil {
+				return err
+			}
+			for name := range prefixes {
+				if strings.EqualFold(name, colName) {
+					delete(prefixes, name)
+				}
+			}
+			if err := catalog.SetIndexPrefixLengthsInParamMap(params, prefixes); err != nil {
+				return err
+			}
+		}
+		sessionVars, err := catalog.IndexParamsSessionVars(index.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+		if len(params) == 0 && len(sessionVars) == 0 {
+			index.IndexAlgoParams = ""
+		} else {
+			index.IndexAlgoParams, err = catalog.IndexParamsMapToJsonStringWithSessionVars(params, sessionVars)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	index.Parts = slices.DeleteFunc(index.Parts, isDropped)
+	return nil
+}
+
 func handleDropColumnWithIndex(ctx context.Context, colName string, tbInfo *TableDef) error {
 	if err := validateFunctionalTable(ctx, tbInfo); err != nil {
 		return err
@@ -488,9 +559,9 @@ func handleDropColumnWithIndex(ctx context.Context, colName string, tbInfo *Tabl
 				functionalOwners[part] = col
 			}
 		}
-		indexInfo.Parts = slices.DeleteFunc(indexInfo.Parts, func(t string) bool {
-			return catalog.ResolveAlias(t) == colName
-		})
+		if err := dropIndexColumnPart(indexInfo, colName); err != nil {
+			return err
+		}
 		for ordinal, part := range indexInfo.Parts {
 			if col := functionalOwners[part]; col != nil {
 				name := functionalColumnName(indexInfo.IndexName, ordinal)
@@ -742,11 +813,34 @@ func remapGeneratedColExprsAfterDrop(tableDef *TableDef, dropPos int32) {
 // by any generated column expression. If so, the operation is rejected.
 func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef, colName string) error {
 	for _, col := range tableDef.Cols {
-		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
-			if exprReferencesColumn(col.GeneratedCol.Expr, colName, tableDef.Cols) {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if (col.GeneratedCol.Expr != nil && exprReferencesColumn(col.GeneratedCol.Expr, colName, tableDef.Cols)) ||
+			generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, colName) {
+			// Functional indexes use hidden generated columns, but do not
+			// represent a generated-column dependency in MySQL.
+			if isFunctionalColumn(col) {
 				return moerr.NewInvalidInputf(ctx,
 					"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
 			}
+			return moerr.NewErrDependentByGeneratedColumn(ctx, colName, col.Name)
+		}
+	}
+	return nil
+}
+
+func checkColumnWithGeneratedDefaultDependency(ctx context.Context, tableDef *TableDef, colName string) error {
+	for _, col := range tableDef.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, colName) {
+			if isFunctionalColumn(col) {
+				return moerr.NewInvalidInputf(ctx,
+					"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+			}
+			return moerr.NewErrDependentByGeneratedColumn(ctx, colName, col.Name)
 		}
 	}
 	return nil

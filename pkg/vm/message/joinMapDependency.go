@@ -369,7 +369,18 @@ type JoinMapResult struct {
 	kind     JoinMapResultKind
 	joinMap  *JoinMap
 	buildErr *JoinMapBuildError
+	// listHasRow: the build received batch.IsListHasRowMark,
+	// so the list of a null-aware ANTI join has a row in some bucket even if this
+	// bucket's part is empty (joinMap nil).
+	listHasRow bool
 }
+
+func (r JoinMapResult) WithListHasRow(has bool) JoinMapResult {
+	r.listHasRow = has
+	return r
+}
+
+func (r JoinMapResult) ListHasRow() bool { return r.listHasRow }
 
 // NewJoinMapResult creates a successful terminal result.  A nil map means a
 // true empty build and remains distinct from a BuildError result.

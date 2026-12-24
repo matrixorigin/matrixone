@@ -1,0 +1,110 @@
+set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
+drop database if exists pgq_reach;
+create database pgq_reach;
+use pgq_reach;
+create table node (id bigint primary key, name varchar(16));
+create table link (id bigint primary key, src bigint, dst bigint);
+insert into node values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f'), (7, 'g');
+insert into link values (1, 1, 2), (2, 2, 3), (3, 3, 1), (4, 3, 4), (5, 4, 4), (6, 5, 6), (7, 5, 6);
+create property graph net
+vertex tables (node as node key (id) label node properties (id, name))
+edge tables (link as link key (id)
+source key (src) references node (id)
+destination key (dst) references node (id)
+label link no properties);
+with recursive reach (src, dst) as (
+select src, dst from graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g
+union
+select r.src, g.dst from reach r
+join graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.dst
+) select src, dst from reach order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+1  ¦  3  𝄀
+1  ¦  4  𝄀
+2  ¦  1  𝄀
+2  ¦  2  𝄀
+2  ¦  3  𝄀
+2  ¦  4  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+3  ¦  4  𝄀
+4  ¦  4  𝄀
+5  ¦  6
+with recursive reach (id) as (
+select id from graph_table(net match (a is node where a.name = 'b')-[is link]->(b is node) columns (b.id as id)) g
+union
+select g.dst from reach r
+join graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.id
+) select n.name from reach r join node n on n.id = r.id order by n.name;
+➤ name[12,16,0]  𝄀
+a  𝄀
+b  𝄀
+c  𝄀
+d
+with recursive reach (id) as (
+select id from graph_table(net match (a is node where a.name = 'b')<-[is link]-(b is node) columns (b.id as id)) g
+union
+select g.dst from reach r
+join graph_table(net match (a is node)<-[is link]-(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.id
+) select n.name from reach r join node n on n.id = r.id order by n.name;
+➤ name[12,16,0]  𝄀
+a  𝄀
+b  𝄀
+c
+with recursive reach (src, dst) as (
+select id, id from graph_table(net match (a is node) columns (a.id as id)) g
+union
+select r.src, g.dst from reach r
+join graph_table(net match (a is node)-[is link]-(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.dst
+) select src as id, min(dst) as component from reach group by src order by id;
+➤ id[-5,64,0]  ¦  component[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1  𝄀
+5  ¦  5  𝄀
+6  ¦  5  𝄀
+7  ¦  7
+with recursive reach (src, dst, hops) as (
+select src, dst, 1 from graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g
+union
+select r.src, g.dst, r.hops + 1 from reach r
+join graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.dst
+where r.hops < 7
+) select src, dst, min(hops) as distance, max(hops) as longest_walk from reach group by src, dst order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  distance[-5,64,0]  ¦  longest_walk[-5,64,0]  𝄀
+1  ¦  1  ¦  3  ¦  6  𝄀
+1  ¦  2  ¦  1  ¦  7  𝄀
+1  ¦  3  ¦  2  ¦  5  𝄀
+1  ¦  4  ¦  3  ¦  7  𝄀
+2  ¦  1  ¦  2  ¦  5  𝄀
+2  ¦  2  ¦  3  ¦  6  𝄀
+2  ¦  3  ¦  1  ¦  7  𝄀
+2  ¦  4  ¦  2  ¦  7  𝄀
+3  ¦  1  ¦  1  ¦  7  𝄀
+3  ¦  2  ¦  2  ¦  5  𝄀
+3  ¦  3  ¦  3  ¦  6  𝄀
+3  ¦  4  ¦  1  ¦  7  𝄀
+4  ¦  4  ¦  1  ¦  7  𝄀
+5  ¦  6  ¦  1  ¦  1
+set session cte_max_recursion_depth = 5;
+with recursive reach (src, dst) as (
+select src, dst from graph_table(net match (a is node where a.name = 'd')-[is link]->(b is node) columns (a.id as src, b.id as dst)) g
+union all
+select r.src, g.dst from reach r
+join graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.dst
+) select count(*) from reach;
+recursive level out of range
+with recursive reach (src, dst) as (
+select src, dst from graph_table(net match (a is node where a.name = 'd')-[is link]->(b is node) columns (a.id as src, b.id as dst)) g
+union
+select r.src, g.dst from reach r
+join graph_table(net match (a is node)-[is link]->(b is node) columns (a.id as src, b.id as dst)) g on g.src = r.dst
+) select count(*) from reach;
+➤ count(*)[-5,64,0]  𝄀
+1
+set session cte_max_recursion_depth = @old_cte_max_recursion_depth;
+drop database pgq_reach;

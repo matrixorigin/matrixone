@@ -433,7 +433,6 @@ github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestLockCapacityKeep
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestPKCheckReconnectRollsBackAndFreshTxnSucceeds	11000
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestProxyShutdownCancelsInFlightSQL	9400
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestSQLTaskAlterAfterTriggerOnRealStorage	13000
-github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestSQLTaskReadinessObservationClosesRows	1
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestSQLTaskRunBarrierAcrossDropAndRecreate	32000
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestSpeedupAbortAllTxn	9200
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestTopLargeLimitWithUnavailableSpillSQL	9600
@@ -569,7 +568,6 @@ github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLargeORPlanningSe
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLegacyPartitionColumnLimitCopy	26000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLikePrefixCaseInsensitiveKeepsFoldedPredicate	1200
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLikePrefixIndex	11000
-github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLoadAutoIncrementManualConflict	11000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLoadAutoIncrementObservedDemand	2000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLoadCSVBOMAbsoluteOffsets	12000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestLoadCSVStrictProbeFallback	9300
@@ -689,6 +687,7 @@ github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestIssue2956
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestIssue29699DropImmediatelyAfterAsyncIndexCreate	11000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestIvfflatPreSingleRoundAcrossCNs	8000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestJoinCoordinatorStage	4800
+github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestLoadAutoIncrementManualConflict	11000
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestRuntimeFilterMaterializedBuildMultiCN	1400
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestStarCountSealedBlocksAndCachePlacement	9600
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn	TestStringRangeScanTwoCN	11000

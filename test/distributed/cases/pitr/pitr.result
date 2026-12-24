@@ -44,15 +44,15 @@ pitr_id    pitr_name    create_account    create_time    modified_time    level 
 drop pitr if exists `select`;
 create pitr `select` for account range 10 'd';
 show pitr;
-PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
-select    2024-12-25 17:22:15    2024-12-25 17:22:15    account    acc01    *    *    10    d
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT    CREATOR_ACCOUNT
+select    2024-12-25 17:22:15    2024-12-25 17:22:15    account    acc01    *    *    10    d    acc01
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';
 pitr_id    pitr_name    create_account    create_time    modified_time    level    account_id    account_name    database_name    table_name    obj_id    pitr_length    pitr_unit
 0193fd1f-bce9-705d-bca9-7a795f93de07    select    30010    2024-12-25 09:22:15    2024-12-25 09:22:15    account    30010    acc01            30010    10    d
 alter pitr `select` range 5 'd';
 show pitr;
-PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
-select    2024-12-25 17:22:15    2024-12-25 17:22:15    account    acc01    *    *    5    d
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT    CREATOR_ACCOUNT
+select    2024-12-25 17:22:15    2024-12-25 17:22:15    account    acc01    *    *    5    d    acc01
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';
 pitr_id    pitr_name    create_account    create_time    modified_time    level    account_id    account_name    database_name    table_name    obj_id    pitr_length    pitr_unit
 0193fd1f-bce9-705d-bca9-7a795f93de07    select    30010    2024-12-25 09:22:15    2024-12-25 09:22:15    account    30010    acc01            30010    5    d
@@ -254,8 +254,9 @@ create pitr p11 for account range 1 'd';
 drop pitr if exists p12;
 create pitr p12 for account range 1 'd';
 show pitr;
-PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
-p11    2024-12-25 17:22:16    2024-12-25 17:22:16    account    acc01    *    *    1    d
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT    CREATOR_ACCOUNT
+p11    2024-12-25 17:22:16    2024-12-25 17:22:16    account    acc01    *    *    1    d    acc01
+pitr01    2024-12-25 17:22:16    2024-12-25 17:22:16    account    acc01    *    *    11    mo    sys
 alter pitr p12 range 10 'mo';
 internal error: pitr p12 does not exist
 drop pitr p11;
@@ -268,7 +269,7 @@ drop user user01;
 drop pitr if exists p20;
 create pitr for account sys range 1 'y';
 SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 15 near " for account sys range 1 'y';";
-drop account acc01;
 drop pitr pitr01;
+drop account acc01;
 show pitr;
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT

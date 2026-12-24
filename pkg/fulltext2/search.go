@@ -136,6 +136,7 @@ type loadedPhraseCursor struct {
 	block     termDirectoryBlock
 	dirIndex  int
 	docLimit  int64
+	maxDocLen int
 }
 
 // validatedPhraseDirectory checks every encoded entry before either counting
@@ -194,7 +195,11 @@ func (s *Segment) newPhraseCursorIn(term string, dst *loadedPhraseCursor) *phras
 		if loaded == nil {
 			loaded = new(loadedPhraseCursor)
 		}
-		*loaded = loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N}
+		maxDocLen := s.maxDocLen
+		if maxDocLen == 0 && len(s.docLen) != 0 {
+			maxDocLen = s.maxDocLenOrScan()
+		}
+		*loaded = loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N, maxDocLen: int(maxDocLen)}
 		c = &loaded.cursor
 		c.loaded, c.df = loaded, directory.df
 	}
@@ -285,15 +290,30 @@ func (c *phraseCursor) positionsInto(buf **phrasePositionBuf) []int32 {
 		c.nextPosSlot, c.posData = 0, c.posBlock
 	}
 	for c.nextPosSlot < slot {
-		c.posData = skipDocPositions(c.posData)
+		if singleByteDocPosition(c.posData) {
+			c.posData = c.posData[2:]
+		} else {
+			c.posData = skipDocPositions(c.posData)
+		}
 		c.nextPosSlot++
 	}
 	if *buf == nil {
 		*buf = phrasePositionPool.Get().(*phrasePositionBuf)
 	}
-	(*buf).pos, c.posData = decodeDocPositions(c.posData, (*buf).pos)
+	maxTokens := math.MaxInt
+	if c.loaded != nil {
+		maxTokens = c.loaded.maxDocLen
+	}
+	scratch := *buf
+	if cap(scratch.pos) != 0 && maxTokens > 0 && singleByteDocPosition(c.posData) {
+		scratch.pos = scratch.pos[:1]
+		scratch.pos[0] = int32(c.posData[1])
+		c.posData = c.posData[2:]
+	} else {
+		scratch.pos, c.posData = decodeDocPositionsBounded(c.posData, scratch.pos, maxTokens)
+	}
 	c.nextPosSlot = slot + 1
-	return (*buf).pos
+	return scratch.pos
 }
 
 // skipTo advances to the first document at or after target. Only a block
@@ -338,6 +358,10 @@ func exactPhraseSlots(slots []phraseSlot) bool {
 		}
 	}
 	return len(slots) > 0
+}
+
+func isLonePrefixPhrase(slots []phraseSlot) bool {
+	return len(slots) == 1 && slots[0].star
 }
 
 // phraseDocCursor walks one exact or prefix slot in ascending document order.
@@ -416,7 +440,7 @@ func (s *Segment) visitPhraseUntil(slots []phraseSlot, stop func() bool, visit f
 	uncertainAnchor := false
 	for i, sl := range slots {
 		if sl.star {
-			c := s.newPrefixSlotCursor(sl.term)
+			c := s.newPrefixSlotCursorUntil(sl.term, stop)
 			if c.wide {
 				wide := s.newWidePrefixCursor(sl.term, c.terms)
 				if wide.df == 0 {
@@ -502,7 +526,7 @@ nextDoc:
 			// positions can make TF depend on the legacy (true-DF) anchor.
 			if uncertainAnchor && hasDuplicatePhrasePositions(rc.positions(), probes) {
 				uncertainAnchor = false
-				positionAnchor = s.phrasePositionAnchor(cursors)
+				positionAnchor = s.phrasePositionAnchor(cursors, stop)
 				if positionAnchor != 0 {
 					tf = countAlignedPhrase(cursors, positionAnchor, probes)
 				}
@@ -549,14 +573,17 @@ func hasDuplicatePositions(positions []int32) bool {
 // phrasePositionAnchor recovers the materializing evaluator's anchor for the
 // unusual case of duplicate positions and uncertain prefix union cardinality.
 // The document intersection still runs in estimated-DF order.
-func (s *Segment) phrasePositionAnchor(cursors []phraseCursorSlot) int {
+func (s *Segment) phrasePositionAnchor(cursors []phraseCursorSlot, stop func() bool) int {
 	best, bestDF := 0, math.MaxInt
 	for i, c := range cursors {
 		df := c.df
 		if _, narrow := c.phraseDocCursor.(*prefixSlotCursor); narrow {
-			prefix := s.newPrefixSlotCursor(c.slot.term)
+			prefix := s.newPrefixSlotCursorUntil(c.slot.term, stop)
 			df = 0
 			for prefix.currentDoc() != math.MaxInt64 {
+				if stop != nil && stop() {
+					return 0
+				}
 				df++
 				prefix.advance()
 			}
@@ -774,11 +801,15 @@ func (t *phraseTopK) results(segments []*Segment, n int64, score func(idf2, fact
 		return nil
 	}
 	idf2 := idfSquared(n, t.df)
+	return t.resultsForFactors(segments, func(factor float64) float32 { return score(idf2, factor) })
+}
+
+func (t *phraseTopK) resultsForFactors(segments []*Segment, score func(float64) float32) []Result {
 	results := make([]Result, len(t.hits))
 	for i := len(results) - 1; i >= 0; i-- {
 		hit := popPhrase(&t.hits)
 		seg := segments[hit.si]
-		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(idf2, hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
+		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
 	}
 	return results
 }

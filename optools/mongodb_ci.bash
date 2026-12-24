@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${1:-e2e-local}"
-REPORT_DIR="${MO_MONGODB_REPORT_DIR:-${ROOT_DIR}/test/mongodb/reports/ci_$(date -u +%Y%m%dT%H%M%SZ)}"
+REPORT_DIR="${MO_MONGODB_REPORT_DIR:-}"
 TMP_DIR=""
 MO_PID=""
 PORT_LEASE_PID=""
@@ -302,7 +302,14 @@ generate_mo_config() {
 
 run_e2e() {
   require docker; require go; require python3; require openssl
-  mkdir -p "$REPORT_DIR"
+  if [[ -n "$REPORT_DIR" ]]; then
+    mkdir -p "$REPORT_DIR"
+  else
+    # Runs launched in the same second must not overwrite each other's logs.
+    local report_root="$ROOT_DIR/test/mongodb/reports"
+    mkdir -p "$report_root"
+    REPORT_DIR="$(mktemp -d "$report_root/ci_$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
+  fi
   # Keep test-owned build and service artifacts out of the worktree.
   local tmp_root
   tmp_root="$(e2e_tmp_root)"
@@ -351,9 +358,9 @@ run_e2e() {
   export MO_MONGODB_E2E_CREDENTIAL="{\"Username\":\"mo_reader\",\"Password\":\"$MONGODB_READER_PASSWORD\"}"
 	export MO_MONGODB_E2E_CREDENTIAL_NEXT="{\"Username\":\"mo_reader_next\",\"Password\":\"$MONGODB_READER_NEXT_PASSWORD\"}"
 	if [[ "$(uname -s)" == Darwin ]]; then
-		export DYLD_LIBRARY_PATH="$ROOT_DIR/cgo:$ROOT_DIR/thirdparties/install/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+		export DYLD_LIBRARY_PATH="$ROOT_DIR/cgo/xcall:$ROOT_DIR/cgo:$ROOT_DIR/thirdparties/install/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 	else
-		export LD_LIBRARY_PATH="$ROOT_DIR/cgo:$ROOT_DIR/thirdparties/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+		export LD_LIBRARY_PATH="$ROOT_DIR/cgo/xcall:$ROOT_DIR/cgo:$ROOT_DIR/thirdparties/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 	fi
   "$MO_SERVICE_BIN" -launch "$TMP_DIR/mo-config/launch.toml" >"$TMP_DIR/mo-service.log" 2>&1 &
   MO_PID=$!

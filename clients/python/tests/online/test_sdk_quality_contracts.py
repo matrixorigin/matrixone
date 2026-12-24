@@ -595,3 +595,241 @@ async def test_decimal_binding_preserves_exact_mutation_scope(client, async_clie
         assert (await resolve(c.execute('SELECT 42'))).scalar() == 42
     finally:
         client.execute('DROP TABLE ' + table)
+
+
+def test_mutation_offset_preserves_exact_rows(client, tables):
+    from matrixone.orm import Query
+
+    model, _ = tables
+
+    def rows():
+        return client.execute(f'SELECT id,label FROM {model.__tablename__} ORDER BY id').rows
+
+    with pytest.raises(ValueError, match='offset'):
+        Query(model, client).order_by('id').limit(1).offset(1).update(label='wrong').execute()
+    with pytest.raises(ValueError, match='offset'):
+        Query(model, client).order_by('id').limit(1).offset(1).delete()
+    assert rows() == [(1, 'red'), (2, 'blue'), (3, None)]
+    Query(model, client).order_by('id').limit(1).offset(0).update(label='first').execute()
+    assert rows() == [(1, 'first'), (2, 'blue'), (3, None)]
+    Query(model, client).order_by('id DESC').limit(1).offset(0).delete()
+    assert rows() == [(1, 'first'), (2, 'blue')]
+
+
+@pytest.mark.asyncio
+async def test_projection_identity_with_colliding_names(client, async_client):
+    from matrixone.orm import Query
+
+    table = 'project_' + uuid.uuid4().hex
+
+    class Offset(sa.TypeDecorator):
+        impl = sa.Integer
+        cache_ok = True
+
+        def process_result_value(self, value, dialect):
+            return value + 100
+
+    class Left(declarative_base()):
+        __tablename__ = table
+        key = sa.Column('id', sa.Integer, primary_key=True)
+        value = sa.Column('n', Offset)
+
+    class Right(declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column('n', sa.Integer)
+        n = sa.orm.column_property(value * 2)
+
+    client.execute(f'CREATE TABLE {table} (id INT PRIMARY KEY, n INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1, 4)')
+        legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
+        assert (legacy.key, legacy.value) == (1, 4)
+        typed = Query(Right, client).select(Right.id, Right.value, Right.n).one()
+        assert (typed.id, typed.value, typed.n) == (1, 4, 8)
+        database = client.execute('SELECT DATABASE()').rows[0][0]
+        for field in ('n', 'N', '(n)', f'(({table}.N))', f'((`{database}`.`{table}`.`n`))'):
+            direct = Query(Right, client).select('id', field).one()
+            assert (direct.id, direct.value, direct.n) == (1, 4, None)
+        for alias in ('n * 2 AS n', 'n * 2 n'):
+            computed = Query(Right, client).select('*', alias).one()
+            assert (computed.value, computed.n) == (4, 8)
+        with pytest.raises(ValueError, match='typo'):
+            Query(Right, client).select('id', 'n * 2 AS typo').one()
+        for owner in (client, async_client):
+            row = owner.query(Right).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert (row.id, row.value, row.n) == (1, 4, 8)
+            score = sa.type_coerce(Left.key + 10, Offset).label('score')
+            row = owner.query(Left).select(f'/*!40101 id, */ {table} . *', score, 'id AS k, n AS num').first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert tuple(row) == (1, 1, 104, 111, 1, 4)
+            assert (row.k, row.num, row.score) == (1, 4, 111)
+            row = owner.query(Left).select(Left.key.label("user id")).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert getattr(row, "user id") == row.user_id == 1
+            row = owner.query(Left).select("id AS `a b`, n AS a_b", score).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert (getattr(row, "a b"), row.a_b, row.score) == (1, 4, 111)
+            for star in (
+                'SQL_NO_CACHE *', 'HIGH_PRIORITY SQL_SMALL_RESULT *', '/*! SQL_CALC_FOUND_ROWS */ *',
+                f'{database}.{table}.*', f'{table}.*', '*',
+            ):
+                row = owner.query(Left).select(star, score).first()
+                if inspect.isawaitable(row):
+                    row = await row
+                assert tuple(row) == (1, 104, 111)
+            for source in (f'{table} AS rhs', f'{database}.{table} rhs'):
+                joined = owner.query(Left).join(source, f'{table}.id = rhs.id')
+                row = joined.select(f'{database}.{table}.*', score).first()
+                if inspect.isawaitable(row):
+                    row = await row
+                assert tuple(row) == (1, 104, 111)
+            other = sa.orm.aliased(Right, name='rhs')
+            query = owner.query(Left).join(other, Left.key == other.id)
+            row = query.select('rhs.*', Left.value.label('processed')).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert (row.id, row.n, row.processed) == (1, 4, 104)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_legacy_projection_verifies_column_origin_on_actual_connection(client):
+    from matrixone.orm import Query
+
+    table = 'quoted_' + uuid.uuid4().hex
+
+    class Item(declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+
+    client.execute(f'CREATE TABLE {table} (id INT PRIMARY KEY)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1)')
+        with client.session() as session:
+            previous = session.execute('SELECT @@sql_mode').scalar()
+            try:
+                for mode in ('', 'ANSI_QUOTES'):
+                    session.execute('SET sql_mode=?', (mode,))
+                    actual = session.execute(f'SELECT "ID" FROM {table}').scalar()
+                    query = Query(Item, session).select('*', '("ID")')
+                    if actual == 1:
+                        assert query.one().id == 1
+                    else:
+                        assert actual == 'ID'
+                        with pytest.raises(ValueError, match='unverified'):
+                            query.one()
+                    with pytest.raises(ValueError, match='unverified'):
+                        Query(Item, session).select('*', "'id'").one()
+                    assert Query(Item, session).select('*', '`ID`').one().id == 1
+            finally:
+                session.execute('SET sql_mode=?', (previous,))
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_legacy_projection_uses_root_identity_and_explicit_labels(client):
+    from matrixone.orm import Query
+
+    table = 'origin_' + uuid.uuid4().hex
+
+    class Root(declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+        n = sa.Column(sa.Integer)
+
+    def joined(owner):
+        return Query(Root, owner).join(f'{table} rhs', f'{table}.id + 1 = rhs.id')
+
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, n INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1,4),(2,7)')
+        with client.session() as session:
+            for owner in (client, session):
+                for field in (Root.id, 'id', '`id`'):
+                    grouped = Query(Root, owner).select(field, sa.func.count(Root.n).label('n')).group_by('id')
+                    assert sorted((row.id, row.n) for row in grouped.all()) == [(1, 1), (2, 1)]
+                assert joined(owner).count() == 1
+                # In case-sensitive sessions the server rejects the uppercase
+                # qualifier before the SDK can inspect any cursor metadata.
+                mode = int(owner.execute('SELECT @@lower_case_table_names').scalar())
+                qualifier = table.upper() if mode == 1 else table
+                for field in (f'{qualifier}.id', f'{qualifier}.*'):
+                    assert joined(owner).select(field).one().id == 1
+                assert joined(owner).select(Root.id).scalar() == 1
+                row = joined(owner).one()
+                assert (row.id, row.n) == (1, 4)
+                for field in ('*', 'rhs.*', f'{table}.*, rhs.ID', f'{table}.*, (rhs.n)'):
+                    with pytest.raises(ValueError, match='JOIN'):
+                        joined(owner).select(field).one()
+                # A derived table can report the root's table name in
+                # cursor metadata. Its SQL qualifier still identifies rhs.
+                derived = Query(Root, owner).join(f'(SELECT * FROM {table}) rhs', f'{table}.id + 1 = rhs.id')
+                with pytest.raises(ValueError, match='JOIN'):
+                    derived.select(f'{table}.*, rhs.ID').one()
+                with pytest.raises(ValueError, match='unverified'):
+                    joined(owner).select(Root.id, sa.literal('id')).one()
+                row = joined(owner).select(Root.id, 'rhs.id AS n').one()
+                assert (row.id, row.n) == (1, 2)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_legacy_requires_column_evidence_for_bare_names(client):
+    from matrixone.orm import Query
+
+    table = 'reserved_' + uuid.uuid4().hex
+
+    class Day(declarative_base()):
+        __tablename__ = table
+        key = sa.Column('current_date', sa.Integer, primary_key=True)
+        val = sa.Column('localtimestamp', sa.Integer)
+
+    client.execute(f'CREATE TABLE {table} (`current_date` INT PRIMARY KEY, `localtimestamp` INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1,10),(2,20)')
+        with client.session() as session:
+            for owner in (client, session):
+                for expr in ('current_date', 'CURRENT_DATE', '(localtimestamp)', '((/*group*/ current_date))'):
+                    with pytest.raises(ValueError, match='unverified'):
+                        Query(Day, owner).select('*', expr).all()
+                for fields in [('*',), ('`current_date`', '`localtimestamp`'), (Day.key, Day.val)]:
+                    rows = Query(Day, owner).select(*fields).order_by('`current_date`').all()
+                    assert [(row.key, row.val) for row in rows] == [(1, 10), (2, 20)]
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+async def test_session_timeout_releases_single_connection(server, client, tables):
+    import asyncio
+
+    model, _ = tables
+    table = model.__tablename__
+    single = AsyncClient(query_timeout=1, pool_size=1, max_overflow=0)
+    await single.connect(**server)
+    try:
+        with client.session() as holder:
+            holder.execute(f'UPDATE {table} SET label=? WHERE id=1', ('held',))
+
+            async def blocked_write():
+                async with single.session() as session:
+                    await session.execute(f'UPDATE {table} SET label=? WHERE id=1', ('blocked',))
+
+            # Distinguish the SDK deadline from the outer test guard.
+            started = asyncio.get_running_loop().time()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(blocked_write(), timeout=8)
+            assert 0.8 <= asyncio.get_running_loop().time() - started < 6
+        async with single.session() as session:
+            obj = await session.query(model).filter_by(id=1).first()
+            assert obj.label == 'held'
+            obj.label = 'persisted'
+        assert client.execute(f'SELECT label FROM {table} WHERE id=1').scalar() == 'persisted'
+    finally:
+        await single.disconnect()

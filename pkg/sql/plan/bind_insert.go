@@ -195,10 +195,11 @@ func (builder *QueryBuilder) canSkipDedup(tableDef *plan.TableDef) bool {
 func (builder *QueryBuilder) makeIndexPartExpr(
 	inputTag int32,
 	colPos int32,
-	colName string,
+	part string,
 	colType plan.Type,
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
+	colName := catalog.ResolveAlias(part)
 	expr := &plan.Expr{
 		Typ: colType,
 		Expr: &plan.Expr_Col{
@@ -210,7 +211,7 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 		},
 	}
 
-	length := prefixLengths[colName]
+	length := indexPartPrefixLength(part, prefixLengths)
 	if length <= 0 {
 		return expr, nil
 	}
@@ -235,11 +236,11 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 
 func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 	inputExpr *plan.Expr,
-	colName string,
+	part string,
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
-	length := prefixLengths[colName]
+	length := indexPartPrefixLength(part, prefixLengths)
 	if length <= 0 {
 		return expr, nil
 	}
@@ -262,6 +263,45 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 	return prefixExpr, nil
 }
 
+// makeDMLIndexPartExpr normalizes V1 regular secondary index inputs to the
+// declared column type before truncation. In particular, BINARY prefixes must
+// retain their shortened VARBINARY representation after substring.
+func (builder *QueryBuilder) makeDMLIndexPartExpr(
+	inputExpr *plan.Expr,
+	declaredType plan.Type,
+	part string,
+	prefixLengths map[string]int,
+	idxDef *plan.IndexDef,
+) (*plan.Expr, error) {
+	if idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique {
+		var err error
+		inputExpr, err = appendCastBeforeExpr(builder.GetContext(), inputExpr, declaredType)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return builder.makeIndexPartExprFromInputExpr(inputExpr, part, prefixLengths)
+}
+
+// makeDMLIndexPartColExpr uses the declared type for a scanned index part.
+func (builder *QueryBuilder) makeDMLIndexPartColExpr(
+	inputTag, colPos int32,
+	part string,
+	colType plan.Type,
+	prefixLengths map[string]int,
+	idxDef *plan.IndexDef,
+) (*plan.Expr, error) {
+	if idxDef.KeyFormat != collation.KeyFormatV1 || idxDef.Unique {
+		return builder.makeIndexPartExpr(inputTag, colPos, part, colType, prefixLengths)
+	}
+	colName := catalog.ResolveAlias(part)
+	inputExpr := &plan.Expr{
+		Typ:  colType,
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: inputTag, ColPos: colPos, Name: colName}},
+	}
+	return builder.makeDMLIndexPartExpr(inputExpr, colType, part, prefixLengths, idxDef)
+}
+
 func (builder *QueryBuilder) makeInsertIndexPartExpr(
 	selectNode *plan.Node,
 	selectTag int32,
@@ -275,7 +315,28 @@ func (builder *QueryBuilder) makeInsertIndexPartExpr(
 	if !ok {
 		return nil, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", partName)
 	}
-	return builder.makeIndexPartExpr(selectTag, colPos, partName, selectNode.ProjectList[colPos].Typ, prefixLengths)
+	return builder.makeIndexPartExpr(selectTag, colPos, part, selectNode.ProjectList[colPos].Typ, prefixLengths)
+}
+
+func (builder *QueryBuilder) makeInsertSecondaryIndexPartExpr(
+	selectNode *plan.Node,
+	selectTag int32,
+	tableDef *plan.TableDef,
+	colName2Idx map[string]int32,
+	part string,
+	prefixLengths map[string]int,
+	idxDef *plan.IndexDef,
+) (*plan.Expr, error) {
+	partName := catalog.ResolveAlias(part)
+	colPos, ok := colName2Idx[tableDef.Name+"."+partName]
+	if !ok {
+		return nil, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", partName)
+	}
+	inputExpr := &plan.Expr{
+		Typ:  selectNode.ProjectList[colPos].Typ,
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colPos, Name: partName}},
+	}
+	return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, part, prefixLengths, idxDef)
 }
 
 func getValidIndexes(tableDef *plan.TableDef) (indexes []*plan.IndexDef, hasIrregularIndex bool) {
@@ -1616,6 +1677,7 @@ func (builder *QueryBuilder) determineShuffleForDMLSteps() {
 	// side is a SINK_SCAN and no data filtering can be pushed into it.
 	for i := range builder.qry.Steps {
 		builder.generateRuntimeFilters(builder.qry.Steps[i])
+		builder.clearOuterFactUnderListFilter(builder.qry.Steps[i])
 	}
 }
 
@@ -1688,6 +1750,18 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	skipUniqueIdx []bool,
 	incomingProjectList []*plan.Expr, freshFKs []*plan.ForeignKeyDef,
 ) (int32, int32, int32, error) {
+	// Use the input shape, never a row-count estimate. A batch or an
+	// INSERT SELECT must keep its usual build-side and filter costing.
+	source := builder.qry.Nodes[lastNodeID]
+	for source.NodeType == plan.Node_PROJECT && len(source.Children) == 1 {
+		source = builder.qry.Nodes[source.Children[0]]
+	}
+	singleRow := builder.insertHasOnDuplicateUpdate && source.NodeType == plan.Node_VALUE_SCAN &&
+		source.GetRowsetData().GetRowCount() == 1
+	if singleRow && builder.singleRowOnDupProbes == nil {
+		builder.singleRowOnDupProbes = make(map[int32]bool)
+	}
+
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
 	pkColIdx := tableDef.Name2ColIndex[pkName]
@@ -1762,6 +1836,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{probeCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, inputPK)
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: probeTag, ColPos: pkColIdx}},
@@ -1853,6 +1930,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{joinCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, DeepCopyExpr(incomingValExpr))
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ:  priColTyp,
@@ -2339,6 +2419,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				return 0, nil, err
 			}
 			childExprs := make([]*plan.Expr, len(fk.Cols))
+			mixedEndpointLock := false
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
 				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
@@ -2360,13 +2441,15 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					return 0, nil, moerr.NewInternalErrorf(builder.GetContext(),
 						"foreign-key parent column %s not found", referencedNames[i])
 				}
-				if !foreignKeyTimeTypesCanMatch(declaredChildType, parentCol.Typ) {
+				if !foreignKeyTypesCanMatch(declaredChildType, parentCol.Typ, fk.ForeignTbl == tableDef.TblId) {
 					// No parent key can match. Keep row validation without
 					// casting or locking a key that cannot reference a parent.
 					continue lockFK
 				}
-				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
+				var useTableLock bool
+				childExprs[i], useTableLock, err = makeForeignKeyLockExpr(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
+				mixedEndpointLock = mixedEndpointLock || useTableLock
 				if err != nil {
 					return 0, nil, err
 				}
@@ -2383,7 +2466,12 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					pkeyNames = []string{parentTableDef.Pkey.PkeyColName}
 				}
 			}
-			if partsEqual(pkeyNames, referencedNames) {
+			if mixedEndpointLock {
+				lockTableDef = parentTableDef
+				lockObjRef = parentObjRef
+				lockExpr = childExprs[0]
+				lockTable = true
+			} else if partsEqual(pkeyNames, referencedNames) {
 				lockTableDef = parentTableDef
 				lockObjRef = parentObjRef
 				if len(childExprs) == 1 {
@@ -2522,7 +2610,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			parentPos := parentColId2Pos[fk.ForeignCols[k]]
 			parentTyp := parentTableDef.Cols[parentPos].Typ
-			canMatch = canMatch && foreignKeyTimeTypesCanMatch(childDef.Typ, parentTyp)
+			canMatch = canMatch && foreignKeyTypesCanMatch(childDef.Typ, parentTyp, fk.ForeignTbl == tableDef.TblId)
 
 			childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(childPos)}}}
 			// Under statement IGNORE a NULL in this column never reaches the write:
@@ -2554,7 +2642,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			if canMatch {
 				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				cond, err := bindForeignKeyEndpointEquality(builder.GetContext(), childExpr, parentExpr)
 				if err != nil {
 					return 0, nil, err
 				}
@@ -2736,7 +2824,7 @@ func (builder *QueryBuilder) bindODKUForeignKey(bindCtx *BindContext, child *pla
 		col := parent.Cols[idx]
 		projection.Cols = append(projection.Cols, col)
 		childPos := check.ColIdxList[i]
-		if !foreignKeyTimeTypesCanMatch(child.Cols[childPos].Typ, col.Typ) {
+		if !foreignKeyTypesCanMatch(child.Cols[childPos].Typ, col.Typ, fk.ForeignTbl == child.TblId) {
 			check.ParentScan.FilterList = []*plan.Expr{MakeFalseExpr()}
 		}
 		equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
@@ -3513,8 +3601,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if err != nil {
 					return 0, err
 				}
-				if radix := boundDecimalRadixAssignmentSource(updateExpr, colDef.Typ); radix != nil {
-					updateExpr = radix
+				updateExpr, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), updateExpr, updateExpr, colDef.Typ)
+				if err != nil {
+					return 0, err
 				}
 			}
 
@@ -4842,18 +4931,25 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return nil, err
 				}
 				if !indexTableStoresSerializedKey(idxDef) {
-					return builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryPartName(idxDef), prefixLengths)
+					partExpr, err := builder.makeInsertSecondaryIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryRawPart(idxDef), prefixLengths, idxDef)
+					if err != nil {
+						return nil, err
+					}
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
+						return bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{partExpr})
+					}
+					return partExpr, nil
 				}
 
 				args := make([]*plan.Expr, len(idxDef.Parts))
 				for k, part := range idxDef.Parts {
 					var err error
-					args[k], err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, part, prefixLengths)
+					args[k], err = builder.makeInsertSecondaryIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, part, prefixLengths, idxDef)
 					if err != nil {
 						return nil, err
 					}
 				}
-				return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
+				return bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 			}
 
 			projForAppendAllInputRows := func() error {
@@ -4901,13 +4997,21 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return 0, err
 				}
 				if !indexTableStoresSerializedKey(idxDef) {
-					colPos, ok := tableDef.Name2ColIndex[indexPrimaryPartName(idxDef)]
+					rawPart := indexPrimaryRawPart(idxDef)
+					partName := catalog.ResolveAlias(rawPart)
+					colPos, ok := tableDef.Name2ColIndex[partName]
 					if !ok {
-						return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", indexPrimaryPartName(idxDef))
+						return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", partName)
 					}
-					delIdxExpr, err = builder.makeIndexPartExpr(scanTag, colPos, indexPrimaryPartName(idxDef), tableDef.Cols[colPos].Typ, prefixLengths)
+					delIdxExpr, err = builder.makeDMLIndexPartColExpr(scanTag, colPos, rawPart, tableDef.Cols[colPos].Typ, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
+					}
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
+						delIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{delIdxExpr})
+						if err != nil {
+							return 0, err
+						}
 					}
 				} else {
 					delArgs := make([]*plan.Expr, len(idxDef.Parts))
@@ -4919,13 +5023,16 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 							return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", part)
 						}
 
-						delArgs[k], err = builder.makeIndexPartExpr(scanTag, colPos, catalog.ResolveAlias(part), tableDef.Cols[colPos].Typ, prefixLengths)
+						delArgs[k], err = builder.makeDMLIndexPartColExpr(scanTag, colPos, part, tableDef.Cols[colPos].Typ, prefixLengths, idxDef)
 						if err != nil {
 							return 0, err
 						}
 					}
 
-					delIdxExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", delArgs)
+					delIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, delArgs)
+					if err != nil {
+						return 0, err
+					}
 				}
 				delColName2Idx[idxTableName+"."+catalog.IndexTableIndexColName] = [2]int32{finalProjTag, int32(len(newProjList))}
 				newProjList = append(newProjList, delIdxExpr)
@@ -5769,7 +5876,6 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 	}
 
-	var astSelect *tree.Select
 	switch selectImpl := rowsForInsert.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -5805,58 +5911,16 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 		insertColumns = valueScanColumns
 
-	case *tree.SelectClause, *tree.UnionClause:
-		astSelect = astRows
-
+	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
+		subCtx.numericProjectionTypes, subCtx.assignmentTargets = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}
 		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
 			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
 		}
-		//ifInsertFromUniqueColMap = make(map[string]bool)
-
-	case *tree.ParenSelect:
-		// A parenthesized source that owns no WITH keeps the historical
-		// behavior of binding only the paren body: the base never passed
-		// the enclosing node's own clause set through this call, so the
-		// outer wrapper's LIMIT/ORDER BY stay as unapplied as they always
-		// were (the upstream separators insert every inner row for both
-		// outer LIMIT 0 and LIMIT 1). A source whose paren body actually
-		// carries WITH keeps the completed-source binding: its enclosing
-		// node holds the lexical scope and any wrapper clauses that the
-		// newly accepted parenthesized WITH body owns.
-		// The enclosing source node is the statement-level owner the grammar
-		// attaches WITH to; a root WITH preceding the parenthesized body
-		// must keep the complete statement. When no level owns WITH, the
-		// historical nested binding remains: exactly the paren body, with
-		// its own lexical owners intact and the bare enclosing wrapper -
-		// whose clause set the old call never applied - discarded.
-		if rowsForInsert.With != nil {
-			astSelect = rowsForInsert
-		} else if body := selectImpl.Select; body != nil {
-			// The immediate parenthesized child owns the WITH here or owns no
-			// WITH at all: either way the child is the whole DML source, and the
-			// bare enclosing wrapper's trailing pagination - the limit the old
-			// call never applied - is historically ignored, never a second page.
-			astSelect = body
-		} else {
-			astSelect = rowsForInsert
-		}
-
-		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
-		if err != nil {
-			return 0, nil, nil, -1, err
-		}
-		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
-			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
-		}
-		// ifInsertFromUniqueColMap = make(map[string]bool)
 
 	default:
 		return 0, nil, nil, -1, moerr.NewInvalidInput(builder.GetContext(), "insert has unknown select statement")
@@ -5893,14 +5957,7 @@ func (builder *QueryBuilder) insertDecimalRadixAssignment(nodeID int32, pos int,
 	if source.Typ.NotNullable {
 		return radix, nil
 	}
-	isNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*Expr{source})
-	if err != nil {
-		return nil, err
-	}
-	nullValue := makePlan2NullConstExprWithType()
-	nullValue.Typ = radix.Typ
-	nullValue.Typ.NotNullable = false
-	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*Expr{isNull, nullValue, radix})
+	return decimalRadixAssignmentWithNullCheck(builder.GetContext(), source, radix)
 }
 
 // castInsertSourceColumn casts one bound source column to its target column
@@ -6216,7 +6273,7 @@ func isNumericAssignmentTarget(typ Type) bool {
 // source expression. Functions and aggregates establish their own numeric
 // consumer contexts independently.
 func useNumericAssignmentContext(typ Type, ignore bool) bool {
-	return isNumericAssignmentTarget(typ) && !(ignore && useIgnoreConversionAssignmentCast(typ))
+	return !isEnumOrSetPlanType(&typ) && isNumericAssignmentTarget(typ) && !(ignore && useIgnoreConversionAssignmentCast(typ))
 }
 
 func isPreparedAssignmentParam(builder *QueryBuilder, expr tree.Expr) bool {
@@ -6227,17 +6284,17 @@ func isPreparedAssignmentParam(builder *QueryBuilder, expr tree.Expr) bool {
 	return ok
 }
 
-func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) []Type {
-	// Numeric targets seed numeric context; ENUM targets preserve same-domain
-	// bare columns. A zero Type keeps the default binding path.
-	targets := make([]Type, len(insertColumns))
+func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) ([]Type, []*Type) {
+	numeric := make([]Type, len(insertColumns))
+	targets := make([]*Type, len(insertColumns))
 	for i, column := range insertColumns {
-		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
-		if useNumericAssignmentContext(typ, ignore) || isEnumPlanType(&typ) {
-			targets[i] = typ
+		target := &tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
+		targets[i] = target
+		if useNumericAssignmentContext(*target, ignore) {
+			numeric[i] = *target
 		}
 	}
-	return targets
+	return numeric, targets
 }
 
 // insertIgnoreSuppliedColumnMayYieldNull reports whether the values feeding one
@@ -6397,6 +6454,12 @@ func (builder *QueryBuilder) coalesceGeneratedColIgnoreFillRefs(
 			return expr, nil
 		}
 		ref := DeepCopyExpr(expr)
+		// coalesce has no ENUM overload: it would return the index number,
+		// while the expression around the reference was bound to the ENUM
+		// type (#35858). Both values are stored values of this ENUM.
+		if isEnumPlanType(&col.Typ) && isEnumPlanType(&constExpr.Typ) {
+			return enumIgnoreFillExpr(ref, constExpr, col.Typ), nil
+		}
 		return BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce",
 			[]*plan.Expr{ref, constExpr})
 	case *plan.Expr_F:
@@ -7018,6 +7081,7 @@ func (builder *QueryBuilder) buildValueScan(
 			} else {
 				defaultBinder := NewDefaultBinder(builder.GetContext(), builder, valueBindCtx, col.Typ, nil)
 				defaultBinder.allowSubquery = true
+				defaultBinder.tableDef = tableDef
 				binder = defaultBinder
 
 				// Non-numeric destinations need a target-free function binder. The
@@ -7027,6 +7091,7 @@ func (builder *QueryBuilder) buildValueScan(
 				// from overload metadata before the final assignment cast.
 				defaultFuncBinder := NewDefaultBinder(builder.GetContext(), builder, valueBindCtx, plan.Type{}, nil)
 				defaultFuncBinder.allowSubquery = true
+				defaultFuncBinder.tableDef = tableDef
 				funcBinder = defaultFuncBinder
 			}
 			for _, r := range stmt.Rows {
@@ -7150,7 +7215,7 @@ func (builder *QueryBuilder) buildValueScan(
 						valueBinder = funcBinder
 					}
 					if !boundWithNumericContext {
-						defExpr, err = valueBinder.BindExpr(r[i], 0, true)
+						defExpr, err = bindInsertValueExpr(valueBinder, r[i], col.Typ)
 						if err != nil {
 							return 0, nil, err
 						}

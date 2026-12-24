@@ -106,7 +106,7 @@ select nextval('alter_seq_02'),currval('alter_seq_02');
 ➤ nextval(alter_seq_02)[12,65535,0]  ¦  currval(alter_seq_02)[12,65535,0]  𝄀
 4  ¦  4
 select nextval('alter_seq_02'),currval('alter_seq_02');
-internal error: Reached maximum value of sequence alter_seq_02
+internal error: Reached minimum value of sequence alter_seq_02
 drop sequence alter_seq_02;
 create sequence alter_seq_03 start 10000;
 select nextval('alter_seq_03');

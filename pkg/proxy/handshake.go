@@ -290,8 +290,11 @@ func (s *serverConn) readInitialHandshake() error {
 		return err
 	}
 	if expected := s.cnServer.connID; connID != expected {
-		return newConnectErr(moerr.NewInternalErrorNoCtxf(
-			"backend handshake connection ID mismatch: expected %d, received %d", expected, connID))
+		return &connectErr{
+			idMismatch: true,
+			cause: moerr.NewInternalErrorNoCtxf(
+				"backend handshake connection ID mismatch: expected %d, received %d", expected, connID),
+		}
 	}
 	s.connID = connID
 	return nil

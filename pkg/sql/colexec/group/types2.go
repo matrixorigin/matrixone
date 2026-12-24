@@ -23,7 +23,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -257,6 +256,10 @@ func (bkt *spillBucket) free() error {
 
 // container running context.
 type container struct {
+	// skippedGroups is the number of groups that the scan dropped, as the
+	// current input batch reports it.
+	skippedGroups int64
+
 	state  vm.CtrState
 	mp     *mpool.MPool
 	budget *process.ExecutionResourceGeneration
@@ -288,10 +291,11 @@ type container struct {
 	portableStringGroups bool
 
 	// hash.
-	hr          ResHashRelated
-	mtyp        int32
-	keyWidth    int32
-	keyNullable bool
+	hr            ResHashRelated
+	mtyp          int32
+	keyWidth      int32
+	keyNullable   bool
+	nullableCells bool
 
 	// x, y of `group by x, y`.
 	groupByEvaluate colexec.ExprEvalVector
@@ -726,21 +730,17 @@ func (ctr *container) isSpilling() bool {
 	return len(ctr.currentSpillBkt) > 0
 }
 
-func autoGroupSpillMem(capacity int64) int64 {
-	return max(common.MiB*128, capacity/int64(system.GoMaxProcs())/8)
-}
-
 func (ctr *container) setSpillMem(m int64) {
 	ctr.autoSpill = m == 0
-	if m == 0 {
-		fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
-		ctr.spillMem = autoGroupSpillMem(int64(system.MemoryTotal()) - fileCacheMem)
-	} else {
-		ctr.spillMem = m
-	}
+	ctr.spillMem = colexec.ResolveSpillThreshold(m)
 }
 
-func (ctr *container) ensureMemoryGrowthParticipant() error {
+func autoGroupSpillMem(host int64, capacity uint64, lanes int) int64 {
+	available := min(capacity, uint64(max(host, 0)))
+	return colexec.AutoSpillTarget(available / uint64(max(lanes, 1)))
+}
+
+func (ctr *container) ensureMemoryGrowthParticipant(lanes int) error {
 	if ctr == nil || !ctr.autoSpill || ctr.mtyp == H0 || ctr.budget == nil {
 		return nil
 	}
@@ -752,11 +752,11 @@ func (ctr *container) ensureMemoryGrowthParticipant() error {
 		return err
 	}
 	ctr.memoryGrowthParticipant = participant
-	// MemoryTotal can describe the host rather than the process cgroup.
-	// Size automatic hash groups from at most the execution allowance, which
-	// already excludes the CN reserve. The live share can still shrink it.
+	// Divide the stage target among its lanes, not the upstream producers.
+	// The participant's live share and allocation ledger still apply.
 	if capacity := ctr.budget.Cap(); capacity > 0 && capacity <= math.MaxInt64 {
-		ctr.spillMem = min(ctr.spillMem, autoGroupSpillMem(int64(capacity)))
+		host := int64(system.MemoryTotal()) - fileservice.GlobalMemoryCacheSizeHint.Load()
+		ctr.spillMem = autoGroupSpillMem(host, capacity, lanes)
 	}
 	ctr.adaptiveLimit = 0
 	return nil

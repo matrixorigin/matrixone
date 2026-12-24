@@ -39,7 +39,8 @@ func TestPartitionFinalDistinct(t *testing.T) {
 		{"alternate comparison key", func(n *plan.Node) { n.GroupByHashKey = []int32{0} }, nil},
 		{"inactive grouping key", func(n *plan.Node) { n.GroupingFlag[1] = false }, nil},
 		{"missing route cardinality", func(n *plan.Node) { n.GroupBy[1].Ndv = 0 }, nil},
-		{"auto spill", func(n *plan.Node) { n.SpillMem = 0 }, nil},
+		{"auto spill", func(n *plan.Node) { n.SpillMem = 0 }, []int32{0, 1}},
+		{"small explicit spill", func(n *plan.Node) { n.SpillMem = 255 << 20 }, nil},
 		{"small distinct state", func(n *plan.Node) { n.Stats.Outcnt = 100 }, nil},
 		{"key slots alone exceed stage spill", func(n *plan.Node) {
 			rowSize := types.MustTypeFromPlan(n.GroupBy[0].Typ).TypeSize() + types.MustTypeFromPlan(n.GroupBy[1].Typ).TypeSize()
@@ -59,7 +60,7 @@ func TestPartitionFinalDistinct(t *testing.T) {
 			child := &plan.Node{ProjectList: []*plan.Expr{d, s}}
 			n := &plan.Node{NodeType: plan.Node_AGG, Children: []int32{0}, GroupBy: []*plan.Expr{s, d}, GroupingFlag: []bool{true, true},
 				Stats: &plan.Stats{Outcnt: 8_000_000, HashmapStats: &plan.HashMapStats{}}, SpillMem: 256 << 20}
-			q := &plan.Query{Nodes: []*plan.Node{child, n}}
+			q := &plan.Query{StmtType: plan.Query_SELECT, Nodes: []*plan.Node{child, n}}
 			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: q}}
 			if tc.edit != nil {
 				tc.edit(n)

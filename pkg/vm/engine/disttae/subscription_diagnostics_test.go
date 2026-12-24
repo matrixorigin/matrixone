@@ -206,15 +206,17 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				}
 			case "unsubscribe cleanup", "unsubscribe action":
 				message = "logtail.consumer.set.table.unsubscribe"
-				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Subscribed}
+				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Unsubscribing}
 				c.eng.GetOrCreateLatestPart(t.Context(), 0, diagnosticDB, diagnosticCold)
-				c.eng.globalStats.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{{DatabaseID: diagnosticDB, TableID: diagnosticCold}: nil, {DatabaseID: diagnosticDB, TableID: diagnosticWarm}: nil}
+				c.eng.globalStats.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+				c.eng.globalStats.mu.statsInfoMap.set(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticCold}, nil)
+				c.eng.globalStats.mu.statsInfoMap.set(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticWarm}, nil)
 				action = func(ctx context.Context) error {
 					if scenario == "unsubscribe action" {
 						cmd := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: diagnosticDB, TbId: diagnosticCold}}}
 						return cmd.action(ctx, c.eng, nil)
 					}
-					c.subscribed.setTableUnsubscribe(diagnosticDB, diagnosticCold)
+					c.subscribed.setTableUnsubscribeFromClient(diagnosticDB, diagnosticCold, nil)
 					return nil
 				}
 			case "unsubscribe absent", "unsubscribe sent", "unsubscribe failed":
@@ -228,6 +230,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 					message = "cannot unsubscribe table"
 					wantErr = transportErr
 				}
+				bindMockUnsubscribeToClient(c.subscriber)
 				c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error { sends.Add(1); sent = id; return wantErr }
 				action = func(ctx context.Context) error { return c.UnsubscribeTable(ctx, 0, 9999, diagnosticCold) }
 			case "GC rollback":
@@ -237,6 +240,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 					ent.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 					c.subscribed.m[id] = ent
 				}
+				bindMockUnsubscribeToClient(c.subscriber)
 				c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error {
 					sends.Add(1)
 					if id.TbId == diagnosticCold+1 {
@@ -321,8 +325,10 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				if unsubscribeCleanup {
 					require.NotContains(t, c.subscribed.m, diagnosticCold)
 					require.NotContains(t, c.eng.partitions, [2]uint64{diagnosticDB, diagnosticCold})
-					require.NotContains(t, c.eng.globalStats.mu.statsInfoMap, statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticCold})
-					require.Contains(t, c.eng.globalStats.mu.statsInfoMap, statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticWarm})
+					_, cold := c.eng.globalStats.mu.statsInfoMap.lookup(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticCold})
+					require.False(t, cold)
+					_, warm := c.eng.globalStats.mu.statsInfoMap.lookup(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticWarm})
+					require.True(t, warm)
 				}
 			})
 			require.ErrorIs(t, err, wantErr)
@@ -371,12 +377,8 @@ func TestSubscriptionStartDiagnostics(t *testing.T) {
 		{"checkpoint retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
 			return c.loadAndConsumeLatestCkp(ctx, 0, diagnosticCold, "cold", diagnosticDB, "db")
 		}},
-		{"subscribe retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			_, state, err := c.isNotSubscribing(ctx, diagnosticDB, diagnosticCold)
-			return state, err
-		}},
-		{"unsubscribe retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			_, state, err := c.isNotUnsubscribing(ctx, diagnosticDB, diagnosticCold)
+		{"retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
+			state, _, _, err := c.trySubscribe(ctx, diagnosticDB, diagnosticCold)
 			return state, err
 		}},
 	}

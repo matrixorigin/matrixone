@@ -15,29 +15,55 @@
 package compile
 
 import (
+	"math"
 	"slices"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
-// parallelUnionDistinct keeps a complete equality tuple at one owner without
-// increasing the sum of explicit spill thresholds. The existing automatic
-// minimum is a per-owner cost floor, not a grant or a hard stage-memory cap.
-// Auto mode remains serial until stage-wide adaptive allocation is defined.
+// autoLocalSpillTarget applies the ordinary automatic spill policy once to
+// the local stage. This snapshot is a sizing hint, not a grant. Never round
+// insufficient headroom up to the per-worker floor to admit more workers.
+func (c *Compile) autoLocalSpillTarget() int64 {
+	q := c.pn.GetQuery()
+	if q == nil || q.StmtType != plan.Query_SELECT || queryMayProduceGroupingSentinels(q) {
+		return 0
+	}
+	budget, err := c.proc.GetExecutionResourceBudget()
+	if err != nil {
+		return 0
+	}
+	available, err := budget.AvailableMemory()
+	if err != nil {
+		return 0
+	}
+	target := colexec.AutoSpillTarget(available)
+	if target < 2*colexec.AutoSpillTarget(0) {
+		return 0
+	}
+	return target
+}
+
+// Keep a complete equality tuple at one owner. Automatic groups retain a
+// zero threshold so they still participate in live memory growth admission.
 func (c *Compile) parallelUnionDistinct(node *plan.Node, inputs ...[]*Scope) ([]int32, int) {
-	const minOwnerSpill = int64(128 << 20)
 	if node == nil || node.NodeType != plan.Node_UNION || node.Stats == nil ||
-		c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 ||
-		node.SpillMem < 2*minOwnerSpill || len(c.cnList) != 1 ||
+		c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 || len(c.cnList) != 1 ||
 		c.addr == "" || c.cnList[0].Addr != c.addr || len(node.ProjectList) == 0 {
 		return nil, 1
 	}
-	dop := min(c.capFanoutByMaxDop(c.ncpu), int(node.Stats.Dop), int(node.SpillMem/minOwnerSpill))
+	floor := colexec.AutoSpillTarget(0)
+	dop := min(c.capFanoutByMaxDop(int(c.effectiveNCPU())), int(node.Stats.Dop))
+	if node.SpillMem != 0 {
+		dop = min(dop, int(node.SpillMem/floor))
+	}
 	if dop <= 1 {
 		return nil, 1
 	}
@@ -81,6 +107,24 @@ func (c *Compile) parallelUnionDistinct(node *plan.Node, inputs ...[]*Scope) ([]
 		}
 		keys[i] = int32(i)
 	}
+	if node.SpillMem == 0 {
+		// Repartition only when even the estimated fixed-width payload
+		// warrants another hash owner. Each of the two feeders also needs
+		// a routing batch and a handoff batch per destination.
+		var width int64
+		for _, col := range node.ProjectList {
+			width += int64(types.MustTypeFromPlan(col.Typ).TypeSize())
+		}
+		payload := node.Stats.Outcnt * float64(width)
+		if payload < float64(floor) || math.IsNaN(payload) || math.IsInf(payload, 0) {
+			return nil, 1
+		}
+		unit := floor + 4*objectio.BlockMaxRows*width
+		dop = min(dop, int(c.autoLocalSpillTarget()/unit))
+		if dop < 2 {
+			return nil, 1
+		}
+	}
 	return keys, dop
 }
 
@@ -97,8 +141,32 @@ func canPreserveParallelUnionDistinctOwners(aggregate, union *plan.Node) bool {
 }
 
 func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, right []*Scope, keys []int32, dop int) []*Scope {
-	owners := c.newScopeListWithNode(dop, 2, c.cnList[0])
-	feeders := []*Scope{c.newMergeScope(left), c.newMergeScope(right)}
+
+	inputs := [][]*Scope{left, right}
+	// Every extra independent source carries both a routing and a handoff
+	// batch per destination. Accept a fanout only inside the stage budget.
+	n := len(left) + len(right)
+	if node.SpillMem == 0 && n > len(inputs) && n <= dop && c.workersAreOnlyCoordinator() {
+		var width int64
+		for _, e := range node.ProjectList {
+			width += int64(types.MustTypeFromPlan(e.Typ).TypeSize())
+		}
+		unit := colexec.AutoSpillTarget(0) + 2*int64(n)*objectio.BlockMaxRows*width
+		if bound := int(c.autoLocalSpillTarget() / unit); bound >= n {
+			dop = min(dop, bound)
+			inputs = make([][]*Scope, 0, n)
+			for _, side := range [][]*Scope{left, right} {
+				for i := range side {
+					inputs = append(inputs, side[i:i+1:i+1])
+				}
+			}
+		}
+	}
+	owners := c.newScopeListWithNode(dop, len(inputs), c.cnList[0])
+	feeders := make([]*Scope, len(inputs))
+	for i, ss := range inputs {
+		feeders[i] = c.newMergeScope(ss)
+	}
 	for i, source := range feeders {
 		router := shuffle.NewArgument()
 		router.ShuffleType = int32(plan.ShuffleType_Hash)

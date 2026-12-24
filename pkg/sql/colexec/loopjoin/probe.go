@@ -15,6 +15,8 @@
 package loopjoin
 
 import (
+	"sort"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -90,6 +92,37 @@ func (ctr *container) admittedJoinedRows(
 		count++
 	}
 	return count
+}
+
+// admittedConditionedInnerRun returns the admitted match prefix and the next
+// row to process. A nonmatch is consumed; an unadmitted match remains at next.
+func (ctr *container) admittedConditionedInnerRun(
+	ap *LoopJoin,
+	inBat *batch.Batch,
+	probeRow int,
+	buildBat *batch.Batch,
+	values vector.FunctionParameterWrapper[bool],
+	windowStart, windowEnd, start, currentRows int,
+) (admitted, matches, next int) {
+	usedBytes := 0
+	for next = start; next < windowEnd; next++ {
+		match, _ := conditionMatchAt(values, next-windowStart)
+		if !match {
+			next++
+			break
+		}
+		if matches == 0 {
+			usedBytes = ctr.resBat.Size()
+		}
+		matches++
+		rowBytes := ctr.joinedRowBytes(ap, inBat, probeRow, buildBat, next)
+		if !ctr.canAppendRow(currentRows+admitted, usedBytes, rowBytes) {
+			break
+		}
+		usedBytes += rowBytes
+		admitted++
+	}
+	return admitted, matches, next
 }
 
 func (ctr *container) appendJoinedRange(
@@ -175,6 +208,106 @@ func (ctr *container) appendMarkRow(
 	return nil
 }
 
+// conditionProbeColumns returns the probe slots referenced by expression shapes
+// whose complete column closure is known. Other shapes use full staging.
+func conditionProbeColumns(expr *plan.Expr, probeColumns, buildColumns int) ([]int, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	refs := make(map[int]struct{})
+	var visit func(*plan.Expr) bool
+	visit = func(current *plan.Expr) bool {
+		if current == nil {
+			return false
+		}
+		switch node := current.Expr.(type) {
+		case *plan.Expr_Col:
+			if node.Col == nil {
+				return false
+			}
+			pos := int(node.Col.ColPos)
+			switch node.Col.RelPos {
+			case 0:
+				if pos < 0 || pos >= probeColumns {
+					return false
+				}
+				refs[pos] = struct{}{}
+			case 1:
+				if pos < 0 || pos >= buildColumns {
+					return false
+				}
+			default:
+				return false
+			}
+			return true
+		case *plan.Expr_Lit:
+			return node.Lit != nil
+		case *plan.Expr_P:
+			return node.P != nil
+		case *plan.Expr_V:
+			return node.V != nil
+		case *plan.Expr_T:
+			return node.T != nil
+		case *plan.Expr_F:
+			if node.F == nil {
+				return false
+			}
+			for _, arg := range node.F.Args {
+				if !visit(arg) {
+					return false
+				}
+			}
+			return true
+		case *plan.Expr_List:
+			if node.List == nil {
+				return false
+			}
+			for _, item := range node.List.List {
+				if !visit(item) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !visit(expr) {
+		return nil, false
+	}
+	columns := make([]int, 0, len(refs))
+	for pos := range refs {
+		columns = append(columns, pos)
+	}
+	sort.Ints(columns)
+	return columns, true
+}
+
+func (ctr *container) setConditionBatchValues(inBat *batch.Batch, probeRow int, length int) error {
+	selective := ctr.conditionProbeCols != nil &&
+		len(ctr.joinBat.Vecs) == len(inBat.Vecs) && len(ctr.cfs) == len(inBat.Vecs)
+	if selective {
+		for _, pos := range ctr.conditionProbeCols {
+			if pos < 0 || pos >= len(inBat.Vecs) {
+				selective = false
+				break
+			}
+		}
+	}
+	if !selective {
+		return colexec.SetJoinBatchValues(
+			ctr.joinBat, inBat, int64(probeRow), length, ctr.cfs)
+	}
+	for _, pos := range ctr.conditionProbeCols {
+		if err := ctr.cfs[pos](
+			ctr.joinBat.Vecs[pos], inBat.Vecs[pos], int64(probeRow), length); err != nil {
+			return err
+		}
+	}
+	ctr.joinBat.SetRowCount(length)
+	return nil
+}
+
 func (ctr *container) evalConditionWindow(
 	ap *LoopJoin,
 	proc *process.Process,
@@ -214,8 +347,7 @@ func (ctr *container) evalConditionWindow(
 			window = nil
 		}
 	}()
-	if err = colexec.SetJoinBatchValues(
-		ctr.joinBat, inBat, int64(probeRow), end-start, ctr.cfs); err != nil {
+	if err = ctr.setConditionBatchValues(inBat, probeRow, end-start); err != nil {
 		return nil, nil, 0, err
 	}
 	vec, err = ctr.expr.Eval(
@@ -509,7 +641,7 @@ func (ctr *container) probe(
 			rowCountIncrease++
 
 		case plan.Node_SEMI, plan.Node_ANTI:
-			matches, _, _, _, scanErr := ctr.scanProbeMatches(
+			matches, _, _, hasNull, scanErr := ctr.scanProbeMatches(
 				ap, proc, inbat, i, mpbat, 1)
 			if scanErr != nil {
 				return scanErr
@@ -519,7 +651,7 @@ func (ctr *container) probe(
 				return nil
 			}
 			emit := ap.JoinType == plan.Node_SEMI && matches > 0 ||
-				ap.JoinType == plan.Node_ANTI && matches == 0
+				ap.JoinType == plan.Node_ANTI && matches == 0 && !(ap.NullAware && hasNull)
 			if !emit {
 				break
 			}
@@ -604,9 +736,38 @@ func (ctr *container) probe(
 						}
 						windowStart := ctr.condStart
 						values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
-						for ; row < windowEnd; row++ {
+						for row < windowEnd {
+							if ap.JoinType == plan.Node_INNER && ctr.expr != nil && ap.PairCondition == nil {
+								admitted, matches, next := ctr.admittedConditionedInnerRun(
+									ap, inbat, i, bat, values, windowStart, windowEnd, row, rowCountIncrease)
+								if matches == 0 {
+									row = next
+									continue
+								}
+								if admitted == 0 {
+									ctr.yieldProbe(result, rowCountIncrease, i, idx, row, matched)
+									return nil
+								}
+								if matches == 1 {
+									err = ctr.appendJoinedRow(ap, proc, inbat, i, bat, row)
+								} else {
+									err = ctr.appendJoinedRange(ap, proc, inbat, i, bat, row, admitted)
+								}
+								if err != nil {
+									return err
+								}
+								matched = true
+								rowCountIncrease += admitted
+								if admitted < matches {
+									ctr.yieldProbe(result, rowCountIncrease, i, idx, next, matched)
+									return nil
+								}
+								row = next
+								continue
+							}
 							match, _ := conditionMatchAt(values, row-windowStart)
 							if !match {
+								row++
 								continue
 							}
 							rowBytes := ctr.joinedRowBytes(
@@ -627,6 +788,7 @@ func (ctr *container) probe(
 								ctr.rightRowsMatched.Add(
 									ctr.rightBatchOffset[idx] + uint64(row))
 							}
+							row++
 						}
 						ctr.clearConditionResult()
 					}

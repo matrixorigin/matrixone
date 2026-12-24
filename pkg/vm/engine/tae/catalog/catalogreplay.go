@@ -28,7 +28,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
@@ -178,7 +180,7 @@ func (catalog *Catalog) onReplayUpdateTable(cmd *EntryCommand[*TableMVCCNode, *T
 	if tblun == nil {
 		tbl.InsertLocked(un) //TODO isvalid
 		if tbl.isColumnChangedInSchemaLocked() {
-			tbl.FreezeAppend()
+			tbl.freezeReplayAppend(un.BaseNode.Schema)
 		}
 		schema := un.BaseNode.Schema
 		tbl.TableNode.schema.Store(schema)
@@ -614,7 +616,7 @@ func (catalog *Catalog) onReplayCreateTable(db *DBEntry, tid uint64, schema *Sch
 		}
 		tbl.InsertLocked(un)
 		if tbl.isColumnChangedInSchema() {
-			tbl.FreezeAppend()
+			tbl.freezeReplayAppend(schema)
 		}
 		tbl.TableNode.schema.Store(schema)
 		if schema.Extra.OldName != "" {
@@ -945,3 +947,13 @@ func (catalog *Catalog) ReplayTableRows() {
 }
 
 //#endregion
+
+// Replay can attach historical AppendNodes after a catalog change. Close
+// carrier selection here and leave the object MVCC open for replay.
+func (entry *TableEntry) freezeReplayAppend(schema *Schema) {
+	if !features.IsSchemaEvolved(schema.Extra.FeatureFlag) {
+		entry.FreezeAppend()
+		return
+	}
+	visitAppendableDataObjects(entry.MakeDataObjectSnapshot(), func(object data.Object) { object.FreezeAppend() })
+}

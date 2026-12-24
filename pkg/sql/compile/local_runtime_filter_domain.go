@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
@@ -57,6 +58,8 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	scans := make(map[int32][]localDomainScan)
 	// Hash builds by join node: a join-build domain's sources.
 	builds := make(map[int32][]localDomainBuild)
+	// Hash joins by join node: a bound join-build domain changes them too.
+	joins := make(map[int32][]*hashjoin.HashJoin)
 	visited := make(map[*Scope]bool)
 	// Only these independently scheduled build receivers can close a local
 	// source's bounded connector edge. Ambiguous registers remain inadmissible.
@@ -92,6 +95,10 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 				}
 				id := int32(build.GetIdx())
 				builds[id] = append(builds[id], localDomainBuild{build: build, workers: workers})
+			}
+			if join, ok := op.(*hashjoin.HashJoin); ok {
+				id := int32(join.GetIdx())
+				joins[id] = append(joins[id], join)
 			}
 			if scan, ok := op.(*table_scan.TableScan); ok {
 				workers := 1
@@ -129,7 +136,7 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 	}
 	prepare := func(descriptor *plan.LocalRuntimeFilterDomain) localDomainAdmission {
-		return prepareLocalDomain(q, descriptor, scans, builds, receivers)
+		return prepareLocalDomain(q, descriptor, scans, builds, joins, receivers)
 	}
 	var reserved uint64
 	// fit returns the admissions to make if they fit once freed bytes return
@@ -316,7 +323,7 @@ func fitLocalDomains(room uint64, admissions ...localDomainAdmission) ([]localDo
 // prepareLocalDomain checks that a planned domain can run on the compiled
 // scopes and sizes it, without binding it to any operator.
 func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan,
-	builds map[int32][]localDomainBuild, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
+	builds map[int32][]localDomainBuild, joins map[int32][]*hashjoin.HashJoin, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
 	probes, maxProbeNDV, ok := localDomainTargets(q, descriptor, scans)
 	if !ok {
 		return localDomainAdmission{}
@@ -328,10 +335,7 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		if maxSources == 0 {
 			return localDomainAdmission{}
 		}
-		rows := node.Stats.HashmapStats.HashmapSize
-		if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
-			rows = build.Stats.Outcnt
-		}
+		rows := joinBuildDomainRows(q, descriptor)
 		admit := func(domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
 			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
 			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
@@ -343,10 +347,17 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 						id, count = i, len(sources)
 					}
 					source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
+					// The domain filters the list of a null-aware RIGHT ANTI
+					// join by its outer keys: NULL outer keys are then handled
+					// as on main (see clearOuterFactUnderListFilter).
+					source.build.NullAwareOuter = false
 					// The domain reads the key of every input batch of the build.
 					if source.build.MembershipGroup != nil {
 						source.build.MembershipGroup.PassBatches()
 					}
+				}
+				for _, join := range joins[descriptor.SourceScanNodeId] {
+					join.NullAwareOuter = false
 				}
 				bindLocalDomainProbes(descriptor, scans, domain)
 			}}
@@ -493,6 +504,18 @@ func localDomainScanColumn(q *plan.Query, id int32, name string, typ int32) bool
 	return slices.ContainsFunc(q.Nodes[id].TableDef.Cols, func(col *plan.ColDef) bool {
 		return col != nil && col.Name == name && col.Typ.Id == typ
 	})
+}
+
+// joinBuildDomainRows returns the build rows a join-build domain's filter is
+// sized from: the join's hashmap size, or its build input's rows when that is
+// unknown, raised to the rows the planner kept for its capacity.
+func joinBuildDomainRows(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain) float64 {
+	node := q.Nodes[descriptor.SourceScanNodeId]
+	rows := node.Stats.HashmapStats.HashmapSize
+	if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
+		rows = build.Stats.Outcnt
+	}
+	return max(rows, descriptor.BuildRows)
 }
 
 // joinBuildDomainHeadroom is how many times the planner's build estimate a

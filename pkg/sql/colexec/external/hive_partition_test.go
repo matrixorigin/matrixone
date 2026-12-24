@@ -1041,7 +1041,26 @@ func TestCollectBareColNames_FallbackStrip(t *testing.T) {
 	td := makeTableDef("year")
 	expr := makeColExpr(99, "t.month")
 	names := collectBareColNames(td, expr)
-	assert.True(t, names["month"], "fallback should strip table prefix")
+	// "month" could be a partition column that this reference does not mean.
+	assert.Equal(t, map[string]bool{"t.month": true}, names)
+}
+
+func TestColNamesWithDots(t *testing.T) {
+	td := makeTableDef("year", "x.year")
+	partCols := map[string]bool{"year": true}
+	for _, tc := range []struct {
+		pos        int32
+		name, want string
+	}{
+		{0, "t.1.year", "year"}, {1, "t.x.year", "x.year"},
+		{99, "t.year", "year"}, {99, "t.1.year", "year"},
+		{99, "t.x.year", "x.year"}, {99, "x.year", "x.year"}, {-1, "t.1.x.year", "x.year"},
+	} {
+		expr := makeColExpr(tc.pos, tc.name)
+		assert.Equal(t, map[string]bool{tc.want: true}, collectBareColNames(td, expr), tc.name)
+		_, isPart := getPartColName(td, expr, partCols)
+		assert.Equal(t, tc.want == "year", isPart, tc.name)
+	}
 }
 
 func TestCollectBareColNames_Nested(t *testing.T) {

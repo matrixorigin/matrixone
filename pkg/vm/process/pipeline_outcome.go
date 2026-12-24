@@ -41,6 +41,21 @@ func PipelineContextError(ctx context.Context) error {
 	return cause
 }
 
+// ResolvePipelineSendError recovers the reason after an incomplete local send.
+// The first recorded edge error takes precedence over sender cancellation.
+func ResolvePipelineSendError(proc *Process, regs ...*WaitRegister) error {
+	for _, reg := range regs {
+		if err := reg.Err(); err != nil {
+			return err
+		}
+	}
+	err := PipelineContextError(proc.Ctx)
+	if err == ErrPipelineStopped {
+		return proc.GetQueryContextError()
+	}
+	return err
+}
+
 // Keep this control cause outside moerr: dependency receivers recover
 // substantive moerr causes, while a successful stop has no failure to recover.
 type pipelineStoppedError struct{ message string }

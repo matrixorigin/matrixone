@@ -6360,7 +6360,7 @@ func TestDistinctAggregatePromotedCharCanonicalizesWhenGroupingSetsSkipRewrite(t
 
 	var countDistinct *plan.Expr
 	for _, node := range logicPlan.GetQuery().Nodes {
-		if node.NodeType != plan.Node_AGG || len(node.GroupingFlag) == 0 {
+		if node.NodeType != plan.Node_AGG || !hasInactiveGroupingColumn(node.GroupingFlag) {
 			continue
 		}
 		for _, agg := range node.AggList {
@@ -10087,4 +10087,54 @@ func TestPaginationCatalogStarUsesTenantVisibility(t *testing.T) {
 	require.Equal(t, []string{"a"}, builder.catalogRelationColumns(bindCtx, tn))
 	mock.GetAccountIdFunc = func() (uint32, error) { return 0, moerr.NewInternalErrorNoCtx("account unavailable") }
 	require.Empty(t, builder.catalogRelationColumns(bindCtx, tn))
+}
+
+func TestExplainScanAliasClones(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(newPlanTestProcess(t)), false, false)
+	ctx := NewBindContext(builder, nil)
+	tag := builder.genNewBindTag()
+	keyType := plan.Type{Id: int32(types.T_int64)}
+	source := &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{tag},
+		TableDef: &plan.TableDef{Name: "source", Cols: []*plan.ColDef{{Name: "id", Typ: keyType}}},
+	}
+	id := builder.appendNode(source, ctx)
+	builder.scanTableAliasByTag[tag] = "u"
+
+	rebound := DeepCopyNode(source)
+	builder.rebindScanNode(rebound)
+	reboundTag := rebound.BindingTags[0]
+	require.NotEqual(t, tag, reboundTag)
+	require.Equal(t, "u", builder.scanProjectColRef([2]int32{reboundTag, 0}, 0).TblName)
+	require.Equal(t, "source.id", builder.nameByColRef[[2]int32{reboundTag, 0}])
+	builder.appendNode(rebound, ctx)
+	indexTag := builder.genNewBindTag()
+	index := &plan.Node{BindingTags: []int32{indexTag}, TableDef: &plan.TableDef{
+		Name: "__mo_index_secondary_example", Cols: []*plan.ColDef{{Name: catalog.IndexTableIndexColName, Typ: keyType}},
+	}}
+	builder.nameRegularIndexOnlyScan(rebound, index)
+	require.Equal(t, "u", builder.scanProjectColRef([2]int32{indexTag, 0}, 0).TblName)
+	require.Equal(t, "__mo_index_secondary_example."+catalog.IndexTableIndexColName, builder.nameByColRef[[2]int32{indexTag, 0}])
+
+	domain := &localCTEDomain{
+		builder: builder, outerID: id, ctx: ctx, values: []*plan.Expr{GetColExpr(keyType, tag, 0)},
+	}
+	domainID, values := domain.cloneDomain()
+	domainTag := builder.qry.Nodes[domainID].BindingTags[0]
+	require.NotEqual(t, tag, domainTag)
+	require.Equal(t, domainTag, values[0].GetCol().RelPos)
+	require.Equal(t, "u", builder.scanProjectColRef([2]int32{domainTag, 0}, 0).TblName)
+
+	tags := make(map[int32]int32)
+	cloneID := builder.cloneOuterDomainInput(id, tags)
+	cloneTag := builder.qry.Nodes[cloneID].BindingTags[0]
+	require.Equal(t, cloneTag, tags[tag])
+	require.NotEqual(t, tag, cloneTag)
+	require.Equal(t, "u", builder.scanProjectColRef([2]int32{cloneTag, 0}, 0).TblName)
+	require.Equal(t, "u", builder.scanTableAliasByTag[tag])
+
+	unaliased := DeepCopyNode(source)
+	unaliased.BindingTags[0] = builder.genNewBindTag()
+	builder.rebindScanNode(unaliased)
+	require.NotContains(t, builder.scanTableAliasByTag, unaliased.BindingTags[0])
 }

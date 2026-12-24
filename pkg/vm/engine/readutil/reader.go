@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -59,6 +60,9 @@ func (mixin *withFilterMixin) reset() {
 	}
 	mixin.filterState.filter = objectio.BlockReadFilter{}
 	mixin.filterState.memFilter = MemPKFilter{}
+	mixin.filterState.seqnums = nil
+	mixin.filterState.colTypes = nil
+	mixin.columns.sparseProjection = nil
 	mixin.columns.indexOfFirstSortedColumn = -1
 	mixin.columns.seqnums = nil
 	mixin.columns.colTypes = nil
@@ -190,6 +194,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 		colDef := mixin.tableDef.Cols[colIdx]
 		mixin.filterState.pkSeqNum = int32(colDef.Seqnum)
 	}
+	mixin.columns.sparseProjection = mixin.bindSparseProjection()
 }
 
 // -----------------------------------------------------------------
@@ -262,9 +267,10 @@ type withFilterMixin struct {
 
 	// columns used for reading
 	columns struct {
-		seqnums    []uint16
-		colTypes   []types.Type
-		phyAddrPos int
+		sparseProjection *objectio.SparseDataProjection
+		seqnums          []uint16
+		colTypes         []types.Type
+		phyAddrPos       int
 
 		indexOfFirstSortedColumn int
 	}
@@ -301,6 +307,15 @@ type reader struct {
 	// every core would otherwise contend on for each read; see
 	// perfcounter.Batch. Close flushes it.
 	counters perfcounter.Batch
+
+	// keyRuns belongs to the last batch: see engine.KeyRunReader.
+	keyRuns bool
+}
+
+var _ engine.KeyRunReader = (*reader)(nil)
+
+func (r *reader) LastReadHasKeyRuns() bool {
+	return r.keyRuns
 }
 
 type mergeReader struct {
@@ -361,6 +376,37 @@ func (r *mergeReader) Close() error {
 		}
 	}
 	return firstErr
+}
+
+// ReaderPrefetchInitializedForTest reports whether r (or any open child reader
+// inside a mergeReader) has initialized ScanPrefetch state, and whether r's
+// reader/datasource types are recognized by this test observer.
+func ReaderPrefetchInitializedForTest(r engine.Reader) (initialized bool, supported bool) {
+	switch rd := r.(type) {
+	case *EmptyReader:
+		return false, true
+	case *reader:
+		if p, ok := rd.source.(interface{ PrefetchInitializedForTest() bool }); ok {
+			return p.PrefetchInitializedForTest(), true
+		}
+		return false, false
+	case *mergeReader:
+		if len(rd.rds) == 0 {
+			return false, false
+		}
+		for _, child := range rd.rds {
+			childInit, childOK := ReaderPrefetchInitializedForTest(child)
+			if !childOK {
+				return false, false
+			}
+			if childInit {
+				initialized = true
+			}
+		}
+		return initialized, true
+	default:
+		return false, false
+	}
 }
 
 func (r *mergeReader) Read(
@@ -768,6 +814,7 @@ func (r *reader) read(
 	// borrowed columns aliased.
 	outBatch.CleanOnlyData()
 	readerFilter.ReleasePins()
+	r.keyRuns = false
 
 	var dataState engine.DataState
 	var blkInfo *objectio.BlockInfo
@@ -885,8 +932,16 @@ func (r *reader) read(
 		}
 	}()
 
+	projection := r.columns.sparseProjection
+	if r.orderByLimit != nil {
+		projection = nil
+	}
+	nextCtx := ctx
+	if projection != nil {
+		nextCtx = sparsePrefetch{Context: ctx, projection: projection}
+	}
 	blkInfo, state, err := r.source.Next(
-		ctx,
+		nextCtx,
 		cols,
 		r.columns.colTypes,
 		r.columns.seqnums,
@@ -956,11 +1011,20 @@ func (r *reader) read(
 		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
 	}
 	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	policy := fileservice.GetFileServicePolicy(ctx)
+	if policy.Any(fileservice.ColumnPrefetch) && !policy.Any(fileservice.ExactRead) && boundedColumnPrefetch(r.source, ctx) {
+		policy |= fileservice.BoundedColumnPrefetch
+		statsCtx = fileservice.WithFileServicePolicy(statsCtx, policy)
+	}
+	// Keep WithSparseBlockRead outermost on statsCtx: sparseBlockReadPolicy
+	// inspects the direct context type and may add ExactColumnsRead, which
+	// suppresses BoundedColumnPrefetch via ExactRead.
+	if projection.EligibleBlock(blkInfo) {
+		statsCtx = ioutil.WithSparseBlockRead(statsCtx, projection, blkInfo.MetaLocation())
+	}
 	if filter.Valid {
 		numRead, numHit = r.blockCacheCounts()
 	}
-
-	policy := fileservice.GetFileServicePolicy(ctx)
 
 	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
@@ -1042,6 +1106,8 @@ func (r *reader) read(
 	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {
 		outBatch.GetVector(int32(r.columns.indexOfFirstSortedColumn)).SetSorted(true)
 	}
+	// Row filters and deletes only remove rows, so the claim survives them.
+	r.keyRuns = blkInfo.HasKeyRuns() && r.orderByLimit == nil
 
 	if readerFilter != nil && !lateMaterialized && !outBatch.IsEmpty() {
 		if _, err = readerFilter.Apply(outBatch, nil); err != nil {
@@ -1050,4 +1116,15 @@ func (r *reader) read(
 	}
 
 	return false, lateMaterialized, nil
+}
+
+type boundedColumnPrefetchSource interface {
+	BoundedColumnPrefetch(ctx context.Context) bool
+}
+
+func boundedColumnPrefetch(source engine.DataSource, ctx context.Context) bool {
+	if s, ok := source.(boundedColumnPrefetchSource); ok {
+		return s.BoundedColumnPrefetch(ctx)
+	}
+	return false
 }

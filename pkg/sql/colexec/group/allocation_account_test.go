@@ -580,6 +580,10 @@ func TestRecoveryCapacityCoverCheckMatchesExactTarget(t *testing.T) {
 }
 
 func TestGroupAutoSpillRespectsExecutionCapacity(t *testing.T) {
+	require.Equal(t, int64(128<<20), autoGroupSpillMem(64<<30, 16<<30, 64))
+	require.Equal(t, int64(2<<30), autoGroupSpillMem(64<<30, 16<<30, 1))
+	require.Equal(t, int64(1<<30), autoGroupSpillMem(8<<30, 16<<30, 1))
+
 	budget := process.MustNewExecutionResourceBudget(1<<30, 1<<30)
 	gen, err := budget.OpenGeneration(1)
 	require.NoError(t, err)
@@ -587,10 +591,10 @@ func TestGroupAutoSpillRespectsExecutionCapacity(t *testing.T) {
 	// A host-sized threshold can exceed the whole generation. The existing
 	// 128 MiB minimum applies even on a single worker with this budget.
 	ctr := container{budget: gen, mtyp: H8, spillMem: 2 << 30}
-	require.NoError(t, ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant(1))
 	require.Equal(t, int64(2<<30), ctr.spillMem, "explicit limit")
 	ctr.autoSpill = true
-	require.NoError(t, ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant(1))
 	defer ctr.releaseMemoryGrowthParticipant()
 	require.Equal(t, int64(128<<20), ctr.spillMem)
 }
@@ -605,7 +609,7 @@ func TestGroupAdaptiveSpillBeforeHashResize(t *testing.T) {
 		finalizeGroupTestAllocation(t, g, allocation)
 	}()
 	require.NoError(t, g.Prepare(proc))
-	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant(1))
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
 	input.Vecs[0] = testutil.MakeVarcharVector([]string{"a"}, nil, proc.Mp())
@@ -745,6 +749,30 @@ func TestGroupAdaptiveSpillChunkChecksReuseTheLastLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, spill)
 	require.Equal(t, int64(4), checks(), "the per-batch check always asks")
+
+	// Model a static estimate smaller than this operator's live share.
+	// The same byte limit is binding when configured explicitly.
+	buf, err := mp.Alloc(32<<10, true)
+	require.NoError(t, err)
+	defer mp.Free(buf)
+	ctr.spillMem = 16 << 10
+	require.Greater(t, ctr.memUsed(), ctr.spillMem)
+	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
+	require.NoError(t, err)
+	require.False(t, spill, "automatic aggregation can use its live share")
+	spill, err = ctr.shouldSpill(analyzer)
+	require.NoError(t, err)
+	require.True(t, spill, "merge and reload keep the original target")
+	ctr.currentSpillBkt = []*spillBucket{{}}
+	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
+	require.NoError(t, err)
+	require.True(t, spill, "the rest of a spilled build is flushed at EOF")
+	ctr.currentSpillBkt = nil
+	ctr.releaseMemoryGrowthParticipant()
+	ctr.setSpillMem(16 << 10)
+	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
+	require.NoError(t, err)
+	require.True(t, spill, "explicit threshold still applies")
 }
 
 // The recovery floor is charged to the shared hard budget, so it reserves
@@ -916,6 +944,52 @@ func TestOptionalSpillBufferDoesNotBorrowRecoveryFloor(t *testing.T) {
 	finalizeGroupTestAllocation(t, g, allocation)
 }
 
+func TestGroupSpillCoalescesWithoutOrdinaryCapacity(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int64)},
+		[]aggexec.AggFuncExecExpression{countStarAgg()})
+	g.SpillMem = 1 << 30
+	a := installGroupTestAllocation(t, g, proc, 32<<20)
+	defer func() {
+		g.Free(proc, false, nil)
+		finalizeGroupTestAllocation(t, g, a)
+	}()
+	require.NoError(t, g.Prepare(proc))
+	keys := make([]int64, aggBatchSize)
+	for i := range keys {
+		keys[i] = int64(i)
+	}
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeInt64Vector(keys, nil, proc.Mp())
+	input.SetRowCount(len(keys))
+	defer input.Clean(proc.Mp())
+	_, err := g.buildOneBatch(proc, input)
+	require.NoError(t, err)
+
+	// Only the reserved recovery scratch is still usable. Each record of
+	// these short fixed-width rows fits in the consumed hash-code prefix.
+	gen := a.generation
+	s := gen.Snapshot()
+	require.NoError(t, gen.AcquireAllocationCapacity(s.Cap-s.Used))
+	defer gen.ReleaseAllocationCapacity(s.Cap - s.Used)
+	before := gen.Snapshot()
+	written, rows, err := g.ctr.spillDataToDisk(proc, g.OpAnalyzer, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(keys)), rows)
+	after := gen.Snapshot()
+	require.Greater(t, after.RejectCount, before.RejectCount)
+	require.Equal(t, uint64(written), after.SpillDiskUsed)
+	records := g.OpAnalyzer.GetOpStats().ExtraStats["GroupSpillRecords"]
+	require.Positive(t, records)
+	require.Equal(t, uint64(records), after.ReserveCount-before.ReserveCount)
+	for _, bucket := range g.ctr.currentSpillBkt {
+		if w, ok := bucket.writer.(*groupSpillWriter); ok {
+			require.Nil(t, w.buffer, "bucket retained freed spill scratch")
+		}
+	}
+}
+
 func TestGroupReleasesRecoveryFloorBeforeFinalFlush(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -934,7 +1008,7 @@ func TestGroupReleasesRecoveryFloorBeforeFinalFlush(t *testing.T) {
 	require.NoError(t, g.Prepare(proc))
 	_, err := g.buildOneBatch(proc, input)
 	require.NoError(t, err)
-	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant(1))
 	require.NotNil(t, g.ctr.memoryGrowthParticipant)
 	require.NotNil(t, g.ctr.recoveryCapacity)
 	reserved, borrowed := g.ctr.recoveryCapacity.Snapshot()

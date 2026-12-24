@@ -393,3 +393,68 @@ func TestPointRuntimeFilterRejectsSharedOrCyclicTree(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleRowOnDupTargetsWithStaleStats(t *testing.T) {
+	const insert = "INSERT INTO constraint_test.dept (deptno,dname,loc) "
+	const update = " ON DUPLICATE KEY UPDATE loc = values(loc)"
+	for _, tc := range []struct {
+		name   string
+		source string
+		rows   float64
+		want   bool
+	}{
+		{"empty table", "VALUES (99,'Sales','NY')", 0, true},
+		{"small NDV", "VALUES (99,'Sales','NY')", 10, true},
+		{"batch", "VALUES (99,'Sales','NY'),(100,'Support','CA')", 1, false},
+		{"select", "SELECT deptno,dname,loc FROM constraint_test.dept", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			ctx := &updateIndexBuildTestContext{
+				MockCompilerContext: &mock.ctxt, statsCache: NewStatsCache(),
+				statsByID: make(map[uint64]*statspb.StatsInfo),
+			}
+			base := mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "dept")]
+			base.Indexes = base.Indexes[:1] // Only the UNIQUE lookup, no secondary-index maintenance.
+			index := mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", base.Indexes[0].IndexTableName)]
+			for _, table := range []*planpb.TableDef{base, index} {
+				stats := NewStatsInfo()
+				stats.TableName, stats.TableCnt = table.Name, tc.rows
+				stats.NdvMap[table.Pkey.PkeyColName] = tc.rows
+				ctx.statsByID[table.TblId] = stats
+				ctx.statsCache.Set(table.TblId, stats)
+			}
+			stmt, err := mysql.ParseOne(t.Context(), insert+tc.source+update, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			query := built.GetQuery()
+			found := make(map[uint64]bool)
+			for id := range cteReachablePlanNodes(query) {
+				join := query.Nodes[id]
+				if join.NodeType != planpb.Node_JOIN || (join.JoinType != planpb.Node_LEFT && join.JoinType != planpb.Node_RIGHT) {
+					continue
+				}
+				side := 1
+				if join.JoinType == planpb.Node_RIGHT {
+					side = 0
+				}
+				probe := query.Nodes[join.Children[side]]
+				if probe.NodeType != planpb.Node_TABLE_SCAN {
+					continue
+				}
+				found[probe.TableDef.TblId] = true
+				if tc.want {
+					require.Len(t, probe.RuntimeFilterProbeList, 1)
+					require.Len(t, join.RuntimeFilterBuildList, 1)
+					require.Equal(t, join.RuntimeFilterBuildList[0].Tag, probe.RuntimeFilterProbeList[0].Tag)
+				} else {
+					require.Empty(t, probe.RuntimeFilterProbeList)
+				}
+			}
+			require.Contains(t, found, base.TblId)
+			require.Contains(t, found, index.TblId)
+		})
+	}
+}

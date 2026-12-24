@@ -57,7 +57,7 @@ type sendBatchOutcome struct {
 
 var (
 	sendToAnyLocal  = sendToAnyLocalFunc
-	sendToAnyRemote = sendToAnyRemoteFunc
+	sendToAnyRemote = sendToAnyRemoteWithFallback
 )
 
 // dispatchSendPool holds the dispatch operators' send buffers.
@@ -95,12 +95,15 @@ func (ctr *container) removeIdxReceiver(idx int) {
 // common sender: send to all LocalReceiver
 func sendToAllLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
 	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, pSpool.SendToAllLocal, bat, nil)
-	if queryDone || err != nil {
+	if err != nil {
 		return queryDone, err
+	}
+	if queryDone {
+		return true, process.ResolvePipelineSendError(proc, ap.LocalRegs...)
 	}
 	for i, reg := range ap.LocalRegs {
 		if !reg.SendData(proc.Ctx, ap.ctr.sp, i) {
-			return true, nil
+			return true, process.ResolvePipelineSendError(proc, ap.LocalRegs[i:]...)
 		}
 	}
 	return false, nil
@@ -154,18 +157,12 @@ func sendBatToIndex(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuff
 }
 
 func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuffleIndex uint32) (bool, error) {
-	var queryDone bool
-	var err error
-
 	for i := range ap.LocalRegs {
 		batIndex := uint32(ap.ShuffleRegIdxLocal[i])
 		if shuffleIndex == batIndex {
-			queryDone, err = ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
+			queryDone, err := sendStrictLocalShuffle(ap, proc, bat, i)
 			if err != nil || queryDone {
 				return queryDone, err
-			}
-			if !onlyOneRegToDealThis(i, ap, proc) {
-				return false, context.Canceled
 			}
 			break
 		}
@@ -176,7 +173,7 @@ func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch
 
 		batIndex := uint32(ap.ctr.remoteToIdx[r.Uid])
 		if shuffleIndex == batIndex {
-			if bat != nil && !bat.IsEmpty() {
+			if bat != nil && (!bat.IsEmpty() || bat.IsListHasRowMark()) { // the mark has no rows and is sent
 				receiverID := fmt.Sprintf("%s(ShuffleIdx=%d)", r.Uid.String(), shuffleIndex)
 				encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
 				if errEncode != nil {
@@ -212,22 +209,15 @@ func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch
 	return false, nil
 }
 
-func sendBatToLocalMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Batch, regIndex uint32) error {
+func sendBatToLocalMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Batch, regIndex uint32) (bool, error) {
 	localRegsCnt := uint32(ap.ctr.localRegsCnt)
 	for i := range ap.LocalRegs {
 		batIndex := uint32(ap.ShuffleRegIdxLocal[i])
 		if regIndex%localRegsCnt == batIndex%localRegsCnt {
-			queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
-			if err != nil || queryDone {
-				return err
-			}
-			if !onlyOneRegToDealThis(i, ap, proc) {
-				return context.Canceled
-			}
-			break
+			return sendStrictLocalShuffle(ap, proc, bat, i)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func sendBatToMultiMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuffleIndex uint32) error {
@@ -244,7 +234,7 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 
 		batIndex := uint32(ap.ctr.remoteToIdx[r.Uid])
 		if shuffleIndex%localRegsCnt == batIndex%localRegsCnt {
-			if bat != nil && !bat.IsEmpty() {
+			if bat != nil && (!bat.IsEmpty() || bat.IsListHasRowMark()) { // the mark has no rows and is sent
 				receiverID := fmt.Sprintf("%s(ShuffleIdx=%d)", r.Uid.String(), shuffleIndex)
 				encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
 				if errEncode != nil {
@@ -280,17 +270,28 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 	for i := range ap.LocalRegs {
 		batIndex := uint32(ap.ShuffleRegIdxLocal[i])
 		if shuffleIndex%localRegsCnt == batIndex%localRegsCnt {
-			queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
-			if err != nil || queryDone {
-				return queryDone, err
-			}
-			if !onlyOneRegToDealThis(i, ap, proc) {
-				return false, context.Canceled
-			}
-			break
+			return sendStrictLocalShuffle(ap, proc, bat, i)
 		}
 	}
 
+	return false, nil
+}
+
+func sendStrictLocalShuffle(ap *Dispatch, proc *process.Process, bat *batch.Batch, i int) (bool, error) {
+	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
+	if err != nil {
+		return queryDone, err
+	}
+	reg := ap.LocalRegs[i]
+	if queryDone {
+		return true, process.ResolvePipelineSendError(proc, reg)
+	}
+	if !reg.SendData(proc.Ctx, ap.ctr.sp, i) {
+		if err = process.ResolvePipelineSendError(proc, reg); err == nil {
+			err = context.Canceled
+		}
+		return false, err
+	}
 	return false, nil
 }
 
@@ -311,7 +312,7 @@ func shuffleToAllFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bo
 	if ap.ShuffleType == plan2.ShuffleToRegIndex {
 		return sendBatToIndexOutcome(ap, proc, bat, uint32(bat.ShuffleIDX))
 	} else if ap.ShuffleType == plan2.ShuffleToLocalMatchedReg {
-		return false, sendBatToLocalMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
+		return sendBatToLocalMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
 	} else {
 		return sendBatToMultiMatchedRegOutcome(ap, proc, bat, uint32(bat.ShuffleIDX))
 	}
@@ -354,6 +355,10 @@ func sendToAnyLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (
 // if the reg which you want to send to is closed
 // send it to next one.
 func sendToAnyRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
+	return sendToAnyRemote(bat, ap, proc, false)
+}
+
+func sendToAnyRemoteWithFallback(bat *batch.Batch, ap *Dispatch, proc *process.Process, allowLocalFallback bool) (bool, error) {
 	if !ap.ctr.prepared {
 		end, err := ap.waitRemoteRegsReady(proc)
 		if err != nil {
@@ -394,17 +399,20 @@ func sendToAnyRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 		receiverID := fmt.Sprintf("%s(Idx=%d)", reg.Uid.String(), regIdx)
 
 		// SendToAny uses tolerant mode - can failover to other receivers
-		remove, err := sendBatchToClientSession(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
+		outcome, err := sendBatchToClientSessionOutcome(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
 		if err != nil {
 			// Network error or other critical error
 			return false, err
 		}
 
-		if remove {
-			// Receiver is done, try next one
+		if outcome.receiverDone {
 			ap.ctr.removeIdxReceiver(regIdx)
 			ap.ctr.sendCnt++
 			retriesLeft--
+			// Only an explicit stop of the last remote permits retrying this batch locally.
+			if allowLocalFallback && ap.ctr.remoteRegsCnt == 0 && outcome.explicitlyStopped {
+				return true, nil
+			}
 			continue
 		}
 
@@ -428,10 +436,10 @@ func sendToAnyFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 		}
 		if allclosed { // all local reg closed, change sendFunc to send remote only
 			ap.ctr.sendFunc = sendToAnyRemoteFunc
-			return sendToAnyRemote(bat, ap, proc)
+			return sendToAnyRemoteFunc(bat, ap, proc)
 		}
 	} else {
-		allclosed, err := sendToAnyRemote(bat, ap, proc)
+		allclosed, err := sendToAnyRemote(bat, ap, proc, true)
 		if err != nil {
 			return false, err
 		}
@@ -442,34 +450,6 @@ func sendToAnyFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 	}
 	return false, nil
 
-}
-
-// sendBatchToClientSession sends batch data to remote receiver
-//
-// Parameters:
-//   - ctx: context
-//   - encodeBatData: encoded batch data
-//   - wcs: wrapped client session
-//   - failureMode: how to handle receiver failures (strict or tolerant)
-//   - receiverID: receiver identifier for error messages
-//
-// Returns receiverDone for compatibility with existing callers. New dispatch
-// paths use sendBatchToClientSessionOutcome so they can distinguish a
-// certified consumer retirement from an unavailable receiver.
-//
-// When ReceiverDone=true, a live StopSending certificate is a normal
-// consumer-owned retirement. Without that certificate, failureMode controls
-// whether the receiver is a strict data-loss error or a tolerant failover.
-func sendBatchToClientSession(
-	ctx context.Context,
-	encodeBatData []byte,
-	wcs *process.WrapCs,
-	failureMode receiverFailureMode,
-	receiverID string,
-) (receiverDone bool, err error) {
-	outcome, err := sendBatchToClientSessionOutcome(
-		ctx, encodeBatData, wcs, failureMode, receiverID)
-	return outcome.receiverDone, err
 }
 
 func sendBatchToClientSessionOutcome(

@@ -128,6 +128,21 @@ func validateTaskSourcePrimaryKeys(
 						continue
 					}
 				}
+				if len(cols) <= 8 {
+					validationErr = moerr.NewInternalError(ctx, "CDC source eligibility query missing extra_info column")
+					return false
+				}
+				if !cols[8].IsNull(uint64(i)) {
+					evolved, decodeErr := catalog.ExtraInfoHasSchemaEvolved(cols[8].GetBytesAt(i))
+					if decodeErr != nil {
+						validationErr = decodeErr
+						return false
+					}
+					if evolved {
+						validationErr = moerr.NewNotSupportedf(ctx, "CDC does not support schema-evolved source table %s.%s", dbName, tableName)
+						return false
+					}
+				}
 				hasForeignKey, decodeErr := TableHasForeignKeyConstraint(cols[6].GetBytesAt(i))
 				if decodeErr != nil {
 					validationErr = decodeErr

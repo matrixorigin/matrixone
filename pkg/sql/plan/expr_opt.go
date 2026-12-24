@@ -1749,6 +1749,84 @@ func (builder *QueryBuilder) normalizeColumnDomain(filters []*plan.Expr) []*plan
 	return newFilters
 }
 
+// foldContradictedScanFilters replaces the filters of a scan that keep no row
+// by FALSE, so that it reads nothing (see columnEqualityContradicted). It runs
+// after join ordering, which pushes deduced column equalities onto scans.
+func (builder *QueryBuilder) foldContradictedScanFilters(nodeID int32) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.foldContradictedScanFilters(child)
+	}
+	if node.NodeType != plan.Node_TABLE_SCAN || len(node.FilterList) == 0 {
+		return
+	}
+	if columnEqualityContradicted(node.FilterList) {
+		node.FilterList = []*plan.Expr{MakeFalseExpr()}
+	}
+}
+
+// columnEqualityContradicted reports conjuncts x = y and x <> y on the same two
+// columns of one type: no row satisfies both, and a NULL fails x = y. A join
+// that equates two columns of one table with a third, such as v.id = e.src
+// and v.id = e.dst, gives that table's scan e.src = e.dst; a predicate
+// e.src <> e.dst beside it then keeps no row, and the scan reads nothing.
+// Filters are walked through AND in place; only column-vs-column (in)equalities
+// are recorded, so a scan without one allocates nothing.
+func columnEqualityContradicted(filters []*plan.Expr) bool {
+	var seen columnEqualities
+	for _, filter := range filters {
+		if seen.contradicted(filter) {
+			return true
+		}
+	}
+	return false
+}
+
+type columnPair [4]int32
+
+type columnEqualities struct {
+	equal, unequal []columnPair
+}
+
+func (s *columnEqualities) contradicted(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	if fn.Func.ObjName == "and" {
+		for _, arg := range fn.Args {
+			if s.contradicted(arg) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(fn.Args) != 2 {
+		return false
+	}
+	left, right := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+	if left == nil || right == nil || fn.Args[0].Typ.Id != fn.Args[1].Typ.Id || fn.Args[0].Typ.Scale != fn.Args[1].Typ.Scale {
+		return false
+	}
+	pair := columnPair{left.RelPos, left.ColPos, right.RelPos, right.ColPos}
+	if pair[0] > pair[2] || pair[0] == pair[2] && pair[1] > pair[3] {
+		pair = columnPair{right.RelPos, right.ColPos, left.RelPos, left.ColPos}
+	}
+	switch fn.Func.ObjName {
+	case "=":
+		if slices.Contains(s.unequal, pair) {
+			return true
+		}
+		s.equal = append(s.equal, pair)
+	case "<>", "!=":
+		if slices.Contains(s.equal, pair) {
+			return true
+		}
+		s.unequal = append(s.unequal, pair)
+	}
+	return false
+}
+
 // inFilterDomain carries a column's constant IN set for propagation into
 // OR branches or nested NOT expressions.
 type inFilterDomain struct {

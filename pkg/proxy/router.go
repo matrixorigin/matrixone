@@ -227,18 +227,10 @@ func withSessionAllocator(allocator frontend.Allocator) routeOption {
 	}
 }
 
-// withCNHealthCheckDisabled disables the CN health circuit breaker.
-func withCNHealthCheckDisabled() routeOption {
+func withCNHealthChecker(health *cnHealthChecker) routeOption {
 	return func(r *router) {
-		r.healthDisabled = true
-	}
-}
-
-// withCNHealthCheckCooldown sets the base and max cooldown of the CN health
-// circuit breaker.
-func withCNHealthCheckCooldown(base, max time.Duration) routeOption {
-	return func(r *router) {
-		r.healthOpts = append(r.healthOpts, withCNHealthCooldown(base, max))
+		r.health = health
+		r.healthDisabled = health == nil
 	}
 }
 
@@ -277,7 +269,7 @@ func newRouter(
 	if rt.authTimeout == 0 { // for test
 		rt.authTimeout = defaultAuthTimeout / 3
 	}
-	if !rt.healthDisabled {
+	if rt.health == nil && !rt.healthDisabled {
 		rt.health = newCNHealthChecker(rt.healthOpts...)
 	}
 	return rt
@@ -391,7 +383,7 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 		return candidates[0], nil
 	}
 
-	s := r.rebalancer.connManager.selectOne(c.hash, candidates)
+	s := r.rebalancer.connManager.selectWithResources(c.hash, candidates, r.rebalancer.resources.snapshot())
 	if s == nil {
 		return nil, ErrNoAvailableCNServers
 	}
@@ -449,9 +441,14 @@ func (r *router) routeForTransfer(
 
 	var cns []*CNServer
 	var sourceEligible bool
+	plan := plannedMove(ctx)
+	var pool []string
 	var tierCount int
 	err = visitPreferredCNs(ctx, working, c, func(cn *metadata.CNService) {
 		tierCount++
+		if plan != nil {
+			pool = append(pool, cn.ServiceID)
+		}
 		sourceEligible = sourceEligible || source.matches(cn.ServiceID, cn.SQLAddress)
 		if pluginTarget == nil && !source.excludes(cn.ServiceID, cn.SQLAddress, filter) {
 			cns = append(cns, cnForClient(c, cn))
@@ -463,6 +460,12 @@ func (r *router) routeForTransfer(
 	if sourceEligible && (source.typ == transferByEvacuation ||
 		source.typ == transferByRebalance && tierCount == 1) {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	if plan != nil {
+		if !sourceEligible || source.cn == nil || source.cn.uuid != plan.source || recommended != nil {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		return r.routeMove(plan, c, cns, pool, nil)
 	}
 	if pluginTarget != nil {
 		return pluginTarget, nil
@@ -494,7 +497,7 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 	if cn == nil {
 		return true
 	}
-	if !r.health.canReuseCachedCN(cn.uuid) || r.moCluster == nil {
+	if !r.health.canRouteWithoutProbe(cn.uuid) || r.moCluster == nil {
 		return false
 	}
 
@@ -559,14 +562,14 @@ func (r *router) connect(
 	)
 	if err != nil {
 		// Connection failed, remove the placeholder that was added in selectOne.
-		r.rebalancer.connManager.selectOneFailed(cn.hash, cn.uuid)
+		r.rebalancer.connManager.cancelSelection(cn)
 		// Only Route-selected session connects feed back into the breaker, and
 		// only timeout/overload-like failures should be classified as
 		// temporarily unhealthy. Hard dial failures (ECONNREFUSED, etc.) keep
 		// their old semantics instead of being globally reclassified as
 		// "busy".
 		if accountHealth && isTimeoutErr(err) {
-			r.health.reportFailure(cn.uuid, cn.addr)
+			r.health.reportFailure(cn)
 		}
 		return nil, nil, err
 	}
@@ -575,7 +578,7 @@ func (r *router) connect(
 	if r.test {
 		sc.registerTunnel()
 		if accountHealth {
-			r.health.reportSuccess(cn.uuid, cn.addr)
+			r.health.reportSuccess(cn)
 		}
 		// The second value should be recognized OK packet.
 		return sc, makeOKPacket(8), nil
@@ -605,11 +608,11 @@ func (r *router) connect(
 	if err != nil {
 		_ = sc.Close()
 		// Handshake failed, remove the placeholder that was added in selectOne.
-		r.rebalancer.connManager.selectOneFailed(cn.hash, cn.uuid)
+		r.rebalancer.connManager.cancelSelection(cn)
 		if accountHealth && isTimeoutErr(err) {
 			// A handshake timeout (most commonly an overloaded CN stuck on
 			// login/session creation) marks the CN temporarily unhealthy.
-			r.health.reportFailure(cn.uuid, cn.addr)
+			r.health.reportFailure(cn)
 		}
 		return nil, nil, err
 	}
@@ -621,7 +624,7 @@ func (r *router) connect(
 	if accountHealth {
 		// The Route-selected CN accepted a new session: close its breaker if
 		// it was open.
-		r.health.reportSuccess(cn.uuid, cn.addr)
+		r.health.reportSuccess(cn)
 	}
 
 	return sc, packetToBytes(resp), nil

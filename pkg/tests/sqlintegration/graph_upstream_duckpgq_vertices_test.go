@@ -102,7 +102,7 @@ var duckVertexCases = []upstreamGraphCase{
 	{ref: "vertex_elimination:411", sql: "SELECT * FROM GRAPH_TABLE (g MATCH (p IS Person) COLUMNS (p.id)) g", want: []string{"1", "2", "3"}},
 	{ref: "vertex_elimination:436", sql: "SELECT * FROM GRAPH_TABLE (g MATCH (f IS Forum)-[m IS hasModerator]->(p IS Person) COLUMNS (f.id, p.id AS id_2)) g", want: []string{"1000|1"}},
 	{ref: "vertex_elimination:462", sql: "SELECT * FROM GRAPH_TABLE (g MATCH (a IS Person)-[k IS knows]->(b IS Person), (a IS Person)-[hi IS hasInterest]->(t IS Tag) COLUMNS (a.id, b.name, t.name AS name_2)) g",
-		err: "more than one path pattern"},
+		want: []string{"1|Bob|t1", "1|Carol|t1", "2|Carol|t1", "3|Alice|t2"}},
 	{ref: "vertex_elimination:480", sql: "SELECT * FROM GRAPH_TABLE (g MATCH (a IS Person)-[k1 IS knows]->(b IS Person)-[k2 IS knows]->(a IS Person) COLUMNS (a.id, b.id AS id_2)) g",
 		want: []string{"1|3", "3|1"}},
 	{ref: "vertex_elimination:490", sql: "SELECT count(*) FROM GRAPH_TABLE (g MATCH (a IS Person)-[k IS knows]->(a IS Person) COLUMNS (a.id)) g", want: []string{"0"}},

@@ -96,8 +96,8 @@ func checkHiveStageURL(u *url.URL) error {
 	return nil
 }
 
-func expandSubStage(s stage.StageDef, proc *process.Process, bounded bool) (stage.StageDef, error) {
-	if bounded {
+func expandSubStage(s stage.StageDef, proc *process.Process, hive bool) (stage.StageDef, error) {
+	if hive {
 		if err := checkHiveStageURL(s.Url); err != nil {
 			return stage.StageDef{}, err
 		}
@@ -110,6 +110,8 @@ func expandSubStage(s stage.StageDef, proc *process.Process, bounded bool) (stag
 	// message. The walk is bounded by the number of distinct stages: every hop consumes one name.
 	visited := make(map[string]struct{})
 	var chain []string
+	var prefixes []string
+	var outerQuery string
 
 	for s.Url.Scheme == stage.STAGE_PROTOCOL {
 		stagename, prefix, query, err := stage.ParseStageUrl(s.Url)
@@ -129,17 +131,59 @@ func expandSubStage(s stage.StageDef, proc *process.Process, bounded bool) (stag
 			return stage.StageDef{}, err
 		}
 
-		if bounded {
+		if hive {
 			if err := checkHiveStageURL(res.Url); err != nil {
 				return stage.StageDef{}, err
 			}
+			res.Url = res.Url.JoinPath(prefix)
+			res.Url.RawQuery = query
+		} else {
+			if len(prefixes) == 0 {
+				outerQuery = query
+			}
+			prefixes = append(prefixes, prefix)
 		}
-		res.Url = res.Url.JoinPath(prefix)
-		res.Url.RawQuery = query
 		s = res
 	}
 
+	if len(prefixes) > 0 {
+		// Resolve from the backing Stage outward. Each prefix must stay inside
+		// the directory of the Stage it references before the next hop can use it.
+		resolvedPath := s.Url.Path
+		for i := len(prefixes) - 1; i >= 0; i-- {
+			p, err := joinStagePath(resolvedPath, prefixes[i])
+			if err != nil {
+				return stage.StageDef{}, err
+			}
+			resolvedPath = p
+		}
+		if resolvedPath != s.Url.Path {
+			s.Url.Path, s.Url.RawPath = resolvedPath, ""
+		}
+		s.Url.RawQuery = outerQuery
+	}
+
 	return s, nil
+}
+
+// joinStagePath checks and joins decoded URL paths. A virtual absolute root
+// makes containment independent of how the backing URL represents its path.
+func joinStagePath(base, suffix string) (string, error) {
+	root := path.Join("/", base)
+	target := path.Join(root, suffix)
+	if root != "/" && target != root && !strings.HasPrefix(target, root+"/") {
+		return "", moerr.NewBadConfig(context.TODO(), "stage path is outside the stage root")
+	}
+
+	// Preserve the backing URL's path form and an explicit trailing slash
+	// on the last path element, as URL.JoinPath does.
+	if !strings.HasPrefix(base, "/") {
+		target = strings.TrimPrefix(target, "/")
+	}
+	if strings.HasSuffix(suffix, "/") && !strings.HasSuffix(target, "/") {
+		target += "/"
+	}
+	return target, nil
 }
 
 func ensureStageEnabled(s stage.StageDef) error {
@@ -297,7 +341,13 @@ func UrlToStageDefFromURL(aurl *url.URL, proc *process.Process) (s stage.StageDe
 		return stage.StageDef{}, err
 	}
 
-	s.Url = s.Url.JoinPath(subpath)
+	resolvedPath, err := joinStagePath(s.Url.Path, subpath)
+	if err != nil {
+		return stage.StageDef{}, err
+	}
+	if resolvedPath != s.Url.Path {
+		s.Url.Path, s.Url.RawPath = resolvedPath, ""
+	}
 	s.Url.RawQuery = query
 
 	return s, nil

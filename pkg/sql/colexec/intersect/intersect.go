@@ -82,6 +82,9 @@ func (intersect *Intersect) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 			if isLast {
 				intersect.ctr.state = end
+				if result.Batch != nil {
+					return result, nil
+				}
 				continue
 			}
 			return result, nil
@@ -147,6 +150,7 @@ func (intersect *Intersect) buildHashTable(proc *process.Process, analyzer proce
 
 				if v > rowcnt {
 					ctr.unmatched[rowcnt] = true
+					ctr.unmatchedCount++
 					rowcnt++
 				}
 			}
@@ -157,6 +161,9 @@ func (intersect *Intersect) buildHashTable(proc *process.Process, analyzer proce
 
 func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer process.Analyzer, idx int, result *vm.CallResult) (bool, error) {
 	ctr := &intersect.ctr
+	if ctr.unmatchedCount == 0 && !intersect.SharedProbe {
+		return true, nil
+	}
 	child, err := vm.GetChild(intersect, idx)
 	if err != nil {
 		return false, err
@@ -176,8 +183,9 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 			return true, nil
 		}
 
-		// empty batch
-		if input.Batch.IsEmpty() {
+		// A shared producer serves other owners. Drain to EOF without any
+		// further hashing, preserving yield, error and cancellation handling.
+		if ctr.unmatchedCount == 0 || input.Batch.IsEmpty() {
 			continue
 		}
 
@@ -231,6 +239,7 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 
 				needInsert[j] = 1
 				ctr.unmatched[v-1] = false
+				ctr.unmatchedCount--
 				insertcnt++
 			}
 			ctr.buf.AddRowCount(insertcnt)
@@ -242,10 +251,13 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 					}
 				}
 			}
+			if ctr.unmatchedCount == 0 {
+				break
+			}
 		}
 
 		analyzer.Alloc(int64(ctr.buf.Size()))
 		result.Batch = ctr.buf
-		return false, nil
+		return ctr.unmatchedCount == 0 && !intersect.SharedProbe, nil
 	}
 }

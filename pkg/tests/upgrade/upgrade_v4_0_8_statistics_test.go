@@ -102,7 +102,7 @@ func TestV407UpgradeRefreshesStatistics(t *testing.T) {
 				defer func() {
 					// Restore the shared cluster's view even if an assertion fails mid-upgrade.
 					restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 30*time.Second)
-					restoreErr := replaceView(restoreCtx, test.accountID, sysview.InformationSchemaStatisticsPrefixSubPartDDL)
+					restoreErr := replaceView(restoreCtx, test.accountID, sysview.InformationSchemaStatisticsIndexOrderDDL)
 					restoreCancel()
 					dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					_, dropErr := conn.ExecContext(dropCtx, "drop database "+dbName)

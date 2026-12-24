@@ -16,10 +16,10 @@ package mergecte
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/cteaccount"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -43,7 +43,6 @@ type container struct {
 	allocation  colexec.SetOperationAllocation
 	directories colexec.AnalyticAllocation
 	accounted   bool
-	iterator    hashmap.Iterator
 	buf         *batch.Batch
 	bats        []*batch.Batch
 	curNodeCnt  int32
@@ -56,9 +55,36 @@ type container struct {
 	// hasRecursiveRows tracks whether the current recursive round added rows
 	// to the CTE frontier. It spans all sender Last markers in that round.
 	hasRecursiveRows bool
-	hashTable        *hashmap.StrHashMap
-	insertedRows     bitmap.Bitmap
-	memory           cteaccount.Accountant
+	// dedupKeys is the operator's DedupKeys. keyVecs is scratch for those
+	// columns of the batch being filtered.
+	dedupKeys []int32
+	keyVecs   []*vector.Vector
+	distinct  bool
+	// keys holds the rows seen so far. It is created with the first rows,
+	// whose types decide its kind.
+	keys keySet
+	// keysPeak is the largest size keys had, of which the analyzer has been
+	// told. Buffers a set frees and makes again count once.
+	keysPeak int64
+	// dedupWorkers and splitRows, when not 0, replace the defaults of the
+	// sets that split their keys over workers.
+	dedupWorkers int
+	splitRows    int
+	insertedRows bitmap.Bitmap
+	memory       cteaccount.Accountant
+}
+
+// keySet finds the new rows of a key.
+type keySet interface {
+	// insert adds the n rows of vecs from start and marks the new ones in
+	// inserted, at their index.
+	insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error
+	// size is the memory the set holds.
+	size() int64
+	// release frees what the set holds only to go faster, and reports
+	// whether it held anything.
+	release() bool
+	free()
 }
 
 type MergeCTE struct {
@@ -66,6 +92,11 @@ type MergeCTE struct {
 
 	NodeCnt  int
 	Distinct bool
+	// Workers, when not 0, bounds the workers that deduplicate the rows.
+	Workers int
+	// DedupKeys holds the positions of the columns Distinct compares; empty
+	// compares the whole row. The first row of a key is kept.
+	DedupKeys []int32
 
 	vm.OperatorBase
 }
@@ -119,8 +150,19 @@ func (mergeCTE *MergeCTE) WithNodeCnt(nodeCnt int) *MergeCTE {
 	return mergeCTE
 }
 
+// WithWorkers bounds the workers that deduplicate the rows, as max_dop does.
+func (mergeCTE *MergeCTE) WithWorkers(workers int) *MergeCTE {
+	mergeCTE.Workers = workers
+	return mergeCTE
+}
+
 func (mergeCTE *MergeCTE) WithDistinct(distinct bool) *MergeCTE {
 	mergeCTE.Distinct = distinct
+	return mergeCTE
+}
+
+func (mergeCTE *MergeCTE) WithDedupKeys(keys []int32) *MergeCTE {
+	mergeCTE.DedupKeys = keys
 	return mergeCTE
 }
 
@@ -168,11 +210,10 @@ func (mergeCTE *MergeCTE) Free(proc *process.Process, pipelineFailed bool, err e
 }
 
 func (ctr *container) cleanHashTable(mp *mpool.MPool) {
-	hashmap.IteratorClearOwner(ctr.iterator)
-	ctr.iterator = nil
 	ctr.insertedRows.Free()
-	if ctr.hashTable != nil {
-		ctr.hashTable.Free()
-		ctr.hashTable = nil
+	if ctr.keys != nil {
+		ctr.keys.free()
+		ctr.keys = nil
 	}
+	ctr.keysPeak = 0
 }

@@ -377,7 +377,7 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 	}
 	var visibleWork int
 	stopCause := errors.New("optional observation cancelled")
-	for _, scenario := range []string{"complete", "coordination held", "cache writer", "two matching blocks", "missing overlap", "NaN overlap", "empty", "budget", "cancelled", "stale stats", "row population", "block population", "pending", "transport unavailable", "entry replaced", "unrelated subscription", "engine contended", "subscriber contended"} {
+	for _, scenario := range []string{"complete", "coordination held", "cache writer", "two matching blocks", "missing overlap", "NaN overlap", "empty", "budget", "cancelled", "stale stats", "row population", "block population", "pending", "transport unavailable", "entry replaced", "unrelated subscription", "subscription map locked", "engine contended", "subscriber contended"} {
 		t.Run(scenario, func(t *testing.T) {
 			request := req
 			request.Bound = append([]byte(nil), req.Bound...)
@@ -430,6 +430,9 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 			case "entry replaced":
 				e.pClient.subscribed.m[98] = &subEntry{dbID: 11, state: Subscribed}
 				t.Cleanup(func() { e.pClient.subscribed.m[98] = &subEntry{dbID: 10, state: Subscribed} })
+			case "subscription map locked":
+				e.pClient.subscribed.rw.Lock()
+				t.Cleanup(e.pClient.subscribed.rw.Unlock)
 			case "unrelated subscription":
 				subscriber := e.pClient.subscriber
 				previous := subscriber.sendSubscribe
@@ -441,7 +444,7 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 					return nil
 				}
 				go func() {
-					_, _, err := e.pClient.isNotUnsubscribing(f.ctx, 10, 999)
+					_, _, _, err := e.pClient.trySubscribe(f.ctx, 10, 999)
 					done <- err
 				}()
 				t.Cleanup(func() {
@@ -466,7 +469,7 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			wantRows := scenario == "complete" || scenario == "coordination held" || scenario == "two matching blocks" || scenario == "missing overlap" || scenario == "NaN overlap"
+			wantRows := scenario == "complete" || scenario == "unrelated subscription" || scenario == "coordination held" || scenario == "two matching blocks" || scenario == "missing overlap" || scenario == "NaN overlap"
 			require.Equal(t, wantRows || scenario == "empty", complete)
 			if wantRows {
 				want := engine.IndexBlockInput{Rows: 2, Blocks: 1}

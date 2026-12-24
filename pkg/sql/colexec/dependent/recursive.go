@@ -64,7 +64,9 @@ func (c *cursor) openRecursive() (*recursiveCursor, error) {
 	}
 	var err error
 	state.kernel, err = openKernel(r.proc, func(p *process.Process, ports []*DemandInput) (vm.Operator, error) {
-		op := mergecte.NewArgument().WithNodeCnt(len(n.SourceStep) - 1).WithDistinct(n.RecursiveUnionDistinct)
+		// A dependent query runs on one worker, so does its deduplication.
+		op := mergecte.NewArgument().WithNodeCnt(len(n.SourceStep) - 1).WithDistinct(n.RecursiveUnionDistinct).
+			WithDedupKeys(n.RecursiveDedupKey).WithWorkers(1)
 		op.SetAnalyzeControl(int(n.NodeId), false)
 		for _, port := range ports {
 			port.SetIdx(int(n.NodeId))
@@ -149,8 +151,7 @@ func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 		if need >= 0 {
 			s.pending = need
 			if need == 0 {
-				child, err := r.pull(r.execution.template.query.Steps[n.SourceStep[0]])
-				return vm.ContinuationStep{Child: child}, err
+				return pullStep(r.pull(r.execution.template.query.Steps[n.SourceStep[0]]))
 			}
 			if s.frontier == nil {
 				return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "recursive input before initial round")
@@ -172,8 +173,7 @@ func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 				}
 				s.round.frontier, s.round.frontierStep = s.frontier, s.frontierStep
 			}
-			child, err := s.round.pull(r.execution.template.query.Steps[n.SourceStep[s.member]])
-			return vm.ContinuationStep{Child: child}, err
+			return pullStep(s.round.pull(r.execution.template.query.Steps[n.SourceStep[s.member]]))
 		}
 		if b == nil {
 			s.done = true

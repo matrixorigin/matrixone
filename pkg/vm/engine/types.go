@@ -1087,6 +1087,9 @@ type RangesParam struct {
 	Policy             DataCollectPolicy
 	Rsp                *RangesShuffleParam
 	DontSupportRelData bool
+	// MarkKeyRuns asks for the marks that KeyRunReader reports. The table's
+	// primary key must have several columns, the first one an integer.
+	MarkKeyRuns bool
 }
 
 var DefaultRangesParam RangesParam = RangesParam{
@@ -1284,6 +1287,15 @@ type Reader interface {
 	//SetScanType()
 }
 
+// KeyRunReader is an optional Reader capability. LastReadHasKeyRuns reports
+// that the last batch holds rows of exactly one stored block, and that no row
+// visible to the scan outside this batch has a leading primary key value
+// strictly between the first and the last one of the batch, provided that the
+// batch is in key order. The caller must check the order.
+type KeyRunReader interface {
+	LastReadHasKeyRuns() bool
+}
+
 // ExplainDiagnosticReader is an optional Reader capability for execution
 // details that must reach EXPLAIN ANALYZE. TakeExplainDiagnostics transfers
 // ownership to the caller and must not return the same diagnostic twice.
@@ -1445,7 +1457,8 @@ type ReaderMembershipFilter struct {
 	// read completes through the ordinary borrowed-predicate route instead.
 	Bypass bool
 	// PredicateColumns is the original ordered chain's required input set.
-	// Nil retains early-column behavior for callers without staged metadata.
+	// Nil retains early-column behavior for callers without staged metadata;
+	// empty means the scan has no predicate besides the membership.
 	PredicateColumns []int
 	// PredicatesTotal permits early rejection only for a proven total chain.
 	// Custom callbacks and unknown/fallible predicates preserve their order.
@@ -1494,6 +1507,18 @@ func (r *ReaderFilterRequest) MembershipScratch(width int, mp *mpool.MPool) (*Re
 		s.physicalMP = owner
 	}
 	return s, nil
+}
+
+// MembershipOnly reports whether the request exists only for its membership: a
+// scan without filters, whose other reads are plain ones.
+func (r *ReaderFilterRequest) MembershipOnly() bool {
+	return r != nil && r.Membership != nil && r.Membership.PredicateColumns != nil && len(r.Membership.PredicateColumns) == 0
+}
+
+// HoldsMembershipScratch reports whether a block went through the membership
+// stage since the scratch was last freed.
+func (r *ReaderFilterRequest) HoldsMembershipScratch() bool {
+	return r != nil && r.Membership != nil && r.Membership.scratch != nil
 }
 
 // View returns column's predicate view, empty, of type typ. A view of
