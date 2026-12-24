@@ -30,6 +30,10 @@ import (
 // read in place or start inside a word or carry bits beyond its length.
 func TestReadOnlyMaskMatchesOwned(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	}()
 	rng := rand.New(rand.NewSource(7))
 	const maxRows = 700
 	fixed, strs, plain := NewVec(types.T_int64.ToType(), mp), NewVec(types.T_varchar.ToType(), mp), NewVec(types.T_int64.ToType(), mp)
@@ -158,6 +162,7 @@ func TestReadOnlyMaskMatchesOwned(t *testing.T) {
 func BenchmarkUnionByReadOnlyMask(b *testing.B) {
 	const rows = 8192
 	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
 	rng := rand.New(rand.NewSource(3))
 	src := NewVec(types.T_int64.ToType(), mp)
 	for i := range rows {
