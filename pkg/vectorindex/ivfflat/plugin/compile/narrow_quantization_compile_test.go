@@ -67,6 +67,9 @@ type scriptedCtx struct {
 	// result of its lookup. A missing key yields an empty result, which is how a
 	// pre-quantizer index (no bounds row) looks.
 	bounds map[string]executor.Result
+	// version is the metadata generation returned by the pruning lookup. The
+	// zero value models the initial CREATE INDEX generation.
+	version int64
 }
 
 func (c *scriptedCtx) QryDatabase() string              { return c.db }
@@ -89,6 +92,9 @@ func (c *scriptedCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	if c.failSelectSubstr != "" && strings.Contains(sql, c.failSelectSubstr) {
 		return executor.Result{}, moerr.NewInternalErrorNoCtx("scripted SELECT failure")
 	}
+	if strings.Contains(sql, "'version'") {
+		return int64Result(c.version), nil
+	}
 	for key, res := range c.bounds {
 		if strings.Contains(sql, "'"+key+"'") {
 			return res, nil
@@ -96,6 +102,18 @@ func (c *scriptedCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	}
 	// count(*) and any unscripted lookup: no batches at all.
 	return executor.Result{}, nil
+}
+
+func int64Result(value int64) executor.Result {
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.T_int64.ToType(), mp)
+	if err := vector.AppendFixed(vec, value, false, mp); err != nil {
+		panic(err)
+	}
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(1)
+	return executor.Result{Batches: []*batch.Batch{bat}, Mp: mp}
 }
 
 // joinSQL returns the single INSERT ... CENTROIDX ... statement produced by
@@ -479,7 +497,7 @@ func TestRunCreateOrReindex_EvictsEveryCachedGeneration(t *testing.T) {
 		catalog.IndexAlgoParamOpType, "vector_l2_ops"))
 	defs[catalog.SystemSI_IVFFLAT_TblType_Centroids].IndexTableName = centroids
 
-	ctx := &scriptedCtx{db: "db", tblDef: srcTableDef()}
+	ctx := &scriptedCtx{db: "db", tblDef: srcTableDef(), version: 1}
 	require.NoError(t, runCreateOrReindex(ctx, defs, false))
 
 	require.True(t, gen0.destroyed.Load())
@@ -494,7 +512,7 @@ func TestRunCreateOrReindex_EvictsEveryCachedGeneration(t *testing.T) {
 // leave old-version entries that searches at the new version silently ignore, and
 // skipping the entries insert leaves an index that returns nothing.
 func TestRunCreateOrReindex_SyncBuildRunsEntries(t *testing.T) {
-	ctx := &scriptedCtx{db: "db", tblDef: srcTableDef()}
+	ctx := &scriptedCtx{db: "db", tblDef: srcTableDef(), version: 1}
 	defs := ivfIndexDefs(params(
 		catalog.IndexAlgoParamLists, "1",
 		catalog.IndexAlgoParamOpType, "vector_l2_ops",
