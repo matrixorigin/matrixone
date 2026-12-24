@@ -158,7 +158,7 @@ func testUnsupportedPreparePreservesDiagnosticsNative(t *testing.T, cn embed.Ser
 			assertWireError(t, err, 1064, "42000")
 		}
 		_, err = conn.ExecContext(ctx, "execute p")
-		require.ErrorContains(t, err, "prepared statement 'p' does not exist")
+		assertWireError(t, err, 1243, "HY000")
 	})
 
 	t.Run("extension prepare feature error", func(t *testing.T) {
@@ -184,7 +184,7 @@ func testUnsupportedPreparePreservesDiagnosticsNative(t *testing.T, cn embed.Ser
 					require.ErrorContains(t, err, "extension statements are not supported in MatrixOne")
 				}
 				_, err = conn.ExecContext(ctx, "execute rejected_extension")
-				require.ErrorContains(t, err, "prepared statement 'rejected_extension' does not exist")
+				assertWireError(t, err, 1243, "HY000")
 			})
 		}
 	})
