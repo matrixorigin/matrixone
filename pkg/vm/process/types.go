@@ -682,6 +682,14 @@ func (proc *Process) GetPrepareParamKind(i int) vector.PrepareParamKind {
 	if proc.getPrepareParamMeta(i, 3) {
 		kind |= 4
 	}
+	if kind == vector.PrepareParamTemporal {
+		if proc.getPrepareParamMeta(i, 4) {
+			kind |= 8
+		}
+		if proc.getPrepareParamMeta(i, 5) {
+			kind |= 16
+		}
+	}
 	return kind
 }
 

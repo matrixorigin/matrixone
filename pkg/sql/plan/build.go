@@ -87,6 +87,7 @@ func buildSelectWithOptions(
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
+	builder.collectSelectWarnings = stmtType == plan.Query_SELECT
 	rootId, err := builder.bindSelect(stmt, bindCtx, true)
 	if err != nil {
 		return nil, err

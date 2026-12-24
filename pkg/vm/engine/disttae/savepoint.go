@@ -82,6 +82,11 @@ func (txn *Transaction) savepointTarget(ctx context.Context, name string) (works
 func (txn *Transaction) RollbackToSavepoint(ctx context.Context, name string) (bool, bool, error) {
 	m, count, found, err := txn.savepointTarget(ctx, name)
 	if err != nil || !found {
+		// Preflight did not undo any writes. Keep the transaction open for
+		// explicit rollback, but never let a later commit publish them.
+		if found && err != nil {
+			txn.savepointRollbackFailed.Store(true)
+		}
 		return found, false, err
 	}
 	for j := 0; j < count; j++ {

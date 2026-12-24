@@ -49,7 +49,7 @@ const (
 type PrepareParamKind uint8
 
 // Values are bit-packed into bool sections for remote Process transport. Keep
-// the numeric assignments stable and within three bits.
+// original three bits stable so older readers see temporal subtypes as temporal.
 const (
 	PrepareParamNone PrepareParamKind = iota
 	PrepareParamInteger
@@ -59,13 +59,20 @@ const (
 	PrepareParamFloat32
 	PrepareParamBinaryString
 	PrepareParamTemporal
+	PrepareParamDate     PrepareParamKind = PrepareParamTemporal | 8
+	PrepareParamTime     PrepareParamKind = PrepareParamTemporal | 16
+	PrepareParamDatetime PrepareParamKind = PrepareParamTemporal | 24
 )
+
+func (kind PrepareParamKind) IsTemporal() bool {
+	return kind == PrepareParamTemporal || kind == PrepareParamDate || kind == PrepareParamTime || kind == PrepareParamDatetime
+}
 
 // IsString reports whether conversions should consume the parameter's text
 // representation directly. Temporal values retain a distinct source kind for
 // functions that require an actual SQL string.
 func (kind PrepareParamKind) IsString() bool {
-	return kind == PrepareParamNone || kind == PrepareParamBinaryString || kind == PrepareParamTemporal
+	return kind == PrepareParamNone || kind == PrepareParamBinaryString || kind.IsTemporal()
 }
 
 // Vector represent a column

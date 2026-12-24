@@ -563,6 +563,7 @@ func doComQueryInBack(
 	for i, cw := range cws {
 		backSes.mrs = &MysqlResultSet{}
 		stmt := cw.GetAst()
+		refreshProcessStmtProfileForPreparedStmt(proc, stmt)
 
 		if input.isRestore {
 			switch s := stmt.(type) {
@@ -1519,7 +1520,7 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 			return backSes.procedure.sqlMode, nil
 		}
 		return "", nil
-	case queryMaxWorkers, queryPoolStrict, "optimizer_hints":
+	case queryMaxWorkers, queryPoolStrict, "optimizer_hints", "group_concat_max_len":
 		return getUpstreamSysVar()
 	case "foreign_key_checks", "mo_table_stats.force_update", "mo_table_stats.use_old_impl", "mo_table_stats.reset_update_time":
 		return getUpstreamSysVar()
