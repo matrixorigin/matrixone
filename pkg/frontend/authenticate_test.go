@@ -13622,6 +13622,11 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL {
 		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
 	}
+	if !ok && (strings.Contains(bt.currentSql, "extra_info from mo_catalog.mo_tables where ") ||
+		strings.HasPrefix(bt.currentSql, "select pub_name, database_name, coalesce(table_list, '')") ||
+		strings.HasPrefix(bt.currentSql, "select task_name, tables, coalesce(filters, '') from mo_catalog.mo_cdc_task where ")) {
+		return []interface{}{newMrsForRestoreStringRows(nil, nil)}
+	}
 	// Legacy fixture databases have no persisted charset/collation row.
 	// Tests of the new metadata contract provide explicit results/errors.
 	if !ok && strings.HasPrefix(bt.currentSql, "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database") {

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prashantv/gostub"
@@ -119,23 +120,91 @@ func TestGetBackupFileNames(t *testing.T) {
 	}
 }
 
-func TestBackupDataReturnsControlQueryError(t *testing.T) {
-	sid := t.Name()
-	rt := runtime.DefaultRuntime()
-	runtime.SetupServiceBasedRuntime(sid, rt)
-	t.Cleanup(func() { runtime.CompareAndDeleteServiceBasedRuntime(sid, rt) })
+const protectionOK = `{"method":"DiskCleaner","result":[{"returnStr":"OK"}]}`
 
+func protectionResponse(mp *mpool.MPool, payload string) (executor.Result, error) {
+	res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+	res.NewBatchWithRowCount(1)
+	err := executor.AppendStringRows(res, 0, []string{payload})
+	return res.GetResult(), err
+}
+
+func TestBackupDataProtectionOrder(t *testing.T) {
 	queryErr := errors.New("backup control query failed")
-	calls := 0
-	rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
-		require.Equal(t, "select mo_ctl('dn','Backup','')", sql)
-		calls++
-		return executor.Result{}, queryErr
-	}))
+	busy := errors.New("checkpoint cleaner busy")
+	for _, tc := range []struct {
+		name, payload          string
+		registerErr, errorWant error
+	}{
+		{"busy", "", busy, busy},
+		{"no TN", `{"result":[]}`, nil, nil},
+		{"malformed", `{"result":`, nil, nil},
+		{"rejected", `{"result":[{"returnStr":"busy"}]}`, nil, nil},
+		{"checkpoint failed", protectionOK, nil, queryErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sid := t.Name()
+			rt := runtime.DefaultRuntime()
+			runtime.SetupServiceBasedRuntime(sid, rt)
+			t.Cleanup(func() { runtime.CompareAndDeleteServiceBasedRuntime(sid, rt) })
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			var calls []string
+			rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				switch sql {
+				case "select mo_ctl('dn','Backup','')":
+					calls = append(calls, "checkpoint")
+					return executor.Result{}, queryErr
+				case buildRemoveBackupProtectionSQL():
+					calls = append(calls, "remove")
+					return protectionResponse(mp, protectionOK)
+				default:
+					require.Contains(t, sql, backupProtectionCmdPrefix)
+					calls = append(calls, "register")
+					if tc.registerErr != nil {
+						return executor.Result{}, tc.registerErr
+					}
+					return protectionResponse(mp, tc.payload)
+				}
+			}))
+			err := BackupData(t.Context(), sid, nil, nil, "", &Config{}, nil)
+			require.Error(t, err)
+			if tc.errorWant != nil {
+				require.ErrorIs(t, err, tc.errorWant)
+			}
+			want := []string{"register"}
+			if tc.errorWant == queryErr {
+				want = append(want, "checkpoint", "remove")
+			}
+			require.Equal(t, want, calls)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
 
-	err := BackupData(t.Context(), sid, nil, nil, "", &Config{}, nil)
-	require.ErrorIs(t, err, queryErr)
-	require.Equal(t, 1, calls)
+func TestBackupProtectionRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		lost := errors.New("renewal failed")
+		var calls []string
+		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+			calls = append(calls, sql)
+			if len(calls) == 2 {
+				return executor.Result{}, lost
+			}
+			return protectionResponse(mp, protectionOK)
+		})
+		err := withBackupProtection(t.Context(), exec, executor.Options{}, func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		require.ErrorIs(t, err, lost)
+		require.Len(t, calls, 3)
+		require.Equal(t, calls[0], calls[1])
+		require.Equal(t, buildRemoveBackupProtectionSQL(), calls[2])
+		require.Zero(t, mp.CurrNB())
+	})
 }
 
 func TestExecBackupRejectsIncompleteCheckpointResponse(t *testing.T) {
@@ -181,7 +250,6 @@ func TestExecBackupRejectsIncompleteCheckpointResponse(t *testing.T) {
 				1,
 				types.TS{},
 				"full",
-				nil,
 				nil,
 				nil,
 				backupFileCopier{},
@@ -416,7 +484,7 @@ func TestBackupData(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, nil, backupFileCopier{})
+	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -569,7 +637,7 @@ func TestBackupData2(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, nil, backupFileCopier{})
+	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	require.NoError(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -638,7 +706,7 @@ func TestBackupData3(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, nil, backupFileCopier{})
+	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -779,7 +847,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 			}
 		}
 		var files []*taeFile
-		require.NoError(t, execBackup(ctx, "", opts.Fs, dstFs, locations, 1, types.TS{}, "full", &files, nil, nil, backupFileCopier{}))
+		require.NoError(t, execBackup(ctx, "", opts.Fs, dstFs, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
 		var backup *checkpoint.CheckpointEntry
 		metadataFiles, err := fileservice.SortedList(dstFs.List(ctx, ioutil.GetCheckpointDir()))
 		require.NoError(t, err)
@@ -978,7 +1046,7 @@ func TestBackupData4(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, nil, backupFileCopier{})
+	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1103,7 +1171,7 @@ func TestBackupData5(t *testing.T) {
 			},
 		},
 	})
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, nil, backupFileCopier{})
+	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1593,6 +1661,58 @@ func TestBackup(t *testing.T) {
 					tt.wantErr(t, Backup(tt.args.ctx, "", tt.args.bs, tt.args.cfg), tt.args.cfg, fmt.Sprintf("Backup(%v, %v, %v)", tt.args.ctx, tt.args.bs, tt.args.cfg))
 				},
 			)
+		})
+	}
+}
+
+func TestBackupProtectionCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"success", nil}, {"missing source", moerr.NewFileNotFoundNoCtx("required")}, {"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				renewing := make(chan struct{})
+				stopped := make(chan struct{})
+				registered, removed := false, false
+				exec := &mockSQLExecutor{execFunc: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
+					if sql == buildRemoveBackupProtectionSQL() {
+						require.NoError(t, ctx.Err())
+						_, bounded := ctx.Deadline()
+						require.True(t, bounded)
+						select {
+						case <-stopped:
+						default:
+							t.Fatal("removed protection before renewal stopped")
+						}
+						removed = true
+					} else if registered {
+						close(renewing)
+						<-ctx.Done()
+						close(stopped)
+						return executor.Result{}, ctx.Err()
+					} else {
+						registered = true
+					}
+					return protectionResponse(mp, protectionOK)
+				}}
+				err := withBackupProtection(ctx, exec, executor.Options{}, func(ctx context.Context) error {
+					<-renewing
+					if tc.err == context.Canceled {
+						cancel()
+					}
+					return tc.err
+				})
+				require.ErrorIs(t, err, tc.err)
+				require.True(t, removed)
+				require.Zero(t, mp.CurrNB())
+			})
 		})
 	}
 }

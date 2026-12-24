@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -228,6 +229,9 @@ func verifyQueryPublicationForCreate(
 		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
+		if features.IsSchemaEvolved(table.FeatureFlag) {
+			return moerr.NewNotSupportedf(ctx, "query publication cannot cover schema-evolved table %s.%s", meta.DbName, source.Name)
+		}
 	}
 	return nil
 }
@@ -268,6 +272,9 @@ func verifyQueryPublicationForReplay(
 		}
 		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
 			return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
+		}
+		if features.IsSchemaEvolved(table.FeatureFlag) {
+			return moerr.NewNotSupportedf(ctx, "query publication cannot cover schema-evolved table %s.%s", meta.DbName, source.Name)
 		}
 	}
 	return nil
@@ -372,6 +379,9 @@ func verifyQueryPublicationForAlter(
 		}
 		if preHealthy && prePhysicalIDs[source.Name] != uint64(obj.Obj) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		if features.IsSchemaEvolved(table.FeatureFlag) {
+			return moerr.NewNotSupportedf(ctx, "query publication cannot cover schema-evolved table %s.%s", meta.DbName, source.Name)
 		}
 	}
 	return nil
