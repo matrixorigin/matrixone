@@ -319,6 +319,9 @@ show accounts;
 restore account acc01{snapshot="snapshot_cls"};
 restore account acc02{snapshot="snapshot_cls"};
 restore account acc03{snapshot="snapshot_cls"};
+-- The reused name is not the historical account. Restore after removing the replacement.
+drop account acc03;
+restore account acc03{snapshot="snapshot_cls"};
 
 -- @ignore:2,3,4,5,6,7,8,9
 show accounts;
