@@ -101,16 +101,38 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 			return nil
 		}
 	}
-	f := &ExactScanFilter{predicates: predicates}
-	for rest := predicates; len(rest) > 0; {
+	return &ExactScanFilter{predicates: predicates, steps: exactSteps(predicates)}
+}
+
+// exactSteps splits ps into the steps of a filter. Neighbors that compare a
+// column with constants are one step. A later step of bounds joins the first one
+// of its column, whose pass over the rows runs anyway. Only whole steps join, so
+// no other step gains or loses a predicate.
+func exactSteps(ps []ExactScanPredicate) []exactStep {
+	var steps []exactStep
+	firstOf := make(map[int]int) // column -> its first step of bounds
+	for rest := ps; len(rest) > 0; {
 		step := exactStep{ps: exactConstRun(rest)}
-		step.ps, rest = joinExactBounds(step.ps, rest[len(step.ps):])
-		if len(step.ps) > 1 {
-			step.setRange()
+		rest = rest[len(step.ps):]
+		if step.isBounds() {
+			p := &step.ps[0]
+			first, ok := firstOf[p.Column]
+			if ok && steps[first].ps[0].Type.Oid == p.Type.Oid {
+				steps[first].ps = append(steps[first].ps, step.ps...)
+				continue
+			}
+			if !ok {
+				firstOf[p.Column] = len(steps)
+			}
 		}
-		f.steps = append(f.steps, step)
+		steps = append(steps, step)
 	}
-	return f
+	for i := range steps {
+		if len(steps[i].ps) > 1 {
+			steps[i].setRange()
+		}
+	}
+	return steps
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
@@ -423,51 +445,29 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 }
 
 // exactConstRun returns the first of ps and, if it is a comparison with a constant,
-// those right after it that compare the same column with a constant too.
+// those right after it that compare the same column with a constant too. Appending
+// to the result copies it.
 func exactConstRun(ps []ExactScanPredicate) []ExactScanPredicate {
 	n := 1
 	if ps[0].Compare || ps[0].Op == ExactScanIn {
-		return ps[:n]
+		return ps[:n:n]
 	}
 	for n < len(ps) && ps[n].Column == ps[0].Column && ps[n].Type.Oid == ps[0].Type.Oid &&
 		!ps[n].Compare && ps[n].Op != ExactScanIn {
 		n++
 	}
-	return ps[:n]
+	return ps[:n:n]
 }
 
-// isBound reports whether the values that pass p have no gap, so that p joins
-// others of its column to one range.
-func (p *ExactScanPredicate) isBound() bool {
-	return !p.Compare && p.Op != ExactScanIn && p.Op != ExactScanNE
-}
-
-// joinExactBounds adds to run, bounds of one column, those of the same column
-// among rest, the predicates after it: they are tested in the pass that run
-// takes anyway. It returns the longer run and the others of rest in order. A run
-// with a gap takes a pass per predicate and is left as it is.
-func joinExactBounds(run, rest []ExactScanPredicate) (joined, others []ExactScanPredicate) {
-	for i := range run {
-		if !run[i].isBound() {
-			return run, rest
+// isBounds reports whether the step only compares a column with constants, and
+// the values that pass have no gap.
+func (step *exactStep) isBounds() bool {
+	for i := range step.ps {
+		if p := &step.ps[i]; p.Compare || p.Op == ExactScanIn || p.Op == ExactScanNE {
+			return false
 		}
 	}
-	joins := func(p ExactScanPredicate) bool {
-		return p.Column == run[0].Column && p.Type.Oid == run[0].Type.Oid && p.isBound()
-	}
-	if !slices.ContainsFunc(rest, joins) {
-		return run, rest
-	}
-	joined = slices.Clone(run)
-	others = make([]ExactScanPredicate, 0, len(rest))
-	for _, p := range rest {
-		if joins(p) {
-			joined = append(joined, p)
-		} else {
-			others = append(others, p)
-		}
-	}
-	return joined, others
+	return true
 }
 
 type exactOrdered interface {

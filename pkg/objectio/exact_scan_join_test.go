@@ -49,9 +49,10 @@ func TestExactScanJoinsBounds(t *testing.T) {
 			"0:6-89 1:7-79 "},
 		{"equal bounds", []ExactScanPredicate{cmp(0, ExactScanGE, 5), cmp(1, ExactScanLT, 9), cmp(0, ExactScanLE, 5)}, "0:5-5 1 "},
 		{"nothing passes", []ExactScanPredicate{cmp(0, ExactScanGT, 5), cmp(1, ExactScanLT, 9), cmp(0, ExactScanLT, 3)}, "0:none 1 "},
-		{"a gap later stays", []ExactScanPredicate{cmp(0, ExactScanGT, 5), cmp(1, ExactScanLT, 9), cmp(0, ExactScanNE, 7), cmp(0, ExactScanLT, 90)}, "0:6-89 1 0 "},
+		{"a gap later stays", []ExactScanPredicate{cmp(0, ExactScanGT, 5), cmp(1, ExactScanLT, 9), cmp(0, ExactScanNE, 7), cmp(0, ExactScanLT, 90)}, "0 1 0:2 "},
 		{"a gap first", []ExactScanPredicate{cmp(0, ExactScanNE, 7), cmp(1, ExactScanLT, 9), cmp(0, ExactScanLT, 90)}, "0 1 0 "},
 		{"a gap in the first run", []ExactScanPredicate{cmp(0, ExactScanGT, 5), cmp(0, ExactScanNE, 7), cmp(1, ExactScanLT, 9), cmp(0, ExactScanLT, 90)}, "0:2 1 0 "},
+		{"another column's gap", []ExactScanPredicate{cmp(0, ExactScanGT, 0), cmp(1, ExactScanGT, 0), cmp(1, ExactScanLT, 129), cmp(0, ExactScanLT, 90), cmp(1, ExactScanNE, 5)}, "0:1-89 1:1-128 1 "},
 		{"columns compared", []ExactScanPredicate{columns, cmp(0, ExactScanLT, 90), columns, cmp(0, ExactScanGT, 5)}, "0 0:6-89 0 "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -76,6 +77,18 @@ func TestExactScanJoinsBounds(t *testing.T) {
 			require.Len(t, filter.predicates, len(tc.ps))
 		})
 	}
+}
+
+// exactPasses returns how often steps go over the rows of plain columns.
+func exactPasses(steps []exactStep) (n int) {
+	for i := range steps {
+		if steps[i].isRange {
+			n++
+		} else {
+			n += len(steps[i].ps)
+		}
+	}
+	return n
 }
 
 // joinTestColumn returns n values below 12, plain, coded, constant or with NULLs.
@@ -132,12 +145,21 @@ func TestExactScanJoinedBoundsMatchRowByRow(t *testing.T) {
 			ps[i] = ExactScanPredicate{Column: rng.IntN(3), Type: i64, Op: op, Value: uint64(value)}
 		}
 		filter := NewExactScanFilter(ps)
-		runs := 0
-		for rest := ps; len(rest) > 0; rest = rest[len(exactConstRun(rest)):] {
-			runs++
+		// Never more passes over the rows than with neighbors alone.
+		var neighbors []exactStep
+		for rest := ps; len(rest) > 0; {
+			step := exactStep{ps: exactConstRun(rest)}
+			rest = rest[len(step.ps):]
+			if len(step.ps) > 1 {
+				step.setRange()
+			}
+			neighbors = append(neighbors, step)
 		}
-		if len(filter.steps) < runs {
+		if len(filter.steps) < len(neighbors) {
 			joined++
+			require.Less(t, exactPasses(filter.steps), exactPasses(neighbors), "%v", ps)
+		} else {
+			require.Equal(t, neighbors, filter.steps, "%v", ps)
 		}
 		state := NewExactScanState(filter)
 		state.views = views
@@ -216,10 +238,19 @@ func BenchmarkExactScanSeparatedBounds(b *testing.B) {
 // BenchmarkNewExactScanFilter costs the set-up of a scan's filter.
 func BenchmarkNewExactScanFilter(b *testing.B) {
 	i32 := types.T_int32.ToType()
+	// Bounds of 512 columns, each with a condition on another column after its
+	// first one.
+	many := make([]int, 0, 3*512)
+	for i := range 512 {
+		many = append(many, 2*i, 2*i+1)
+	}
+	for i := range 512 {
+		many = append(many, 2*i)
+	}
 	for _, tc := range []struct {
 		name    string
 		columns []int
-	}{{"one", []int{0}}, {"apart", []int{0, 0, 1, 2, 1}}, {"none to join", []int{0, 1, 2, 3}}} {
+	}{{"one", []int{0}}, {"apart", []int{0, 0, 1, 2, 1}}, {"none to join", []int{0, 1, 2, 3}}, {"many", many}} {
 		b.Run(tc.name, func(b *testing.B) {
 			var ps []ExactScanPredicate
 			for i, c := range tc.columns {
