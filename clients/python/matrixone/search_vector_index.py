@@ -375,14 +375,20 @@ class PineconeCompatibleIndex:
         matches = []
         for row in results:
             try:
-                values = self._numeric_vector(row[vector_label], info['dimensions']) if vector_label else None
-                if row[id_label] is None:
+                normalized = {name.lower(): value for name, value in row.items()}
+                if len(normalized) != len(row):
+                    raise ValueError('Ambiguous vector response column names')
+                values = (
+                    self._numeric_vector(normalized[vector_label.lower()], info['dimensions']) if vector_label else None
+                )
+                row_id = normalized[id_label.lower()]
+                if row_id is None:
                     raise ValueError('Vector response has no primary key')
-                score = float(row['distance'])
+                score = float(normalized['distance'])
                 if not math.isfinite(score):
                     raise ValueError('Vector response score must be finite')
-                fields = {name: row[label] for name, label in metadata.items()}
-                matches.append(VectorMatch(id=str(row[id_label]), score=score, metadata=fields, values=values))
+                fields = {name: normalized[label.lower()] for name, label in metadata.items()}
+                matches.append(VectorMatch(id=str(row_id), score=score, metadata=fields, values=values))
             except (ValueError, TypeError, KeyError, OverflowError) as error:
                 raise QueryError('Invalid vector response: ' + str(error)) from error
         return QueryResponse(matches=matches, namespace=namespace, usage={"read_units": len(matches)})
