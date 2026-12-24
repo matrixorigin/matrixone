@@ -252,7 +252,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if types.T(typ.Id).IsMySQLString() {
 			expr = userVariableTextRead(expr)
 		}
-		if useExplicitCastOverload(exprImpl.Type) {
+		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			expr, err = appendExplicitCastBeforeExpr(b.GetContext(), expr, typ)
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
@@ -382,7 +382,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	return
 }
 
-func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
+func useExplicitCastOverload(ctx context.Context, typ tree.ResolvableTypeReference) bool {
 	t, ok := typ.(*tree.T)
 	if !ok {
 		return false
@@ -391,6 +391,9 @@ func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
 	switch defines.MysqlType(internal.Oid) {
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return true
+	case defines.MYSQL_TYPE_JSON:
+		legacy, _ := ctx.Value(legacyJSONCastBindingKey{}).(bool)
+		return !legacy
 	case defines.MYSQL_TYPE_LONGLONG:
 		family := strings.ToLower(internal.FamilyString)
 		return family == "signed" || family == "integer" ||
@@ -599,7 +602,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: missing FROM-clause entry for table '%v'", table)
 		}
 	}
 

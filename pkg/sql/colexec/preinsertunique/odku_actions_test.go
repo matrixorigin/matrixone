@@ -512,7 +512,7 @@ type odkuTestPriorView struct {
 	lookup func(uint64) (*batch.Batch, error)
 }
 
-func (v odkuTestPriorView) Lookup(_ context.Context, table uint64, _ *vector.Vector, _ int) (*batch.Batch, error) {
+func (v odkuTestPriorView) Lookup(_ context.Context, table uint64, _ *vector.Vector, _ int, _ []plan.Type) (*batch.Batch, error) {
 	return v.lookup(table)
 }
 func (odkuTestPriorView) Validate(context.Context) error { return nil }

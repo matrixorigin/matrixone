@@ -388,13 +388,10 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 	}
 
 	want := int64(bytes)
-	retried := false
 	for {
 		capacity := m.cache.Capacity()
 		if m.dataCache.Reserve(want, capacity) {
-			m.reservedBytes.Add(want)
-			m.backingBytes.Add(want)
-			return &memoryCacheReservation{cache: m, bytes: want}
+			break
 		}
 
 		// Idle buffers keep their reservations in Used without being cached.
@@ -404,25 +401,20 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 		}
 
 		// Active reservations are in Used and cannot be evicted by the FIFO.
-		// Fast-reject via reservedBytes, and also use EvictToIfReachable so a
+		// Fast-reject via reservedBytes, and also check reachability so a
 		// concurrent Reserve that has already updated Used (before adding to
 		// reservedBytes) still preserves live resident entries.
-		if want > capacity-m.reservedBytes.Load() {
+		if capacity < want || want > capacity-m.reservedBytes.Load() {
 			return nil
 		}
-
-		target := capacity - want
-		if target < 0 {
+		if !m.dataCache.EvictAndReserve(withoutEventLogger(ctx), want, capacity) {
 			return nil
 		}
-		if retried {
-			perfcounter.ScanReads(ctx).Add(perfcounter.EvictionRetryCount, 1)
-		}
-		retried = true
-		if m.dataCache.EvictToIfReachable(withoutEventLogger(ctx), target) > target {
-			return nil
-		}
+		break
 	}
+	m.reservedBytes.Add(want)
+	m.backingBytes.Add(want)
+	return &memoryCacheReservation{cache: m, bytes: want}
 }
 
 func (m *MemCache) idlePool(backingSize int) *memoryCacheIdlePool {

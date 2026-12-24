@@ -65,6 +65,36 @@ type trackingUnlockLockService struct {
 	unlockErr   error
 }
 
+func TestUnlockAfterFailedFirstLockAttempt(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		service := &trackingUnlockLockService{}
+		tc.lockService = service
+		tc.reset.workspace = &trackingWorkspace{readonly: true}
+		require.NoError(t, tc.unlock(ctx))
+		require.Zero(t, service.unlockCount)
+
+		key := tc.AddWaitLock(42, [][]byte{[]byte("row")}, lock.LockOptions{})
+		tc.RemoveWaitLock(key) // The canceled waiter is gone before rollback.
+		require.NoError(t, tc.unlock(ctx))
+		require.Equal(t, 1, service.unlockCount)
+	})
+}
+
+func TestCommitAfterFailedFirstLockUsesCleanupResolver(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		service := &rollbackCleanupTestService{}
+		tc.lockService = service
+		tc.reset.workspace = &trackingWorkspace{readonly: true}
+		key := tc.AddWaitLock(42, [][]byte{[]byte("row")}, lock.LockOptions{})
+		tc.RemoveWaitLock(key)
+		require.NoError(t, tc.unlock(ctx))
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		require.Equal(t, tc.mu.txn.ID, service.resolvedTxnID)
+		require.Empty(t, service.unlockedTxnID)
+	}, WithUserTxn())
+}
+
 func (s *trackingUnlockLockService) Unlock(context.Context, []byte, timestamp.Timestamp, ...lock.ExtraMutation) error {
 	s.unlockCount++
 	return s.unlockErr
@@ -595,7 +625,14 @@ func TestCommitWithLockTables(t *testing.T) {
 
 		tc.mu.txn.Mode = txn.TxnMode_Pessimistic
 		tc.lockService = s
-		tc.AddLockTable(lock.LockTable{Table: 1})
+		bind := lock.LockTable{Table: 1, SourceEpoch: 42}
+		require.NoError(t, tc.AddLockTable(bind))
+		require.NoError(t, tc.AddLockTable(bind))
+		for _, epoch := range []uint64{0, 43} {
+			other := bind
+			other.SourceEpoch = epoch
+			require.True(t, moerr.IsMoErrCode(tc.AddLockTable(other), moerr.ErrLockTableBindChanged))
+		}
 		tc.mu.txn.TNShards = append(tc.mu.txn.TNShards, metadata.TNShard{TNShardRecord: metadata.TNShardRecord{ShardID: 1}})
 		err := tc.Commit(ctx)
 		assert.NoError(t, err)
@@ -603,7 +640,8 @@ func TestCommitWithLockTables(t *testing.T) {
 		requests := ts.getLastRequests()
 		assert.Equal(t, 1, len(requests))
 		assert.Equal(t, txn.TxnMethod_Commit, requests[0].Method)
-		assert.Equal(t, 1, len(requests[0].Txn.LockTables))
+		require.Len(t, requests[0].Txn.LockTables, 1)
+		require.Equal(t, bind, requests[0].Txn.LockTables[0])
 	})
 }
 
@@ -2755,4 +2793,40 @@ func TestRollbackTransferRetainsUserAdmissionUntilOwnerRelease(t *testing.T) {
 		require.Zero(t, active)
 		require.Zero(t, waiting)
 	}, WithLockService(resolver), WithMaxActiveTxn(1))
+}
+
+type recoveryTestService struct {
+	unknownCommitResolverLockService
+	stamp lockservice.RecoveryStamp
+}
+
+func (s *recoveryTestService) TxnRecoveryStamp(context.Context, context.Context) lockservice.RecoveryStamp {
+	return s.stamp
+}
+
+func TestRetiredSourceStampFrozenUntilRestart(t *testing.T) {
+	s := &recoveryTestService{}
+	RunTxnTests(func(c TxnClient, sender rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		op, err := c.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		for i := range 3 {
+			old := s.stamp
+			s.stamp = lockservice.RecoveryStamp{AllocatorID: "allocator", Epoch: uint64(i + 1)}
+			result, err := op.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+			require.NoError(t, err)
+			if result != nil {
+				result.Release()
+			}
+			requests := sender.(*testTxnSender).lastRequests
+			req := requests[len(requests)-1].CommitRequest
+			require.NotNil(t, req)
+			require.Equal(t, old.Epoch, req.RetiredEpoch)
+			require.Equal(t, old.AllocatorID, req.RecoveryAllocatorID)
+			op, err = c.(*txnClient).RestartTxn(ctx, op, timestamp.Timestamp{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, op.Rollback(ctx))
+	}, WithLockService(s))
 }

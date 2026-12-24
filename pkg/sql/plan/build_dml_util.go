@@ -125,7 +125,11 @@ type dmlPlanCtx struct {
 	selfCascadeExpanded            bool
 	preserveUpdateSourceProjection bool
 	logicalAffectedRows            bool
+	countChanges                   bool
+	hasRepeatedChangeCol           bool
+	repeatedChangeCol              int
 	asyncDatalinkAdmitted          bool
+	uniqueKeysAdmitted             bool
 	skipForeignKeyChecks           bool
 }
 
@@ -363,6 +367,9 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	var partitionExpr *Expr
 	ifExistAutoPkCol := false
 	ifNeedCheckPkDup := true
+	if pk := updatePlanCtx.tableDef.Pkey; updatePlanCtx.uniqueKeysAdmitted && pk != nil {
+		ifNeedCheckPkDup = !hasFloatPart(updatePlanCtx.tableDef, pk.Names)
+	}
 	var indexSourceColTypes []*plan.Type
 	var fuzzymessage *OriginTableMessageForFuzzy
 	return buildInsertPlansWithRelatedHiddenTable(nil, ctx, builder, insertBindCtx, updatePlanCtx.objRef, updatePlanCtx.tableDef,
@@ -3506,6 +3513,17 @@ func appendPreInsertPlan(
 			isUpddate,
 		); ok {
 			lastNodeId = lockNodeId
+			// PRE_INSERT_UK emits physical index bytes. Use the same
+			// comparison slot as INSERT for the lock only, then discard it.
+			if len(keyParts) > 1 && hasFloatPart(tableDef, keyParts) {
+				lock := builder.qry.Nodes[lockNodeId]
+				target := lock.LockTargets[0]
+				cols := getProjectionByLastNode(builder, lock.Children[0])
+				physical := getProjectionByLastNode(builder, lock.Children[0])
+				target.PrimaryColIdxInBat = constraintPos(tableDef, keyParts, &cols, target.PrimaryColIdxInBat)
+				lock.Children[0] = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{lock.Children[0]}, ProjectList: cols}, bindCtx)
+				lastNodeId = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{lockNodeId}, ProjectList: physical}, bindCtx)
+			}
 		}
 	}
 
@@ -3525,7 +3543,7 @@ func appendDeleteIndexTablePlan(
 	posMap map[string]int,
 	baseNodeId int32,
 	baseTableDef *TableDef,
-	isUK bool,
+	admission bool,
 ) (int32, error) {
 	/********
 	NOTE: make sure to make the major change applied to secondary index, to IVFFLAT index as well.
@@ -3557,16 +3575,6 @@ func appendDeleteIndexTablePlan(
 				},
 			},
 		}
-	}
-	pkTyp := uniqueTableDef.Cols[rightPkPos].Typ
-
-	probeExpr := &plan.Expr{
-		Typ: pkTyp,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				Name: uniqueTableDef.Pkey.PkeyColName,
-			},
-		},
 	}
 
 	leftscan := &plan.Node{
@@ -3645,7 +3653,7 @@ func appendDeleteIndexTablePlan(
 				return -1, err
 			}
 		}
-		if isUK {
+		if indexdef.Unique {
 			// use for UK
 			// 0: serial(part1, part2) <----
 			// 1: serial(pk1, pk2)
@@ -3661,7 +3669,11 @@ func appendDeleteIndexTablePlan(
 		}
 	}
 
-	condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{rightExpr, leftExpr})
+	if admission {
+		leftExpr = constraintKey(baseTableDef, indexdef.Parts, leftExpr)
+		rightExpr = constraintKey(baseTableDef, indexdef.Parts, rightExpr)
+	}
+	condExpr, err := bindStoredKeyEquality(builder, rightExpr, leftExpr, rightExpr.Typ)
 	if err != nil {
 		return -1, err
 	}
@@ -3698,8 +3710,9 @@ func appendDeleteIndexTablePlan(
 		joinConds = append(joinConds, ownerCond)
 	}
 
+	probeExpr, source, filterRows := storageFilterInputs(condExpr.GetF().Args[0], condExpr.GetF().Args[1])
 	buildExpr := &plan.Expr{
-		Typ: condExpr.GetF().Args[1].Typ,
+		Typ: source.Typ,
 		Expr: &plan.Expr_Col{
 			Col: &plan.ColRef{
 				RelPos: 0,
@@ -3716,7 +3729,7 @@ func appendDeleteIndexTablePlan(
 		),
 		probeExpr,
 		buildExpr,
-		false,
+		filterRows,
 	)
 	if hasRuntimeFilter {
 		leftscan.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
@@ -4190,7 +4203,12 @@ func makePreUpdateDeletePlan(
 
 	// append project Node to fetch the columns of this table
 	// in front of this projectList are update cols
-	projectProjection := make([]*Expr, len(delCtx.tableDef.Cols)+delCtx.updateColLength)
+	width := len(delCtx.tableDef.Cols) + delCtx.updateColLength
+	if delCtx.hasRepeatedChangeCol {
+		// The role projections already compared each accepted row image.
+		width++
+	}
+	projectProjection := make([]*Expr, width)
 	for i, col := range delCtx.tableDef.Cols {
 		projectProjection[i] = &plan.Expr{
 			Typ: col.Typ,
@@ -4211,6 +4229,23 @@ func makePreUpdateDeletePlan(
 			name = col.Col.Name
 		}
 		projectProjection[offset+i] = &plan.Expr{
+			Typ: lastNode.ProjectList[idx].Typ,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: 0,
+					ColPos: int32(idx),
+					Name:   name,
+				},
+			},
+		}
+	}
+	if delCtx.hasRepeatedChangeCol {
+		idx := delCtx.beginIdx + delCtx.repeatedChangeCol
+		name := ""
+		if col, ok := lastNode.ProjectList[idx].Expr.(*plan.Expr_Col); ok {
+			name = col.Col.Name
+		}
+		projectProjection[width-1] = &plan.Expr{
 			Typ: lastNode.ProjectList[idx].Typ,
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
@@ -4398,7 +4433,6 @@ func makePreUpdateDeletePlan(
 
 	// lock old pk for delete statement
 	lastProjectList := getProjectionByLastNode(builder, lastNodeId)
-	originProjectListLen := len(lastProjectList)
 	pkPos, pkTyp := getPkPos(delCtx.tableDef, false)
 
 	lockTarget := &plan.LockTarget{
@@ -4414,17 +4448,50 @@ func makePreUpdateDeletePlan(
 		Children:    []int32{lastNodeId},
 		LockTargets: []*plan.LockTarget{lockTarget},
 	}
+	if delCtx.hasRepeatedChangeCol {
+		lockNode.ProjectList = lastProjectList
+	} else if delCtx.countChanges {
+		// Only top-level targets own counts, after per-target deduplication,
+		// outer-join null removal and CHECK filtering, before writer fan-out.
+		weight, err := builder.updateChangeWeight(delCtx.tableDef, lastProjectList, 0, delCtx.updatePositions(0))
+		if err != nil {
+			return -1, err
+		}
+		if weight != nil {
+			lockNode.ProjectList = append(slices.Clone(lastProjectList), weight)
+		}
+	}
+	if len(lockNode.ProjectList) > 0 {
+		col := len(lockNode.ProjectList) - 1
+		lockNode.UpdateCountCtx = &plan.UpdateCountCtx{Column: int32(col)}
+		lastProjectList = lockNode.ProjectList[:col:col]
+	}
 	if rowTag != 0 {
 		lockNode.BindingTags = []int32{rowTag}
 	}
 	lastNodeId = builder.appendNode(lockNode, bindCtx)
-	if rowTag != 0 {
-		// The REPLACE child writer reads fixed positions from this sink.
+	if rowTag != 0 || lockNode.UpdateCountCtx != nil {
+		// Preserve the full lock projection so column pruning never strips the
+		// trailing change weight before updateunique.Count consumes it.
 		if builder.preserveLockProjection == nil {
 			builder.preserveLockProjection = make(map[int32]struct{})
 		}
 		builder.preserveLockProjection[lastNodeId] = struct{}{}
 	}
+	if lockNode.UpdateCountCtx != nil {
+		// The count operator consumes the weight but forwards the whole batch.
+		// Index joins and positional writers expect only the OLD and SET slots.
+		trimNode := &Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{lastNodeId},
+			ProjectList: lastProjectList,
+		}
+		if rowTag != 0 {
+			trimNode.BindingTags = []int32{rowTag}
+		}
+		lastNodeId = builder.appendNode(trimNode, bindCtx)
+	}
+	originProjectListLen := len(lastProjectList)
 
 	//lock new pk for update statement (if update pk)
 	updatesPrimaryKey := false
@@ -4471,7 +4538,7 @@ func makePreUpdateDeletePlan(
 				return -1, err
 			}
 			newPkPos = int32(len(lastProjectList))
-			lastProjectList = append(lastProjectList, cpPkExpr)
+			lastProjectList = append(lastProjectList, constraintKey(delCtx.tableDef, delCtx.tableDef.Pkey.Names, cpPkExpr))
 			projNode := &Node{
 				NodeType:    plan.Node_PROJECT,
 				Children:    []int32{lastNodeId},
@@ -5573,7 +5640,7 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 		uniqueTblPkPos, uniqueTblPkTyp = getPkPos(uniqueTableDef, false)
 	} else {
 		lastNodeId = appendSinkScanNode(builder, bindCtx, delCtx.sourceStep)
-		lastNodeId, err = appendDeleteIndexTablePlan(builder, bindCtx, uniqueObjRef, uniqueTableDef, indexdef, typMap, posMap, lastNodeId, delCtx.tableDef, isUk)
+		lastNodeId, err = appendDeleteIndexTablePlan(builder, bindCtx, uniqueObjRef, uniqueTableDef, indexdef, typMap, posMap, lastNodeId, delCtx.tableDef, false)
 		uniqueDeleteIdx = len(delCtx.tableDef.Cols) + delCtx.updateColLength
 		uniqueTblPkPos = uniqueDeleteIdx + 1
 		uniqueTblPkTyp = uniqueTableDef.Cols[0].Typ
@@ -5631,7 +5698,9 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 					insertUniqueTableDef.Cols = append(insertUniqueTableDef.Cols, col)
 				}
 			}
-			_checkPKDupForHiddenIndexTable := indexdef.Unique // only check PK uniqueness for UK. SK will not check PK uniqueness.
+			// IGNORE already checked and locked these claims before NULL
+			// compaction. The surviving rows cannot describe released keys.
+			checkIndexKey := isUk && !delCtx.uniqueKeysAdmitted
 			updateColLength := 1
 			addAffectedRows := false
 			isFkRecursionCall := false
@@ -5641,10 +5710,15 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 			var pkFilterExprs []*Expr
 			var partitionExpr *Expr
 			var indexSourceColTypes []*Type
+			if checkIndexKey && len(indexdef.Parts) > 1 && hasFloatPart(delCtx.tableDef, indexdef.Parts) {
+				for _, name := range indexdef.Parts {
+					indexSourceColTypes = append(indexSourceColTypes, &delCtx.tableDef.Cols[delCtx.tableDef.Name2ColIndex[catalog.ResolveAlias(name)]].Typ)
+				}
+			}
 			var fuzzymessage *OriginTableMessageForFuzzy
 			err = makeOneInsertPlan(ctx, builder, bindCtx, uniqueObjRef, insertUniqueTableDef,
 				updateColLength, preUKStep, addAffectedRows, isFkRecursionCall, updatePkCol,
-				pkFilterExprs, partitionExpr, ifExistAutoPkCol, _checkPKDupForHiddenIndexTable, ifInsertFromUnique,
+				pkFilterExprs, partitionExpr, ifExistAutoPkCol, checkIndexKey, ifInsertFromUnique,
 				indexSourceColTypes, fuzzymessage)
 			if err != nil {
 				return err

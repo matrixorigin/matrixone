@@ -168,6 +168,11 @@ func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 }
 
 var supportedStringBuiltIns = []FuncNew{
+	{functionId: MO_VIEW_SQL, class: plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, newOp: func() executeLogicOfOverload { return viewSQL }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, newOp: func() executeLogicOfOverload { return viewSQL }},
+		}},
 	// function `ascii`
 	{
 		functionId: ASCII,
@@ -13220,6 +13225,17 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: CONSTRAINT_KEY,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_float32}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return floatConstraintKey[float32] }},
+			{overloadId: 1, args: []types.T{types.T_float64}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return floatConstraintKey[float64] }},
+			{overloadId: 2, args: []types.T{types.T_varchar}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return tupleConstraintKey }},
+			{overloadId: 3, args: []types.T{types.T_varbinary}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return tupleConstraintKey }},
+		},
+	},
 	{
 		functionId: IVF_F32_L2_SCORE,
 		class:      plan.Function_INTERNAL | plan.Function_STRICT,

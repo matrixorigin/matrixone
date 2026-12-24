@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
@@ -1927,6 +1929,17 @@ func (exec *CDCTaskExecutor) reportStartupFailure(
 	return exec.publishStartupState(ctx, expectedDaemon, targetDaemon, from, to, cause.Error())
 }
 
+// Only a known, rolled-back write conflict is safe to retry here. A rollback
+// failure returns a joined error and a lost commit acknowledgement is ambiguous.
+func isCDCStartupWriteConflict(err error) bool {
+	store, ok := err.(*taskservice.CDCTaskStorageError)
+	if !ok || store.CommitUnknown {
+		return false
+	}
+	conflict, ok := store.Err.(*mysql.MySQLError)
+	return ok && conflict.Number == moerr.ErrTxnWWConflict
+}
+
 // Retry only the guarded transaction, never reader or sink initialization.
 // Give a resumed task two quick retries before handing it back to the runner.
 // The handoff itself must survive a store outage while this lease is live.
@@ -1941,7 +1954,16 @@ func (exec *CDCTaskExecutor) publishStartupState(
 	for retries := 0; ; retries++ {
 		err := exec.updateOwnedCatalog(ctx, expected,
 			taskservice.CDCTaskTransition{Status: target}, from, to, &message, ready)
-		if err == nil || attempt == nil || !attempt.resume || (ready && retries >= 2) {
+		if err == nil || attempt == nil || (ready && retries >= 2) {
+			return err
+		}
+		if !attempt.resume {
+			// A heartbeat can invalidate the daemon guard after the catalog
+			// write. Refresh the snapshot once, rechecking both predicates.
+			if retries == 0 && ready && expected == task.TaskStatus_Running &&
+				isCDCStartupWriteConflict(err) && ctx.Err() == nil && exec.isCurrentStartAttempt(attempt) {
+				continue
+			}
 			return err
 		}
 		if errors.As(err, &lostOwner) || errors.As(err, &conflict) || !cdcStartupRetryable(err) {

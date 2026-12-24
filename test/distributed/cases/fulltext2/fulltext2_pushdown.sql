@@ -97,5 +97,10 @@ where match(title, body) against('machine learning')
 order by id
 limit 5 offset 3;
 
+-- Pure MUST with a pushed LIMIT, repeated terms, and a missing operand.
+select id from articles where match(title, body) against('+machine +learning +finance +machine' in boolean mode) limit 1;
+select id from articles where match(title, body) against('+cooking +learning' in boolean mode) limit 1;
+select id from articles where match(title, body) against('+machine +nonexistent' in boolean mode) limit 1;
+
 set fulltext_bloom_filter_pushdown = 0;
 drop database ft2_pushdown_test;

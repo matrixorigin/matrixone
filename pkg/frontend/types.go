@@ -1579,6 +1579,14 @@ func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
 		return ses.secureFilePriv(), nil
 	}
 	name = canonicalSystemVariableName(name)
+	if name == "warning_count" {
+		ses.mu.Lock()
+		defer ses.mu.Unlock()
+		if ses.errInfo == nil {
+			return uint64(0), nil
+		}
+		return ses.errInfo.previousTotal, nil
+	}
 	if _, ok := gSysVarsDefs[name]; !ok {
 		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 	}

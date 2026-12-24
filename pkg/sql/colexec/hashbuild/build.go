@@ -519,6 +519,7 @@ func (hashBuild *HashBuild) build(
 			hashBuild.NeedAllocateSels,
 			needUniqueVec,
 			runtimeFilterLimit,
+			hashBuild.floatFilterInput().GetCol(),
 			proc,
 		)
 		collectionFallback, _ :=
@@ -768,6 +769,17 @@ func runtimeFilterCollectionSlotMask(
 	return mask, true
 }
 
+// Only a direct float contract can collect raw values from a serialized
+// key. Ordinary VARCHAR filters must keep reading the evaluated hash key.
+func (hashBuild *HashBuild) floatFilterInput() *plan.Expr {
+	spec := hashBuild.RuntimeFilterSpec
+	if spec == nil || spec.UseMembershipFilter || len(hashBuild.Conditions) != 1 ||
+		spec.KeyEncoding != plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_FLOAT_ZERO_CLOSED_V1 {
+		return nil
+	}
+	return planfunction.SerializedFloatColumn(hashBuild.Conditions[0])
+}
+
 // declaredRuntimeFilterEncoding validates the plan contract against the
 // HashBuild condition slots which will materialize it. It is used before map
 // construction so an invalid/stale plan cannot retain unique-key vectors just
@@ -785,7 +797,11 @@ func (hashBuild *HashBuild) declaredRuntimeFilterEncoding(
 		if slot < 0 || slot >= len(hashBuild.Conditions) {
 			return keycodec.ExactRuntimeFilterUnsupported, false
 		}
-		payloadType, ok := planExprType(hashBuild.Conditions[slot])
+		source := hashBuild.Conditions[slot]
+		if col := hashBuild.floatFilterInput(); col != nil {
+			source = col
+		}
+		payloadType, ok := planExprType(source)
 		if !ok {
 			return keycodec.ExactRuntimeFilterUnsupported, false
 		}
@@ -855,6 +871,19 @@ func materializedRuntimeFilterComponents(
 		}
 	}
 	return componentTypes, rowCount, rowCount >= 0
+}
+
+// Prepare every run before publication. Exact filters compare stored bytes,
+// whereas the hash join compares normalized keys.
+func (hashBuild *HashBuild) prepareFilterKeys(v *vector.Vector, slot int, proc *process.Process) (bool, error) {
+	if v.GetType().Oid.IsFloat() {
+		return runtimefilter.PrepareFloatJoinFilter(v, proc.Mp())
+	}
+	if !v.GetType().IsVarlen() || slot >= len(hashBuild.Conditions) || planfunction.ConstraintKeyInput(hashBuild.Conditions[slot]) == nil {
+		return true, nil
+	}
+	ok, err := runtimefilter.ClosePackedSignedZero(v, int(hashBuild.RuntimeFilterSpec.UpperLimit), proc.Mp())
+	return ok, runtimefilter.MarkOptionalAllocationError(err)
 }
 
 func (hashBuild *HashBuild) handleRuntimeFilter(
@@ -1004,7 +1033,7 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		return nil
 	}
 	if len(ctr.hashmapBuilder.uniqueKeys.rest) != 0 {
-		return hashBuild.handleDirectRuntimeFilterRuns(proc, &runtimeFilter, spec, keySlot, encoding)
+		return hashBuild.handleDirectRuntimeFilterRuns(proc, &runtimeFilter, spec, keySlot)
 	}
 	if keyVec.Length() == 0 {
 		// A non-empty build may still have no joinable keys (for example, all
@@ -1023,19 +1052,17 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		return nil
 	}
 
-	if encoding == keycodec.ExactRuntimeFilterFloatZeroClosed {
-		usable, err := runtimefilter.PrepareFloatJoinFilter(keyVec, proc.Mp())
-		if err != nil {
-			if hashBuild.fallbackOptionalRuntimeFilter(err, &runtimeFilter, spec, proc) {
-				return nil
-			}
-			return err
-		}
-		if !usable {
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
+	usable, err := hashBuild.prepareFilterKeys(keyVec, keySlot, proc)
+	if err != nil {
+		if hashBuild.fallbackOptionalRuntimeFilter(err, &runtimeFilter, spec, proc) {
 			return nil
 		}
+		return err
+	}
+	if !usable {
+		runtimeFilter.Typ = message.RuntimeFilter_PASS
+		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
+		return nil
 	}
 	rowCount := keyVec.Length()
 	if rowCount > int(inFilterCardLimit) {
