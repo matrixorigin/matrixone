@@ -130,7 +130,8 @@ func (v *Vector) UnionFromSourcesOrNull(s *RowSources, sources, rows []int64, mp
 }
 
 // gatherOrNull is the fixed-width gather of UnionFromSourcesOrNull: a
-// NullSource row gets the zero value, as UnionNull writes.
+// NullSource row gets the zero value, so a reused destination keeps no stale
+// bytes there (UnionNull itself leaves them; a NULL row's value is not read).
 func gatherOrNull(target []byte, width int, data []elemPtr, sources, rows []int64) {
 	switch width {
 	case 8:

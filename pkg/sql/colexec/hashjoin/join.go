@@ -557,6 +557,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeSingle = hashJoin.IsSingle()
 	ctr.probeLeftSingle = hashJoin.IsLeftSingle()
 	ctr.probeLeftUnique = leftUniqueJoin(hashJoin)
+	ctr.leftUniqueRowAppends, ctr.leftUniqueGathers = 0, false
 	ctr.probeLeftSemi = hashJoin.IsLeftSemi()
 	ctr.probeLeftAnti = hashJoin.IsLeftAnti()
 	ctr.probeMark = hashJoin.IsMark()
@@ -735,6 +736,7 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 						ctr.rightBats = jm.GetBatches()
 						ctr.rightRowCnt = jm.GetRowCount()
 						ctr.probeHashOnPK = hashJoin.HashOnPK || ctr.mp.HashOnUnique()
+						ctr.leftUniqueRowAppends, ctr.leftUniqueGathers = 0, false
 						if hashJoin.EmitUnmatchedBuild() && ctr.rightRowCnt > 0 {
 							allocationErr = ctr.newRightRowsMatched(hashJoin, proc)
 							ctr.rightMatchedIter = nil

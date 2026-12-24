@@ -340,7 +340,7 @@ func copyFromElems(target []byte, width int, data []elemPtr, sources, rows []int
 }
 
 // gatherFromElemsOrNull is gatherFromElems where a NullSource element of
-// sources gets the zero value, as UnionNull writes.
+// sources gets the zero value.
 func gatherFromElemsOrNull[T any](target []byte, data []elemPtr, sources, rows []int64) {
 	var zero T
 	size := unsafe.Sizeof(zero)

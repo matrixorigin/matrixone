@@ -426,3 +426,52 @@ func TestHashJoinLeftUniqueEligibility(t *testing.T) {
 		require.Equal(t, c.want, got, "%s right=%v", c.join, c.right)
 	}
 }
+
+// The first chunks of a join map append build values row by row until those
+// appends reach the number of build batches; only then does the path build
+// the column index and gather, so a short probe of a large build does not pay
+// for the index.
+func TestHashJoinLeftUniqueGathersAfterRowAppends(t *testing.T) {
+	c := leftUniqueCase{join: plan.Node_LEFT, probeRows: []int{10, 300}, buildRows: []int{8192, 8192, 100}, matchRate: 0.5}
+	rng := rand.New(rand.NewSource(3))
+	tc := newTestCase(t, []types.Type{types.T_int64.ToType()},
+		[]colexec.ResultPos{colexec.NewResultPos(0, 0), colexec.NewResultPos(1, 1), colexec.NewResultPos(1, 2)},
+		[][]*plan.Expr{{newExpr(0, types.T_int64.ToType())}, {newExpr(0, types.T_int64.ToType())}})
+	tc.arg.JoinType, tc.arg.NonEqCond = c.join, nil
+	tc.arg.LeftTypes, tc.arg.RightTypes = leftUniqueProbeTypes, leftUniqueBuildTypes
+	tc.arg.HashOnPK, tc.barg.HashOnPK = true, true
+	probe, build, _ := leftUniqueBatches(t, rng, c, tc.proc)
+	freeTestChildren(tc.arg)
+	tc.arg.Children = nil
+	tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs(probe))
+	freeTestChildren(tc.barg)
+	tc.barg.Children = nil
+	tc.barg.AppendChild(colexec.NewMockOperator().WithBatchs(build))
+	defer func() {
+		tc.arg.Reset(tc.proc, false, nil)
+		tc.barg.Reset(tc.proc, false, nil)
+		tc.arg.Free(tc.proc, false, nil)
+		freeTestChildren(tc.arg)
+		tc.barg.Free(tc.proc, false, nil)
+		freeTestChildren(tc.barg)
+		tc.proc.Free()
+		tc.cancel()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	}()
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	require.NoError(t, tc.barg.Prepare(tc.proc))
+	_, err := vm.Exec(tc.barg, tc.proc)
+	require.NoError(t, err)
+
+	r, err := vm.Exec(tc.arg, tc.proc)
+	require.NoError(t, err)
+	require.Len(t, tc.arg.ctr.rightBats, 3)
+	require.Equal(t, 10, r.Batch.RowCount())
+	require.False(t, tc.arg.ctr.leftUniqueGathers)
+	require.Equal(t, 10, tc.arg.ctr.leftUniqueRowAppends)
+
+	r, err = vm.Exec(tc.arg, tc.proc)
+	require.NoError(t, err)
+	require.Equal(t, 300, r.Batch.RowCount())
+	require.True(t, tc.arg.ctr.leftUniqueGathers)
+}

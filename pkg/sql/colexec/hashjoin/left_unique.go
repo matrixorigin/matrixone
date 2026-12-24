@@ -113,12 +113,23 @@ func (ctr *container) appendLeftUniqueBuildRows(hashJoin *HashJoin, resMP *mpool
 		}
 		batches[i], rows[i] = vector.NullSource, 0
 	}
+	// A gather reads a column index over every build batch, which the first
+	// request builds per join map. Build values are appended row by row until
+	// those appends reach the number of build batches, so that the index costs
+	// at most what they did; then every chunk of enough rows gathers.
+	gather := count >= leftUniqueGatherRows &&
+		(ctr.leftUniqueGathers || ctr.leftUniqueRowAppends >= len(ctr.rightBats))
+	if gather {
+		ctr.leftUniqueGathers = true
+	} else {
+		ctr.leftUniqueRowAppends += count
+	}
 	for j, rp := range hashJoin.ResultCols {
 		if rp.Rel != 1 {
 			continue
 		}
 		dst := ctr.resBat.Vecs[j]
-		if count >= leftUniqueGatherRows {
+		if gather {
 			if sources := ctr.mp.ColumnSources(int(rp.Pos)); sources != nil {
 				if err := dst.UnionFromSourcesOrNull(sources, batches[:count], rows[:count], resMP); err != nil {
 					return err
@@ -126,8 +137,8 @@ func (ctr *container) appendLeftUniqueBuildRows(hashJoin *HashJoin, resMP *mpool
 				continue
 			}
 		}
-		// A small chunk, or a constant or DICT build column: the row path's
-		// appends.
+		// A small chunk, a join map whose index would not pay off yet, or a
+		// constant or DICT build column: the row path's appends.
 		for i := range count {
 			var err error
 			if batches[i] == vector.NullSource {

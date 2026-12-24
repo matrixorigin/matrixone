@@ -23,7 +23,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// UnionFromSourcesOrNull: a NullSource element appends a NULL, as UnionNull does: for every width, with
+// UnionFromSourcesOrNull: a NullSource element appends a NULL (with zero bytes
+// for a fixed width), as UnionNull appends one: for every width, with
 // none, some and all elements NullSource, into a fresh and a reused
 // destination, and on the row-by-row path of another destination type.
 func TestUnionFromSourcesOrNull(t *testing.T) {
@@ -59,21 +60,15 @@ func TestUnionFromSourcesOrNull(t *testing.T) {
 				appendWant(want, sources, idx, rows)
 				require.NoError(t, dst.UnionFromSourcesOrNull(s, idx, rows, mp))
 				requireSameRows(t, want, dst)
-				if !typ.IsVarlen() {
-					// The zero value, as UnionNull writes, not stale bytes.
-					width := typ.TypeSize()
-					for i := range idx {
-						if idx[i] == NullSource {
-							at := (5 + i) * width
-							require.Equal(t, want.data[at:at+width], dst.data[at:at+width])
-						}
-					}
-				}
+				requireZeroNullSources(t, dst, 5, idx)
+				// A reused destination still holds the old values: a NullSource
+				// row gets zero bytes, not those.
 				dst.CleanOnlyData()
 				want.CleanOnlyData()
 				appendWant(want, sources, idx, rows)
 				require.NoError(t, dst.UnionFromSourcesOrNull(s, idx, rows, mp))
 				requireSameRows(t, want, dst)
+				requireZeroNullSources(t, dst, 0, idx)
 				dst.Free(mp)
 				want.Free(mp)
 			}
@@ -127,4 +122,21 @@ func TestUnionFromSourcesOrNullErrors(t *testing.T) {
 	dst.Free(mp)
 	src.Free(mp)
 	require.Zero(t, mp.CurrNB())
+}
+
+// requireZeroNullSources checks that the fixed-width value of every
+// NullSource row, from row first of v on, is zero bytes.
+func requireZeroNullSources(t *testing.T, v *Vector, first int, sources []int64) {
+	t.Helper()
+	if v.typ.IsVarlen() {
+		return
+	}
+	width := v.typ.TypeSize()
+	for i, src := range sources {
+		if src == NullSource {
+			at := (first + i) * width
+			require.True(t, v.IsNull(uint64(first+i)))
+			require.Equal(t, make([]byte, width), v.data[at:at+width])
+		}
+	}
 }

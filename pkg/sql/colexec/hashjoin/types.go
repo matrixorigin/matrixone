@@ -190,6 +190,10 @@ type container struct {
 	// The probe rows of the current result batch in left_unique.go's path:
 	// leftUniqueRows rows from leftUniqueFirst on.
 	leftUniqueFirst, leftUniqueRows int
+	// Build values the path appended row by row for the current join map,
+	// and whether it gathers them now (see appendLeftUniqueBuildRows).
+	leftUniqueRowAppends int
+	leftUniqueGathers    bool
 
 	mp *message.JoinMap
 
