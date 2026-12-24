@@ -150,3 +150,92 @@ func benchmarkUniqueProbe(b *testing.B, join plan.Node_JoinType, buildBatches, p
 		}
 	}
 }
+
+// BenchmarkHashJoinLeftUniqueWholeJoin is a whole LEFT join, build included,
+// whose probe ends just after the batch path built its column index: as many
+// probe rows as build batches are appended row by row, then one 8-row chunk
+// gathers. That is the most the index can cost against the row path.
+func BenchmarkHashJoinLeftUniqueWholeJoin(b *testing.B) {
+	for _, c := range []struct{ buildBatches, payload int }{{512, 4}, {4096, 1}} {
+		b.Run(fmt.Sprintf("build%d/payload%d", c.buildBatches, c.payload), func(b *testing.B) {
+			for range b.N {
+				benchmarkLeftUniqueWholeJoin(b, c.buildBatches, c.payload)
+			}
+		})
+	}
+}
+
+func benchmarkLeftUniqueWholeJoin(b *testing.B, buildBatches, payload int) {
+	b.StopTimer()
+	typ := types.T_int64.ToType()
+	rightTypes := make([]types.Type, payload+1)
+	resultCols := []colexec.ResultPos{colexec.NewResultPos(0, 0)}
+	for i := range rightTypes {
+		rightTypes[i] = typ
+		if i > 0 {
+			resultCols = append(resultCols, colexec.NewResultPos(1, int32(i)))
+		}
+	}
+	tc := newTestCase(b, []types.Type{typ}, resultCols, [][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+	tc.arg.JoinType, tc.arg.NonEqCond = plan.Node_LEFT, nil
+	tc.arg.LeftTypes, tc.arg.RightTypes = []types.Type{typ}, rightTypes
+	tc.arg.HashOnPK, tc.barg.HashOnPK = true, true
+	mp := tc.proc.Mp()
+	total := buildBatches * colexec.DefaultBatchSize
+	build := make([]*batch.Batch, buildBatches)
+	for i := range build {
+		bat := batch.NewWithSize(payload + 1)
+		for c := range payload + 1 {
+			values := make([]int64, colexec.DefaultBatchSize)
+			for r := range values {
+				values[r] = int64(i*colexec.DefaultBatchSize+r) * int64(c+1)
+			}
+			bat.Vecs[c] = testutil.MakeInt64Vector(values, nil, mp)
+		}
+		bat.SetRowCount(colexec.DefaultBatchSize)
+		build[i] = bat
+	}
+	rng := rand.New(rand.NewSource(11))
+	probeRows := buildBatches + 8
+	keys := make([]int64, probeRows)
+	for i := range keys {
+		keys[i] = int64(rng.Intn(total))
+	}
+	probe := batch.NewWithSize(1)
+	probe.Vecs[0] = testutil.MakeInt64Vector(keys, nil, mp)
+	probe.SetRowCount(probeRows)
+	freeTestChildren(tc.barg)
+	tc.barg.Children = nil
+	tc.barg.AppendChild(colexec.NewMockOperator().WithBatchs(build))
+	freeTestChildren(tc.arg)
+	tc.arg.Children = nil
+	tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{probe}))
+
+	b.StartTimer()
+	require.NoError(b, tc.arg.Prepare(tc.proc))
+	require.NoError(b, tc.barg.Prepare(tc.proc))
+	_, err := vm.Exec(tc.barg, tc.proc)
+	require.NoError(b, err)
+	rows := 0
+	for {
+		r, err := vm.Exec(tc.arg, tc.proc)
+		require.NoError(b, err)
+		if r.Batch != nil {
+			rows += r.Batch.RowCount()
+		}
+		if r.Status == vm.ExecStop || r.Batch == nil {
+			break
+		}
+	}
+	b.StopTimer()
+	require.Equal(b, probeRows, rows)
+	tc.arg.Reset(tc.proc, false, nil)
+	tc.barg.Reset(tc.proc, false, nil)
+	tc.arg.Free(tc.proc, false, nil)
+	freeTestChildren(tc.arg)
+	tc.barg.Free(tc.proc, false, nil)
+	freeTestChildren(tc.barg)
+	tc.proc.Free()
+	tc.cancel()
+	b.StartTimer()
+}
