@@ -15,12 +15,14 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -341,4 +343,60 @@ func TestCoalesceIgnoreFillRefsNormalizeDependentSources(t *testing.T) {
 		require.EqualValues(t, 1, f.Args[1].GetLit().GetI64Val(),
 			"the dependent expression's own constant is untouched")
 	})
+}
+
+// A NOT NULL ENUM reference rewritten for INSERT IGNORE keeps the ENUM type:
+// coalesce has no ENUM overload and returns the index number, while the
+// expression around the reference was bound to the ENUM type, which made the
+// generated column panic (#35858). For ENUM the rewrite is the plan-internal
+// mo_enum_ignore_fill(ref, fill), coalesce of two values of that ENUM, which
+// keeps the stored value 0. SET and CHAR keep main's rewrite.
+func TestCoalesceIgnoreFillRefsKeepColumnType(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	rewrite := func(t *testing.T, typ planpb.Type) *planpb.Expr {
+		tableDef := &planpb.TableDef{Cols: []*planpb.ColDef{
+			{Name: "x", Typ: typ, NotNull: true, Default: &planpb.Default{NullAbility: true}},
+		}}
+		out, err := builder.coalesceGeneratedColIgnoreFillRefs(tableDef, map[string]*planpb.Expr{}, colRefForTest(0, typ))
+		require.NoError(t, err)
+		return out
+	}
+	t.Run("enum", func(t *testing.T) {
+		typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: "red,green"}
+		out := rewrite(t, typ)
+		require.Equal(t, typ.Id, out.Typ.Id)
+		require.Equal(t, typ.Enumvalues, out.Typ.Enumvalues)
+		require.Equal(t, enumIgnoreFillName, out.GetF().GetFunc().GetObjName())
+		// One node over the reference and the fill, with no casts: a
+		// multi-row VALUES copies the rewrite for each row (#35858 review).
+		args := out.GetF().GetArgs()
+		require.Len(t, args, 2)
+		require.Equal(t, int32(0), args[0].GetCol().GetColPos())
+		require.Equal(t, typ.Id, args[1].Typ.Id)
+		require.NotNil(t, args[1].GetLit())
+	})
+	for _, c := range []struct {
+		name string
+		typ  planpb.Type
+	}{
+		{"set", planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}},
+		{"char", planpb.Type{Id: int32(types.T_char), Width: 5}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := rewrite(t, c.typ)
+			require.Equal(t, "coalesce", out.GetF().GetFunc().GetObjName(), "main's rewrite")
+		})
+	}
+}
+
+// mo_enum_ignore_fill has no SQL name: SQL cannot call it, and a user
+// function of the same name keeps resolving as before.
+func TestEnumIgnoreFillHasNoSQLName(t *testing.T) {
+	_, err := function.GetFunctionByName(context.Background(), enumIgnoreFillName,
+		[]types.Type{types.T_enum.ToType(), types.T_enum.ToType()})
+	require.Error(t, err)
+	_, err = BindFuncExprImplByPlanExpr(context.Background(), enumIgnoreFillName, []*planpb.Expr{
+		makePlan2Uint16ConstExprWithType(7), makePlan2Uint16ConstExprWithType(1),
+	})
+	require.Error(t, err)
 }

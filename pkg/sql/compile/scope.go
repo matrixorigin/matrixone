@@ -1403,7 +1403,8 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			ctx,
 			blockExprList,
 			engine.Policy_CollectAllData,
-			rsp)
+			rsp,
+			s.DataSource.markKeyRuns)
 		if err != nil {
 			return err
 		}
@@ -1448,6 +1449,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			blockExprList,
 			policyForLocal,
 			rsp,
+			s.DataSource.markKeyRuns,
 		)
 		return err
 	}
@@ -1462,6 +1464,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 		blockExprList,
 		policyForRemote,
 		rsp,
+		false,
 	)
 
 	if err == nil {

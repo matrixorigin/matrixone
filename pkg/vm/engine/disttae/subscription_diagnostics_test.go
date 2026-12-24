@@ -208,7 +208,9 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				message = "logtail.consumer.set.table.unsubscribe"
 				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Unsubscribing}
 				c.eng.GetOrCreateLatestPart(t.Context(), 0, diagnosticDB, diagnosticCold)
-				c.eng.globalStats.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{{DatabaseID: diagnosticDB, TableID: diagnosticCold}: nil, {DatabaseID: diagnosticDB, TableID: diagnosticWarm}: nil}
+				c.eng.globalStats.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+				c.eng.globalStats.mu.statsInfoMap.set(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticCold}, nil)
+				c.eng.globalStats.mu.statsInfoMap.set(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticWarm}, nil)
 				action = func(ctx context.Context) error {
 					if scenario == "unsubscribe action" {
 						cmd := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: diagnosticDB, TbId: diagnosticCold}}}
@@ -323,8 +325,10 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				if unsubscribeCleanup {
 					require.NotContains(t, c.subscribed.m, diagnosticCold)
 					require.NotContains(t, c.eng.partitions, [2]uint64{diagnosticDB, diagnosticCold})
-					require.NotContains(t, c.eng.globalStats.mu.statsInfoMap, statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticCold})
-					require.Contains(t, c.eng.globalStats.mu.statsInfoMap, statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticWarm})
+					_, cold := c.eng.globalStats.mu.statsInfoMap.lookup(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticCold})
+					require.False(t, cold)
+					_, warm := c.eng.globalStats.mu.statsInfoMap.lookup(statsinfo.StatsInfoKey{DatabaseID: diagnosticDB, TableID: diagnosticWarm})
+					require.True(t, warm)
 				}
 			})
 			require.ErrorIs(t, err, wantErr)

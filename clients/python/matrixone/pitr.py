@@ -27,6 +27,15 @@ from .version import requires_version
 from ._utils import rows_from_result
 
 
+def _owned_pitr_row(rows, name):
+    # Tenant SHOW PITR appends CREATOR_ACCOUNT. Legacy and sys results
+    # already contain only policies owned by the caller.
+    for row in rows:
+        if len(row) == 9 or row[9] != 'sys':
+            return row
+    raise PitrError(f"PITR '{name}' not found")
+
+
 class Pitr:
     """PITR (Point-in-Time Recovery) object"""
 
@@ -350,7 +359,7 @@ class PitrManager:
 
     def get(self, name: str) -> Pitr:
         """
-        Get PITR by name
+        Get a PITR owned by the current account by name.
 
         Args::
 
@@ -368,12 +377,7 @@ class PitrManager:
             sql = f"SHOW PITR WHERE pitr_name = LOWER({sql_literal(_snapshot_lookup_name(name))})"
             result = self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                raise PitrError(f"PITR '{name}' not found")
-
-            row = rows[0]
-            return self._row_to_pitr(row)
+            return self._row_to_pitr(_owned_pitr_row(rows_from_result(result), name))
 
         except Exception as e:
             raise PitrError(f"Failed to get PITR '{name}': {e}") from e
@@ -674,17 +678,12 @@ class AsyncPitrManager:
             raise PitrError("PITR write acknowledged but metadata readback failed for %r" % name) from error
 
     async def get(self, name: str) -> Pitr:
-        """Get PITR by name asynchronously"""
+        """Get a PITR owned by the current account by name asynchronously."""
         try:
             sql = f"SHOW PITR WHERE pitr_name = LOWER({sql_literal(_snapshot_lookup_name(name))})"
             result = await self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                raise PitrError(f"PITR '{name}' not found")
-
-            row = rows[0]
-            return self._row_to_pitr(row)
+            return self._row_to_pitr(_owned_pitr_row(rows_from_result(result), name))
 
         except Exception as e:
             raise PitrError(f"Failed to get PITR '{name}': {e}")

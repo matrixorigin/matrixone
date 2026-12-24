@@ -596,7 +596,7 @@ func (builder *QueryBuilder) applyIndicesWithOrder(nodeID int32, colRefCnt map[[
 		// none and no-ops -- no double rewrite.
 		if scanNode := builder.resolveScanNodeWithIndex(node, 1); scanNode != nil {
 			filterids, filterFTIdxs := builder.getFullTextMatchFiltersFromScanNode(scanNode)
-			wrappedFTExprs, wrappedFTIdxs := builder.getWrappedFullTextMatches(nil, scanNode, filterids, nil)
+			wrappedFTExprs, wrappedFTIdxs := builder.getWrappedFullTextMatches(node, scanNode, filterids, nil)
 			if len(filterids) > 0 || len(wrappedFTExprs) > 0 {
 				return builder.applyIndicesForAggUsingFullTextIndex(nodeID, nil, node, scanNode,
 					filterids, filterFTIdxs, wrappedFTExprs, wrappedFTIdxs, colRefCnt, idxColMap)
@@ -924,7 +924,7 @@ func (builder *QueryBuilder) applyIndicesForProjectWithOrder(nodeID int32, projN
 			// a MATCH wrapped in a larger expression drives the aggregate rewrite too:
 			// `select count(*) from t where match(...) > 0.5` has no bare match at all.
 			wrappedFTExprs, wrappedFTIdxs := builder.getWrappedFullTextMatches(
-				nil, path.scanNode, filterids, nil)
+				path.aggNode, path.scanNode, filterids, nil)
 
 			// #29065: a grouped query whose only MATCH is an aggregate -- `MAX(match) AS score ...
 			// HAVING score > 0` / `HAVING MAX(match) > 0` -- has no scan-level driver, so the
@@ -2218,7 +2218,7 @@ func (builder *QueryBuilder) detectFullTextGuard(projNode *plan.Node) []int32 {
 
 	if path.aggNode != nil {
 		filterids, _ := builder.getFullTextMatchFiltersFromScanNode(path.scanNode)
-		wrappedExprs, _ := builder.getWrappedFullTextMatches(nil, path.scanNode, filterids, nil)
+		wrappedExprs, _ := builder.getWrappedFullTextMatches(path.aggNode, path.scanNode, filterids, nil)
 		if len(filterids) > 0 || len(wrappedExprs) > 0 {
 			return []int32{path.scanNode.NodeId}
 		}
@@ -2607,9 +2607,29 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
+	// Search prefilters invoke the early planner on copies of the scan.
+	// Their access path must not depend on a generated JSON probe.
+	_, membership := builder.vectorMembershipScans[nodeID]
+	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && !membership {
+		builder.addGeneratedJSONIndexFilters(node)
+	}
+	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {
+		// The generated key is necessary, not independent of the residual.
+		// Bound the access estimate without multiplying their selectivities.
+		originalStats := node.Stats
+		for _, probe := range node.FilterList[len(originalFilters):] {
+			if sel := probe.Selectivity; finitePositive(sel) && sel < node.Stats.Selectivity {
+				estimate := *node.Stats
+				estimate.Selectivity = sel
+				estimate.Outcnt = min(estimate.Outcnt, estimate.TableCnt*sel)
+				node.Stats = &estimate
+			}
+		}
+		defer func() { node.Stats = originalStats }()
+	}
 	builder.addUniqueIndexOrRangeFilters(node)
 	if len(node.FilterList) != len(originalFilters) {
-		// The synthesized ranges are only for index matching. Keep them out of
+		// The synthesized predicates are only for index matching. Keep them out of
 		// the executable base scan, regardless of which access path wins.
 		defer func() { node.FilterList = originalFilters }()
 	}

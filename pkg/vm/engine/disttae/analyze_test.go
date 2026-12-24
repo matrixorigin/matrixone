@@ -583,12 +583,12 @@ func TestByteRangePatchPublishesNewOwner(t *testing.T) {
 	original.TableCnt = 10
 	original.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"name": {Version: 1, PopulationRows: 10, SampleRows: 10, CompleteSample: true}}
 	original.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 10}
-	gs.mu.statsInfoMap[key] = original
+	gs.mu.statsInfoMap.set(key, original)
 	n := 20.0
 	require.NoError(t, gs.PatchStats(key, &PatchArgs{TableCnt: &n}))
-	require.NotSame(t, original, gs.mu.statsInfoMap[key])
-	require.Empty(t, gs.mu.statsInfoMap[key].ByteRangeMap)
-	require.Nil(t, gs.mu.statsInfoMap[key].JoinDistribution)
+	require.NotSame(t, original, gs.mu.statsInfoMap.get(key))
+	require.Empty(t, gs.mu.statsInfoMap.get(key).ByteRangeMap)
+	require.Nil(t, gs.mu.statsInfoMap.get(key).JoinDistribution)
 	require.Equal(t, 10.0, original.TableCnt)
 	require.NotEmpty(t, original.ByteRangeMap, "existing readers keep an immutable sampled generation")
 	require.NotNil(t, original.JoinDistribution)
