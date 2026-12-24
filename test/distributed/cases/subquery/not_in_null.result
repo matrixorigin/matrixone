@@ -17,10 +17,10 @@ insert into a values (1),(2),(3);
 insert into b values (1,1),(5,5);
 analyze table nn_big, nn_small, s_small, s_big;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300454  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300482  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
 not_in_null.nn_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  2000  ¦  1  ¦  2000  ¦  1  ¦  56000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.s_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000  ¦  1  ¦  1000  ¦  1  ¦  28000  ¦  OK  ¦  q=1/1  𝄀
-not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300150  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
+not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300375  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
 select count(*) from a where a.id not in (select b.k from a x left join b on x.id = b.id);
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -158,13 +158,13 @@ insert into s200k select result, concat('k', result) from generate_series(1, 200
 insert into sv1m select result, concat('k', result) from generate_series(1, 1000000) g;
 analyze table a1m, b1m, c1m, m200k, mb200k, s200k, sv1m;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299992  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
-not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300406  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
-not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299070  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299554  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  299868  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299679  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
 not_in_null.m200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  5600000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.mb200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  11200000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.s200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  15200000  ¦  OK  ¦  q=1/1  𝄀
-not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300393  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
+not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300814  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
 select count(*) from a1m left join b1m on a1m.id = b1m.id where b1m.k not in (select id from c1m);
 ➤ count(*)[-5,64,0]  𝄀
 1000000
@@ -308,6 +308,45 @@ not_in_null.dc  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  4000  ¦  1  ¦  4
 select count(*) from d1k join dj on d1k.id = dj.id left join db5 on d1k.id = db5.id where db5.k not in (select k from dc);
 ➤ count(*)[-5,64,0]  𝄀
 100
+create table cx (id bigint not null);
+create table cy (k bigint not null);
+create table cz (id bigint not null);
+create table cbig (id bigint not null primary key);
+insert into cx values (1);
+insert into cy values (2);
+insert into cz values (1);
+insert into cbig select result from generate_series(1, 1000) g;
+analyze table cx, cy, cz, cbig;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+not_in_null.cx  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  32  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.cy  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  32  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.cz  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  32  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.cbig  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000  ¦  1  ¦  1000  ¦  1  ¦  32000  ¦  OK  ¦  q=1/1
+select id from cx where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0)) limit 1;
+➤ id[-5,64,0]
+select count(*) from (select max(id) as v from cx where id not in (select max(k) from cy where k < 0)) o where v not in (select id from cbig);
+➤ count(*)[-5,64,0]  𝄀
+0
+select id from cz where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0)) for update;
+➤ id[-5,64,0]
+set sql_select_limit = 1;
+select id from cx where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0));
+➤ id[-5,64,0]
+set sql_select_limit = default;
+update cz set id = 99 where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0));
+select * from cz;
+➤ id[-5,64,0]  𝄀
+1
+delete from cz where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0));
+select * from cz;
+➤ id[-5,64,0]  𝄀
+1
+create view cv as select max(id) as m from cx where id not in (select max(k) from cy where k < 0);
+select id from cx where id not in (select m from cv) limit 1;
+➤ id[-5,64,0]
+with c as (select max(id) as m from cx where id not in (select max(k) from cy where k < 0)) select id from cx where id not in (select m from c) and id not in (select m from c) limit 1;
+➤ id[-5,64,0]
+drop view cv;
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;
 select count(*) from a1m where a1m.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000);

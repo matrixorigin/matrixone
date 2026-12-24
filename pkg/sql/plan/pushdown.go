@@ -1455,7 +1455,11 @@ func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node, leftTags, rightT
 		node.NullAwareOuter, node.NullAwareList = true, true
 		return
 	}
-	if len(fn.Args) != 2 {
+	if len(fn.Args) != 2 || builder.quantifiedSubqueries > 1 {
+		// With a second IN, ANY or ALL subquery in the statement, a NULL this
+		// join now returns correctly could reach a join that still handles
+		// it as main does and turn into a wrong row where main's two wrongs
+		// gave the right one: all of them keep main's join.
 		return
 	}
 	outer, list := fn.Args[0], fn.Args[1]

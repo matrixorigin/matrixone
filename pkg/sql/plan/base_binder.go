@@ -3463,6 +3463,7 @@ func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int3
 }
 
 func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
+	b.builder.quantifiedSubqueries++
 	left, err := b.useStoredMySQLSpecialTypesForNumericSubquery(left, right)
 	if err != nil {
 		return nil, err

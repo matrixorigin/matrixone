@@ -180,6 +180,34 @@ insert into dc select 2000 + result % 2 from generate_series(1, 4000) g;
 analyze table d1k, dj, db5, dc;
 select count(*) from d1k join dj on d1k.id = dj.id left join db5 on d1k.id = db5.id where db5.k not in (select k from dc);
 
+-- Two IN, ANY or ALL subqueries in one statement keep main's joins: the NULL
+-- a corrected inner NOT IN returns must not meet an outer join that still
+-- keeps NULL keys (all of these are right on main too).
+create table cx (id bigint not null);
+create table cy (k bigint not null);
+create table cz (id bigint not null);
+create table cbig (id bigint not null primary key);
+insert into cx values (1);
+insert into cy values (2);
+insert into cz values (1);
+insert into cbig select result from generate_series(1, 1000) g;
+-- @ignore:6,7,8
+analyze table cx, cy, cz, cbig;
+select id from cx where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0)) limit 1;
+select count(*) from (select max(id) as v from cx where id not in (select max(k) from cy where k < 0)) o where v not in (select id from cbig);
+select id from cz where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0)) for update;
+set sql_select_limit = 1;
+select id from cx where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0));
+set sql_select_limit = default;
+update cz set id = 99 where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0));
+select * from cz;
+delete from cz where id not in (select max(id) from cx where id not in (select max(k) from cy where k < 0));
+select * from cz;
+create view cv as select max(id) as m from cx where id not in (select max(k) from cy where k < 0);
+select id from cx where id not in (select m from cv) limit 1;
+with c as (select max(id) as m from cx where id not in (select max(k) from cy where k < 0)) select id from cx where id not in (select m from c) and id not in (select m from c) limit 1;
+drop view cv;
+
 -- A spilling build gives the same answers.
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;

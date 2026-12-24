@@ -80,6 +80,44 @@ func TestNullAwareAntiFacts(t *testing.T) {
 	}
 }
 
+// NOT IN gets its NULL-correct join only as the statement's only IN, ANY or
+// ALL subquery; <op> ALL keeps its facts (#35958) in any case.
+func TestNullAwareOnlyWithOneQuantifiedSubquery(t *testing.T) {
+	const notIn = "n.n_regionkey not in (select max(r_regionkey) from tpch.region where r_regionkey < 0)"
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		notInFact bool // some equality ANTI keeps a fact
+		allFact   bool // some non-equality ANTI keeps its facts
+	}{
+		{"one not in", "select n_name from tpch.nation n where " + notIn, true, false},
+		{"two not in side by side", "select n_name from tpch.nation n where " + notIn + " and n.n_nationkey not in (select max(r_regionkey) from tpch.region where r_regionkey < 0)", false, false},
+		{"nested not in", "select n_name from tpch.nation n where n.n_regionkey not in (select max(x.n_regionkey) from tpch.nation x where x.n_nationkey not in (select max(r_regionkey) from tpch.region where r_regionkey < 0))", false, false},
+		{"not in and a plain in", "select n_name from tpch.nation n where " + notIn + " and n.n_nationkey in (select r_regionkey from tpch.region)", false, false},
+		{"not in and all", "select n_name from tpch.nation n where " + notIn + " and n.n_nationkey > all (select max(r_regionkey) from tpch.region where r_regionkey < 0)", false, true},
+		{"cte with not in used twice", "with c as (select n_name from tpch.nation n where " + notIn + ") select count(*) from c c1, c c2", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			var notInFact, allFact bool
+			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
+				if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_ANTI || len(node.OnList) != 1 {
+					continue
+				}
+				fact := node.NullAwareOuter || node.NullAwareList
+				if fn := node.OnList[0].GetF(); fn != nil && IsEqualFunc(fn.Func.GetObj()) {
+					notInFact = notInFact || fact
+				} else {
+					allFact = allFact || fact
+				}
+			}
+			require.Equal(t, tc.notInFact, notInFact, "NOT IN facts")
+			require.Equal(t, tc.allFact, allFact, "ALL facts")
+		})
+	}
+}
+
 // A RIGHT ANTI join gets no runtime filter (and so no local domain) on a list
 // key that may be NULL: the filter would drop the NULL key.
 func TestNullAwareListGetsNoRuntimeFilter(t *testing.T) {
