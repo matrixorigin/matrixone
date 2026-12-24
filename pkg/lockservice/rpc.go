@@ -1014,7 +1014,8 @@ func NewServer(
 		address,
 		func() morpc.Message { return acquireRequest() },
 		releaseResponse,
-		morpc.WithServerDisableAutoCancelContext())
+		morpc.WithServerDisableAutoCancelContext(),
+		morpc.WithServerBatchWriteTimeout(defaultRPCWriteTimeout))
 	if err != nil {
 		return nil, err
 	}
@@ -1285,7 +1286,7 @@ func writeResponse(
 	err error,
 	cs morpc.ClientSession,
 ) {
-	_ = writeResponseWithDeadline(logger, cancel, resp, err, cs, defaultRPCWriteTimeout, nil)
+	_ = writeResponseWithDeadline(logger, cancel, resp, err, cs, nil)
 }
 
 func writeResponseWithDeadline(
@@ -1294,7 +1295,6 @@ func writeResponseWithDeadline(
 	resp *pb.Response,
 	err error,
 	cs morpc.ClientSession,
-	timeout time.Duration,
 	extraFields func() []zap.Field,
 ) error {
 	if cancel != nil {
@@ -1314,7 +1314,9 @@ func writeResponseWithDeadline(
 	method := resp.Method.String()
 	remote := cs.RemoteAddress()
 
-	writeCtx, writeCancel := context.WithTimeout(context.Background(), timeout)
+	// The transaction may already hold its locks while the response is queued.
+	// Give delivery the normal RPC budget. The writer bounds socket I/O separately.
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), defaultRPCTimeout)
 	defer writeCancel()
 	if sessionCtx := cs.SessionCtx(); sessionCtx != nil {
 		stop := context.AfterFunc(sessionCtx, writeCancel)

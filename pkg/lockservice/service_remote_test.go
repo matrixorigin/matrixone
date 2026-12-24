@@ -2099,6 +2099,103 @@ func TestRemoteOwnerLocalDeadlockFastPathBreaksPartialLockRing(t *testing.T) {
 	)
 }
 
+func TestRemoteLockTransactionRejectionsReachCaller(t *testing.T) {
+	runLockServiceTests(t, []string{"source", "owner"}, func(_ *lockTableAllocator, services []*service) {
+		source, owner := services[0], services[1]
+		for _, rejection := range []struct {
+			name string
+			want *moerr.Error
+		}{
+			{"deadlock", ErrDeadLockDetected},
+			{"bind changed", ErrLockTableBindChanged},
+		} {
+			t.Run(rejection.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+				defer cancel()
+
+				const tableID = 10
+				remoteTxn := []byte("remote-" + rejection.name)
+				forwardedTxn := []byte("forwarded-" + rejection.name)
+				forwardedRow, remoteRow, rejectedRow := []byte{1}, []byte{2}, []byte{3}
+				options := newTestRowExclusiveOptions()
+				forwardOptions := options
+				forwardOptions.ForwardTo = owner.serviceID
+
+				unlock := func(s *service, txnID, row []byte) {
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+					defer cancel()
+					assert.NoError(t, s.Unlock(cleanupCtx, txnID, timestamp.Timestamp{}))
+					_, held, err := owner.GetLockHolder(cleanupCtx, tableID, row, options)
+					assert.NoError(t, err)
+					assert.False(t, held, "transaction %q still holds its row after unlock", txnID)
+				}
+
+				bound, err := owner.Lock(ctx, tableID, [][]byte{forwardedRow}, forwardedTxn, options)
+				require.NoError(t, err)
+				defer unlock(owner, forwardedTxn, forwardedRow)
+				require.Equal(t, owner.serviceID, bound.LockedOn.ServiceID)
+
+				remote := mustAddTestLockWithBackendRetry(t, ctx, source, tableID, remoteTxn, [][]byte{remoteRow}, pb.Granularity_Row)
+				defer unlock(source, remoteTxn, remoteRow)
+				require.Equal(t, bound.LockedOn, remote.LockedOn)
+
+				if rejection.want == ErrDeadLockDetected {
+					for _, txnID := range [][]byte{remoteTxn, forwardedTxn} {
+						ok, err := source.abortRemoteDeadlockTxn(pb.WaitTxn{TxnID: txnID, WaiterAddress: owner.serviceID})
+						require.NoError(t, err)
+						require.True(t, ok)
+					}
+				} else {
+					// Fence the holders without replacing the table under test.
+					next := bound.LockedOn
+					next.Version++
+					owner.fenceByBindChanged(next)
+				}
+
+				for _, tc := range []struct {
+					name    string
+					method  pb.Method
+					txnID   []byte
+					options pb.LockOptions
+				}{
+					{"remote", pb.Method_Lock, remoteTxn, options},
+					{"forwarded", pb.Method_ForwardLock, forwardedTxn, forwardOptions},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						resp, err := source.remote.client.Send(ctx, &pb.Request{
+							Method:    tc.method,
+							LockTable: bound.LockedOn,
+							Lock: pb.LockRequest{
+								TxnID:     tc.txnID,
+								ServiceID: source.serviceID,
+								Rows:      [][]byte{rejectedRow},
+								Options:   tc.options,
+							},
+						})
+						if resp != nil {
+							releaseResponse(resp)
+						}
+						require.EqualError(t, err, rejection.want.Error())
+						require.True(t, moerr.IsMoErrCode(err, rejection.want.ErrorCode()), "got %v", err)
+						_, held, err := owner.GetLockHolder(ctx, tableID, rejectedRow, options)
+						require.NoError(t, err)
+						require.False(t, held)
+					})
+				}
+				for _, heldLock := range []struct{ row, txnID []byte }{
+					{forwardedRow, forwardedTxn},
+					{remoteRow, remoteTxn},
+				} {
+					holder, held, err := owner.GetLockHolder(ctx, tableID, heldLock.row, options)
+					require.NoError(t, err)
+					require.True(t, held)
+					require.Equal(t, heldLock.txnID, holder.TxnID)
+				}
+			})
+		}
+	})
+}
+
 func TestRemoteLockOwnerWaitTimeoutReturnsDedicatedError(t *testing.T) {
 	runLockServiceTestsWithAdjustConfig(
 		t,

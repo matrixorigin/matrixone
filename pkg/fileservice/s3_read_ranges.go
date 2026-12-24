@@ -22,6 +22,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -40,7 +41,61 @@ func (i *IOEntry) within(start int64, end *int64) bool {
 	return i.Offset >= start && (end == nil || i.Size >= 0 && i.Offset <= *end && i.Size <= *end-i.Offset)
 }
 
-const maxSerialRangeReads = 8
+const maxSparseRangeReads = 8
+
+// Match newHTTPClient: all clients using the default transport share a
+// conservative budget across hosts. A dedicated transport has its own pool.
+var defaultSparsePool sparseReadPool
+
+type sparseReadPool struct {
+	active atomic.Int64 // storage operations holding a semaphore permit
+	extra  atomic.Int64 // additional GETs reserved by parallel batches
+}
+
+type sparseReadBudget struct {
+	pool     *sparseReadPool
+	capacity int64
+}
+
+func newSparseReadBudget(backend objectStorageBackend, connections int, concurrency int64) sparseReadBudget {
+	if backend == objectStorageDisk || backend == objectStorageHDFS {
+		return sparseReadBudget{new(sparseReadPool), concurrency}
+	}
+	if connections > 0 {
+		return sparseReadBudget{new(sparseReadPool), min(int64(connections), concurrency)}
+	}
+	return sparseReadBudget{&defaultSparsePool, min(int64(maxConnsPerHost), concurrency)}
+}
+
+// One GET would run even on the serial path. Limit additional GETs to
+// one eighth of capacity across batches, including simultaneous starts
+// that cannot yet see each other's active requests. Also avoid prefetch
+// above half load. Counting running reservations twice is conservative.
+// Never queue for speculative capacity: a lost CAS falls back to serial.
+func (b sparseReadBudget) tryReserve(windows int) bool {
+	extra := int64(windows - 1)
+	if extra > b.capacity/8 {
+		return false
+	}
+	used := b.pool.extra.Load()
+	return used+extra <= b.capacity/8 &&
+		b.pool.active.Load()+used+int64(windows) <= b.capacity/2 &&
+		b.pool.extra.CompareAndSwap(used, used+extra)
+}
+
+func (b sparseReadBudget) release(windows int) {
+	b.pool.extra.Add(-int64(windows - 1))
+}
+
+func (b readBatch) bufferedOnly() bool {
+	for i := range b.entries {
+		e := &b.entries[i]
+		if !e.done && e.hasStreamDestination() {
+			return false
+		}
+	}
+	return true
+}
 
 // cuts holds the first span of each additional GET in file order.
 type sparseReadPlan struct {
@@ -94,17 +149,17 @@ func (b readBatch) sparsePlan() sparseReadPlan {
 	// Allocate at most seven extra GETs. Each must save at least one GET's
 	// share of the large-range threshold. Tiny holes stay in the same request.
 	gap := func(i int) int64 { return merged[i].start - merged[i-1].end }
-	var top [maxSerialRangeReads]int
+	var top [maxSparseRangeReads]int
 	cuts := top[:0]
 	for i := 1; i < len(merged); i++ {
 		size := gap(i)
-		if size < minExpensiveRangeReadSpan/maxSerialRangeReads {
+		if size < minExpensiveRangeReadSpan/maxSparseRangeReads {
 			continue
 		}
 		j := sort.Search(len(cuts), func(j int) bool { return gap(cuts[j]) < size })
-		if j < maxSerialRangeReads-1 {
+		if j < maxSparseRangeReads-1 {
 			cuts = slices.Insert(cuts, j, i)
-			cuts = cuts[:min(len(cuts), maxSerialRangeReads-1)]
+			cuts = cuts[:min(len(cuts), maxSparseRangeReads-1)]
 		}
 	}
 	slices.Sort(cuts)
