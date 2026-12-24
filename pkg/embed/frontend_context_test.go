@@ -123,6 +123,25 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 1, inside)
 			require.Equal(t, 0, outside)
 			require.Equal(t, 1, bound)
+			var sum, difference, product, nested string
+			var same, upper, upperControl int
+			row = conn.QueryRowContext(ctx, "select 1/32 + 1/32, 1/32 + 1/32 = 1/16, 1/32 not between 0 and cast(1/32 as decimal(24,6)), 1/16 not between 0 and cast(1/16 as decimal(24,6)), 1/16 - 1/32, 2 * (1/32), cast((1/32 + 1/32) * 2 as decimal(24,6))")
+			require.NoError(t, row.Scan(&sum, &same, &upper, &upperControl, &difference, &product, &nested))
+			require.Equal(t, "0.0625", sum)
+			require.Equal(t, 1, same)
+			require.Equal(t, 0, upper)
+			require.Equal(t, 0, upperControl)
+			require.Equal(t, "0.0313", difference)
+			require.Equal(t, "0.0625", product)
+			require.Equal(t, "0.125000", nested)
+			// An explicit conversion rounds at the cast, not at the outer sum.
+			// The next projection must not inherit the previous one's scale.
+			var converted, chained, standalone string
+			row = conn.QueryRowContext(ctx, "select 2 * cast(1/32 as decimal(10,4)), (1/3 + 1/3) + 1/3, 1/32")
+			require.NoError(t, row.Scan(&converted, &chained, &standalone))
+			require.Equal(t, "0.0626", converted)
+			require.Equal(t, "1.0000", chained)
+			require.Equal(t, "0.0313", standalone)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
@@ -298,6 +317,45 @@ func TestDatabaseContextAcrossStatements(t *testing.T) {
 			check(t, query, second)
 			exec(t, "drop database "+d2)
 			check(t, query, noDB)
+		})
+	})
+}
+
+func TestMemberOfDocumentOverMySQLProtocol(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const wantErr = "Invalid data type for JSON data in argument 2 to function member of"
+		t.Run("NULL precedes document validation", func(t *testing.T) {
+			var got sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select null member of (1)").Scan(&got))
+			require.False(t, got.Valid)
+			var invalid *mysql.MySQLError
+			err := conn.QueryRowContext(ctx, "select 1 member of (1)").Scan(&got)
+			require.ErrorAs(t, err, &invalid)
+			require.Contains(t, invalid.Message, wantErr)
+		})
+
+		t.Run("parameter type follows each execute", func(t *testing.T) {
+			stmt, err := conn.PrepareContext(ctx, "select 1 member of (?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			var got int64
+			var invalid *mysql.MySQLError
+			err = stmt.QueryRowContext(ctx, int64(1)).Scan(&got)
+			require.ErrorAs(t, err, &invalid)
+			require.Contains(t, invalid.Message, wantErr)
+			require.NoError(t, stmt.QueryRowContext(ctx, "1").Scan(&got))
+			require.Equal(t, int64(1), got)
 		})
 	})
 }

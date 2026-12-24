@@ -727,6 +727,15 @@ type Binder interface {
 	GetContext() context.Context
 }
 
+// The zero value is a standalone result. Comparisons and explicit decimal
+// casts consume working precision directly; arithmetic also needs the visible
+// result type when it leaves the outermost numeric expression.
+type divisionContext struct {
+	consume bool
+	project bool
+	display map[*Expr]Type
+}
+
 type baseBinder struct {
 	sysCtx                           context.Context
 	builder                          *QueryBuilder
@@ -738,7 +747,7 @@ type baseBinder struct {
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
-	retainDivisionPrecision          bool
+	division                         divisionContext
 }
 
 type DefaultBinder struct {

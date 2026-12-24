@@ -136,9 +136,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.ComparisonExpr, *tree.RangeCond:
 		// Comparisons consume the intermediate decimal rather than the
 		// rounded text-protocol projection. Keep this local to the operands.
-		previous := b.retainDivisionPrecision
-		b.retainDivisionPrecision = true
-		defer func() { b.retainDivisionPrecision = previous }()
+		previous := b.division
+		b.division = divisionContext{consume: true}
+		defer func() { b.division = previous }()
 		if rng, ok := exprImpl.(*tree.RangeCond); ok {
 			expr, err = b.bindRangeCond(rng, depth, isRoot)
 		} else {
@@ -213,9 +213,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		b.numericParamType = nil
 		// A nested numeric expression (e.g. ABS) must not round its
 		// division operand before the explicit conversion.
-		previous := b.retainDivisionPrecision
-		b.retainDivisionPrecision = types.T(typ.Id).IsDecimal()
-		defer func() { b.retainDivisionPrecision = previous }()
+		previous := b.division
+		b.division = divisionContext{consume: types.T(typ.Id).IsDecimal()}
+		defer func() { b.division = previous }()
 		div := decimalLiteralDivision(exprImpl.Expr)
 		if div != nil && types.T(typ.Id).IsDecimal() {
 			expr, err = b.bindDivision(div, depth, &typ)
@@ -1045,10 +1045,11 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		// MySQL retains complete nine-digit fractional groups until an
 		// explicit DECIMAL cast. Round once at the requested scale, or
 		// truncate at the last available group and let CAST pad zeros.
+		displayScale := scale
 		available := (scale + 8) / 9 * 9
 		if castType != nil && divisor.B0_63 != 0 {
 			scale = min(castType.Scale, available)
-		} else if b.retainDivisionPrecision && divisor.B0_63 != 0 {
+		} else if (b.division.consume || b.division.project) && divisor.B0_63 != 0 {
 			scale = available
 		}
 		resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
@@ -1083,7 +1084,16 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 			if dividendNegative != divisorNegative {
 				quotient = quotient.Minus()
 			}
-			return MakePlan2Decimal128ExprWithType(quotient, &resultType), nil
+			result := MakePlan2Decimal128ExprWithType(quotient, &resultType)
+			if b.division.project && castType == nil && scale != displayScale {
+				if b.division.display == nil {
+					b.division.display = make(map[*Expr]Type)
+				}
+				display := resultType
+				display.Scale, display.Width = displayScale, min(38, 20+displayScale)
+				b.division.display[result] = display
+			}
+			return result, nil
 		}
 		// Keep division by zero on the existing path so that evaluation
 		// still observes SQL mode and short-circuit selection.
@@ -2613,6 +2623,8 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		op = "reg_match"
 	case tree.NOT_REG_MATCH:
 		op = "not_reg_match"
+	case tree.MEMBER_OF:
+		op = "member of"
 	default:
 		return nil, moerr.NewNYIf(b.GetContext(), "'%v'", astExpr)
 	}
@@ -3099,7 +3111,54 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 }
 
 func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
+	// Keep working precision through the entire arithmetic expression. Its
+	// ordinary type is propagated separately, before folding can erase the
+	// operands. Comparisons and explicit decimal casts own their conversion.
+	switch name {
+	case "+", "-", "*", "/", "%", "mod", "unary_minus", "unary_plus", "abs":
+		if !b.division.consume && !b.division.project {
+			b.division.project = true
+			defer func() { b.division = divisionContext{} }()
+			result, err := b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
+			if display, ok := b.division.display[result]; err == nil && ok {
+				return appendCastBeforeExpr(b.GetContext(), result, display)
+			}
+			return result, err
+		}
+	default:
+		// Text and other non-arithmetic consumers must see the displayed value.
+		if b.division.project {
+			outer := b.division
+			b.division = divisionContext{}
+			defer func() { b.division = outer }()
+		}
+	}
 	return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
+}
+
+func (b *baseBinder) arithmeticDisplayType(name string, args []*Expr) (Type, bool) {
+	if len(b.division.display) == 0 || len(args) == 0 {
+		return Type{}, false
+	}
+	left, leftChanged := b.division.display[args[0]]
+	if len(args) == 1 {
+		return left, leftChanged && (name == "abs" || name == "unary_plus" || name == "unary_minus")
+	}
+	if len(args) != 2 {
+		return Type{}, false
+	}
+	right, rightChanged := b.division.display[args[1]]
+	if !leftChanged && !rightChanged {
+		return Type{}, false
+	}
+	if !leftChanged {
+		left = args[0].Typ
+	}
+	if !rightChanged {
+		right = args[1].Typ
+	}
+	_, _, display, ok := function.ResolveNumericBinaryTypes(name, makeTypeByPlan2Type(left), makeTypeByPlan2Type(right), nil)
+	return makePlan2Type(&display), ok && display.Oid.IsDecimal()
 }
 
 func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedLeft(name string, astArgs []tree.Expr, depth int32, repeatedLeft bool) (*plan.Expr, error) {
@@ -3411,8 +3470,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	if b.builder != nil {
+		display, hasDisplay := b.arithmeticDisplayType(name, args)
 		e, err := b.bindFunction(name, args)
 		if err == nil {
+			if hasDisplay && types.T(e.Typ.Id).IsDecimal() && e.Typ.Scale != display.Scale {
+				b.division.display[e] = display
+			}
 			if isIfNull {
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
