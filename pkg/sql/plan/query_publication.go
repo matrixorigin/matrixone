@@ -594,7 +594,7 @@ func queryPublicationExprIsTotalWithParams(expr *Expr, proof *queryPublicationPa
 		return false
 	}
 	overload, exists := function.GetFunctionByIdWithoutError(fn.Func.Obj)
-	if !exists || overload.CannotFold() || overload.IsRealTimeRelated() {
+	if !exists || overload.CannotFold() || overload.HasRowScopedDiagnostics() || overload.IsRealTimeRelated() {
 		return false
 	}
 	id, overloadID := function.DecodeOverloadID(fn.Func.Obj)

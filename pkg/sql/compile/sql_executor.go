@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -474,6 +475,10 @@ func (exec *txnExecutor) Exec(
 	// Attach original frontend session to support session-scoped metadata
 	// (e.g. temporary-table alias mapping) in internal SQL compilation.
 	proc.Session = getInternalExecutorSession(exec.ctx)
+	if sessionID, ok := exec.ctx.Value(internalTemporaryTableSessionIDKey{}).(uuid.UUID); ok {
+		// Nested temporary CREATEs use the owner's physical-name prefix.
+		proc.Base.SessionInfo.SessionId = sessionID
+	}
 	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
 		proc.SetFoundRows(foundRows)
 	}
@@ -893,3 +898,7 @@ func attachCatalogCheck(ctx context.Context, stmts []tree.Statement, check *exec
 	}
 	return nil
 }
+
+// internalTemporaryTableSessionIDKey carries the physical-name owner through
+// an ALTER's synchronous internal SQL, including background execution.
+type internalTemporaryTableSessionIDKey struct{}

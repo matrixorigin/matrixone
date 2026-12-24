@@ -1483,7 +1483,11 @@ func (ses *feSessionImpl) GetGlobalSysVar(name string) (interface{}, error) {
 	if ses.gSysVars == nil {
 		return gSysVarsDefs[name].Default, nil
 	}
-	return ses.gSysVars.Get(name), nil
+	value := ses.gSysVars.Get(name)
+	if value == nil && name == "transaction_isolation" {
+		value = gSysVarsDefs[name].Default
+	}
+	return value, nil
 }
 
 func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interface{}) error {
@@ -1582,11 +1586,14 @@ func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
 		return ses.secureFilePriv(), nil
 	}
 	name = canonicalSystemVariableName(name)
-	if name == "warning_count" {
+	if name == "warning_count" || name == "error_count" {
 		ses.mu.Lock()
 		defer ses.mu.Unlock()
 		if ses.errInfo == nil {
 			return uint64(0), nil
+		}
+		if name == "error_count" {
+			return ses.errInfo.previousErrorTotal, nil
 		}
 		return ses.errInfo.previousTotal, nil
 	}

@@ -1096,6 +1096,7 @@ func doSetVar(
 		userType           types.Type
 		charset, collation string
 		nextAccessMode     tree.AccessModeType
+		nextTxnIsolation   tree.IsolationLevelType
 		skipGlobal         bool
 		useDefault         bool
 	}
@@ -1137,7 +1138,15 @@ func doSetVar(
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
 			pending.value = def.Default
-			if !assign.Global && def.Scope == ScopeBoth {
+			if setsNextTransactionIsolation(assign) {
+				var found bool
+				if staged != nil {
+					pending.value, found = staged.session[name]
+				}
+				if !found {
+					pending.value, err = ses.GetSessionSysVar(name)
+				}
+			} else if !assign.Global && def.Scope == ScopeBoth {
 				var found bool
 				if staged != nil {
 					pending.value, found = staged.global[name]
@@ -1164,6 +1173,10 @@ func doSetVar(
 					pending.nextAccessMode = tree.ACCESS_MODE_READ_ONLY
 				}
 				return nil
+			}
+			if setsNextTransactionIsolation(assign) {
+				pending.nextTxnIsolation, err = transactionIsolationValue(execCtx.reqCtx, pending.value)
+				return err
 			}
 			if name == "transaction_read_only" {
 				converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, pending.value)
@@ -1204,7 +1217,7 @@ func doSetVar(
 			}
 			continue
 		}
-		if assign.SetsNextTransactionReadOnly() {
+		if setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		if staged == nil {
@@ -1235,7 +1248,7 @@ func doSetVar(
 	var autocommit, autocommitSeen, autocommitChanged, enableAutocommit, commit bool
 	var pkCheckByDN, commitPKCheck *int8
 	for i, assign := range assignments {
-		if !assign.System || assign.Global || assign.SetNames || assign.SetsNextTransactionReadOnly() {
+		if !assign.System || assign.Global || assign.SetNames || setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		name := canonicalSystemVariableName(assign.Name)
@@ -1282,6 +1295,7 @@ func doSetVar(
 		ses.GetTxnHandler().initAutocommit(autocommit)
 	}
 	nextMode := tree.ACCESS_MODE_NONE
+	nextIsolation := tree.ISOLATION_LEVEL_NONE
 	for i, assign := range assignments {
 		pending := values[i]
 		switch {
@@ -1295,6 +1309,9 @@ func doSetVar(
 			continue
 		case assign.SetsNextTransactionReadOnly():
 			nextMode = pending.nextAccessMode
+			continue
+		case setsNextTransactionIsolation(assign):
+			nextIsolation = pending.nextTxnIsolation
 			continue
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
@@ -1312,43 +1329,12 @@ func doSetVar(
 		if assign.IsTransactionReadOnly() && !assign.Global {
 			nextMode = tree.ACCESS_MODE_NONE
 		}
+		if isTransactionIsolationAssignment(assign) && !assign.Global {
+			nextIsolation = tree.ISOLATION_LEVEL_NONE
+		}
 	}
 	execCtx.txnOpt.nextAccessMode = nextMode
-	return nil
-}
-
-func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
-	name = canonicalSystemVariableName(name)
-	if name == "transaction_read_only" {
-		converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, value)
-		if err != nil {
-			return err
-		}
-		value = converted
-	}
-	if global {
-		if name == "clear_privilege_cache" {
-			return nil
-		}
-		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
-			return err
-		}
-		prepared, err := ses.prepareGlobalSysVar(execCtx.reqCtx, name, value)
-		if err != nil {
-			return err
-		}
-		if err := ses.applyGlobalSysVars(execCtx.reqCtx, []globalSysVarAssignment{{name: name, value: prepared}}, nil); err != nil {
-			return err
-		}
-		applySetSystemVariableEffects(ses, execCtx, name, prepared, true)
-		return nil
-	}
-	prepared, err := ses.prepareSessionSysVar(execCtx.reqCtx, name, value)
-	if err != nil {
-		return err
-	}
-	ses.applySessionSysVar(name, prepared)
-	applySetSystemVariableEffects(ses, execCtx, name, prepared.value, false)
+	execCtx.txnOpt.nextTxnIsolation = nextIsolation
 	return nil
 }
 
@@ -1385,6 +1371,14 @@ func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, 
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
+	case "transaction_isolation":
+		if !global {
+			if th := ses.GetTxnHandler(); th != nil {
+				th.mu.Lock()
+				th.nextTxnIsolation = tree.ISOLATION_LEVEL_NONE
+				th.mu.Unlock()
+			}
+		}
 	case "transaction_read_only":
 		if !global {
 			ses.GetTxnHandler().setNextAccessMode(tree.ACCESS_MODE_NONE)
@@ -1462,6 +1456,21 @@ func preparedSetExpression(execCtx *ExecCtx) bool {
 }
 
 func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
+	var countOnly bool
+	var limit *tree.Limit
+	switch stmt := execCtx.stmt.(type) {
+	case *tree.ShowErrors:
+		countOnly, limit = stmt.Count, stmt.Limit
+	case *tree.ShowWarnings:
+		countOnly, limit = stmt.Count, stmt.Limit
+	}
+	if countOnly {
+		return doShowDiagnosticCount(ses, execCtx, errorsOnly)
+	}
+	offset, rowCount, err := parseDiagnosticLimit(execCtx.reqCtx, limit)
+	if err != nil {
+		return err
+	}
 
 	levelCol := new(MysqlColumn)
 	levelCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
@@ -1482,10 +1491,19 @@ func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 	mrs.AddColumn(MsgCol)
 
 	info := ses.diagnosticsSnapshot()
+	var skipped, added uint64
 	for _, condition := range info.records {
 		if errorsOnly && condition.Level != "Error" {
 			continue
 		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		if added >= rowCount {
+			break
+		}
+		added++
 		row := make([]interface{}, 3)
 		row[0] = condition.Level
 		row[1] = int16(condition.Code)
@@ -1495,10 +1513,81 @@ func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
 }
 
-func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
-	err := doShowErrors(ses.(*Session), execCtx, errorsOnly)
+func doShowDiagnosticCount(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
+	warningCount, errorCount := ses.diagnosticCounts()
+	name := "@@session.warning_count"
+	value := warningCount
+	if errorsOnly {
+		name = "@@session.error_count"
+		value = errorCount
+	}
+
+	column := new(MysqlColumn)
+	column.SetName(name)
+	column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	column.SetSigned(false)
+
+	mrs := ses.GetMysqlResultSet()
+	mrs.AddColumn(column)
+	mrs.AddRow([]interface{}{value})
+	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
+}
+
+func parseDiagnosticLimit(ctx context.Context, limit *tree.Limit) (offset, rowCount uint64, err error) {
+	if limit == nil {
+		return 0, math.MaxUint64, nil
+	}
+	if limit.Count == nil {
+		return 0, 0, moerr.NewInvalidInput(ctx, "SHOW diagnostics LIMIT requires a row count")
+	}
+	if limit.Offset != nil {
+		offset, err = parseDiagnosticLimitExpr(ctx, limit.Offset, "offset")
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	rowCount, err = parseDiagnosticLimitExpr(ctx, limit.Count, "row count")
 	if err != nil {
-		return err
+		return 0, 0, err
+	}
+	return offset, rowCount, nil
+}
+
+func parseDiagnosticLimitExpr(ctx context.Context, expr tree.Expr, part string) (uint64, error) {
+	switch value := expr.(type) {
+	case *tree.ParenExpr:
+		return parseDiagnosticLimitExpr(ctx, value.Expr, part)
+	case *tree.UnaryExpr:
+		if value.Op == tree.UNARY_PLUS {
+			return parseDiagnosticLimitExpr(ctx, value.Expr, part)
+		}
+		return 0, moerr.NewInvalidInputf(ctx,
+			"SHOW diagnostics LIMIT %s must be a non-negative integer", part)
+	case *tree.NumVal:
+		switch value.ValType {
+		case tree.P_int64:
+			v, ok := value.Int64()
+			if ok && v >= 0 && !value.Negative() {
+				return uint64(v), nil
+			}
+		case tree.P_uint64:
+			v, ok := value.Uint64()
+			if ok && !value.Negative() {
+				return v, nil
+			}
+		}
+	}
+	return 0, moerr.NewInvalidInputf(ctx,
+		"SHOW diagnostics LIMIT %s must be a non-negative integer", part)
+}
+
+func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
+	session := ses.(*Session)
+	err := doShowErrors(session, execCtx, errorsOnly)
+	if err != nil && isTopLevelClientStatement(session, execCtx, execCtx.input) {
+		// Only a successful diagnostic statement preserves the previous
+		// area. The ERR packet will record this statement's own condition.
+		session.resetDiagnostics()
 	}
 	return err
 }
@@ -4935,7 +5024,7 @@ func executeStmtWithWorkspace(ses FeSession,
 		if err != nil {
 			return err
 		}
-		if setsNextTransactionReadOnly(txnStmt) && th.InActiveTxn() {
+		if setsNextTransactionCharacteristics(txnStmt) && th.InActiveTxn() {
 			return moerr.NewCantChangeTxCharacteristics(execCtx.reqCtx)
 		}
 	}
@@ -4963,8 +5052,8 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
-			if mode := execCtx.txnOpt.nextAccessMode; err == nil && mode != tree.ACCESS_MODE_NONE {
-				th.setNextAccessMode(mode)
+			if err == nil {
+				th.publishNextCharacteristics(execCtx.txnOpt.nextAccessMode, execCtx.txnOpt.nextTxnIsolation)
 			}
 		}
 	}()
