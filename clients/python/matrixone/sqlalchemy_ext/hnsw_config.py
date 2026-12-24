@@ -22,29 +22,9 @@ search parameters.
 
 from typing import Optional
 
-from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
-
-def _decode_boolean_setting(value):
-    if isinstance(value, bytes):
-        value = value.decode('ascii')
-    value = str(value).strip().lower()
-    if value in ('1', 'on', 'true'):
-        return True
-    if value in ('0', 'off', 'false'):
-        return False
-    raise ValueError('Unrecognized server boolean setting: %r' % value)
-
-
-def _exec_sql_safe(connection, sql: str):
-    """Execute SQL safely, bypassing bind parameter parsing when possible."""
-    if hasattr(connection, 'exec_driver_sql'):
-        # Escape % to %% for pymysql's format string handling
-        escaped_sql = sql.replace('%', '%%')
-        return connection.exec_driver_sql(escaped_sql)
-    else:
-        return connection.execute(text(sql))
+from ._index_settings import decode_boolean_setting, execute_setting, fetch_setting
 
 
 class HNSWConfig:
@@ -81,7 +61,7 @@ class HNSWConfig:
 
         try:
             if connection is not None:
-                _exec_sql_safe(connection, 'SET experimental_hnsw_index = 1').close()
+                execute_setting(connection, 'SET experimental_hnsw_index = 1').close()
             else:
                 configure_pool_settings(self.engine, experimental_hnsw_index=1)
             return True
@@ -104,7 +84,7 @@ class HNSWConfig:
 
         try:
             if connection is not None:
-                _exec_sql_safe(connection, 'SET experimental_hnsw_index = 0').close()
+                execute_setting(connection, 'SET experimental_hnsw_index = 0').close()
             else:
                 configure_pool_settings(self.engine, experimental_hnsw_index=0)
             return True
@@ -134,12 +114,8 @@ class HNSWConfig:
 
     @staticmethod
     def _read_status(connection: Connection) -> Optional[bool]:
-        result = _exec_sql_safe(connection, "SHOW VARIABLES LIKE 'experimental_hnsw_index'")
-        try:
-            row = result.fetchone()
-            return _decode_boolean_setting(row[1]) if row else None
-        finally:
-            result.close()
+        row = fetch_setting(connection, "SHOW VARIABLES LIKE 'experimental_hnsw_index'")
+        return decode_boolean_setting(row[1]) if row else None
 
 
 def create_hnsw_config(engine: Engine) -> HNSWConfig:
