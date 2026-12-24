@@ -268,17 +268,35 @@ def test_feature_versions():
 
 
 @pytest.mark.asyncio
-async def test_vector_dimensions():
-    client = Mock()
-    index = PineconeCompatibleIndex(client, "docs", "embedding")
-    schema = SimpleNamespace(rows=[("id", "int", "NO", "PRI"), ("embedding", "vecf32(2)", "YES", "")])
-    index._get_index_info = Mock(return_value={"dimensions": 2})
-    index._get_index_info_async = AsyncMock(return_value={"dimensions": 2})
-    for vector in ([], [1], [1, 2, 3]):
-        client.execute = Mock(return_value=schema)
-        with pytest.raises(ValueError, match="Vector"):
-            index.query(vector)
-        client.execute = AsyncMock(return_value=schema)
-        with pytest.raises(ValueError, match="Vector"):
-            await index.query_async(vector)
-    client.vector_ops.similarity_search.assert_not_called()
+@pytest.mark.parametrize("precision", ["f32", "f64", "f16", "bf16", "int8", "uint8", "f8", "f4"])
+async def test_vector_dimensions(precision):
+    dtype = f"VEC{precision.upper()}(2)"
+    schema = SimpleNamespace(rows=[("id", "bigint", "NO", "PRI"), ("embedding", dtype, "YES", "")])
+    ddl = SimpleNamespace(
+        rows=[("docs", f"CREATE TABLE docs (id BIGINT PRIMARY KEY, other vecf32(3), `embedding` {dtype} DEFAULT NULL)")]
+    )
+    for asynchronous in (False, True):
+        client = Mock()
+        mock = AsyncMock if asynchronous else Mock
+        index = PineconeCompatibleIndex(client, "docs", "embedding")
+        search = client.vector_ops.similarity_search = mock(return_value=[])
+        invalid = [[], [1], [1, 2, 3]]
+        if precision in ("int8", "uint8"):
+            invalid.extend([[0.5, 1], [-129, 1], [256, 1], [-1, 1] if precision == "uint8" else [128, 1]])
+        client.execute = mock(side_effect=[schema, ddl] * (len(invalid) + 1))
+        for vector in invalid:
+            with pytest.raises(ValueError, match="Vector"):
+                if asynchronous:
+                    await index.query_async(vector)
+                else:
+                    index.query(vector)
+        search.assert_not_called()
+        if asynchronous:
+            await index.query_async([1.0, 2])
+        else:
+            index.query([1.0, 2])
+        search.assert_called_once()
+        values = search.call_args.kwargs["query_vector"]
+        assert values == [1, 2]
+        if precision in ("int8", "uint8"):
+            assert all(type(v) is int for v in values)
