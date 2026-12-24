@@ -275,11 +275,11 @@ func runCreateOrReindex(ctx compileplugin.CompileContext, indexDefs map[string]*
 
 	// 4.b + 4.c: build the index. Both kmeans (4.b) and entry assignment (4.c)
 	// scan the whole source table, while queries read only the candidate rows of
-	// it, so run the build's reads with SkipMemoryCacheWrites — this one-shot
-	// source scan must not evict the working set the queries hit from the
-	// fileservice cache. The optional-interface keeps the
-	// CompileContext interface (and its plugin mocks) untouched; non-supporting
-	// contexts just build directly.
+	// it, so run the build and old-generation prune with
+	// SkipMemoryCacheWrites. These one-shot reads must not evict the working set
+	// the queries hit from the fileservice cache. The optional interface keeps
+	// the CompileContext interface (and its plugin mocks) untouched. Non-
+	// supporting contexts just run directly.
 	buildIndex := func() error {
 		if err := ivfIndexCentroidsTable(ctx, centroidsDef, qryDatabase, originalTableDef,
 			totalCnt, metaDef.IndexTableName, forceSync); err != nil {
@@ -296,18 +296,26 @@ func runCreateOrReindex(ctx compileplugin.CompileContext, indexDefs map[string]*
 		}
 		return nil
 	}
+	// Read the version after the build. The metadata write above has already
+	// published the generation that the build inserted. Keeping this read and
+	// the old-generation deletes in the same cache-skip scope prevents a
+	// REINDEX from filling the query cache with the superseded objects.
+	pruneIndex := func() error {
+		return ivfIndexDeleteOldEntries(ctx, metaDef.IndexTableName,
+			centroidsDef.IndexTableName, entriesDef.IndexTableName, qryDatabase)
+	}
+	runBuildAndPrune := func() error {
+		if err := buildIndex(); err != nil {
+			return err
+		}
+		return pruneIndex()
+	}
 	if r, ok := ctx.(interface{ RunWithSourceReadCacheSkip(func() error) error }); ok {
-		err = r.RunWithSourceReadCacheSkip(buildIndex)
+		err = r.RunWithSourceReadCacheSkip(runBuildAndPrune)
 	} else {
-		err = buildIndex()
+		err = runBuildAndPrune()
 	}
 	if err != nil {
-		return err
-	}
-
-	// 4.d delete older entries in index table.
-	if err = ivfIndexDeleteOldEntries(ctx, metaDef.IndexTableName,
-		centroidsDef.IndexTableName, entriesDef.IndexTableName, qryDatabase); err != nil {
 		return err
 	}
 
@@ -731,21 +739,28 @@ func ivfIndexDeleteOldEntries(
 	ctx compileplugin.CompileContext,
 	metadataTableName, centroidsTableName, entriesTableName, qryDatabase string,
 ) error {
-	pruneCentroids := fmt.Sprintf("DELETE FROM %s WHERE %s < "+
-		"(SELECT CAST(%s AS BIGINT) FROM %s WHERE %s = 'version');",
+	version, err := readIVFIndexVersion(ctx, qryDatabase, metadataTableName)
+	if err != nil {
+		return err
+	}
+	if version < 0 {
+		return moerr.NewInternalErrorNoCtxf("ivfflat metadata version cannot be negative: %d", version)
+	}
+	// Version zero is the first CREATE INDEX generation. No row can have an
+	// older generation, so avoid two table scans and their cache effects.
+	if version == 0 {
+		return nil
+	}
+
+	pruneCentroids := fmt.Sprintf("DELETE FROM %s WHERE %s < %d;",
 		sqlquote.QualifiedIdent(qryDatabase, centroidsTableName),
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Centroids_version),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_val),
-		sqlquote.QualifiedIdent(qryDatabase, metadataTableName),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_key),
+		version,
 	)
-	pruneEntries := fmt.Sprintf("DELETE FROM %s WHERE %s < "+
-		"(SELECT CAST(%s AS BIGINT) FROM %s WHERE %s = 'version');",
+	pruneEntries := fmt.Sprintf("DELETE FROM %s WHERE %s < %d;",
 		sqlquote.QualifiedIdent(qryDatabase, entriesTableName),
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_val),
-		sqlquote.QualifiedIdent(qryDatabase, metadataTableName),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_key),
+		version,
 	)
 	if err := logTimestamp(ctx, qryDatabase, metadataTableName, "pruning_start"); err != nil {
 		return err
@@ -757,6 +772,49 @@ func ivfIndexDeleteOldEntries(
 		return err
 	}
 	return logTimestamp(ctx, qryDatabase, metadataTableName, "pruning_end")
+}
+
+// readIVFIndexVersion reads the single version row that controls generation
+// pruning. A missing, NULL, or duplicate row is an invalid metadata state. It
+// must fail the DDL rather than silently leaving old generations behind.
+func readIVFIndexVersion(ctx compileplugin.CompileContext, qryDatabase, metadataTableName string) (version int64, err error) {
+	sql := fmt.Sprintf("SELECT CAST(%s AS BIGINT) FROM %s WHERE %s = 'version'",
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_val),
+		sqlquote.QualifiedIdent(qryDatabase, metadataTableName),
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_key))
+	rs, err := ctx.RunSqlWithResult(sql)
+	if err != nil {
+		return 0, err
+	}
+	defer rs.Close()
+	rowsRead := 0
+	invalid := false
+	rs.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 0 {
+			return true
+		}
+		if len(cols) == 0 {
+			invalid = true
+			return true
+		}
+		rowsRead += rows
+		if rows != 1 || cols[0].Length() != rows || cols[0].GetType().Oid != types.T_int64 || cols[0].IsNull(0) {
+			invalid = true
+			return true
+		}
+		values := executor.GetFixedRows[int64](cols[0])
+		if len(values) != rows {
+			invalid = true
+			return true
+		}
+		version = values[0]
+		return true
+	})
+	if invalid || rowsRead != 1 {
+		return 0, moerr.NewInternalErrorNoCtxf(
+			"ivfflat metadata version must contain exactly one non-NULL row, got %d", rowsRead)
+	}
+	return version, nil
 }
 
 // ivfCreateTemplate returns `SELECT * FROM ivf_create('params', 'cfg') AS f;` for the

@@ -3851,3 +3851,38 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		require.Contains(t, bh.executedSQLs, restoreTableDataByTsSQL(info.dbName, info.tblName, 123))
 	})
 }
+
+func TestTenantRestoreSnapshotLookup(t *testing.T) {
+	tenant := &TenantInfo{Tenant: "protected_a", TenantID: 42}
+	ctx := defines.AttachAccountId(t.Context(), tenant.GetTenantID())
+	const local = "select * from mo_catalog.mo_snapshots where sname = 'snap'"
+	const managed = local + " and level = 'account' and obj_id = 42 and account_name = 'protected_a' and kind != 'branch' and sname not like 'ccpr_%'"
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[local] = newMrsForSqlForShowDatabases(nil)
+	bh.sql2result[managed] = newMrsForSnapshotRecord("1", "snap", 100, "account", "protected_a", "", "", 42)
+
+	_, err := getSnapshotByName(ctx, bh, "snap")
+	require.ErrorContains(t, err, "find 0 snapshot records")
+	require.Equal(t, []uint32{42}, bh.executionAccountIDs)
+	record, err := lookupSnapshotByName(ctx, bh, "snap", tenant)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), record.ts)
+	require.Equal(t, []uint32{42, 42, 0}, bh.executionAccountIDs)
+
+	pinned := context.WithValue(ctx, restoreAccountSnapshotKey{}, record)
+	got, err := resolveSnapshotRecord(pinned, bh, "snap")
+	require.NoError(t, err)
+	require.Same(t, record, got)
+	_, err = resolveSnapshotRecord(defines.AttachAccountId(pinned, 43), bh, "snap")
+	require.ErrorContains(t, err, "find 0 snapshot records")
+
+	bh.sql2result[local] = newMrsForSnapshotRecord("2", "snap", 200, "account", "protected_a", "", "", 42)
+	got, err = lookupSnapshotByName(ctx, bh, "snap", tenant)
+	require.NoError(t, err)
+	require.Equal(t, int64(200), got.ts)
+	bh.sql2err[local] = errors.New("catalog read failed")
+	_, err = lookupSnapshotByName(ctx, bh, "snap", tenant)
+	require.ErrorIs(t, err, bh.sql2err[local])
+	require.Equal(t, []uint32{42, 42, 0, 43, 42, 42}, bh.executionAccountIDs)
+}

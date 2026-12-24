@@ -1329,6 +1329,16 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 		return nil, err
 	}
 
+	if rangesParam.MarkKeyRuns {
+		if whole := tbl.objectsWithKeyRuns(part, int(objRelData.TotalBlocks)); len(whole) > 0 {
+			for i := range objRelData.Objlist {
+				if _, ok := whole[*objRelData.Objlist[i].ObjectName().ObjectId()]; ok {
+					objRelData.Objlist[i][objectio.ObjectStatsLen-1] |= objectio.ObjectFlag_KeyRuns
+				}
+			}
+		}
+	}
+
 	data = objRelData
 	return
 }
@@ -1429,6 +1439,18 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 	if part == nil {
 		if part, err = tbl.getPartitionState(ctx); err != nil {
 			return
+		}
+	}
+
+	if rangesParam.MarkKeyRuns {
+		if whole := tbl.objectsWithKeyRuns(part, blocks.Len()); len(whole) > 0 {
+			for i := range blocks.Len() {
+				if blk := blocks.Get(i); !blk.IsMemBlk() {
+					if _, ok := whole[*blk.BlockID.Object()]; ok {
+						blk.ObjectFlags |= objectio.ObjectFlag_KeyRuns
+					}
+				}
+			}
 		}
 	}
 

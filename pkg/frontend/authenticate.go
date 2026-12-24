@@ -7182,7 +7182,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeTable
 		typs = append(typs, PrivilegeTypeInsert, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
 		writeDatabaseAndTableDirectly = true
-		appendWriteTableNameDatabaseName(st.Table)
+		appendWriteTableNamesDatabaseNames(st.TargetTables())
 		if st.Table != nil {
 			dbName = string(st.Table.SchemaName)
 		}
@@ -10178,9 +10178,21 @@ func authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ctx conte
 					})
 				}
 			}
-		} else if len(arr) == 0 {
-			if loadStmt, ok := stmt.(*tree.Load); ok {
-				if dbName, tableName, hasTarget := getLoadTargetTableName(loadStmt, ses); hasTarget {
+		} else if loadStmt, ok := stmt.(*tree.Load); ok && (len(arr) == 0 || len(loadStmt.MCAPMappings) > 0) {
+			for _, target := range loadStmt.TargetTables() {
+				dbName, tableName, hasTarget := getLoadTableName(target, ses)
+				if !hasTarget {
+					return false, stats, nil
+				}
+				found := false
+				for _, tip := range arr {
+					if tip.typ == PrivilegeTypeInsert && tip.objType == objectTypeTable &&
+						tip.databaseName == dbName && tip.tableName == tableName {
+						found = true
+						break
+					}
+				}
+				if !found {
 					arr = append(arr, privilegeTips{
 						typ:                   PrivilegeTypeInsert,
 						objType:               objectTypeTable,
@@ -10277,15 +10289,15 @@ func getShowIndexTableName(name *tree.UnresolvedObjectName, ses *Session) (strin
 	return dbName, tableName, true
 }
 
-func getLoadTargetTableName(stmt *tree.Load, ses *Session) (string, string, bool) {
-	if stmt == nil || stmt.Table == nil {
+func getLoadTableName(target *tree.TableName, ses *Session) (string, string, bool) {
+	if target == nil {
 		return "", "", false
 	}
-	dbName := string(stmt.Table.SchemaName)
+	dbName := string(target.SchemaName)
 	if dbName == "" {
 		dbName = ses.GetDatabaseName()
 	}
-	tableName := string(stmt.Table.ObjectName)
+	tableName := string(target.ObjectName)
 	if dbName == "" || tableName == "" {
 		return "", "", false
 	}

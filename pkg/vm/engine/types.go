@@ -1087,6 +1087,9 @@ type RangesParam struct {
 	Policy             DataCollectPolicy
 	Rsp                *RangesShuffleParam
 	DontSupportRelData bool
+	// MarkKeyRuns asks for the marks that KeyRunReader reports. The table's
+	// primary key must have several columns, the first one an integer.
+	MarkKeyRuns bool
 }
 
 var DefaultRangesParam RangesParam = RangesParam{
@@ -1295,6 +1298,15 @@ type Reader interface {
 	SetIndexParam(*plan.IndexReaderParam)
 	SetFilterZM(objectio.ZoneMap)
 	//SetScanType()
+}
+
+// KeyRunReader is an optional Reader capability. LastReadHasKeyRuns reports
+// that the last batch holds rows of exactly one stored block, and that no row
+// visible to the scan outside this batch has a leading primary key value
+// strictly between the first and the last one of the batch, provided that the
+// batch is in key order. The caller must check the order.
+type KeyRunReader interface {
+	LastReadHasKeyRuns() bool
 }
 
 // ExplainDiagnosticReader is an optional Reader capability for execution

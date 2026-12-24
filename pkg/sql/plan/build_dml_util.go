@@ -4223,18 +4223,25 @@ func appendPreInsertPlan(
 
 	pkColumn, originPkType := getPkPos(tableDef, false)
 	lastNodeId = recomputeMoCPKeyViaProjection(builder, bindCtx, tableDef, lastNodeId, pkColumn)
-	lastNodeId, useColumns, err = appendIndexPrefixProjection(builder, bindCtx, tableDef, lastNodeId, keyParts, colsMap, useColumns, prefixLengths)
-	if err != nil {
-		return -1, err
+	versionedSecondary := idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique && !isUK && !isSpatialIndexDef(idxDef)
+	if !versionedSecondary {
+		lastNodeId, useColumns, err = appendIndexPrefixProjection(builder, bindCtx, tableDef, lastNodeId, keyParts, colsMap, useColumns, prefixLengths)
+		if err != nil {
+			return -1, err
+		}
 	}
-	if idxDef.KeyFormat == collation.KeyFormatV1 && isUK {
+	if (idxDef.KeyFormat == collation.KeyFormatV1 && isUK) || versionedSecondary {
 		lastProject := builder.qry.Nodes[lastNodeId].ProjectList
 		parts := make([]*Expr, len(keyParts))
-		for i, part := range keyParts {
-			part = catalog.ResolveAlias(part)
+		for i, rawPart := range keyParts {
+			part := catalog.ResolveAlias(rawPart)
 			pos := useColumns[i]
 			partExpr := &Expr{Typ: lastProject[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: part}}}
-			partExpr, err = appendCastBeforeExpr(builder.GetContext(), partExpr, tableDef.Cols[colsMap[part]].Typ)
+			if versionedSecondary {
+				partExpr, err = builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colsMap[part]].Typ, rawPart, prefixLengths, idxDef)
+			} else {
+				partExpr, err = appendCastBeforeExpr(builder.GetContext(), partExpr, tableDef.Cols[colsMap[part]].Typ)
+			}
 			if err != nil {
 				return -1, err
 			}
@@ -4245,10 +4252,10 @@ func appendPreInsertPlan(
 			return -1, err
 		}
 		// UPDATE index maintenance consumes a trailing rowid column in the
-		// PRE_INSERT_UK input.  Keep that ABI intact: insert the computed V1
-		// physical key immediately before the rowid rather than appending it
-		// after the rowid.  INSERT streams have no trailing rowid and retain the
-		// ordinary append-at-end layout.
+		// PRE_INSERT_UK / PRE_INSERT_SK input. Insert the computed V1 physical
+		// key immediately before the rowid. For V1 secondary indexes the prefix
+		// is evaluated inside the key expression, keeping the rowid trailing.
+		// INSERT streams retain the ordinary append-at-end layout.
 		lastProjectionLen := len(lastProject)
 		var keyPos int32
 		projection := make([]*Expr, 0, lastProjectionLen+1)
@@ -4524,40 +4531,45 @@ func appendDeleteIndexTablePlan(
 		}
 	}
 	if partsLength == 1 {
-		originIndexColumnName := catalog.ResolveAlias(indexdef.Parts[0])
-		leftExpr, err = builder.makeIndexPartExpr(
+		rawPart := indexdef.Parts[0]
+		originIndexColumnName := catalog.ResolveAlias(rawPart)
+		leftExpr, err = builder.makeDMLIndexPartColExpr(
 			sourceTag,
 			int32(posMap[originIndexColumnName]),
-			originIndexColumnName,
+			rawPart,
 			typMap[originIndexColumnName],
 			prefixLengths,
+			indexdef,
 		)
 		if err != nil {
 			return -1, err
 		}
 		partType := types.MustTypeFromPlan(typMap[originIndexColumnName])
-		if usePhysicalKey && types.IsUnicodeCollation(partType.Charset) && partType.Oid.IsMySQLString() {
+		if indexdef.KeyFormat == collation.KeyFormatV1 && !indexdef.Unique {
+			leftExpr, err = bindIndexKeyExpr(builder.GetContext(), indexdef, []*Expr{leftExpr})
+		} else if usePhysicalKey && types.IsUnicodeCollation(partType.Charset) && partType.Oid.IsMySQLString() {
 			leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "physical_collation_key", []*Expr{leftExpr})
-			if err != nil {
-				return -1, err
-			}
+		}
+		if err != nil {
+			return -1, err
 		}
 	} else {
 		args := make([]*Expr, partsLength)
-		for i, column := range indexdef.Parts {
-			column = catalog.ResolveAlias(column)
-			args[i], err = builder.makeIndexPartExpr(
+		for i, rawColumn := range indexdef.Parts {
+			column := catalog.ResolveAlias(rawColumn)
+			args[i], err = builder.makeDMLIndexPartColExpr(
 				sourceTag,
 				int32(posMap[column]),
-				column,
+				rawColumn,
 				typMap[column],
 				prefixLengths,
+				indexdef,
 			)
 			if err != nil {
 				return -1, err
 			}
 		}
-		if isUK && indexdef.KeyFormat == collation.KeyFormatV1 {
+		if indexdef.KeyFormat == collation.KeyFormatV1 && (isUK || !indexdef.Unique) {
 			leftExpr, err = bindIndexKeyExpr(builder.GetContext(), indexdef, args)
 		} else if isUK {
 			// use for UK
@@ -4734,13 +4746,13 @@ func appendIndexPrefixProjection(
 
 	newUseColumns := make([]int32, 0, len(useColumns))
 	hasPrefixPart := false
-	for _, part := range keyParts {
-		part = catalog.ResolveAlias(part)
+	for _, rawPart := range keyParts {
+		part := catalog.ResolveAlias(rawPart)
 		pos, ok := colsMap[part]
 		if !ok {
 			continue
 		}
-		length := prefixLengths[part]
+		length := indexPartPrefixLength(rawPart, prefixLengths)
 		if length <= 0 {
 			newUseColumns = append(newUseColumns, int32(pos))
 			continue
