@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -54,6 +55,18 @@ func getInternalExecutorSession(ctx context.Context) process.Session {
 		}
 	}
 	return nil
+}
+
+// attachInternalExecutorSessionID forwards the parent process's authoritative
+// client session UUID to internal SQL (e.g. temporary-table TRUNCATE) using
+// the shared internalTemporaryTableSessionIDKey without deriving it from
+// proc.Session.GetSessId(), which returns a transient UUID on stored-procedure
+// backSessions.
+func attachInternalExecutorSessionID(ctx context.Context, sessionID uuid.UUID) context.Context {
+	if ctx == nil || sessionID == uuid.Nil {
+		return ctx
+	}
+	return context.WithValue(ctx, internalTemporaryTableSessionIDKey{}, sessionID)
 }
 
 // Synchronous internal SQL contributes diagnostics to its owning statement;
