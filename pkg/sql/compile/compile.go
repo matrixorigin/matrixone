@@ -7486,7 +7486,7 @@ func constructShuffleJoinOPWithBuildLeft(
 				panic(moerr.NewNYI(c.proc.Ctx, "shuffle DedupJoin with OldColCapture is not supported"))
 			}
 			for i := range shuffleJoins {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
@@ -7789,7 +7789,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			rs = c.newProbeScopeListForBroadcastJoin(probeScopes, broadcastJoinForcesOneCN(node, isEq))
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
