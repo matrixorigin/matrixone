@@ -452,8 +452,8 @@ func TestSnapshotUserDependencyToleranceIsPreserved(t *testing.T) {
 }
 
 func TestClusterTableCleanup(t *testing.T) {
-	deps := fmt.Sprintf("delete from %s.%s", moCatalog, catalog.MO_VIEW_DEPENDENCIES)
-	refresh := fmt.Sprintf("delete from %s.%s", moCatalog, catalog.MO_VIEW_REFRESH)
+	deps := fmt.Sprintf("delete from %s.%s where true", moCatalog, catalog.MO_VIEW_DEPENDENCIES)
+	refresh := fmt.Sprintf("delete from %s.%s where true", moCatalog, catalog.MO_VIEW_REFRESH)
 	for _, tc := range []struct {
 		name      string
 		account   uint32

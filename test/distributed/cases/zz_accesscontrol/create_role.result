@@ -174,7 +174,7 @@ execute stmt3;
 prepare stmt4 from 'show databases';
 internal error: do not have privilege to execute the statement
 execute stmt4;
-invalid state prepared statement 'stmt4' does not exist
+Unknown prepared statement handler (stmt4) given to EXECUTE
 prepare stmt5 from 'select "abc"';
 execute stmt5;
 abc

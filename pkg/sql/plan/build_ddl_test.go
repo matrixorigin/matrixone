@@ -668,18 +668,248 @@ func TestBuildCreateTableNativeUnicodeUniqueUsesVersionedKeyFormat(t *testing.T)
 	require.NotNil(t, onePart)
 }
 
-func TestBuildCreateTableNativeUnicodeUniqueRejectsOtherIndexKinds(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `
-		create table t_native_unique_mixed (
-			v varchar(8) collate utf8mb4_unicode_ci unique,
-			n int,
-			key k_n (n)
-		)`, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
+func TestBuildCreateTableNativeUnicodeUniqueAllowsRegularSecondaryIndexes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		wantIndexes int
+	}{
+		{
+			name: "mixed_secondary_and_composite",
+			sql: `
+				create table t_native_unique_mixed (
+					id int primary key,
+					v varchar(8) collate utf8mb4_unicode_ci unique,
+					autoload varchar(20) collate utf8mb4_unicode_ci,
+					n int,
+					key k_autoload (autoload),
+					key k_autoload_n (autoload, n)
+				)`,
+			wantIndexes: 3,
+		},
+		{
+			name: "wordpress_wp_options",
+			sql: `
+				CREATE TABLE c_wp_20_options (
+					option_id bigint(20) unsigned NOT NULL auto_increment,
+					option_name varchar(191) NOT NULL default '',
+					option_value longtext NOT NULL,
+					autoload varchar(20) NOT NULL default 'yes',
+					PRIMARY KEY (option_id),
+					UNIQUE KEY option_name (option_name),
+					KEY autoload (autoload)
+				) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+			wantIndexes: 2,
+		},
+		{
+			name: "wordpress_wp_options_utf8mb3",
+			sql: `
+				CREATE TABLE c_wp_20_options_utf8mb3 (
+					option_id bigint(20) unsigned NOT NULL auto_increment,
+					option_name varchar(191) NOT NULL default '',
+					option_value longtext NOT NULL,
+					autoload varchar(20) NOT NULL default 'yes',
+					PRIMARY KEY (option_id),
+					UNIQUE KEY option_name (option_name),
+					KEY autoload (autoload)
+				) DEFAULT CHARACTER SET utf8mb3 COLLATE utf8mb3_unicode_ci`,
+			wantIndexes: 2,
+		},
+		{
+			name: "explicit_btree_prefix_and_no_explicit_pk",
+			sql: `
+				create table t_native_unique_secondary_shapes (
+					v varchar(32) collate utf8mb4_unicode_ci unique,
+					autoload varchar(20) collate utf8mb4_unicode_ci,
+					doc longtext collate utf8mb4_unicode_ci,
+					key k_auto_btree (autoload) using btree,
+					key k_doc_prefix (doc(16))
+				)`,
+			wantIndexes: 3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
 
-	_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.ErrorContains(t, err, "cannot be combined with secondary or fulltext indexes")
+			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			require.NoError(t, err)
+			createTable := p.GetDdl().GetCreateTable()
+			tableDef := createTable.GetTableDef()
+			require.Equal(t, uint32(collation.KeyFormatV1), tableDef.KeyFormat)
+			require.Equal(t, uint32(collation.RevisionV1), tableDef.CollationVersion)
+			require.Len(t, tableDef.Indexes, tc.wantIndexes)
+			require.Len(t, createTable.GetIndexTables(), tc.wantIndexes)
+			for _, index := range tableDef.Indexes {
+				require.Equal(t, uint32(collation.KeyFormatV1), index.KeyFormat)
+			}
+			for _, indexTable := range createTable.GetIndexTables() {
+				require.Equal(t, uint32(collation.KeyFormatV1), indexTable.KeyFormat)
+				require.NotNil(t, indexTable.Pkey)
+			}
+			require.NoError(t, plan.RequireLegacyCollations(p))
+		})
+	}
+}
+
+func TestBuildRegularSecondaryIndexPreservesFullPKSuffixForPrefixedPK(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		sql            string
+		indexName      string
+		wantKeyFormat  uint32
+		wantParts      []string
+		wantIdxColType types.T
+	}{
+		{
+			name:           "v1_prefixed_pk_leading",
+			sql:            "create table t1 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_prefixed_pk_trailing",
+			sql:            "create table t2 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (n, id(2)))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"n", "id", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_prefixed_pk_single_part",
+			sql:            "create table t3 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2)))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_prefixed_pk_and_unprefixed_pk_duplicate",
+			sql:            "create table t4 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, key k (id(2), id))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "id", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_unprefixed_pk_single_part_unchanged",
+			sql:            "create table t5 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, key k (id))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id"},
+			wantIdxColType: types.T_binary,
+		},
+		{
+			name:           "v1_unprefixed_pk_composite_unchanged",
+			sql:            "create table t6 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id, n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n"},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_varchar_pk_prefixed",
+			sql:            "create table t7 (id varchar(20) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_composite_pk_prefixed_component",
+			sql:            "create table t8 (id binary(4), seq int, u varchar(20) collate utf8mb4_unicode_ci unique, n int, primary key (id, seq), key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "legacy_keyformat0_keeps_existing_metadata_for_rolling_upgrade",
+			sql:            "create table t9 (id binary(4) primary key, n int, key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatLegacy,
+			wantParts:      []string{"id", "n"},
+			wantIdxColType: types.T_varchar,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			require.NoError(t, err)
+			createTable := p.GetDdl().GetCreateTable()
+			tableDef := createTable.GetTableDef()
+			require.Equal(t, tc.wantKeyFormat, tableDef.KeyFormat)
+
+			var gotIndex *plan.IndexDef
+			for _, idx := range tableDef.Indexes {
+				if idx.IndexName == tc.indexName {
+					gotIndex = idx
+					break
+				}
+			}
+			require.NotNil(t, gotIndex)
+			require.Equal(t, tc.wantParts, gotIndex.Parts)
+
+			var gotIndexTable *plan.TableDef
+			for _, idxTable := range createTable.GetIndexTables() {
+				if idxTable.Name == gotIndex.IndexTableName {
+					gotIndexTable = idxTable
+					break
+				}
+			}
+			require.NotNil(t, gotIndexTable)
+			require.Equal(t, int32(tc.wantIdxColType), gotIndexTable.Cols[0].Typ.Id)
+		})
+	}
+}
+
+func TestBuildCreateTableNativeUnicodeUniqueKeepsOtherIndexKindsGuarded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantErr string
+	}{
+		{
+			name:    "fulltext",
+			sql:     "create table t_native_unique_fulltext (id int primary key, v varchar(32) collate utf8mb4_unicode_ci unique, doc text, fulltext key ft_doc (doc))",
+			wantErr: "can only be combined with regular B-tree secondary indexes",
+		},
+		{
+			name:    "master",
+			sql:     "create table t_native_unique_master (id int primary key, v varchar(32) collate utf8mb4_unicode_ci unique, n varchar(32), key master_n using master (n))",
+			wantErr: "can only be combined with regular B-tree secondary indexes",
+		},
+		{
+			name:    "spatial",
+			sql:     "create table t_native_unique_spatial (id int primary key, v varchar(32) collate utf8mb4_unicode_ci unique, g point not null, key sp_g using rtree (g))",
+			wantErr: "can only be combined with regular B-tree secondary indexes",
+		},
+		{
+			name:    "temporary",
+			sql:     "create temporary table t_native_unique_temp (v varchar(32) collate utf8mb4_unicode_ci unique)",
+			wantErr: "require ordinary persistent tables",
+		},
+		{
+			name:    "cluster",
+			sql:     "create cluster table t_native_unique_cluster (id int primary key, v varchar(32) collate utf8mb4_unicode_ci unique)",
+			wantErr: "require ordinary persistent tables",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
 func TestBuildCreateTableNativeUnicodeUniqueRejectsTypedExternalTables(t *testing.T) {
@@ -1748,7 +1978,7 @@ func TestBuildCreateOrReplaceViewRejectsRecursiveDefinition(t *testing.T) {
 		{
 			name:    "past timestamp without snapshot",
 			sql:     "create or replace view v as select n_nationkey from v {timestamp = '2020-01-01 00:00:00'}",
-			wantErr: "invalid argument invalid timestamp value, no corresponding snapshot , bad value 2020-01-01 00:00:00",
+			wantErr: "invalid argument invalid timestamp value, no corresponding snapshot (interpreted as 2020-01-01T00:00:00Z, default UTC, valid window [now - 1h0m0s, now] or a matching snapshot), bad value 2020-01-01 00:00:00",
 		},
 		{
 			name:            "if not exists keeps body as no-op",
@@ -8683,4 +8913,43 @@ func TestAlterDropPrimaryKeyRebindsToSameStatementUnique(t *testing.T) {
 	t.Run("drop then add", newCase("alter table test_idx drop primary key, add unique index uk_new(n_nationkey)", false, "uk_new"))
 	t.Run("add then drop", newCase("alter table test_idx add unique index uk_new(n_nationkey), drop primary key", false, "uk_new"))
 	t.Run("no replacement keeps rejection", newCase("alter table test_idx drop primary key", true, ""))
+}
+
+func TestTimestampHintTimeZones(t *testing.T) {
+	mock := NewMockCompilerContext(false, nil)
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("session", 8*3600)
+	mock.GetProcessFunc = func() *process.Process { return proc }
+	ctx := &viewReplacementCompilerContext{
+		rootSQLCompilerContext: &rootSQLCompilerContext{MockCompilerContext: mock},
+		timestampValid:         true,
+	}
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	resolve := func(s string) (*Snapshot, error) {
+		return builder.ResolveTsHint(&tree.AtTimeStamp{
+			Type: tree.ATTIMESTAMPTIME, Expr: tree.NewNumVal(s, s, false, tree.P_char),
+		})
+	}
+	want := time.Date(2020, 1, 1, 4, 45, 10, 720204123, time.UTC).UnixNano()
+	for _, s := range []string{
+		"2020-01-01 04:45:10.720204123",
+		"2020-01-01 04:45:10.720204123Z",
+		"2020-01-01 12:45:10.720204123+08:00",
+		"2019-12-31 23:45:10.720204123 -05:00",
+	} {
+		t.Run(s, func(t *testing.T) {
+			snapshot, err := resolve(s)
+			require.NoError(t, err)
+			require.Equal(t, want, snapshot.TS.PhysicalTime)
+		})
+	}
+	for _, s := range []string{"2020-01-01 04:45:10+24:00", "2020-01-01 04:45:10-01:60", "2999-01-01 00:00:00Z"} {
+		_, err := resolve(s)
+		require.Error(t, err, s)
+	}
+	ctx.timestampValid = false
+	_, err := resolve("2020-01-01 12:45:10.720204123+08:00")
+	require.ErrorContains(t, err, "2020-01-01T04:45:10.720204123Z")
+	require.ErrorContains(t, err, "default UTC")
+	require.ErrorContains(t, err, "valid window")
 }

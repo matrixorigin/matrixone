@@ -498,6 +498,9 @@ func RequiresRuntimeEvaluation(expr *plan.Expr) bool {
 	if fn == nil || fn.Func == nil {
 		return false
 	}
+	if plan.IsGuardedLiteralCase(fn) {
+		return true
+	}
 	fid, _ := DecodeOverloadID(fn.Func.GetObj())
 	return fid >= 0 && int(fid) < len(allSupportedFunctions) && allSupportedFunctions[fid].runtimeOnly
 }
@@ -843,6 +846,8 @@ func getFunctionByName(
 		if check.characterSetMismatch[0] != "" {
 			err = moerr.NewCharacterSetMismatch(
 				ctx, check.characterSetMismatch[0], check.characterSetMismatch[1], name)
+		} else if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
+			err = moerr.NewInvalidTypeForJSONParam(ctx, check.invalidJSONArgumentIndex, name)
 		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
 		} else if f.isFunction() {
@@ -1126,6 +1131,11 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 			return false
 		}
 	case CAST:
+		// JSON null becomes SQL NULL in every temporal cast mode, even
+		// for a NOT NULL JSON column. GROUP BY must retain that NULL key.
+		if len(args) == 2 && types.T(args[0].Typ.Id) == types.T_json && isTemporalContextSource(types.T(args[1].Typ.Id)) {
+			return false
+		}
 		if (oid == 0 || oid == 1) && len(args) == 2 &&
 			types.T(args[0].Typ.Id).IsMySQLString() && types.T(args[1].Typ.Id) == types.T_datetime && !LegacyTemporalNullability(ctx) {
 			return false
@@ -1661,6 +1671,9 @@ func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
 	if f.GetValueIndex() == 0 && ov.newCallableOp != nil {
 		op := ov.newCallableOp()
 		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil
+	}
+	if labels := newLabelReader(f); labels != nil {
+		return Execution{Eval: labels}, nil
 	}
 	var e Execution
 	var err error

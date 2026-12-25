@@ -103,6 +103,7 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 		{"vecblock_binary", []types.Type{vec}, VECBLOCK_BINARY, types.T_blob, false},
 		{"unzip_file", []types.Type{varchar}, UNZIP_FILE, types.T_blob, false},
 		{"mo_is_physical_index", []types.Type{varchar, varchar, varchar}, MO_IS_PHYSICAL_INDEX, types.T_bool, false},
+		{"statement_digest_text", []types.Type{varchar}, STATEMENT_DIGEST_TEXT, types.T_text, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,6 +118,30 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 	for i, overload := range allSupportedFunctions[UNZIP_FILE].Overloads {
 		require.True(t, overload.CannotFold(), "unzip_file overload %d", i)
 		require.False(t, GetFunctionIsProvenPureFoldableById(encodeOverloadID(UNZIP_FILE, int32(i))), "unzip_file overload %d", i)
+	}
+}
+
+func TestJSONFunctionAliases(t *testing.T) {
+	integer := types.T_int64.ToType()
+	for _, tc := range []struct {
+		alias, canonical string
+		args             []types.Type
+	}{
+		{"json_member_of", JsonMemberOfFunctionName, []types.Type{integer, types.T_json.ToType()}},
+		{"json_group_array", "json_arrayagg", []types.Type{integer}},
+		{"json_group_object", "json_objectagg", []types.Type{types.T_varchar.ToType(), integer}},
+	} {
+		t.Run(tc.alias, func(t *testing.T) {
+			want, err := GetFunctionByName(t.Context(), tc.canonical, tc.args)
+			require.NoError(t, err)
+			got, err := GetFunctionByName(t.Context(), tc.alias, tc.args)
+			require.NoError(t, err)
+			require.Equal(t, want.GetEncodedOverloadID(), got.GetEncodedOverloadID())
+			require.Equal(t, want.GetReturnType(), got.GetReturnType())
+			require.Equal(t, GetFunctionIsAggregateByName(tc.canonical), GetFunctionIsAggregateByName(tc.alias))
+			_, err = GetFunctionByName(t.Context(), tc.alias, nil)
+			require.Error(t, err)
+		})
 	}
 }
 
@@ -941,7 +966,9 @@ var predefinedFunids = map[int]int{
 	JQ_UDF:                   661,
 	UDA:                      662,
 	NATIVE_UDF:               663,
-	FUNCTION_END_NUMBER:      664,
+	MO_ENUM_IGNORE_FILL:      664,
+	STATEMENT_DIGEST_TEXT:    665,
+	FUNCTION_END_NUMBER:      666,
 }
 
 func Test_funids(t *testing.T) {
@@ -960,6 +987,16 @@ func Test_funids(t *testing.T) {
 	for _, fid := range functionIdRegister {
 		check(int(fid))
 	}
+}
+
+func TestEnumIgnoreFillOverloadID(t *testing.T) {
+	// This internal function has no SQL name to rebind a stored expression.
+	id := EnumIgnoreFillOverloadID()
+	require.Equal(t, EncodeOverloadID(664, 0), id)
+	registered, err := GetFunctionById(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, []types.T{types.T_enum, types.T_enum}, registered.args)
+	require.Equal(t, types.T_enum, registered.retType(nil).Oid)
 }
 
 func TestReleased42FunctionOverloads(t *testing.T) {

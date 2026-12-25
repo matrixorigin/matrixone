@@ -149,5 +149,5 @@ use test02;
 show tables;
 -- @session
 
-drop account if exists a1;
 drop snapshot if exists sp02_restore_lower;
+drop account if exists a1;

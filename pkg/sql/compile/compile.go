@@ -245,6 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.releaseAdaptiveDOPSlot()
 	c.discardLoadPromotionRanges()
 	if c.preflightPending {
 		c.DiscardPreflight()
@@ -341,6 +342,8 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.releaseAdaptiveDOPSlot()
+	c.queryNCPU = 0
 	c.discardLoadPromotionRanges()
 	// A cached Compile must never expose the previous execution's CTAS values.
 	c.preparedParamValues = nil
@@ -539,6 +542,8 @@ func (c *Compile) clear() {
 		c.anal.release()
 	}
 	c.productL2IgnoredOf = nil
+	c.nullAwarePlain = nil
+	c.nullAwareLimit = nullAwareLimitIgnored
 	// Materialized sources own allocation-account-backed retained and decoded
 	// batches but are not VM operators. Close their compile-owned safety nets
 	// before sealing the execution account, especially on partial-run failures
@@ -1509,14 +1514,8 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		c.sequencePublications = plan2.SequencePublicationPoints(qry, c.proc)
 		defer func() { c.sequencePublications = nil }()
 	}
-	c.execType = vectorQueryExecType(sequenceExecType(
-		plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry), qry)
-	if plan2.HasCapturedExecutionIndexScans(qry) && c.execType != plan2.ExecTypeTP {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
-	if executor.RequiresLocalExecution(c.proc.Ctx) && c.execType == plan2.ExecTypeAP_MULTICN {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
+	c.execType = c.classifyQueryExecType(qry)
+	c.admitAdaptiveDOP(c.proc.GetTopContext(), qry, c.execType)
 
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
@@ -1536,12 +1535,17 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, cantCompileForPrepareErr
 	}
 
-	ncpu := int32(c.ncpu)
+	ncpu := c.effectiveNCPU()
 	if qry.MaxDop > 0 {
 		ncpu = min(ncpu, int32(qry.MaxDop))
 	}
 
-	plan2.CalcQueryDOP(c.pn, ncpu, len(c.cnList), c.execType)
+	// SHOW dispatches its embedded query here while c.pn remains a DDL plan.
+	dopPlan := c.pn
+	if dopPlan.GetDdl() != nil {
+		dopPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: qry}, IsPrepare: c.pn.IsPrepare}
+	}
+	plan2.CalcQueryDOP(dopPlan, ncpu, len(c.cnList), c.execType)
 
 	c.initAnalyzeModule(qry)
 	firstStep := c.firstStepToCompile(qry)
@@ -1651,7 +1655,7 @@ func (c *Compile) compileSinkScan(qry *plan.Query, nodeId int32) error {
 		for _, s := range n.SourceStep {
 			var edge *process.PipelineEdge
 			if c.anal.qry.LoadTag {
-				edge = process.NewPipelineEdge(int(c.ncpu), 0)
+				edge = process.NewPipelineEdge(int(c.effectiveNCPU()), 0)
 			} else {
 				edge = process.NewPipelineEdge(1, 0)
 			}
@@ -2914,6 +2918,9 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 	}
 
 	if externScan.Type == int32(plan.ExternType_EXTERNAL_TB) || externScan.Type == int32(plan.ExternType_RESULT_SCAN) {
+		if err := plan2.ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+			return nil, err
+		}
 		switch param.ScanType {
 		case tree.INFILE:
 			if err := plan2.InitInfileOrStageParam(param, proc); err != nil {
@@ -2923,6 +2930,11 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 			if err := plan2.InitS3Param(param); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if param.Format == tree.MCAP {
+		if err := plan2.ValidateMCAPReaderOptions(param.Ctx, param); err != nil {
+			return nil, err
 		}
 	}
 	if err := plan2.AuthorizeExternalFileAccess(param, proc); err != nil {
@@ -3024,9 +3036,9 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 			return nil, nil, err
 		}
 	case int32(plan.ExternType_LOAD):
-		// Same predicate bind time used to resolve the source, so the file set
-		// here matches the one param.FileSize was summed over.  A pattern that
-		// matched a single file was already rewritten to that file's path.
+		// Use the same glob predicate as the binder. Ordinary LOAD formats
+		// collapse a single match to that file's path, while MCAP retains the
+		// original pattern to discover the complete file set at execution.
 		if plan2.LoadMayListFiles(param) {
 			fileList, fileSize, err = plan2.ReadLoadDir(param)
 			if err != nil {
@@ -3343,6 +3355,9 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 	}
 
 	if len(fileList) == 0 {
+		if param.Format == tree.MCAP && param.ExternType == int32(plan.ExternType_LOAD) {
+			return nil, moerr.NewInvalidInput(c.proc.Ctx, "the file does not exist in load flow")
+		}
 		ret := newScope(Merge)
 		ret.NodeInfo = getEngineNode(c)
 		ret.NodeInfo.Mcpu = 1
@@ -3360,6 +3375,9 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 
 		ret.Proc = c.proc.NewNoContextChildProc(0)
 		return []*Scope{ret}, nil
+	}
+	if param.Format == tree.MCAP {
+		return c.compileExternScanSerialReadWrite(node, param, fileList, fileSize, strictSqlMode)
 	}
 	var arrowRuntime *arrowCompileRuntime
 	if param.Format == tree.ARROW {
@@ -3906,7 +3924,7 @@ func (c *Compile) compileExternScanParallelWrite(node *plan.Node, param *tree.Ex
 }
 
 func (c *Compile) dispatchLoadSource(node *plan.Node, scope *Scope) ([]*Scope, error) {
-	mcpu := c.getLoadWriteS3ParallelSize(node, c.ncpu) // dop of insert scopes
+	mcpu := c.getLoadWriteS3ParallelSize(node, int(c.effectiveNCPU())) // dop of insert scopes
 	if mcpu == 1 {
 		return []*Scope{scope}, nil
 	}
@@ -4926,8 +4944,8 @@ func (c *Compile) parquetLoadFileFanoutDOP(node *plan.Node, param *tree.ExternPa
 			return dop
 		}
 	}
-	if c.ncpu > 0 {
-		return c.capFanoutByMaxDop(c.ncpu)
+	if c.effectiveNCPU() > 0 {
+		return c.capFanoutByMaxDop(int(c.effectiveNCPU()))
 	}
 	return 1
 }
@@ -4974,7 +4992,7 @@ func (c *Compile) getHiveFileFanoutNodes(node *plan.Node, param *tree.ExternPara
 		}
 	}
 
-	mcpu := c.ncpu
+	mcpu := int(c.effectiveNCPU())
 	if mcpu <= 0 {
 		mcpu = 1
 	}
@@ -5422,7 +5440,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	testConfig, observeRanges := moruntime.GetLoadDataTestConfig(c.proc.GetService(), param.Filepath)
 	stageNodes := c.externalScanStageNodes(node, param)
 	if len(stageNodes) == 0 && loadTimeScanNeedsCoordinator(node, param) {
-		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(c.ncpu, 1))}}
+		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(int(c.effectiveNCPU()), 1))}}
 	}
 	if len(stageNodes) == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("external scan stage has no query workers")
@@ -5432,7 +5450,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		// after admission. Keep the selected local CN, and size a private
 		// worker budget by the test threshold, actual CPUs, and query max_dop.
 		stageNodes = slices.Clone(stageNodes)
-		stageNodes[0].Mcpu = c.capFanoutByMaxDop(externParallelSize(fileSize[0], c.ncpu, testConfig.MinSize))
+		stageNodes[0].Mcpu = c.capFanoutByMaxDop(externParallelSize(fileSize[0], int(c.effectiveNCPU()), testConfig.MinSize))
 	}
 
 	if param.ScanType == tree.S3 {
@@ -5462,7 +5480,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		param.Strict && param.Parallel && param.ParallelLoadRequested &&
 		!param.Local && param.ScanType != tree.INLINE &&
 		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS {
-		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, c.ncpu)))
+		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, int(c.effectiveNCPU()))))
 		if param.ScanType == tree.S3 {
 			readers = min(readers, external.S3ParallelMaxnum)
 		}
@@ -5961,7 +5979,7 @@ func (c *Compile) indexSearchScanParallelism(node *plan.Node, capacity int) (int
 	if !ok || !plan2.VectorLocalDOPEnabled(hints) {
 		return 1, nil
 	}
-	return max(1, min(int(node.Stats.Dop), capacity, c.ncpu)), nil
+	return max(1, min(int(node.Stats.Dop), capacity, int(c.effectiveNCPU()))), nil
 }
 
 func (c *Compile) getCompileTableScanDataSourceTxn(s *Scope) (client.TxnOperator, context.Context, error) {
@@ -7321,6 +7339,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 	}
 	reuse := !asofBuildLeft &&
 		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
+	if nullAwareStaysPlainOnReuse(node, reuse, false) {
+		node = plainNullAwareJoin(node)
+	}
 	// Every bucket of a local shuffle has its consumer on this CN. Counting
 	// the query workers again would add buckets that no consumer owns when
 	// the caller pinned the join to the coordinator.
@@ -7379,6 +7400,35 @@ func constructShuffleJoinOP(
 		c, shuffleJoins, node, left, right, sharedPool, false)
 }
 
+// nullAwareStaysPlainOnReuse reports whether a null-aware RIGHT ANTI join
+// whose list reuses the shuffle of the join below runs as main's plain ANTI
+// join, with main's reuse and main's answer. A reused shuffle cannot tell
+// the other buckets that the list has a NULL key (in bucket 0 only), and
+// across CNs nothing carries "the list has a row" for it.
+func nullAwareStaysPlainOnReuse(node *plan.Node, reuse, remote bool) bool {
+	return reuse && isNullAwareAnti(node) && node.IsRightJoin &&
+		(node.NullAwareList || node.NullAwareOuter && remote)
+}
+
+// plainNullAwareJoin returns a copy of node without the null-aware facts,
+// for building operators; the plan itself, which a prepared statement may
+// run again on another layout, keeps them.
+func plainNullAwareJoin(node *plan.Node) *plan.Node {
+	plain := *node
+	plain.NullAwareOuter, plain.NullAwareList = false, false
+	return &plain
+}
+
+// scopesRunInThisProcess reports whether every scope runs on this CN.
+func (c *Compile) scopesRunInThisProcess(ss []*Scope) bool {
+	for _, s := range ss {
+		if !sameExecutionAddr(s.NodeInfo.Addr, c.addr) {
+			return false
+		}
+	}
+	return len(ss) > 0
+}
+
 func constructShuffleJoinOPWithBuildLeft(
 	c *Compile,
 	shuffleJoins []*Scope,
@@ -7400,8 +7450,17 @@ func constructShuffleJoinOPWithBuildLeft(
 	switch node.JoinType {
 	case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_OUTER, plan.Node_MARK,
 		plan.Node_ASOF, plan.Node_ASOF_LEFT:
+		// The buckets of a null-aware ANTI join share "the list has a row"
+		// when all of them run in this process. A local shuffle join gets the
+		// object when its operator is copied (dupOperator); here every bucket
+		// has an operator of its own. Otherwise the list's shuffle sends a mark.
+		var facts *hashjoin.ListFacts
+		if !sharedPool && isNullAwareAnti(node) && node.NullAwareOuter && c.scopesRunInThisProcess(shuffleJoins) {
+			facts = hashjoin.NewListFacts(len(shuffleJoins))
+		}
 		for i := range shuffleJoins {
 			op := constructHashJoin(node, left, leftTypes, rightTypes, c.proc)
+			op.Facts = facts
 			op.AsofBuildLeft = asofBuildLeft
 			op.ShuffleIdx = int32(i)
 			if sharedPool {
@@ -7427,7 +7486,7 @@ func constructShuffleJoinOPWithBuildLeft(
 				panic(moerr.NewNYI(c.proc.Ctx, "shuffle DedupJoin with OldColCapture is not supported"))
 			}
 			for i := range shuffleJoins {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
@@ -7459,6 +7518,9 @@ func (c *Compile) compileDistributedShuffleJoin(
 	}
 	shuffleJoins := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
+	if plain, ok := c.nullAwarePlain[node]; ok {
+		node = plain
+	}
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
@@ -7653,8 +7715,8 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 				//product_l2 join is very time_consuming, increase the parallelism
 				rs[i].NodeInfo.Mcpu *= 8
 			}
-			if rs[i].NodeInfo.Mcpu > c.ncpu {
-				rs[i].NodeInfo.Mcpu = c.ncpu
+			if rs[i].NodeInfo.Mcpu > int(c.effectiveNCPU()) {
+				rs[i].NodeInfo.Mcpu = int(c.effectiveNCPU())
 			}
 		}
 		c.anal.isFirst = false
@@ -7727,7 +7789,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			rs = c.newProbeScopeListForBroadcastJoin(probeScopes, broadcastJoinForcesOneCN(node, isEq))
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
@@ -8779,6 +8841,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
+		c.applyHavingInScan(node, ns[node.Children[0]], ss[0], nil)
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
@@ -9140,6 +9203,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 		panic("wrong shuffle dop for shuffle group!")
 	}
 	shuffleArg := constructShuffleArgForGroup(node.Stats.Dop, node)
+	c.applyHavingInScan(node, nodes[node.Children[0]], inputSS[0], shuffleArg)
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
@@ -9420,7 +9484,7 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 				loadMergeReceiverChannelBufferSize,
 				dataScope.Proc.Reg.MergeReceivers[0].NilBatchCnt)
 		}
-		parallelSize := c.getLoadWriteS3ParallelSize(node, c.ncpu)
+		parallelSize := c.getLoadWriteS3ParallelSize(node, int(c.effectiveNCPU()))
 		scopes := make([]*Scope, 0, parallelSize)
 		c.hasMergeOp = true
 		for i := 0; i < parallelSize; i++ {
@@ -9520,7 +9584,7 @@ func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, er
 	currentFirstFlag := c.anal.isFirst
 	if toWriteS3 {
 		if len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1 {
-			mcpu := c.getParallelSizeForExternalScan(node, c.ncpu)
+			mcpu := c.getParallelSizeForExternalScan(node, int(c.effectiveNCPU()))
 			if mcpu > 1 {
 				oldScope := ss[0]
 
@@ -9911,7 +9975,7 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 		WithNodeCnt(len(node.SourceStep) - 1).
 		WithDistinct(node.RecursiveUnionDistinct).
 		WithDedupKeys(node.RecursiveDedupKey).
-		WithWorkers(c.capFanoutByMaxDop(c.ncpu))
+		WithWorkers(c.capFanoutByMaxDop(int(c.effectiveNCPU())))
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -10695,6 +10759,17 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
 		reuse = false
 	}
+	// A bucket on another CN cannot share "the list has a row" through one
+	// hashjoin.ListFacts; the list's shuffle then sends it as a mark.
+	nullAwareRemote := !(len(cnlist) == 1 && sameExecutionAddr(cnlist[0].Addr, c.addr))
+	if nullAwareStaysPlainOnReuse(node, reuse, nullAwareRemote) {
+		plain := plainNullAwareJoin(node)
+		if c.nullAwarePlain == nil {
+			c.nullAwarePlain = make(map[*plan.Node]*plan.Node)
+		}
+		c.nullAwarePlain[node] = plain
+		node = plain
+	}
 	if !reuse {
 		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 	}
@@ -10765,6 +10840,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 			}
 			shuffleProbeOp.DrainAllBuckets = true
+			shuffleProbeOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
+				isNullAwareListShuffle(node, probeIsLogicalLeft)
 			//shuffleProbeOp.SetIdx(c.anal.curNodeIdx)
 			shuffleProbeOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			probeScopes[i].setRootOperator(shuffleProbeOp)
@@ -10790,6 +10867,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 			shuffleBuildOp.RuntimeFilterSpec = nil
 		}
 		shuffleBuildOp.DrainAllBuckets = true
+		shuffleBuildOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
+			isNullAwareListShuffle(node, !probeIsLogicalLeft)
 		//shuffleBuildOp.SetIdx(c.anal.curNodeIdx)
 		shuffleBuildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		buildScopes[i].setRootOperator(shuffleBuildOp)
@@ -10908,7 +10987,7 @@ func logCatalogSnapshotScan(tag string, node *plan.Node, ctx context.Context, tx
 
 func (c *Compile) expandRanges(
 	node *plan.Node, rel engine.Relation, db engine.Database, ctx context.Context,
-	blockFilterList []*plan.Expr, policy engine.DataCollectPolicy, rsp *engine.RangesShuffleParam) (engine.RelData, error) {
+	blockFilterList []*plan.Expr, policy engine.DataCollectPolicy, rsp *engine.RangesShuffleParam, markKeyRuns bool) (engine.RelData, error) {
 
 	preAllocBlocks := 2
 	if policy&engine.Policy_CollectCommittedPersistedData != 0 {
@@ -10933,6 +11012,7 @@ func (c *Compile) expandRanges(
 		Policy:             policy,
 		Rsp:                rsp,
 		DontSupportRelData: false,
+		MarkKeyRuns:        markKeyRuns,
 	}
 	relData, err := rel.Ranges(newCtx, rangesParam)
 	if err != nil {

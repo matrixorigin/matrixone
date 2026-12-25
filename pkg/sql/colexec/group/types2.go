@@ -256,6 +256,10 @@ func (bkt *spillBucket) free() error {
 
 // container running context.
 type container struct {
+	// skippedGroups is the number of groups that the scan dropped, as the
+	// current input batch reports it.
+	skippedGroups int64
+
 	state  vm.CtrState
 	mp     *mpool.MPool
 	budget *process.ExecutionResourceGeneration
@@ -1140,10 +1144,18 @@ func (group *Group) rowCounts(groups []uint64, ngroups int) *[aggexec.RowCountSl
 			takers++
 		}
 	}
-	if takers < 2 || !aggexec.CountGroupRows(&group.ctr.rowCounts, groups) {
+	if takers < 2 {
 		return nil
 	}
-	return &group.ctr.rowCounts
+	counts := &group.ctr.rowCounts
+	if ngroups <= aggexec.FewCountGroups {
+		if !aggexec.CountFewGroupRows(counts, groups) {
+			return nil
+		}
+	} else if !aggexec.CountGroupRows(counts, groups) {
+		return nil
+	}
+	return counts
 }
 
 func (group *Group) AnyDistinctAgg() bool {

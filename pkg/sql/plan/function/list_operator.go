@@ -2551,6 +2551,13 @@ var supportedOperators = []FuncNew{
 					return caseFn
 				},
 			},
+			{
+				overloadId: int(plan.GuardedLiteralCaseOverload),
+				retType:    caseReturnType,
+				newOp: func() executeLogicOfOverload {
+					return caseFn
+				},
+			},
 		},
 	},
 

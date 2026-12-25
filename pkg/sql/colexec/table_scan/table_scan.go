@@ -164,7 +164,20 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 	}
 
+	if bat, err := tableScan.resumeCollect(proc); err != nil {
+		return vm.CancelResult, err
+	} else if bat != nil {
+		return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
+	}
+	if tableScan.ctr.collect.readerEnded {
+		tableScan.endScan(analyzer)
+		return vm.CancelResult, nil
+	}
+
 	for {
+		if bat := tableScan.ctr.collect.beforeRead(proc, tableScan.mp(proc)); bat != nil {
+			return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
+		}
 		tableScan.ctr.membershipApplied = false
 		// receive topvalue message
 		if tableScan.ctr.msgReceiver != nil {
@@ -210,18 +223,11 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 		// Record ReadSize metrics when scan completes all blocks (isEnd == true)
 		// This matches explain analyze output which shows total read size for the entire scan
 		if isEnd {
-			for _, source := range tableScan.ctr.domainSources {
-				source.producer.Complete(false)
+			if bat := tableScan.ctr.collect.endCollect(); bat != nil {
+				return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
 			}
-			if analyzer != nil {
-				opStats := analyzer.GetOpStats()
-				// GetOpStats() will panic if opStats is nil, so we can safely access it here
-				v2.TxnReadSizeHistogram.Observe(float64(opStats.ReadSize))
-				v2.TxnS3ReadSizeHistogram.Observe(float64(opStats.S3ReadSize))
-				v2.TxnDiskReadSizeHistogram.Observe(float64(opStats.DiskReadSize))
-			}
-
-			return vm.CancelResult, err
+			tableScan.endScan(analyzer)
+			return vm.CancelResult, nil
 		}
 
 		if tableScan.ctr.filterReadMetrics {
@@ -266,12 +272,34 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 				continue
 			}
 		}
-		break
+		if tableScan.GroupHaving != nil {
+			if err = tableScan.applyGroupHaving(proc); err != nil {
+				return vm.CancelResult, err
+			}
+			if tableScan.ctr.buf.IsEmpty() {
+				continue
+			}
+		}
+		if bat, err := tableScan.collectBatch(proc); err != nil {
+			return vm.CancelResult, err
+		} else if bat != nil {
+			return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
+		}
 	}
+}
 
-	retBatch := tableScan.ctr.buf
-
-	return vm.CallResult{Batch: retBatch, Status: vm.ExecNext}, nil
+// endScan completes what depends on the whole scan, after its last rows went out.
+func (tableScan *TableScan) endScan(analyzer process.Analyzer) {
+	for _, source := range tableScan.ctr.domainSources {
+		source.producer.Complete(false)
+	}
+	if analyzer != nil {
+		opStats := analyzer.GetOpStats()
+		// GetOpStats() will panic if opStats is nil, so we can safely access it here
+		v2.TxnReadSizeHistogram.Observe(float64(opStats.ReadSize))
+		v2.TxnS3ReadSizeHistogram.Observe(float64(opStats.S3ReadSize))
+		v2.TxnDiskReadSizeHistogram.Observe(float64(opStats.DiskReadSize))
+	}
 }
 
 func padCharColumnsToFullLength(bat *batch.Batch, mp *mpool.MPool) error {

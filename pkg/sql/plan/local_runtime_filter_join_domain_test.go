@@ -279,13 +279,18 @@ func tpchSF100PlanSQL(t *testing.T, sql string) *planpb.Query {
 // tpchSF100PlanSQLWithHints plans sql as tpchSF100PlanSQL does, under the
 // given optimizer_hints.
 func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
+	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
+		"customer": 15000000, "orders": 150000000, "lineitem": 600121500}
+	return tpchPlanWithStats(t, sql, hints, rows, nil)
+}
+
+func tpchPlanWithStats(t *testing.T, sql, hints string, rows, columnNDV map[string]float64) *planpb.Query {
+	t.Helper()
 	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
 	if hints != "" {
 		mock.SetContext(context.WithValue(mock.GetContext(), defines.OptimizerHints{}, hints))
 	}
 	cache := NewStatsCache()
-	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
-		"customer": 15000000, "orders": 150000000, "lineitem": 600121500}
 	for name, count := range rows {
 		table := mock.tables[name]
 		require.NotNil(t, table)
@@ -300,6 +305,12 @@ func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
 				if strings.HasSuffix(col.Name, suffix) {
 					ndv = keys
 				}
+			}
+			if override, ok := columnNDV[col.Name]; ok {
+				if override == 0 {
+					continue // no statistics for this column
+				}
+				ndv = override
 			}
 			stats.NdvMap[col.Name] = ndv
 			stats.MinValMap[col.Name], stats.MaxValMap[col.Name] = 1, ndv

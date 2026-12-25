@@ -13,5 +13,8 @@ with cte as (select 1 as a) (select * from cte order by a) order by a;
 ➤ a[-5,64,0]  𝄀
 1
 (select x from pw606 limit 1) limit 1;
-SQL syntax error: multiple LIMIT clauses not allowed
+➤ x[4,32,0]  𝄀
+7
+select x from pw606 limit 1 limit 1;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near " limit 1;";
 drop table pw606;

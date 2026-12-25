@@ -80,14 +80,19 @@ def load_rules(path):
     if not isinstance(document, dict) or not isinstance(document.get("rules", []), list):
         raise ValueError("expected-difference document requires a rules array")
     rules = {}
-    for rule in document.get("rules", []):
+    for index, rule in enumerate(document.get("rules", [])):
         if not isinstance(rule, dict):
             raise ValueError("every expected-difference rule must be a JSON object")
-        key = canonical_values(rule.get("key", []))
-        column = rule.get("column")
-        if not key or not column or not rule.get("rule") or "expected" not in rule or "actual" not in rule:
-            raise ValueError("every expected-difference rule requires key, column, expected, actual, and rule")
-        identity = (key, column)
+        key = rule.get("key")
+        if not isinstance(key, list) or not key:
+            raise ValueError(f"rules[{index}].key must be a non-empty array")
+        for field in ("column", "rule"):
+            value = rule.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"rules[{index}].{field} must be a non-blank string")
+        if "expected" not in rule or "actual" not in rule:
+            raise ValueError(f"rules[{index}] requires expected and actual")
+        identity = (canonical_values(key), rule["column"])
         if identity in rules:
             raise ValueError("duplicate expected-difference rule for %r" % (identity,))
         rules[identity] = rule

@@ -1400,6 +1400,15 @@ func (ses *Session) getQueryId(internalSql bool) []string {
 }
 
 func (ses *Session) GetSqlModeNoAutoValueOnZero() (bool, bool) {
+	if ses.proc != nil && ses.proc.Base != nil {
+		if mode, ok := preparedSQLMode(ses.proc.GetTopContext()); ok {
+			return parseNoAutoValueOnZero(mode)
+		}
+	}
+	return ses.sessionSQLModeNoAutoValueOnZero()
+}
+
+func (ses *Session) sessionSQLModeNoAutoValueOnZero() (bool, bool) {
 	v := atomic.LoadInt32(&ses.sqlModeNoAutoValueOnZero)
 	if v == 1 {
 		return true, true
@@ -1485,18 +1494,6 @@ func (ses *Session) sqlModeHasHighNotPrecedence() bool {
 	}
 	has, ok := sqlModeHasHighNotPrecedenceValue(value)
 	return ok && has
-}
-
-func (ses *Session) sqlModeHasNoUnsignedSubtraction() bool {
-	if ses == nil {
-		return false
-	}
-	value, err := ses.GetSessionSysVar("sql_mode")
-	if err != nil {
-		return false
-	}
-	mode, ok := value.(string)
-	return ok && mysql.HasSQLMode(mode, "NO_UNSIGNED_SUBTRACTION")
 }
 
 func (ses *Session) currentDivPrecisionIncrement() int64 {
@@ -2154,6 +2151,36 @@ func (ses *Session) takeTempTables() ([]sessionTempTable, *TenantInfo) {
 	return tempTables, tenant
 }
 
+func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExecutor, error) {
+	serviceRuntime := moruntime.ServiceRuntime(service)
+	if serviceRuntime == nil {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: service runtime is not ready")
+	}
+	v, ok := serviceRuntime.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: internal SQL executor is not ready")
+	}
+	exec, ok := v.(executor.SQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: invalid internal SQL executor")
+	}
+	return exec, nil
+}
+
+func dropPhysicalTempTable(
+	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
+) error {
+	// These are stored catalog names. Preserve their spelling during parsing.
+	lowerCaseTableNames := int64(0)
+	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name),
+		opts.WithLowerCaseTableNames(&lowerCaseTableNames))
+	if err != nil {
+		return err
+	}
+	res.Close()
+	return nil
+}
+
 func dropSessionTempTables(
 	ctx context.Context,
 	service string,
@@ -2164,17 +2191,9 @@ func dropSessionTempTables(
 	if len(tempTables) == 0 {
 		return nil
 	}
-	serviceRuntime := moruntime.ServiceRuntime(service)
-	if serviceRuntime == nil {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: service runtime is not ready")
-	}
-	v, ok := serviceRuntime.GetGlobalVariables(moruntime.InternalSQLExecutor)
-	if !ok {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: internal SQL executor is not ready")
-	}
-	exec, ok := v.(executor.SQLExecutor)
-	if !ok {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: invalid internal SQL executor")
+	exec, err := tempTableSQLExecutor(ctx, service)
+	if err != nil {
+		return err
 	}
 	opts := executor.Options{}.WithTimeZone(timeZone)
 	if tenant != nil {
@@ -2194,13 +2213,12 @@ func dropSessionTempTables(
 		if tbl.identity.internal {
 			continue
 		}
-		dropSQL := "DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent(tbl.dbName, tbl.realName)
-		res, err := exec.Exec(ctx, dropSQL, opts)
-		if err != nil {
-			cleanupErr = errors.Join(cleanupErr, err)
-			continue
+		if err := ctx.Err(); err != nil {
+			return errors.Join(cleanupErr, err)
 		}
-		res.Close()
+		if err := dropPhysicalTempTable(ctx, exec, opts, tbl.dbName, tbl.realName); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 	}
 	return cleanupErr
 }
@@ -2242,17 +2260,28 @@ func (ses *Session) Close() {
 	if len(tempTables) > 0 {
 		service := ses.GetService()
 		timeZone := ses.GetTimeZone()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		// Disconnect cleanup outlives the connection, but must finish before
+		// the CN tears down the SQL executor and its transaction dependencies.
+		rm := ses.getRoutineManager()
+		parent := context.Background()
+		if rm != nil && rm.tempTableCleanupCtx != nil {
+			parent = rm.tempTableCleanupCtx
+		}
+		ctx, cancel := context.WithTimeout(parent, time.Minute)
+		cleanup := func() {
 			defer cancel()
-
-			_, _ = ExecuteFuncWithRecover(func() error {
-				if err := dropSessionTempTables(ctx, service, timeZone, tenantInfo, tempTables); err != nil {
-					logutil.Errorf("failed to clean temporary tables: %v", err)
-				}
-				return nil
+			err, _ := ExecuteFuncWithRecover(func() error {
+				return dropSessionTempTables(ctx, service, timeZone, tenantInfo, tempTables)
 			})
-		}()
+			if err != nil {
+				logutil.Errorf("failed to clean temporary tables: %v", err)
+			}
+		}
+		if rm != nil {
+			rm.tempTableCleanupWG.Go(cleanup)
+		} else {
+			go cleanup()
+		}
 	}
 
 	if ses.proc != nil {
@@ -3286,6 +3315,15 @@ func (ses *Session) getPrepareStmt(ctx context.Context, name string, allowInvali
 	}
 	ses.Errorf(ctx, "prepared statement '%s' does not exist on connection %d", name, connID)
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
+}
+
+// SQL EXECUTE has a wire-level diagnostic distinct from the internal lookup.
+func getSQLExecutePreparedStmt(ctx context.Context, ses FeSession, name string) (*PrepareStmt, error) {
+	stmt, err := ses.GetPrepareStmt(ctx, name)
+	if stmt == nil && moerr.IsMoErrCode(err, moerr.ErrInvalidState) {
+		return nil, moerr.NewUnknownStmtHandler(ctx, strings.ToLower(name), "EXECUTE")
+	}
+	return stmt, err
 }
 
 func (ses *Session) getPrepareStmtAllowInvalidated(ctx context.Context, name string) (*PrepareStmt, error) {
@@ -4369,7 +4407,7 @@ func (ses *Session) inheritPhysicalConnection(prev *Session) {
 
 // resetWith rebuilds the candidate session from the account-global snapshot
 // and optionally lets the caller publish connection-specific state before the
-// previous generation is retired. Keeping that hook before closeForReset makes
+// previous generation is retired. Keeping that hook before prepareForReset makes
 // a failed candidate initialization leave the live session untouched.
 func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose func() error) error {
 	if ses == nil || prev == nil {
@@ -4421,7 +4459,7 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 		}
 	}
 
-	return prev.closeForReset(ctx)
+	return prev.prepareForReset(ctx)
 }
 
 // errSessionResetConnectionMustClose marks an error after the old session
@@ -4429,10 +4467,9 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 // ERR response alone cannot restore physical temporary-table state.
 var errSessionResetConnectionMustClose = moerr.NewInternalErrorNoCtx("session reset must close connection")
 
-// closeForReset retires a session generation while preserving the physical
-// protocol connection. All reusable server-side state must be gone before
-// the replacement generation can be published.
-func (ses *Session) closeForReset(ctx context.Context) error {
+// prepareForReset rolls back the old transaction and removes temporary tables
+// while the old session still represents the connection in session inventories.
+func (ses *Session) prepareForReset(ctx context.Context) error {
 	// rollback the transactions in the old session.
 	rollbackCtx := ses.getCleanupContext()
 	if ctx != nil {
@@ -4490,8 +4527,6 @@ func (ses *Session) closeForReset(ctx context.Context) error {
 			zap.Error(err))
 		return errors.Join(err, errSessionResetConnectionMustClose)
 	}
-	// close the previous session.
-	ses.ReserveConnAndClose()
 	return nil
 }
 
@@ -4515,6 +4550,8 @@ func (d *dbMigration) Migrate(ctx context.Context, ses *Session) error {
 	ses.EnterFPrint(FPMigrateDB)
 	defer ses.ExitFPrint(FPMigrateDB)
 	if d.db == "" {
+		// The destination may still have the database from the login packet.
+		ses.SetDatabaseName("")
 		return nil
 	}
 	tempExecCtx := &ExecCtx{
@@ -4523,7 +4560,7 @@ func (d *dbMigration) Migrate(ctx context.Context, ses *Session) error {
 		ses:         ses,
 	}
 	defer tempExecCtx.Close()
-	return doComQuery(ses, tempExecCtx, &UserInput{sql: "use `" + d.db + "`"})
+	return doComQuery(ses, tempExecCtx, &UserInput{sql: "use " + sqlquote.Ident(d.db)})
 }
 
 type prepareStmtMigration struct {
@@ -4799,9 +4836,7 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		if cause := context.Cause(migrationCtx); cause != nil {
 			return cause
 		}
-		ses.Warnf(migrationCtx, "the database %s may have been deleted, "+
-			"so continue to mirgrate session, conn ID: %d, err: %v",
-			req.DB, req.ConnID, err)
+		return err
 	}
 	if len(req.UserDefinedVars) > 0 && !req.UserDefinedVarsExported {
 		return moerr.NewInternalError(ctx, "user variables were provided without a typed migration snapshot")
@@ -4856,12 +4891,6 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		ses.installUserDefinedVars(userVars)
 	}
 	if req.SystemVariablesExported {
-		migrationExecCtx := &ExecCtx{
-			reqCtx:      migrationCtx,
-			inMigration: true,
-			ses:         ses,
-		}
-		defer migrationExecCtx.Close()
 		for _, variable := range systemVars {
 			if variable.nextTransaction {
 				isolation, err := txnIsolationFromSystemValue(migrationCtx, variable.value)
@@ -4879,34 +4908,10 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 					migrationNextTxnIsolationKey, req.SystemVariablesReplayable)
 				continue
 			}
-			var oldAutocommit interface{}
-			if variable.name == "autocommit" {
-				oldAutocommit, err = ses.GetSessionSysVar(variable.name)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-			}
 			if err := ses.restoreSessionSysVar(migrationCtx, variable.name, variable.value); err != nil {
 				return moerr.AttachCause(migrationCtx, err)
 			}
 			ses.markMigrationSystemVarReplayable(variable.name, req.SystemVariablesReplayable)
-			if variable.name == "autocommit" {
-				oldValue, err := valueIsBoolTrue(oldAutocommit)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-				newValue, err := valueIsBoolTrue(variable.value)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-				txnHandler := ses.GetTxnHandler()
-				if txnHandler == nil {
-					return moerr.NewInternalError(migrationCtx, "transaction handler is not initialized")
-				}
-				if err := txnHandler.SetAutocommit(migrationExecCtx, oldValue, newValue); err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-			}
 			if variable.runtimeValuePresent {
 				ses.applySessionSysVarSideEffects(variable.name, variable.runtimeValue)
 			} else {
@@ -4930,6 +4935,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		}
 	}
 
+	// PREPARE binds unqualified names against the compiler's database.
+	// Neither that binding nor DATABASE() may drift from the exported DB.
+	if ses.GetDatabaseName() != req.DB || ses.GetTxnCompileCtx().GetDatabase() != req.DB {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	var maxStmtID uint32
 	for _, p := range req.PrepareStmts {
 		if p == nil {
@@ -4950,6 +4960,13 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
+	// Internal statements commit their work under forced autocommit. Restore
+	// the idle client's masks before a command such as PING reads them.
+	autocommit, err := autocommitValue(ses)
+	if err != nil {
+		return moerr.AttachCause(migrationCtx, err)
+	}
+	ses.GetTxnHandler().restoreIdleAutocommit(autocommit)
 	return nil
 }
 

@@ -1,0 +1,208 @@
+drop database if exists on_duplicate_key_enum_set;
+create database on_duplicate_key_enum_set;
+use on_duplicate_key_enum_set;
+create table t (id int primary key, e enum('red','green','7'), s set('a','b','7'), v varchar(40), n int);
+insert into t values (1,'green','a,b','old',5);
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = e, n = length(e);
+select v, n from t;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+green  ¦  5
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = values(s), n = length(values(s));
+select v, n from t;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+a  ¦  1
+insert into t(id,e,s) values (1,'red','a') as new on duplicate key update v = new.e, n = length(t.s);
+select v, n from t;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+red  ¦  3
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = cast(e as char);
+select v from t;
+➤ v[12,40,0]  𝄀
+green
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = cast(values(s) as char);
+select v from t;
+➤ v[12,40,0]  𝄀
+a
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = convert(values(e), char);
+select v from t;
+➤ v[12,40,0]  𝄀
+red
+insert into t(id,e,s) values (1,'7','7') on duplicate key update v = values(e), n = length(values(s));
+select v, n from t;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+7  ¦  1
+update t set e = null, s = '', v = 'old', n = 5;
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = e, n = length(s);
+select v, n from t;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+null  ¦  0
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = s, n = length(e);
+select concat('[', v, ']'), n from t;
+➤ concat([, v, ])[12,42,0]  ¦  n[4,32,0]  𝄀
+[]  ¦  null
+update t set e = 'green', s = 'a,b', v = 'old', n = 5;
+create table sh (id int primary key, e enum('red','blue'), c varchar(3), ch char(6), b varbinary(10), tx text, tn tinyint);
+insert into sh values (1,'blue','x','x','x','x',0);
+insert into sh(id,e) values (1,'red') on duplicate key update c = values(e), ch = e, b = e, tx = cast(e as char), tn = length(e);
+select * from sh;
+➤ id[4,32,0]  ¦  e[1,4,0]  ¦  c[12,3,0]  ¦  ch[1,6,0]  ¦  b[-3,10,0]  ¦  tx[-1,16383,0]  ¦  tn[-6,8,0]  𝄀
+1  ¦  blue  ¦  red  ¦  blue  ¦  blue  ¦  blue  ¦  4
+insert into sh(id,e) values (1,'red') on duplicate key update c = e;
+Data truncation: Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column. Src length 4 is larger than Dest length 3
+select c from sh;
+➤ c[12,3,0]  𝄀
+red
+insert ignore into sh(id,e) values (1,'red') on duplicate key update c = e;
+select c from sh;
+➤ c[12,3,0]  𝄀
+blu
+insert into t(id,e,s,v) values (2,'red','a',''),(2,'green','b','x'),(2,'7','7','y') on duplicate key update v = e, e = values(e);
+select e, v from t where id = 2;
+➤ e[1,5,0]  ¦  v[12,40,0]  𝄀
+7  ¦  green
+create table src (id int, e enum('red','green','7'), s set('a','b','7'));
+insert into src values (2,'green','a,b'),(3,'red','b');
+insert into t(id,e,s) select id, e, s from src on duplicate key update v = values(e), n = length(values(s)), s = values(s);
+select id, e, s, v, n from t where id > 1 order by id;
+➤ id[4,32,0]  ¦  e[1,5,0]  ¦  s[1,5,0]  ¦  v[12,40,0]  ¦  n[4,32,0]  𝄀
+2  ¦  7  ¦  a,b  ¦  green  ¦  3  𝄀
+3  ¦  red  ¦  b  ¦  null  ¦  null
+prepare p from 'insert into t(id,e,s) values (?,?,?) on duplicate key update v = values(e), n = n + ?';
+set @id = 3, @e = 'green', @s = 'a', @n = 100;
+execute p using @id, @e, @s, @n;
+execute p using @id, @e, @s, @n;
+deallocate prepare p;
+select e, v, n from t where id = 3;
+➤ e[1,5,0]  ¦  v[12,40,0]  ¦  n[4,32,0]  𝄀
+red  ¦  green  ¦  null
+insert ignore into t(id,e,s) values (3,'7','7') on duplicate key update v = values(s), n = length(values(e));
+select v, n from t where id = 3;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+7  ¦  1
+create table vb (id int primary key, e enum('red','blue'), b0 varbinary(0), b4 varbinary(4));
+insert into vb values (1,'blue','','');
+insert into vb(id,e) values (1,'red') on duplicate key update b0 = e;
+Data truncation: Can't cast column from VARCHAR type to VARBINARY type because of one or more values in that column. Src length 4 is larger than Dest length 0
+insert into vb(id,e) values (1,'red') on duplicate key update b4 = e;
+select length(b0), b4 from vb;
+➤ length(b0)[-5,64,0]  ¦  b4[-3,4,0]  𝄀
+0  ¦  blue
+create table al (id int primary key, e enum('red','green'), f enum('x','y','z'), u varchar(20), v varchar(20), w varchar(20));
+insert into al values (1,'green','z','old','old','old'), (2,'red','x','old','old','old');
+prepare p from 'insert into al(id,e,f) values (?,2,2) on duplicate key update u = values(e), v = cast(e as char), w = values(f)';
+set @id = 1;
+execute p using @id;
+set @id = 2;
+execute p using @id;
+select id, u, v, w from al order by id;
+➤ id[4,32,0]  ¦  u[12,20,0]  ¦  v[12,20,0]  ¦  w[12,20,0]  𝄀
+1  ¦  green  ¦  green  ¦  y  𝄀
+2  ¦  green  ¦  red  ¦  y
+update al set u = 'old', v = 'old', w = 'old';
+alter table al modify e enum('red','brown','green');
+set @id = 1;
+execute p using @id;
+set @id = 2;
+execute p using @id;
+select id, u, v, w from al order by id;
+➤ id[4,32,0]  ¦  u[12,20,0]  ¦  v[12,20,0]  ¦  w[12,20,0]  𝄀
+1  ¦  brown  ¦  green  ¦  y  𝄀
+2  ¦  brown  ¦  red  ¦  y
+deallocate prepare p;
+create table so (id int primary key, e enum('red','green') default 'green', s set('a','b') default 'a,b', v varchar(20), w varchar(20), n int);
+insert into so values (1,'red','a','old','old',0);
+insert into so(id) values (1) on duplicate key update v = values(e), n = (select max(id) + 6 from src), w = values(s);
+select * from so;
+➤ id[4,32,0]  ¦  e[1,5,0]  ¦  s[1,3,0]  ¦  v[12,20,0]  ¦  w[12,20,0]  ¦  n[4,32,0]  𝄀
+1  ¦  red  ¦  a  ¦  green  ¦  a,b  ¦  9
+insert into so(id) select id - 1 from src where id = 2 on duplicate key update v = e, w = cast(values(s) as char), n = (select count(*) from src where src.id > so.id);
+select * from so;
+➤ id[4,32,0]  ¦  e[1,5,0]  ¦  s[1,3,0]  ¦  v[12,20,0]  ¦  w[12,20,0]  ¦  n[4,32,0]  𝄀
+1  ¦  red  ¦  a  ¦  red  ¦  a,b  ¦  2
+insert into t(id,e,s) values (3,'green','b') on duplicate key update e = values(e), v = e, n = e + 0;
+select e, s, v, n from t where id = 3;
+➤ e[1,5,0]  ¦  s[1,5,0]  ¦  v[12,40,0]  ¦  n[4,32,0]  𝄀
+green  ¦  b  ¦  green  ¦  2
+insert into t(id,e,s) values (3,'red','b') on duplicate key update v = e, n = v;
+invalid argument cast to int, bad value green
+insert into t(id,e,s) values (3,'red','b') on duplicate key update v = e, e = if(v = 'green', values(e), e);
+select e, v, n from t where id = 3;
+➤ e[1,5,0]  ¦  v[12,40,0]  ¦  n[4,32,0]  𝄀
+red  ¦  green  ¦  2
+insert into t(id,e,s,n) values (1,'red','a',7) as r(e,x,y,z) on duplicate key update n = length(values(e)), v = r.x;
+select v, n from t where id = 1;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+red  ¦  3
+create table g (id int primary key, e enum('red','green'), k int, v varchar(20), up varchar(20) as (concat(e,'+')) stored, constraint c1 check (e <> 'green' or v <> 'bad'), unique key (k), key (v), key (e));
+insert into g(id,e,k,v) values (1,'red',1,'a'),(2,'green',2,'b');
+insert into g(id,e,k,v) values (3,'green',1,'c') on duplicate key update v = e, e = values(e);
+select id, e, k, v, up from g order by id;
+➤ id[4,32,0]  ¦  e[1,5,0]  ¦  k[4,32,0]  ¦  v[12,20,0]  ¦  up[12,20,0]  𝄀
+1  ¦  green  ¦  1  ¦  red  ¦  green+  𝄀
+2  ¦  green  ¦  2  ¦  b  ¦  green+
+insert into g(id,e,k,v) values (2,'red',9,'bad') on duplicate key update v = values(v);
+constraint violation: Check constraint 'c1' is violated
+select id from g where v = 'red';
+➤ id[4,32,0]  𝄀
+1
+select id from g where e = 'green' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id from g where up = 'green+' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+create table pk (e enum('red','green') primary key, v varchar(20));
+insert into pk values ('green','a');
+insert into pk values ('green','b') on duplicate key update e = values(e), v = e;
+select * from pk;
+➤ e[1,5,0]  ¦  v[12,20,0]  𝄀
+green  ¦  green
+create table co (id int primary key, u enum('red','green') collate utf8mb4_unicode_ci, b enum('red','green') collate utf8mb4_bin, v varchar(20), w varchar(20) collate utf8mb4_unicode_ci, n int, k int);
+insert into co values (1,'green','green','keep','keep',0,0);
+insert into co(id,u,b) values (1,'red','red') on duplicate key update v = u, w = values(b), n = length(u), k = length(values(b));
+select v, w, n, k from co;
+➤ v[12,20,0]  ¦  w[12,20,0]  ¦  n[4,32,0]  ¦  k[4,32,0]  𝄀
+green  ¦  red  ¦  5  ¦  3
+insert into co(id,u,b) values (1,'red','red') on duplicate key update v = cast(values(u) as char), w = cast(b as char);
+select v, w from co;
+➤ v[12,20,0]  ¦  w[12,20,0]  𝄀
+red  ¦  green
+create table sc (id int primary key, s set('a','b') collate utf8mb4_unicode_ci, v varchar(20));
+insert into sc values (1,'a,b','old');
+insert into sc(id,s) values (1,'a') on duplicate key update v = cast(s as char);
+select v from sc;
+➤ v[12,20,0]  𝄀
+a,b
+update t set e = 'green', s = 'b', v = 'old', n = 5 where id = 1;
+insert into t(id,e,s) values (1,'red','a') on duplicate key update n = e, v = e + s;
+select v, n from t where id = 1;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+4  ¦  2
+insert into t(id,e,s) values (1,'red','a') on duplicate key update n = e + 0 + values(e) * 10 + s * 100, v = if(e = 2, 'two', 'other');
+select v, n from t where id = 1;
+➤ v[12,40,0]  ¦  n[4,32,0]  𝄀
+two  ¦  212
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = if(values(e) = '2', 'two', 'other');
+select v from t where id = 1;
+➤ v[12,40,0]  𝄀
+other
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = if(e = 'green', 'yes', 'no');
+invalid argument cast to uint16, bad value green
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = if(e = 'green', s, cast('none' as char));
+invalid argument cast to uint16, bad value green
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = if(e = 'green', s, 0);
+invalid argument cast to uint16, bad value green
+insert into t(id,e,s) values (1,'red','a') on duplicate key update e = if(e = 'green', e, values(e));
+invalid argument cast to uint16, bad value green
+insert into t(id,e,s) values (1,'red','a') on duplicate key update v = if(e = 'GREEN', 'yes', 'no');
+invalid argument cast to uint16, bad value GREEN
+select v from t where id = 1;
+➤ v[12,40,0]  𝄀
+other
+insert into t(id,e,s) values (1,'red','a') on duplicate key update e = values(e), s = values(s);
+select e, s from t where id = 1;
+➤ e[1,5,0]  ¦  s[1,5,0]  𝄀
+red  ¦  a
+drop database on_duplicate_key_enum_set;

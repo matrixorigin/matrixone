@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -127,6 +128,26 @@ func TestBuildPipelineContext(t *testing.T) {
 	// Cancel the context and check if it is canceled
 	proc.Cancel(nil)
 	assert.Error(t, proc.Ctx.Err())
+}
+
+func TestGetQueryCtxFromProcCapturesQueryGeneration(t *testing.T) {
+	proc := &Process{
+		Base: &BaseProcess{
+			sqlContext: QueryBaseContext{outerContext: context.Background()},
+		},
+	}
+
+	first := proc.Base.GetContextBase().BuildQueryCtx(context.Background())
+	_, cancelFirst := GetQueryCtxFromProc(proc)
+	second := proc.Base.GetContextBase().BuildQueryCtx(context.Background())
+	_, cancelSecond := GetQueryCtxFromProc(proc)
+
+	cancelFirst()
+	require.Error(t, first.Err())
+	require.NoError(t, second.Err())
+
+	cancelSecond()
+	require.Error(t, second.Err())
 }
 
 func TestNewBatchFromSrcWithUntypedNull(t *testing.T) {
@@ -269,7 +290,10 @@ func TestODKUResultSummaryOrderingAndSessionSplit(t *testing.T) {
 		HasSuccessfulAction:   true,
 		LastSuccessfulOrdinal: 3,
 		LastSuccessfulID:      66,
+		UnknownSetNumber:      9,
 	})
+	proc.MergeODKUResultSummary(ODKUResultSummary{UnknownSetNumber: 8})
+	require.Equal(t, uint64(9), proc.GetODKUResultSummary().UnknownSetNumber)
 	id, generated = proc.GetODKUProtocolID()
 	require.False(t, generated)
 	require.Equal(t, uint64(88), id)
@@ -544,4 +568,17 @@ func TestSQLFileAccessContextIsAcquisitionScoped(t *testing.T) {
 	canceled, cancel := context.WithCancel(root)
 	cancel()
 	require.ErrorIs(t, SQLFileAccessContext(canceled, proc).Err(), context.Canceled)
+}
+
+func TestGetQueryContextErrorDeadlineAndFence(t *testing.T) {
+	proc := NewTopProcess(context.Background(), mpool.MustNewZero(), nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	expired, stop := context.WithTimeoutCause(context.Background(), 0, moerr.CauseHandleRequest)
+	defer stop()
+	proc.ExecutionContextBase().queryContext = expired
+	require.ErrorIs(t, proc.GetQueryContextError(), context.DeadlineExceeded)
+	fenced, cancel := context.WithCancelCause(context.Background())
+	proc.ExecutionContextBase().queryContext = fenced
+	fence := moerr.NewCannotCommitOnInvalidCNNoCtx()
+	cancel(fence)
+	require.ErrorIs(t, proc.GetQueryContextError(), fence)
 }

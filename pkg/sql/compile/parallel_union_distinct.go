@@ -55,12 +55,12 @@ func (c *Compile) autoLocalSpillTarget() int64 {
 // zero threshold so they still participate in live memory growth admission.
 func (c *Compile) parallelUnionDistinct(node *plan.Node, inputs ...[]*Scope) ([]int32, int) {
 	if node == nil || node.NodeType != plan.Node_UNION || node.Stats == nil ||
-		c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 || len(c.cnList) != 1 ||
+		c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 || len(c.cnList) != 1 ||
 		c.addr == "" || c.cnList[0].Addr != c.addr || len(node.ProjectList) == 0 {
 		return nil, 1
 	}
 	floor := colexec.AutoSpillTarget(0)
-	dop := min(c.capFanoutByMaxDop(c.ncpu), int(node.Stats.Dop))
+	dop := min(c.capFanoutByMaxDop(int(c.effectiveNCPU())), int(node.Stats.Dop))
 	if node.SpillMem != 0 {
 		dop = min(dop, int(node.SpillMem/floor))
 	}

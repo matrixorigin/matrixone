@@ -167,8 +167,8 @@ func (r *BlockReader) LoadSubColumns(
 	var dicts []*vector.Vector
 	releases = func() {
 		freeCachedDicts(dicts, m)
-		for _, vec := range ioVectors {
-			objectio.ReleaseIOVector(&vec)
+		for i := range ioVectors {
+			objectio.ReleaseIOVector(&ioVectors[i])
 		}
 	}
 	bats = make([]*batch.Batch, 0)

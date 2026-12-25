@@ -847,6 +847,7 @@ func (d *localCTEDomain) cloneDomain() (int32, []*plan.Expr) {
 	b := d.builder
 	oldTag := d.values[0].GetCol().RelPos
 	newTag := b.genNewBindTag()
+	b.inheritScanTableAlias(oldTag, newTag)
 	var clone func(int32) int32
 	clone = func(id int32) int32 {
 		n := DeepCopyNode(b.qry.Nodes[id])

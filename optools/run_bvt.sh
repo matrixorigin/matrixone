@@ -160,34 +160,7 @@ function wait_python_udf_worker() {
             tail -n 160 "$MO_WORKSPACE/mo-service.log" >&2 || true
             return 1
         fi
-        if python3 - <<'PY'
-import json
-import signal
-
-import pyarrow.flight as flight
-
-
-def _timeout(_signum, _frame):
-    raise TimeoutError("capability probe timed out")
-
-
-signal.signal(signal.SIGALRM, _timeout)
-signal.alarm(2)
-try:
-    client = flight.FlightClient("grpc://127.0.0.1:50051")
-    reader = client.do_action(
-        flight.Action("GetPythonCapabilities", b'{"protocol_version":1}')
-    )
-    result = next(iter(reader), None)
-    if result is None:
-        raise RuntimeError("empty capability response")
-    response = json.loads(bytes(result.body))
-    if response.get("protocol_version") != 1:
-        raise RuntimeError("unsupported capability protocol version")
-finally:
-    signal.alarm(0)
-PY
-        then
+        if python3 ./pkg/udf/python/worker/healthcheck.py; then
             echo "Python UDF capability handshake is ready, cost $num seconds"
             return 0
         fi

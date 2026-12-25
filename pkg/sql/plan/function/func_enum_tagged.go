@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -124,21 +125,118 @@ func castTaggedEnumIndexToValue(args []*vector.Vector, result vector.FunctionRes
 		if members == nil {
 			return out.AppendMultiBytes(nil, true, end-start)
 		}
-		for i := start; i < end; i++ {
-			ordinal, null := values.GetValue(uint64(i))
-			var label string
-			if !null && ordinal != 0 {
-				if int(ordinal) > len(members) {
-					return moerr.NewInternalErrorNoCtxf("parse MySQL enum failed: index %d overflow enum boundary [1, %d]", ordinal, len(members))
-				}
-				label = members[ordinal-1]
+		return appendEnumLabels(out, values, start, end, members)
+	}, nil)
+}
+
+func appendEnumLabels(
+	out *vector.FunctionResult[types.Varlena], values vector.FunctionParameterWrapper[types.Enum], start, end int, members types.EnumMembers,
+) error {
+	for i := start; i < end; i++ {
+		ordinal, null := values.GetValue(uint64(i))
+		var label string
+		if !null && ordinal != 0 {
+			if int(ordinal) > len(members) {
+				return moerr.NewInternalErrorNoCtxf("parse MySQL enum failed: index %d overflow enum boundary [1, %d]", ordinal, len(members))
 			}
-			if err := out.AppendBytes(functionUtil.QuickStrToBytes(label), null); err != nil {
+			label = members[ordinal-1]
+		}
+		if err := out.AppendBytes(functionUtil.QuickStrToBytes(label), null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// newLabelReader returns the execution of cast_index_to_value or
+// cast_index_to_set_value for a definition that is a literal in the plan. It decodes
+// the definition once for its executor and not for every call: ON DUPLICATE KEY
+// UPDATE evaluates its expressions for one row at a time. It returns nil if f is
+// another function or its definition is not a literal.
+func newLabelReader(f *plan.Function) executeLogicOfOverload {
+	fid, _ := DecodeOverloadID(f.GetFunc().GetObj())
+	if fid != CAST_INDEX_TO_VALUE && fid != CAST_INDEX_TO_SET_VALUE || len(f.Args) < 2 {
+		return nil
+	}
+	definition, ok := f.Args[0].GetLit().GetValue().(*plan.Literal_Sval)
+	if !ok || f.Args[0].GetLit().Isnull {
+		return nil
+	}
+	if fid == CAST_INDEX_TO_SET_VALUE {
+		return (&setLabelReader{definition: definition.Sval}).eval
+	}
+	reader := &enumLabelReader{definition: definition.Sval}
+	if len(f.Args) > 2 {
+		tag, ok := f.Args[2].GetLit().GetValue().(*plan.Literal_I64Val)
+		if !ok || f.Args[2].GetLit().Isnull {
+			return nil
+		}
+		reader.tag = tag.I64Val
+	}
+	return reader.eval
+}
+
+type enumLabelReader struct {
+	definition string
+	tag        int64
+	called     bool
+	members    types.EnumMembers
+}
+
+func (reader *enumLabelReader) eval(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	if rows == 0 {
+		return nil
+	}
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[1])
+	out := vector.MustFunctionResult[types.Varlena](result)
+	if rows == 1 && !reader.called && reader.definition != "" && uint64(reader.tag) <= math.MaxUint32 {
+		// This is the only call if the statement has one row. Finding one label
+		// costs less than decoding all.
+		reader.called = true
+		if value, null := values.GetValue(0); !null && value != 0 {
+			label, found, err := types.FindEnumMember(reader.definition, uint32(reader.tag), int(value))
+			if err == nil && found {
+				return out.AppendBytes(functionUtil.QuickStrToBytes(label), false)
+			}
+		}
+	}
+	if reader.members == nil {
+		members, err := decodeTaggedEnumDomain(functionUtil.QuickStrToBytes(reader.definition), reader.tag)
+		if err != nil {
+			return err
+		}
+		reader.members = members
+	}
+	return appendEnumLabels(out, values, 0, rows, reader.members)
+}
+
+type setLabelReader struct {
+	definition string
+	parse      func(bits uint64) (string, error)
+}
+
+func (reader *setLabelReader) eval(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	values := vector.GenerateFunctionFixedTypeParameter[uint64](args[1])
+	out := vector.MustFunctionResult[types.Varlena](result)
+	for i := range uint64(rows) {
+		bits, null := values.GetValue(i)
+		var label string
+		if !null {
+			var err error
+			if reader.parse == nil {
+				if reader.parse, err = types.SetIndexParser(reader.definition); err != nil {
+					return err
+				}
+			}
+			if label, err = reader.parse(bits); err != nil {
 				return err
 			}
 		}
-		return nil
-	}, nil)
+		if err := out.AppendBytes(functionUtil.QuickStrToBytes(label), null); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func appendNullEnumOrdinals(out *vector.FunctionResult[types.Enum], count int) {
@@ -172,6 +270,32 @@ func castTaggedEnumIndexValueToIndex(args []*vector.Vector, result vector.Functi
 		}
 		return nil
 	}, nil)
+}
+
+// enumIgnoreFill is coalesce for two values of the same ENUM type: the stored
+// value, or the fill value where it is NULL. Both are stored ENUM values
+// already, so it applies no assignment rules and no checks (the empty error
+// value 0 passes outside IGNORE too).
+func enumIgnoreFill(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[0])
+	fills := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[1])
+	out := vector.MustFunctionResult[types.Enum](result)
+	for i := uint64(0); i < uint64(rows); i++ {
+		value, null := values.GetValue(i)
+		if null {
+			value, null = fills.GetValue(i)
+		}
+		if err := out.Append(value, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnumIgnoreFillOverloadID identifies enumIgnoreFill for plan
+// expressions; the function has no SQL name.
+func EnumIgnoreFillOverloadID() int64 {
+	return encodeOverloadID(MO_ENUM_IGNORE_FILL, 0)
 }
 
 // Assignment and display share vector I/O. Each supplies its label matching
