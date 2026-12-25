@@ -127,6 +127,14 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		{4, "select sign(2/32768)", "1"},
 		{4, "select sign(0/32768)", "0"},
 		{4, "select sign(1/3)", "1"},
+		{4, "select floor(coalesce(32767/32768, 32767/32768))", "0"},
+		{4, "select floor(coalesce(32766/32768, 32766/32768))", "0"},
+		{4, "select floor(ifnull(32767/32768, 0))", "0"},
+		{4, "select floor(if(1, 32767/32768, 0))", "0"},
+		{4, "select sign(coalesce(1/32768, 2/32768))", "1"},
+		{4, "select sign(coalesce(2/32768, 1/32768))", "1"},
+		{4, "select sign(coalesce(-1/32768, 2/32768))", "-1"},
+		{4, "select coalesce(1/3, 1/3) + 0", "0.3333"},
 		{0, "select floor(1/2)", "0"},
 		{0, "select ceil(1/2)", "0"},
 		{0, "select round(1/3, 2)", "0"},
@@ -174,6 +182,8 @@ func TestIntegerLiteralDivisionTextConsumersInComparisons(t *testing.T) {
 		{"select -1/3 = -0.333333333", true},
 		{"select 1/32 between 0.031250 and 0.031250", true},
 		{"select 0.031250 between 1/32 and 1/16", true},
+		{"select sign(coalesce(1/32768, 2/32768)) = 1", true},
+		{"select concat('q=', coalesce(1/3, 0)) = 'q=0.3333'", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			ctx := NewMockCompilerContext(true)
