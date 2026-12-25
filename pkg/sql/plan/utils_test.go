@@ -149,6 +149,35 @@ func TestPrepareDoExpressionParameters(t *testing.T) {
 	require.Empty(t, GetResultColumnsFromPlan(prepared.GetPlan()))
 }
 
+func TestPreparedJSONArrayInsertParameterPositions(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "prepare p from 'select json_array_insert(?, ?, ?, ?, ?)'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(NewEmptyCompilerContext(), stmt, false)
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.GetParamTypes(), 5)
+	q := prepared.GetPlan().GetQuery()
+	require.NotNil(t, q)
+	require.NotEmpty(t, q.Steps)
+	project := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList
+	require.Len(t, project, 1)
+	call := project[0].GetF()
+	require.NotNil(t, call)
+	require.Equal(t, "json_array_insert", call.GetFunc().GetObjName())
+	require.Len(t, call.Args, 5)
+	for i, arg := range call.Args {
+		if cast := arg.GetF(); cast != nil {
+			require.Equal(t, "cast", cast.GetFunc().GetObjName())
+			require.NotEmpty(t, cast.Args)
+			arg = cast.Args[0]
+		}
+		require.NotNil(t, arg.GetP())
+		require.Equal(t, int32(i), arg.GetP().GetPos())
+	}
+}
+
 func TestNormalizePrepareParamRefsIsIdempotentAcrossVisitedAliases(t *testing.T) {
 	newParam := func(pos int32) *plan.Expr {
 		return &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}}}

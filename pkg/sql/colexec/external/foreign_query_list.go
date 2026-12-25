@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -53,7 +54,7 @@ func DeriveForeignQueryList(ctx context.Context, node *plan.Node, proc *process.
 		}
 	}
 	for _, conjunct := range node.FilterList {
-		if !isFileLevelFilter(node, conjunct) {
+		if !canDeriveQueryCandidates(node, conjunct) {
 			continue
 		}
 		vals, err := deriveQueryCandidates(ctx, node, proc, conjunct)
@@ -63,6 +64,56 @@ func DeriveForeignQueryList(ctx context.Context, node *plan.Node, proc *process.
 		add(vals)
 	}
 	return out, nil
+}
+
+// canDeriveQueryCandidates validates that every branch of expr is a
+// column-free query-generating predicate before deriveQueryCandidates evaluates
+// any branch, so a rejected OR (e.g. mixed with a physical column or LIKE)
+// never executes an earlier diagnostic CAST branch.
+func canDeriveQueryCandidates(node *plan.Node, expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	fn, ok := expr.Expr.(*plan.Expr_F)
+	if !ok || fn.F == nil || fn.F.Func == nil {
+		return false
+	}
+	switch fn.F.Func.ObjName {
+	case "=":
+		if len(fn.F.Args) != 2 {
+			return false
+		}
+		for i := 0; i < 2; i++ {
+			if fn.F.Args[i] == nil {
+				continue
+			}
+			if col, ok := fn.F.Args[i].Expr.(*plan.Expr_Col); ok && isFileLevelColumn(node, col.Col) {
+				return isColumnFreeExpr(node, fn.F.Args[1-i])
+			}
+		}
+		return false
+	case "in":
+		if len(fn.F.Args) != 2 || fn.F.Args[0] == nil {
+			return false
+		}
+		col, ok := fn.F.Args[0].Expr.(*plan.Expr_Col)
+		if !ok || !isFileLevelColumn(node, col.Col) {
+			return false
+		}
+		return isColumnFreeExpr(node, fn.F.Args[1])
+	case "or":
+		if len(fn.F.Args) == 0 {
+			return false
+		}
+		for _, arg := range fn.F.Args {
+			if !canDeriveQueryCandidates(node, arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // deriveQueryCandidates extracts candidates from one query-level conjunct.
@@ -140,9 +191,49 @@ func deriveQueryCandidates(ctx context.Context, node *plan.Node, proc *process.P
 // BOTH sides of a comparison (`__mo_query = __mo_query` is a valid query-level
 // conjunct), and evaluating a column reference against the const-fold batch
 // panics.
-func isColumnFreeExpr(node *plan.Node, expr *plan.Expr) bool {
-	hasFileLevel, hasUnsupported := classifyFileLevelColumns(node, expr)
-	return !hasFileLevel && !hasUnsupported
+func isColumnFreeExpr(_ *plan.Node, expr *plan.Expr) bool {
+	return isColumnFreeScanInputExpr(expr)
+}
+
+// isColumnFreeScanInputExpr keeps one-time scan inputs (foreign query text and
+// Kafka controls) working when they contain a diagnostic integer CAST, while
+// FilterFileList keeps diagnostic predicates in the row residual.
+func isColumnFreeScanInputExpr(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch typedExpr := expr.Expr.(type) {
+	case *plan.Expr_Col:
+		return false
+	case *plan.Expr_F:
+		if typedExpr.F == nil || typedExpr.F.Func == nil {
+			return false
+		}
+		if !isSafeFileLevelFunction(typedExpr.F) && !function.MayWarnOnIntegerCast(typedExpr.F) {
+			return false
+		}
+		for _, arg := range typedExpr.F.Args {
+			if !isColumnFreeScanInputExpr(arg) {
+				return false
+			}
+		}
+		return true
+	case *plan.Expr_List:
+		if typedExpr.List == nil {
+			return false
+		}
+		for _, item := range typedExpr.List.List {
+			if !isColumnFreeScanInputExpr(item) {
+				return false
+			}
+		}
+		return true
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T,
+		*plan.Expr_Max, *plan.Expr_Vec, *plan.Expr_Fold:
+		return true
+	default:
+		return false
+	}
 }
 
 // evalQueryTexts evaluates a column-free, compile-time-safe expression (the

@@ -151,7 +151,7 @@ func TestLoginKeepsCatalogSnapshotWhenPublicationIsSkipped(t *testing.T) {
 	require.Equal(t, int8(1), login.Get("autocommit"))
 }
 
-func TestProxyLoginReadsCommittedAccountDefaults(t *testing.T) {
+func TestLoginReadsCommittedAccountDefaults(t *testing.T) {
 	stubs := gostub.Stub(&GSysVarsMgr, &GlobalSysVarsMgr{
 		accountsGlobalSysVarsMap: make(map[uint32]*SystemVariables),
 	})
@@ -176,7 +176,7 @@ func TestProxyLoginReadsCommittedAccountDefaults(t *testing.T) {
 			{"autocommit", "1"}, {"time_zone", "+08:00"},
 		})}, nil
 	})
-	require.NoError(t, ses.refreshProxyLogin(t.Context()))
+	require.NoError(t, ses.loadCommittedLoginDefaults(t.Context()))
 	require.Equal(t, eng.frontier, eng.waited)
 	require.Equal(t, int8(1), ses.GetSessionSysVars().Get("autocommit"))
 	require.False(t, ses.GetTxnHandler().InMultiStmtTransactionMode())
@@ -186,5 +186,5 @@ func TestProxyLoginReadsCommittedAccountDefaults(t *testing.T) {
 
 	// A failed refresh must fail checkout instead of using cached settings.
 	eng.frontier.PhysicalTime = 0
-	require.Error(t, ses.refreshProxyLogin(t.Context()))
+	require.Error(t, ses.loadCommittedLoginDefaults(t.Context()))
 }

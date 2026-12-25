@@ -33,6 +33,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBindDiagnosticCountVariables(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want types.T
+	}{
+		{"select @@error_count", types.T_uint64},
+		{"select @@SESSION.WARNING_COUNT", types.T_uint64},
+		{"select @@LOCAL.error_count", types.T_uint64},
+		{"select @@error_count + @@warning_count", types.T_uint64},
+		{"select @error_count", types.T_text},
+		{"select @@sql_mode", types.T_text},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			binder := NewDefaultBinder(t.Context(), nil, nil, plan.Type{}, nil)
+			bound, err := binder.BindExpr(ast, 0, false)
+			require.NoError(t, err)
+			require.Equal(t, int32(tc.want), bound.Typ.Id)
+			if tc.want == types.T_uint64 && bound.GetV() != nil {
+				require.True(t, bound.GetV().System)
+			}
+		})
+	}
+}
+
 func TestSerialExtractBinaryAssignment(t *testing.T) {
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select serial_extract(serial(x'4142'),0 as binary(255))", 1)
 	require.NoError(t, err)
@@ -1348,6 +1376,8 @@ func TestCharUsingEnablesQueryWarnings(t *testing.T) {
 		{"select hex(char(65,255,66 using utf8mb4))", 1},
 		{"select hex(convert(char(65,255,66) using utf8mb4))", 1},
 		{"select hex(char(65,255,66))", 0},
+		{"select str_to_date('2024-02-31', '%Y-%m-%d')", 1},
+		{"select to_date('2024-02-31', '%Y-%m-%d')", 1},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			p, err := buildSingleStmt(NewMockOptimizer(false), t, tc.sql)

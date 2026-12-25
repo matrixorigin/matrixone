@@ -111,3 +111,8 @@ select REGEXP_SUBSTR(',GHI,G;KL/MN?OPQR.STU-_+=VWXYZabcdefghigklmnopqrstuvwxy', 
 select REGEXP_SUBSTR(col1,',',1) from big_data_test.table_basic_for_load_100M;
 select REGEXP_SUBSTR(col1,'a',1) from big_data_test.table_basic_for_load_100M;
 drop database big_data_test;
+
+# match_type parameter support for REGEXP_INSTR
+SELECT REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'i') AS insensitive, REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'c') AS sensitive, REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'ic') AS rightmost_c, REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'ci') AS rightmost_i;
+SELECT REGEXP_INSTR('a\nb', '^b', 1, 1, 0, 'mu') AS unix_lf, REGEXP_INSTR('a\rb', '^b', 1, 1, 0, 'mu') AS unix_cr, REGEXP_INSTR('a\rb', '^b', 1, 1, 0, 'm') AS wide_cr;
+SELECT REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, NULL) AS null_mt;

@@ -818,6 +818,35 @@ func (builder *QueryBuilder) setInputProjection(node *plan.Node) *plan.Node {
 	return node
 }
 
+// A nested set may need more columns for duplicate elimination than
+// UNION ALL consumes. Project only after the child has compared whole rows.
+func (builder *QueryBuilder) projectSetInput(parent *plan.Node, side int, tag int32, input, output *ColRefRemapping) error {
+	childID := parent.Children[side]
+	child := builder.qry.Nodes[childID]
+	cols := make([]*Expr, len(output.localToGlobal))
+	for i, ref := range output.localToGlobal {
+		source := [2]int32{tag, ref[1]}
+		slot, ok := input.globalToLocal[source]
+		if !ok || slot[1] < 0 || int(slot[1]) >= len(child.ProjectList) {
+			return moerr.NewInternalErrorf(builder.GetContext(), "missing set input column %d after remap", ref[1])
+		}
+		cols[i] = GetColExpr(child.ProjectList[slot[1]].Typ, 0, slot[1])
+	}
+	parent.Children[side] = builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT, Children: []int32{childID}, ProjectList: cols,
+	}, nil)
+	// Set expressions reference only the left input. Its original slots
+	// have all been read, so reuse the mapping for the projected layout.
+	if side == 0 {
+		clear(input.globalToLocal)
+		input.localToGlobal = input.localToGlobal[:0]
+		for _, ref := range output.localToGlobal {
+			input.addColRef([2]int32{tag, ref[1]})
+		}
+	}
+	return nil
+}
+
 func canPruneSampleExprs(node, child *plan.Node) bool {
 	if len(node.AggList) <= 1 {
 		return true
@@ -1272,136 +1301,86 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		plan.Node_MINUS, plan.Node_MINUS_ALL:
 
 		thisTag := node.BindingTags[0]
-		leftID := node.Children[0]
-		rightID := node.Children[1]
-		leftNode := builder.qry.Nodes[leftID]
-		rightNode := builder.qry.Nodes[rightID]
-		leftOutput := builder.setInputProjection(leftNode)
-		rightOutput := builder.setInputProjection(rightNode)
+		leftOutput := builder.setInputProjection(builder.qry.Nodes[node.Children[0]])
+		rightOutput := builder.setInputProjection(builder.qry.Nodes[node.Children[1]])
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
-		var neededProj []int
-		if pruneOutput {
-			allowAutoIncrement := inInformationSchemaTables(leftOutput)
-			neededProj = make([]int, 0, len(node.ProjectList))
-			for i, expr := range node.ProjectList {
-				globalRef := [2]int32{thisTag, int32(i)}
-				// UNION ALL only concatenates rows, so an unreferenced position
-				// can be removed from both children unless evaluating that
-				// position has an observable side effect.
-				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftOutput.ProjectList) && !canDiscardProjection(leftOutput.ProjectList[i], allowAutoIncrement) {
-					canPrune = false
-				}
-				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
-					canPrune = false
-				}
-				if canPrune {
-					continue
-				}
-				neededProj = append(neededProj, i)
-				increaseRefCnt(expr, 1, colRefCnt)
-				remapping.addColRef(globalRef)
+		allowAutoIncrement := pruneOutput && inInformationSchemaTables(leftOutput)
+		for i, expr := range node.ProjectList {
+			globalRef := [2]int32{thisTag, int32(i)}
+			// Only UNION ALL can discard unused positions. Other set
+			// operators compare the entire tuple, including hidden keys.
+			if pruneOutput && colRefCnt[globalRef] == 0 &&
+				(i >= len(leftOutput.ProjectList) || canDiscardProjection(leftOutput.ProjectList[i], allowAutoIncrement)) &&
+				(i >= len(rightOutput.ProjectList) || exprCanRemoveProject(rightOutput.ProjectList[i])) {
+				continue
 			}
-			if remapping.preserveRowCount && len(neededProj) == 0 && len(node.ProjectList) > 0 {
-				carrier := chooseUnionRowCarrier(leftOutput.ProjectList, rightOutput.ProjectList, len(node.ProjectList))
-				if carrier < 0 {
-					carrier = chooseRowCarrier(node.ProjectList, false)
-				}
-				if carrier >= 0 {
-					neededProj = append(neededProj, carrier)
-					increaseRefCnt(node.ProjectList[carrier], 1, colRefCnt)
-					remapping.addColRef([2]int32{thisTag, int32(carrier)})
-				}
+			increaseRefCnt(expr, 1, colRefCnt)
+			remapping.addColRef(globalRef)
+		}
+		if remapping.preserveRowCount && len(remapping.localToGlobal) == 0 && len(node.ProjectList) > 0 {
+			carrier := chooseUnionRowCarrier(leftOutput.ProjectList, rightOutput.ProjectList, len(node.ProjectList))
+			if carrier < 0 {
+				carrier = chooseRowCarrier(node.ProjectList, false)
 			}
-		} else {
-			// The other set operators use every input column to determine
-			// duplicate counts or set membership.
-			for i, expr := range node.ProjectList {
-				increaseRefCnt(expr, 1, colRefCnt)
-				remapping.addColRef([2]int32{thisTag, int32(i)})
+			if carrier >= 0 {
+				increaseRefCnt(node.ProjectList[carrier], 1, colRefCnt)
+				remapping.addColRef([2]int32{thisTag, int32(carrier)})
 			}
 		}
 
 		switch rightOutput.NodeType {
 		case plan.Node_PROJECT, plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
-			projectTag := rightOutput.BindingTags[0]
-			if pruneOutput {
-				for _, i := range neededProj {
-					increaseRefCnt(&plan.Expr{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: projectTag,
-								ColPos: int32(i),
-							},
-						}}, 1, colRefCnt)
-				}
-			} else {
-				for i := range node.ProjectList {
-					increaseRefCnt(&plan.Expr{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: projectTag,
-								ColPos: int32(i),
-							},
-						}}, 1, colRefCnt)
-				}
+			for _, ref := range remapping.localToGlobal {
+				colRefCnt[[2]int32{rightOutput.BindingTags[0], ref[1]}]++
 			}
 		}
-		leftRemapping, err := builder.remapAllColRefs(leftID, step, colRefCnt, colRefBool, sinkColRef)
-		if err != nil {
-			return nil, err
+		width := len(remapping.localToGlobal)
+		var leftRemapping *ColRefRemapping
+		for side, output := range [2]*plan.Node{leftOutput, rightOutput} {
+			childID := node.Children[side]
+			tags := output.BindingTags
+			childMap, err := builder.remapAllColRefs(childID, step, colRefCnt, colRefBool, sinkColRef)
+			if err != nil {
+				return nil, err
+			}
+			if pruneOutput && len(tags) == 1 && len(builder.qry.Nodes[childID].ProjectList) > width &&
+				(isSetOperation(output.NodeType) || output.NodeType == plan.Node_MINUS_ALL) {
+				if err := builder.projectSetInput(node, side, tags[0], childMap, remapping); err != nil {
+					return nil, err
+				}
+			}
+			if side == 0 {
+				leftRemapping = childMap
+			}
 		}
-
-		_, err = builder.remapAllColRefs(rightID, step, colRefCnt, colRefBool, sinkColRef)
-		if err != nil {
-			return nil, err
-		}
-
-		expectedOutputCount := len(node.ProjectList)
-		if pruneOutput {
-			expectedOutputCount = len(neededProj)
-		}
-		if len(leftNode.ProjectList) != expectedOutputCount ||
-			len(rightNode.ProjectList) != expectedOutputCount {
-			return nil, moerr.NewInternalErrorf(
-				builder.GetContext(),
+		leftNode, rightNode := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
+		if len(leftNode.ProjectList) != width || len(rightNode.ProjectList) != width {
+			return nil, moerr.NewInternalErrorf(builder.GetContext(),
 				"set operation child projection width mismatch after remap: left %d, right %d, output %d",
-				len(leftNode.ProjectList), len(rightNode.ProjectList), expectedOutputCount,
-			)
+				len(leftNode.ProjectList), len(rightNode.ProjectList), width)
 		}
 
 		remapInfo.tip = "ProjectList"
-		if pruneOutput {
-			newProjectList := node.ProjectList[:0]
-			for _, needed := range neededProj {
-				expr := node.ProjectList[needed]
-				increaseRefCnt(expr, -1, colRefCnt)
-				remapInfo.srcExprIdx = needed
-				if err := builder.remapColRefForExpr(expr, leftRemapping.globalToLocal, &remapInfo); err != nil {
-					return nil, err
-				}
-				outputIdx := len(newProjectList)
-				expr.Typ = setOperationOutputType(
-					node.NodeType,
-					leftNode.ProjectList[outputIdx].Typ,
-					rightNode.ProjectList[outputIdx].Typ,
-				)
-				newProjectList = append(newProjectList, expr)
+		for i, ref := range remapping.localToGlobal {
+			expr := node.ProjectList[ref[1]]
+			increaseRefCnt(expr, -1, colRefCnt)
+			remapInfo.srcExprIdx = int(ref[1])
+			if err := builder.remapColRefForExpr(expr, leftRemapping.globalToLocal, &remapInfo); err != nil {
+				return nil, err
 			}
-			clear(node.ProjectList[len(newProjectList):])
-			node.ProjectList = newProjectList
-		} else {
-			for idx, expr := range node.ProjectList {
-				increaseRefCnt(expr, -1, colRefCnt)
-				remapInfo.srcExprIdx = idx
-				if err := builder.remapColRefForExpr(expr, leftRemapping.globalToLocal, &remapInfo); err != nil {
-					return nil, err
+			expr.Typ = setOperationOutputType(node.NodeType, leftNode.ProjectList[i].Typ, rightNode.ProjectList[i].Typ)
+			node.ProjectList[i] = expr
+		}
+		clear(node.ProjectList[width:])
+		node.ProjectList = node.ProjectList[:width]
+
+		// Only a surviving UNION can authorize local duplicate suppression.
+		// Its children now have their final probe orientation and projections.
+		if node.NodeType == plan.Node_UNION && slices.Contains(builder.distinctPageUnions, nodeID) && builder.canUseDistinctPageProbe() {
+			for _, child := range node.Children {
+				if join := builder.distinctProbeJoin(child); join != nil {
+					join.ExtraOptions = UnionDistinctProbe
 				}
-				expr.Typ = setOperationOutputType(
-					node.NodeType,
-					leftNode.ProjectList[idx].Typ,
-					rightNode.ProjectList[idx].Typ,
-				)
 			}
 		}
 
@@ -3411,6 +3390,14 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.rewriteEffectlessAggToProject(rootID)
 		builder.retainQueryPublicationProjections(rootID)
 		rootID = builder.optimizeFilters(rootID, deferredPoints)
+		// Multi-step plans can reuse a producer across different consumers.
+		if len(builder.qry.Steps) == 1 && !builder.skipStats {
+			for _, id := range builder.distinctPageUnions {
+				for _, arm := range builder.qry.Nodes[id].Children {
+					builder.groupDistinctSetArm(arm)
+				}
+			}
+		}
 		builder.pushdownLimitToTableScan(rootID)
 
 		colRefCnt := make(map[[2]int32]int)
@@ -3580,6 +3567,14 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	builder.prefilterDeleteIndexes()
 	if err := builder.finalizeZeroScalarAuthorizationSources(); err != nil {
 		return nil, err
+	}
+	for _, scan := range builder.windowValidationScans {
+		if scan == nil {
+			continue
+		}
+		scan.NodeId = int32(len(builder.qry.Nodes))
+		builder.qry.Nodes = append(builder.qry.Nodes, scan)
+		builder.ctxByNode = append(builder.ctxByNode, nil)
 	}
 	if builder.publishedViews != nil {
 		if _, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements); err != nil {
@@ -3779,8 +3774,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
 		var tmpArgsType []types.Type
-		for _, typ := range argsType {
-			if typ.Oid != types.T_any {
+		for i, typ := range argsType {
+			// In a correlated set a bare NULL contributes no comparison
+			// domain. Its fallback display type must not coerce an integer
+			// key to text. Preserve standalone UNION result metadata.
+			if typ.Oid != types.T_any && !(ctx.isCorrelated && setBranchPureNull[i][columnIdx]) {
 				tmpArgsType = append(tmpArgsType, typ)
 			}
 		}
@@ -4354,6 +4352,16 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// sees ordinary values and performs one global visible-tuple de-duplication.
 	if distinct {
 		lastNodeID = builder.appendDistinctNode(ctx, lastNodeID)
+	}
+
+	// An existential page observes only cardinality, even with OFFSET.
+	// Bind first and discard only ordering by visible set columns.
+	if ctx.existenceOnly && ctx.isCorrelated && astRankOption == nil && len(ctx.projects) == resultLen &&
+		!slices.ContainsFunc(orderBys, func(order *plan.OrderBySpec) bool {
+			col := order.Expr.GetCol()
+			return col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= resultLen
+		}) {
+		orderBys = nil
 	}
 
 	resultSourceTag := ctx.projectTag
@@ -5074,8 +5082,15 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	switch selectClause := stmt.Select.(type) {
 	case *tree.SelectClause:
+		if err = validateQueryBlockWindowCount(builder.GetContext(), selectClause, astOrderBy); err != nil {
+			return 0, err
+		}
+		selectClause, astOrderBy, err = expandNamedWindowReferences(builder.GetContext(), selectClause, astOrderBy)
+		if err != nil {
+			return 0, err
+		}
 		if ctx.existenceOnly && selectClause.Where != nil && astLimit == nil && astTimeWindow == nil && astRankOption == nil &&
-			len(astOrderBy) == 0 && selectClause.GroupBy == nil && selectClause.Having == nil && effectiveSelectLockInfo == nil {
+			len(astOrderBy) == 0 && selectClause.GroupBy == nil && selectClause.Having == nil && len(selectClause.Windows) == 0 && effectiveSelectLockInfo == nil {
 			ctx.witnessJoin = true
 			for _, item := range selectClause.Exprs {
 				if !zeroLimitSourceExprSafe(item.Expr, false, 0) {
@@ -5176,8 +5191,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 								Cube:             false,
 								Rollup:           false,
 							},
-							Having: selectClause.Having,
-							Option: selectClause.Option,
+							Having:               selectClause.Having,
+							Windows:              selectClause.Windows,
+							SkipWindowCountCheck: true,
+							Option:               selectClause.Option,
 						}
 					}
 				}
@@ -6586,9 +6603,11 @@ func rewriteRollupWindowSelect(
 	selectStmts := make([]*tree.SelectClause, groupingCount)
 	for i, list := range selectClause.GroupBy.GroupByExprsList {
 		selectStmts[i] = &tree.SelectClause{
-			Exprs: append(tree.SelectExprs(nil), rewriteState.innerExprs...),
-			From:  selectClause.From,
-			Where: selectClause.Where,
+			Exprs:                append(tree.SelectExprs(nil), rewriteState.innerExprs...),
+			From:                 selectClause.From,
+			Where:                selectClause.Where,
+			Windows:              selectClause.Windows,
+			SkipWindowCountCheck: true,
 			GroupBy: &tree.GroupByClause{
 				GroupByExprsList: selectClause.GroupBy.GroupByExprsList,
 				GroupingSet:      list,
@@ -6612,8 +6631,9 @@ func rewriteRollupWindowSelect(
 	derived := &tree.Select{Select: leftClause}
 	return &tree.Select{
 		Select: &tree.SelectClause{
-			Distinct: selectClause.Distinct,
-			Exprs:    outerExprs,
+			Distinct:             selectClause.Distinct,
+			Exprs:                outerExprs,
+			SkipWindowCountCheck: true,
 			From: &tree.From{
 				Tables: tree.TableExprs{
 					&tree.AliasedTableExpr{
@@ -6779,6 +6799,9 @@ func rollupWindowOutputAlias(selectExpr tree.SelectExpr) *tree.CStr {
 		return tree.NewCStr(colName, 1)
 	}
 	expr := selectExpr.Expr
+	if selectExpr.DisplayExpr != nil {
+		expr = selectExpr.DisplayExpr
+	}
 	for {
 		parenExpr, ok := expr.(*tree.ParenExpr)
 		if !ok {
@@ -7406,6 +7429,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		} else if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
 			return
 		}
+	}
+	if err = validateNamedWindowDefinitions(builder, ctx, clause.Windows); err != nil {
+		return
 	}
 
 	// distinct
@@ -10312,10 +10338,14 @@ func appendSelectList(
 						break
 					}
 				}
-				if heading, ok := nameConstHeading(expr); ok {
+				headingExpr := expr
+				if selectExpr.DisplayExpr != nil {
+					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
+				}
+				if heading, ok := nameConstHeading(headingExpr); ok {
 					ctx.headings = append(ctx.headings, heading)
 				} else {
-					ctx.headings = append(ctx.headings, tree.String(expr, dialect.MYSQL))
+					ctx.headings = append(ctx.headings, tree.String(headingExpr, dialect.MYSQL))
 				}
 			}
 
@@ -10825,6 +10855,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
 	// flag and expect the released left-then-right non-common expansion order.
 	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	builder.legacyIntegerCast = !viewData.IntegerCastDiagnostics
 	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
 	// filters and joins whose results cannot be recovered by a projection cast.
 	builder.legacyEpoch = !viewData.FreshEpochSemantics

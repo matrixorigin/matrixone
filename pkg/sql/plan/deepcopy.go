@@ -964,6 +964,9 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 			Table:           df.TruncateTable.Table,
 			ClusterTable:    DeepCopyClusterTable(df.TruncateTable.GetClusterTable()),
 			IndexTableNames: slices.Clone(df.TruncateTable.IndexTableNames),
+			TableId:         df.TruncateTable.TableId,
+			ForeignTbl:      slices.Clone(df.TruncateTable.ForeignTbl),
+			IsDelete:        df.TruncateTable.IsDelete,
 		}
 		newDf.Definition = &plan.DataDefinition_TruncateTable{
 			TruncateTable: truncateTable,
@@ -1159,10 +1162,11 @@ func DeepCopyExpr(expr *Expr) *Expr {
 		}
 		newExpr.Expr = &plan.Expr_F{
 			F: &plan.Function{
-				Func:          DeepCopyObjectRef(item.F.Func),
-				Args:          newArgs,
-				AggConfig:     bytes.Clone(item.F.AggConfig),
-				AggConfigType: item.F.AggConfigType,
+				Func:               DeepCopyObjectRef(item.F.Func),
+				Args:               newArgs,
+				AggConfig:          bytes.Clone(item.F.AggConfig),
+				AggConfigType:      item.F.AggConfigType,
+				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
 			},
 		}
 

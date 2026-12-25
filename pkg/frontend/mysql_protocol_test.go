@@ -6291,6 +6291,65 @@ func TestGroupConcatReturningWarningCount(t *testing.T) {
 	}
 }
 
+func TestReturningAndValuesWarningPackets(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	wire := &prepareResponseCaptureConn{}
+	ioSession, err := NewIOSession(wire, getPu(""), "")
+	require.NoError(t, err)
+	defer ioSession.Close()
+	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+	proto.SetSession(ses)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	spool := &returningSpool{}
+	defer func() { require.NoError(t, spool.Close()) }()
+	require.NoError(t, spool.BeginAttempt(proc.Ctx, 0, proc))
+	require.NoError(t, spool.SealAttempt(0))
+	col := &MysqlColumn{}
+	col.SetName("v")
+	col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	ses.errInfo = &errInfo{total: 1}
+	for _, cmd := range []CommandType{COM_QUERY, COM_STMT_EXECUTE} {
+		ses.SetCmd(cmd)
+		for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
+			proto.capability = cap
+			for _, kind := range []string{"values", "returning", "fallback"} {
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				exec := &ExecCtx{reqCtx: proc.Ctx, ses: ses, proc: proc, stmt: &tree.ValuesStatement{}}
+				resp := NewMysqlResp(proto)
+				wire.writes = nil
+				if kind == "values" {
+					require.NoError(t, resp.respStreamResultRow(ses, exec))
+				} else {
+					if kind == "fallback" {
+						resp.mysqlRrWr = struct{ MysqlRrWr }{proto}
+					}
+					exec.stmt = &tree.Insert{}
+					exec.returning = &returningState{spool: spool, columns: []any{col}, affectedRows: 3}
+					require.NoError(t, resp.respDeferredResultRow(ses, exec))
+				}
+				packets := splitProtocolPackets(t, wire.writes)
+				require.NotEmpty(t, packets)
+				last := packets[len(packets)-1]
+				require.Equal(t, byte(0xfe), last[0])
+				offset := 1
+				if cap&CLIENT_DEPRECATE_EOF != 0 {
+					offset = 5
+					if kind == "returning" {
+						require.EqualValues(t, 3, last[1])
+					}
+				} else if kind != "values" {
+					require.Len(t, packets, 4)
+					require.Zero(t, binary.LittleEndian.Uint16(packets[2][1:]))
+				}
+				require.EqualValues(t, 1, binary.LittleEndian.Uint16(last[offset:]))
+				require.NotZero(t, binary.LittleEndian.Uint16(last[3:])&SERVER_MORE_RESULTS_EXISTS)
+			}
+		}
+	}
+}
+
 func TestWireColumnLabel(t *testing.T) {
 	proto := &MysqlProtocolImpl{io: NewIOPackage(true)}
 	alias := strings.Repeat("猫", 256)

@@ -17,6 +17,7 @@ package lockservice
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,6 +120,17 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					unlock(owner, []byte(id))
 					return err
 				}
+				// Each probe can enqueue recovery before returning. Drain it before
+				// the next probe tries to lock the same representative or we check the grant.
+				waitForRecovery := func() {
+					t.Helper()
+					gate := &owner.recovery
+					require.Eventually(t, func() bool {
+						gate.mu.Lock()
+						defer gate.mu.Unlock()
+						return gate.queue != nil && gate.workers == 0 && len(gate.pending) == 0
+					}, 3*time.Second, time.Millisecond)
+				}
 				if tc.live {
 					require.True(t, a.KeepLockTableBind(source.serviceID))
 					lt := owner.tableGroups.get(0, table).(*localLockTable)
@@ -130,8 +142,12 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					require.True(t, h.remoteOrphanFence(pb.WaitTxn{
 						TxnID: leader, CreatedOn: source.serviceID,
 					}, nil, 0).IsEmpty(), "service timeout cannot use the representative as the proxy cohort")
+					waitForRecovery()
 					require.NoError(t, owner.unlockRemoteOrphan(ctx, leader, timestamp.Timestamp{PhysicalTime: 1}))
+					waitForRecovery()
 					owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
+					waitForRecovery()
+					require.True(t, h.hasActiveTxn(leader))
 					require.True(t, moerr.IsMoErrCode(contender("live-still-shared", 0, table), moerr.ErrLockConflict),
 						"expiring the owner's bind must not release an active proxy cohort")
 					return
@@ -154,12 +170,7 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					h.mu.Unlock()
 					require.Equal(t, !expired, h.hasRemoteLockBind(source.serviceID, lt.bind, owner.cfg.RemoteLockTimeout.Duration))
 					owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
-					gate := &owner.recovery
-					require.Eventually(t, func() bool {
-						gate.mu.Lock()
-						defer gate.mu.Unlock()
-						return gate.queue != nil && gate.workers == 0 && len(gate.pending) == 0
-					}, 3*time.Second, time.Millisecond)
+					waitForRecovery()
 				}
 				if tc.otherTable != 0 {
 					require.True(t, moerr.IsMoErrCode(contender("other-before", tc.otherGroup, tc.otherTable), moerr.ErrLockConflict))
@@ -186,6 +197,7 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					h.mu.Unlock()
 					expired := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, make(map[string]timestamp.Timestamp), timeout)
 					require.NotContains(t, expired, leader, "service timeout authorized a protected representative")
+					waitForRecovery()
 				}
 				finish()
 				recoverTable(0, table, tc.expired)
@@ -235,6 +247,7 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 					fences := make(map[string]timestamp.Timestamp)
 					ids := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fences, timeout)
 					require.Contains(t, ids, id)
+					require.False(t, fences[string(id)].IsEmpty())
 					err := owner.unlockRemoteOrphan(ctx, id, fences[string(id)])
 					if err != nil {
 						require.ErrorIs(t, err, ErrLockTimeout)
@@ -244,6 +257,12 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 						defer g.mu.Unlock()
 						return g.workers == 0
 					}, 3*time.Second, time.Millisecond)
+				}
+				var proof *timeoutProofClient
+				if failure == "rpc" {
+					proof = &timeoutProofClient{Client: owner.remote.client}
+					owner.remote.client = proof
+					defer func() { owner.remote.client = proof.Client }()
 				}
 				func() {
 					switch failure {
@@ -258,10 +277,6 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 							g.pending[recoveryKey{generation: uint64(i)}] = struct{}{}
 						}
 						defer clear(g.pending)
-					case "rpc":
-						client := owner.remote.client
-						owner.remote.client = &timeoutProofClient{Client: client}
-						defer func() { owner.remote.client = client }()
 					}
 					sweep()
 				}()
@@ -275,7 +290,15 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 				retired := a.retiredEpoch[source.serviceID]
 				a.inactiveMu.RUnlock()
 				require.Zero(t, retired.epoch)
-				sweep()
+				// An idle worker only proves the attempt ended. As in the periodic
+				// timeout loop, rediscover the holder and obtain a new fence on
+				// every sweep until the holder is actually released.
+				for h.hasActiveTxn(id) && ctx.Err() == nil {
+					sweep()
+				}
+				if proof != nil {
+					require.Greater(t, proof.attempts.Load(), int32(2), "release requires a real proof after both timeouts")
+				}
 				require.False(t, h.hasActiveTxn(id))
 				_, err = owner.Lock(ctx, table, rows, []byte("writer"), ex)
 				require.NoError(t, err)
@@ -289,10 +312,14 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 	}
 }
 
-type timeoutProofClient struct{ Client }
+type timeoutProofClient struct {
+	Client
+	attempts atomic.Int32
+}
 
 func (c *timeoutProofClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
-	if req.Method == pb.Method_CheckOrphan {
+	// Keep the fault across the first retry, including after tombstone expiry.
+	if req.Method == pb.Method_CheckOrphan && c.attempts.Add(1) <= 2 {
 		return nil, context.DeadlineExceeded
 	}
 	return c.Client.Send(ctx, req)

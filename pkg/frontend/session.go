@@ -53,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
@@ -177,6 +178,9 @@ type Session struct {
 	// resolution changes. Prepared statements use it to invalidate plans that
 	// were built against an older temporary-table mapping.
 	tempTableVersion uint64
+	// ALTER RENAME publishes aliases immediately to the owning transaction.
+	// Rollback undoes those publications in reverse order.
+	tempTableRenames map[string][]tempTableRename
 	// ddlVersion changes after every successful session DDL. It covers
 	// transaction-local catalog writes that are not visible in CatalogCache.
 	ddlVersion      atomic.Uint64
@@ -331,9 +335,8 @@ type Session struct {
 	createVersion string
 
 	// Both CHANGE USER and Proxy authenticate a replacement session before
-	// publishing it. Only a cached checkout needs a committed account read.
+	// publishing it.
 	deferAuthRestrictedApply bool
-	proxyReauth              bool
 	authStatusRecorded       bool
 	authRestricted           bool
 	authRestrictedEpoch      uint64
@@ -352,9 +355,9 @@ func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) 
 	return ses.initializeLoginVariables(ctx, sv, snapshot)
 }
 
-// A cached CN may not have observed SET GLOBAL committed on another CN.
-// Order the independent catalog read after committed writes before sending OK.
-func (ses *Session) refreshProxyLogin(ctx context.Context) error {
+// The authentication transaction may predate a peer's completed SET GLOBAL.
+// Read the defaults once at an ordered snapshot before publishing the session.
+func (ses *Session) loadCommittedLoginDefaults(ctx context.Context) error {
 	ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
 	ts, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
 	if err != nil {
@@ -387,7 +390,8 @@ func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *
 	}
 	ses.mu.Lock()
 	ses.gSysVars, ses.sesSysVars = sv, snapshot
-	ses.isolationExplicit.Store(false)
+	level := snapshot.Get("transaction_isolation")
+	ses.isolationExplicit.Store(level == "READ-COMMITTED" || level == "REPEATABLE-READ")
 	handler := ses.txnHandler
 	ses.mu.Unlock()
 	if handler != nil {
@@ -510,18 +514,21 @@ func (ses *Session) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
 func (ses *Session) AddTempTable(dbName, alias, realName string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	key := tempTableEntry{db: dbName, name: alias}
+	ses.addTempTableLocked(tempTableEntry{db: dbName, name: alias}, realName)
+}
+
+func (ses *Session) addTempTableLocked(key tempTableEntry, realName string) {
 	if oldRealName, ok := ses.tempTables[key]; ok {
 		if oldRealName == realName {
 			return
 		}
-		reverseKey := tempTableEntry{db: dbName, name: oldRealName}
+		reverseKey := tempTableEntry{db: key.db, name: oldRealName}
 		if ses.tempTablesRev[reverseKey] == key {
 			delete(ses.tempTablesRev, reverseKey)
 		}
 	}
 	ses.tempTables[key] = realName
-	ses.tempTablesRev[tempTableEntry{db: dbName, name: realName}] = key
+	ses.tempTablesRev[tempTableEntry{db: key.db, name: realName}] = key
 	ses.tempTableVersion++
 }
 
@@ -547,6 +554,62 @@ func (ses *Session) getDDLVersion() uint64 {
 
 func (ses *Session) advanceDDLVersion() {
 	ses.ddlVersion.Add(1)
+}
+
+type tempTableRename struct {
+	oldKey, newKey   tempTableEntry
+	oldReal, newReal string
+}
+
+// RenameTempTable updates both registry directions and records the inverse
+// operation until the catalog transaction finishes. Several renames in one
+// transaction must be undone in reverse order.
+func (ses *Session) RenameTempTable(ctx context.Context, op TxnOperator, db, oldAlias, newAlias, newReal string) error {
+	txnID := string(op.Txn().ID)
+	oldKey := tempTableEntry{db: db, name: oldAlias}
+	newKey := tempTableEntry{db: db, name: newAlias}
+	ses.mu.Lock()
+	oldReal, exists := ses.tempTables[oldKey]
+	if !exists {
+		ses.mu.Unlock()
+		return moerr.NewNoSuchTable(ctx, db, oldAlias)
+	}
+	if _, exists := ses.tempTables[newKey]; exists {
+		ses.mu.Unlock()
+		return moerr.NewTableAlreadyExists(ctx, newAlias)
+	}
+	if ses.tempTableRenames == nil {
+		ses.tempTableRenames = make(map[string][]tempTableRename)
+	}
+	_, registered := ses.tempTableRenames[txnID]
+	ses.tempTableRenames[txnID] = append(ses.tempTableRenames[txnID], tempTableRename{
+		oldKey: oldKey, newKey: newKey, oldReal: oldReal, newReal: newReal,
+	})
+	ses.removeTempTableLocked(oldKey, oldReal)
+	ses.addTempTableLocked(newKey, newReal)
+	ses.mu.Unlock()
+	if !registered {
+		op.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(func(_ context.Context, _ client.TxnOperator, event client.TxnEvent, _ any) error {
+			ses.finishTempTableRenames(txnID, event.Aborted())
+			return nil
+		}))
+	}
+	return nil
+}
+
+func (ses *Session) finishTempTableRenames(txnID string, aborted bool) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	renames := ses.tempTableRenames[txnID]
+	delete(ses.tempTableRenames, txnID)
+	if !aborted || ses.tempTables == nil {
+		return
+	}
+	for i := len(renames) - 1; i >= 0; i-- {
+		rename := renames[i]
+		ses.removeTempTableLocked(rename.newKey, rename.newReal)
+		ses.addTempTableLocked(rename.oldKey, rename.oldReal)
+	}
 }
 
 // RemoveTempTable removes the temporary table alias
@@ -844,14 +907,15 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	records       []process.WarningDiagnostic
-	maxCnt        int
-	budget        *process.WarningDiagnosticBudget
-	charge        uint64
-	total         uint64 // Warnings and notes reported in OK/EOF packets.
-	errorTotal    uint64 // Errors also contribute to @@warning_count.
-	previousTotal uint64
-	sealed        bool
+	records            []process.WarningDiagnostic
+	maxCnt             int
+	budget             *process.WarningDiagnosticBudget
+	charge             uint64
+	total              uint64 // Warnings and notes reported in OK/EOF packets.
+	errorTotal         uint64 // Errors also contribute to @@warning_count.
+	previousTotal      uint64
+	previousErrorTotal uint64
+	sealed             bool
 }
 
 func (e *errInfo) reset() {
@@ -865,9 +929,10 @@ func (e *errInfo) reset() {
 		e.records = e.records[:0]
 	}
 	e.charge = 0
-	// The next statement can read @@warning_count after its own
+	// The next statement can read the previous counts after its own
 	// diagnostics area has been cleared.
-	e.previousTotal = e.total + min(e.errorTotal, ^uint64(0)-e.total)
+	e.previousTotal = e.conditionCount()
+	e.previousErrorTotal = e.errorTotal
 	e.total = 0
 	e.errorTotal = 0
 	e.sealed = false
@@ -884,6 +949,10 @@ func (e *errInfo) snapshot() errInfo {
 
 func (e errInfo) length() int {
 	return len(e.records)
+}
+
+func (e *errInfo) conditionCount() uint64 {
+	return e.total + min(e.errorTotal, ^uint64(0)-e.total)
 }
 
 func (e *errInfo) warningCount() uint16 {
@@ -1092,6 +1161,7 @@ func (ses *Session) Close() {
 	ses.feSessionImpl.Clear()
 	ses.tempTables = nil
 	ses.tempTablesRev = nil
+	ses.tempTableRenames = nil
 	ses.respr = nil
 	ses.mrs = nil
 	ses.data = nil
@@ -1578,6 +1648,16 @@ func (ses *Session) statementWarningCount() uint16 {
 		return 0
 	}
 	return ses.errInfo.warningCount()
+}
+
+// diagnosticCounts reports the current totals without copying retained messages.
+func (ses *Session) diagnosticCounts() (warnings, errors uint64) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0, 0
+	}
+	return ses.errInfo.conditionCount(), ses.errInfo.errorTotal
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {
@@ -2197,14 +2277,9 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		return nil, err
 	}
 
-	// TO Check password
-	if ses.proxyReauth {
-		// Read account defaults once, before checking login policy and applying
-		// interactive timeouts. The subsequent SET CONNECTION ID only assigns the ID.
-		err = ses.refreshProxyLogin(tenantCtx)
-	} else {
-		err = ses.InitSystemVariables(tenantCtx, bh)
-	}
+	// Fresh connections and reauthenticated connections must observe the same
+	// account defaults before login policy and interactive timeouts are applied.
+	err = ses.loadCommittedLoginDefaults(tenantCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -2403,7 +2478,10 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		gSysVars[name] = sysVar.Default
 	}
 
-	var legacyReadOnly any
+	// Presence of the canonical value records an account override. Getters
+	// supply the compatibility default when the catalog has no override.
+	delete(gSysVars, "transaction_isolation")
+	var legacyReadOnly, legacyIsolation any
 	var hasReadOnly bool
 	for _, execResult := range execResults {
 		for i := uint64(0); i < execResult.GetRowCount(); i++ {
@@ -2422,6 +2500,8 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 					return
 				}
 				switch varName {
+				case "tx_isolation":
+					legacyIsolation = val
 				case "tx_read_only":
 					legacyReadOnly = val
 				case "transaction_read_only":
@@ -2432,6 +2512,9 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		}
 	}
 
+	if _, exists := gSysVars["transaction_isolation"]; !exists && legacyIsolation != nil {
+		gSysVars["transaction_isolation"] = legacyIsolation
+	}
 	if !hasReadOnly && legacyReadOnly != nil {
 		gSysVars["transaction_read_only"] = legacyReadOnly
 	}
@@ -2460,7 +2543,10 @@ func (ses *Session) sessionSysVarDefault(ctx context.Context, name string) (any,
 	if err != nil {
 		return nil, err
 	}
-	return vars[name], nil
+	if value, ok := vars[name]; ok {
+		return value, nil
+	}
+	return gSysVarsDefs[name].Default, nil
 }
 
 func (ses *Session) refreshGlobalSysVars(ctx context.Context, bh BackgroundExec) (err error) {
@@ -2971,6 +3057,17 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		if err := ses.SetSessionSysVar(migrationCtx, "transaction_read_only", snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY); err != nil {
 			return err
 		}
+	}
+	isolationLevel := snapshot.SessionIsolation
+	explicitIsolation := isolationLevel != ""
+	if !explicitIsolation {
+		isolationLevel = snapshot.ImplicitSessionIsolation
+	}
+	if isolationLevel != "" {
+		if err := ses.SetSessionSysVar(migrationCtx, "transaction_isolation", isolationLevel); err != nil {
+			return err
+		}
+		ses.isolationExplicit.Store(explicitIsolation)
 	}
 	if snapshot.UserVars != nil {
 		ses.mu.Lock()

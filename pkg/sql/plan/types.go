@@ -276,12 +276,15 @@ type ViewData struct {
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
-	FreshEpochSemantics     bool    `json:"fresh_epoch_semantics,omitempty"`
+	// Absent on released views. Only newly authored views opt in.
+	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
+	FreshEpochSemantics    bool `json:"fresh_epoch_semantics,omitempty"`
 }
 
 // These switches belong to a single view body. A nested view supplies its own.
 type viewBindingMode struct {
 	legacyRightJoinUsingStar bool
+	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
 
@@ -318,7 +321,10 @@ type QueryBuilder struct {
 	hasUntrackedSessionDependency bool
 
 	ctxByNode                        []*BindContext
+	windowValidationScans            []*plan.Node
 	correlatedDerivedSetBoundary     map[int32]struct{}
+	distinctPageUnions               []int32
+	setProbeGroups                   map[int32]plan.Node_JoinType
 	flattenedCorrelatedSets          map[int32]flattenedCorrelatedSet
 	nameByColRef                     map[[2]int32]string
 	protectedScans                   map[int32]int

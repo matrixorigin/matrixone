@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 
 	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2775,4 +2776,874 @@ func TestSequenceLiteralLimits(t *testing.T) {
 	opts.start.Minus = true
 	_, err = makeSequenceBatch(proc, typ, opts, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+}
+
+func TestAlterTemporaryTableRejectsStaleAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alias string
+		code  uint16
+	}{
+		{"missing", "", moerr.ErrNoSuchTable},
+		{"recreated", "physical_t", moerr.ErrTxnNeedRetryWithDefChanged},
+	} {
+		for _, copyTable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/copy=%v", tc.name, copyTable), func(t *testing.T) {
+				eng := newStubEngine()
+				db := newStubDatabase("test")
+				db.rels["t"] = newStubRelation("t")
+				db.rels["physical_t"] = &stubRelation{name: "physical_t", tableID: 2}
+				eng.dbs["test"] = db
+				proc := testutil.NewProcess(t)
+				proc.Ctx = defines.AttachAccountId(proc.Ctx, 0)
+				c := NewCompile("test", "test", "alter table t add column v int", "", "", eng, proc, nil, false, nil, time.Now())
+				defer c.Release()
+				session := &trackingTempTableSession{tables: make(map[string]string)}
+				if tc.alias != "" {
+					session.AddTempTable("test", "t", tc.alias)
+				}
+				c.proc.Session = session
+				s := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+					Definition: &plan2.DataDefinition_AlterTable{AlterTable: &plan2.AlterTable{
+						Database: "test", TableDef: &plan2.TableDef{Name: "t", TblId: 1, IsTemporary: true},
+					}},
+				}}}}
+				var err error
+				if copyTable {
+					err = s.AlterTableCopy(c)
+				} else {
+					err = s.AlterTableInplace(c)
+				}
+				require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+				require.Equal(t, "t", s.Plan.GetDdl().GetAlterTable().TableDef.Name)
+				require.Contains(t, db.rels, "t")
+				require.Contains(t, db.rels, "physical_t")
+				name, exists := session.GetTempTable("test", "t")
+				require.Equal(t, tc.alias != "", exists)
+				require.Equal(t, tc.alias, name)
+			})
+		}
+	}
+}
+
+func TestAlterTemporaryTableRenameExecution(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	c := NewCompile("test", "test", "alter table t rename to dest", "", "", nil, proc, nil, false, nil, time.Now())
+	defer c.Release()
+	_, err := resolveAlterTemporaryTable(c, "test", &plan2.TableDef{Name: "t"})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+	c.proc.Session = &trackingTempTableSession{tables: map[string]string{"test.t": "physical_t", "test.dest": "physical_dest"}}
+	name, err := alterTemporaryRenameTarget(c, "test", "t", "physical_t", "t")
+	require.NoError(t, err)
+	require.Equal(t, "physical_t", name)
+	_, err = alterTemporaryRenameTarget(c, "test", "t", "physical_t", "dest")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTableAlreadyExists), "%v", err)
+	require.Error(t, renameTemporaryTableAlias(c, "test", "t", "new_dest", "physical_new_dest"))
+
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	published := false
+	cleanup.publishTempRename = func() error {
+		published = true
+		return nil
+	}
+	err = moerr.NewInternalErrorNoCtx("failed statement")
+	cleanup.finish(&err)
+	require.False(t, published)
+	err = nil
+	cleanup.finish(&err)
+	require.NoError(t, err)
+	require.True(t, published)
+}
+
+type recordingInternalSQLExecutor struct {
+	mocker      func(string) (executor.Result, error)
+	execWithCtx func(context.Context, string, executor.Options) (executor.Result, error)
+	contexts    []context.Context
+	sqls        []string
+}
+
+func (e *recordingInternalSQLExecutor) Exec(
+	ctx context.Context,
+	sql string,
+	opts executor.Options,
+) (executor.Result, error) {
+	e.contexts = append(e.contexts, ctx)
+	e.sqls = append(e.sqls, sql)
+	if e.execWithCtx != nil {
+		return e.execWithCtx(ctx, sql, opts)
+	}
+	return e.mocker(sql)
+}
+
+func (e *recordingInternalSQLExecutor) ExecTxn(
+	context.Context,
+	func(executor.TxnExecutor) error,
+	executor.Options,
+) error {
+	return nil
+}
+
+type sessionIDTempTableSession struct {
+	*trackingTempTableSession
+	sessID uuid.UUID
+}
+
+func (s *sessionIDTempTableSession) GetSessId() uuid.UUID {
+	return s.sessID
+}
+
+type truncateStubRelation struct {
+	*stubRelation
+	extra *api.SchemaExtra
+}
+
+func (r *truncateStubRelation) GetExtraInfo() *api.SchemaExtra {
+	return r.extra
+}
+
+type truncateStubDatabase struct {
+	*stubDatabase
+	extraRels  map[string]*truncateStubRelation
+	deleteHook func(string) error
+}
+
+func (db *truncateStubDatabase) Relation(ctx context.Context, name string, op any) (engine.Relation, error) {
+	if rel, ok := db.extraRels[name]; ok {
+		return rel, nil
+	}
+	return db.stubDatabase.Relation(ctx, name, op)
+}
+
+func (db *truncateStubDatabase) Delete(ctx context.Context, name string) error {
+	if db.deleteHook != nil {
+		if err := db.deleteHook(name); err != nil {
+			return err
+		}
+	}
+	delete(db.extraRels, name)
+	return db.stubDatabase.Delete(ctx, name)
+}
+
+func (db *truncateStubDatabase) IsSubscription(context.Context) bool {
+	return false
+}
+
+type truncateStubEngine struct {
+	*stubEngine
+	extraDBs map[string]*truncateStubDatabase
+}
+
+func (e *truncateStubEngine) Database(ctx context.Context, name string, op client.TxnOperator) (engine.Database, error) {
+	if db, ok := e.extraDBs[name]; ok {
+		return db, nil
+	}
+	return e.stubEngine.Database(ctx, name, op)
+}
+
+func newTempTableDefForTruncateTest(name string, tableID uint64, withIndex bool) *plan2.TableDef {
+	def := &plan2.TableDef{
+		TblId:     tableID,
+		LogicalId: tableID,
+		Name:      name,
+		DbName:    "test",
+		TableType: catalog.SystemTemporaryTable,
+		Cols: []*plan2.ColDef{
+			{
+				ColId:      1,
+				Name:       "a",
+				OriginName: "a",
+				Typ:        plan2.Type{Id: int32(types.T_int32), Width: 32},
+				Default:    &plan2.Default{NullAbility: true},
+			},
+		},
+	}
+	if withIndex {
+		def.Indexes = []*plan2.IndexDef{
+			{
+				IndexName:      "idx_a",
+				Parts:          []string{"a"},
+				TableExist:     true,
+				IndexTableName: "__mo_index_secondary_tmp",
+			},
+		}
+	}
+	return def
+}
+
+func TestTruncateTemporaryTableRejectsStaleRelation(t *testing.T) {
+	tests := []struct {
+		name         string
+		plannedID    uint64
+		relationName string
+		relationID   uint64
+		tempTables   map[string]string
+	}{
+		{
+			name:         "missing alias cannot fall through to permanent table",
+			plannedID:    2,
+			relationName: "t",
+			relationID:   1,
+			tempTables:   map[string]string{},
+		},
+		{
+			name:         "recreated temporary relation retries",
+			plannedID:    1,
+			relationName: "physical_t",
+			relationID:   2,
+			tempTables:   map[string]string{"test.t": "physical_t"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			db := &truncateStubDatabase{
+				stubDatabase: newStubDatabase("test"),
+				extraRels: map[string]*truncateStubRelation{
+					tt.relationName: {
+						stubRelation: &stubRelation{
+							name:     tt.relationName,
+							tableID:  tt.relationID,
+							tableDef: newTempTableDefForTruncateTest(tt.relationName, tt.relationID, false),
+						},
+					},
+				},
+			}
+			eng := &truncateStubEngine{
+				stubEngine: newStubEngine(),
+				extraDBs:   map[string]*truncateStubDatabase{"test": db},
+			}
+
+			proc := testutil.NewProcess(t)
+			proc.Ctx = defines.AttachAccountId(proc.Ctx, 0)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+			proc.Base.TxnOperator = txnOp
+			proc.Session = &trackingTempTableSession{tables: tt.tempTables}
+			internalExecutor := &recordingInternalSQLExecutor{mocker: func(sql string) (executor.Result, error) {
+				return executor.Result{}, fmt.Errorf("unexpected internal SQL for stale plan: %s", sql)
+			}}
+			rt := moruntime.ServiceRuntime(proc.GetService())
+			previousExecutor, hadPreviousExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+			t.Cleanup(func() {
+				if hadPreviousExecutor {
+					rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previousExecutor)
+				} else {
+					rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+				}
+			})
+			c := NewCompile("test", "test", "truncate table t", "", "", eng, proc, nil, false, nil, time.Now())
+			defer c.Release()
+
+			cplan := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				DdlType: plan2.DataDefinition_TRUNCATE_TABLE,
+				Definition: &plan2.DataDefinition_TruncateTable{TruncateTable: &plan2.TruncateTable{
+					Database: "test",
+					Table:    "t",
+					TableId:  tt.plannedID,
+				}},
+			}}}
+			c.pn = cplan
+			s := &Scope{Plan: cplan}
+			err := s.TruncateTable(c)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			require.Contains(t, db.extraRels, tt.relationName)
+		})
+	}
+}
+
+func TestTruncateTemporaryTableRebuildsTemporaryRelation(t *testing.T) {
+	setup := func(t *testing.T, withIndex bool, nilProcCtx bool, mocker func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error)) (
+		*Scope, *Compile, *truncateStubDatabase, *trackingTempTableSession, *recordingInternalSQLExecutor, context.Context, *plan2.TableDef,
+	) {
+		t.Helper()
+		origDef := newTempTableDefForTruncateTest("physical_t", 1, withIndex)
+		db := &truncateStubDatabase{
+			stubDatabase: newStubDatabase("test"),
+			extraRels: map[string]*truncateStubRelation{
+				"physical_t": {
+					stubRelation: &stubRelation{
+						name:     "physical_t",
+						tableID:  1,
+						tableDef: origDef,
+					},
+				},
+			},
+		}
+		eng := &truncateStubEngine{
+			stubEngine: newStubEngine(),
+			extraDBs:   map[string]*truncateStubDatabase{"test": db},
+		}
+
+		proc := testutil.NewProcess(t)
+		topCtx := defines.AttachAccountId(context.Background(), 0)
+		proc.ReplaceTopCtx(topCtx)
+		var originalCtx context.Context
+		if !nilProcCtx {
+			originalCtx = topCtx
+			proc.Ctx = originalCtx
+		} else {
+			proc.Ctx = nil
+		}
+		session := &trackingTempTableSession{tables: map[string]string{"test.t": "physical_t"}}
+		proc.Session = session
+
+		internalExecutor := &recordingInternalSQLExecutor{mocker: func(sql string) (executor.Result, error) {
+			return mocker(sql, db, session)
+		}}
+		rt := moruntime.ServiceRuntime(proc.GetService())
+		previousExecutor, hadPreviousExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+		t.Cleanup(func() {
+			if hadPreviousExecutor {
+				rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previousExecutor)
+			} else {
+				rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+			}
+		})
+
+		cplan := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+			DdlType: plan2.DataDefinition_TRUNCATE_TABLE,
+			Definition: &plan2.DataDefinition_TruncateTable{TruncateTable: &plan2.TruncateTable{
+				Database: "test",
+				Table:    "t",
+				TableId:  1,
+			}},
+		}}}
+		c := NewCompile("test", "test", "truncate table t", "", "", eng, proc, nil, false, nil, time.Now())
+		c.pn = cplan
+		t.Cleanup(c.Release)
+		return &Scope{Plan: cplan}, c, db, session, internalExecutor, originalCtx, origDef
+	}
+
+	t.Run("rebuilds_temporary_table_and_preserves_cached_def", func(t *testing.T) {
+		s, c, db, session, internalExecutor, originalCtx, origDef := setup(t, false, false, func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error) {
+			switch {
+			case sql == "drop temporary table `test`.`t`":
+				delete(db.extraRels, "physical_t")
+				session.RemoveTempTable("test", "t")
+				return executor.Result{}, nil
+			case strings.HasPrefix(sql, "CREATE TEMPORARY TABLE `t`"):
+				session.AddTempTable("test", "t", "physical_t_replacement")
+				db.extraRels["physical_t_replacement"] = &truncateStubRelation{
+					stubRelation: &stubRelation{
+						name:     "physical_t_replacement",
+						tableID:  2,
+						tableDef: newTempTableDefForTruncateTest("physical_t_replacement", 2, false),
+					},
+				}
+				return executor.Result{}, nil
+			default:
+				return executor.Result{}, fmt.Errorf("unexpected internal SQL: %s", sql)
+			}
+		})
+
+		require.NoError(t, s.TruncateTable(c))
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		require.Len(t, internalExecutor.sqls, 2)
+		require.Equal(t, "drop temporary table `test`.`t`", internalExecutor.sqls[0])
+		require.True(t, strings.HasPrefix(internalExecutor.sqls[1], "CREATE TEMPORARY TABLE `t`"), internalExecutor.sqls[1])
+		for _, ctx := range internalExecutor.contexts {
+			require.Same(t, session, getInternalExecutorSession(ctx))
+		}
+		require.NotContains(t, db.extraRels, "physical_t")
+		require.Contains(t, db.extraRels, "physical_t_replacement")
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok)
+		require.Equal(t, "physical_t_replacement", physical)
+		require.Equal(t, "physical_t", origDef.Name, "catalog TableDef Name must not be mutated")
+		require.False(t, origDef.IsTemporary, "catalog TableDef IsTemporary must not be mutated")
+	})
+
+	t.Run("nil_proc_ctx_uses_top_context_and_preserves_invisible_index", func(t *testing.T) {
+		var procForMem *process.Process
+		s, c, _, session, internalExecutor, originalCtx, _ := setup(t, true, true, func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error) {
+			switch {
+			case strings.Contains(sql, "mo_indexes"):
+				result := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, procForMem.Mp())
+				result.NewBatchWithRowCount(1)
+				require.NoError(t, executor.AppendStringRows(result, 0, []string{"idx_a"}))
+				return result.GetResult(), nil
+			case sql == "drop temporary table `test`.`t`":
+				delete(db.extraRels, "physical_t")
+				session.RemoveTempTable("test", "t")
+				return executor.Result{}, nil
+			case strings.HasPrefix(sql, "CREATE TEMPORARY TABLE `t`"):
+				require.Contains(t, sql, "INVISIBLE")
+				session.AddTempTable("test", "t", "physical_t_replacement")
+				db.extraRels["physical_t_replacement"] = &truncateStubRelation{
+					stubRelation: &stubRelation{
+						name:     "physical_t_replacement",
+						tableID:  2,
+						tableDef: newTempTableDefForTruncateTest("physical_t_replacement", 2, true),
+					},
+				}
+				return executor.Result{}, nil
+			default:
+				return executor.Result{}, fmt.Errorf("unexpected internal SQL: %s", sql)
+			}
+		})
+		procForMem = c.proc
+
+		require.NoError(t, s.TruncateTable(c))
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		require.Len(t, internalExecutor.sqls, 3)
+		for _, ctx := range internalExecutor.contexts {
+			require.Same(t, session, getInternalExecutorSession(ctx))
+		}
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok)
+		require.Equal(t, "physical_t_replacement", physical)
+	})
+
+	t.Run("drop_failure_before_alias_removal_preserves_temp_alias", func(t *testing.T) {
+		dropErr := errors.New("injected pre-drop failure")
+		s, c, _, session, internalExecutor, originalCtx, _ := setup(t, false, false, func(sql string, _ *truncateStubDatabase, _ *trackingTempTableSession) (executor.Result, error) {
+			if sql == "drop temporary table `test`.`t`" {
+				return executor.Result{}, dropErr
+			}
+			return executor.Result{}, fmt.Errorf("unexpected internal SQL: %s", sql)
+		})
+
+		err := s.TruncateTable(c)
+		require.ErrorIs(t, err, dropErr)
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		require.Len(t, internalExecutor.sqls, 1)
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok)
+		require.Equal(t, "physical_t", physical)
+	})
+
+	t.Run("drop_failure_after_alias_removal_restores_temp_alias", func(t *testing.T) {
+		dropCleanupErr := errors.New("injected mid-drop index cleanup failure")
+		s, c, _, session, internalExecutor, originalCtx, _ := setup(t, true, false, func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error) {
+			switch {
+			case strings.Contains(sql, "mo_indexes"):
+				return executor.Result{}, nil
+			case sql == "drop temporary table `test`.`t`":
+				delete(db.extraRels, "physical_t")
+				session.RemoveTempTable("test", "t")
+				return executor.Result{}, dropCleanupErr
+			default:
+				return executor.Result{}, fmt.Errorf("unexpected internal SQL: %s", sql)
+			}
+		})
+
+		err := s.TruncateTable(c)
+		require.ErrorIs(t, err, dropCleanupErr)
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		require.Len(t, internalExecutor.sqls, 2)
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok, "session temp alias must be restored when DROP fails after alias removal")
+		require.Equal(t, "physical_t", physical)
+	})
+
+	t.Run("create_failure_restores_temp_alias", func(t *testing.T) {
+		createErr := errors.New("injected create failure")
+		s, c, _, session, _, originalCtx, _ := setup(t, false, false, func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error) {
+			if sql == "drop temporary table `test`.`t`" {
+				delete(db.extraRels, "physical_t")
+				session.RemoveTempTable("test", "t")
+				return executor.Result{}, nil
+			}
+			return executor.Result{}, createErr
+		})
+
+		err := s.TruncateTable(c)
+		require.ErrorIs(t, err, createErr)
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok, "session temp alias must be restored when internal CREATE fails")
+		require.Equal(t, "physical_t", physical)
+	})
+
+	t.Run("missing_recreated_alias_retries_and_restores_temp_alias", func(t *testing.T) {
+		s, c, _, session, _, originalCtx, _ := setup(t, false, false, func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error) {
+			if sql == "drop temporary table `test`.`t`" {
+				delete(db.extraRels, "physical_t")
+				session.RemoveTempTable("test", "t")
+				return executor.Result{}, nil
+			}
+			// Simulate CREATE returning nil without re-registering the alias.
+			return executor.Result{}, nil
+		})
+
+		err := s.TruncateTable(c)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok)
+		require.Equal(t, "physical_t", physical)
+	})
+
+	t.Run("post_create_relation_lookup_failure_restores_temp_alias", func(t *testing.T) {
+		s, c, _, session, _, originalCtx, _ := setup(t, false, false, func(sql string, db *truncateStubDatabase, session *trackingTempTableSession) (executor.Result, error) {
+			if sql == "drop temporary table `test`.`t`" {
+				delete(db.extraRels, "physical_t")
+				session.RemoveTempTable("test", "t")
+				return executor.Result{}, nil
+			}
+			// Register a replacement alias whose relation cannot be opened.
+			session.AddTempTable("test", "t", "physical_t_missing")
+			return executor.Result{}, nil
+		})
+
+		err := s.TruncateTable(c)
+		require.Error(t, err)
+		require.Equal(t, originalCtx, c.proc.Ctx)
+		physical, ok := session.GetTempTable("test", "t")
+		require.True(t, ok)
+		require.Equal(t, "physical_t", physical)
+	})
+}
+
+func TestTruncateTemporaryTableDropMidwayFailureRestoresAlias(t *testing.T) {
+	tests := []struct {
+		name        string
+		injectedErr error
+		checkErr    func(t *testing.T, err error)
+	}{
+		{
+			name:        "non_retryable_index_delete_failure",
+			injectedErr: errors.New("injected index delete failure"),
+			checkErr: func(t *testing.T, err error) {
+				require.ErrorContains(t, err, "injected index delete failure")
+			},
+		},
+		{
+			name:        "retryable_index_delete_failure_preserves_shadow_isolation",
+			injectedErr: moerr.NewTxnNeedRetryNoCtx(),
+			checkErr: func(t *testing.T, err error) {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			origDef := newTempTableDefForTruncateTest("physical_t", 1, true)
+			idxDef := newTempTableDefForTruncateTest("__mo_index_secondary_tmp", 2, false)
+			idxDef.TableType = catalog.SystemIndexRel
+			permShadowDef := newTempTableDefForTruncateTest("t", 99, false)
+			permShadowDef.TableType = catalog.SystemOrdinaryRel
+
+			session := &trackingTempTableSession{tables: map[string]string{"test.t": "physical_t"}}
+			aliasRemovedBeforeIndexDelete := false
+			db := &truncateStubDatabase{
+				stubDatabase: newStubDatabase("test"),
+				extraRels: map[string]*truncateStubRelation{
+					"physical_t": {
+						stubRelation: &stubRelation{name: "physical_t", tableID: 1, tableDef: origDef},
+					},
+					"__mo_index_secondary_tmp": {
+						stubRelation: &stubRelation{name: "__mo_index_secondary_tmp", tableID: 2, tableDef: idxDef},
+					},
+					"t": {
+						stubRelation: &stubRelation{name: "t", tableID: 99, tableDef: permShadowDef},
+					},
+				},
+			}
+			db.deleteHook = func(name string) error {
+				if name == "__mo_index_secondary_tmp" {
+					_, stillPresent := session.GetTempTable("test", "t")
+					aliasRemovedBeforeIndexDelete = !stillPresent
+					return tt.injectedErr
+				}
+				return nil
+			}
+			eng := &truncateStubEngine{
+				stubEngine: newStubEngine(),
+				extraDBs:   map[string]*truncateStubDatabase{"test": db},
+			}
+
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+			txnOp.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			txnOp.EXPECT().NextSequence().Return(uint64(0)).AnyTimes()
+			txnOp.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+			txnOp.EXPECT().ExitRunSqlWithToken(gomock.Any()).Return().AnyTimes()
+			txnOp.EXPECT().Snapshot().Return(txn.CNTxnSnapshot{}, nil).AnyTimes()
+			txnOp.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+
+			proc := testutil.NewProcess(t)
+			proc.Ctx = defines.AttachAccountId(context.Background(), 0)
+			proc.ReplaceTopCtx(proc.Ctx)
+			proc.Base.TxnOperator = txnOp
+			proc.Session = session
+			proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+				switch name {
+				case "lower_case_table_names":
+					return int64(1), nil
+				case "foreign_key_checks":
+					return int64(1), nil
+				case "collation_server":
+					return "utf8mb4_bin", nil
+				case "sql_mode":
+					return "", nil
+				default:
+					return nil, nil
+				}
+			})
+
+			realExec := &sqlExecutor{
+				addr: "test",
+				mp:   proc.Mp(),
+				buf:  buffer.New(),
+				eng:  eng,
+			}
+			internalExecutor := &recordingInternalSQLExecutor{
+				execWithCtx: func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+					if strings.HasPrefix(sql, "drop temporary table") {
+						txExec := &txnExecutor{
+							s:        realExec,
+							ctx:      ctx,
+							database: "test",
+							opts:     opts.WithResolveVariableFunc(proc.GetResolveVariableFunc()),
+						}
+						return txExec.Exec(sql, opts.StatementOption())
+					}
+					return executor.Result{}, nil
+				},
+			}
+			rt := moruntime.ServiceRuntime(proc.GetService())
+			previousExecutor, hadPreviousExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+			t.Cleanup(func() {
+				if hadPreviousExecutor {
+					rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previousExecutor)
+				} else {
+					rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+				}
+			})
+
+			cplan := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				DdlType: plan2.DataDefinition_TRUNCATE_TABLE,
+				Definition: &plan2.DataDefinition_TruncateTable{TruncateTable: &plan2.TruncateTable{
+					Database: "test",
+					Table:    "t",
+					TableId:  1,
+				}},
+			}}}
+			c := NewCompile("test", "test", "truncate table t", "", "", eng, proc, nil, false, nil, time.Now())
+			c.pn = cplan
+			defer c.Release()
+
+			err := (&Scope{Plan: cplan}).TruncateTable(c)
+			tt.checkErr(t, err)
+			require.True(t, aliasRemovedBeforeIndexDelete,
+				"real dropTableSingle must remove session alias before dependent index deletion")
+			physical, ok := session.GetTempTable("test", "t")
+			require.True(t, ok, "Scope.TruncateTable must restore session alias after mid-DROP failure")
+			require.Equal(t, "physical_t", physical)
+			require.Contains(t, db.extraRels, "t", "permanent shadow table must remain untouched")
+		})
+	}
+}
+
+func TestTruncateTemporaryTablePropagatesProcessSessionID(t *testing.T) {
+	newStubsAndTxn := func(t *testing.T, eng engine.Engine, proc *process.Process) (*sqlExecutor, client.TxnOperator, *string, error) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+
+		stubs := gostub.New()
+		t.Cleanup(stubs.Reset)
+		stubs.Stub(&engine.PlanDefsToExeDefs, func(_ *plan2.TableDef) ([]engine.TableDef, *api.SchemaExtra, error) {
+			return nil, &api.SchemaExtra{}, nil
+		})
+		stubs.Stub(&lockMoDatabase, func(*Compile, string, lock.LockMode) error { return nil })
+		stubs.Stub(&lockMoTable, func(*Compile, string, string, lock.LockMode) error { return nil })
+		stubs.Stub(&checkIndexInitializable, func(string, string) bool { return false })
+
+		stopErr := errors.New("stop after temp table creation")
+		var createdPhysicalName string
+		stubs.Stub(&maybeCreateAutoIncrement, func(
+			_ context.Context, _ string, _ engine.Database, tableDef *plan2.TableDef, _ client.TxnOperator, _ func() string,
+		) error {
+			createdPhysicalName = tableDef.Name
+			return stopErr
+		})
+
+		txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+		txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+		txnOp.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+		txnOp.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+		txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+		txnOp.EXPECT().NextSequence().Return(uint64(0)).AnyTimes()
+		txnOp.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+		txnOp.EXPECT().ExitRunSqlWithToken(gomock.Any()).Return().AnyTimes()
+		txnOp.EXPECT().Snapshot().Return(txn.CNTxnSnapshot{}, nil).AnyTimes()
+		txnOp.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+
+		s := &sqlExecutor{
+			addr: "test",
+			mp:   proc.Mp(),
+			buf:  buffer.New(),
+			eng:  eng,
+		}
+		return s, txnOp, &createdPhysicalName, stopErr
+	}
+
+	resolveVar := func(name string, _, _ bool) (any, error) {
+		switch name {
+		case "lower_case_table_names":
+			return int64(1), nil
+		case "foreign_key_checks":
+			return int64(1), nil
+		case "collation_server":
+			return "utf8mb4_bin", nil
+		case "sql_mode":
+			return "", nil
+		default:
+			return nil, nil
+		}
+	}
+
+	t.Run("split_back_session_uses_process_session_id", func(t *testing.T) {
+		clientOwnerID := uuid.MustParse("12345678-9abc-def0-1234-56789abcdef0")
+		transientBackID := uuid.MustParse("fedcba98-7654-3210-fedc-ba9876543210")
+		origPhysical := defines.GenTempTableName(clientOwnerID, "test", "t")
+
+		db := &truncateStubDatabase{
+			stubDatabase: newStubDatabase("test"),
+			extraRels: map[string]*truncateStubRelation{
+				origPhysical: {
+					stubRelation: &stubRelation{
+						name:     origPhysical,
+						tableID:  1,
+						tableDef: newTempTableDefForTruncateTest(origPhysical, 1, false),
+					},
+				},
+			},
+		}
+		eng := &truncateStubEngine{
+			stubEngine: newStubEngine(),
+			extraDBs:   map[string]*truncateStubDatabase{"test": db},
+		}
+
+		proc := testutil.NewProcess(t)
+		s, txnOp, createdPhysicalName, stopErr := newStubsAndTxn(t, eng, proc)
+
+		// Mirror bindBackExecSession: proc.Session is a backSession whose own
+		// GetSessId() is a transient UUID while proc.Base.SessionInfo.SessionId
+		// carries the upstream client's authoritative owner UUID.
+		session := &sessionIDTempTableSession{
+			trackingTempTableSession: &trackingTempTableSession{
+				tables: map[string]string{"test.t": origPhysical},
+			},
+			sessID: transientBackID,
+		}
+		proc.Ctx = defines.AttachAccountId(context.Background(), 0)
+		proc.ReplaceTopCtx(proc.Ctx)
+		proc.Base.TxnOperator = txnOp
+		proc.Session = session
+		proc.Base.SessionInfo.SessionId = clientOwnerID
+		proc.SetResolveVariableFunc(resolveVar)
+
+		internalExecutor := &recordingInternalSQLExecutor{
+			execWithCtx: func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+				if sql == "drop temporary table `test`.`t`" {
+					delete(db.extraRels, origPhysical)
+					session.RemoveTempTable("test", "t")
+					return executor.Result{}, nil
+				}
+				if strings.HasPrefix(sql, "CREATE TEMPORARY TABLE `t`") {
+					txExec := &txnExecutor{
+						s:        s,
+						ctx:      ctx,
+						database: "test",
+						opts:     opts.WithResolveVariableFunc(resolveVar),
+					}
+					return txExec.Exec(sql, opts.StatementOption())
+				}
+				return executor.Result{}, nil
+			},
+		}
+		rt := moruntime.ServiceRuntime(proc.GetService())
+		previousExecutor, hadPreviousExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+		t.Cleanup(func() {
+			if hadPreviousExecutor {
+				rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previousExecutor)
+			} else {
+				rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+			}
+		})
+
+		cplan := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+			DdlType: plan2.DataDefinition_TRUNCATE_TABLE,
+			Definition: &plan2.DataDefinition_TruncateTable{TruncateTable: &plan2.TruncateTable{
+				Database: "test",
+				Table:    "t",
+				TableId:  1,
+			}},
+		}}}
+		c := NewCompile("test", "test", "truncate table t", "", "", eng, proc, nil, false, nil, time.Now())
+		c.pn = cplan
+		defer c.Release()
+
+		err := (&Scope{Plan: cplan}).TruncateTable(c)
+		require.ErrorIs(t, err, stopErr)
+		require.Equal(t, origPhysical, *createdPhysicalName,
+			"internal CREATE must use parent process SessionInfo.SessionId, not backSession.GetSessId()")
+		require.Contains(t, db.rels, origPhysical)
+		// Because CREATE stopped with stopErr, original alias must also be restored.
+		restored, ok := session.GetTempTable("test", "t")
+		require.True(t, ok)
+		require.Equal(t, origPhysical, restored)
+	})
+
+	t.Run("session_only_internal_sql_does_not_inherit_session_uuid", func(t *testing.T) {
+		transientBackID := uuid.MustParse("fedcba98-7654-3210-fedc-ba9876543210")
+		eng := newStubEngine()
+		db := newStubDatabase("test")
+		eng.dbs["test"] = db
+
+		proc := testutil.NewProcess(t)
+		s, txnOp, createdPhysicalName, stopErr := newStubsAndTxn(t, eng, proc)
+
+		rt := moruntime.ServiceRuntime(proc.GetService())
+		internalExecutor := &recordingInternalSQLExecutor{mocker: func(string) (executor.Result, error) {
+			return executor.Result{}, nil
+		}}
+		previousExecutor, hadPreviousExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+		t.Cleanup(func() {
+			if hadPreviousExecutor {
+				rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previousExecutor)
+			} else {
+				rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, internalExecutor)
+			}
+		})
+
+		session := &sessionIDTempTableSession{
+			trackingTempTableSession: &trackingTempTableSession{tables: make(map[string]string)},
+			sessID:                   transientBackID,
+		}
+		ctx := attachInternalExecutorSession(defines.AttachAccountId(context.Background(), 0), session)
+		exec := &txnExecutor{
+			s:        s,
+			ctx:      ctx,
+			database: "test",
+			opts: executor.Options{}.
+				WithDisableIncrStatement().
+				WithTxn(txnOp).
+				WithResolveVariableFunc(resolveVar),
+		}
+
+		res, err := exec.Exec("CREATE TEMPORARY TABLE t (a INT)", executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish())
+		res.Close()
+		require.ErrorIs(t, err, stopErr)
+		require.Equal(t, defines.GenTempTableName(uuid.Nil, "test", "t"), *createdPhysicalName,
+			"unrelated internal SQL attaching only session must keep uuid.Nil lock/session owner")
+	})
 }

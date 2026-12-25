@@ -1203,6 +1203,40 @@ func (node *FuncExpr) Accept(v Visitor) (Expr, bool) {
 		}
 		node.Exprs[i] = tmpNode
 	}
+	if node.WindowSpec != nil {
+		for i, expr := range node.WindowSpec.PartitionBy {
+			if expr == nil {
+				continue
+			}
+			tmpNode, ok := expr.Accept(v)
+			if !ok {
+				return node, false
+			}
+			node.WindowSpec.PartitionBy[i] = tmpNode
+		}
+		for _, order := range node.WindowSpec.OrderBy {
+			if order == nil || order.Expr == nil {
+				continue
+			}
+			tmpNode, ok := order.Expr.Accept(v)
+			if !ok {
+				return node, false
+			}
+			order.Expr = tmpNode
+		}
+		if node.WindowSpec.Frame != nil {
+			for _, bound := range []*FrameBound{node.WindowSpec.Frame.Start, node.WindowSpec.Frame.End} {
+				if bound == nil || bound.Expr == nil {
+					continue
+				}
+				tmpNode, ok := bound.Expr.Accept(v)
+				if !ok {
+					return node, false
+				}
+				bound.Expr = tmpNode
+			}
+		}
+	}
 	return v.Exit(node)
 }
 
@@ -1231,16 +1265,38 @@ func trimExprsFormat(ctx *FmtCtx, exprs Exprs) {
 }
 
 type WindowSpec struct {
-	PartitionBy Exprs
-	OrderBy     OrderBy
-	HasFrame    bool
-	Frame       *FrameClause
+	// RefName identifies a named window used as this specification's base.
+	// ReferencedOnly distinguishes OVER name from the parenthesized OVER (name)
+	// form, which matters for MySQL's inheritance rules.
+	RefName        *CStr
+	ReferencedOnly bool
+	PartitionBy    Exprs
+	OrderBy        OrderBy
+	HasFrame       bool
+	Frame          *FrameClause
 }
 
 func (node *WindowSpec) Format(ctx *FmtCtx) {
-	ctx.WriteString("over (")
+	ctx.WriteString("over ")
+	if node.ReferencedOnly && node.RefName != nil {
+		writeWindowName(ctx, node.RefName, false)
+		return
+	}
+	ctx.WriteByte('(')
+	node.formatBody(ctx)
+	ctx.WriteByte(')')
+}
+
+func (node *WindowSpec) formatBody(ctx *FmtCtx) {
 	flag := false
+	if node.RefName != nil {
+		writeWindowName(ctx, node.RefName, true)
+		flag = true
+	}
 	if len(node.PartitionBy) > 0 {
+		if flag {
+			ctx.WriteByte(' ')
+		}
 		ctx.WriteString("partition by ")
 		node.PartitionBy.Format(ctx)
 		flag = true
@@ -1260,8 +1316,90 @@ func (node *WindowSpec) Format(ctx *FmtCtx) {
 		}
 		node.Frame.Format(ctx)
 	}
+}
 
+type WindowDefinition struct {
+	Name *CStr
+	Spec *WindowSpec
+}
+
+func (node *WindowDefinition) Format(ctx *FmtCtx) {
+	writeWindowName(ctx, node.Name, false)
+	ctx.WriteString(" as (")
+	if node.Spec != nil {
+		node.Spec.formatBody(ctx)
+	}
 	ctx.WriteByte(')')
+}
+
+// writeWindowName emits a named-window identifier with backticks whenever
+// default formatting would otherwise lose syntactic validity on reparse
+// (special characters, reserved keywords, or RANGE in a parenthesized base
+// window position).
+func writeWindowName(ctx *FmtCtx, name *CStr, inParenBase bool) {
+	origin := name.Origin()
+	if ctx.quoteIdentifier || windowNameNeedsQuotes(origin, inParenBase) {
+		ctx.WriteByte('`')
+		ctx.WriteString(strings.ReplaceAll(origin, "`", "``"))
+		ctx.WriteByte('`')
+		return
+	}
+	ctx.WriteIdentifier(Identifier(origin))
+}
+
+func windowNameNeedsQuotes(name string, inParenBase bool) bool {
+	if requiresIdentifierQuotes(Identifier(name)) {
+		return true
+	}
+	lower := strings.ToLower(name)
+	if inParenBase && lower == "range" {
+		return true
+	}
+	_, reserved := reservedWindowNameKeywords[lower]
+	return reserved
+}
+
+// reservedWindowNameKeywords lists scanner keywords that are not accepted by
+// MySQL's unquoted `ident` rule (plus `begin`, which the scanner promotes to
+// SPBEGIN outside transaction statements).
+var reservedWindowNameKeywords = map[string]struct{}{
+	"_binary": {}, "add": {}, "all": {}, "alter": {}, "analyze": {}, "and": {}, "apply": {}, "as": {},
+	"asc": {}, "auto_update": {}, "begin": {}, "between": {}, "binary": {}, "both": {}, "by": {}, "call": {},
+	"case": {}, "ccpr": {}, "cdc": {}, "centroidx": {}, "change": {}, "char": {}, "character": {}, "check": {},
+	"collate": {}, "column": {}, "constraint": {}, "convert": {}, "coverage": {}, "create": {}, "cross": {}, "cume_dist": {},
+	"current_date": {}, "current_role": {}, "current_time": {}, "current_timestamp": {}, "current_user": {}, "database": {}, "databases": {}, "datalink": {},
+	"day_hour": {}, "day_microsecond": {}, "day_minute": {}, "day_second": {}, "declare": {}, "dedup": {}, "default": {}, "delayed": {},
+	"delete": {}, "dense_rank": {}, "desc": {}, "describe": {}, "distinct": {}, "div": {}, "drop": {}, "else": {},
+	"elseif": {}, "enclosed": {}, "end": {}, "escape": {}, "escaped": {}, "except": {}, "exists": {}, "explain": {},
+	"false": {}, "for": {}, "force": {}, "force_sync": {}, "foreign": {}, "from": {}, "full": {}, "fulltext": {},
+	"fulltext2": {}, "function": {}, "group": {}, "groups": {}, "having": {}, "high_priority": {}, "hour_microsecond": {}, "hour_minute": {},
+	"hour_second": {}, "if": {}, "ignore": {}, "ilike": {}, "in": {}, "index": {}, "infile": {}, "inner": {},
+	"inout": {}, "insert": {}, "int1": {}, "int2": {}, "int3": {}, "int4": {}, "int8": {}, "intersect": {},
+	"interval": {}, "into": {}, "is": {}, "iterate": {}, "join": {}, "key": {}, "kill": {}, "leading": {},
+	"leave": {}, "left": {}, "like": {}, "limit": {}, "lines": {}, "load": {}, "localtime": {}, "localtimestamp": {},
+	"lock": {}, "loop": {}, "low_priority": {}, "m": {}, "match": {}, "maxvalue": {}, "minus": {}, "minute_microsecond": {},
+	"minute_second": {}, "mod": {}, "natural": {}, "not": {}, "ntile": {}, "null": {}, "of": {}, "on": {},
+	"optionally": {}, "or": {}, "order": {}, "out": {}, "outer": {}, "outfile": {}, "over": {}, "partition": {},
+	"percent_rank": {}, "phyplan": {}, "precision": {}, "primary": {}, "quick": {}, "rank": {}, "recursive": {}, "references": {},
+	"regexp": {}, "reindex": {}, "remove": {}, "rename": {}, "repeat": {}, "replace": {}, "require": {}, "retention": {},
+	"right": {}, "rlike": {}, "row": {}, "row_number": {}, "rows": {}, "schema": {}, "schemas": {}, "second_microsecond": {},
+	"select": {}, "separator": {}, "set": {}, "show": {}, "sql_big_result": {}, "sql_buffer_result": {}, "sql_calc_found_rows": {}, "sql_no_cache": {},
+	"sql_small_result": {}, "ssl": {}, "starting": {}, "straight_join": {}, "strict": {}, "subscription": {}, "sync": {}, "sync_interval": {},
+	"table": {}, "temporary": {}, "terminated": {}, "then": {}, "to": {}, "trailing": {}, "true": {}, "union": {},
+	"unique": {}, "until": {}, "update": {}, "upgrade": {}, "usage": {}, "use": {}, "using": {}, "utc_date": {},
+	"utc_time": {}, "utc_timestamp": {}, "values": {}, "when": {}, "where": {}, "while": {}, "with": {}, "xor": {},
+	"year_month": {},
+}
+
+type WindowDefinitions []*WindowDefinition
+
+func (node *WindowDefinitions) Format(ctx *FmtCtx) {
+	for i, definition := range *node {
+		if i > 0 {
+			ctx.WriteString(", ")
+		}
+		definition.Format(ctx)
+	}
 }
 
 type FrameType int

@@ -2674,6 +2674,36 @@ func TestQueryBuilder_bindOrderByOrdinalPosition(t *testing.T) {
 	require.Equal(t, int64(1), funcExpr.F.Args[1].Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I64Val).I64Val)
 }
 
+func TestSelectIntegerCastWarningPlan(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		count uint32
+	}{
+		{"select cast('5x' as unsigned), convert('-7z', signed)", 2},
+		{"select cast('  5  ' as unsigned), cast(42 as signed), cast(null as signed)", 0},
+		{"select cast(n_name as signed) from nation", 1},
+		{"select cast('5.5' as decimal(8,2))", 0},
+		{"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 0},
+		{"update nation set n_regionkey=cast('5x' as signed)", 0},
+		{"values row(cast('5x' as signed))", 1},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.count, logicPlan.GetQuery().GetWarningExpressionCount(), tc.sql)
+	}
+
+	// Legacy INSERT initially binds its input as Query_SELECT. An explicit
+	// cast must not switch on adjustment of unrelated strict assignments.
+	ctx := NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	write, err := buildInsert(stmt.(*tree.Insert), ctx, false)
+	require.NoError(t, err)
+	require.Zero(t, write.GetQuery().GetWarningExpressionCount())
+}
+
 func TestQueryBuilder_buildSetOperationOrderByNull(t *testing.T) {
 	cases := []struct {
 		name      string
