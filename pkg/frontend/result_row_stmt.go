@@ -502,7 +502,11 @@ func (resper *MysqlResp) respPrebuildResultRow(ses *Session,
 	if execCtx.inMigration {
 		return nil
 	}
-	mer := NewMysqlExecutionResult(0, 0, 0, 0, ses.GetMysqlResultSet())
+	warnings := uint16(0)
+	if !isDiagnosticsStatement(execCtx.stmt) {
+		warnings = ses.statementWarningCount()
+	}
+	mer := NewMysqlExecutionResult(0, 0, 0, warnings, ses.GetMysqlResultSet())
 	res := ses.SetNewResponse(ResultResponse, 0, int(COM_QUERY), mer, execCtx.isLastStmt)
 	if err := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err != nil {
 		return moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed, error: %v ", err)

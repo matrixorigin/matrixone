@@ -104,6 +104,9 @@ const (
 	FPShowErrors
 	FPAnalyzeStmt
 	FPCheckTableStmt
+	FPOptimizeTableStmt
+	FPRepairTableStmt
+	FPChecksumTableStmt
 	FPShowProfileStmt
 	FPExplainStmt
 	FPInternalCmdFieldList
@@ -200,6 +203,9 @@ const (
 	FPInternalExecutorQuery
 	FPHandleAnalyzeStmt
 	FPHandleCheckTableStmt
+	FPHandleOptimizeTableStmt
+	FPHandleRepairTableStmt
+	FPHandleChecksumTableStmt
 	FPHandleShowProfileStmt
 	FPShowPublications
 	FPCreateCDC

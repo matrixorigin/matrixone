@@ -1641,9 +1641,9 @@ func (ses *Session) updateChangedRows() bool {
 // CREATE TABLE for native mode and MO-specific table kinds.
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	switch t := stmt.(type) {
-	case *tree.TruncateTable:
-		// Preserve MySQL's default boundary, but let native clients roll
-		// back a reload and any preceding writes in the same transaction.
+	case *tree.TruncateTable, *tree.CheckTableStmt, *tree.OptimizeTableStmt, *tree.RepairTableStmt:
+		// Preserve MySQL's default implicit-commit boundary, while letting native
+		// clients keep explicit transactions intact.
 		return !ses.sqlModeHasMatrixOneNative()
 	case *tree.CreateTable:
 		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
@@ -2119,17 +2119,6 @@ func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName)
 	return obj, tableDef, nil
 }
 
-func handleCheckTableStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.CheckTableStmt) error {
-	msg := "CHECK TABLE is not supported in MatrixOne"
-	switch stmt.Option {
-	case tree.CheckTableOptionExtended:
-		msg = "CHECK TABLE ... EXTENDED is not supported in MatrixOne"
-	case tree.CheckTableOptionForUpgrade:
-		msg = "CHECK TABLE ... FOR UPGRADE is not supported in MatrixOne"
-	}
-	return moerr.NewNotSupported(execCtx.reqCtx, msg)
-}
-
 func handleShowProfileStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ShowProfileStmt) error {
 	msg := "SHOW PROFILE is not supported in MatrixOne"
 	if stmt.ForQuery > 0 {
@@ -2565,6 +2554,9 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode 
 		sqlMode,
 	)
 	if err != nil {
+		if _, ok := err.(*moerr.Error); !ok {
+			err = moerr.NewParseError(execCtx.reqCtx, err.Error())
+		}
 		return rewritten, nil, nil, 0, err
 	}
 	if len(stmts) != 1 {
@@ -2617,6 +2609,9 @@ func createPrepareStmtInSession(
 	stmt tree.Statement,
 	saveStmt tree.Statement,
 	sqlMode string) (*PrepareStmt, error) {
+	if isTableMaintenanceStmt(saveStmt) {
+		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
+	}
 	// Nested planning may change the session's current statement. Capture the
 	// owner statement now; neighboring statements in the request are irrelevant.
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql
@@ -6488,9 +6483,9 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
 		token, _ := scanner.Scan()
 		mysql.PutScanner(scanner)
-		if token == mysql.SET {
-			// SET already supports SQL PREPARE from a string. Use that path
-			// for COM_STMT_PREPARE so it has the same binding and execution.
+		if token == mysql.SET || token == mysql.CHECK || token == mysql.OPTIMIZE || token == mysql.REPAIR || token == mysql.CHECKSUM {
+			// SET and table-maintenance statements already route through SQL PREPARE
+			// from a string so COM_STMT_PREPARE preserves syntax validation and PS errors.
 			sql = sqlquote.StringWithMode(sql, mode.Has(mysql.SQLModeNoBackslashEscapes))
 		}
 		sql = fmt.Sprintf("prepare %s from %s", newStmtName, sql)
