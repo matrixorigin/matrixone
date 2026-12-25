@@ -2425,10 +2425,11 @@ func recreateTable(
 		return err
 	}
 	if isSequence(tblInfo) {
-		curAccountID, accountErr := defines.GetAccountId(ctx)
-		if accountErr != nil {
+		if _, accountErr := defines.GetAccountId(ctx); accountErr != nil {
 			return accountErr
 		}
+		// The historical source is not necessarily the SQL invoker: sys can
+		// restore a tenant snapshot in place or into another account.
 		return restoreSequence(
 			ctx,
 			bh,
@@ -2438,7 +2439,7 @@ func recreateTable(
 			tblInfo.dbName,
 			tblInfo.tblName,
 			timestamp.Timestamp{PhysicalTime: snapshotTs},
-			curAccountID,
+			tblInfo.sourceAccount,
 			toAccountId,
 		)
 	}

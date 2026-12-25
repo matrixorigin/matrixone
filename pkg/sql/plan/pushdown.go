@@ -1916,6 +1916,11 @@ func (builder *QueryBuilder) pushdownTopThroughLeftJoin(nodeID int32) {
 		}
 	}
 
+	// The outer SORT retains its LIMIT. Copying a volatile LIMIT would create
+	// a second execution owner and evaluate it more than once.
+	if ContainsVolatileFunction(node.Limit) {
+		goto END
+	}
 	nodePushDown = DeepCopyNode(node)
 
 	if nodePushDown.Offset != nil {
