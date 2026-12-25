@@ -158,6 +158,13 @@ func TestExtractDeclaredDatabaseCharsetCollationNormalization(t *testing.T) {
 			wantOK: true, wantCharset: "binary", wantCollation: "binary"},
 		{name: "last charset option wins", createSQL: "CREATE DATABASE d CHARACTER SET latin1 CHARACTER SET utf8mb4",
 			wantOK: true, wantCharset: "utf8mb4", wantCollation: "utf8mb4_0900_ai_ci"},
+		{name: "ordinary comment does not override declaration",
+			createSQL: "CREATE DATABASE d /* COLLATE utf8mb4_bin */ COLLATE utf8mb4_unicode_ci",
+			wantOK:    true, wantCharset: "utf8mb4", wantCollation: "utf8mb4_unicode_ci"},
+		{name: "ordinary comment alone declares nothing", createSQL: "CREATE DATABASE d /* COLLATE utf8mb4_bin */"},
+		{name: "executable comment declares options",
+			createSQL: "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `d` /*!40100 DEFAULT CHARACTER SET utf8 */",
+			wantOK:    true, wantCharset: "utf8", wantCollation: "utf8_general_ci"},
 	}
 
 	for _, tc := range cases {

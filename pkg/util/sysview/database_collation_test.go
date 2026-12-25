@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -54,5 +55,76 @@ func TestDatabaseCollationMapsAreAdvertised(t *testing.T) {
 	}
 	for cs, name := range DatabaseCharsetDefaultCollations {
 		require.Equal(t, cs, DatabaseCollationCharsets[name], cs)
+	}
+}
+
+// schemataViewDefaults evaluates the view's patterns in the order the view
+// applies them, with the engine and line mode used by regexp_replace and
+// regexp_substr, and then applies the CASE mapping.
+func schemataViewDefaults(t *testing.T, createSQL string) (string, string) {
+	t.Helper()
+	compile := func(pattern string) *regexp.Regexp {
+		re, err := regexp.CompileWithLineMode(pattern, regexp.UnixLines)
+		require.NoError(t, err, pattern)
+		return re
+	}
+	opts := compile(schemataCommentPattern).ReplaceAllString(strings.ToLower(createSQL)+" ", schemataCommentReplacement)
+	opts = compile(schemataNamePattern).ReplaceAllString(opts, " ")
+	last := func(pattern string) (string, bool) {
+		prefix := compile(pattern).FindStringIndex(opts)
+		if prefix == nil {
+			return "", false
+		}
+		return compile(schemataTrailingNamePattern).FindString(opts[:prefix[1]]), true
+	}
+	coll, hasColl := last(schemataLastCollatePattern)
+	cs, hasCS := last(schemataLastCharsetPattern)
+	coll = strings.Replace(coll, "utf8mb3_", "utf8_", 1)
+	if cs == "utf8mb3" {
+		cs = "utf8"
+	}
+	if hasColl {
+		if collCS, ok := DatabaseCollationCharsets[coll]; ok && (!hasCS || cs == collCS) {
+			return collCS, coll
+		}
+	} else if name, ok := DatabaseCharsetDefaultCollations[cs]; ok && hasCS {
+		return cs, name
+	}
+	return schemataFallbackCharset, schemataFallbackCollation
+}
+
+func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
+	for _, tc := range []struct {
+		sql, cs, coll string
+	}{
+		{"create database d", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate = 'UTF8MB4_BIN'", "utf8mb4", "utf8mb4_bin"},
+		{"create database d default charset = utf8", "utf8", "utf8_general_ci"},
+		{"create database d collate utf8mb3_bin", "utf8", "utf8_bin"},
+		{"create database d charset utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database `collate` charset utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		// Executable comments are SQL text.
+		{"create database d /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */", "utf8mb4", "utf8mb4_unicode_ci"},
+		{"CREATE DATABASE /*!32312 IF NOT EXISTS*/ `d` /*!40100 DEFAULT CHARACTER SET utf8 */", "utf8", "utf8_general_ci"},
+		{"create database d /*! collate utf8mb4_bin */", "utf8mb4", "utf8mb4_bin"},
+		// Ordinary comments are not, whatever they contain.
+		{"create database d /* COLLATE utf8mb4_bin */ COLLATE utf8mb4_unicode_ci", "utf8mb4", "utf8mb4_unicode_ci"},
+		{"create database d /* COLLATE utf8mb4_bin */", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d /* charset binary */ charset utf8", "utf8", "utf8_general_ci"},
+		{"create database d /* a /*! collate utf8mb4_bin */ charset utf8", "utf8", "utf8_general_ci"},
+		{"create database d collate/* x */utf8mb4_bin", "utf8mb4", "utf8mb4_bin"},
+		{"create database d # collate utf8mb4_bin\ncharset utf8", "utf8", "utf8_general_ci"},
+		{"create database d -- collate utf8mb4_bin\ncharset utf8", "utf8", "utf8_general_ci"},
+		{"create database d --\ncollate utf8mb4_bin", "utf8mb4", "utf8mb4_bin"},
+		{"create database d charset utf8 -- collate utf8mb4_bin", "utf8", "utf8_general_ci"},
+		// Comment markers inside a quoted name are part of the name.
+		{"create database `a/*b` collate utf8mb4_bin /* c*/", "utf8mb4", "utf8mb4_bin"},
+		{"create database `a#b` collate utf8mb4_bin", "utf8mb4", "utf8mb4_bin"},
+		// A later option overrides an earlier one, as in SHOW CREATE DATABASE.
+		{"create database d collate utf8mb4_bin collate utf8mb4_unicode_ci", "utf8mb4", "utf8mb4_unicode_ci"},
+		{"create database d charset binary charset utf8", "utf8", "utf8_general_ci"},
+	} {
+		cs, coll := schemataViewDefaults(t, tc.sql)
+		assert.Equal(t, []string{tc.cs, tc.coll}, []string{cs, coll}, tc.sql)
 	}
 }

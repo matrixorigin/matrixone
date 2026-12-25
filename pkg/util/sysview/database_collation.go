@@ -55,19 +55,44 @@ const (
 )
 
 // The view cannot call the SQL parser, so it reads the declared options from
-// mo_database.dat_createsql with regular expressions. The database name is
-// removed first so that a name such as `collate x` is not read as an option.
+// mo_database.dat_createsql with regular expressions.
+//
+// Comments are resolved first, as the lexer does. Executable comments such as
+// mysqldump's /*!40100 ... */ keep their text, while ordinary block, # and
+// "-- " comments become a space. The same left-to-right pass matches quoted
+// tokens and keeps them, so comment markers inside a quoted name are not
+// treated as comments. The database name is removed next so that a name such
+// as `collate x` is not read as an option. Each option then takes its last
+// declaration, because a later option overrides an earlier one in the parser.
 // POSIX classes keep backslashes out of the stored view text.
 const (
-	schemataOptionsSQL = "regexp_replace(concat(lower(dat_createsql), ' '), " +
-		"'^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
-		"(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(`([^`]|``)*`|[^[:space:]/]+)', ' ')"
-	schemataCollateSQL = "regexp_replace(regexp_replace(regexp_substr(opts, " +
-		"'(^|[^a-z0-9_$])collate[[:space:]]*=?[[:space:]]*[`''\"]?[a-z0-9_]+'), " +
-		"'^[^a-z0-9_$]?collate[[:space:]]*=?[[:space:]]*[`''\"]?', ''), '^utf8mb3_', 'utf8_')"
-	schemataCharsetSQL = "regexp_replace(regexp_replace(regexp_substr(opts, " +
-		"'(^|[^a-z0-9_$])(charset|character[[:space:]]+set)[[:space:]]*=?[[:space:]]*[`''\"]?[a-z0-9_]+'), " +
-		"'^[^a-z0-9_$]?(charset|character[[:space:]]+set)[[:space:]]*=?[[:space:]]*[`''\"]?', ''), '^utf8mb3$', 'utf8')"
+	schemataCommentPattern = "(`(?:[^`]|``)*`|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")" +
+		"|/[*]!(?:[0-9]{5})?((?s:.*?))[*]/" +
+		"|/[*](?s:.*?)[*]/" +
+		"|#.*" +
+		"|--(?:[[:blank:]].*|(?m:$))"
+	// Group 1 keeps a quoted token and group 2 keeps an executable comment's
+	// text. At most one of them matches; the other expands to nothing.
+	schemataCommentReplacement = " $1$2 "
+	schemataNamePattern        = "^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
+		"(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(`([^`]|``)*`|[^[:space:]/]+)"
+	// The greedy prefix makes the match end at the last declaration.
+	schemataLastCollatePattern = "(?s)^.*(^|[^a-z0-9_$])collate[[:space:]]*=?[[:space:]]*[`'\"]?[a-z0-9_]+"
+	schemataLastCharsetPattern = "(?s)^.*(^|[^a-z0-9_$])(charset|character[[:space:]]+set)" +
+		"[[:space:]]*=?[[:space:]]*[`'\"]?[a-z0-9_]+"
+	schemataTrailingNamePattern = "[a-z0-9_]+$"
+)
+
+var (
+	schemataOptionsSQL = "regexp_replace(regexp_replace(concat(lower(dat_createsql), ' '), " +
+		sqlquote.String(schemataCommentPattern) + ", " + sqlquote.String(schemataCommentReplacement) + "), " +
+		sqlquote.String(schemataNamePattern) + ", ' ')"
+	schemataCollateSQL = "regexp_replace(regexp_substr(regexp_substr(opts, " +
+		sqlquote.String(schemataLastCollatePattern) + "), " + sqlquote.String(schemataTrailingNamePattern) +
+		"), '^utf8mb3_', 'utf8_')"
+	schemataCharsetSQL = "regexp_replace(regexp_substr(regexp_substr(opts, " +
+		sqlquote.String(schemataLastCharsetPattern) + "), " + sqlquote.String(schemataTrailingNamePattern) +
+		"), '^utf8mb3$', 'utf8')"
 )
 
 // schemataDefaultsSQL follows extractDeclaredDatabaseCharsetCollation in
