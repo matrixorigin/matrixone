@@ -787,6 +787,20 @@ select o.id,coalesce((select v from scalar_i where k=o.id union all select 0 fro
 ➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
 2  ¦  7  𝄀
 4  ¦  50
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>10 union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id>=2 order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  7  𝄀
+3  ¦  null  𝄀
+4  ¦  50
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id>=2 order by o.id limit 1 offset 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  50
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select (select 50 from fallible where k=o.id and cast(s as signed)>0 union select cast(s as signed) from fallible where k=o.id and k>=3) as n from scalar_o o where o.id=2;
+invalid argument cast to int, bad value bad
+select (select v from fallible where k=o.id and cast(s as signed)>0 union select 0 from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
 select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
 ➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
 3  ¦  3  𝄀

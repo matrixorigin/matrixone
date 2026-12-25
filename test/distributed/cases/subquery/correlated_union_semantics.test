@@ -345,6 +345,15 @@ select coalesce((select v from scalar_i where k=o.id),(select k from fallible wh
 select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<>3 union all select v from scalar_i where k=o.id and k=3)) as n from scalar_o o where o.id>=2 order by o.id;
 -- Filter by the first scalar before duplicate elimination reads the value.
 select o.id,coalesce((select v from scalar_i where k=o.id union all select 0 from scalar_i where k=o.id and k<0),(select cast(s as signed) from fallible where k=o.id union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id in (2,4) order by o.id;
+-- Apply the branch and filter before converting the value for UNION. Only k=4 contributes two equal values.
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>10 union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id>=2 order by o.id;
+-- Only the first two arms deduplicate. OFFSET skips bad text, and the last arm adds a second 50 at k=4.
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id>=2 order by o.id limit 1 offset 1;
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+-- A demanded filter still evaluates even when the other arm returns nothing.
+select (select 50 from fallible where k=o.id and cast(s as signed)>0 union select cast(s as signed) from fallible where k=o.id and k>=3) as n from scalar_o o where o.id=2;
+-- DECIMAL uses the set grouping key. The surviving NULL and zero are distinct.
+select (select v from fallible where k=o.id and cast(s as signed)>0 union select 0 from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
 -- A filter below grouping cannot be moved across it to the match.
 select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
 -- The first scalar shields bad text at key 2. The page also needs the fallback at 4.

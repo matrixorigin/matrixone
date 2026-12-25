@@ -1453,17 +1453,31 @@ func scalarUnionExprSafe(e *Expr) bool {
 	return correlatedSetExpressionSafe(e) || scalarPredicateSafe(e, false)
 }
 
+// A filtered SINGLE can deduplicate only the visible value of a final
+// UNION with raw equality. Other reductions must keep their original scope.
+func (builder *QueryBuilder) scalarUnionLookupInput(out *plan.Node) (union *plan.Node, probeDistinct bool) {
+	if out.NodeType != plan.Node_PROJECT || len(out.Children) != 1 || len(out.ProjectList) == 0 {
+		return nil, false
+	}
+	union = builder.qry.Nodes[out.Children[0]]
+	switch union.NodeType {
+	case plan.Node_UNION_ALL:
+		return union, false
+	case plan.Node_UNION:
+		return union, unionRawEqualityType(out.ProjectList[0].Typ)
+	default:
+		return nil, false
+	}
+}
+
 // Keep a fallible predicate inside the match, before checking cardinality,
 // and a fallible value above it. Both use the same arm tag and raw operands.
 // pullupThroughUnion has already aligned the correlation keys.
 func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *BindContext, keyCount int) (*Expr, error) {
 	root := join.Children[1]
 	out := builder.qry.Nodes[root]
-	if out.NodeType != plan.Node_PROJECT || len(out.Children) != 1 || len(out.ProjectList) == 0 {
-		return nil, nil
-	}
-	union := builder.qry.Nodes[out.Children[0]]
-	if union.NodeType != plan.Node_UNION_ALL && union.NodeType != plan.Node_UNION {
+	union, probeDistinct := builder.scalarUnionLookupInput(out)
+	if union == nil {
 		return nil, nil
 	}
 	unsupported := func() (*Expr, error) {
@@ -1509,7 +1523,7 @@ func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *Bind
 	// SINGLE probe key. Never count the extra operands as DISTINCT columns.
 	if union.NodeType == plan.Node_UNION {
 		typ := out.ProjectList[0].Typ
-		if hasValue || !unionRawEqualityType(typ) || join.JoinType != plan.Node_SINGLE || join.SingleJoinDistinctKey != nil {
+		if hasValue || !probeDistinct || join.JoinType != plan.Node_SINGLE || join.SingleJoinDistinctKey != nil {
 			return unsupported()
 		}
 		join.SingleJoinDistinctKey = GetColExpr(typ, ctx.projectTag, 0)
@@ -1671,6 +1685,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	columnSet := make(map[[2]int32]bool)
 	needsPartitioning := false
 	rootDistinct := false
+	hasDistinct := false
 	correlationNeedsDomain := false
 	hasUngrouped := false
 	foundSet, foundWindow, fallibleWindow := false, false, false
@@ -1709,6 +1724,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		}
 		set := isSetOperation(node.NodeType)
 		distinct := node.NodeType == plan.Node_DISTINCT
+		hasDistinct = hasDistinct || distinct || node.NodeType == plan.Node_UNION
 		_, derivedBoundary := builder.correlatedDerivedSetBoundary[id]
 		unsafeSetValues = unsafeSetValues || !builder.correlatedSetNodeHasExactKeys(node)
 		switch {
@@ -1838,11 +1854,9 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 					requiresExactDomain = true
 				} else if correlated {
 					constrainedFilters = append(constrainedFilters, filter)
-				} else if beforeReduction && inSet && kind == plan.SubqueryRef_SCALAR && node.NodeType == plan.Node_FILTER &&
+				} else if inSet && kind == plan.SubqueryRef_SCALAR && node.NodeType == plan.Node_FILTER &&
 					exprHasColRef(filter) && scalarProjectionLiftable(filter) {
-					// Below grouping or DISTINCT, filtering at SINGLE would
-					// change multiplicity. Keep it on the exact domain join.
-					guardLocal, requiresExactDomain = true, true
+					guardLocal = true
 				} else {
 					return false
 				}
@@ -1868,7 +1882,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 				return false
 			}
 			guardedFilters[id] = true
-			needsPartitioning = true
+			needsPartitioning = needsPartitioning || beforeReduction
 		}
 		for _, child := range node.Children {
 			if !check(child, inSet || set || distinct || node.NodeType == plan.Node_WINDOW,
@@ -1876,15 +1890,24 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 				return false
 			}
 		}
-		// A projected value that participates in duplicate elimination
-		// cannot be deferred to the final scalar lookup.
-		if requiresExactDomain && (node.NodeType == plan.Node_UNION || distinct) {
-			needsPartitioning = true
-		}
 		return true
 	}
 	if !check(subID, false, false) || !(foundSet || foundWindow) || len(columns) == 0 {
 		return subID, nil, false, false, nil
+	}
+	// Decide after checking every arm. DISTINCT needs the projected value
+	// before SINGLE, regardless of which arm supplied the fallible expression.
+	if hasDistinct && requiresExactDomain {
+		needsPartitioning = true
+	}
+	if len(guardedFilters) != 0 {
+		// Let SINGLE filter direct matches only if it can also preserve
+		// every duplicate boundary, including an inner UNION under UNION ALL.
+		union, probeDistinct := builder.scalarUnionLookupInput(builder.qry.Nodes[subID])
+		if !needsPartitioning && union != nil && (!hasDistinct || probeDistinct) {
+			return subID, nil, false, false, nil
+		}
+		requiresExactDomain, needsPartitioning = true, true
 	}
 	if requiresExactDomain {
 		// A plain scan may still include rows that a pending LIMIT or
