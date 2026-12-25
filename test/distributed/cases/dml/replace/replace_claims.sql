@@ -44,4 +44,58 @@ replace into promoted values(1,2020),(2,2020),(2,0);
 select i from promoted where k = 0 order by i;
 insert into promoted values(1,2020);
 select i from promoted where k = 2020 order by i;
+-- Repeated matches delete the stored row once, even with a redundant key.
+truncate table r;
+insert into r values (9,1),(5,4);
+replace into r values (9,1),(9,1);
+select row_count();
+
+-- SET NULL must rewrite each child once, regardless of the number of matches.
+-- Scan the full table because a primary-key lookup can hide duplicate rows.
+create table c(j int primary key, p int, key ix(p), foreign key(p) references r(i) on delete set null);
+insert into c values (1,9),(2,5),(3,9);
+begin;
+replace into r values (1,1),(2,1);
+select * from c order by j;
+rollback;
+select * from c order by j;
+replace into r values (1,1),(9,2);
+select * from r order by i;
+select * from c order by j;
+drop table c;
+
+-- Both cascade paths own the same physical delete and its index entries.
+create table d(j int primary key, a int, b int, u int unique, foreign key(a) references r(i) on delete cascade, foreign key(b) references r(i) on delete cascade);
+insert into d values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+replace into r values (9,2),(9,2);
+select * from d order by j;
+insert into d values (1,9,5,11),(2,5,9,12),(3,9,9,13);
+drop table d;
+
+-- A child matched by both actions must not be reinserted. Another child
+-- matched only by SET NULL must keep its unrelated unique key.
+create table mixed(j int primary key, a int, b int, u int unique, foreign key(b) references r(i) on delete set null, foreign key(a) references r(i) on delete cascade);
+insert into mixed values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+replace into r values (9,2),(9,2);
+select * from mixed order by j;
+insert into mixed values (1,9,5,11),(3,9,9,13);
+drop table mixed;
+
+-- A single lookup key can repeat too. A multipart secondary index requires
+-- the old image from the lookup rather than the merged PK scan.
+create table p(i int primary key, k int, key sk(k,i));
+create table single_child(j int primary key, p int, foreign key(p) references p(i) on delete set null);
+insert into p values (9,1);
+insert into single_child values (1,9);
+replace into p values (9,2),(9,3);
+select * from p;
+select * from single_child;
+
+-- Row 5 is both a child of row 9 and a target. Only the other children
+-- survive. Reusing its key must not resurrect the old child.
+create table t(i int primary key, k int unique, ref int, key ix(ref), foreign key(ref) references t(i) on delete set null);
+insert into t values (9,1,null),(5,2,9),(8,8,5),(4,4,9);
+replace into t values (1,1,null),(2,1,null),(2,2,null);
+select * from t order by i;
+insert into t values (9,1,null),(5,5,null);
 drop database replace_claims;

@@ -60,4 +60,74 @@ insert into promoted values(1,2020);
 select i from promoted where k = 2020 order by i;
 ➤ i[4,32,0]  𝄀
 1
+truncate table r;
+insert into r values (9,1),(5,4);
+replace into r values (9,1),(9,1);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+create table c(j int primary key, p int, key ix(p), foreign key(p) references r(i) on delete set null);
+insert into c values (1,9),(2,5),(3,9);
+begin;
+replace into r values (1,1),(2,1);
+select * from c order by j;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  5  𝄀
+3  ¦  null
+rollback;
+select * from c order by j;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  9  𝄀
+2  ¦  5  𝄀
+3  ¦  9
+replace into r values (1,1),(9,2);
+select * from r order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1  𝄀
+5  ¦  4  𝄀
+9  ¦  2
+select * from c order by j;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  5  𝄀
+3  ¦  null
+drop table c;
+create table d(j int primary key, a int, b int, u int unique, foreign key(a) references r(i) on delete cascade, foreign key(b) references r(i) on delete cascade);
+insert into d values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+replace into r values (9,2),(9,2);
+select * from d order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into d values (1,9,5,11),(2,5,9,12),(3,9,9,13);
+drop table d;
+create table mixed(j int primary key, a int, b int, u int unique, foreign key(b) references r(i) on delete set null, foreign key(a) references r(i) on delete cascade);
+insert into mixed values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+replace into r values (9,2),(9,2);
+select * from mixed order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into mixed values (1,9,5,11),(3,9,9,13);
+drop table mixed;
+create table p(i int primary key, k int, key sk(k,i));
+create table single_child(j int primary key, p int, foreign key(p) references p(i) on delete set null);
+insert into p values (9,1);
+insert into single_child values (1,9);
+replace into p values (9,2),(9,3);
+select * from p;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+9  ¦  3
+select * from single_child;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null
+create table t(i int primary key, k int unique, ref int, key ix(ref), foreign key(ref) references t(i) on delete set null);
+insert into t values (9,1,null),(5,2,9),(8,8,5),(4,4,9);
+replace into t values (1,1,null),(2,1,null),(2,2,null);
+select * from t order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  ref[4,32,0]  𝄀
+2  ¦  2  ¦  null  𝄀
+4  ¦  4  ¦  null  𝄀
+8  ¦  8  ¦  null
+insert into t values (9,1,null),(5,5,null);
 drop database replace_claims;
