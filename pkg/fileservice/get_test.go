@@ -22,6 +22,7 @@ import (
 	"iter"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetForBackup(t *testing.T) {
@@ -118,11 +119,25 @@ func TestSQLFileResourcesMirrorBackendSelection(t *testing.T) {
 	}
 }
 
+func TestIsSharedETLPath(t *testing.T) {
+	shared := &S3FS{name: "shared"}
+	archive := &S3FS{name: "archive"}
+	disk := &S3FS{name: "disk", rawStorage: &diskObjectStorage{}}
+	services, err := NewFileServices("shared", shared, archive, disk)
+	require.NoError(t, err)
+	assert.False(t, IsSharedETLPath(services, "/load/input.csv"))
+	assert.False(t, IsSharedETLPath(services, "unknown:input.csv"))
+	assert.False(t, IsSharedETLPath(services, "disk:input.csv"))
+	assert.True(t, IsSharedETLPath(services, "archive:input.csv"))
+	assert.True(t, IsSharedETLPath(services, "shared:input.csv"))
+}
+
 func TestGetForETLDynamicS3OptsDiskRoundTrip(t *testing.T) {
 	ctx := WithSQLFileAccess(t.Context(), "sys", "moadmin")
 	bucket := t.TempDir()
 	spec := JoinPath("s3-opts,endpoint=disk,bucket="+bucket+",prefix=roundtrip", "object")
 
+	assert.False(t, IsSharedETLPath(nil, spec))
 	fs, path, err := GetForETL(ctx, nil, spec)
 	assert.NoError(t, err)
 	assert.Equal(t, "object", path)
