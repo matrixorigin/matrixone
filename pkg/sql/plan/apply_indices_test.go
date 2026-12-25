@@ -12356,3 +12356,65 @@ func TestBloomProbeRows(t *testing.T) {
 		})
 	}
 }
+
+// Main already elides implicit relevance ordering under an explicit pure sort.
+// Only a direct, bounded classic score page can also reuse the prefilter PK.
+func TestClassicFullTextScorePage(t *testing.T) {
+	const match = "match(title, body) against('+alpha beta -gamma' in boolean mode)"
+	const query = "select id, " + match + " as score from ft where " + match + " and base_id is null"
+	const page = " order by score desc limit 2 offset 1"
+	for _, tc := range []struct {
+		name, sql string
+		prefilter int8
+		joins     int
+	}{
+		{"default", query + page, 0, 1},
+		{"prefilter", query + page, 1, 1},
+		{"score first", "select " + match + " as score, id from ft where " + match + " and base_id is null" + page, 1, 1},
+		{"limit only", query + " order by score desc limit 2", 1, 1},
+		{"no page", query + " order by score desc", 1, 2},
+		{"no residual", strings.TrimSuffix(query, " and base_id is null") + page, 1, 1},
+		{"secondary", query + " order by score desc, id limit 2 offset 1", 1, 2},
+		{"ascending", query + " order by score limit 2", 1, 2},
+		{"expression", query + " order by score + 1 desc limit 2", 1, 2},
+		{"payload", strings.Replace(query, "select id", "select title", 1) + page, 1, 2},
+		{"intersection", query + " and match(title, body) against('delta')" + page, 1, 3},
+		{"score predicate", query + " and " + match + " > 0.1" + page, 1, 2},
+		{"found rows", strings.Replace(query, "select", "select sql_calc_found_rows", 1) + page, 1, 2},
+		{"overflow", query + " order by score desc limit 18446744073709551615 offset 1", 1, 2},
+		{"oversized", query + " order by score desc limit 2147483647 offset 1", 1, 2},
+		{"dynamic limit", "prepare p from \"" + query + " order by score desc limit ?\"", 1, 2},
+		{"dynamic offset", "prepare p from \"" + query + " order by score desc limit 2 offset ?\"", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := newIssue24822Optimizer(t)
+			opt.ctx.fulltextBloomFilterPushdown = tc.prefilter
+			p, err := runOneStmt(opt, t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			if prep := p.GetDcl().GetPrepare(); prep != nil {
+				q = prep.Plan.GetQuery()
+			}
+			require.Len(t, q.Steps, 1)
+			require.Equal(t, 1, countReachableNodeType(q, planpb.Node_SORT))
+			require.Equal(t, tc.joins, countReachableNodeType(q, planpb.Node_JOIN))
+			require.Positive(t, countReachableFullTextScans(q))
+			if tc.joins == 1 {
+				require.Equal(t, 1, countReachableNodeType(q, planpb.Node_TABLE_SCAN))
+				require.Equal(t, 1, countReachableFullTextScans(q))
+			}
+			for id := range reachableNodeIDs(q, q.Steps[0]) {
+				n := q.Nodes[id]
+				switch n.NodeType {
+				case planpb.Node_JOIN:
+					require.Equal(t, planpb.Node_INNER, n.JoinType)
+					require.NotEmpty(t, n.OnList)
+				case planpb.Node_INDEX_SEARCH_SCAN:
+					require.Nil(t, fulltextScanLimit(n))
+					require.Nil(t, n.Limit)
+					require.Nil(t, n.Offset)
+				}
+			}
+		})
+	}
+}
