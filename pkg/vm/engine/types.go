@@ -1456,7 +1456,10 @@ type ReaderFilterRequest struct {
 	// a vector Top-N or a Select return the row id column instead.
 	SelectedRows func(info *objectio.BlockInfo, rows *bitmap.Bitmap, bat *batch.Batch) error
 	Exact        *objectio.ExactScanState
-	Observe      func(objectio.ExactScanStats)
+	// ExactWholeBlocks limits Exact to blocks whose rows are all live and
+	// asked for. Other blocks are read as without Exact.
+	ExactWholeBlocks bool
+	Observe          func(objectio.ExactScanStats)
 }
 
 // ReaderMembershipFilter is allocated only by a scan with an admitted ready

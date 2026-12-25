@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
@@ -5067,12 +5068,12 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 	}
 	if builder.optimizerHints == nil || builder.optimizerHints.runtimeFilter == 0 {
-		builder.qry.LocalRuntimeFilterDomains = LocalRuntimeFilterDomains(builder.qry, func(scan *plan.Node, column string) float64 {
-			stats := builder.getStatsInfoByTableID(scan.TableDef.TblId)
-			if stats == nil || stats.GetStats() == nil {
-				return -1
+		builder.qry.LocalRuntimeFilterDomains = localRuntimeFilterDomainsWithStats(builder.qry, func(tableID uint64) *pb.StatsInfo {
+			stats := builder.getStatsInfoByTableID(tableID)
+			if stats == nil {
+				return nil
 			}
-			return stats.GetStats().NdvMap[column]
+			return stats.GetStats()
 		})
 		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
