@@ -85,7 +85,8 @@ func (builder *QueryBuilder) hoistCommonCTEConsumerTopN(
 
 // cteConsumerTopN returns the ORDER BY of the TopN directly above one CTE
 // occurrence, rewritten to reference only the occurrence's output tag. Only
-// single-parent plain projections may separate the occurrence from the TopN.
+// single-parent plain projections with total entries may separate the
+// occurrence from the TopN.
 func (builder *QueryBuilder) cteConsumerTopN(
 	occurrence cteOccurrence,
 	parents map[int32][]int32,
@@ -104,7 +105,8 @@ func (builder *QueryBuilder) cteConsumerTopN(
 		}
 		switch node.NodeType {
 		case planpb.Node_PROJECT:
-			if len(node.BindingTags) != 1 || !plainUnboundedInputNode(node) {
+			if len(node.BindingTags) != 1 || !plainUnboundedInputNode(node) ||
+				!builder.cteConsumerProjectionIsTotal(node) {
 				return nil, 0, false
 			}
 			projects = append(projects, node)
@@ -115,6 +117,20 @@ func (builder *QueryBuilder) cteConsumerTopN(
 		}
 	}
 	return nil, 0, false
+}
+
+// cteConsumerProjectionIsTotal reports whether every entry of a reader
+// projection below the TopN is a column, a literal or a proven total
+// expression. The hoist moves these entries from every producer row to the at
+// most L rows the producer TopN keeps, so a fallible entry could otherwise
+// lose the error an excluded row raises.
+func (builder *QueryBuilder) cteConsumerProjectionIsTotal(project *planpb.Node) bool {
+	for _, expr := range project.ProjectList {
+		if !isTruncationSafeRowExpr(expr) && !builder.existentialValueIsTotal(expr, nil) {
+			return false
+		}
+	}
+	return true
 }
 
 func (builder *QueryBuilder) canonicalCTEConsumerTopN(

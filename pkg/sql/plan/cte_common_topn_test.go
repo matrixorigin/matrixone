@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const cteCommonTopNProducer = `with c as (select l_suppkey, max(l_extendedprice) m from lineitem group by l_suppkey) `
+const cteCommonTopNProducer = `with c as (select l_suppkey, max(l_orderkey) m from lineitem group by l_suppkey) `
 
 // cteProducerTopN returns the SORT directly below the single shared CTE SINK,
 // skipping projections added by column pruning, or nil when there is none.
@@ -205,6 +205,61 @@ func TestCTECommonConsumerTopNNotHoisted(t *testing.T) {
 			require.Nil(t, cteProducerTopN(t, query), "the shared producer must stay unbounded")
 		})
 	}
+}
+
+// The hoist evaluates reader projections on at most L rows instead of every
+// producer row, so a fallible projection entry keeps the producer unbounded.
+func TestCTECommonConsumerTopNReaderProjection(t *testing.T) {
+	query := func(projection, order string) string {
+		arm := `(select l_suppkey, ` + projection + ` from c order by ` + order + ` limit 8)`
+		return cteCommonTopNProducer + `select count(*) from (` + arm + ` union all ` + arm + `) u`
+	}
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		hoisted bool
+	}{
+		{name: "plain columns", sql: query(`m`, `m+0, l_suppkey`), hoisted: true},
+		{name: "order key projected", sql: query(`m+0 as ord`, `ord, l_suppkey`), hoisted: true},
+		{name: "widening cast", sql: query(`cast(l_suppkey as bigint) s`, `m+0, l_suppkey`), hoisted: true},
+		{name: "total string cast", sql: query(`cast(m as varchar(20)) s`, `m+0, l_suppkey`), hoisted: true},
+		{name: "integer div", sql: query(`m div -1 q`, `m+0, l_suppkey`)},
+		{name: "integer div order key", sql: query(`m`, `m div -1, l_suppkey`)},
+		{name: "varchar to int cast", sql: query(`cast(cast(m as varchar(20)) as signed) q`, `m+0, l_suppkey`)},
+		{name: "llm chat", sql: query(`llm_chat('echo', '', '', '', cast(m as varchar(20))) q`, `m+0, l_suppkey`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			logicPlan, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			require.Equal(t, 2, countReachableNodeType(query, planpb.Node_SINK_SCAN),
+				"the CTE must still be reused so that the hoist gate is exercised")
+			sort := cteProducerTopN(t, query)
+			if !tc.hoisted {
+				require.Nil(t, sort, "a fallible reader projection keeps the producer unbounded")
+				return
+			}
+			require.NotNil(t, sort, "a total reader projection may move above the producer TopN")
+			limit, ok := getLiteralUint64(sort.Limit)
+			require.True(t, ok)
+			require.Equal(t, uint64(8), limit)
+		})
+	}
+}
+
+func TestCTECommonConsumerTopNProjectionIsTotal(t *testing.T) {
+	typ := planpb.Type{Id: 22}
+	project := func(exprs ...*planpb.Expr) *planpb.Node {
+		return &planpb.Node{NodeType: planpb.Node_PROJECT, BindingTags: []int32{5}, ProjectList: exprs}
+	}
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	require.True(t, builder.cteConsumerProjectionIsTotal(project()))
+	require.True(t, builder.cteConsumerProjectionIsTotal(project(
+		GetColExpr(typ, 3, 0), makePlan2Int64ConstExprWithType(1))))
+	require.False(t, builder.cteConsumerProjectionIsTotal(project(GetColExpr(typ, 3, 0), nil)))
+	require.False(t, builder.cteConsumerProjectionIsTotal(project(
+		GetColExpr(typ, 3, 0), &planpb.Expr{Typ: typ, Expr: &planpb.Expr_F{F: &planpb.Function{}}})))
 }
 
 func TestCTECommonConsumerTopNSQLCalcFoundRows(t *testing.T) {
@@ -392,7 +447,7 @@ func cteSinkColumnSources(t *testing.T, query *planpb.Query) []string {
 }
 
 func TestCTECommonConsumerTopNProducerPublishesColumns(t *testing.T) {
-	producer := `with c as (select l_suppkey, max(l_extendedprice) m, max(l_discount) dsc
+	producer := `with c as (select l_suppkey, max(l_orderkey) m, max(l_discount) dsc
 		from lineitem group by l_suppkey) `
 	query := func(secondLimit string) string {
 		return producer + `select sum(m), sum(dsc) from (

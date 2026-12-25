@@ -43,14 +43,36 @@ select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+
 with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
 select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8 offset 2) union all (select k, v, d from c order by k+0, k limit 8 offset 2)) u;
 -- tie-heavy ordering: both consumers return the same top set
+create table t_tie(k bigint not null, g bigint not null, p bigint not null);
+insert into t_tie select g.result, g.result, g.result%2 from generate_series(1,300) g;
 -- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*Limit: 8\b(?:(?!Plan 1:).)*Plan 1:", true)
-explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
-select b, count(*), sum(k%2) from ((select 1 as b, k from c order by k%2 limit 8) union all (select 2 as b, k from c order by k%2 limit 8)) u group by b order by b;
-with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
-select b, count(*), sum(k%2) from ((select 1 as b, k from c order by k%2 limit 8) union all (select 2 as b, k from c order by k%2 limit 8)) u group by b order by b;
+explain with c as (select max(k) as k, max(p) as p, g from t_tie group by g)
+select b, count(*), sum(k%2) from ((select 1 as b, k from c order by p limit 8) union all (select 2 as b, k from c order by p limit 8)) u group by b order by b;
+with c as (select max(k) as k, max(p) as p, g from t_tie group by g)
+select b, count(*), sum(k%2) from ((select 1 as b, k from c order by p limit 8) union all (select 2 as b, k from c order by p limit 8)) u group by b order by b;
 -- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*Limit: 8\b(?:(?!Plan 1:).)*Plan 1:", true)
-explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
-select count(*), count(distinct k) from ((select k from c order by k%2 limit 8) union all (select k from c order by k%2 limit 8)) u;
-with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
-select count(*), count(distinct k) from ((select k from c order by k%2 limit 8) union all (select k from c order by k%2 limit 8)) u;
+explain with c as (select max(k) as k, max(p) as p, g from t_tie group by g)
+select count(*), count(distinct k) from ((select k from c order by p limit 8) union all (select k from c order by p limit 8)) u;
+with c as (select max(k) as k, max(p) as p, g from t_tie group by g)
+select count(*), count(distinct k) from ((select k from c order by p limit 8) union all (select k from c order by p limit 8)) u;
+-- a reader projection that can fail keeps the producer unbounded: the bigint minimum sits in a group outside the page
+create table t_div(k bigint not null, v bigint not null, d bigint);
+insert into t_div select k, v, d from t_8192;
+insert into t_div values (0, -9223372036854775808, 5);
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Limit:(?:(?!Plan 1:).)*Plan 1:", false)
+-- @regex("Sink Scan", true)
+explain with c as (select max(k) as k, min(v) as v, d from t_div group by d)
+select count(*), sum(ord), sum(q) from ((select k+0 as ord, v div -1 as q from c order by ord limit 8) union all (select k+0 as ord, v div -1 as q from c order by ord limit 8)) u;
+with c as (select max(k) as k, min(v) as v, d from t_div group by d)
+select count(*), sum(ord), sum(q) from ((select k+0 as ord, v div -1 as q from c order by ord limit 8) union all (select k+0 as ord, v div -1 as q from c order by ord limit 8)) u;
+-- without the overflowing value the same readers return the bounded rows
+with c as (select max(k) as k, min(v) as v, d from t_8192 group by d)
+select count(*), sum(ord), sum(q) from ((select k+0 as ord, v div -1 as q from c order by ord limit 8) union all (select k+0 as ord, v div -1 as q from c order by ord limit 8)) u;
+select count(*), sum(ord), sum(q) from ((select max(k)+0 as ord, min(v) div -1 as q from t_8192 group by d order by ord limit 8) union all (select max(k)+0 as ord, min(v) div -1 as q from t_8192 group by d order by ord limit 8)) u;
+-- pass-through readers of the same producer are still bounded
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*Limit: 8\b(?:(?!Plan 1:).)*Plan 1:", true)
+explain with c as (select max(k) as k, min(v) as v, d from t_div group by d)
+select count(*), sum(k), sum(v) from ((select k, v from c order by k+0, k limit 8) union all (select k, v from c order by k+0, k limit 8)) u;
+with c as (select max(k) as k, min(v) as v, d from t_div group by d)
+select count(*), sum(k), sum(v) from ((select k, v from c order by k+0, k limit 8) union all (select k, v from c order by k+0, k limit 8)) u;
 drop database cte_common_topn;
