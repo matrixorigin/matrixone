@@ -4812,7 +4812,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.determineJoinSides(rootID, true)
 		determineHashOnPK(rootID, builder)
 		tagCnt := make(map[int32]int)
-		rootID = builder.removeEffectlessLeftJoins(rootID, tagCnt)
+		rootID = builder.removeEffectlessLeftJoinsInStep(rootID, tagCnt, i)
 		builder.pushdownTopThroughUnionAll(rootID, i)
 		builder.pushdownTopThroughLeftJoin(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
