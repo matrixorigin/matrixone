@@ -48,7 +48,7 @@ func sameRecoveryBind(a, b pb.LockTable) bool {
 func (r *recoveryTarget) matchesLocked(t *activeTxn) bool {
 	// Generations belong to individual pooled objects. A replacement
 	// holder for the same ID can have the same generation on another object.
-	if t != r.holder || t.generation != r.generation || t.remoteService != r.source ||
+	if t != r.holder || t.generation.Load() != r.generation || t.remoteService != r.source ||
 		!bytes.Equal(t.txnID, []byte(r.txn)) || t.hasPendingRemoteWork() {
 		return false
 	}

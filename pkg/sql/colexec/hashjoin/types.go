@@ -98,7 +98,7 @@ type container struct {
 	probeState probeState
 
 	// Pre-computed per-query flags — avoid method calls in per-row probe loop.
-	probeHashOnPK      bool // HashOnPK || mp.HashOnUnique()
+	probeHashOnPK      bool // The built map has an identity group-to-row mapping.
 	probeEmitUnmatched bool // EmitUnmatchedProbe()
 	probeRightSemiAnti bool // !IsRightSemi() && !IsAnti()
 	probeRightJoin     bool

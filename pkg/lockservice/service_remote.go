@@ -100,6 +100,7 @@ var methodVersions = map[pb.Method]int64{
 	pb.Method_GetTxnLock:             defines.MORPCVersion1,
 	pb.Method_GetLockHolder:          defines.MORPCVersion2,
 	pb.Method_GetWaitingList:         defines.MORPCVersion1,
+	pb.Method_GetWaitEdge:            defines.MORPCVersion2,
 	pb.Method_KeepRemoteLock:         defines.MORPCVersion1,
 	pb.Method_GetBind:                defines.MORPCVersion1,
 	pb.Method_KeepLockTableBind:      defines.MORPCVersion1,
@@ -312,6 +313,7 @@ func (s *service) initRemoteHandler() {
 		s.handleRemoteGetLock)
 	s.remote.server.RegisterMethodHandler(pb.Method_GetLockHolder,
 		s.handleRemoteGetLockHolder)
+	s.remote.server.RegisterMethodHandler(pb.Method_GetWaitEdge, s.handleGetWaitEdge)
 	s.remote.server.RegisterMethodHandler(pb.Method_GetWaitingList,
 		s.handleRemoteGetWaitingList)
 	s.remote.server.RegisterMethodHandler(pb.Method_KeepRemoteLock,
@@ -443,6 +445,7 @@ func (s *service) handleRemoteLock(
 	// Preserve the acquisition proof separately from the canonical local bind.
 	bind.SourceEpoch = req.LockTable.SourceEpoch
 	proxyShared := req.Lock.ProxyShared
+	exactRows := req.Lock.Options.ExactRows
 	if txn.lockTableBindTouched(bind, l) &&
 		bind.ServiceID == s.serviceID &&
 		!admission.consume(bind) {
@@ -464,8 +467,10 @@ func (s *service) handleRemoteLock(
 		},
 		func(result pb.Result, err error) {
 			defer completion.callbackDone()
-			if err == nil {
-				if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l); e != nil {
+			isConflictOrReject := moerr.IsMoErrCode(err, moerr.ErrLockConflict) ||
+				(exactRows && moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+			if err == nil || isConflictOrReject {
+				if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l, isConflictOrReject); e != nil {
 					result = pb.Result{}
 					err = e
 				}
@@ -638,7 +643,13 @@ func (s *service) handleForwardLock(
 		s.incRef(bind.Group, bind.Table)
 	}
 	proxyShared := req.Lock.ProxyShared
+	exactRows := req.Lock.Options.ExactRows
 	txnID := append([]byte(nil), req.Lock.TxnID...)
+	reqSnapshot := forwardLockRequestSnapshot{
+		lockTable: req.LockTable,
+		txnID:     txnID,
+		serviceID: req.Lock.ServiceID,
+	}
 	s.bindChangeMu.RUnlock()
 	defer txn.Unlock()
 
@@ -654,8 +665,10 @@ func (s *service) handleForwardLock(
 		},
 		func(result pb.Result, err error) {
 			defer completion.callbackDone()
-			if err == nil {
-				if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l); e != nil {
+			isConflictOrReject := moerr.IsMoErrCode(err, moerr.ErrLockConflict) ||
+				(exactRows && moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+			if err == nil || isConflictOrReject {
+				if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l, isConflictOrReject); e != nil {
 					result = pb.Result{}
 					err = e
 				}
@@ -663,8 +676,8 @@ func (s *service) handleForwardLock(
 				current := s.tableGroups.get(bind.Group, bind.Table)
 				err = s.bindChangeError(txn, bind, current)
 				if err == ErrLockTableOwnerChanged {
-					err = s.forwardOwnerChange(
-						bindCtx, resp, req, current.getBind())
+					err = s.forwardOwnerChangeSnapshot(
+						bindCtx, resp, reqSnapshot, current.getBind())
 				}
 			}
 			resp.Lock.Result = result
@@ -673,21 +686,40 @@ func (s *service) handleForwardLock(
 	handlerOwnsAdmission = !completion.transferToCallbackIfPending()
 }
 
+// forwardLockRequestSnapshot holds value-copied metadata extracted before an
+// async forwarded lock callback so the closure retains zero references to the
+// pooled *pb.Request after handleForwardLock returns.
+type forwardLockRequestSnapshot struct {
+	lockTable pb.LockTable
+	txnID     []byte
+	serviceID string
+}
+
 func (s *service) forwardOwnerChange(
 	ctx context.Context, resp *pb.Response, req *pb.Request, next pb.LockTable,
 ) error {
+	return s.forwardOwnerChangeSnapshot(ctx, resp, forwardLockRequestSnapshot{
+		lockTable: req.LockTable,
+		txnID:     req.Lock.TxnID,
+		serviceID: req.Lock.ServiceID,
+	}, next)
+}
+
+func (s *service) forwardOwnerChangeSnapshot(
+	ctx context.Context, resp *pb.Response, snap forwardLockRequestSnapshot, next pb.LockTable,
+) error {
 	allocator := s.allocatorStateSnapshot()
-	if !hasNewLockOwner(req.LockTable, next) || next.AllocatorID != allocator.id || next.Version < allocator.version {
+	if !hasNewLockOwner(snap.lockTable, next) || next.AllocatorID != allocator.id || next.Version < allocator.version {
 		return ErrLockTableBindChanged
 	}
-	if req.LockTable.AllocatorID != allocator.id {
-		if err := s.withForwardBindResolver(ctx, req.Lock.TxnID, func(ctx context.Context) error {
-			return s.resolveMirrorEpoch(ctx, req, &next, allocator)
+	if snap.lockTable.AllocatorID != allocator.id {
+		if err := s.withForwardBindResolver(ctx, snap.txnID, func(ctx context.Context) error {
+			return s.resolveMirrorEpochSnapshot(ctx, snap, &next, allocator)
 		}); err != nil {
 			return err
 		}
 	} else {
-		next.SourceEpoch = req.LockTable.SourceEpoch
+		next.SourceEpoch = snap.lockTable.SourceEpoch
 	}
 	return s.setForwardBinding(resp, next)
 }
@@ -697,12 +729,22 @@ func (s *service) forwardOwnerChange(
 func (s *service) resolveMirrorEpoch(
 	ctx context.Context, req *pb.Request, bind *pb.LockTable, allocator allocatorState,
 ) error {
-	if req.LockTable.AllocatorID == allocator.id {
-		bind.SourceEpoch = req.LockTable.SourceEpoch
+	return s.resolveMirrorEpochSnapshot(ctx, forwardLockRequestSnapshot{
+		lockTable: req.LockTable,
+		txnID:     req.Lock.TxnID,
+		serviceID: req.Lock.ServiceID,
+	}, bind, allocator)
+}
+
+func (s *service) resolveMirrorEpochSnapshot(
+	ctx context.Context, snap forwardLockRequestSnapshot, bind *pb.LockTable, allocator allocatorState,
+) error {
+	if snap.lockTable.AllocatorID == allocator.id {
+		bind.SourceEpoch = snap.lockTable.SourceEpoch
 		return nil
 	}
 	fresh, state, err := getLockTableBindWithContext(
-		ctx, s.remote.client, bind.Group, bind.Table, bind.OriginTable, req.Lock.ServiceID, bind.Sharding)
+		ctx, s.remote.client, bind.Group, bind.Table, bind.OriginTable, snap.serviceID, bind.Sharding)
 	if err != nil || state.id != allocator.id || !sameRecoveryBind(fresh, *bind) || fresh.SourceEpoch == 0 {
 		return ErrLockTableBindChanged
 	}
@@ -906,8 +948,13 @@ func (s *service) handleAbortRemoteDeadlockTxn(
 	req *pb.Request,
 	resp *pb.Response,
 	cs morpc.ClientSession) {
-	s.abortDeadlockTxn(req.GetAbortRemoteDeadlockTxn().Txn, ErrDeadLockDetected)
-	resp.AbortRemoteDeadlockTxn.OK = true
+	// Routing uses the CN UUID, but wait generations belong to the exact
+	// service instance. Never forward an abort back to a restarted owner.
+	wait := req.GetAbortRemoteDeadlockTxn().Txn
+	resp.AbortRemoteDeadlockTxn.OK = wait.WaiterAddress == s.serviceID
+	if resp.AbortRemoteDeadlockTxn.OK {
+		s.abortDeadlockTxn(wait, ErrDeadLockDetected)
+	}
 	writeResponse(s.logger, cancel, resp, nil, cs)
 }
 
@@ -1282,6 +1329,10 @@ func (s *service) handleFetchWhoWaitingMe(ctx context.Context) {
 				})
 			stopServiceCancel()
 			fetchCancel()
+			if fetchErr == errWaitSnapshotRetired {
+				w.resp.GetWaitingList.WaitingList = nil
+				fetchErr = nil
+			}
 			writeResponse(s.logger, w.cancel, w.resp, fetchErr, w.cs)
 		}
 	}

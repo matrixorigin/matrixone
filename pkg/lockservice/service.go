@@ -161,6 +161,7 @@ func NewLockService(
 		s.fetchTxnWaitingList,
 		s.abortDeadlockTxn,
 	)
+	s.deadlockDetector.edgeService = s
 	s.clock = runtime.ServiceRuntime(cfg.ServiceID).Clock()
 
 	s.rejoin.latest.Store(&retirementSample{sent: time.Now()})
@@ -272,7 +273,7 @@ func (s *service) Lock(
 	// and getLock. The doAcquireLock and getLock operations of the same transaction
 	// will be concurrent (deadlock detection), which may lead to a deadlock in mutex.
 	txn.Lock()
-	if txn.closing.Load() || txn.generation != source.generation || !bytes.Equal(txn.txnID, txnID) {
+	if txn.closing.Load() || txn.generation.Load() != source.generation || !bytes.Equal(txn.txnID, txnID) {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
 		return pb.Result{}, ErrTxnNotFound
@@ -326,8 +327,10 @@ func (s *service) Lock(
 			result = r
 			err = e
 		})
-	if err == nil {
-		if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l); e != nil {
+	isConflictOrReject := moerr.IsMoErrCode(err, moerr.ErrLockConflict) ||
+		(options.ExactRows && moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	if err == nil || isConflictOrReject {
+		if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l, isConflictOrReject); e != nil {
 			result = pb.Result{}
 			err = e
 		}
@@ -554,7 +557,7 @@ func (s *service) unlockTransactionWithContext(
 		txn.Lock()
 	}
 	defer txn.Unlock()
-	if entry.generation != txn.generation || !bytes.Equal(txn.txnID, txnID) {
+	if entry.generation != txn.generation.Load() || !bytes.Equal(txn.txnID, txnID) {
 		return nil
 	}
 
@@ -577,7 +580,7 @@ func (s *service) unlockTransactionWithContext(
 	if err := txn.joinRemoteLocksLocked(ctx); err != nil {
 		return err
 	}
-	if entry.generation != txn.generation || !bytes.Equal(txn.txnID, txnID) {
+	if entry.generation != txn.generation.Load() || !bytes.Equal(txn.txnID, txnID) {
 		return nil
 	}
 	binds := txn.lockTableBindsLocked()
@@ -601,7 +604,7 @@ func (s *service) unlockTransactionWithContext(
 		case <-ctx.Done():
 		}
 		txn.Lock()
-		if entry.generation != txn.generation || !bytes.Equal(txn.txnID, txnID) {
+		if entry.generation != txn.generation.Load() || !bytes.Equal(txn.txnID, txnID) {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -1243,7 +1246,7 @@ func (s *service) fetchTxnWaitingList(ctx context.Context, txn pb.WaitTxn, waite
 		if !bytes.Equal(txnID, txn.TxnID) {
 			return true, nil
 		}
-		return activeTxn.fetchWhoWaitingMe(
+		added, err := activeTxn.fetchWhoWaitingMe(
 			ctx,
 			s.serviceID,
 			txnID,
@@ -1251,6 +1254,11 @@ func (s *service) fetchTxnWaitingList(ctx context.Context, txn pb.WaitTxn, waite
 			func(ctx context.Context, group uint32, table uint64) (lockTable, error) {
 				return s.getLockTable(ctx, group, table)
 			})
+		if err == errWaitSnapshotRetired {
+			waiters.discardCurrentFetch()
+			return true, nil
+		}
+		return added, err
 	}
 
 	waitingList, err := s.getTxnWaitingListOnRemote(ctx, txn.TxnID, txn.CreatedOn)
@@ -1666,6 +1674,7 @@ func (s *service) checkBindChangedBeforeLockSuccess(
 	txn *activeTxn,
 	txnID []byte,
 	expected lockTable,
+	checkDeadlock bool,
 ) error {
 	// Let any pending bind-change fence complete before reporting lock success.
 	// Keep the lock order consistent with Lock: bindChangeMu before txn.Lock.
@@ -1684,6 +1693,9 @@ func (s *service) checkBindChangedBeforeLockSuccess(
 	if !sameLockTableForTxn(s.tableGroups.get(bind.Group, bind.Table), expected) {
 		txn.markBindChangedLocked(s.logger)
 		return ErrLockTableBindChanged
+	}
+	if checkDeadlock && txn.deadlockFound {
+		return ErrDeadLockDetected
 	}
 	return nil
 }
@@ -2247,7 +2259,7 @@ func (h *mapBasedTxnHolder) prepareHandoffTxn(txnID []byte, remoteService string
 		return entry, false
 	}
 	txn := newActiveTxnLocked(txnID, string(txnID), h.fsp, remoteService)
-	return activeTxnEntry{txn: txn, generation: txn.generation}, true
+	return activeTxnEntry{txn: txn, generation: txn.generation.Load()}, true
 }
 
 // Publish only after every target has reserved its rows. If a real Lock
@@ -2383,7 +2395,7 @@ func (h *mapBasedTxnHolder) publishTxnLocked(shard *activeTxnShard, txn *activeT
 	// conservative while a create is in flight: count == 0 always means that
 	// every shard is empty, which is required by the service drain transition.
 	h.activeTxnCount.Add(1)
-	entry := activeTxnEntry{txn: txn, remoteService: remoteService, generation: txn.generation, bindStamp: stamp}
+	entry := activeTxnEntry{txn: txn, remoteService: remoteService, generation: txn.generation.Load(), bindStamp: stamp}
 	shard.txns[txnKey] = entry
 	if remoteService != "" {
 		h.trackRemoteHolder(remoteService)
@@ -2518,7 +2530,7 @@ func (h *mapBasedTxnHolder) restoreActiveTxn(txn *activeTxn) bool {
 	}
 	entry.cancelPendingFence(cause)
 	h.activeTxnCount.Add(1)
-	shard.txns[txn.txnKey] = activeTxnEntry{txn: txn, remoteService: txn.remoteService, generation: txn.generation, bindStamp: entry.bindStamp}
+	shard.txns[txn.txnKey] = activeTxnEntry{txn: txn, remoteService: txn.remoteService, generation: txn.generation.Load(), bindStamp: entry.bindStamp}
 	if txn.remoteService != "" {
 		h.trackRemoteHolder(txn.remoteService)
 	}
@@ -2781,7 +2793,7 @@ func (h *mapBasedTxnHolder) proxySharedBinds(txn pb.WaitTxn) ([]pb.LockTable, bo
 		return nil, true
 	}
 	defer entry.txn.Unlock()
-	if entry.txn.generation != entry.generation || !bytes.Equal(entry.txn.txnID, txn.TxnID) ||
+	if entry.txn.generation.Load() != entry.generation || !bytes.Equal(entry.txn.txnID, txn.TxnID) ||
 		entry.txn.remoteService != txn.CreatedOn || !entry.txn.representsReaders() {
 		return nil, false
 	}
