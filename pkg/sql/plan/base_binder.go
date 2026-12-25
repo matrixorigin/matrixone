@@ -2150,6 +2150,20 @@ func isNumericContextFunction(name string) bool {
 
 // controlFlowValueIndexes identifies the arguments that can become the
 // result of a conditional expression. Conditions do not supply its type.
+// isControlFlowCondition reports whether argument idx of a conditional is a
+// predicate rather than a selectable value.
+func isControlFlowCondition(name string, idx, count int) bool {
+	if name != "if" && name != "iff" && name != "case" {
+		return false
+	}
+	for _, value := range controlFlowValueIndexes(name, count) {
+		if value == idx {
+			return false
+		}
+	}
+	return true
+}
+
 func controlFlowValueIndexes(name string, count int) []int {
 	switch name {
 	case "if", "iff":
@@ -3470,7 +3484,14 @@ func (b *baseBinder) bindFuncWithArgs(
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 			}
+			// A conditional predicate tests truth at working precision, like a
+			// comparison, independent of whether the result is projected.
+			outerDivision := b.division
+			if isControlFlowCondition(name, idx, len(astArgs)) {
+				b.division = divisionContext{consume: true}
+			}
 			expr, err := b.impl.BindExpr(arg, depth, false)
+			b.division = outerDivision
 			b.numericParamType = paramType
 			b.numericSubqueryTarget = subqueryTarget
 			if err != nil {

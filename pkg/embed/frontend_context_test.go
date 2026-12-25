@@ -250,6 +250,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			row = conn.QueryRowContext(ctx, "select sign(1/32768), sign(coalesce(1/32768,2/32768)), sign(-1/32768), sign(2/32768), sign(1/32768)=1")
 			require.NoError(t, row.Scan(&signDirect, &signConditional, &signNegative, &signControl, &signEqual))
 			require.Equal(t, []int{1, 1, -1, 1, 1}, []int{signDirect, signConditional, signNegative, signControl, signEqual})
+			// A conditional predicate keeps its truth value in projection and comparison.
+			var ifProjected, ifEqual, ifControl, ifZero, caseProjected int
+			row = conn.QueryRowContext(ctx, "select if(1/32768,10,20), if(1/32768,10,20)=10, if(2/32768,10,20), if(0/32768,10,20), case when 1/32768 then 10 else 20 end")
+			require.NoError(t, row.Scan(&ifProjected, &ifEqual, &ifControl, &ifZero, &caseProjected))
+			require.Equal(t, []int{10, 1, 10, 20, 10}, []int{ifProjected, ifEqual, ifControl, ifZero, caseProjected})
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
