@@ -111,6 +111,15 @@ func DecodeEnumMembers(payload string, encoding uint32) (EnumMembers, error) {
 	return members, nil
 }
 
+// CountEnumMembers returns the number of members without reading them.
+func CountEnumMembers(payload string, encoding uint32) (int, error) {
+	if encoding == EnumEncodingLegacy {
+		return strings.Count(payload, ",") + 1, nil
+	}
+	count, _, err := readEnumFrameHeader(payload, encoding)
+	return count, err
+}
+
 // FindEnumMember returns the member with the given ordinal. It fails for the same
 // definitions as DecodeEnumMembers, but does not allocate memory. It is the cheaper
 // way if a statement needs the members only once.
