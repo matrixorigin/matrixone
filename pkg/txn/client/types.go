@@ -40,7 +40,8 @@ type TxnClientCreateOption func(*txnClient)
 
 // TxnTimestampAware transaction timestamp aware
 type TxnTimestampAware interface {
-	// Minimum Active Transaction Timestamp
+	// MinTimestamp returns the earliest assigned active snapshot, or zero
+	// if there is none. It does not wait for logtail application.
 	MinTimestamp() timestamp.Timestamp
 	// WaitLogTailAppliedAt wait log tail applied at ts
 	WaitLogTailAppliedAt(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error)
