@@ -883,17 +883,30 @@ func (ses *Session) sqlModeHasNoUnsignedSubtraction() bool {
 	return ok && mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
 }
 
-func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction bool, val interface{}) {
+func (ses *Session) sqlModeHasOnlyFullGroupBy() bool {
+	if ses == nil {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("sql_mode")
+	if err != nil {
+		return false
+	}
+	has, ok := sqlModeHasOnlyFullGroupByValue(value)
+	return ok && has
+}
+
+func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy bool, val interface{}) {
 	ses.updateSqlModeNoAutoValueOnZero(val)
-	newNative, ok := sqlModeHasMatrixOneNativeValue(val)
+	mode, ok := val.(string)
 	if !ok {
 		return
 	}
-	newNoUnsignedSubtraction, ok := val.(string)
-	if !ok {
-		return
-	}
-	if oldNative != newNative || oldNoUnsignedSubtraction != mysql.HasSQLMode(newNoUnsignedSubtraction, mysql.SQLModeNoUnsignedSubtraction) {
+	newNative := mysql.HasMatrixOneNativeSQLMode(mode)
+	newNoUnsignedSubtraction := mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
+	newOnlyFullGroupBy := mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
+	if oldNative != newNative ||
+		oldNoUnsignedSubtraction != newNoUnsignedSubtraction ||
+		oldOnlyFullGroupBy != newOnlyFullGroupBy {
 		ses.cleanCache()
 	}
 }

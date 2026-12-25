@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -661,10 +662,12 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		if binding != nil && binding.indexBackfillRaw {
 			rawSpecial = true
 		}
-		// Display-wrapped special columns historically do not participate in
-		// this binder's bare-column accounting.
-		if aggregateInput == nil && (rawSpecial || !isEnumOrSetPlanType(typ)) {
-			b.boundCols = append(b.boundCols, table+"."+col)
+		if aggregateInput == nil {
+			b.boundCols = append(b.boundCols, boundColumn{
+				name:      table + "." + col,
+				relation:  relPos,
+				columnPos: colPos,
+			})
 		}
 		if !rawSpecial {
 			ordinal, err := b.builder.projectedNonReversibleEnumOrdinal(binding, colPos)
@@ -3301,9 +3304,24 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	return b.bindFuncWithArgs(name, astArgs, depth, repeatedLeft, repeatedRight, nil)
 }
 
+func (b *baseBinder) allowInternalIndexBinaryPrefix() bool {
+	if b == nil || b.ctx == nil {
+		return false
+	}
+	for _, binding := range b.ctx.bindings {
+		if binding != nil && binding.indexBackfillRaw {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *baseBinder) bindFuncWithArgs(
 	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
+	if strings.EqualFold(name, indexBinaryPrefixFuncName) && !b.allowInternalIndexBinaryPrefix() {
+		return nil, moerr.NewNotSupported(b.GetContext(), indexBinaryPrefixFuncName)
+	}
 	zeroScalarRewriteGeneration := uint64(0)
 	zeroScalarRetentionGeneration := uint64(0)
 	if b.builder != nil {
@@ -5340,28 +5358,6 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 	}
 
-	if name == "round" || name == "ceil" || name == "ceiling" || name == "floor" && argsType[0].IsDecimal() {
-		if len(argsType) == 1 {
-			returnType.Scale = 0
-		} else if lit, ok := args[1].Expr.(*plan.Expr_Lit); ok {
-			if litval, ok := lit.Lit.GetValue().(*plan.Literal_I64Val); ok {
-				scale := litval.I64Val
-				if scale > 38 {
-					scale = 38
-				}
-				if scale < 0 {
-					scale = 0
-				}
-				if returnType.Scale > int32(scale) {
-					returnType.Scale = int32(scale)
-					if returnType.Scale < 0 {
-						returnType.Scale = 0
-					}
-				}
-			}
-		}
-	}
-
 	// Geometry constructors with an explicit constant SRID argument record the
 	// SRID in the result type's Width (geometry cells store bare WKB, so SRID
 	// lives in the type). A non-constant SRID cannot be represented this way.
@@ -5637,6 +5633,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 	}
 
+	refineDecimalRoundingReturnType(ctx, name, args, argsType, &returnType, builder)
+
 	// return new expr
 	Typ := makePlan2Type(&returnType)
 	Typ.NotNullable = function.DeduceNotNullable(funcID, args)
@@ -5671,6 +5669,383 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		return makePlan2CastExpr(ctx, expr, target)
 	}
 	return expr, nil
+}
+
+// refineDecimalRoundingReturnType derives metadata from the input domain and a
+// constant digits argument. Keep the physical decimal family and its overload
+// so the plan remains executable across a rolling upgrade.
+func refineDecimalRoundingReturnType(
+	ctx context.Context,
+	name string,
+	args []*plan.Expr,
+	argsType []types.Type,
+	returnType *types.Type,
+	builder *QueryBuilder,
+) {
+	if len(argsType) == 0 || !argsType[0].IsDecimal() {
+		return
+	}
+	directed := name == "ceil" || name == "ceiling" || name == "floor"
+	if !directed && name != "round" && name != "truncate" {
+		return
+	}
+	input := argsType[0]
+	physicalPrecision := input.Oid.ToType().Width
+	maxPrecision := min(physicalPrecision, 65) // SQL DECIMAL precision limit
+	inputWidth := input.Width
+	if inputWidth <= 0 {
+		// Synthesized decimals, such as unary minus of BIGINT UNSIGNED,
+		// can have unspecified precision. Use the SQL family bound
+		// even when rounding leaves the input scale unchanged.
+		inputWidth = maxPrecision
+		returnType.Width = inputWidth
+	} else if inputWidth > maxPrecision {
+		// Internal Decimal256 expressions (e.g. COALESCE(DECIMAL(38,0),
+		// DECIMAL(38,38)) -> Decimal256(76,38)) can exceed the 65-digit
+		// SQL declaration cap up to the physical family capacity.
+		maxPrecision = physicalPrecision
+	}
+	integerDigits := max(inputWidth-input.Scale, 0)
+	digits := int64(0)
+	if len(args) == 2 {
+		resolved, isNull, ok := resolveDecimalRoundingDigits(ctx, args[1], builder)
+		if isNull {
+			return
+		}
+		if !ok {
+			// Runtime or non-constant digits retain the input scale and
+			// reserve room for a carry within the decimal family.
+			if directed {
+				returnType.Width = maxPrecision
+			} else if name == "round" {
+				returnType.Width = min(inputWidth+1, maxPrecision)
+			}
+			return
+		}
+		digits = resolved
+	}
+	if digits >= int64(input.Scale) {
+		return
+	}
+	returnType.Scale = int32(max(digits, 0))
+	if digits < 0 && !directed {
+		// Preserve the conservative negative-D envelope. ROUND can carry
+		// into the next integer digit, while TRUNCATE cannot.
+		if name == "round" {
+			returnType.Width = max(inputWidth, min(integerDigits+1, maxPrecision))
+		}
+		return
+	}
+	precision := integerDigits + returnType.Scale
+	if name != "truncate" {
+		precision++
+	}
+	if directed && digits < 0 {
+		// Directed rounding can reach a quantum beyond the input domain.
+		// Clamp the position before negating it, including INT64_MIN.
+		position := max(digits, -int64(maxPrecision))
+		precision = max(precision, 1-int32(position))
+	}
+	returnType.Width = min(max(precision, 1), maxPrecision)
+}
+
+func resolveDecimalRoundingDigits(
+	ctx context.Context,
+	arg *plan.Expr,
+	builder *QueryBuilder,
+) (int64, bool, bool) {
+	if digits, isNull, handled, ok := literalDecimalRoundingDigits(arg); handled {
+		return digits, isNull, ok
+	}
+	if builder == nil || builder.compCtx == nil || builder.odkuValidationParams != nil ||
+		defines.IsAuthorizationViewBinding(ctx) {
+		return 0, false, false
+	}
+	proc := builder.compCtx.GetProcess()
+	if proc == nil || proc.Ctx == nil || proc.Mp() == nil {
+		return 0, false, false
+	}
+	folded, ok := evalConstantRoundingDigitsExpr(arg, proc, builder.isPrepareStatement)
+	if !ok || folded == nil {
+		return 0, false, false
+	}
+	digits, isNull, _, ok := literalDecimalRoundingDigits(folded)
+	return digits, isNull, ok
+}
+
+// evalConstantRoundingDigitsExpr lazily evaluates deterministic constant
+// expressions for rounding-digit metadata derivation without executing
+// unreachable CASE/IF/COALESCE branches or freezing sql_mode-dependent
+// temporal casts during PREPARE.
+func evalConstantRoundingDigitsExpr(
+	expr *plan.Expr,
+	proc *process.Process,
+	isPrepared bool,
+) (*plan.Expr, bool) {
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_Lit, *plan.Expr_T, *plan.Expr_Vec:
+		return expr, true
+	case *plan.Expr_List:
+		items := make([]*plan.Expr, len(e.List.List))
+		for i, item := range e.List.List {
+			folded, ok := evalConstantRoundingDigitsExpr(item, proc, isPrepared)
+			if !ok {
+				return nil, false
+			}
+			items[i] = folded
+		}
+		copied := *expr
+		copied.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, &copied, proc, false, true)
+		return folded, err == nil
+	case *plan.Expr_F:
+		fn := e.F
+		f, exists := function.GetFunctionByIdWithoutError(fn.Func.GetObj())
+		if !exists || f.CannotFold() || f.IsRealTimeRelated() || f.IsAgg() || f.IsWin() {
+			return nil, false
+		}
+		if isPrepared && isSqlModeDependentTemporalCastFn(fn) {
+			return nil, false
+		}
+		fid, _ := function.DecodeOverloadID(fn.Func.GetObj())
+		args := make([]*plan.Expr, len(fn.Args))
+		switch fid {
+		case function.CASE:
+			for i := range fn.Args {
+				args[i] = typedNullRoundingArg(fn.Args[i].Typ)
+			}
+			matched := false
+			for i := 0; i+1 < len(fn.Args); i += 2 {
+				cond, ok := evalConstantRoundingDigitsExpr(fn.Args[i], proc, isPrepared)
+				if !ok {
+					return nil, false
+				}
+				args[i] = cond
+				if lit := cond.GetLit(); lit != nil && !lit.Isnull && lit.GetBval() {
+					branch, ok := evalConstantRoundingDigitsExpr(fn.Args[i+1], proc, isPrepared)
+					if !ok {
+						return nil, false
+					}
+					args[i+1] = branch
+					matched = true
+					break
+				}
+			}
+			if !matched && len(fn.Args)%2 == 1 {
+				branch, ok := evalConstantRoundingDigitsExpr(fn.Args[len(fn.Args)-1], proc, isPrepared)
+				if !ok {
+					return nil, false
+				}
+				args[len(fn.Args)-1] = branch
+			}
+
+		case function.IFF:
+			for i := range fn.Args {
+				args[i] = typedNullRoundingArg(fn.Args[i].Typ)
+			}
+			cond, ok := evalConstantRoundingDigitsExpr(fn.Args[0], proc, isPrepared)
+			if !ok {
+				return nil, false
+			}
+			args[0] = cond
+			truthy, ok := evalConstantIffCondition(cond, proc)
+			if !ok {
+				return nil, false
+			}
+			selected := 2
+			if truthy {
+				selected = 1
+			}
+			branch, ok := evalConstantRoundingDigitsExpr(fn.Args[selected], proc, isPrepared)
+			if !ok {
+				return nil, false
+			}
+			args[selected] = branch
+
+		case function.COALESCE:
+			for i := range fn.Args {
+				args[i] = typedNullRoundingArg(fn.Args[i].Typ)
+			}
+			for i, arg := range fn.Args {
+				val, ok := evalConstantRoundingDigitsExpr(arg, proc, isPrepared)
+				if !ok {
+					return nil, false
+				}
+				args[i] = val
+				if lit := val.GetLit(); lit == nil || !lit.Isnull {
+					break
+				}
+			}
+
+		default:
+			for i, arg := range fn.Args {
+				folded, ok := evalConstantRoundingDigitsExpr(arg, proc, isPrepared)
+				if !ok {
+					return nil, false
+				}
+				args[i] = folded
+			}
+		}
+		copiedFn := *fn
+		copiedFn.Args = args
+		if rule.IsDivisionByZeroConstant(&copiedFn) {
+			return nil, false
+		}
+		copied := *expr
+		copied.Expr = &plan.Expr_F{F: &copiedFn}
+		vec, free, err := colexec.GetReadonlyResultFromExpression(proc, &copied, []*batch.Batch{batch.EmptyForConstFoldBatch})
+		if err != nil {
+			return nil, false
+		}
+		defer free()
+		if c := rule.GetConstantValue(vec, false, 0); c != nil {
+			copied.Typ.Scale = vec.GetType().Scale
+			copied.Typ.Width = vec.GetType().Width
+			copied.Typ.NotNullable = !c.Isnull
+			copied.Expr = &plan.Expr_Lit{Lit: c}
+			return &copied, true
+		}
+		// Non-null values without a plan.Literal representation (e.g. Decimal256)
+		// still evaluated cleanly; keep the rewritten deterministic subtree so
+		// enclosing casts or truth checks can resolve the final scalar value.
+		return &copied, true
+	default:
+		return nil, false
+	}
+}
+
+func evalConstantIffCondition(cond *plan.Expr, proc *process.Process) (bool, bool) {
+	if lit := cond.GetLit(); lit != nil {
+		if lit.Isnull {
+			return false, true
+		}
+		if b, ok := lit.GetValue().(*plan.Literal_Bval); ok {
+			return b.Bval, true
+		}
+	}
+	vec, free, err := colexec.GetReadonlyResultFromExpression(proc, cond, []*batch.Batch{batch.EmptyForConstFoldBatch})
+	if err == nil {
+		defer free()
+		truthy, evalErr := function.IffConditionTruthyAt(vec, 0, function.CompatibilityModeFromProcess(proc))
+		if evalErr == nil {
+			return truthy, true
+		}
+	}
+	return false, false
+}
+
+func typedNullRoundingArg(typ plan.Type) *plan.Expr {
+	typ.NotNullable = false
+	return &plan.Expr{
+		Typ:  typ,
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+	}
+}
+
+func isSqlModeDependentTemporalCastFn(fn *plan.Function) bool {
+	fid, _ := function.DecodeOverloadID(fn.Func.GetObj())
+	if fid != function.CAST || len(fn.Args) != 2 {
+		return false
+	}
+	switch types.T(fn.Args[0].Typ.Id) {
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
+		types.T_blob, types.T_text, types.T_datalink:
+	default:
+		return false
+	}
+	switch types.T(fn.Args[1].Typ.Id) {
+	case types.T_date, types.T_datetime, types.T_timestamp:
+		return true
+	default:
+		return false
+	}
+}
+
+func literalDecimalRoundingDigits(expr *plan.Expr) (digits int64, isNull, handled, ok bool) {
+	raw := expr
+	if fn := raw.GetF(); fn != nil && fn.Func != nil &&
+		fn.Func.ObjName == "cast" && len(fn.Args) == 2 &&
+		raw.Typ.Id == int32(types.T_int64) {
+		if _, slot := function.DecodeOverloadID(fn.Func.GetObj()); slot == 0 {
+			raw = fn.Args[0]
+		}
+	}
+	lit := raw.GetLit()
+	if lit == nil {
+		return 0, false, false, false
+	}
+	if lit.Isnull {
+		return 0, true, true, false
+	}
+	switch v := lit.GetValue().(type) {
+	case *plan.Literal_I64Val:
+		return v.I64Val, false, true, true
+	case *plan.Literal_I32Val:
+		return int64(v.I32Val), false, true, true
+	case *plan.Literal_I16Val:
+		return int64(v.I16Val), false, true, true
+	case *plan.Literal_I8Val:
+		return int64(v.I8Val), false, true, true
+	case *plan.Literal_U32Val:
+		return int64(v.U32Val), false, true, true
+	case *plan.Literal_U16Val:
+		return int64(v.U16Val), false, true, true
+	case *plan.Literal_U8Val:
+		return int64(v.U8Val), false, true, true
+	case *plan.Literal_U64Val:
+		if v.U64Val > math.MaxInt64 {
+			return 0, false, true, false
+		}
+		return int64(v.U64Val), false, true, true
+	case *plan.Literal_Bval:
+		if v.Bval {
+			return 1, false, true, true
+		}
+		return 0, false, true, true
+	case *plan.Literal_Fval:
+		return floatLiteralToInt64Digits(float64(v.Fval))
+	case *plan.Literal_Dval:
+		return floatLiteralToInt64Digits(v.Dval)
+	case *plan.Literal_Decimal64Val:
+		scaled, err := types.Decimal64(v.Decimal64Val.A).Scale(-raw.Typ.Scale)
+		if err != nil {
+			return 0, false, true, false
+		}
+		return int64(scaled), false, true, true
+	case *plan.Literal_Decimal128Val:
+		dec := types.Decimal128{
+			B0_63:   uint64(v.Decimal128Val.A),
+			B64_127: uint64(v.Decimal128Val.B),
+		}
+		scaled, err := dec.Scale(-raw.Typ.Scale)
+		if err != nil {
+			return 0, false, true, false
+		}
+		n, err := strconv.ParseInt(scaled.Format(0), 10, 64)
+		if err != nil {
+			return 0, false, true, false
+		}
+		return n, false, true, true
+	case *plan.Literal_Sval:
+		n, err := function.ParseImplicitSignedInt64([]byte(v.Sval), lit.IsBin)
+		if err != nil {
+			return 0, false, true, false
+		}
+		return n, false, true, true
+	case *plan.Literal_EnumVal:
+		return int64(v.EnumVal), false, true, true
+	default:
+		return 0, false, false, false
+	}
+}
+
+func floatLiteralToInt64Digits(v float64) (digits int64, isNull, handled, ok bool) {
+	r := math.Round(v)
+	const maxExclusiveInt64Float = 1 << 63
+	if math.IsNaN(r) || math.IsInf(r, 0) || r < math.MinInt64 || r >= maxExclusiveInt64Float {
+		return 0, false, true, false
+	}
+	return int64(r), false, true, true
 }
 
 func bindFormattedUnixTime(ctx context.Context, args []*Expr) (*Expr, error) {

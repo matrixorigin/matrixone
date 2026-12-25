@@ -2701,6 +2701,8 @@ func createPrepareStmtInSession(
 		recheckPublishedView:  manifestChanged,
 		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
 		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		OnlyFullGroupBy:       mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
+		onlyFullGroupBySet:    true,
 		timeZone:              executionSes.GetTimeZone(),
 		remapDb:               maps.Clone(execCtx.remapDb),
 		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
