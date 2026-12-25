@@ -648,4 +648,149 @@ func TestTableCloneBinaryPrefixCompatibility(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("system_bootstrap_hidden_index_ordinary_rel_allowed_with_matching_key_oid", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		srcTableDef := makeTableDef(catalog.MO_TABLES, 0, &plan.IndexDef{
+			IndexName:      "idx_rel_logical_id",
+			Unique:         true,
+			IndexTableName: catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+		})
+		dstTableDef := makeTableDef(catalog.MO_TABLES, 0, &plan.IndexDef{
+			IndexName:      "idx_rel_logical_id",
+			Unique:         true,
+			IndexTableName: "__mo_index_unique_cloned_logical_id",
+		})
+		bootstrapSrcIdx := &plan.TableDef{
+			DbId:      catalog.MO_CATALOG_ID,
+			DbName:    catalog.MO_CATALOG,
+			TblId:     catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+			Name:      catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+			TableType: catalog.SystemOrdinaryRel,
+			Cols: []*plan.ColDef{
+				{Name: catalog.IndexTableIndexColName, Typ: plan.Type{Id: int32(types.T_uint64)}},
+			},
+		}
+		clonedDstIdx := &plan.TableDef{
+			DbId:      9001,
+			DbName:    "cloned_catalog",
+			TblId:     9002,
+			Name:      "__mo_index_unique_cloned_logical_id",
+			TableType: catalog.SystemIndexRel,
+			Cols: []*plan.ColDef{
+				{Name: catalog.IndexTableIndexColName, Typ: plan.Type{Id: int32(types.T_uint64)}},
+			},
+		}
+		makeClone := func(srcIdx, dstIdx *plan.TableDef) *TableClone {
+			return &TableClone{
+				Ctx:          &TableCloneCtx{SrcCtx: proc.Ctx, SrcTblDef: srcTableDef},
+				dstMasterRel: &autoIncrementTestRelation{name: dstTableDef.Name, def: dstTableDef},
+				srcRel:       map[string]engine.Relation{"p0": &autoIncrementTestRelation{name: srcTableDef.Name, def: srcTableDef}},
+				dstRel:       map[string]engine.Relation{"p0": &autoIncrementTestRelation{name: dstTableDef.Name, def: dstTableDef}},
+				srcIdxReader: map[string]engine.Reader{"idx_rel_logical_id.": &cloneTestMetaReader{def: srcIdx}},
+				dstIdxRel:    map[string]engine.Relation{"idx_rel_logical_id.": &autoIncrementTestRelation{name: dstIdx.Name, def: dstIdx}},
+			}
+		}
+
+		// Bootstrapped mo_catalog.__mo_index_unique_mo_tables_logical_id ("r") -> cloned ("i") with matching key OID succeeds.
+		require.NoError(t, makeClone(bootstrapSrcIdx, clonedDstIdx).validateCloneIndexCompatibility(proc.Ctx))
+
+		// Key OID mismatch on the bootstrap system index still fails closed.
+		wrongOIDDstIdx := &plan.TableDef{
+			DbId:      9001,
+			DbName:    "cloned_catalog",
+			TblId:     9002,
+			Name:      "__mo_index_unique_cloned_logical_id",
+			TableType: catalog.SystemIndexRel,
+			Cols: []*plan.ColDef{
+				{Name: catalog.IndexTableIndexColName, Typ: plan.Type{Id: int32(types.T_int64)}},
+			},
+		}
+		assertPreflightAndCallError(t, makeClone(bootstrapSrcIdx, wrongOIDDstIdx), proc, "key column type mismatch")
+
+		// Same exact bootstrap name in a non-catalog DB or with non-system DbId/TblId fails closed on source.
+		for _, tcBadSrc := range []struct {
+			name   string
+			dbID   uint64
+			dbName string
+			tblID  uint64
+			tName  string
+		}{
+			{
+				name:   "same_name_user_db",
+				dbID:   9001,
+				dbName: "user_db",
+				tblID:  90001,
+				tName:  catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+			},
+			{
+				name:   "same_name_wrong_db_id",
+				dbID:   99,
+				dbName: catalog.MO_CATALOG,
+				tblID:  catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+				tName:  catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+			},
+			{
+				name:   "same_name_wrong_tbl_id",
+				dbID:   catalog.MO_CATALOG_ID,
+				dbName: catalog.MO_CATALOG,
+				tblID:  90001,
+				tName:  catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+			},
+			{
+				name:   "non_system_ordinary_name",
+				dbID:   9001,
+				dbName: "user_db",
+				tblID:  90001,
+				tName:  "__mo_index_unique_user_ordinary",
+			},
+			{
+				name:   "non_index_system_table",
+				dbID:   catalog.MO_CATALOG_ID,
+				dbName: catalog.MO_CATALOG,
+				tblID:  catalog.MO_TABLES_ID,
+				tName:  catalog.MO_TABLES,
+			},
+		} {
+			t.Run("src_"+tcBadSrc.name, func(t *testing.T) {
+				badSrc := &plan.TableDef{
+					DbId:      tcBadSrc.dbID,
+					DbName:    tcBadSrc.dbName,
+					TblId:     tcBadSrc.tblID,
+					Name:      tcBadSrc.tName,
+					TableType: catalog.SystemOrdinaryRel,
+					Cols: []*plan.ColDef{
+						{Name: catalog.IndexTableIndexColName, Typ: plan.Type{Id: int32(types.T_uint64)}},
+					},
+				}
+				assertPreflightAndCallError(t, makeClone(badSrc, clonedDstIdx), proc, "table type mismatch")
+			})
+		}
+
+		// Destination hidden index must always be SystemIndexRel ("i"): ordinary relkind fails closed even with matching name/IDs.
+		for _, badDst := range []*plan.TableDef{
+			{
+				DbId:      9001,
+				DbName:    "user_db",
+				TblId:     90002,
+				Name:      catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+				TableType: catalog.SystemOrdinaryRel,
+				Cols: []*plan.ColDef{
+					{Name: catalog.IndexTableIndexColName, Typ: plan.Type{Id: int32(types.T_uint64)}},
+				},
+			},
+			{
+				DbId:      catalog.MO_CATALOG_ID,
+				DbName:    catalog.MO_CATALOG,
+				TblId:     catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+				Name:      catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+				TableType: catalog.SystemOrdinaryRel,
+				Cols: []*plan.ColDef{
+					{Name: catalog.IndexTableIndexColName, Typ: plan.Type{Id: int32(types.T_uint64)}},
+				},
+			},
+		} {
+			assertPreflightAndCallError(t, makeClone(clonedDstIdx, badDst), proc, "table type mismatch")
+		}
+	})
 }

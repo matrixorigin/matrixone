@@ -503,7 +503,9 @@ func validateHiddenIndexKeyCompatibility(
 	if srcIdxDef == nil || dstIdxDef == nil {
 		return moerr.NewInternalErrorf(dstCtx, "clone hidden index %q table metadata is missing", indexName)
 	}
-	if srcIdxDef.TableType != catalog.SystemIndexRel || dstIdxDef.TableType != catalog.SystemIndexRel {
+	srcOK := srcIdxDef.TableType == catalog.SystemIndexRel || isBootstrappedSystemHiddenIndex(srcIdxDef)
+	dstOK := dstIdxDef.TableType == catalog.SystemIndexRel
+	if !srcOK || !dstOK {
 		return moerr.NewInternalErrorf(
 			dstCtx,
 			"clone hidden index %q table type mismatch: source %q, destination %q",
@@ -523,6 +525,17 @@ func validateHiddenIndexKeyCompatibility(
 		)
 	}
 	return nil
+}
+
+func isBootstrappedSystemHiddenIndex(def *plan.TableDef) bool {
+	// The bootstrapped catalog logical-ID index table is persisted with
+	// SystemOrdinaryRel ("r") in mo_catalog under fixed IDs while cloned
+	// destinations always create SystemIndexRel ("i") hidden tables.
+	return def.TableType == catalog.SystemOrdinaryRel &&
+		def.DbId == catalog.MO_CATALOG_ID &&
+		def.DbName == catalog.MO_CATALOG &&
+		def.TblId == catalog.MO_TABLES_LOGICAL_ID_INDEX_ID &&
+		def.Name == catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME
 }
 
 func findHiddenIndexKeyCol(def *plan.TableDef, requireRegularKeyCol bool) *plan.ColDef {
