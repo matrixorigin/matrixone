@@ -177,3 +177,18 @@ async def test_pinecone_batch_and_stored_distance(asynchronous):
     assert '`distance` AS `_distance_1`' in calls[-1].args[0]
     assert response.matches[0].metadata == {'distance': 'near', '_distance_0': 9}
     assert response.matches[0].score == 0.25
+
+
+@pytest.mark.parametrize(
+    'metric, distances, scores',
+    [
+        ('cosine', [0, 1, 2], [1, 0, -1]),
+        ('ip', [-10, -1, 2], [10, 1, -2]),
+        ('l2', [0, 1, 2], [0, 1, 2]),
+    ],
+)
+def test_pinecone_metric_scores(metric, distances, scores):
+    index = PineconeCompatibleIndex(None, 'items', 'v')
+    rows = [{'id': i, 'distance': d} for i, d in enumerate(distances)]
+    result = index._materialize_matches(rows, 'id', {'id': 'id'}, {'metric': metric}, '')
+    assert [(m.id, m.score) for m in result.matches] == [(str(i), s) for i, s in enumerate(scores)]

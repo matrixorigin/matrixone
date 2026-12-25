@@ -9,12 +9,13 @@ complete SQL string, so substitutions must respect SQL lexical boundaries.
 
 import json
 import math
+import operator
 import re
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
-from typing import cast
+from typing import Optional, cast
 
 import numpy as np
 from sqlalchemy.dialects.mysql.base import MySQLIdentifierPreparer
@@ -32,6 +33,17 @@ _NUMBER = re.compile(r'(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE](?:[+-][0-9]*|[0-9]+))?
 # With dollar strings we also need whole tokens: name$tag$ is an identifier.
 _SQL_TOKEN = re.compile(r"""[?%:'"`#/-]""")
 _SQL_TOKEN_WITH_DOLLARS = re.compile('|'.join((_SQL_TOKEN.pattern, _NUMBER.pattern, _WORD.pattern)))
+
+
+def integer_or_none(value) -> Optional[int]:
+    """Return a plain SQL integer for indexable values, excluding booleans."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        # Before Python 3.10 index() could retain a subclass's display format.
+        return int.__int__(operator.index(value))
+    except TypeError:
+        return None
 
 
 def _json_scalar(value):
