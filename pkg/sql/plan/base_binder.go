@@ -599,6 +599,10 @@ func unwrapParenExpr(astExpr tree.Expr) tree.Expr {
 	}
 }
 
+func isStatementDigestFunction(name string) bool {
+	return name == "statement_digest" || name == "statement_digest_text"
+}
+
 func isStatementDigestLiteralAST(astExpr tree.Expr) bool {
 	switch unwrapParenExpr(astExpr).(type) {
 	case *tree.NumVal, *tree.StrVal:
@@ -5688,7 +5692,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		integerInputs = b.builder.integerPrecision.functionInputs(b.ctx, name, args)
 	}
 	callCtx := b.GetContext()
-	if name == "statement_digest_text" && len(astArgs) == 1 {
+	if isStatementDigestFunction(name) && len(astArgs) == 1 {
 		callCtx = function.WithStatementDigestLiteralArg(callCtx, isStatementDigestLiteralAST(astArgs[0]))
 	}
 	if b.builder != nil {
@@ -10634,23 +10638,23 @@ func bindFuncExprImplByPlanExpr(
 			}
 		}
 	}
-	if err == nil && name == "statement_digest_text" && len(args) == 1 && args[0] != nil {
+	if err == nil && isStatementDigestFunction(name) && len(args) == 1 && args[0] != nil {
+		targetID, targetOverload := function.DecodeOverloadID(fGet.GetEncodedOverloadID())
 		allowPublic := false
 		if args[0].GetLit() != nil {
 			if originalBoundExpr == nil {
 				allowPublic = function.IsStatementDigestLiteralArg(ctx)
 			} else if fn := originalBoundExpr.GetF(); fn != nil && fn.Func != nil {
 				fid, overload := function.DecodeOverloadID(fn.Func.Obj)
-				if fid == function.STATEMENT_DIGEST_TEXT &&
+				if fid == targetID &&
 					!function.IsStatementDigestUndisclosedOverload(overload) {
 					allowPublic = true
 				}
 			}
 		}
 		if !allowPublic {
-			_, overload := function.DecodeOverloadID(fGet.GetEncodedOverloadID())
 			fGet, err = function.GetFunctionByNameWithOverload(
-				ctx, name, lookupTypes, function.StatementDigestUndisclosedOverload(overload))
+				ctx, name, lookupTypes, function.StatementDigestUndisclosedOverload(targetOverload))
 		}
 	}
 	if err != nil {

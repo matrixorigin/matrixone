@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -185,16 +186,30 @@ func TestNonStrictMultilineRangesFitWorkers(t *testing.T) {
 		require.NoError(t, err)
 	}()
 	for _, tc := range []struct {
-		name  string
-		nodes engine.Nodes
+		name    string
+		nodes   engine.Nodes
+		workers int
+		maxDop  int64
+		budget  int32
+		service string
 	}{
-		{"one stage", engine.Nodes{{Addr: "cn1:6001", Mcpu: 3}}},
-		{"empty last stage", engine.Nodes{{Addr: "cn1:6001", Mcpu: 2}, {Addr: "cn2:6001", Mcpu: 1}}},
-		{"partial last stage", engine.Nodes{{Addr: "cn1:6001", Mcpu: 1}, {Addr: "cn2:6001", Mcpu: 2}}},
+		{"one stage", engine.Nodes{{Addr: "cn1:6001", Mcpu: 3}}, 3, 0, 0, ""},
+		{"local capacity", engine.Nodes{{Addr: "cn1:6001", Mcpu: 2}, {Addr: "cn2:6001", Mcpu: 1}}, 2, 0, 0, ""},
+		{"single reader", engine.Nodes{{Addr: "cn1:6001", Mcpu: 1}, {Addr: "cn2:6001", Mcpu: 2}}, 1, 0, 0, ""},
+		{"shared empty last stage", engine.Nodes{{Addr: "cn1:6001", Mcpu: 2}, {Addr: "cn2:6001", Mcpu: 1}}, 3, 0, 0, defines.SharedFileServiceName},
+		{"shared partial last stage", engine.Nodes{{Addr: "cn1:6001", Mcpu: 1}, {Addr: "cn2:6001", Mcpu: 2}}, 3, 0, 0, defines.SharedFileServiceName},
+		{"ingress last", engine.Nodes{{Addr: "cn2:6001", Mcpu: 3}, {Addr: "cn1:6001", Mcpu: 3}}, 3, 0, 0, ""},
+		{"named local ETL", engine.Nodes{{Addr: "cn2:6001", Mcpu: 3}}, 3, 0, 0, "etl"},
+		{"ingress absent", engine.Nodes{{Addr: "cn2:6001", Mcpu: 3}}, 3, 0, 0, ""},
+		{"max dop", engine.Nodes{{Addr: "cn2:6001", Mcpu: 3}}, 1, 1, 0, ""},
+		{"query budget", engine.Nodes{{Addr: "cn2:6001", Mcpu: 3}}, 2, 0, 2, ""},
 	} {
+
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewMockCompile(t)
 			c.addr, c.cnList = "cn1:6001", tc.nodes
+			c.ncpu, c.queryNCPU = 3, tc.budget
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{MaxDop: tc.maxDop}}}
 			c.execType = plan2.ExecTypeAP_MULTICN
 			c.anal = &AnalyzeModule{qry: &plan.Query{}}
 			n := &plan.Node{TableDef: &plan.TableDef{}, ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_LOAD)}}
@@ -202,21 +217,43 @@ func TestNonStrictMultilineRangesFitWorkers(t *testing.T) {
 				ExParamConst: tree.ExParamConst{Filepath: file, FileStartOff: start, Format: tree.CSV, ScanType: tree.INFILE, CompressType: tree.NOCOMPRESS, Tail: &tree.TailParameter{}},
 				ExParam:      tree.ExParam{Ctx: fileservice.WithSQLFileAccess(c.proc.Ctx, "sys", "moadmin"), Parallel: true, Strict: false, ExternType: int32(plan.ExternType_LOAD)},
 			}
-			ss, err := c.compileExternScanParallelReadWrite(n, param, []string{file}, []int64{size}, false, -1)
+			source := file
+			wantStages := 1
+			if tc.service != "" {
+				fs, err := fileservice.NewLocalETLFS(tc.service, filepath.Dir(file))
+				require.NoError(t, err)
+				t.Cleanup(func() { fs.Close(t.Context()) })
+				param.FileService = fs
+				source = fileservice.JoinPath(fs.Name(), filepath.Base(file))
+				param.Filepath = source
+				if tc.service == defines.SharedFileServiceName {
+					wantStages = 2
+				}
+			}
+			ss, err := c.compileExternScanParallelReadWrite(n, param, []string{source}, []int64{size}, false, -1)
 			require.NoError(t, err)
 			for _, scope := range ss {
 				t.Cleanup(scope.release)
 			}
-			require.Len(t, ss, len(tc.nodes))
+			require.Len(t, ss, wantStages)
+			require.Equal(t, c.addr, ss[0].NodeInfo.Addr)
+			if wantStages == 2 {
+				require.Equal(t, tc.nodes[1].Addr, ss[1].NodeInfo.Addr)
+			}
+			require.Equal(t, tc.nodes, c.queryWorkerStageNodes())
 			var got []int64
 			workers := 0
 			for _, scope := range ss {
 				workers += scope.NodeInfo.Mcpu
 				got = append(got, scope.RootOp.(*external.External).Es.FileOffsetTotal[0].Offset...)
 			}
-			require.Equal(t, 3, workers)
+			require.Equal(t, tc.workers, workers)
+			if workers == 1 {
+				require.Equal(t, []int64{start, -1}, got)
+				return
+			}
 			require.Equal(t, []int64{start, start + int64(len(data)-len("2,x\n")), start + int64(len(data)-len("2,x\n")), -1}, got,
-				"two intact ranges must be assigned exactly once across three workers")
+				"each intact range must be assigned exactly once")
 		})
 	}
 }

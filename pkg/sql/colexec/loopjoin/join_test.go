@@ -491,6 +491,7 @@ func TestLoopJoinResetClearsResumeGeneration(t *testing.T) {
 	join.ctr.batRowIdx = 11
 	join.ctr.probeMatched = true
 	join.ctr.condVec = &vector.Vector{}
+	join.ctr.condMatcher = conditionMatcher{isConst: true, constVal: true}
 	join.ctr.condProbeIdx = 7
 	join.ctr.condBatIdx = 3
 	join.ctr.probeScanValid = true
@@ -505,6 +506,7 @@ func TestLoopJoinResetClearsResumeGeneration(t *testing.T) {
 	require.Zero(t, join.ctr.batRowIdx)
 	require.False(t, join.ctr.probeMatched)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 	require.False(t, join.ctr.rightPendingRow)
 	require.Zero(t, join.ctr.rightPending)
@@ -1406,6 +1408,7 @@ func TestLoopJoinEvalErrorInvalidatesResumeGeneration(t *testing.T) {
 	require.ErrorContains(t, err, "injected loop join eval failure")
 	require.Equal(t, 2, failing.evals)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 	require.False(t, join.ctr.probeMatched)
 
@@ -1446,6 +1449,7 @@ func TestLoopJoinSingleRejectsRowsAcrossBuildBatches(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrSubqueryNo1Row))
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 
 	join.Free(proc, true, err)

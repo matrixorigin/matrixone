@@ -5441,7 +5441,25 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	var mcpu int
 	var ID2Addr map[int]int = make(map[int]int, 0)
 	testConfig, observeRanges := moruntime.GetLoadDataTestConfig(c.proc.GetService(), param.Filepath)
+	strictJSONLine := param.ExternType == int32(plan.ExternType_LOAD) && param.Format == tree.JSONLINE &&
+		param.Strict && param.Parallel && param.ParallelLoadRequested &&
+		!param.Local && param.ScanType != tree.INLINE &&
+		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS
 	stageNodes := c.externalScanStageNodes(node, param)
+	// Byte ranges must open the same file the ingress CN probed. Restrict
+	// only the readers, leaving query workers available to later stages.
+	if !strictJSONLine && param.ExternType == int32(plan.ExternType_LOAD) &&
+		!param.Local && param.ScanType != tree.INLINE && !plan2.IsSharedETLSource(param, fileList[0]) {
+		local := c.coordinatorStageNodes()
+		for _, worker := range stageNodes {
+			if worker.Addr == c.addr {
+				local[0].Mcpu = min(local[0].Mcpu, worker.Mcpu)
+				break
+			}
+		}
+		local[0].Mcpu = c.capFanoutByMaxDop(max(1, local[0].Mcpu))
+		stageNodes = local
+	}
 	if len(stageNodes) == 0 && loadTimeScanNeedsCoordinator(node, param) {
 		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(int(c.effectiveNCPU()), 1))}}
 	}
@@ -5479,10 +5497,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		parallelSize = externParallelSize(fileSize[0], mcpu, testConfig.MinSize)
 	}
 
-	if param.ExternType == int32(plan.ExternType_LOAD) && param.Format == tree.JSONLINE &&
-		param.Strict && param.Parallel && param.ParallelLoadRequested &&
-		!param.Local && param.ScanType != tree.INLINE &&
-		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS {
+	if strictJSONLine {
 		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, int(c.effectiveNCPU()))))
 		if param.ScanType == tree.S3 {
 			readers = min(readers, external.S3ParallelMaxnum)
