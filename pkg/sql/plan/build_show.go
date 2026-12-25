@@ -97,27 +97,6 @@ type databaseCreateSQLGetter interface {
 	GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error)
 }
 
-var supportedDatabaseCollationCharsets = map[string]string{
-	"utf8mb4_0900_ai_ci":       "utf8mb4",
-	"utf8mb4_general_ci":       "utf8mb4",
-	"utf8mb4_unicode_ci":       "utf8mb4",
-	"utf8mb4_bin":              "utf8mb4",
-	"utf8mb4_0900_bin":         "utf8mb4",
-	"utf8mb4_de_pb_0900_ai_ci": "utf8mb4",
-	"utf8mb4_is_0900_ai_ci":    "utf8mb4",
-	"utf8mb4_lv_0900_ai_ci":    "utf8mb4",
-	"utf8_general_ci":          "utf8",
-	"utf8_unicode_ci":          "utf8",
-	"utf8_bin":                 "utf8",
-	"binary":                   "binary",
-}
-
-var supportedDatabaseCharsetDefaultCollation = map[string]string{
-	"utf8mb4": "utf8mb4_0900_ai_ci",
-	"utf8":    "utf8_general_ci",
-	"binary":  "binary",
-}
-
 func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
 	if strings.TrimSpace(createSQL) == "" {
 		return "", "", false
@@ -157,7 +136,7 @@ func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL stri
 	}
 
 	if rawCollation != "" {
-		collCharset, valid := supportedDatabaseCollationCharsets[rawCollation]
+		collCharset, valid := sysview.DatabaseCollationCharsets[rawCollation]
 		if !valid {
 			return "", "", false
 		}
@@ -167,7 +146,7 @@ func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL stri
 		return collCharset, rawCollation, true
 	}
 
-	defaultCollation, valid := supportedDatabaseCharsetDefaultCollation[rawCharset]
+	defaultCollation, valid := sysview.DatabaseCharsetDefaultCollations[rawCharset]
 	if !valid {
 		return "", "", false
 	}

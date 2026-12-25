@@ -36,7 +36,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 20)
+	require.Len(t, tenantUpgEntries, 21)
 	require.Len(t, clusterUpgEntries, 3)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
@@ -107,6 +107,9 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
 	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
 	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
+	require.Equal(t, "schemata", tenantUpgEntries[20].TableName)
+	require.Equal(t, versions.MODIFY_VIEW, tenantUpgEntries[20].UpgType)
+	require.Equal(t, sysview.InformationSchemaSchemataDDL, tenantUpgEntries[20].UpgSql)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -410,6 +413,8 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaViewsDDL,
 		"DROP VIEW IF EXISTS information_schema.partitions",
 		sysview.InformationSchemaPartitionsDDL,
+		"DROP VIEW IF EXISTS information_schema.schemata",
+		sysview.InformationSchemaSchemataDDL,
 	}, mutations)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
