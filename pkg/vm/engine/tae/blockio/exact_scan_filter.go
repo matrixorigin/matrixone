@@ -16,6 +16,7 @@ package blockio
 
 import (
 	"context"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -57,6 +58,16 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 	return readExactRows(ctx, info, columns, typs, rows, policy, output, mp, fs, filter, preFilterRows)
 }
 
+// exactWholeBlocks reports whether filter's exact program reads the blocks
+// whose rows are all live and asked for. A read that publishes selections
+// leaves strings to the ordinary read, which borrows them from the cache or
+// copies a block's strings whole. The exact read copies only the kept ones,
+// so their storage could grow again, old and new at once, where that does not.
+func exactWholeBlocks(filter *engine.ReaderFilterRequest, typs []types.Type) bool {
+	return filter.Exact != nil && filter.ExactWholeBlocks &&
+		!(filter.PublishSelection && slices.ContainsFunc(typs, types.Type.IsVarlen))
+}
+
 // readExactRows runs the exact filter on the given rows of a block, or on all
 // of them when rows is nil.
 func readExactRows(ctx context.Context, info *objectio.BlockInfo,
@@ -64,6 +75,19 @@ func readExactRows(ctx context.Context, info *objectio.BlockInfo,
 	output *batch.Batch, mp *mpool.MPool, fs fileservice.FileService,
 	filter *engine.ReaderFilterRequest, preFilterRows *int) error {
 	out := exactScanOutput(filter, len(columns), len(output.Vecs))
+	if filter.ExactWholeBlocks && !out.Publish {
+		// The ordinary read of such a block decodes the fixed-width columns
+		// whole before it filters. Give them that room from the first block:
+		// growing them later would need the old and the new storage at once,
+		// which a budget that fits the ordinary read may not have.
+		for i, vec := range output.Vecs[:len(columns)] {
+			if !out.Skip[i] && !vec.IsReadOnly() && vec.GetType().IsFixedLen() {
+				if err := vec.PreExtend(int(info.MetaLocation().Rows()), vec.MPool()); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	stats, err := ioutil.LoadColumnsDataByExactFilter(ctx, columns, typs, fs, info.MetaLocation(), output.Vecs[:len(columns)], rows, filter.Exact, out, mp, policy)
 	if stats.Applied && filter.Observe != nil {
 		filter.Observe(stats)
