@@ -36,12 +36,14 @@ func (s *store) minActiveSnapshot(ctx context.Context) (types.TS, error) {
 		return types.TS{}, moerr.NewInternalError(ctx, "cannot establish GC snapshot minimum without CN membership")
 	}
 	var minTS types.TS
-	for _, cn := range details.CNStores {
+	// Expired or superseded processes can still be streaming. HAKeeper
+	// retains them outside the routing list until a generation-specific drain.
+	for _, cn := range append(details.CNStores, details.RetainedGCReaders...) {
 		if err := ctx.Err(); err != nil {
 			return types.TS{}, err
 		}
-		if cn.QueryAddress == "" {
-			return types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC query address for CN %s", cn.UUID)
+		if cn.QueryAddress == "" || cn.UUID == "" || cn.ViewMetadataAdmissionGeneration == 0 {
+			return types.TS{}, moerr.NewInternalErrorf(ctx, "incomplete GC reader identity for CN %q", cn.UUID)
 		}
 		req := s.queryClient.NewRequest(query.CmdMethod_MinTimestamp)
 		resp, err := s.queryClient.SendMessage(ctx, cn.QueryAddress, req)
@@ -54,8 +56,12 @@ func (s *store) minActiveSnapshot(ctx context.Context) (types.TS, error) {
 			}
 			return types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC snapshot response from CN %s", cn.UUID)
 		}
-		ts := types.TimestampToTS(resp.MinTimestampResponse.MinTimestamp)
+		report := *resp.MinTimestampResponse
 		s.queryClient.Release(resp)
+		if report.CNID != cn.UUID || report.CNGeneration != cn.ViewMetadataAdmissionGeneration {
+			return types.TS{}, moerr.NewInternalErrorf(ctx, "GC expected CN %s generation %d, got %s generation %d", cn.UUID, cn.ViewMetadataAdmissionGeneration, report.CNID, report.CNGeneration)
+		}
+		ts := types.TimestampToTS(report.MinTimestamp)
 		if !ts.Valid() {
 			return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid GC snapshot from CN %s", cn.UUID)
 		}

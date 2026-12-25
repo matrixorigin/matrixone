@@ -1306,6 +1306,16 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 		panic(err)
 	}
 	previous, registered := s.state.CNState.Stores[hb.UUID]
+	generation := hb.ViewMetadataAdmissionGeneration
+	if hb.GCReadersDrained && !hb.RegisterGCReader && !hb.ViewMetadataIngressReady {
+		// A final withdrawal can arrive after expiry or replacement. Accept
+		// the drain for its own generation without resurrecting the old route
+		// or acknowledging commands intended for a different process.
+		s.retireGCReader(hb.UUID, generation)
+		if !registered || previous.ViewMetadataAdmissionGeneration != generation {
+			return sm.Result{}
+		}
+	}
 	deliveryReady := s.state.CommandDeliveryCNReady[hb.UUID]
 	admissionReady := s.state.ViewMetadataAdmissionCNReady[hb.UUID]
 	defer func() {
@@ -1328,6 +1338,15 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	}()
 	if !s.updateCNViewMetadataAdmission(hb) {
 		return s.attachViewMetadataAdmission(sm.Result{}, hb.UUID, false)
+	}
+	// CN startup observes its own generation in membership before SQL
+	// admission. Keep the reader registration across routing changes, even
+	// if no TN has polled this generation yet.
+	if hb.RegisterGCReader && generation != 0 {
+		if s.state.GCReaders == nil {
+			s.state.GCReaders = make(map[uint64]pb.GCReader)
+		}
+		s.state.GCReaders[generation] = pb.GCReader{UUID: hb.UUID, QueryAddress: hb.QueryAddress}
 	}
 	if s.state.CommandDeliveryPreparing {
 		if s.state.CommandDeliveryCNReady == nil {
@@ -1716,6 +1735,12 @@ func (s *stateMachine) handleTaskTableUserCmd(cmd []byte) sm.Result {
 	return result
 }
 
+func (s *stateMachine) retireGCReader(uuid string, generation uint64) {
+	if reader, ok := s.state.GCReaders[generation]; ok && reader.UUID == uuid {
+		delete(s.state.GCReaders, generation)
+	}
+}
+
 func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.Result {
 	var downTime int64
 	if len(downTimeArg) != 0 {
@@ -2040,6 +2065,14 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 		return s.handlePatchCNStore(cmd), nil
 	case pb.RemoveCNStore:
 		request := parseDeleteCNStoreCmd(cmd)
+		if generation := request.FencedGCGeneration; generation != 0 {
+			// Explicit external fencing is generation-specific and cannot
+			// withdraw a current member. Scheduled expiry never enters here.
+			if current, ok := s.state.CNState.Stores[request.StoreID]; !ok || current.ViewMetadataAdmissionGeneration != generation {
+				s.retireGCReader(request.StoreID, generation)
+			}
+			return sm.Result{}, nil
+		}
 		return s.handleDeleteCNCmd(request.StoreID, request.DownTime), nil
 	case pb.ProxyHeartbeatUpdate:
 		return s.handleProxyHeartbeat(cmd), nil
@@ -2243,6 +2276,17 @@ func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails 
 			ViewMetadataAdmissionGeneration: info.ViewMetadataAdmissionGeneration,
 			ViewMetadataObservedEpoch:       info.ViewMetadataObservedEpoch,
 			ViewMetadataAdmissionReady:      info.ViewMetadataAdmissionReady,
+		})
+	}
+	// Never publish retained processes as routable CNs. The current
+	// generation is already queried through CNStores, including draining CNs.
+	for generation, reader := range s.state.GCReaders {
+		if current, ok := s.state.CNState.Stores[reader.UUID]; ok && current.ViewMetadataAdmissionGeneration == generation {
+			continue
+		}
+		cd.RetainedGCReaders = append(cd.RetainedGCReaders, pb.CNStore{
+			UUID: reader.UUID, QueryAddress: reader.QueryAddress,
+			ViewMetadataAdmissionGeneration: generation,
 		})
 	}
 	for _, store := range s.state.DeletedStores {

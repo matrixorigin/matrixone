@@ -15,10 +15,13 @@
 package tnservice
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
+	sm "github.com/lni/dragonboat/v4/statemachine"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -29,18 +32,19 @@ import (
 
 type snapshotMembership struct {
 	logservice.TNHAKeeperClient
-	stores []pb.CNStore
-	err    error
+	pb.ClusterDetails
+	err error
 }
 
 func (m snapshotMembership) GetClusterDetails(ctx context.Context) (pb.ClusterDetails, error) {
-	return pb.ClusterDetails{CNStores: m.stores}, m.err
+	return m.ClusterDetails, m.err
 }
 
 type snapshotClient struct {
 	client.QueryClient
-	t        *testing.T
-	released int
+	t           *testing.T
+	released    int
+	replacement bool
 }
 
 func (c *snapshotClient) NewRequest(method query.CmdMethod) *query.Request {
@@ -67,7 +71,15 @@ func (c *snapshotClient) SendMessage(ctx context.Context, address string, _ *que
 	default:
 		c.t.Fatalf("unexpected address %q", address)
 	}
-	return &query.Response{MinTimestampResponse: &query.MinTimestampResponse{MinTimestamp: ts.ToTimestamp()}}, nil
+	id, generation := address, uint64(1)
+	if address == "idle" {
+		generation = 2
+	}
+	if address == "reader" && c.replacement {
+		generation = 3
+		ts = types.TS{}
+	}
+	return &query.Response{MinTimestampResponse: &query.MinTimestampResponse{CNID: id, CNGeneration: generation, MinTimestamp: ts.ToTimestamp()}}, nil
 }
 func TestGCMinActiveSnapshot(t *testing.T) {
 	for _, tc := range []struct {
@@ -88,11 +100,14 @@ func TestGCMinActiveSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			membership := snapshotMembership{}
 			for _, addr := range tc.addresses {
-				cn := pb.CNStore{QueryAddress: addr}
+				cn := pb.CNStore{UUID: addr, QueryAddress: addr, ViewMetadataAdmissionGeneration: 1}
+				if addr == "idle" {
+					cn.ViewMetadataAdmissionGeneration = 2
+				}
 				if addr == "oldest" {
 					cn.WorkState = metadata.WorkState_Draining
 				}
-				membership.stores = append(membership.stores, cn)
+				membership.CNStores = append(membership.CNStores, cn)
 			}
 			cli := &snapshotClient{t: t}
 			s := store{hakeeperClient: membership, queryClient: cli}
@@ -109,4 +124,59 @@ func TestGCMinActiveSnapshot(t *testing.T) {
 	s := store{hakeeperClient: snapshotMembership{err: context.Canceled}}
 	_, err := s.minActiveSnapshot(t.Context())
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// Use real HAKeeper commands and a stateless TN probe. An election, snapshot
+// restore, or first GC pass after expiry must not lose the reader.
+func TestGCReaderSurvivesMembershipExpiry(t *testing.T) {
+	rsm := hakeeper.NewStateMachine(0, 1)
+	var index uint64
+	apply := func(cmd []byte) {
+		t.Helper()
+		index++
+		_, err := rsm.Update(sm.Entry{Index: index, Cmd: cmd})
+		require.NoError(t, err)
+	}
+	heartbeat := func(id string, generation uint64, drained bool) {
+		t.Helper()
+		hb := pb.CNStoreHeartbeat{UUID: id, QueryAddress: id, ViewMetadataAdmissionGeneration: generation, RegisterGCReader: !drained, GCReadersDrained: drained}
+		data, err := hb.Marshal()
+		require.NoError(t, err)
+		apply(hakeeper.GetCNStoreHeartbeatCmd(data))
+	}
+	cli := &snapshotClient{t: t}
+	probe := func(want types.TS, fail bool) {
+		t.Helper()
+		details, err := rsm.Lookup(&hakeeper.ClusterDetailsQuery{})
+		require.NoError(t, err)
+		data, err := details.(*pb.ClusterDetails).Marshal()
+		require.NoError(t, err)
+		var membership snapshotMembership
+		require.NoError(t, membership.ClusterDetails.Unmarshal(data))
+		s := store{hakeeperClient: membership, queryClient: cli}
+		got, err := s.minActiveSnapshot(t.Context())
+		if fail {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, want, got)
+	}
+	reader := types.BuildTS(10, 5)
+	heartbeat("reader", 1, false)
+	heartbeat("idle", 2, false)
+	probe(reader, false)
+	apply(hakeeper.GetUpdateCommandsCmd(1, []pb.ScheduleCommand{{UUID: "reader", ServiceType: pb.CNService, DeleteCNStore: &pb.DeleteCNStore{StoreID: "reader", DownTime: 1}}}))
+	var snapshot bytes.Buffer
+	require.NoError(t, rsm.SaveSnapshot(&snapshot, nil, nil))
+	rsm = hakeeper.NewStateMachine(0, 2)
+	require.NoError(t, rsm.RecoverFromSnapshot(&snapshot, nil, nil))
+	probe(reader, false)
+	// A new idle process at the same address cannot speak for the old one.
+	cli.replacement = true
+	heartbeat("reader", 3, false)
+	probe(types.TS{}, true)
+	// The old process can still report its own drain after losing ownership.
+	heartbeat("reader", 1, true)
+	probe(types.TS{}, false)
 }

@@ -2863,16 +2863,17 @@ func TestHAKeeperClientDeleteCNStore(t *testing.T) {
 		defer cancel()
 		c1, err := NewProxyHAKeeperClient(ctx, "", cfg)
 		require.NoError(t, err)
+		defer func() { assert.NoError(t, c1.Close()) }()
 		c2, err := NewCNHAKeeperClient(ctx, "", cfg)
 		require.NoError(t, err)
-		defer func() {
-			assert.NoError(t, c1.Close())
-			assert.NoError(t, c2.Close())
-		}()
+		defer func() { assert.NoError(t, c2.Close()) }()
 
 		hb := pb.CNStoreHeartbeat{
-			UUID:           s.ID(),
-			ServiceAddress: "addr1",
+			UUID:                            s.ID(),
+			ServiceAddress:                  "addr1",
+			ViewMetadataAdmissionGeneration: 42,
+			RegisterGCReader:                true,
+			QueryAddress:                    "query1",
 		}
 		_, err = c2.SendCNHeartbeat(ctx, hb)
 		require.NoError(t, err)
@@ -2891,6 +2892,17 @@ func TestHAKeeperClientDeleteCNStore(t *testing.T) {
 		require.NoError(t, err)
 		_, ok = state.CNState.Stores[s.ID()]
 		assert.False(t, ok)
+		// Removing the route does not prove that the process died. An
+		// explicit, generation-scoped fence must work after route deletion.
+		details, err := c1.GetClusterDetails(ctx)
+		require.NoError(t, err)
+		require.Len(t, details.RetainedGCReaders, 1)
+		require.Equal(t, uint64(42), details.RetainedGCReaders[0].ViewMetadataAdmissionGeneration)
+		cnStore.FencedGCGeneration = 42
+		require.NoError(t, c1.DeleteCNStore(ctx, cnStore))
+		details, err = c1.GetClusterDetails(ctx)
+		require.NoError(t, err)
+		require.Empty(t, details.RetainedGCReaders)
 	}
 	runServiceTest(t, true, true, fn)
 }
