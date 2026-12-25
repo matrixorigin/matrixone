@@ -60,7 +60,8 @@ case "$1" in
   [[ " $* " == *' -c '* ]] || exit 90
   package=${!#}; leaf=${package##*/}
   race=0; [[ " $* " == *' -race '* ]] && race=1
-  parallel=$(sed -n 's/.* -p \([0-9]*\) .*/\1/p' <<< " $* ")
+  [[ " $* " =~ " -p "([0-9]+)" " ]] || exit 96
+  parallel=${BASH_REMATCH[1]}
   printf '%s %s %s\n' "$leaf" "$race" "$parallel" >> "$CASE_DIR/compiles"
   [[ "$MODE" != norace-build-failure || "$race" == 1 || "$leaf" != dml ]] || exit 7
   roots='TestA TestB TestC TestD'
@@ -74,9 +75,9 @@ case "$1" in
   while [[ "$1" != -o ]]; do shift; done
   {
    printf '#!/bin/bash\n'
-   printf '# owner=%s\n# race=%s\n' "$package" "$race"
    printf 'run=""; skip=""\n'
    printf 'for arg; do case "$arg" in -test.run=*) run=${arg#*=} ;; -test.skip=*) skip=${arg#*=} ;; esac; done\n'
+   printf '[[ -z "$run" || "${expected_owner:-}" == %q ]] || exit 92\n' "$package"
    printf 'for root in %s; do\n' "$roots"
    printf ' if [[ -z "$run" ]]; then printf "%%s\\n" "$root"; continue; fi\n'
    printf ' [[ "$root" =~ $run ]] || continue\n'
@@ -95,8 +96,7 @@ case "$1" in
    shift
   done
   binary=$1
-  grep -Fxq "# owner=$package" "$binary" || exit 92
-  "$binary" "$@" || exit 93
+  expected_owner=$package "$binary" "$@" || exit 93
   printf '{"Action":"pass","Package":"%s"}\n' "$package"
   exit 0 ;;
 esac
@@ -111,16 +111,33 @@ UT_RACE_SCOPE=rotate
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
-if [[ "$MODE" == serial ]]; then
- full_cluster_scope=$scope
- scope="$root/first"$'\n'"$root/second"
- RACE_ROTATION_ALL=0 RACE_ROTATION_PACKAGES="$root/second"
-elif [[ "$MODE" == subset* || "$MODE" == ordinary || "$MODE" == batched || "$MODE" == bad-plan || "$MODE" == rotated ]]; then
- shard_engine=0
- full_cluster_scope=$scope
- scope="$root/arrowload"
- if [[ "$MODE" == subset* ]]; then scope+=$'\n'"$root/dml"; fi
- if [[ "$MODE" == batched ]]; then scope="$root/issues"; fi
+case "$MODE" in
+ split|norace-build-failure) ;;
+ serial)
+  full_cluster_scope=$scope
+  scope="$root/first"$'\n'"$root/second"
+  RACE_ROTATION_ALL=0 RACE_ROTATION_PACKAGES="$root/second" ;;
+ *)
+  shard_engine=0
+  full_cluster_scope=$scope
+  scope="$root/arrowload"
+  if [[ "$MODE" == subset* ]]; then scope+=$'\n'"$root/dml"; fi
+  if [[ "$MODE" == batched ]]; then scope="$root/issues"; fi ;;
+esac
+
+# Keep the mixed incremental pool on the real process dispatcher. For the
+# other plans apply the generated binaries' filters directly, without a
+# test2json process and watchdog for every shard.
+if [[ "$MODE" != subset ]]; then
+ function run_ut_command() { shift 2; "$@"; }
+ function run_prebuilt_race_commands() {
+  local i
+  : > "$2" || return 1
+  for i in "${!race_packages[@]}"; do
+   (cd "${race_dirs[i]}" && expected_owner=${race_packages[i]} exec "${race_binaries[i]}" \
+    "-test.run=${race_patterns[i]}" "-test.skip=${race_skips[i]:-}") || return 93
+  done
+ }
 fi
 function run_engine_stage() { ENGINE_STAGE_DONE=1; }
 # TestZ is selected in source but missing from the binary: harmless.
@@ -154,10 +171,10 @@ if [[ "$MODE" == serial ]]; then
  [[ $(sort "$CASE_DIR/executed") == "$root/first 0"$'\n'"$root/second 1" ]] || exit 108
  exit 0
 fi
-if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched || "$MODE" == bad-plan || "$MODE" == rotated ]]; then
+if [[ -n "${full_cluster_scope:-}" ]]; then
  # Same six directories determine the rotation. Only affected binaries
  # are linked, and no upgrade or multicn job is added to enable the pool.
- [[ $(wc -l < "$CASE_DIR/classified") == 6 ]] || exit 103
+ [[ $(<"$CASE_DIR/classified") == "${full_cluster_scope//"$root"/"$CASE_DIR/pkg/tests"}" ]] || exit 103
  want=$'arrowload TestA 0\narrowload TestB 0\narrowload TestC 0\narrowload TestD 0'
  builds=1
  if [[ "$MODE" == bad-plan ]]; then
@@ -178,12 +195,11 @@ if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched || "$MODE" 
  }
  exit 0
 fi
-# Every package compiled once with -race (one compiler process) and once
-# without (several compiler processes).
+# Full pools use one compiler slot for race builds and four for companions.
 for leaf in upgrade arrowload multicn dml sqlintegration issues; do
- [[ $(grep -c "^$leaf 1 1$" "$CASE_DIR/compiles") == 1 ]] || { cat "$CASE_DIR/compiles" >&2; exit 96; }
- [[ $(grep -c "^$leaf 0 4$" "$CASE_DIR/compiles") == 1 ]] || { cat "$CASE_DIR/compiles" >&2; exit 97; }
-done
+ printf '%s 1 1\n%s 0 4\n' "$leaf" "$leaf"
+done > "$CASE_DIR/expected"
+diff <(sort "$CASE_DIR/expected") <(sort "$CASE_DIR/compiles") || exit 96
 # The classifier saw each package with a binary without -race, once.
 classified=6; [[ "$MODE" != norace-build-failure ]] || classified=5
 [[ $(sort -u "$CASE_DIR/classified" | wc -l) == "$classified" && $(wc -l < "$CASE_DIR/classified") == "$classified" ]] || exit 98

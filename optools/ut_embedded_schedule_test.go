@@ -161,7 +161,7 @@ UT_RACE_COST_PROFILE="$CASE_DIR/absent.tsv"
 // Each case can start an embedded pool with parallel builds, tests
 // and watchdogs. Bound concurrent pools, leaving unrelated fixtures and the
 // parallelism inside each runner unchanged.
-var embeddedPoolSlots = make(chan struct{}, 2)
+var embeddedPoolSlots = make(chan struct{}, 4)
 
 func runEmbeddedPoolCase(t *testing.T, mode, script, mock string) {
 	t.Helper()
