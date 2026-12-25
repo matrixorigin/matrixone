@@ -215,7 +215,21 @@ type Lexer struct {
 	cteEffects            map[string]selectEffects
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
-	pendingSkipLocked     bool
+	pendingSelectLockMod  selectLockModifier
+}
+
+type selectLockModifier uint8
+
+const (
+	selectLockModNone selectLockModifier = iota
+	selectLockModSkipLocked
+	selectLockModNoWait
+)
+
+func isUnquotedWord(s *Scanner, scanned, want string) bool {
+	return strings.EqualFold(scanned, want) &&
+		s.Pos >= len(want) &&
+		strings.EqualFold(s.buf[s.Pos-len(want):s.Pos], want)
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -265,7 +279,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteEffects = nil
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
-	l.pendingSkipLocked = false
+	l.pendingSelectLockMod = selectLockModNone
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -294,16 +308,22 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		}
 	}
 
-	// LOCKED remains a valid identifier outside this contextual suffix.
-	if typ == UPDATE && l.lastToken == FOR {
+	// NOWAIT and LOCKED remain valid identifiers outside contextual locking-clause suffixes.
+	if l.lastToken == FOR && (typ == UPDATE || typ == SHARE) {
+		l.pendingSelectLockMod = selectLockModNone
 		snapshot := *l.scanner
-		if skip, _ := l.scanner.Scan(); skip == CONFLICT_SKIP {
-			if token, word := l.scanner.Scan(); token == ID && strings.EqualFold(word, "locked") && l.scanner.Pos >= len(word) && strings.EqualFold(l.scanner.buf[l.scanner.Pos-len(word):l.scanner.Pos], "locked") {
-				l.pendingSkipLocked = true
+		nextTok, word := l.scanner.Scan()
+		switch {
+		case nextTok == ID && isUnquotedWord(l.scanner, word, "nowait"):
+			l.pendingSelectLockMod = selectLockModNoWait
+			lval.pos = l.scanner.Pos
+		case typ == UPDATE && nextTok == CONFLICT_SKIP:
+			if token, lockedWord := l.scanner.Scan(); token == ID && isUnquotedWord(l.scanner, lockedWord, "locked") {
+				l.pendingSelectLockMod = selectLockModSkipLocked
 				lval.pos = l.scanner.Pos
 			}
 		}
-		if !l.pendingSkipLocked {
+		if l.pendingSelectLockMod == selectLockModNone {
 			*l.scanner = snapshot
 		}
 	}
@@ -536,9 +556,20 @@ func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType
 		effects |= hasForUpdate
 	}
 	l.recordSelectEffects(effects)
-	if l.pendingSkipLocked && lockType == tree.SelectLockForUpdate {
-		l.pendingSkipLocked = false
-		return tree.SelectLockForUpdateSkipLocked
+	mod := l.pendingSelectLockMod
+	l.pendingSelectLockMod = selectLockModNone
+	switch mod {
+	case selectLockModSkipLocked:
+		if lockType == tree.SelectLockForUpdate {
+			return tree.SelectLockForUpdateSkipLocked
+		}
+	case selectLockModNoWait:
+		switch lockType {
+		case tree.SelectLockForUpdate:
+			return tree.SelectLockForUpdateNoWait
+		case tree.SelectLockForShare:
+			return tree.SelectLockForShareNoWait
+		}
 	}
 	return lockType
 }

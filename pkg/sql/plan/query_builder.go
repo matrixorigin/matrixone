@@ -5067,12 +5067,19 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	}
 
 	selectLockMode := lockpb.LockMode_Exclusive
+	selectLockNoWait := false
 	if effectiveSelectLockInfo != nil {
 		switch effectiveSelectLockInfo.LockType {
-		case tree.SelectLockForUpdate, tree.SelectLockForUpdateSkipLocked, tree.SelectLockForShare:
+		case tree.SelectLockForUpdate, tree.SelectLockForUpdateNoWait, tree.SelectLockForUpdateSkipLocked,
+			tree.SelectLockForShare, tree.SelectLockForShareNoWait:
 			builder.isForUpdate = true
-			if effectiveSelectLockInfo.LockType == tree.SelectLockForShare {
+			if effectiveSelectLockInfo.LockType == tree.SelectLockForShare ||
+				effectiveSelectLockInfo.LockType == tree.SelectLockForShareNoWait {
 				selectLockMode = lockpb.LockMode_Shared
+			}
+			if effectiveSelectLockInfo.LockType == tree.SelectLockForUpdateNoWait ||
+				effectiveSelectLockInfo.LockType == tree.SelectLockForShareNoWait {
+				selectLockNoWait = true
 			}
 			// Nested binders may clear isForUpdate, but their plans can still
 			// contribute scan targets to an enclosing locking SELECT.
@@ -5250,6 +5257,15 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			}
 			lockNode.ExtraOptions = LockSkipLocked
 			lockNode.LockTargets[0].RequireExactRows = true
+			lockNode.LockTargets[0].LockTableAtTheEnd = false
+		}
+		if selectLockNoWait && lockNode != nil {
+			if len(lockNode.LockTargets) != 1 {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "NOWAIT requires a single lock target")
+			}
+			lockNode.ExtraOptions = LockNoWait
+			lockNode.LockTargets[0].RequireExactRows = true
+			lockNode.LockTargets[0].LockTable = false
 			lockNode.LockTargets[0].LockTableAtTheEnd = false
 		}
 		if boundTimeWindowGroupBy != nil {
@@ -12890,8 +12906,11 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	return targets
 }
 
-// LockSkipLocked is the row conflict policy on a LOCK_OP plan node.
-const LockSkipLocked = "skip_locked"
+// LockSkipLocked and LockNoWait are row conflict policies on a LOCK_OP plan node.
+const (
+	LockSkipLocked = "skip_locked"
+	LockNoWait     = "nowait"
+)
 
 // isHistoricalSnapshot reports whether relation resolution will switch from
 // the current transaction to the requested snapshot transaction.
