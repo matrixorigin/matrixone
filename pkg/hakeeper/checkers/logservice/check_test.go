@@ -1248,3 +1248,53 @@ func TestCheck(t *testing.T) {
 		}
 	}
 }
+
+// An initial member whose store never registers has no heartbeat to expire.
+// It must still be replaced after the store timeout, like a store that stopped.
+func TestCheckerReplacesNeverRegisteredMember(t *testing.T) {
+	cfg := hakeeper.Config{}
+	cfg.Fill()
+	timeout := uint64(cfg.LogStoreTimeout/time.Second) * uint64(cfg.TickPerSecond)
+	shard := pb.LogShardInfo{ShardID: 0, Epoch: 3, Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"}}
+	cluster := pb.ClusterInfo{LogShards: []metadata.LogShardRecord{{ShardID: 0, NumberOfReplicas: 3}}}
+	check := func(tick uint64, shard pb.LogShardInfo) []*operator.Operator {
+		state := pb.LogState{Shards: map[uint64]pb.LogShardInfo{0: shard}, Stores: map[string]pb.LogStoreInfo{
+			// "d" is the replacement store; "b" never registered.
+			"d": {Tick: tick},
+		}}
+		for id, uuid := range shard.Replicas {
+			if uuid != "b" {
+				state.Stores[uuid] = pb.LogStoreInfo{Tick: tick, Replicas: []pb.LogReplicaInfo{{LogShardInfo: shard, ReplicaID: id}}}
+			}
+		}
+		fields := hakeeper.NewCheckerCommonFields("", cfg, util.NewTestIDAllocator(10), cluster, pb.TaskTableUser{}, tick)
+		return NewLogServiceChecker(fields, state, pb.TNState{}, operator.ExecutingReplicas{},
+			operator.ExecutingReplicas{}, 0, pb.Locality{}, false).Check()
+	}
+
+	for _, op := range check(timeout, shard) {
+		for _, step := range op.OpSteps() {
+			_, removing := step.(operator.RemoveLogService)
+			assert.False(t, removing, "a member may still be starting within the store timeout")
+		}
+	}
+
+	ops := check(timeout+1, shard)
+	if assert.Len(t, ops, 1) {
+		remove, ok := ops[0].OpSteps()[0].(operator.RemoveLogService)
+		if assert.True(t, ok) {
+			assert.Equal(t, "b", remove.UUID)
+			assert.Equal(t, uint64(2), remove.ReplicaID)
+		}
+	}
+
+	delete(shard.Replicas, 2)
+	shard.Epoch++
+	ops = check(timeout+2, shard)
+	if assert.Len(t, ops, 1) {
+		add, ok := ops[0].OpSteps()[0].(operator.AddLogService)
+		if assert.True(t, ok) {
+			assert.Equal(t, "d", add.UUID)
+		}
+	}
+}
