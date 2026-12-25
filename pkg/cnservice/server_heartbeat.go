@@ -241,6 +241,7 @@ func (s *service) newCNStoreHeartbeat() logservicepb.CNStoreHeartbeat {
 		CommitID:                           version.CommitID,
 		AckedCommandBatchID:                s.ackedCommandBatchID.Load(),
 		CommandDeliveryAckSupported:        true,
+		RegisterGCReader:                   s.viewMetadataAdmissionGeneration != 0,
 		ViewMetadataAdmissionSupported:     s.viewMetadataAdmissionGeneration != 0,
 		ViewMetadataAdmissionGeneration:    s.viewMetadataAdmissionGeneration,
 		ViewMetadataCatalogFencedEpoch:     s.viewMetadataCatalogFencedEpoch.Load(),
@@ -280,6 +281,10 @@ func (s *service) withdrawViewMetadataAdmission() error {
 		context.Background(), timeout, moerr.CauseHeartbeat)
 	defer cancel()
 	hb := s.newCNStoreHeartbeat()
+	// Only the final heartbeat follows a successful ingress drain. A
+	// non-routable startup or revoked CN can still own active transactions.
+	hb.RegisterGCReader = false
+	hb.GCReadersDrained = true
 	_, err := s._hakeeperClient.SendCNHeartbeat(ctx, hb)
 	if err != nil {
 		err = moerr.AttachCause(ctx, err)
