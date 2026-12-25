@@ -102,30 +102,7 @@ func (ctr *container) flushResidualPairs(hashJoin *HashJoin, proc *process.Proce
 	if n == 0 {
 		return nil
 	}
-	if r.bats[0] == nil {
-		r.bats[0] = newResidualBatch(ctr.leftBat, proc.Mp())
-		r.bats[1] = newResidualBatch(ctr.rightBats[0], proc.Mp())
-		r.cols[0], r.cols[1] = residualColumns(hashJoin.NonEqCond, len(r.bats[0].Vecs), len(r.bats[1].Vecs))
-	}
-	mp := proc.Mp()
-	for _, c := range r.cols[0] {
-		vec := r.bats[0].Vecs[c]
-		vec.CleanOnlyData()
-		if err := vec.Union(ctr.leftBat.Vecs[c], r.leftRows, mp); err != nil {
-			return err
-		}
-	}
-	for _, c := range r.cols[1] {
-		vec := r.bats[1].Vecs[c]
-		vec.CleanOnlyData()
-		if err := ctr.appendBuildColumn(vec, c, r.sels, mp); err != nil {
-			return err
-		}
-	}
-	r.bats[0].SetRowCount(n)
-	r.bats[1].SetRowCount(n)
-
-	vec, err := ctr.nonEqCondExec.Eval(proc, r.bats[:], nil)
+	vec, err := ctr.evalResidualPairs(hashJoin, proc)
 	if err != nil {
 		return err
 	}
@@ -161,6 +138,92 @@ func (ctr *container) flushResidualPairs(hashJoin *HashJoin, proc *process.Proce
 	ctr.rightRowsMatched.AddMany(marks[:m])
 	r.leftRows, r.sels = r.leftRows[:0], r.sels[:0]
 	return nil
+}
+
+// evalResidualPairs gathers the columns the residual reads for the collected
+// (probe row, build row) pairs into two flat batches and evaluates the
+// residual over them once. The result belongs to the executor and is valid
+// until its next evaluation.
+func (ctr *container) evalResidualPairs(hashJoin *HashJoin, proc *process.Process) (*vector.Vector, error) {
+	r := &ctr.residual
+	n := len(r.sels)
+	if r.bats[0] == nil {
+		r.bats[0] = newResidualBatch(ctr.leftBat, proc.Mp())
+		r.bats[1] = newResidualBatch(ctr.rightBats[0], proc.Mp())
+		r.cols[0], r.cols[1] = residualColumns(hashJoin.NonEqCond, len(r.bats[0].Vecs), len(r.bats[1].Vecs))
+	}
+	mp := proc.Mp()
+	for _, c := range r.cols[0] {
+		vec := r.bats[0].Vecs[c]
+		vec.CleanOnlyData()
+		if err := vec.Union(ctr.leftBat.Vecs[c], r.leftRows, mp); err != nil {
+			return nil, err
+		}
+	}
+	for _, c := range r.cols[1] {
+		vec := r.bats[1].Vecs[c]
+		vec.CleanOnlyData()
+		if err := ctr.appendBuildColumn(vec, c, r.sels, mp); err != nil {
+			return nil, err
+		}
+	}
+	r.bats[0].SetRowCount(n)
+	r.bats[1].SetRowCount(n)
+	return ctr.nonEqCondExec.Eval(proc, r.bats[:], nil)
+}
+
+// uniqueResiduals holds the residual of every matched pair of one hash chunk
+// when the build key is unique: each probe row of the chunk has at most one
+// build row, so the residual of the whole chunk is one evaluation over at most
+// hashmap.UnitLimit pairs instead of one evaluation per pair. The probe loop
+// still visits the rows in order and reads the result of its row.
+type uniqueResiduals struct {
+	// valid: holds[k] is the residual of chunk entry k of ctr.vs.
+	valid   bool
+	holds   [hashmap.UnitLimit]bool
+	entries [hashmap.UnitLimit]int
+}
+
+// uniqueResidualHolds returns the residual of chunk entry k, a matched entry
+// whose probe row is row. The first call of a chunk evaluates the residual for
+// entry k and every matched entry after it.
+func (ctr *container) uniqueResidualHolds(hashJoin *HashJoin, proc *process.Process, k int, row int64) (bool, error) {
+	u := &ctr.uniqueResidual
+	if u.valid {
+		return u.holds[k], nil
+	}
+	r := &ctr.residual
+	r.leftRows, r.sels = r.leftRows[:0], r.sels[:0]
+	entries := u.entries[:0]
+	for i := k; i < len(ctr.vs); i++ {
+		u.holds[i] = false
+		if ctr.zvs[i] == 0 || ctr.vs[i] == 0 {
+			continue
+		}
+		entries = append(entries, i)
+		r.leftRows = append(r.leftRows, row+int64(i-k))
+		r.sels = append(r.sels, int32(ctr.vs[i]-1))
+	}
+	vec, err := ctr.evalResidualPairs(hashJoin, proc)
+	r.leftRows, r.sels = r.leftRows[:0], r.sels[:0]
+	if err != nil {
+		return false, err
+	}
+	if vec.IsConst() {
+		holds := !vec.IsConstNull() && vector.MustFixedColWithTypeCheck[bool](vec)[0]
+		for _, i := range entries {
+			u.holds[i] = holds
+		}
+	} else {
+		vals := vector.MustFixedColWithTypeCheck[bool](vec)
+		nulls := vec.GetNulls()
+		hasNull := !nulls.IsEmpty()
+		for j, i := range entries {
+			u.holds[i] = vals[j] && !(hasNull && nulls.Contains(uint64(j)))
+		}
+	}
+	u.valid = true
+	return u.holds[k], nil
 }
 
 // newResidualBatch makes an empty batch with src's column types.

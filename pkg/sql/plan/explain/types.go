@@ -47,6 +47,8 @@ type NodeElemDescribe interface {
 type FormatSettings struct {
 	buffer *ExplainDataBuffer
 	level  int
+	// domains are the query's runtime join-key filters.
+	domains []*plan.LocalRuntimeFilterDomain
 }
 
 type ExplainDataBuffer struct {
