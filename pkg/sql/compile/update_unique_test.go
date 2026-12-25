@@ -43,30 +43,46 @@ func TestUpdateUniqueStagesStayOnCoordinator(t *testing.T) {
 	require.Equal(t, []updateunique.Key{{Original: 2, Current: 3, Proposed: 4, SnapshotHit: 5}}, op.Keys)
 }
 
-func TestUpdateUniqueWithoutKeysReusesOnlyLocalMergeInput(t *testing.T) {
-	nodes := engine.Nodes{
-		{Id: "cn-local", Addr: "cn-local:6001", Mcpu: 2},
-		{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: 2},
-	}
-	for _, remote := range []bool{false, true} {
-		c := newCompileForShuffleJoinTest(t, nodes)
-		var input *Scope
-		if remote {
-			input = newRemoteMergeInputForTest(c, nodes[1], 0)
-		} else {
-			input = c.newEmptyMergeScope()
-			input.Proc = c.proc.NewNoContextChildProc(0)
-		}
-		result, err := c.compileUpdateUnique(&plan.Node{UpdateUniqueCtx: &plan.UpdateUniqueCtx{}}, []*Scope{input})
-		require.NoError(t, err)
-		require.Len(t, result, 1)
-		require.Equal(t, c.currentCNWorker().Addr, result[0].NodeInfo.Addr)
-		_, ok := result[0].RootOp.(*updateunique.UpdateUnique)
-		require.True(t, ok)
-		if remote {
-			require.NotSame(t, input, result[0])
-		} else {
-			require.Same(t, input, result[0])
-		}
+func TestUpdateUniqueReusesSingleCoordinatorStream(t *testing.T) {
+	nodes := engine.Nodes{{Id: "cn-local", Addr: "cn-local:6001", Mcpu: 2}, {Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: 2}}
+	for _, tc := range []struct {
+		name            string
+		remote, replace bool
+	}{
+		{name: "local"},
+		{name: "remote", remote: true},
+		{name: "local replace", replace: true},
+		{name: "remote replace", remote: true, replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, nodes)
+			input := newRemoteMergeInputForTest(c, nodes[0], 0)
+			if tc.remote {
+				input.NodeInfo.Addr = nodes[1].Addr
+				input.NodeInfo.Id = nodes[1].Id
+			} else {
+				input.Magic = Merge
+			}
+			child := input.RootOp
+			ctx := &plan.UpdateUniqueCtx{}
+			if tc.replace {
+				ctx.RowId, ctx.Active, ctx.KeepLast = -1, -1, true
+				ctx.Keys = []plan.UpdateUniqueKey{{Proposed: 0}, {Proposed: 1}}
+			}
+			result, err := c.compileUpdateUnique(&plan.Node{UpdateUniqueCtx: ctx}, []*Scope{input})
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.Equal(t, c.currentCNWorker().Addr, result[0].NodeInfo.Addr)
+			op, ok := result[0].RootOp.(*updateunique.UpdateUnique)
+			require.True(t, ok)
+			require.Equal(t, tc.replace, op.KeepLast)
+			if tc.remote {
+				require.NotSame(t, input, result[0])
+			} else {
+				require.Same(t, input, result[0])
+				require.Same(t, child, op.GetChildren(0))
+			}
+			require.Equal(t, tc.remote || tc.replace, c.hasMergeOp)
+		})
 	}
 }

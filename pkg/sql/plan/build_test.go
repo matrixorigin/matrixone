@@ -3985,6 +3985,26 @@ func TestReplacePlanStructure(t *testing.T) {
 	assert.True(t, hasDedupJoin, "REPLACE plan should contain DEDUP JOIN node")
 }
 
+func TestReplaceWriterCardinality(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(true), t,
+		"replace into dept values (1, 'Sales', 'NY'), (2, 'Legal', 'SF'), (3, 'Ops', 'LA')")
+	require.NoError(t, err)
+	nodes := p.GetQuery().Nodes
+	for _, n := range nodes {
+		if n.NodeType != plan.Node_FILTER {
+			continue
+		}
+		child := nodes[n.Children[0]]
+		if child.NodeType == plan.Node_JOIN && child.JoinType == plan.Node_LEFT {
+			// With distinct input keys every row remains a writer.
+			require.Greater(t, child.Stats.Outcnt, float64(1))
+			require.Equal(t, child.Stats.Outcnt, n.Stats.Outcnt)
+			return
+		}
+	}
+	t.Fatal("missing REPLACE decision after matching stored victims")
+}
+
 func TestInsertOnDupFakePKUsesModernPath(t *testing.T) {
 	mock := NewMockOptimizer(true)
 
