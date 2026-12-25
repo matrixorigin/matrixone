@@ -15,6 +15,8 @@
 package updateunique
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -59,43 +61,45 @@ func newUpdateKeyLedgerAllocations(account *mpool.AllocationAccount) (*updateKey
 	return &updateKeyLedgerAllocations{hash: hash, vector: vectors, iterator: iterator}, nil
 }
 
-// updateKeyLedger tracks one UNIQUE key domain for all rows participating in
-// one alias stage. The snapshot lookup supplies the number of matches;
-// this ledger distinguishes an outside owner from a participant that released
-// the key and tracks keys accepted earlier in the stage.
-//
-// All participants must be added before deciding any candidate. A ledger is
-// owned by one execution and is not safe for concurrent use.
+// One ledger per constraint and execution. INSERT IGNORE uses membership
+// only. REPLACE stores the latest input position in live. UPDATE tracks
+// original and live owner counts, including inactive participants.
 type updateKeyLedger struct {
-	keys     *hashmap.StrHashMap
+	keys     hashmap.HashMap
 	iter     hashmap.Iterator
 	original *vector.Vector
 	live     *vector.Vector
 	keyType  types.Type
-	hasType  bool
+	mp       *mpool.MPool
+	alloc    *updateKeyLedgerAllocations
 }
 
-// INSERT only needs set membership. UPDATE adds owner counts for releases.
 func newInsertKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
 	if mp == nil || alloc == nil || alloc.hash == nil || alloc.vector == nil || alloc.iterator == nil {
 		return nil, mpool.ErrAllocationAccountInvalid
 	}
-	keys, err := hashmap.NewStrHashMapWithAllocations(false, mp, alloc.hash, alloc.iterator)
-	if err != nil {
-		return nil, err
-	}
-	return &updateKeyLedger{keys: keys, iter: keys.NewIterator()}, nil
+	return &updateKeyLedger{mp: mp, alloc: alloc}, nil
 }
 
-func newUpdateKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
+func newOwnerKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
 	l, err := newInsertKeyLedger(mp, alloc)
 	if err != nil {
 		return nil, err
 	}
-	l.original, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), alloc.vector)
-	if err == nil {
-		l.live, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), alloc.vector)
+	l.live, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), alloc.vector)
+	if err != nil {
+		l.close(mp)
+		return nil, err
 	}
+	return l, nil
+}
+
+func newUpdateKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
+	l, err := newOwnerKeyLedger(mp, alloc)
+	if err != nil {
+		return nil, err
+	}
+	l.original, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), alloc.vector)
 	if err != nil {
 		l.close(mp)
 		return nil, err
@@ -123,18 +127,37 @@ func (l *updateKeyLedger) close(mp *mpool.MPool) {
 		l.live.Free(mp)
 		l.live = nil
 	}
+	l.alloc = nil
+	l.mp = nil
 }
 
+// The first batch supplies the actual comparison type. As in hash build,
+// a fixed key fitting in one word needs no string encoding or key arena.
 func (l *updateKeyLedger) checkKey(key *vector.Vector, row int) error {
-	if l == nil || l.iter == nil || key == nil || row < 0 || row >= key.Length() {
-		return moerr.NewInternalErrorNoCtx("invalid repeated UPDATE key")
+	if l == nil || l.alloc == nil || key == nil || row < 0 || row >= key.Length() {
+		return moerr.NewInternalErrorNoCtx("invalid unique key")
 	}
-	if !l.hasType {
-		l.keyType = *key.GetType()
-		l.hasType = true
-	} else if !l.keyType.Eq(*key.GetType()) {
-		return moerr.NewInternalErrorNoCtx("repeated UPDATE key type changed")
+	typ := *key.GetType()
+	if l.iter != nil {
+		if !l.keyType.Eq(typ) {
+			return moerr.NewInternalErrorNoCtx("unique key type changed")
+		}
+		return nil
 	}
+	if typ.IsFixedLen() && typ.TypeSize() > 0 && typ.TypeSize() <= 8 {
+		keys, err := hashmap.NewIntHashMapWithCapacity(false, l.mp, l.alloc.hash, key.Length())
+		if err != nil {
+			return err
+		}
+		l.keys, l.iter = keys, keys.NewIterator()
+	} else {
+		keys, err := hashmap.NewStrHashMapWithCapacity(false, l.mp, l.alloc.hash, l.alloc.iterator, key.Length())
+		if err != nil {
+			return err
+		}
+		l.keys, l.iter = keys, keys.NewIterator()
+	}
+	l.keyType = typ
 	return nil
 }
 
@@ -193,6 +216,44 @@ func (l *updateKeyLedger) insert(mp *mpool.MPool, key *vector.Vector, row int) (
 		return -1, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE key owner")
 	}
 	return group, nil
+}
+
+// Claims within each constraint are independent. Visit groups in input
+// order and only clear decisions, so a loss on one key is permanent even
+// when a later row displaces the winner on a different key.
+func (l *updateKeyLedger) replace(ctx context.Context, mp *mpool.MPool, key *vector.Vector, offset int, accepted *vector.Vector) error {
+	if err := l.checkKey(key, 0); err != nil {
+		return err
+	}
+	rows := accepted.Length() - offset
+	for start := 0; start < rows; start += hashmap.UnitLimit {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		n := min(hashmap.UnitLimit, rows-start)
+		groups, nonnull, err := l.iter.Insert(start, n, []*vector.Vector{key})
+		if err != nil {
+			return err
+		}
+		added := int(l.keys.GroupCount()) - l.live.Length()
+		if added > 0 {
+			if err := vector.AppendMultiFixed(l.live, int64(-1), false, added, mp); err != nil {
+				return err
+			}
+		}
+		owners := vector.MustFixedColNoTypeCheck[int64](l.live)
+		winners := vector.MustFixedColNoTypeCheck[bool](accepted)
+		for row, group := range groups {
+			if nonnull[row] == 0 || group == 0 {
+				continue
+			}
+			if prev := owners[group-1]; prev >= 0 {
+				winners[prev] = false
+			}
+			owners[group-1] = int64(offset + start + row)
+		}
+	}
+	return nil
 }
 
 // The input has one row per physical participant. Distinct legacy rows can

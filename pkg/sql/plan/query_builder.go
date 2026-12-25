@@ -3159,6 +3159,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
 		exprs := node.ProjectList
+		if node.UpdateUniqueCtx.GetKeepLast() {
+			// The final ownership flag is produced by UPDATE_UNIQUE itself.
+			// Only the preceding key and payload columns belong to the child.
+			exprs = exprs[:len(exprs)-1]
+		}
 		if node.NodeType == plan.Node_PRE_INSERT_UK {
 			actions := node.PreInsertUkCtx.GetOdkuActions()
 			if actions == nil {

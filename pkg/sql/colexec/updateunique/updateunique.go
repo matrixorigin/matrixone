@@ -51,6 +51,10 @@ type Check struct {
 // For INSERT IGNORE, RowID == -1 identifies an ordered stream with all
 // snapshot conflicts removed. Only Proposed key positions are used.
 //
+// REPLACE needs every input key, even those of a row subsequently
+// replaced on another key. KeepLast marks final owners before snapshot
+// probes. Losing rows still probe storage to delete their old conflicts.
+//
 // For UPDATE, UpdateUnique appends an accepted boolean to each input row. The producer
 // supplies original and current keys for every participant, including rows
 // whose Active flag is false. Only active rows can change key ownership.
@@ -61,6 +65,7 @@ type Check struct {
 // the decision vector and key ledgers are charged to the statement account.
 type UpdateUnique struct {
 	RowID, Active      int
+	KeepLast           bool
 	Keys               []Key
 	Values             []Value
 	Checks             []Check
@@ -139,13 +144,20 @@ func (op *UpdateUnique) Prepare(proc *process.Process) error {
 	} else {
 		op.OpAnalyzer.Reset()
 	}
+	if op.KeepLast && (op.RowID >= 0 || len(op.Keys) == 0 || len(op.Values) != 0 || len(op.Checks) != 0) {
+		return moerr.NewInternalErrorNoCtx("invalid REPLACE admission context")
+	}
 	if len(op.Keys) == 0 {
 		op.ctr.prepared = true
 		return nil
 	}
 	newLedger := newInsertKeyLedger
-	if op.RowID >= 0 {
+	if op.KeepLast {
+		newLedger = newOwnerKeyLedger
+	} else if op.RowID >= 0 {
 		newLedger = newUpdateKeyLedger
+	}
+	if op.RowID >= 0 || op.KeepLast {
 		op.ctr.source = materialized.NewSource(2)
 		if err := op.ctr.source.Begin(proc.Mp(), op.SpillConfig); err != nil {
 			op.cleanup(proc)
@@ -178,7 +190,7 @@ func (op *UpdateUnique) Call(proc *process.Process) (vm.CallResult, error) {
 	if op.ctr.done {
 		return vm.CallResult{Status: vm.ExecStop}, nil
 	}
-	if len(op.Keys) == 0 || op.RowID < 0 {
+	if op.ctr.source == nil {
 		return op.callStreaming(proc)
 	}
 	if !op.ctr.decided {
@@ -350,30 +362,16 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 		if err = op.validate(input.Batch); err != nil {
 			return err
 		}
-		for row := 0; row < input.Batch.RowCount(); row++ {
-			if row%256 == 0 {
-				if err = context.Cause(proc.Ctx); err != nil {
-					return err
-				}
-			}
-			idVec := input.Batch.Vecs[op.RowID]
-			if idVec.IsNull(uint64(row)) {
-				return moerr.NewInternalErrorNoCtx("null repeated UPDATE participant")
-			}
-			for i, key := range op.Keys {
-				vecs := input.Batch.Vecs
-				counted := vecs[key.SnapshotHit].GetType().Oid == types.T_int64
-				if err = op.ctr.ledgers[i].addParticipant(proc.Mp(), vecs[key.Original], vecs[key.Current], row, counted); err != nil {
-					return err
-				}
-			}
+		if err = op.collectBatch(proc, input.Batch); err != nil {
+			return err
 		}
 		if err = op.ctr.source.Append(proc.Ctx, input.Batch); err != nil {
 			return err
 		}
 	}
 	op.ctr.source.Finish(nil)
-	for pos := 0; ; pos++ {
+	// REPLACE has already recorded all displacements while collecting.
+	for pos := 0; !op.KeepLast; pos++ {
 		bat, reservation, end, err := op.ctr.source.Next(proc.Ctx, 0, pos)
 		if err != nil {
 			return err
@@ -396,6 +394,41 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 	}
 	op.ctr.ledgers = nil
 	op.ctr.decided = true
+	return nil
+}
+
+func (op *UpdateUnique) collectBatch(proc *process.Process, bat *batch.Batch) error {
+	if op.KeepLast {
+		accepted := op.ctr.decisions
+		offset := accepted.Length()
+		if err := vector.AppendMultiFixed(accepted, true, false, bat.RowCount(), proc.Mp()); err != nil {
+			return err
+		}
+		for i, key := range op.Keys {
+			if err := op.ctr.ledgers[i].replace(proc.Ctx, proc.Mp(), bat.Vecs[key.Proposed], offset, accepted); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for row := 0; row < bat.RowCount(); row++ {
+		if row%256 == 0 {
+			if err := context.Cause(proc.Ctx); err != nil {
+				return err
+			}
+		}
+		idVec := bat.Vecs[op.RowID]
+		if idVec.IsNull(uint64(row)) {
+			return moerr.NewInternalErrorNoCtx("null repeated UPDATE participant")
+		}
+		for i, key := range op.Keys {
+			vecs := bat.Vecs
+			counted := vecs[key.SnapshotHit].GetType().Oid == types.T_int64
+			if err := op.ctr.ledgers[i].addParticipant(proc.Mp(), vecs[key.Original], vecs[key.Current], row, counted); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -463,6 +496,14 @@ func (op *UpdateUnique) validate(bat *batch.Batch) error {
 	check := func(pos int, oid types.T) bool {
 		return pos >= 0 && pos < len(bat.Vecs) && bat.Vecs[pos] != nil &&
 			(oid == types.T_any || bat.Vecs[pos].GetType().Oid == oid) && bat.Vecs[pos].Length() >= bat.RowCount()
+	}
+	if op.KeepLast {
+		for _, key := range op.Keys {
+			if !check(key.Proposed, types.T_any) {
+				return moerr.NewInternalErrorNoCtx("invalid REPLACE key column")
+			}
+		}
+		return nil
 	}
 	if !check(op.RowID, types.T_Rowid) || !check(op.Active, types.T_bool) {
 		return moerr.NewInternalErrorNoCtx("invalid repeated UPDATE participant columns")

@@ -2934,7 +2934,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			newProjList = append(newProjList, deferredKeep)
 		}
 		selectTag = finalProjTag
-		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys)
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, false)
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
@@ -4127,7 +4127,7 @@ func (builder *QueryBuilder) restoreDMLOrder(bindCtx *BindContext, lastNodeID in
 
 // projectInsertRows keeps writer slots stable. Reuse projected columns for
 // plain keys and add private input slots only for computed comparison keys.
-func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr) int32 {
+func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr, keepLast bool) int32 {
 	project := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{id},
 		BindingTags: []int32{tag}, ProjectList: cols}
 	if len(keys) == 0 {
@@ -4146,14 +4146,21 @@ func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, 
 		}
 		if pos < 0 {
 			pos = len(project.ProjectList)
-			project.ProjectList = append(project.ProjectList, key)
+			// Normalization can wrap a column already in the projection.
+			// Each occurrence is remapped in place and must own its reference.
+			project.ProjectList = append(project.ProjectList, DeepCopyExpr(key))
 		}
 		positions[i].Proposed = int32(pos)
 	}
 	id = builder.appendNode(project, ctx)
+	output := getProjectionByLastNodeWithTag(builder, id, inputTag)
+	if keepLast {
+		// REPLACE still needs every input row for matching stored victims.
+		output = append(output, GetColExpr(constTrue.Typ, 0, int32(len(output))))
+	}
 	return builder.appendNode(&plan.Node{
 		NodeType: plan.Node_UPDATE_UNIQUE, Children: []int32{id}, BindingTags: []int32{tag},
-		ProjectList:     getProjectionByLastNodeWithTag(builder, id, inputTag),
-		UpdateUniqueCtx: &plan.UpdateUniqueCtx{RowId: -1, Active: -1, Keys: positions},
+		ProjectList:     output,
+		UpdateUniqueCtx: &plan.UpdateUniqueCtx{RowId: -1, Active: -1, Keys: positions, KeepLast: keepLast},
 	}, ctx)
 }

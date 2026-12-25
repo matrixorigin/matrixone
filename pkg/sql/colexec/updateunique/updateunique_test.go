@@ -236,8 +236,16 @@ func (child *lateFailure) Call(proc *process.Process) (vm.CallResult, error) {
 }
 
 func TestAdmissionLateErrorAndReuse(t *testing.T) {
+	t.Run("update", func(t *testing.T) { testAdmissionLateErrorAndReuse(t, false) })
+	t.Run("replace", func(t *testing.T) { testAdmissionLateErrorAndReuse(t, true) })
+}
+
+func testAdmissionLateErrorAndReuse(t *testing.T, replace bool) {
 	proc := testutil.NewProcess(t)
 	op, _, account := admissionOperator(t, proc)
+	if replace {
+		op.RowID, op.Active, op.KeepLast = -1, -1, true
+	}
 	input := admissionBatch(t, proc.Mp(), admissionRow{id: 1, active: true, oldU: 10, newU: 11, oldV: 100, newV: 101})
 	child := &lateFailure{MockOperator: colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}), err: moerr.NewTxnNeedRetry(proc.Ctx)}
 	t.Cleanup(func() { child.Free(proc, false, nil) })
@@ -301,4 +309,36 @@ func TestInsertIgnoreReservesOnlySurvivingRowsAcrossBatches(t *testing.T) {
 	result, err = op.Call(proc)
 	require.NoError(t, err)
 	require.Nil(t, result.Batch)
+}
+
+// All rows still participate in snapshot deletion. A later batch must
+// invalidate a victim without reviving its predecessor on the other key.
+func TestReplaceClaimsAcrossBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op, _, account := admissionOperator(t, proc)
+	op.RowID, op.Active, op.KeepLast = -1, -1, true
+	first := admissionBatch(t, proc.Mp(),
+		admissionRow{id: 1, newU: 1, newV: 10},
+		admissionRow{id: 2, newU: 2, newV: 10})
+	second := admissionBatch(t, proc.Mp(),
+		admissionRow{id: 3, newU: 2, newV: 20},
+		admissionRow{id: 4, newU: 3, newV: 30})
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	for i, expected := range [][]bool{{false, false}, {true, true}} {
+		result, err := op.Call(proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.Equal(t, 2, result.Batch.RowCount())
+		for row, accepted := range expected {
+			require.Equal(t, updateLedgerRow(uint32(2*i+row+1)), vector.GetFixedAtNoTypeCheck[types.Rowid](result.Batch.Vecs[0], row))
+			require.Equal(t, accepted, vector.GetFixedAtNoTypeCheck[bool](result.Batch.Vecs[10], row))
+		}
+	}
+	result, err := op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecStop, result.Status)
+	require.Zero(t, account.Snapshot().Used)
 }

@@ -74,6 +74,17 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	selectNode := builder.qry.Nodes[lastNodeID]
 	selectTag := selectNode.BindingTags[0]
 
+	uniqueCount := 0
+	for i, idx := range tableDef.Indexes {
+		if idx.Unique && !skipUniqueIdx[i] {
+			uniqueCount++
+		}
+	}
+	hasUniqueIdx := uniqueCount > 0
+	needsOldIndexMaintenance := !isFakePK || hasUniqueIdx
+	multipleKeys := uniqueCount > 1 || !isFakePK && hasUniqueIdx
+	markWinners := multipleKeys && !builder.odkuSourceAtMostOne(lastNodeID)
+
 	// Validate the final replacement-row image before looking up or deleting any
 	// conflicting old rows. appendNodesForReplaceStmt has already applied defaults,
 	// assignment casts, generated columns, and PRE_INSERT processing, so CHECK sees
@@ -92,6 +103,27 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		return 0, err
 	}
 	selectNode = builder.qry.Nodes[lastNodeID]
+
+	// Decide input conflicts before a snapshot join can reorder or fan out
+	// rows. Per-key DEDUP alone can drop a row before its other claims are
+	// observed. Single-key replacements still need only the original DEDUP.
+	inputWidth := len(selectNode.ProjectList)
+	if markWinners {
+		cols := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
+		var keys []*plan.Expr
+		if !isFakePK {
+			keys = append(keys, constraintKey(tableDef, tableDef.Pkey.Names, cols[colName2Idx[tableDef.Name+"."+pkName]]))
+		}
+		for i, idx := range tableDef.Indexes {
+			if idx.Unique && !skipUniqueIdx[i] {
+				key := cols[colName2Idx[idx.IndexTableName+"."+catalog.IndexTableIndexColName]]
+				keys = append(keys, constraintKey(tableDef, idx.Parts, key))
+			}
+		}
+		selectTag = builder.genNewBindTag()
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, cols, keys, true)
+		selectNode = builder.qry.Nodes[lastNodeID]
+	}
 
 	// Enforce child->parent foreign keys on the inserted image with the same
 	// row-scoped per-FK MARK-join assert the modern INSERT path uses. REPLACE always
@@ -112,36 +144,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	}
 
 	fullProjTag := builder.genNewBindTag()
-	fullProjList := make([]*plan.Expr, 0, len(selectNode.ProjectList)+len(tableDef.Cols))
-	for i, expr := range selectNode.ProjectList {
-		fullProjList = append(fullProjList, &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectTag,
-					ColPos: int32(i),
-				},
-			},
-		})
+	fullProjList := make([]*plan.Expr, inputWidth, inputWidth+len(tableDef.Cols))
+	for i, expr := range selectNode.ProjectList[:inputWidth] {
+		fullProjList[i] = GetColExpr(expr.Typ, selectTag, int32(i))
 	}
 
 	idxObjRefs := make([]*plan.ObjectRef, len(tableDef.Indexes))
 	idxTableDefs := make([]*plan.TableDef, len(tableDef.Indexes))
 
 	oldColName2Idx := make(map[string][2]int32, len(tableDef.Cols)+len(tableDef.Indexes)*2)
-
-	// Check whether the table has any unique secondary index.
-	// For fake PK tables with no unique indexes (no PK, no UK), REPLACE behaves like INSERT.
-	// Skip the LEFT JOIN to avoid a cross join (empty join condition) that would incorrectly
-	// match and delete all existing rows.
-	hasUniqueIdx := false
-	for i, idxDef := range tableDef.Indexes {
-		if idxDef.Unique && !skipUniqueIdx[i] {
-			hasUniqueIdx = true
-			break
-		}
-	}
-	needsOldIndexMaintenance := !isFakePK || hasUniqueIdx
 
 	// get old columns from existing main table
 	//
@@ -501,6 +512,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			JoinType: plan.Node_LEFT,
 			OnList:   joinOnList,
 		}, bindCtx)
+
+		if markWinners {
+			winner := GetColExpr(constTrue.Typ, selectTag, int32(len(selectNode.ProjectList)-1))
+			oldRowID := fullProjList[oldColName2Idx[tableDef.Name+"."+catalog.Row_ID][1]]
+			lastNodeID, err = builder.selectReplaceWriters(bindCtx, lastNodeID, tableDef, colName2Idx, fullProjList, winner, oldRowID)
+			if err != nil {
+				return 0, err
+			}
+		}
 
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
@@ -1209,6 +1229,53 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	}, bindCtx)
 
 	return lastNodeID, nil
+}
+
+// A displaced row with a snapshot match still deletes the old row. Leave
+// the lookup keys and old columns intact, masking only the insert keys
+// consumed by DEDUP and MULTI_UPDATE, like a delete-only fan-out row.
+func (builder *QueryBuilder) selectReplaceWriters(
+	ctx *BindContext, id int32, table *TableDef, positions map[string]int32,
+	cols []*Expr, winner, oldRowID *Expr,
+) (int32, error) {
+	matched, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{DeepCopyExpr(oldRowID)})
+	if err != nil {
+		return 0, err
+	}
+	keep, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*Expr{winner, matched})
+	if err != nil {
+		return 0, err
+	}
+	mask := func(pos int32) error {
+		value := cols[pos]
+		missing := makePlan2NullConstExprWithType()
+		missing.Typ = value.Typ
+		missing.Typ.NotNullable = false
+		guard, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*Expr{DeepCopyExpr(winner), value, missing})
+		if err != nil {
+			return err
+		}
+		// CASE can promote even identical operands (e.g. YEAR). The
+		// write projection must have the storage type of the input key.
+		if !makeTypeByPlan2Expr(guard).Eq(makeTypeByPlan2Expr(value)) {
+			guard, err = appendCastBeforeExpr(builder.GetContext(), guard, missing.Typ)
+			if err != nil {
+				return err
+			}
+		}
+		guard.Typ = missing.Typ
+		cols[pos] = guard
+		return nil
+	}
+	if err = mask(positions[table.Name+"."+table.Pkey.PkeyColName]); err != nil {
+		return 0, err
+	}
+	for _, idx := range table.Indexes {
+		if err = mask(positions[idx.IndexTableName+"."+catalog.IndexTableIndexColName]); err != nil {
+			return 0, err
+		}
+	}
+	return builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{id}, FilterList: []*Expr{keep}}, ctx), nil
 }
 
 func ensureName2ColIndexForReplace(tableDef *TableDef) {

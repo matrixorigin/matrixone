@@ -6292,7 +6292,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	}
 	for _, scope := range ss {
 		op := &updateunique.UpdateUnique{
-			RowID: int(ctx.RowId), Active: int(ctx.Active), Keys: keys, Values: values, Checks: checks,
+			RowID: int(ctx.RowId), Active: int(ctx.Active), KeepLast: ctx.KeepLast, Keys: keys, Values: values, Checks: checks,
 			RejectZeroTemporal: rejectZeroTemporal,
 			SpillConfig: materialized.SpillConfig{
 				FileFactory: func(ctx context.Context, name string) (*os.File, error) {
