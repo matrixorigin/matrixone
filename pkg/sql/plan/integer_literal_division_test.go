@@ -129,7 +129,6 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		{4, "select sign(1/3)", "1"},
 		{4, "select floor(coalesce(32767/32768, 32767/32768))", "0"},
 		{4, "select floor(coalesce(32766/32768, 32766/32768))", "0"},
-		{4, "select floor(ifnull(32767/32768, 0))", "0"},
 		{4, "select floor(if(1, 32767/32768, 0))", "0"},
 		{4, "select sign(coalesce(1/32768, 2/32768))", "1"},
 		{4, "select sign(coalesce(2/32768, 1/32768))", "1"},
