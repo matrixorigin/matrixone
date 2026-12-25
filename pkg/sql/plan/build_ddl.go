@@ -80,6 +80,9 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyEpoch() bool }); ok {
 		mode.legacyEpoch = provider.GetRestoreViewLegacyEpoch()
 	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyIntegerCast() bool }); ok {
+		mode.legacyIntegerCast = provider.GetRestoreViewLegacyIntegerCast()
+	}
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
 		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
 	}
@@ -296,6 +299,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
 	if err != nil {
@@ -827,10 +831,12 @@ func bindLegacyChecks(
 		Name: tableDef.Name,
 		Cols: tableDef.Cols,
 	}
+	// Pre-upgrade tables with SQL-only CHECKs predate diagnostic integer CAST.
+	legacyBindCtx := context.WithValue(ctx.GetContext(), legacyIntegerCastBindingKey{}, true)
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
+			if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -850,7 +856,7 @@ func bindLegacyChecks(
 						typedDef.Name.ColNameOrigin(),
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
+				if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
 					return nil, true, err
 				}
 			}
@@ -2378,6 +2384,19 @@ func appendCheckDef(
 	inherited map[string]tree.InheritedSchemaExpr,
 	enforced bool,
 ) error {
+	return appendCheckDefWithContext(ctx, ctx.GetContext(), tableDef, name, astExpr, columnPos, inherited, enforced)
+}
+
+func appendCheckDefWithContext(
+	ctx CompilerContext,
+	bindCtx context.Context,
+	tableDef *TableDef,
+	name string,
+	astExpr tree.Expr,
+	columnPos int,
+	inherited map[string]tree.InheritedSchemaExpr,
+	enforced bool,
+) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
 	}
@@ -2386,7 +2405,6 @@ func appendCheckDef(
 	}
 
 	originSQL := formatCheckConstraintExpr(astExpr)
-	bindCtx := ctx.GetContext()
 	checkExpr, changed, err := inheritBoundSchemaExpr(bindCtx, inherited[sqlcompat.ToLower(name)], astExpr, originSQL, tableDef.Cols, true)
 	if err != nil {
 		return err
@@ -4631,6 +4649,11 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
+	if tableDef.IsTemporary {
+		tableDef = DeepCopyTableDef(tableDef, true)
+		tableDef.Name = tableName
+	}
+
 	alterTable := &plan.AlterTable{
 		Actions:        make([]*plan.AlterTable_Action, len(stmt.Options)),
 		AlgorithmType:  plan.AlterTable_INPLACE,
@@ -5134,12 +5157,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				continue
 			}
 
-			// TODO ONLY Check
-			_, tableDef, err := ctx.Resolve(databaseName, newName, nil)
+			_, destination, err := ctx.Resolve(databaseName, newName, nil)
 			if err != nil {
 				return nil, err
 			}
-			if tableDef != nil {
+			if destination != nil && (!tableDef.IsTemporary || destination.IsTemporary) {
 				return nil, moerr.NewTableAlreadyExists(ctx.GetContext(), newName)
 			}
 
@@ -5152,7 +5174,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				},
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
 		case *tree.AlterOptionAlterCheck:
@@ -5276,7 +5298,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				columnCollations[newName] = name
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls,
 					getSqlForRenameColumn(tableDef.DbName,
 						alterTable.TableDef.Name,

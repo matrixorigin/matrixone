@@ -725,6 +725,65 @@ func TestAlterCopyAutoIncrementCleanupDiscardsTrackedReset(t *testing.T) {
 	require.ErrorIs(t, statementErr, cleanupErr)
 }
 
+type tempRenameOffsetResetService struct {
+	incrservice.AutoIncrementService
+	commit func() error
+}
+
+func (s *tempRenameOffsetResetService) CommitOffsetReset(context.Context, uint64, client.TxnOperator) error {
+	return s.commit()
+}
+
+func TestAlterTemporaryTableRenamePublishesBeforeResetCommit(t *testing.T) {
+	for _, publishFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("publish_fails=%v", publishFails), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			proc.Ctx = context.Background()
+			_, txnOp := newTestTxnClientAndOp(ctrl)
+			proc.Base.TxnOperator = txnOp
+			autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+			published := false
+			commits := 0
+			svc := &tempRenameOffsetResetService{
+				AutoIncrementService: autoSvc,
+				commit: func() error {
+					require.True(t, published)
+					commits++
+					return nil
+				},
+			}
+			setTestAutoIncrementService(t, proc.GetService(), svc)
+			publishErr := errors.New("rename publication failed")
+			if publishFails {
+				autoSvc.EXPECT().DiscardOffsetReset(gomock.Any(), uint64(11), txnOp).
+					DoAndReturn(func(context.Context, uint64, client.TxnOperator) error {
+						require.True(t, published)
+						return nil
+					})
+			}
+			cleanup := newAlterCopyAutoIncrementCleanup(&Compile{proc: proc})
+			cleanup.track(11)
+			cleanup.publishTempRename = func() error {
+				published = true
+				if publishFails {
+					return publishErr
+				}
+				return nil
+			}
+			var statementErr error
+			cleanup.finish(&statementErr)
+			if publishFails {
+				require.ErrorIs(t, statementErr, publishErr)
+				require.Zero(t, commits)
+			} else {
+				require.NoError(t, statementErr)
+				require.Equal(t, 1, commits)
+			}
+		})
+	}
+}
+
 type alterCopyInsertSpyExecutor struct {
 	insertSQL       string
 	insertErr       error

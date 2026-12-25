@@ -190,8 +190,10 @@ func TestUpdateRenameColumnInTableDefRenamesPrimaryKeyAlias(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "row_id", tableDef.Pkey.PkeyColName)
 	require.Equal(t, []string{"row_id"}, tableDef.Pkey.Names)
-	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], catalog.CreateAlias("row_id"))
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "column_name = 'row_id' where table_id = 42 and column_name = 'id'")
+	require.Contains(t, sqls[1], "column_name = '"+catalog.CreateAlias("row_id")+
+		"' where table_id = 42 and column_name = '"+catalog.CreateAlias("id")+"'")
 }
 
 func TestUpdateRenameColumnInTableDefEscapesMoIndexesColumnNameUpdate(t *testing.T) {
