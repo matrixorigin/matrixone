@@ -1585,7 +1585,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		// A common key or a preserved scan can include unrequested rows.
 		// Restrict each arm to actual outer rows or their distinct tuples.
 		needsPartitioning = true
-		outerID = builder.beforeScalarJoins(outerID)
+		outerID = builder.correlatedSetRowInput(outerID)
 	}
 	if foundWindow {
 		// Appending a GROUP BY key would lose the implicit empty group.
@@ -1637,6 +1637,18 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	if singleSource {
 		outerScan, outerKey, outerFilters, scanDomain = builder.correlatedSetScanDomain(outerID, sourceTag)
 	}
+	var outerPage *plan.Node
+	if outerID != outerRoot {
+		outerPage = builder.prepareCorrelatedSetPage(outerRoot, outerScan, outerKey, columns, requiresExactDomain)
+		if requiresExactDomain && outerPage == nil {
+			// Falling back to the unbounded input could evaluate a discarded row.
+			return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
+		}
+		if outerPage != nil {
+			// The copied input owns its filters, including bound parameters.
+			scanDomain, outerFilters = true, nil
+		}
+	}
 	// A filtered scan is exact. A preserved join input can be a superset.
 	// Scalar projections need distinct parameter tuples. EXISTS can use
 	// the row identity directly and share repeated tuples via sharePage.
@@ -1651,12 +1663,22 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	}
 	valueDomainSafe := false
 	var whereFilters []*Expr
+	grouped := requiresExactDomain && singleSource && sourceTag == ctx.groupTag
+	if grouped {
+		// WHERE already belongs to the grouping input. Reuse the aggregate
+		// domain proof for the surviving group keys, HAVING and demand.
+		outerTags, outerFilters, valueDomainSafe = builder.aggregateDomainFilters(outerID, ctx, columns, subID, selective, false, demand)
+		if !valueDomainSafe {
+			return subID, nil, false, false, nil
+		}
+	} else {
+		whereFilters = splitPlanConjunctions(ctx.whereFilters)
+	}
 	if scanDomain {
 		scanTags := map[int32]bool{sourceTag: true}
 		// A preserved input may still be filtered by WHERE conditions on other
 		// bindings. Use the actual outer relation when a semijoin can both
 		// apply those conditions and avoid materializing duplicate matches.
-		whereFilters = splitPlanConjunctions(ctx.whereFilters)
 		filters := whereFilters
 		if selective && demand != nil {
 			filters = append(slices.Clone(filters), demand)
@@ -1738,14 +1760,17 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	}
 
 	guarded := selective
-	if guarded && (demand == nil || hasCorrCol(demand) || !containsOnlyTags(demand, outerTags) ||
-		!paginationExpressionSafeWithLiteralCasts(demand, true)) {
-		if strictKeys || hasUngrouped || fallibleWindow || requiresExactDomain || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
-			return subID, nil, false, false, nil
+	if guarded && !grouped {
+		if demand != nil && !hasCorrCol(demand) && containsOnlyTags(demand, outerTags) &&
+			paginationExpressionSafeWithLiteralCasts(demand, true) {
+			outerFilters = append(outerFilters, demand)
+		} else {
+			if strictKeys || hasUngrouped || fallibleWindow || requiresExactDomain || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
+				return subID, nil, false, false, nil
+			}
+			// The existing total non-equality domain can also evaluate extra rows.
+			guarded = false
 		}
-		// The existing total non-equality domain does not require the new
-		// aggregate-completion or derived-set transformations.
-		guarded = false
 	}
 	if !needsPartitioning && (!rootDistinct || !unsafeEquality) {
 		filters := make([][]*Expr, len(scans))
@@ -1773,12 +1798,6 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		return subID, nil, false, false, nil
 	}
 
-	if guarded {
-		outerFilters = append(outerFilters, demand)
-	}
-	if whereFilters == nil {
-		whereFilters = splitPlanConjunctions(ctx.whereFilters)
-	}
 	for _, filter := range whereFilters {
 		// A bound parameter is stable while repeating the original WHERE
 		// within this execution, including its binder-inserted integer cast.
@@ -1794,7 +1813,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		if guarded && !safe {
 			return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "conditional correlated set without a safe outer filter")
 		}
-		if safe && (guarded || requiresExactDomain || !scanDomain || containsTag(filter, sourceTag)) {
+		if safe && outerPage == nil && (guarded || requiresExactDomain || !scanDomain || containsTag(filter, sourceTag)) {
 			outerFilters = append(outerFilters, filter)
 		}
 	}
@@ -1806,27 +1825,19 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 			}
 		}
 	}
-	var outerPage *plan.Node
-	if scanDomain {
-		outerPage = builder.repeatableCorrelatedSetPage(outerRoot, outerScan, columns)
-	}
-	// Declining partitioning here would let a scalar fall back to an
-	// unbounded lookup and evaluate rows outside the selected page.
-	if requiresExactDomain && outerID != outerRoot && outerPage == nil {
-		return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
-	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {
 		if !scanDomain {
 			return builder.copyCorrelatedSetValueDomain(outerID, ctx, outerFilters, columns, outerKey)
 		}
-		filters := outerScan.FilterList
+		var source, tag int32
 		if outerPage == nil {
-			filters = append(append([]*Expr(nil), filters...), outerFilters...)
-		}
-		source := builder.copyScanForIndexPrefilter(ctx, outerScan, filters)
-		tag := builder.qry.Nodes[source].BindingTags[0]
-		if outerPage != nil {
-			tags := map[int32]int32{sourceTag: tag}
+			filters := append(slices.Clone(outerScan.FilterList), outerFilters...)
+			source = builder.copyScanForIndexPrefilter(ctx, outerScan, filters)
+			tag = builder.qry.Nodes[source].BindingTags[0]
+		} else {
+			tags := make(map[int32]int32)
+			source = builder.copyCorrelatedSetInput(outerPage.Children[0], ctx, tags)
+			tag = tags[sourceTag]
 			page := DeepCopyNode(outerPage)
 			page.Children = []int32{source}
 			for _, order := range page.OrderBy {

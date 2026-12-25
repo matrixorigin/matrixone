@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // cteScalarReuseSafe admits a single materialized scalar aggregate underneath
@@ -96,7 +97,7 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 				if ref[0] != node.BindingTags[0] || ref[1] < 0 || int(ref[1]) >= len(node.ProjectList) {
 					return 0, false
 				}
-				if !collectScalarDemand(node.ProjectList[ref[1]], childDemand) {
+				if !collectScalarDemand(node.ProjectList[ref[1]], childDemand, false) {
 					return 0, false
 				}
 			}
@@ -144,7 +145,7 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 				delete(childDemand, ref)
 			}
 			for _, order := range node.OrderBy {
-				if order == nil || !collectScalarDemand(order.Expr, childDemand) {
+				if order == nil || !collectScalarDemand(order.Expr, childDemand, false) {
 					return 0, false
 				}
 			}
@@ -197,14 +198,14 @@ func cteScalarLimitCovers(limit *planpb.Expr, bound uint64) bool {
 	}
 }
 
-// collectScalarDemand collects only unconditional dependencies. Conditional arms
-// and unknown function evaluation contracts do not prove a column is needed.
-// In particular, a syntactic reference in IF(false, bad_column, 0) is not a
-// reason to evaluate bad_column in a materialized producer.
-func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
-	if expr == nil || !exprCanRemoveProject(expr) {
-		return false
-	}
+// collectScalarDemand collects only unconditional dependencies. The caller
+// discards all collected references if the proof fails. Validate the whole
+// tree once, including any arguments that can be skipped at execution.
+func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int, sortKey bool) bool {
+	return expr != nil && exprCanRemoveProject(expr) && collectDemandRefs(expr, demand, sortKey)
+}
+
+func collectDemandRefs(expr *planpb.Expr, demand map[[2]int32]int, sortKey bool) bool {
 	switch e := expr.Expr.(type) {
 	case *planpb.Expr_Col:
 		demand[[2]int32{e.Col.RelPos, e.Col.ColPos}] = 1
@@ -214,6 +215,18 @@ func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
 			return false
 		}
 		args := e.F.Args
+		// A bound sort key reads its operands as in evalWithMasks. A
+		// conditional only needs its first input. Logical expressions can
+		// short-circuit or simplify away either side.
+		if sortKey {
+			id, _ := function.DecodeOverloadID(e.F.Func.Obj)
+			switch {
+			case hasSelectiveArgs(id):
+				return len(args) > 0 && args[0] != nil && collectDemandRefs(args[0], demand, sortKey)
+			case id == function.AND || id == function.OR:
+				return true
+			}
+		}
 		switch e.F.Func.ObjName {
 		case "case":
 			// The binder lowers NULLIF(column, literal) to this form. The
@@ -228,7 +241,7 @@ func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
 				condition.Args[1].GetLit().Isnull || !exprStructuralEqual(condition.Args[0], args[2]) {
 				return true
 			}
-			return collectScalarDemand(condition.Args[0], demand)
+			return collectDemandRefs(condition.Args[0], demand, sortKey)
 		case "isnull", "is_null", "isnotnull", "is_not_null":
 			if len(args) != 1 || args[0] == nil {
 				return false
@@ -237,20 +250,24 @@ func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
 				return true
 			}
 		case "+", "-", "*", "/", "=", "<>", "<", ">", "<=", ">=", "cast", "abs", "round", "format", "concat":
-			for _, arg := range args {
-				if arg == nil {
-					return false
-				}
-				if literal := arg.GetLit(); literal != nil && literal.Isnull {
-					return true
-				}
-			}
+			// Supported by both ordinary sort keys and scalar CTE reuse.
 		default:
-			return true
+			// A shared CTE producer has the stronger full-drain contract.
+			if !sortKey {
+				return true
+			}
+		}
+		for _, arg := range args {
+			if arg == nil {
+				return false
+			}
+			if literal := arg.GetLit(); literal != nil && literal.Isnull {
+				return true
+			}
 		}
 		for _, arg := range args {
 			refs := make(map[[2]int32]int)
-			if !collectScalarDemand(arg, refs) || arg.GetF() != nil && len(refs) == 0 && !cteScalarNonNullLiteralCast(arg) {
+			if !collectDemandRefs(arg, refs, sortKey) || arg.GetF() != nil && len(refs) == 0 && !cteScalarNonNullLiteralCast(arg) {
 				// A constant/conditional function argument can fold to NULL
 				// and erase its siblings. Do not evaluate it during this proof.
 				return false

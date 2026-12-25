@@ -127,7 +127,31 @@ select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o
 ➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
 7  ¦  null
 select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.a desc,o.id limit 1;
-correlated set without a safe evaluation boundary is not yet implemented
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+7  ¦  null
+prepare p from 'select o.id,(select cast(concat(''bad'',i.v) as signed) from inner_t i where i.k=o.a union all select 88 from inner_t i where i.k=o.id and i.k=3) as n from page_outer o where o.id>=? order by o.id limit 1 offset 1';
+execute p using @first_key;
+invalid argument cast to int, bad value bad2
+execute p using @second_key;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  88
+execute p using @missing_key;
+➤ id[4,32,0]  ¦  n[-5,64,0]
+deallocate prepare p;
+select o.id,if(o.id<=3,11,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100)) as n from page_outer o where o.id>=2 order by o.id limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  11
+select o.id,(select length(concat('abc',i.v)) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 order by coalesce(n,0)+greatest(o.b,1) desc limit 1 offset 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  null
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=1 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+➤ a[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  9
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=2 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+invalid argument cast to int, bad value bad
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id=1 group by o.a order by n+max(n) desc limit 1;
+➤ a[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  9
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 ➤ id[4,32,0]  ¦  hit[-7,1,0]  ¦  miss[-7,1,0]  𝄀

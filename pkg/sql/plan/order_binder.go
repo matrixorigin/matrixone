@@ -23,17 +23,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// distinctOrderBinder binds an ORDER BY expression against the output of a
-// materialized projection. It exposes only select-list aliases, directly
-// selected columns and supported directly selected aggregate operands.
+// A materialized ORDER BY reads projected slots. Only ordinary SELECT can
+// add hidden inputs. DISTINCT and grouping-set outputs are already fixed.
 type distinctOrderBinder struct {
 	baseBinder
 	projectColBySource         map[[2]int32][]SelectField
 	projectMergedUsingBySource map[string][]SelectField
 	sourceProjects             []*plan.Expr
+	hiddenInputs               *ProjectionBinder
 	aliasFirst                 bool
 	groupingOrder              bool
 }
@@ -184,6 +183,27 @@ func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bo
 
 func (b *distinctOrderBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
 	pos, err := b.projectColPosition(astExpr, isRoot)
+	if err == errDistinctOrderNotProjected && b.hiddenInputs != nil {
+		return b.bindHiddenInput(astExpr, depth, isRoot)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return b.projectColRef(pos)
+}
+
+// Bind only the missing ORDER BY operand. Expanding the whole sort expression
+// here would give a sibling subquery alias a second, independent binding.
+func (b *distinctOrderBinder) bindHiddenInput(ast tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
+	qualified, err := b.ctx.qualifyColumnNames(ast, AliasBeforeColumn)
+	if err != nil {
+		return nil, err
+	}
+	input, err := b.hiddenInputs.BindExpr(qualified, depth, isRoot)
+	if err != nil {
+		return nil, err
+	}
+	pos, err := appendOrderByProjectExpr(b.ctx, input)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +372,10 @@ func (b *distinctOrderBinder) directGroupingOrderOperandPosition(astExpr *tree.F
 	return 0, errDistinctOrderNotProjected
 }
 
-func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _ int32, _ bool) (*plan.Expr, error) {
+func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if b.hiddenInputs != nil && len(b.ctx.groups) != 0 && b.ctx.timeTag == 0 {
+		return b.bindHiddenInput(astExpr, depth, isRoot)
+	}
 	if (b.ctx.normalizeGroupingSetDistinct && (name == NameGroupConcat || b.groupingOrder)) ||
 		(b.groupingOrder && name != NameGroupConcat) {
 		pos, err := b.directGroupingOrderOperandPosition(astExpr)
@@ -364,7 +387,10 @@ func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _
 	return nil, errDistinctOrderNotProjected
 }
 
-func (b *distinctOrderBinder) BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error) {
+func (b *distinctOrderBinder) BindWinFunc(_ string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if b.hiddenInputs != nil {
+		return b.bindHiddenInput(astExpr, depth, isRoot)
+	}
 	return nil, errDistinctOrderNotProjected
 }
 
@@ -549,6 +575,9 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 	if b.ctx.isDistinct || b.usesSubqueryAlias(astExpr) {
 		if b.materialized == nil {
 			b.materialized = newMaterializedOrderBinder(b.ProjectionBinder, !b.ctx.isDistinct)
+			if !b.ctx.isDistinct {
+				b.materialized.hiddenInputs = b.ProjectionBinder
+			}
 		}
 		expr, err := b.materialized.BindExpr(astExpr, 0, true)
 		if err != errDistinctOrderNotProjected {
@@ -615,29 +644,25 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		return nil, err
 	}
 
-	var colPos int32
-	var ok bool
-
-	exprKey, err := projectExprKey(expr)
+	if b.ctx.isDistinct {
+		key, err := projectExprKey(expr)
+		if err != nil {
+			return nil, err
+		}
+		pos, ok := b.ctx.projectByExpr[key]
+		if !ok {
+			return nil, moerr.NewSyntaxError(b.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+		}
+		return makeProjectColRef(b.ctx, pos), nil
+	}
+	pos, err := appendOrderByProjectExpr(b.ctx, expr)
 	if err != nil {
 		return nil, err
 	}
-
-	if colPos, ok = b.ctx.projectByExpr[exprKey]; !ok {
-		if b.ctx.isDistinct {
-			return nil, moerr.NewSyntaxError(b.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
-		}
-
-		colPos = int32(len(b.ctx.projects))
-		b.ctx.projectByExpr[exprKey] = colPos
-		b.ctx.projects = append(b.ctx.projects, expr)
-	}
-
-	return makeProjectColRef(b.ctx, colPos), nil
+	return makeProjectColRef(b.ctx, pos), nil
 }
 
-// A reference in a conditional arm is not evidence that all rows need
-// the value. Only the first input to CASE, IF and COALESCE is unconditional.
+// A conditional reference alone cannot force a scalar before pagination.
 func (ctx *BindContext) requiredSortProjects(orders []*plan.OrderBySpec) []bool {
 	keys := make([]bool, len(ctx.projects))
 	mark := func(tag, pos int32) {
@@ -647,19 +672,12 @@ func (ctx *BindContext) requiredSortProjects(orders []*plan.OrderBySpec) []bool 
 	}
 	for _, order := range orders {
 		expr := order.GetExpr()
-		for fn := expr.GetF(); fn != nil && len(fn.Args) > 0; fn = expr.GetF() {
-			id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
-			if !hasSelectiveArgs(id) && id != function.UNARY_MINUS && id != function.UNARY_PLUS {
-				break
-			}
-			expr = fn.Args[0]
-		}
 		if col := expr.GetCol(); col != nil {
 			mark(col.RelPos, col.ColPos)
 			continue
 		}
 		refs := make(map[[2]int32]int)
-		if !collectScalarDemand(expr, refs) {
+		if !collectScalarDemand(expr, refs, true) {
 			continue
 		}
 		for ref := range refs {

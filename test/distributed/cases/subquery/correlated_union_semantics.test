@@ -67,8 +67,23 @@ deallocate prepare p;
 prepare unsafe_page from 'select abs(o.id) as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
 -- The primary key decides the page even with a secondary key. The selected row has no match.
 select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.id desc,o.b limit 1;
--- A non-unique leading key cannot use the primary key alone to replay the page.
+-- Preserve the leading sort key even when a later key breaks every tie.
 select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.a desc,o.id limit 1;
+-- Filter before OFFSET. A selected conversion must fail without poisoning the next execution.
+prepare p from 'select o.id,(select cast(concat(''bad'',i.v) as signed) from inner_t i where i.k=o.a union all select 88 from inner_t i where i.k=o.id and i.k=3) as n from page_outer o where o.id>=? order by o.id limit 1 offset 1';
+execute p using @first_key;
+execute p using @second_key;
+execute p using @missing_key;
+deallocate prepare p;
+-- A skipped branch must not change the selected page.
+select o.id,if(o.id<=3,11,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100)) as n from page_outer o where o.id>=2 order by o.id limit 1;
+-- Sort by both a nested alias and an unselected column without rebinding the subquery.
+select o.id,(select length(concat('abc',i.v)) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 order by coalesce(n,0)+greatest(o.b,1) desc limit 1 offset 1;
+-- Only groups that survive HAVING supply rows to the window and the correlated projection.
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=1 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=2 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+-- The aggregate reads the alias before grouping and the sort reads it after grouping.
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id=1 group by o.a order by n+max(n) desc limit 1;
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;

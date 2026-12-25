@@ -43,6 +43,9 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 	})
 	const page = `exists (select i.v from page_inner i where i.k=o.k and (i.v=o.v or i.v=?)
 		union select 99 limit 1 offset 1) from page_outer o `
+	t.Run("filtered page with ties", func(t *testing.T) {
+		checkSetPageBranches(t, ctx, "select o.k, "+page+"where o.k >= ? order by o.v limit 1 offset 2", true, 2)
+	})
 	for _, tc := range []struct{ name, projection, order string }{
 		{"prepared exists", "o.k", "o.k"},
 		{"uncacheable projection", "o.k, now()", "o.k"},
@@ -186,7 +189,7 @@ func TestRepeatableCorrelatedSetPage(t *testing.T) {
 			b.qry.Nodes = []*plan.Node{scan, page}
 			root := tc.edit(b, scan, page)
 			corr := &Expr{Typ: typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 1, ColPos: 0, Depth: 1}}}
-			require.Equal(t, tc.want, b.repeatableCorrelatedSetPage(root, scan, []*Expr{corr}) != nil)
+			require.Equal(t, tc.want, b.prepareCorrelatedSetPage(root, scan, b.paginationOuterIdentity(0), []*Expr{corr}, false) != nil)
 		})
 	}
 }
@@ -230,6 +233,23 @@ func TestCorrelatedSetScanDomainRequiresRowPreservingJoins(t *testing.T) {
 			require.Equal(t, test.wantIdentity, key != nil)
 		})
 	}
+}
+
+func TestCorrelatedSetGroupKeyMustSurviveScalarJoinRemoval(t *testing.T) {
+	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+	typ := plan.Type{Id: int32(types.T_int64)}
+	key := GetColExpr(typ, 1, 0)
+	table := &plan.TableDef{TableType: catalog.SystemOrdinaryRel, Cols: []*plan.ColDef{{Typ: typ}}}
+	b.qry.Nodes = []*plan.Node{
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1}, TableDef: table},
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{2}, TableDef: table},
+		{NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE, Children: []int32{0, 1}},
+		{NodeType: plan.Node_AGG, Children: []int32{2}, BindingTags: []int32{3, 4}, GroupBy: []*Expr{key}},
+	}
+	columns := []*Expr{{Typ: typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 3, Depth: 1}}}}
+	require.True(t, b.correlatedSetValueDomainInputSafe(3, columns, aggregateSetDomain, nil))
+	key.GetCol().RelPos = 2
+	require.False(t, b.correlatedSetValueDomainInputSafe(3, columns, aggregateSetDomain, nil))
 }
 
 func TestCorrelatedSetDomainSemiJoinRequiresOneInput(t *testing.T) {
