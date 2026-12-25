@@ -521,7 +521,7 @@ ROUND(val, 2) AS round_2,
 FLOOR(val) AS floor_val,
 CEIL(val) AS ceil_val
 FROM t_round ORDER BY id;
-➤ id[4,32,0]  ¦  val[3,10,5]  ¦  round_2[3,10,2]  ¦  floor_val[3,10,0]  ¦  ceil_val[3,10,0]  𝄀
+➤ id[4,32,0]  ¦  val[3,10,5]  ¦  round_2[3,8,2]  ¦  floor_val[3,6,0]  ¦  ceil_val[3,6,0]  𝄀
 1  ¦  123.45678  ¦  123.46  ¦  123  ¦  124  𝄀
 2  ¦  -123.45678  ¦  -123.46  ¦  -124  ¦  -123
 DROP TABLE t_round;

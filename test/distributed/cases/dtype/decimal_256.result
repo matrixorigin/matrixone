@@ -46,8 +46,8 @@ ceil(cast('12.3412' as decimal(65,4)), 2) as ceil_v,
 floor(cast('-12.3412' as decimal(65,4)), 2) as floor_v,
 round(cast('12.3412' as decimal(65,4)), 2) as round_v,
 truncate(cast('-12.3412' as decimal(65,4)), 2) as truncate_v;
-➤ abs_v[3,65,4]  ¦  sign_v[-5,64,0]  ¦  ceil_v[3,65,2]  ¦  floor_v[3,65,2]  ¦  round_v[3,65,2]  ¦  truncate_v[3,65,4]  𝄀
-12.3412  ¦  -1  ¦  12.35  ¦  -12.35  ¦  12.34  ¦  -12.3400
+➤ abs_v[3,65,4]  ¦  sign_v[-5,64,0]  ¦  ceil_v[3,64,2]  ¦  floor_v[3,64,2]  ¦  round_v[3,64,2]  ¦  truncate_v[3,63,2]  𝄀
+12.3412  ¦  -1  ¦  12.35  ¦  -12.35  ¦  12.34  ¦  -12.34
 drop table decimal_256_t;
 drop database if exists decimal_div_large_coefficients_34942;
 create database decimal_div_large_coefficients_34942;
