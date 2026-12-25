@@ -239,18 +239,9 @@ func lcaProbeColumnLayout(
 	return layout, nil
 }
 
-// lcaProbeTableDefAtSnapshot returns the LCA table definition visible at the
-// probe snapshot, or nil when it cannot be read there (the caller then keeps
-// the current definition, as before).
-func lcaProbeTableDefAtSnapshot(
-	ctx context.Context, ses *Session, tblStuff tableStuff, snapshotTS types.TS,
-) *plan2.TableDef {
-	_, def := lcaProbeRelationAtSnapshot(ctx, ses, tblStuff, snapshotTS)
-	return def
-}
-
 // lcaProbeRelationAtSnapshot opens the probed LCA generation at the probe
-// snapshot. It returns nil when that generation cannot be read there.
+// snapshot. It returns nil when that generation cannot be read there (the
+// caller then keeps the current definition, as before).
 func lcaProbeRelationAtSnapshot(
 	ctx context.Context, ses *Session, tblStuff tableStuff, snapshotTS types.TS,
 ) (engine.Relation, *plan2.TableDef) {
