@@ -35,6 +35,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
@@ -177,7 +179,12 @@ type objectInfo struct {
 	deleteAt types.TS
 }
 
+type pitrOwnership struct {
+	parentID, logicalID uint64
+}
+
 type tableInfo struct {
+	owner     pitrOwnership
 	accountID uint32
 	dbID      uint64
 	tid       uint64
@@ -187,12 +194,13 @@ type tableInfo struct {
 }
 
 var (
+	pitrCatalogKey           = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_PITR}.ErrString(nil)
 	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
 	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
 )
 
-func (table *tableInfo) isBranchHistoryCatalog() bool {
-	return table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+func (table *tableInfo) needsAllTenantSnapshots() bool {
+	return table.pk == pitrCatalogKey || table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
 }
 
 func (table *tableInfo) isDatabaseRestoreCatalog() bool {
@@ -219,6 +227,9 @@ type SnapshotInfo struct {
 	account  map[uint32][]types.TS
 	database map[uint64][]types.TS
 	tables   map[uint64][]types.TS
+
+	// Earliest policy version still needed when compacting GC metadata.
+	pitrHistoryStart types.TS
 
 	// Database snapshots also protect these dependencies in the account
 	// owning the snapshot table, even for a database with no user tables.
@@ -455,13 +466,13 @@ func (st *specialTableInfo) processObjects(
 			if err != nil {
 				return err
 			}
-			defer bat.Clean(mp)
-
 			for r := 0; r < bat.Vecs[0].Length(); r++ {
 				if err := processor(bat, r); err != nil {
+					bat.Clean(mp)
 					return err
 				}
 			}
+			bat.Clean(mp)
 		}
 	}
 	return nil
@@ -850,7 +861,12 @@ func (sm *SnapshotMeta) updateTableInfo(
 				}
 				createAt = tInfo.createAt
 			}
+			parent, err := pitrParent(objectBat.Vecs[catalog2.MO_TABLES_EXTRA_INFO_IDX], i)
+			if err != nil {
+				return err
+			}
 			tInfo = &tableInfo{
+				owner:     pitrOwnership{parent, pitrLogicalID(objectBat.Vecs[catalog2.MO_TABLES_LOGICAL_ID_IDX], i)},
 				accountID: account,
 				dbID:      db,
 				tid:       tid,
@@ -1160,8 +1176,9 @@ func (sm *SnapshotMeta) Update(
 	trimList(sm.objects, nil)
 	trimList(sm.tombstones, nil)
 
-	// Clean up special table objects and tombstones
-	sm.pitr.trim()
+	// A compaction may remove the last physical copy of a prior PITR
+	// binding. Keep the data object until its policy window has passed.
+	trimList(nil, sm.pitr.tombstones)
 	sm.iscp.trim()
 	return
 }
@@ -1407,6 +1424,91 @@ func AddDate(t time.Time, year, month, day int) time.Time {
 	return targetDate
 }
 
+// In older catalog blocks the commit timestamp occupies the logical ID slot.
+func pitrLogicalID(v *vector.Vector, row int) uint64 {
+	if v.GetType().Oid != types.T_uint64 || v.IsNull(uint64(row)) {
+		return 0
+	}
+	return vector.GetFixedAtWithTypeCheck[uint64](v, row)
+}
+
+func pitrParent(extra *vector.Vector, row int) (uint64, error) {
+	if extra.IsNull(uint64(row)) {
+		return 0, nil
+	}
+	var schema api.SchemaExtra
+	if err := schema.Unmarshal(extra.GetBytesAt(row)); err != nil {
+		return 0, err
+	}
+	if features.IsPartition(schema.FeatureFlag) || features.IsIndexTable(schema.FeatureFlag) {
+		return schema.ParentTableID, nil
+	}
+	return 0, nil
+}
+
+// ReplayPitrParents rebuilds the in-memory ownership edges omitted by the
+// GC table cache. Read mo_tables identities and extra_info, including versions
+// superseded within the retention window. A physical child never changes
+// owners. Reuse the authoritative catalog instead of extending the GC format.
+func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, start types.TS, readers []*CKPReader) error {
+	history := specialTableInfo{objects: make(map[objectio.Segmentid]*objectInfo)}
+	for _, reader := range readers {
+		if err := reader.ReadMeta(ctx); err != nil {
+			return err
+		}
+		err := reader.ConsumeCheckpointWithTableID(ctx, func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
+			if !tombstone {
+				id := obj.ObjectName().SegmentId()
+				if prev := history.objects[id]; prev == nil || !obj.DeleteTime.IsEmpty() {
+					history.objects[id] = &objectInfo{stats: obj.ObjectStats, deleteAt: obj.DeleteTime}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	history.trimPitrHistory(start)
+	parents := make(map[uint64]pitrOwnership)
+	ds := NewSnapshotDataSource(ctx, fs, types.BuildTS(time.Now().UnixNano(), 0), nil)
+	err := history.processObjects(ctx, fs, []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX, catalog2.MO_TABLES_LOGICAL_ID_IDX}, ds, mp, func(b *batch.Batch, r int) error {
+		parent, err := pitrParent(b.Vecs[1], r)
+		if err != nil {
+			return err
+		}
+		id, logical := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r], pitrLogicalID(b.Vecs[2], r)
+		if parent != 0 || logical != id {
+			parents[id] = pitrOwnership{parent, logical}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sm.Lock()
+	defer sm.Unlock()
+	for id, parent := range parents {
+		if table := sm.tableIDIndex[id]; table != nil {
+			table.owner = parent
+		}
+	}
+	return nil
+}
+
+type pitrBinding struct {
+	objects map[uint64][]types.TS
+	start   types.TS
+}
+
+func (st *specialTableInfo) trimPitrHistory(start types.TS) {
+	for id, obj := range st.objects {
+		if !obj.deleteAt.IsEmpty() && (start.IsEmpty() || !obj.deleteAt.GT(&start)) {
+			delete(st.objects, id)
+		}
+	}
+}
+
 func (sm *SnapshotMeta) GetPITR(
 	ctx context.Context,
 	sid string,
@@ -1414,13 +1516,23 @@ func (sm *SnapshotMeta) GetPITR(
 	fs fileservice.FileService,
 	mp *mpool.MPool,
 ) (*PitrInfo, error) {
-	idxes := []uint16{ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit}
+	idxes := []uint16{ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit, ColPitrId, ColPitrCreateTime}
 
 	sm.RLock()
 	pitrClone := sm.pitr.clone()
 	sm.RUnlock()
 
 	checkpointTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
+	// Read visible policies first. A deleted policy must not be resurrected by
+	// an old row, even if its name has since been reused.
+	history := specialTableInfo{objects: pitrClone.objects}
+	live := specialTableInfo{objects: make(map[objectio.Segmentid]*objectInfo)}
+	for id, obj := range history.objects {
+		if obj.deleteAt.IsEmpty() {
+			live.objects[id] = obj
+		}
+	}
+	bindings := make(map[types.Uuid]pitrBinding)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
 	pitrInfo := &PitrInfo{
 		cluster:  make([]types.TS, 1),
@@ -1452,6 +1564,19 @@ func (sm *SnapshotMeta) GetPITR(
 		pitrTS := types.BuildTS(ts.UnixNano(), 0)
 		account := objIDList[r]
 		level := bat.Vecs[0].GetStringAt(r)
+		if level == PitrLevelDatabase || level == PitrLevelTable {
+			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[4])[r]
+			created := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[5])[r]
+			pitrTS = types.BuildTS(max(created, pitrTS.Physical()), 0)
+			if pitrInfo.pitrHistoryStart.IsEmpty() || pitrTS.LT(&pitrInfo.pitrHistoryStart) {
+				pitrInfo.pitrHistoryStart = pitrTS
+			}
+			dst := pitrInfo.tables
+			if level == PitrLevelDatabase {
+				dst = pitrInfo.database
+			}
+			bindings[policy] = pitrBinding{dst, pitrTS}
+		}
 		if level == PitrLevelCluster {
 			if !pitrInfo.cluster[0].IsEmpty() {
 				logutil.Warn("GC-PANIC-DUP-PIRT-P1",
@@ -1519,9 +1644,28 @@ func (sm *SnapshotMeta) GetPITR(
 		return nil
 	}
 
-	err := pitrClone.processObjects(ctx, fs, idxes, ds, mp, processor)
-	if err != nil {
+	if err := live.processObjects(ctx, fs, idxes, ds, mp, processor); err != nil {
 		return nil, err
+	}
+	if len(bindings) != 0 {
+		history.trimPitrHistory(pitrInfo.pitrHistoryStart)
+		// Include superseded rows in both live and compacted objects. The
+		// normal backup reader still filters aborted writes. Membership and
+		// range always come from the visible UUID, never the historical row.
+		raw := NewSnapshotDataSource(ctx, fs, checkpointTS, nil)
+		err := history.processObjects(ctx, fs, []uint16{ColPitrId, ColPitrObjId}, raw, mp, func(bat *batch.Batch, r int) error {
+			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[0])[r]
+			if binding, ok := bindings[policy]; ok {
+				id := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])[r]
+				if prev := binding.objects[id]; len(prev) == 0 || binding.start.LT(&prev[0]) {
+					binding.objects[id] = []types.TS{binding.start}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	return pitrInfo, nil
 }
@@ -1894,6 +2038,7 @@ func (sm *SnapshotMeta) Rebuild(
 				(*objects2)[objectStats.ObjectName().SegmentId()] = &objectInfo{
 					stats:    objectStats,
 					createAt: createTS,
+					deleteAt: vector.MustFixedColWithTypeCheck[types.TS](attrVector(ins, objectInfoSchemaAttr, catalog.EntryNode_DeleteAt))[i],
 				}
 				logutil.Info(
 					"GC-Rebuild-P1",
@@ -2163,7 +2308,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	for tid, info := range sm.tableIDIndex {
 		// Restores and historical branch creation read these system-owned
 		// catalogs at tenant snapshot timestamps, just like mo_tables.
-		if info.isBranchHistoryCatalog() {
+		if info.needsAllTenantSnapshots() {
 			tableSnapshots[tid] = flattenSnapshots
 			tablePitrs[tid] = &sysPitr
 			continue
@@ -2224,7 +2369,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 		if info.dbID == catalog2.MO_CATALOG_ID {
 			ts = sysPitr
 		} else {
-			ts = pitr.GetTS(info.accountID, info.dbID, tid)
+			ts = *sm.GetPitrByTable(pitr, info.dbID, tid)
 		}
 		tablePitrs[tid] = &ts
 	}
@@ -2239,6 +2384,20 @@ func (sm *SnapshotMeta) GetPitrByTable(
 		accountID = tableInfo.accountID
 	}
 	ts := pitr.GetTS(accountID, dbID, tableID)
+	// Legacy table policies used the stable logical ID. A physical index
+	// can also inherit its partition's or the partitioned table's policy.
+	table := sm.tableIDIndex[tableID]
+	for depth := 0; depth <= 2 && table != nil && table.dbID == dbID && table.accountID == accountID; depth++ {
+		for _, id := range []uint64{table.tid, table.owner.logicalID} {
+			if bounds := pitr.tables[id]; id != 0 && len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
+				ts = bounds[0]
+			}
+		}
+		if table.owner.parentID == 0 {
+			break
+		}
+		table = sm.tableIDIndex[table.owner.parentID]
+	}
 	return &ts
 }
 
@@ -2249,6 +2408,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 	catalogPITR := pitr.MinTS()
 	sm.Lock()
 	defer sm.Unlock()
+	sm.pitr.trimPitrHistory(pitr.pitrHistoryStart)
 	if len(sm.tables) == 0 {
 		return nil
 	}
@@ -2272,8 +2432,8 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
-	var branchSnapshots []types.TS
-	branchHistoryLoaded := false
+	var tenantSnapshots []types.TS
+	tenantSnapshotsLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
 			if table.deleteAt.IsEmpty() {
@@ -2320,14 +2480,14 @@ func (sm *SnapshotMeta) MergeTableInfo(
 			}
 
 			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
-			if table.isBranchHistoryCatalog() {
+			if table.needsAllTenantSnapshots() {
 				// A replaced catalog generation can still be read by a
 				// tenant snapshot. Retain its index until that reference ends.
-				if !branchHistoryLoaded {
-					branchSnapshots = sortAndDedupTS(snapshots.ToTsList())
-					branchHistoryLoaded = true
+				if !tenantSnapshotsLoaded {
+					tenantSnapshots = sortAndDedupTS(snapshots.ToTsList())
+					tenantSnapshotsLoaded = true
 				}
-				applicableSnapshots, ts = branchSnapshots, &catalogPITR
+				applicableSnapshots, ts = tenantSnapshots, &catalogPITR
 			} else if routineCatalog {
 				// Match the object-retention bound when retaining an old
 				// generation of a catalog read by database PITR.
