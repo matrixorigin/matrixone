@@ -104,6 +104,14 @@ func TestOneBetweenBesideStringsSelectsLikeItsExpression(t *testing.T) {
 					require.Equal(t, int64(rows), got.Mask.Len(), at)
 					require.Equal(t, want.RowList(nil), got.RowList(nil), at)
 				}
+				if tc.exact && !got.All {
+					require.NotSame(t, want.Mask, got.Mask, at)
+					scan.ctr.readerFilter.PublishSelection = true
+					got, err = scan.selectReaderFilter(proc, bat, []int{0, 1})
+					scan.ctr.readerFilter.PublishSelection = false
+					require.NoError(t, err)
+					require.Same(t, want.Mask, got.Mask, "a reader that publishes keeps the expression")
+				}
 				bat.Clean(mp)
 			}
 			for _, rows := range []int{8192, 1, 63, 64, 65, 5000, 8191} {
