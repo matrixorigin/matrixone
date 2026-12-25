@@ -49,7 +49,7 @@ func (builder *QueryBuilder) repeatableCorrelatedSetPage(root int32, scan *plan.
 	if _, ok := correlatedSetInputBeforePage(page); !ok {
 		return nil
 	}
-	if page.Children[0] != scan.NodeId || len(page.BindingTags) != 0 || len(page.OrderBy) != 1 ||
+	if page.Children[0] != scan.NodeId || len(page.BindingTags) != 0 || len(page.OrderBy) == 0 ||
 		!staticIntegerLiteral(page.Limit) || page.Offset != nil && !staticIntegerLiteral(page.Offset) ||
 		blockTopLimit(page.Limit, page.Offset) == nil || !builder.correlatedSetValueDomainSafe(scan.NodeId, columns) {
 		return nil
@@ -67,7 +67,14 @@ func (builder *QueryBuilder) repeatableCorrelatedSetPage(root int32, scan *plan.
 		scan.TableDef.Cols[order.Expr.GetCol().ColPos].Typ.Id != order.Expr.Typ.Id {
 		return nil
 	}
-	return page
+	if len(page.OrderBy) == 1 {
+		return page
+	}
+	// The primary key leaves no ties. The original sort still evaluates
+	// the secondary keys, but the domain copy needs only the primary key.
+	ordered := *page
+	ordered.OrderBy = page.OrderBy[:1:1]
+	return &ordered
 }
 
 // The input of a plain pagination node is a superset of its output. Callers

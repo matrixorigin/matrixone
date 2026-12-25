@@ -836,7 +836,7 @@ type ProjectionBinder struct {
 type OrderBinder struct {
 	*ProjectionBinder
 	selectList      tree.SelectExprs
-	distinctBinder  *distinctOrderBinder
+	materialized    *distinctOrderBinder
 	visibleProjects int
 }
 

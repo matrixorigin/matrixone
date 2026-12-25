@@ -4368,7 +4368,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 
 	resultSourceTag := ctx.projectTag
 	if distinct && len(orderBys) > 0 {
-		lastNodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, lastNodeID, orderBys)
+		lastNodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, lastNodeID, orderBys)
 		if err != nil {
 			return 0, err
 		}
@@ -5526,13 +5526,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		if ctx.isDistinct {
 			allowDemand = true
 		} else {
-			sortKeys = make([]bool, len(ctx.projects))
-			for _, order := range boundOrderBys {
-				if col := order.GetExpr().GetCol(); col != nil && col.RelPos == ctx.projectTag &&
-					col.ColPos >= 0 && int(col.ColPos) < len(sortKeys) {
-					sortKeys[col.ColPos] = true
-				}
-			}
+			sortKeys = ctx.requiredSortProjects(boundOrderBys)
 			preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
 				ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, sortKeys, rankOption,
 			)
@@ -5588,15 +5582,15 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// append DISTINCT node
 		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
-			if len(boundOrderBys) > 0 {
-				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+		}
+
+		if len(boundOrderBys) > 0 && !singleton {
+			if ctx.isDistinct || builder.hasCorrelatedSet {
+				nodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, nodeID, boundOrderBys)
+				if err != nil {
 					return
 				}
 			}
-		}
-
-		// append SORT node (include limit, offset)
-		if len(boundOrderBys) > 0 && !singleton {
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 
@@ -10168,11 +10162,9 @@ func (builder *QueryBuilder) appendSortNode(ctx *BindContext, nodeID int32, boun
 	}, ctx)
 }
 
-// appendDistinctOrderProjectionNode materializes derived DISTINCT ordering
-// expressions after duplicate elimination. This keeps the DISTINCT tuple
-// unchanged and preserves the column-only sort-key shape used by optimizer and
-// spill paths.
-func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
+// appendOrderProjectionNode computes derived keys from projected values,
+// after any DISTINCT. SORT and spill paths still receive column references.
+func (builder *QueryBuilder) appendOrderProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
 	boundOrderBys []*plan.OrderBySpec,
@@ -10206,7 +10198,7 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 		}
 
 		if !containsOnlyTags(orderExpr, projectTags) {
-			return 0, 0, moerr.NewInternalError(builder.GetContext(), "DISTINCT ORDER BY expression escaped projection scope")
+			return 0, 0, moerr.NewInternalError(builder.GetContext(), "ORDER BY expression escaped projection scope")
 		}
 		key, keyErr := projectExprKey(orderExpr)
 		if keyErr != nil {

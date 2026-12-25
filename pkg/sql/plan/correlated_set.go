@@ -1810,9 +1810,10 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	if scanDomain {
 		outerPage = builder.repeatableCorrelatedSetPage(outerRoot, outerScan, columns)
 	}
-	// Never evaluate a fallible arm on a superset of the selected page.
+	// Declining partitioning here would let a scalar fall back to an
+	// unbounded lookup and evaluate rows outside the selected page.
 	if requiresExactDomain && outerID != outerRoot && outerPage == nil {
-		return subID, nil, false, false, nil
+		return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
 	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {
 		if !scanDomain {

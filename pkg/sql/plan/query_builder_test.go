@@ -2609,7 +2609,7 @@ func TestQueryBuilder_bindOrderByDistinctDerivedRejectsUnselectedInputs(t *testi
 	}
 }
 
-func TestQueryBuilder_appendDistinctOrderProjectionNode(t *testing.T) {
+func TestQueryBuilder_appendOrderProjectionNode(t *testing.T) {
 	builder, bindCtx, boundOrderBys, resultLen, err := bindDistinctOrderByForTest(
 		"select distinct a, b from select_test.bind_select order by abs(a), abs(a), b",
 	)
@@ -2620,7 +2620,7 @@ func TestQueryBuilder_appendDistinctOrderProjectionNode(t *testing.T) {
 	projectID, err := builder.appendProjectionNode(bindCtx, inputID, false, true, nil)
 	require.NoError(t, err)
 	distinctID := builder.appendDistinctNode(bindCtx, projectID)
-	orderProjectID, orderTag, err := builder.appendDistinctOrderProjectionNode(bindCtx, distinctID, boundOrderBys)
+	orderProjectID, orderTag, err := builder.appendOrderProjectionNode(bindCtx, distinctID, boundOrderBys)
 	require.NoError(t, err)
 	require.NotEqual(t, bindCtx.projectTag, orderTag)
 

@@ -208,11 +208,14 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 	inputTags := builder.collectBindingTags(builder.qry.Nodes[nodeID])
 	preProjectionOrderBys := make([]*plan.OrderBySpec, len(orderBys))
 	for i, orderBy := range orderBys {
-		if orderBy == nil || orderBy.Expr == nil {
+		// A derived key reads the materialized projection. It cannot be
+		// evaluated on its input, even when binding folded it to a literal.
+		expr := orderBy.GetExpr()
+		col := expr.GetCol()
+		if col == nil {
 			return nil, false
 		}
-		expr := orderBy.Expr
-		if col := expr.GetCol(); col != nil && col.RelPos == ctx.projectTag {
+		if col.RelPos == ctx.projectTag {
 			if col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
 				return nil, false
 			}
@@ -239,6 +242,10 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 		}
 	}
 	return preProjectionOrderBys, true
+}
+
+func hasSelectiveArgs(id int32) bool {
+	return id == function.IFF || id == function.CASE || id == function.COALESCE || id == function.IFNULL
 }
 
 // selectiveSubqueryDemand describes the rows on which a conditional argument
@@ -322,7 +329,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		childNullResultRejected := nullResultRejected && nullPropagatesThroughDeepScalarConsumer(exprImpl.F.Func)
 		functionID, _ := function.DecodeOverloadID(exprImpl.F.Func.Obj)
 		for i, arg := range exprImpl.F.Args {
-			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE || functionID == function.IFNULL)
+			conditional := i > 0 && hasSelectiveArgs(functionID)
 			childSelective := selective || conditional
 			childDemand := demand
 			// Even a plain scalar can raise a cardinality error. Its demand

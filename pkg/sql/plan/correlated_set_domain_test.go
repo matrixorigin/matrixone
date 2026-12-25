@@ -129,10 +129,14 @@ func TestRepeatableCorrelatedSetPage(t *testing.T) {
 			p.OrderBy[0].Expr.GetCol().ColPos = 1
 			return 1
 		}, false},
-		{"multiple order keys", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
-			p.OrderBy = append(p.OrderBy, p.OrderBy[0])
+		{"primary key after non-unique column", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy = append([]*plan.OrderBySpec{{Expr: GetColExpr(p.OrderBy[0].Expr.Typ, 1, 1)}}, p.OrderBy...)
 			return 1
 		}, false},
+		{"primary key breaks every tie", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy = append(p.OrderBy, &plan.OrderBySpec{Expr: GetColExpr(p.OrderBy[0].Expr.Typ, 1, 1)})
+			return 1
+		}, true},
 		{"new page binding", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 { p.BindingTags = []int32{2}; return 1 }, false},
 		{"non-integer key", func(_ *QueryBuilder, s *plan.Node, p *plan.Node) int32 {
 			s.TableDef.Cols[0].Typ.Id = int32(types.T_varchar)

@@ -58,8 +58,17 @@ deallocate prepare p;
 prepare p from 'select o.id+1 as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
 execute p using @invalid_key;
 deallocate prepare p;
+-- A sort expression must reuse the bound parameter once and recover after an execution error.
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by (miss)+0,o.id limit 1';
+execute p using @invalid_key;
+execute p using @second_key;
+deallocate prepare p;
 -- An unproven sort key must not fall back to evaluating the entire input.
 prepare unsafe_page from 'select abs(o.id) as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+-- The primary key decides the page even with a secondary key. The selected row has no match.
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.id desc,o.b limit 1;
+-- A non-unique leading key cannot use the primary key alone to replay the page.
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.a desc,o.id limit 1;
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;
@@ -295,8 +304,13 @@ execute p using @fallible_id;
 deallocate prepare p;
 insert into fallible(k,s) values (3,'10'),(4,'50');
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n desc limit 1;
+-- Ordering by an alias must consume the original subquery, including inside a sort expression.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by ((n)) limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by coalesce(n+0,0) desc limit 1;
+-- A skipped conditional arm does not require n on all rows.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by if(o.id=2,0,n) desc limit 1;
 select distinct o.id,(select cast(s as signed) from fallible where k=o.id union select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by 1 limit 1;
-select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n desc limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n+0 desc limit 1;
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 select (select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v from scalar_o o where o.id=4;
 select a.id,coalesce((select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id),-1) as v from scalar_aux a left join scalar_o o on a.id=o.id order by a.id;

@@ -114,7 +114,19 @@ execute p using @invalid_key;
 ➤ ord[-5,64,0]  ¦  miss[-7,1,0]  𝄀
 8  ¦  1
 deallocate prepare p;
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by (miss)+0,o.id limit 1';
+execute p using @invalid_key;
+invalid argument cast to int, bad value bad
+execute p using @second_key;
+➤ id[4,32,0]  ¦  miss[-7,1,0]  𝄀
+2  ¦  0
+deallocate prepare p;
 prepare unsafe_page from 'select abs(o.id) as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+correlated set without a safe evaluation boundary is not yet implemented
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.id desc,o.b limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+7  ¦  null
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.a desc,o.id limit 1;
 correlated set without a safe evaluation boundary is not yet implemented
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
@@ -697,10 +709,18 @@ insert into fallible(k,s) values (3,'10'),(4,'50');
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n desc limit 1;
 ➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
 4  ¦  50
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by ((n)) limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  10
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by coalesce(n+0,0) desc limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+4  ¦  50
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by if(o.id=2,0,n) desc limit 1;
+correlated set without a safe evaluation boundary is not yet implemented
 select distinct o.id,(select cast(s as signed) from fallible where k=o.id union select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by 1 limit 1;
 ➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
 3  ¦  10
-select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n desc limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n+0 desc limit 1;
 invalid argument cast to int, bad value bad
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  ¦  e[12,-1,0]  𝄀

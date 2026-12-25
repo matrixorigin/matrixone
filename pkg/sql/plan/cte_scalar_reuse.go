@@ -96,7 +96,7 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 				if ref[0] != node.BindingTags[0] || ref[1] < 0 || int(ref[1]) >= len(node.ProjectList) {
 					return 0, false
 				}
-				if !cteScalarDemand(node.ProjectList[ref[1]], childDemand) {
+				if !collectScalarDemand(node.ProjectList[ref[1]], childDemand) {
 					return 0, false
 				}
 			}
@@ -144,7 +144,7 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 				delete(childDemand, ref)
 			}
 			for _, order := range node.OrderBy {
-				if order == nil || !cteScalarDemand(order.Expr, childDemand) {
+				if order == nil || !collectScalarDemand(order.Expr, childDemand) {
 					return 0, false
 				}
 			}
@@ -197,11 +197,11 @@ func cteScalarLimitCovers(limit *planpb.Expr, bound uint64) bool {
 	}
 }
 
-// cteScalarDemand collects only unconditional dependencies. Conditional arms
+// collectScalarDemand collects only unconditional dependencies. Conditional arms
 // and unknown function evaluation contracts do not prove a column is needed.
 // In particular, a syntactic reference in IF(false, bad_column, 0) is not a
 // reason to evaluate bad_column in a materialized producer.
-func cteScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
+func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
 	if expr == nil || !exprCanRemoveProject(expr) {
 		return false
 	}
@@ -228,7 +228,7 @@ func cteScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
 				condition.Args[1].GetLit().Isnull || !exprStructuralEqual(condition.Args[0], args[2]) {
 				return true
 			}
-			return cteScalarDemand(condition.Args[0], demand)
+			return collectScalarDemand(condition.Args[0], demand)
 		case "isnull", "is_null", "isnotnull", "is_not_null":
 			if len(args) != 1 || args[0] == nil {
 				return false
@@ -250,7 +250,7 @@ func cteScalarDemand(expr *planpb.Expr, demand map[[2]int32]int) bool {
 		}
 		for _, arg := range args {
 			refs := make(map[[2]int32]int)
-			if !cteScalarDemand(arg, refs) || arg.GetF() != nil && len(refs) == 0 && !cteScalarNonNullLiteralCast(arg) {
+			if !collectScalarDemand(arg, refs) || arg.GetF() != nil && len(refs) == 0 && !cteScalarNonNullLiteralCast(arg) {
 				// A constant/conditional function argument can fold to NULL
 				// and erase its siblings. Do not evaluate it during this proof.
 				return false

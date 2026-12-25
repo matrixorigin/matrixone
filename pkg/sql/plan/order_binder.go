@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // distinctOrderBinder binds an ORDER BY expression against the output of a
@@ -40,10 +41,6 @@ type distinctOrderBinder struct {
 var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER BY expression is not available from the projection")
 
 var _ Binder = (*distinctOrderBinder)(nil)
-
-func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBinder {
-	return newMaterializedOrderBinder(projectionBinder, false)
-}
 
 func newMaterializedOrderBinder(projectionBinder *ProjectionBinder, aliasFirst bool) *distinctOrderBinder {
 	b := &distinctOrderBinder{aliasFirst: aliasFirst}
@@ -459,11 +456,31 @@ func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectEx
 	}
 }
 
-func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
-	rootExpr := astExpr
-	if b.ctx.isDistinct {
-		rootExpr = unwrapParenExpr(rootExpr)
+// An alias naming a subquery must read the selected result. Expanding its
+// AST would bind a second subquery with a different identity.
+func (b *OrderBinder) usesSubqueryAlias(expr tree.Expr) bool {
+	if len(b.ctx.aliasMap) == 0 || !b.builder.hasCorrelatedSet {
+		return false
 	}
+	found := false
+	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
+		if _, sub := node.(*tree.Subquery); sub {
+			return false
+		}
+		if name, ok := node.(*tree.UnresolvedName); ok && name.NumParts == 1 {
+			if item := b.ctx.aliasMap[name.ColName()]; item != nil && b.builder.hasDeferredSetSubquery(b.ctx.projects[item.idx]) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
+	// Parentheses do not change name resolution. Only a bare integer
+	// denotes a positional ORDER BY below.
+	rootExpr := unwrapParenExpr(astExpr)
 	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 {
 		if frequency, ok := b.ctx.aliasFrequency[colRef.ColName()]; ok && frequency > 1 {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
@@ -479,15 +496,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				}
 			}
 
-			return &plan.Expr{
-				Typ: b.ctx.projects[selectItem.idx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.projectTag,
-						ColPos: selectItem.idx,
-					},
-				},
-			}, nil
+			return makeProjectColRef(b.ctx, selectItem.idx), nil
 		} else {
 			// SelectField index used to record matches
 			matchedFields := make(map[string]int)
@@ -502,15 +511,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 					field := tree.String(selectField.ast, dialect.MYSQL)
 					matchedFields[field] += 1
 					// Save matching expr
-					matchedExpr = &plan.Expr{
-						Typ: b.ctx.projects[selectField.pos].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: b.ctx.projectTag,
-								ColPos: selectField.pos,
-							},
-						},
-					}
+					matchedExpr = makeProjectColRef(b.ctx, selectField.pos)
 					continue
 				}
 			}
@@ -538,32 +539,20 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
 			}
 
-			colPos = colPos - 1
-			return &plan.Expr{
-				Typ: b.ctx.projects[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.projectTag,
-						ColPos: int32(colPos),
-					},
-				},
-			}, nil
+			return makeProjectColRef(b.ctx, int32(colPos-1)), nil
 
 		default:
 			return nil, moerr.NewSyntaxError(b.GetContext(), "non-integer constant in ORDER BY")
 		}
 	}
 
-	if b.ctx.isDistinct {
-		if b.distinctBinder == nil {
-			b.distinctBinder = newDistinctOrderBinder(b.ProjectionBinder)
+	if b.ctx.isDistinct || b.usesSubqueryAlias(astExpr) {
+		if b.materialized == nil {
+			b.materialized = newMaterializedOrderBinder(b.ProjectionBinder, !b.ctx.isDistinct)
 		}
-		distinctExpr, distinctErr := b.distinctBinder.BindExpr(astExpr, 0, true)
-		if distinctErr == nil {
-			return distinctExpr, nil
-		}
-		if distinctErr != errDistinctOrderNotProjected {
-			return nil, distinctErr
+		expr, err := b.materialized.BindExpr(astExpr, 0, true)
+		if err != errDistinctOrderNotProjected {
+			return expr, err
 		}
 	}
 
@@ -644,15 +633,38 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		b.ctx.projects = append(b.ctx.projects, expr)
 	}
 
-	expr = &plan.Expr{
-		Typ: b.ctx.projects[colPos].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: b.ctx.projectTag,
-				ColPos: colPos,
-			},
-		},
-	}
+	return makeProjectColRef(b.ctx, colPos), nil
+}
 
-	return expr, err
+// A reference in a conditional arm is not evidence that all rows need
+// the value. Only the first input to CASE, IF and COALESCE is unconditional.
+func (ctx *BindContext) requiredSortProjects(orders []*plan.OrderBySpec) []bool {
+	keys := make([]bool, len(ctx.projects))
+	mark := func(tag, pos int32) {
+		if tag == ctx.projectTag && pos >= 0 && int(pos) < len(keys) {
+			keys[pos] = true
+		}
+	}
+	for _, order := range orders {
+		expr := order.GetExpr()
+		for fn := expr.GetF(); fn != nil && len(fn.Args) > 0; fn = expr.GetF() {
+			id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+			if !hasSelectiveArgs(id) && id != function.UNARY_MINUS && id != function.UNARY_PLUS {
+				break
+			}
+			expr = fn.Args[0]
+		}
+		if col := expr.GetCol(); col != nil {
+			mark(col.RelPos, col.ColPos)
+			continue
+		}
+		refs := make(map[[2]int32]int)
+		if !collectScalarDemand(expr, refs) {
+			continue
+		}
+		for ref := range refs {
+			mark(ref[0], ref[1])
+		}
+	}
+	return keys
 }
