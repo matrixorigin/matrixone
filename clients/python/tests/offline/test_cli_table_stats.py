@@ -160,9 +160,7 @@ def test_hierarchical_stats_sum_column_nulls_once_per_object(multi_column_stats,
         for count, rows, nulls, original, compressed in groups
     ]
     detail = [
-        [part.strip() for part in line.split('|')]
-        for line in output.splitlines()
-        if line.strip().startswith('part-')
+        [part.strip() for part in line.split('|')] for line in output.splitlines() if line.strip().startswith('part-')
     ]
     assert detail == [
         ['part-shared', '4', str(1 if single_column else 3), '100 B', '50 B'],
