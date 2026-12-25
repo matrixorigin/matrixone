@@ -204,6 +204,102 @@ select id, s, s + 0, n from loose order by id;
 deallocate prepare p;
 deallocate prepare q;
 set session sql_mode = @old_sql_mode;
+create table paths (id int primary key, s set('a','b'), n int);
+insert into paths values (1,'a',1);
+create procedure odku_set_plain() "begin insert into paths(id) values (1) on duplicate key update s = 9; end";
+create procedure odku_set_ignore() "begin insert ignore into paths(id) values (1) on duplicate key update s = 9; end";
+create procedure odku_set_repair() "begin insert ignore into paths(id) values (1) on duplicate key update s = 9; insert into paths(id) values (1) on duplicate key update s = 3, n = 2; end";
+prepare p from 'insert into paths(id) values (1) on duplicate key update s = 10';
+prepare q from 'insert ignore into paths(id) values (1) on duplicate key update s = 10';
+call odku_set_plain();
+Data truncated for SET value: '9'
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  ¦  1
+call odku_set_ignore();
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  9  ¦  1
+call odku_set_repair();
+select * from paths;
+➤ id[4,32,0]  ¦  s[1,3,0]  ¦  n[4,32,0]  𝄀
+1  ¦  a,b  ¦  2
+explain analyze insert into paths(id) values (1) on duplicate key update s = 9;
+Data truncated for SET value: '9'
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  3  ¦  2
+explain analyze insert ignore into paths(id) values (1) on duplicate key update s = 9;
+-- @regex("Multi Update", true)
+➤ tp query plan[12,-1,0]  𝄀
+Multi Update  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=49 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+  ->  Join  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=1 (min=1, max=1) InputSize=65 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.19 KiB (min=16.06 KiB, max=16.13 KiB)  𝄀
+        Join Type: DEDUP (UPDATE)  𝄀
+        Join Cond: (paths.id = #[1,0])  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on odku_set_range.paths [ForceOneCN]  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=40 bytes OutputSize=40 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+              Runtime Filter Probe: paths.id  𝄀
+        ->  Lock  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=25 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
+              ->  Project  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
+                    ->  Values Scan "*VALUES*"   𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  9  ¦  2
+execute p;
+Data truncated for SET value: '10'
+execute q;
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  10  ¦  2
+update paths set s = 1;
+set session sql_mode = '';
+call odku_set_plain();
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  9  ¦  2
+update paths set s = 1;
+call odku_set_repair();
+select * from paths;
+➤ id[4,32,0]  ¦  s[1,3,0]  ¦  n[4,32,0]  𝄀
+1  ¦  a,b  ¦  2
+explain analyze insert into paths(id) values (1) on duplicate key update s = 9;
+-- @regex("Multi Update", true)
+➤ tp query plan[12,-1,0]  𝄀
+Multi Update  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=49 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+  ->  Join  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=1 (min=1, max=1) InputSize=65 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.19 KiB (min=16.06 KiB, max=16.13 KiB)  𝄀
+        Join Type: DEDUP (UPDATE)  𝄀
+        Join Cond: (paths.id = #[1,0])  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on odku_set_range.paths [ForceOneCN]  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=40 bytes OutputSize=40 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+              Runtime Filter Probe: paths.id  𝄀
+        ->  Lock  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=25 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
+              ->  Project  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
+                    ->  Values Scan "*VALUES*"   𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  9  ¦  2
+execute p;
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  10  ¦  2
+set session sql_mode = @old_sql_mode;
+deallocate prepare p;
+deallocate prepare q;
+drop procedure odku_set_plain;
+drop procedure odku_set_ignore;
+drop procedure odku_set_repair;
 create table altered (id int primary key, s set('a','b'), n int);
 insert into altered values (1,'a',1);
 prepare p from 'insert into altered(id) values (1) on duplicate key update s = ?';

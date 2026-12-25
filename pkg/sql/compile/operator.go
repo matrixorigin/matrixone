@@ -1781,14 +1781,18 @@ func constructBroadcastHashMarkJoin(
 
 // labelAssignments gives each assignment to a SET column the labels of the
 // column, by which the dedup join checks the number. The type of the expression
-// itself can lack them, or can have those of the column that it reads.
-func labelAssignments(exprs []*plan.Expr, cols []int32, targets []*plan.Expr) []*plan.Expr {
+// itself can lack them, or can have those of the column that it reads. Without
+// check they get no labels, so that nothing is checked, also on another CN.
+func labelAssignments(exprs []*plan.Expr, cols []int32, targets []*plan.Expr, check bool) []*plan.Expr {
 	labeled := exprs
 	for i, col := range cols {
 		if i >= len(exprs) || int(col) >= len(targets) {
 			break // reported by DedupJoin.Prepare
 		}
 		labels := targets[col].Typ.Enumvalues
+		if !check {
+			labels = ""
+		}
 		if types.T(targets[col].Typ.Id) != types.T_uint64 || exprs[i].Typ.Enumvalues == labels {
 			continue
 		}
@@ -1833,7 +1837,7 @@ func constructDedupJoin(node, left *plan.Node, leftTypes, rightTypes []types.Typ
 		arg.CheckInsertFK = node.DedupJoinCtx.CheckInsertFk
 		arg.UpdateColIdxList = node.DedupJoinCtx.UpdateColIdxList
 		arg.UpdateColExprList = labelAssignments(
-			node.DedupJoinCtx.UpdateColExprList, node.DedupJoinCtx.UpdateColIdxList, left.ProjectList)
+			node.DedupJoinCtx.UpdateColExprList, node.DedupJoinCtx.UpdateColIdxList, left.ProjectList, node.DedupJoinCtx.CheckLabels)
 		if node.DedupJoinCtx.AuxiliaryRowIdCol != nil {
 			arg.AuxiliaryRowIdColIdx = node.DedupJoinCtx.AuxiliaryRowIdCol.ColPos + 1
 		}

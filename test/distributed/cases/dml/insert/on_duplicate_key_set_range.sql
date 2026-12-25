@@ -135,6 +135,53 @@ deallocate prepare p;
 deallocate prepare q;
 set session sql_mode = @old_sql_mode;
 
+-- IGNORE and the SQL mode count in the same way in a procedure, for EXPLAIN ANALYZE and for a prepared statement
+create table paths (id int primary key, s set('a','b'), n int);
+insert into paths values (1,'a',1);
+create procedure odku_set_plain() "begin insert into paths(id) values (1) on duplicate key update s = 9; end";
+create procedure odku_set_ignore() "begin insert ignore into paths(id) values (1) on duplicate key update s = 9; end";
+create procedure odku_set_repair() "begin insert ignore into paths(id) values (1) on duplicate key update s = 9; insert into paths(id) values (1) on duplicate key update s = 3, n = 2; end";
+prepare p from 'insert into paths(id) values (1) on duplicate key update s = 10';
+prepare q from 'insert ignore into paths(id) values (1) on duplicate key update s = 10';
+call odku_set_plain();
+select id, s + 0, n from paths;
+call odku_set_ignore();
+select id, s + 0, n from paths;
+call odku_set_repair();
+select * from paths;
+explain analyze insert into paths(id) values (1) on duplicate key update s = 9;
+select id, s + 0, n from paths;
+-- @regex("Multi Update", true)
+explain analyze insert ignore into paths(id) values (1) on duplicate key update s = 9;
+select id, s + 0, n from paths;
+execute p;
+execute q;
+select id, s + 0, n from paths;
+update paths set s = 1;
+explain analyze force execute p;
+select id, s + 0, n from paths;
+-- @regex("Multi Update", true)
+explain analyze force execute q;
+select id, s + 0, n from paths;
+update paths set s = 1;
+set session sql_mode = '';
+call odku_set_plain();
+select id, s + 0, n from paths;
+update paths set s = 1;
+call odku_set_repair();
+select * from paths;
+-- @regex("Multi Update", true)
+explain analyze insert into paths(id) values (1) on duplicate key update s = 9;
+select id, s + 0, n from paths;
+execute p;
+select id, s + 0, n from paths;
+set session sql_mode = @old_sql_mode;
+deallocate prepare p;
+deallocate prepare q;
+drop procedure odku_set_plain;
+drop procedure odku_set_ignore;
+drop procedure odku_set_repair;
+
 -- a prepared statement uses the labels that the column has when it runs
 create table altered (id int primary key, s set('a','b'), n int);
 insert into altered values (1,'a',1);

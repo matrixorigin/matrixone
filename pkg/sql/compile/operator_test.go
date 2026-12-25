@@ -2285,7 +2285,7 @@ func TestLabelAssignments(t *testing.T) {
 	targets := []*plan.Expr{column(number), column(set), column(plan.Type{Id: int32(types.T_enum), Enumvalues: "e"})}
 
 	exprs := []*plan.Expr{column(set), column(number), column(other), column(set), column(targets[2].Typ)}
-	labeled := labelAssignments(exprs, []int32{0, 1, 1, 1, 2}, targets)
+	labeled := labelAssignments(exprs, []int32{0, 1, 1, 1, 2}, targets, true)
 	require.Len(t, labeled, len(exprs))
 	for i, labels := range []string{"", "a,b", "a,b", "a,b", "e"} {
 		require.Equal(t, labels, labeled[i].Typ.Enumvalues, i)
@@ -2294,6 +2294,10 @@ func TestLabelAssignments(t *testing.T) {
 	require.Empty(t, exprs[1].Typ.Enumvalues)
 
 	unchanged := []*plan.Expr{column(number), column(set)}
-	require.Same(t, &unchanged[0], &labelAssignments(unchanged, []int32{0, 1}, targets)[0])
-	require.Empty(t, labelAssignments(nil, nil, targets))
+	require.Same(t, &unchanged[0], &labelAssignments(unchanged, []int32{0, 1}, targets, true)[0])
+	require.Empty(t, labelAssignments(nil, nil, targets, true))
+
+	for i, expr := range labelAssignments(exprs, []int32{0, 1, 1, 1, 2}, targets, false)[:4] {
+		require.Empty(t, expr.Typ.Enumvalues, "%d without check", i)
+	}
 }
