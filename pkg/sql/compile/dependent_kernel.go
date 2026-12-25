@@ -560,7 +560,7 @@ func (c *Compile) compileDependentHashJoin(n *plan.Node, children []*plan.Node) 
 	return func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 		var join vm.Operator
 		if n.JoinType == plan.Node_DEDUP {
-			op := constructDedupJoin(n, inputTypes[0], inputTypes[1], proc)
+			op := constructDedupJoin(n, children[0], inputTypes[0], inputTypes[1], proc)
 			op.Parents = parents
 			join = op
 		} else {

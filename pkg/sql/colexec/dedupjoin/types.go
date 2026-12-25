@@ -280,6 +280,7 @@ type container struct {
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	savedVecs             []*vector.Vector
+	setChecks             []setCheck
 	actionBeforeVecs      []*vector.Vector
 	actionImageBeforeVecs []*vector.Vector
 	groupBeforeVecs       []*vector.Vector
