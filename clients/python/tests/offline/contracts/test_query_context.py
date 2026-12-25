@@ -3,13 +3,13 @@
 """Compare builder semantics with SQLAlchemy using one immutable SQLite fixture."""
 
 import asyncio
-from inspect import isawaitable
+from inspect import isawaitable, signature
 from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import Column, ForeignKey, Integer, String, bindparam, create_engine, exists, func, select, tuple_
-from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.orm import aliased, declarative_base
+from sqlalchemy.exc import CompileError, InvalidRequestError
+from sqlalchemy.orm import aliased, column_property, declarative_base
 
 from matrixone import AsyncClient, Client
 from matrixone.client import ResultSet, Session as LegacySession
@@ -785,3 +785,393 @@ async def test_cte_function_outputs_have_real_sql_names(rows, owner):
         owner.query(Parent.id, stats.c.sum, stats.c.sum_2, stats.c.sum_1).with_cte(stats).join(stats, Parent.id == 1)
     )
     assert tuple(await resolve(result.first())) == (1, 12, 46, 13)
+
+
+@pytest.mark.parametrize('source', ['table', 'cte', 'renamed_cte'])
+def test_logical_in_keeps_outer_correlation(rows, source):
+    # Child 10 matches parent 1. Losing correlation also admits parent 2 via child 12.
+    root = Parent if source == 'table' else aliased(Parent, select(Parent.id).cte())
+    sub = select(Child.parent_id).where(Child.id == root.id + 9)
+
+    def ids(statement):
+        query = Client().query(root.id)
+        if source == 'renamed_cte':
+            query.alias('parents')
+        return execute(rows, query.logical_in(root.id, statement).order_by(root.id))
+
+    assert ids(sub) == rows.execute(select(root.id).where(root.id.in_(sub))).all() == [(1,)]
+    assert ids(sub.correlate(None)) == [(1,), (2,)]
+
+
+@pytest.fixture
+def bounded_children():
+    from sqlalchemy import TypeDecorator
+
+    processed = []
+
+    class Bound(TypeDecorator):
+        impl = Integer
+        cache_ok = True
+
+        def process_bind_param(self, value, dialect):
+            processed.append(value)
+            return value + 1
+
+    limit = bindparam('limit_id', 10, type_=Bound())
+    return select(Child.id, Child.amount).where(Child.id <= limit).cte(), processed
+
+
+@pytest.mark.parametrize('alias', ['other', None])
+def test_logical_in_keeps_cte_aliases_distinct(rows, alias, bounded_children):
+    source, processed = bounded_children
+    root, other = aliased(Child, source), aliased(Child, source.alias(alias))
+    sub = select(other.id).where(other.amount != root.amount)
+
+    def ids(statement):
+        query = Client().query(root.id).logical_in(root.id, statement).order_by(root.id)
+        return execute(rows, query)
+
+    # Correlation compares a row to itself. An independent lookup can match
+    # either ID using the other row's amount.
+    assert ids(sub) == []
+    assert ids(sub.correlate(root)) == []
+    assert ids(sub.correlate(None)) == [(10,), (11,)]
+    assert processed == [10, 10, 10]
+
+
+@pytest.mark.parametrize('nesting', [False, True])
+def test_cte_in_sibling_subqueries_keeps_bind_order(rows, nesting):
+    source = select(Child.id, Child.amount).where(Child.id <= 11).cte(nesting=nesting)
+    other = source.alias('first').alias('other')
+    left = select(other.c.id).where(other.c.amount == 2)
+    right = select(source.c.id).where(source.c.amount == 3)
+    query = Client().query(Child.id).filter(Child.id.in_(left) | Child.id.in_(right))
+    assert execute(rows, query.order_by(Child.id)) == [(10,), (11,)]
+
+
+@pytest.mark.parametrize('alias', [False, True])
+def test_cte_scope_follows_its_declaration(rows, alias):
+    # A local WITH must not hide the outer table. The same definition used
+    # without a local declaration intentionally shadows it at statement scope.
+    definition = select(bindparam('inner_id', 99).label('id'))
+
+    def lookup(source):
+        ref = source.alias('lookup') if alias else source
+        return select(ref.c.id)
+
+    def check(statement, expected):
+        native = select(Child.id).where(Child.id.in_(statement))
+        query = Client().query(Child.id).logical_in(Child.id, statement)
+        assert execute(rows, query) == rows.execute(native).all() == expected
+
+    check(lookup(definition.cte(Child.__tablename__, nesting=True)), [])
+    source = definition.cte(Child.__tablename__)
+    ids = lookup(source)
+    if 'nest_here' in signature(ids.add_cte).parameters:
+        check(ids.add_cte(source, nest_here=True), [])
+    check(ids, [(99,)])
+
+
+def test_sibling_ctes_process_their_shared_input_once(rows, bounded_children):
+    source, processed = bounded_children
+    low = select(source.c.id).where(source.c.amount < 3).cte()
+    high = select(source.c.id).where(source.c.amount >= 3).cte()
+    either = Child.id.in_(select(low.c.id)) | Child.id.in_(select(high.c.id))
+    query = Client().query(Child.id).filter(either).order_by(Child.id)
+    assert execute(rows, query) == [(10,), (11,)]
+    assert processed == [10]
+
+
+def sibling_query(client, left, right):
+    query = client.query(Parent.id)
+    for name, statement in [('a', left), ('b', right)]:
+        source = statement.cte(name)
+        query = query.filter(Parent.id.in_(select(source.c.id)))
+    return query
+
+
+@pytest.mark.parametrize(
+    'left, right',
+    [
+        (bindparam('k', 1), bindparam('k', 2)),
+        (bindparam('k', 1), bindparam('k', 1, type_=String)),
+        (bindparam('k', 1), bindparam('k', 1, literal_execute=True)),
+        (bindparam('k', callable_=lambda: 1), bindparam('k', callable_=lambda: 1)),
+        (bindparam('k', [1], expanding=True), bindparam('k', [2], expanding=True)),
+    ],
+)
+def test_sibling_cte_conflicts_fail_before_dispatch(left, right):
+    def ids(value):
+        return select(Parent.id).where(Parent.id.in_(value) if value.expanding else Parent.id == value)
+
+    client = Client()
+    client.execute = Mock()
+    with pytest.raises(InvalidRequestError, match='Conflicting definitions'):
+        sibling_query(client, ids(left), ids(right)).all()
+    client.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('compound', [False, True])
+def test_sibling_ctes_compare_effective_values(rows, compound):
+    def ids(value):
+        statement = select(Parent.id).where(Parent.id == value)
+        return statement.union_all(statement) if compound else statement
+
+    client = Client()
+    first = ids(bindparam('k', 1))
+    second = ids(bindparam('k', 2))
+    with pytest.raises(InvalidRequestError, match='Conflicting definitions'):
+        sibling_query(client, first.params(k=1), first.params(k=2)).to_sql()
+    with pytest.raises(InvalidRequestError, match='Conflicting definitions'):
+        sibling_query(client, first.params(k=2), first).to_sql()
+    assert execute(rows, sibling_query(client, first.params(k=2), second)) == [(2,)]
+    assert execute(rows, sibling_query(client, first, ids(bindparam('k', 2, unique=True)))) == []
+
+
+def test_public_names_cannot_alias_escaped_or_expanded_parameters(rows):
+    for left, right in [
+        (Parent.id == bindparam('k x', 1), Parent.id == bindparam('k_x', 2)),
+        (Parent.id.in_(bindparam('k', [1], expanding=True)), Parent.id == bindparam('k_1', 2)),
+    ]:
+        assert execute(rows, Client().query(Parent.id).filter(left & right)) == []
+
+
+def test_shared_expanding_bind_keeps_each_operators_empty_set_semantics(rows):
+    values = Mock(return_value=[])
+    shared = bindparam('ids', callable_=values, type_=Integer, expanding=True)
+    query = Client().query(Parent.id).filter(Parent.id.in_(shared) | Parent.id.notin_(shared))
+    assert execute(rows, query.order_by(Parent.id)) == [(1,), (2,), (3,)]
+    values.assert_called_once_with()
+
+
+def test_outer_override_reaches_hoisted_cte_dependency(rows):
+    source = select(Parent.id).where(Parent.id == bindparam('k', 1)).params(k=2).cte()
+    derived = select(source.c.id).cte()
+    ids = select(derived.c.id)
+    assert execute(rows, Client().query(Parent.id).filter(Parent.id.in_(ids.params(k=3)))) == [(3,)]
+    assert execute(rows, Client().query(Parent.id).filter(Parent.id.in_(ids))) == [(2,)]
+
+
+def test_recursive_cte_uses_sdk_source_in_the_same_with_clause(rows):
+    start = Client().query(Child.id).filter(Child.id == 10).cte('starting_ids')
+    seed = select(start.c.id).cte('sequence_ids', recursive=True)
+    sequence = seed.union_all(select(seed.c.id + 1).where(seed.c.id < 12))
+    query = Client().query(sequence.c.id).with_cte(start).order_by(sequence.c.id)
+    assert execute(rows, query) == [(10,), (11,), (12,)]
+
+
+def test_cte_parameter_overrides_are_shared_only_when_consistent(rows):
+    source = select(Child.id).where(Child.id < bindparam('cutoff', 11)).cte()
+    ids = select(source.c.id)
+    first = ids.params(cutoff=12)
+    query = Client().query(Child.id).logical_in(Child.id, first)
+    assert execute(rows, query.logical_in(Child.id, ids.params(cutoff=12)).order_by(Child.id)) == [(10,), (11,)]
+    with pytest.raises(CompileError, match='CTE'):
+        query.logical_in(Child.id, ids.params(cutoff=13)).to_sql()
+    assert execute(rows, Client().query(Child.id).logical_in(Child.id, ids)) == [(10,)]
+    # Different parameters on consumers must not split their shared source.
+    lower = ids.where(source.c.id >= bindparam('lo')).params(lo=10)
+    upper = ids.where(source.c.id <= bindparam('hi')).params(hi=11)
+    query = Client().query(Child.id).filter(Child.id.in_(lower) & Child.id.in_(upper))
+    assert execute(rows, query) == [(10,)]
+
+
+def test_mutations_cannot_discard_a_subquery_cte():
+    source = select(Child.id).where(Child.id == 10).cte('restricted')
+    client = Client()
+    client.execute = Mock()
+
+    def query():
+        return client.query(Child).filter(Child.id.in_(select(source.c.id)))
+
+    with pytest.raises(ValueError, match='CTE'):
+        query().update(amount=0).execute()
+    with pytest.raises(ValueError, match='CTE'):
+        query().delete()
+    client.execute.assert_not_called()
+
+
+def test_logical_in_applies_column_processor_once(rows):
+    from sqlalchemy import TypeDecorator, type_coerce
+
+    class Offset(TypeDecorator):
+        impl = Integer
+        cache_ok = True
+
+        def process_bind_param(self, value, dialect):
+            return value + 1
+
+    column = type_coerce(Parent.id, Offset())
+    assert execute(rows, Client().query(Parent.id).logical_in(column, 1)) == [(2,)]
+    assert execute(rows, Client().query(Parent.id).filter(LogicalIn(column, [0, 2])).order_by(Parent.id)) == [
+        (1,),
+        (3,),
+    ]
+
+
+def test_distinct_anonymous_self_join_sources(rows):
+    left, right = aliased(Child), aliased(Child)
+    query = (
+        Client()
+        .query(left.id.label('a'), right.id.label('b'))
+        .join(right, (left.parent_id == right.parent_id) & (left.id < right.id))
+        .order_by(left.id)
+    )
+    assert execute(rows, query) == [(10, 11)]
+    with pytest.raises(ValueError):
+        query.filter_by(id=10)
+
+
+@pytest.mark.asyncio
+async def test_projected_filter_namespace(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    for source in (Child, aliased(Child)):
+        query = owner.query(source.amount).filter_by(id=10)
+        assert [tuple(row) for row in await resolve(query.all())] == [(2,)]
+        with pytest.raises(ValueError):
+            query.filter_by(missing=10)
+
+
+def test_missing_projection_cannot_replace_a_restricted_alias_with_its_table():
+    root = aliased(Child, select(Child.id).where(Child.id == 10).subquery())
+    with pytest.raises(ValueError, match='source'):
+        Client().query(root.amount.label('value')).alias('renamed').to_sql()
+    with pytest.raises(ValueError, match='source'):
+        Client().query(root.id, root.amount).join(Child, root.id + 1 == Child.id).to_sql()
+
+
+def test_filter_by_cannot_borrow_a_missing_field_from_a_join(rows):
+    root = aliased(Child, select(Child.id, Child.parent_id).subquery())
+    query = Client().query(root.id).join(Child, root.id + 1 == Child.id)
+    with pytest.raises(ValueError, match='amount'):
+        query.filter_by(id=11, amount=3)
+
+    # A failed call must not retain the id predicate. The joined amount
+    # belongs to child 11, while the root's parent_id belongs to child 10.
+    assert execute(rows, query.filter_by(parent_id=1).filter(Child.amount == 3)) == [(10,)]
+
+
+class Line(declarative_base()):
+    __table__ = Child.__table__
+    total = column_property(Child.__table__.c.id + Child.__table__.c.amount)
+    parent = column_property(
+        select(Parent.id).where(Parent.id == Child.__table__.c.amount).correlate_except(Parent).scalar_subquery()
+    )
+    highest = column_property(select(func.max(Child.amount)).correlate(None).scalar_subquery())
+
+
+Line.named_amount = column_property(Line.amount.label('original_amount'))
+Line.raw_amount = column_property(Line.__table__.c.amount.label('raw_amount'))
+Line.nested_parent = column_property(
+    select(select(func.max(Parent.id)).where(Parent.id == Line.amount).correlate(Line).scalar_subquery())
+    .correlate(None)
+    .scalar_subquery()
+)
+
+
+@pytest.mark.parametrize('field', ['amount', 'named_amount', 'raw_amount'])
+def test_relabeling_cannot_change_the_row_source(rows, field):
+    partial = aliased(Line, select(Line.id).where(Line.id == 10).subquery())
+    shown = getattr(partial, field).label('shown')
+    client = Client()
+    with pytest.raises(ValueError, match='source'):
+        client.query(shown).filter_by(id=11).to_sql()
+    with pytest.raises(ValueError, match='source'):
+        client.query(func.abs(shown), Line.id).select(func.count()).to_sql()
+    with pytest.raises(ValueError, match='source'):
+        client.query(shown).filter(Line.id == 11).update(amount=0).to_sql()
+
+    # The joined row supplies a valid SQL column, but only for the explicit right side.
+    joined = client.query(partial.id).join(Line, partial.id + 1 == Line.id)
+    with pytest.raises(ValueError, match='source'):
+        joined.filter(shown == 3).to_sql()
+    explicit = client.query(partial.id, Line.amount.label('shown')).join(Line, partial.id + 1 == Line.id)
+    assert execute(rows, explicit) == [(10, 3)]
+
+    full = aliased(Line, select(Line.id, Line.amount).where(Line.id == 10).cte())
+    projected = client.query(getattr(full, field).label('shown'))
+    assert execute(rows, projected) == [(2,)]
+    assert execute(rows, projected.filter_by(id=11)) == []
+
+
+@pytest.mark.parametrize('chained', [False, True])
+def test_aliased_computed_fields_require_their_outer_columns(rows, chained):
+    source = aliased(Line) if chained else Line
+
+    def query(root, *columns):
+        return Client().query(root.id, *columns).join(source, root.id + 1 == source.id)
+
+    partial = aliased(source, select(source.id).where(source.id == 10).subquery())
+    with pytest.raises(ValueError):
+        query(partial).filter_by(total=13)
+    with pytest.raises(ValueError):
+        query(partial).filter_by(parent=3)
+    with pytest.raises(ValueError):
+        Client().query(partial.id).filter_by(parent=3)
+    with pytest.raises(ValueError):
+        query(partial).filter(partial.parent == 3).to_sql()
+    with pytest.raises(ValueError):
+        query(partial, partial.total.label('score')).to_sql()
+
+    # The right row has amount 3. Only explicit references may use it.
+    assert execute(rows, query(partial, (partial.id + source.amount).label('score'))) == [(10, 13)]
+    assert execute(rows, query(partial, partial.highest)) == [(10, 7)]
+    full = aliased(source, select(source.id, source.amount).where(source.id == 10).subquery())
+    assert execute(rows, Client().query(full.total).filter_by(parent=2)) == [(12,)]
+    assert execute(rows, query(full).filter_by(parent=3)) == []
+
+    # A name match must not turn the lookup table's id into the outer id.
+    by_name = aliased(source, select(source.id, source.amount).subquery(), adapt_on_names=True)
+    # SQLAlchemy 1.4 itself rejects name adaptation of scalar properties.
+    with pytest.raises((ValueError, AttributeError), match=r'parent is unavailable|AliasedClass_Line\.parent'):
+        Client().query(by_name.id).filter_by(parent=2)
+
+
+@pytest.mark.parametrize('kind', ['subquery', 'cte'])
+def test_materialized_computed_fields_do_not_require_their_inputs(rows, kind):
+    statement = select(Line.id, Line.total.label('total'), Line.parent.label('parent')).where(Line.id <= 11)
+    root = aliased(Line, getattr(statement, kind)(), adapt_on_names=True)
+    query = Client().query(root.id, root.total, root.parent)
+    assert execute(rows, query.order_by(root.id)) == [(10, 12, 2), (11, 14, 3)]
+    assert execute(rows, query.filter_by(total=14).filter(root.parent == 3)) == [(11, 14, 3)]
+
+
+def test_computed_lookups_keep_each_cte_alias_in_scope(rows):
+    source = select(Line.id, Line.amount).where(Line.id <= 11).cte()
+    left, right = aliased(Line, source), aliased(Line, source.alias('other'))
+    query = Client().query(left.id, left.parent, right.parent).join(right, left.id + 1 == right.id)
+    assert execute(rows, query) == [(10, 2, 3)]
+
+
+def test_computed_projection_preserves_its_owner_and_expression_scope(rows):
+    root = aliased(Line)
+    assert execute(rows, Client().query(Line.parent).filter_by(id=10)) == [(2,)]
+    assert execute(rows, Client().query(root.parent.label('p')).filter_by(id=11)) == [(3,)]
+    assert execute(rows, Client().query(root.total.label('t')).filter_by(id=10)) == [(12,)]
+    wrapped = Client().query(root.total + 1, func.coalesce(root.parent, 0)).filter_by(id=13)
+    assert execute(rows, wrapped) == [(21, 0)]
+
+
+def test_nested_property_can_correlate_past_an_independent_select(rows):
+    partial = aliased(Line, select(Line.id).where(Line.id == 10).cte())
+    with pytest.raises(ValueError):
+        Client().query(partial.id).filter_by(nested_parent=3)
+
+    full = aliased(Line, select(Line.id, Line.amount).where(Line.id <= 11).cte())
+    assert execute(rows, Client().query(full.id, full.nested_parent).order_by(full.id)) == [(10, 2), (11, 3)]
+
+    # SQLAlchemy adapts amount to the final source but can leave correlate(Line)
+    # on the intermediate alias. Both rows would then see the same maximum.
+    source = aliased(Line)
+    chained = aliased(source, select(source.id, source.amount).where(source.id <= 11).subquery())
+    with pytest.raises(ValueError):
+        Client().query(chained.id).filter_by(nested_parent=3)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_labels_keep_first_attribute_and_both_positions(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    query = owner.query(Child.id.label('dup'), Child.amount.label('dup')).filter(Child.id == 10)
+    row = (await resolve(query.all()))[0]
+    assert tuple(row) == (10, 2)
+    assert row.dup == 10
