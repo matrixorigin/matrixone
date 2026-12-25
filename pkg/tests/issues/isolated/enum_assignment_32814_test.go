@@ -344,9 +344,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 				require.Equal(t, tc.want, prepared)
 			}
 		})
+		exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
+		exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
 		t.Run("special type numeric source", func(t *testing.T) {
-			exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
-			exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
 			exec(t, "update year_source set ye=e,ys=s where id=1")
 			var ye, ys string
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
