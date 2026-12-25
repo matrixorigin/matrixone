@@ -1430,6 +1430,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 			// indexName -> meta      -> indexDef
 			//     		 -> centroids -> indexDef
 			//     		 -> entries   -> indexDef
+			if err := checkLiveRelationSchemaEvolvedAddIndexAllowed(c.proc.Ctx, rel, oTableDef, indexTableDef.Indexes); err != nil {
+				return err
+			}
 			multiTableIndexes := make(map[string]*MultiTableIndex)
 			newIndexParts := make(map[string]struct{}, len(indexTableDef.Indexes))
 			for _, indexDef := range indexTableDef.Indexes {
@@ -3535,6 +3538,12 @@ func (s *Scope) CreateIndex(c *Compile) error {
 		return nil
 	}
 
+	if indexInfo := qry.GetIndex(); indexInfo != nil && indexInfo.GetTableDef() != nil {
+		if err := checkLiveRelationSchemaEvolvedAddIndexAllowed(c.proc.Ctx, r, qry.GetTableDef(), indexInfo.GetTableDef().GetIndexes()); err != nil {
+			return err
+		}
+	}
+
 	metadata, err := ps.GetPartitionMetadata(
 		c.proc.Ctx,
 		r.GetTableID(c.proc.Ctx),
@@ -3614,6 +3623,9 @@ func (s *Scope) doCreateIndex(
 	originalTableDef := plan2.DeepCopyTableDef(qry.TableDef, true)
 	indexInfo := qry.GetIndex() // IndexInfo is named same as planner's IndexInfo
 	indexTableDef := indexInfo.GetTableDef()
+	if err := checkLiveRelationSchemaEvolvedAddIndexAllowed(c.proc.Ctx, r, tableDef, indexTableDef.Indexes); err != nil {
+		return err
+	}
 
 	// In MySQL, the `CREATE INDEX` syntax can only create one index instance at a time
 	// indexName -> meta      -> indexDef[0]
@@ -5627,6 +5639,63 @@ func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) 
 	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
 }
 
+func checkLiveRelationSchemaEvolvedAddIndexAllowed(
+	ctx context.Context,
+	rel engine.Relation,
+	tableDef *plan.TableDef,
+	indexes []*plan.IndexDef,
+) error {
+	if !isRelationSchemaEvolved(ctx, rel, tableDef) {
+		return nil
+	}
+	checkDef := tableDef
+	if checkDef == nil {
+		var name string
+		if rel != nil {
+			name = rel.GetTableName()
+		}
+		checkDef = &plan.TableDef{Name: name, FeatureFlag: features.SchemaEvolved}
+	} else if !features.IsSchemaEvolved(checkDef.FeatureFlag) {
+		copied := *checkDef
+		copied.FeatureFlag |= features.SchemaEvolved
+		checkDef = &copied
+	}
+	return plan2.CheckSchemaEvolvedAddIndexAllowed(ctx, checkDef, indexes)
+}
+
+func resolveCloneSourceNextColSeqnum(c *Compile, clonePlan *plan.CloneTable) (uint32, error) {
+	if c == nil || c.e == nil || c.proc == nil || clonePlan == nil || clonePlan.SrcTableDef == nil {
+		return 0, nil
+	}
+	txnOp := c.proc.GetTxnOperator()
+	if txnOp == nil {
+		return 0, nil
+	}
+	srcCtx := c.proc.Ctx
+	if clonePlan.SrcObjDef != nil && clonePlan.SrcObjDef.PubInfo != nil {
+		srcCtx = defines.AttachAccountId(srcCtx, uint32(clonePlan.SrcObjDef.PubInfo.TenantId))
+	} else if clonePlan.ScanSnapshot != nil {
+		if clonePlan.ScanSnapshot.Tenant != nil {
+			srcCtx = defines.AttachAccountId(srcCtx, clonePlan.ScanSnapshot.Tenant.TenantID)
+		}
+		if clonePlan.ScanSnapshot.TS != nil {
+			txnOp = txnOp.CloneSnapshotOp(*clonePlan.ScanSnapshot.TS)
+		}
+	}
+	srcDB, err := c.e.Database(srcCtx, clonePlan.SrcTableDef.DbName, txnOp)
+	if err != nil {
+		return 0, err
+	}
+	srcRel, err := srcDB.Relation(srcCtx, clonePlan.SrcTableDef.Name, nil)
+	if err != nil {
+		return 0, err
+	}
+	if extra := srcRel.GetExtraInfo(); extra != nil {
+		return extra.NextColSeqnum, nil
+	}
+	return 0, nil
+}
+
 func (s *Scope) TableClone(c *Compile) error {
 	var (
 		err     error
@@ -5649,12 +5718,39 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 		s.Plan = clonePlan.CreateTable
 		originalCtx := c.proc.Ctx
-		marked := c.proc.GetSessionInfo() != nil && c.proc.GetSessionInfo().IsRestore
-		if plan2.IsCheckConstraintRestoreReplay(originalCtx, marked) {
-			c.proc.Ctx = context.WithValue(originalCtx, defines.TrustedCheckConstraintNames{}, true)
+		prevAdjustExtra := c.adjustTableExtraFunc
+		var nextAdjustExtra func(*api.SchemaExtra) error
+		if srcDef := clonePlan.GetSrcTableDef(); srcDef != nil && features.IsSchemaEvolved(srcDef.GetFeatureFlag()) {
+			srcNextSeq, seqErr := resolveCloneSourceNextColSeqnum(c, clonePlan)
+			if seqErr != nil {
+				return seqErr
+			}
+			if srcNextSeq > 0 {
+				nextAdjustExtra = func(extra *api.SchemaExtra) error {
+					if prevAdjustExtra != nil {
+						if err := prevAdjustExtra(extra); err != nil {
+							return err
+						}
+					}
+					if extra != nil && srcNextSeq > extra.NextColSeqnum {
+						extra.NextColSeqnum = srcNextSeq
+					}
+					return nil
+				}
+			}
 		}
+		marked := c.proc.GetSessionInfo() != nil && c.proc.GetSessionInfo().IsRestore
 		err = func() error {
-			defer func() { c.proc.Ctx = originalCtx }()
+			defer func() {
+				c.proc.Ctx = originalCtx
+				c.adjustTableExtraFunc = prevAdjustExtra
+			}()
+			if plan2.IsCheckConstraintRestoreReplay(originalCtx, marked) {
+				c.proc.Ctx = context.WithValue(originalCtx, defines.TrustedCheckConstraintNames{}, true)
+			}
+			if nextAdjustExtra != nil {
+				c.adjustTableExtraFunc = nextAdjustExtra
+			}
 			defer gotrace.StartRegion(c.proc.Ctx, "clone create table").End()
 			return s.createTable(c, func() { created = true }, clone)
 		}()

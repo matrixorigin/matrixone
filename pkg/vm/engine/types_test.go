@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/stretchr/testify/require"
 )
 
@@ -186,4 +187,53 @@ func TestReaderMembershipScratchReuse(t *testing.T) {
 	request.FreeMembership(mp)
 	require.Zero(t, mp.CurrNB())
 	require.Zero(t, other.CurrNB())
+}
+
+func TestPlanDefsToExeDefsPreservesEvolvedNextColSeqnum(t *testing.T) {
+	t.Run("evolved non-monotonic table sets NextColSeqnum", func(t *testing.T) {
+		def := &plan.TableDef{
+			Name:        "evolved_cpk",
+			FeatureFlag: features.SchemaEvolved,
+			Cols: []*plan.ColDef{
+				{Name: "a", Seqnum: 0},
+				{Name: "b", Seqnum: 1},
+				{Name: "tail", Seqnum: 5},
+				{Name: "__mo_cpkey_col", Seqnum: 2, Hidden: true},
+				{Name: "__mo_rowid", Seqnum: 65535, Hidden: true},
+			},
+		}
+		_, extra, err := PlanDefsToExeDefs(def)
+		require.NoError(t, err)
+		require.True(t, features.IsSchemaEvolved(extra.FeatureFlag))
+		require.Equal(t, uint32(6), extra.NextColSeqnum)
+	})
+
+	t.Run("ordinary dense table keeps NextColSeqnum zero", func(t *testing.T) {
+		def := &plan.TableDef{
+			Name: "plain",
+			Cols: []*plan.ColDef{
+				{Name: "a", Seqnum: 0},
+				{Name: "b", Seqnum: 1},
+			},
+		}
+		_, extra, err := PlanDefsToExeDefs(def)
+		require.NoError(t, err)
+		require.False(t, features.IsSchemaEvolved(extra.FeatureFlag))
+		require.Zero(t, extra.NextColSeqnum)
+	})
+
+	t.Run("ordinary new CREATE TABLE with zero-initialized Seqnums keeps NextColSeqnum zero", func(t *testing.T) {
+		def := &plan.TableDef{
+			Name: "plain_new",
+			Cols: []*plan.ColDef{
+				{Name: "a"},
+				{Name: "b"},
+				{Name: "c"},
+			},
+		}
+		_, extra, err := PlanDefsToExeDefs(def)
+		require.NoError(t, err)
+		require.False(t, features.IsSchemaEvolved(extra.FeatureFlag))
+		require.Zero(t, extra.NextColSeqnum)
+	})
 }
