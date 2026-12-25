@@ -2313,6 +2313,70 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 		require.True(t, tblStuff.lcaReaderProbeMode.Load())
 	})
 
+	t.Run("sibling generation survives sql fallback and reader mode", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		// Sibling PICK across COPY ALTER selects fork-parent generation 781,
+		// while lcaRel is generation 78. Neither the SQL-to-reader fallback nor
+		// the later reader-mode probe may read or reject on lcaRel's identity.
+		const lcaTableID, probeTableID = uint64(78), uint64(781)
+		txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+		txnOp.EXPECT().SnapshotTS().Return(types.BuildTS(10, 0).ToTimestamp()).AnyTimes()
+		txnOp.EXPECT().CloneSnapshotOp(gomock.Any()).Return(txnOp).Times(4)
+
+		eng := mock_frontend.NewMockEngine(ctrl)
+		probeRel := mock_frontend.NewMockRelation(ctrl)
+		probeRel.EXPECT().Ranges(gomock.Any(), gomock.Any()).
+			Return(readutil.NewBlockListRelationData(0), nil).
+			Times(2)
+		probeRel.EXPECT().GetTableDef(gomock.Any()).
+			Return(newTestBranchTableDef("lca_tbl", "name")).AnyTimes()
+		// Only the selected generation is opened: twice per probe, once for
+		// its definition at the snapshot and once for the scan ranges.
+		eng.EXPECT().GetRelationById(gomock.Any(), txnOp, probeTableID).
+			Return("db1", "lca_tbl", probeRel, nil).
+			Times(4)
+
+		prevTxnHandler := ses.txnHandler
+		t.Cleanup(func() { ses.txnHandler = prevTxnHandler })
+		ses.txnHandler = &TxnHandler{
+			storage: eng,
+			txnOp:   txnOp,
+		}
+
+		tblStuff := newTestBranchTableStuff(ctrl)
+		tblStuff.lcaRel = mock_frontend.NewMockRelation(ctrl)
+		tblStuff.lcaProbeTableId = probeTableID
+		tblStuff.lcaReaderProbeMode = &atomic.Bool{}
+		tblStuff.lcaRel.(*mock_frontend.MockRelation).EXPECT().GetTableDef(gomock.Any()).
+			Return(newTestBranchTableDef("lca_tbl", "name")).AnyTimes()
+		tblStuff.lcaRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).
+			Return(lcaTableID).AnyTimes()
+
+		bh := mock_frontend.NewMockBackgroundExec(ctrl)
+		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(moerr.NewBadDBNoCtx("snapshot_gc")).Times(1)
+
+		tBat := batch.NewWithSize(1)
+		tBat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+		require.NoError(t, vector.AppendFixed(tBat.Vecs[0], int64(1), false, ses.proc.Mp()))
+		tBat.SetRowCount(1)
+		defer tBat.Clean(ses.proc.Mp())
+
+		for _, phase := range []string{"recoverable sql failure", "reader mode"} {
+			_, err := handleDelsOnLCA(
+				context.Background(), ses, bh, tBat, tblStuff,
+				types.BuildTS(10, 0).ToTimestamp(),
+			)
+			// The mock relation stops the scan after its ranges are resolved
+			// on the selected generation.
+			require.Error(t, err, phase)
+			require.Contains(t, err.Error(), "snapshot scan requires disttae relation", phase)
+			require.NotContains(t, err.Error(), "definition is unavailable", phase)
+			require.True(t, tblStuff.lcaReaderProbeMode.Load(), phase)
+		}
+	})
+
 	t.Run("fake pk sql builder propagates non recoverable error", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
