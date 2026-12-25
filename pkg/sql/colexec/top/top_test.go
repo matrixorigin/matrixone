@@ -31,7 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -587,12 +587,7 @@ func TestTopKeepsColumnAndComputedKeySlotsAcrossTypedNullBatches(t *testing.T) {
 		2,
 		[]*plan.OrderBySpec{{Expr: newTypedInt64Expression(0)}},
 	)
-	computed, err := plan2.BindFuncExprImplByPlanExpr(
-		tc.proc.Ctx,
-		"+",
-		[]*plan.Expr{newTypedInt64Expression(0), plan2.MakePlan2Int64ConstExprWithType(1)},
-	)
-	require.NoError(t, err)
+	computed := testexpr.Func(t, tc.proc.Ctx, "+", newTypedInt64Expression(0), testexpr.Int64(1))
 	tc.arg.Fs = []*plan.OrderBySpec{
 		{Expr: computed, Flag: plan.OrderBySpec_DESC},
 		{Expr: newTypedInt64Expression(0)},
@@ -1293,7 +1288,7 @@ func TestTopSpillMaxUint64LimitReturnsAllRows(t *testing.T) {
 	batchRows := 7
 	tc := newTestCase(t, mpool.MustNewZero(), []types.Type{types.T_int64.ToType()}, 1,
 		[]*plan.OrderBySpec{{Expr: newExpression(0), Flag: 0}})
-	tc.arg.Limit = plan2.MakePlan2Uint64ConstExprWithType(^uint64(0))
+	tc.arg.Limit = testexpr.Uint64(^uint64(0))
 
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -1390,7 +1385,7 @@ func newTestCase(t testing.TB, m *mpool.MPool, ts []types.Type, limit int64, fs 
 		proc:  testutil.NewProcessWithMPool(t, "", m),
 		arg: &Top{
 			Fs:    fs,
-			Limit: plan2.MakePlan2Uint64ConstExprWithType(uint64(limit)),
+			Limit: testexpr.Uint64(uint64(limit)),
 		},
 	}
 }
