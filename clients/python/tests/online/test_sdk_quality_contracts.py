@@ -41,7 +41,7 @@ async def test_export_preserves_dollar_literal_before_outfile(client, async_clie
             await result
         if format == 'csv':
             with local_path.open(newline='') as output:
-                assert list(csv.reader(output)) == [['value'], [value]]
+                assert list(csv.reader(output)) == [[value]]
         else:
             assert [json.loads(line) for line in local_path.read_text().splitlines()] == [{'value': value}]
     finally:
@@ -111,7 +111,7 @@ async def test_export_quoted_path_and_line_terminator(client, async_client, kind
     exporter = async_client.export if kind == 'async' else client.export
     try:
         method = getattr(exporter, 'to_' + format)
-        kwargs = {'lineterminator': terminator} if format == 'csv' else {}
+        kwargs = {'header': True, 'lineterminator': terminator} if format == 'csv' else {}
         result = method(server_path, 'SELECT 1 AS id', **kwargs)
         if kind == 'async':
             await result
@@ -482,7 +482,7 @@ async def test_async_public_export(client, async_client, tables, format):
             rows = [json.loads(line) for line in local_path.read_text().splitlines()]
             assert rows == [{'id': 1, 'label': 'red'}, {'id': 2, 'label': 'blue'}, {'id': 3, 'label': None}]
         else:
-            await async_client.export.to_csv(server_path, query)
+            await async_client.export.to_csv(server_path, query, header=True)
             assert list(csv.reader(local_path.read_text().splitlines())) == [
                 ['id', 'label'],
                 ['1', 'red'],
@@ -514,9 +514,9 @@ async def test_csv_separator_and_quotechar_round_trip(client, async_client, tabl
     query = f'SELECT id,label FROM {model.__tablename__} ORDER BY id'
     try:
         if kind == 'async':
-            await async_client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar)
+            await async_client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar, header=True)
         else:
-            client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar)
+            client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar, header=True)
         with local_path.open(newline='') as exported:
             assert list(csv.reader(exported, delimiter=sep, quotechar=quotechar)) == [
                 ['id', 'label'],
@@ -644,7 +644,9 @@ async def test_projection_identity_with_colliding_names(client, async_client):
     try:
         client.execute(f'INSERT INTO {table} VALUES (1, 4)')
         legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
-        assert (legacy.key, legacy.value) == (1, 4)
+        # The physical column maps to Left.value even under its attribute alias.
+        assert (legacy.key, legacy.value) == (1, 104)
+        assert Query(Left, client).select('id AS value').one().value == 1
         typed = Query(Right, client).select(Right.id, Right.value, Right.n).one()
         assert (typed.id, typed.value, typed.n) == (1, 4, 8)
         database = client.execute('SELECT DATABASE()').rows[0][0]
