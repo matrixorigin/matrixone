@@ -6739,6 +6739,38 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		if st.TableName != nil {
 			dbName = string(st.TableName.SchemaName)
 		}
+	case *tree.CheckTableStmt, *tree.ChecksumTableStmt:
+		objType = objectTypeTable
+		typs = append(typs, PrivilegeTypeSelect, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
+		canExecInRestricted = true
+	case *tree.OptimizeTableStmt:
+		objType = objectTypeTable
+		typs = append(typs, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
+		extraEntries = append(extraEntries, privilegeEntry{
+			privilegeEntryTyp: privilegeEntryTypeCompound,
+			compound: &compoundEntry{
+				items: []privilegeItem{
+					{privilegeTyp: PrivilegeTypeSelect},
+					{privilegeTyp: PrivilegeTypeInsert},
+				},
+			},
+		})
+		writeDatabaseAndTableDirectly = true
+		appendWriteTableNamesDatabaseNames(st.Tables)
+	case *tree.RepairTableStmt:
+		objType = objectTypeTable
+		typs = append(typs, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
+		extraEntries = append(extraEntries, privilegeEntry{
+			privilegeEntryTyp: privilegeEntryTypeCompound,
+			compound: &compoundEntry{
+				items: []privilegeItem{
+					{privilegeTyp: PrivilegeTypeSelect},
+					{privilegeTyp: PrivilegeTypeInsert},
+				},
+			},
+		})
+		writeDatabaseAndTableDirectly = true
+		appendWriteTableNamesDatabaseNames(st.Tables)
 	case *tree.ShowProcessList, *tree.ShowErrors, *tree.ShowWarnings, *tree.ShowVariables,
 		*tree.ShowStatus, *tree.ShowTarget, *tree.ShowTableStatus,
 		*tree.ShowGrants, *tree.ShowCollation, *tree.ShowIndex,
@@ -6748,7 +6780,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		*tree.ShowBackendServers, *tree.ShowStages,
 		*tree.PauseDaemonTask, *tree.CancelDaemonTask, *tree.ResumeDaemonTask, *tree.ShowRecoveryWindow,
 		*tree.ShowSQLTasks, *tree.ShowSQLTaskRuns,
-		*tree.ShowRules, *tree.CheckTableStmt, *tree.ShowProfileStmt,
+		*tree.ShowRules, *tree.ShowProfileStmt,
 		*tree.AnalyzeStmt:
 		objType = objectTypeNone
 		kind = privilegeKindNone
