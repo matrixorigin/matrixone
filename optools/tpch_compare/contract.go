@@ -189,16 +189,21 @@ func canonicalTables() []Table {
 	}
 }
 
-func (t Table) ddl() string {
+// ddl declares primary keys for MO only. In DuckDB 2.0.1 at SF100 they did not make
+// the queries faster, but loading took four times as long. DuckDB should get them if
+// a later version uses them to speed up queries; see the README.
+func (t Table) ddl(engine string) string {
 	parts := make([]string, 0, len(t.Columns)+1)
 	for _, c := range t.Columns {
 		parts = append(parts, c.Name+" "+c.SQLType+" NOT NULL")
 	}
-	keys := make([]string, len(t.Key))
-	for i, k := range t.Key {
-		keys[i] = t.Columns[k].Name
+	if engine == "mo" {
+		keys := make([]string, len(t.Key))
+		for i, k := range t.Key {
+			keys[i] = t.Columns[k].Name
+		}
+		parts = append(parts, "PRIMARY KEY ("+strings.Join(keys, ",")+")")
 	}
-	parts = append(parts, "PRIMARY KEY ("+strings.Join(keys, ",")+")")
 	return "CREATE TABLE " + t.Name + " (" + strings.Join(parts, ",") + ")"
 }
 

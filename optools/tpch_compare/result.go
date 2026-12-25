@@ -304,6 +304,9 @@ func executeUnitClock(ctx context.Context, conn *sql.Conn, q Query, path string,
 		} else {
 			_, err = conn.ExecContext(ctx, s)
 		}
+		if err == nil {
+			err = native.finish(i)
+		}
 		if err != nil {
 			break
 		}

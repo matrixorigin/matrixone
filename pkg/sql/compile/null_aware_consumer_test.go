@@ -60,6 +60,8 @@ func TestNullAwareKeptOnlyUnderFullConsumer(t *testing.T) {
 		{"window", true, []*plan.Node{project(nil), {NodeType: plan.Node_WINDOW}}, false},
 		{"sample", true, []*plan.Node{project(nil), {NodeType: plan.Node_SAMPLE}}, false},
 		{"write", true, []*plan.Node{{NodeType: plan.Node_MULTI_UPDATE}, {NodeType: plan.Node_PRE_INSERT}, project(nil)}, true},
+		{"write through lock", true, []*plan.Node{{NodeType: plan.Node_MULTI_UPDATE}, {NodeType: plan.Node_LOCK_OP}, {NodeType: plan.Node_PRE_INSERT}, project(nil)}, true},
+		{"limited write keeps early-stop path through lock", true, []*plan.Node{{NodeType: plan.Node_MULTI_UPDATE}, {NodeType: plan.Node_LOCK_OP}, {NodeType: plan.Node_PRE_INSERT}, project(limit)}, false},
 		{"all under a limit keeps #35958's facts", false, []*plan.Node{project(limit)}, true},
 		{"all under a window keeps #35958's facts", false, []*plan.Node{project(nil), {NodeType: plan.Node_WINDOW}}, true},
 	} {
