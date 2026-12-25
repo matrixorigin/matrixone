@@ -22,6 +22,7 @@ import (
 	"hash/fnv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -49,11 +50,14 @@ type detector struct {
 	c                 chan deadlockTxn
 	waitTxnsFetchFunc func(context.Context, pb.WaitTxn, *waiters) (bool, error)
 	waitTxnAbortFunc  func(pb.WaitTxn, error)
+	edgeService       waitEdgeReader
+	terminal          atomic.Pointer[terminalWait]
 	ignoreTxns        sync.Map // txnID -> any
 	stopper           *stopper.Stopper
 	mu                struct {
 		sync.Mutex
 		closed         bool
+		earlyActive    bool
 		activeCheckTxn map[string]activeCheck
 		preCheckFunc   func(holdTxnID []byte, txn pb.WaitTxn) error
 	}
@@ -93,14 +97,19 @@ func (d *detector) close() {
 	d.stopper.Stop()
 	d.mu.Lock()
 	clear(d.mu.activeCheckTxn)
+	d.terminal.Store(nil)
+	d.mu.earlyActive = false
 	d.mu.Unlock()
 	close(d.c)
 }
 
 // Only the service applying the abort is guaranteed to see txnClosed.
 // Serialize both operations under the live transaction's lock.
-func (d *detector) txnAborted(txnID []byte) {
-	d.ignoreTxns.Store(string(txnID), struct{}{})
+// Concurrent confirmations (including other CNs) may pick the same victim.
+// Claim it only where the abort is applied, never before a remote RPC.
+func (d *detector) claimAbort(txnID []byte) bool {
+	_, loaded := d.ignoreTxns.LoadOrStore(string(txnID), struct{}{})
+	return !loaded
 }
 
 func (d *detector) txnClosed(txnID []byte) {
@@ -108,7 +117,7 @@ func (d *detector) txnClosed(txnID []byte) {
 	d.ignoreTxns.Delete(v)
 }
 
-func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter, result *atomic.Uint32) error {
+func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter, origin string, result *atomic.Uint32) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.mu.closed {
@@ -131,7 +140,7 @@ func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter, resul
 		return nil
 	}
 
-	check := deadlockTxn{holdTxnID: holdTxnID, waitTxn: txn}
+	check := deadlockTxn{holdTxnID: holdTxnID, waitTxn: txn, holderOrigin: origin}
 	if seed != nil {
 		check.table = seed.lt.Load()
 		check.waitKey = seed.conflictKey.Load()
@@ -179,6 +188,29 @@ func (d *detector) queueLocked(key string, check deadlockTxn) error {
 	return nil
 }
 
+// An early check must never coalesce with the scheduled check. A new
+// dependency can appear while this check is already in flight.
+func (d *detector) tryEarlyCheck(w *waiter, until time.Time, reverseGeneration uint64) {
+	if d.edgeService == nil || !d.mu.TryLock() {
+		return
+	}
+	defer d.mu.Unlock()
+	if d.mu.closed || d.mu.earlyActive || len(d.mu.activeCheckTxn) != 0 {
+		return
+	}
+	table, key := w.lt.Load(), w.conflictKey.Load()
+	if table == nil || key == nil || w.holderOrigin == "" || len(w.waitFor) != 1 {
+		return
+	}
+	check := deadlockTxn{holdTxnID: w.waitFor[0], holderOrigin: w.holderOrigin, waitTxn: w.waitTxn(),
+		table: table, waitKey: key, row: bytes.Clone(*key), earlyUntil: until, reverseGeneration: reverseGeneration}
+	select {
+	case d.c <- check:
+		d.mu.earlyActive = true
+	default:
+	}
+}
+
 func (d *detector) doCheck(ctx context.Context) {
 	defer d.logger.InfoAction("dead lock checker")()
 
@@ -192,18 +224,21 @@ func (d *detector) doCheck(ctx context.Context) {
 			return
 		case txn := <-d.c:
 			v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
-			w.reset(txn)
-			hasDeadlock, deadlockTxn, err := d.checkDeadlock(ctx, w)
-			confirmed := hasDeadlock && d.cycleStillWaiting(ctx, txn, w.deadlockNode())
-			retry := err != nil || (hasDeadlock && !confirmed)
-			if confirmed {
-				logDeadLockFound(d.logger, deadlockTxn, printPathFromRoot(w.deadlockNode()))
-				if err == nil {
-					err = ErrDeadLockDetected
-				}
-				d.waitTxnAbortFunc(deadlockTxn, err)
+			cycle, retry, terminal := d.detect(ctx, w, txn)
+			if cycle != nil {
+				victim := canonicalDeadlockVictim(cycle)
+				logDeadLockFound(d.logger, victim, printPathFromRoot(cycle))
+				d.waitTxnAbortFunc(victim, ErrDeadLockDetected)
 			}
 			d.mu.Lock()
+			if !txn.earlyUntil.IsZero() {
+				d.mu.earlyActive = false
+				if terminal != nil && !d.mu.closed && time.Now().Before(terminal.until) {
+					d.terminal.Store(terminal)
+				}
+				d.mu.Unlock()
+				continue
+			}
 			key := util.UnsafeBytesToString(txn.waitTxn.TxnID)
 			pending := d.mu.activeCheckTxn[key].pending
 			delete(d.mu.activeCheckTxn, key)
@@ -390,6 +425,17 @@ func (w *waiters) add(txn pb.WaitTxn, waiterAddress string) bool {
 	return true
 }
 
+// add only stages children on the current node until advance visits them.
+// A retired holder invalidates that entire fetch, including a closing edge.
+func (w *waiters) discardCurrentFetch() {
+	if w.target != nil {
+		w.matched = false
+		return
+	}
+	w.current().children = nil
+	w.deadlock = nil
+}
+
 func (w *waiters) reset(txn deadlockTxn) {
 	w.root = newLockNode(pb.WaitTxn{TxnID: txn.holdTxnID})
 	current := w.root.addChild(txn.waitTxn)
@@ -523,12 +569,15 @@ func (txn *deadlockTxn) finishCheck(retry bool) {
 }
 
 type deadlockTxn struct {
-	result    *atomic.Uint32
-	holdTxnID []byte
-	waitTxn   pb.WaitTxn
-	table     *localLockTable
-	waitKey   *[]byte
-	row       []byte
+	holderOrigin      string // empty for the periodic sweep and complex waits
+	earlyUntil        time.Time
+	reverseGeneration uint64 // nonzero only for a same-owner reciprocal check
+	result            *atomic.Uint32
+	holdTxnID         []byte
+	waitTxn           pb.WaitTxn
+	table             *localLockTable
+	waitKey           *[]byte
+	row               []byte
 }
 
 // The initial edge is not fetched by DFS. Revalidate it after traversal,

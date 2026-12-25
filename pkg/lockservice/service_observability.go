@@ -46,6 +46,9 @@ func (s *service) GetWaitingList(
 			func(_ context.Context, group uint32, table uint64) (lockTable, error) {
 				return s.getLockTable(ctx, group, table)
 			})
+		if err == errWaitSnapshotRetired {
+			return false, nil, nil
+		}
 		if err != nil {
 			return false, nil, err
 		}

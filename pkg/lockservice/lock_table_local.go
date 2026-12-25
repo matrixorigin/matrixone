@@ -147,6 +147,9 @@ func (l *localLockTable) doLock(
 				if c.result.Timestamp.IsEmpty() {
 					c.result.Timestamp = c.lockedTS
 				}
+				if c.hadSlowWait && c.ctx.Err() == nil && !c.txn.closing.Load() {
+					c.txn.slowGrantUntil = time.Since(waitClockStart) + deadlockCheckBatchDelay
+				}
 				c.done(nil)
 				return
 			}
@@ -158,6 +161,8 @@ func (l *localLockTable) doLock(
 				}
 				c.txn.clearBlocked(old, l.logger)
 			}
+
+			l.events.tryEarlyCheck(c, c.continuedWait(oldOffset))
 
 			// we handle remote lock on current rpc io read goroutine, so we can not wait here, otherwise
 			// the rpc will be blocked.
@@ -190,6 +195,10 @@ func (l *localLockTable) doLock(
 		}
 		waitStart := time.Now()
 		v := c.w.wait(waitCtx, l.logger)
+		// Include async queue time, but exclude the optional RetryWait sleep.
+		if v.err == nil && !c.hadSlowWait {
+			c.hadSlowWait = time.Since(c.w.waitAt.Load().(time.Time)) >= deadlockCheckBatchDelay
+		}
 		l.events.removeBlockedWaiter(c.w)
 		lockWaitTimeoutHit := cancel != nil &&
 			errors.Is(v.err, context.DeadlineExceeded) &&
@@ -226,7 +235,7 @@ func (l *localLockTable) doLock(
 
 		// txn closed between Unlock and get Lock again
 		e := v.err
-		if c.txn.closing.Load() || c.txnGeneration != c.txn.generation || !bytes.Equal(oldTxnID, c.txn.txnID) ||
+		if c.txn.closing.Load() || c.txnGeneration != c.txn.generation.Load() || !bytes.Equal(oldTxnID, c.txn.txnID) ||
 			!bytes.Equal(c.w.txn.TxnID, oldTxnID) {
 			e = ErrTxnNotFound
 		}
@@ -680,7 +689,7 @@ func (l *localLockTable) lockHandoffTargets(source *activeTxn, targets map[strin
 		if !created && !replacement.TryLock() {
 			return ErrLockTimeout
 		}
-		if replacement.generation != entry.generation || !bytes.Equal(replacement.txnID, id) {
+		if replacement.generation.Load() != entry.generation || !bytes.Equal(replacement.txnID, id) {
 			replacement.Unlock()
 			return ErrLockTimeout
 		}
@@ -1028,9 +1037,15 @@ func (l *localLockTable) handleLockConflictLocked(
 	c.w.lt.Store(l)
 	c.w.lockWaitMode = c.opts.Mode
 	c.w.waitFor = c.w.waitFor[:0]
+	c.w.holderOrigin = ""
+	single := c.opts.Granularity == pb.Granularity_Row && c.opts.Mode == pb.LockMode_Exclusive &&
+		conflictWith.isLockRow() && !conflictWith.isShared() && conflictWith.holders.size() == 1 && !c.opts.proxyShared
 	for _, txn := range conflictWith.holders.txns {
 		if !bytes.Equal(txn.TxnID, c.txn.txnID) {
 			c.w.waitFor = append(c.w.waitFor, txn.TxnID)
+			if single {
+				c.w.holderOrigin = txn.CreatedOn
+			}
 		}
 	}
 	c.result.ConflictKey = key
