@@ -756,7 +756,7 @@ func (re *Regexp) pad(a []int) []int {
 // allMatches calls deliver at most n times
 // with the location of successive matches in the input text.
 // The input text is b if non-nil, otherwise s.
-func (re *Regexp) allMatches(s string, b []byte, start, n int, deliver func([]int)) {
+func (re *Regexp) allMatches(s string, b []byte, n int, deliver func([]int)) {
 	var end int
 	if b == nil {
 		end = len(s)
@@ -764,7 +764,7 @@ func (re *Regexp) allMatches(s string, b []byte, start, n int, deliver func([]in
 		end = len(b)
 	}
 
-	for pos, i, prevMatchEnd := start, 0, -1; i < n && pos <= end; {
+	for pos, i, prevMatchEnd := 0, 0, -1; i < n && pos <= end; {
 		matches := re.doExecute(nil, b, s, pos, re.prog.NumCap, nil)
 		if len(matches) == 0 {
 			break
@@ -1046,7 +1046,16 @@ func (re *Regexp) FindStringSubmatch(s string) []string {
 // 'Index' descriptions in the package comment.
 // A return value of nil indicates no match.
 func (re *Regexp) FindStringSubmatchIndex(s string) []int {
-	return re.pad(re.doExecute(nil, nil, s, 0, re.prog.NumCap, nil))
+	return re.FindStringSubmatchIndexFrom(s, 0, nil)
+}
+
+// FindStringSubmatchIndexFrom searches from a byte offset on a rune boundary.
+// Assertions and offsets refer to the entire string. The result may reuse dst.
+func (re *Regexp) FindStringSubmatchIndexFrom(s string, start int, dst []int) []int {
+	if start < 0 || start > len(s) {
+		return nil
+	}
+	return re.pad(re.doExecute(nil, nil, s, start, re.prog.NumCap, dst[:0]))
 }
 
 // FindReaderSubmatchIndex returns a slice holding the index pairs
@@ -1069,7 +1078,7 @@ func (re *Regexp) FindAll(b []byte, n int) [][]byte {
 		n = len(b) + 1
 	}
 	var result [][]byte
-	re.allMatches("", b, 0, n, func(match []int) {
+	re.allMatches("", b, n, func(match []int) {
 		if result == nil {
 			result = make([][]byte, 0, startSize)
 		}
@@ -1087,7 +1096,7 @@ func (re *Regexp) FindAllIndex(b []byte, n int) [][]int {
 		n = len(b) + 1
 	}
 	var result [][]int
-	re.allMatches("", b, 0, n, func(match []int) {
+	re.allMatches("", b, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}
@@ -1105,7 +1114,7 @@ func (re *Regexp) FindAllString(s string, n int) []string {
 		n = len(s) + 1
 	}
 	var result []string
-	re.allMatches(s, nil, 0, n, func(match []int) {
+	re.allMatches(s, nil, n, func(match []int) {
 		if result == nil {
 			result = make([]string, 0, startSize)
 		}
@@ -1123,7 +1132,7 @@ func (re *Regexp) FindAllStringIndex(s string, n int) [][]int {
 		n = len(s) + 1
 	}
 	var result [][]int
-	re.allMatches(s, nil, 0, n, func(match []int) {
+	re.allMatches(s, nil, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}
@@ -1141,7 +1150,7 @@ func (re *Regexp) FindAllSubmatch(b []byte, n int) [][][]byte {
 		n = len(b) + 1
 	}
 	var result [][][]byte
-	re.allMatches("", b, 0, n, func(match []int) {
+	re.allMatches("", b, n, func(match []int) {
 		if result == nil {
 			result = make([][][]byte, 0, startSize)
 		}
@@ -1165,7 +1174,7 @@ func (re *Regexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 		n = len(b) + 1
 	}
 	var result [][]int
-	re.allMatches("", b, 0, n, func(match []int) {
+	re.allMatches("", b, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}
@@ -1183,7 +1192,7 @@ func (re *Regexp) FindAllStringSubmatch(s string, n int) [][]string {
 		n = len(s) + 1
 	}
 	var result [][]string
-	re.allMatches(s, nil, 0, n, func(match []int) {
+	re.allMatches(s, nil, n, func(match []int) {
 		if result == nil {
 			result = make([][]string, 0, startSize)
 		}
@@ -1204,18 +1213,11 @@ func (re *Regexp) FindAllStringSubmatch(s string, n int) [][]string {
 // comment.
 // A return value of nil indicates no match.
 func (re *Regexp) FindAllStringSubmatchIndex(s string, n int) [][]int {
-	return re.FindAllStringSubmatchIndexFrom(s, 0, n)
-}
-
-// FindAllStringSubmatchIndexFrom is like FindAllStringSubmatchIndex, but
-// starts searching at the given byte offset. The offset must lie on a rune
-// boundary within s. Assertions and match indices use the entire input.
-func (re *Regexp) FindAllStringSubmatchIndexFrom(s string, start, n int) [][]int {
 	if n < 0 {
-		n = len(s) - start + 1
+		n = len(s) + 1
 	}
 	var result [][]int
-	re.allMatches(s, nil, start, n, func(match []int) {
+	re.allMatches(s, nil, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}

@@ -476,3 +476,40 @@ func TestHandleBackupProtectionBusy(t *testing.T) {
 	require.True(t, active)
 	require.Equal(t, ts, got)
 }
+
+func TestHandleBackupProtectionOwnership(t *testing.T) {
+	h := mockTAEHandle(t.Context(), t, &options.Options{})
+	require.NoError(t, h.db.DiskCleaner.FlushQueue(t.Context()))
+	cleaner := h.db.DiskCleaner.GetCleaner()
+	send := func(op, key, value string) error {
+		resp := &api.TNStringResponse{}
+		_, err := h.HandleDiskCleaner(t.Context(), txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: op, Key: key, Value: value}, resp)
+		if err == nil {
+			require.Equal(t, "OK", resp.ReturnStr)
+		} else {
+			require.NotEqual(t, "OK", resp.ReturnStr)
+		}
+		return err
+	}
+	// Keep the historical command pair usable without allowing it to release
+	// a named lease, or a malformed owner to alias the legacy entry.
+	require.NoError(t, send(cmd_util.AddChecker, cmd_util.CheckerKeyBackup, "100-0"))
+	for _, op := range []string{cmd_util.RegisterBackupProtection, cmd_util.RenewBackupProtection, cmd_util.UnregisterBackupProtection} {
+		for _, bad := range []string{"", "invalid", types.Uuid{}.String()} {
+			require.Error(t, send(op, "", bad))
+		}
+	}
+	ts, _, active := cleaner.GetBackupProtection()
+	require.True(t, active)
+	require.Equal(t, types.BuildTS(100, 0), ts)
+	owner := types.Uuid{1}.String()
+	require.Error(t, send(cmd_util.RenewBackupProtection, "", owner))
+	require.NoError(t, send(cmd_util.RegisterBackupProtection, "", owner))
+	require.NoError(t, send(cmd_util.RemoveChecker, cmd_util.CheckerKeyBackup, ""))
+	require.NoError(t, send(cmd_util.RenewBackupProtection, "", owner))
+	require.NoError(t, send(cmd_util.UnregisterBackupProtection, "", owner))
+	require.NoError(t, send(cmd_util.UnregisterBackupProtection, "", owner))
+	require.Error(t, send(cmd_util.RenewBackupProtection, "", owner))
+	_, _, active = cleaner.GetBackupProtection()
+	require.False(t, active)
+}

@@ -282,6 +282,11 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 			}
 			return mp.sendErrPacket(interrupted.MySQLCode(), interrupted.SqlState(), errMsg)
 		}
+		if isPositionedParseError(err) {
+			// Preserve the exact parser error text (without "SQL parser error: ")
+			// while reporting MySQL syntax error code 1064 / SQLSTATE 42000.
+			return mp.sendErrPacket(moerr.ER_PARSE_ERROR, "42000", err.Error())
+		}
 		if driverErr, ok := err.(*mysql.MySQLError); ok && driverErr != nil {
 			state := string(driverErr.SQLState[:])
 			if driverErr.SQLState == [5]byte{} {

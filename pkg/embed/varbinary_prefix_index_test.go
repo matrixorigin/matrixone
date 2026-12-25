@@ -451,91 +451,6 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 			require.Equal(t, []int{2, 4}, queryIntList(t, ctx, conn, "SELECT id FROM t_part_bin ORDER BY id"))
 		})
 
-		t.Run("LegacyUnmarkedCompositeIndexAndAlterCopyUpgrade", func(t *testing.T) {
-			exec(t, "CREATE TABLE t_leg_e2e (id INT PRIMARY KEY, k INT, b VARBINARY(40), UNIQUE KEY uq_kb (k, b(4)))")
-
-			var tblID uint64
-			require.NoError(t, conn.QueryRowContext(
-				ctx,
-				"SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase = DATABASE() AND relname = 't_leg_e2e'",
-			).Scan(&tblID))
-
-			// Simulate a pre-upgrade 4.2-dev index definition (unmarked algo_params without binary_prefix_encoding)
-			// in both mo_indexes and the relation's persisted ConstraintDef, matching how catalog DDL updates index metadata.
-			svc := cn.RawService().(cnservice.Service)
-			txnCtx, cancel := context.WithTimeout(defines.AttachAccountId(ctx, 0), time.Minute)
-			defer cancel()
-			require.NoError(t, svc.GetSQLExecutor().ExecTxn(txnCtx, func(txn executor.TxnExecutor) error {
-				res, err := txn.Exec(
-					fmt.Sprintf(
-						`UPDATE mo_catalog.mo_indexes SET algo_params = '{"prefix_lengths":"b:4"}' WHERE table_id = %d AND name = 'uq_kb'`,
-						tblID,
-					),
-					executor.StatementOption{},
-				)
-				if err != nil {
-					return err
-				}
-				res.Close()
-
-				dbHandle, err := svc.GetEngine().Database(txnCtx, "varbinary_prefix_idx_test", txn.Txn())
-				if err != nil {
-					return err
-				}
-				rel, err := dbHandle.Relation(txnCtx, "t_leg_e2e", nil)
-				if err != nil {
-					return err
-				}
-				def := rel.CopyTableDef(txnCtx)
-				for _, idx := range def.Indexes {
-					if idx.IndexName == "uq_kb" {
-						idx.IndexAlgoParams = `{"prefix_lengths":"b:4"}`
-					}
-				}
-				newCt := engine.PlanDefToCstrDef(def)
-				ctBytes, err := newCt.MarshalBinary()
-				if err != nil {
-					return err
-				}
-				return rel.AlterTable(txnCtx, newCt, []*api.AlterTableReq{
-					api.NewUpdateConstraintReq(rel.GetDBID(txnCtx), rel.GetTableID(txnCtx), string(ctBytes)),
-				})
-			}, executor.Options{}.WithWaitCommittedLogApplied()))
-
-			// Under legacy rune-based substring(b, 1, 4), 0xC3A9010241 ('é\x01\x02A') and 0xC3A9010242 ('é\x01\x02B')
-			// are 4 distinct runes (5 bytes each) and coexist in the pre-upgrade composite unique index.
-			exec(t, "INSERT INTO t_leg_e2e VALUES (1, 10, 0xC3A9010241)")
-			exec(t, "INSERT INTO t_leg_e2e VALUES (2, 10, 0xC3A9010242)")
-			exec(t, "UPDATE t_leg_e2e SET b = 0xC3A901024199 WHERE id = 1")
-			_, err := conn.ExecContext(ctx, "INSERT INTO t_leg_e2e VALUES (3, 10, 0xC3A901024188)")
-			requireMySQLCode(t, err, 1062, "legacy 4-rune composite prefix collision")
-
-			// ALTER TABLE ... ALGORITHM=COPY MUST NOT clone the legacy hidden index or skip unique dedup:
-			// rebuilding onto bytes_v1 must detect the 4-byte collision (0xC3A90102) and reject with 1062.
-			_, err = conn.ExecContext(ctx, "ALTER TABLE t_leg_e2e ADD COLUMN extra INT DEFAULT 1, ALGORITHM=COPY")
-			requireMySQLCode(t, err, 1062, "ALTER COPY rebuild must catch 4-byte collision under bytes_v1")
-
-			// Deleting row 2 uses legacy key bytes cleanly; subsequent ALTER COPY rebuilds and upgrades to bytes_v1.
-			exec(t, "DELETE FROM t_leg_e2e WHERE id = 2")
-			exec(t, "ALTER TABLE t_leg_e2e ADD COLUMN extra INT DEFAULT 1, ALGORITHM=COPY")
-
-			var upgradedParams string
-			require.NoError(t, conn.QueryRowContext(
-				ctx,
-				`SELECT i.algo_params FROM mo_catalog.mo_indexes i
-				 JOIN mo_catalog.mo_tables t ON i.table_id = t.rel_id
-				 WHERE t.reldatabase = DATABASE() AND t.relname = 't_leg_e2e' AND i.name = 'uq_kb'`,
-			).Scan(&upgradedParams))
-			require.Contains(t, upgradedParams, `"binary_prefix_encoding":"bytes_v1"`)
-
-			// Post-upgrade table now enforces exact 4-byte bytes_v1 uniqueness and cleans rebuilt keys on DELETE.
-			_, err = conn.ExecContext(ctx, "INSERT INTO t_leg_e2e VALUES (4, 10, 0xC3A9010243, 2)")
-			requireMySQLCode(t, err, 1062, "post-upgrade bytes_v1 4-byte prefix collision")
-			exec(t, "DELETE FROM t_leg_e2e WHERE id = 1")
-			exec(t, "INSERT INTO t_leg_e2e VALUES (5, 10, 0xC3A9010243, 2)")
-			require.Equal(t, []int{5}, queryIntList(t, ctx, conn, "SELECT id FROM t_leg_e2e ORDER BY id"))
-		})
-
 		t.Run("BlobUniqueAndSecondaryPrefix", func(t *testing.T) {
 			exec(t, "CREATE TABLE t_blob (id INT PRIMARY KEY, k INT, b BLOB, v INT, UNIQUE KEY uq_b (b(4)), UNIQUE KEY uq_kb (k, b(4)), KEY idx_b (b(4)), KEY idx_kb (k, b(4)))")
 
@@ -661,7 +576,11 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 			require.NotContains(t, ddl, "binary_prefix_encoding")
 		}
 
-		downgradeIndexesToLegacy := func(t *testing.T, tblNames []string, idxNames []string) {
+		// The two fixture values C3A9010241 and C3A9010242 each occupy
+		// five bytes but four runes. Seed their exact historical physical
+		// keys with b(5), then restore the unmarked b(4) catalog definition.
+		// No DML on this binary is allowed to create those old keys.
+		markFourRunePrefixes := func(t *testing.T, tblNames []string, idxNames []string) {
 			t.Helper()
 			idxSet := make(map[string]bool, len(idxNames))
 			for _, name := range idxNames {
@@ -724,13 +643,33 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 			}, executor.Options{}.WithWaitCommittedLogApplied()))
 		}
 
-		t.Run("LegacyPhysicalCloneAndSnapshotRestore", func(t *testing.T) {
-			// 1. Non-partitioned legacy source -> live CLONE, named SNAPSHOT CLONE, and empty LIKE control.
-			exec(t, "CREATE TABLE t_clone_leg_src (id INT PRIMARY KEY, k INT, b VARBINARY(40), UNIQUE KEY uq_kb (k, b(4)), KEY idx_b (b(4)))")
-			downgradeIndexesToLegacy(t, []string{"t_clone_leg_src"}, []string{"uq_kb", "idx_b"})
+		requireOfflineRebuild := func(t *testing.T, sql string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, sql)
+			requireMySQLCode(t, err, 20105, sql)
+			require.ErrorContains(t, err, "offline rebuild")
+		}
 
-			// Populate rune-distinct / 4-byte-colliding rows under legacy substring semantics.
-			exec(t, "INSERT INTO t_clone_leg_src VALUES (1, 10, 0xC3A9010241), (2, 10, 0xC3A9010242)")
+		t.Run("UnmarkedCompositePrefixCollision", func(t *testing.T) {
+			exec(t, "CREATE TABLE t_leg_e2e (id INT PRIMARY KEY, k INT, b VARBINARY(40), UNIQUE KEY uq_kb (k, b(5)))")
+			exec(t, "INSERT INTO t_leg_e2e VALUES (1, 10, 0xC3A9010241), (2, 10, 0xC3A9010242)")
+			markFourRunePrefixes(t, []string{"t_leg_e2e"}, []string{"uq_kb"})
+			requireOfflineRebuild(t, "INSERT INTO t_leg_e2e VALUES (3, 10, 0x41424344)")
+			requireOfflineRebuild(t, "UPDATE t_leg_e2e SET b = 0x41424344 WHERE id = 1")
+			requireOfflineRebuild(t, "DELETE FROM t_leg_e2e WHERE id = 2")
+
+			// A failed rebuild must leave both source rows and the old definition intact.
+			_, err := conn.ExecContext(ctx, "ALTER TABLE t_leg_e2e ADD COLUMN extra INT DEFAULT 1, ALGORITHM=COPY")
+			requireMySQLCode(t, err, 1062, "COPY must detect the four-byte collision")
+			require.Equal(t, []int{1, 2}, queryIntList(t, ctx, conn, "SELECT id FROM t_leg_e2e ORDER BY id"))
+			require.NotContains(t, queryAlgoParams(t, "t_leg_e2e", "uq_kb"), "bytes_v1")
+			requireOfflineRebuild(t, "DELETE FROM t_leg_e2e WHERE id = 1")
+		})
+
+		t.Run("PhysicalClonePreservesPrefixUntilRebuild", func(t *testing.T) {
+			exec(t, "CREATE TABLE t_clone_leg_src (id INT PRIMARY KEY, k INT, b VARBINARY(40), UNIQUE KEY uq_kb (k, b(5)), KEY idx_b (b(5)))")
+			exec(t, "INSERT INTO t_clone_leg_src VALUES (1, 10, 0xC3A9010241)")
+			markFourRunePrefixes(t, []string{"t_clone_leg_src"}, []string{"uq_kb", "idx_b"})
 			exec(t, "CREATE SNAPSHOT sp_sqld08_leg_clone FOR TABLE varbinary_prefix_idx_test t_clone_leg_src")
 			defer func() {
 				_, _ = conn.ExecContext(ctx, "DROP SNAPSHOT IF EXISTS sp_sqld08_leg_clone")
@@ -744,18 +683,13 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 				assertShowCreateClean(t, dst)
 				require.NotContains(t, queryAlgoParams(t, dst, "uq_kb"), "bytes_v1", dst)
 				require.NotContains(t, queryAlgoParams(t, dst, "idx_b"), "bytes_v1", dst)
-				require.Equal(t, []int{1, 2}, queryIntList(t, ctx, conn, "SELECT id FROM "+dst+" ORDER BY id"))
-
-				// Cloned legacy table preserves legacy uniqueness, UPDATE, DELETE, and clean ALTER COPY upgrade.
-				_, err := conn.ExecContext(ctx, "INSERT INTO "+dst+" VALUES (3, 10, 0xC3A901024188)")
-				requireMySQLCode(t, err, 1062, dst+" legacy 4-rune collision")
-				exec(t, "UPDATE "+dst+" SET b = 0xC3A901024199 WHERE id = 1")
-				_, err = conn.ExecContext(ctx, "ALTER TABLE "+dst+" ADD COLUMN extra INT DEFAULT 1, ALGORITHM=COPY")
-				requireMySQLCode(t, err, 1062, dst+" ALTER COPY rebuild must catch 4-byte collision")
-				exec(t, "DELETE FROM "+dst+" WHERE id = 2")
+				require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "SELECT id FROM "+dst))
+				requireOfflineRebuild(t, "INSERT INTO "+dst+" VALUES (2, 10, 0xC3A9010242)")
 				exec(t, "ALTER TABLE "+dst+" ADD COLUMN extra INT DEFAULT 1, ALGORITHM=COPY")
-				require.Contains(t, queryAlgoParams(t, dst, "uq_kb"), `"binary_prefix_encoding":"bytes_v1"`)
-				_, err = conn.ExecContext(ctx, "INSERT INTO "+dst+" VALUES (4, 10, 0xC3A9010243, 2)")
+				for _, idx := range []string{"uq_kb", "idx_b"} {
+					require.Contains(t, queryAlgoParams(t, dst, idx), `"binary_prefix_encoding":"bytes_v1"`)
+				}
+				_, err := conn.ExecContext(ctx, "INSERT INTO "+dst+" VALUES (4, 10, 0xC3A9010243, 2)")
 				requireMySQLCode(t, err, 1062, dst+" post-upgrade bytes_v1 4-byte collision")
 				exec(t, "DELETE FROM "+dst+" WHERE id = 1")
 				exec(t, "INSERT INTO "+dst+" VALUES (5, 10, 0xC3A9010243, 2)")
@@ -769,13 +703,12 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "INSERT INTO t_clone_leg_like VALUES (2, 10, 0xC3A9010242)")
 			requireMySQLCode(t, err, 1062, "empty LIKE must enforce bytes_v1 4-byte uniqueness")
 
-			// 2. Partitioned legacy source -> physical CLONE preserves legacy representation on root and every child.
-			exec(t, "CREATE TABLE t_clone_leg_part (id INT, k INT, b VARBINARY(40), PRIMARY KEY (id, k), UNIQUE KEY uq_kb (k, b(4)), KEY idx_b (b(4))) PARTITION BY RANGE (k) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))")
+			// A physical partition clone retains the old keys on the parent and leaves.
+			exec(t, "CREATE TABLE t_clone_leg_part (id INT, k INT, b VARBINARY(40), PRIMARY KEY (id, k), UNIQUE KEY uq_kb (k, b(5)), KEY idx_b (b(5))) PARTITION BY RANGE (k) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))")
+			exec(t, "INSERT INTO t_clone_leg_part VALUES (1, 10, 0xC3A9010241), (2, 10, 0xC3A9010242), (3, 150, 0xC3A9010241)")
 			srcParts := queryPartitionTables(t, "t_clone_leg_part")
 			require.Len(t, srcParts, 2)
-			downgradeIndexesToLegacy(t, append([]string{"t_clone_leg_part"}, srcParts...), []string{"uq_kb", "idx_b"})
-			exec(t, "INSERT INTO t_clone_leg_part VALUES (1, 10, 0xC3A9010241), (2, 10, 0xC3A9010242), (3, 150, 0xC3A9010241)")
-
+			markFourRunePrefixes(t, append([]string{"t_clone_leg_part"}, srcParts...), []string{"uq_kb", "idx_b"})
 			exec(t, "CREATE TABLE t_clone_leg_part_dst CLONE t_clone_leg_part")
 			assertShowCreateClean(t, "t_clone_leg_part_dst")
 			dstParts := queryPartitionTables(t, "t_clone_leg_part_dst")
@@ -784,15 +717,10 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 				require.NotContains(t, queryAlgoParams(t, tbl, "uq_kb"), "bytes_v1", tbl)
 				require.NotContains(t, queryAlgoParams(t, tbl, "idx_b"), "bytes_v1", tbl)
 			}
+			requireOfflineRebuild(t, "DELETE FROM t_clone_leg_part_dst WHERE id = 2 AND k = 10")
 			require.Equal(t, []int{1, 2, 3}, queryIntList(t, ctx, conn, "SELECT id FROM t_clone_leg_part_dst ORDER BY id"))
-			_, err = conn.ExecContext(ctx, "INSERT INTO t_clone_leg_part_dst VALUES (4, 10, 0xC3A901024188)")
-			requireMySQLCode(t, err, 1062, "cloned legacy partitioned table legacy collision")
-			exec(t, "UPDATE t_clone_leg_part_dst SET b = 0xC3A901024199 WHERE id = 1 AND k = 10")
-			exec(t, "DELETE FROM t_clone_leg_part_dst WHERE id = 2 AND k = 10")
-			exec(t, "INSERT INTO t_clone_leg_part_dst VALUES (5, 10, 0xC3A9010242)")
-			require.Equal(t, []int{1, 3, 5}, queryIntList(t, ctx, conn, "SELECT id FROM t_clone_leg_part_dst ORDER BY id"))
 
-			// 3. Fresh bytes_v1 physical CLONE controls (non-partitioned and partitioned).
+			// A fresh clone can maintain its existing byte keys immediately.
 			exec(t, "CREATE TABLE t_clone_v1_src (id INT PRIMARY KEY, k INT, b VARBINARY(40), UNIQUE KEY uq_kb (k, b(4)))")
 			exec(t, "INSERT INTO t_clone_v1_src VALUES (1, 10, 0xC3A9010241)")
 			exec(t, "CREATE TABLE t_clone_v1_dst CLONE t_clone_v1_src")
@@ -803,49 +731,37 @@ func TestVarbinaryPrefixIndexEmbed(t *testing.T) {
 			exec(t, "INSERT INTO t_clone_v1_dst VALUES (2, 10, 0xC3A9010242)")
 		})
 
-		t.Run("LegacyPartitionAddTruncateAndRedefineUpgrade", func(t *testing.T) {
-			exec(t, "CREATE TABLE t_leg_part (id INT, k INT, b VARBINARY(40), PRIMARY KEY (id, k), UNIQUE KEY uq_kb (k, b(4)), KEY idx_b (b(4)), KEY idx_v1 (b(4))) PARTITION BY RANGE (k) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))")
+		t.Run("PartitionPrefixRebuild", func(t *testing.T) {
+			exec(t, "CREATE TABLE t_leg_part (id INT, k INT, b VARBINARY(40), PRIMARY KEY (id, k), UNIQUE KEY uq_kb (k, b(5)), KEY idx_b (b(5)), KEY idx_v1 (b(4))) PARTITION BY RANGE (k) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))")
+			exec(t, "INSERT INTO t_leg_part VALUES (1, 10, 0xC3A9010241), (2, 150, 0xC3A9010241), (3, 150, 0xC3A9010242)")
 			initParts := queryPartitionTables(t, "t_leg_part")
 			require.Len(t, initParts, 2)
-			// Downgrade uq_kb & idx_b to legacy unmarked across root + p0 + p1 while keeping idx_v1 as bytes_v1.
-			downgradeIndexesToLegacy(t, append([]string{"t_leg_part"}, initParts...), []string{"uq_kb", "idx_b"})
+			markFourRunePrefixes(t, append([]string{"t_leg_part"}, initParts...), []string{"uq_kb", "idx_b"})
 
-			exec(t, "INSERT INTO t_leg_part VALUES (1, 10, 0xC3A9010241), (2, 10, 0xC3A9010242), (3, 150, 0xC3A9010241)")
-
-			// In-place ADD PARTITION MUST inherit root's per-index legacy representation (uq_kb/idx_b legacy, idx_v1 bytes_v1).
+			// In-place changes retain the encoding of each index, even on a new leaf.
+			assertUnconverted := func() {
+				t.Helper()
+				parts := queryPartitionTables(t, "t_leg_part")
+				require.Len(t, parts, 3)
+				for _, tbl := range append([]string{"t_leg_part"}, parts...) {
+					require.NotContains(t, queryAlgoParams(t, tbl, "uq_kb"), "bytes_v1", tbl)
+					require.NotContains(t, queryAlgoParams(t, tbl, "idx_b"), "bytes_v1", tbl)
+					require.Contains(t, queryAlgoParams(t, tbl, "idx_v1"), "bytes_v1", tbl)
+				}
+			}
 			exec(t, "ALTER TABLE t_leg_part ADD PARTITION (PARTITION p2 VALUES LESS THAN (300))")
-			afterAddParts := queryPartitionTables(t, "t_leg_part")
-			require.Len(t, afterAddParts, 3)
-			for _, tbl := range append([]string{"t_leg_part"}, afterAddParts...) {
-				require.NotContains(t, queryAlgoParams(t, tbl, "uq_kb"), "bytes_v1", tbl)
-				require.NotContains(t, queryAlgoParams(t, tbl, "idx_b"), "bytes_v1", tbl)
-				require.Contains(t, queryAlgoParams(t, tbl, "idx_v1"), `"binary_prefix_encoding":"bytes_v1"`, tbl)
-			}
+			assertUnconverted()
+			requireOfflineRebuild(t, "INSERT INTO t_leg_part VALUES (4, 250, 0xC3A9010241)")
+			_, err := conn.ExecContext(ctx, "ALTER TABLE t_leg_part PARTITION BY HASH(k) PARTITIONS 2")
+			requireMySQLCode(t, err, 1062, "repartition must detect the four-byte collision")
+			require.Equal(t, []int{1, 2, 3}, queryIntList(t, ctx, conn, "SELECT id FROM t_leg_part ORDER BY id"))
 
-			// New partition p2 and retained partition p0 both obey root's legacy representation cleanly.
-			exec(t, "INSERT INTO t_leg_part VALUES (4, 250, 0xC3A9010241), (5, 250, 0xC3A9010242)")
-			_, err := conn.ExecContext(ctx, "INSERT INTO t_leg_part VALUES (6, 250, 0xC3A901024188)")
-			requireMySQLCode(t, err, 1062, "new partition p2 legacy 4-rune collision")
-			exec(t, "UPDATE t_leg_part SET b = 0xC3A901024199 WHERE id = 1 AND k = 10")
-			exec(t, "UPDATE t_leg_part SET b = 0xC3A901024199 WHERE id = 4 AND k = 250")
-
-			// In-place TRUNCATE PARTITION p1 MUST preserve legacy representation on recreated p1.
+			// Only p1 holds conflicting rows. Clearing it permits a full rebuild.
 			exec(t, "ALTER TABLE t_leg_part TRUNCATE PARTITION p1")
-			afterTruncParts := queryPartitionTables(t, "t_leg_part")
-			require.Len(t, afterTruncParts, 3)
-			for _, tbl := range append([]string{"t_leg_part"}, afterTruncParts...) {
-				require.NotContains(t, queryAlgoParams(t, tbl, "uq_kb"), "bytes_v1", tbl)
-				require.NotContains(t, queryAlgoParams(t, tbl, "idx_b"), "bytes_v1", tbl)
-				require.Contains(t, queryAlgoParams(t, tbl, "idx_v1"), `"binary_prefix_encoding":"bytes_v1"`, tbl)
-			}
-			exec(t, "INSERT INTO t_leg_part VALUES (7, 150, 0xC3A9010241), (8, 150, 0xC3A9010242)")
-
-			// Whole-table repartition replacement (Redefine) rebuilds via row-copy onto bytes_v1:
-			// colliding 4-byte rows must reject 1062; once removed, Redefine upgrades root + all children to bytes_v1!
-			_, err = conn.ExecContext(ctx, "ALTER TABLE t_leg_part PARTITION BY HASH(k) PARTITIONS 2")
-			requireMySQLCode(t, err, 1062, "Redefine upgrade to bytes_v1 must catch 4-byte collisions")
-			exec(t, "DELETE FROM t_leg_part WHERE id IN (2, 5, 8)")
+			assertUnconverted()
+			requireOfflineRebuild(t, "INSERT INTO t_leg_part VALUES (5, 150, 0xC3A9010241)")
 			exec(t, "ALTER TABLE t_leg_part PARTITION BY HASH(k) PARTITIONS 2")
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "SELECT id FROM t_leg_part"))
 			redefParts := queryPartitionTables(t, "t_leg_part")
 			require.Len(t, redefParts, 2)
 			for _, tbl := range append([]string{"t_leg_part"}, redefParts...) {

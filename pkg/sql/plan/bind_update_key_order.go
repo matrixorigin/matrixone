@@ -91,7 +91,7 @@ func singleTableUpdateMayChangeUniqueKey(tableDef *plan.TableDef, alias string, 
 // ORDER BY keeps its bound sort keys. Without ORDER BY, rows are numbered in
 // OLD primary-key order, the order of a MySQL clustered-index scan. The old
 // primary key also breaks ORDER BY ties so the order is deterministic.
-// It returns -1 when the projection does not have a supported shape.
+// It returns -1 when numbering is unnecessary or the shape is unsupported.
 func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, top *plan.Node, oldPK int32) (int32, error) {
 	if top.NodeType != plan.Node_PROJECT || len(top.Children) != 1 ||
 		oldPK < 0 || int(oldPK) >= len(top.ProjectList) {
@@ -99,19 +99,7 @@ func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, top *pla
 	}
 	windowInputID := top.Children[0]
 	tieBreak := &plan.OrderBySpec{Expr: DeepCopyExpr(top.ProjectList[oldPK]), Flag: plan.OrderBySpec_INTERNAL}
-	var order []*plan.OrderBySpec
-	if child := builder.qry.Nodes[windowInputID]; child.NodeType == plan.Node_SORT && len(child.OrderBy) > 0 {
-		// The sort keys may be hidden projections of the sort input, and the
-		// sort output keeps that binding.
-		order = append(DeepCopyOrderBySpecList(child.OrderBy), tieBreak)
-	} else {
-		order = []*plan.OrderBySpec{tieBreak}
-	}
-
-	rowNumber, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
-	if err != nil {
-		return 0, err
-	}
+	child := builder.qry.Nodes[windowInputID]
 	if top.Limit != nil || top.Offset != nil {
 		// Without ORDER BY the SELECT binder attaches LIMIT to the projection.
 		// Select the rows below the window so numbering cannot change them,
@@ -125,6 +113,22 @@ func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, top *pla
 			SpillMem: builder.sortSpillMem,
 		}, bindCtx)
 		top.Limit, top.Offset = nil, nil
+		top.Children[0] = windowInputID
+	}
+	// Keep the row selection above even for LIMIT 1. Only cross-row key
+	// ownership is redundant when the selected input has at most one row.
+	limit := builder.qry.Nodes[windowInputID].GetLimit().GetLit()
+	if count, ok := limit.GetValue().(*plan.Literal_U64Val); ok && count.U64Val <= 1 {
+		return -1, nil
+	}
+
+	order := []*plan.OrderBySpec{tieBreak}
+	if child.NodeType == plan.Node_SORT && len(child.OrderBy) > 0 {
+		order = append(DeepCopyOrderBySpecList(child.OrderBy), tieBreak)
+	}
+	rowNumber, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
+	if err != nil {
+		return 0, err
 	}
 	windowTag := builder.genNewBindTag()
 	windowID := builder.appendNode(&plan.Node{

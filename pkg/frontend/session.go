@@ -1290,6 +1290,17 @@ func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 	return cached
 }
 
+func (ses *Session) removeCachedPlan(sql string) {
+	if len(sql) == 0 {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.planCache != nil {
+		ses.planCache.remove(sql)
+	}
+}
+
 func (ses *Session) cleanCache() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
@@ -1656,6 +1667,17 @@ func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnost
 			budget.Release(recordCharge)
 		}
 	}
+}
+
+// AppendWarningDiagnostic appends a single bind-time or statement-level warning
+// through the session's budgeted warning diagnostic batch.
+func (ses *Session) AppendWarningDiagnostic(code uint16, msg string) {
+	warnings := ses.NewWarningDiagnosticBatch()
+	if warnings == nil {
+		return
+	}
+	warnings.AddWarning(code, func() string { return msg })
+	ses.PublishWarningDiagnosticBatch(warnings)
 }
 
 // A CALL returns at most the number of conditions retained for its final

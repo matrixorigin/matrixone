@@ -1641,9 +1641,9 @@ func (ses *Session) updateChangedRows() bool {
 // CREATE TABLE for native mode and MO-specific table kinds.
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	switch t := stmt.(type) {
-	case *tree.TruncateTable:
-		// Preserve MySQL's default boundary, but let native clients roll
-		// back a reload and any preceding writes in the same transaction.
+	case *tree.TruncateTable, *tree.CheckTableStmt, *tree.OptimizeTableStmt, *tree.RepairTableStmt:
+		// Preserve MySQL's default implicit-commit boundary, while letting native
+		// clients keep explicit transactions intact.
 		return !ses.sqlModeHasMatrixOneNative()
 	case *tree.CreateTable:
 		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
@@ -1659,8 +1659,15 @@ func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput)
 }
 
 func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) {
-	if isTopLevelClientStatement(ses, execCtx, input) && !isDiagnosticsStatement(stmt) {
-		ses.resetDiagnostics()
+	if isTopLevelClientStatement(ses, execCtx, input) {
+		if !isDiagnosticsStatement(stmt) {
+			ses.resetDiagnostics()
+			beginJSONMergeWarningStatement(ses, execCtx, input, stmt)
+		}
+		return
+	}
+	if ses != nil && !ses.IsDerivedStmt() {
+		suppressJSONMergeWarningStatement(ses, execCtx)
 	}
 }
 
@@ -2119,17 +2126,6 @@ func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName)
 	return obj, tableDef, nil
 }
 
-func handleCheckTableStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.CheckTableStmt) error {
-	msg := "CHECK TABLE is not supported in MatrixOne"
-	switch stmt.Option {
-	case tree.CheckTableOptionExtended:
-		msg = "CHECK TABLE ... EXTENDED is not supported in MatrixOne"
-	case tree.CheckTableOptionForUpgrade:
-		msg = "CHECK TABLE ... FOR UPGRADE is not supported in MatrixOne"
-	}
-	return moerr.NewNotSupported(execCtx.reqCtx, msg)
-}
-
 func handleShowProfileStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ShowProfileStmt) error {
 	msg := "SHOW PROFILE is not supported in MatrixOne"
 	if stmt.ForQuery > 0 {
@@ -2565,6 +2561,9 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode 
 		sqlMode,
 	)
 	if err != nil {
+		if _, ok := err.(*moerr.Error); !ok {
+			err = moerr.NewRawParseError(execCtx.reqCtx, err.Error())
+		}
 		return rewritten, nil, nil, 0, err
 	}
 	if len(stmts) != 1 {
@@ -2617,6 +2616,9 @@ func createPrepareStmtInSession(
 	stmt tree.Statement,
 	saveStmt tree.Statement,
 	sqlMode string) (*PrepareStmt, error) {
+	if isTableMaintenanceStmt(saveStmt) {
+		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
+	}
 	// Nested planning may change the session's current statement. Capture the
 	// owner statement now; neighboring statements in the request are irrelevant.
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql
@@ -3886,11 +3888,23 @@ func beginStatementPlanBuild(ctx plan2.CompilerContext, ses FeSession) func(erro
 
 	// The planner uses the context on CompilerContext, not the request context.
 	baseContext := ctx.GetContext()
-	stats := statistic.StatsInfoFromContext(baseContext)
+	if baseContext == nil {
+		baseContext = context.Background()
+	}
+	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(baseContext)
+	if !ok {
+		warningOrigin = plan2.JSONMergeWarningUser
+	}
+	var warningSink plan2.JSONMergeWarningSink
+	if ses != nil && warningOrigin == plan2.JSONMergeWarningUser {
+		warningSink, _ = ses.(plan2.JSONMergeWarningSink)
+	}
+	planContext := plan2.AttachJSONMergeWarningContext(baseContext, warningSink, warningOrigin)
+	stats := statistic.StatsInfoFromContext(planContext)
 	stats.PlanStart()
 
 	crs := new(perfcounter.CounterSet)
-	planContext := perfcounter.AttachBuildPlanMarkKey(baseContext, crs)
+	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
 	return func(err error) {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
@@ -4000,6 +4014,13 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
 	if !input.canUsePlanCache() {
+		return nil
+	}
+	if containsJSONMergeCallWithSQLMode(input.getSql(), sqlModeForJSONMergeScan(ses, input)) {
+		// A pre-existing entry may have been created before this compatibility
+		// guard was reached. Remove it so a later request cannot bypass binding
+		// and silently lose warning 1287.
+		ses.removeCachedPlan(input.getHash())
 		return nil
 	}
 	return ses.getCachedPlan(input.getHash())
@@ -5884,7 +5905,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.p = nil
 	}()
 
-	canCache := !stagedSQLMode && input.canUsePlanCache()
+	canCache := !stagedSQLMode && input.canUsePlanCache() &&
+		!containsJSONMergeCallWithSQLMode(input.getSql(), sqlModeForJSONMergeScan(ses, input))
 	var sqlRecord []string
 	if !stagedSQLMode && !input.isBinaryProtExecute {
 		sqlRecord, err = sqlForRecordByStatementWithSQLMode(execCtx.reqCtx, input.getSql(), sessionSQLModeForParser(ses))
@@ -6490,9 +6512,9 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
 		token, _ := scanner.Scan()
 		mysql.PutScanner(scanner)
-		if token == mysql.SET {
-			// SET already supports SQL PREPARE from a string. Use that path
-			// for COM_STMT_PREPARE so it has the same binding and execution.
+		if token == mysql.SET || token == mysql.CHECK || token == mysql.OPTIMIZE || token == mysql.REPAIR || token == mysql.CHECKSUM {
+			// SET and table-maintenance statements already route through SQL PREPARE
+			// from a string so COM_STMT_PREPARE preserves syntax validation and PS errors.
 			sql = sqlquote.StringWithMode(sql, mode.Has(mysql.SQLModeNoBackslashEscapes))
 		}
 		sql = fmt.Sprintf("prepare %s from %s", newStmtName, sql)
