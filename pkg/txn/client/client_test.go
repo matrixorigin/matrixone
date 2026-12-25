@@ -3989,3 +3989,21 @@ func TestNewUsesClientLoggerAfterRuntimeRetirement(t *testing.T) {
 		})
 	}
 }
+
+func TestMinTimestampSkipsUnassignedReaders(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	c := &txnClient{}
+	c.adjust()
+	// Shards are scanned in order. Put an unassigned operator after both
+	// admitted readers, so a zero timestamp cannot mask the minimum.
+	for i, ts := range []int64{20, 10, 0} {
+		op := &txnOperator{}
+		op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: ts})
+		c.activeTxns[i].txns["reader"] = op
+	}
+	require.Equal(t, timestamp.Timestamp{PhysicalTime: 10}, c.MinTimestamp())
+	for i := range 2 {
+		delete(c.activeTxns[i].txns, "reader")
+	}
+	require.True(t, c.MinTimestamp().IsEmpty())
+}

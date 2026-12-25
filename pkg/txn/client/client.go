@@ -943,9 +943,11 @@ func (client *txnClient) MinTimestamp() timestamp.Timestamp {
 
 	min := timestamp.Timestamp{}
 	for _, op := range ops {
-		if min.IsEmpty() ||
-			op.Txn().SnapshotTS.Less(min) {
-			min = op.Txn().SnapshotTS
+		// openTxn publishes the operator before snapshot admission. An
+		// unassigned snapshot must not erase another reader's minimum.
+		ts := op.SnapshotTS()
+		if !ts.IsEmpty() && (min.IsEmpty() || ts.Less(min)) {
+			min = ts
 		}
 	}
 	return min
