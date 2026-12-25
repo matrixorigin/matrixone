@@ -75,20 +75,89 @@ func (c *blockingCloseRPCClient) CloseBackendFor(string) error {
 	return nil
 }
 
-type getBindQueueObserver struct {
+type requestQueueObserver struct {
 	morpc.RPCClient
-	table  uint64
+	match  func(*lock.Request) bool
 	queued chan *lock.Request
 }
 
-func (c *getBindQueueObserver) Send(ctx context.Context, address string, message morpc.Message) (*morpc.Future, error) {
+func (c *requestQueueObserver) Send(ctx context.Context, address string, message morpc.Message) (*morpc.Future, error) {
 	req := message.(*lock.Request)
-	observe := req.Method == lock.Method_GetBind && req.GetBind.Table == c.table
+	observe := c.match(req)
 	f, err := c.RPCClient.Send(ctx, address, message)
 	if observe && err == nil {
 		c.queued <- req
 	}
 	return f, err
+}
+
+func TestWaitEdgeCancellationWhileWriterIsBlocked(t *testing.T) {
+	entered, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second, func(_ *lockTableAllocator, services []*service) {
+		defer release()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		base := services[0].remote.client.(*client)
+		observer := &requestQueueObserver{
+			RPCClient: base.client,
+			match: func(req *lock.Request) bool {
+				return req.Method == lock.Method_GetWaitEdge && req.GetWaitEdge.OwnerOnly
+			},
+			queued: make(chan *lock.Request, 1),
+		}
+		c := &client{service: base.service, logger: base.logger, cluster: base.cluster, client: observer}
+		query := func(ctx context.Context, ownerOnly bool) error {
+			req := acquireRequest()
+			defer releaseRequest(req)
+			req.Method = lock.Method_GetWaitEdge
+			req.GetWaitEdge = &lock.GetWaitEdgeRequest{ServiceID: services[1].serviceID, OwnerOnly: ownerOnly,
+				Txn: lock.WaitTxn{TxnID: []byte("probe"), CreatedOn: services[1].serviceID}}
+			resp, err := c.Send(ctx, req)
+			if resp != nil {
+				releaseResponse(resp)
+			}
+			return err
+		}
+		first := make(chan error, 1)
+		go func() { first <- query(ctx, false) }()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("first probe did not reach the writer")
+		}
+		probe, stop := context.WithCancel(ctx)
+		defer stop()
+		done := make(chan error, 1)
+		go func() { done <- query(probe, true) }()
+		var queued *lock.Request
+		select {
+		case queued = <-observer.queued:
+		case <-ctx.Done():
+			t.Fatal("second probe did not enqueue")
+		}
+		stop()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal("canceled probe waited for the blocked writer")
+		}
+		require.Equal(t, []byte("probe"), queued.GetWaitEdge.Txn.TxnID)
+		release()
+		require.NoError(t, <-first)
+	}, func(c *Config) {
+		c.RPC.MaxConnections = 1
+		c.RPC.BackendOptions = append(c.RPC.BackendOptions,
+			morpc.WithBackendBatchSendSize(1),
+			morpc.WithBackendFilter(func(msg morpc.Message, _ string) bool {
+				if req, ok := msg.(*lock.Request); ok && req.Method == lock.Method_GetWaitEdge && !req.GetWaitEdge.OwnerOnly {
+					close(entered)
+					<-gate
+				}
+				return true
+			}))
+	})
 }
 
 func TestFenceCancelsGetBindWhileWriterIsBlocked(t *testing.T) {
@@ -111,9 +180,9 @@ func TestFenceCancelsGetBindWhileWriterIsBlocked(t *testing.T) {
 		heldBind.Version++
 
 		base := s.remote.client.(*client)
-		observer := &getBindQueueObserver{
+		observer := &requestQueueObserver{
 			RPCClient: base.client,
-			table:     target,
+			match:     func(req *lock.Request) bool { return req.Method == lock.Method_GetBind && req.GetBind.Table == target },
 			queued:    make(chan *lock.Request, 1),
 		}
 		// Use the service's real transport without replacing a client that

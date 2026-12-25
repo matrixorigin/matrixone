@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -123,4 +124,10 @@ func TestLockReadObservationSaturatesAndRetainsFailedLeaf(t *testing.T) {
 	d := snapshot.Diagnostic(uuid.Nil, 0, true)
 	require.Equal(t, uint64(math.MaxUint64), d.AcquisitionNS)
 	require.Equal(t, "pk_readiness", d.LastIncomplete)
+}
+
+func TestLockReadObservationRecordsNoWaitConflict(t *testing.T) {
+	o := &LockReadObservation{}
+	o.ObserveAcquisitionConflict(false, moerr.NewLockNowaitNoCtx())
+	require.True(t, o.totals.conflict)
 }

@@ -539,3 +539,99 @@ func TestProxyBatchRejectionOnlyDiscardsUnownedBinding(t *testing.T) {
 		}
 	})
 }
+
+type waitSnapshotTable struct {
+	retryableUnlockTestTable
+	lookup func(func(Lock)) error
+}
+
+func (l *waitSnapshotTable) getLock(_ context.Context, _ []byte, _ pb.WaitTxn, fn func(Lock)) error {
+	return l.lookup(fn)
+}
+
+func TestFetchWhoWaitingMeSnapshotLifetime(t *testing.T) {
+	for _, tc := range []string{"closing", "list", "cycle", "revalidate", "error"} {
+		t.Run(tc, func(t *testing.T) {
+			logger := getLogger("")
+			s := &service{
+				serviceID:       "origin",
+				activeTxnHolder: newMapBasedTxnHandler("origin", logger, newFixedSlicePool(2), nil, nil, nil),
+				tableGroups:     &lockTableHolders{holders: make(map[uint32]*lockTableHolder), logger: logger},
+			}
+			id := []byte("holder")
+			txn := s.activeTxnHolder.getActiveTxn(id, true, "")
+			defer reuse.Free(txn, nil)
+			bind := pb.LockTable{Table: 1, ServiceID: s.serviceID}
+			require.NoError(t, txn.lockAdded(0, bind, [][]byte{{1}, {2}}, logger))
+			keys := txn.lockHolders[0].tableKeys[1].slice()
+			defer keys.unref()
+			w := acquireWaiter(pb.WaitTxn{TxnID: []byte("waiter"), CreatedOn: s.serviceID}, "test", logger)
+			w.setStatus(blocking)
+			defer w.close("test", logger)
+			q := newWaiterQueue()
+			q.init(logger)
+			q.put(w)
+			defer q.remove(w)
+			lt := &waitSnapshotTable{}
+			lt.bind = bind
+			calls := 0
+			lt.lookup = func(fn func(Lock)) error {
+				calls++
+				if tc == "closing" {
+					txn.closing.Store(true)
+					if calls == 2 {
+						fn(Lock{waiters: q})
+					}
+					return nil
+				}
+				// The first lookup has already streamed an edge. Retire the
+				// holder and recycle the same address and ID before returning.
+				fn(Lock{waiters: q})
+				txn.Lock()
+				txn.reset()
+				txn.txnID, txn.txnKey = id, string(id)
+				txn.Unlock()
+				if tc == "error" {
+					return context.Canceled
+				}
+				return nil
+			}
+			s.tableGroups.set(0, 1, lt)
+			switch tc {
+			case "cycle", "revalidate":
+				holder := txn.toWaitTxn(s.serviceID, false)
+				graph := &waiters{}
+				graph.reset(deadlockTxn{holdTxnID: w.txn.TxnID, waitTxn: holder})
+				if tc == "revalidate" {
+					target := w.waitTxn()
+					target.WaiterAddress = s.serviceID
+					graph.target = &target
+				}
+				ok, err := s.fetchTxnWaitingList(context.Background(), holder, graph)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Nil(t, graph.deadlock)
+				require.Empty(t, graph.current().children)
+				require.False(t, graph.matched)
+			default:
+				ok, list, err := s.GetWaitingList(context.Background(), id)
+				if tc == "closing" {
+					require.NoError(t, err)
+					require.True(t, ok)
+					require.Len(t, list, 1)
+					require.Equal(t, 2, calls)
+					return
+				}
+				if tc == "error" {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.NoError(t, err)
+				}
+				require.False(t, ok)
+				require.Empty(t, list)
+			}
+			require.Equal(t, 1, calls)
+			require.Equal(t, int32(1), keys.atomic.ref.Load())
+		})
+	}
+}

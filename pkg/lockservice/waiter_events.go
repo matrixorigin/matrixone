@@ -50,14 +50,17 @@ const (
 )
 
 type promptCheck struct {
-	grants   *atomic.Uint64
-	observed uint64
-	result   *atomic.Uint32
-	retryAt  time.Duration
-	stage    promptStage
+	grants     *atomic.Uint64
+	observed   uint64
+	result     *atomic.Uint32
+	retryAt    time.Duration
+	stage      promptStage
+	progressed bool
 }
 
 var (
+	// Keep the monotonic grant window in one word per transaction.
+	waitClockStart           = time.Now()
 	defaultLazyCheckDuration atomic.Value
 	waitTooLong              = time.Minute
 )
@@ -81,6 +84,7 @@ type lockContext struct {
 	w                  *waiter
 	createAt           time.Time
 	closed             bool
+	hadSlowWait        bool
 	rangeLastWaitKey   []byte
 	lockWaitDeadline   time.Time
 	lockWaitTimeoutErr error
@@ -98,7 +102,7 @@ func (l *localLockTable) newLockContext(
 	c := reuse.Alloc[lockContext](nil)
 	c.ctx = ctx
 	c.txn = txn
-	c.txnGeneration = txn.generation
+	c.txnGeneration = txn.generation.Load()
 	c.rows = rows
 	c.waitTxn = txn.toWaitTxn(l.bind.ServiceID, true)
 	c.opts = opts
@@ -299,6 +303,58 @@ func (mw *waiterEvents) add(c *lockContext) {
 	}
 }
 
+// A notification alone is not progress. Reuse a recent slow grant only
+// once on the same service, regardless of whether admission succeeds.
+func (c *lockContext) continuedWait(oldOffset int) bool {
+	if c.result.HasConflict {
+		return c.offset > oldOffset
+	}
+	until := c.txn.slowGrantUntil
+	if until == 0 {
+		return false
+	}
+	c.txn.slowGrantUntil = 0
+	return time.Since(waitClockStart) < until
+}
+
+func (mw *waiterEvents) tryEarlyCheck(c *lockContext, continued bool) {
+	if mw.detector == nil || c.w.holderOrigin == "" {
+		return
+	}
+	var reverse *terminalWait
+	if !continued || c.result.Waiters != 0 {
+		reverse = mw.detector.takeTerminal(c.waitTxn, c.result.ConflictTxn, c.w.holderOrigin)
+		if reverse == nil {
+			return
+		}
+	}
+	if c.ctx.Err() != nil || !mw.mu.TryLock() {
+		return
+	}
+	defer mw.mu.Unlock()
+	w := c.w
+	if w.getStatus() != blocking || w.prompt.stage != promptInitial {
+		return
+	}
+	until := w.waitAt.Load().(time.Time).Add(deadlockCheckBatchDelay)
+	if t := c.lockWaitDeadline; !t.IsZero() && t.Before(until) {
+		until = t
+	}
+	if t, ok := c.ctx.Deadline(); ok && t.Before(until) {
+		until = t
+	}
+	var generation uint64
+	if reverse != nil {
+		generation = reverse.generation
+		if reverse.until.Before(until) {
+			until = reverse.until
+		}
+	}
+	if time.Now().Before(until) && w.waitGeneration.Load() != 0 {
+		mw.detector.tryEarlyCheck(w, until, generation)
+	}
+}
+
 func (mw *waiterEvents) addToLazyCheckDeadlockC(w *waiter) {
 	w.ref("addToLazyCheckDeadlockC", mw.logger)
 	mw.mu.Lock()
@@ -355,6 +411,17 @@ func (mw *waiterEvents) checkNewWaitersLocked(now time.Time) bool {
 	return pending
 }
 
+// A grant can replace the original blocker without requeueing this waiter.
+// Keep the regular reverse traversal for such waits. An obsolete hint must
+// neither cancel that traversal nor be used to confirm a cycle.
+func (w *waiter) promptHolder() string {
+	p := &w.prompt
+	if p.progressed || (p.grants != nil && p.grants.Load() != p.observed) {
+		return ""
+	}
+	return w.holderOrigin
+}
+
 // Called under mw.mu. Stop submitting for this batch on backpressure.
 func (mw *waiterEvents) advancePrompt(w *waiter, age time.Duration, busy bool) bool {
 	p := &w.prompt
@@ -366,12 +433,13 @@ func (mw *waiterEvents) advancePrompt(w *waiter, age time.Duration, busy bool) b
 		if p.grants != nil && age < maxProgressDelay {
 			if n := p.grants.Load(); n != p.observed {
 				p.observed = n
+				p.progressed = true
 				return busy
 			}
 		}
 		if !busy {
 			p.result = new(atomic.Uint32)
-			busy = mw.addToDeadlockCheck(w, p.result) == ErrDeadlockCheckBusy
+			busy = mw.addToDeadlockCheck(w, w.promptHolder(), p.result) == ErrDeadlockCheckBusy
 		}
 		if busy {
 			p.stage, p.retryAt = promptRetry, age+promptRetryDelay
@@ -389,7 +457,7 @@ func (mw *waiterEvents) advancePrompt(w *waiter, age time.Duration, busy bool) b
 	case promptRetry:
 		if age >= p.retryAt {
 			if !busy {
-				busy = mw.addToDeadlockCheck(w, nil) == ErrDeadlockCheckBusy
+				busy = mw.addToDeadlockCheck(w, w.promptHolder(), nil) == ErrDeadlockCheckBusy
 			}
 			p.stage = promptDone // Further retries belong to the periodic sweep.
 		}
@@ -608,7 +676,7 @@ func (mw *waiterEvents) check(timeout time.Duration) {
 		}
 
 		if wait >= timeout {
-			mw.addToDeadlockCheck(w, nil)
+			mw.addToDeadlockCheck(w, "", nil)
 		}
 		newBlockedWaiters = append(newBlockedWaiters, w)
 	}
@@ -639,9 +707,9 @@ func (mw *waiterEvents) check(timeout time.Duration) {
 	}
 }
 
-func (mw *waiterEvents) addToDeadlockCheck(w *waiter, result *atomic.Uint32) error {
+func (mw *waiterEvents) addToDeadlockCheck(w *waiter, origin string, result *atomic.Uint32) error {
 	for _, holder := range w.waitFor {
-		if err := mw.detector.enqueue(holder, w.waitTxn(), w, result); err != nil {
+		if err := mw.detector.enqueue(holder, w.waitTxn(), w, origin, result); err != nil {
 			return err
 		}
 	}
