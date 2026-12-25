@@ -63,6 +63,14 @@ func registerDigestTestTable(t *testing.T, mock *MockOptimizer, createSQL string
 }
 
 func TestStatementDigestTextProvenance(t *testing.T) {
+	testDigestProvenance(t, "statement_digest_text", function.STATEMENT_DIGEST_TEXT, "statement_digest")
+}
+
+func TestStatementDigestProvenance(t *testing.T) {
+	testDigestProvenance(t, "statement_digest", function.STATEMENT_DIGEST, "statement_digest_text")
+}
+
+func testDigestProvenance(t *testing.T, name string, id int32, otherName string) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 
 	extractDigestFunc := func(p *planpb.Plan) *planpb.Function {
@@ -76,45 +84,46 @@ func TestStatementDigestTextProvenance(t *testing.T) {
 		return fn
 	}
 
-	litDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT('SELECT FROM')")
+	litDigestPlan, err := buildSingleStmt(mock, t, "SELECT "+name+"('SELECT FROM')")
 	require.NoError(t, err)
 	litFn := extractDigestFunc(litDigestPlan)
-	_, litOv := function.DecodeOverloadID(litFn.GetFunc().GetObj())
+	fid, litOv := function.DecodeOverloadID(litFn.GetFunc().GetObj())
+	require.Equal(t, id, fid)
 	require.False(t, function.IsStatementDigestUndisclosedOverload(litOv))
 
-	varDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(@digest_sql)")
+	varDigestPlan, err := buildSingleStmt(mock, t, "SELECT "+name+"(@digest_sql)")
 	require.NoError(t, err)
 	varFn := extractDigestFunc(varDigestPlan)
 	_, varOv := function.DecodeOverloadID(varFn.GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(varOv))
 
-	exprDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', 'FROM'))")
+	exprDigestPlan, err := buildSingleStmt(mock, t, "SELECT "+name+"(CONCAT('SELECT ', 'FROM'))")
 	require.NoError(t, err)
 	exprFn := extractDigestFunc(exprDigestPlan)
 	_, exprOv := function.DecodeOverloadID(exprFn.GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(exprOv))
 
 	registerDigestTestTable(t, mock, "CREATE TABLE digest_src_t (s VARCHAR(100))")
-	colDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(s) FROM digest_src_t")
+	colDigestPlan, err := buildSingleStmt(mock, t, "SELECT "+name+"(s) FROM digest_src_t")
 	require.NoError(t, err)
 	colFn := extractDigestFunc(colDigestPlan)
 	_, colOv := function.DecodeOverloadID(colFn.GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(colOv))
 
 	// Parenthesized literal retains literal provenance; CAST and PREPARE markers stay undisclosed.
-	parenLitPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(('SELECT FROM'))")
+	parenLitPlan, err := buildSingleStmt(mock, t, "SELECT "+name+"(('SELECT FROM'))")
 	require.NoError(t, err)
 	parenLitFn := extractDigestFunc(parenLitPlan)
 	_, parenLitOv := function.DecodeOverloadID(parenLitFn.GetFunc().GetObj())
 	require.False(t, function.IsStatementDigestUndisclosedOverload(parenLitOv))
 
-	castDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(CAST('SELECT FROM' AS CHAR))")
+	castDigestPlan, err := buildSingleStmt(mock, t, "SELECT "+name+"(CAST('SELECT FROM' AS CHAR))")
 	require.NoError(t, err)
 	castFn := extractDigestFunc(castDigestPlan)
 	_, castOv := function.DecodeOverloadID(castFn.GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(castOv))
 
-	prepDigestPlan, err := buildSingleStmt(mock, t, "PREPARE p_digest FROM 'SELECT STATEMENT_DIGEST_TEXT(?)'")
+	prepDigestPlan, err := buildSingleStmt(mock, t, "PREPARE p_digest FROM 'SELECT "+name+"(?)'")
 	require.NoError(t, err)
 	prepExecPlan := resolveQueryPlan(prepDigestPlan).GetQuery()
 	require.NotNil(t, prepExecPlan)
@@ -125,7 +134,7 @@ func TestStatementDigestTextProvenance(t *testing.T) {
 
 	// Synthetic BindFuncExprImplByPlanExpr without AST literal provenance must select undisclosed.
 	litArg := makePlan2StringConstExprWithType("SELECT FROM")
-	synthBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "statement_digest_text", []*planpb.Expr{litArg})
+	synthBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), name, []*planpb.Expr{litArg})
 	require.NoError(t, err)
 	_, synthOv := function.DecodeOverloadID(synthBound.GetF().GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(synthOv))
@@ -133,7 +142,7 @@ func TestStatementDigestTextProvenance(t *testing.T) {
 	// rebindFuncExprImplByPlanExpr preserves undisclosed, keeps public only for literal args,
 	// and conservatively selects undisclosed when originalBoundExpr is nil without AST marker.
 	rebindFromUndisclosed, err := rebindFuncExprImplByPlanExpr(
-		mock.ctxt.GetContext(), synthBound.GetF(), "statement_digest_text", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, synthBound, false)
+		mock.ctxt.GetContext(), synthBound.GetF(), name, []*planpb.Expr{DeepCopyExpr(litArg)}, nil, synthBound, false)
 	require.NoError(t, err)
 	_, rebindUndisclosedOv := function.DecodeOverloadID(rebindFromUndisclosed.GetF().GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(rebindUndisclosedOv))
@@ -143,7 +152,7 @@ func TestStatementDigestTextProvenance(t *testing.T) {
 		Expr: &planpb.Expr_F{F: litFn},
 	}
 	rebindFromPublicLit, err := rebindFuncExprImplByPlanExpr(
-		mock.ctxt.GetContext(), litFn, "statement_digest_text", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, publicBoundExpr, false)
+		mock.ctxt.GetContext(), litFn, name, []*planpb.Expr{DeepCopyExpr(litArg)}, nil, publicBoundExpr, false)
 	require.NoError(t, err)
 	_, rebindPublicLitOv := function.DecodeOverloadID(rebindFromPublicLit.GetF().GetFunc().GetObj())
 	require.False(t, function.IsStatementDigestUndisclosedOverload(rebindPublicLitOv))
@@ -155,20 +164,20 @@ func TestStatementDigestTextProvenance(t *testing.T) {
 		},
 	}
 	rebindFromPublicCol, err := rebindFuncExprImplByPlanExpr(
-		mock.ctxt.GetContext(), litFn, "statement_digest_text", []*planpb.Expr{colArg}, nil, publicBoundExpr, false)
+		mock.ctxt.GetContext(), litFn, name, []*planpb.Expr{colArg}, nil, publicBoundExpr, false)
 	require.NoError(t, err)
 	_, rebindPublicColOv := function.DecodeOverloadID(rebindFromPublicCol.GetF().GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(rebindPublicColOv))
 
 	rebindNilOrig, err := rebindFuncExprImplByPlanExpr(
-		mock.ctxt.GetContext(), litFn, "statement_digest_text", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
+		mock.ctxt.GetContext(), litFn, name, []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
 	require.NoError(t, err)
 	_, rebindNilOrigOv := function.DecodeOverloadID(rebindNilOrig.GetF().GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNilOrigOv))
 
 	rebindNilOrigWithMarker, err := rebindFuncExprImplByPlanExpr(
 		function.WithStatementDigestLiteralArg(mock.ctxt.GetContext(), true),
-		litFn, "statement_digest_text", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
+		litFn, name, []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
 	require.NoError(t, err)
 	_, rebindMarkerOv := function.DecodeOverloadID(rebindNilOrigWithMarker.GetF().GetFunc().GetObj())
 	require.False(t, function.IsStatementDigestUndisclosedOverload(rebindMarkerOv))
@@ -177,8 +186,17 @@ func TestStatementDigestTextProvenance(t *testing.T) {
 	nonDigestBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "concat", []*planpb.Expr{DeepCopyExpr(litArg)})
 	require.NoError(t, err)
 	rebindFromNonDigest, err := rebindFuncExprImplByPlanExpr(
-		mock.ctxt.GetContext(), nonDigestBound.GetF(), "statement_digest_text", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nonDigestBound, false)
+		mock.ctxt.GetContext(), nonDigestBound.GetF(), name, []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nonDigestBound, false)
 	require.NoError(t, err)
 	_, rebindNonDigestOv := function.DecodeOverloadID(rebindFromNonDigest.GetF().GetFunc().GetObj())
 	require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNonDigestOv))
+
+	// The other digest function has identical overload ordinals. Its public
+	// binding cannot confer literal provenance on a newly synthesized call.
+	other, err := rebindFuncExprImplByPlanExpr(
+		mock.ctxt.GetContext(), litFn, otherName, []*planpb.Expr{DeepCopyExpr(litArg)}, nil, publicBoundExpr, false)
+	require.NoError(t, err)
+	otherID, otherOv := function.DecodeOverloadID(other.GetF().GetFunc().GetObj())
+	require.NotEqual(t, id, otherID)
+	require.True(t, function.IsStatementDigestUndisclosedOverload(otherOv))
 }
