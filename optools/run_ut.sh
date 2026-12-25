@@ -3721,7 +3721,14 @@ function split_pooled_jobs_by_race_need(){
             fi
             norace=${race_binaries[index]}
         fi
-        race_dir_position "${race_dirs[index]}" || return 1
+        if [[ "${1:-}" == planned ]]; then
+            # The rotation inventory uses the workspace spelling. go list may
+            # return a symlink alias of the same directory.
+            race_dir_position "${BUILD_WKSP}/${race_packages[index]#github.com/matrixorigin/matrixone/}" || return 1
+            [[ "${race_dirs[index]}" -ef "${dirs[position]}" ]] || return 1
+        else
+            race_dir_position "${race_dirs[index]}" || return 1
+        fi
         if [[ -n "${dir_roots[position]}" ]]; then
             if [[ -z "${dir_split[position]:-}" ]]; then
                 dir_split[position]=1
@@ -4032,11 +4039,13 @@ function run_race_test_batches_impl(){
         local GOGC=${UT_EMBEDDED_POOL_GOGC}
         export GOGC
     fi
-    local profile_summary=""
-    if [[ "${partition_layout}" == cost-lpt ]]; then
-        profile_summary=", profiled=${profiled_count}/${test_count}"
+    if [[ "${primary_job}" == batches ]]; then
+        local profile_summary=""
+        if [[ "${partition_layout}" == cost-lpt ]]; then
+            profile_summary=", profiled=${profiled_count}/${test_count}"
+        fi
+        logger "INF" "Run ${batches} ${package} batches with bounded parallelism ${parallel} and ${partition_layout} partition (roots=${test_count}, partition_counts=${shard_counts[*]} before priority ordering${profile_summary})" >&2
     fi
-    logger "INF" "Run ${batches} ${package} batches with bounded parallelism ${parallel} and ${partition_layout} partition (roots=${test_count}, partition_counts=${shard_counts[*]} before priority ordering${profile_summary})" >&2
     if batched_race_cancel_requested; then return 125; fi
     status=0
     MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${parallel}" \
@@ -4208,7 +4217,7 @@ function run_embedded_tests(){
                 ! IFS=$'\t' read -r package_dir package_import \
                 < "${report_base}.package.${package_index}.meta" ||
                 [[ -z "${package_dir}" || "${package_import}" != "${package}" ]] ||
-                [[ "${pool_rotation}" == planned && "${package_dir}" != "${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}" ]]; then
+                [[ "${pool_rotation}" == planned && ! "${package_dir}" -ef "${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}" ]]; then
                 logger "WRN" "embedded prebuild metadata validation failed for ${package}; use go test"
                 prebuild_status=1
                 break

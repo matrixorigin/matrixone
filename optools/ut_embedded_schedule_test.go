@@ -214,7 +214,7 @@ case "$1" in
    [[ " $* " == *' -p 1 '* && -z "${MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:-}" ]] || exit 110
    root=github.com/matrixorigin/matrixone/pkg/tests
    [[ "$*" == *" -timeout 17m $root/unknown $root/other" ]] || exit 111
-   [[ $(wc -l < "$CASE_DIR/events") == 6 ]] || exit 112
+   [[ $(wc -l < "$CASE_DIR/events") -eq 6 ]] || exit 112
    mkdir "$CASE_DIR/exclusive" || exit 113
    [[ "$MODE" != unknown-failure ]] || exit 7
   else

@@ -38,6 +38,8 @@ case "$1" in
   package=${!#}; leaf=${package##*/}
   dir="$CASE_DIR/${package#github.com/matrixorigin/matrixone/}"
   if [[ "$MODE" == subset-bad-metadata && "$leaf" == dml && "$*" != *TestGoFiles* ]]; then exit 7; fi
+  if [[ "$MODE" == subset ]]; then dir="$CASE_DIR/alias/${package#github.com/matrixorigin/matrixone/pkg/}"; fi
+  if [[ "$MODE" == subset-wrong-dir && "$leaf" == dml ]]; then dir="$CASE_DIR/wrong"; fi
   mkdir -p "$dir"
   printf 'package fixture\n' > "$dir/fixture_test.go"
   printf '%s\t%s\nfixture_test.go\n' "$dir" "$package"
@@ -108,6 +110,12 @@ trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
 UT_RACE_SCOPE=rotate
+# Exercise different workspace spellings even on hosts without a symlinked TMPDIR.
+if [[ "$MODE" == subset ]]; then
+ mkdir -p "$CASE_DIR/pkg" && ln -s "$CASE_DIR/pkg" "$CASE_DIR/alias" || exit 90
+elif [[ "$MODE" == subset-wrong-dir ]]; then
+ mkdir -p "$CASE_DIR/pkg/tests/dml" || exit 90
+fi
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
@@ -161,6 +169,9 @@ run_embedded_tests "$scope" || status=$?
 if [[ "$MODE" == subset-* ]]; then
  # The ordinary owner falls back to go test and the batched owner still
  # executes every root exactly once after the pooled preparation failed.
+ if [[ "$MODE" == subset-wrong-dir ]]; then
+  grep -Fq "metadata validation failed for $root/dml" "$CASE_DIR/messages" || exit 111
+ fi
  grep -q '^arrowload ' "$CASE_DIR/compiles" || exit 110
  [[ $(sort "$CASE_DIR/executed") == $'arrowload whole\ndml TestA 1\ndml TestB 1\ndml TestC 1\ndml TestD 1' ]] || {
   cat "$CASE_DIR/executed" "$CASE_DIR/messages" >&2; exit 109
@@ -174,7 +185,8 @@ fi
 if [[ -n "${full_cluster_scope:-}" ]]; then
  # Same six directories determine the rotation. Only affected binaries
  # are linked, and no upgrade or multicn job is added to enable the pool.
- [[ $(<"$CASE_DIR/classified") == "${full_cluster_scope//"$root"/"$CASE_DIR/pkg/tests"}" ]] || exit 103
+ printf '%s\n' "$BUILD_WKSP"/pkg/tests/{upgrade,arrowload,sqlintegration/multicn,dml,sqlintegration,issues} > "$CASE_DIR/expected"
+ diff "$CASE_DIR/expected" "$CASE_DIR/classified" || exit 103
  want=$'arrowload TestA 0\narrowload TestB 0\narrowload TestC 0\narrowload TestD 0'
  builds=1
  if [[ "$MODE" == bad-plan ]]; then
@@ -189,8 +201,8 @@ if [[ -n "${full_cluster_scope:-}" ]]; then
   builds=2
   want=$'issues TestA 1\nissues TestB 0\nissues TestC 0\nissues TestD 0\nissues TestE 0\nissues TestF 0\nissues TestG 0\nissues TestH 1'
  fi
- [[ $(grep -c ' 2$' "$CASE_DIR/compiles") == "$builds" ]] || exit 105
- [[ $(wc -l < "$CASE_DIR/compiles") == "$builds" && $(sort "$CASE_DIR/executed") == "$want" ]] || {
+ [[ $(grep -c ' 2$' "$CASE_DIR/compiles") -eq "$builds" ]] || exit 105
+ [[ $(wc -l < "$CASE_DIR/compiles") -eq "$builds" && $(sort "$CASE_DIR/executed") == "$want" ]] || {
   cat "$CASE_DIR/compiles" "$CASE_DIR/executed" "$CASE_DIR/messages" >&2; exit 104
  }
  exit 0
@@ -202,9 +214,9 @@ done > "$CASE_DIR/expected"
 diff <(sort "$CASE_DIR/expected") <(sort "$CASE_DIR/compiles") || exit 96
 # The classifier saw each package with a binary without -race, once.
 classified=6; [[ "$MODE" != norace-build-failure ]] || classified=5
-[[ $(sort -u "$CASE_DIR/classified" | wc -l) == "$classified" && $(wc -l < "$CASE_DIR/classified") == "$classified" ]] || exit 98
+[[ $(sort -u "$CASE_DIR/classified" | wc -l) -eq "$classified" && $(wc -l < "$CASE_DIR/classified") -eq "$classified" ]] || exit 98
 # Each root ran exactly once.
-[[ $(wc -l < "$CASE_DIR/executed") == 28 ]] || { sort "$CASE_DIR/executed" >&2; exit 99; }
+[[ $(wc -l < "$CASE_DIR/executed") -eq 28 ]] || { sort "$CASE_DIR/executed" >&2; exit 99; }
 [[ -z "$(cut -d' ' -f1,2 "$CASE_DIR/executed" | sort | uniq -d)" ]] || exit 100
 if [[ "$MODE" == norace-build-failure ]]; then
  # dml has no binary without -race: all of its roots keep the race binary.
@@ -217,7 +229,7 @@ fi
 `
 	for _, mode := range []string{
 		"split", "norace-build-failure", "ordinary", "batched", "rotated", "bad-plan", "serial",
-		"subset", "subset-build-failure", "subset-no-binary", "subset-bad-metadata",
+		"subset", "subset-build-failure", "subset-no-binary", "subset-bad-metadata", "subset-wrong-dir",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
