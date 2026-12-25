@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -886,13 +887,51 @@ func TestHashJoinSingleProbeFilter(t *testing.T) {
 	}
 }
 
-func TestHashJoinSingleDistinctChecksGroupBeforeOutput(t *testing.T) {
+func TestHashJoinSingleGuardedPairs(t *testing.T) {
+	typ := types.T_int32.ToType()
+	tc := newTestCase(t, []bool{false}, []types.Type{typ},
+		[]colexec.ResultPos{colexec.NewResultPos(1, 0)},
+		[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+	defer tc.proc.Free()
+	defer tc.barg.Free(tc.proc, false, nil)
+	defer tc.arg.Free(tc.proc, false, nil)
+	tc.arg.JoinType = plan.Node_SINGLE
+	tc.arg.RightTypes = []types.Type{typ, types.T_bool.ToType()}
+	keyMatch := tc.arg.NonEqCond
+	accept := newExpr(1, types.T_bool.ToType())
+	accept.GetCol().RelPos = 1
+	guard, err := plan2.BindFuncExprImplByPlanExpr(tc.proc.Ctx, "case", []*plan.Expr{keyMatch, accept, keyMatch})
+	require.NoError(t, err)
+	tc.arg.NonEqCond = guard
+	// Stop the batch before key 2, check both candidates, then resume on
+	// the NULL predicate. The final miss needs a NULL extension as well.
+	built := makeInt32Batch(tc.proc, []int32{1, 2, 2, 3, 4})
+	built.Vecs = append(built.Vecs, testutil.MakeBoolVector([]bool{true, false, true, true, true}, []uint64{0, 3}, tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, built)
+	resetChildrenWithBatch(tc.arg, makeInt32Batch(tc.proc, []int32{1, 2, 3, 4, 5}))
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	require.True(t, tc.arg.ctr.batchPairs)
+	require.NoError(t, tc.barg.Prepare(tc.proc))
+	_, err = vm.Exec(tc.barg, tc.proc)
+	require.NoError(t, err)
+	got, err := vm.Exec(tc.arg, tc.proc)
+	require.NoError(t, err)
+	require.Equal(t, 5, got.Batch.RowCount())
+	for i, null := range []bool{true, false, true, false, true} {
+		require.Equal(t, null, got.Batch.Vecs[0].IsNull(uint64(i)))
+	}
+}
+
+func TestHashJoinSingleChecksGroupBeforeOutput(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		last int32
+		name        string
+		distinctKey int32
+		last        int32
+		wantErr     bool
 	}{
-		{"same value", 7},
-		{"second distinct value", 8},
+		{"same value", 2, 7, false},
+		{"second distinct value", 2, 8, true},
+		{"two matches after filtering", 0, 7, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			typ := types.T_int32.ToType()
@@ -901,8 +940,10 @@ func TestHashJoinSingleDistinctChecksGroupBeforeOutput(t *testing.T) {
 				[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
 			join.arg.JoinType = plan.Node_SINGLE
 			join.arg.RightTypes = []types.Type{typ, typ}
-			join.arg.SingleDistinctKey = 2
-			join.arg.NonEqCond = nil
+			join.arg.SingleDistinctKey = tc.distinctKey
+			if tc.distinctKey != 0 {
+				join.arg.NonEqCond = nil
+			}
 			join.barg.NeedBatches = join.arg.NeedBuildBatches()
 			built := makeInt32Batch(join.proc, []int32{1, 1, 1})
 			built.Vecs = append(built.Vecs, testutil.MakeInt32Vector([]int32{7, 7, tc.last}, nil, join.proc.Mp()))
@@ -913,12 +954,14 @@ func TestHashJoinSingleDistinctChecksGroupBeforeOutput(t *testing.T) {
 			defer join.arg.Free(join.proc, false, nil)
 
 			require.NoError(t, join.arg.Prepare(join.proc))
+			// Allocate first: resetResultBat initializes the output limit.
+			require.NoError(t, join.arg.resetResultBat())
 			join.arg.ctr.outputRowLimit = 1
 			require.NoError(t, join.barg.Prepare(join.proc))
 			_, err := vm.Exec(join.barg, join.proc)
 			require.NoError(t, err)
 			got, err := vm.Exec(join.arg, join.proc)
-			if tc.last == 8 {
+			if tc.wantErr {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrSubqueryNo1Row))
 				require.Nil(t, got.Batch)
 			} else {
