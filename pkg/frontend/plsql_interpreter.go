@@ -179,6 +179,7 @@ func (interpreter *Interpreter) GetExprString(input tree.Expr) string {
 
 func (interpreter *Interpreter) GetStatementString(input tree.Statement) string {
 	interpreter.fmtctx.Reset()
+	tree.WithPreserveIndexType().Apply(interpreter.fmtctx)
 	input.Format(interpreter.fmtctx)
 	return interpreter.fmtctx.String()
 }

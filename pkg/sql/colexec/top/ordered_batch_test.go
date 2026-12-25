@@ -28,7 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/stretchr/testify/require"
 )
@@ -452,15 +452,14 @@ func TestTopBatchPruningComputedAndRemappedKeys(t *testing.T) {
 			tc := newTestCase(t, mp, []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), payloadType}, 3, nil)
 			defer tc.proc.Free()
 			defer tc.arg.Free(tc.proc, false, nil)
-			computed, err := plan2.BindFuncExprImplByPlanExpr(tc.proc.Ctx, "+", []*plan.Expr{newTypedInt64Expression(1), plan2.MakePlan2Int64ConstExprWithType(1)})
-			require.NoError(t, err)
+			computed := testexpr.Func(t, tc.proc.Ctx, "+", newTypedInt64Expression(1), testexpr.Int64(1))
 			tc.arg.Fs = []*plan.OrderBySpec{
 				{Expr: computed, Flag: plan.OrderBySpec_DESC},
 				{Expr: newTypedInt64Expression(0)},
 				{Expr: newTypedInt64Expression(0)},
 			}
 			if name == "constant key" || name == "constant key resident to spill" {
-				tc.arg.Fs = append([]*plan.OrderBySpec{{Expr: plan2.MakePlan2Int64ConstExprWithType(7)}}, tc.arg.Fs...)
+				tc.arg.Fs = append([]*plan.OrderBySpec{{Expr: testexpr.Int64(7)}}, tc.arg.Fs...)
 			}
 			if migrate {
 				tc.arg.ctr.residentByteLimit = 512
