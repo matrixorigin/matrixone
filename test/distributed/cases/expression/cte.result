@@ -235,7 +235,7 @@ select b from qn group by a;
 SQL syntax error: column "qn.b" must appear in the GROUP BY clause or be used in an aggregate function
 with qn as (select a, b from t1 where a=b)
 select b from qn group by a;
-SQL syntax error: column "qn.b" must appear in the GROUP BY clause or be used in an aggregate function
+➤ b[4,32,0]
 with qn as (select a, sum(b) as s from t1 group by a)
 select s from qn group by a;
 SQL syntax error: column "qn.s" must appear in the GROUP BY clause or be used in an aggregate function

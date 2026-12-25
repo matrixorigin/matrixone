@@ -18,17 +18,26 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
 // MemoryAdmissionNoWait prevents a transaction from waiting for workspace or
-// locks retained by its own earlier statements. A nil operator preserves the
-// isolated embedding/test contract.
+// locks retained by its own earlier statements. An explicit transaction that
+// retains neither is in the same position as an autocommit statement and may
+// wait. A nil operator preserves the isolated embedding/test contract.
 func (proc *Process) MemoryAdmissionNoWait() bool {
 	if proc == nil || proc.Base == nil || proc.GetTxnOperator() == nil {
 		return false
 	}
-	options := proc.GetTxnOperator().TxnOptions()
-	return options.ByBegin || !options.Autocommit
+	op := proc.GetTxnOperator()
+	options := op.TxnOptions()
+	if !options.ByBegin && options.Autocommit {
+		return false
+	}
+	if reporter, ok := op.(client.RetainedResourceReporter); ok {
+		return reporter.RetainsResources()
+	}
+	return true
 }
 
 // ImportMemory is shared by the local pipelines of one execution. Admission

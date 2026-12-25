@@ -90,6 +90,14 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// createQuery from the materialized new-row image. HNSW/CAGRA/IVF-PQ are cron-
 	// maintained and ride the modern path with no inline sub-plan.
 	tableDef := dmlCtx.tableDefs[0]
+	if stmt.RowAlias != nil {
+		alias, aliasErr := resolveInsertAlias(builder.GetContext(), stmt, tableDef)
+		if aliasErr != nil {
+			return 0, aliasErr
+		}
+		bindCtx.insertAlias = alias
+		defer func() { bindCtx.insertAlias = nil }()
+	}
 	dmlCtx.repartitionUnchanged = builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	declaredIndexes := slices.Clone(tableDef.Indexes)
 	if stmt.HasReturning() {
@@ -147,30 +155,16 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 		},
 	}
 
-	length := prefixLengths[colName]
-	if length == unicodeCIWeightPart {
+	transform := prefixLengths[colName]
+	if transform == unicodeCIWeightPart {
 		return unicodeWeight(builder.GetContext(), expr)
 	}
+	length, binaryBytesV1 := decodeIndexPrefixTransform(transform)
 	if length <= 0 {
 		return expr, nil
 	}
 
-	prefixExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "substring", []*plan.Expr{
-		expr,
-		makePlan2Int64ConstExprWithType(1),
-		makePlan2Int64ConstExprWithType(int64(length)),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if prefixType, ok := indexTableKeyTypeForPrefix(colType); ok {
-		prefixExpr, err = appendCastBeforeExpr(builder.GetContext(), prefixExpr, prefixType)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return prefixExpr, nil
+	return bindIndexPrefixExpr(builder.GetContext(), expr, length, binaryBytesV1)
 }
 
 func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
@@ -179,30 +173,16 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
-	length := prefixLengths[colName]
-	if length == unicodeCIWeightPart {
+	transform := prefixLengths[colName]
+	if transform == unicodeCIWeightPart {
 		return unicodeWeight(builder.GetContext(), expr)
 	}
+	length, binaryBytesV1 := decodeIndexPrefixTransform(transform)
 	if length <= 0 {
 		return expr, nil
 	}
 
-	prefixExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "substring", []*plan.Expr{
-		expr,
-		makePlan2Int64ConstExprWithType(1),
-		makePlan2Int64ConstExprWithType(int64(length)),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if prefixType, ok := indexTableKeyTypeForPrefix(inputExpr.Typ); ok {
-		prefixExpr, err = appendCastBeforeExpr(builder.GetContext(), prefixExpr, prefixType)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return prefixExpr, nil
+	return bindIndexPrefixExpr(builder.GetContext(), expr, length, binaryBytesV1)
 }
 
 func (builder *QueryBuilder) makeInsertIndexPartExpr(
@@ -1482,7 +1462,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 					if err != nil {
 						return 0, nil, err
 					}
-					prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(matchedIndex.IndexAlgoParams)
+					prefixLengths, err := indexPartTransforms(matchedIndex)
 					if err != nil {
 						return 0, nil, err
 					}
@@ -1758,6 +1738,11 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 	for _, assignment := range assignments {
 		if assignment == nil || len(assignment.Names) != 1 {
 			return nil, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "invalid ON DUPLICATE KEY UPDATE assignment")
+		}
+		if bindCtx != nil && bindCtx.insertAlias != nil {
+			if err := binder.checkTargetQualifier(assignment.Names[0]); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		colName := assignment.Names[0].ColName()
 		index, ok := tableDef.Name2ColIndex[colName]
@@ -2841,24 +2826,38 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			// append projections for secondary index tables
 			idxTableName := idxDef.IndexTableName
 
-			serialIdxPkExpr := func(idxDef *plan.IndexDef) (*plan.Expr, error) {
+			serialIdxPkExpr := func(idxDef *plan.IndexDef, idxTableDef *plan.TableDef) (*plan.Expr, error) {
 				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return nil, err
 				}
+				var keyExpr *plan.Expr
 				if !indexTableStoresSerializedKey(idxDef) {
-					return builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryPartName(idxDef), prefixLengths)
+					keyExpr, err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryPartName(idxDef), prefixLengths)
+				} else {
+					args := make([]*plan.Expr, len(idxDef.Parts))
+					for k, part := range idxDef.Parts {
+						args[k], err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, part, prefixLengths)
+						if err != nil {
+							return nil, err
+						}
+					}
+					keyExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
 				}
-
-				args := make([]*plan.Expr, len(idxDef.Parts))
-				for k, part := range idxDef.Parts {
-					var err error
-					args[k], err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, part, prefixLengths)
+				if err != nil {
+					return nil, err
+				}
+				if idxTableDef != nil {
+					keyPos, posErr := builder.indexTableColumnPosition(idxTableDef, catalog.IndexTableIndexColName)
+					if posErr != nil {
+						return nil, posErr
+					}
+					keyExpr, err = bindIndexKeyStorageExpr(builder, keyExpr, idxTableDef.Cols[keyPos].Typ)
 					if err != nil {
 						return nil, err
 					}
 				}
-				return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
+				return keyExpr, nil
 			}
 
 			projForAppendAllInputRows := func() error {
@@ -2866,7 +2865,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				// append __mo_index_pri_col projection for primary key
 				colName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = pkPos
 				// append __mo_index_idx_col projection for index columns, normal serial_full expression
-				idxExpr, err := serialIdxPkExpr(idxDef)
+				idxExpr, err := serialIdxPkExpr(idxDef, idxTableDefs[i])
 				if err != nil {
 					return err
 				}
@@ -2906,7 +2905,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				colName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = int32(len(newProjList))
 				newProjList = append(newProjList, idxPrimaryColExpr)
 
-				idxExpr, err := serialIdxPkExpr(idxDef)
+				idxExpr, err := serialIdxPkExpr(idxDef, idxTableDefs[i])
 				if err != nil {
 					return 0, err
 				}

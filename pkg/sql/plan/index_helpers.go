@@ -31,7 +31,7 @@ const (
 func classifyIndexPKPart(parts []string, pkName string, prefixLengths map[string]int) indexPKPartKind {
 	for _, part := range parts {
 		if catalog.ResolveAlias(part) == pkName {
-			if prefixLengths[pkName] > 0 {
+			if length, _ := decodeIndexPrefixTransform(prefixLengths[pkName]); length > 0 {
 				return indexPKPartPrefix
 			}
 			return indexPKPartFull

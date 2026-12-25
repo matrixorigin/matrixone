@@ -1042,10 +1042,11 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 // user-variable assignments left to right; direct text SET leaves user nil so
 // user-variable reads observe pre-statement values and types.
 type setVariableOverlay struct {
-	user     map[string]*UserDefinedVar
-	session  map[string]any
-	global   map[string]any
-	timeZone *time.Location
+	user                 map[string]*UserDefinedVar
+	session              map[string]any
+	global               map[string]any
+	timeZone             *time.Location
+	unoverriddenUnixTime int64
 }
 
 func (staged *setVariableOverlay) stageUser(ses *Session, name string, value any, sql string, valueType types.Type) error {
@@ -1072,7 +1073,7 @@ func doSetVar(
 	assignments := sv.Assignments
 	if execCtx.migrationRuntimeVars != nil {
 		var err error
-		assignments, err = migrationSetAssignments(sv)
+		assignments, err = migrationSetAssignmentsForReplay(sv, execCtx.migrationSkipTimestamp)
 		if err != nil {
 			return err
 		}
@@ -1100,6 +1101,9 @@ func doSetVar(
 		skipGlobal         bool
 		useDefault         bool
 	}
+	stmtUnixTime, restoreStmtClock := latchUnoverriddenStatementUnixTime(ses, execCtx)
+	defer restoreStmtClock()
+
 	// Evaluate left to right while keeping all assignment targets staged.
 	// Direct text SET reads pre-statement user-variable values and types
 	// (#34587), while prepared SET keeps left-to-right user-variable
@@ -1108,8 +1112,9 @@ func doSetVar(
 	var staged *setVariableOverlay
 	if len(assignments) > 1 {
 		staged = &setVariableOverlay{
-			session: make(map[string]any),
-			global:  make(map[string]any),
+			session:              make(map[string]any),
+			global:               make(map[string]any),
+			unoverriddenUnixTime: stmtUnixTime,
 		}
 		if preparedExpression {
 			staged.user = make(map[string]*UserDefinedVar)
@@ -1232,6 +1237,11 @@ func doSetVar(
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
 			staged.session[name] = pending.session.value
+			if name == "timestamp" {
+				if _, overridden := sessionTimestampOverrideValue(pending.session.value); !overridden && staged.unoverriddenUnixTime == 0 {
+					staged.unoverriddenUnixTime = time.Now().UnixNano()
+				}
+			}
 			if pending.session.timeZone != nil {
 				staged.timeZone = pending.session.timeZone
 			}
@@ -1323,7 +1333,7 @@ func doSetVar(
 			}
 			continue
 		}
-		if pending.useDefault {
+		if pending.useDefault && (!assign.System || assign.Global || canonicalSystemVariableName(assign.Name) != "timestamp") {
 			ses.hasSessionDefault.Store(true)
 		}
 		if assign.IsTransactionReadOnly() && !assign.Global {
@@ -1409,6 +1419,8 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	if !prepared && stmt.HasParameterMarkers {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
+	_, restoreStmtClock := latchUnoverriddenStatementUnixTime(ses, execCtx)
+	defer restoreStmtClock()
 	if stmt.HasForUpdate && len(stmt.Exprs) > 1 && readOnlyTxn(ses) {
 		for _, item := range stmt.Exprs {
 			if _, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, scalarCheckReadOnly, nil); err != nil {
@@ -2701,6 +2713,8 @@ func createPrepareStmtInSession(
 		recheckPublishedView:  manifestChanged,
 		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
 		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		OnlyFullGroupBy:       mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
+		onlyFullGroupBySet:    true,
 		timeZone:              executionSes.GetTimeZone(),
 		remapDb:               maps.Clone(execCtx.remapDb),
 		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
@@ -6004,8 +6018,10 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			}
 		}
 
-		// update UnixTime for new query, which is used for now() / CURRENT_TIMESTAMP
-		proc.Base.UnixTime = time.Now().UnixNano()
+		// Update UnixTime for the new query, which is used for NOW() /
+		// CURRENT_TIMESTAMP. MySQL's session timestamp override freezes these
+		// expressions for deterministic replay; zero restores the wall clock.
+		proc.Base.UnixTime = statementUnixTimeNano(ses, execCtx)
 		if ses.proc != nil {
 			ses.proc.Base.UnixTime = proc.Base.UnixTime
 		}
@@ -6107,6 +6123,112 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}
 
 	return nil
+}
+
+func sessionTimestampOverrideValue(raw interface{}) (float64, bool) {
+	var seconds float64
+	switch value := raw.(type) {
+	case float64:
+		seconds = value
+	case float32:
+		seconds = float64(value)
+	case int64:
+		seconds = float64(value)
+	case uint64:
+		seconds = float64(value)
+	default:
+		return 0, false
+	}
+	if seconds > 0 {
+		return seconds, true
+	}
+	return 0, false
+}
+
+func unixNanoToTimestampSysVar(unixNano int64) float64 {
+	return float64(unixNano/int64(time.Microsecond)) / 1e6
+}
+
+// sessionTimestampToUnixNano converts a validated timestamp system variable.
+// Round only the fractional seconds: multiplying the full epoch by 1e9 can
+// round just below a microsecond boundary before temporal functions truncate it.
+func sessionTimestampToUnixNano(seconds float64) int64 {
+	whole, fraction := math.Modf(seconds)
+	fractionMicros := min(int64(math.RoundToEven(fraction*1e6)), 999999)
+	// Like MySQL, cap the rounded fraction rather than carrying into a new second.
+	unixMicros := int64(whole)*1e6 + fractionMicros
+	// The accepted DOUBLE upper endpoint can round above MaxInt64 nanoseconds.
+	// Keep the last complete microsecond representable by the statement clock.
+	unixMicros = min(unixMicros, math.MaxInt64/int64(time.Microsecond))
+	return unixMicros * int64(time.Microsecond)
+}
+
+func rawSessionTimestampOverride(ses FeSession) (float64, bool) {
+	switch s := ses.(type) {
+	case *Session:
+		return s.rawSessionTimestampOverride()
+	case *backSession:
+		for cur := s; cur != nil; cur = cur.parentBackSession {
+			if cur.upstream != nil {
+				return cur.upstream.rawSessionTimestampOverride()
+			}
+		}
+	}
+	return 0, false
+}
+
+func currentStatementTimestampSysVar(execCtx *ExecCtx, ses FeSession) float64 {
+	if execCtx != nil && execCtx.proc != nil && execCtx.proc.Base != nil && execCtx.proc.Base.UnixTime > 0 {
+		return unixNanoToTimestampSysVar(execCtx.proc.Base.UnixTime)
+	}
+	if s, ok := ses.(*Session); ok {
+		return s.currentTimestampSysVar()
+	}
+	return unixNanoToTimestampSysVar(time.Now().UnixNano())
+}
+
+func latchUnoverriddenStatementUnixTime(ses FeSession, execCtx *ExecCtx) (int64, func()) {
+	if execCtx == nil {
+		return 0, func() {}
+	}
+	if _, overridden := rawSessionTimestampOverride(ses); overridden {
+		return 0, func() {}
+	}
+	if execCtx.statementUnixTime > 0 {
+		return execCtx.statementUnixTime, func() {}
+	}
+	prev := execCtx.statementUnixTime
+	var unixTime int64
+	if execCtx.proc != nil && execCtx.proc.Base != nil && execCtx.proc.Base.UnixTime > 0 {
+		unixTime = execCtx.proc.Base.UnixTime
+	} else {
+		unixTime = time.Now().UnixNano()
+	}
+	execCtx.statementUnixTime = unixTime
+	return unixTime, func() {
+		execCtx.statementUnixTime = prev
+	}
+}
+
+func statementUnixTimeNano(ses FeSession, execCtx *ExecCtx) int64 {
+	if execCtx != nil && execCtx.setVariables != nil {
+		if staged, ok := execCtx.setVariables.session["timestamp"]; ok {
+			if seconds, overridden := sessionTimestampOverrideValue(staged); overridden {
+				return sessionTimestampToUnixNano(seconds)
+			}
+			if execCtx.setVariables.unoverriddenUnixTime > 0 {
+				return execCtx.setVariables.unoverriddenUnixTime
+			}
+			return time.Now().UnixNano()
+		}
+	}
+	if seconds, overridden := rawSessionTimestampOverride(ses); overridden {
+		return sessionTimestampToUnixNano(seconds)
+	}
+	if execCtx != nil && execCtx.statementUnixTime > 0 {
+		return execCtx.statementUnixTime
+	}
+	return time.Now().UnixNano()
 }
 
 // sqlForRecordByStatement keeps the sanitized per-statement text aligned with

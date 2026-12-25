@@ -368,17 +368,18 @@ type QueryBuilder struct {
 	zeroScalarScanIDs             []int32
 
 	// SQL_CALC_FOUND_ROWS 不允许新增会提前截断原关系的候选改写。
-	sqlCalcFoundRows      bool
-	isPrepareStatement    bool
-	mysqlCompatible       bool
-	noUnsignedSubtraction bool
-	isForUpdate           bool // if it's a query plan for update
-	inLockingSelect       bool // includes enclosing SELECTs while binding nested queries
-	isRestore             bool
-	isRestoreByTs         bool
-	isSkipResolveTableDef bool
-	skipStats             bool
-	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	sqlCalcFoundRows       bool
+	isPrepareStatement     bool
+	mysqlCompatible        bool
+	mysqlFullGroupByCompat bool
+	noUnsignedSubtraction  bool
+	isForUpdate            bool // if it's a query plan for update
+	inLockingSelect        bool // includes enclosing SELECTs while binding nested queries
+	isRestore              bool
+	isRestoreByTs          bool
+	isSkipResolveTableDef  bool
+	skipStats              bool
+	isInsertIgnore         bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
 
 	// Only a SELECT can request expression warnings independently of the
 	// write policy. Legacy DML also starts with a Query_SELECT plan.
@@ -540,6 +541,7 @@ type aliasItem struct {
 }
 
 type BindContext struct {
+	insertAlias *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
 	queryPublication bool
@@ -696,6 +698,12 @@ type BindContext struct {
 
 	groupingFlag []bool
 
+	// Only GROUP BY validation consumes this query-block-local proof. It is
+	// never a physical uniqueness property or prepared-execution state.
+	fullGroupByInputNode  int32
+	fullGroupByInputReady bool
+	fullGroupByProof      *fullGroupByDependencyProof
+
 	remapOption *tree.RewriteOption
 }
 
@@ -748,12 +756,18 @@ type baseBinder struct {
 	builder                          *QueryBuilder
 	ctx                              *BindContext
 	impl                             Binder
-	boundCols                        []string
+	boundCols                        []boundColumn
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
+}
+
+type boundColumn struct {
+	name      string
+	relation  int32
+	columnPos int32
 }
 
 type DefaultBinder struct {
