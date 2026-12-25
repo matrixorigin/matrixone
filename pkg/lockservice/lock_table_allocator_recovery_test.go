@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -49,6 +50,56 @@ type membershipTrackingClient struct {
 	inventory *client
 	checks    int
 	sends     int
+}
+
+func TestCleanCommitStateSkipsActiveTxnProbeWithoutRejectedTombstones(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		a.getCtl("empty")
+		var calls atomic.Int32
+		a.cleanCommitStateOnce(
+			context.Background(),
+			func(context.Context, string) (bool, [][]byte, error) {
+				calls.Add(1)
+				return false, nil, nil
+			},
+			time.Hour,
+		)
+		require.Zero(t, calls.Load())
+		_, exists := a.ctl.Load("empty")
+		require.False(t, exists)
+	})
+}
+
+func TestCleanCommitStateRetainsOrphanWithoutFencingAndExpiresAfterUnreachableWindow(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		require.NoError(t, a.client.Close())
+		client := &resetTrackingClient{}
+		a.client = client
+		ctl := a.getCtl("s1")
+		require.Equal(t, cannotCommitState, ctl.tryCannotCommit("orphan"))
+		probe := func(context.Context, string) (bool, [][]byte, error) {
+			return false, nil, moerr.NewBackendCannotConnectNoCtx("s1")
+		}
+
+		a.cleanCommitStateOnce(context.Background(), probe, time.Hour)
+		require.False(t, a.HasInvalidService("s1"))
+		require.Equal(t, int32(1), client.resets.Load())
+		_, err := a.Valid("s1", []byte("healthy"), nil)
+		require.NoError(t, err)
+		a.FinishCommit("s1", []byte("healthy"), nil)
+		_, err = a.Valid("s1", []byte("orphan"), nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+
+		a.cleanCommitStateOnce(context.Background(), probe, time.Hour)
+		first, ok := a.ownerAbsentSince.Load("s1")
+		require.True(t, ok)
+		require.WithinDuration(t, time.Now(), first.(time.Time), time.Second)
+
+		a.ownerAbsentSince.Store("s1", time.Now().Add(-2*time.Hour))
+		a.cleanCommitStateOnce(context.Background(), probe, time.Minute)
+		_, err = a.Valid("s1", []byte("orphan"), nil)
+		require.NoError(t, err, "expired cleanup-only unreachable state must release orphan retention")
+	})
 }
 
 func (c *membershipTrackingClient) activeTxnOwnerPresent(ctx context.Context, sid string) (bool, error) {
@@ -245,6 +296,99 @@ func TestCleanCommitStatePreservesStateWhenNegativeConfirmationResetFails(t *tes
 	})
 }
 
+func TestCleanCommitStatePreservesOrphanAfterFailedResetAndNegativeReply(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		client := &resetTrackingClient{resetErr: moerr.NewBackendClosedNoCtx()}
+		require.NoError(t, a.client.Close())
+		a.client = client
+		bind := a.Get("s1", 0, 1, 1, pb.Sharding_None)
+		require.True(t, bind.Valid)
+		binds := []pb.LockTable{bind}
+
+		ctl := a.getCtl("s1")
+		require.Equal(t, cannotCommitState, ctl.tryCannotCommit("orphan"))
+
+		var calls atomic.Int32
+		a.cleanCommitStateOnce(
+			context.Background(),
+			func(context.Context, string) (bool, [][]byte, error) {
+				switch calls.Add(1) {
+				case 1, 2:
+					return false, nil, moerr.NewBackendClosedNoCtx()
+				default:
+					// Stale address reassigned to another CN replies Valid=false.
+					return false, nil, nil
+				}
+			},
+			time.Hour,
+		)
+
+		require.Equal(t, int32(getActiveTxnMaxAttempts), calls.Load())
+		require.Equal(t, int32(2), client.resets.Load())
+		require.False(t, a.HasInvalidService("s1"))
+		state, ok := ctl.getCtlState("orphan")
+		require.True(t, ok, "unconfirmed Valid=false after failed reset must not delete orphan tombstone")
+		require.Equal(t, cannotCommitState, state)
+
+		_, err := a.Valid("s1", []byte("orphan"), binds)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+
+		invalid, err := a.Valid("s1", []byte("healthy"), binds)
+		require.NoError(t, err)
+		require.Empty(t, invalid)
+		a.FinishCommit("s1", []byte("healthy"), binds)
+	})
+}
+
+type flakyResetTrackingClient struct {
+	Client
+	resets     atomic.Int32
+	failResets int32
+}
+
+func (c *flakyResetTrackingClient) ResetBackend(context.Context, string) error {
+	if c.resets.Add(1) <= c.failResets {
+		return moerr.NewBackendClosedNoCtx()
+	}
+	return nil
+}
+
+func (c *flakyResetTrackingClient) Close() error { return nil }
+
+func TestCleanCommitStateRetriesResetBeforeConfirmingNegativeReply(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		client := &flakyResetTrackingClient{failResets: 1}
+		require.NoError(t, a.client.Close())
+		a.client = client
+		ctl := a.getCtl("s1")
+		require.Equal(t, cannotCommitState, ctl.tryCannotCommit("live"))
+
+		var calls atomic.Int32
+		a.cleanCommitStateOnce(
+			context.Background(),
+			func(context.Context, string) (bool, [][]byte, error) {
+				switch calls.Add(1) {
+				case 1:
+					return false, nil, moerr.NewBackendClosedNoCtx()
+				case 2:
+					// First reset failed; stale endpoint replies Valid=false.
+					// Allocator must retry ResetBackend before trusting it.
+					return false, nil, nil
+				default:
+					// After second reset succeeds, real owner confirms live txn.
+					return true, [][]byte{[]byte("live")}, nil
+				}
+			},
+			time.Hour,
+		)
+
+		require.Equal(t, int32(3), calls.Load())
+		require.Equal(t, int32(2), client.resets.Load())
+		_, ok := ctl.getCtlState("live")
+		require.True(t, ok)
+	})
+}
+
 func TestCleanCommitStateFencesAfterBoundedConnectionFailures(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
 		c := a.getCtl("s1")
@@ -261,7 +405,7 @@ func TestCleanCommitStateFencesAfterBoundedConnectionFailures(t *testing.T) {
 		)
 
 		require.Equal(t, int32(getActiveTxnMaxAttempts), calls.Load())
-		require.True(t, a.HasInvalidService("s1"))
+		require.False(t, a.HasInvalidService("s1"))
 		_, ok := c.getCtlState("orphan")
 		require.True(t, ok, "unknown service must retain cannot-commit tombstones")
 	})
@@ -313,7 +457,8 @@ func TestCleanCommitStateExpiryDoesNotRequireSuccessfulProbe(t *testing.T) {
 				require.NoError(t, a.client.Close())
 				a.client = &resetTrackingClient{resetErr: moerr.NewBackendClosedNoCtx()}
 				a.getCtl("s1").tryCannotCommit("orphan")
-				a.inactiveService.Store("s1", time.Now().Add(-2*time.Hour))
+				old := time.Now().Add(-2 * time.Hour)
+				a.inactiveService.Store("s1", old)
 				// A service can also have an inactive marker without any ctl.
 				a.inactiveService.Store("marker-only", time.Now().Add(-2*time.Hour))
 				calls := 0
@@ -648,7 +793,7 @@ func TestCleanCommitStateRetriesDeadlineExceeded(t *testing.T) {
 		client := &resetTrackingClient{}
 		require.NoError(t, a.client.Close())
 		a.client = client
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 
 		var calls atomic.Int32
 		a.cleanCommitStateOnce(
@@ -661,8 +806,8 @@ func TestCleanCommitStateRetriesDeadlineExceeded(t *testing.T) {
 		)
 
 		require.Equal(t, int32(getActiveTxnMaxAttempts), calls.Load())
-		require.Equal(t, int32(getActiveTxnMaxAttempts), client.resets.Load())
-		require.True(t, a.HasInvalidService("s1"))
+		require.Equal(t, int32(1), client.resets.Load())
+		require.False(t, a.HasInvalidService("s1"))
 	})
 }
 
@@ -690,7 +835,7 @@ func TestCleanCommitStateDoesNotLoopOnUnknownError(t *testing.T) {
 
 func TestCleanCommitStateCannotRefenceAfterResume(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 		a.AddInvalidService("s1")
 
 		entered := make(chan struct{})
@@ -725,7 +870,7 @@ func TestCleanCommitStateCannotRefenceAfterResume(t *testing.T) {
 
 func TestCleanCommitStateHonorsCanceledContext(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
@@ -744,7 +889,7 @@ func TestCleanCommitStateHonorsCanceledContext(t *testing.T) {
 
 func TestCleanCommitStateCancellationStopsConnectionRetries(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 		ctx, cancel := context.WithCancel(context.Background())
 
 		var calls atomic.Int32
@@ -773,8 +918,8 @@ func TestCleanCommitStateCancellationStopsConnectionRetries(t *testing.T) {
 
 func TestCleanCommitStateIsolatesServices(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("healthy")
-		a.getCtl("disconnected")
+		a.getCtl("healthy").tryCannotCommit("orphan-healthy")
+		a.getCtl("disconnected").tryCannotCommit("orphan-disconnected")
 
 		var mu sync.Mutex
 		calls := make(map[string]int)
@@ -793,7 +938,7 @@ func TestCleanCommitStateIsolatesServices(t *testing.T) {
 		)
 
 		require.False(t, a.HasInvalidService("healthy"))
-		require.True(t, a.HasInvalidService("disconnected"))
+		require.False(t, a.HasInvalidService("disconnected"))
 		require.Equal(t, 1, calls["healthy"])
 		require.Equal(t, getActiveTxnMaxAttempts, calls["disconnected"])
 	})
@@ -881,6 +1026,136 @@ func TestFenceCannotInterleaveCommitAdmission(t *testing.T) {
 		}
 		require.True(t, a.HasInvalidService("s1"))
 		require.True(t, ctl.finishCommit("txn", nil))
+	})
+}
+
+func TestAllocatorValidRejectsExpiredCommitAfterFenceExpires(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		bind := a.Get("s1", 0, 103, 103, pb.Sharding_None)
+		require.True(t, bind.Valid)
+		binds := []pb.LockTable{bind}
+
+		// Simulate a Commit that passed TN's outer deadline check, paused while
+		// its fence expired and Resume ran, and then reached allocator.Valid.
+		expiredDeadline := time.Now().Add(-20 * time.Millisecond)
+		a.AddInvalidService("s1")
+		a.resumeService("s1")
+
+		_, err := a.Valid("s1", []byte("delayed-expired-commit"), binds, CommitRequestMeta{
+			DeadlineUnixNano: expiredDeadline.UnixNano(),
+			Sequence:         1,
+			ClockOffset:      10 * time.Millisecond,
+		})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNotActive))
+
+		// A fresh Commit with an unexpired deadline is still admitted.
+		invalid, err := a.Valid("s1", []byte("fresh-commit"), binds, CommitRequestMeta{
+			DeadlineUnixNano: time.Now().Add(time.Minute).UnixNano(),
+			Sequence:         2,
+			ClockOffset:      10 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.Empty(t, invalid)
+		a.FinishCommit("s1", []byte("fresh-commit"), binds)
+	})
+}
+
+func TestAllocatorValidRejectsCommitWithHeterogeneousClockOffsets(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		const (
+			cnMaxOffset = 500 * time.Millisecond
+			tnMaxOffset = 2 * time.Second
+		)
+		a.clock = clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, tnMaxOffset)
+
+		bind := a.Get("s1", 0, 106, 106, pb.Sharding_None)
+		require.True(t, bind.Valid)
+		binds := []pb.LockTable{bind}
+
+		// CN configured with MaxOffset=500ms computes fence expiry = D + 1s,
+		// while TN configured with MaxOffset=2s admits Commits until D + 2s.
+		// Choose D = now - 1.5s so CN's raw expiry (D + 1s) is already in the
+		// past while TN's admission window (D + 2s) is still open.
+		commitDeadline := time.Now().Add(-1500 * time.Millisecond)
+		cnFenceGrace := unknownCommitFenceMinimumGrace
+		if cnMaxOffset > cnFenceGrace/2 {
+			cnFenceGrace = cnMaxOffset * 2
+		}
+		cnFenceExpiry := commitDeadline.Add(cnFenceGrace)
+		require.True(t, cnFenceExpiry.Before(time.Now()))
+		require.True(t, commitDeadline.Add(tnMaxOffset).After(time.Now()))
+
+		committing := a.AddCannotCommit([]pb.OrphanTxn{{
+			Service:          "s1",
+			Txn:              [][]byte{[]byte("heterogeneous-clock-txn")},
+			Persist:          true,
+			ExpireAtUnixNano: cnFenceExpiry.UnixNano(),
+			CommitSequence:   10,
+		}})
+		require.Empty(t, committing)
+
+		// Even after CN Resume and past D + 1s, the allocator extended the
+		// persistent fence by TN's MaxOffset (D + 3s) and rejects seq 10.
+		a.AddInvalidService("s1")
+		a.resumeService("s1")
+		_, err := a.Valid("s1", []byte("heterogeneous-clock-txn"), binds, CommitRequestMeta{
+			DeadlineUnixNano: commitDeadline.UnixNano(),
+			Sequence:         10,
+			ClockOffset:      tnMaxOffset,
+		})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+
+		// Once D + tnMaxOffset has elapsed, the deadline check inside
+		// beginCommitWithBinds rejects even without a persistent fence.
+		_, err = a.Valid("s1", []byte("past-tn-window"), binds, CommitRequestMeta{
+			DeadlineUnixNano: time.Now().Add(-tnMaxOffset - 50*time.Millisecond).UnixNano(),
+			Sequence:         11,
+			ClockOffset:      tnMaxOffset,
+		})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNotActive))
+	})
+}
+
+func TestAllocatorAddCannotCommitPersistsSequenceFenceWhileCommitting(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		bind := a.Get("s1", 0, 107, 107, pb.Sharding_None)
+		require.True(t, bind.Valid)
+		binds := []pb.LockTable{bind}
+
+		deadline := time.Now().Add(time.Minute)
+		invalid, err := a.Valid("s1", []byte("inflight"), binds, CommitRequestMeta{
+			DeadlineUnixNano: deadline.UnixNano(),
+			Sequence:         10,
+		})
+		require.NoError(t, err)
+		require.Empty(t, invalid)
+
+		committing := a.AddCannotCommit([]pb.OrphanTxn{{
+			Service:          "s1",
+			Txn:              [][]byte{[]byte("inflight")},
+			Persist:          true,
+			ExpireAtUnixNano: deadline.UnixNano(),
+			CommitSequence:   10,
+		}})
+		require.Equal(t, [][]byte{[]byte("inflight")}, committing)
+
+		a.FinishCommit("s1", []byte("inflight"), binds)
+
+		// Persistent sequence fence must remain active after the in-flight commit
+		// settles, rejecting commits at or below sequence 10 while admitting 11.
+		_, err = a.Valid("s1", []byte("late-seq-10"), binds, CommitRequestMeta{
+			DeadlineUnixNano: deadline.UnixNano(),
+			Sequence:         10,
+		})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+
+		invalid, err = a.Valid("s1", []byte("fresh-seq-11"), binds, CommitRequestMeta{
+			DeadlineUnixNano: deadline.UnixNano(),
+			Sequence:         11,
+		})
+		require.NoError(t, err)
+		require.Empty(t, invalid)
+		a.FinishCommit("s1", []byte("fresh-seq-11"), binds)
 	})
 }
 

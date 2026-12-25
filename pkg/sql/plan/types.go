@@ -409,6 +409,10 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
+	// this statement, each reference of a view or CTE again. NOT IN gets its
+	// NULL-correct join only when it is the only one (markNullAwareAnti).
+	quantifiedSubqueries int
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
@@ -1216,6 +1220,7 @@ type BindContext struct {
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
+	hasLimitOrOffset             bool
 	hasHaving                    bool // query-block ownership survives constant HAVING elimination
 	normalizeGroupingSetDistinct bool
 	// groupingSetOrderHiddenCount marks the generated ORDER BY projections at
@@ -1357,7 +1362,10 @@ type BindContext struct {
 	// boundaries that must preserve output AST categories and bound identity.
 	orderResolution *orderResolutionMetadata
 
-	numericProjectionTypes          []Type
+	numericProjectionTypes []Type
+	// Only the SELECT writing the row owns its assignment targets. Numeric
+	// inference may propagate into a subquery or set arm independently.
+	assignmentTargets               []*Type
 	numericTableProjectionTypes     map[*tree.Select][]Type
 	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
@@ -1502,6 +1510,7 @@ type Binder interface {
 	BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
+	BindDefaultFunc(*tree.UnresolvedName, int32) (*plan.Expr, error)
 	GetContext() context.Context
 }
 
@@ -1525,7 +1534,6 @@ type baseBinder struct {
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
-	mysqlSpecialTargetType           *Type
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
 	// suppressDefaultValueBindType prevents a destination column type from
@@ -1559,6 +1567,7 @@ type DefaultBinder struct {
 	typ           Type
 	cols          []string // Name-only SHOW scope; mutually exclusive with columns.
 	columns       []*ColDef
+	tableDef      *plan.TableDef
 	allowSubquery bool
 }
 
@@ -1591,6 +1600,10 @@ type OndupUpdateBinder struct {
 	targetDBName        string
 	targetTableName     string
 	lowerCaseTableNames int64
+	// Whether the table has an ENUM or SET column, and which column of the
+	// assignment is read as its label instead of its number, if any.
+	hasEnumOrSet bool
+	readsLabel   *tree.UnresolvedName
 }
 
 type TableBinder struct {

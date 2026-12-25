@@ -3343,7 +3343,7 @@ func TestTxnComputationWrapperCompileRefreshesProfileForBinaryExecute(t *testing
 		Sql:                 prepareString.Sql,
 		PreparePlan:         preparePlan,
 		PrepareStmt:         stmts[0],
-		compile:             compile.NewCompile("", "", prepareString.Sql, "", "", nil, proc, stmts[0], false, nil, time.Now()),
+		compiles:            preparedCompiles{first: compile.NewCompile("", "", prepareString.Sql, "", "", nil, proc, stmts[0], false, nil, time.Now())},
 		getFromSendLongData: make(map[int]struct{}),
 	}
 	defer prepareStmt.Close()
@@ -3390,7 +3390,14 @@ func Test_mce(t *testing.T) {
 		}).AnyTimes()
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		eng.EXPECT().Database(ctx, gomock.Any(), txnOperator).Return(nil, nil).AnyTimes()
+		eng.EXPECT().Database(gomock.Any(), gomock.Any(), txnOperator).Do(
+			func(stmtCtx context.Context, _ string, _ txnclient.TxnOperator) {
+				accountID, err := defines.GetAccountId(stmtCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(sysAccountID), accountID)
+				require.NotNil(t, stmtCtx.Done())
+				require.NoError(t, stmtCtx.Err())
+			}).Return(nil, nil).MinTimes(1)
 
 		txnOperator.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
 		txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
@@ -5936,6 +5943,102 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES,MATRIXONE_NATIVE"))
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.True(t, proc.Base.SessionInfo.MatrixOneNativeMode)
+}
+
+func TestPreparedSQLModeScope(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	const callerMode = "MATRIXONE_NATIVE,NO_AUTO_VALUE_ON_ZERO"
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", callerMode))
+	proc := ses.GetProc()
+	top := context.WithValue(ctx, defines.InSp{}, false)
+	proc.ReplaceTopCtx(top)
+	refreshStatementScopedSessionInfo(ses, proc)
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, proc: proc}
+	compiler := ses.GetTxnCompileCtx()
+	compiler.SetExecCtx(execCtx)
+
+	for _, mode := range []string{"", "TIME_TRUNCATE_FRACTIONAL"} {
+		func() {
+			defer execCtx.bindPreparedSQLMode(mode)()
+			// Nested client SQL rebuilds the entire SessionInfo.
+			proc.Base.SessionInfo = process.SessionInfo{}
+			refreshStatementScopedSessionInfo(ses, proc)
+			require.Equal(t, mode, proc.GetSessionInfo().SqlMode)
+			require.False(t, proc.GetSessionInfo().MatrixOneNativeMode)
+			resolved, err := compiler.ResolveVariable("sql_mode", true, false)
+			require.NoError(t, err)
+			require.Equal(t, mode, resolved)
+			noAuto, ok := ses.GetSqlModeNoAutoValueOnZero()
+			require.True(t, ok)
+			require.False(t, noAuto)
+
+			// The retry builder also sees the same binding when its input
+			// context predates the scoped request.
+			wantErr := moerr.NewInternalErrorNoCtx("retry plan error")
+			rebuild := withPreparedRetrySQLMode(ses, mode, func(retryCtx context.Context) (*plan0.Plan, error) {
+				require.Equal(t, mode, preparedBindingSQLMode(retryCtx, ses))
+				require.Equal(t, mode, proc.GetSessionInfo().SqlMode)
+				return nil, wantErr
+			})
+			_, err = rebuild(ctx)
+			require.ErrorIs(t, err, wantErr)
+		}()
+		require.Same(t, ctx, execCtx.reqCtx)
+		require.Same(t, top, proc.GetTopContext())
+		require.Equal(t, callerMode, proc.GetSessionInfo().SqlMode)
+		require.True(t, proc.GetSessionInfo().MatrixOneNativeMode)
+		mode, err := compiler.ResolveVariable("sql_mode", true, false)
+		require.NoError(t, err)
+		require.Equal(t, callerMode, mode)
+		noAuto, ok := ses.GetSqlModeNoAutoValueOnZero()
+		require.True(t, ok)
+		require.True(t, noAuto)
+	}
+}
+
+func TestDispatchStoredSQLMode(t *testing.T) {
+	doStmt := &tree.Do{}
+	selStmt := &tree.Select{}
+
+	mode, ok := dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		doStmt,
+		nil,
+	)
+	require.True(t, ok)
+	require.Equal(t, "TIME_TRUNCATE_FRACTIONAL", mode)
+
+	mode, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: ""}},
+		doStmt,
+		nil,
+	)
+	require.True(t, ok)
+	require.Equal(t, "", mode)
+
+	_, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: false, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		doStmt,
+		nil,
+	)
+	require.False(t, ok)
+
+	_, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		selStmt,
+		nil,
+	)
+	require.False(t, ok)
+
+	mode, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: ""}},
+		&tree.Execute{},
+		&PrepareStmt{storedSQLMode: true, schedulingSQLMode: "ANSI_QUOTES"},
+	)
+	require.True(t, ok)
+	require.Equal(t, "ANSI_QUOTES", mode)
 }
 
 func TestBackgroundSessionInheritsUpstreamSQLMode(t *testing.T) {
@@ -12003,7 +12106,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 			// gets the opportunity to undo registration.
 			captureRegistered := func(stmt *PrepareStmt) error {
 				registered = stmt
-				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compile != nil
+				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compiles.first != nil
 				return injectedErr
 			}
 			original := ses.respr
@@ -12039,7 +12142,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 			require.Equal(t, expectedName, registered.Name)
 			require.NotContains(t, ses.prepareStmts, expectedName)
 			require.Same(t, existing, ses.prepareStmts[existingName])
-			require.Nil(t, registered.compile, "Close must release the compiled statement")
+			require.Nil(t, registered.compiles.first, "Close must release the compiled statement")
 			require.Nil(t, execCtx.prepareStmt)
 		})
 	}
@@ -13713,7 +13816,7 @@ func TestPreparedGroupConcatFloorCapturedWithoutPhysicalCompile(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		require.Nil(t, prepared.compile, "explicit placement must exercise uncached prepare")
+		require.Nil(t, prepared.compiles.first, "explicit placement must exercise uncached prepare")
 		require.Equal(t, uint64(1024), prepared.groupConcatMaxLenFloor)
 		require.NoError(t, ses.SetSessionSysVar(ctx, "group_concat_max_len", int64(5)))
 		require.Equal(t, uint64(1024), prepared.groupConcatMaxLenFloor, "the logical prepared owner retains its original floor")

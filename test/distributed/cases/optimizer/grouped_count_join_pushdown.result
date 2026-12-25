@@ -1,0 +1,348 @@
+drop database if exists grouped_count_join_pushdown;
+create database grouped_count_join_pushdown;
+use grouped_count_join_pushdown;
+create table t_8192(k bigint not null primary key, v bigint not null, d bigint null);
+create table r_8192(k bigint not null primary key, v bigint not null);
+insert into t_8192 select g.result, g.result, case when g.result%11=0 then null else g.result%257 end from generate_series(1,8192) g;
+insert into r_8192 select g.result, g.result from generate_series(1,8192) g;
+create table t_16384(k bigint not null primary key, v bigint not null, d bigint null);
+create table r_16384(k bigint not null primary key, v bigint not null);
+insert into t_16384 select g.result, g.result, case when g.result%11=0 then null else g.result%257 end from generate_series(1,16384) g;
+insert into r_16384 select g.result, g.result from generate_series(1,16384) g;
+select mo_ctl('dn', 'flush', 'grouped_count_join_pushdown.t_8192');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, grouped_count_join_pushdown.t_8192)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'grouped_count_join_pushdown.r_8192');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, grouped_count_join_pushdown.r_8192)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'grouped_count_join_pushdown.t_16384');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, grouped_count_join_pushdown.t_16384)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'grouped_count_join_pushdown.r_16384');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, grouped_count_join_pushdown.r_16384)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table t_8192(d);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+grouped_count_join_pushdown.t_8192  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  8192  ¦  1  ¦  8192  ¦  2  ¦  262144  ¦  OK  ¦  q=1/1
+analyze table r_8192(k, v);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+grouped_count_join_pushdown.r_8192  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  8192  ¦  1  ¦  8192  ¦  2  ¦  524288  ¦  OK  ¦  q=1/1
+analyze table t_16384(d);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+grouped_count_join_pushdown.t_16384  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  16384  ¦  1  ¦  16384  ¦  3  ¦  524288  ¦  OK  ¦  q=1/1
+analyze table r_16384(k, v);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+grouped_count_join_pushdown.r_16384  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  16384  ¦  1  ¦  16384  ¦  3  ¦  1048576  ¦  OK  ¦  q=1/1
+explain select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v;
+-- @regex("Group Key: t.d", true)
+-- @regex("Aggregate Functions: starcount", true)
+-- @regex("Aggregate Functions: sum", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: r.v  𝄀
+        Aggregate Functions: sum(#[0,1])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (r.k = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.r_8192  𝄀
+                    Runtime Filter Probe: r.k  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t.d  𝄀
+                    Aggregate Functions: starcount(1)  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.t_8192
+select count(*), sum(c), min(c), max(c) from (select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+256  ¦  7419  ¦  28  ¦  30
+select count(*), sum(c), min(c), max(c) from (select r.v, cast(sum(p.c) as bigint) c from (select d, count(*) c from t_8192 group by d) p join r_8192 r on p.d=r.k group by r.v) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+256  ¦  7419  ¦  28  ¦  30
+select c, count(*) n from (select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v) q group by c order by c;
+➤ c[-5,64,0]  ¦  n[-5,64,0]  𝄀
+28  ¦  26  𝄀
+29  ¦  209  𝄀
+30  ¦  21
+select c, count(*) n from (select r.v, cast(sum(p.c) as bigint) c from (select d, count(*) c from t_8192 group by d) p join r_8192 r on p.d=r.k group by r.v) q group by c order by c;
+➤ c[-5,64,0]  ¦  n[-5,64,0]  𝄀
+28  ¦  26  𝄀
+29  ¦  209  𝄀
+30  ¦  21
+select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v order by r.v limit 5;
+➤ v[-5,64,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  29  𝄀
+2  ¦  29  𝄀
+3  ¦  29  𝄀
+4  ¦  30  𝄀
+5  ¦  29
+explain select r.v, count(*) c from t_16384 t join r_16384 r on t.d=r.k group by r.v;
+-- @regex("Group Key: t.d", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: r.v  𝄀
+        Aggregate Functions: sum(#[0,1])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (r.k = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.r_16384  𝄀
+                    Runtime Filter Probe: r.k  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t.d  𝄀
+                    Aggregate Functions: starcount(1)  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.t_16384
+select count(*), sum(c), min(c), max(c) from (select r.v, count(*) c from t_16384 t join r_16384 r on t.d=r.k group by r.v) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+256  ¦  14837  ¦  57  ¦  59
+select count(*), sum(c), min(c), max(c) from (select r.v, cast(sum(p.c) as bigint) c from (select d, count(*) c from t_16384 group by d) p join r_16384 r on p.d=r.k group by r.v) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+256  ¦  14837  ¦  57  ¦  59
+explain select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v having count(*) > 29;
+-- @regex("Group Key: t.d", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: r.v  𝄀
+        Aggregate Functions: sum(#[0,1])  𝄀
+        Filter Cond: (coalesce(cast(#[-2,1] AS BIGINT), 0) > 29)  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (r.k = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.r_8192  𝄀
+                    Runtime Filter Probe: r.k  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t.d  𝄀
+                    Aggregate Functions: starcount(1)  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.t_8192
+select count(*), sum(c), min(c), max(c) from (select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v having count(*) > 29) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+21  ¦  630  ¦  30  ¦  30
+select count(*), sum(c), min(c), max(c) from (select r.v, cast(sum(p.c) as bigint) c from (select d, count(*) c from t_8192 group by d) p join r_8192 r on p.d=r.k group by r.v having cast(sum(p.c) as bigint) > 29) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+21  ¦  630  ¦  30  ¦  30
+select count(*) from (select r.v from t_8192 t join r_8192 r on t.d=r.k group by r.v having count(*) > 30) q;
+➤ count(*)[-5,64,0]  𝄀
+0
+select r.v, count(*) c, count(*) + 9223372036854775777 big from t_8192 t join r_8192 r on t.d=r.k group by r.v order by r.v limit 2;
+➤ v[-5,64,0]  ¦  c[-5,64,0]  ¦  big[-5,21,0]  𝄀
+1  ¦  29  ¦  9223372036854775806  𝄀
+2  ¦  29  ¦  9223372036854775806
+create table ctas_inner as select r.v, count(*) c, count(t.v) cv from t_8192 t join r_8192 r on t.d=r.k group by r.v;
+create table ctas_left as select r.v, count(*) c, count(t.v) cv from t_8192 t left join r_8192 r on t.d=r.k group by r.v;
+desc ctas_inner;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+v  ¦  bigint  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+c  ¦  bigint  ¦  NO  ¦    ¦  0  ¦    ¦    𝄀
+cv  ¦  bigint  ¦  NO  ¦    ¦  0  ¦    ¦  
+desc ctas_left;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+v  ¦  bigint  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+c  ¦  bigint  ¦  NO  ¦    ¦  0  ¦    ¦    𝄀
+cv  ¦  bigint  ¦  NO  ¦    ¦  0  ¦    ¦  
+explain select r.v, count(*) c from t_8192 t left join r_8192 r on t.d=r.k group by r.v;
+-- @regex("Group Key: t.d", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: r.v  𝄀
+        Aggregate Functions: starcount(1)  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT   hashOnPK  𝄀
+              Join Cond: (t.d = r.k)  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.t_8192  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.r_8192
+select count(*), sum(c), min(c), max(c) from (select r.v, count(*) c from t_8192 t left join r_8192 r on t.d=r.k group by r.v) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+257  ¦  8192  ¦  28  ¦  773
+explain select r.v, count(distinct t.v) c from t_8192 t join r_8192 r on t.d=r.k group by r.v;
+-- @regex("Group Key: t.d", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: #[0,0]  𝄀
+        Aggregate Functions: count(#[0,1])  𝄀
+        ->  Aggregate  𝄀
+              Group Key: r.v, t.v  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER   hashOnPK  𝄀
+                    Join Cond: (t.d = r.k)  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.t_8192  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.r_8192
+select count(*), sum(c), min(c), max(c) from (select r.v, count(distinct t.v) c from t_8192 t join r_8192 r on t.d=r.k group by r.v) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+256  ¦  7419  ¦  28  ¦  30
+explain select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v with rollup;
+-- @regex("Group Key: t.d", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Filter  𝄀
+        Filter Cond: (#[0,1] > 0)  𝄀
+        ->  Aggregate  𝄀
+              Group Key: #[0,0], #[0,3]  𝄀
+              Aggregate Functions: starcount(#[0,1])  𝄀
+              ->  Project  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (t.d = r.k)  𝄀
+                          ->  Table Scan on grouped_count_join_pushdown.t_8192  𝄀
+                          ->  Table Scan on grouped_count_join_pushdown.r_8192
+select count(*), sum(c), min(c), max(c) from (select r.v, count(*) c from t_8192 t join r_8192 r on t.d=r.k group by r.v with rollup) q;
+➤ count(*)[-5,64,0]  ¦  sum(c)[3,38,0]  ¦  min(c)[-5,64,0]  ¦  max(c)[-5,64,0]  𝄀
+257  ¦  14838  ¦  28  ¦  7419
+create table f(k bigint not null primary key, d bigint null, x bigint null);
+create table g(k bigint not null primary key, w bigint null);
+insert into f select s.result, case when s.result%13=0 then null when s.result%17=0 then 0 when s.result%19=0 then 1000+s.result%5 else s.result%6+1 end, case when s.result%3=0 then null when s.result%6=1 then null else s.result end from generate_series(1,8192) s;
+update f set x=null where d=3;
+insert into g values (1,10),(2,10),(3,20),(4,null),(5,null),(6,30),(7,40);
+select mo_ctl('dn', 'flush', 'grouped_count_join_pushdown.f');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, grouped_count_join_pushdown.f)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'grouped_count_join_pushdown.g');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, grouped_count_join_pushdown.g)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table f(d, x);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+grouped_count_join_pushdown.f  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  8192  ¦  1  ¦  8192  ¦  3  ¦  524288  ¦  OK  ¦  q=1/1
+analyze table g(k, w);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+grouped_count_join_pushdown.g  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  7  ¦  1  ¦  7  ¦  2  ¦  448  ¦  OK  ¦  q=1/1
+explain select g.w, count(*) c, count(f.x) cx from f join g on f.d=g.k group by g.w;
+-- @regex("Group Key: f.d", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: g.w  𝄀
+        Aggregate Functions: sum(#[0,0]), sum(#[0,1])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = g.k)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: f.d  𝄀
+                    Aggregate Functions: starcount(1), count(f.x)  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.f  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.g
+select g.w, count(*) c, count(f.x) cx from f join g on f.d=g.k group by g.w order by g.w;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  ¦  cx[-5,64,0]  𝄀
+null  ¦  2247  ¦  1123  𝄀
+10  ¦  2249  ¦  0  𝄀
+20  ¦  1125  ¦  0  𝄀
+30  ¦  1123  ¦  1123
+select g.w, cast(sum(p.c) as bigint) c, cast(sum(p.cx) as bigint) cx from (select d, count(*) c, count(x) cx from f group by d) p join g on p.d=g.k group by g.w order by g.w;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  ¦  cx[-5,64,0]  𝄀
+null  ¦  2247  ¦  1123  𝄀
+10  ¦  2249  ¦  0  𝄀
+20  ¦  1125  ¦  0  𝄀
+30  ¦  1123  ¦  1123
+select g.w, count(f.x) cx from f join g on f.d=g.k group by g.w having count(f.x) = 0 order by g.w;
+➤ w[-5,64,0]  ¦  cx[-5,64,0]  𝄀
+10  ¦  0  𝄀
+20  ¦  0
+select g.w, cast(sum(p.cx) as bigint) cx from (select d, count(x) cx from f group by d) p join g on p.d=g.k group by g.w having cast(sum(p.cx) as bigint) = 0 order by g.w;
+➤ w[-5,64,0]  ¦  cx[-5,64,0]  𝄀
+10  ¦  0  𝄀
+20  ¦  0
+select g.w, count(*) c from f join g on f.d=g.k where f.k%2=0 group by g.w order by g.w;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  1123  𝄀
+10  ¦  1124  𝄀
+20  ¦  1125
+select g.w, cast(sum(p.c) as bigint) c from (select d, count(*) c from f where k%2=0 group by d) p join g on p.d=g.k group by g.w order by g.w;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  1123  𝄀
+10  ¦  1124  𝄀
+20  ¦  1125
+prepare count_by_parity from 'select g.w, count(*) c, count(f.x) cx from f join g on f.d=g.k where f.k%2=? group by g.w order by g.w';
+set @parity=0;
+execute count_by_parity using @parity;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  ¦  cx[-5,64,0]  𝄀
+null  ¦  1123  ¦  1123  𝄀
+10  ¦  1124  ¦  0  𝄀
+20  ¦  1125  ¦  0
+set @parity=1;
+execute count_by_parity using @parity;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  ¦  cx[-5,64,0]  𝄀
+null  ¦  1124  ¦  0  𝄀
+10  ¦  1125  ¦  0  𝄀
+30  ¦  1123  ¦  1123
+set @parity=2;
+execute count_by_parity using @parity;
+➤ w[-5,64,0]  ¦  c[-5,64,0]  ¦  cx[-5,64,0]
+deallocate prepare count_by_parity;
+prepare explain_counts from 'explain select g.w, count(*) c, count(f.x) cx from f join g on f.d=g.k group by g.w';
+execute explain_counts;
+-- @regex("Group Key: f.d", true)
+-- @regex("Aggregate Functions: starcount", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: g.w  𝄀
+        Aggregate Functions: sum(#[0,0]), sum(#[0,1])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = g.k)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: f.d  𝄀
+                    Aggregate Functions: starcount(1), count(f.x)  𝄀
+                    ->  Table Scan on grouped_count_join_pushdown.f  𝄀
+              ->  Table Scan on grouped_count_join_pushdown.g
+deallocate prepare explain_counts;
+delete from g;
+select g.w, count(*) c from f join g on f.d=g.k group by g.w order by g.w;
+➤ w[-5,64,0]  ¦  c[-5,64,0]
+drop database grouped_count_join_pushdown;

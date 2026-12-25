@@ -1060,8 +1060,8 @@ departmentid    budget
 drop database if exists Payroll;
 drop database if exists Projects;
 drop database if exists Company;
-drop account if exists acc01;
 drop snapshot if exists account_sp;
+drop account if exists acc01;
 show snapshots;
 SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
 drop account if exists acc01;

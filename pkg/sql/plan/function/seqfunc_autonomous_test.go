@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -316,6 +317,7 @@ func newSeqRouteFixture(t *testing.T, relID uint64, state *seqMetadataState) *se
 	callerDB.EXPECT().Relation(gomock.Any(), "seq", nil).Return(callerRel, nil).AnyTimes()
 	callerDB.EXPECT().GetDatabaseId(gomock.Any()).Return("dbid-1").AnyTimes()
 	callerRel.EXPECT().TableDefs(gomock.Any()).Return(sequenceRelDef(), nil).AnyTimes()
+	callerRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: relID}).AnyTimes()
 	callerRel.EXPECT().GetTableID(gomock.Any()).Return(relID).AnyTimes()
 
 	return &seqRouteFixture{
@@ -372,10 +374,15 @@ func TestSeqExecutorEnvCasePolicyMapping(t *testing.T) {
 // own fresh transaction: the caller-resolved identity is visible in committed
 // state (same committed database id, same relation id).
 func (f *seqRouteFixture) expectCommittedRoute() {
+	f.expectCommittedRouteWithLogicalID(0)
+}
+
+func (f *seqRouteFixture) expectCommittedRouteWithLogicalID(logicalID uint64) {
 	f.eng.EXPECT().Database(gomock.Any(), "db", txnIdentity{f.autoTxn}).Return(f.autoDB, nil).AnyTimes()
 	f.autoDB.EXPECT().GetDatabaseId(gomock.Any()).Return(f.dbID).AnyTimes()
 	f.autoDB.EXPECT().Relation(gomock.Any(), "seq", nil).Return(f.autoRel, nil).AnyTimes()
 	f.autoRel.EXPECT().TableDefs(gomock.Any()).Return(sequenceRelDef(), nil).AnyTimes()
+	f.autoRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: f.relID, LogicalId: logicalID}).AnyTimes()
 	f.autoRel.EXPECT().GetTableID(gomock.Any()).Return(f.relID).AnyTimes()
 }
 
@@ -518,7 +525,7 @@ func requireObligation(t *testing.T, proc *process.Process, relID uint64, passSt
 // caller-visible last value (SeqLastValue) inside the gate interval.
 func TestNextvalAutonomousPublishesAfterCommit(t *testing.T) {
 	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
-	f.expectCommittedRoute()
+	f.expectCommittedRouteWithLogicalID(70)
 
 	bodyDone := make(chan struct{})
 	release := make(chan struct{})
@@ -561,7 +568,8 @@ func TestNextvalAutonomousPublishesAfterCommit(t *testing.T) {
 	}
 	require.NoError(t, out.err)
 	require.Equal(t, "1", out.value)
-	require.Equal(t, "1", f.proc.GetSessionInfo().SeqAddValues[uint64(7)])
+	require.Equal(t, "1", f.proc.GetSessionInfo().SeqAddValues[uint64(70)])
+	require.NotContains(t, f.proc.GetSessionInfo().SeqAddValues, uint64(7))
 	require.Equal(t, "1", f.proc.GetSessionInfo().SeqLastValue[0])
 	require.Equal(t, 1, f.exec.attempts)
 	require.Zero(t, f.exec.execs, "the autonomous route runs no caller-transaction metadata SQL")

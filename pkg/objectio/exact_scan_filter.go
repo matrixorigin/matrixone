@@ -67,7 +67,7 @@ type ExactScanFilter struct {
 	steps      []exactStep
 }
 
-// exactStep is what runs in one pass over the rows: one predicate, or neighbors
+// exactStep is what runs in one pass over the rows: one predicate, or several
 // that compare the same column with constants.
 type exactStep struct {
 	ps []ExactScanPredicate
@@ -101,16 +101,57 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 			return nil
 		}
 	}
-	f := &ExactScanFilter{predicates: predicates}
-	for rest := predicates; len(rest) > 0; {
+	return &ExactScanFilter{predicates: predicates, steps: exactSteps(predicates)}
+}
+
+// exactSteps splits ps into the steps of a filter. Neighbors that compare a
+// column with constants are one step.
+func exactSteps(ps []ExactScanPredicate) []exactStep {
+	var steps []exactStep
+	var seen uint64 // the columns with bounds, modulo 64
+	again := false
+	for rest := ps; len(rest) > 0; {
 		step := exactStep{ps: exactConstRun(rest)}
 		rest = rest[len(step.ps):]
-		if len(step.ps) > 1 {
-			step.setRange()
+		if step.isBounds() {
+			column := uint64(1) << (uint(step.ps[0].Column) % 64)
+			again = again || seen&column != 0
+			seen |= column
 		}
-		f.steps = append(f.steps, step)
+		steps = append(steps, step)
 	}
-	return f
+	if again {
+		steps = joinExactBounds(steps)
+	}
+	for i := range steps {
+		if len(steps[i].ps) > 1 {
+			steps[i].setRange()
+		}
+	}
+	return steps
+}
+
+// joinExactBounds joins a step of bounds to the first one of its column, whose
+// pass over the rows runs anyway. Only whole steps join, so no other step gains or
+// loses a predicate. It reuses steps.
+func joinExactBounds(steps []exactStep) []exactStep {
+	firstOf := make(map[int]int) // column -> its first step of bounds in joined
+	joined := steps[:0]
+	for _, step := range steps {
+		if step.isBounds() {
+			p := &step.ps[0]
+			first, ok := firstOf[p.Column]
+			if ok && joined[first].ps[0].Type.Oid == p.Type.Oid {
+				joined[first].ps = append(joined[first].ps, step.ps...)
+				continue
+			}
+			if !ok {
+				firstOf[p.Column] = len(joined)
+			}
+		}
+		joined = append(joined, step)
+	}
+	return joined
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
@@ -352,10 +393,30 @@ func exactDestinationMP(vec *vector.Vector, mp *mpool.MPool) *mpool.MPool {
 	return mp
 }
 
+// SelectRows evaluates the filter over the first n rows of columns, which the
+// caller has read, and leaves them as they are. It returns the kept rows, a
+// read-only view valid until the state is next used, and their count. ok is
+// false, and nothing is evaluated, when the filter does not fit the columns.
+func (s *ExactScanState) SelectRows(columns []*vector.Vector, n int) (kept *bitmap.Bitmap, count int, ok bool) {
+	for i := range s.filter.predicates {
+		p := &s.filter.predicates[i]
+		if p.Compare || p.Column >= len(columns) || columns[p.Column] == nil || columns[p.Column].Length() != n ||
+			columns[p.Column].GetType().Oid != p.Type.Oid || columns[p.Column].GetType().Scale != p.Type.Scale {
+			return nil, 0, false
+		}
+	}
+	kept, count = s.selectRowsOf(func(column int) *vector.Vector { return columns[column] }, nil, n)
+	return kept, count, true
+}
+
 // selectRows evaluates every predicate over the block's n rows, starting from
 // selection (nil: every row), into the state's bitmap. It returns the kept
 // rows, a read-only view valid until the state is next used, and their count.
 func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
+	return s.selectRowsOf(func(column int) *vector.Vector { return &s.views[column] }, selection, n)
+}
+
+func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
 	const header = bitmap.MarshalHeaderSize / 8
 	nw := (n + 63) / 64
 	if cap(s.sel) < header+nw {
@@ -378,15 +439,16 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 	for i := range s.filter.steps {
 		step := &s.filter.steps[i]
 		p := &step.ps[0]
-		v := &s.views[p.Column]
+		v := column(p.Column)
 		if p.Compare {
-			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
+			andExactColumnsOf(v, column(p.Against), p, words, n)
 			continue
 		}
 		if p.Op == ExactScanIn {
 			andExactStringIn(v, p.members, words, n)
 			continue
 		}
+		// typeswitch:partial the filter admits no other types (NewExactScanFilter)
 		switch p.Type.Oid {
 		case types.T_int8:
 			andExactOrdered[int8, int8, uint8](v, step, words, n)
@@ -423,17 +485,29 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 }
 
 // exactConstRun returns the first of ps and, if it is a comparison with a constant,
-// those right after it that compare the same column with a constant too.
+// those right after it that compare the same column with a constant too. Appending
+// to the result copies it.
 func exactConstRun(ps []ExactScanPredicate) []ExactScanPredicate {
 	n := 1
 	if ps[0].Compare || ps[0].Op == ExactScanIn {
-		return ps[:n]
+		return ps[:n:n]
 	}
 	for n < len(ps) && ps[n].Column == ps[0].Column && ps[n].Type.Oid == ps[0].Type.Oid &&
 		!ps[n].Compare && ps[n].Op != ExactScanIn {
 		n++
 	}
-	return ps[:n]
+	return ps[:n:n]
+}
+
+// isBounds reports whether the step only compares a column with constants, and
+// the values that pass have no gap.
+func (step *exactStep) isBounds() bool {
+	for i := range step.ps {
+		if p := &step.ps[i]; p.Compare || p.Op == ExactScanIn || p.Op == ExactScanNE {
+			return false
+		}
+	}
+	return true
 }
 
 type exactOrdered interface {

@@ -6432,12 +6432,11 @@ func TestLockWaitTimeoutZeroUsesEarlierCallerContext(t *testing.T) {
 				Policy:      pb.WaitPolicy_Wait,
 			}
 
-			// Short context to trigger fast timeout.
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer cancel()
-
-			// txn1 holds the lock.
-			_, err := l.Lock(ctx, 0, [][]byte{{1}}, []byte("txn1"), option)
+			// txn1 holds the lock. Taking it is setup: a slow machine must not
+			// spend the short deadline tested below, but a stall still fails.
+			setupCtx, setupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer setupCancel()
+			_, err := l.Lock(setupCtx, 0, [][]byte{{1}}, []byte("txn1"), option)
 			require.NoError(t, err)
 
 			// txn2 with LockWaitTimeout=0 should use the earlier context expiry
@@ -6445,6 +6444,8 @@ func TestLockWaitTimeoutZeroUsesEarlierCallerContext(t *testing.T) {
 			option2 := option
 			option2.LockWaitTimeout = 0
 			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
 			_, err = l.Lock(ctx, 0, [][]byte{{1}}, []byte("txn2"), option2)
 			elapsed := time.Since(start)
 
