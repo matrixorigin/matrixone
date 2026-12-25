@@ -527,6 +527,9 @@ func (svdt SystemVariableDoubleType) String() string {
 func (svdt SystemVariableDoubleType) Convert(value interface{}) (interface{}, error) {
 	cv1 := func(x float64) (interface{}, error) {
 		if x >= svdt.minimum && x <= svdt.maximum {
+			if x == 0 {
+				return float64(0), nil
+			}
 			return x, nil
 		}
 		return nil, errorConvertToDoubleFailed
@@ -2086,6 +2089,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("explicit_defaults_for_timestamp"),
 		Default:           int64(1),
+	},
+	"timestamp": {
+		Name:              "timestamp",
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableDoubleType("timestamp", 0, float64(math.MaxInt64)/1e9),
+		Default:           float64(0),
 	},
 	"external_user": {
 		Name:              "external_user",
