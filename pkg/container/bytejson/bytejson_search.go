@@ -660,6 +660,109 @@ func generateSearchKey(pg *pathGenerator, legs []subPath) ([]subPath, bool) {
 	return append(legs, subPath{tp: subPathKey, key: key}), true
 }
 
+func trySearchNumberIndex(pg *pathGenerator) (int, bool) {
+	str, _ := pg.nextUtil(func(b byte) bool {
+		return b >= '0' && b <= '9'
+	})
+	if len(str) == 0 {
+		return 0, false
+	}
+	index, err := strconv.ParseUint(str, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int(index), true
+}
+
+func trySearchArrayIndex(pg *pathGenerator, rs *subPathIndices) bool {
+	rs.num = 0
+	if pg.tryNext(lastKeyLen) == lastKey {
+		rs.tp = lastIndices
+		pg.skip(lastKeyLen)
+		trimSearchASCII(pg)
+		if pg.hasNext() && pg.front() == '-' {
+			pg.next()
+			trimSearchASCII(pg)
+			idx, ok := trySearchNumberIndex(pg)
+			if !ok {
+				return false
+			}
+			rs.num = idx
+			return true
+		}
+		return true
+	}
+	idx, ok := trySearchNumberIndex(pg)
+	if !ok {
+		return false
+	}
+	rs.tp = numberIndices
+	rs.num = idx
+	return true
+}
+
+// generateSearchIndex matches MySQL 8.0 parse_array_leg / parse_array_index
+// whitespace and range validation rules without altering shared path.go callers.
+func generateSearchIndex(pg *pathGenerator, legs []subPath) ([]subPath, bool) {
+	pg.next()
+	trimSearchASCII(pg)
+	if !pg.hasNext() {
+		return nil, false
+	}
+	if pg.front() == '*' {
+		pg.next()
+		legs = append(legs, subPath{
+			tp: subPathIdx,
+			idx: &subPathIndices{
+				tp:  numberIndices,
+				num: subPathIdxALL,
+			},
+		})
+	} else {
+		i1 := &subPathIndices{}
+		if !trySearchArrayIndex(pg, i1) {
+			return nil, false
+		}
+		trimSearchASCII(pg)
+		if !pg.hasNext() {
+			return nil, false
+		}
+		if len(pg.pathStr)-pg.pos > 3 &&
+			isASCIIJSONSpace(pg.pathStr[pg.pos-1]) &&
+			pg.pathStr[pg.pos] == 't' &&
+			pg.pathStr[pg.pos+1] == 'o' &&
+			isASCIIJSONSpace(pg.pathStr[pg.pos+2]) {
+			pg.skip(3)
+			trimSearchASCII(pg)
+			i2 := &subPathIndices{}
+			if !trySearchArrayIndex(pg, i2) {
+				return nil, false
+			}
+			if i1.tp == i2.tp && ((i1.tp == lastIndices && i1.num < i2.num) ||
+				(i1.tp == numberIndices && i1.num > i2.num)) {
+				return nil, false
+			}
+			legs = append(legs, subPath{
+				tp: subPathRange,
+				iRange: &subPathRangeExpr{
+					start: i1,
+					end:   i2,
+				},
+			})
+		} else {
+			legs = append(legs, subPath{
+				tp:  subPathIdx,
+				idx: i1,
+			})
+		}
+	}
+	trimSearchASCII(pg)
+	if !pg.hasNext() || pg.next() != ']' {
+		return nil, false
+	}
+	return legs, true
+}
+
 // ParseSearchJsonPath parses a JSON path filter for JSON_SEARCH with MySQL 8.0
 // codepoint-exact ECMAScript validation for unquoted member names.
 func ParseSearchJsonPath(path string) (Path, error) {
@@ -680,13 +783,7 @@ func ParseSearchJsonPath(path string) (Path, error) {
 		case '.':
 			subPaths, ok = generateSearchKey(pg, subPaths)
 		case '[':
-			subPaths, ok = pg.generateIndex(subPaths)
-			if ok && subPaths[len(subPaths)-1].tp == subPathRange {
-				r := subPaths[len(subPaths)-1].iRange
-				if r.start.tp == numberIndices && r.end.tp == numberIndices && r.start.num > r.end.num {
-					ok = false
-				}
-			}
+			subPaths, ok = generateSearchIndex(pg, subPaths)
 		case '*':
 			subPaths, ok = pg.generateDoubleStar(subPaths)
 		default:

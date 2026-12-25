@@ -589,6 +589,31 @@ func TestJSONSearch(t *testing.T) {
 					want: `["$[0]", "$[1]"]`,
 				},
 				{
+					name: "range-ws-tab-before-to-cr-repro",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, CONCAT('$[0', CHAR(9), 'to 1]'))`,
+					want: `"$[0]"`,
+				},
+				{
+					name: "range-ws-newline-cr-around-to",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'other', NULL, CONCAT('$[0', CHAR(10), 'to', CHAR(13), '1]'))`,
+					want: `"$[1]"`,
+				},
+				{
+					name: "range-ws-vtab-ff-around-to",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, CONCAT('$[0', CHAR(11), 'to', CHAR(12), '1]'))`,
+					want: `"$[0]"`,
+				},
+				{
+					name: "range-ws-tabs-newlines-last-minus-and-outer",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'all', '%', NULL, CONCAT(' ', CHAR(9), CHAR(10), '$[', CHAR(9), 'last', CHAR(13), '-', CHAR(11), '1', CHAR(12), 'to', CHAR(9), 'last', CHAR(10), ']', CHAR(13), CHAR(10)))`,
+					want: `["$[0]", "$[1]"]`,
+				},
+				{
+					name: "range-ws-equal-and-mixed-origin",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'all', '%', NULL, CONCAT('$[0', CHAR(9), 'to', CHAR(10), '0]'), CONCAT('$[last-1', CHAR(9), 'to', CHAR(10), '1]'))`,
+					want: `["$[0]", "$[1]"]`,
+				},
+				{
 					name: "double-star-dedup-single-string",
 					sql:  `SELECT JSON_SEARCH('{"x": {"x": "hit"}}', 'all', 'hit', NULL, '$**.x')`,
 					want: `"$.x.x"`,
@@ -696,6 +721,13 @@ func TestJSONSearch(t *testing.T) {
 				{"reversed-last-range-last-to-last-1", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[last to last-1]')`, 3143, "42000"},
 				{"reversed-last-range-last-1-to-last-2", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[last-1 to last-2]')`, 3143, "42000"},
 				{"reversed-numeric-range-nested-double-star", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$**.a[2 to 1]')`, 3143, "42000"},
+				{"range-missing-ws-before-to", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[0to 1]')`, 3143, "42000"},
+				{"range-missing-ws-after-to", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[0 to1]')`, 3143, "42000"},
+				{"range-uppercase-TO", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[0 TO 1]')`, 3143, "42000"},
+				{"reversed-numeric-range-tab-newline", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, CONCAT('$[2', CHAR(9), 'to', CHAR(10), '1]'))`, 3143, "42000"},
+				{"reversed-last-range-tab-newline", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, CONCAT('$[last', CHAR(9), 'to', CHAR(10), 'last-1]'))`, 3143, "42000"},
+				{"range-non-ws-control-char-backspace", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, CONCAT('$[0', CHAR(8), 'to 1]'))`, 3143, "42000"},
+				{"range-non-ws-control-char-nul", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, CONCAT('$[0', CHAR(0), 'to 1]'))`, 3143, "42000"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					_, err := conn.ExecContext(ctx, tc.sql)

@@ -539,8 +539,100 @@ func TestParseSearchJsonPathRangeValidation(t *testing.T) {
 		`$[2 to last-1]`,
 		`$[last-1 to 1]`,
 		`$[last-2 to 5]`,
+		`$[last - 0 to last]`,
+		`$[4294967295]`,
 	} {
 		_, err := ParseSearchJsonPath(valid)
 		require.NoError(t, err, "expected valid JSON range path: %s", valid)
+	}
+}
+
+func TestParseSearchJsonPathWhitespaceAndDelimiters(t *testing.T) {
+	// MySQL 8.0.45 sql-common/json_path.cc:272-488 allows ASCII whitespace
+	// (' ', '\t', '\n', '\r', '\v', '\f') around '$', legs, '[', ']', '*',
+	// '-', and separating range endpoints from lowercase 'to'.
+	arrDoc, err := ParseFromString(`["hit", "other"]`)
+	require.NoError(t, err)
+	objDoc, err := ParseFromString(`{"a": ["hit", "other"]}`)
+	require.NoError(t, err)
+	matchHit := func(v []byte) (bool, error) { return string(v) == "hit", nil }
+
+	for _, tc := range []struct {
+		name string
+		doc  ByteJson
+		path string
+		want []string
+	}{
+		{"tab-before-to", arrDoc, "$[0\tto 1]", []string{"$[0]"}},
+		{"tab-both-sides-of-to", arrDoc, "$[0\tto\t1]", []string{"$[0]"}},
+		{"newline-cr-around-to", arrDoc, "$[0\nto\r1]", []string{"$[0]"}},
+		{"crlf-vtab-around-to", arrDoc, "$[0\r\nto\v1]", []string{"$[0]"}},
+		{"vtab-ff-around-to", arrDoc, "$[0\vto\f1]", []string{"$[0]"}},
+		{"all-ascii-ws-in-range-and-last", arrDoc, " \t\n$\r[\vlast\t-\n1\fto\rlast\t]\r\n ", []string{"$[0]"}},
+		{"tab-equal-range", arrDoc, "$[0\tto\n0]", []string{"$[0]"}},
+		{"tab-mixed-0-to-last", arrDoc, "$[0\tto\nlast]", []string{"$[0]"}},
+		{"tab-mixed-last-1-to-1", arrDoc, "$[last-1\tto\n1]", []string{"$[0]"}},
+		{"ws-inside-single-index", arrDoc, "$[\t0\n]", []string{"$[0]"}},
+		{"ws-inside-wildcard", arrDoc, "$[\v*\f]", []string{"$[0]"}},
+		{"ws-around-member-and-bracket", objDoc, "\t$\n.\ra\v[\f0\tto\n1\r]\t", []string{"$.a[0]"}},
+		{"ws-around-double-star", objDoc, "$ ** . a [ 0 \t to \n 1 ]", []string{"$.a[0]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, parseErr := ParseSearchJsonPath(tc.path)
+			require.NoError(t, parseErr, "path=%q", tc.path)
+			locs, searchErr := tc.doc.Search([]*Path{&p}, true, matchHit, nil)
+			require.NoError(t, searchErr, "path=%q", tc.path)
+			require.Equal(t, tc.want, locs, "path=%q", tc.path)
+		})
+	}
+
+	// Negative controls per MySQL 8.0.45 json_path.cc:
+	// - mandatory ASCII whitespace before and after lowercase 'to'
+	// - case-sensitive 'to' and 'last'
+	// - non-whitespace control chars and Unicode NBSP rejected
+	// - descending ranges with non-space ASCII whitespace still rejected
+	// - malformed/unterminated indices, signs, uint32 overflow, split '**' rejected
+	for _, invalid := range []string{
+		"$[0to 1]",
+		"$[0 to1]",
+		"$[lastto 1]",
+		"$[last-1to last]",
+		"$[0 TO 1]",
+		"$[0 To 1]",
+		"$[0 tO 1]",
+		"$[LAST]",
+		"$[last to LAST]",
+		"$[2\tto\n1]",
+		"$[last\tto\nlast-1]",
+		"$[last\t-\n1\vto\flast\r-\t2]",
+		"$[0\x08to 1]",
+		"$[0 to\x081]",
+		"$[0\x00to 1]",
+		"$[0\u00a0to 1]",
+		"\u00a0$[0]",
+		"$[0 to ]",
+		"$[0 to]",
+		"$[0 to",
+		"$[0",
+		"$[last",
+		"$[last-",
+		"$[last- ]",
+		"$[0 to last-",
+		"$[0 to last",
+		"$[",
+		"$[\t",
+		"$[]",
+		"$[*",
+		"$[* to 1]",
+		"$[+0]",
+		"$[-1]",
+		"$[4294967296]",
+		"$[0foo]",
+		"$[lastfoo]",
+		"$* *.a",
+		"$**\t\n",
+	} {
+		_, parseErr := ParseSearchJsonPath(invalid)
+		require.Error(t, parseErr, "expected invalid JSON path: %q", invalid)
 	}
 }

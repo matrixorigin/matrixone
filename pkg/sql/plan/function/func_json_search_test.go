@@ -496,6 +496,18 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 	defer pathRevLast.Free(proc.Mp())
 	pathRevLast12 := makeConst("$[last-1 to last-2]", false)
 	defer pathRevLast12.Free(proc.Mp())
+	pathNoSpaceBeforeTo := makeConst("$[0to 1]", false)
+	defer pathNoSpaceBeforeTo.Free(proc.Mp())
+	pathNoSpaceAfterTo := makeConst("$[0 to1]", false)
+	defer pathNoSpaceAfterTo.Free(proc.Mp())
+	pathUpperTo := makeConst("$[0 TO 1]", false)
+	defer pathUpperTo.Free(proc.Mp())
+	pathRevTab21 := makeConst("$[2\tto\n1]", false)
+	defer pathRevTab21.Free(proc.Mp())
+	pathRevTabLast := makeConst("$[last\tto\nlast-1]", false)
+	defer pathRevTabLast.Free(proc.Mp())
+	pathCtrlBackspace := makeConst("$[0\x08to 1]", false)
+	defer pathCtrlBackspace.Free(proc.Mp())
 
 	for _, tc := range []struct {
 		name  string
@@ -515,6 +527,12 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 		{"reversed-numeric-range-1-to-0", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRev10}, 3143, "42000"},
 		{"reversed-last-range-last-to-last-1", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRevLast}, 3143, "42000"},
 		{"reversed-last-range-last-1-to-last-2", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRevLast12}, 3143, "42000"},
+		{"range-missing-ws-before-to", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathNoSpaceBeforeTo}, 3143, "42000"},
+		{"range-missing-ws-after-to", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathNoSpaceAfterTo}, 3143, "42000"},
+		{"range-uppercase-TO", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathUpperTo}, 3143, "42000"},
+		{"reversed-numeric-range-with-tab-newline", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRevTab21}, 3143, "42000"},
+		{"reversed-last-range-with-tab-newline", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRevTabLast}, 3143, "42000"},
+		{"range-control-char-backspace-before-to", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathCtrlBackspace}, 3143, "42000"},
 		{"multi-rune-escape", []*vector.Vector{docValid, modeOne, patHit, escMulti}, 1210, "HY000"},
 		{"non-const-escape", []*vector.Vector{docValid, modeOne, patHit, nonConstEsc}, 1210, "HY000"},
 		{"prepared-int-doc", []*vector.Vector{prepInt, modeOne, patHit}, 3146, "22032"},
@@ -529,7 +547,7 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 		})
 	}
 
-	// Valid equal-endpoint and mixed-origin range controls.
+	// Valid equal-endpoint, mixed-origin, and ASCII-whitespace range controls.
 	for _, tc := range []struct {
 		path string
 		pat  string
@@ -543,6 +561,10 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 		{"$[0 to last]", "hit", `"$[0]"`, false},
 		{"$[1 to last-1]", "other", "", true},
 		{"$[last-1 to 1]", "hit", `"$[0]"`, false},
+		{"$[0\tto 1]", "hit", `"$[0]"`, false},
+		{"$[0\nto\r1]", "other", `"$[1]"`, false},
+		{"$[0\vto\f1]", "hit", `"$[0]"`, false},
+		{" \t\n$[\tlast\r-\v1\fto\nlast\t]\r\n ", "hit", `"$[0]"`, false},
 	} {
 		pVec := makeConst(tc.path, false)
 		patVec := makeConst(tc.pat, false)
