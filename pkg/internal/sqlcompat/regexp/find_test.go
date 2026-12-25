@@ -8,6 +8,7 @@ package regexp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -521,22 +522,35 @@ func TestFindAllStringSubmatchIndex(t *testing.T) {
 	}
 }
 
-func TestFindAllStringSubmatchIndexFromLimit(t *testing.T) {
+func TestFindStringSubmatchIndexFrom(t *testing.T) {
+	re := MustCompile(`(a)|(b)`)
+	got := re.FindStringSubmatchIndexFrom("中ab", 3, nil)
+	if !slices.Equal(got, []int{3, 4, 3, 4, -1, -1}) {
+		t.Fatalf("first match: %v", got)
+	}
+	got = re.FindStringSubmatchIndexFrom("中ab", 4, got)
+	if !slices.Equal(got, []int{4, 5, -1, -1, 4, 5}) {
+		t.Fatalf("stale captures: %v", got)
+	}
+	if re.FindStringSubmatchIndexFrom("中ab", 5, got) != nil {
+		t.Fatal("unexpected match at end")
+	}
+	if MustCompile(`^b`).FindStringSubmatchIndexFrom("ab", 1, got) != nil {
+		t.Fatal("offset treated as beginning of subject")
+	}
+}
+
+func BenchmarkFindStringSubmatchIndexFrom(b *testing.B) {
 	re := MustCompile(`(a)`)
 	input := strings.Repeat("a", 4096)
-	const start = 1
-	first := testing.AllocsPerRun(3, func() {
-		matches := re.FindAllStringSubmatchIndexFrom(input, start, 1)
-		if len(matches) != 1 || matches[0][0] != start || matches[0][1] != start+1 {
-			t.Fatalf("unexpected first match: %v", matches)
+	b.ReportAllocs()
+	for b.Loop() {
+		var match []int
+		for i := range len(input) {
+			match = re.FindStringSubmatchIndexFrom(input, i, match)
+			if len(match) != 4 || match[0] != i {
+				b.Fatal(match)
+			}
 		}
-	})
-	all := testing.AllocsPerRun(3, func() {
-		if matches := re.FindAllStringSubmatchIndexFrom(input, start, -1); len(matches) != len(input)-start {
-			t.Fatalf("found %d matches, want %d", len(matches), len(input)-start)
-		}
-	})
-	if first >= all/16 {
-		t.Fatalf("one occurrence allocated %.0f times, all occurrences allocated %.0f times", first, all)
 	}
 }
