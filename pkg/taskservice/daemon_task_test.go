@@ -2233,25 +2233,24 @@ func TestRestartAdmissionKeepsInvocationCancellation(t *testing.T) {
 }
 
 func TestRestartStartClaimDoesNotOverwriteSupersedingControlRequest(t *testing.T) {
-	runTaskRunnerTest(t, func(r *taskRunner, s TaskService, store TaskStorage) {
-		dt := newDaemonTaskForTest(1, task.TaskStatus_RestartRequested, "foreign-runner")
-		dt.LastHeartbeat = time.Now().Add(-r.options.heartbeatTimeout - time.Second)
-		mustAddTestDaemonTask(t, store, 1, dt)
+	r, store := newDaemonHandleTestRunner(t)
 
-		current := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
-		require.Len(t, current, 1)
-		current[0].TaskStatus = task.TaskStatus_CancelRequested
-		mustUpdateTestDaemonTask(t, store, 1, current)
+	dt := newDaemonTaskForTest(1, task.TaskStatus_RestartRequested, "foreign-runner")
+	dt.LastHeartbeat = time.Now().Add(-r.options.heartbeatTimeout - time.Second)
+	mustAddTestDaemonTask(t, store, 1, dt)
 
-		claimed, err := r.startDaemonTask(context.Background(), &daemonTask{task: dt}, true)
-		require.NoError(t, err)
-		assert.False(t, claimed)
+	current := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
+	require.Len(t, current, 1)
+	current[0].TaskStatus = task.TaskStatus_CancelRequested
+	mustUpdateTestDaemonTask(t, store, 1, current)
 
-		got := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
-		require.Len(t, got, 1)
-		assert.Equal(t, task.TaskStatus_CancelRequested, got[0].TaskStatus)
-	}, WithRunnerParallelism(1),
-		WithRunnerFetchInterval(time.Millisecond))
+	claimed, err := r.startDaemonTask(context.Background(), &daemonTask{task: dt}, true)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+
+	got := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
+	require.Len(t, got, 1)
+	assert.Equal(t, task.TaskStatus_CancelRequested, got[0].TaskStatus)
 }
 
 func TestStartClaimDoesNotOverwriteSupersedingControlRequest(t *testing.T) {

@@ -283,7 +283,8 @@ func TestMultiTableUpdateLeftHandColdRepro(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				conn, wire := openCapturedConn(t, ctx, port, "mt-upd-"+tc.name, tc.foundRows)
 				dbName := "mt_upd_repro_" + tc.name
-				mustExecAll(t, ctx, conn, "DROP DATABASE IF EXISTS "+dbName, "CREATE DATABASE "+dbName, "USE "+dbName)
+				mustExecAll(t, ctx, conn, "DROP DATABASE IF EXISTS "+dbName, "CREATE DATABASE "+dbName, "USE "+dbName,
+					"SET SESSION mo_update_changed_rows = 1")
 				defer func() {
 					_, _ = conn.ExecContext(ctx, "DROP DATABASE IF EXISTS "+dbName)
 				}()
@@ -336,7 +337,8 @@ func TestMultiTableUpdateEdgeCases(t *testing.T) {
 			t.Run(modeName, func(t *testing.T) {
 				conn, wire := openCapturedConn(t, ctx, port, "mt-edge-"+modeName, foundRows)
 				dbName := "mt_upd_edge_" + modeName
-				mustExecAll(t, ctx, conn, "DROP DATABASE IF EXISTS "+dbName, "CREATE DATABASE "+dbName, "USE "+dbName)
+				mustExecAll(t, ctx, conn, "DROP DATABASE IF EXISTS "+dbName, "CREATE DATABASE "+dbName, "USE "+dbName,
+					"SET SESSION mo_update_changed_rows = 1")
 				defer func() {
 					_, _ = conn.ExecContext(ctx, "DROP DATABASE IF EXISTS "+dbName)
 				}()

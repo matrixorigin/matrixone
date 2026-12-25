@@ -214,6 +214,17 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 	bh.sql2result[aliceLockSQL] = newRefreshAuthLockResult("unlock", 0)
 	bh.sql2result[bobLockSQL] = newRefreshAuthLockResult("unlock", 0)
 
+	// A new connection must order its first read just like a cached checkout.
+	salt := []byte(oldSaltValue)
+	_, err = oldSession.AuthenticateUser(t.Context(), tenantName+":"+alice, "",
+		mysqlNativePasswordResponse([]byte(oldPassword), salt), salt, CheckPassword)
+	require.NoError(t, err)
+	require.Equal(t, eng.frontier, eng.waited, "fresh login must wait for committed defaults")
+	require.Equal(t, 1, variableReads)
+	require.Equal(t, int8(0), oldSession.GetSessionSysVars().Get("autocommit"))
+	eng.frontier.PhysicalTime++
+	variableReads = 0
+
 	refresh := func(user, password string) (*query.RefreshSessionAuthResponse, error) {
 		salt := []byte("abcdefghijabcdefghij")
 		req := &query.RefreshSessionAuthRequest{

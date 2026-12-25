@@ -503,7 +503,7 @@ func (a publishedViewAdmission) walkSelect(stmt *tree.Select) bool {
 		// inner WITH replaces the current table, rather than pushing a layer.
 		return a.walkSelect(s.Select)
 	case *tree.SelectClause:
-		if s.GroupBy != nil || s.Having != nil || s.Option&^tree.QuerySpecOptionAll != 0 || s.InternalIndexBackfillSourceID != 0 {
+		if s.GroupBy != nil || s.Having != nil || len(s.Windows) > 0 || s.Option&^tree.QuerySpecOptionAll != 0 || s.InternalIndexBackfillSourceID != 0 {
 			return false
 		}
 		if s.From != nil {

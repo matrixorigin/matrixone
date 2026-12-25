@@ -42,7 +42,7 @@ func bindAndOptimizeSelectQueryWithValidator(
 	skipStats bool,
 	allowZeroScalarRewrite bool,
 	mode viewBindingMode,
-	validate func(*Query, *BindContext) error,
+	validate func(*QueryBuilder, *BindContext) error,
 ) (*Plan, error) {
 	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, mode, validate, nil, nil)
 }
@@ -52,7 +52,7 @@ func buildSelectWithMetadata(
 	ctx CompilerContext,
 	stmt *tree.Select,
 	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
-	validate func(*Query, *BindContext) error,
+	validate func(*QueryBuilder, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
 ) (*Plan, error) {
@@ -65,7 +65,7 @@ func buildSelectWithOptions(
 	stmt *tree.Select,
 	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
 	mode viewBindingMode,
-	validate func(*Query, *BindContext) error,
+	validate func(*QueryBuilder, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
 ) (*Plan, error) {
@@ -102,7 +102,7 @@ func buildSelectWithOptions(
 	}
 	builder.qry.Steps = append(builder.qry.Steps, rootId)
 	if validate != nil {
-		if err = validate(builder.qry, bindCtx); err != nil {
+		if err = validate(builder, bindCtx); err != nil {
 			return nil, err
 		}
 	}

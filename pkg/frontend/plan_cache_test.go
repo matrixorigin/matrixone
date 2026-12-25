@@ -615,6 +615,40 @@ func TestSessionOptimizerHintsChangeKeepsPreparedHandleAndClearsPlanCache(t *tes
 	require.NotEqual(t, prepared.optimizerHints, "") // EXECUTE must rebuild this generation.
 }
 
+// Text UPDATE plans fix the change-count projection when planned, so an
+// effective mode change must drop them. Prepared handles keep their mode.
+func TestSessionUpdateChangedRowsChangeClearsPlanCache(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_update_changed_rows", int64(0)))
+	prepared := &PrepareStmt{Name: "counted"}
+	require.NoError(t, ses.SetPrepareStmt(ctx, "counted", prepared))
+
+	for _, step := range []struct {
+		value   int64
+		cleared bool
+	}{
+		{0, false}, // unchanged control
+		{1, true},  // off -> on
+		{1, false}, // unchanged control
+		{0, true},  // on -> off
+	} {
+		stmt := &trackedStatement{}
+		ses.cacheTestPlan("cached-update", []tree.Statement{stmt}, []*plan.Plan{{}})
+		require.NoError(t, ses.SetSessionSysVar(ctx, "mo_update_changed_rows", step.value))
+		require.Equal(t, !step.cleared, ses.planCache.isCached("cached-update"), "value=%d", step.value)
+		if step.cleared {
+			require.Equal(t, 1, stmt.freed)
+		} else {
+			ses.cleanCache()
+		}
+	}
+	stillPrepared, err := ses.GetPrepareStmt(ctx, "counted")
+	require.NoError(t, err)
+	require.Same(t, prepared, stillPrepared)
+}
+
 func TestSessionProtocolVersionChangeInvalidatesPlanCache(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
