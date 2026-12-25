@@ -177,6 +177,7 @@ func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bo
 		if err != nil {
 			return nil, err
 		}
+		appendJSONMergeWarningsInExpr(b.GetContext(), fn)
 		return b.projectColRef(pos)
 	}
 	if _, ok := astExpr.(*tree.FullTextMatchExpr); ok {
@@ -362,6 +363,7 @@ func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _
 		if err != nil {
 			return nil, err
 		}
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return b.projectColRef(pos)
 	}
 	return nil, errDistinctOrderNotProjected
@@ -592,6 +594,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		if !bound {
 			for _, field := range b.ctx.projectByAst {
 				if orderExprEqual(astExpr, field.ast) {
+					appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 					return makeProjectColRef(b.ctx, field.pos), nil
 				}
 			}
@@ -608,6 +611,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		}
 	}
 
+	originalOrderExpr := astExpr
 	if b.ctx.normalizeGroupingSetDistinct && !uses {
 		// The branch's group and aggregate lookups retain the SELECT spelling.
 		// When the qualified sort expression matches a selected expression,
@@ -624,6 +628,9 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 	expr, err := b.ProjectionBinder.BindExpr(astExpr, 0, true)
 	if err != nil {
 		return nil, err
+	}
+	if astExpr != originalOrderExpr {
+		appendJSONMergeWarningsInExpr(b.GetContext(), originalOrderExpr)
 	}
 
 	var colPos int32

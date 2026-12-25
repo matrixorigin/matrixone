@@ -711,6 +711,14 @@ func rebuildPreparePlan(
 	var newPlan *plan2.Plan
 	compilerCtx := executionSes.GetTxnCompileCtx()
 	err = withPreparedPlanningContext(execCtx, compilerCtx, prepareStmt, func() (err error) {
+		currentContext := compilerCtx.GetContext()
+		warningContext := currentContext
+		if warningContext == nil {
+			warningContext = execCtx.reqCtx
+		}
+		compilerCtx.SetContext(plan2.WithJSONMergeWarningOrigin(
+			warningContext, plan2.JSONMergeWarningInternalReprepare))
+		defer compilerCtx.SetContext(currentContext)
 		newPlan, err = buildFn(execCtx.reqCtx, executionSes, compilerCtx, originPrepareStmt)
 		return err
 	})
@@ -1596,6 +1604,16 @@ func buildPlanForCompileRetry(
 	prepared *PrepareStmt,
 ) (*plan2.Plan, error) {
 	ctx = withSessionNoUnsignedSubtraction(ctx, ses)
+	if prepared != nil {
+		currentContext := compilerContext.GetContext()
+		warningContext := currentContext
+		if warningContext == nil {
+			warningContext = ctx
+		}
+		compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(
+			warningContext, plan2.JSONMergeWarningInternalReprepare))
+		defer compilerContext.SetContext(currentContext)
+	}
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)
