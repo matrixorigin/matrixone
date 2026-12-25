@@ -95,4 +95,33 @@ insert into s values (3,7),(4,8);
 update t, s set t.v=s.w where t.id-10=s.id;
 select * from t order by id;
 
+-- LIMIT without ORDER BY takes the first rows in primary-key order.
+create table lm(id int primary key, v int);
+insert into lm values (11,0),(12,0),(13,0),(14,0);
+update lm set id=id+1 where id>=13;
+update lm set id=id+10 order by id desc;
+update lm set id=id-1 limit 2;
+select * from lm order by id;
+
+-- Stored generated unique keys, tables without a primary key and
+-- ON UPDATE CASCADE follow the same order.
+create table g(id int primary key, k int, kk int as (k*2) stored, unique key(kk));
+insert into g(id,k) values (1,1),(2,2),(3,3);
+update g set k=k+1;
+update g set k=k+1 order by id desc;
+select * from g order by id;
+create table nopk(a int, b int, unique key(a), key(b));
+insert into nopk values (1,1),(2,2),(3,3);
+update nopk set a=a+1;
+update nopk set a=a+1 order by a desc;
+select * from nopk order by a;
+create table par(id int primary key);
+create table chi(id int primary key, pid int, foreign key(pid) references par(id) on update cascade);
+insert into par values (1),(2),(3);
+insert into chi values (10,1),(20,2),(30,3);
+update par set id=id+1;
+update par set id=id+1 order by id desc;
+select * from par order by id;
+select * from chi order by id;
+
 drop database update_key_order;

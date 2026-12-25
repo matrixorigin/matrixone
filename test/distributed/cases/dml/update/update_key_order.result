@@ -193,4 +193,53 @@ select * from t order by id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 13  ¦  7  𝄀
 14  ¦  8
+create table lm(id int primary key, v int);
+insert into lm values (11,0),(12,0),(13,0),(14,0);
+update lm set id=id+1 where id>=13;
+Duplicate entry '14' for key 'id'
+update lm set id=id+10 order by id desc;
+update lm set id=id-1 limit 2;
+select * from lm order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+20  ¦  0  𝄀
+21  ¦  0  𝄀
+23  ¦  0  𝄀
+24  ¦  0
+create table g(id int primary key, k int, kk int as (k*2) stored, unique key(kk));
+insert into g(id,k) values (1,1),(2,2),(3,3);
+update g set k=k+1;
+Duplicate entry '4' for key 'kk'
+update g set k=k+1 order by id desc;
+select * from g order by id;
+➤ id[4,32,0]  ¦  k[4,32,0]  ¦  kk[4,32,0]  𝄀
+1  ¦  2  ¦  4  𝄀
+2  ¦  3  ¦  6  𝄀
+3  ¦  4  ¦  8
+create table nopk(a int, b int, unique key(a), key(b));
+insert into nopk values (1,1),(2,2),(3,3);
+update nopk set a=a+1;
+Duplicate entry '2' for key 'a'
+update nopk set a=a+1 order by a desc;
+select * from nopk order by a;
+➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
+2  ¦  1  𝄀
+3  ¦  2  𝄀
+4  ¦  3
+create table par(id int primary key);
+create table chi(id int primary key, pid int, foreign key(pid) references par(id) on update cascade);
+insert into par values (1),(2),(3);
+insert into chi values (10,1),(20,2),(30,3);
+update par set id=id+1;
+Duplicate entry '2' for key 'id'
+update par set id=id+1 order by id desc;
+select * from par order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+4
+select * from chi order by id;
+➤ id[4,32,0]  ¦  pid[4,32,0]  𝄀
+10  ¦  2  𝄀
+20  ¦  3  𝄀
+30  ¦  4
 drop database update_key_order;
