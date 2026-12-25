@@ -20,9 +20,9 @@ create database schemata_coll_dump /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLAT
 create database schemata_coll_comment /* COLLATE utf8mb4_bin */ COLLATE utf8mb4_unicode_ci;
 create database schemata_coll_comment_only /* COLLATE utf8mb4_bin */;
 create database schemata_coll_slash // COLLATE utf8mb4_bin
-  CHARACTER SET utf8mb4;
+CHARACTER SET utf8mb4;
 create database schemata_coll_dump_hash /*!40100 # COLLATE utf8mb4_bin
-  CHARACTER SET utf8 */;
+CHARACTER SET utf8 */;
 create database schemata_coll_binary character set binary;
 create database schemata_coll_utf8 collate utf8mb3_bin;
 create database schemata_coll_mismatch charset utf8 collate utf8mb4_bin;
