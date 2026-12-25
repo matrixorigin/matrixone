@@ -202,6 +202,9 @@ type Lexer struct {
 	lower                 int64
 	lastToken             int
 	previousToken         int
+	changeColState        uint8
+	inAlterTable          bool
+	parenDepth            int
 	alterCheckName        tree.Identifier
 	topLevelSemicolonEnds []int
 	sqlMode               SQLModeFlags
@@ -249,6 +252,9 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.lower = lower
 	l.lastToken = 0
 	l.previousToken = 0
+	l.changeColState = 0
+	l.inAlterTable = false
+	l.parenDepth = 0
 	l.alterCheckName = ""
 	l.topLevelSemicolonEnds = nil
 	l.sqlMode = sqlMode
@@ -329,8 +335,14 @@ func (l *Lexer) Lex(lval *yySymType) int {
 
 	switch typ {
 	case INTEGRAL:
+		l.advanceWindowDDLContext(typ)
+		l.previousToken = l.lastToken
+		l.lastToken = typ
 		return l.toInt(lval, str)
 	case FLOAT:
+		l.advanceWindowDDLContext(typ)
+		l.previousToken = l.lastToken
+		l.lastToken = typ
 		return l.toFloat(lval, str)
 	}
 
@@ -347,6 +359,14 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		typ = ID
 	}
 
+	isChangeNewCol := l.advanceWindowDDLContext(typ)
+
+	// WINDOW remains a valid unquoted identifier everywhere except when it
+	// introduces a SELECT ... WINDOW <name> AS (...) clause.
+	if typ == ID && !isChangeNewCol && strings.EqualFold(str, "window") && l.isWindowClauseAhead() {
+		typ = WINDOW
+	}
+
 	// Both ALTER CHECK and ALTER CONSTRAINT accept an identifier before ENFORCED or NOT ENFORCED.
 	if l.previousToken == ALTER && (l.lastToken == CHECK || l.lastToken == CONSTRAINT) {
 		l.alterCheckName = tree.Identifier(str)
@@ -355,6 +375,87 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	l.lastToken = typ
 	lval.str = str
 	return typ
+}
+
+// advanceWindowDDLContext tracks statement-level ALTER TABLE context,
+// parenthesis nesting, and `ALTER TABLE ... CHANGE [COLUMN] old_col new_col`
+// so generated-column definitions named `window` followed by `<type> AS (...)`
+// stay ordinary identifiers without blocking SELECT ... <ident> WINDOW clauses.
+func (l *Lexer) advanceWindowDDLContext(typ int) bool {
+	if typ == ';' || typ == 0 {
+		l.changeColState = 0
+		l.inAlterTable = false
+		l.parenDepth = 0
+		return false
+	}
+	if typ == '(' {
+		l.parenDepth++
+	} else if typ == ')' && l.parenDepth > 0 {
+		l.parenDepth--
+	}
+	if l.lastToken == ALTER && typ == TABLE && l.parenDepth == 0 {
+		l.inAlterTable = true
+	}
+	switch l.changeColState {
+	case 0:
+		if typ == CHANGE {
+			l.changeColState = 1
+		}
+		return false
+	case 1:
+		if typ == COLUMN {
+			l.changeColState = 4
+		} else {
+			l.changeColState = 2
+		}
+		return false
+	case 4:
+		l.changeColState = 2
+		return false
+	case 2:
+		if typ == '.' {
+			l.changeColState = 3
+			return false
+		}
+		l.changeColState = 0
+		return true
+	case 3:
+		l.changeColState = 2
+		return false
+	default:
+		l.changeColState = 0
+		return false
+	}
+}
+
+func (l *Lexer) isWindowClauseAhead() bool {
+	if l.inAlterTable && l.parenDepth == 0 && l.lastToken == MODIFY {
+		return false
+	}
+	// Only punctuation and strictly reserved keywords appear here; no
+	// non-reserved identifier token may suppress a SELECT WINDOW clause.
+	switch l.lastToken {
+	case 0, '(', ',', '.', AS, OVER, WINDOW,
+		ADD, CHANGE, COLUMN,
+		SELECT, FROM, JOIN, WHERE, HAVING, GROUP, ORDER, BY, ON, USING,
+		WITH, RECURSIVE, TABLE, CREATE, ALTER, DROP, INTO, SET,
+		RENAME, TO, AND, OR, NOT, XOR, BETWEEN, CASE, WHEN, THEN, ELSE,
+		UNION, INTERSECT, EXCEPT, MINUS, VALUES,
+		UPDATE, DELETE, INSERT, REPLACE:
+		return false
+	}
+	lookahead := *l.scanner
+	nameTyp, _ := lookahead.Scan()
+	switch nameTyp {
+	case 0, '(', ')', ',', ';', AS:
+		return false
+	}
+	asTyp, _ := lookahead.Scan()
+	if asTyp != AS {
+		return false
+	}
+	openTyp, _ := lookahead.Scan()
+	return openTyp == '('
 }
 
 func newAttributeCheckConstraint(expr tree.Expr, enforced bool, name string) *tree.AttributeCheckConstraint {

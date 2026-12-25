@@ -103,7 +103,7 @@ func zeroLimitScalarSourceSafe(statement tree.SelectStatement, ctx *BindContext)
 	}
 	clause, ok := selectNode.Select.(*tree.SelectClause)
 	if !ok || clause == nil || clause.Distinct || clause.GroupBy != nil ||
-		clause.Having != nil || clause.Option != 0 || clause.From == nil ||
+		clause.Having != nil || len(clause.Windows) != 0 || clause.Option != 0 || clause.From == nil ||
 		len(clause.From.Tables) != 1 || len(clause.Exprs) != 1 ||
 		clause.Exprs[0].Expr == nil {
 		return false

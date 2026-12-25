@@ -760,7 +760,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// Refer to this PR:https://github.com/matrixorigin/matrixone/pull/12093
 	// we have build SK using UK code path. So we might see UK in function signature even thought it could be for
 	// both UK and SK. To handle SK case, we will have flags to indicate if it's UK or SK.
-	canTruncate := delCtx.isDeleteWithoutFilters
+	// Temporary DELETE is transactional row DML. Lowering it to TRUNCATE would
+	// execute under its private physical name instead of its session alias.
+	canTruncate := delCtx.isDeleteWithoutFilters && !delCtx.tableDef.GetIsTemporary()
 
 	enabled, err := IsForeignKeyChecksEnabled(ctx)
 	if err != nil {

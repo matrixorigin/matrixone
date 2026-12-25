@@ -987,7 +987,6 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 	candidate.clientAddr = req.ClientAddress
 	candidate.skipAuthFailureRecord = proxy
 	candidate.deferAuthRestrictedApply = true
-	candidate.proxyReauth = proxy
 	committed := false
 	defer func() {
 		if committed {

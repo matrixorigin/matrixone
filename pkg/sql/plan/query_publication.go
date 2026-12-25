@@ -166,6 +166,8 @@ func firstQueryPublicationSelectIssue(stmt *tree.Select) queryPublicationSelectI
 		return queryPublicationSelectIssue{feature: "GROUP BY"}
 	case clause.Having != nil:
 		return queryPublicationSelectIssue{feature: "HAVING"}
+	case len(clause.Windows) != 0:
+		return queryPublicationSelectIssue{feature: "WINDOW"}
 	case stmt.TimeWindow != nil:
 		return queryPublicationSelectIssue{feature: "time window"}
 	case len(stmt.OrderBy) != 0:
