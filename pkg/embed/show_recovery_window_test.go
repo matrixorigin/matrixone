@@ -540,13 +540,17 @@ func TestPitrSequenceAndViewReplacement(t *testing.T) {
 	})
 }
 
-func TestSnapshotRestoreMissingPitrBindingRollsBack(t *testing.T) {
+func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, level := range []string{"database", "table"} {
-			for _, scenario := range []string{"expired", "recreated"} {
+			scenarios := []string{"expired", "recreated"}
+			if level == "table" {
+				scenarios = append(scenarios, "truncate", "copy", "copy-internal")
+			}
+			for _, scenario := range scenarios {
 				t.Run(level+"/"+scenario, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 					defer cancel()
@@ -567,6 +571,10 @@ func TestSnapshotRestoreMissingPitrBindingRollsBack(t *testing.T) {
 						exec("create table restore31918.t(id int primary key)")
 					}
 					create()
+					replacement := scenario == "truncate" || scenario == "copy" || scenario == "copy-internal"
+					if replacement {
+						exec("insert into restore31918.t values (42)")
+					}
 					exec("create snapshot old31918 for database restore31918")
 					policy := "create pitr active31918 for " + level + " restore31918"
 					if level == "table" {
@@ -574,7 +582,21 @@ func TestSnapshotRestoreMissingPitrBindingRollsBack(t *testing.T) {
 					}
 					policy += " range 1 'h'"
 					const restore = "restore database sys.restore31918{snapshot='old31918'}"
-					if scenario == "expired" {
+					if replacement {
+						if scenario == "truncate" {
+							exec("truncate table restore31918.t")
+						} else {
+							exec("alter table restore31918.t add column z int, add index(z)")
+							exec("delete from restore31918.t")
+						}
+						var replaced bool
+						require.NoError(t, db.QueryRowContext(ctx, "select rel_id <> rel_logical_id from mo_catalog.mo_tables where account_id=0 and reldatabase='restore31918' and relname='t'").Scan(&replaced))
+						require.True(t, replaced)
+						if scenario == "copy-internal" {
+							policy += " internal"
+						}
+						exec(policy)
+					} else if scenario == "expired" {
 						exec(policy)
 						exec(restore)
 						// Model a compacted history containing only the current
@@ -590,7 +612,7 @@ func TestSnapshotRestoreMissingPitrBindingRollsBack(t *testing.T) {
 						create()
 						exec(policy)
 					}
-					exec("insert into restore31918.t values (31918)")
+					exec("insert into restore31918.t(id) values (31918)")
 					binding := func() string {
 						t.Helper()
 						var id string
@@ -599,11 +621,17 @@ func TestSnapshotRestoreMissingPitrBindingRollsBack(t *testing.T) {
 					}
 					before := binding()
 					_, err := db.ExecContext(ctx, restore)
-					require.ErrorContains(t, err, "cannot verify PITR policy")
+					want := 31918
+					if replacement {
+						require.NoError(t, err)
+						want = 42
+					} else {
+						require.ErrorContains(t, err, "cannot verify PITR policy")
+					}
 					require.Equal(t, before, binding())
 					var marker int
 					require.NoError(t, db.QueryRowContext(ctx, "select id from restore31918.t").Scan(&marker))
-					require.Equal(t, 31918, marker)
+					require.Equal(t, want, marker)
 				})
 			}
 		}

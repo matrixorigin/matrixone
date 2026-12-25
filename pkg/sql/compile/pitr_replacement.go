@@ -105,6 +105,7 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 		for chunk := range slices.Chunk(drops, batchSize) {
 			// A rename preserves the physical ID but not the bound name.
 			ids, matches := make([]string, len(chunk)), make([]string, len(chunk))
+			var replacements []string
 			for i, drop := range chunk {
 				ids[i] = fmt.Sprint(drop.id)
 				match := fmt.Sprintf("p.obj_id = %d and p.database_name = '%s'", drop.id, sqlquote.EscapeString(drop.db))
@@ -112,6 +113,12 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 					match += " and p.table_name = '" + sqlquote.EscapeString(drop.table) + "'"
 				}
 				matches[i] = "(" + match + ")"
+				// A physical replacement before CREATE PITR leaves no policy
+				// history for the old ID. Tie its logical ID to this exact binding.
+				if !scope.database && drop.logical != 0 && drop.logical != drop.id {
+					replacements = append(replacements, fmt.Sprintf("(%s and %d in (%s,ifnull(%s,0)))",
+						match, drop.logical, sourceID, logical))
+				}
 			}
 			filter := fmt.Sprintf("where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
 				scope.account, level, strings.Join(ids, ","))
@@ -120,6 +127,12 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 			candidates := fmt.Sprintf("select p.pitr_id, %s, ifnull(%s,0) from mo_catalog.mo_pitr p %s%s "+
 				"and h.obj_id is null and %s is not null and p.obj_id not in (%s,ifnull(%s,0))",
 				sourceID, logical, source, filter, sourceID, sourceID, logical)
+			match := fmt.Sprintf("ifnull(h.obj_id,p.obj_id) in (%s,%s)", sourceID, logical)
+			if len(replacements) > 0 {
+				sameObject := "(" + strings.Join(replacements, " or ") + ")"
+				candidates += " and not " + sameObject
+				match += " or (h.obj_id is null and " + sameObject + ")"
+			}
 			bindings, err := verify(candidates)
 			if err != nil {
 				return err
@@ -133,7 +146,6 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 				}
 				verified = append(verified, policy)
 			}
-			match := fmt.Sprintf("ifnull(h.obj_id,p.obj_id) in (%s,%s)", sourceID, logical)
 			if len(verified) > 0 {
 				for i, policy := range verified {
 					verified[i] = "'" + sqlquote.EscapeString(policy) + "'"
