@@ -70,9 +70,13 @@ update qu8 set v = '[55,55,55,55]' where a = 1;
 update qbf set v = '[55,55,55,55]' where a = 1;
 update qf set v = '[55,55,55,55]' where a = 1;
 select sleep(30);
+-- @wait_expect(2, 120)
 select a from qi8 order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @wait_expect(2, 120)
 select a from qu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @wait_expect(2, 120)
 select a from qbf order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @wait_expect(2, 120)
 select a from qf order by l2_distance(v,'[1,1,1,1]') limit 3;
 
 drop table qi8;
