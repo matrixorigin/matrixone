@@ -220,9 +220,7 @@ def test_vector_similarity_order_and_strict_threshold(query, api, metric, thresh
             driver.create_function('cosine_distance', 2, lambda a, b: distance(a, b, 'cosine'))
             driver.create_function('inner_product', 2, lambda a, b: distance(a, b, 'inner_product'))
             table.create(connection)
-            connection.execute(
-                table.insert(), [{'id': i, 'embedding': value} for i, value in enumerate(vectors, 1)]
-            )
+            connection.execute(table.insert(), [{'id': i, 'embedding': value} for i, value in enumerate(vectors, 1)])
 
             embedding = table.c.embedding
             if api == 'column':
