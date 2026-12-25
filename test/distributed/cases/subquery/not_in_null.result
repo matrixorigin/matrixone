@@ -390,6 +390,44 @@ deallocate prepare pdep;
 deallocate prepare pnull;
 deallocate prepare pnonull;
 deallocate prepare pparam;
+create table dml_target (id int not null primary key, n int not null);
+create table dml_src (id int not null);
+create table dml_list (k int not null);
+insert into dml_target values (1,0),(2,0);
+insert into dml_src values (1),(2);
+insert into dml_list values (1);
+start transaction;
+select id from dml_target where id not in (select max(k) from dml_list where k < 0) for update;
+➤ id[4,32,0]
+rollback;
+select id from dml_target where id not in (select max(k) from dml_list where k < 0);
+➤ id[4,32,0]
+update dml_target set n = 7 where id not in (select max(k) from dml_list where k < 0);
+select * from dml_target order by id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0
+delete from dml_target where id not in (select max(k) from dml_list where k < 0);
+select * from dml_target order by id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0
+update dml_target set n = 9 where id not in (
+select dml_list.k from dml_src left join dml_list on dml_src.id = dml_list.k
+where dml_src.id = 2
+);
+select * from dml_target order by id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0
+delete from dml_target where id not in (
+select dml_list.k from dml_src left join dml_list on dml_src.id = dml_list.k
+where dml_src.id = 2
+);
+select * from dml_target order by id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;
 select count(*) from a1m where a1m.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000);
