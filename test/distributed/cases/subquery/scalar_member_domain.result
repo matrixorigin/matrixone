@@ -55,6 +55,17 @@ select o.id, (select i.e from members i where i.id=o.id)+0 as inner_num,
 2  ¦  2  ¦  10  ¦  1  ¦  null  𝄀
 3  ¦  3  ¦  ABC  ¦  4  ¦  null  𝄀
 4  ¦  null  ¦  null  ¦  null  ¦  null
+select o.id, (select i.e from members i where i.id=o.id) as label,
+(select distinct i.s from members i where i.id=o.id) as flags
+from members o where o.id in (1,2) order by label,3;
+➤ id[4,32,0]  ¦  label[12,-1,0]  ¦  flags[12,-1,0]  𝄀
+1  ¦  20  ¦  1  𝄀
+2  ¦  10  ¦  3
+select o.id, (select i.s from members i where i.id=o.id) as flags
+from members o where o.id in (1,2) order by 2;
+➤ id[4,32,0]  ¦  flags[12,-1,0]  𝄀
+2  ¦  3  𝄀
+1  ¦  1
 select (select e from members where id=99)+0 as missing, (select distinct s from members where id=4) as null_label;
 ➤ missing[-5,64,0]  ¦  null_label[12,-1,0]  𝄀
 null  ¦  null

@@ -32,6 +32,11 @@ select o.id, (select i.e from members i where i.id=o.id)+0 as inner_num,
        (select distinct o.e from members i where i.id=o.id) as outer_label,
        (select distinct o.s from members i where i.id=o.id)+0 as outer_mask,
        (select o.e where false) as no_match from members o order by o.id;
+select o.id, (select i.e from members i where i.id=o.id) as label,
+(select distinct i.s from members i where i.id=o.id) as flags
+from members o where o.id in (1,2) order by label,3;
+select o.id, (select i.s from members i where i.id=o.id) as flags
+from members o where o.id in (1,2) order by 2;
 select (select e from members where id=99)+0 as missing, (select distinct s from members where id=4) as null_label;
 select (select e from members where id<3)+0 as too_many;
 drop database scalar_member_domain;

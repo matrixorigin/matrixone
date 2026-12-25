@@ -10107,6 +10107,35 @@ func splitWindowDependentHavingFilters(boundHavingList []*plan.Expr, windowTag i
 	return preWindow, postWindow
 }
 
+func (builder *QueryBuilder) flattenProjectionSubqueries(ctx *BindContext, nodeID int32, allowDemand bool, sortKeys []bool) (int32, error) {
+	for i, proj := range ctx.projects {
+		// ORDER BY and DISTINCT can append the raw operand of a visible
+		// ENUM/SET display. Both copies refer to the same subquery plan.
+		// Find its slot before flattening rewrites the operand in place.
+		var rawPos int32
+		if fn := proj.GetF(); validMySQLSpecialDisplayCallForBuilder(fn, builder) && hasSubquery(fn.Args[1]) {
+			key, err := projectExprKey(fn.Args[1])
+			if err != nil {
+				return 0, err
+			}
+			rawPos = ctx.projectByExpr[key]
+		}
+		// A hidden sort key needs the shared operand before LIMIT too.
+		shareRaw := int(rawPos) > i
+		required := allowDemand || sortKeys != nil && (sortKeys[i] || shareRaw && sortKeys[rawPos])
+		var err error
+		nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, required)
+		if err != nil {
+			return 0, err
+		}
+		ctx.projects[i] = proj
+		if shareRaw {
+			ctx.projects[rawPos] = DeepCopyExpr(proj.GetF().Args[1])
+		}
+	}
+	return nodeID, nil
+}
+
 func (builder *QueryBuilder) appendProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
@@ -10114,12 +10143,9 @@ func (builder *QueryBuilder) appendProjectionNode(
 	allowDemand bool,
 	sortKeys []bool,
 ) (newNodeID int32, err error) {
-	for i, proj := range ctx.projects {
-		required := allowDemand || sortKeys != nil && sortKeys[i]
-		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, required); err != nil {
-			return
-		}
-		ctx.projects[i] = proj
+	nodeID, err = builder.flattenProjectionSubqueries(ctx, nodeID, allowDemand, sortKeys)
+	if err != nil {
+		return
 	}
 
 	nodeID = builder.appendNode(&plan.Node{
@@ -10141,11 +10167,9 @@ func (builder *QueryBuilder) appendGroupingSetDistinctProjectionNode(
 	notCacheable bool,
 	allowDemand bool,
 ) (newNodeID int32, err error) {
-	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, allowDemand); err != nil {
-			return
-		}
-		ctx.projects[i] = proj
+	nodeID, err = builder.flattenProjectionSubqueries(ctx, nodeID, allowDemand, nil)
+	if err != nil {
+		return
 	}
 
 	originalProjects := ctx.projects
