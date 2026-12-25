@@ -1094,7 +1094,7 @@ func (builder *QueryBuilder) sameUnionExistenceInput(left, right int32) bool {
 	for _, nodes := range [][]*plan.Node{leftNodes, rightNodes} {
 		for _, node := range nodes {
 			for i, filter := range node.FilterList {
-				if normalized, ok := normalizeCorrelatedSetFilter(filter, func(*plan.ColRef) bool { return true }); ok {
+				if normalized, ok := normalizeCorrelatedSetFilter(filter, false, func(*plan.ColRef) bool { return true }); ok {
 					node.FilterList[i] = normalized
 				}
 			}
@@ -1203,7 +1203,7 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 			if !allCorrColsAtDepthOne(filter) {
 				return false
 			}
-			key, ok := normalizeCorrelatedSetFilter(filter, func(col *plan.ColRef) bool {
+			key, ok := normalizeCorrelatedSetFilter(filter, false, func(col *plan.ColRef) bool {
 				col.RelPos, col.ColPos = 0, ordinal
 				ordinal++
 				return true
@@ -1229,8 +1229,9 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 	return true
 }
 
-func normalizeCorrelatedSetFilter(expr *Expr, mapColumn func(*plan.ColRef) bool) (*Expr, bool) {
-	if !correlatedKeyEquality(expr) {
+func normalizeCorrelatedSetFilter(expr *Expr, directProbe bool, mapColumn func(*plan.ColRef) bool) (*Expr, bool) {
+	inner, nullSafe := correlatedComparisonOperand(expr, directProbe)
+	if nullSafe || inner.GetCol() == nil {
 		return nil, false
 	}
 	copy := DeepCopyExpr(expr)
@@ -1238,7 +1239,9 @@ func normalizeCorrelatedSetFilter(expr *Expr, mapColumn func(*plan.ColRef) bool)
 	if fn.Func.ObjName == "istrue" {
 		fn = fn.Args[0].GetF()
 	}
-	if !hasCorrCol(fn.Args[0]) {
+	// Only equality is symmetric. Keep range operands in their original
+	// order so opposite comparisons cannot acquire the same join condition.
+	if !isNonEqComparison(fn.Func.ObjName) && !hasCorrCol(fn.Args[0]) {
 		fn.Args[0], fn.Args[1] = fn.Args[1], fn.Args[0]
 	}
 	ok := true
@@ -1470,10 +1473,51 @@ func (builder *QueryBuilder) scalarUnionLookupInput(out *plan.Node) (union *plan
 	}
 }
 
+// Moving a range through a reduction would change its input. Only direct
+// arms can leave the comparison to SINGLE and deduplicate the visible value.
+func (builder *QueryBuilder) directScalarUnionProbe(id int32) *plan.Node {
+	union, distinct := builder.scalarUnionLookupInput(builder.qry.Nodes[id])
+	if union == nil || union.NodeType == plan.Node_UNION && !distinct {
+		return nil
+	}
+	for _, child := range union.Children {
+		project := builder.qry.Nodes[child]
+		if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 {
+			return nil
+		}
+		filter := builder.qry.Nodes[project.Children[0]]
+		if filter.NodeType != plan.Node_FILTER || len(filter.Children) != 1 ||
+			builder.qry.Nodes[filter.Children[0]].NodeType != plan.Node_TABLE_SCAN {
+			return nil
+		}
+	}
+	return union
+}
+
+// A hash key runs on every probe row, before any match or branch guard.
+// Only filters already below the join constrain those rows. In particular,
+// the WHERE being flattened may still be pending in the bind context.
+func (builder *QueryBuilder) scalarUnionProbeRanges(id int32) integerColumnRanges {
+	var filters []*Expr
+	for {
+		input := builder.qry.Nodes[builder.correlatedSetRowInput(id)]
+		if child, ok := correlatedSetInputBeforePage(input); ok {
+			id = child
+			continue
+		}
+		if input.NodeType != plan.Node_FILTER || len(input.Children) != 1 || input.IsEnd || input.RollupFilter {
+			break
+		}
+		filters = append(filters, input.FilterList...)
+		id = input.Children[0]
+	}
+	return integerRangesFromFilters(splitPlanConjunctions(filters))
+}
+
 // Keep a fallible predicate inside the match, before checking cardinality,
 // and a fallible value above it. Both use the same arm tag and raw operands.
 // pullupThroughUnion has already aligned the correlation keys.
-func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *BindContext, keyCount int) (*Expr, error) {
+func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *BindContext, keyCount int, directProbe *plan.Node) (*Expr, error) {
 	root := join.Children[1]
 	out := builder.qry.Nodes[root]
 	union, probeDistinct := builder.scalarUnionLookupInput(out)
@@ -1483,8 +1527,17 @@ func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *Bind
 	unsupported := func() (*Expr, error) {
 		return nil, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
 	}
+	var ranges integerColumnRanges
+	rangeProbe := false
 	for _, key := range join.OnList[:keyCount] {
-		if !scalarUnionExprSafe(key) {
+		rangeProbe = rangeProbe || isNonEqComparison(key.GetF().GetFunc().GetObjName())
+		if scalarUnionExprSafe(key) || union == directProbe && scalarProjectionLiftable(key) {
+			continue
+		}
+		if ranges == nil {
+			ranges = builder.scalarUnionProbeRanges(join.Children[0])
+		}
+		if len(ranges) == 0 || !correlatedSetExpressionSafeWithColumns(key, ranges) {
 			return unsupported()
 		}
 	}
@@ -1511,7 +1564,9 @@ func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *Bind
 	if builder.subtreeContains(root, unsafeScalarUnionInput) {
 		return unsupported()
 	}
-	if !hasFilter && !hasValue {
+	// A range can match several hidden keys for one visible result. As
+	// with a delayed filter, only SINGLE can count the surviving values.
+	if !hasFilter && !hasValue && !(rangeProbe && probeDistinct) {
 		return nil, nil
 	}
 	ref := out.ProjectList[0].GetCol()
@@ -1533,6 +1588,9 @@ func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *Bind
 			return unsupported()
 		}
 		set.NodeType = plan.Node_UNION_ALL
+	}
+	if !hasFilter && !hasValue {
+		return nil, nil
 	}
 	for _, input := range arms {
 		arm := input.project
@@ -2124,9 +2182,10 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 				// restricted to rows that demand the subquery result.
 				return subID, nil, guarded, true, nil
 			}
-			if !selective {
-				// Identical equality keys already use the ordinary pull-up path.
-				// It does not need an additional filtered domain.
+			if !selective && !slices.ContainsFunc(whereFilters, hasSubquery) {
+				// A projection probes the filtered input directly. While binding
+				// WHERE, apply its safe conjuncts to the domain before using
+				// their bounds. The final join alone cannot enforce them.
 				return subID, nil, false, false, nil
 			}
 		}

@@ -413,7 +413,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		// LIMIT and OFFSET apply to completed groups. An aggregate input
 		// still consumes every filtered row, subject to its CASE guard.
 		canEvaluateAllRows := allowDemand || scope != nil && scope.where || reboundInput
-		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, scope != nil && scope.windowInput, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
+		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, scope, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
 		if err == nil && (ownsSet || ownsWindow || ownsPartition) {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
@@ -710,7 +710,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	ctx *BindContext,
 	nullResultRejected bool,
 	selective bool,
-	windowInput bool,
+	scope *subqueryFlattenScope,
 	allowDeepGate bool,
 	canEvaluateAllRows bool,
 	demand *plan.Expr,
@@ -831,6 +831,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 
 	if subquery.Typ == plan.SubqueryRef_SCALAR {
+		windowInput := scope != nil && scope.windowInput
 		if len(subCtx.projects) > 0 && subCtx.projects[0].GetCorr() == nil && hasCorrCol(subCtx.projects[0]) {
 			scalarMixed = exprHasColRef(subCtx.projects[0])
 		}
@@ -1034,13 +1035,23 @@ func (builder *QueryBuilder) flattenSubquery(
 	eagerLookup := selective && demand != nil && !subCtx.aggregateInputRebound &&
 		canEvaluateAllRows && subCtx.unpagedQuantifiedSingleton && !partitionedSet &&
 		pagination == nil && builder.eagerQuantifiedLookup(subID)
+	// A direct SINGLE sees the actual outer rows, including any page.
+	// Only an unconditional projection can evaluate a fallible outer operand
+	// there without speculating on rows outside the subquery's demand.
+	scalarSet := builder.hasCorrelatedSet && subCtx.isCorrelated && subquery.Typ == plan.SubqueryRef_SCALAR
+	unionLookup := scalarSet && !partitionedSet && !commonSetInput && scalarMatch == nil && !rootLimitIsZero
+	var directProbe *plan.Node
 	if len(preds) == 0 {
+		if unionLookup && !subCtx.hasSingleRow && !selective && canEvaluateAllRows &&
+			pagination == nil && (scope == nil || !scope.where) {
+			directProbe = builder.directScalarUnionProbe(subID)
+		}
 		options := predicatePullup{
-			empty: rootLimitIsZero,
-			safeUngrouped: builder.hasCorrelatedSet && subCtx.isCorrelated && subquery.Typ == plan.SubqueryRef_SCALAR &&
-				builder.scalarSetHasSharedAggregateInput(subID),
-			demandUnmet: selective && !guardedPartition && !totalExistence && strictSetKeys,
-			pagination:  pagination, byteKeyBoundary: byteKeyBoundary, preserveBoundary: preserveBoundary,
+			directProbe:   directProbe,
+			empty:         rootLimitIsZero,
+			safeUngrouped: scalarSet && builder.scalarSetHasSharedAggregateInput(subID),
+			demandUnmet:   selective && !guardedPartition && !totalExistence && strictSetKeys,
+			pagination:    pagination, byteKeyBoundary: byteKeyBoundary, preserveBoundary: preserveBoundary,
 		}
 		subID, preds, err = builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, options)
 		if err != nil {
@@ -1207,9 +1218,8 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 		// The domain proof can stop before inspecting every arm. Validate
 		// the final lookup, including filters left behind by pull-up.
-		if builder.hasCorrelatedSet && subCtx.isCorrelated && !partitionedSet && !commonSetInput &&
-			!finalizeProjection && scalarMatch == nil && !rootLimitIsZero && keyCount > 0 {
-			postJoinProjection, err = builder.prepareScalarUnionLookup(join, subCtx, keyCount)
+		if unionLookup && !finalizeProjection && keyCount > 0 {
+			postJoinProjection, err = builder.prepareScalarUnionLookup(join, subCtx, keyCount, directProbe)
 			if err != nil {
 				return nodeID, nil, err
 			}
@@ -2958,6 +2968,7 @@ func splitTotalCorrelatedConjunctions(predicates []*Expr) []*Expr {
 // These properties belong to the subquery as a whole and stay fixed while
 // predicates are lifted from its children.
 type predicatePullup struct {
+	directProbe                       *plan.Node
 	empty, safeUngrouped, demandUnmet bool
 	pagination                        *postJoinPagination
 	byteKeyBoundary, preserveBoundary int32
@@ -3035,7 +3046,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 	}
 	if isUnion {
-		preds, err = builder.pullupThroughUnion(node, unionPreds, ungroupedAggregate, opts.demandUnmet)
+		preds, err = builder.pullupThroughUnion(node, unionPreds, ungroupedAggregate, opts)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -3171,7 +3182,7 @@ func (builder *QueryBuilder) hasUngroupedAggregate(nodeID int32) bool {
 // pullupThroughUnion carries correlation keys through both inputs. Comparing
 // the remapped predicates proves that one join condition applies to both while
 // keeping the operands, their values, and their evaluation independent.
-func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*plan.Expr, ungroupedAggregate, demandUnmet bool) ([]*plan.Expr, error) {
+func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*plan.Expr, ungroupedAggregate bool, opts predicatePullup) ([]*plan.Expr, error) {
 	if len(inputs) == 2 && len(inputs[0]) == 0 && len(inputs[1]) == 0 {
 		return nil, nil
 	}
@@ -3179,7 +3190,7 @@ func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*pla
 		return moerr.NewNYI(builder.GetContext(), "correlated UNION with incompatible predicates or keys")
 	}
 	if len(node.Children) != 2 || len(node.BindingTags) != 1 || len(inputs) != 2 ||
-		len(inputs[0]) == 0 || len(inputs[0]) != len(inputs[1]) || ungroupedAggregate || demandUnmet {
+		len(inputs[0]) == 0 || len(inputs[0]) != len(inputs[1]) || ungroupedAggregate || opts.demandUnmet {
 		return nil, unsupported()
 	}
 	left, right := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
@@ -3199,7 +3210,7 @@ func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*pla
 	}
 	used := make(map[int32]struct{}, len(left.ProjectList)-baseWidth)
 	remap := func(expr *plan.Expr, inputTag int32) (*plan.Expr, bool) {
-		return normalizeCorrelatedSetFilter(expr, func(col *plan.ColRef) bool {
+		return normalizeCorrelatedSetFilter(expr, node == opts.directProbe, func(col *plan.ColRef) bool {
 			if col.RelPos != inputTag || col.ColPos < int32(baseWidth) || int(col.ColPos) >= len(left.ProjectList) {
 				return false
 			}
@@ -3228,18 +3239,18 @@ func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*pla
 }
 
 func correlatedSetEquality(expr *plan.Expr) bool {
-	return allCorrColsAtDepthOne(expr) && correlatedKeyEquality(expr)
-}
-
-func correlatedKeyEquality(expr *plan.Expr) bool {
 	inner, nullSafe := correlatedEqualityOperand(expr)
-	return !nullSafe && inner.GetCol() != nil
+	return !nullSafe && inner.GetCol() != nil && allCorrColsAtDepthOne(expr)
 }
 
 // An equality fixes the complete inner operand that pullupThroughAgg
 // groups by. NULL-safe equality also fixes one group, but set rewrites
 // require ordinary equality on a bare column.
 func correlatedEqualityOperand(expr *Expr) (inner *Expr, nullSafe bool) {
+	return correlatedComparisonOperand(expr, false)
+}
+
+func correlatedComparisonOperand(expr *Expr, allowRange bool) (inner *Expr, nullSafe bool) {
 	if scalarResultMayChangeWhenRepeated(expr) {
 		return nil, false
 	}
@@ -3252,7 +3263,10 @@ func correlatedEqualityOperand(expr *Expr) (inner *Expr, nullSafe bool) {
 	}
 	nullSafe = fn.Func.ObjName == "<=>"
 	if !nullSafe && fn.Func.ObjName != "=" && !IsEqualFunc(fn.Func.Obj) {
-		return nil, false
+		// A range is a residual on the actual probe, never a grouping key.
+		if !allowRange || fn != expr.GetF() || !isNonEqComparison(fn.Func.ObjName) || !allCorrColsAtDepthOne(expr) {
+			return nil, false
+		}
 	}
 	outer, inner := fn.Args[0], fn.Args[1]
 	if hasCorrCol(inner) {

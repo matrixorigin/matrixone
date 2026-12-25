@@ -382,6 +382,33 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 				require.ErrorAs(t, err, &mysqlErr)
 				require.Equal(t, uint16(1690), mysqlErr.Number)
 
+				// The first two outer rows match three different inner keys with
+				// the same value. Only the next page demands the overflowing sum.
+				page := from + "a.k=3 order by o.k limit 2"
+				require.Equal(t, []int{1, 1}, intRows(t, "select "+scalar+page))
+				err = db.QueryRowContext(ctx, "select "+scalar+page+" offset 2").Scan(&value)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, uint16(1690), mysqlErr.Number)
+				err = db.QueryRowContext(ctx, "select ("+branch+" union all "+branch+")"+page).Scan(&value)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, uint16(1242), mysqlErr.Number)
+
+				// While binding WHERE the point restriction has not yet been
+				// applied to the probe. Its position must not affect the result.
+				predicate := "(" + singleSource + " union " + singleSource + ")=1"
+				for _, filter := range []string{
+					predicate + " and o.k=1 and a.k=3",
+					"o.k=1 and a.k=3 and " + predicate,
+				} {
+					require.Equal(t, []int{2}, intRows(t, "select count(*)"+from+filter))
+				}
+
+				// The bound applies to every probe row. The conversion, however,
+				// must run only for matching keys in the selected branch.
+				guarded := "select i.k from union_inner i where i.k=o.k+o.k and cast(if(i.k=2,'2','bad') as signed)>0"
+				query = "select if(a.k=3,(" + guarded + " union all " + guarded + " and i.k<0),99)" + from
+				require.Equal(t, []int{2, 2}, intRows(t, query+"1<=o.k and o.k<2 and a.k=3"))
+
 				branch = "select k from union_inner i where i.k<o.k+a.k"
 				scalar = "(" + branch + " union " + branch + ")"
 				query = "select if(o.k=1,99," + scalar + ")" + from + "o.k=1 and a.k=3"
