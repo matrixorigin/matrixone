@@ -91,11 +91,13 @@ func workerProfileStart(r WorkerRequest) (func() error, error) {
 	return func() error { return nil }, nil
 }
 
+const nativeProfileFile = "native-current.json"
+
 func configureNativeProfile(ctx context.Context, conn *sql.Conn, r WorkerRequest) error {
 	if r.Profile == nil || r.Profile.Kind != "operator" || r.Engine.Name != "duckdb" {
 		return nil
 	}
-	for _, s := range []string{"SET profiling_mode = 'detailed'", "SET profiling_coverage = 'ALL'", "SET enable_profiling = 'json'"} {
+	for _, s := range []string{"SET profiling_mode = 'detailed'", "SET profiling_coverage = 'ALL'", "SET enable_profiling = 'json'", "SET profiling_output = " + quoteSQL(filepath.Join(r.OutputRoot, nativeProfileFile))} {
 		if _, err := conn.ExecContext(ctx, s); err != nil {
 			return err
 		}
@@ -137,10 +139,16 @@ func (n *nativeProfile) statement(ctx context.Context, conn *sql.Conn, index int
 		}
 		return os.WriteFile(filepath.Join(n.root, n.prefix+"-plan.json"), []byte(value), 0600)
 	}
-	if n.engine != "duckdb" {
+	return nil
+}
+
+// finish keeps the profile of the statement that just completed. DuckDB also
+// profiles SET and PRAGMA, so all profiles go to one file that later statements
+// overwrite.
+func (n *nativeProfile) finish(index int) error {
+	if n == nil || n.engine != "duckdb" {
 		return nil
 	}
 	path := filepath.Join(n.root, fmt.Sprintf("%s-statement-%d.json", n.prefix, index))
-	_, err := conn.ExecContext(ctx, "SET profiling_output = "+quoteSQL(path))
-	return err
+	return os.Rename(filepath.Join(n.root, nativeProfileFile), path)
 }

@@ -97,7 +97,11 @@ synthetic LINEITEM key and a different PARTSUPP primary key. It is not the
 benchmark schema. The intended keys include `(l_orderkey, l_linenumber)` for
 LINEITEM and `(ps_partkey, ps_suppkey)` for PARTSUPP.
 
-Both schemas use the same logical column domains, nullability and primary keys.
+Both schemas use the same logical column domains and nullability. Only MO declares
+the primary keys. In DuckDB 2.0.1 at SF100 they did not make the queries faster
+(14.57 s with keys, 14.49 s without), while loading took 588 s instead of 139 s and
+the database was twice as large. If keys help the queries in a later DuckDB version,
+use them there too; the tool's README describes the check.
 Money and quantities retain their specified decimal types. No extra columns,
 secondary indexes, manual clustering, or precomputed results enter the baseline.
 Validate foreign-key relationships in the input; the baseline does not declare

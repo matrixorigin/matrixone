@@ -144,7 +144,7 @@ type LoadReceipt struct {
 func bulkLoad(ctx context.Context, conn *sql.Conn, e Engine, root string, d Dataset) (receipt LoadReceipt, retErr error) {
 	start := time.Now()
 	for _, t := range d.Tables {
-		if _, err := conn.ExecContext(ctx, t.ddl()); err != nil {
+		if _, err := conn.ExecContext(ctx, t.ddl(e.Name)); err != nil {
 			return receipt, err
 		}
 	}
@@ -234,8 +234,10 @@ func verifyTableSchema(ctx context.Context, conn *sql.Conn, engine string, t Tab
 	}
 	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 	keyPositions := make([]int64, len(t.Columns))
-	for i, k := range t.Key {
-		keyPositions[k] = int64(i + 1)
+	if engine == "mo" {
+		for i, k := range t.Key {
+			keyPositions[k] = int64(i + 1)
+		}
 	}
 	i := 0
 	for rows.Next() {

@@ -12,7 +12,7 @@ GOWORK=off go test -mod=readonly -count=1 ./...
 GOWORK=off go build -mod=readonly -o tpch-compare .
 ```
 
-The pinned official driver bundles DuckDB 1.5.6. For a symbolizable custom build,
+The pinned official driver bundles DuckDB 2.0.1. For a symbolizable custom build,
 use its supported `duckdb_use_static_lib` or `duckdb_use_lib` build tag and record
 the exact native library identity. Keep the same optimized executable for timing
 and profiling.
@@ -39,7 +39,29 @@ leaves an owned incomplete directory, never a valid manifest.
 The reviewed syntax translations remove day-interval precision and attach
 QGEN's separate row-limit directive. Q15 retains CREATE VIEW / SELECT / DROP VIEW
 with private per-execution names. The canonical schema uses PARTSUPP
-`(ps_partkey, ps_suppkey)` and LINEITEM `(l_orderkey, l_linenumber)` primary keys.
+`(ps_partkey, ps_suppkey)` and LINEITEM `(l_orderkey, l_linenumber)` as primary keys
+in MO.
+
+### Why DuckDB has no primary keys
+
+MO tables have the TPC-H primary keys and DuckDB tables have none. Keys must help the
+queries to be worth their cost, and in DuckDB 2.0.1 they do not. SF100 on ten ARM64
+cores, both databases loaded from the same files, average of five warm runs in two
+sessions each:
+
+| DuckDB 2.0.1, SF100 | Without keys | With keys |
+|---|---:|---:|
+| 22 queries, sum | 14.49 s | 14.57 s (+0.6%) |
+| Load, statistics and checkpoint | 139 s | 588 s |
+| Database file | 29.0 GB | 57.6 GB |
+
+The plans were the same apart from row estimates. No query differed by more than 5%,
+and the differences went both ways.
+
+If keys make the queries faster in a later DuckDB version, DuckDB should use them. To
+check after an upgrade, load one database with keys and one without from the same
+files, compare the plans and the warm times of all 22 queries in alternating order,
+then change `Table.ddl` and this section.
 
 ## Worker and correctness boundary
 
