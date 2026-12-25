@@ -17,7 +17,6 @@ package loopjoin
 import (
 	"context"
 	"testing"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -253,11 +252,12 @@ func TestConditionMatcherReusedAcrossResumeAndClearedOnLifecycle(t *testing.T) {
 						cachedVec = join.ctr.condVec
 						cachedMatcher = join.ctr.condMatcher
 						require.NotNil(t, cachedMatcher.nulls)
+						require.NotEmpty(t, cachedMatcher.values)
 					} else {
 						require.Same(t, cachedVec, join.ctr.condVec)
 						require.Same(t, cachedMatcher.nulls, join.ctr.condMatcher.nulls)
-						require.Equal(t, unsafe.SliceData(cachedMatcher.values), unsafe.SliceData(join.ctr.condMatcher.values))
-						require.Equal(t, len(cachedMatcher.values), len(join.ctr.condMatcher.values))
+						require.Len(t, join.ctr.condMatcher.values, len(cachedMatcher.values))
+						require.Same(t, &cachedMatcher.values[0], &join.ctr.condMatcher.values[0])
 						require.Equal(t, cachedMatcher.isConst, join.ctr.condMatcher.isConst)
 						require.Equal(t, cachedMatcher.constVal, join.ctr.condMatcher.constVal)
 						require.Equal(t, cachedMatcher.constNull, join.ctr.condMatcher.constNull)
