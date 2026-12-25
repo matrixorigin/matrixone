@@ -648,10 +648,12 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		if binding != nil && binding.indexBackfillRaw {
 			rawSpecial = true
 		}
-		// Display-wrapped special columns historically do not participate in
-		// this binder's bare-column accounting.
-		if aggregateInput == nil && (rawSpecial || !isEnumOrSetPlanType(typ)) {
-			b.boundCols = append(b.boundCols, table+"."+col)
+		if aggregateInput == nil {
+			b.boundCols = append(b.boundCols, boundColumn{
+				name:      table + "." + col,
+				relation:  relPos,
+				columnPos: colPos,
+			})
 		}
 		if !rawSpecial {
 			ordinal, err := b.builder.projectedNonReversibleEnumOrdinal(binding, colPos)
