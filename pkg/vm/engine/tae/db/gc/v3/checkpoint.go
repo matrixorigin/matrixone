@@ -92,6 +92,7 @@ type checkpointCleaner struct {
 	}
 
 	config struct {
+		minActiveSnapshot       func(context.Context) (types.TS, error)
 		canGCCacheSize          int
 		maxMergeCheckpointCount int
 		maxScanCheckpointCount  int
@@ -143,6 +144,12 @@ func (c *checkpointCleaner) deleteFilesWithPolicy(
 		return c.deleter.DeleteMany(ctx, taskName, files)
 	}
 	return c.fs.Delete(ctx, files...)
+}
+
+// WithMinActiveSnapshot supplies the TN's cluster-wide reader watermark.
+// Standalone cleaners without a CN service can omit it.
+func WithMinActiveSnapshot(get func(context.Context) (types.TS, error)) CheckpointCleanerOption {
+	return func(c *checkpointCleaner) { c.config.minActiveSnapshot = get }
 }
 
 func WithCanGCCacheSize(
@@ -1135,6 +1142,21 @@ func (c *checkpointCleaner) tryGCLocked(
 		maxGlobalCKPTS := maxGlobalCKP.GetEnd()
 		if gcWaterMarkTS.GE(&maxGlobalCKPTS) {
 			return
+		}
+	}
+
+	// Check the exact global checkpoint used for deletion. Limiting the
+	// incremental scan alone cannot protect an already populated GC window.
+	// Leave both the window and GC watermark intact so the next pass retries.
+	if get := c.config.minActiveSnapshot; get != nil {
+		minTS, err := get(ctx)
+		if err != nil {
+			return err
+		}
+		end := maxGlobalCKP.GetEnd()
+		if !minTS.IsEmpty() && minTS.LE(&end) {
+			logutil.Info("GC-deferred-active-reader", zap.String("snapshot", minTS.ToString()), zap.String("checkpoint-end", end.ToString()))
+			return nil
 		}
 	}
 
