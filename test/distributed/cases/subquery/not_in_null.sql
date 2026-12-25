@@ -242,6 +242,33 @@ deallocate prepare pnull;
 deallocate prepare pnonull;
 deallocate prepare pparam;
 
+-- Writes also consume their complete input through a LOCK_OP. Preserve the
+-- null-aware NOT IN facts through that pass-through node.
+create table dml_target (id int not null primary key, n int not null);
+create table dml_src (id int not null);
+create table dml_list (k int not null);
+insert into dml_target values (1,0),(2,0);
+insert into dml_src values (1),(2);
+insert into dml_list values (1);
+start transaction;
+select id from dml_target where id not in (select max(k) from dml_list where k < 0) for update;
+rollback;
+select id from dml_target where id not in (select max(k) from dml_list where k < 0);
+update dml_target set n = 7 where id not in (select max(k) from dml_list where k < 0);
+select * from dml_target order by id;
+delete from dml_target where id not in (select max(k) from dml_list where k < 0);
+select * from dml_target order by id;
+update dml_target set n = 9 where id not in (
+    select dml_list.k from dml_src left join dml_list on dml_src.id = dml_list.k
+    where dml_src.id = 2
+);
+select * from dml_target order by id;
+delete from dml_target where id not in (
+    select dml_list.k from dml_src left join dml_list on dml_src.id = dml_list.k
+    where dml_src.id = 2
+);
+select * from dml_target order by id;
+
 -- A spilling build gives the same answers.
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;
