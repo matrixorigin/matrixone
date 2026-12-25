@@ -57,6 +57,24 @@ var kAlwaysFalseExpr = &plan.Expr{
 	},
 }
 
+// Find the innermost local before qualification can turn a bare name into
+// a table reference. Explicitly qualified names always designate columns.
+func procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int, bool) {
+	if ctx == nil || ref.Star || ref.NumParts != 1 || ctx.Value(defines.InSp{}) != true {
+		return "", 0, false
+	}
+	scopes, _ := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
+	if scopes != nil {
+		name := sqlcompat.ToLower(ref.ColName())
+		for i := len(*scopes) - 1; i >= 0; i-- {
+			if _, found := (*scopes)[i][name]; found {
+				return name, i, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	// Numeric consumers read direct ENUM/SET storage values. Nested string
 	// expressions establish their own contracts and still receive labels.
@@ -148,39 +166,19 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr = udfArg
 			break
 		}
-		// check existence
-		if b.GetContext() != nil && b.GetContext().Value(defines.InSp{}) != nil && b.GetContext().Value(defines.InSp{}).(bool) {
-			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if scopeOK && tmpScope != nil {
-				name := sqlcompat.ToLower(exprImpl.ColName())
-				for i := len(*tmpScope) - 1; i >= 0; i-- {
-					curScope := (*tmpScope)[i]
-					if _, ok := curScope[name]; ok {
-						typ := types.T_text.ToType()
-						expr = &Expr{
-							Typ: makePlan2Type(&typ),
-							Expr: &plan.Expr_V{
-								V: &plan.VarRef{
-									Name:   name,
-									System: false,
-									Global: false,
-								},
-							},
-						}
-						if typeScopeOK && typeScopes != nil && i < len(*typeScopes) {
-							if targetType, ok := (*typeScopes)[i][name]; ok {
-								expr, err = appendCastBeforeExpr(b.GetContext(), expr, targetType)
-							}
-							if err != nil {
-								return nil, err
-							}
-						}
-						err = nil
-						return
-					}
+		if name, i, ok := procedureLocal(b.GetContext(), exprImpl); ok {
+			typ := types.T_text.ToType()
+			expr = &Expr{
+				Typ:  makePlan2Type(&typ),
+				Expr: &plan.Expr_V{V: &plan.VarRef{Name: name}},
+			}
+			typeScopes, _ := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+			if typeScopes != nil && i < len(*typeScopes) {
+				if target, found := (*typeScopes)[i][name]; found {
+					return appendCastBeforeExpr(b.GetContext(), expr, target)
 				}
 			}
+			return expr, nil
 		}
 		if exprImpl.StoredValue {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
@@ -448,6 +446,8 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 	// expressions. Their values are resolved at statement execution.
 	if astExpr.System && (strings.EqualFold(astExpr.Name, "warning_count") || strings.EqualFold(astExpr.Name, "error_count")) {
 		typ = types.T_uint64.ToType()
+	} else if astExpr.System && strings.EqualFold(astExpr.Name, "timestamp") {
+		typ = types.T_float64.ToType()
 	}
 	var boundKind vector.PrepareParamKind
 	var frozen bool

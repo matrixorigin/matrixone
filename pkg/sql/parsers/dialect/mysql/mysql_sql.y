@@ -942,7 +942,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <boolVal> global_scope exists_opt temporary_opt cycle_opt drop_table_opt rollup_opt
 %type <item> pwd_expire clear_pwd_opt
 %type <str> name_confict separator_opt kmeans_opt
-%type <insert> insert_data
+%type <insert> insert_data insert_values_data insert_aliased_data
 %type <replace> replace_data
 %type <rowsExprs> values_list
 %type <str> name_datetime_scale braces_opt name_braces
@@ -5999,7 +5999,7 @@ insert_stmt:
     }
 
 insert_no_with_stmt:
-    INSERT into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update_opt returning_clause_opt
+    INSERT into_table_name insert_partition_clause_opt insert_aliased_data on_duplicate_key_update_opt returning_clause_opt
     {
         ins := $4
         ins.Table = $2
@@ -6154,18 +6154,36 @@ accounts_list:
         $$ = append($1, tree.Identifier($3))
     }
 
+insert_aliased_data:
+    insert_data
+|   insert_values_data AS ident column_list_opt
+    {
+        $1.RowAlias = &tree.AliasClause{Alias: tree.Identifier($3.Compare()), Cols: $4}
+        $$ = $1
+    }
+
 insert_data:
+    insert_values_data
+|   select_stmt
+    {
+        $$ = &tree.Insert{
+            Rows: $1,
+        }
+    }
+|   '(' insert_column_list ')' select_stmt
+    {
+        $$ = &tree.Insert{
+            Columns: $2,
+            Rows: $4,
+        }
+    }
+
+insert_values_data:
     VALUES values_list
     {
         vc := tree.NewValuesClause($2)
         $$ = &tree.Insert{
             Rows: tree.NewSelect(vc, nil, nil),
-        }
-    }
-|   select_stmt
-    {
-        $$ = &tree.Insert{
-            Rows: $1,
         }
     }
 |   '(' insert_column_list ')' VALUES values_list
@@ -6181,13 +6199,6 @@ insert_data:
         vc := tree.NewValuesClause($4)
         $$ = &tree.Insert{
             Rows: tree.NewSelect(vc, nil, nil),
-        }
-    }
-|   '(' insert_column_list ')' select_stmt
-    {
-        $$ = &tree.Insert{
-            Columns: $2,
-            Rows: $4,
         }
     }
 |   SET set_value_list

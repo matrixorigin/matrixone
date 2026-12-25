@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -189,66 +190,81 @@ func (m *branchMetaInfo) hasLCA() bool {
 	return m.lcaTableId != 0
 }
 
-// tarLCASnapshot is the snapshot of the LCA at which tar's view of
-// the LCA's state is anchored. It feeds tombstone resolution on the
-// tar side: tar's tombstones must be resolved against the LCA at
-// this moment.
-//
-// When tar forked off the LCA (len(pathFromLCAToTar) > 1), the
-// anchor is tar's own first-child CloneTS — the moment tar diverged.
-// When tar IS the LCA (length-1 path), tar inherits the meeting
-// point from base: base's first-child CloneTS, or baseSP if base is
-// also the LCA (case-0 same-table diff).
-func (m *branchMetaInfo) tarLCASnapshot(baseSP types.TS) types.TS {
-	if ts, ok := firstDataBranchForkTS(
-		m.pathFromLCAToTarTS, m.pathFromLCAToTarLineageOnly,
-	); ok {
-		return ts
-	}
-	if ts, ok := firstDataBranchForkTS(
-		m.pathFromLCAToBaseTS, m.pathFromLCAToBaseLineageOnly,
-	); ok {
-		return ts
-	}
-	return baseSP
-}
-
-// baseLCASnapshot is the mirror of tarLCASnapshot for the base side.
-func (m *branchMetaInfo) baseLCASnapshot(tarSP types.TS) types.TS {
-	if ts, ok := firstDataBranchForkTS(
-		m.pathFromLCAToBaseTS, m.pathFromLCAToBaseLineageOnly,
-	); ok {
-		return ts
-	}
-	if ts, ok := firstDataBranchForkTS(
-		m.pathFromLCAToTarTS, m.pathFromLCAToTarLineageOnly,
-	); ok {
-		return ts
-	}
-	return tarSP
-}
-
-func firstDataBranchForkTS(pathTS []types.TS, lineageOnly []bool) (types.TS, bool) {
-	for i := 1; i < len(pathTS); i++ {
+func firstDataBranchForkIndex(lineageOnly []bool, pathLen int) (int, bool) {
+	for i := 1; i < pathLen; i++ {
 		if i < len(lineageOnly) && lineageOnly[i] {
 			continue
 		}
+		return i, true
+	}
+	return 0, false
+}
+
+func firstDataBranchForkTS(pathTS []types.TS, lineageOnly []bool) (types.TS, bool) {
+	if i, ok := firstDataBranchForkIndex(lineageOnly, len(pathTS)); ok {
 		return pathTS[i], true
 	}
 	return types.TS{}, false
 }
 
-// lcaProbeSnapshot is the snapshot used by diffOnBase to fetch the
-// LCA relation handle when the LCA is a third-party node (neither
-// tar nor base). It is the earlier of the two per-side snapshots so
-// the relation handle is valid on both sides' views of the LCA.
+// lcaProbeSnapshot is the shared baseline used to open the LCA relation.
 func (m *branchMetaInfo) lcaProbeSnapshot(tarSP, baseSP types.TS) types.TS {
-	t := m.tarLCASnapshot(baseSP)
-	b := m.baseLCASnapshot(tarSP)
-	if t.LT(&b) {
-		return t
+	probe, _ := m.lcaProbeSnapshots(tarSP, baseSP, false)
+	return probe
+}
+
+// lcaProbeAnchors anchors each side at its first branch fork, or its
+// endpoint snapshot if it observes the LCA directly (possibly through ALTER
+// generations).
+func (m *branchMetaInfo) lcaProbeAnchors(tarSP, baseSP types.TS) (tarAnchor, baseAnchor types.TS, bothForked bool) {
+	tarAnchor, tarForked := firstDataBranchForkTS(m.pathFromLCAToTarTS, m.pathFromLCAToTarLineageOnly)
+	baseAnchor, baseForked := firstDataBranchForkTS(m.pathFromLCAToBaseTS, m.pathFromLCAToBaseLineageOnly)
+	if !tarForked {
+		tarAnchor = tarSP
 	}
-	return b
+	if !baseForked {
+		baseAnchor = baseSP
+	}
+	return tarAnchor, baseAnchor, tarForked && baseForked
+}
+
+// lcaProbeSnapshots uses the earlier observation as the shared baseline.
+// Both sides resolve tombstones against the LCA at that baseline: a side
+// that forked later inherited every LCA write after the earlier fork, and
+// its deletes/updates of rows the other side still sees can only be
+// classified against the state both sides shared.
+func (m *branchMetaInfo) lcaProbeSnapshots(
+	tarSP, baseSP types.TS, preservePickConflicts bool,
+) (tarProbe, baseProbe types.TS) {
+	tarAnchor, baseAnchor, bothForked := m.lcaProbeAnchors(tarSP, baseSP)
+	// For sibling PICK, each side's conflict baseline includes the state it
+	// inherited at its own fork. With an ancestor operand both probes must
+	// honor the shared baseline, including an endpoint older than the fork.
+	if preservePickConflicts && bothForked {
+		return tarAnchor, baseAnchor
+	}
+	if tarAnchor.LT(&baseAnchor) {
+		return tarAnchor, tarAnchor
+	}
+	return baseAnchor, baseAnchor
+}
+
+// lcaProbeTableIDs pairs the sibling PICK snapshots with their fork parents.
+func (m *branchMetaInfo) lcaProbeTableIDs(preservePickConflicts bool) (tarTableID, baseTableID uint64) {
+	tarTableID, baseTableID = m.lcaTableId, m.lcaTableId
+	if preservePickConflicts {
+		tarIdx, tarForked := firstDataBranchForkIndex(m.pathFromLCAToTarLineageOnly, len(m.pathFromLCAToTarTS))
+		baseIdx, baseForked := firstDataBranchForkIndex(m.pathFromLCAToBaseLineageOnly, len(m.pathFromLCAToBaseTS))
+		if tarForked && baseForked {
+			if tarIdx > 0 && tarIdx-1 < len(m.pathFromLCAToTar) {
+				tarTableID = m.pathFromLCAToTar[tarIdx-1]
+			}
+			if baseIdx > 0 && baseIdx-1 < len(m.pathFromLCAToBase) {
+				baseTableID = m.pathFromLCAToBase[baseIdx-1]
+			}
+		}
+	}
+	return tarTableID, baseTableID
 }
 
 // lcaStartFromVisibility uses an already opened physical ancestor to bound
@@ -283,6 +299,9 @@ type tableStuff struct {
 	baseSnap *plan.Snapshot
 
 	lcaRel engine.Relation
+	// lcaProbeTableId is nonzero when the probe reads a different physical
+	// generation of the LCA than lcaRel (sibling PICK across COPY ALTER).
+	lcaProbeTableId uint64
 	// lcaStart bounds LCA collection by its creation commit or a snapshot
 	// that proves the same physical table existed before collection begins.
 	lcaStart          types.TS
@@ -307,6 +326,10 @@ type tableStuff struct {
 		baseColToTarIdx     []int    // for base batch Vec[i+1], the target column index, or -1
 		baseColNames        []string // target data column index to lineage-resolved base name
 		lcaColNames         []string // target data column index to lineage-resolved LCA name
+		// Per-side names at each side's fork parent; sibling PICK probes each
+		// side's own fork generation with them.
+		tarLCAColNames  []string
+		baseLCAColNames []string
 	}
 
 	worker               *ants.Pool
@@ -327,6 +350,17 @@ type tableStuff struct {
 // session's transaction snapshot. Centralized here so every call site
 // (decideCollectRange, diffOnBase, hashDiffIfHasLCA) uses the exact
 // same derivation.
+// lcaProbeTableID is the physical table the LCA probe reads.
+func (t tableStuff) lcaProbeTableID(ctx context.Context) uint64 {
+	if t.lcaProbeTableId != 0 {
+		return t.lcaProbeTableId
+	}
+	if t.lcaRel != nil {
+		return t.lcaRel.GetTableID(ctx)
+	}
+	return 0
+}
+
 func (t *tableStuff) resolvedSnapshots(ses *Session) (tarSP, baseSP types.TS) {
 	tarSP = types.TimestampToTS(ses.GetTxnHandler().GetTxn().SnapshotTS())
 	baseSP = tarSP
