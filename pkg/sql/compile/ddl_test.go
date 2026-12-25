@@ -4218,41 +4218,48 @@ func (e *recordingInternalSQLExecutor) ExecTxn(
 }
 
 func TestTruncateTemporaryTableRebuildsTemporaryRelation(t *testing.T) {
+	testTruncateTemporaryTableRebuild(t, "test", "t", "`test`.`t`")
+}
+
+func TestTruncateQuotesBackticksInNames(t *testing.T) {
+	testTruncateTemporaryTableRebuild(t, "te`st", "a`b", "`te``st`.`a``b`")
+}
+
+func testTruncateTemporaryTableRebuild(t *testing.T, dbName, table, quoted string) {
 	eng := newStubEngine()
-	db := newStubDatabase("test")
+	db := newStubDatabase(dbName)
+	createSQL := "create temporary table " + quoted + " (`a` int)"
 	db.rels["physical_t"] = &stubRelation{
 		name:     "physical_t",
 		tableID:  1,
 		tableDef: &plan2.TableDef{IsTemporary: true, Name: "physical_t"},
 	}
-	eng.dbs["test"] = db
+	eng.dbs[dbName] = db
 
 	proc := testutil.NewProcess(t)
 	originalCtx := defines.AttachAccountId(context.Background(), 0)
 	proc.Ctx = originalCtx
 	proc.ReplaceTopCtx(originalCtx)
-	session := &trackingTempTableSession{tables: map[string]string{defines.TempTableAliasKey("test", "t"): "physical_t"}}
+	session := &trackingTempTableSession{tables: map[string]string{defines.TempTableAliasKey(dbName, table): "physical_t"}}
 	proc.Session = session
 
 	internalExecutor := &recordingInternalSQLExecutor{mocker: func(sql string) (executor.Result, error) {
 		switch sql {
-		case "SHOW CREATE TABLE `test`.`t`":
+		case "SHOW CREATE TABLE " + quoted:
 			result := executor.NewMemResult(
 				[]types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()},
 				proc.Mp(),
 			)
 			result.NewBatchWithRowCount(1)
-			require.NoError(t, executor.AppendStringRows(result, 0, []string{"t"}))
-			require.NoError(t, executor.AppendStringRows(result, 1, []string{
-				"create temporary table `test`.`t` (`a` int)",
-			}))
+			require.NoError(t, executor.AppendStringRows(result, 0, []string{table}))
+			require.NoError(t, executor.AppendStringRows(result, 1, []string{createSQL}))
 			return result.GetResult(), nil
-		case "drop temporary table `test`.`t`":
+		case "drop temporary table " + quoted:
 			delete(db.rels, "physical_t")
-			session.RemoveTempTable("test", "t")
+			session.RemoveTempTable(dbName, table)
 			return executor.Result{}, nil
-		case "create temporary table `test`.`t` (`a` int)":
-			session.AddTempTable("test", "t", "physical_t_replacement")
+		case createSQL:
+			session.AddTempTable(dbName, table, "physical_t_replacement")
 			db.rels["physical_t_replacement"] = &stubRelation{
 				name:     "physical_t_replacement",
 				tableID:  2,
@@ -4278,8 +4285,8 @@ func TestTruncateTemporaryTableRebuildsTemporaryRelation(t *testing.T) {
 	defer c.Release()
 	s := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
 		Definition: &plan2.DataDefinition_TruncateTable{TruncateTable: &plan2.TruncateTable{
-			Database: "test",
-			Table:    "t",
+			Database: dbName,
+			Table:    table,
 			TableId:  1,
 		}},
 	}}}}
@@ -4287,16 +4294,16 @@ func TestTruncateTemporaryTableRebuildsTemporaryRelation(t *testing.T) {
 	require.NoError(t, s.TruncateTable(c))
 	require.Equal(t, originalCtx, c.proc.Ctx)
 	require.Equal(t, []string{
-		"SHOW CREATE TABLE `test`.`t`",
-		"drop temporary table `test`.`t`",
-		"create temporary table `test`.`t` (`a` int)",
+		"SHOW CREATE TABLE " + quoted,
+		"drop temporary table " + quoted,
+		createSQL,
 	}, internalExecutor.sqls)
 	for _, ctx := range internalExecutor.contexts {
 		require.Same(t, session, getInternalExecutorSession(ctx))
 	}
 	require.NotContains(t, db.rels, "physical_t")
 	require.Contains(t, db.rels, "physical_t_replacement")
-	physical, ok := session.GetTempTable("test", "t")
+	physical, ok := session.GetTempTable(dbName, table)
 	require.True(t, ok)
 	require.Equal(t, "physical_t_replacement", physical)
 }

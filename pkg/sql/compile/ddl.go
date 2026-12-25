@@ -4524,7 +4524,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
+		"SHOW CREATE TABLE "+sqlquote.QualifiedIdent(db, table),
 		int32(accountID),
 		executor.StatementOption{}.WithDisableLog(),
 	)
@@ -4559,9 +4559,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	// A single synchronous owner preserves logical declarations across both
 	// physical operations, including declarations for an absent parent.
 	replace := func() error {
-		dropSQL := fmt.Sprintf("drop table `%s`.`%s`", db, table)
+		dropSQL := "drop table " + sqlquote.QualifiedIdent(db, table)
 		if isTemp {
-			dropSQL = fmt.Sprintf("drop temporary table `%s`.`%s`", db, table)
+			dropSQL = "drop temporary table " + sqlquote.QualifiedIdent(db, table)
 		}
 		if err := c.runSqlWithAccountIdAndOptions(dropSQL, int32(accountID), dropOpts); err != nil {
 			return err
