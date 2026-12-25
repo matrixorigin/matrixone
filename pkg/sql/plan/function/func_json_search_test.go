@@ -481,6 +481,22 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 		require.Equal(t, "22032", moErr.SqlState(), binType)
 	}
 
+	// CR 6508482395: Reversed numeric and last-relative ranges raise 3143/42000
+	// even after an earlier matching path or when search_str is NULL; equal and
+	// mixed-origin ranges remain valid.
+	docArr := makeConst(`["hit","other"]`, false)
+	defer docArr.Free(proc.Mp())
+	pathIdx0 := makeConst("$[0]", false)
+	defer pathIdx0.Free(proc.Mp())
+	pathRev21 := makeConst("$[2 to 1]", false)
+	defer pathRev21.Free(proc.Mp())
+	pathRev10 := makeConst("$[1 to 0]", false)
+	defer pathRev10.Free(proc.Mp())
+	pathRevLast := makeConst("$[last to last-1]", false)
+	defer pathRevLast.Free(proc.Mp())
+	pathRevLast12 := makeConst("$[last-1 to last-2]", false)
+	defer pathRevLast12.Free(proc.Mp())
+
 	for _, tc := range []struct {
 		name  string
 		args  []*vector.Vector
@@ -493,6 +509,12 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 		{"valid-then-invalid-path-before-null-search", []*vector.Vector{docValid, modeOne, patNull, escBackslash, pathDollar, pathBad}, 3143, "42000"},
 		{"invalid-path-after-match-in-one", []*vector.Vector{docValid, modeOne, patHit, escBackslash, pathGood, pathBad}, 3143, "42000"},
 		{"invalid-path-before-null-path", []*vector.Vector{docValid, modeOne, patHit, escBackslash, pathBad, pathNull}, 3143, "42000"},
+		{"reversed-numeric-range-after-match-in-one", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathIdx0, pathRev21}, 3143, "42000"},
+		{"reversed-numeric-range-single", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRev21}, 3143, "42000"},
+		{"reversed-numeric-range-null-search", []*vector.Vector{docArr, modeOne, patNull, escBackslash, pathRev21}, 3143, "42000"},
+		{"reversed-numeric-range-1-to-0", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRev10}, 3143, "42000"},
+		{"reversed-last-range-last-to-last-1", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRevLast}, 3143, "42000"},
+		{"reversed-last-range-last-1-to-last-2", []*vector.Vector{docArr, modeOne, patHit, escBackslash, pathRevLast12}, 3143, "42000"},
 		{"multi-rune-escape", []*vector.Vector{docValid, modeOne, patHit, escMulti}, 1210, "HY000"},
 		{"non-const-escape", []*vector.Vector{docValid, modeOne, patHit, nonConstEsc}, 1210, "HY000"},
 		{"prepared-int-doc", []*vector.Vector{prepInt, modeOne, patHit}, 3146, "22032"},
@@ -505,6 +527,33 @@ func TestJsonSearchRuntimeDiagnosticsAndPrecedence(t *testing.T) {
 			require.Equal(t, tc.code, moErr.MySQLCode(), err)
 			require.Equal(t, tc.state, moErr.SqlState(), err)
 		})
+	}
+
+	// Valid equal-endpoint and mixed-origin range controls.
+	for _, tc := range []struct {
+		path string
+		pat  string
+		want string
+		null bool
+	}{
+		{"$[0 to 0]", "hit", `"$[0]"`, false},
+		{"$[1 to 1]", "other", `"$[1]"`, false},
+		{"$[last to last]", "other", `"$[1]"`, false},
+		{"$[last-1 to last-1]", "hit", `"$[0]"`, false},
+		{"$[0 to last]", "hit", `"$[0]"`, false},
+		{"$[1 to last-1]", "other", "", true},
+		{"$[last-1 to 1]", "hit", `"$[0]"`, false},
+	} {
+		pVec := makeConst(tc.path, false)
+		patVec := makeConst(tc.pat, false)
+		got, isNull, err := runJsonSearchEval(t, proc, newOpBuiltInJsonSearch(), []*vector.Vector{docArr, modeOne, patVec, escBackslash, pVec}, 1, nil)
+		pVec.Free(proc.Mp())
+		patVec.Free(proc.Mp())
+		require.NoError(t, err, tc.path)
+		require.Equal(t, tc.null, isNull, tc.path)
+		if !tc.null {
+			require.Equal(t, tc.want, got, tc.path)
+		}
 	}
 
 	// Nesting depth limit enforced on text JSON AND incrementally on typed T_json.

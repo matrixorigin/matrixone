@@ -681,6 +681,12 @@ func ParseSearchJsonPath(path string) (Path, error) {
 			subPaths, ok = generateSearchKey(pg, subPaths)
 		case '[':
 			subPaths, ok = pg.generateIndex(subPaths)
+			if ok && subPaths[len(subPaths)-1].tp == subPathRange {
+				r := subPaths[len(subPaths)-1].iRange
+				if r.start.tp == numberIndices && r.end.tp == numberIndices && r.start.num > r.end.num {
+					ok = false
+				}
+			}
 		case '*':
 			subPaths, ok = pg.generateDoubleStar(subPaths)
 		default:

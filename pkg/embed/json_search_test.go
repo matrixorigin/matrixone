@@ -544,6 +544,51 @@ func TestJSONSearch(t *testing.T) {
 					want: `"$[1]"`,
 				},
 				{
+					name: "range-equal-zero-to-zero",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[0 to 0]')`,
+					want: `"$[0]"`,
+				},
+				{
+					name: "range-equal-one-to-one",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'other', NULL, '$[1 to 1]')`,
+					want: `"$[1]"`,
+				},
+				{
+					name: "range-equal-last-to-last",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'other', NULL, '$[last to last]')`,
+					want: `"$[1]"`,
+				},
+				{
+					name: "range-equal-last-minus-1-to-last-minus-1",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[last-1 to last-1]')`,
+					want: `"$[0]"`,
+				},
+				{
+					name: "range-mixed-zero-to-last",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'all', '%', NULL, '$[0 to last]')`,
+					want: `["$[0]", "$[1]"]`,
+				},
+				{
+					name: "range-mixed-one-to-last-minus-1-match",
+					sql:  `SELECT JSON_SEARCH('["hit","other","hit"]', 'one', 'other', NULL, '$[1 to last-1]')`,
+					want: `"$[1]"`,
+				},
+				{
+					name: "range-mixed-one-to-last-minus-1-empty-null",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'other', NULL, '$[1 to last-1]')`,
+					null: true,
+				},
+				{
+					name: "range-mixed-last-minus-1-to-one",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[last-1 to 1]')`,
+					want: `"$[0]"`,
+				},
+				{
+					name: "range-mixed-last-minus-2-to-5",
+					sql:  `SELECT JSON_SEARCH('["hit","other"]', 'all', '%', NULL, '$[last-2 to 5]')`,
+					want: `["$[0]", "$[1]"]`,
+				},
+				{
 					name: "double-star-dedup-single-string",
 					sql:  `SELECT JSON_SEARCH('{"x": {"x": "hit"}}', 'all', 'hit', NULL, '$**.x')`,
 					want: `"$.x.x"`,
@@ -644,6 +689,13 @@ func TestJSONSearch(t *testing.T) {
 				{"invalid-mode-before-null-search", `SELECT JSON_SEARCH('["x"]', 'bad', NULL)`, 3154, "42000"},
 				{"invalid-path-after-match-in-one", `SELECT JSON_SEARCH('{"a": "hit"}', 'one', 'hit', NULL, '$.a', '$[')`, 3143, "42000"},
 				{"invalid-path-before-null", `SELECT JSON_SEARCH('{"a": "hit"}', 'one', 'hit', NULL, '$[', NULL)`, 3143, "42000"},
+				{"reversed-numeric-range-after-match", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[0]', '$[2 to 1]')`, 3143, "42000"},
+				{"reversed-numeric-range-single", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[2 to 1]')`, 3143, "42000"},
+				{"reversed-numeric-range-null-search", `SELECT JSON_SEARCH('["hit","other"]', 'one', NULL, NULL, '$[2 to 1]')`, 3143, "42000"},
+				{"reversed-numeric-range-1-to-0", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[1 to 0]')`, 3143, "42000"},
+				{"reversed-last-range-last-to-last-1", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[last to last-1]')`, 3143, "42000"},
+				{"reversed-last-range-last-1-to-last-2", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$[last-1 to last-2]')`, 3143, "42000"},
+				{"reversed-numeric-range-nested-double-star", `SELECT JSON_SEARCH('["hit","other"]', 'one', 'hit', NULL, '$**.a[2 to 1]')`, 3143, "42000"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					_, err := conn.ExecContext(ctx, tc.sql)

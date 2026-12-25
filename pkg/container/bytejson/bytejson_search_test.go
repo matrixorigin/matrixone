@@ -139,8 +139,8 @@ func TestByteJsonSearchPathFeaturesAndAutowrap(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"$.a[1]"}, locs)
 
-	// Out-of-bounds and reversed ranges match nothing.
-	locs, err = doc.Search(mustParseSearchPaths(t, "$.a[9]", "$.a[last-9]", "$.a[2 to 1]", "$.missing"), false, prefix("v"), nil)
+	// Out-of-bounds and runtime-empty mixed-origin ranges match nothing.
+	locs, err = doc.Search(mustParseSearchPaths(t, "$.a[9]", "$.a[last-9]", "$.a[2 to last-1]", "$.missing"), false, prefix("v"), nil)
 	require.NoError(t, err)
 	require.Empty(t, locs)
 
@@ -509,4 +509,38 @@ func TestByteJsonSearchBoundedTraversalSpaceAndIncrementalDepth(t *testing.T) {
 	})
 	require.ErrorIs(t, err, abortErr)
 	require.Equal(t, 2, cancelCalls)
+}
+
+func TestParseSearchJsonPathRangeValidation(t *testing.T) {
+	// MySQL 8.0.45 json_path.cc:465-474 rejects both descending numeric ranges
+	// (start > end) and descending last-relative ranges (last-a to last-b with a < b).
+	for _, invalid := range []string{
+		`$[2 to 1]`,
+		`$[1 to 0]`,
+		`$.a[5 to 2]`,
+		`$**.a[2 to 1].b`,
+		`$[last to last-1]`,
+		`$[last-1 to last-2]`,
+	} {
+		_, err := ParseSearchJsonPath(invalid)
+		require.Error(t, err, "expected invalid JSON range path: %s", invalid)
+	}
+
+	// Equal endpoints, ascending ranges, and mixed-origin ranges remain valid.
+	for _, valid := range []string{
+		`$[0 to 0]`,
+		`$[1 to 1]`,
+		`$[0 to 2]`,
+		`$[last to last]`,
+		`$[last-1 to last-1]`,
+		`$[last-2 to last-1]`,
+		`$[0 to last]`,
+		`$[1 to last-1]`,
+		`$[2 to last-1]`,
+		`$[last-1 to 1]`,
+		`$[last-2 to 5]`,
+	} {
+		_, err := ParseSearchJsonPath(valid)
+		require.NoError(t, err, "expected valid JSON range path: %s", valid)
+	}
 }
