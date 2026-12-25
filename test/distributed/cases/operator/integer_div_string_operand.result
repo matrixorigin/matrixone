@@ -1,0 +1,39 @@
+drop database if exists integer_div_string_operand;
+create database integer_div_string_operand;
+use integer_div_string_operand;
+create table t (id int primary key, v varchar(20), c char(20), x text, f float, j json);
+insert into t values (1, '7', '7', '7', 7, '2'), (2, '-7', '2', '2.5', -7.5, '-2'), (3, '0', '0', '0', 0, '0'), (4, null, null, null, null, null);
+select id, v div v, v div c, c div v, c div x, x div c, v div x, x div v from t order by id;
+➤ id[4,32,0]  ¦  v div v[-5,64,0]  ¦  v div c[-5,64,0]  ¦  c div v[-5,64,0]  ¦  c div x[-5,64,0]  ¦  x div c[-5,64,0]  ¦  v div x[-5,64,0]  ¦  x div v[-5,64,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  -3  ¦  0  ¦  0  ¦  1  ¦  -2  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id, f div j, j div f, f / j, j / f from t order by id;
+➤ id[4,32,0]  ¦  f div j[-5,64,0]  ¦  j div f[-5,64,0]  ¦  f / j[8,53,31]  ¦  j / f[8,53,31]  𝄀
+1  ¦  3  ¦  0  ¦  3.5  ¦  0.2857142857142857  𝄀
+2  ¦  3  ¦  0  ¦  3.75  ¦  0.26666666666666666  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select '7' div '2', '-7' div '2', '7.9' div '2', null div '7', '7' div null;
+➤ 7 div 2[-5,64,0]  ¦  -7 div 2[-5,64,0]  ¦  7.9 div 2[-5,64,0]  ¦  null div 7[-5,64,0]  ¦  7 div null[-5,64,0]  𝄀
+3  ¦  -3  ¦  3  ¦  null  ¦  null
+select id from t where v div c = 1 order by id;
+➤ id[4,32,0]  𝄀
+1
+prepare p from 'select id, v div ?, ? div x from t order by id';
+set @a = '2';
+execute p using @a, @a;
+➤ id[4,32,0]  ¦  t.v div ?[-5,64,0]  ¦  ? div t.x[-5,64,0]  𝄀
+1  ¦  3  ¦  0  𝄀
+2  ¦  -3  ¦  0  𝄀
+3  ¦  0  ¦  null  𝄀
+4  ¦  null  ¦  null
+deallocate prepare p;
+prepare p from 'select ''7'' div ?';
+set @a = 2;
+execute p using @a;
+➤ 7 div ?[-5,64,0]  𝄀
+3
+deallocate prepare p;
+drop database if exists integer_div_string_operand;
