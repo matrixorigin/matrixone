@@ -129,6 +129,11 @@ insert into loose(id) values (1) on duplicate key update s = s, n = 6;
 insert into loose(id) values (1) on duplicate key update s = 1, s = 9, n = 7;
 insert into loose(id) values (1) on duplicate key update s = s + 2;
 select id, s + 0, n from loose order by id;
+-- one statement with a row that has the number already (1) and one that gets it (3)
+insert into loose(id) values (7),(1),(3) on duplicate key update s = 9;
+insert into loose(id) values (7),(1) on duplicate key update s = 9;
+select id, s + 0, n from loose order by id;
+delete from loose where id = 7;
 insert into loose(id) values (1),(2),(3) on duplicate key update s = s & 3;
 select id, s, s + 0, n from loose order by id;
 deallocate prepare p;

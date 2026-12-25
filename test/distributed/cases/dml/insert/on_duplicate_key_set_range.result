@@ -195,6 +195,16 @@ select id, s + 0, n from loose order by id;
 1  ¦  9  ¦  7  𝄀
 2  ¦  9  ¦  1  𝄀
 3  ¦  10  ¦  10
+insert into loose(id) values (7),(1),(3) on duplicate key update s = 9;
+Data truncated for SET value: '9'
+insert into loose(id) values (7),(1) on duplicate key update s = 9;
+select id, s + 0, n from loose order by id;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  9  ¦  7  𝄀
+2  ¦  9  ¦  1  𝄀
+3  ¦  10  ¦  10  𝄀
+7  ¦  null  ¦  null
+delete from loose where id = 7;
 insert into loose(id) values (1),(2),(3) on duplicate key update s = s & 3;
 select id, s, s + 0, n from loose order by id;
 ➤ id[4,32,0]  ¦  s[1,3,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
