@@ -127,7 +127,7 @@ func repeatedIndexKey(
 	builder *QueryBuilder, table *planpb.TableDef, index *planpb.IndexDef,
 	input []*planpb.Expr, positions []int,
 ) (*planpb.Expr, error) {
-	prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+	prefixes, err := indexPartTransforms(index)
 	if err != nil {
 		return nil, err
 	}
