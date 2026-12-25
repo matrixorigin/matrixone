@@ -541,6 +541,7 @@ type aliasItem struct {
 }
 
 type BindContext struct {
+	insertAlias *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
 	queryPublication bool
