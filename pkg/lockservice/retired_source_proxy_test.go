@@ -17,6 +17,7 @@ package lockservice
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,6 +236,7 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 					fences := make(map[string]timestamp.Timestamp)
 					ids := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fences, timeout)
 					require.Contains(t, ids, id)
+					require.False(t, fences[string(id)].IsEmpty())
 					err := owner.unlockRemoteOrphan(ctx, id, fences[string(id)])
 					if err != nil {
 						require.ErrorIs(t, err, ErrLockTimeout)
@@ -244,6 +246,12 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 						defer g.mu.Unlock()
 						return g.workers == 0
 					}, 3*time.Second, time.Millisecond)
+				}
+				var proof *timeoutProofClient
+				if failure == "rpc" {
+					proof = &timeoutProofClient{Client: owner.remote.client}
+					owner.remote.client = proof
+					defer func() { owner.remote.client = proof.Client }()
 				}
 				func() {
 					switch failure {
@@ -258,10 +266,6 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 							g.pending[recoveryKey{generation: uint64(i)}] = struct{}{}
 						}
 						defer clear(g.pending)
-					case "rpc":
-						client := owner.remote.client
-						owner.remote.client = &timeoutProofClient{Client: client}
-						defer func() { owner.remote.client = client }()
 					}
 					sweep()
 				}()
@@ -275,7 +279,15 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 				retired := a.retiredEpoch[source.serviceID]
 				a.inactiveMu.RUnlock()
 				require.Zero(t, retired.epoch)
-				sweep()
+				// An idle worker only proves the attempt ended. As in the periodic
+				// timeout loop, rediscover the holder and obtain a new fence on
+				// every sweep until the holder is actually released.
+				for h.hasActiveTxn(id) && ctx.Err() == nil {
+					sweep()
+				}
+				if proof != nil {
+					require.Greater(t, proof.attempts.Load(), int32(2), "release requires a real proof after both timeouts")
+				}
 				require.False(t, h.hasActiveTxn(id))
 				_, err = owner.Lock(ctx, table, rows, []byte("writer"), ex)
 				require.NoError(t, err)
@@ -289,10 +301,14 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 	}
 }
 
-type timeoutProofClient struct{ Client }
+type timeoutProofClient struct {
+	Client
+	attempts atomic.Int32
+}
 
 func (c *timeoutProofClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
-	if req.Method == pb.Method_CheckOrphan {
+	// Keep the fault across the first retry, including after tombstone expiry.
+	if req.Method == pb.Method_CheckOrphan && c.attempts.Add(1) <= 2 {
 		return nil, context.DeadlineExceeded
 	}
 	return c.Client.Send(ctx, req)

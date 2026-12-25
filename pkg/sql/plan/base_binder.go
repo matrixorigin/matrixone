@@ -5251,17 +5251,20 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 					args[idx] = userVariableTextRead(args[idx])
 					if argsType[idx].IsNumeric() {
 						(stringCollation{rank: 5}).apply(&typ)
-					} else if idx == 0 && (name == "reg_match" || name == "not_reg_match") {
-						// The regexp matcher reads the subject's collation. A
-						// CHAR/TEXT to VARCHAR cast must carry that metadata.
+					} else if (idx == 0 && (name == "reg_match" || name == "not_reg_match")) ||
+						((idx == 0 || idx == 1) && isRegexpMatchTypeValueFunc(name, argsLength)) {
+						// The regexp matcher reads subject and pattern collation/binary
+						// metadata. Implicit CHAR/TEXT/BINARY/VARBINARY/BLOB -> VARCHAR
+						// casts must carry that metadata through to execution.
 						if collation, ok := expressionStringCollation(args[idx]); ok {
 							collation.apply(&typ)
 						}
 					}
 				}
-				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
+				if args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
 					castType.Oid == types.T_varchar &&
-					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun || name == "from_unixtime") {
+					((idx == 1 && (name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun || name == "from_unixtime")) ||
+						((idx == 0 || idx == 1) && isRegexpMatchTypeValueFunc(name, argsLength))) {
 					// Decode the parameter directly. A cast would lose its source
 					// kind or materialize a nonconstant format vector.
 					param := *args[idx]

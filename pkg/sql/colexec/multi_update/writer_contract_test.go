@@ -250,11 +250,23 @@ func TestPartitionWriterCleanupCoversBuildAndPartialEval(t *testing.T) {
 }
 
 func TestPartitionReplayRetiresAllSourceCredits(t *testing.T) {
+	// Keep the real local metadata spool. Shared objects only need write,
+	// stat and delete semantics, so disk sync latency need not consume the
+	// deadline that guards memory admission.
+	local, err := fileservice.NewLocalFS(t.Context(), defines.LocalFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { local.Close(context.Background()) })
+	require.NoError(t, local.EnsureDir(t.Context(), defines.SpillFileServiceName))
+
 	for _, mode := range []string{"eof", "cancel", "write_error", "late_write_error", "late_cancel", "late_error_reset", "partial_eval", "decode_error"} {
 		t.Run(mode, func(t *testing.T) {
-			_, ctrl, proc := prepareTestCtx(t, true)
+			files := &partitionWriteFailureFS{FileService: testutil.NewSharedFS()}
+			t.Cleanup(func() { files.Close(context.Background()) })
+			services, err := fileservice.NewFileServices(defines.SharedFileServiceName, files, local)
+			require.NoError(t, err)
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProc(t, testutil.WithFileService(services))
 			t.Cleanup(proc.Free)
-			t.Cleanup(func() { proc.GetFileService().Close(context.Background()) })
 			ctx, cancel := context.WithTimeout(proc.Ctx, 5*time.Second)
 			t.Cleanup(cancel)
 			proc.Ctx = ctx
@@ -329,8 +341,6 @@ func TestPartitionReplayRetiresAllSourceCredits(t *testing.T) {
 				require.Less(t, frame, total)
 				require.Greater(t, frame, total-writers[0].memController.grantedSize, "even after its own sources retire, either first partition would wait on its sibling")
 			}
-			files := &partitionWriteFailureFS{FileService: proc.GetFileService()}
-			proc.Base.FileService = files
 			if strings.HasPrefix(mode, "late_") {
 				files.failAt = 2
 				if mode == "late_cancel" {
@@ -341,12 +351,13 @@ func TestPartitionReplayRetiresAllSourceCredits(t *testing.T) {
 				if mode == "cancel" {
 					cancel()
 				} else if mode == "write_error" {
-					proc.Base.FileService = &writeErrorFS{FileService: proc.GetFileService(), err: errors.New("injected partition flush failure")}
+					files.failAt = 1
 				}
 				_, err := op.Call(proc)
-				require.Error(t, err)
-				if mode == "cancel" {
+				if mode == "cancel" || mode == "late_cancel" {
 					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.ErrorContains(t, err, "injected partition write failure")
 				}
 				require.Equal(t, 2, len(op.writers)+len(op.freeWriters), "failed sealing keeps every writer owned for cleanup")
 				if mode == "late_error_reset" {
@@ -502,7 +513,7 @@ func (fs *partitionWriteFailureFS) Write(ctx context.Context, v fileservice.IOVe
 			fs.cancel()
 			return ctx.Err()
 		}
-		return errors.New("injected later partition write failure")
+		return errors.New("injected partition write failure")
 	}
 	if err := fs.FileService.Write(ctx, v); err != nil {
 		return err
