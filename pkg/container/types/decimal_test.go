@@ -1078,3 +1078,108 @@ func TestDecimalScaleLoopOverflow(t *testing.T) {
 		}
 	})
 }
+
+func TestDecimal256Div256TruncQuoRem(t *testing.T) {
+	fromBig := func(value *big.Int) Decimal256 {
+		t.Helper()
+		require.GreaterOrEqual(t, value.Sign(), 0)
+		require.LessOrEqual(t, value.BitLen(), 256)
+		words := new(big.Int).Set(value)
+		var out Decimal256
+		out.B0_63 = words.Uint64()
+		out.B64_127 = words.Rsh(words, 64).Uint64()
+		out.B128_191 = words.Rsh(words, 64).Uint64()
+		out.B192_255 = words.Rsh(words, 64).Uint64()
+		return out
+	}
+	toBig := func(value Decimal256) *big.Int {
+		out := new(big.Int).SetUint64(value.B192_255)
+		for _, limb := range []uint64{value.B128_191, value.B64_127, value.B0_63} {
+			out.Lsh(out, 64).Or(out, new(big.Int).SetUint64(limb))
+		}
+		return out
+	}
+	pow10 := func(exp int64) Decimal256 {
+		return fromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(exp), nil))
+	}
+	assertParity := func(x, y Decimal256) {
+		t.Helper()
+		gotQ, gotRem, err := x.Div256TruncQuoRem(y)
+		wantQ, errQ := x.Div256Trunc(y)
+		wantRem, errRem := x.Mod256(y)
+		if y == (Decimal256{}) {
+			require.Error(t, err)
+			require.Error(t, errQ)
+			require.Error(t, errRem)
+			require.Equal(t, wantQ, gotQ)
+			require.Equal(t, Decimal256{}, gotRem)
+			return
+		}
+		require.NoError(t, err)
+		require.NoError(t, errQ)
+		require.NoError(t, errRem)
+		require.Equal(t, wantQ, gotQ)
+		require.Equal(t, wantRem, gotRem)
+
+		bx, by := toBig(x), toBig(y)
+		bigQ, bigRem := new(big.Int), new(big.Int)
+		bigQ.QuoRem(bx, by, bigRem)
+		require.Equal(t, bigQ.String(), toBig(gotQ).String())
+		require.Equal(t, bigRem.String(), toBig(gotRem).String())
+	}
+
+	// Zero dividend, divide-by-zero, exact multiples, and dividend < divisor.
+	assertParity(Decimal256{}, Decimal256{})
+	assertParity(Decimal256{B0_63: 12345}, Decimal256{})
+	assertParity(Decimal256{}, Decimal256{B0_63: 1})
+	assertParity(Decimal256{}, pow10(19))
+	assertParity(Decimal256{}, pow10(20))
+	assertParity(Decimal256{B0_63: 42}, pow10(20))
+	assertParity(pow10(30), pow10(10))
+	assertParity(pow10(65), pow10(30))
+
+	// Maximum DECIMAL(65,30) magnitude divided across single-limb and multi-limb powers of 10.
+	maxDec65, err := ParseDecimal256("99999999999999999999999999999999999.999999999999999999999999999999", 65, 30)
+	require.NoError(t, err)
+	for _, exp := range []int64{1, 10, 19, 20, 30, 38, 64, 65} {
+		assertParity(maxDec65, pow10(exp))
+	}
+
+	// Signed negative values: verify both unsigned bit-pattern parity and magnitude round-trip.
+	negDec65 := maxDec65.Minus()
+	for _, exp := range []int64{1, 19, 20, 30} {
+		div := pow10(exp)
+		assertParity(negDec65, div)
+		mag := negDec65.Minus()
+		q, rem, err := mag.Div256TruncQuoRem(div)
+		require.NoError(t, err)
+		modSigned, _, err := negDec65.Mod(div, 0, 0)
+		require.NoError(t, err)
+		require.Equal(t, rem.Minus(), modSigned)
+		prod, err := q.Mul256(div)
+		require.NoError(t, err)
+		sum, err := prod.Add256(rem)
+		require.NoError(t, err)
+		require.Equal(t, mag, sum)
+	}
+
+	// Boundary limbs: MinInt256 (2^255), MaxUint256 (2^256-1), single-limb powers, and 1<<64/128/192.
+	minInt256 := Decimal256{B192_255: 1 << 63}
+	maxUint256 := Decimal256{B0_63: ^uint64(0), B64_127: ^uint64(0), B128_191: ^uint64(0), B192_255: ^uint64(0)}
+	boundaries := []Decimal256{
+		{B0_63: 1},
+		{B0_63: 100},
+		pow10(19),
+		{B64_127: 1},
+		pow10(20),
+		{B128_191: 1},
+		{B192_255: 1},
+		minInt256,
+		maxUint256,
+	}
+	for _, x := range boundaries {
+		for _, y := range boundaries {
+			assertParity(x, y)
+		}
+	}
+}

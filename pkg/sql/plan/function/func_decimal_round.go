@@ -121,11 +121,13 @@ func roundDecimal256Value(
 			roundUp = mag.Compare(decimal256HalfPow10[77]) >= 0
 		} else {
 			div := decimal256Pow10[k]
-			q, _ = mag.Div256Trunc(div)
-			rem, _ := mag.Mod256(div)
-			remNonZero = rem != (types.Decimal256{})
-			if remNonZero && mode == decimalRoundNearest {
-				roundUp = rem.Compare(decimal256HalfPow10[k]) >= 0
+			var rem types.Decimal256
+			q, rem, _ = mag.Div256TruncQuoRem(div)
+			if mode != decimalRoundTruncate {
+				remNonZero = rem != (types.Decimal256{})
+				if remNonZero && mode == decimalRoundNearest {
+					roundUp = rem.Compare(decimal256HalfPow10[k]) >= 0
+				}
 			}
 		}
 	}

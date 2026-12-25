@@ -14983,3 +14983,145 @@ func TestDecimalRoundingRepresentabilityAndExtremeNegativeDigits(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkDecimalRoundingScaleReduction(b *testing.B) {
+	const batchLen = 1024
+	proc := testutil.NewProcess(b)
+	mp := proc.Mp()
+
+	runBench := func(b *testing.B, fn fEvalFn, srcVec, digitsVec *vector.Vector, dstType types.Type) {
+		b.Helper()
+		res := vector.NewFunctionResultWrapper(dstType, mp)
+		defer res.Free()
+		if err := res.PreExtendAndReset(batchLen); err != nil {
+			b.Fatal(err)
+		}
+		ivecs := []*vector.Vector{srcVec, digitsVec}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := res.PreExtendAndReset(batchLen); err != nil {
+				b.Fatal(err)
+			}
+			if err := fn(ivecs, res, proc, batchLen, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("Decimal64_16_4_to_2", func(b *testing.B) {
+		srcType := types.New(types.T_decimal64, 16, 4)
+		dstType := types.New(types.T_decimal64, 15, 2)
+		srcVec := vector.NewVec(srcType)
+		defer srcVec.Free(mp)
+		for i := 0; i < batchLen; i++ {
+			v := types.Decimal64(123456789012345 + int64(i)*37)
+			if i%2 == 1 {
+				v = -v
+			}
+			if err := vector.AppendFixed(srcVec, v, false, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		digitsVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), batchLen, mp)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer digitsVec.Free(mp)
+		for _, op := range []struct {
+			name string
+			fn   fEvalFn
+		}{
+			{"round", RoundDecimal64},
+			{"truncate", TruncateDecimal64},
+			{"ceil", CeilDecimal64},
+			{"floor", FloorDecimal64},
+		} {
+			b.Run(op.name, func(b *testing.B) {
+				runBench(b, op.fn, srcVec, digitsVec, dstType)
+			})
+		}
+	})
+
+	b.Run("Decimal128_38_28_to_2", func(b *testing.B) {
+		srcType := types.New(types.T_decimal128, 38, 28)
+		dstType := types.New(types.T_decimal128, 13, 2)
+		srcVec := vector.NewVec(srcType)
+		defer srcVec.Free(mp)
+		base, err := types.ParseDecimal128("1234567890.1234567890123456789012345678", 38, 28)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < batchLen; i++ {
+			v, addErr := base.Add128(types.Decimal128{B0_63: uint64(i * 97)})
+			if addErr != nil {
+				b.Fatal(addErr)
+			}
+			if i%2 == 1 {
+				v = v.Minus()
+			}
+			if err := vector.AppendFixed(srcVec, v, false, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		digitsVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), batchLen, mp)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer digitsVec.Free(mp)
+		for _, op := range []struct {
+			name string
+			fn   fEvalFn
+		}{
+			{"round", RoundDecimal128},
+			{"truncate", TruncateDecimal128},
+			{"ceil", CeilDecimal128},
+			{"floor", FloorDecimal128},
+		} {
+			b.Run(op.name, func(b *testing.B) {
+				runBench(b, op.fn, srcVec, digitsVec, dstType)
+			})
+		}
+	})
+
+	b.Run("Decimal256_65_30_to_2", func(b *testing.B) {
+		srcType := types.New(types.T_decimal256, 65, 30)
+		dstType := types.New(types.T_decimal256, 38, 2)
+		srcVec := vector.NewVec(srcType)
+		defer srcVec.Free(mp)
+		base, err := types.ParseDecimal256("99999999999999999999999999999999998.123456789012345678901234567890", 65, 30)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < batchLen; i++ {
+			v, addErr := base.Add256(types.Decimal256{B0_63: uint64(i * 131)})
+			if addErr != nil {
+				b.Fatal(addErr)
+			}
+			if i%2 == 1 {
+				v = v.Minus()
+			}
+			if err := vector.AppendFixed(srcVec, v, false, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		digitsVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), batchLen, mp)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer digitsVec.Free(mp)
+		for _, op := range []struct {
+			name string
+			fn   fEvalFn
+		}{
+			{"round", RoundDecimal256},
+			{"truncate", TruncateDecimal256},
+			{"ceil", CeilDecimal256},
+			{"floor", FloorDecimal256},
+		} {
+			b.Run(op.name, func(b *testing.B) {
+				runBench(b, op.fn, srcVec, digitsVec, dstType)
+			})
+		}
+	})
+}
