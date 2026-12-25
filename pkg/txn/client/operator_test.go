@@ -2830,3 +2830,22 @@ func TestRetiredSourceStampFrozenUntilRestart(t *testing.T) {
 		require.NoError(t, op.Rollback(ctx))
 	}, WithLockService(s))
 }
+
+func TestRetainsResources(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		var reporter RetainedResourceReporter = tc
+		require.True(t, reporter.RetainsResources(), "a missing workspace cannot prove it retains nothing")
+
+		ws := &trackingWorkspace{readonly: true}
+		tc.AddWorkspace(ws)
+		require.False(t, tc.RetainsResources())
+
+		ws.readonly = false
+		require.True(t, tc.RetainsResources(), "workspace writes are retained resources")
+
+		ws.readonly = true
+		tc.mu.txn.Mode = txn.TxnMode_Pessimistic
+		require.NoError(t, tc.AddLockTable(lock.LockTable{Table: 1}))
+		require.True(t, tc.RetainsResources(), "lock-table bindings are retained resources")
+	})
+}
