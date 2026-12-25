@@ -15,9 +15,9 @@ select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192);
 -- @regex("Limit: 1", true)
 explain select count(*), sum(q.k) from r_8192 as q where exists (select 1 from t_8192 group by d, v);
 select count(*), sum(q.k) from r_8192 as q where exists (select 1 from t_8192 group by d, v);
--- the filter below the grouping is kept
--- @regex("Group Key:", false)
--- @regex("Limit: 1", true)
+-- a filtered witness keeps its grouping
+-- @regex("Group Key:", true)
+-- @regex("Limit: 1", false)
 -- @regex("Filter Cond:", true)
 explain select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8000 group by d);
 select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8000 group by d);

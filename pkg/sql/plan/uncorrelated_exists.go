@@ -72,17 +72,6 @@ func (builder *QueryBuilder) boundedScalarCountTruth(outerID int32, expr *plan.E
 	// Leave unfiltered COUNT on its existing path, which can use table
 	// metadata. At this point the WHERE predicates still own a filter node.
 	filterID := agg.Children[0]
-	scanID, ok := builder.totalLocalScanFilter(filterID, owner)
-	if !ok {
-		return 0, false
-	}
-	return builder.boundedWitnessProject([]int32{filterID, scanID}, owner), true
-}
-
-// totalLocalScanFilter returns the plain scan below a FILTER whose predicates
-// read only that scan and cannot fail. Stopping the scan after one qualifying
-// row then cannot suppress a predicate error.
-func (builder *QueryBuilder) totalLocalScanFilter(filterID int32, owner *BindContext) (int32, bool) {
 	filter := builder.qry.Nodes[filterID]
 	if filter.NodeType != plan.Node_FILTER || !plainCountReportNode(filter) ||
 		builder.ctxByNode[filterID] != owner || len(filter.Children) != 1 ||
@@ -101,26 +90,25 @@ func (builder *QueryBuilder) totalLocalScanFilter(filterID int32, owner *BindCon
 			return 0, false
 		}
 	}
-	return scanID, true
-}
 
-// boundedWitnessProject copies the input chain under a one-row constant
-// projection. Fresh bindings keep a different consumer from acquiring the
-// limit once pagination pushdown moves it onto the scan.
-func (builder *QueryBuilder) boundedWitnessProject(chain []int32, owner *BindContext) int32 {
-	input, _ := builder.copyExistentialDisjunctionInput(chain)
+	// Use fresh bindings so a different consumer cannot acquire the limit.
+	input, _ := builder.copyExistentialDisjunctionInput([]int32{filterID, scanID})
 	return builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		Children:    []int32{input},
 		BindingTags: []int32{builder.genNewBindTag()},
 		ProjectList: []*plan.Expr{makePlan2Int64ConstExprWithType(1)},
 		Limit:       makePlan2Uint64ConstExprWithType(1),
-	}, owner)
+	}, owner), true
 }
 
-// boundedPlainGroupWitness bounds a plain GROUP BY witness. Grouping by
-// non-empty keys without aggregates or HAVING is non-empty exactly when its
-// input is, so one input row decides the existential consumer.
+// boundedPlainGroupWitness bounds a plain GROUP BY witness over an unfiltered
+// scan. Grouping by non-empty keys without aggregates or HAVING is non-empty
+// exactly when its input is, so one input row decides the existential
+// consumer. Without a filter the first visible row is a witness. A filtered
+// input keeps its grouping: under a misestimated selective filter the bounded
+// scan runs with one reader instead of in parallel, which is slower when few
+// or no rows qualify.
 func (builder *QueryBuilder) boundedPlainGroupWitness(rootID int32, owner *BindContext) (int32, bool) {
 	project := builder.qry.Nodes[rootID]
 	aggID := project.Children[0]
@@ -137,25 +125,27 @@ func (builder *QueryBuilder) boundedPlainGroupWitness(rootID int32, owner *BindC
 		return 0, false
 	}
 
-	chain := []int32{agg.Children[0]}
-	if builder.qry.Nodes[chain[0]].NodeType == plan.Node_FILTER {
-		scanID, ok := builder.totalLocalScanFilter(chain[0], owner)
-		if !ok {
-			return 0, false
-		}
-		chain = append(chain, scanID)
-	} else if !builder.isPlainOrdinaryScan(chain[0], owner) {
+	scanID := agg.Children[0]
+	if !builder.isPlainOrdinaryScan(scanID, owner) {
 		return 0, false
 	}
 
 	// The grouping keys are no longer evaluated, so they must not hide an error.
-	scanTags := map[int32]bool{builder.qry.Nodes[chain[len(chain)-1]].BindingTags[0]: true}
+	scanTags := map[int32]bool{builder.qry.Nodes[scanID].BindingTags[0]: true}
 	for _, key := range agg.GroupBy {
 		if !truncationSafeLocalExpr(key, scanTags) {
 			return 0, false
 		}
 	}
-	return builder.boundedWitnessProject(chain, owner), true
+	// Use fresh bindings so a different consumer cannot acquire the limit.
+	input, _ := builder.copyExistentialDisjunctionInput([]int32{scanID})
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{input},
+		BindingTags: []int32{builder.genNewBindTag()},
+		ProjectList: []*plan.Expr{makePlan2Int64ConstExprWithType(1)},
+		Limit:       makePlan2Uint64ConstExprWithType(1),
+	}, owner), true
 }
 
 // truncationSafeLocalExpr proves that an expression reading only tags can

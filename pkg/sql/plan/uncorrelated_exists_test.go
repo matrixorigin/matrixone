@@ -48,10 +48,11 @@ func TestUncorrelatedExistsWitnessPlanning(t *testing.T) {
 		{"projected", "select exists (select l_comment from lineitem) from part", false, false},
 		{"plain group witness", outer + "exists (select l_partkey from lineitem group by l_partkey)", false, true},
 		{"plain group literal", outer + "exists (select 1 from lineitem group by l_partkey, l_suppkey)", false, true},
-		{"filtered plain group", outer + "exists (select l_partkey from lineitem where l_orderkey > 1 group by l_partkey)", false, true},
+		// A filtered witness can bound a misestimated selective scan to one reader.
+		{"filtered plain group keeps grouping", outer + "exists (select l_partkey from lineitem where l_orderkey > 1 group by l_partkey)", false, false},
+		{"filtered plain group literal keeps grouping", outer + "exists (select 1 from lineitem where l_orderkey > 1 group by l_partkey, l_suppkey)", false, false},
 		{"fallible group key", outer + "exists (select 1 from lineitem group by l_orderkey + 9223372036854775807)", false, false},
 		{"fallible group projection", outer + "exists (select l_partkey + 9223372036854775807 from lineitem group by l_partkey)", false, false},
-		{"fallible group filter", outer + "exists (select l_partkey from lineitem where l_orderkey + 9223372036854775807 > 0 group by l_partkey)", false, false},
 		{"group having", outer + "exists (select l_partkey from lineitem group by l_partkey having l_partkey > 1)", false, false},
 		{"group rollup", outer + "exists (select l_partkey from lineitem group by l_partkey with rollup)", false, false},
 		{"group cube", outer + "exists (select l_partkey from lineitem group by cube(l_partkey))", false, false},
@@ -129,6 +130,7 @@ func TestUncorrelatedExistsPlainGroupWitnessPrepared(t *testing.T) {
 		{"outer parameter", outer + "p_partkey > ? and exists (select l_partkey from lineitem group by l_partkey)", true},
 		{"projection parameter", outer + "exists (select ? from lineitem group by l_partkey)", false},
 		{"group key parameter", outer + "exists (select 1 from lineitem group by l_partkey, ?)", false},
+		// Not bound because the witness is filtered, independent of the parameter.
 		{"inner where parameter", outer + "exists (select l_partkey from lineitem where l_partkey > ? group by l_partkey)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

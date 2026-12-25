@@ -43,8 +43,8 @@ select count(*), sum(q.k) from r_8192 as q where exists (select 1 from t_8192 gr
 ➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
 8192  ¦  33558528
 explain select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8000 group by d);
--- @regex("Group Key:", false)
--- @regex("Limit: 1", true)
+-- @regex("Group Key:", true)
+-- @regex("Limit: 1", false)
 -- @regex("Filter Cond:", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
@@ -54,11 +54,11 @@ Project  𝄀
               Join Type: SEMI  𝄀
               Join Cond: true  𝄀
               ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
-              ->  Project  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
                     ->  Table Scan on exists_plain_group_witness.t_8192  𝄀
                           Filter Cond: (t_8192.v > 8000)  𝄀
-                          Block Filter Cond: (t_8192.v > 8000)  𝄀
-                          Limit: 1
+                          Block Filter Cond: (t_8192.v > 8000)
 select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8000 group by d);
 ➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
 8192  ¦  33558528
