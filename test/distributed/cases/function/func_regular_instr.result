@@ -215,3 +215,12 @@ regexp_substr(col1, a, 1)
 a
 a
 drop database big_data_test;
+SELECT REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'i') AS insensitive, REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'c') AS sensitive, REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'ic') AS rightmost_c, REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, 'ci') AS rightmost_i;
+insensitive    sensitive    rightmost_c    rightmost_i
+1    5    5    1
+SELECT REGEXP_INSTR('a\nb', '^b', 1, 1, 0, 'mu') AS unix_lf, REGEXP_INSTR('a\rb', '^b', 1, 1, 0, 'mu') AS unix_cr, REGEXP_INSTR('a\rb', '^b', 1, 1, 0, 'm') AS wide_cr;
+unix_lf    unix_cr    wide_cr
+3    0    3
+SELECT REGEXP_INSTR('Abc abc', 'abc', 1, 1, 0, NULL) AS null_mt;
+null_mt
+null

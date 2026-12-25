@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -1422,5 +1423,531 @@ func TestAlterTableAutoIncrementTypeBoundary(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestAlterTemporaryTablePlan(t *testing.T) {
+	for _, tc := range []struct {
+		option string
+		copy   bool
+	}{
+		{"ADD COLUMN extra INT DEFAULT 7", true},
+		{"DROP COLUMN v", true},
+		{"MODIFY COLUMN v BIGINT", true},
+		{"CHANGE COLUMN v value_col BIGINT", true},
+		{"RENAME COLUMN v TO value_col", false},
+		{"RENAME TO renamed", false},
+		{"ADD INDEX idx_v(v)", false},
+		{"ADD UNIQUE KEY idx_v(v)", false},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			source := mock.ctxt.tables["auto_incr_t"]
+			source.IsTemporary = true
+			source.TableType = catalog.SystemTemporaryTable
+			source.Name = "__mo_tmp_physical_source"
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+tc.option)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.True(t, alter.TableDef.IsTemporary)
+			require.Equal(t, "auto_incr_t", alter.TableDef.Name)
+			require.Equal(t, "__mo_tmp_physical_source", source.Name)
+			if tc.copy {
+				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+				require.Contains(t, alter.CreateTmpTableSql, "CREATE TEMPORARY TABLE")
+				require.LessOrEqual(t, len(alter.CopyTableDef.Name), 64)
+				require.Contains(t, alter.InsertTmpDataSql, "`auto_incr_t`")
+			} else {
+				require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			}
+		})
+	}
+}
+
+func TestAlterTemporaryTableRenameDestination(t *testing.T) {
+	for _, temporary := range []bool{false, true} {
+		for _, option := range []string{"RENAME TO destination", "ADD COLUMN extra INT, RENAME TO destination"} {
+			t.Run(fmt.Sprintf("temporary=%v/%s", temporary, option), func(t *testing.T) {
+				mock := newAutoIncrementAlterOptimizer()
+				source := mock.ctxt.tables["auto_incr_t"]
+				source.IsTemporary = true
+				source.TableType = catalog.SystemTemporaryTable
+				dest := DeepCopyTableDef(source, true)
+				dest.Name = "destination"
+				dest.IsTemporary = temporary
+				mock.ctxt.tables["destination"] = dest
+				mock.ctxt.objects["destination"] = &ObjectRef{SchemaName: "constraint_test", ObjName: "destination"}
+				p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+option)
+				if temporary {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTableAlreadyExists), "%v", err)
+					return
+				}
+				require.NoError(t, err)
+				require.Empty(t, p.GetDdl().GetAlterTable().UpdateFkSqls)
+			})
+		}
+	}
+}
+
+func TestAlterTemporaryTableUnsupported(t *testing.T) {
+	for _, stmt := range []string{
+		"ALTER TABLE constraint_test.auto_incr_t ADD CONSTRAINT fk FOREIGN KEY(v) REFERENCES other(id)",
+		"ALTER TABLE constraint_test.auto_incr_t DROP FOREIGN KEY fk",
+		"ALTER TABLE constraint_test.auto_incr_t RENAME TO a, RENAME TO b",
+		"RENAME TABLE constraint_test.auto_incr_t TO destination",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			source := mock.ctxt.tables["auto_incr_t"]
+			source.IsTemporary = true
+			source.TableType = catalog.SystemTemporaryTable
+			_, err := buildSingleStmt(mock, t, stmt)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+}
+
+func TestAlterTemporaryTableRenameIndexMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, oldColumn, newColumn string
+		temporary, secondary       bool
+	}{
+		{"temp_secondary", "v", "v2", true, true},
+		{"temp_primary_with_secondary", "id", "id2", true, true},
+		{"temp_primary_only", "id", "id2", true, false},
+		{"permanent_control", "v", "v2", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			source := mock.ctxt.tables["auto_incr_t"]
+			source.DbName = "constraint_test"
+			for _, col := range source.Cols {
+				col.OriginName = col.Name
+			}
+			source.IsTemporary = tc.temporary
+			if tc.temporary {
+				source.TableType = catalog.SystemTemporaryTable
+				source.Name = "__mo_tmp_physical_source"
+			}
+			if tc.secondary {
+				source.Indexes = []*plan.IndexDef{{
+					IndexName: "idx_v", Parts: []string{"v", catalog.CreateAlias("id")},
+					IndexTableName: "physical_index", TableExist: true, Visible: true,
+				}}
+			}
+			p, err := buildSingleStmt(mock, t, fmt.Sprintf(
+				"ALTER TABLE constraint_test.auto_incr_t RENAME COLUMN %s TO %s", tc.oldColumn, tc.newColumn))
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Equal(t, source.TblId, alter.TableDef.TblId)
+			updates := strings.Join(alter.UpdateFkSqls, "\n")
+			require.Contains(t, updates, fmt.Sprintf(
+				"update `mo_catalog`.`mo_indexes` set column_name = '%s' where table_id = %d and column_name = '%s'",
+				tc.newColumn, source.TblId, tc.oldColumn))
+			if tc.temporary {
+				require.NotContains(t, updates, "mo_foreign_keys")
+			} else {
+				require.Contains(t, updates, "mo_foreign_keys")
+			}
+		})
+	}
+}
+
+type tempAlterLowerCaseContext struct {
+	CompilerContext
+	lower int64
+}
+
+func (c tempAlterLowerCaseContext) GetLowerCaseTableNames() int64 {
+	return c.lower
+}
+
+func TestAlterTemporaryTableRenameSchema(t *testing.T) {
+	newTempContext := func(defaultDB string, lower int64, temporary bool) CompilerContext {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.SetDefaultDatabase(defaultDB)
+		source := mock.ctxt.tables["auto_incr_t"]
+		source.DbName = "constraint_test"
+		source.IsTemporary = temporary
+		if temporary {
+			source.TableType = catalog.SystemTemporaryTable
+			source.Name = "__mo_tmp_physical_source"
+		}
+		return tempAlterLowerCaseContext{CompilerContext: mock.CurrentContext(), lower: lower}
+	}
+
+	buildWithLower := func(t *testing.T, sql, defaultDB string, lower int64, temporary bool) (*Plan, error) {
+		t.Helper()
+		cctx := newTempContext(defaultDB, lower, temporary)
+		stmts, err := mysql.Parse(cctx.GetContext(), sql, lower)
+		require.NoError(t, err)
+		require.Len(t, stmts, 1)
+		defer stmts[0].Free()
+		return BuildPlan(cctx, stmts[0], false)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		defaultDB   string
+		lower       int64
+		temporary   bool
+		wantErr     bool
+		wantCopy    bool
+		wantNewName string
+	}{
+		{
+			name:      "reject_standalone_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO other_db.u",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_rename_as_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME AS other_db.u",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_bare_rename_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME other_db.u",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_same_table_name_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO other_db.auto_incr_t",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_inplace_hint_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO other_db.u, ALGORITHM=INPLACE",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_copy_hint_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO other_db.u, ALGORITHM=COPY",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_copy_combined_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t ADD COLUMN extra INT, RENAME TO other_db.u",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_copy_combined_same_table_cross_db",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t ADD COLUMN extra INT, RENAME TO other_db.auto_incr_t",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_unqualified_source_cross_db",
+			sql:       "ALTER TABLE auto_incr_t RENAME TO other_db.u",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_default_db_matches_other_dest",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO other_db.u",
+			defaultDB: "other_db",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_multiple_same_schema_renames",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO constraint_test.u1, RENAME TO constraint_test.u2",
+			defaultDB: "constraint_test",
+			lower:     1,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:      "reject_case_sensitive_schema_mismatch",
+			sql:       "ALTER TABLE constraint_test.auto_incr_t RENAME TO CONSTRAINT_TEST.u",
+			defaultDB: "constraint_test",
+			lower:     0,
+			temporary: true,
+			wantErr:   true,
+		},
+		{
+			name:        "allow_unqualified_same_db",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t RENAME TO u_same",
+			defaultDB:   "constraint_test",
+			lower:       1,
+			temporary:   true,
+			wantNewName: "u_same",
+		},
+		{
+			name:        "allow_unqualified_with_other_default_db",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t RENAME TO u_same",
+			defaultDB:   "other_db",
+			lower:       1,
+			temporary:   true,
+			wantNewName: "u_same",
+		},
+		{
+			name:        "allow_same_schema_qualified",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t RENAME TO constraint_test.u_qual",
+			defaultDB:   "other_db",
+			lower:       1,
+			temporary:   true,
+			wantNewName: "u_qual",
+		},
+		{
+			name:        "allow_same_schema_case_folded_lower1",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t RENAME TO CONSTRAINT_TEST.u_folded",
+			defaultDB:   "constraint_test",
+			lower:       1,
+			temporary:   true,
+			wantNewName: "u_folded",
+		},
+		{
+			name:        "allow_same_schema_case_folded_lower2",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t RENAME TO CONSTRAINT_TEST.u_folded2",
+			defaultDB:   "constraint_test",
+			lower:       2,
+			temporary:   true,
+			wantNewName: "u_folded2",
+		},
+		{
+			name:        "allow_copy_same_schema_qualified",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t ADD COLUMN extra INT, RENAME TO constraint_test.u_copy_qual",
+			defaultDB:   "other_db",
+			lower:       1,
+			temporary:   true,
+			wantCopy:    true,
+			wantNewName: "u_copy_qual",
+		},
+		{
+			name:        "allow_copy_unqualified_with_other_default_db",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t ADD COLUMN extra INT, RENAME TO u_copy_unqual",
+			defaultDB:   "other_db",
+			lower:       1,
+			temporary:   true,
+			wantCopy:    true,
+			wantNewName: "u_copy_unqual",
+		},
+		{
+			name:        "permanent_control_cross_db_unchanged",
+			sql:         "ALTER TABLE constraint_test.auto_incr_t RENAME TO other_db.u",
+			defaultDB:   "constraint_test",
+			lower:       1,
+			temporary:   false,
+			wantNewName: "u",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildWithLower(t, tc.sql, tc.defaultDB, tc.lower, tc.temporary)
+			if tc.wantErr {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, "constraint_test", alter.Database)
+			if tc.wantCopy {
+				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			} else {
+				require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			}
+			var gotNewName string
+			for _, action := range alter.Actions {
+				if rename := action.GetAlterName(); rename != nil {
+					gotNewName = rename.NewName
+				}
+			}
+			require.Equal(t, tc.wantNewName, gotNewName)
+		})
+	}
+
+	t.Run("direct_build_alter_table_copy_rejects_cross_db", func(t *testing.T) {
+		cctx := newTempContext("constraint_test", 1, true)
+		stmts, err := mysql.Parse(cctx.GetContext(),
+			"ALTER TABLE constraint_test.auto_incr_t ADD COLUMN extra INT, RENAME TO other_db.u", 1)
+		require.NoError(t, err)
+		require.Len(t, stmts, 1)
+		defer stmts[0].Free()
+		alterStmt, ok := stmts[0].(*tree.AlterTable)
+		require.True(t, ok)
+		_, err = BuildAlterTableCopy(alterStmt, cctx, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+	})
+
+	newMode2Context := func(getDBID func(string, *Snapshot) (uint64, error)) CompilerContext {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.SetDefaultDatabase("r4_case")
+		mock.ctxt.objects["auto_incr_t"].SchemaName = "r4_case"
+		mock.ctxt.GetDatabaseIdFunc = getDBID
+		source := mock.ctxt.tables["auto_incr_t"]
+		source.DbName = "r4_case"
+		source.IsTemporary = true
+		source.TableType = catalog.SystemTemporaryTable
+		source.Name = "__mo_tmp_physical_source"
+		return tempAlterLowerCaseContext{CompilerContext: mock.CurrentContext(), lower: 2}
+	}
+
+	distinctDBIDs := func(name string, _ *Snapshot) (uint64, error) {
+		switch name {
+		case "r4_case":
+			return 101, nil
+		case "R4_CASE":
+			return 102, nil
+		default:
+			return 0, moerr.GetOkExpectedEOB()
+		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		sql            string
+		directCopy     bool
+		getDBID        func(string, *Snapshot) (uint64, error)
+		wantErrCode    uint16
+		wantErrContain string
+		wantCopy       bool
+		wantNewName    string
+	}{
+		{
+			name:        "mode2_reject_distinct_case_db_inplace",
+			sql:         "ALTER TABLE r4_case.auto_incr_t RENAME TO R4_CASE.u",
+			getDBID:     distinctDBIDs,
+			wantErrCode: moerr.ErrNYI,
+		},
+		{
+			name:        "mode2_reject_distinct_case_db_copy",
+			sql:         "ALTER TABLE r4_case.auto_incr_t ADD COLUMN extra INT, RENAME TO R4_CASE.u",
+			getDBID:     distinctDBIDs,
+			wantErrCode: moerr.ErrNYI,
+		},
+		{
+			name:        "mode2_reject_distinct_case_db_same_table_name",
+			sql:         "ALTER TABLE r4_case.auto_incr_t RENAME TO R4_CASE.auto_incr_t",
+			getDBID:     distinctDBIDs,
+			wantErrCode: moerr.ErrNYI,
+		},
+		{
+			name:        "mode2_reject_distinct_case_db_direct_copy",
+			sql:         "ALTER TABLE r4_case.auto_incr_t ADD COLUMN extra INT, RENAME TO R4_CASE.u",
+			directCopy:  true,
+			getDBID:     distinctDBIDs,
+			wantErrCode: moerr.ErrNYI,
+		},
+		{
+			name: "mode2_allow_single_db_folded_eob",
+			sql:  "ALTER TABLE r4_case.auto_incr_t RENAME TO R4_CASE.u_folded",
+			getDBID: func(name string, _ *Snapshot) (uint64, error) {
+				if name == "r4_case" {
+					return 101, nil
+				}
+				return 0, moerr.GetOkExpectedEOB()
+			},
+			wantNewName: "u_folded",
+		},
+		{
+			name: "mode2_allow_single_db_folded_bad_db",
+			sql:  "ALTER TABLE r4_case.auto_incr_t ADD COLUMN extra INT, RENAME TO R4_CASE.u_folded_copy",
+			getDBID: func(name string, _ *Snapshot) (uint64, error) {
+				if name == "r4_case" {
+					return 101, nil
+				}
+				return 0, moerr.NewBadDBNoCtx(name)
+			},
+			wantCopy:    true,
+			wantNewName: "u_folded_copy",
+		},
+		{
+			name: "mode2_allow_same_db_id_different_case",
+			sql:  "ALTER TABLE r4_case.auto_incr_t RENAME TO R4_CASE.u_same_id",
+			getDBID: func(_ string, _ *Snapshot) (uint64, error) {
+				return 101, nil
+			},
+			wantNewName: "u_same_id",
+		},
+		{
+			name: "mode2_propagate_dst_catalog_error",
+			sql:  "ALTER TABLE r4_case.auto_incr_t RENAME TO R4_CASE.u",
+			getDBID: func(name string, _ *Snapshot) (uint64, error) {
+				if name == "R4_CASE" {
+					return 0, moerr.NewInternalErrorNoCtx("dst catalog lookup failed")
+				}
+				return 101, nil
+			},
+			wantErrContain: "dst catalog lookup failed",
+		},
+		{
+			name: "mode2_propagate_src_catalog_error",
+			sql:  "ALTER TABLE r4_case.auto_incr_t RENAME TO R4_CASE.u",
+			getDBID: func(name string, _ *Snapshot) (uint64, error) {
+				if name == "r4_case" {
+					return 0, moerr.NewInternalErrorNoCtx("src catalog lookup failed")
+				}
+				return 102, nil
+			},
+			wantErrContain: "src catalog lookup failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cctx := newMode2Context(tc.getDBID)
+			stmts, err := mysql.Parse(cctx.GetContext(), tc.sql, 2)
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			defer stmts[0].Free()
+			var p *Plan
+			if tc.directCopy {
+				alterStmt, ok := stmts[0].(*tree.AlterTable)
+				require.True(t, ok)
+				p, err = BuildAlterTableCopy(alterStmt, cctx, nil)
+			} else {
+				p, err = BuildPlan(cctx, stmts[0], false)
+			}
+			if tc.wantErrCode != 0 {
+				require.True(t, moerr.IsMoErrCode(err, tc.wantErrCode), "%v", err)
+				return
+			}
+			if tc.wantErrContain != "" {
+				require.ErrorContains(t, err, tc.wantErrContain)
+				require.False(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, "r4_case", alter.Database)
+			if tc.wantCopy {
+				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			} else {
+				require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			}
+			var gotNewName string
+			for _, action := range alter.Actions {
+				if rename := action.GetAlterName(); rename != nil {
+					gotNewName = rename.NewName
+				}
+			}
+			require.Equal(t, tc.wantNewName, gotNewName)
+		})
 	}
 }

@@ -15,9 +15,7 @@
 package compile
 
 import (
-	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -36,13 +34,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// Quoted identifiers can contain spaces, so keep both components distinct.
+type metaTableKey struct {
+	database string
+	table    string
+}
+
 type LockMeta struct {
 	database_table_id uint64          //table id of mo_database
 	database_rel      engine.Relation //relation id of mo_database
 	table_rel         engine.Relation // relation of mo_tables
 	table_table_id    uint64          //table id of mo_tables
 
-	metaTables   map[string]struct{}        //key: (db_name table_name)
+	metaTables   map[metaTableKey]struct{}
 	lockDbExe    colexec.ExpressionExecutor //executor to serial function to lock mo_database
 	lockTableExe colexec.ExpressionExecutor //executor to serial function to lock mo_tables
 	lockDbVec    *vector.Vector
@@ -72,13 +76,13 @@ func (l *LockMeta) clear(proc *process.Process) {
 
 func (l *LockMeta) appendMetaTables(objRes *plan.ObjectRef) {
 	if l.metaTables == nil {
-		l.metaTables = make(map[string]struct{})
+		l.metaTables = make(map[metaTableKey]struct{})
 	}
 
 	if objRes.SchemaName == catalog.MO_CATALOG && (objRes.ObjName == catalog.MO_DATABASE || objRes.ObjName == catalog.MO_TABLES || objRes.ObjName == catalog.MO_COLUMNS) {
 		// do not lock meta table for meta table
 	} else {
-		key := fmt.Sprintf("%s %s", objRes.SchemaName, objRes.ObjName)
+		key := metaTableKey{database: objRes.SchemaName, table: objRes.ObjName}
 		if _, exists := l.metaTables[key]; !exists {
 			l.metaTables[key] = struct{}{}
 			l.lockTableVec, l.lockDbVec = nil, nil
@@ -132,11 +136,16 @@ func (l *LockMeta) buildLockVectors(proc *process.Process, accountId uint32) err
 	}
 	l.lockTableVec, l.lockDbVec = nil, nil
 
-	tables := make([]string, 0, len(l.metaTables))
+	tables := make([]metaTableKey, 0, len(l.metaTables))
 	for table := range l.metaTables {
 		tables = append(tables, table)
 	}
-	sort.Strings(tables)
+	sort.Slice(tables, func(i, j int) bool {
+		if tables[i].database != tables[j].database {
+			return tables[i].database < tables[j].database
+		}
+		return tables[i].table < tables[j].table
+	})
 	if len(l.lockMetaVecs) == 0 {
 		l.lockMetaVecs = []*vector.Vector{
 			vector.NewVec(types.T_uint32.ToType()),
@@ -150,19 +159,18 @@ func (l *LockMeta) buildLockVectors(proc *process.Process, accountId uint32) err
 	}
 
 	var lockDbs []string
-	for _, table := range tables {
-		names := strings.SplitN(table, " ", 2)
+	for _, key := range tables {
 		if err := vector.AppendFixed(l.lockMetaVecs[0], accountId, false, proc.GetMPool()); err != nil {
 			return err
 		}
-		if err := vector.AppendBytes(l.lockMetaVecs[1], []byte(names[0]), false, proc.GetMPool()); err != nil {
+		if err := vector.AppendBytes(l.lockMetaVecs[1], []byte(key.database), false, proc.GetMPool()); err != nil {
 			return err
 		}
-		if err := vector.AppendBytes(l.lockMetaVecs[2], []byte(names[1]), false, proc.GetMPool()); err != nil {
+		if err := vector.AppendBytes(l.lockMetaVecs[2], []byte(key.table), false, proc.GetMPool()); err != nil {
 			return err
 		}
-		if len(lockDbs) == 0 || lockDbs[len(lockDbs)-1] != names[0] {
-			lockDbs = append(lockDbs, names[0])
+		if len(lockDbs) == 0 || lockDbs[len(lockDbs)-1] != key.database {
+			lockDbs = append(lockDbs, key.database)
 		}
 	}
 	bat := &batch.Batch{Vecs: l.lockMetaVecs}

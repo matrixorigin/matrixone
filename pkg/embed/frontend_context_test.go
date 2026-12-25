@@ -425,6 +425,30 @@ func TestDatabaseContextAcrossStatements(t *testing.T) {
 		t.Run("switch", func(t *testing.T) {
 			check(t, "use "+d1+"; "+query+"; use "+d2+"; "+query, first, second)
 		})
+		t.Run("prepared update count survives time zone rebuild", func(t *testing.T) {
+			exec(t, "use "+d1)
+			exec(t, "create table count_mode(id int primary key,v int)")
+			exec(t, "insert into count_mode values(1,7)")
+			exec(t, "set session time_zone='+00:00'")
+			exec(t, "set session mo_update_changed_rows=1")
+			exec(t, "prepare p_count from 'update count_mode set v=7 where id=1'")
+			exec(t, "set session mo_update_changed_rows=0")
+			checkCount := func(want int64) {
+				t.Helper()
+				res, err := conn.ExecContext(ctx, "execute p_count")
+				require.NoError(t, err)
+				got, err := res.RowsAffected()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+			checkCount(0)
+			exec(t, "set session time_zone='+01:00'")
+			checkCount(0)
+			exec(t, "update count_mode set v=8 where id=1")
+			checkCount(1)
+			checkCount(0)
+			exec(t, "deallocate prepare p_count")
+		})
 		t.Run("drop current database", func(t *testing.T) {
 			check(t, "use "+d1+"; drop database "+d1+"; "+query, noDB)
 		})

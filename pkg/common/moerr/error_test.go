@@ -141,6 +141,22 @@ func TestWrongArgumentsMySQLError(t *testing.T) {
 	require.Equal(t, "Incorrect arguments to nth_value", err.Error())
 }
 
+func TestInvalidJSONPathArrayCellMySQLError(t *testing.T) {
+	err := NewInvalidJSONPathArrayCell(t.Context())
+	require.Equal(t, ErrInvalidJSONPathArrayCell, err.ErrorCode())
+	require.Equal(t, uint16(3165), err.MySQLCode())
+	require.Equal(t, "42000", err.SqlState())
+	require.Equal(t, "A path expression is not a path to a cell in an array.", err.Error())
+	encoded, marshalErr := err.MarshalBinary()
+	require.NoError(t, marshalErr)
+	var decoded Error
+	require.NoError(t, decoded.UnmarshalBinary(encoded))
+	require.Equal(t, err.ErrorCode(), decoded.ErrorCode())
+	require.Equal(t, err.MySQLCode(), decoded.MySQLCode())
+	require.Equal(t, err.SqlState(), decoded.SqlState())
+	require.Equal(t, err.Error(), decoded.Error())
+}
+
 func TestWindowInvalidUseMySQLError(t *testing.T) {
 	err := NewWindowInvalidUse(context.Background(), "row_number")
 	require.Equal(t, ErrWindowInvalidUse, err.ErrorCode())
@@ -451,4 +467,35 @@ func TestTruncateIllegalFK(t *testing.T) {
 	require.Equal(t, ER_TRUNCATE_ILLEGAL_FK, err.MySQLCode())
 	require.Equal(t, "42000", err.SqlState())
 	require.Contains(t, err.Error(), "parent")
+}
+
+func TestErrTooManyWindowsContract(t *testing.T) {
+	err := NewErrTooManyWindows(context.Background(), 128, 127)
+	require.Equal(t, ErrTooManyWindows, err.ErrorCode())
+	require.Equal(t, ER_TOO_MANY_WINDOWS, err.MySQLCode())
+	require.Equal(t, "HY000", err.SqlState())
+	require.Equal(t, "Too many windows in SELECT: 128. Maximum allowed is 127. Use named windows to share windows between window functions.", err.Error())
+}
+
+func TestNamedWindowErrorContracts(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		err  *Error
+		code uint16
+	}{
+		{"no such window", NewWindowNoSuchWindow(ctx, "missing"), ER_WINDOW_NO_SUCH_WINDOW},
+		{"circularity", NewWindowCircularityInWindowGraph(ctx), ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH},
+		{"child partitioning", NewWindowNoChildPartitioning(ctx), ER_WINDOW_NO_CHILD_PARTITIONING},
+		{"inherit frame", NewWindowNoInheritFrame(ctx, "base"), ER_WINDOW_NO_INHERIT_FRAME},
+		{"redefine order by", NewWindowNoRedefineOrderBy(ctx, "child", "base"), ER_WINDOW_NO_REDEFINE_ORDER_BY},
+		{"duplicate name", NewWindowDuplicateName(ctx, "w"), ER_WINDOW_DUPLICATE_NAME},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.code, test.err.MySQLCode())
+			require.Equal(t, MySQLDefaultSqlState, test.err.SqlState())
+		})
+	}
 }
