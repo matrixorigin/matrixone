@@ -804,7 +804,12 @@ func (c *PushClient) toSubscribeTable(
 			}
 
 		case Unsubscribed:
-			panic("Impossible Path")
+			// Reconnect can clear the entry between observing Subscribed and
+			// taking the snapshot. Rejoin the current attempt or start one.
+			state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
+			if err != nil {
+				return nil, err
+			}
 
 		}
 
@@ -2028,7 +2033,23 @@ func (c *PushClient) isNotSubscribing(ctx context.Context, dbId, tblId uint64) (
 	return ok, state, err
 }
 
+// Polling runs every millisecond. A queued writer prevents new readers,
+// including the logtail dispatcher and apply workers, from entering.
+// Copy the state under RLock; the pointer is only an attempt identity.
+func (s *subscribedTable) pollEntry(tableID uint64) (SubscribeState, *subEntry) {
+	s.rw.RLock()
+	defer s.rw.RUnlock()
+	if ent := s.m[tableID]; ent != nil {
+		return ent.state, ent
+	}
+	return Unsubscribed, nil
+}
+
 func (c *PushClient) isNotSubscribingAttempt(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, *subEntry, bool, error) {
+	if state, ent := c.subscribed.pollEntry(tblId); ent != nil {
+		return state != Subscribing, state, ent, false, nil
+	}
+	// A concurrent waiter may have installed an entry since the read.
 	c.subscribed.rw.Lock()
 	defer c.subscribed.rw.Unlock()
 	ent, exist := c.subscribed.m[tblId]
@@ -2055,6 +2076,9 @@ func (c *PushClient) isNotSubscribingAttempt(ctx context.Context, dbId, tblId ui
 
 // isUnsubscribed check if the table is unsubscribed, if yes, set the table status to subscribing and do subscribe.
 func (c *PushClient) isNotUnsubscribing(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, error) {
+	if state, ent := c.subscribed.pollEntry(tblId); ent != nil {
+		return state != Unsubscribing, state, nil
+	}
 	c.subscribed.rw.Lock()
 	defer c.subscribed.rw.Unlock()
 	ent, exist := c.subscribed.m[tblId]
