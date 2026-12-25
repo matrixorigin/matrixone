@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -330,7 +331,7 @@ func TestLoopJoinPassesRecursiveMarker(t *testing.T) {
 		tc.proc.Free()
 		tc.cancel()
 	}()
-	marker := colexec.MakeMockBatchs(tc.proc.Mp())
+	marker := testbatch.Mixed(tc.proc.Mp())
 	marker.SetLast()
 	resetChildrenWithBatch(tc.arg, marker)
 	resetHashBuildChildren(tc.barg, tc.proc.Mp())
@@ -359,11 +360,11 @@ func TestLoopJoinPassesRecursiveMarkerWithEmptyBuild(t *testing.T) {
 		colexec.NewResultPos(0, 0),
 		colexec.NewResultPos(1, 0),
 	})
-	marker := colexec.MakeMockBatchs(tc.proc.Mp())
+	marker := testbatch.Mixed(tc.proc.Mp())
 	marker.SetLast()
 	probeCalls := 0
 	probe := &recursiveLoopJoinProbe{MockOperator: colexec.NewMockOperator().
-		WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp()), marker}).
+		WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp()), marker}).
 		WithBatchCallback(func(int) { probeCalls++ })}
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
@@ -398,7 +399,7 @@ func TestLoopJoinPrepareRecomputesRecursiveProbeForFastPath(t *testing.T) {
 	})
 	probeCalls := 0
 	probe := colexec.NewMockOperator().
-		WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp())}).
+		WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp())}).
 		WithBatchCallback(func(int) { probeCalls++ })
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
@@ -436,7 +437,7 @@ func TestLoopJoinResetAfterEmptyProbe(t *testing.T) {
 	})
 	tc.arg.JoinType = plan.Node_LEFT
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
 	resetHashBuildChildrenWithBatch(tc.barg, batch.EmptyBatch)
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -454,8 +455,8 @@ func TestLoopJoinResetAfterEmptyProbe(t *testing.T) {
 	tc.arg.Reset(tc.proc, false, nil)
 	tc.barg.Reset(tc.proc, false, nil)
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
-	resetHashBuildChildrenWithBatch(tc.barg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, testbatch.Mixed(tc.proc.Mp()))
 	tc.proc.GetMessageBoard().Reset()
 	err = tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -490,6 +491,7 @@ func TestLoopJoinResetClearsResumeGeneration(t *testing.T) {
 	join.ctr.batRowIdx = 11
 	join.ctr.probeMatched = true
 	join.ctr.condVec = &vector.Vector{}
+	join.ctr.condMatcher = conditionMatcher{isConst: true, constVal: true}
 	join.ctr.condProbeIdx = 7
 	join.ctr.condBatIdx = 3
 	join.ctr.probeScanValid = true
@@ -504,6 +506,7 @@ func TestLoopJoinResetClearsResumeGeneration(t *testing.T) {
 	require.Zero(t, join.ctr.batRowIdx)
 	require.False(t, join.ctr.probeMatched)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 	require.False(t, join.ctr.rightPendingRow)
 	require.Zero(t, join.ctr.rightPending)
@@ -519,8 +522,8 @@ func TestLoopJoinConstNullAfterNonEmptyProbe(t *testing.T) {
 	})
 	tc.arg.JoinType = plan.Node_LEFT
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
-	resetHashBuildChildrenWithBatch(tc.barg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, testbatch.Mixed(tc.proc.Mp()))
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
 	err = tc.barg.Prepare(tc.proc)
@@ -537,7 +540,7 @@ func TestLoopJoinConstNullAfterNonEmptyProbe(t *testing.T) {
 	tc.arg.Reset(tc.proc, false, nil)
 	tc.barg.Reset(tc.proc, false, nil)
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
 	resetHashBuildChildrenWithBatch(tc.barg, batch.EmptyBatch)
 	tc.proc.GetMessageBoard().Reset()
 	err = tc.arg.Prepare(tc.proc)
@@ -1405,6 +1408,7 @@ func TestLoopJoinEvalErrorInvalidatesResumeGeneration(t *testing.T) {
 	require.ErrorContains(t, err, "injected loop join eval failure")
 	require.Equal(t, 2, failing.evals)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 	require.False(t, join.ctr.probeMatched)
 
@@ -1445,6 +1449,7 @@ func TestLoopJoinSingleRejectsRowsAcrossBuildBatches(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrSubqueryNo1Row))
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 
 	join.Free(proc, true, err)
@@ -1645,7 +1650,7 @@ func newTestCase(t *testing.T, ts []types.Type, rp []colexec.ResultPos) joinTest
 }
 
 func resetChildren(arg *LoopJoin, m *mpool.MPool) {
-	resetChildrenWithBatch(arg, colexec.MakeMockBatchs(m))
+	resetChildrenWithBatch(arg, testbatch.Mixed(m))
 }
 
 func resetChildrenWithBatch(arg *LoopJoin, bat *batch.Batch) {
@@ -1656,7 +1661,7 @@ func resetChildrenWithBatch(arg *LoopJoin, bat *batch.Batch) {
 }
 
 func resetHashBuildChildren(arg *hashbuild.HashBuild, m *mpool.MPool) {
-	resetHashBuildChildrenWithBatch(arg, colexec.MakeMockBatchs(m))
+	resetHashBuildChildrenWithBatch(arg, testbatch.Mixed(m))
 }
 
 func resetHashBuildChildrenWithBatch(arg *hashbuild.HashBuild, bat *batch.Batch) {

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -66,7 +67,7 @@ func TestProductProbeBuildOutcomes(t *testing.T) {
 				arg.Children = nil
 				batches := []*batch.Batch{batch.EmptyBatch}
 				if !tc.empty {
-					batches = append(batches, colexec.MakeMockBatchs(proc.Mp()))
+					batches = append(batches, testbatch.Mixed(proc.Mp()))
 				}
 				probe := colexec.NewMockOperator().WithBatchs(batches)
 				t.Cleanup(func() { probe.Free(proc, false, nil) })
@@ -119,7 +120,7 @@ func TestProductBuildReferencesOnProbeReuse(t *testing.T) {
 	for _, empty := range []bool{true, false, true} {
 		probe := colexec.NewMockOperator()
 		if !empty {
-			probe.WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp())})
+			probe.WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp())})
 		}
 		freeTestChildren(tc.arg)
 		tc.arg.Children = nil

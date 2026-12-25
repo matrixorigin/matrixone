@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -564,7 +565,7 @@ func resetChildren(g *Group, proc *process.Process) {
 	for _, child := range g.Children {
 		child.Free(proc, false, nil)
 	}
-	bat := colexec.MakeMockBatchs(proc.Mp())
+	bat := testbatch.Mixed(proc.Mp())
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	g.Children = nil
 	g.AppendChild(op)
