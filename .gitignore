@@ -20,6 +20,7 @@
 !pkg/iceberg/metadata/testdata/generate_golden_vectors.py
 !optools/iceberg_external_runner.py
 !optools/summarize_ut_setup.py
+!optools/ut_impact.py
 !optools/summarize_ut_slow_cases.py
 !optools/sirius_sdk.py
 !optools/sirius_sdk_test.py

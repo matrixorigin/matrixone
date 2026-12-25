@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2047,6 +2048,8 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOp(gomock.NewController(t))
+	proc.Base.TxnOperator.(*mock_frontend.MockTxnOperator).EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 123})
 	var sqls []string
 	moruntime.ServiceRuntime(proc.GetService()).SetGlobalVariables(
 		moruntime.InternalSQLExecutor,
@@ -2074,7 +2077,10 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	c.pn = s.Plan
 
 	require.NoError(t, s.DropSequence(c))
-	require.Equal(t, []string{"delete from mo_catalog.mo_role_privs where obj_id = 77;"}, sqls)
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "pitr_status = 0")
+	require.Contains(t, sqls[0], "obj_id in (101,77)")
+	require.Equal(t, "delete from mo_catalog.mo_role_privs where obj_id = 77;", sqls[1])
 	require.Equal(t, []uint64{77}, proc.GetSessionInfo().SeqDeleteKeys)
 	_, exists := db.rels["s"]
 	require.False(t, exists)
@@ -4306,4 +4312,43 @@ func testTruncateTemporaryTableRebuild(t *testing.T, dbName, table, quoted strin
 	physical, ok := session.GetTempTable(dbName, table)
 	require.True(t, ok)
 	require.Equal(t, "physical_t_replacement", physical)
+}
+
+func TestPitrRestoreOnlyRebindsDroppedObjects(t *testing.T) {
+	ctx := context.Background()
+	require.False(t, deferPitrDrop(ctx, 3, pitrDrop{id: 11, db: "db", table: "t"}))
+	ctx = WithPitrRestore(ctx)
+	require.False(t, deferPitrDrop(ctx, 3, pitrDrop{}))
+	for _, id := range []uint64{11, 12, 13} {
+		require.True(t, deferPitrDrop(ctx, 3, pitrDrop{id: id, db: "db", table: fmt.Sprintf("t%d", id)}))
+	}
+	require.True(t, deferPitrDrop(ctx, 4, pitrDrop{id: 21, db: "other"}))
+	var statements, candidates []string
+	verify := func(sql string) (map[string]bool, error) {
+		candidates = append(candidates, sql)
+		require.Contains(t, sql, "h.obj_id is null")
+		require.Contains(t, sql, "p.obj_id not in")
+		return map[string]bool{"verified": true}, nil
+	}
+	require.NoError(t, RebindRestoredPitrs(ctx, "", 77, 123, 2, verify, func(sql string) error {
+		require.Contains(t, sql, "t.account_id = p.account_id")
+		require.Contains(t, sql, "mo_pitr {MO_TS = 77} h on h.pitr_id = p.pitr_id")
+		require.Contains(t, sql, "{MO_TS = 77} s on s.account_id = p.account_id")
+		require.Contains(t, sql, "ifnull(h.obj_id,p.obj_id) in (")
+		require.Contains(t, sql, "h.obj_id is null and cast(p.pitr_id as varchar(36)) in ('verified')")
+		require.Contains(t, sql, "p.pitr_status = 1")
+		statements = append(statements, sql)
+		return nil
+	}))
+	require.Len(t, statements, 3)
+	combined := strings.Join(statements, "\n")
+	require.Contains(t, combined, "p.account_id = 3 and p.level = 'table' and p.pitr_status = 1 and p.obj_id in (11,12)")
+	require.Contains(t, combined, "p.obj_id in (13)")
+	for _, queries := range []string{combined, strings.Join(candidates, "\n")} {
+		require.Contains(t, queries, "(p.obj_id = 11 and p.database_name = 'db' and p.table_name = 't11') or (p.obj_id = 12 and p.database_name = 'db' and p.table_name = 't12')")
+		require.Contains(t, queries, "(p.obj_id = 21 and p.database_name = 'other')")
+	}
+	require.Contains(t, combined, "p.account_id = 4 and p.level = 'database' and p.pitr_status = 1 and p.obj_id in (21)")
+	failed := errors.New("rebind failed")
+	require.ErrorIs(t, RebindRestoredPitrs(ctx, "", 77, 123, 2, verify, func(string) error { return failed }), failed)
 }
