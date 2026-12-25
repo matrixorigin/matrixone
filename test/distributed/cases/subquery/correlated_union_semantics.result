@@ -693,6 +693,15 @@ execute p using @fallible_id;
 ➤ n[-5,64,0]  𝄀
 1
 deallocate prepare p;
+insert into fallible(k,s) values (3,'10'),(4,'50');
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n desc limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+4  ¦  50
+select distinct o.id,(select cast(s as signed) from fallible where k=o.id union select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by 1 limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  10
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n desc limit 1;
+invalid argument cast to int, bad value bad
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  ¦  e[12,-1,0]  𝄀
 0  ¦  null  ¦  null  𝄀

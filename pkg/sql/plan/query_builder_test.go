@@ -2617,7 +2617,7 @@ func TestQueryBuilder_appendDistinctOrderProjectionNode(t *testing.T) {
 	require.Len(t, boundOrderBys, 3)
 
 	inputID := builder.appendNode(&plan.Node{NodeType: plan.Node_VALUE_SCAN}, bindCtx)
-	projectID, err := builder.appendProjectionNode(bindCtx, inputID, false, true)
+	projectID, err := builder.appendProjectionNode(bindCtx, inputID, false, true, nil)
 	require.NoError(t, err)
 	distinctID := builder.appendDistinctNode(bindCtx, projectID)
 	orderProjectID, orderTag, err := builder.appendDistinctOrderProjectionNode(bindCtx, distinctID, boundOrderBys)
@@ -3641,7 +3641,7 @@ func TestQueryBuilder_appendProjectionNode(t *testing.T) {
 	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
 	_, notCacheable, _ = builder.bindProjection(bindCtx, projectionBinder, selectList, notCacheable)
 
-	nodeID, err := builder.appendProjectionNode(bindCtx, nodeID, notCacheable, true)
+	nodeID, err := builder.appendProjectionNode(bindCtx, nodeID, notCacheable, true, nil)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), nodeID)
 
@@ -3710,7 +3710,7 @@ func TestQueryBuilder_appendResultProjectionNode(t *testing.T) {
 	boundOrderBys, _ := builder.bindOrderBy(bindCtx, orderList, projectionBinder, nil)
 
 	// append projection node
-	nodeID, _ = builder.appendProjectionNode(bindCtx, nodeID, notCacheable, true)
+	nodeID, _ = builder.appendProjectionNode(bindCtx, nodeID, notCacheable, true, nil)
 	// append sort node
 	nodeID = builder.appendSortNode(bindCtx, nodeID, boundOrderBys)
 	// append result projection node

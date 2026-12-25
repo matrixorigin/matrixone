@@ -5396,10 +5396,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	// Flatten aggregate argument subqueries before building the AGG node.
 	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
+	limit, literal := getLiteralUint64(boundCountExpr)
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
 		// A positive LIMIT applies to completed groups. Aggregate arguments
 		// still consume the filtered input, subject to their CASE guards.
-		limit, literal := getLiteralUint64(boundCountExpr)
 		aggregateDemand := allowDemand || rankOption == nil && literal && limit > 0
 		for i, agg := range ctx.aggregates {
 			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, aggregateDemand); err != nil {
@@ -5516,16 +5516,27 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	}
 	resultSourceTag := ctx.projectTag
 	// LIMIT 0 keeps the original bindings but never demands a projected row.
-	// Cacheability belongs to the projection, not to the input page.
-	if n, ok := getLiteralUint64(boundCountExpr); ok && n == 0 {
-		allowDemand = true
-	}
+	allowDemand = allowDemand || literal && limit == 0
+	var sortKeys []bool
 	var preProjectionOrderBys []*plan.OrderBySpec
 	var deferSetProjection bool
-	if !allowDemand {
-		preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
-			ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, rankOption,
-		)
+	if !allowDemand && slices.ContainsFunc(ctx.projects, builder.hasDeferredSetSubquery) {
+		// DISTINCT consumes every slot. Otherwise only bound sort keys
+		// must be evaluated on rows that pagination may discard.
+		if ctx.isDistinct {
+			allowDemand = true
+		} else {
+			sortKeys = make([]bool, len(ctx.projects))
+			for _, order := range boundOrderBys {
+				if col := order.GetExpr().GetCol(); col != nil && col.RelPos == ctx.projectTag &&
+					col.ColPos >= 0 && int(col.ColPos) < len(sortKeys) {
+					sortKeys[col.ColPos] = true
+				}
+			}
+			preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
+				ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, sortKeys, rankOption,
+			)
+		}
 	}
 	if deferSetProjection {
 		// ORDER BY is proven to use only the current input. Select the output
@@ -5538,7 +5549,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			node.Limit = boundCountExpr
 			node.Offset = boundOffsetExpr
 		}
-		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true)
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true, nil)
 		if err == nil && len(boundOrderBys) > 0 {
 			// Flattening the scalar creates joins that may reorder the selected
 			// rows. Restore the user-visible order after those joins.
@@ -5548,7 +5559,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		if ctx.normalizeGroupingSetDistinct {
 			nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
 		} else {
-			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand, sortKeys)
 		}
 		if err != nil {
 			return
@@ -10069,9 +10080,11 @@ func (builder *QueryBuilder) appendProjectionNode(
 	nodeID int32,
 	notCacheable bool,
 	allowDemand bool,
+	sortKeys []bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, allowDemand); err != nil {
+		required := allowDemand || sortKeys != nil && sortKeys[i]
+		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, required); err != nil {
 			return
 		}
 		ctx.projects[i] = proj

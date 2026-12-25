@@ -193,6 +193,7 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 	resultLen int,
 	hasHaving bool,
 	orderBys []*plan.OrderBySpec,
+	sortKeys []bool,
 	rankOption *plan.RankOption,
 ) ([]*plan.OrderBySpec, bool) {
 	if ctx == nil || nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) ||
@@ -204,19 +205,8 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 		return nil, false
 	}
 
-	found := false
-	for _, project := range ctx.projects {
-		if builder.hasDeferredSetSubquery(project) {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, false
-	}
 	inputTags := builder.collectBindingTags(builder.qry.Nodes[nodeID])
 	preProjectionOrderBys := make([]*plan.OrderBySpec, len(orderBys))
-	usedProjects := make([]bool, len(ctx.projects))
 	for i, orderBy := range orderBys {
 		if orderBy == nil || orderBy.Expr == nil {
 			return nil, false
@@ -226,7 +216,6 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 			if col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
 				return nil, false
 			}
-			usedProjects[col.ColPos] = true
 			expr = ctx.projects[col.ColPos]
 			if expr.GetCol() == nil {
 				// Only the order is needed before pagination. Retain the
@@ -245,7 +234,7 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 		preProjectionOrderBys[i].Expr = DeepCopyExpr(expr)
 	}
 	for i := resultLen; i < len(ctx.projects); i++ {
-		if !usedProjects[i] {
+		if !sortKeys[i] {
 			return nil, false
 		}
 	}
