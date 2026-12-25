@@ -116,8 +116,8 @@ func TestWideBoundaryTruthTable(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 64; i++ {
-				got := re.FindAllStringSubmatchIndexFrom("a\rb", 2, 1)
-				if !reflect.DeepEqual(got, [][]int{{2, 3, 2, 3}}) {
+				got := re.FindStringSubmatchIndexFrom("a\rb", 2, nil)
+				if !reflect.DeepEqual(got, []int{2, 3, 2, 3}) {
 					t.Errorf("concurrent wide match mismatch: %v", got)
 					return
 				}
@@ -169,7 +169,7 @@ func TestLineMaskCandidatePolicy(t *testing.T) {
 				t.Fatalf("search got %v, want %v", got, tc.want)
 			}
 			if tc.want == nil {
-				if got := re.FindAllStringSubmatchIndexFrom(tc.subject, len(tc.subject)/2, 1); len(got) != 0 {
+				if got := re.FindStringSubmatchIndexFrom(tc.subject, len(tc.subject)/2, nil); len(got) != 0 {
 					t.Fatalf("offset search got %v, want empty", got)
 				}
 			}
