@@ -125,8 +125,8 @@ func (s *taskService) addSQLTask(sqlTask SQLTask) {
 		s.rt.Logger().Error("failed to add sql task cron", zap.Uint64("task-id", sqlTask.TaskID), zap.Error(err))
 		return
 	}
-	if sqlTask.NextFireTime > 0 && time.Now().After(time.UnixMilli(sqlTask.NextFireTime)) {
-		if err := s.sqlCrons.stopper.RunTask(func(context.Context) { job.Run() }); err != nil {
+	if sqlTaskDue(sqlTask, time.Now()) {
+		if err := s.sqlCrons.stopper.RunTask(func(context.Context) { job.run(true) }); err != nil {
 			panic(err)
 		}
 	}
@@ -165,7 +165,15 @@ func newSQLTaskCronJob(sqlTask SQLTask, s *taskService) (*sqlTaskCronJob, error)
 	return job, nil
 }
 
+func sqlTaskDue(t SQLTask, now time.Time) bool {
+	return t.NextFireTime > 0 && t.NextFireTime <= now.UnixMilli()
+}
+
 func (j *sqlTaskCronJob) Run() {
+	j.run(false)
+}
+
+func (j *sqlTaskCronJob) run(catchUp bool) {
 	if !j.state.canRun() {
 		return
 	}
@@ -184,6 +192,12 @@ func (j *sqlTaskCronJob) Run() {
 	}
 	current := tasks[0]
 	if !current.Enabled || current.CronExpr == "" {
+		return
+	}
+
+	// A refresh snapshot can predate a successful trigger. Only a catch-up
+	// needs to prove that the persisted deadline is still due.
+	if catchUp && !sqlTaskDue(current, now) {
 		return
 	}
 

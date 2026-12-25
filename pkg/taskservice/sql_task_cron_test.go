@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,6 +59,38 @@ func TestScheduleSQLTaskCatchUpPersistsTriggerState(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.Equal(t, "sql-task:1:1", runs[0].Metadata.ID)
+}
+
+func TestSQLTaskCatchUpAfterStaleRefresh(t *testing.T) {
+	store := NewMemTaskStorage().(*memTaskStorage)
+	ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
+	ts.sqlCrons.jobs = make(map[uint64]*sqlTaskCronJob)
+	ts.sqlCrons.stopper = stopper.NewStopper("sql-task-crons")
+	defer func() {
+		ts.sqlCrons.stopper.Stop()
+		for id := range ts.sqlCrons.jobs {
+			ts.removeSQLTask(id)
+		}
+		require.NoError(t, ts.Close())
+	}()
+
+	row := newTestSQLTask("stale-refresh", 1)
+	row.CronExpr = "0 0 0 1 1 *"
+	row.NextFireTime = time.Now().Add(-time.Minute).UnixMilli()
+	mustAddTestSQLTask(t, store, 1, row)
+	stale := mustGetTestSQLTask(t, store, 1)[0]
+
+	// The first catch-up commits after the refresh query but before replacement.
+	ts.addSQLTask(stale)
+	waitHasTasks(t, store, 5*time.Second)
+	ts.replaceSQLTask(stale)
+	ts.sqlCrons.stopper.Stop() // Join the catch-up before checking both writes.
+
+	updated := mustGetTestSQLTask(t, store, 1)[0]
+	require.Equal(t, uint64(1), updated.TriggerCount)
+	runs, err := store.QueryAsyncTask(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
 }
 
 func TestScheduleSQLTaskSkipsManualOnlyTask(t *testing.T) {
