@@ -321,6 +321,7 @@ type QueryBuilder struct {
 	hasUntrackedSessionDependency bool
 
 	ctxByNode                        []*BindContext
+	windowValidationScans            []*plan.Node
 	correlatedDerivedSetBoundary     map[int32]struct{}
 	distinctPageUnions               []int32
 	setProbeGroups                   map[int32]plan.Node_JoinType
