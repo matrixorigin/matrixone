@@ -512,6 +512,10 @@ def _print_cdc_field(label: str, value: Any, indent: str = "  ") -> None:
         print(f"{indent}{info(label)} {formatted}")
 
 
+def _null_count(value):
+    return "N/A" if value is None else f"{value:,}"
+
+
 class MatrixOneCLI(cmd.Cmd):
     """Interactive CLI for MatrixOne diagnostics"""
 
@@ -2022,7 +2026,8 @@ class MatrixOneCLI(cmd.Cmd):
         Show table statistics using metadata_scan.
 
         Usage:
-            show_table_stats <table> [database]           - Show table stats summary
+            show_table_stats <table> [database]           - Show row and size totals without scanning columns
+            show_table_stats <table> [database] --null-counts  - Include NULL cells in the summary
             show_table_stats <table> [database] -t        - Include tombstone stats
             show_table_stats <table> [database] -i idx1,idx2  - Include specific index stats
             show_table_stats <table> [database] -a        - Include all (tombstone + all indexes)
@@ -2038,7 +2043,7 @@ class MatrixOneCLI(cmd.Cmd):
         args = arg.strip().rstrip(';').split() if arg.strip() else []
 
         if not args:
-            print("❌ Usage: show_table_stats <table> [database] [-t] [-i index_names] [-a] [-d]")
+            print("❌ Usage: show_table_stats <table> [database] [-t] [-i index_names] [-a] [-d] [--null-counts]")
             return
 
         table_name = args[0]
@@ -2047,12 +2052,15 @@ class MatrixOneCLI(cmd.Cmd):
         include_indexes = None
         include_all = False
         show_detail = False
+        count_nulls = False
 
         # Parse remaining arguments
         i = 1
         while i < len(args):
             if args[i] == '-t':
                 include_tombstone = True
+            elif args[i] == '--null-counts':
+                count_nulls = True
             elif args[i] == '-a':
                 include_all = True
             elif args[i] == '-d':
@@ -2080,12 +2088,12 @@ class MatrixOneCLI(cmd.Cmd):
                 self._show_object_list(database, table_name, include_tombstone, include_indexes)
             else:
                 self._show_physical_stats(
-                    database, table_name, include_all, include_tombstone, include_indexes, show_detail
+                    database, table_name, include_all, include_tombstone, include_indexes, show_detail, count_nulls
                 )
         except Exception as e:
             print(f"❌ Error: {e}")
 
-    def _read_stats_source(self, database, table, *, is_tombstone=False, indexname=None):
+    def _read_stats_source(self, database, table, *, is_tombstone=False, indexname=None, count_nulls=True):
         source = f"{database}.{table}"
         if is_tombstone:
             source += ".#"
@@ -2093,11 +2101,13 @@ class MatrixOneCLI(cmd.Cmd):
             source += f".?{indexname}"
         try:
             objects = self.client.metadata._diagnostic_objects(
-                database, table, is_tombstone=is_tombstone, indexname=indexname
+                database, table, is_tombstone=is_tombstone, indexname=indexname, count_nulls=count_nulls
             )
         except Exception as exc:
             print(f"❌ Error reading statistics for {source}: {exc}")
             return []
+        if count_nulls and objects and objects[0]['null_cnt'] is None:
+            print(f"⚠️  NULL counts unavailable for {source} because metadata_scan treats '*' as a wildcard.")
         if not objects and not is_tombstone:
             print(f"⚠️  No statistics available for '{source}'")
         return objects
@@ -2124,12 +2134,12 @@ class MatrixOneCLI(cmd.Cmd):
             for obj in objects:
                 print(
                     f"{obj['object_name']:<50} | {str(obj['create_ts']):<20} | {obj['rows_cnt']:<12,} | "
-                    f"{obj['null_cnt']:<10,} | {metadata._format_size(obj['origin_size']):<15} | "
+                    f"{_null_count(obj['null_cnt']):<10} | {metadata._format_size(obj['origin_size']):<15} | "
                     f"{metadata._format_size(obj['compress_size']):<15}"
                 )
         print("=" * 150)
 
-    def _show_physical_stats(self, database, table, include_all, tombstones, indexes, detailed):
+    def _show_physical_stats(self, database, table, include_all, tombstones, indexes, detailed, count_nulls):
         tombstones = tombstones or include_all
         width = 150 if detailed else 120
         title = "Detailed Table Statistics" if detailed else "Table Statistics"
@@ -2155,7 +2165,8 @@ class MatrixOneCLI(cmd.Cmd):
 
         if detailed:
             print(f"\n{bold('Table:')} {Colors.CYAN}{table}:{table_id(table)}{Colors.RESET}")
-        self._show_stats_source(database, table, table, detailed, tombstones, is_index=False)
+        count_nulls = count_nulls or detailed or tombstones or bool(indexes)
+        self._show_stats_source(database, table, table, detailed, tombstones, is_index=False, count_nulls=count_nulls)
         grouped = {}
         if include_all or indexes:
             selected = set(indexes or [])
@@ -2180,15 +2191,17 @@ class MatrixOneCLI(cmd.Cmd):
                     print(f"  └─ {prefix}{physical}:{table_id(physical)}")
                 self._show_stats_source(database, physical, label, detailed, tombstones, is_index=True)
         print("=" * width)
-        if not detailed:
+        if not count_nulls:
+            print("\nNULL cells were not counted. Use --null-counts to include them.")
+        elif not detailed:
             print(
                 "\nTip: Use '-t' for tombstone, '-i idx1,idx2' for indexes, '-a' for all, '-d' for detailed object list"
             )
 
-    def _show_stats_source(self, database, table, label, detailed, tombstones, *, is_index):
+    def _show_stats_source(self, database, table, label, detailed, tombstones, *, is_index, count_nulls=True):
         metadata = self.client.metadata
         for deleted in ([False, True] if tombstones else [False]):
-            objects = self._read_stats_source(database, table, is_tombstone=deleted)
+            objects = self._read_stats_source(database, table, is_tombstone=deleted, count_nulls=count_nulls)
             if not objects:
                 continue
             stats = metadata._summarize_objects(objects)
@@ -2196,14 +2209,14 @@ class MatrixOneCLI(cmd.Cmd):
                 component = label if not deleted else ("      └─ tombstone" if is_index else "  └─ tombstone")
                 print(
                     f"{component:<30} | {len(objects):<10} | {stats['row_cnt']:<15,} | "
-                    f"{stats['null_cnt']:<12,} | {stats['original_size']:<15} | {stats['compress_size']:<15}"
+                    f"{_null_count(stats['null_cnt']):<12} | {stats['original_size']:<15} | {stats['compress_size']:<15}"
                 )
                 continue
             indent = "     " if is_index else "  "
             print(f"{indent}└─ {bold('Tombstone' if deleted else 'Data')}")
             indent += "   "
             print(
-                f"{indent}Objects: {len(objects)} | Rows: {stats['row_cnt']:,} | Null: {stats['null_cnt']:,} | "
+                f"{indent}Objects: {len(objects)} | Rows: {stats['row_cnt']:,} | Null: {_null_count(stats['null_cnt'])} | "
                 f"Original: {stats['original_size']} | Compressed: {stats['compress_size']}"
             )
             print(f"\n{indent}{bold('Objects:')}")
@@ -2214,7 +2227,7 @@ class MatrixOneCLI(cmd.Cmd):
             print(indent + "-" * 148)
             for obj in objects:
                 print(
-                    f"{indent}{obj['object_name']:<50} | {obj['rows_cnt']:<12,} | {obj['null_cnt']:<10,} | "
+                    f"{indent}{obj['object_name']:<50} | {obj['rows_cnt']:<12,} | {_null_count(obj['null_cnt']):<10} | "
                     f"{metadata._format_size(obj['origin_size']):<15} | {metadata._format_size(obj['compress_size']):<15}"
                 )
 

@@ -328,7 +328,13 @@ class BaseMetadataManager:
         total_original_size = sum(row.get('origin_size', 0) for row in objects)
         total_compress_size = sum(row.get('compress_size', 0) for row in objects)
         total_row_cnt = sum(row.get('rows_cnt', 0) for row in objects)
-        total_null_cnt = sum(row.get('null_cnt', 0) for row in objects)
+        total_null_cnt = 0
+        for row in objects:
+            count = row.get('null_cnt', 0)
+            if count is None:
+                total_null_cnt = None
+                break
+            total_null_cnt += count
 
         return {
             "total_objects": total_objects,
@@ -557,7 +563,7 @@ class MetadataManager(BaseMetadataManager):
             return [{'object_name': row[0]} for row in result.fetchall()]
         return self._process_scan_result(result, columns)
 
-    def _diagnostic_objects(self, dbname, tablename, *, is_tombstone=False, indexname=None):
+    def _diagnostic_objects(self, dbname, tablename, *, is_tombstone=False, indexname=None, count_nulls=True):
         """Read object sizes from the wildcard scan and NULL cells from named columns."""
         rows = self.scan(dbname, tablename, is_tombstone=is_tombstone, indexname=indexname).fetchall()
         objects = self._object_rows(rows)
@@ -566,6 +572,13 @@ class MetadataManager(BaseMetadataManager):
 
         # Ordinary wildcard scans can report zero NULLs without reading column
         # metadata. Named scans, in turn, report column sizes, not object sizes.
+        # The second metadata_scan argument has no escape for the wildcard.
+        # A literal '*' column cannot be addressed, even on a one-column table.
+        if not count_nulls or any(row._mapping['col_name'] == '*' for row in rows):
+            for obj in objects:
+                obj['null_cnt'] = None
+            return objects
+
         pending = {}
         for row in rows:
             values = row._mapping

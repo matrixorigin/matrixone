@@ -187,3 +187,54 @@ def test_incomplete_column_scan_does_not_publish_partial_statistics(multi_column
     assert 'Missing object column' in output
     assert '└─ index:' not in output
     assert not any(line.startswith('orders ') for line in output.splitlines())
+
+
+@pytest.mark.parametrize('columns', [('*',), ('id', '*')])
+@pytest.mark.parametrize('flags', ['-d', '-a', '-a -d'])
+def test_literal_star_preserves_object_totals_without_inventing_nulls(monkeypatch, capsys, columns, flags):
+    monkeypatch.setattr(cli_tools, 'PROMPT_TOOLKIT_AVAILABLE', False)
+    scans = []
+
+    def execute(sql, params=()):
+        if 'SELECT rel_id' in sql:
+            return SimpleNamespace(fetchone=lambda: (1,))
+        scans.append(sql)
+        rows = [
+            SimpleNamespace(
+                _mapping=dict(
+                    object_name='part',
+                    col_name=col,
+                    rows_cnt=5,
+                    null_cnt=0,
+                    origin_size=100,
+                    compress_size=60,
+                    create_ts=0,
+                )
+            )
+            for col in columns
+        ]
+        return SimpleNamespace(fetchall=lambda: [] if '.#' in sql else rows)
+
+    client = SimpleNamespace(execute=execute, get_table_indexes_detail=lambda *_: [])
+    client.metadata = MetadataManager(client)
+    cli_tools.MatrixOneCLI(client).onecmd(f'show_table_stats orders demo {flags}')
+    output = capsys.readouterr().out
+    assert "treats '*' as a wildcard" in output
+    assert 'Metadata changed' not in output
+    line = next(line for line in output.splitlines() if '100 B' in line and 'Objects:' not in line)
+    assert [field.strip() for field in line.split('|')][-4:] == ['5', 'N/A', '100 B', '60 B']
+    assert len([sql for sql in scans if '.#' not in sql]) == 1
+
+
+def test_plain_summary_only_reads_object_inventory(show_stats):
+    output, queries = show_stats('orders demo')
+    assert len(queries) == 1
+    assert "metadata_scan('demo.orders', '*')" in queries[0]
+    assert 'N/A' in output and '--null-counts' in output
+
+
+def test_explicit_null_counts_distinguish_zero_from_unknown(show_stats):
+    output, queries = show_stats('orders demo --null-counts')
+    assert len(queries) == 2
+    line = next(line for line in output.splitlines() if line.startswith('orders '))
+    assert [field.strip() for field in line.split('|')][1:4] == ['1', '100', '0']
