@@ -582,6 +582,508 @@ func TestConstructLockOpPreservesSharedTableMode(t *testing.T) {
 	}
 }
 
+func TestCompileLockNoWaitInvariants(t *testing.T) {
+	newCompile := func(mode txn.TxnMode) *Compile {
+		proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+		txnOp := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+		txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: mode, Isolation: txn.TxnIsolation_RC}).AnyTimes()
+		txnOp.EXPECT().LockSkipped(gomock.Any(), gomock.Any()).Return(false).AnyTimes()
+		proc.Base.TxnOperator = txnOp
+		return &Compile{
+			addr:       "coord:6001",
+			proc:       proc,
+			pn:         &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Steps: []int32{0}}}},
+			anal:       newAnalyzeModule(),
+			lockTables: make(map[uint64]*plan.LockTarget),
+			execType:   plan2.ExecTypeTP,
+		}
+	}
+	newSource := func(c *Compile, addr string, isRemote bool) *Scope {
+		magic := Normal
+		if isRemote {
+			magic = Remote
+		}
+		return &Scope{
+			Magic:    magic,
+			IsRemote: isRemote,
+			NodeInfo: engine.Node{Addr: addr, Mcpu: 1},
+			Proc:     c.proc.NewNoContextChildProc(0),
+		}
+	}
+	exactTarget := func() *plan.LockTarget {
+		return &plan.LockTarget{
+			TableId:          99,
+			PrimaryColTyp:    plan.Type{Id: int32(types.T_int32)},
+			Mode:             lockpb.LockMode_Exclusive,
+			RequireExactRows: true,
+		}
+	}
+
+	t.Run("RejectOptimisticTxn", func(t *testing.T) {
+		c := newCompile(txn.TxnMode_Optimistic)
+		node := &plan.Node{ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}}
+		_, err := c.compileLock(node, []*Scope{newSource(c, c.addr, false)})
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	})
+
+	t.Run("RejectNonExactOrTableLockTargets", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*plan.LockTarget)
+		}{
+			{"missing-exact-rows", func(lt *plan.LockTarget) { lt.RequireExactRows = false }},
+			{"lock-table", func(lt *plan.LockTarget) { lt.LockTable = true }},
+			{"lock-table-at-end", func(lt *plan.LockTarget) { lt.LockTableAtTheEnd = true }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newCompile(txn.TxnMode_Pessimistic)
+				target := exactTarget()
+				tc.mutate(target)
+				node := &plan.Node{ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{target}}
+				_, err := c.compileLock(node, []*Scope{newSource(c, c.addr, false)})
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+			})
+		}
+	})
+
+	t.Run("ForcesCoordinatorExecutionOnRemoteSource", func(t *testing.T) {
+		c := newCompile(txn.TxnMode_Pessimistic)
+		source := newSource(c, "worker:6001", true)
+		node := &plan.Node{ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}}
+		got, err := c.compileLock(node, []*Scope{source})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, c.addr, got[0].NodeInfo.Addr)
+		require.Equal(t, []*Scope{source}, got[0].PreScopes)
+		lockOp, ok := got[0].RootOp.(*lockop.LockOp)
+		require.True(t, ok)
+		require.True(t, lockOp.NoWait)
+		_, remoteHasLock := source.RootOp.(*lockop.LockOp)
+		require.False(t, remoteHasLock)
+		lockOp.Release()
+
+		// A parallel local source (Mcpu > 1) must also merge onto one coordinator-local LockOp.
+		cPar := newCompile(txn.TxnMode_Pessimistic)
+		parSource := newSource(cPar, cPar.addr, false)
+		parSource.NodeInfo.Mcpu = 4
+		gotPar, err := cPar.compileLock(&plan.Node{ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}}, []*Scope{parSource})
+		require.NoError(t, err)
+		require.Len(t, gotPar, 1)
+		require.Equal(t, 1, gotPar[0].NodeInfo.Mcpu)
+		require.Equal(t, []*Scope{parSource}, gotPar[0].PreScopes)
+		parLockOp, ok := gotPar[0].RootOp.(*lockop.LockOp)
+		require.True(t, ok)
+		require.True(t, parLockOp.NoWait)
+		parLockOp.Release()
+	})
+
+	t.Run("RejectPreLockedTableCollision", func(t *testing.T) {
+		c := newCompile(txn.TxnMode_Pessimistic)
+		target := exactTarget()
+		c.lockTables[target.TableId] = &plan.LockTarget{TableId: target.TableId, LockTable: true}
+		node := &plan.Node{ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{target}}
+		_, err := c.compileLock(node, []*Scope{newSource(c, c.addr, false)})
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	})
+
+	t.Run("RejectMultipleTargetsOrMultipleLockOps", func(t *testing.T) {
+		c := newCompile(txn.TxnMode_Pessimistic)
+		t1 := exactTarget()
+		t2 := exactTarget()
+		t2.TableId = 100
+		node := &plan.Node{ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{t1, t2}}
+		_, err := c.compileLock(node, []*Scope{newSource(c, c.addr, false)})
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+
+		c2 := newCompile(txn.TxnMode_Pessimistic)
+		single := &plan.Node{NodeType: plan.Node_LOCK_OP, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}}
+		other := &plan.Node{NodeType: plan.Node_LOCK_OP, LockTargets: []*plan.LockTarget{t2}}
+		c2.pn.GetQuery().Nodes = []*plan.Node{single, other}
+		_, err = c2.compileLock(single, []*Scope{newSource(c2, c2.addr, false)})
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	})
+
+	t.Run("CompileEntryRejectsUnsupportedBeforeLockMeta", func(t *testing.T) {
+		newEntryCompile := func(
+			t *testing.T,
+			mode txn.TxnMode,
+			disableLock bool,
+			skipTableID uint64,
+			skipMode lockpb.LockMode,
+		) (*Compile, *int, *int) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: mode, Isolation: txn.TxnIsolation_RC}).AnyTimes()
+			txnOp.EXPECT().NextSequence().Return(uint64(1)).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+			txnOp.EXPECT().LockSkipped(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(tableID uint64, m lockpb.LockMode) bool {
+					return skipTableID != 0 && tableID == skipTableID && m == skipMode
+				},
+			).AnyTimes()
+			proc.Base.TxnOperator = txnOp
+			nodesCalls := 0
+			dbCalls := 0
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().Relation(gomock.Any(), "t", gomock.Any()).Return(newStubRelation("t"), nil).AnyTimes()
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Nodes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ bool, _ string, _ string, _ map[string]string) (engine.Nodes, error) {
+					nodesCalls++
+					return engine.Nodes{{Addr: "coord:6001", Mcpu: 1}}, nil
+				},
+			).AnyTimes()
+			eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ string, _ client.TxnOperator) (engine.Database, error) {
+					dbCalls++
+					return db, nil
+				},
+			).AnyTimes()
+			return &Compile{
+				addr:        "coord:6001",
+				e:           eng,
+				proc:        proc,
+				anal:        newAnalyzeModule(),
+				lockMeta:    NewLockMeta(),
+				lockTables:  make(map[uint64]*plan.LockTarget),
+				counterSet:  &perfcounter.CounterSet{},
+				execType:    plan2.ExecTypeTP,
+				disableLock: disableLock,
+			}, &nodesCalls, &dbCalls
+		}
+		makeSelectPlan := func(nodes []*plan.Node, rootIdx int32) *plan.Plan {
+			for _, n := range nodes {
+				if n != nil && n.Stats == nil {
+					n.Stats = plan2.DefaultStats()
+				}
+			}
+			return &plan.Plan{
+				Plan: &plan.Plan_Query{
+					Query: &plan.Query{
+						StmtType: plan.Query_SELECT,
+						Nodes:    nodes,
+						Steps:    []int32{rootIdx},
+					},
+				},
+			}
+		}
+		tableScanNode := func() *plan.Node {
+			return &plan.Node{
+				NodeType: plan.Node_TABLE_SCAN,
+				ObjRef:   &plan.ObjectRef{SchemaName: "db", ObjName: "t"},
+				TableDef: &plan.TableDef{
+					TblId: 99,
+					Name:  "t",
+					Cols: []*plan.ColDef{
+						{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+					},
+				},
+			}
+		}
+
+		cases := []struct {
+			name        string
+			mode        txn.TxnMode
+			disableLock bool
+			skipTableID uint64
+			skipMode    lockpb.LockMode
+			preLockID   uint64
+			nodes       func() ([]*plan.Node, int32)
+		}{
+			{
+				name: "optimistic-nowait",
+				mode: txn.TxnMode_Optimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name: "optimistic-skip-locked",
+				mode: txn.TxnMode_Optimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name:        "pessimistic-disable-lock-nowait",
+				mode:        txn.TxnMode_Pessimistic,
+				disableLock: true,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name:        "pessimistic-disable-lock-skip-locked",
+				mode:        txn.TxnMode_Pessimistic,
+				disableLock: true,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name:        "pessimistic-lock-skipped-nowait-exclusive",
+				mode:        txn.TxnMode_Pessimistic,
+				skipTableID: 99,
+				skipMode:    lockpb.LockMode_Exclusive,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name:        "pessimistic-lock-skipped-nowait-shared",
+				mode:        txn.TxnMode_Pessimistic,
+				skipTableID: 99,
+				skipMode:    lockpb.LockMode_Shared,
+				nodes: func() ([]*plan.Node, int32) {
+					shared := exactTarget()
+					shared.Mode = lockpb.LockMode_Shared
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{shared}},
+					}, 1
+				},
+			},
+			{
+				name:        "pessimistic-lock-skipped-skip-locked",
+				mode:        txn.TxnMode_Pessimistic,
+				skipTableID: 99,
+				skipMode:    lockpb.LockMode_Exclusive,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name: "pessimistic-multi-target-nowait",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					t2 := exactTarget()
+					t2.TableId = 100
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget(), t2}},
+					}, 1
+				},
+			},
+			{
+				name: "pessimistic-multi-lock-op-nowait",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					t2 := exactTarget()
+					t2.TableId = 100
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}},
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{1}, LockTargets: []*plan.LockTarget{t2}},
+					}, 2
+				},
+			},
+			{
+				name: "pessimistic-non-exact-table-lock-nowait",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					bad := exactTarget()
+					bad.LockTable = true
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{bad}},
+					}, 1
+				},
+			},
+			{
+				name:      "pessimistic-prelocked-table-collision",
+				mode:      txn.TxnMode_Pessimistic,
+				preLockID: 99,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+			{
+				name: "pessimistic-skip-locked-table-lock",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					bad := exactTarget()
+					bad.LockTable = true
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{bad}},
+					}, 1
+				},
+			},
+			{
+				name: "pessimistic-skip-locked-non-exact",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					bad := exactTarget()
+					bad.RequireExactRows = false
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{bad}},
+					}, 1
+				},
+			},
+			{
+				name: "pessimistic-skip-locked-lock-table-at-end",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					bad := exactTarget()
+					bad.LockTableAtTheEnd = true
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{bad}},
+					}, 1
+				},
+			},
+			{
+				name: "pessimistic-skip-locked-multi-target",
+				mode: txn.TxnMode_Pessimistic,
+				nodes: func() ([]*plan.Node, int32) {
+					t2 := exactTarget()
+					t2.TableId = 100
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{exactTarget(), t2}},
+					}, 1
+				},
+			},
+			{
+				name:      "pessimistic-skip-locked-prelocked-collision",
+				mode:      txn.TxnMode_Pessimistic,
+				preLockID: 99,
+				nodes: func() ([]*plan.Node, int32) {
+					return []*plan.Node{
+						tableScanNode(),
+						{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockSkipLocked, LockTargets: []*plan.LockTarget{exactTarget()}},
+					}, 1
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c, nodesCalls, dbCalls := newEntryCompile(t, tc.mode, tc.disableLock, tc.skipTableID, tc.skipMode)
+				if tc.preLockID != 0 {
+					c.lockTables[tc.preLockID] = &plan.LockTarget{TableId: tc.preLockID, LockTable: true}
+				}
+				nodes, rootIdx := tc.nodes()
+				err := c.Compile(context.Background(), makeSelectPlan(nodes, rootIdx), nil)
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got: %v", err)
+				require.False(t, c.needLockMeta, "unsupported NOWAIT/SKIP LOCKED plan must fail before enabling catalog lockMeta")
+				require.Empty(t, c.lockMeta.metaTables, "unsupported plan must not collect mo_tables pre-locks")
+				require.Equal(t, 0, *nodesCalls, "unsupported plan must fail before querying engine nodes")
+				require.Equal(t, 0, *dbCalls, "unsupported plan must fail before touching catalog databases")
+				require.Nil(t, c.pn, "unsupported plan must fail at Compile entry before binding plan state")
+				require.Nil(t, c.scopes, "unsupported plan must not build or schedule execution scopes")
+			})
+		}
+
+		// Controls: real TABLE_SCAN plans for ordinary SELECT, valid NOWAIT
+		// (Exclusive and Shared), and valid SKIP LOCKED compile past Compile entry
+		// and populate lockMeta on locking queries.
+		t.Run("ordinary-select-passes-entry-gate", func(t *testing.T) {
+			c, _, dbCalls := newEntryCompile(t, txn.TxnMode_Pessimistic, false, 0, 0)
+			err := c.Compile(context.Background(), makeSelectPlan([]*plan.Node{tableScanNode()}, 0), nil)
+			require.NoError(t, err)
+			require.False(t, c.needLockMeta)
+			require.Empty(t, c.lockMeta.metaTables)
+			require.Greater(t, *dbCalls, 0)
+			require.NotNil(t, c.pn)
+			require.NotEmpty(t, c.scopes)
+		})
+		for _, ctrl := range []struct {
+			name   string
+			policy string
+			mode   lockpb.LockMode
+		}{
+			{"valid-single-target-nowait-exclusive-passes-entry-gate", plan2.LockNoWait, lockpb.LockMode_Exclusive},
+			{"valid-single-target-nowait-shared-passes-entry-gate", plan2.LockNoWait, lockpb.LockMode_Shared},
+			{"valid-single-target-skip-locked-passes-entry-gate", plan2.LockSkipLocked, lockpb.LockMode_Exclusive},
+		} {
+			t.Run(ctrl.name, func(t *testing.T) {
+				c, _, dbCalls := newEntryCompile(t, txn.TxnMode_Pessimistic, false, 0, 0)
+				target := exactTarget()
+				target.Mode = ctrl.mode
+				nodes := []*plan.Node{
+					tableScanNode(),
+					{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: ctrl.policy, LockTargets: []*plan.LockTarget{target}},
+				}
+				err := c.Compile(context.Background(), makeSelectPlan(nodes, 1), nil)
+				require.NoError(t, err)
+				require.True(t, c.needLockMeta)
+				require.NotEmpty(t, c.lockMeta.metaTables, "admitted TABLE_SCAN locking query must collect lockMeta")
+				require.Greater(t, *dbCalls, 0)
+				require.NotNil(t, c.pn)
+				require.NotEmpty(t, c.scopes)
+			})
+		}
+
+		// Retry compilation must preserve disableLock so a retried NOWAIT or
+		// SKIP LOCKED plan cannot bypass Compile-entry physical lock validation.
+		for _, policy := range []string{plan2.LockNoWait, plan2.LockSkipLocked} {
+			t.Run("retry-compile-preserves-disable-lock-"+policy, func(t *testing.T) {
+				c, nodesCalls, dbCalls := newEntryCompile(t, txn.TxnMode_Pessimistic, true, 0, 0)
+				c.proc.ReplaceTopCtx(context.Background())
+				c.pn = makeSelectPlan([]*plan.Node{
+					tableScanNode(),
+					{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: policy, LockTargets: []*plan.LockTarget{exactTarget()}},
+				}, 1)
+				runC, err := c.buildRetryCompile(false)
+				if runC != nil {
+					defer runC.Release()
+				}
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got: %v", err)
+				require.Nil(t, runC)
+				require.Equal(t, 0, *nodesCalls)
+				require.Equal(t, 0, *dbCalls)
+			})
+		}
+		t.Run("retry-compile-allows-valid-nowait-when-lock-enabled", func(t *testing.T) {
+			c, _, dbCalls := newEntryCompile(t, txn.TxnMode_Pessimistic, false, 0, 0)
+			c.proc.ReplaceTopCtx(context.Background())
+			c.pn = makeSelectPlan([]*plan.Node{
+				tableScanNode(),
+				{NodeType: plan.Node_LOCK_OP, Children: []int32{0}, ExtraOptions: plan2.LockNoWait, LockTargets: []*plan.LockTarget{exactTarget()}},
+			}, 1)
+			runC, err := c.buildRetryCompile(false)
+			require.NoError(t, err)
+			require.NotNil(t, runC)
+			defer runC.Release()
+			require.False(t, runC.disableLock)
+			require.True(t, runC.needLockMeta)
+			require.NotEmpty(t, runC.lockMeta.metaTables)
+			require.Greater(t, *dbCalls, 0)
+		})
+	})
+}
+
 func TestValidateForeignKeyParentTxnMode(t *testing.T) {
 	ctx := context.Background()
 	query := &plan.Query{DetectSqls: []string{"REPLACE_PARENT_LOCK:select 1 for update"}}
