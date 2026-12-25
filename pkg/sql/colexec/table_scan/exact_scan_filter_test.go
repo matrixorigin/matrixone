@@ -51,23 +51,28 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	between.GetF().Args = append(between.GetF().Args, lateTestCompare(t, "<=", 0, 8).GetF().Args[1])
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between}, columns))
 	withString := append(slices.Clone(columns), pb.Type{Id: int32(types.T_varchar), Width: 10})
-	require.Nil(t, compileExactScanFilter([]*pb.Expr{between}, withString), "one BETWEEN beside a string column")
+	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between}, withString))
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between, expr}, withString))
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between, expr}, columns))
 	// One BETWEEN takes the exact path only for whole blocks, and only where
 	// the reader's own selection serves the other blocks.
 	proc := testutil.NewProc(t)
 	for _, tc := range []struct {
-		filters      []*pb.Expr
-		account      bool
-		exact, whole bool
+		filters        []*pb.Expr
+		columns        []pb.Type
+		account        bool
+		exact, whole   bool // the reader's program
+		selectsBetween bool // the scan's own, for an ordinary read
 	}{
-		{[]*pb.Expr{between}, true, true, true},
-		{[]*pb.Expr{between}, false, false, false},
-		{[]*pb.Expr{between, expr}, true, true, false},
-		{[]*pb.Expr{between, expr}, false, true, false},
+		{[]*pb.Expr{between}, columns, true, true, true, false},
+		{[]*pb.Expr{between}, columns, false, false, false, false},
+		{[]*pb.Expr{between, expr}, columns, true, true, false, false},
+		{[]*pb.Expr{between, expr}, columns, false, true, false, false},
+		{[]*pb.Expr{between}, withString, true, false, false, true},
+		{[]*pb.Expr{between}, withString, false, false, false, false},
+		{[]*pb.Expr{between, expr}, withString, true, true, false, false},
 	} {
-		scan := &TableScan{Attrs: []string{"a"}, Types: columns, FilterExprs: tc.filters}
+		scan := &TableScan{Attrs: []string{"a", "s"}[:len(tc.columns)], Types: tc.columns, FilterExprs: tc.filters}
 		if tc.account {
 			scan.OutputAllocation = proc.Mp()
 		}
@@ -75,6 +80,7 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 		request := scan.ctr.readerFilter
 		require.Equal(t, tc.exact, request != nil && request.Exact != nil)
 		require.Equal(t, tc.whole, request != nil && request.ExactWholeBlocks)
+		require.Equal(t, tc.selectsBetween, scan.ctr.between != nil)
 		scan.closeExactScan()
 	}
 	andFn, err := function.GetFunctionByName(t.Context(), "and", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
