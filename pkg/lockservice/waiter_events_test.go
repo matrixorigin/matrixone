@@ -185,3 +185,141 @@ func TestWaiterEventsCloseDrainsAdmittedContextsWithoutWorkers(t *testing.T) {
 		require.Equal(t, i, <-handled)
 	}
 }
+
+func TestPromptDeadlockCheckBusyKeepsLazyRetry(t *testing.T) {
+	logger := getLogger("")
+	d := &detector{logger: logger, c: make(chan deadlockTxn, 1)}
+	d.mu.activeCheckTxn = make(map[string]activeCheck)
+	d.c <- deadlockTxn{}
+	attempts := 0
+	d.mu.preCheckFunc = func([]byte, pb.WaitTxn) error {
+		attempts++
+		return nil
+	}
+	events := newWaiterEvents(0, d, nil, time.Second, nil, logger)
+	defer events.close()
+	w := newWaiter()
+	w.ref("test", logger)
+	defer events.removeBlockedWaiter(w)
+	w.txn = pb.WaitTxn{TxnID: []byte("waiting")}
+	w.waitFor = [][]byte{[]byte("holder")}
+	key := []byte("row")
+	w.conflictKey.Store(&key)
+	w.lt.Store(&localLockTable{})
+	w.waitGeneration.Store(42)
+	w.setStatus(blocking)
+	w.startWait()
+	events.addToLazyCheckDeadlockC(w)
+	require.Eventually(t, func() bool {
+		events.mu.Lock()
+		defer events.mu.Unlock()
+		return w.prompt.stage == promptInactive
+	}, time.Second, time.Millisecond)
+	require.Equal(t, 2, attempts)
+	require.Empty(t, d.mu.activeCheckTxn)
+	<-d.c
+	events.check(0)
+	require.Len(t, d.c, 1)
+	check := <-d.c
+	require.Equal(t, uint64(42), check.waitTxn.WaitGeneration)
+	require.Equal(t, key, check.row)
+	require.Equal(t, w.waitFor[0], check.holdTxnID)
+}
+
+// A wakeup can race the batch before the waiter leaves the registry.
+// Previously checked waits must not be resubmitted by every new arrival.
+func TestPromptDeadlockCheckSkipsCompletedAndOldWaits(t *testing.T) {
+	d := &detector{}
+	var checked []string
+	d.mu.preCheckFunc = func(_ []byte, txn pb.WaitTxn) error {
+		checked = append(checked, string(txn.TxnID))
+		return ErrDeadlockDetectorClosed
+	}
+	events := &waiterEvents{detector: d}
+	now := time.Now()
+	for _, id := range []string{"old", "new", "completed", "young", "late"} {
+		w := newWaiter()
+		w.txn = pb.WaitTxn{TxnID: []byte(id)}
+		w.waitFor = [][]byte{[]byte("holder")}
+		if id != "old" {
+			w.prompt.stage = promptInitial
+		}
+		w.waitAt.Store(now.Add(-time.Second))
+		if id == "young" {
+			w.waitAt.Store(now)
+		}
+		w.setStatus(blocking)
+		if id == "completed" {
+			w.setStatus(completed)
+		}
+		events.mu.blockedWaiters = append(events.mu.blockedWaiters, w)
+	}
+	require.True(t, events.checkNewWaitersLocked(now))
+	require.Equal(t, []string{"new", "late"}, checked)
+	require.True(t, events.checkNewWaitersLocked(now.Add(deadlockCheckBatchDelay)))
+	require.Equal(t, []string{"new", "late", "young"}, checked)
+	require.False(t, events.checkNewWaitersLocked(now.Add(time.Second)))
+	require.Equal(t, []string{"new", "late", "young"}, checked)
+}
+
+func TestPromptCheckTracksOnlyItsOwnLockProgress(t *testing.T) {
+	h := newHolders()
+	grants := h.watchGrants()
+	events := &waiterEvents{detector: &detector{}}
+	var checks []string
+	events.detector.mu.preCheckFunc = func(_ []byte, txn pb.WaitTxn) error {
+		checks = append(checks, string(txn.TxnID))
+		return ErrDeadlockDetectorClosed
+	}
+	now := time.Now()
+	for _, name := range []string{"moving", "stalled"} {
+		w := newWaiter()
+		w.txn.TxnID = []byte(name)
+		w.waitFor = [][]byte{[]byte("holder")}
+		w.waitAt.Store(now)
+		w.setStatus(blocking)
+		w.prompt.stage = promptInitial
+		if name == "moving" {
+			w.prompt.grants = grants
+		}
+		events.mu.blockedWaiters = append(events.mu.blockedWaiters, w)
+	}
+	for age := deadlockCheckBatchDelay; age < maxProgressDelay; age += deadlockCheckBatchDelay {
+		grants.Add(1)
+		require.True(t, events.checkNewWaitersLocked(now.Add(age)))
+		require.Equal(t, []string{"stalled"}, checks)
+	}
+	grants.Add(1)
+	require.True(t, events.checkNewWaitersLocked(now.Add(maxProgressDelay)))
+	require.Equal(t, []string{"stalled", "moving"}, checks)
+	require.False(t, events.checkNewWaitersLocked(now.Add(time.Second)))
+	h.clear()
+	require.NotSame(t, grants, h.watchGrants())
+}
+
+func TestPromptRetryStartsAfterFailedTraversal(t *testing.T) {
+	d := &detector{c: make(chan deadlockTxn, 1)}
+	d.mu.activeCheckTxn = make(map[string]activeCheck)
+	events := &waiterEvents{detector: d}
+	w := newWaiter()
+	w.txn.TxnID = []byte("waiter")
+	w.waitFor = [][]byte{[]byte("holder")}
+	w.prompt.stage = promptInitial
+	key := []byte("key")
+	w.conflictKey.Store(&key)
+	w.lt.Store(&localLockTable{})
+	events.advancePrompt(w, deadlockCheckBatchDelay, false)
+	check := <-d.c
+	events.advancePrompt(w, time.Second, false)
+	require.Equal(t, promptInFlight, w.prompt.stage)
+	delete(d.mu.activeCheckTxn, "waiter")
+	check.finishCheck(true)
+	events.advancePrompt(w, time.Second, false)
+	require.Equal(t, promptRetry, w.prompt.stage)
+	events.advancePrompt(w, time.Second+promptRetryDelay-time.Nanosecond, false)
+	require.Empty(t, d.c)
+	events.advancePrompt(w, time.Second+promptRetryDelay, false)
+	require.Len(t, d.c, 1)
+	require.Nil(t, (<-d.c).result)
+	require.Equal(t, promptDone, w.prompt.stage)
+}
