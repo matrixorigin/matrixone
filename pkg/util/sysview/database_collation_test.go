@@ -69,6 +69,7 @@ func schemataViewDefaults(t *testing.T, createSQL string) (string, string) {
 		return re
 	}
 	opts := compile(schemataCommentPattern).ReplaceAllString(strings.ToLower(createSQL)+" ", schemataCommentReplacement)
+	opts = compile(schemataLineCommentOnlyPattern).ReplaceAllString(opts, schemataLineCommentReplacement)
 	opts = compile(schemataNamePattern).ReplaceAllString(opts, " ")
 	last := func(pattern string) (string, bool) {
 		prefix := compile(pattern).FindStringIndex(opts)
@@ -117,6 +118,17 @@ func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
 		{"create database d -- collate utf8mb4_bin\ncharset utf8", "utf8", "utf8_general_ci"},
 		{"create database d --\ncollate utf8mb4_bin", "utf8mb4", "utf8mb4_bin"},
 		{"create database d charset utf8 -- collate utf8mb4_bin", "utf8", "utf8_general_ci"},
+		{"create database d // collate utf8mb4_bin\ncharacter set utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d charset utf8 // collate utf8mb4_bin", "utf8", "utf8_general_ci"},
+		{"create database `a//b` collate utf8mb4_bin", "utf8mb4", "utf8mb4_bin"},
+		// Comments inside an executable comment are comments too.
+		{"create database d /*!40100 # collate utf8mb4_bin\n charset utf8 */", "utf8", "utf8_general_ci"},
+		{"create database d /*!40100 -- collate utf8mb4_bin\n charset utf8 */", "utf8", "utf8_general_ci"},
+		{"create database d /*!40100 // collate utf8mb4_bin\n charset utf8 */", "utf8", "utf8_general_ci"},
+		{"create database d /*!40100 charset utf8 # collate utf8mb4_bin\n*/", "utf8", "utf8_general_ci"},
+		{"create database d /*!40100 # x */ collate utf8mb4_bin\n charset utf8", "utf8", "utf8_general_ci"},
+		{"create database d /*!40100 /* x */ charset utf8 */", "utf8", "utf8_general_ci"},
+		{"create database d /*!40100 encryption 'n#' collate utf8mb4_bin */", "utf8mb4", "utf8mb4_bin"},
 		// Comment markers inside a quoted name are part of the name.
 		{"create database `a/*b` collate utf8mb4_bin /* c*/", "utf8mb4", "utf8mb4_bin"},
 		{"create database `a#b` collate utf8mb4_bin", "utf8mb4", "utf8mb4_bin"},
