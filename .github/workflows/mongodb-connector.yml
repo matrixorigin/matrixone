@@ -55,7 +55,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          # PR-scoped Go caches compete with shared SCA caches for repository space.
+          cache: ${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Run MongoDB connector E2E
         run: make test-mongodb-e2e-local
