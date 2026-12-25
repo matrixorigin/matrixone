@@ -49,8 +49,8 @@ func TestBuildJSONTableColumns(t *testing.T) {
 	require.True(t, scan.TableDef.TblFunc.IsSingle)
 
 	// Output columns are the non-nested entries in source order.
-	var names []string
-	var typs []types.T
+	names := make([]string, 0, len(scan.TableDef.Cols))
+	typs := make([]types.T, 0, len(scan.TableDef.Cols))
 	for _, col := range scan.TableDef.Cols {
 		names = append(names, col.Name)
 		typs = append(typs, types.T(col.Typ.Id))
