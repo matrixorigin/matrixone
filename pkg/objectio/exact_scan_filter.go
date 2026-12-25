@@ -393,10 +393,30 @@ func exactDestinationMP(vec *vector.Vector, mp *mpool.MPool) *mpool.MPool {
 	return mp
 }
 
+// SelectRows evaluates the filter over the first n rows of columns, which the
+// caller has read, and leaves them as they are. It returns the kept rows, a
+// read-only view valid until the state is next used, and their count. ok is
+// false, and nothing is evaluated, when the filter does not fit the columns.
+func (s *ExactScanState) SelectRows(columns []*vector.Vector, n int) (kept *bitmap.Bitmap, count int, ok bool) {
+	for i := range s.filter.predicates {
+		p := &s.filter.predicates[i]
+		if p.Compare || p.Column >= len(columns) || columns[p.Column] == nil || columns[p.Column].Length() != n ||
+			columns[p.Column].GetType().Oid != p.Type.Oid || columns[p.Column].GetType().Scale != p.Type.Scale {
+			return nil, 0, false
+		}
+	}
+	kept, count = s.selectRowsOf(func(column int) *vector.Vector { return columns[column] }, nil, n)
+	return kept, count, true
+}
+
 // selectRows evaluates every predicate over the block's n rows, starting from
 // selection (nil: every row), into the state's bitmap. It returns the kept
 // rows, a read-only view valid until the state is next used, and their count.
 func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
+	return s.selectRowsOf(func(column int) *vector.Vector { return &s.views[column] }, selection, n)
+}
+
+func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
 	const header = bitmap.MarshalHeaderSize / 8
 	nw := (n + 63) / 64
 	if cap(s.sel) < header+nw {
@@ -419,15 +439,16 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 	for i := range s.filter.steps {
 		step := &s.filter.steps[i]
 		p := &step.ps[0]
-		v := &s.views[p.Column]
+		v := column(p.Column)
 		if p.Compare {
-			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
+			andExactColumnsOf(v, column(p.Against), p, words, n)
 			continue
 		}
 		if p.Op == ExactScanIn {
 			andExactStringIn(v, p.members, words, n)
 			continue
 		}
+		// typeswitch:partial the filter admits no other types (NewExactScanFilter)
 		switch p.Type.Oid {
 		case types.T_int8:
 			andExactOrdered[int8, int8, uint8](v, step, words, n)
