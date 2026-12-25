@@ -379,7 +379,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 				{"group position", "select e from year_source group by 1", []string{"2002"}},
 				{"group set", "select s from year_source group by s", []string{"2002"}},
 				{"string expression", "select concat(e,'') from year_source", []string{"2003"}},
-				{"scalar subquery", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"scalar enum", "select (select e from year_source limit 1)", []string{"2002"}},
+				{"scalar distinct set", "select (select distinct s from year_source)", []string{"2002"}},
+				{"scalar text", "select (select cast(e as char) from year_source)", []string{"2003"}},
 				{"union", "select e from (select e from year_source union all select e from year_source) q", []string{"2003", "2003"}},
 				{"mixed union", "select e from (select e from year_source union all select '3') q", []string{"2003", "2003"}},
 			} {

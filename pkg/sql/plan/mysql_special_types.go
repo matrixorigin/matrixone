@@ -125,13 +125,22 @@ func mysqlSpecialDisplayColumn(expr *plan.Expr) *plan.Expr {
 	return raw
 }
 
-// bindMySQLSpecialTruthOperand uses the ordinal or bitmap only for a direct
-// column in a boolean context. Explicit string expressions keep their semantics.
+// Direct columns and single-value subqueries use their ordinal or bitmap
+// in boolean contexts. Explicit string expressions keep their semantics.
 func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
-	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct {
+	var raw *plan.Expr
+	switch unwrapParenExpr(ast).(type) {
+	case *tree.UnresolvedName:
+		raw = mysqlSpecialDisplayColumn(expr)
+	case *tree.Subquery:
+		if !isEnumOrSetDisplayValueExpr(expr) {
+			return expr, nil
+		}
+		raw = expr.GetF().Args[1]
+	default:
 		return expr, nil
 	}
-	if mysqlSpecialDisplayColumn(expr) != nil && isSetDisplayValueExpr(expr) {
+	if raw != nil && isSetPlanType(&raw.Typ) {
 		if builder != nil && builder.queryPublication != nil {
 			// The publication binder validates the logical operand before
 			// its SET type is erased by a cast from the raw bitmap.
@@ -140,7 +149,6 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 		bitmap, _ := storedSetBitmapExpr(expr)
 		return makePlan2CastExpr(ctx, bitmap, plan.Type{Id: int32(types.T_bool)})
 	}
-	raw := enumDisplayColumn(expr)
 	if raw == nil {
 		// A transparent projection can carry only the display value. If its
 		// domain has no empty member, the empty display uniquely denotes the
@@ -1025,6 +1033,45 @@ func rejectNonReversibleCorrelatedNumeric(ctx context.Context, bindCtx *BindCont
 		}
 	}
 	return nil
+}
+
+// A scalar has the same display and numeric contracts as a column. Carry
+// the stored value through the scalar join and expose its display wrapper
+// to the consuming expression, after grouping and cardinality checks.
+func (b *baseBinder) bindScalarResult(expr *plan.Expr) (*plan.Expr, error) {
+	sub := expr.GetSub()
+	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 {
+		return expr, nil
+	}
+	node, ctx := b.subqueryNodeAndContext(expr)
+	if node == nil || ctx == nil || node.NodeType != plan.Node_PROJECT || len(node.ProjectList) == 0 {
+		return expr, nil
+	}
+	result := node.ProjectList[0]
+	if isEnumOrSetDisplayValueExpr(result) {
+		result = result.GetF().Args[1]
+		node.ProjectList[0], ctx.results[0] = result, result
+	}
+	if isEnumOrSetPlanType(&result.Typ) {
+		expr.Typ = result.Typ
+		expr.Typ.NotNullable = false
+		return makeEnumOrSetDisplayValue(b.GetContext(), expr)
+	}
+	// A grouped display column may no longer carry its physical value.
+	// Recover it only for a proven, lossless domain, outside the subquery.
+	if !types.T(result.Typ.Id).IsMySQLString() {
+		return expr, nil
+	}
+	typ := ctx.mysqlSpecialNumericTypeForProject(0)
+	if typ == nil || !mysqlSpecialOrderTypeReversible(typ) {
+		return expr, nil
+	}
+	expr.Typ.NotNullable = false
+	raw, err := makeMySQLSpecialOrderKey(b.GetContext(), expr, typ)
+	if err != nil {
+		return nil, err
+	}
+	return makeEnumOrSetDisplayValue(b.GetContext(), raw)
 }
 
 // noFromSpecialScalarProjection exposes the same singleton projection that

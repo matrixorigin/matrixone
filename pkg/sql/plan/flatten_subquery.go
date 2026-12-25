@@ -1185,15 +1185,7 @@ func (builder *QueryBuilder) flattenSubquery(
 					FilterList: filterPreds,
 				}, ctx)
 			}
-			retExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
-				retExpr,
-				scalarOuterResult,
-				makePlan2NullConstExprWithType(),
-			})
-			if err == nil {
-				retExpr.Typ = scalarOuterResult.Typ
-				retExpr.Typ.NotNullable = false
-			}
+			retExpr, err = builder.guardScalarValue(retExpr, scalarOuterResult)
 			return nodeID, retExpr, err
 		}
 
@@ -1250,16 +1242,10 @@ func (builder *QueryBuilder) flattenSubquery(
 			}
 		}
 		if scalarOuterResult != nil {
-			retExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
-				retExpr,
-				scalarOuterResult,
-				makePlan2NullConstExprWithType(),
-			})
+			retExpr, err = builder.guardScalarValue(retExpr, scalarOuterResult)
 			if err != nil {
 				return 0, nil, err
 			}
-			retExpr.Typ = scalarOuterResult.Typ
-			retExpr.Typ.NotNullable = false
 		}
 		if !finalizeProjection && rewriteCount {
 			argsType := make([]types.Type, 1)
@@ -1604,7 +1590,13 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 		return subID, nil, nil, false, moerr.NewNYI(builder.GetContext(), "conditional correlated scalar projection")
 	}
 	node := builder.qry.Nodes[candidate.nodeID]
-	outerResult := builder.liftCorrelatedScalarProjection(ctx, node, candidate.project)
+	// DISTINCT may group on the displayed label but return the stored
+	// value. Lifting bypasses the result projection, so lift its domain too.
+	project := candidate.project
+	if raw := mysqlSpecialDisplayColumn(project); raw != nil && mysqlSpecialOrderTypesCompatible(&raw.Typ, &ctx.results[0].Typ) {
+		project = raw
+	}
+	outerResult := builder.liftCorrelatedScalarProjection(ctx, node, project)
 	if candidate.keepPage && candidate.existential {
 		// MARK only observes row presence. Keep the type of the unused
 		// value so ORDER BY and the result projection remain well typed.
@@ -1661,13 +1653,13 @@ func scalarLeafLifter(export func(*Expr) *Expr) func(*Expr) *Expr {
 	return func(expr *Expr) *Expr { return lift(DeepCopyExpr(expr)) }
 }
 
-// An ENUM display with its own literal domain reads the same outer row as
-// its ordinal. Preserve that direct reference for conditional and empty scalars.
+// A display with a fixed domain reads the same outer row as its stored
+// value. Preserve that direct reference for conditional and empty scalars.
 func directScalarProjectionCorr(expr *plan.Expr) *plan.CorrColRef {
 	if corr := expr.GetCorr(); corr != nil {
 		return corr
 	}
-	if corr := enumDisplayColumn(expr).GetCorr(); corr != nil && corr.Depth == 1 {
+	if corr := mysqlSpecialDisplayColumn(expr).GetCorr(); corr != nil && corr.Depth == 1 {
 		return corr
 	}
 	return nil
@@ -1800,12 +1792,29 @@ func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool
 	}
 }
 
+// A missing row is a NULL of the scalar's result type. An untyped NULL
+// would promote ENUM to an integer and discard its domain.
+func (builder *QueryBuilder) guardScalarValue(match, value *plan.Expr) (*plan.Expr, error) {
+	missing := makePlan2NullConstExprWithType()
+	missing.Typ = value.Typ
+	missing.Typ.NotNullable = false
+	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{match, value, missing})
+	if err != nil {
+		return nil, err
+	}
+	if !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(value)) {
+		return nil, moerr.NewNYI(builder.GetContext(), "correlated scalar result type")
+	}
+	result.Typ = missing.Typ
+	return result, nil
+}
+
 func (builder *QueryBuilder) casePreservesType(expr *plan.Expr) bool {
 	sourceType := makeTypeByPlan2Expr(expr)
 	caseFn, err := function.GetFunctionByName(builder.GetContext(), "case", []types.Type{
 		types.T_bool.ToType(),
 		sourceType,
-		types.T_any.ToType(),
+		sourceType,
 	})
 	return err == nil && caseFn.GetReturnType().Eq(sourceType)
 }

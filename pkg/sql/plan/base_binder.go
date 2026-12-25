@@ -120,16 +120,13 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("or", []tree.Expr{exprImpl.Left, exprImpl.Right}, depth)
 
 	case *tree.NotExpr:
-		if subqueryAst, ok := exprImpl.Expr.(*tree.Subquery); ok {
+		if subqueryAst, ok := exprImpl.Expr.(*tree.Subquery); ok && subqueryAst.Exists {
 			expr, err = b.impl.BindSubquery(subqueryAst, isRoot)
 			if err != nil {
 				return
 			}
 
-			subquery := expr.GetSub()
-			if subquery.Typ == plan.SubqueryRef_EXISTS {
-				subquery.Typ = plan.SubqueryRef_NOT_EXISTS
-			}
+			expr.GetSub().Typ = plan.SubqueryRef_NOT_EXISTS
 		} else {
 			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
 			if err != nil {
@@ -325,6 +322,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.Subquery:
 		expr, err = b.impl.BindSubquery(exprImpl, isRoot)
+		if err == nil {
+			expr, err = b.bindScalarResult(expr)
+		}
 
 	case *tree.DefaultVal:
 		return &Expr{
@@ -2451,7 +2451,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				return nil, err
 			}
 
-			rightArg, err := b.impl.BindExpr(astExpr.Right, depth, false)
+			rightArg, err := b.bindQuantifiedRight(astExpr.Right, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -2489,7 +2489,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				return nil, err
 			}
 
-			rightArg, err := b.impl.BindExpr(astExpr.Right, depth, false)
+			rightArg, err := b.bindQuantifiedRight(astExpr.Right, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -2526,7 +2526,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 	}
 
 	if astExpr.SubOp >= tree.ANY {
-		expr, err := b.impl.BindExpr(astExpr.Right, depth, false)
+		expr, err := b.bindQuantifiedRight(astExpr.Right, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -2570,6 +2570,15 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		})
 	}
 	return b.bindFuncExprImplByAstExprWithRepeatedOperands(op, args, depth, repeatedLeft, repeatedRight)
+}
+
+// IN, ANY and ALL consume a relation. Their comparison binder chooses the
+// representation of each output together with the corresponding left operand.
+func (b *baseBinder) bindQuantifiedRight(ast tree.Expr, depth int32) (*Expr, error) {
+	if sub, ok := scalarSubqueryExpr(ast); ok {
+		return b.impl.BindSubquery(sub, false)
+	}
+	return b.impl.BindExpr(ast, depth, false)
 }
 
 func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
