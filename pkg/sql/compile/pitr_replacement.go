@@ -122,11 +122,14 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 			}
 			filter := fmt.Sprintf("where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
 				scope.account, level, strings.Join(ids, ","))
+			// A renamed object must retire its old policy without verifying
+			// an unrelated snapshot object under the policy's original name.
+			binding := strings.Join(matches, " or ")
 			// A snapshot may predate the policy. After an earlier restore, the
 			// current binding alone cannot identify the original source.
 			candidates := fmt.Sprintf("select p.pitr_id, %s, ifnull(%s,0), p.account_id, p.database_name, if(p.level = 'table',p.table_name,'') from mo_catalog.mo_pitr p %s%s "+
-				"and h.obj_id is null and %s is not null and p.obj_id not in (%s,ifnull(%s,0))",
-				sourceID, logical, source, filter, sourceID, sourceID, logical)
+				"and (%s) and h.obj_id is null and %s is not null and p.obj_id not in (%s,ifnull(%s,0))",
+				sourceID, logical, source, filter, binding, sourceID, sourceID, logical)
 			match := fmt.Sprintf("ifnull(h.obj_id,p.obj_id) in (%s,%s)", sourceID, logical)
 			if len(replacements) > 0 {
 				sameObject := "(" + strings.Join(replacements, " or ") + ")"
@@ -156,7 +159,7 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 				"left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) and (%s) "+
 				"set p.obj_id = ifnull(%s,p.obj_id), p.pitr_status = if(%s is null,0,1), "+
 				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) %s",
-				source, catalog, on, strings.Join(matches, " or "), match, id, id, id, now, filter)
+				source, catalog, on, binding, match, id, id, id, now, filter)
 			if err := exec(sql); err != nil {
 				return err
 			}

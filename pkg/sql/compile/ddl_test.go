@@ -4316,8 +4316,9 @@ func TestPitrRestoreOnlyRebindsDroppedObjects(t *testing.T) {
 		require.True(t, deferPitrDrop(ctx, 3, pitrDrop{id: id, db: "db", table: fmt.Sprintf("t%d", id)}))
 	}
 	require.True(t, deferPitrDrop(ctx, 4, pitrDrop{id: 21, db: "other"}))
-	var statements []string
+	var statements, candidates []string
 	verify := func(sql string) (map[string]bool, error) {
+		candidates = append(candidates, sql)
 		require.Contains(t, sql, "h.obj_id is null")
 		require.Contains(t, sql, "p.obj_id not in")
 		return map[string]bool{"verified": true}, nil
@@ -4336,8 +4337,10 @@ func TestPitrRestoreOnlyRebindsDroppedObjects(t *testing.T) {
 	combined := strings.Join(statements, "\n")
 	require.Contains(t, combined, "p.account_id = 3 and p.level = 'table' and p.pitr_status = 1 and p.obj_id in (11,12)")
 	require.Contains(t, combined, "p.obj_id in (13)")
-	require.Contains(t, combined, "(p.obj_id = 11 and p.database_name = 'db' and p.table_name = 't11') or (p.obj_id = 12 and p.database_name = 'db' and p.table_name = 't12')")
-	require.Contains(t, combined, "(p.obj_id = 21 and p.database_name = 'other')")
+	for _, queries := range []string{combined, strings.Join(candidates, "\n")} {
+		require.Contains(t, queries, "(p.obj_id = 11 and p.database_name = 'db' and p.table_name = 't11') or (p.obj_id = 12 and p.database_name = 'db' and p.table_name = 't12')")
+		require.Contains(t, queries, "(p.obj_id = 21 and p.database_name = 'other')")
+	}
 	require.Contains(t, combined, "p.account_id = 4 and p.level = 'database' and p.pitr_status = 1 and p.obj_id in (21)")
 	failed := errors.New("rebind failed")
 	require.ErrorIs(t, RebindRestoredPitrs(ctx, "", 77, 123, 2, verify, func(string) error { return failed }), failed)
