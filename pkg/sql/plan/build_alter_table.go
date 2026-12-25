@@ -1644,6 +1644,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	// MODIFY/CHANGE inherit the statement's final default, just as COPY and
 	// INPLACE binding do. Admit metadata-only changes against that same domain,
 	// without rewriting the resolved source columns or catalog definition.
+	if err := checkSchemaEvolvedAlterAddIndexes(ctx, tableDef, stmt.Options); err != nil {
+		return nil, err
+	}
 	effectiveTableDef := *tableDef
 	if err := applyAlterTableCharsetDefault(ctx, &effectiveTableDef, stmt.Options); err != nil {
 		return nil, err

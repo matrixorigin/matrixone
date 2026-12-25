@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 )
 
 func Get[T any](fs FileService, name string) (res T, err error) {
@@ -143,6 +144,28 @@ func GetForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string
 		return nil, "", moerr.NewInvalidInputNoCtx("SQL file target disagrees with its parsed path")
 	}
 	return getForETLWithParsedPath(ctx, fs, rawPath, actual)
+}
+
+// IsSharedETLPath reports whether readers on different CNs can use the
+// same ETL source. Unqualified paths always open a new local file service.
+func IsSharedETLPath(fs FileService, target string) bool {
+	path, err := ParseETLService(target)
+	if err != nil || path.Service == "" {
+		return false
+	}
+	if len(path.ServiceArguments) > 0 {
+		args, err := parseFileServiceArguments(path, true)
+		return err == nil && selectObjectStorageBackend(args) != objectStorageDisk
+	}
+	if strings.EqualFold(path.Service, defines.SharedFileServiceName) {
+		return true
+	}
+	s3, _, err := resolveS3CopySource(fs, target)
+	if err != nil || s3 == nil {
+		return false
+	}
+	_, disk := s3.rawStorage.(*diskObjectStorage)
+	return !disk
 }
 
 func getForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string, fsPath Path) (res ETLFileService, readPath string, err error) {

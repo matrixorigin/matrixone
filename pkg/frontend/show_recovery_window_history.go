@@ -30,13 +30,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
 
 type recoveryPolicy struct {
 	tableRecoveryWindow
 	start, end int64
+	objects    map[uint64]bool
 }
 
 type recoveryTableName struct {
@@ -65,6 +68,7 @@ func searchPitrTableWindows(
 	now := time.Unix(0, asOf).UTC()
 	policies := make(map[uint32][]recoveryPolicy)
 	earliest := asOf
+	byID := make(map[string]map[uint64]bool)
 
 	for _, record := range records {
 		if accountName == ses.GetTenantName() && record.accountID != opAccount {
@@ -82,7 +86,12 @@ func searchPitrTableWindows(
 		if start > end {
 			continue
 		}
-		policies[record.accountID] = append(policies[record.accountID], recoveryPolicy{record, start, end})
+		policy := recoveryPolicy{tableRecoveryWindow: record, start: start, end: end}
+		if record.level == "database" || record.level == "table" {
+			policy.objects = make(map[uint64]bool)
+			byID[record.policyID] = policy.objects
+		}
+		policies[record.accountID] = append(policies[record.accountID], policy)
 		earliest = min(earliest, start)
 	}
 	if len(policies) == 0 {
@@ -90,7 +99,11 @@ func searchPitrTableWindows(
 	}
 
 	ctx = defines.AttachAccountId(ctx, sysAccountID)
-	seed, err := seedRecoveryTables(ctx, bh, earliest, policies, dbName, tableName)
+	accounts := make([]string, 0, len(policies))
+	for id := range policies {
+		accounts = append(accounts, strconv.FormatUint(uint64(id), 10))
+	}
+	seed, err := seedRecoveryTables(ctx, bh, earliest, accounts, dbName, tableName)
 	if err != nil {
 		return nil, err
 	}
@@ -101,24 +114,43 @@ func searchPitrTableWindows(
 		if err != nil {
 			return nil, err
 		}
+		excludedKinds := append(hiddenIndexTableKinds(), catalog.SystemPartitionRel, catalog.SystemGraphRel)
+		err = visitRecoveryChanges(ctx, ses, rel, earliest, asOf, func(data, deletes *batch.Batch) error {
+			return appendRecoveryTableChanges(ctx, changes, data, deletes, policies, dbName, tableName, excludedKinds)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(changes) > 0 && len(byID) > 0 {
+		if err := collectRecoveryBindings(ctx, ses, bh, earliest, asOf, accounts, byID); err != nil {
+			return nil, err
+		}
+	}
+
+	return buildRecoveryWindows(ses, accountName, earliest, asOf, policies, seed, changes), nil
+}
+
+func visitRecoveryChanges(ctx context.Context, ses *Session, rel engine.Relation, earliest, asOf int64, visit func(data, deletes *batch.Batch) error) error {
+	if earliest < asOf {
 		ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
 		ctx = engine.WithCollectChangesDebugLabel(ctx, "show-recovery-window")
 		start := types.BuildTS(earliest, 0)
 		mp := ses.GetMemPool()
 		handle, err := rel.CollectChanges(ctx, start.Next(), types.BuildTS(asOf, 0), false, mp)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if handle != nil {
 			defer handle.Close()
-			excludedKinds := append(hiddenIndexTableKinds(), catalog.SystemPartitionRel, catalog.SystemGraphRel)
 			for {
 				data, deletes, _, err := handle.Next(ctx, mp)
 				if err == nil && data == nil && deletes == nil {
 					break
 				}
 				if err == nil {
-					err = appendRecoveryTableChanges(ctx, changes, data, deletes, policies, dbName, tableName, excludedKinds)
+					err = visit(data, deletes)
 				}
 				if data != nil {
 					data.Clean(mp)
@@ -127,12 +159,18 @@ func searchPitrTableWindows(
 					deletes.Clean(mp)
 				}
 				if err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
 	}
+	return nil
+}
 
+func buildRecoveryWindows(
+	ses *Session, accountName string, earliest, asOf int64, policies map[uint32][]recoveryPolicy,
+	seed map[recoveryTableName]recoveryTableIdentity, changes map[recoveryTableName][]recoveryTableChange,
+) map[[3]string][]pitrItem {
 	result := make(map[[3]string][]pitrItem)
 	for name := range seed {
 		if _, ok := changes[name]; !ok {
@@ -160,16 +198,52 @@ func searchPitrTableWindows(
 			delete(result, key)
 		}
 	}
-	return result, nil
+	return result
+}
+
+// A replacement changes the current obj_id but not the policy UUID. Seed
+// bindings at the same lower bound as mo_tables and include every subsequent
+// physical generation. Explicit DROP/recreate never shares a policy UUID.
+func collectRecoveryBindings(ctx context.Context, ses *Session, bh BackgroundExec, start, end int64, accounts []string, byID map[string]map[uint64]bool) error {
+	rows, err := getStringColsList(ctx, bh, fmt.Sprintf(
+		"select pitr_id, cast(obj_id as varchar(20)) from mo_catalog.mo_pitr {MO_TS = %d} where account_id in (%s) and level in ('database','table')", start, strings.Join(accounts, ",")), 0, 1)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if objects := byID[row[0]]; objects != nil {
+			obj, err := strconv.ParseUint(row[1], 10, 64)
+			if err != nil {
+				return err
+			}
+			objects[obj] = true
+		}
+	}
+	return collectPitrVersions(ctx, ses, bh, start, end, byID)
+}
+
+func collectPitrVersions(ctx context.Context, ses *Session, bh BackgroundExec, start, end int64, byID map[string]map[uint64]bool) error {
+	rel, err := colexec.GetNewRelation(ses.GetTxnHandler().GetStorage(), catalog.MO_CATALOG, catalog.MO_PITR, backgroundExecTxnOperator(bh), ctx)
+	if err != nil {
+		return err
+	}
+	return visitRecoveryChanges(ctx, ses, rel, start, end, func(data, _ *batch.Batch) error {
+		if data != nil {
+			ids := vector.MustFixedColWithTypeCheck[types.Uuid](data.Vecs[logtail.ColPitrId])
+			objects := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[logtail.ColPitrObjId])
+			for i, id := range ids {
+				if bindings := byID[id.String()]; bindings != nil {
+					bindings[objects[i]] = true
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func seedRecoveryTables(
-	ctx context.Context, bh BackgroundExec, earliest int64, policies map[uint32][]recoveryPolicy, dbName, tableName string,
+	ctx context.Context, bh BackgroundExec, earliest int64, accounts []string, dbName, tableName string,
 ) (map[recoveryTableName]recoveryTableIdentity, error) {
-	accounts := make([]string, 0, len(policies))
-	for id := range policies {
-		accounts = append(accounts, strconv.FormatUint(uint64(id), 10))
-	}
 	query := fmt.Sprintf("select account_id, reldatabase, relname, reldatabase_id, rel_id, rel_logical_id "+
 		"from mo_catalog.mo_tables {MO_TS = %d} where account_id in (%s) and %s",
 		earliest, strings.Join(accounts, ","), restoreTableEligibilitySQL())
@@ -309,7 +383,7 @@ func appendRecoveryPolicyWindows(items []pitrItem, name recoveryTableName, table
 		switch policy.level {
 		case "account":
 		case "database":
-			if table.database != policy.objectID {
+			if table.database != policy.objectID && !policy.objects[table.database] {
 				continue
 			}
 		case "table":
@@ -317,7 +391,7 @@ func appendRecoveryPolicyWindows(items []pitrItem, name recoveryTableName, table
 			if name.db != policy.databaseName || name.table != policy.tableName {
 				continue
 			}
-			if table.physical != policy.objectID && table.logical != policy.objectID {
+			if table.physical != policy.objectID && table.logical != policy.objectID && !policy.objects[table.physical] && !policy.objects[table.logical] {
 				continue
 			}
 		default:
@@ -373,4 +447,54 @@ func isAmbiguousRecoveryWindowTimestamp(t time.Time, loc *time.Location) bool {
 		}
 	}
 	return false
+}
+
+type restorePolicySource struct {
+	name              recoveryTableName
+	physical, logical uint64
+}
+
+// A clone gets a new logical ID. For snapshots older than CREATE PITR,
+// bridge a previous physical replacement through the retained mo_tables
+// version of the exact object bound to this policy UUID.
+func verifyRestoreSources(ctx context.Context, ses *Session, bh BackgroundExec, start, end int64, sources map[string]restorePolicySource, versions map[string]map[uint64]bool) (map[string]bool, error) {
+	verified := make(map[string]bool, len(sources))
+	pending := make(map[uint64][]string)
+	for policy, source := range sources {
+		objects := versions[policy]
+		verified[policy] = objects[source.physical] || (source.logical != 0 && objects[source.logical])
+		if verified[policy] || source.name.table == "" {
+			continue
+		}
+		for id := range objects {
+			pending[id] = append(pending[id], policy)
+		}
+	}
+	if len(pending) == 0 {
+		return verified, nil
+	}
+	_, _, rel, err := ses.GetTxnHandler().GetStorage().GetRelationById(ctx, backgroundExecTxnOperator(bh), catalog.MO_TABLES_ID)
+	if err != nil {
+		return nil, err
+	}
+	err = visitRecoveryChanges(ctx, ses, rel, start, end, func(data, _ *batch.Batch) error {
+		if data == nil {
+			return nil
+		}
+		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[catalog.MO_TABLES_REL_ID_IDX])
+		accounts := vector.MustFixedColWithTypeCheck[uint32](data.Vecs[catalog.MO_TABLES_ACCOUNT_ID_IDX])
+		logicals := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[catalog.MO_TABLES_LOGICAL_ID_IDX])
+		for i, id := range ids {
+			for _, policy := range pending[id] {
+				source := sources[policy]
+				if logicals[i] != 0 && (logicals[i] == source.physical || logicals[i] == source.logical) &&
+					accounts[i] == source.name.account && data.Vecs[catalog.MO_TABLES_RELDATABASE_IDX].UnsafeGetStringAt(i) == source.name.db &&
+					data.Vecs[catalog.MO_TABLES_REL_NAME_IDX].UnsafeGetStringAt(i) == source.name.table {
+					verified[policy] = true
+				}
+			}
+		}
+		return nil
+	})
+	return verified, err
 }

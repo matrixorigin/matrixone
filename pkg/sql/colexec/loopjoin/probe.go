@@ -17,6 +17,7 @@ package loopjoin
 import (
 	"sort"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -101,12 +102,12 @@ func (ctr *container) admittedConditionedInnerRun(
 	inBat *batch.Batch,
 	probeRow int,
 	buildBat *batch.Batch,
-	values vector.FunctionParameterWrapper[bool],
+	matcher conditionMatcher,
 	windowStart, windowEnd, start, currentRows int,
 ) (admitted, matches, next int) {
 	usedBytes := 0
 	for next = start; next < windowEnd; next++ {
-		match, _ := conditionMatchAt(values, next-windowStart)
+		match, _ := matcher.matchAt(next - windowStart)
 		if !match {
 			next++
 			break
@@ -380,6 +381,44 @@ func conditionWindowRowLimit(buildBat *batch.Batch) int {
 	return max(1, min(loopJoinConditionMaxWindowRows, byBytes))
 }
 
+type conditionMatcher struct {
+	values    []bool
+	nulls     *bitmap.Bitmap
+	isConst   bool
+	constVal  bool
+	constNull bool
+}
+
+func newConditionMatcher(vec *vector.Vector) conditionMatcher {
+	if vec.IsConstNull() {
+		return conditionMatcher{isConst: true, constNull: true}
+	}
+	if vec.IsConst() {
+		return conditionMatcher{
+			isConst:  true,
+			constVal: vector.MustFixedColWithTypeCheck[bool](vec)[0],
+		}
+	}
+	var nulls *bitmap.Bitmap
+	if nsp := vec.GetNulls(); !nsp.IsEmpty() {
+		nulls = nsp.GetBitmap()
+	}
+	return conditionMatcher{
+		values: vector.MustFixedColWithTypeCheck[bool](vec),
+		nulls:  nulls,
+	}
+}
+
+func (m conditionMatcher) matchAt(row int) (match, isNull bool) {
+	if m.isConst {
+		return m.constVal, m.constNull
+	}
+	if m.nulls != nil && m.nulls.Contains(uint64(row)) {
+		return false, true
+	}
+	return m.values[row], false
+}
+
 func (ctr *container) conditionResult(
 	ap *LoopJoin,
 	proc *process.Process,
@@ -388,36 +427,33 @@ func (ctr *container) conditionResult(
 	buildBat *batch.Batch,
 	buildBatch int,
 	start int,
-) (*vector.Vector, int, error) {
+) (conditionMatcher, int, bool, error) {
 	if ctr.condVec != nil {
 		if ctr.condProbeIdx != probeRow || ctr.condBatIdx != buildBatch ||
 			start < ctr.condStart || start >= ctr.condEnd {
-			return nil, 0, moerr.NewInternalErrorNoCtx(
+			return conditionMatcher{}, 0, false, moerr.NewInternalErrorNoCtx(
 				"loop join: stale condition resume state")
 		}
-		return ctr.condVec, ctr.condEnd, nil
+		return ctr.condMatcher, ctr.condEnd, true, nil
 	}
 	vec, window, end, err := ctr.evalConditionWindow(
 		ap, proc, inBat, probeRow, buildBat, start)
 	if err != nil {
-		return nil, 0, err
+		return conditionMatcher{}, 0, false, err
 	}
 	if vec == nil {
-		return nil, 0, nil
+		return conditionMatcher{}, 0, false, nil
 	}
+	ctr.condWindow = window
+	ctr.condWindowMP = proc.Mp()
+	matcher := newConditionMatcher(vec)
 	ctr.condVec = vec
+	ctr.condMatcher = matcher
 	ctr.condProbeIdx = probeRow
 	ctr.condBatIdx = buildBatch
 	ctr.condStart = start
 	ctr.condEnd = end
-	ctr.condWindow = window
-	ctr.condWindowMP = proc.Mp()
-	return vec, end, nil
-}
-
-func conditionMatchAt(values vector.FunctionParameterWrapper[bool], row int) (match, isNull bool) {
-	value, null := values.GetValue(uint64(row))
-	return !null && value, null
+	return matcher, end, true, nil
 }
 
 // scanProbeMatches preserves both the scan cursor and its summary across a
@@ -454,27 +490,22 @@ func (ctr *container) scanProbeMatches(
 				return 0, -1, -1, false, err
 			}
 			end := bat.RowCount()
-			var vec *vector.Vector
+			matcher := conditionMatcher{isConst: true, constVal: true}
 			if ctr.expr != nil || ap.PairCondition != nil {
-				vec, end, err = ctr.conditionResult(ap, proc, inBat, probeRow, bat, idx, start)
+				var ready bool
+				matcher, end, ready, err = ctr.conditionResult(ap, proc, inBat, probeRow, bat, idx, start)
 				if err != nil {
 					return
 				}
-				if vec == nil {
+				if !ready {
 					ctr.conditionPending = true
 					ctr.probeScanBatch, ctr.probeScanRow = idx, start
 					return
 				}
 			}
-			var values vector.FunctionParameterWrapper[bool]
-			if vec != nil {
-				values = vector.GenerateFunctionFixedTypeParameter[bool](vec)
-			}
+			windowStart := ctr.condStart
 			for row := start; row < end; row++ {
-				match, null := true, false
-				if values != nil {
-					match, null = conditionMatchAt(values, row-ctr.condStart)
-				}
+				match, null := matcher.matchAt(row - windowStart)
 				hasNull = hasNull || null
 				if !match {
 					continue
@@ -725,21 +756,20 @@ func (ctr *container) probe(
 								result, rowCountIncrease, i, idx, row, matched)
 							return nil
 						}
-						vec, windowEnd, evalErr := ctr.conditionResult(
+						matcher, windowEnd, ready, evalErr := ctr.conditionResult(
 							ap, proc, inbat, i, bat, idx, row)
 						if evalErr != nil {
 							return evalErr
 						}
-						if vec == nil {
+						if !ready {
 							ctr.suspendCondition(result, rowCountIncrease, i, idx, row, matched)
 							return nil
 						}
 						windowStart := ctr.condStart
-						values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
 						for row < windowEnd {
 							if ap.JoinType == plan.Node_INNER && ctr.expr != nil && ap.PairCondition == nil {
 								admitted, matches, next := ctr.admittedConditionedInnerRun(
-									ap, inbat, i, bat, values, windowStart, windowEnd, row, rowCountIncrease)
+									ap, inbat, i, bat, matcher, windowStart, windowEnd, row, rowCountIncrease)
 								if matches == 0 {
 									row = next
 									continue
@@ -765,7 +795,7 @@ func (ctr *container) probe(
 								row = next
 								continue
 							}
-							match, _ := conditionMatchAt(values, row-windowStart)
+							match, _ := matcher.matchAt(row - windowStart)
 							if !match {
 								row++
 								continue
