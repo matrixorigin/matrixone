@@ -139,9 +139,20 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					h.mu.remoteLockBinds[key] = time.Now().Add(-2 * owner.cfg.RemoteLockTimeout.Duration)
 					h.mu.Unlock()
 					h.validTxn = func(pb.WaitTxn) (bool, error) { return false, nil }
-					require.True(t, h.remoteOrphanFence(pb.WaitTxn{
-						TxnID: leader, CreatedOn: source.serviceID,
-					}, nil, 0).IsEmpty(), "service timeout cannot use the representative as the proxy cohort")
+					// The lock RPC can reply before the owner releases the txn mutex.
+					// A busy representative skips this probe, so retry until the
+					// allocator is contacted, then drain before checking the grant.
+					proof := &recoveryProofClient{Client: owner.remote.client}
+					owner.remote.client = proof
+					defer func() { owner.remote.client = proof.Client }()
+					txn := pb.WaitTxn{TxnID: leader, CreatedOn: source.serviceID}
+					deadline := time.Now().Add(3 * time.Second)
+					for !proof.replied.Load() {
+						require.True(t, time.Now().Before(deadline), "no recovery reply for the live proxy")
+						require.True(t, h.remoteOrphanFence(txn, nil, 0).IsEmpty(),
+							"service timeout cannot use the representative as the proxy cohort")
+						time.Sleep(time.Millisecond)
+					}
 					waitForRecovery()
 					require.NoError(t, owner.unlockRemoteOrphan(ctx, leader, timestamp.Timestamp{PhysicalTime: 1}))
 					waitForRecovery()
@@ -258,9 +269,9 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 						return g.workers == 0
 					}, 3*time.Second, time.Millisecond)
 				}
-				var proof *timeoutProofClient
+				var proof *recoveryProofClient
 				if failure == "rpc" {
-					proof = &timeoutProofClient{Client: owner.remote.client}
+					proof = &recoveryProofClient{Client: owner.remote.client, timeouts: 2}
 					owner.remote.client = proof
 					defer func() { owner.remote.client = proof.Client }()
 				}
@@ -312,15 +323,23 @@ func TestProxyTimeoutRetriesUntilReleased(t *testing.T) {
 	}
 }
 
-type timeoutProofClient struct {
+type recoveryProofClient struct {
 	Client
+	timeouts int32
 	attempts atomic.Int32
+	replied  atomic.Bool
 }
 
-func (c *timeoutProofClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
-	// Keep the fault across the first retry, including after tombstone expiry.
-	if req.Method == pb.Method_CheckOrphan && c.attempts.Add(1) <= 2 {
+func (c *recoveryProofClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	if req.Method != pb.Method_CheckOrphan || req.CheckOrphan.RecoveryBind == nil {
+		return c.Client.Send(ctx, req)
+	}
+	if c.attempts.Add(1) <= c.timeouts {
 		return nil, context.DeadlineExceeded
 	}
-	return c.Client.Send(ctx, req)
+	resp, err := c.Client.Send(ctx, req)
+	if err == nil {
+		c.replied.Store(true)
+	}
+	return resp, err
 }
