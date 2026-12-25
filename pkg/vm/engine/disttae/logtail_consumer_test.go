@@ -761,6 +761,37 @@ func TestAcquireAppliedLogtailReadBarrierFailsClosed(t *testing.T) {
 	})
 }
 
+func TestSubscriptionPollSharesReadLock(t *testing.T) {
+	var c PushClient
+	ent := &subEntry{state: Subscribing}
+	c.subscribed.m = map[uint64]*subEntry{2: ent}
+	// Simulate a concurrent logtail reader. Polls of existing records must
+	// not queue a writer and block other readers.
+	c.subscribed.rw.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ok, state, current, created, err := c.isNotSubscribingAttempt(t.Context(), 1, 2)
+		assert.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, Subscribing, state)
+		assert.Same(t, ent, current)
+		assert.False(t, created)
+		ok, state, err = c.isNotUnsubscribing(t.Context(), 1, 2)
+		assert.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, Subscribing, state)
+	}()
+	select {
+	case <-done:
+		c.subscribed.rw.RUnlock()
+	case <-time.After(2 * time.Second):
+		c.subscribed.rw.RUnlock()
+		<-done
+		t.Fatal("polling an existing subscription required a write lock")
+	}
+}
+
 func TestPushClient_GetState(t *testing.T) {
 	var c PushClient
 	c.subscribed.m = make(map[uint64]*subEntry)
