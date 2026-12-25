@@ -184,7 +184,7 @@ func DeepCopyUpdateUniqueCtx(ctx *plan.UpdateUniqueCtx) *plan.UpdateUniqueCtx {
 	if ctx == nil {
 		return nil
 	}
-	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, KeepLast: ctx.KeepLast, Keys: slices.Clone(ctx.Keys), Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
+	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, KeepLast: ctx.KeepLast, MatchStart: ctx.MatchStart, Keys: slices.Clone(ctx.Keys), Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
 }
 
 func DeepCopyUpdateCountCtx(ctx *plan.UpdateCountCtx) *plan.UpdateCountCtx {

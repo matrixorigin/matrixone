@@ -295,7 +295,7 @@ func (builder *QueryBuilder) appendIrregularMaintSource(
 ) int32 {
 	// forceMaterialize materializes the image even with no irregular indexes, so
 	// DML RETURNING can read the same final new-row image (irregularMaintIndexes is
-	// empty, so finishIrregularIndexMaintenance stays a no-op).
+	// empty, so finishIndexMaintenance stays a no-op).
 	if len(irregularIndexes) == 0 && !forceMaterialize {
 		return newRowImageID
 	}
@@ -905,13 +905,26 @@ func (builder *QueryBuilder) buildIrregularMasterDeleteByPk(bindCtx *BindContext
 	return nil
 }
 
-// finishIrregularIndexMaintenance appends the irregular-index maintenance
-// sub-plans after createQuery and runs the same post-processing the legacy insert
-// path uses (reduceSinkSinkScanNodes + tempOptimizeForDML). It is a no-op when the
-// table has no irregular indexes. Shared by the modern INSERT and LOAD paths.
-func (builder *QueryBuilder) finishIrregularIndexMaintenance(query *plan.Query, bindCtx *BindContext) error {
-	if len(builder.irregularMaintIndexes) == 0 {
+// finishIndexMaintenance binds positional readers to the physical action
+// rows after createQuery, then optimizes the completed DML graph once.
+func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *BindContext) error {
+	if len(builder.irregularMaintIndexes) == 0 && len(builder.fkIndexActions) == 0 {
 		return nil
+	}
+	for i := range builder.fkIndexActions {
+		// Multiple FK paths can merge their original sources into a UNION.
+		// Follow the same final action stream as the base-table delete.
+		action := &builder.fkIndexActions[i]
+		if action.updateColLength == 0 {
+			step := getStepByNodeId(builder, builder.deleteNode[action.tableDef.TblId])
+			if step < 0 {
+				return moerr.NewInternalErrorf(builder.GetContext(), "missing FK delete source for %s", action.tableDef.Name)
+			}
+			action.sourceStep = int32(step)
+		}
+		if err := buildDeleteIndexPlans(builder.compCtx, builder, bindCtx, action, false); err != nil {
+			return err
+		}
 	}
 	if len(builder.irregularMaintIndexes) > 0 {
 		if err := builder.buildIrregularIndexMaintenance(bindCtx); err != nil {
@@ -2934,7 +2947,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			newProjList = append(newProjList, deferredKeep)
 		}
 		selectTag = finalProjTag
-		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, false)
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, &plan.UpdateUniqueCtx{})
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
@@ -2943,7 +2956,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// The FK check runs over this final image (the statement's own rows), not a
 		// whole-table DetectSql, so it never false-positives on unrelated orphan rows
 		// (e.g. inserted earlier under FOREIGN_KEY_CHECKS=0) and its cost does not
-		// scale with table size. It is deferred to finishIrregularIndexMaintenance
+		// scale with table size. It is deferred to finishIndexMaintenance
 		// (post-createQuery) like the plain-INSERT FK check.
 		odkuNeedFkCheck, err := builder.modernInsertFkCheckEnabled(tableDef)
 		if err != nil {
@@ -4127,7 +4140,7 @@ func (builder *QueryBuilder) restoreDMLOrder(bindCtx *BindContext, lastNodeID in
 
 // projectInsertRows keeps writer slots stable. Reuse projected columns for
 // plain keys and add private input slots only for computed comparison keys.
-func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr, keepLast bool) int32 {
+func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr, admission *plan.UpdateUniqueCtx) int32 {
 	project := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{id},
 		BindingTags: []int32{tag}, ProjectList: cols}
 	if len(keys) == 0 {
@@ -4154,13 +4167,14 @@ func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, 
 	}
 	id = builder.appendNode(project, ctx)
 	output := getProjectionByLastNodeWithTag(builder, id, inputTag)
-	if keepLast {
+	admission.RowId, admission.Active, admission.Keys = -1, -1, positions
+	if admission.KeepLast {
 		// REPLACE still needs every input row for matching stored victims.
 		output = append(output, GetColExpr(constTrue.Typ, 0, int32(len(output))))
 	}
 	return builder.appendNode(&plan.Node{
 		NodeType: plan.Node_UPDATE_UNIQUE, Children: []int32{id}, BindingTags: []int32{tag},
 		ProjectList:     output,
-		UpdateUniqueCtx: &plan.UpdateUniqueCtx{RowId: -1, Active: -1, Keys: positions, KeepLast: keepLast},
+		UpdateUniqueCtx: admission,
 	}, ctx)
 }

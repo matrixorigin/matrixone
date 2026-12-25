@@ -5051,10 +5051,21 @@ func TestReplaceSelfReferSetNullExcludesMainOldRow(t *testing.T) {
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	assert.True(t, queryUpdatesTable(query, "self_ref_cascade"))
+	assertExcludesDeletedChild(t, query)
+}
+
+func assertExcludesDeletedChild(t *testing.T, query *plan.Query) {
+	t.Helper()
 	assert.True(t, slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
-		return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_INNER && len(node.OnList) > 1
+		if node.NodeType != plan.Node_JOIN || (node.JoinType != plan.Node_MARK && node.JoinType != plan.Node_ANTI) {
+			return false
+		}
+		return slices.ContainsFunc(node.OnList, func(cond *plan.Expr) bool {
+			args := cond.GetF().GetArgs()
+			return len(args) == 2 && args[0].Typ.Id == int32(types.T_Rowid) && args[1].Typ.Id == int32(types.T_Rowid)
+		})
 	}),
-		"self-referencing SET NULL must exclude the old row owned by the main REPLACE")
+		"SET NULL must exclude deleted rows by physical identity")
 }
 
 func TestReplaceCascadeWinsOverSetNullForSameChildRow(t *testing.T) {
@@ -5086,10 +5097,7 @@ func TestReplaceCascadeWinsOverSetNullForSameChildRow(t *testing.T) {
 	query := logicPlan.GetQuery()
 	assert.True(t, queryUpdatesTable(query, "replace_fk_sc"))
 	assert.True(t, queryDeletesTable(query, "replace_fk_sc"))
-	assert.True(t, slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
-		return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_ANTI
-	}),
-		"SET NULL source must anti-join CASCADE-owned child rows")
+	assertExcludesDeletedChild(t, query)
 }
 
 func TestReplaceParentSideFKCombinesSetNullActions(t *testing.T) {

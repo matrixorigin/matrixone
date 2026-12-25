@@ -2202,6 +2202,9 @@ message UpdateUniqueCtx {
   repeated UpdateUniqueCheck checks = 5 [(gogoproto.nullable) = false];
   // REPLACE keeps only the final owner of every incoming key.
   bool keep_last = 6;
+  // Nonzero for an outer join whose matched columns start at this offset.
+  // A repeated match clears those columns without discarding the input.
+  int32 match_start = 7;
 }
 
 message UpdateCountCtx {

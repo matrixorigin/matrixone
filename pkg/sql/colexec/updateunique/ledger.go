@@ -61,8 +61,8 @@ func newUpdateKeyLedgerAllocations(account *mpool.AllocationAccount) (*updateKey
 	return &updateKeyLedgerAllocations{hash: hash, vector: vectors, iterator: iterator}, nil
 }
 
-// One ledger per constraint and execution. INSERT IGNORE uses membership
-// only. REPLACE stores the latest input position in live. UPDATE tracks
+// One ledger per constraint and execution. INSERT IGNORE and REPLACE old
+// rows need membership only. REPLACE inputs use live for the latest position. UPDATE tracks
 // original and live owner counts, including inactive participants.
 type updateKeyLedger struct {
 	keys     hashmap.HashMap
@@ -218,15 +218,13 @@ func (l *updateKeyLedger) insert(mp *mpool.MPool, key *vector.Vector, row int) (
 	return group, nil
 }
 
-// Claims within each constraint are independent. Visit groups in input
-// order and only clear decisions, so a loss on one key is permanent even
-// when a later row displaces the winner on a different key.
-func (l *updateKeyLedger) replace(ctx context.Context, mp *mpool.MPool, key *vector.Vector, offset int, accepted *vector.Vector) error {
+// Both REPLACE decisions use the same ordered group IDs. A callback
+// sees one hash block and the number of groups assigned before it.
+func (l *updateKeyLedger) visitGroups(ctx context.Context, key *vector.Vector, rows int,
+	visit func(start int, prior uint64, groups []uint64, nonnull []int64) error) error {
 	if err := l.checkKey(key, 0); err != nil {
 		return err
 	}
-	rows := accepted.Length() - offset
-	winners := vector.MustFixedColNoTypeCheck[bool](accepted)
 	for start := 0; start < rows; start += hashmap.UnitLimit {
 		if err := context.Cause(ctx); err != nil {
 			return err
@@ -237,11 +235,24 @@ func (l *updateKeyLedger) replace(ctx context.Context, mp *mpool.MPool, key *vec
 		if err != nil {
 			return err
 		}
+		if err := visit(start, prior, groups[:n], nonnull[:n]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Claims within each constraint are independent. Visit groups in input
+// order and only clear decisions, so a loss on one key is permanent even
+// when a later row displaces the winner on a different key.
+func (l *updateKeyLedger) replace(ctx context.Context, mp *mpool.MPool, key *vector.Vector, offset int, accepted *vector.Vector) error {
+	winners := vector.MustFixedColNoTypeCheck[bool](accepted)
+	return l.visitGroups(ctx, key, accepted.Length()-offset, func(start int, prior uint64, groups []uint64, nonnull []int64) error {
 		// Group IDs follow first occurrence. Until the first NULL or
 		// duplicate, group g always belongs to row g-1.
 		count := int(l.keys.GroupCount())
-		if count == offset+start+n {
-			continue
+		if count == offset+start+len(groups) {
+			return nil
 		}
 		if added := count - l.live.Length(); added > 0 {
 			if err := vector.AppendMultiFixed(l.live, int64(-1), false, added, mp); err != nil {
@@ -261,8 +272,8 @@ func (l *updateKeyLedger) replace(ctx context.Context, mp *mpool.MPool, key *vec
 			}
 			owners[group-1] = int64(offset + start + row)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // The input has one row per physical participant. Distinct legacy rows can

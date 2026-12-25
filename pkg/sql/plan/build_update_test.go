@@ -229,3 +229,25 @@ func TestReduceSinkScanMergesChainAndRenumbersRemainingStep(t *testing.T) {
 		require.Equal(t, []int32{0}, q.Nodes[nodeID].SourceStep)
 	}
 }
+
+func TestReduceSinkScanPreservesRecursiveEdges(t *testing.T) {
+	// Removing the exchange at step zero moves the anchor, recursive input
+	// and feedback edge, including the CTE's second source.
+	q := &Query{
+		Nodes: []*Node{
+			{NodeType: plan.Node_VALUE_SCAN},
+			{NodeType: plan.Node_SINK, Children: []int32{0}},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}},
+			{NodeType: plan.Node_SINK, Children: []int32{2}},
+			{NodeType: plan.Node_RECURSIVE_SCAN, SourceStep: []int32{3}},
+			{NodeType: plan.Node_SINK, Children: []int32{4}},
+			{NodeType: plan.Node_RECURSIVE_CTE, SourceStep: []int32{1, 2}},
+			{NodeType: plan.Node_SINK, Children: []int32{6}, RecursiveSink: true},
+		},
+		Steps: []int32{1, 3, 5, 7},
+	}
+	reduceSinkSinkScanNodes(q)
+	require.Equal(t, []int32{3, 5, 7}, q.Steps)
+	require.Equal(t, []int32{0, 1}, q.Nodes[6].SourceStep)
+	require.Equal(t, []int32{2}, q.Nodes[4].SourceStep)
+}

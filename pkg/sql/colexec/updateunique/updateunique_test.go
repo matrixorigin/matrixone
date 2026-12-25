@@ -337,6 +337,8 @@ func TestReplaceClaimsAcrossBatches(t *testing.T) {
 	third := admissionBatch(t, proc.Mp(),
 		admissionRow{id: 5, newU: 1, newV: 40},
 		admissionRow{id: 6, newU: 4, newV: 50})
+	// A borrowed vector may extend past the logical end of the batch.
+	require.NoError(t, vector.AppendFixed(third.Vecs[4], int32(4), false, proc.Mp()))
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second, third})
 	t.Cleanup(func() { child.Free(proc, false, nil) })
 	op.AppendChild(child)
@@ -355,4 +357,48 @@ func TestReplaceClaimsAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, vm.ExecStop, result.Status)
 	require.Zero(t, account.Snapshot().Used)
+}
+
+// A later input may be a different new row with the same snapshot match.
+// The incoming values must survive even when the entire old image is cleared.
+func TestReplaceMatchesAcrossBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op, _, account := admissionOperator(t, proc)
+	op.RowID, op.Active, op.MatchStart = -1, -1, 1
+	op.Keys = []Key{{Proposed: 1}}
+	input := func(ids ...uint32) *batch.Batch {
+		b := batch.NewWithSize(3)
+		b.Vecs[0] = vector.NewVec(types.T_uint32.ToType())
+		b.Vecs[1] = vector.NewVec(types.T_Rowid.ToType())
+		b.Vecs[2] = vector.NewVec(types.T_varchar.ToType())
+		for i, id := range ids {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], uint32(i), false, proc.Mp()))
+			require.NoError(t, vector.AppendFixed(b.Vecs[1], updateLedgerRow(id), id == 0, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(b.Vecs[2], []byte("old key"), id == 0, proc.Mp()))
+		}
+		b.SetRowCount(len(ids))
+		return b
+	}
+	miss, first, second := input(0, 0), input(7), input(7, 9, 0, 9)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{miss, first, second})
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	out, err := op.Call(proc)
+	require.NoError(t, err)
+	require.Same(t, miss, out.Batch)
+	require.Zero(t, account.Snapshot().Used, "unmatched rows need no hash table")
+	out, err = op.Call(proc)
+	require.NoError(t, err)
+	require.False(t, out.Batch.Vecs[1].IsNull(0))
+	out, err = op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, 4, out.Batch.RowCount())
+	require.Equal(t, []uint32{0, 1, 2, 3}, vector.MustFixedColNoTypeCheck[uint32](out.Batch.Vecs[0]))
+	for row, missing := range []bool{true, false, true, true} {
+		for _, col := range out.Batch.Vecs[1:] {
+			require.Equal(t, missing, col.IsNull(uint64(row)))
+		}
+	}
+	require.False(t, second.Vecs[1].IsNull(0), "must not mutate the borrowed input")
 }

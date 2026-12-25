@@ -83,7 +83,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	hasUniqueIdx := uniqueCount > 0
 	needsOldIndexMaintenance := !isFakePK || hasUniqueIdx
 	multipleKeys := uniqueCount > 1 || !isFakePK && hasUniqueIdx
-	markWinners := multipleKeys && !builder.odkuSourceAtMostOne(lastNodeID)
+	multiRow := !builder.odkuSourceAtMostOne(lastNodeID)
+	markWinners := multipleKeys && multiRow
 
 	// Validate the final replacement-row image before looking up or deleting any
 	// conflicting old rows. appendNodesForReplaceStmt has already applied defaults,
@@ -121,7 +122,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			}
 		}
 		selectTag = builder.genNewBindTag()
-		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, cols, keys, true)
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, cols, keys, &plan.UpdateUniqueCtx{KeepLast: true})
 		selectNode = builder.qry.Nodes[lastNodeID]
 	}
 
@@ -257,7 +258,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 		oldScanNodeID := builder.appendNode(&plan.Node{
 			NodeType:     plan.Node_TABLE_SCAN,
-			TableDef:     tableDef,
+			TableDef:     CloneTableDefForPlan(tableDef, true),
 			ObjRef:       objRef,
 			BindingTags:  []int32{oldScanTag},
 			ScanSnapshot: bindCtx.snapshot,
@@ -513,13 +514,22 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			OnList:   joinOnList,
 		}, bindCtx)
 
-		if markWinners {
-			winner := GetColExpr(constTrue.Typ, selectTag, int32(len(selectNode.ProjectList)-1))
+		if multiRow {
 			oldRowID := fullProjList[oldColName2Idx[tableDef.Name+"."+catalog.Row_ID][1]]
-			lastNodeID, err = builder.selectReplaceWriters(bindCtx, lastNodeID, tableDef, colName2Idx, fullProjList, winner, oldRowID)
-			if err != nil {
-				return 0, err
+			if markWinners {
+				winner := GetColExpr(constTrue.Typ, selectTag, int32(len(selectNode.ProjectList)-1))
+				lastNodeID, err = builder.selectReplaceWriters(bindCtx, lastNodeID, tableDef, colName2Idx, fullProjList, winner, oldRowID)
+				if err != nil {
+					return 0, err
+				}
 			}
+			// Insert ownership is independent of delete ownership. Collapse
+			// repeated physical matches before index lookup, locking and FK
+			// fan-out, without losing distinct winners of the input keys.
+			matchTag := builder.genNewBindTag()
+			lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, matchTag, fullProjList,
+				[]*Expr{oldRowID}, &plan.UpdateUniqueCtx{MatchStart: int32(inputWidth)})
+			fullProjList = getProjectionByLastNodeWithTag(builder, lastNodeID, matchTag)
 		}
 
 		lastNodeID = builder.appendNode(&plan.Node{

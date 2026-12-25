@@ -169,7 +169,7 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 
 	// Append synchronous IVF/fulltext index maintenance (modern path, no legacy
 	// fallback) from the materialized new-row image; no-op without such indexes.
-	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
+	if err = builder.finishIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
 
@@ -249,7 +249,7 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 	// Append synchronous IVF/fulltext index maintenance (delete the conflicting
 	// rows' old entries + insert the new ones) from the materialized image; no-op
 	// without such indexes. Fixes issue #25000.
-	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
+	if err = builder.finishIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
 
@@ -347,7 +347,7 @@ func bindAndOptimizeLoadQuery(ctx CompilerContext, stmt *tree.Load, isPrepareStm
 
 	// Append synchronous IVF/fulltext index maintenance (modern path, no legacy
 	// fallback) from the materialized new-row image; no-op without such indexes.
-	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
+	if err = builder.finishIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
 
@@ -404,7 +404,7 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	if err != nil {
 		return nil, err
 	}
-	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
+	if err = builder.finishIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
 	return &Plan{
@@ -481,7 +481,7 @@ func bindAndOptimizeUpdateQuery(ctx CompilerContext, stmt *tree.Update, isPrepar
 	if err != nil {
 		return nil, err
 	}
-	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
+	if err = builder.finishIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
 

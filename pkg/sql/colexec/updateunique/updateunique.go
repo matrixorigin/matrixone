@@ -66,6 +66,7 @@ type Check struct {
 type UpdateUnique struct {
 	RowID, Active      int
 	KeepLast           bool
+	MatchStart         int
 	Keys               []Key
 	Values             []Value
 	Checks             []Check
@@ -143,6 +144,10 @@ func (op *UpdateUnique) Prepare(proc *process.Process) error {
 		op.OpAnalyzer = process.NewAnalyzer(op.GetIdx(), op.IsFirst, op.IsLast, "update_unique")
 	} else {
 		op.OpAnalyzer.Reset()
+	}
+	if op.MatchStart != 0 && (op.MatchStart < 0 || op.RowID >= 0 || op.KeepLast ||
+		len(op.Keys) != 1 || op.Keys[0].Proposed < op.MatchStart || len(op.Values) != 0 || len(op.Checks) != 0) {
+		return moerr.NewInternalErrorNoCtx("invalid match projection")
 	}
 	if op.KeepLast && (op.RowID >= 0 || len(op.Keys) == 0 || len(op.Values) != 0 || len(op.Checks) != 0) {
 		return moerr.NewInternalErrorNoCtx("invalid REPLACE admission context")
@@ -254,6 +259,13 @@ func (op *UpdateUnique) callStreaming(proc *process.Process) (vm.CallResult, err
 	if input.Batch.IsEmpty() {
 		return input, nil
 	}
+	if op.MatchStart != 0 {
+		input.Batch, err = op.uniqueMatches(proc, input.Batch)
+		if err != nil {
+			return vm.CancelResult, err
+		}
+		return input, nil
+	}
 	if op.RowID < 0 {
 		if input.Batch, err = op.admitInserts(proc, input.Batch); err != nil {
 			return vm.CancelResult, err
@@ -301,6 +313,62 @@ func (op *UpdateUnique) callStreaming(proc *process.Process) (vm.CallResult, err
 	}
 	op.ctr.output = bat
 	return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
+}
+
+// Multiple inputs can match the same physical row, even on different
+// constraints. Keep the first match and treat later ones as unmatched
+// outer-join rows. A missing match never reserves a key. Only a batch
+// containing an actual duplicate needs a writable copy.
+func (op *UpdateUnique) uniqueMatches(proc *process.Process, bat *batch.Batch) (*batch.Batch, error) {
+	pos := op.Keys[0].Proposed
+	if pos >= len(bat.Vecs) || bat.Vecs[pos] == nil || bat.Vecs[pos].GetType().Oid != types.T_Rowid || bat.Vecs[pos].Length() != bat.RowCount() {
+		return nil, moerr.NewInternalErrorNoCtx("invalid match row ID")
+	}
+	key := bat.Vecs[pos]
+	if key.AllNull() {
+		return bat, nil
+	}
+	ledger := op.ctr.ledgers[0]
+	out := bat
+	err := ledger.visitGroups(proc.Ctx, key, bat.RowCount(), func(start int, seen uint64, groups []uint64, nonnull []int64) error {
+		if ledger.keys.GroupCount()-seen == uint64(len(groups)) {
+			return nil
+		}
+		for i, group := range groups {
+			if nonnull[i] == 0 || group == 0 {
+				continue
+			}
+			if group > seen {
+				seen = group
+				continue
+			}
+			if out == bat {
+				var err error
+				out, err = op.newOutput(bat)
+				if err != nil {
+					return err
+				}
+				if err = bat.CloneTo(out, proc.Mp()); err != nil {
+					op.ctr.output = nil // CloneTo cleaned the partial batch.
+					return err
+				}
+				for _, col := range out.Vecs[op.MatchStart:] {
+					col.SetSorted(false)
+					if err = col.PreExtendNulls(bat.RowCount(), proc.Mp()); err != nil {
+						return err
+					}
+				}
+			}
+			for _, col := range out.Vecs[op.MatchStart:] {
+				col.SetNull(uint64(start + i))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (op *UpdateUnique) appendSelection(proc *process.Process, bat *batch.Batch, accepted *vector.Vector) error {
@@ -604,6 +672,17 @@ func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*
 	}
 	// A projection can reuse the same vector in multiple slots. Never shrink
 	// the borrowed child batch in place.
+	out, err := op.newOutput(bat)
+	if err != nil {
+		return nil, err
+	}
+	if err := out.Union(bat, sels, proc.Mp()); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (op *UpdateUnique) newOutput(bat *batch.Batch) (*batch.Batch, error) {
 	out := batch.NewWithSize(len(bat.Vecs))
 	op.ctr.output = out
 	out.Attrs = bat.Attrs
@@ -613,9 +692,6 @@ func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*
 			return nil, err
 		}
 		out.Vecs[i] = col
-	}
-	if err := out.Union(bat, sels, proc.Mp()); err != nil {
-		return nil, err
 	}
 	return out, nil
 }

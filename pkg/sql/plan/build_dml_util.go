@@ -328,7 +328,9 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			},
 		})
 	}
-	updatePlanCtx.tableDef.Cols = newCols
+	// The child scan and delete/index plans still own the full old row.
+	insertTable := CloneTableDefForPlan(updatePlanCtx.tableDef, false)
+	insertTable.Cols = newCols
 	projectList = append(projectList, &plan.Expr{
 		Typ: lastNode.ProjectList[oldRowIdPos].Typ,
 		Expr: &plan.Expr_Col{
@@ -347,7 +349,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 	lastNodeId = builder.appendNode(projectNode, bindCtx)
 	//append preinsert node
-	lastNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, updatePlanCtx.tableDef, lastNodeId, true)
+	lastNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, insertTable, lastNodeId, true)
 	if updatePlanCtx.preserveUpdateSourceProjection {
 		if builder.preservePreInsertProjection == nil {
 			builder.preservePreInsertProjection = make(map[int32]struct{})
@@ -367,12 +369,12 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	var partitionExpr *Expr
 	ifExistAutoPkCol := false
 	ifNeedCheckPkDup := true
-	if pk := updatePlanCtx.tableDef.Pkey; updatePlanCtx.uniqueKeysAdmitted && pk != nil {
-		ifNeedCheckPkDup = !hasFloatPart(updatePlanCtx.tableDef, pk.Names)
+	if pk := insertTable.Pkey; updatePlanCtx.uniqueKeysAdmitted && pk != nil {
+		ifNeedCheckPkDup = !hasFloatPart(insertTable, pk.Names)
 	}
 	var indexSourceColTypes []*plan.Type
 	var fuzzymessage *OriginTableMessageForFuzzy
-	return buildInsertPlansWithRelatedHiddenTable(nil, ctx, builder, insertBindCtx, updatePlanCtx.objRef, updatePlanCtx.tableDef,
+	return buildInsertPlansWithRelatedHiddenTable(nil, ctx, builder, insertBindCtx, updatePlanCtx.objRef, insertTable,
 		updatePlanCtx.updateColLength, sourceStep, addAffectedRows, updatePlanCtx.isFkRecursionCall || updatePlanCtx.skipForeignKeyChecks, updatePlanCtx.updatePkCol,
 		updatePlanCtx.pkFilterExprs, partitionExpr, ifExistAutoPkCol, ifNeedCheckPkDup, indexSourceColTypes, fuzzymessage, nil, nil,
 		updatePlanCtx.updateColPosMap, nil)
@@ -706,11 +708,14 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// same parent), we merge the delete sources with a UNION chain.  `deleteNode[tblId]`
 	// always stores the SINK node id of the current merged plan so every subsequent entry
 	// can follow the same code path regardless of how many times we merge.
-	if !delCtx.skipTargetDelete {
+	// A SET NULL rewrite has extra columns for the new values. Its rows
+	// exclude all CASCADE victims, so only merge the delete-only streams.
+	replaceAction := delCtx.isFkRecursionCall && !builder.legacyDMLSource
+	if !delCtx.skipTargetDelete && !(replaceAction && delCtx.updateColLength > 0) {
 		if sinkNodeId, ok := builder.deleteNode[delCtx.tableDef.TblId]; ok {
 			step := getStepByNodeId(builder, sinkNodeId)
 			if step == -1 || delCtx.sourceStep == -1 {
-				panic("steps should not be -1")
+				return moerr.NewInternalErrorf(builder.GetContext(), "missing delete source for %s", delCtx.tableDef.Name)
 			}
 			newSourceDependencies := collectStepDependencyNodes(builder, delCtx.sourceStep)
 
@@ -748,6 +753,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 			}
 			// Store the new SINK (not the UNION) so the next merge can find the step directly.
+			if _, keep := builder.preserveSinkProjection[sinkNodeId]; keep {
+				builder.preserveSinkProjection[newSinkNodeId] = struct{}{}
+			}
 			builder.deleteNode[delCtx.tableDef.TblId] = newSinkNodeId
 			return nil
 		} else {
@@ -790,9 +798,17 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 
 	lastNodeId := appendDeleteSourceScan()
 	if !delCtx.skipTargetDelete {
-		// create delete index plans
-		err = buildDeleteIndexPlans(ctx, builder, bindCtx, delCtx, canTruncate)
-		if err != nil {
+		// REPLACE builds its FK action graph before column remapping. Index
+		// maintenance uses local column positions, like legacy DELETE. Keep
+		// the action row intact and bind its indexes after createQuery.
+		if replaceAction && len(delCtx.tableDef.Indexes) > 0 {
+			source := builder.qry.Steps[delCtx.sourceStep]
+			if builder.preserveSinkProjection == nil {
+				builder.preserveSinkProjection = make(map[int32]struct{})
+			}
+			builder.preserveSinkProjection[source] = struct{}{}
+			builder.fkIndexActions = append(builder.fkIndexActions, *delCtx)
+		} else if err = buildDeleteIndexPlans(ctx, builder, bindCtx, delCtx, canTruncate); err != nil {
 			return err
 		}
 
@@ -853,16 +869,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			childTypMap := make(map[string]*plan.Type)
 			childId2name := make(map[uint64]string)
 			childProjectList := make([]*Expr, len(childTableDef.Cols))
-			childForJoinProject := make([]*Expr, len(childTableDef.Cols))
 			parentRelPos := int32(0)
-			childRelPos := int32(1)
-			var childScanTag int32
-			var childBindingTags []int32
-			if delCtx.skipTargetDelete {
-				childScanTag = builder.genNewBindTag()
-				childBindingTags = []int32{childScanTag}
-				childRelPos = childScanTag
-			}
 			if delCtx.sourceTag != 0 {
 				parentRelPos = delCtx.sourceTag
 			}
@@ -880,16 +887,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						},
 					},
 				}
-				childForJoinProject[idx] = &Expr{
-					Typ: col.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: childRelPos,
-							ColPos: int32(idx),
-							Name:   col.Name,
-						},
-					},
-				}
 				if col.Name == catalog.Row_ID {
 					childRowIdPos = idx
 				}
@@ -902,95 +899,59 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				childScanProject = nil
 			}
 
-			// A child row matched by both CASCADE and SET NULL has a single owner:
-			// CASCADE deletes it, while SET NULL must not create a replacement row.
-			appendExcludeCascadeOwnedRows := func(inputNodeID, candidateTag int32) (int32, error) {
+			// A child scheduled for deletion cannot also be rewritten by SET NULL.
+			// Check all old rows, including self-references to a different victim.
+			excludeDeletedChildren := func(inputNodeID, candidateTag int32) (int32, error) {
 				if !delCtx.skipTargetDelete || isUpdate {
 					return inputNodeID, nil
 				}
-				var cascadeMatch *Expr
-				parentTag := builder.genNewBindTag()
-				for _, candidateFK := range childTableDef.Fkeys {
-					selfRefer := candidateFK.ForeignTbl == 0 && childTableDef.TblId == delCtx.tableDef.TblId
-					if candidateFK.OnDelete != plan.ForeignKeyDef_CASCADE ||
-						(candidateFK.ForeignTbl != delCtx.tableDef.TblId && !selfRefer) {
-						continue
-					}
-					var fkMatch *Expr
-					for i, childColID := range candidateFK.Cols {
-						childName := childId2name[childColID]
-						parentName := idNameMap[candidateFK.ForeignCols[i]]
-						childExpr := &Expr{Typ: *childTypMap[childName], Expr: &plan.Expr_Col{Col: &plan.ColRef{
-							RelPos: candidateTag, ColPos: childPosMap[childName], Name: childName,
-						}}}
-						parentExpr := &Expr{Typ: *nameTypMap[parentName], Expr: &plan.Expr_Col{Col: &plan.ColRef{
-							RelPos: parentTag, ColPos: nameIdxMap[parentName], Name: parentName,
-						}}}
-						partMatch, bindErr := BindFuncExprImplByPlanExpr(
-							builder.GetContext(), "=", []*Expr{childExpr, parentExpr})
-						if bindErr != nil {
-							return 0, bindErr
-						}
-						if fkMatch == nil {
-							fkMatch = partMatch
-						} else {
-							fkMatch, bindErr = BindFuncExprImplByPlanExpr(
-								builder.GetContext(), "and", []*Expr{fkMatch, partMatch})
-							if bindErr != nil {
-								return 0, bindErr
-							}
-						}
-					}
-					if cascadeMatch == nil {
-						cascadeMatch = fkMatch
-					} else {
-						var bindErr error
-						cascadeMatch, bindErr = BindFuncExprImplByPlanExpr(
-							builder.GetContext(), "or", []*Expr{cascadeMatch, fkMatch})
-						if bindErr != nil {
-							return 0, bindErr
-						}
+				if childTableDef.TblId == delCtx.tableDef.TblId {
+					var err error
+					inputNodeID, err = appendExcludeReplaceOldRows(
+						builder, bindCtx, inputNodeID, candidateTag, int32(childRowIdPos),
+						delCtx.sourceStep, int32(delCtx.rowIdPos))
+					if err != nil {
+						return 0, err
 					}
 				}
-				if cascadeMatch == nil {
-					return inputNodeID, nil
+				if sink, ok := builder.deleteNode[childTableDef.TblId]; ok {
+					step := getStepByNodeId(builder, sink)
+					return appendExcludeReplaceOldRows(
+						builder, bindCtx, inputNodeID, candidateTag, int32(childRowIdPos),
+						int32(step), int32(childRowIdPos))
 				}
-				parentNodeID := appendDeleteSourceScan()
-				parentNodeID = builder.appendNode(&plan.Node{
-					NodeType: plan.Node_PROJECT, Children: []int32{parentNodeID},
-					ProjectList: DeepCopyExprList(builder.qry.Nodes[parentNodeID].ProjectList),
-					BindingTags: []int32{parentTag},
-				}, bindCtx)
-				inputProjection := builder.qry.Nodes[inputNodeID].ProjectList
-				candidateProjection := make([]*Expr, len(inputProjection))
-				for i, expr := range inputProjection {
-					candidateProjection[i] = &Expr{Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: candidateTag, ColPos: int32(i),
-					}}}
-				}
-				return builder.appendNode(&plan.Node{
-					NodeType: plan.Node_JOIN, Children: []int32{inputNodeID, parentNodeID},
-					JoinType: plan.Node_ANTI, OnList: []*Expr{cascadeMatch},
-					ProjectList: candidateProjection, BindingTags: []int32{candidateTag},
-				}, bindCtx), nil
+				return inputNodeID, nil
 			}
 
-			combinedSetNull := make(map[*plan.ForeignKeyDef]struct{})
+			// Resolve deletes first. The resulting physical row IDs also cover
+			// overlapping FKs and recursive descendants, in any declaration order.
+			actions := childTableDef.Fkeys
+			var setNullFks []*plan.ForeignKeyDef
 			if !isUpdate {
-				setNullFks := make([]*plan.ForeignKeyDef, 0, len(childTableDef.Fkeys))
-				for _, fk := range childTableDef.Fkeys {
-					fkSelfReferCond := fk.ForeignTbl == 0 && childTableDef.TblId == delCtx.tableDef.TblId
-					if (fk.ForeignTbl == delCtx.tableDef.TblId || fkSelfReferCond) &&
-						fk.OnDelete == plan.ForeignKeyDef_SET_NULL {
+				for _, fk := range actions {
+					self := fk.ForeignTbl == 0 && childTableDef.TblId == delCtx.tableDef.TblId
+					if (fk.ForeignTbl == delCtx.tableDef.TblId || self) && fk.OnDelete == plan.ForeignKeyDef_SET_NULL {
 						setNullFks = append(setNullFks, fk)
 					}
 				}
-				if len(setNullFks) > 1 {
-					builder.qry.HasForeignKeyAction = true
-					for _, fk := range setNullFks {
-						combinedSetNull[fk] = struct{}{}
+				if len(setNullFks) > 1 || (delCtx.skipTargetDelete && len(setNullFks) == 1 && len(actions) > 1) {
+					actions = make([]*plan.ForeignKeyDef, 0, len(childTableDef.Fkeys))
+					if !delCtx.skipTargetDelete {
+						actions = append(actions, setNullFks[0])
 					}
-
+					for _, fk := range childTableDef.Fkeys {
+						if fk.OnDelete != plan.ForeignKeyDef_SET_NULL {
+							actions = append(actions, fk)
+						}
+					}
+					if delCtx.skipTargetDelete {
+						actions = append(actions, setNullFks[0])
+					}
+				}
+			}
+			for _, fk := range actions {
+				if len(setNullFks) > 1 && fk == setNullFks[0] {
+					builder.qry.HasForeignKeyAction = true
 					childTag := builder.genNewBindTag()
 					parentTag := builder.genNewBindTag()
 					childNodeID := builder.appendNode(&plan.Node{
@@ -1058,40 +1019,16 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						})
 					}
 					joinProjection = append(joinProjection, DeepCopyExprList(fkMatches)...)
-					joinMatch := anyMatch
-					if childTableDef.TblId == delCtx.tableDef.TblId && delCtx.skipTargetDelete {
-						parentRowIDPos, ok := nameIdxMap[catalog.Row_ID]
-						if childRowIdPos < 0 || !ok {
-							return moerr.NewInternalErrorf(
-								builder.GetContext(), "self-referencing SET NULL rowid is unavailable")
-						}
-						childRowID := &Expr{Typ: childTableDef.Cols[childRowIdPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-							RelPos: childTag, ColPos: int32(childRowIdPos), Name: catalog.Row_ID,
-						}}}
-						parentRowID := &Expr{Typ: delCtx.tableDef.Cols[parentRowIDPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-							RelPos: parentTag, ColPos: parentRowIDPos, Name: catalog.Row_ID,
-						}}}
-						notOwnedByReplace, bindErr := BindFuncExprImplByPlanExpr(
-							builder.GetContext(), "!=", []*Expr{childRowID, parentRowID})
-						if bindErr != nil {
-							return bindErr
-						}
-						joinMatch, err = BindFuncExprImplByPlanExpr(
-							builder.GetContext(), "and", []*Expr{joinMatch, notOwnedByReplace})
-						if err != nil {
-							return err
-						}
-					}
 					combinedTag := builder.genNewBindTag()
 					combinedNodeID := builder.appendNode(&plan.Node{
 						NodeType: plan.Node_JOIN, Children: []int32{childNodeID, parentNodeID},
-						JoinType: plan.Node_INNER, OnList: []*Expr{joinMatch},
+						JoinType: plan.Node_INNER, OnList: []*Expr{anyMatch},
 					}, bindCtx)
 					combinedNodeID = builder.appendNode(&plan.Node{
 						NodeType: plan.Node_PROJECT, Children: []int32{combinedNodeID},
 						ProjectList: joinProjection, BindingTags: []int32{combinedTag},
 					}, bindCtx)
-					combinedNodeID, err = appendExcludeCascadeOwnedRows(combinedNodeID, combinedTag)
+					combinedNodeID, err = excludeDeletedChildren(combinedNodeID, combinedTag)
 					if err != nil {
 						return err
 					}
@@ -1231,11 +1168,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					if err != nil {
 						return err
 					}
-				}
-			}
-
-			for _, fk := range childTableDef.Fkeys {
-				if _, ok := combinedSetNull[fk]; ok {
 					continue
 				}
 				//child table fk self refer
@@ -1278,6 +1210,22 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						}
 					}
 
+					// Each action scans a different instance of the child. Sharing
+					// a tag can turn a comparison between two row IDs into x = x.
+					childRelPos := int32(1)
+					var childScanTag int32
+					var childBindingTags []int32
+					if delCtx.skipTargetDelete {
+						childScanTag = builder.genNewBindTag()
+						childBindingTags = []int32{childScanTag}
+						childRelPos = childScanTag
+					}
+					childForJoinProject := make([]*Expr, len(childTableDef.Cols))
+					for i, col := range childTableDef.Cols {
+						childForJoinProject[i] = GetColExpr(col.Typ, childRelPos, int32(i))
+						childForJoinProject[i].GetCol().Name = col.Name
+					}
+
 					// build join conds
 					joinConds := make([]*Expr, len(fk.Cols))
 					rightConds := make([]*Expr, len(fk.Cols))
@@ -1288,8 +1236,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					if delCtx.skipTargetDelete {
 						parentActionTag = builder.genNewBindTag()
 						projectionLen := len(fk.Cols)
-						if fkSelfReferCond && !isUpdate &&
-							(fk.OnDelete == plan.ForeignKeyDef_CASCADE || fk.OnDelete == plan.ForeignKeyDef_SET_NULL) {
+						if fkSelfReferCond && !isUpdate && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
 							projectionLen++
 						}
 						parentActionProjection = make([]*Expr, projectionLen)
@@ -1540,22 +1487,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						setNullChildScanProject := childScanProject
 						if fkSelfReferCond && delCtx.skipTargetDelete {
 							setNullChildScanProject = childProjectList
-							if childRowIdPos < 0 {
-								return moerr.NewInternalErrorf(
-									builder.GetContext(), "self-referencing SET NULL rowid is unavailable")
-							}
-							childRowID := &Expr{Typ: childTableDef.Cols[childRowIdPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-								RelPos: childRelPos, ColPos: int32(childRowIdPos), Name: catalog.Row_ID,
-							}}}
-							parentRowID := &Expr{Typ: parentActionProjection[len(fk.Cols)].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-								RelPos: parentActionTag, ColPos: int32(len(fk.Cols)), Name: catalog.Row_ID,
-							}}}
-							notOwnedByReplace, bindErr := BindFuncExprImplByPlanExpr(
-								builder.GetContext(), "!=", []*Expr{childRowID, parentRowID})
-							if bindErr != nil {
-								return bindErr
-							}
-							joinConds = append(joinConds, notOwnedByReplace)
 						}
 						// plan : sink_scan -> join[f1 inner join c1 on f1.id = c1.fid, get c1.* & null] -> project -> sink   then + updatePlans
 						rightId := builder.appendNode(&plan.Node{
@@ -1585,7 +1516,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								return []int32{childScanTag}
 							}(),
 						}, bindCtx)
-						lastNodeId, err = appendExcludeCascadeOwnedRows(lastNodeId, childScanTag)
+						lastNodeId, err = excludeDeletedChildren(lastNodeId, childScanTag)
 						if err != nil {
 							return err
 						}
@@ -1719,14 +1650,14 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 									lastNodeId, err = appendExcludeReplaceOldRows(
 										builder, bindCtx, lastNodeId,
 										childScanTag, int32(childRowIdPos),
-										parentActionStep, parentActionTag, int32(len(fk.Cols)))
+										parentActionStep, int32(len(fk.Cols)))
 									if err != nil {
 										return err
 									}
 									lastNodeId, err = appendSelfReferCascadeSource(
 										builder, bindCtx, lastNodeId,
 										childObjRef, childTableDef, fk, childPosMap,
-										parentActionStep, parentActionTag, int32(len(fk.Cols)))
+										parentActionStep, int32(len(fk.Cols)))
 									if err != nil {
 										return err
 									}
@@ -1776,8 +1707,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	return nil
 }
 
-// appendExcludeReplaceOldRows keeps cascade DELETE ownership disjoint from the
-// old rows deleted by the main REPLACE MULTI_UPDATE.
+// appendExcludeReplaceOldRows keeps child actions disjoint from the
+// old rows deleted by REPLACE or earlier CASCADE actions.
 func appendExcludeReplaceOldRows(
 	builder *QueryBuilder,
 	bindCtx *BindContext,
@@ -1785,51 +1716,31 @@ func appendExcludeReplaceOldRows(
 	candidateTag int32,
 	candidateRowIDPos int32,
 	oldRowsSourceStep int32,
-	oldRowsSourceTag int32,
 	oldRowIDPos int32,
 ) (int32, error) {
 	inputProject := builder.qry.Nodes[inputNodeID].ProjectList
 	if candidateRowIDPos < 0 || int(candidateRowIDPos) >= len(inputProject) ||
 		oldRowsSourceStep < 0 || int(oldRowsSourceStep) >= len(builder.qry.Steps) {
 		return 0, moerr.NewInternalErrorf(
-			builder.GetContext(), "self-referencing cascade old-row source is incomplete")
+			builder.GetContext(), "REPLACE old-row source is incomplete")
 	}
-	inputNodeID = builder.appendNode(&Node{
-		NodeType:    plan.Node_PROJECT,
-		Children:    []int32{inputNodeID},
-		ProjectList: DeepCopyExprList(inputProject),
-		BindingTags: []int32{candidateTag},
-	}, bindCtx)
-	oldRowsScanID := appendSinkScanNodeWithTag(
-		builder, bindCtx, oldRowsSourceStep, oldRowsSourceTag)
+	if builder.qry.Nodes[inputNodeID].NodeType == plan.Node_JOIN {
+		inputNodeID = builder.appendNode(&Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{inputNodeID},
+			ProjectList: DeepCopyExprList(inputProject),
+			BindingTags: []int32{candidateTag},
+		}, bindCtx)
+	}
 	oldRowsTag := builder.genNewBindTag()
-	oldRowsScanID = builder.appendNode(&Node{
-		NodeType:    plan.Node_PROJECT,
-		Children:    []int32{oldRowsScanID},
-		ProjectList: DeepCopyExprList(builder.qry.Nodes[oldRowsScanID].ProjectList),
-		BindingTags: []int32{oldRowsTag},
-	}, bindCtx)
+	oldRowsScanID := builder.appendTaggedSinkScan(bindCtx, oldRowsSourceStep, oldRowsTag)
 	if oldRowIDPos < 0 || int(oldRowIDPos) >= len(builder.qry.Nodes[oldRowsScanID].ProjectList) {
 		return 0, moerr.NewInternalErrorf(
-			builder.GetContext(), "self-referencing cascade old rowid is unavailable")
+			builder.GetContext(), "REPLACE old rowid is unavailable")
 	}
 
-	candidateRowID := &Expr{
-		Typ: builder.qry.Nodes[inputNodeID].ProjectList[candidateRowIDPos].Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: candidateTag,
-			ColPos: candidateRowIDPos,
-			Name:   catalog.Row_ID,
-		}},
-	}
-	oldRowID := &Expr{
-		Typ: builder.qry.Nodes[oldRowsScanID].ProjectList[oldRowIDPos].Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: oldRowsTag,
-			ColPos: oldRowIDPos,
-			Name:   catalog.Row_ID,
-		}},
-	}
+	candidateRowID := GetColExpr(inputProject[candidateRowIDPos].Typ, candidateTag, candidateRowIDPos)
+	oldRowID := GetColExpr(builder.qry.Nodes[oldRowsScanID].ProjectList[oldRowIDPos].Typ, oldRowsTag, oldRowIDPos)
 	rowIDEqual, err := BindFuncExprImplByPlanExpr(
 		builder.GetContext(), "=", []*Expr{candidateRowID, oldRowID})
 	if err != nil {
@@ -1901,7 +1812,6 @@ func appendSelfReferCascadeSource(
 	fk *ForeignKeyDef,
 	childPosMap map[string]int32,
 	oldRowsSourceStep int32,
-	oldRowsSourceTag int32,
 	oldRowIDPos int32,
 ) (int32, error) {
 	cteTag := builder.genNewBindTag()
@@ -2002,7 +1912,7 @@ func appendSelfReferCascadeSource(
 	recursiveJoinID, err = appendExcludeReplaceOldRows(
 		builder, bindCtx, recursiveJoinID,
 		descendantTag, rowIDPos,
-		oldRowsSourceStep, oldRowsSourceTag, oldRowIDPos)
+		oldRowsSourceStep, oldRowIDPos)
 	if err != nil {
 		return 0, err
 	}
@@ -4626,89 +4536,61 @@ func appendLockNode(
 	return lastNodeId, true
 }
 
-type sinkMeta struct {
-	step  int
-	scans []*sinkScanMeta
-}
-
-type sinkScanMeta struct {
-	step           int
-	nodeId         int32
-	sinkNodeId     int32
-	preNodeId      int32
-	preNodeIsUnion bool //if preNode is Union, one sinkScan to one sink is fine
-	recursive      bool
-}
-
 func reduceSinkSinkScanNodes(qry *Query) {
-	if len(qry.Steps) == 1 {
+	if len(qry.Steps) <= 1 {
 		return
 	}
-	stepMaps := make(map[int]int32)
-	sinks := make(map[int32]*sinkMeta)
-	for i, nodeId := range qry.Steps {
-		stepMaps[i] = nodeId
-		collectSinkAndSinkScanMeta(qry, sinks, i, nodeId, -1)
+	// A recursive CTE reads both its anchor and its recursive steps. Record
+	// every edge before renumbering so forward references and cycles survive.
+	type reader struct {
+		parent, scan *Node
+		slot         int
+	}
+	readers := make([][]reader, len(qry.Steps))
+	var visit func(*Node, int32)
+	visit = func(parent *Node, id int32) {
+		node := qry.Nodes[id]
+		switch node.NodeType {
+		case plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
+			for slot, step := range node.SourceStep {
+				readers[step] = append(readers[step], reader{parent, node, slot})
+			}
+		}
+		for _, child := range node.Children {
+			visit(node, child)
+		}
+	}
+	for _, id := range qry.Steps {
+		visit(nil, id)
 	}
 
-	// Process producers before their consumers so a later sink reads the child
-	// already rewritten by an earlier merge.
-	pointToNodeMap := make(map[int32][]int32)
-	for _, sinkNodeId := range qry.Steps {
-		meta, ok := sinks[sinkNodeId]
-		if !ok {
-			continue
-		}
-		if len(meta.scans) == 1 && !meta.scans[0].preNodeIsUnion && !meta.scans[0].recursive &&
-			qry.Nodes[sinkNodeId].UpdateCountCtx == nil && len(qry.Nodes[meta.scans[0].preNodeId].Children) == 1 {
-			inputID := qry.Nodes[sinkNodeId].Children[0]
-			scan := qry.Nodes[meta.scans[0].nodeId]
-			// The SINK sends its child's batch. Its own ProjectList only describes
-			// the exchange; the SINK_SCAN applies the executable projection.
-			if scan.NodeType == plan.Node_SINK_SCAN && !isIdentitySinkScanProjection(scan.ProjectList, qry.Nodes[inputID].ProjectList) {
-				scan.NodeType = plan.Node_PROJECT
-				scan.Children = []int32{inputID}
-				scan.SourceStep = nil
-			} else {
-				qry.Nodes[meta.scans[0].preNodeId].Children[0] = inputID
-			}
-			delete(stepMaps, meta.step)
-		} else {
-			for _, scanMeta := range meta.scans {
-				if _, ok := pointToNodeMap[sinkNodeId]; !ok {
-					pointToNodeMap[sinkNodeId] = []int32{scanMeta.nodeId}
+	// Process producers first so a chain of single-reader exchanges can be
+	// folded in one pass. Recursive exchanges always retain their boundaries.
+	steps := qry.Steps[:0]
+	for old, id := range qry.Steps {
+		sink, uses := qry.Nodes[id], readers[old]
+		if len(uses) == 1 && sink.NodeType == plan.Node_SINK && sink.UpdateCountCtx == nil {
+			parent, scan := uses[0].parent, uses[0].scan
+			if scan.NodeType == plan.Node_SINK_SCAN && len(scan.SourceStep) == 1 &&
+				parent != nil && parent.NodeType != plan.Node_UNION && len(parent.Children) == 1 {
+				input := sink.Children[0]
+				// Only the reader's projection is executable.
+				if isIdentitySinkScanProjection(scan.ProjectList, qry.Nodes[input].ProjectList) {
+					parent.Children[0] = input
 				} else {
-					pointToNodeMap[sinkNodeId] = append(pointToNodeMap[sinkNodeId], scanMeta.nodeId)
+					scan.NodeType = plan.Node_PROJECT
+					scan.Children = []int32{input}
+					scan.SourceStep = nil
 				}
+				continue
 			}
 		}
-	}
-
-	newStepLength := len(stepMaps)
-	if len(qry.Steps) > newStepLength {
-		// reset steps & some sinkScan's sourceStep
-		newSteps := make([]int32, 0, newStepLength)
-		keys := make([]int, 0, newStepLength)
-		for key := range stepMaps {
-			keys = append(keys, key)
+		for _, use := range uses {
+			use.scan.SourceStep[use.slot] = int32(len(steps))
 		}
-		slices.Sort(keys)
-		for _, key := range keys {
-			nodeId := stepMaps[key]
-			newStepIdx := len(newSteps)
-			newSteps = append(newSteps, nodeId)
-			if sinkScanNodeIds, ok := pointToNodeMap[nodeId]; ok {
-				for _, sinkScanNodeId := range sinkScanNodeIds {
-					if len(qry.Nodes[sinkScanNodeId].SourceStep) > 1 {
-						qry.Nodes[sinkScanNodeId].SourceStep[0] = int32(newStepIdx)
-					} else {
-						qry.Nodes[sinkScanNodeId].SourceStep = []int32{int32(newStepIdx)}
-					}
-				}
-			}
-		}
-		qry.Steps = newSteps
+		steps = append(steps, id)
 	}
+	qry.Steps = steps
 }
 
 func isIdentitySinkScanProjection(project, input []*Expr) bool {
@@ -4728,49 +4610,6 @@ func isIdentitySinkScanProjection(project, input []*Expr) bool {
 		}
 	}
 	return true
-}
-
-func collectSinkAndSinkScanMeta(
-	qry *Query,
-	sinks map[int32]*sinkMeta,
-	oldStep int,
-	nodeId int32,
-	preNodeId int32) {
-	node := qry.Nodes[nodeId]
-
-	if node.NodeType == plan.Node_SINK {
-		if _, ok := sinks[nodeId]; !ok {
-			sinks[nodeId] = &sinkMeta{
-				step:  oldStep,
-				scans: make([]*sinkScanMeta, 0, len(qry.Steps)),
-			}
-		} else {
-			sinks[nodeId].step = oldStep
-		}
-	} else if node.NodeType == plan.Node_SINK_SCAN || node.NodeType == plan.Node_RECURSIVE_CTE || node.NodeType == plan.Node_RECURSIVE_SCAN {
-		sinkNodeId := qry.Steps[node.SourceStep[0]]
-		if _, ok := sinks[sinkNodeId]; !ok {
-			sinks[sinkNodeId] = &sinkMeta{
-				step:  -1,
-				scans: make([]*sinkScanMeta, 0, len(qry.Steps)),
-			}
-		}
-
-		meta := &sinkScanMeta{
-			step:           oldStep,
-			nodeId:         nodeId,
-			sinkNodeId:     sinkNodeId,
-			preNodeId:      preNodeId,
-			preNodeIsUnion: qry.Nodes[preNodeId].NodeType == plan.Node_UNION,
-			recursive:      len(node.SourceStep) > 1 || node.NodeType == plan.Node_RECURSIVE_CTE,
-		}
-		sinks[sinkNodeId].scans = append(sinks[sinkNodeId].scans, meta)
-	}
-
-	for _, childId := range node.Children {
-		collectSinkAndSinkScanMeta(qry, sinks, oldStep, childId, nodeId)
-	}
-
 }
 
 // constraintNameAreWhiteSpaces does not include empty name
