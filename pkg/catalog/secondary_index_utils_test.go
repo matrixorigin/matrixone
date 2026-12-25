@@ -250,6 +250,14 @@ func TestIndexPrefixLengthsFromParams(t *testing.T) {
 	// invalid params return nil instead of panicking.
 	require.Nil(t, IndexPrefixLengthsFromParams("{bad json"))
 	require.Nil(t, IndexPrefixLengthsFromParams(`{"prefix_lengths":"t:0"}`))
+
+	params := map[string]string{
+		IndexAlgoParamPrefixLengths: "b:4",
+		"binary_prefix_encoding":    "bytes_v1",
+	}
+	require.NoError(t, SetIndexPrefixLengthsInParamMap(params, nil))
+	require.NotContains(t, params, IndexAlgoParamPrefixLengths)
+	require.NotContains(t, params, "binary_prefix_encoding")
 }
 
 func unresolvedName(name string) *tree.UnresolvedName {
@@ -303,4 +311,30 @@ func TestParseIncludeColumnsValue_BackwardCompatible(t *testing.T) {
 	cols, err = ParseIncludeColumnsValue("[legacy,other")
 	require.NoError(t, err)
 	require.Equal(t, []string{"[legacy", "other"}, cols)
+}
+
+func TestAddBinaryPrefixBytesV1EncodingPreservesSessionVars(t *testing.T) {
+	const rawSessionVars = `{"cfg":{"kmeans_train_percent":{"type":"float64","value":0.5}}}`
+	input := `{"prefix_lengths":"b:4","session_vars":` + rawSessionVars + `}`
+
+	updated, err := AddBinaryPrefixBytesV1EncodingToParams(input)
+	require.NoError(t, err)
+
+	flat, err := IndexParamsStringToMap(updated)
+	require.NoError(t, err)
+	require.Equal(t, "b:4", flat[IndexAlgoParamPrefixLengths])
+	require.Equal(t, IndexBinaryPrefixEncodingBytesV1, flat[IndexAlgoParamBinaryPrefixEncoding])
+
+	sv, err := IndexParamsSessionVars(updated)
+	require.NoError(t, err)
+	require.JSONEq(t, rawSessionVars, string(sv))
+
+	v1, err := HasBinaryPrefixBytesV1Encoding(updated)
+	require.NoError(t, err)
+	require.True(t, v1)
+
+	_, err = AddBinaryPrefixBytesV1EncodingToParams("{not-json")
+	require.Error(t, err)
+	_, err = AddBinaryPrefixBytesV1EncodingToParams(`{"prefix_lengths":123}`)
+	require.Error(t, err)
 }

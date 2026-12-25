@@ -153,30 +153,31 @@ type StatementOption struct {
 	// accountName and roleName carry the trusted session identity for
 	// synchronous child SQL.  Numeric account/role overrides above remain
 	// catalog execution scope and must not be used as SQL file authority.
-	accountName               string
-	roleName                  string
-	disableLog                bool
-	ignoreForeignKey          bool
-	ignorePublish             bool
-	ignoreCheckExperimental   bool
-	params                    []string
-	paramNulls                []bool
-	internalInsertOptions     *InternalInsertOptions
-	disableDropAutoIncrement  bool
-	keepAutoIncrement         uint64
-	keepAutoIncrementEpoch    uint32
-	replacementTable          defines.TableIdentity
-	inheritedTableDefault     *tree.InheritedTableDefault
-	inheritedEnumSetTypes     map[string]plan.Type
-	inheritedDefaults         map[string]*plan.Default
-	inheritedChecks           map[string]tree.InheritedSchemaExpr
-	inheritedGenerated        map[string]tree.InheritedSchemaExpr
-	generatedDecimalReconcile []string
-	catalogCheck              *CatalogCheck
-	lowerCaseTableNames       *int64
-	indexBackfillSourceID     uint64
-	disableLock               bool
-	skipIndexTaskRegistration bool
+	accountName                        string
+	roleName                           string
+	disableLog                         bool
+	ignoreForeignKey                   bool
+	ignorePublish                      bool
+	ignoreCheckExperimental            bool
+	params                             []string
+	paramNulls                         []bool
+	internalInsertOptions              *InternalInsertOptions
+	disableDropAutoIncrement           bool
+	keepAutoIncrement                  uint64
+	keepAutoIncrementEpoch             uint32
+	replacementTable                   defines.TableIdentity
+	inheritedTableDefault              *tree.InheritedTableDefault
+	inheritedEnumSetTypes              map[string]plan.Type
+	inheritedDefaults                  map[string]*plan.Default
+	inheritedChecks                    map[string]tree.InheritedSchemaExpr
+	inheritedGenerated                 map[string]tree.InheritedSchemaExpr
+	inheritedLegacyBinaryPrefixIndexes map[string]bool
+	generatedDecimalReconcile          []string
+	catalogCheck                       *CatalogCheck
+	lowerCaseTableNames                *int64
+	indexBackfillSourceID              uint64
+	disableLock                        bool
+	skipIndexTaskRegistration          bool
 
 	alterCopyLineageReplacement bool
 	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error

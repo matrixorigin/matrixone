@@ -3865,6 +3865,13 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		WithInheritedChecks(tree.InheritedChecks(tableDef)).
 		WithInheritedGenerated(tree.InheritedGeneratedForReplay(tableDef)).
 		WithReplacementTable(identity)
+	if features.IsPartition(source.FeatureFlag) {
+		legacyBinaryPrefix, err := catalog.LegacyBinaryPrefixIndexNames(tableDef)
+		if err != nil {
+			return err
+		}
+		createOpts = createOpts.WithInheritedLegacyBinaryPrefixIndexes(legacyBinaryPrefix)
+	}
 	dropOpts = dropOpts.WithReplacementTable(identity)
 	sourceExtra := rel.GetExtraInfo()
 	var createExecOpts executor.Options
