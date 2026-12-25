@@ -420,12 +420,12 @@ func execBackup(
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
 	// of LoadCheckpointEntriesFromKey or the ckp directory itself.
-	checkpointMetaFiles, minTs, err := copyFiles.copyCheckpointDir(ctx, srcFs, dstFs, "ckp", start)
+	checkpointMetaFiles, minTs, err := copyFiles.copyCheckpointDir(ctx, sid, srcFs, dstFs, "ckp", start, files)
 	if err != nil {
 		return err
 	}
 	previousTableIDLocation, historyFiles, err := copyFiles.copyBackupTableIDHistory(
-		ctx, sid, srcFs, dstFs, start,
+		ctx, sid, srcFs, dstFs, start, checkpointMetaFiles,
 	)
 	if err != nil {
 		return err
@@ -607,17 +607,34 @@ func (c backupFileCopier) copyBackupTableIDHistory(
 	sid string,
 	srcFs, dstFs fileservice.FileService,
 	start types.TS,
+	copied []*taeFile,
 ) (objectio.LocationSlice, []*taeFile, error) {
 	metaFiles, err := ckputil.ListCKPMetaFiles(ctx, dstFs)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(metaFiles) == 0 {
-		return nil, nil, nil
+		return nil, nil, moerr.NewInternalError(ctx, "backup has no checkpoint metadata")
 	}
 	slices.SortFunc(metaFiles, func(a, b ioutil.TSRangeFile) int {
 		return a.GetEnd().Compare(b.GetEnd())
 	})
+	// Merge reads the newest metadata and replay also opens the newest
+	// zero-start file. Neither may come from an earlier attempt, even if
+	// the leftover file no longer exists on the source.
+	for i := len(metaFiles) - 1; i >= 0; i-- {
+		meta := metaFiles[i]
+		if i != len(metaFiles)-1 && !meta.GetStart().IsEmpty() {
+			continue
+		}
+		name := meta.GetCKPFullName()
+		if !slices.ContainsFunc(copied, func(f *taeFile) bool { return f.path == name }) {
+			return nil, nil, moerr.NewInternalErrorf(ctx, "unselected checkpoint %s already in backup", name)
+		}
+		if meta.GetStart().IsEmpty() {
+			break
+		}
+	}
 	entries, err := checkpoint.ReadEntriesFromMeta(
 		ctx, sid, ioutil.GetCheckpointDir(), metaFiles[len(metaFiles)-1].GetName(),
 		0, nil, engine.CheckpointAllocator, dstFs,
@@ -774,81 +791,51 @@ func selectBackupObjects(
 	return files
 }
 
-// CopyCheckpointDir copy checkpoint dir from srcFs to dstFs
-// return taeFile list
-// doCopy: if doCopy is true,it means not to check the suffix name and doCopy all files.
-func (c backupFileCopier) copyFileAndGetMetaFiles(
-	ctx context.Context,
-	srcFs, dstFs fileservice.FileService,
-	dir string,
-	backup types.TS,
-	decoder func(string) ioutil.TSRangeFile,
-	doCopy bool,
-) ([]*taeFile, []ioutil.TSRangeFile, []fileservice.DirEntry, error) {
-	mFiles, err := fileservice.SortedList(srcFs.List(ctx, dir))
+// listBackupMetaFiles takes one directory snapshot. Keep the directory index
+// for sizes and for names that aren't encoded timestamp ranges.
+func listBackupMetaFiles(
+	ctx context.Context, srcFs fileservice.FileService, dir string, backup types.TS,
+) ([]ioutil.TSRangeFile, []fileservice.DirEntry, error) {
+	files, err := fileservice.SortedList(srcFs.List(ctx, dir))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	taeFileList := make([]*taeFile, 0, len(mFiles))
-	metaFiles := make([]ioutil.TSRangeFile, 0)
-	var checksum []byte
-	for i, file := range mFiles {
+	metaFiles := make([]ioutil.TSRangeFile, 0, len(files))
+	for i, file := range files {
 		if file.IsDir {
-			// GC now owns durable cleanup intents below gc/unpublished/. A
-			// backup of the GC root must not treat that namespace directory as
-			// a GC metadata file.
+			// gc/unpublished/ contains durable cleanup intents, not GC metadata.
 			continue
 		}
-		meta := decoder(file.Name)
-		meta.SetIdx(i)
-
+		meta := ioutil.DecodeTSRangeFile(file.Name)
 		if !backup.IsEmpty() {
-			start := meta.GetStart()
-			end := meta.GetEnd()
-			// Skip if end timestamp is greater than backup time point
-			if !end.IsEmpty() && end.GT(&backup) {
-				logutil.Infof("[Backup] skip file %v (end %v > backup %v)", file.Name, end.ToString(), backup.ToString())
-				continue
-			}
-			// Also check start timestamp (original logic)
-			if !start.IsEmpty() && start.GE(&backup) {
-				logutil.Infof("[Backup] skip file %v (start %v >= backup %v)", file.Name, start.ToString(), backup.ToString())
+			start, end := meta.GetStart(), meta.GetEnd()
+			if (!end.IsEmpty() && end.GT(&backup)) || (!start.IsEmpty() && start.GE(&backup)) {
 				continue
 			}
 		}
-		if doCopy || meta.IsAcctExt() || meta.IsSnapshotExt() {
-			checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, file.Name, dir)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			taeFileList = append(taeFileList, &taeFile{
-				path:     dir + string(os.PathSeparator) + file.Name,
-				size:     file.Size,
-				checksum: checksum,
-				needCopy: true,
-				ts:       backup,
-			})
-		}
-
-		if doCopy || meta.IsCKPFile() || meta.IsFullGCExt() {
-			metaFiles = append(metaFiles, meta)
-		}
-	}
-
-	if len(metaFiles) == 0 {
-		return taeFileList, metaFiles, mFiles, nil
+		meta.SetIdx(i)
+		metaFiles = append(metaFiles, meta)
 	}
 	slices.SortFunc(metaFiles, func(a, b ioutil.TSRangeFile) int {
-		if a.GetEnd().LT(b.GetEnd()) {
-			return -1
-		}
-		if b.GetEnd().LT(a.GetEnd()) {
-			return 1
-		}
-		return 0
+		return a.GetEnd().Compare(b.GetEnd())
 	})
+	return metaFiles, files, nil
+}
 
-	return taeFileList, metaFiles, mFiles, nil
+func (c backupFileCopier) copyMetaFile(
+	ctx context.Context, srcFs, dstFs fileservice.FileService, dir string, backup types.TS, file fileservice.DirEntry,
+) (*taeFile, error) {
+	checksum, err := c.copyFileWithRetry(ctx, srcFs, dstFs, file.Name, dir)
+	if err != nil {
+		return nil, err
+	}
+	return &taeFile{
+		path:     path.Join(dir, file.Name),
+		size:     file.Size,
+		checksum: checksum,
+		needCopy: true,
+		ts:       backup,
+	}, nil
 }
 
 func CopyGCDir(
@@ -868,16 +855,24 @@ func (c backupFileCopier) copyGCDir(
 ) ([]*taeFile, error) {
 	var checksum []byte
 
-	taeFiles, metaFiles, files, err := c.copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, dir, backup, ioutil.DecodeGCMetadataName, false,
-	)
+	metaFiles, files, err := listBackupMetaFiles(ctx, srcFs, dir, backup)
 	if err != nil {
 		return nil, err
 	}
-
+	taeFiles := make([]*taeFile, 0, len(files))
 	copyFiles := make([]ioutil.TSRangeFile, 0)
-
 	for _, metaFile := range metaFiles {
+		if metaFile.IsAcctExt() || metaFile.IsSnapshotExt() {
+			file, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[metaFile.GetIdx()])
+			if err != nil {
+				return nil, err
+			}
+			taeFiles = append(taeFiles, file)
+			continue
+		}
+		if !metaFile.IsCKPFile() && !metaFile.IsFullGCExt() {
+			continue
+		}
 		window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
 		err = window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs)
 		if err != nil {
@@ -947,36 +942,95 @@ func CopyCheckpointDir(
 	srcFs, dstFs fileservice.FileService,
 	dir string, backup types.TS,
 ) ([]*taeFile, types.TS, error) {
-	return (backupFileCopier{}).copyCheckpointDir(ctx, srcFs, dstFs, dir, backup)
+	return (backupFileCopier{}).copyCheckpointDir(ctx, "", srcFs, dstFs, dir, backup, nil)
 }
 
 func (c backupFileCopier) copyCheckpointDir(
 	ctx context.Context,
+	sid string,
 	srcFs, dstFs fileservice.FileService,
 	dir string, backup types.TS,
+	selected map[string]*objectio.BackupObject,
 ) ([]*taeFile, types.TS, error) {
-	decoder := func(name string) ioutil.TSRangeFile {
-		meta := ioutil.DecodeCKPMetaName(name)
-		meta.SetExt("")
-		return meta
-	}
-	taeFiles, metaFiles, _, err := c.copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, dir, backup, decoder, true,
-	)
+	metaFiles, files, err := listBackupMetaFiles(ctx, srcFs, dir, backup)
 	if err != nil {
 		return nil, types.TS{}, err
 	}
 
-	// minTs is the end of the last global checkpoint, which is needed when copying gc meta
-	minTs := types.TS{}
-	for i := len(metaFiles) - 1; i >= 0; i-- {
-		ckpStart := metaFiles[i].GetStart()
-		if ckpStart.IsEmpty() {
-			minTs = *metaFiles[i].GetEnd()
-			break
+	if selected != nil {
+		metaFiles, err = selectCheckpointMetadata(ctx, sid, srcFs, metaFiles, selected)
+		if err != nil {
+			return nil, types.TS{}, err
+		}
+	}
+	var minTs types.TS
+	taeFiles := make([]*taeFile, 0, len(metaFiles))
+	for _, meta := range metaFiles {
+		file, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[meta.GetIdx()])
+		if err != nil {
+			return nil, types.TS{}, err
+		}
+		taeFiles = append(taeFiles, file)
+		// GC inherits the last copied full-range checkpoint's end.
+		if meta.GetStart().IsEmpty() {
+			minTs = *meta.GetEnd()
 		}
 	}
 	return taeFiles, minTs, nil
+}
+
+// Replay opens the newest zero-start .ckp independently of the newest ICKP.
+// A GCKP published after TN selection can still end at the backup boundary.
+// Walk back only as far as the first selected root. Older files are history.
+func selectCheckpointMetadata(
+	ctx context.Context, sid string, srcFs fileservice.FileService,
+	metas []ioutil.TSRangeFile, selected map[string]*objectio.BackupObject,
+) ([]ioutil.TSRangeFile, error) {
+	for i := len(metas) - 1; i >= 0; i-- {
+		meta := metas[i]
+		if !meta.IsMetadataFile() || !meta.GetStart().IsEmpty() {
+			continue
+		}
+		ok, err := checkpointRootSelected(ctx, sid, srcFs, meta, selected)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			break
+		}
+		metas = slices.Delete(metas, i, i+1)
+	}
+	return metas, nil
+}
+
+func checkpointRootSelected(
+	ctx context.Context, sid string, srcFs fileservice.FileService,
+	meta ioutil.TSRangeFile, selected map[string]*objectio.BackupObject,
+) (bool, error) {
+	entries, err := checkpoint.ReadEntriesFromMeta(
+		ctx, sid, ioutil.GetCheckpointDir(), meta.GetName(), 0, nil, engine.CheckpointAllocator, srcFs,
+	)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		start, end := entry.GetStart(), entry.GetEnd()
+		if !start.IsEmpty() || !end.EQ(meta.GetEnd()) {
+			continue
+		}
+		// The first ICKP also starts at zero. It is the initial replay
+		// boundary if no global checkpoint has been selected yet.
+		if entry.IsIncremental() || entry.IsBackup() {
+			return true, nil
+		}
+		loc := entry.GetLocation()
+		if !entry.IsGlobal() || loc.IsEmpty() {
+			return false, moerr.NewInternalErrorf(ctx, "invalid global checkpoint in %s", meta.GetName())
+		}
+		// NeedCopy may be false for a validated resume or incremental copy.
+		return selected[loc.Name().String()] != nil, nil
+	}
+	return false, moerr.NewInternalErrorf(ctx, "missing checkpoint entry for %s", meta.GetName())
 }
 
 type copiedObjectChecksumError struct {

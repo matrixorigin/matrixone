@@ -31,8 +31,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/top"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -128,7 +128,7 @@ func TestMergeTopMaxUint64LimitReturnsAllRows(t *testing.T) {
 	batchRows := 7
 	tc := newTestCase(t, []types.Type{types.T_int64.ToType()}, 1,
 		[]*plan.OrderBySpec{{Expr: newExpression(0), Flag: 0}})
-	tc.arg.Limit = plan2.MakePlan2Uint64ConstExprWithType(^uint64(0))
+	tc.arg.Limit = testexpr.Uint64(^uint64(0))
 
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -158,7 +158,7 @@ func TestMergeTopOrderedStreamsMergesWithoutRetainingLimitRows(t *testing.T) {
 	}
 
 	arg := NewArgument().
-		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(4)).
+		WithLimit(testexpr.Uint64(4)).
 		WithFs([]*plan.OrderBySpec{{Expr: newExpression(0)}}).
 		WithOrderedStreams()
 	require.NoError(t, arg.Prepare(proc))
@@ -187,7 +187,7 @@ func TestMergeTopOrderedStreamsMergesWithoutRetainingLimitRows(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], value, false, proc.Mp()))
 			}
 			bat.SetRowCount(len(values))
-			producer := top.NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(3)).
+			producer := top.NewArgument().WithLimit(testexpr.Uint64(3)).
 				WithFs(arg.Fs).WithOrderedOutput()
 			producer.AppendChild(child)
 			defer producer.Release()
@@ -220,7 +220,7 @@ func TestMergeTopOrderedStreamsAcrossBatchBoundariesDescending(t *testing.T) {
 	require.True(t, proc.Reg.MergeReceivers[2].SendEnd())
 
 	arg := NewArgument().
-		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(7)).
+		WithLimit(testexpr.Uint64(7)).
 		WithFs([]*plan.OrderBySpec{{Expr: newExpression(0), Flag: plan.OrderBySpec_DESC}}).
 		WithOrderedStreams()
 	require.NoError(t, arg.Prepare(proc))
@@ -246,7 +246,7 @@ func TestMergeTopOrderedStreamsChunksOutputRows(t *testing.T) {
 	sendInt64Stream(t, proc, reg, values)
 
 	arg := NewArgument().
-		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(uint64(len(values)))).
+		WithLimit(testexpr.Uint64(uint64(len(values)))).
 		WithFs([]*plan.OrderBySpec{{Expr: newExpression(0)}}).
 		WithOrderedStreams()
 	require.NoError(t, arg.Prepare(proc))
@@ -277,7 +277,7 @@ func TestMergeTopOrderedStreamsVarlenNullsFirst(t *testing.T) {
 		[]string{"", "b", "d"}, []bool{true, false, false})
 
 	arg := NewArgument().
-		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(6)).
+		WithLimit(testexpr.Uint64(6)).
 		WithFs([]*plan.OrderBySpec{{
 			Expr: newStringExpression(0),
 			Flag: plan.OrderBySpec_NULLS_FIRST,
@@ -319,7 +319,7 @@ func TestMergeTopOrderedStreamsVarlenByteBoundary(t *testing.T) {
 		}
 		sendStringStream(t, proc, proc.Reg.MergeReceivers[parity], values, make([]bool, len(values)))
 	}
-	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(uint64(len(expected)))).
+	arg := NewArgument().WithLimit(testexpr.Uint64(uint64(len(expected)))).
 		WithFs([]*plan.OrderBySpec{{Expr: newStringExpression(0)}}).WithOrderedStreams()
 	require.NoError(t, arg.Prepare(proc))
 	arg.ctr.stream.outputByteLimit = byteLimit
@@ -358,7 +358,7 @@ func TestMergeTopOrderedStreamsPropagatesTerminalError(t *testing.T) {
 	require.True(t, proc.Reg.MergeReceivers[1].SendEnd())
 
 	arg := NewArgument().
-		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).
+		WithLimit(testexpr.Uint64(1)).
 		WithFs([]*plan.OrderBySpec{{Expr: newExpression(0)}}).
 		WithOrderedStreams()
 	require.NoError(t, arg.Prepare(proc))
@@ -405,7 +405,7 @@ func TestMergeTopOrderedStreamsPreservesQueryTerminalOverLateEdgeFailure(t *test
 			edge := process.NewPipelineEdge(1, 1)
 			proc.Reg.MergeReceivers = []*process.WaitRegister{edge}
 			arg := NewArgument().
-				WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).
+				WithLimit(testexpr.Uint64(1)).
 				WithFs([]*plan.OrderBySpec{{Expr: newExpression(0)}}).
 				WithOrderedStreams()
 			var callErr error
@@ -438,7 +438,7 @@ func TestMergeTopOrderedStreamsRejectsInvalidOrderColumn(t *testing.T) {
 	sendInt64Stream(t, proc, reg, []int64{1})
 
 	arg := NewArgument().
-		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).
+		WithLimit(testexpr.Uint64(1)).
 		WithFs([]*plan.OrderBySpec{{Expr: newExpression(1)}}).
 		WithOrderedStreams()
 	require.NoError(t, arg.Prepare(proc))
@@ -769,7 +769,7 @@ func newTestCase(t testing.TB, ts []types.Type, limit int64, fs []*plan.OrderByS
 		proc:  proc,
 		arg: &MergeTop{
 			Fs:    fs,
-			Limit: plan2.MakePlan2Uint64ConstExprWithType(uint64(limit)),
+			Limit: testexpr.Uint64(uint64(limit)),
 		},
 	}
 }

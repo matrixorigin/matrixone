@@ -587,7 +587,6 @@ func TestCopyFileWithRetry(t *testing.T) {
 	assert.True(t, found, "File should exist in dstFs")
 }
 
-// TestCopyFileAndGetMetaFilesWithFiltering tests copyFileAndGetMetaFiles filtering logic
 func TestCopyFileAndGetMetaFilesWithFiltering(t *testing.T) {
 
 	ctx := context.Background()
@@ -631,14 +630,9 @@ func TestCopyFileAndGetMetaFilesWithFiltering(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Test copyFileAndGetMetaFiles with filtering
-	decoder := func(name string) ioutil.TSRangeFile {
-		return ioutil.DecodeTSRangeFile(name)
-	}
-
-	taeFiles, metaFiles, dirEntries, err := (backupFileCopier{}).copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, "", backupTS, decoder, true,
-	)
+	metaFiles, dirEntries, err := listBackupMetaFiles(ctx, srcFs, "", backupTS)
+	require.NoError(t, err)
+	taeFiles, _, err := CopyCheckpointDir(ctx, srcFs, dstFs, "", backupTS)
 	require.NoError(t, err)
 
 	// Should only copy file1 (before backup), not file2 (after backup)
@@ -845,14 +839,9 @@ func TestCopyFileAndGetMetaFilesWithStartGEBackup(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Test copyFileAndGetMetaFiles with filtering
-	decoder := func(name string) ioutil.TSRangeFile {
-		return ioutil.DecodeTSRangeFile(name)
-	}
-
-	taeFiles, metaFiles, _, err := (backupFileCopier{}).copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, "", backupTS, decoder, true,
-	)
+	metaFiles, _, err := listBackupMetaFiles(ctx, srcFs, "", backupTS)
+	require.NoError(t, err)
+	taeFiles, _, err := CopyCheckpointDir(ctx, srcFs, dstFs, "", backupTS)
 	require.NoError(t, err)
 
 	// Should skip files with start >= backup
