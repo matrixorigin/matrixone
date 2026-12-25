@@ -5335,9 +5335,9 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		if err = validSample(ctx, builder); err != nil {
 			return 0, err
 		}
-	} else {
+	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0 {
 		// sample can ignore these check because it supports the sql like 'select a, b, sample(c) from t group by a' whose b is not in group by clause.
-		if (len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0) && len(projectionBinder.boundCols) > 0 {
+		if len(projectionBinder.boundCols) > 0 {
 			if !builder.mysqlCompatible {
 				if builder.mysqlFullGroupByCompat {
 					if rejectedColumn, rejected := builder.mysqlFullGroupByRejectedColumn(ctx, projectionBinder.boundCols); rejected {
@@ -5347,8 +5347,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 					return 0, moerr.NewUngroupedColumn(builder.GetContext(), projectionBinder.boundCols[0].name, len(ctx.groups) != 0)
 				}
 			}
+		}
 
-			if err = builder.wrapBareColRefsInAnyValue(ctx); err != nil {
+		if len(projectionBinder.boundCols) > 0 || len(boundHavingList) > 0 {
+			if err = builder.wrapBareColRefsInAnyValue(ctx, boundHavingList); err != nil {
 				return
 			}
 		}
@@ -5386,6 +5388,16 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
 		if nodeID, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter, groupingPayloads); err != nil {
 			return
+		}
+	} else if len(boundHavingList) > 0 && len(ctx.times) == 0 {
+		havingFilters := boundHavingList
+		if len(ctx.windows) > 0 {
+			havingFilters, _ = splitWindowDependentHavingFilters(boundHavingList, ctx.windowTag)
+		}
+		if len(havingFilters) > 0 {
+			if nodeID, err = builder.appendNonAggregateHavingNode(ctx, nodeID, havingFilters); err != nil {
+				return
+			}
 		}
 	}
 
@@ -9651,6 +9663,26 @@ func (builder *QueryBuilder) appendWhereNode(
 		FilterList:   boundFilterList,
 		NotCacheable: notCacheable,
 	}, ctx)
+}
+
+func (builder *QueryBuilder) appendNonAggregateHavingNode(
+	ctx *BindContext,
+	nodeID int32,
+	boundHavingList []*plan.Expr,
+) (newNodeID int32, err error) {
+	newFilterList := make([]*plan.Expr, 0, len(boundHavingList))
+	for _, cond := range boundHavingList {
+		var expr *plan.Expr
+		if nodeID, expr, err = builder.flattenFilterSubqueries(nodeID, cond, ctx); err != nil {
+			return
+		}
+		newFilterList = append(newFilterList, expr)
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:   plan.Node_FILTER,
+		Children:   []int32{nodeID},
+		FilterList: newFilterList,
+	}, ctx), nil
 }
 
 func (builder *QueryBuilder) appendSampleNode(

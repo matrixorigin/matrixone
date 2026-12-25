@@ -22,6 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -989,6 +991,466 @@ func TestOnlyFullGroupByPrimaryKeyComponentEligibility(t *testing.T) {
 			_, err := runOneStmt(opt, t, tc.sql)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrUngroupedColumn), "got %v", err)
+		})
+	}
+}
+
+func TestOnlyFullGroupByNonAggregateHavingSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sqlMode  string
+		sql      string
+		wantAgg  bool
+		wantCode uint16
+		wantErr  bool
+	}{
+		{
+			name:    "nonaggregate having keeps row-level filter without agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantAgg: false,
+		},
+		{
+			name:    "nonaggregate having with extra column keeps row-level filter without agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno, ename from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantAgg: false,
+		},
+		{
+			name:    "nonaggregate having with order by keeps row-level filter without agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 having deptno > 0 order by deptno",
+			wantAgg: false,
+		},
+		{
+			name:    "nonaggregate having with select alias keeps row-level filter without agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno as x from constraint_test.emp where deptno = 7 having x > 0",
+			wantAgg: false,
+		},
+		{
+			name:    "nonaggregate having with window keeps pre-window row filter without agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno, row_number() over () from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantAgg: false,
+		},
+		{
+			name:    "nonaggregate having with aggregate inside subquery stays row-level in outer block",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno, ename from constraint_test.emp where deptno = 7 having deptno > (select count(*) from constraint_test.dept)",
+			wantAgg: true, // inner scalar subquery has COUNT(*), outer block must accept ungrouped ename without error
+		},
+		{
+			name:    "plain select without having never introduces agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno, ename from constraint_test.emp where deptno = 7 order by deptno",
+			wantAgg: false,
+		},
+		{
+			name:     "nonaggregate having rejects unproved column",
+			sqlMode:  "ONLY_FULL_GROUP_BY",
+			sql:      "select deptno from constraint_test.emp where deptno = 7 having ename <> ''",
+			wantCode: moerr.ErrAggregateWithoutGroup,
+		},
+		{
+			name:     "matrixone native rejects nonaggregate having",
+			sqlMode:  "ONLY_FULL_GROUP_BY,MATRIXONE_NATIVE",
+			sql:      "select deptno from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantCode: moerr.ErrAggregateWithoutGroup,
+		},
+		{
+			name:     "sample query rejects ungrouped having",
+			sqlMode:  "ONLY_FULL_GROUP_BY",
+			sql:      "select sample(deptno, 1 rows) from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantCode: moerr.ErrAggregateWithoutGroup,
+		},
+		{
+			name:    "nonaggregate having invalid subquery returns error",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 having deptno = (select 1, 2)",
+			wantErr: true,
+		},
+		{
+			name:    "having implicit count before single-value column builds agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 having count(*) > 1 and deptno > 0",
+			wantAgg: true,
+		},
+		{
+			name:    "having single-value column before implicit count builds agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 having deptno > 0 and count(*) > 1",
+			wantAgg: true,
+		},
+		{
+			name:    "select explicit count with having builds agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno, count(*) from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantAgg: true,
+		},
+		{
+			name:    "select alias and explicit count with having builds agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno as x, count(*) from constraint_test.emp where deptno = 7 having x > 0",
+			wantAgg: true,
+		},
+		{
+			name:    "order by explicit count with having builds agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 having deptno > 0 order by count(*)",
+			wantAgg: true,
+		},
+		{
+			name:    "explicit group by with having builds agg",
+			sqlMode: "ONLY_FULL_GROUP_BY",
+			sql:     "select deptno from constraint_test.emp where deptno = 7 group by deptno having deptno > 0",
+			wantAgg: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := newOnlyFullGroupByTestOptimizer(t, tc.sqlMode)
+			p, err := runOneStmt(opt, t, tc.sql)
+			if tc.wantCode != 0 {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, tc.wantCode), "got %v, want code %d", err, tc.wantCode)
+				return
+			}
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, p)
+			require.Equal(t, tc.wantAgg, fullGroupByReachableNodeType(p.GetQuery(), pbplan.Node_AGG), "unexpected AGG presence for %s", tc.sql)
+		})
+	}
+}
+
+type fullGroupBySQLUdfCompilerContext struct {
+	*MockCompilerContext
+}
+
+func (c *fullGroupBySQLUdfCompilerContext) ResolveUdf(name string, _ []*pbplan.Expr) (*function.Udf, error) {
+	switch strings.ToLower(name) {
+	case "r4_hidden_count":
+		return &function.Udf{Body: "count(*)", Language: string(tree.SQL)}, nil
+	case "r4_subquery_count":
+		return &function.Udf{Body: "select count(*) from constraint_test.dept", Language: string(tree.SQL)}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func fullGroupByHasFilterAboveAgg(qry *pbplan.Query) bool {
+	if qry == nil {
+		return false
+	}
+	var walk func(int32, bool) bool
+	walk = func(id int32, seenFilter bool) bool {
+		if id < 0 || int(id) >= len(qry.Nodes) {
+			return false
+		}
+		n := qry.Nodes[id]
+		if n == nil {
+			return false
+		}
+		if n.NodeType == pbplan.Node_AGG && (seenFilter || len(n.FilterList) > 0) {
+			return true
+		}
+		nextFilter := seenFilter || (n.NodeType == pbplan.Node_FILTER && len(n.FilterList) > 0)
+		for _, child := range n.Children {
+			if walk(child, nextFilter) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, step := range qry.Steps {
+		if walk(step, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func fullGroupByQueryHasAnyValue(qry *pbplan.Query) bool {
+	if qry == nil {
+		return false
+	}
+	for _, n := range qry.Nodes {
+		if n == nil || n.NodeType != pbplan.Node_AGG {
+			continue
+		}
+		for _, agg := range n.AggList {
+			if fn := agg.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "any_value") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestOnlyFullGroupBySQLUDFLateAggregateHaving(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		sqlMode            string
+		sql                string
+		wantAgg            bool
+		wantFilterAboveAgg bool
+		wantAnyValue       bool
+		wantCode           uint16
+	}{
+		{
+			name:               "expression udf aggregate in select keeps having filter above agg",
+			sqlMode:            "ONLY_FULL_GROUP_BY",
+			sql:                "select r4_hidden_count() as c from constraint_test.emp where deptno = 7 having deptno > 10",
+			wantAgg:            true,
+			wantFilterAboveAgg: true,
+			wantAnyValue:       true,
+		},
+		{
+			name:               "expression udf aggregate in having after column ref builds valid post-agg or filter",
+			sqlMode:            "ONLY_FULL_GROUP_BY",
+			sql:                "select deptno from constraint_test.emp where deptno = 7 having deptno > 0 or r4_hidden_count() > 100",
+			wantAgg:            true,
+			wantFilterAboveAgg: true,
+			wantAnyValue:       true,
+		},
+		{
+			name:               "expression udf aggregate in having before column ref builds valid post-agg or filter",
+			sqlMode:            "ONLY_FULL_GROUP_BY",
+			sql:                "select deptno from constraint_test.emp where deptno = 7 having r4_hidden_count() > 100 or deptno > 0",
+			wantAgg:            true,
+			wantFilterAboveAgg: true,
+			wantAnyValue:       true,
+		},
+		{
+			name:               "expression udf aggregate in order by materializes having and projection via any_value",
+			sqlMode:            "ONLY_FULL_GROUP_BY",
+			sql:                "select deptno from constraint_test.emp where deptno = 7 having deptno > 0 order by r4_hidden_count()",
+			wantAgg:            true,
+			wantFilterAboveAgg: true,
+			wantAnyValue:       true,
+		},
+		{
+			name:               "expression udf aggregate in having alone materializes projection via any_value",
+			sqlMode:            "ONLY_FULL_GROUP_BY",
+			sql:                "select deptno from constraint_test.emp where deptno = 7 having r4_hidden_count() > 0",
+			wantAgg:            true,
+			wantFilterAboveAgg: true,
+			wantAnyValue:       true,
+		},
+		{
+			name:         "expression udf aggregate in order by alone materializes projection via any_value",
+			sqlMode:      "ONLY_FULL_GROUP_BY",
+			sql:          "select deptno from constraint_test.emp where deptno = 7 order by r4_hidden_count()",
+			wantAgg:      true,
+			wantAnyValue: true,
+		},
+		{
+			name:     "expression udf aggregate in order by still rejects unproved projected column",
+			sqlMode:  "ONLY_FULL_GROUP_BY",
+			sql:      "select deptno, ename from constraint_test.emp where deptno = 7 order by r4_hidden_count()",
+			wantCode: moerr.ErrAggregateWithoutGroup,
+		},
+		{
+			name:         "correlated exists in having with expression udf aggregate rewrites correlated ref via any_value",
+			sqlMode:      "ONLY_FULL_GROUP_BY",
+			sql:          "select r4_hidden_count() from constraint_test.emp e where e.deptno = 7 having exists (select 1 from constraint_test.dept d where d.deptno = e.deptno)",
+			wantAgg:      true,
+			wantAnyValue: true,
+		},
+		{
+			name:     "correlated exists in having rejects unproved outer column even with expression udf aggregate",
+			sqlMode:  "ONLY_FULL_GROUP_BY",
+			sql:      "select r4_hidden_count() from constraint_test.emp e where e.deptno = 7 having exists (select 1 from constraint_test.dept d where d.dname = e.ename)",
+			wantCode: moerr.ErrAggregateWithoutGroup,
+		},
+		{
+			name:         "select-bodied subquery udf keeps outer block non-aggregated without any_value",
+			sqlMode:      "ONLY_FULL_GROUP_BY",
+			sql:          "select deptno, ename, r4_subquery_count() from constraint_test.emp where deptno = 7 having deptno > 0",
+			wantAgg:      true, // inner scalar subquery contains COUNT(*), outer block stays row-level
+			wantAnyValue: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := newOnlyFullGroupByTestOptimizer(t, tc.sqlMode)
+			udfCtx := &fullGroupBySQLUdfCompilerContext{MockCompilerContext: &opt.ctxt}
+			stmts, err := mysql.Parse(udfCtx.GetContext(), tc.sql, 1)
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			p, err := BuildPlan(udfCtx, stmts[0], false)
+			if tc.wantCode != 0 {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, tc.wantCode), "got %v, want code %d", err, tc.wantCode)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, p)
+			require.Equal(t, tc.wantAgg, fullGroupByReachableNodeType(p.GetQuery(), pbplan.Node_AGG), "unexpected AGG presence for %s", tc.sql)
+			require.Equal(t, tc.wantAnyValue, fullGroupByQueryHasAnyValue(p.GetQuery()), "unexpected any_value presence for %s", tc.sql)
+			if tc.wantFilterAboveAgg {
+				require.True(t, fullGroupByHasFilterAboveAgg(p.GetQuery()), "expected post-AGG HAVING filter for %s", tc.sql)
+			}
+		})
+	}
+}
+
+func fullGroupByReachableJoinType(qry *pbplan.Query, target pbplan.Node_JoinType) bool {
+	if qry == nil {
+		return false
+	}
+	visited := make(map[int32]bool)
+	var walk func(int32) bool
+	walk = func(id int32) bool {
+		if id < 0 || int(id) >= len(qry.Nodes) || visited[id] {
+			return false
+		}
+		visited[id] = true
+		n := qry.Nodes[id]
+		if n == nil {
+			return false
+		}
+		if n.NodeType == pbplan.Node_JOIN && n.JoinType == target {
+			return true
+		}
+		for _, child := range n.Children {
+			if walk(child) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, step := range qry.Steps {
+		if walk(step) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestOnlyFullGroupByHavingAnyValueNullabilityRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantMark bool
+		denyAnti bool
+	}{
+		{
+			name:     "explicit count with abs not in retains null-aware mark join",
+			sql:      "select count(*) as c from constraint_test.emp where deptno = 7 having abs(deptno) not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "expression udf count with abs not in retains null-aware mark join",
+			sql:      "select r4_hidden_count() as c from constraint_test.emp where deptno = 7 having abs(deptno) not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "arithmetic wrapper not in retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having (deptno + 1) not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "cast wrapper with not equal all retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having cast(deptno as bigint) != all (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "case wrapper not in retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having (case when deptno > 0 then 1 else deptno end) not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "ifnull with widened fallback not in retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having ifnull(deptno, deptno + 1) not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "tuple expr list with abs not in retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having (abs(deptno), 1) not in (select deptno, deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "direct column not in retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having deptno not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "window lag over widened input not in retains null-aware mark join",
+			sql:      "select count(*), lag(deptno, 1, deptno) over () as lw from constraint_test.emp where deptno = 7 having lw not in (select deptno from constraint_test.dept)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name:     "correlated not in subquery filter refreshes abs nullability and retains mark join",
+			sql:      "select count(*) from constraint_test.emp e where e.deptno = 7 having e.deptno not in (select d.deptno from constraint_test.dept d where d.deptno = abs(e.deptno))",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name: "correlated scalar subquery refreshes widened outer ref nullability",
+			sql:  "select count(*) from constraint_test.emp e where e.deptno = 7 having abs((select e.deptno from constraint_test.dept limit 1)) is null",
+		},
+		{
+			name: "correlated aggregate subquery refreshes widened filter nullability",
+			sql:  "select count(*) from constraint_test.emp e where e.deptno = 7 having (select max(d.deptno) from constraint_test.dept d where d.deptno = abs(e.deptno)) is null",
+		},
+		{
+			name:     "window subquery rhs with abs not in retains null-aware mark join",
+			sql:      "select count(*) from constraint_test.emp where deptno = 7 having abs(deptno) not in (select first_value(d.deptno) over () from constraint_test.dept d)",
+			wantMark: true,
+			denyAnti: true,
+		},
+		{
+			name: "correlated nested mark subquery refreshes widened filter nullability",
+			sql:  "select count(*) from constraint_test.emp e where e.deptno = 7 having exists (select 1 from constraint_test.dept d where d.deptno = abs(e.deptno) and d.deptno in (select deptno from constraint_test.dept))",
+		},
+		{
+			name: "ifnull with non-null constant fallback builds valid plan",
+			sql:  "select count(*) from constraint_test.emp where deptno = 7 having ifnull(deptno, 0) not in (select deptno from constraint_test.dept)",
+		},
+		{
+			name: "negated exists correlated with abs builds valid plan",
+			sql:  "select count(*) from constraint_test.emp e where e.deptno = 7 having not exists (select 1 from constraint_test.dept d where d.deptno = abs(e.deptno))",
+		},
+		{
+			name: "is not null and is null over abs build valid post-agg filter",
+			sql:  "select count(*) from constraint_test.emp where deptno = 7 having abs(deptno) is not null or abs(deptno) is null",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := newOnlyFullGroupByTestOptimizer(t, "ONLY_FULL_GROUP_BY")
+			emp := opt.ctxt.tables["emp"]
+			require.NotNil(t, emp)
+			deptnoPos := fullGroupByTestColPos(t, emp, "deptno")
+			emp.Cols[deptnoPos].Default = &pbplan.Default{NullAbility: false}
+			emp.Cols[deptnoPos].NotNull = true
+			emp.Cols[deptnoPos].Typ.NotNullable = true
+
+			udfCtx := &fullGroupBySQLUdfCompilerContext{MockCompilerContext: &opt.ctxt}
+			stmts, err := mysql.Parse(udfCtx.GetContext(), tc.sql, 1)
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			p, err := BuildPlan(udfCtx, stmts[0], false)
+			require.NoError(t, err)
+			require.NotNil(t, p)
+			require.True(t, fullGroupByQueryHasAnyValue(p.GetQuery()), "expected any_value for %s", tc.sql)
+			if tc.wantMark {
+				require.True(t, fullGroupByReachableJoinType(p.GetQuery(), pbplan.Node_MARK), "expected NULL-aware MARK join for %s", tc.sql)
+			}
+			if tc.denyAnti {
+				require.False(t, fullGroupByReachableJoinType(p.GetQuery(), pbplan.Node_ANTI), "must not convert nullable NOT IN/ALL to ANTI join for %s", tc.sql)
+			}
 		})
 	}
 }

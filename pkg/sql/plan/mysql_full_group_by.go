@@ -55,6 +55,10 @@ func (builder *QueryBuilder) mysqlFullGroupByAllowsExprColumns(ctx *BindContext,
 		binding := ctx.bindingByTag[col.RelPos]
 		return binding != nil && builder.mysqlFullGroupByAllowsColumn(ctx, binding, col.ColPos), true
 	}
+	if corr := expr.GetCorr(); corr != nil {
+		binding := ctx.bindingByTag[corr.RelPos]
+		return binding != nil && builder.mysqlFullGroupByAllowsColumn(ctx, binding, corr.ColPos), true
+	}
 
 	fn := expr.GetF()
 	if fn == nil {

@@ -165,31 +165,16 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 		if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
 			corr = raw.GetCorr()
 		}
-		if corr != nil {
-			if b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr) {
-				return expr, nil
-			}
+		if corr != nil && (b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr)) {
+			return expr, nil
+		}
+		if b.ctx.sampleFunc.hasSampleFunc || !b.builder.mysqlFullGroupByAllowsColRef(b.ctx, expr) {
 			return nil, b.newGroupByColumnError(astExpr)
 		}
-		if !b.builder.mysqlFullGroupByAllowsColRef(b.ctx, expr) {
-			return nil, b.newGroupByColumnError(astExpr)
-		}
-
-		newExpr, err := BindFuncExprImplByPlanExpr(b.builder.compCtx.GetContext(), "any_value", []*plan.Expr{expr})
-		if err != nil {
-			return nil, err
-		}
-		colPos := len(b.ctx.aggregates)
-		b.ctx.aggregates = append(b.ctx.aggregates, newExpr)
-		return &plan.Expr{
-			Typ: b.ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: int32(colPos),
-				},
-			},
-		}, nil
+		// Keep the raw input reference here. Once SELECT, HAVING, and ORDER BY
+		// finish binding, wrapBareColRefsInAnyValue materializes ANY_VALUE only
+		// if this query block is genuinely grouped or aggregated.
+		return expr, nil
 	} else {
 		if expr, err := b.baseBindColRef(astExpr, depth, isRoot); err == nil {
 			corr := expr.GetCorr()

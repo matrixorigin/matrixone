@@ -566,6 +566,218 @@ func TestOnlyFullGroupByFunctionalDependenciesMySQLWire(t *testing.T) {
 			requireMySQLErrCode(t, queryErr("SELECT s, SUM(v) FROM fd_set WHERE s + 0 = CAST(1 AS UNSIGNED)"), 1140, "r3 wrapped arithmetic on set")
 		})
 
+		t.Run("r4_nonaggregate_having_preserves_duplicates_and_aggregate_controls", func(t *testing.T) {
+			execOK(t, "SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'")
+			execOK(t, "CREATE TABLE t_dup (a BIGINT)")
+			execOK(t, "INSERT INTO t_dup VALUES (7), (7), (8)")
+			execOK(t, "CREATE TABLE t_dup2 (a BIGINT, b BIGINT)")
+			execOK(t, "INSERT INTO t_dup2 VALUES (7, 1), (7, 2), (8, 3)")
+
+			// Exact CR repro: non-aggregated HAVING must preserve both duplicate rows (7), (7),
+			// filter out all rows when the predicate is false, and never synthesize a NULL row on empty input.
+			require.Equal(t, [][]string{{"7"}, {"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING a > 0"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING a > 10"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 999 HAVING a IS NULL"))
+
+			// Multi-column projection, ORDER BY, SELECT alias, and pre-window HAVING preserve duplicate rows.
+			require.Equal(t, [][]string{{"7", "1"}, {"7", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, b FROM t_dup2 WHERE a = 7 HAVING a > 0 ORDER BY b"))
+			require.Equal(t, [][]string{{"7"}, {"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING a > 0 ORDER BY a"))
+			require.Equal(t, [][]string{{"7"}, {"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a AS x FROM t_dup WHERE a = 7 HAVING x > 0"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a AS x FROM t_dup WHERE a = 7 HAVING x > 10"))
+			require.Equal(t, [][]string{{"7", "1"}, {"7", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, ROW_NUMBER() OVER () AS rn FROM t_dup WHERE a = 7 HAVING a > 0 ORDER BY rn"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, ROW_NUMBER() OVER () AS rn FROM t_dup WHERE a = 7 HAVING a > 10"))
+
+			// Aggregate inside a subquery must not turn the outer block into a single-group aggregate.
+			require.Equal(t, [][]string{{"7", "1"}, {"7", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, b FROM t_dup2 WHERE a = 7 HAVING a > (SELECT COUNT(*) FROM t_dup) ORDER BY b"))
+
+			// Non-selected unproved column and MATRIXONE_NATIVE strict mode remain rejected.
+			requireMySQLErrCode(t, queryErr("SELECT a FROM t_dup2 WHERE a = 7 HAVING b > 0"), 1140, "r4 unproved having column")
+			execOK(t, "SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY,MATRIXONE_NATIVE'")
+			requireMySQLErrCode(t, queryErr("SELECT a FROM t_dup WHERE a = 7 HAVING a > 0"), 1140, "r4 matrixone native strict")
+			execOK(t, "SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'")
+
+			// Genuine aggregate and grouped controls collapse to one group as expected,
+			// regardless of operand order or which clause introduces COUNT(*).
+			require.Equal(t, [][]string{{"7", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, COUNT(*) FROM t_dup WHERE a = 7 HAVING a > 0"))
+			require.Equal(t, [][]string{{"7", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a AS x, COUNT(*) FROM t_dup WHERE a = 7 HAVING x > 0"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING COUNT(*) > 1 AND a > 0"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING a > 0 AND COUNT(*) > 1"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING a > 0 AND COUNT(*) > 5"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 HAVING a > 0 ORDER BY COUNT(*)"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM t_dup WHERE a = 7 GROUP BY a HAVING a > 0"))
+		})
+
+		t.Run("r5_sql_udf_late_aggregate_having_and_subquery_controls", func(t *testing.T) {
+			execOK(t, "SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'")
+			execOK(t, "CREATE TABLE r4_udf_rows (a BIGINT)")
+			execOK(t, "INSERT INTO r4_udf_rows VALUES (7), (7), (8)")
+			execOK(t, "CREATE TABLE r4_udf_empty (a BIGINT)")
+			execOK(t, "CREATE TABLE r4_udf_dim (b BIGINT)")
+			execOK(t, "INSERT INTO r4_udf_dim VALUES (7)")
+			execOK(t, "CREATE FUNCTION r4_hidden_count() RETURNS BIGINT LANGUAGE SQL AS 'count(*)'")
+			execOK(t, "CREATE FUNCTION r4_subquery_count() RETURNS BIGINT LANGUAGE SQL AS 'SELECT count(*) FROM r4_udf_rows'")
+			execOK(t, "CREATE TABLE r5_fd_set (s SET('a', 'b'), v INT)")
+			execOK(t, "INSERT INTO r5_fd_set VALUES (1, 10), (1, 20), (2, 99)")
+
+			// Expression-bodied SQL UDF aggregate in SELECT: HAVING must stay post-AGG
+			// (no pushdown below AGG emitting COUNT(*)=0 on empty input).
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() AS c FROM r4_udf_rows WHERE a = 7 HAVING a > 10"))
+			require.Equal(t, [][]string{{"2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() AS c FROM r4_udf_rows WHERE a = 7 HAVING a > 0"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() AS c FROM r4_udf_empty WHERE a = 7 HAVING a > 10"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() AS c FROM r4_udf_empty WHERE a = 7 HAVING a > 0"))
+
+			// Expression-bodied SQL UDF aggregate inside HAVING OR in both operand orders.
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 HAVING a > 0 OR r4_hidden_count() > 100"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 HAVING r4_hidden_count() > 100 OR a > 0"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 HAVING a > 10 OR r4_hidden_count() > 100"))
+
+			// Expression-bodied SQL UDF aggregate in ORDER BY / HAVING alone / SELECT alias.
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 HAVING a > 0 ORDER BY r4_hidden_count()"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 HAVING a > 10 ORDER BY r4_hidden_count()"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 HAVING r4_hidden_count() > 0"))
+			require.Equal(t, [][]string{{"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a FROM r4_udf_rows WHERE a = 7 ORDER BY r4_hidden_count()"))
+			require.Equal(t, [][]string{{"7", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a AS x, r4_hidden_count() FROM r4_udf_rows WHERE a = 7 HAVING x > 0"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a AS x, r4_hidden_count() FROM r4_udf_rows WHERE a = 7 HAVING x > 10"))
+
+			// Correlated subquery inside HAVING with expression-bodied SQL UDF aggregate
+			// and non-aggregated duplicate-row control.
+			require.Equal(t, [][]string{{"2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() FROM r4_udf_rows t WHERE t.a = 7 HAVING EXISTS (SELECT 1 FROM r4_udf_dim d WHERE d.b = t.a)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() FROM r4_udf_rows t WHERE t.a = 7 HAVING EXISTS (SELECT 1 FROM r4_udf_dim d WHERE d.b = t.a + 1)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() FROM r4_udf_empty t WHERE t.a = 7 HAVING EXISTS (SELECT 1 FROM r4_udf_dim d WHERE d.b = t.a)"))
+			require.Equal(t, [][]string{{"7"}, {"7"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT t.a FROM r4_udf_rows t WHERE t.a = 7 HAVING EXISTS (SELECT 1 FROM r4_udf_dim d WHERE d.b = t.a)"))
+
+			// SELECT-bodied SQL UDF control stays a scalar subquery: outer block remains
+			// non-aggregated and preserves duplicate rows.
+			require.Equal(t, [][]string{{"7", "3"}, {"7", "3"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, r4_subquery_count() FROM r4_udf_rows WHERE a = 7 HAVING a > 0"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT a, r4_subquery_count() FROM r4_udf_rows WHERE a = 7 HAVING a > 10"))
+
+			// Reversible numeric SET bitmap in HAVING with both late UDF aggregate and non-agg row filter.
+			require.Equal(t, [][]string{{"a", "2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT s, r4_hidden_count() FROM r5_fd_set WHERE s = CAST(1 AS UNSIGNED) HAVING s = CAST(1 AS UNSIGNED)"))
+			require.Equal(t, [][]string{{"2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT r4_hidden_count() FROM r5_fd_set WHERE s = CAST(1 AS UNSIGNED) HAVING s = CAST(1 AS UNSIGNED) AND s = 'a'"))
+			require.Equal(t, [][]string{{"a"}, {"a"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT s FROM r5_fd_set WHERE s = CAST(1 AS UNSIGNED) HAVING s = CAST(1 AS UNSIGNED)"))
+		})
+
+		t.Run("r6_having_any_value_nullability_not_in_and_all", func(t *testing.T) {
+			execOK(t, "SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'")
+			execOK(t, "CREATE TABLE r5_empty_nn (a BIGINT NOT NULL)")
+			execOK(t, "CREATE TABLE r5_pop_nn (a BIGINT NOT NULL)")
+			execOK(t, "INSERT INTO r5_pop_nn VALUES (7), (7), (8)")
+			execOK(t, "CREATE TABLE r5_rhs_nn (b BIGINT NOT NULL)")
+			execOK(t, "INSERT INTO r5_rhs_nn VALUES (7)")
+			execOK(t, "CREATE TABLE r5_rhs_empty (b BIGINT NOT NULL)")
+			execOK(t, "CREATE TABLE r5_rhs_other (b BIGINT NOT NULL)")
+			execOK(t, "INSERT INTO r5_rhs_other VALUES (8)")
+			execOK(t, "CREATE TABLE r5_rhs_null (b BIGINT)")
+			execOK(t, "INSERT INTO r5_rhs_null VALUES (NULL)")
+			execOK(t, "CREATE TABLE r5_rhs_pair (b BIGINT NOT NULL, c BIGINT NOT NULL)")
+			execOK(t, "INSERT INTO r5_rhs_pair VALUES (7, 1)")
+			execOK(t, "CREATE FUNCTION r6_hidden_count() RETURNS BIGINT LANGUAGE SQL AS 'count(*)'")
+
+			// Empty implicit group: COUNT(*) = 0, ANY_VALUE(a) = NULL.
+			// ABS(NULL) / arithmetic / CAST / CASE / IFNULL(a, a+1) / tuple / window
+			// NOT IN and != ALL against non-empty RHS must evaluate to UNKNOWN (0 rows).
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING ABS(a) NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT r6_hidden_count() AS c FROM r5_empty_nn WHERE a = 7 HAVING ABS(a) NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING (a + 1) NOT IN (SELECT b FROM r5_rhs_other)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING CAST(a AS BIGINT) != ALL (SELECT b FROM r5_rhs_nn)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING (CASE WHEN a > 0 THEN 1 ELSE a END) NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING (CASE WHEN a > 0 THEN a ELSE 1 END) NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING IFNULL(a, a + 1) NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING (ABS(a), 1) NOT IN (SELECT b, c FROM r5_rhs_pair)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING ABS(a) NOT IN (SELECT b FROM r5_rhs_null)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING a NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c, LAG(a, 1, a) OVER () AS lw FROM r5_empty_nn WHERE a = 7 HAVING lw NOT IN (SELECT b FROM r5_rhs_nn)"))
+
+			// Correlated HAVING subqueries referencing ABS(e.a): on empty input ANY_VALUE(e.a) is NULL,
+			// so r.b = ABS(NULL) filters out RHS rows (making NOT IN vacuously TRUE -> [["0"]]).
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn e WHERE e.a = 7 HAVING e.a NOT IN (SELECT r.b FROM r5_rhs_nn r WHERE r.b = ABS(e.a))"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn e WHERE e.a = 7 HAVING e.a NOT IN (SELECT r.b FROM r5_rhs_nn r WHERE r.b = ABS(e.a))"))
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn e WHERE e.a = 7 HAVING ABS((SELECT e.a FROM r5_rhs_nn LIMIT 1)) IS NULL"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn e WHERE e.a = 7 HAVING ABS((SELECT e.a FROM r5_rhs_nn LIMIT 1)) IS NULL"))
+
+			// Controls: empty RHS makes NOT IN / != ALL vacuously TRUE; non-null fallback stays non-null.
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING ABS(a) NOT IN (SELECT b FROM r5_rhs_empty)"))
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING CAST(a AS BIGINT) != ALL (SELECT b FROM r5_rhs_empty)"))
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING IFNULL(a, 0) NOT IN (SELECT b FROM r5_rhs_nn)"))
+
+			// Populated input controls.
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn WHERE a = 7 HAVING ABS(a) NOT IN (SELECT b FROM r5_rhs_nn)"))
+			require.Equal(t, [][]string{{"2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn WHERE a = 7 HAVING ABS(a) NOT IN (SELECT b FROM r5_rhs_other)"))
+			require.Equal(t, [][]string{{"2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn WHERE a = 7 HAVING CAST(a AS BIGINT) != ALL (SELECT b FROM r5_rhs_other)"))
+
+			// Negated EXISTS and IS [NOT] NULL controls preserve 2-valued semantics.
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING NOT EXISTS (SELECT 1 FROM r5_rhs_nn WHERE b = ABS(a))"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn WHERE a = 7 HAVING NOT EXISTS (SELECT 1 FROM r5_rhs_nn WHERE b = ABS(a))"))
+			require.Equal(t, [][]string{{"2"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_pop_nn WHERE a = 7 HAVING NOT EXISTS (SELECT 1 FROM r5_rhs_other WHERE b = ABS(a))"))
+			require.Empty(t,
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING ABS(a) IS NOT NULL"))
+			require.Equal(t, [][]string{{"0"}},
+				queryAllRowsStrings(t, ctx, conn, "SELECT COUNT(*) AS c FROM r5_empty_nn WHERE a = 7 HAVING ABS(a) IS NULL"))
+		})
+
 		t.Run("bvt_file_executes_twice_same_instance_zero_residue", func(t *testing.T) {
 			bvtPath := filepath.Join("..", "..", "test", "distributed", "cases", "dml", "select", "mysql_compat_only_full_group_by.sql")
 			resultPath := filepath.Join("..", "..", "test", "distributed", "cases", "dml", "select", "mysql_compat_only_full_group_by.result")
