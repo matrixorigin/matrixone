@@ -17,10 +17,10 @@ insert into a values (1),(2),(3);
 insert into b values (1,1),(5,5);
 analyze table nn_big, nn_small, s_small, s_big;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300482  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300949  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
 not_in_null.nn_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  2000  ¦  1  ¦  2000  ¦  1  ¦  56000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.s_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000  ¦  1  ¦  1000  ¦  1  ¦  28000  ¦  OK  ¦  q=1/1  𝄀
-not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300375  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
+not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299613  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
 select count(*) from a where a.id not in (select b.k from a x left join b on x.id = b.id);
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -158,13 +158,13 @@ insert into s200k select result, concat('k', result) from generate_series(1, 200
 insert into sv1m select result, concat('k', result) from generate_series(1, 1000000) g;
 analyze table a1m, b1m, c1m, m200k, mb200k, s200k, sv1m;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299554  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
-not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  299868  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
-not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299679  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299072  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300240  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300170  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
 not_in_null.m200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  5600000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.mb200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  11200000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.s200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  15200000  ¦  OK  ¦  q=1/1  𝄀
-not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300814  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
+not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300051  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
 select count(*) from a1m left join b1m on a1m.id = b1m.id where b1m.k not in (select id from c1m);
 ➤ count(*)[-5,64,0]  𝄀
 1000000
@@ -347,6 +347,49 @@ select id from cx where id not in (select m from cv) limit 1;
 with c as (select max(id) as m from cx where id not in (select max(k) from cy where k < 0)) select id from cx where id not in (select m from c) and id not in (select m from c) limit 1;
 ➤ id[-5,64,0]
 drop view cv;
+create table px (id bigint not null);
+create table py (k bigint not null);
+insert into px values (1),(2);
+insert into py values (1);
+prepare pnull from 'select id from px where id not in (select max(k) from py where k < 0)';
+prepare pnonull from 'select id from px where id not in (select k from py)';
+prepare pparam from 'select id from px where id > ? and id not in (select max(k) from py where k < ?)';
+execute pnull;
+➤ id[-5,64,0]
+set sql_select_limit = 1;
+execute pnonull;
+➤ id[-5,64,0]  𝄀
+2
+set sql_select_limit = default;
+execute pnull;
+➤ id[-5,64,0]
+execute pnonull;
+➤ id[-5,64,0]  𝄀
+2
+set @a = 0;
+set @b = 0;
+execute pparam using @a, @b;
+➤ id[-5,64,0]
+set @b = 5;
+execute pparam using @a, @b;
+➤ id[-5,64,0]  𝄀
+2
+prepare pdep from 'select id from px where id not in (select max(k) from py where k < 9)';
+execute pdep;
+➤ id[-5,64,0]  𝄀
+2
+set sql_select_limit = 1;
+execute pdep;
+➤ id[-5,64,0]  𝄀
+2
+set sql_select_limit = default;
+execute pdep;
+➤ id[-5,64,0]  𝄀
+2
+deallocate prepare pdep;
+deallocate prepare pnull;
+deallocate prepare pnonull;
+deallocate prepare pparam;
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;
 select count(*) from a1m where a1m.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000);

@@ -277,11 +277,12 @@ func TestPrepareStmtInvalidatesCachedCompileWithoutDoubleRelease(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	cached := compile.NewCompile("", "", "", "", "", nil, proc, nil, false, nil, time.Now())
 	cached.SetIsPrepare(true)
-	prepared := &PrepareStmt{compile: cached}
+	prepared := &PrepareStmt{compiles: preparedCompiles{first: cached}}
 
 	invalidated := prepared.invalidateCachedCompile()
-	require.Same(t, cached, invalidated)
-	require.Nil(t, prepared.compile)
+	require.Len(t, invalidated, 1)
+	require.Same(t, cached, invalidated[0])
+	require.Nil(t, prepared.compiles.first)
 	require.True(t, prepared.needsRebuild)
 	require.True(t, prepared.compileNeedsRebuild)
 
@@ -1609,7 +1610,7 @@ func TestInitExecuteStmtParamDirectResultSpecializationUsesBoundedCache(t *testi
 	ordinaryCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = ordinaryCompile
+	prepareStmt.compiles.first = ordinaryCompile
 	ordinaryColDef := [][]byte{[]byte("prepare-time-text")}
 	prepareStmt.ColDefData = ordinaryColDef
 
@@ -1836,7 +1837,7 @@ func TestInitExecuteStmtParamDirectTextIgnoresNestedNumericMarker(t *testing.T) 
 		byte(defines.MYSQL_TYPE_LONG), 0,
 	}
 	ordinaryPlan := prepareStmt.PreparePlan.GetDcl().GetPrepare().Plan
-	prepareStmt.compile = compile.NewCompile(
+	prepareStmt.compiles.first = compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
 
@@ -2995,7 +2996,7 @@ func TestInitExecuteStmtParamKeepsDirectResultSpecializationAcrossNoOpPlanScan(t
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = sentinel
+	prepareStmt.compiles.first = sentinel
 
 	retComp, runtimePlan, stmt, _, owned, err := initExecuteStmtParam(
 		execCtx, ses, cw, nil, prepareStmt.Name)
@@ -3024,7 +3025,7 @@ func TestInitExecuteStmtParamSpecializesSQLExecuteCommonTypePlan(t *testing.T) {
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = sentinel
+	prepareStmt.compiles.first = sentinel
 	writer := execCtx.resper.MysqlRrWr().(*testMysqlWriter)
 	writer.makeColumnDefDataFunc = func(context.Context, []*plan.ColDef) ([][]byte, error) {
 		return nil, errors.New("SQL EXECUTE must not build binary-protocol column definitions")
@@ -3035,7 +3036,7 @@ func TestInitExecuteStmtParamSpecializesSQLExecuteCommonTypePlan(t *testing.T) {
 	require.Nil(t, retComp,
 		"the prepare-time compile cannot execute a common-type-specialized plan: plan=%s params=%#v",
 		runtimePlan.String(), cw.paramVals)
-	require.Same(t, sentinel, prepareStmt.compile, "specialization must not replace the cached compile")
+	require.Same(t, sentinel, prepareStmt.compiles.first, "specialization must not replace the cached compile")
 	require.NotSame(t, originalPlan, runtimePlan)
 	require.Len(t, cw.paramVals, 1)
 	paramValue, ok := plan2.AsParamValue(cw.paramVals[0])
@@ -4307,7 +4308,7 @@ func BenchmarkInitExecuteStmtParamRepeatedIntegerAssignment(b *testing.B) {
 				require.NoError(b, vector.AppendBytes(prepareStmt.params, []byte(value), false, cw.proc.Mp()))
 				prepareStmt.ParamTypes = append(prepareStmt.ParamTypes, byte(defines.MYSQL_TYPE_LONGLONG), 0)
 			}
-			prepareStmt.compile = compile.NewCompile(
+			prepareStmt.compiles.first = compile.NewCompile(
 				"", "", prepareStmt.Sql, "", "", nil,
 				cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
 			_, firstPlan, stmt, _, owned, err := initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cw, nil, prepareStmt.Name, optimizer.CurrentContext().Resolve, &preparedTestCompiler{CompilerContext: optimizer.CurrentContext(), proc: cw.proc})
@@ -4315,7 +4316,7 @@ func BenchmarkInitExecuteStmtParamRepeatedIntegerAssignment(b *testing.B) {
 			if owned && stmt != nil {
 				stmt.Free()
 			}
-			cachedCompile := prepareStmt.compile
+			cachedCompile := prepareStmt.compiles.first
 			if cw.runtimeCachePlan != nil {
 				cachedCompile = compile.NewCompile(
 					"", "", prepareStmt.Sql, "", "", nil,
@@ -5623,7 +5624,7 @@ func TestInitExecuteStmtParamSkipsPrepareCompileWithoutCache(t *testing.T) {
 	ret, err := cw.Compile(execCtx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, ret)
-	require.Nil(t, prepareStmt.compile)
+	require.Nil(t, prepareStmt.compiles.first)
 }
 
 // Without a schema change the cached compile must be reused as-is instead of
@@ -5640,13 +5641,13 @@ func TestInitExecuteStmtParamReusesCachedCompileWhenNoSchemaChange(t *testing.T)
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = sentinel
+	prepareStmt.compiles.first = sentinel
 
 	retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(
 		execCtx, ses, cw, nil, prepareStmt.Name)
 	require.NoError(t, err)
 	require.Same(t, sentinel, retComp)
-	require.Same(t, sentinel, prepareStmt.compile)
+	require.Same(t, sentinel, prepareStmt.compiles.first)
 	require.NotNil(t, retPlan)
 	require.NotNil(t, retStmt)
 }
@@ -5775,7 +5776,7 @@ func TestInitExecuteStmtParamReusesStableSubscriptionSelect(t *testing.T) {
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = sentinel
+	prepareStmt.compiles.first = sentinel
 
 	retComp, _, _, _, _, err := initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cw, nil, prepareStmt.Name, func(string, string, *plan.Snapshot, *plan2.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
 		return &plan.ObjectRef{
@@ -5786,7 +5787,7 @@ func TestInitExecuteStmtParamReusesStableSubscriptionSelect(t *testing.T) {
 	}, ses.GetTxnCompileCtx())
 	require.NoError(t, err)
 	require.Same(t, sentinel, retComp)
-	require.Same(t, sentinel, prepareStmt.compile)
+	require.Same(t, sentinel, prepareStmt.compiles.first)
 }
 
 func BenchmarkInitExecuteStmtParamReusesStableSubscriptionSelect(b *testing.B) {
@@ -5891,10 +5892,10 @@ func TestInitExecuteStmtParamRebuildsUntilPlanSnapshotProtocolIsActive(t *testin
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = sentinel
+	prepareStmt.compiles.first = sentinel
 	for range 2 {
 		oldPlan := prepareStmt.PreparePlan
-		oldCompile := prepareStmt.compile
+		oldCompile := prepareStmt.compiles.first
 		oldCompiledPlan := oldCompile.GetPlan()
 		retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(
 			execCtx, ses, cw, nil, prepareStmt.Name)
@@ -5905,7 +5906,7 @@ func TestInitExecuteStmtParamRebuildsUntilPlanSnapshotProtocolIsActive(t *testin
 		require.Equal(t, defines.MORPCVersion31, prepareStmt.protocolVersion)
 		require.NotSame(t, oldCompiledPlan, retComp.GetPlan())
 		require.Same(t, retPlan, retComp.GetPlan())
-		require.Same(t, retComp, prepareStmt.compile)
+		require.Same(t, retComp, prepareStmt.compiles.first)
 		require.False(t, cw.planGenerationReused)
 	}
 
@@ -6078,7 +6079,7 @@ func TestInitExecuteStmtParamRebuildsPlanInvalidatedDuringRun(t *testing.T) {
 	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
 	require.False(t, prepareStmt.needsRebuild)
 	require.False(t, prepareStmt.compileNeedsRebuild)
-	require.Equal(t, prepareStmt.compile, retComp)
+	require.Equal(t, prepareStmt.compiles.first, retComp)
 }
 
 func TestInitExecuteStmtParamBypassesButRetainsCachedTopologyForExplicitSchedulingIntent(t *testing.T) {
@@ -6088,14 +6089,14 @@ func TestInitExecuteStmtParamBypassesButRetainsCachedTopologyForExplicitScheduli
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = sentinel
+	prepareStmt.compiles.first = sentinel
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), queryMaxWorkers, int64(2)))
 
 	retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(
 		execCtx, ses, cw, nil, prepareStmt.Name)
 	require.NoError(t, err)
 	require.Nil(t, retComp)
-	require.Same(t, sentinel, prepareStmt.compile)
+	require.Same(t, sentinel, prepareStmt.compiles.first)
 	require.NotNil(t, retPlan)
 	require.NotNil(t, retStmt)
 }
@@ -6125,7 +6126,7 @@ func TestInitExecuteStmtParamBypassesCachedTopologyForPreparedSiriusExecution(t 
 			sentinel := compile.NewCompile(
 				"", "", prepareStmt.Sql, "", "", nil,
 				cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-			prepareStmt.compile = sentinel
+			prepareStmt.compiles.first = sentinel
 
 			for range 2 {
 				retComp, retPlan, retStmt, originSQL, _, err := initExecuteStmtParam(
@@ -6137,7 +6138,7 @@ func TestInitExecuteStmtParamBypassesCachedTopologyForPreparedSiriusExecution(t 
 				)
 				require.NoError(t, err)
 				require.Nil(t, retComp)
-				require.Same(t, sentinel, prepareStmt.compile)
+				require.Same(t, sentinel, prepareStmt.compiles.first)
 				require.NotNil(t, retPlan)
 				require.NotNil(t, retStmt)
 				require.True(t, siriusStatementSelected(originSQL, retStmt))
@@ -6865,7 +6866,7 @@ func TestInitExecuteStmtParamSpecializesDirectTypedNullBlob(t *testing.T) {
 	}()
 	require.Equal(t, []int32{0}, prepareStmt.directResultParamPositions)
 	ordinaryPlan := prepareStmt.PreparePlan.GetDcl().GetPrepare().Plan
-	prepareStmt.compile = compile.NewCompile(
+	prepareStmt.compiles.first = compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
 
@@ -7343,7 +7344,7 @@ func TestPreparedStatsAdmissionPreservesStableCompileAndRejectsError(t *testing.
 	defer prepared.Close()
 	ctx.proc = cw.proc
 	sentinel := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-	prepared.compile = sentinel
+	prepared.compiles.first = sentinel
 	for range 2 {
 		ret, _, stmt, _, owned, err := initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cw, nil, prepared.Name, base.Resolve, ctx)
 		if owned && stmt != nil {
@@ -7357,7 +7358,7 @@ func TestPreparedStatsAdmissionPreservesStableCompileAndRejectsError(t *testing.
 	_, _, _, _, _, err := initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cw, nil, prepared.Name, base.Resolve, ctx)
 	require.ErrorIs(t, err, ctx.err)
 	require.True(t, prepared.needsRebuild, "a rejected generation must not be admitted on a later execute")
-	require.Same(t, sentinel, prepared.compile, "existing rebuild/Close owns exactly-once compile cleanup")
+	require.Same(t, sentinel, prepared.compiles.first, "existing rebuild/Close owns exactly-once compile cleanup")
 }
 
 // Replace storage observations only; admission, binding and rebuild use their
@@ -7391,7 +7392,7 @@ func TestPreparedStatsGrowthRebuildsExecutionStrategy(t *testing.T) {
 	original := prepared.PreparePlan.GetDcl().GetPrepare().Plan
 	require.Equal(t, plan2.ExecTypeTP, plan2.GetExecType(original.GetQuery(), false, true))
 	sentinel := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-	prepared.compile = sentinel
+	prepared.compiles.first = sentinel
 	// Keep the real session compiler/rebuild owner, replacing only storage
 	// observations so the distribution threshold needs no large physical data.
 	_, table, err := base.Resolve("tpch", "nation", nil, nil)
