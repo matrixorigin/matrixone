@@ -1371,6 +1371,20 @@ func NewParseError(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrParseError, msg)
 }
 
+// NewRawParseError constructs a direct *Error with ErrParseError (20303 -> 1064/42000)
+// and synchronous error reporting without prepending "SQL parser error: " to msg.
+func NewRawParseError(ctx context.Context, msg string) *Error {
+	item := errorMsgRefer[ErrParseError]
+	err := &Error{
+		code:      ErrParseError,
+		mysqlCode: item.mysqlCode,
+		message:   msg,
+		sqlState:  item.sqlStates[0],
+	}
+	_ = errutil.WithContextWithDepth(ctx, err, 1)
+	return err
+}
+
 func NewConstraintViolationf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrConstraintViolation, msg)

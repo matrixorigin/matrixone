@@ -38,6 +38,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
@@ -987,6 +989,277 @@ func TestTableMaintenancePreparedStatementRejected(t *testing.T) {
 		require.ErrorAs(t, err, &moErr)
 		require.Equal(t, moerr.ER_UNSUPPORTED_PS, moErr.MySQLCode())
 	}
+}
+
+func TestPrepareStringStatementPreservesExactSyntaxErrorMessage(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 97)
+	execCtx := &ExecCtx{reqCtx: context.Background(), ses: ses}
+	defer execCtx.Close()
+
+	capWire := &prepareResponseCaptureConn{}
+	capConn, connErr := NewIOSession(capWire, getPu(""), "")
+	require.NoError(t, connErr)
+	mp := NewMysqlClientProtocol("", 97, capConn, 1024, getPu("").SV)
+	mp.SetSession(ses)
+	mp.capability = CLIENT_PROTOCOL_41
+
+	rowCol := func(row *motrace.StatementInfo, ctx context.Context) (string, string, string) {
+		r := row.GetTable().GetRow(ctx)
+		defer r.Free()
+		row.FillRow(ctx, r)
+		vals := r.ToStrings()
+		var status, errCode, errText string
+		for i, col := range r.Table.Columns {
+			switch col.Name {
+			case "status":
+				status = vals[i]
+			case "err_code":
+				errCode = vals[i]
+			case "error":
+				errText = vals[i]
+			}
+		}
+		return status, errCode, errText
+	}
+
+	errInfoCode := func(ctx context.Context, reported error) string {
+		h := &motrace.MOErrorHolder{Error: reported, Timestamp: time.Now()}
+		r := h.GetTable().GetRow(ctx)
+		defer r.Free()
+		h.FillRow(ctx, r)
+		vals := r.ToStrings()
+		for i, col := range r.Table.Columns {
+			if col.Name == "err_code" {
+				return vals[i]
+			}
+		}
+		return ""
+	}
+
+	cases := []struct {
+		name    string
+		sql     string
+		wantMsg string
+	}{
+		{
+			name:    "numeric exponent invalid",
+			sql:     "select 1.5e",
+			wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " 1.5e";`,
+		},
+		{
+			name:    "numeric signed exponent invalid",
+			sql:     "select 1.5e+",
+			wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 12 near " 1.5e+";`,
+		},
+		{
+			name:    "prepare reprepare select from",
+			sql:     "select from",
+			wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " from";`,
+		},
+		{
+			name:    "syntax near suspended not misclassified as access denied",
+			sql:     "select from suspended",
+			wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " from suspended";`,
+		},
+		{
+			name:    "malformed check table",
+			sql:     "CHECK TABLE t1 BOGUS",
+			wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. invalid CHECK TABLE option at line 1 column 20 near " BOGUS";`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var reported []error
+			prevReporter := errutil.GetReportErrorFunc()
+			errutil.SetErrorReporter(func(_ context.Context, e error, _ int) {
+				reported = append(reported, e)
+			})
+			defer errutil.SetErrorReporter(prevReporter)
+
+			_, _, _, _, err := prepareStringStatement(execCtx, ses, tc.sql, sessionSQLModeForParser(ses))
+			require.Error(t, err)
+			require.False(t, strings.HasPrefix(err.Error(), "SQL parser error: "), "unexpected wrapper prefix: %q", err.Error())
+			require.Equal(t, tc.wantMsg, err.Error())
+
+			// Upstream direct & As-visible typed parse identity (ErrParseError 20303 -> 1064/42000).
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError), "expected direct moerr.IsMoErrCode ErrParseError")
+			gotCode, ok := moerr.GetMoErrCode(err)
+			require.True(t, ok)
+			require.Equal(t, uint16(moerr.ErrParseError), gotCode)
+			require.True(t, moerr.IsSameMoErr(err, moerr.NewParseError(execCtx.reqCtx, "control")))
+			require.True(t, moerr.IsMoErrCode(moerr.ConvertGoError(execCtx.reqCtx, err), moerr.ErrParseError))
+
+			var moErr *moerr.Error
+			require.ErrorAs(t, err, &moErr)
+			require.Equal(t, uint16(moerr.ErrParseError), moErr.ErrorCode())
+			require.Equal(t, uint16(moerr.ER_PARSE_ERROR), moErr.MySQLCode())
+			require.Equal(t, "42000", moErr.SqlState())
+
+			// Error telemetry reporter must receive typed ErrParseError (20303).
+			require.NotEmpty(t, reported)
+			require.Equal(t, fmt.Sprintf("%d", moerr.ErrParseError), errInfoCode(execCtx.reqCtx, reported[len(reported)-1]))
+
+			// StatementInfo.FillRow must record Failed + err_code 20303 (not ErrInfo 100) + exact raw syntax message.
+			status, errCode, errText := rowCol(&motrace.StatementInfo{
+				Status: motrace.StatementStatusFailed,
+				Error:  err,
+			}, execCtx.reqCtx)
+			require.Equal(t, "Failed", status)
+			require.Equal(t, fmt.Sprintf("%d", moerr.ErrParseError), errCode)
+			require.Equal(t, tc.wantMsg, errText)
+
+			code, state, msg := RewriteError(err, ses.GetUserName())
+			require.Equal(t, uint16(moerr.ER_PARSE_ERROR), code)
+			require.Equal(t, "42000", state)
+			require.Equal(t, tc.wantMsg, msg)
+
+			// Verify MysqlProtocolImpl.SendResponse emits MySQL 1064 / 42000 with exact wire text.
+			capWire.writes = nil
+			require.NoError(t, mp.SendResponse(execCtx.reqCtx, NewGeneralErrorResponse(COM_QUERY, 0, err)))
+			packets := splitProtocolPackets(t, capWire.writes)
+			require.Len(t, packets, 1)
+			require.Equal(t, byte(0xff), packets[0][0])
+			wireCode := uint16(packets[0][1]) | uint16(packets[0][2])<<8
+			require.Equal(t, uint16(moerr.ER_PARSE_ERROR), wireCode)
+			require.Equal(t, "#42000", string(packets[0][3:9]))
+			require.Equal(t, tc.wantMsg, string(packets[0][9:]))
+		})
+	}
+
+	t.Run("COM_STMT_PREPARE malformed CHECK preserves 20303 audit identity and 1064 wire packet", func(t *testing.T) {
+		wantMsg := `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. invalid CHECK TABLE option at line 1 column 20 near " BOGUS";`
+
+		var reported []error
+		prevReporter := errutil.GetReportErrorFunc()
+		errutil.SetErrorReporter(func(_ context.Context, e error, _ int) {
+			reported = append(reported, e)
+		})
+		defer errutil.SetErrorReporter(prevReporter)
+
+		ses.beginResponseAccounting()
+		reqCtx := defines.AttachAccountId(context.Background(), sysAccountID)
+		ec := &ExecCtx{reqCtx: reqCtx, ses: ses}
+		defer ec.Close()
+
+		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_STMT_PREPARE, data: []byte("CHECK TABLE t1 BOGUS")})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, ErrorResponse, resp.category)
+		respErr, ok := resp.GetData().(error)
+		require.True(t, ok)
+		require.Equal(t, wantMsg, respErr.Error())
+
+		// Deferred statement audit error must retain direct & As-visible typed ErrParseError (20303), not ErrInfo (100).
+		auditedErr := ses.pendingStatementError
+		if auditedErr == nil {
+			auditedErr = respErr
+		}
+		require.True(t, moerr.IsMoErrCode(respErr, moerr.ErrParseError), "expected direct moerr.IsMoErrCode ErrParseError on COM_STMT_PREPARE")
+		respCode, respOK := moerr.GetMoErrCode(respErr)
+		require.True(t, respOK)
+		require.Equal(t, uint16(moerr.ErrParseError), respCode)
+		require.True(t, moerr.IsMoErrCode(auditedErr, moerr.ErrParseError))
+		require.True(t, moerr.IsMoErrCode(moerr.ConvertGoError(reqCtx, respErr), moerr.ErrParseError))
+
+		var moErr *moerr.Error
+		require.ErrorAs(t, auditedErr, &moErr)
+		require.Equal(t, uint16(moerr.ErrParseError), moErr.ErrorCode())
+		status, errCode, errText := rowCol(&motrace.StatementInfo{
+			Status: motrace.StatementStatusFailed,
+			Error:  auditedErr,
+		}, reqCtx)
+		require.Equal(t, "Failed", status)
+		require.Equal(t, fmt.Sprintf("%d", moerr.ErrParseError), errCode)
+		require.Equal(t, wantMsg, errText)
+
+		require.NotEmpty(t, reported)
+		var sawParseReport bool
+		for _, re := range reported {
+			if errInfoCode(reqCtx, re) == fmt.Sprintf("%d", moerr.ErrParseError) {
+				sawParseReport = true
+				break
+			}
+		}
+		require.True(t, sawParseReport, "expected typed ErrParseError (20303) telemetry report")
+
+		// Wire packet + SHOW ERRORS diagnostic snapshot must carry 1064 / 42000 and exact raw syntax text.
+		ses.resetDiagnostics()
+		capWire.writes = nil
+		require.NoError(t, mp.SendResponse(reqCtx, resp))
+		packets := splitProtocolPackets(t, capWire.writes)
+		require.Len(t, packets, 1)
+		require.Equal(t, byte(0xff), packets[0][0])
+		require.Equal(t, uint16(moerr.ER_PARSE_ERROR), uint16(packets[0][1])|uint16(packets[0][2])<<8)
+		require.Equal(t, "#42000", string(packets[0][3:9]))
+		require.Equal(t, wantMsg, string(packets[0][9:]))
+
+		diag := ses.diagnosticsSnapshot()
+		require.Equal(t, 1, diag.length())
+		require.Equal(t, "Error", diag.records[0].Level)
+		require.Equal(t, uint16(moerr.ER_PARSE_ERROR), diag.records[0].Code)
+		require.Equal(t, wantMsg, diag.records[0].Message)
+	})
+
+	t.Run("SendResponse and RewriteError normalize all parse error representations and preserve login semantics", func(t *testing.T) {
+		posVal := mysql.PositionedErr{Err: "You have an error in your SQL syntax", Line: 1, Col: 12, Near: " from suspended"}
+		posPtr := &mysql.PositionedErr{Err: "You have an error in your SQL syntax", Line: 1, Col: 12, Near: " from suspended"}
+		typedParse := moerr.NewParseError(execCtx.reqCtx, posVal.Error())
+
+		parseCases := []struct {
+			name string
+			err  error
+		}{
+			{name: "raw value PositionedErr", err: posVal},
+			{name: "wrapped value PositionedErr", err: fmt.Errorf("wrap: %w", posVal)},
+			{name: "raw pointer PositionedErr", err: posPtr},
+			{name: "wrapped pointer PositionedErr", err: fmt.Errorf("wrap: %w", posPtr)},
+			{name: "typed moerr ErrParseError near suspended", err: typedParse},
+		}
+		for _, tc := range parseCases {
+			t.Run(tc.name, func(t *testing.T) {
+				code, state, msg := RewriteError(tc.err, "u1")
+				require.Equal(t, uint16(moerr.ER_PARSE_ERROR), code)
+				require.Equal(t, "42000", state)
+				require.Equal(t, tc.err.Error(), msg)
+
+				capWire.writes = nil
+				require.NoError(t, mp.SendResponse(execCtx.reqCtx, NewGeneralErrorResponse(COM_QUERY, 0, tc.err)))
+				packets := splitProtocolPackets(t, capWire.writes)
+				require.Len(t, packets, 1)
+				require.Equal(t, uint16(moerr.ER_PARSE_ERROR), uint16(packets[0][1])|uint16(packets[0][2])<<8)
+				require.Equal(t, "#42000", string(packets[0][3:9]))
+				require.Equal(t, tc.err.Error(), string(packets[0][9:]))
+			})
+		}
+
+		// Wrapped *moerr.Error retains its typed MySQL error code (e.g., 1295 for ErrUnsupportedPS).
+		wrappedPS := fmt.Errorf("wrap: %w", moerr.NewUnsupportedPS(execCtx.reqCtx))
+		code, state, msg := RewriteError(wrappedPS, "u1")
+		require.Equal(t, uint16(moerr.ER_UNSUPPORTED_PS), code)
+		require.Equal(t, moerr.MySQLDefaultSqlState, state)
+		require.Equal(t, wrappedPS.Error(), msg)
+
+		// Ordinary account-suspended login error keeps existing 1045 / 28000 access-denied mapping.
+		loginErr := moerr.NewInternalError(execCtx.reqCtx, "account is suspended")
+		code, state, msg = RewriteError(loginErr, "u1")
+		require.Equal(t, uint16(moerr.ER_ACCESS_DENIED_ERROR), code)
+		require.Equal(t, "28000", state)
+		require.Contains(t, msg, "Access denied for user")
+
+		// Ordinary COM_QUERY syntax error control keeps "SQL parser error: " prefix and direct ErrParseError (20303).
+		reqCtx := defines.AttachAccountId(context.Background(), sysAccountID)
+		qEC := &ExecCtx{reqCtx: reqCtx, ses: ses}
+		defer qEC.Close()
+		qResp, qExecErr := ExecRequest(ses, qEC, &Request{cmd: COM_QUERY, data: []byte("select 1.5e;")})
+		require.NoError(t, qExecErr)
+		require.NotNil(t, qResp)
+		require.Equal(t, ErrorResponse, qResp.category)
+		qErr, qOK := qResp.GetData().(error)
+		require.True(t, qOK)
+		require.True(t, moerr.IsMoErrCode(qErr, moerr.ErrParseError))
+		require.True(t, strings.HasPrefix(qErr.Error(), "SQL parser error: You have an error in your SQL syntax;"), "COM_QUERY must retain SQL parser error prefix: %q", qErr.Error())
+	})
 }
 
 func TestBuildChecksumDerivedSQLAndTempTableAuthBypass(t *testing.T) {

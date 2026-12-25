@@ -2555,7 +2555,7 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode 
 	)
 	if err != nil {
 		if _, ok := err.(*moerr.Error); !ok {
-			err = moerr.NewParseError(execCtx.reqCtx, err.Error())
+			err = moerr.NewRawParseError(execCtx.reqCtx, err.Error())
 		}
 		return rewritten, nil, nil, 0, err
 	}

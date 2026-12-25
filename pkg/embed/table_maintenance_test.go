@@ -112,6 +112,22 @@ func TestTableMaintenanceStatements(t *testing.T) {
 			return got
 		}
 
+		queryShowErrors := func(t *testing.T, conn *sql.Conn) []warningRow {
+			t.Helper()
+			rows, qErr := conn.QueryContext(ctx, "SHOW ERRORS")
+			require.NoError(t, qErr)
+			defer rows.Close()
+
+			var got []warningRow
+			for rows.Next() {
+				var r warningRow
+				require.NoError(t, rows.Scan(&r.level, &r.code, &r.message))
+				got = append(got, r)
+			}
+			require.NoError(t, rows.Err())
+			return got
+		}
+
 		requireMySQLErr := func(t *testing.T, query string, err error, code uint16) {
 			t.Helper()
 			require.Error(t, err, query)
@@ -665,10 +681,90 @@ func TestTableMaintenanceStatements(t *testing.T) {
 				requireMySQLErr(t, "COM_STMT_PREPARE "+ps, prepareExpectError(t, rootConn, ps), 1295)
 			}
 
+			const wantBadCheckMsg = `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. invalid CHECK TABLE option at line 1 column 20 near " BOGUS";`
 			_, badPrepErr := rootConn.ExecContext(ctx, "PREPARE p_bad FROM 'CHECK TABLE t1 BOGUS'")
 			requireMySQLErr(t, "PREPARE bad syntax", badPrepErr, 1064)
+			var myErr *gomysql.MySQLError
+			require.ErrorAs(t, badPrepErr, &myErr)
+			require.Equal(t, [5]byte{'4', '2', '0', '0', '0'}, myErr.SQLState)
+			require.False(t, strings.HasPrefix(myErr.Message, "SQL parser error: "), "unexpected prefix: %q", myErr.Message)
+			require.Equal(t, wantBadCheckMsg, myErr.Message)
+			require.Equal(t, []warningRow{{level: "Error", code: 1064, message: wantBadCheckMsg}}, queryShowErrors(t, rootConn))
 
-			requireMySQLErr(t, "COM_STMT_PREPARE bad syntax", prepareExpectError(t, rootConn, "CHECK TABLE t1 BOGUS"), 1064)
+			comPrepBadErr := prepareExpectError(t, rootConn, "CHECK TABLE t1 BOGUS")
+			requireMySQLErr(t, "COM_STMT_PREPARE bad syntax", comPrepBadErr, 1064)
+			require.ErrorAs(t, comPrepBadErr, &myErr)
+			require.Equal(t, [5]byte{'4', '2', '0', '0', '0'}, myErr.SQLState)
+			require.False(t, strings.HasPrefix(myErr.Message, "SQL parser error: "), "unexpected prefix: %q", myErr.Message)
+			require.Equal(t, wantBadCheckMsg, myErr.Message)
+			require.Equal(t, []warningRow{{level: "Error", code: 1064, message: wantBadCheckMsg}}, queryShowErrors(t, rootConn))
+
+			// Regression for BVT numeric_literal_exponent.test and prepare_reprepare.test:
+			// PREPARE FROM '...' / @var must preserve exact syntax error message without "SQL parser error: ".
+			for _, tc := range []struct {
+				setup   string
+				query   string
+				wantMsg string
+			}{
+				{
+					query:   "PREPARE numeric_exponent_invalid FROM 'select 1.5e'",
+					wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " 1.5e";`,
+				},
+				{
+					query:   "PREPARE numeric_signed_exponent_invalid FROM 'select 1.5e+'",
+					wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 12 near " 1.5e+";`,
+				},
+				{
+					setup:   "SET @bad_prepare_sql = 'select from'",
+					query:   "PREPARE stale_stmt FROM @bad_prepare_sql",
+					wantMsg: `You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " from";`,
+				},
+			} {
+				if tc.setup != "" {
+					execSQL(t, rootConn, tc.setup)
+				}
+				_, pErr := rootConn.ExecContext(ctx, tc.query)
+				requireMySQLErr(t, tc.query, pErr, 1064)
+				var prepErr *gomysql.MySQLError
+				require.ErrorAs(t, pErr, &prepErr)
+				require.Equal(t, [5]byte{'4', '2', '0', '0', '0'}, prepErr.SQLState, tc.query)
+				require.False(t, strings.HasPrefix(prepErr.Message, "SQL parser error: "), "unexpected prefix for %q: %q", tc.query, prepErr.Message)
+				require.Equal(t, tc.wantMsg, prepErr.Message, tc.query)
+			}
+
+			// Verify exact analyze_stmt.sql CHECK TABLE sequence matches analyze_stmt.result rows.
+			execSQL(t, rootConn,
+				"DROP DATABASE IF EXISTS db_analyze_stmt_check",
+				"CREATE DATABASE db_analyze_stmt_check",
+				"USE db_analyze_stmt_check",
+				"CREATE TABLE t_analyze_01(a INT, b VARCHAR(10))",
+				"CREATE TABLE t_analyze_02(x INT, y INT)",
+			)
+			for _, q := range []string{
+				"check table t_analyze_01",
+				"check table t_analyze_01 extended",
+				"check table t_analyze_01 for upgrade",
+			} {
+				cols, rows := queryStatusRows(t, rootConn, q)
+				require.Equal(t, []string{"Table", "Op", "Msg_type", "Msg_text"}, cols)
+				require.Equal(t, []statusRow{{"db_analyze_stmt_check.t_analyze_01", "check", "status", "OK"}}, rows, q)
+			}
+			for _, q := range []string{
+				"check table t_analyze_01, t_analyze_02",
+				"check table t_analyze_01, t_analyze_02 extended",
+			} {
+				cols, rows := queryStatusRows(t, rootConn, q)
+				require.Equal(t, []string{"Table", "Op", "Msg_type", "Msg_text"}, cols)
+				require.Equal(t, []statusRow{
+					{"db_analyze_stmt_check.t_analyze_01", "check", "status", "OK"},
+					{"db_analyze_stmt_check.t_analyze_02", "check", "status", "OK"},
+				}, rows, q)
+			}
+			execSQL(t, rootConn, "BEGIN")
+			cols, rows := queryStatusRows(t, rootConn, "check table t_analyze_01")
+			require.Equal(t, []string{"Table", "Op", "Msg_type", "Msg_text"}, cols)
+			require.Equal(t, []statusRow{{"db_analyze_stmt_check.t_analyze_01", "check", "status", "OK"}}, rows)
+			execSQL(t, rootConn, "ROLLBACK", "USE tm_db1", "DROP DATABASE db_analyze_stmt_check")
 		})
 
 		t.Run("RBAC privileges, CALL RBAC, and cross-account isolation", func(t *testing.T) {
