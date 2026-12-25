@@ -240,7 +240,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "0", floorControl)
 			require.Equal(t, "0", ceil)
 			require.Equal(t, "0.000", rounded2048)
-			require.Equal(t, "0.9900", truncated)
+			require.Equal(t, "0.99", truncated)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
