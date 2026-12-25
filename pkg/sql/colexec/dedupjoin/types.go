@@ -245,6 +245,7 @@ type container struct {
 	resultBatchByteLimit int
 	probeBat             *batch.Batch
 	probeRow             int
+	resultProbeRow       int // probeRow when the result batch was empty
 	probeGroup           uint64
 	probeActionIdx       int
 	probeActionActive    bool
@@ -280,7 +281,7 @@ type container struct {
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	savedVecs             []*vector.Vector
-	setChecks             []setCheck
+	labelChecks           []labelCheck
 	actionBeforeVecs      []*vector.Vector
 	actionImageBeforeVecs []*vector.Vector
 	groupBeforeVecs       []*vector.Vector

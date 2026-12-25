@@ -163,14 +163,24 @@ Row 1 was cut by GROUP_CONCAT()
 set session group_concat_max_len = default;
 create table loose (id int primary key, s set('a','b'), n int);
 insert into loose values (1,'a',1),(2,'a',1),(3,'a',1);
-insert ignore into loose(id) values (1) on duplicate key update s = 9;
 prepare p from 'insert into loose(id) values (2) on duplicate key update s = ?';
 prepare q from 'insert into loose(id, s) values (4, ?)';
 set @old_sql_mode = @@sql_mode;
 set session sql_mode = '';
 insert into loose(id) values (3) on duplicate key update s = 10, n = s;
+Data truncated for SET value: '10'
+insert into loose(id) values (3) on duplicate key update s = 10, s = 2;
 execute p using @nine;
+Data truncated for SET value: '9'
 execute q using @nine;
+select id, s + 0, n from loose order by id;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦  1  𝄀
+4  ¦  1  ¦  null
+insert ignore into loose(id) values (1),(2) on duplicate key update s = 9;
+insert ignore into loose(id) values (3) on duplicate key update s = 10, n = s;
 select id, s + 0, n from loose order by id;
 ➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
 1  ¦  9  ¦  1  𝄀
@@ -298,40 +308,25 @@ select id, s + 0, n from paths;
 update paths set s = 1;
 set session sql_mode = '';
 call odku_set_plain();
+Data truncated for SET value: '9'
 select id, s + 0, n from paths;
 ➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
-1  ¦  9  ¦  2
+1  ¦  1  ¦  2
 update paths set s = 1;
 call odku_set_repair();
 select * from paths;
 ➤ id[4,32,0]  ¦  s[1,3,0]  ¦  n[4,32,0]  𝄀
 1  ¦  a,b  ¦  2
 explain analyze insert into paths(id) values (1) on duplicate key update s = 9;
--- @regex("Multi Update", true)
-➤ tp query plan[12,-1,0]  𝄀
-Multi Update  𝄀
-  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=49 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
-  ->  Join  𝄀
-        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=1 (min=1, max=1) InputSize=65 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.19 KiB (min=16.06 KiB, max=16.13 KiB)  𝄀
-        Join Type: DEDUP (UPDATE)  𝄀
-        Join Cond: (paths.id = #[1,0])  𝄀
-        Runtime Filter Build: #[-1,0]  𝄀
-        ->  Table Scan on odku_set_range.paths [ForceOneCN]  𝄀
-              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=40 bytes OutputSize=40 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
-              Runtime Filter Probe: paths.id  𝄀
-        ->  Lock  𝄀
-              Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=25 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
-              ->  Project  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
-                    ->  Values Scan "*VALUES*"   𝄀
-                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+Data truncated for SET value: '9'
 select id, s + 0, n from paths;
 ➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
-1  ¦  9  ¦  2
+1  ¦  3  ¦  2
 execute p;
+Data truncated for SET value: '10'
 select id, s + 0, n from paths;
 ➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
-1  ¦  10  ¦  2
+1  ¦  3  ¦  2
 set session sql_mode = @old_sql_mode;
 deallocate prepare p;
 deallocate prepare q;

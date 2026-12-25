@@ -281,7 +281,7 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 	}
-	if err = dedupJoin.ctr.prepareSetChecks(proc, dedupJoin.UpdateColExprList, dedupJoin.UpdateColIdxList, dedupJoin.Result); err != nil {
+	if err = dedupJoin.ctr.prepareLabelChecks(dedupJoin.UpdateColExprList, dedupJoin.UpdateColIdxList, dedupJoin.Result); err != nil {
 		dedupJoin.ctr.cleanEvalVectors()
 		dedupJoin.ctr.cleanExprExecutor()
 		return err
@@ -2003,6 +2003,9 @@ func (ctr *container) probeODKUActionRows(
 		ctr.probeBat = bat
 		ctr.probeRow = 0
 	}
+	if !ctr.updateSuspended {
+		ctr.resultProbeRow = ctr.probeRow
+	}
 	if ctr.joinBat1 == nil {
 		ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(bat, proc.Mp())
 	}
@@ -2058,7 +2061,7 @@ func (ctr *container) probeODKUActionRows(
 					}
 					ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 					outcome, err := ctr.applyUpdateExpressions(
-						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, ctr.probeActionIdx == actionCount-1)
+						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, false) // see checkProbedRows
 					if err != nil {
 						return err
 					}
@@ -2105,14 +2108,14 @@ func (ctr *container) probeODKUActionRows(
 			}
 			if yield {
 				result.Batch = ctr.rbat
-				return nil
+				return ctr.checkProbedRows(bat, ctr.resultProbeRow, ctr.rbat.Vecs[ap.ActionFinalResultPos])
 			}
 		}
 	}
 	ctr.probeBat = nil
 	ctr.probeRow = 0
 	result.Batch = ctr.rbat
-	return nil
+	return ctr.checkProbedRows(bat, ctr.resultProbeRow, ctr.rbat.Vecs[ap.ActionFinalResultPos])
 }
 
 func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
@@ -2308,7 +2311,7 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 	if warningsEnabled {
 		duplicateWarnings.Flush(proc)
 	}
-	if err := ctr.checkProbedRows(bat); err != nil {
+	if err := ctr.checkProbedRows(bat, 0, nil); err != nil {
 		return err
 	}
 	result.Batch = ctr.rbat
