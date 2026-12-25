@@ -36,13 +36,26 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 		ctx.tables[name] = table
 		ctx.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(table.TblId)}
 	}
-	stmts, err := mysql.Parse(ctx.GetContext(), `select o.k,
-		(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
-		from page_outer o order by o.k limit 1`, 1)
+	t.Run("scalar", func(t *testing.T) {
+		checkSetPageBranches(t, ctx, `select o.k,
+			(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
+			from page_outer o order by o.k limit 1`, false, 0)
+	})
+	t.Run("prepared exists", func(t *testing.T) {
+		checkSetPageBranches(t, ctx, `select o.k, exists (
+			select i.v from page_inner i where i.k=o.k and (i.v=o.v or i.v=?)
+			union select 99 limit 1 offset 1)
+			from page_outer o order by o.k limit 1 offset 2`, true, 2)
+	})
+}
+
+func checkSetPageBranches(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool, wantOffset uint64) {
+	t.Helper()
+	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	p, err := BuildPlan(ctx, stmts[0], false)
+	p, err := BuildPlan(ctx, stmts[0], prepare)
 	require.NoError(t, err)
 	q := p.GetQuery()
 	require.NotNil(t, q)
@@ -67,7 +80,8 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 		n := q.Nodes[id]
 		if n.NodeType == plan.Node_SORT {
 			limit, ok := getLiteralUint64(n.Limit)
-			bounded = bounded || ok && limit == 1
+			offset, _ := getLiteralUint64(n.Offset)
+			bounded = bounded || ok && limit == 1 && offset == wantOffset
 		}
 		if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.Name == "page_outer" {
 			return bounded

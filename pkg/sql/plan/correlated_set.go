@@ -1389,7 +1389,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	correlationNeedsDomain := false
 	hasUngrouped := false
 	foundSet, foundWindow, fallibleWindow := false, false, false
-	fallibleProjection := false
+	requiresExactDomain := false
 	unsafeEquality := false
 	unsafeSetValues := false
 	var scans []int32
@@ -1499,7 +1499,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 				if hasCorrCol(expr) {
 					// A direct arm projects before DISTINCT counts the page. Its
 					// domain columns are still visible through a scan or filter.
-					if !setPage || !inSet || node.NodeType != plan.Node_PROJECT || len(node.Children) != 1 ||
+					if !setPage || !inSet || node.NodeType != plan.Node_PROJECT ||
 						!correlatedSetExpressionSafe(expr) || !collectColumns(expr) {
 						return false
 					}
@@ -1523,25 +1523,28 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 					!exprHasColRef(expr) || !correlatedScalarDomainRepeatableExpr(expr) {
 					return false
 				}
-				fallibleProjection = true
+				requiresExactDomain = true
 			}
 		}
 		for _, filter := range node.FilterList {
+			correlated := hasCorrCol(filter)
 			if !correlatedSetExpressionSafe(filter) {
-				// Bound parameters are stable during this execution. Keep
-				// correlated predicates above the parameter domain join.
 				if setPage && !selective && builder.isPrepareStatement && containsDynamicParam(filter) &&
 					correlatedScalarDomainPredicateSafe(filter) {
-					if !hasCorrCol(filter) {
+					// A local comparison binds in its own arm. A mixed
+					// predicate can fail on a copied outer row, just as
+					// a scalar projection can.
+					if !correlated {
 						continue
 					}
-				} else if !hasCorrCol(filter) {
-					return false
-				} else {
+					requiresExactDomain = true
+				} else if correlated {
 					constrainedFilters = append(constrainedFilters, filter)
+				} else {
+					return false
 				}
 			}
-			if !hasCorrCol(filter) {
+			if !correlated {
 				continue
 			}
 			if !collectColumns(filter) {
@@ -1567,12 +1570,12 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	if !check(subID, false) || !(foundSet || foundWindow) || len(columns) == 0 {
 		return subID, nil, false, false, nil
 	}
-	if fallibleProjection {
+	if requiresExactDomain {
 		if !foundSet || unsafeSetValues || foundWindow || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
 			return subID, nil, false, false, nil
 		}
 		// A common key or a preserved scan can include unrequested rows.
-		// Evaluate each arm once per distinct tuple of actual parameters.
+		// Restrict each arm to actual outer rows or their distinct tuples.
 		needsPartitioning = true
 		outerID = builder.beforeScalarJoins(outerID)
 	}
@@ -1626,14 +1629,15 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	if singleSource {
 		outerScan, outerKey, outerFilters, scanDomain = builder.correlatedSetScanDomain(outerID, sourceTag)
 	}
-	// A filtered scan keyed by its own primary key is already an exact,
-	// duplicate-free domain. A preserved side of a join may be a superset.
-	if fallibleProjection && outerID == outerRoot {
+	// A filtered scan is exact. A preserved join input can be a superset.
+	// Scalar projections need distinct parameter tuples. EXISTS can use
+	// the row identity directly and share repeated tuples via sharePage.
+	if requiresExactDomain && outerID == outerRoot {
 		input := builder.qry.Nodes[outerID]
 		if input.NodeType == plan.Node_FILTER && len(input.Children) == 1 {
 			input = builder.qry.Nodes[input.Children[0]]
 		}
-		if !scanDomain || input != outerScan || !columnSet[[2]int32{sourceTag, outerKey.GetCol().ColPos}] {
+		if !scanDomain || input != outerScan || (!setPage && !columnSet[[2]int32{sourceTag, outerKey.GetCol().ColPos}]) {
 			scanDomain, outerFilters = false, nil
 		}
 	}
@@ -1708,8 +1712,8 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	}
 	if !scanDomain {
 		mode := ordinarySetDomain
-		if fallibleProjection {
-			mode = scalarSetDomain
+		if requiresExactDomain {
+			mode = exactSetDomain
 		}
 		if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
 			(!valueDomainSafe && !builder.correlatedSetValueDomainInputSafe(outerID, columns, mode, nil)) {
@@ -1728,7 +1732,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	guarded := selective
 	if guarded && (demand == nil || hasCorrCol(demand) || !containsOnlyTags(demand, outerTags) ||
 		!paginationExpressionSafeWithLiteralCasts(demand, true)) {
-		if strictKeys || hasUngrouped || fallibleWindow || fallibleProjection || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
+		if strictKeys || hasUngrouped || fallibleWindow || requiresExactDomain || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
 			return subID, nil, false, false, nil
 		}
 		// The existing total non-equality domain does not require the new
@@ -1772,8 +1776,8 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		// within this execution, including its binder-inserted integer cast.
 		safe := containsOnlyTags(filter, outerTags) && !hasCorrCol(filter) &&
 			(paginationExpressionSafeWithLiteralCasts(filter, true) ||
-				fallibleProjection && correlatedScalarDomainPredicateSafe(filter))
-		if (fallibleProjection || fallibleWindow) && !safe {
+				requiresExactDomain && correlatedScalarDomainPredicateSafe(filter))
+		if (requiresExactDomain || fallibleWindow) && !safe {
 			current, other := correlatedScalarDomainSubqueries(filter, subID)
 			if !current || other {
 				return subID, nil, false, false, nil
@@ -1782,7 +1786,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		if guarded && !safe {
 			return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "conditional correlated set without a safe outer filter")
 		}
-		if safe && (guarded || !scanDomain || containsTag(filter, sourceTag)) {
+		if safe && (guarded || requiresExactDomain || !scanDomain || containsTag(filter, sourceTag)) {
 			outerFilters = append(outerFilters, filter)
 		}
 	}
@@ -1799,7 +1803,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		outerPage = builder.repeatableCorrelatedSetPage(outerRoot, outerScan, columns)
 	}
 	// Never evaluate a fallible arm on a superset of the selected page.
-	if fallibleProjection && outerID != outerRoot && outerPage == nil {
+	if requiresExactDomain && outerID != outerRoot && outerPage == nil {
 		return subID, nil, false, false, nil
 	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {

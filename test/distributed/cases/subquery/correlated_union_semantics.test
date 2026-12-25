@@ -40,10 +40,19 @@ execute p using @first_key;
 execute p using @second_key;
 deallocate prepare p;
 -- The same scan key can yield different DISTINCT pages as the outer value and bound parameter change.
-insert into page_outer values (4,1,1),(5,1,2),(6,1,null);
-prepare p from 'select o.id from page_outer o where exists (select case when x.v=o.b then 1 else 2 end from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 1 from inner_t y where y.k=o.a limit 1 offset 1) order by o.id';
-execute p using @first_key;
-execute p using @second_key;
+insert into page_outer values (4,1,1),(5,1,2),(6,1,null),(7,9,1);
+prepare p from 'select o.id from page_outer o where o.a=? and exists (select case when x.v=o.b then 1 else 2 end from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 1 from inner_t y where y.k=o.a limit 1 offset 1) order by o.id';
+execute p using @first_key,@first_key;
+-- Rows excluded by the outer parameter must not trigger an inner conversion. Retry after a real error.
+set @missing_key=9;
+set @invalid_key='bad';
+execute p using @missing_key,@invalid_key;
+execute p using @first_key,@invalid_key;
+execute p using @first_key,@second_key;
+deallocate prepare p;
+-- A projected subquery must not evaluate the six rows skipped by the outer OFFSET.
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by o.id limit 1 offset 6';
+execute p using @invalid_key;
 deallocate prepare p;
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;

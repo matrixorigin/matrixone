@@ -158,27 +158,36 @@ func (builder *QueryBuilder) flattenWhereSubqueries(nodeID int32, expr *plan.Exp
 	return builder.flattenSubqueriesWithContext(nodeID, expr, ctx, true, false, false, nil, scope)
 }
 
-func (builder *QueryBuilder) hasCorrelatedScalarSetSubquery(expr *plan.Expr) bool {
+func (builder *QueryBuilder) hasDeferredSetSubquery(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
 	if sub := expr.GetSub(); sub != nil {
-		if sub.Typ == plan.SubqueryRef_SCALAR && sub.NodeId >= 0 && int(sub.NodeId) < len(builder.ctxByNode) &&
-			builder.ctxByNode[sub.NodeId] != nil && builder.ctxByNode[sub.NodeId].isCorrelated &&
-			builder.subtreeContainsSet(sub.NodeId) {
-			return true
+		if sub.NodeId >= 0 && int(sub.NodeId) < len(builder.ctxByNode) &&
+			builder.ctxByNode[sub.NodeId] != nil && builder.ctxByNode[sub.NodeId].isCorrelated {
+			if sub.Typ == plan.SubqueryRef_SCALAR && builder.subtreeContainsSet(sub.NodeId) {
+				return true
+			}
+			if builder.isPrepareStatement && builder.isExistentialSetPage(sub.NodeId, sub.Typ) &&
+				builder.subtreeContains(sub.NodeId, func(n *plan.Node) bool {
+					return slices.ContainsFunc(n.FilterList, func(filter *Expr) bool {
+						return containsDynamicParam(filter) && hasCorrCol(filter) && !correlatedSetExpressionSafe(filter)
+					})
+				}) {
+				return true
+			}
 		}
-		return builder.hasCorrelatedScalarSetSubquery(sub.Child)
+		return builder.hasDeferredSetSubquery(sub.Child)
 	}
 	for _, child := range scalarExprChildren(expr) {
-		if builder.hasCorrelatedScalarSetSubquery(child) {
+		if builder.hasDeferredSetSubquery(child) {
 			return true
 		}
 	}
 	return false
 }
 
-func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
+func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 	ctx *BindContext,
 	nodeID int32,
 	resultLen int,
@@ -197,9 +206,13 @@ func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 		return nil, false
 	}
 
+	// A zero-row page already discards every projection.
+	if n, ok := getLiteralUint64(limit); ok && n == 0 {
+		return nil, false
+	}
 	found := false
 	for _, project := range ctx.projects {
-		if builder.hasCorrelatedScalarSetSubquery(project) {
+		if builder.hasDeferredSetSubquery(project) {
 			found = true
 			break
 		}

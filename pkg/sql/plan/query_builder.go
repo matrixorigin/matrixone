@@ -5515,13 +5515,13 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 	}
 	resultSourceTag := ctx.projectTag
-	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
+	preProjectionOrderBys, deferSetProjection := builder.canDeferCorrelatedSetProjection(
 		ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, notCacheable, boundOrderBys,
 		boundCountExpr, boundOffsetExpr, rankOption,
 	)
-	if deferScalarProjection {
+	if deferSetProjection {
 		// ORDER BY is proven to use only the current input. Select the output
-		// rows first, then evaluate scalar-set projections for those rows.
+		// rows first, then evaluate correlated set projections for those rows.
 		// Keep pagination on its own node even without ORDER BY. The domain
 		// builder may need the complete input below this boundary.
 		nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)

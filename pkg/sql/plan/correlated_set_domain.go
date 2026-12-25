@@ -176,7 +176,7 @@ type setDomainMode uint8
 
 const (
 	ordinarySetDomain setDomainMode = iota
-	scalarSetDomain
+	exactSetDomain
 	aggregateSetDomain
 )
 
@@ -250,7 +250,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				}
 				// Parameters are fixed for this execution, including in the
 				// original WHERE below an outer grouping.
-				if mode == scalarSetDomain && id == root && node.NodeType == plan.Node_FILTER &&
+				if mode == exactSetDomain && id == root && node.NodeType == plan.Node_FILTER &&
 					correlatedScalarDomainPredicateSafe(expr) {
 					continue
 				}
