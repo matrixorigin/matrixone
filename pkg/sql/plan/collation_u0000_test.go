@@ -2349,3 +2349,326 @@ func TestCollationU0000R9OnlyFullGroupByCollationDomain(t *testing.T) {
 		})
 	}
 }
+
+func countPlanFuncOccurrences(p *planpb.Plan, name string) int {
+	count := 0
+	walkExpr := func(expr *planpb.Expr) {
+		if expr == nil {
+			return
+		}
+		_ = visitPlanExprTree(expr, func(e *planpb.Expr) error {
+			if fn := e.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, name) {
+				count++
+			}
+			return nil
+		})
+	}
+	q := p.GetQuery()
+	if q == nil {
+		return 0
+	}
+	for _, n := range q.Nodes {
+		if n == nil {
+			continue
+		}
+		for _, e := range n.ProjectList {
+			walkExpr(e)
+		}
+		for _, e := range n.FilterList {
+			walkExpr(e)
+		}
+		for _, e := range n.OnList {
+			walkExpr(e)
+		}
+		for _, e := range n.GroupBy {
+			walkExpr(e)
+		}
+		for _, e := range n.AggList {
+			walkExpr(e)
+		}
+		for _, ob := range n.OrderBy {
+			if ob != nil {
+				walkExpr(ob.Expr)
+			}
+		}
+		for _, w := range n.WinSpecList {
+			walkExpr(w)
+		}
+		walkExpr(n.Limit)
+		walkExpr(n.Offset)
+	}
+	return count
+}
+
+func TestCollationU0000R10VolatileOrderAndGroupSingleEval(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	ddl := "CREATE TABLE r10_t (id INT, s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(16) COLLATE utf8mb4_unicode_ci)"
+	pDDL, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	td := pDDL.GetDdl().GetCreateTable().TableDef
+	td.Createsql = ddl
+	td.TblId = 9410
+	mock.ctxt.objects["r10_t"] = &planpb.ObjectRef{Obj: 9410, SchemaName: "tpch", ObjName: "r10_t"}
+	mock.ctxt.tables["r10_t"] = td
+
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		wantNextval int
+		wantFuncs   []string
+	}{
+		{
+			name:        "non_distinct_0900_asc",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t ORDER BY k",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "non_distinct_0900_desc",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t ORDER BY k DESC",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "non_distinct_unicode_ci",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_unicode_ci AS k FROM r10_t ORDER BY k",
+			wantNextval: 1,
+			wantFuncs:   []string{"_unicode_ci_order_key"},
+		},
+		{
+			name:        "ordinal_order_by_1",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t ORDER BY 1",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "limit_1",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t ORDER BY k LIMIT 1",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "distinct_0900_order_by",
+			sql:         "SELECT DISTINCT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t ORDER BY k",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "distinct_unicode_ci_order_by",
+			sql:         "SELECT DISTINCT NEXTVAL('r10_seq') COLLATE utf8mb4_unicode_ci AS k FROM r10_t ORDER BY k",
+			wantNextval: 1,
+			wantFuncs:   []string{"_unicode_ci_key", "_unicode_ci_order_key"},
+		},
+		{
+			name:        "group_by_volatile_0900_order_by",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t GROUP BY k ORDER BY k",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "group_by_volatile_with_agg_and_col",
+			sql:         "SELECT id, NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k, SUM(id) FROM r10_t GROUP BY id, k ORDER BY k",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "order_by_only_volatile",
+			sql:         "SELECT id FROM r10_t ORDER BY NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "multi_volatile_columns",
+			sql:         "SELECT NEXTVAL('r10_s1') COLLATE utf8mb4_0900_ai_ci AS k1, NEXTVAL('r10_s2') COLLATE utf8mb4_unicode_ci AS k2 FROM r10_t ORDER BY k1, k2",
+			wantNextval: 2,
+			wantFuncs:   []string{"_uca0900_ai_ci_key", "_unicode_ci_order_key"},
+		},
+		{
+			name:        "union_all_order_by_volatile",
+			sql:         "SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t UNION ALL SELECT NEXTVAL('r10_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_t ORDER BY k",
+			wantNextval: 2,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "non_volatile_column_control",
+			sql:         "SELECT s FROM r10_t ORDER BY s",
+			wantNextval: 0,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "non_volatile_upper_control",
+			sql:         "SELECT UPPER(s) AS k FROM r10_t ORDER BY k",
+			wantNextval: 0,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+		{
+			name:        "non_volatile_concat_unicode_control",
+			sql:         "SELECT CONCAT(u, '!') AS k FROM r10_t ORDER BY k",
+			wantNextval: 0,
+			wantFuncs:   []string{"_unicode_ci_order_key"},
+		},
+		{
+			name:        "non_volatile_union_distinct_order_control",
+			sql:         "SELECT s FROM r10_t UNION SELECT s FROM r10_t ORDER BY s",
+			wantNextval: 0,
+			wantFuncs:   []string{"_uca0900_ai_ci_key"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, tc.wantNextval, countPlanFuncOccurrences(p, "nextval"),
+				"unexpected nextval evaluation count in plan for %s", tc.sql)
+			for _, fn := range tc.wantFuncs {
+				require.True(t, planHasFunc(p, fn), "expected %s in plan for %s", fn, tc.sql)
+			}
+		})
+	}
+}
+
+func TestCollationU0000R11DistinctTupleRetentionAndEnumProvenance(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	register := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := pDDL.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+	register("r10_prune", "CREATE TABLE r10_prune (id INT)", 9420)
+	register("r10_enum", "CREATE TABLE r10_enum (e ENUM('x',''))", 9421)
+	register("r10_str", "CREATE TABLE r10_str (c VARCHAR(16))", 9422)
+
+	findDistinctAgg := func(t *testing.T, p *planpb.Plan, sql string) *planpb.Node {
+		t.Helper()
+		var aggs []*planpb.Node
+		for _, n := range p.GetQuery().GetNodes() {
+			if n != nil && n.NodeType == planpb.Node_AGG && len(n.AggList) == 0 && len(n.GroupByHashKey) > 0 {
+				aggs = append(aggs, n)
+			}
+		}
+		require.Len(t, aggs, 1, "expected 1 physical-key DISTINCT AGG node for %s", sql)
+		return aggs[0]
+	}
+
+	// H1a: derived/CTE/COUNT(*) DISTINCT omitting the volatile key MUST keep
+	// the complete logical tuple in the DISTINCT AGG before column pruning and
+	// evaluate the volatile generator once in its materialized child PROJECT.
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		volFunc  string
+		wantKey  string
+		wantKeys int
+	}{
+		{
+			name:     "H1a_derived_omitted_volatile_0900",
+			sql:      "SELECT id FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d",
+			volFunc:  "nextval",
+			wantKey:  "_uca0900_ai_ci_key",
+			wantKeys: 2,
+		},
+		{
+			name:     "H1a_derived_omitted_volatile_unicode_ci",
+			sql:      "SELECT id FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq') COLLATE utf8mb4_unicode_ci AS k FROM r10_prune) AS d",
+			volFunc:  "nextval",
+			wantKey:  "_unicode_ci_key",
+			wantKeys: 2,
+		},
+		{
+			name:     "H1a_cte_omitted_volatile_0900",
+			sql:      "WITH d AS (SELECT DISTINCT id, NEXTVAL('r10_prune_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) SELECT id FROM d",
+			volFunc:  "nextval",
+			wantKey:  "_uca0900_ai_ci_key",
+			wantKeys: 2,
+		},
+		{
+			name:     "H1a_count_star_omitted_volatile_0900",
+			sql:      "SELECT COUNT(*) FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d",
+			volFunc:  "nextval",
+			wantKey:  "_uca0900_ai_ci_key",
+			wantKeys: 2,
+		},
+		{
+			name:     "H1a_hidden_deterministic_col_with_visible_volatile",
+			sql:      "SELECT k FROM (SELECT DISTINCT id, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d",
+			volFunc:  "sleep",
+			wantKey:  "_uca0900_ai_ci_key",
+			wantKeys: 2,
+		},
+		{
+			name:     "direct_canonical_dup_volatile_0900",
+			sql:      "SELECT DISTINCT CONCAT(c, CAST(SLEEP(0) AS CHAR)) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_str",
+			volFunc:  "sleep",
+			wantKey:  "_uca0900_ai_ci_key",
+			wantKeys: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, 1, countPlanFuncOccurrences(p, tc.volFunc), tc.sql)
+			agg := findDistinctAgg(t, p, tc.sql)
+			require.Len(t, agg.GroupByHashKey, tc.wantKeys, tc.sql)
+			hasKeyOnColRef := false
+			for _, pos := range agg.GroupByHashKey {
+				fn := agg.GroupBy[pos].GetF()
+				if fn != nil && fn.Func != nil && fn.Func.ObjName == tc.wantKey && len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+					hasKeyOnColRef = true
+				}
+			}
+			require.True(t, hasKeyOnColRef, "expected %s(ColRef) in DISTINCT AGG GroupByHashKey for %s", tc.wantKey, tc.sql)
+		})
+	}
+
+	// H1b: mixed ENUM + volatile UCA DISTINCT (root & derived, both UCA domains)
+	// MUST preserve stored T_enum ordinal equality alongside single volatile eval.
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantKey string
+	}{
+		{
+			name:    "H1b_root_enum_plus_volatile_0900",
+			sql:     "SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_enum",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+		{
+			name:    "H1b_root_enum_plus_volatile_unicode_ci",
+			sql:     "SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_unicode_ci AS k FROM r10_enum",
+			wantKey: "_unicode_ci_key",
+		},
+		{
+			name:    "H1b_derived_enum_omitted_volatile_0900",
+			sql:     "SELECT e FROM (SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_enum) AS d",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, 1, countPlanFuncOccurrences(p, "sleep"), tc.sql)
+			agg := findDistinctAgg(t, p, tc.sql)
+			require.Len(t, agg.GroupByHashKey, 2, tc.sql)
+			hasEnumOrdinal := false
+			hasUCAKeyOnColRef := false
+			for _, pos := range agg.GroupByHashKey {
+				keyExpr := agg.GroupBy[pos]
+				if keyExpr.Typ.Id == int32(types.T_enum) {
+					hasEnumOrdinal = true
+				}
+				if fn := keyExpr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == tc.wantKey && len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+					hasUCAKeyOnColRef = true
+				}
+			}
+			require.True(t, hasEnumOrdinal, "DISTINCT must preserve raw T_enum ordinal equality key for %s", tc.sql)
+			require.True(t, hasUCAKeyOnColRef, "DISTINCT must hash %s(ColRef) over materialized volatile slot for %s", tc.wantKey, tc.sql)
+		})
+	}
+}

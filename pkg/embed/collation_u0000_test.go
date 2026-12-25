@@ -1080,6 +1080,209 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 				require.Equal(t, []int{10, 20}, queryIntList("SELECT v FROM r8_fd_cpk GROUP BY id, k ORDER BY v"))
 				assertErr1055("SELECT v, COUNT(*) FROM r8_fd_cpk GROUP BY id, k COLLATE utf8mb4_0900_ai_ci")
 			})
+
+			// R10-CR6508539253: UCA ORDER BY / DISTINCT / GROUP BY MUST derive sort
+			// and equality keys from the materialized projection/group column so
+			// volatile expressions such as NEXTVAL() are evaluated only once per row.
+			t.Run("R10_CR6508539253_volatile_uca_order_single_eval", func(t *testing.T) {
+				queryStringList := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(t, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryStringPairs := func(q string) [][2]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][2]string
+					for rows.Next() {
+						var a, b string
+						require.NoError(t, rows.Scan(&a, &b), q)
+						out = append(out, [2]string{a, b})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+
+				exec("CREATE TABLE t_r10 (id INT)")
+				exec("INSERT INTO t_r10 VALUES (1), (2)")
+
+				// Exact CR 6508539253 repro: non-DISTINCT 0900_ai_ci ASC.
+				exec("CREATE SEQUENCE s_r10_asc START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_asc') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_asc')"))
+
+				// DESC ordering: '9', '10' with only 2 sequence draws.
+				exec("CREATE SEQUENCE s_r10_desc START WITH 9")
+				require.Equal(t, []string{"9", "10"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_desc') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k DESC"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_desc')"))
+
+				// utf8mb4_unicode_ci ordering.
+				exec("CREATE SEQUENCE s_r10_uni START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_uni') COLLATE utf8mb4_unicode_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_uni')"))
+
+				// LIMIT 1 with UCA ORDER BY.
+				exec("CREATE SEQUENCE s_r10_lim START WITH 9")
+				require.Equal(t, []string{"10"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_lim') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k LIMIT 1"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_lim')"))
+
+				// Positional ORDER BY 1.
+				exec("CREATE SEQUENCE s_r10_pos START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_pos') COLLATE utf8mb4_0900_ai_ci FROM t_r10 ORDER BY 1"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_pos')"))
+
+				// SELECT DISTINCT + UCA ORDER BY (0900_ai_ci and unicode_ci).
+				exec("CREATE SEQUENCE s_r10_dist0900 START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT DISTINCT NEXTVAL('s_r10_dist0900') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_dist0900')"))
+
+				exec("CREATE SEQUENCE s_r10_distuni START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT DISTINCT NEXTVAL('s_r10_distuni') COLLATE utf8mb4_unicode_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_distuni')"))
+
+				// GROUP BY volatile UCA expression + ORDER BY.
+				exec("CREATE SEQUENCE s_r10_grp START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_grp') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 GROUP BY k ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_grp')"))
+
+				// Non-selected ORDER BY volatile UCA expression.
+				exec("CREATE SEQUENCE s_r10_ordonly START WITH 9")
+				ordIDs := queryIntList(
+					"SELECT id FROM t_r10 ORDER BY NEXTVAL('s_r10_ordonly') COLLATE utf8mb4_0900_ai_ci")
+				require.ElementsMatch(t, []int{1, 2}, ordIDs)
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_ordonly')"))
+
+				// Multi-column multiple volatile expressions with distinct UCA collations.
+				exec("CREATE SEQUENCE s_r10_m1 START WITH 9")
+				exec("CREATE SEQUENCE s_r10_m2 START WITH 99")
+				require.Equal(t, [][2]string{{"10", "100"}, {"9", "99"}}, queryStringPairs(
+					"SELECT NEXTVAL('s_r10_m1') COLLATE utf8mb4_0900_ai_ci AS k1, NEXTVAL('s_r10_m2') COLLATE utf8mb4_unicode_ci AS k2 FROM t_r10 ORDER BY k1, k2"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_m1')"))
+				require.Equal(t, 100, queryInt("SELECT CURRVAL('s_r10_m2')"))
+
+				// UNION ALL + UCA ORDER BY (2 branches x 2 rows = 4 draws total, not 8).
+				exec("CREATE SEQUENCE s_r10_u START WITH 9")
+				require.Equal(t, []string{"10", "11", "12", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_u') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 UNION ALL SELECT NEXTVAL('s_r10_u') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 12, queryInt("SELECT CURRVAL('s_r10_u')"))
+
+				// Non-volatile controls: column, UPPER, CONCAT, and U+0000 ordering/ties.
+				exec("CREATE TABLE t_r10_nv (id INT PRIMARY KEY, s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(16) COLLATE utf8mb4_unicode_ci)")
+				exec("INSERT INTO t_r10_nv VALUES (1, 'b', 'b'), (2, CONCAT('a', CONVERT(0x00 USING utf8mb4)), CONCAT('a', CONVERT(0x00 USING utf8mb4))), (3, 'A', 'A ')")
+				require.Equal(t, []int{2, 3, 1}, queryIntList("SELECT id FROM t_r10_nv ORDER BY s, id"))
+				require.Equal(t, []string{"A\x00", "A", "B"}, queryStringList("SELECT UPPER(s) AS k FROM t_r10_nv ORDER BY k, id"))
+				require.Equal(t, []string{"A !", "a\x00!", "b!"}, queryStringList("SELECT CONCAT(u, '!') AS k FROM t_r10_nv ORDER BY k, id"))
+				require.Equal(t, []int{2, 3, 1}, queryIntList("SELECT id FROM t_r10_nv ORDER BY u, id"))
+			})
+
+			// R11-H1: DISTINCT with volatile physical-key projections MUST retain the
+			// complete logical tuple before column pruning (H1a) and preserve stored
+			// ENUM ordinal equality when mixed with volatile UCA projections (H1b).
+			t.Run("R11_H1_distinct_tuple_retention_and_enum_provenance", func(t *testing.T) {
+				queryStringList := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(t, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryStringPairs := func(q string) [][2]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][2]string
+					for rows.Next() {
+						var a, b string
+						require.NoError(t, rows.Scan(&a, &b), q)
+						out = append(out, [2]string{a, b})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+
+				// H1a exact repro: outer projection omits volatile UCA key (both 0900_ai_ci & unicode_ci).
+				exec("CREATE TABLE r10_prune (id INT)")
+				exec("INSERT INTO r10_prune VALUES (7), (7)")
+
+				exec("CREATE SEQUENCE r10_prune_seq_0900 START WITH 9")
+				require.Equal(t, []int{7, 7}, queryIntList(
+					"SELECT id FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq_0900') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_seq_0900')"))
+
+				exec("CREATE SEQUENCE r10_prune_seq_uni START WITH 9")
+				require.Equal(t, []int{7, 7}, queryIntList(
+					"SELECT id FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq_uni') COLLATE utf8mb4_unicode_ci AS k FROM r10_prune) AS d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_seq_uni')"))
+
+				// CTE and COUNT(*) with completely omitted volatile UCA key.
+				exec("CREATE SEQUENCE r10_prune_cte_seq START WITH 9")
+				require.Equal(t, []int{7, 7}, queryIntList(
+					"WITH d AS (SELECT DISTINCT id, NEXTVAL('r10_prune_cte_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) SELECT id FROM d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_cte_seq')"))
+
+				exec("CREATE SEQUENCE r10_prune_cnt_seq START WITH 9")
+				require.Equal(t, 2, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_cnt_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_cnt_seq')"))
+
+				// Hidden deterministic distinguishing column with constant volatile visible output.
+				exec("CREATE TABLE r11_det (id INT)")
+				exec("INSERT INTO r11_det VALUES (1), (2)")
+				require.Equal(t, []string{"0", "0"}, queryStringList(
+					"SELECT k FROM (SELECT DISTINCT id, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r11_det) AS d"))
+
+				// H1b exact repro: mixed ENUM (ordinal 0 vs empty member ordinal 2) + volatile UCA.
+				exec("CREATE TABLE r10_enum (e ENUM('x',''))")
+				exec("INSERT IGNORE INTO r10_enum VALUES (0), (2)")
+				require.Equal(t, [][2]string{{"", "0"}, {"", "0"}}, queryStringPairs(
+					"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_enum"))
+				require.Equal(t, [][2]string{{"", "0"}, {"", "0"}}, queryStringPairs(
+					"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_unicode_ci AS k FROM r10_enum"))
+				require.Equal(t, []string{"", ""}, queryStringList(
+					"SELECT e FROM (SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_enum) AS d"))
+
+				// Duplicate-but-canonically-equal and NO PAD vs PAD SPACE controls with volatile UCA DISTINCT.
+				exec("CREATE TABLE r11_dup (c VARCHAR(16))")
+				exec("INSERT INTO r11_dup VALUES ('a'), ('A'), (CONCAT('a', CONVERT(0x00 USING utf8mb4)))")
+				require.Equal(t, 1, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, CAST(SLEEP(0) AS CHAR)) COLLATE utf8mb4_0900_ai_ci AS k FROM r11_dup) AS d"))
+				require.Equal(t, 1, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, CAST(SLEEP(0) AS CHAR)) COLLATE utf8mb4_unicode_ci AS k FROM r11_dup) AS d"))
+
+				exec("CREATE TABLE r11_space (c VARCHAR(16))")
+				exec("INSERT INTO r11_space VALUES ('a'), ('a ')")
+				require.Equal(t, 2, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, IF(SLEEP(0) = 0, '', '')) COLLATE utf8mb4_0900_ai_ci AS k FROM r11_space) AS d"))
+				require.Equal(t, 1, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, IF(SLEEP(0) = 0, '', '')) COLLATE utf8mb4_unicode_ci AS k FROM r11_space) AS d"))
+			})
 		})
 	})
 }
