@@ -2825,6 +2825,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				},
 			}
 		}
+		groups, hashKeys, keyErr := MaterializeSetEqualityKeys(builder.GetContext(), node.GroupBy, nil)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		node.GroupBy = groups
+		node.GroupByHashKey = hashKeys
 
 		remapping = childRemapping
 
@@ -3587,7 +3593,60 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		// Contexts without a dependency owner cannot reuse session-bound plans.
 		builder.qry.Nodes[builder.qry.Steps[len(builder.qry.Steps)-1]].NotCacheable = true
 	}
+	if err := builder.materializeSetEqualityKeys(); err != nil {
+		return nil, err
+	}
+	sanitizeQueryPlanCollations(builder.qry)
 	return builder.qry, nil
+}
+
+// materializeSetEqualityKeys preserves UCA set-membership equality before
+// planner-only collation markers (224/255) are lowered at planner exit.
+func (builder *QueryBuilder) materializeSetEqualityKeys() error {
+	for _, node := range builder.qry.Nodes {
+		if node == nil || len(node.ProjectList) == 0 || len(node.GroupBy) > 0 {
+			continue
+		}
+		switch node.NodeType {
+		case plan.Node_UNION, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+		default:
+			continue
+		}
+		needsUCAKey := false
+		checkIdx := func(pos int) {
+			if pos < 0 || pos >= len(node.ProjectList) || node.ProjectList[pos] == nil {
+				return
+			}
+			enc := node.ProjectList[pos].Typ.EnumEncoding
+			if types.T(node.ProjectList[pos].Typ.Id).IsMySQLString() &&
+				(enc == unicodeCILiteralCollation || enc == uca0900AICollation) {
+				needsUCAKey = true
+			}
+		}
+		if len(node.GroupByHashKey) == 0 {
+			for i := range node.ProjectList {
+				checkIdx(i)
+			}
+		} else {
+			for _, pos := range node.GroupByHashKey {
+				checkIdx(int(pos))
+			}
+		}
+		if !needsUCAKey {
+			continue
+		}
+		visible := make([]*plan.Expr, len(node.ProjectList))
+		for i, expr := range node.ProjectList {
+			visible[i] = GetColExpr(expr.Typ, 0, int32(i))
+		}
+		groups, hashKeys, err := MaterializeSetEqualityKeys(builder.GetContext(), visible, node.GroupByHashKey)
+		if err != nil {
+			return err
+		}
+		node.GroupBy = groups
+		node.GroupByHashKey = hashKeys
+	}
+	return nil
 }
 
 func (builder *QueryBuilder) buildUnion(stmt *tree.UnionClause, astOrderBy tree.OrderBy, astLimit *tree.Limit, astRankOption *tree.RankOption, ctx *BindContext, isRoot bool) (int32, error) {
@@ -3841,6 +3900,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
 				if hasSetCollation {
+					if err := setCollation.conflictError(builder.GetContext(), "UNION"); err != nil {
+						return 0, err
+					}
 					setCollation.apply(&targetType)
 				}
 			}
@@ -3860,7 +3922,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					if argsType[idx].Oid == types.T_any || isNullLiteralExpr(node.ProjectList[columnIdx]) {
 						node.ProjectList[columnIdx].Typ = targetType
 					} else {
-						node.ProjectList[columnIdx], err = appendCastBeforeExpr(builder.GetContext(), node.ProjectList[columnIdx], targetType)
+						castTarget := targetType
+						sanitizePlannerCollationType(&castTarget, false)
+						node.ProjectList[columnIdx], err = appendCastBeforeExpr(builder.GetContext(), node.ProjectList[columnIdx], castTarget)
 						if err != nil {
 							return 0, err
 						}
@@ -4367,7 +4431,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	}
 
 	resultSourceTag := ctx.projectTag
-	if distinct && len(orderBys) > 0 {
+	if len(orderBys) > 0 {
 		lastNodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, lastNodeID, orderBys)
 		if err != nil {
 			return 0, err
@@ -5570,15 +5634,13 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// append DISTINCT node
 		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
-			if len(boundOrderBys) > 0 {
-				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
-					return
-				}
-			}
 		}
 
-		// append SORT node (include limit, offset)
+		// append derived ORDER BY projection and SORT node (include limit, offset)
 		if len(boundOrderBys) > 0 && !singleton {
+			if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+				return
+			}
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 
@@ -5848,6 +5910,8 @@ func seedPreparedNumericAggregateExprColumnTargets(
 	case *tree.ParenExpr:
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
 	case *tree.CastExpr:
+		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
+	case *tree.CollateExpr:
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
 	case *tree.BitCastExpr:
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
@@ -7021,6 +7085,14 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 		next := *e
 		next.Expr = child
 		return &next, true
+	case *tree.CollateExpr:
+		child, ok := rewriteRollupWindowExpr(e.Expr, state)
+		if !ok {
+			return nil, false
+		}
+		next := *e
+		next.Expr = child
+		return &next, true
 	case *tree.Tuple:
 		exprs, ok := rewriteRollupWindowExprs(e.Exprs, state)
 		if !ok {
@@ -7269,6 +7341,8 @@ func rollupWindowExprContainsWindow(expr tree.Expr) bool {
 	case *tree.ParenExpr:
 		return rollupWindowExprContainsWindow(e.Expr)
 	case *tree.CastExpr:
+		return rollupWindowExprContainsWindow(e.Expr)
+	case *tree.CollateExpr:
 		return rollupWindowExprContainsWindow(e.Expr)
 	case *tree.BitCastExpr:
 		return rollupWindowExprContainsWindow(e.Expr)
@@ -9505,6 +9579,20 @@ func (builder *QueryBuilder) bindOrderBy(
 	return
 }
 
+func collatedOrderKeyFuncName(expr *plan.Expr) string {
+	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return ""
+	}
+	switch expr.Typ.EnumEncoding {
+	case uca0900AICollation:
+		return "_uca0900_ai_ci_key"
+	case unicodeCILiteralCollation:
+		return "_unicode_ci_order_key"
+	default:
+		return ""
+	}
+}
+
 // rewriteMySQLSpecialOrderByExpr materializes a numeric ENUM/SET ordering key
 // as a hidden projection. In the originating query block the raw storage value
 // is still available. Across a CTE/derived/set-operation boundary only a pure
@@ -9513,11 +9601,16 @@ func (builder *QueryBuilder) bindOrderBy(
 func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, expr *plan.Expr) (*plan.Expr, error) {
 	col := expr.GetCol()
 	if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+		if keyFn := collatedOrderKeyFuncName(expr); keyFn != "" &&
+			containsOnlyTags(expr, map[int32]bool{ctx.projectTag: true}) {
+			return BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{expr})
+		}
 		return expr, nil
 	}
 
 	projectExpr := ctx.projects[col.ColPos]
-	if ctx.isDistinct {
+	explicitCollate := expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0
+	if !explicitCollate && ctx.isDistinct {
 		pos, ok, err := distinctEnumRawProject(ctx, col.ColPos)
 		if err != nil {
 			return nil, err
@@ -9527,7 +9620,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 		}
 	}
 	var orderKeyExpr *plan.Expr
-	if isEnumOrSetDisplayValueExpr(projectExpr) {
+	if !explicitCollate && isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
 		if !validMySQLSpecialDisplayCall(fn) || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
 			return expr, nil
@@ -9536,14 +9629,21 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 			return nil, newNonReversibleMySQLSpecialOrderError(builder.GetContext())
 		}
 		orderKeyExpr = DeepCopyExpr(fn.Args[1])
-	} else if storageType := ctx.mysqlSpecialOrderTypeForProject(col.ColPos); storageType != nil {
+	} else if !explicitCollate && ctx.mysqlSpecialOrderTypeForProject(col.ColPos) != nil {
 		var err error
-		orderKeyExpr, err = makeMySQLSpecialOrderKey(builder.GetContext(), projectExpr, storageType)
+		orderKeyExpr, err = makeMySQLSpecialOrderKey(builder.GetContext(), projectExpr, ctx.mysqlSpecialOrderTypeForProject(col.ColPos))
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		return expr, nil
+		keyFn := collatedOrderKeyFuncName(expr)
+		if keyFn == "" {
+			return expr, nil
+		}
+		// Compute UCA sort keys from the already-projected column rather than
+		// copying projectExpr into the same PROJECT so volatile expressions
+		// (such as NEXTVAL()) are evaluated only once per row.
+		return BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{expr})
 	}
 
 	colPos, err := appendOrderByProjectExpr(ctx, orderKeyExpr)
@@ -9765,6 +9865,68 @@ func (builder *QueryBuilder) appendSampleNode(
 	return
 }
 
+// materializeVolatileGroupExprs evaluates volatile grouping expressions that
+// require a separate physical equality key once in a child PROJECT, forwarding
+// all other column inputs required by the aggregate node.
+func (builder *QueryBuilder) materializeVolatileGroupExprs(
+	ctx *BindContext,
+	nodeID int32,
+	groups []*plan.Expr,
+	aggList []*plan.Expr,
+	volatileMask []bool,
+) (int32, []*plan.Expr, []*plan.Expr) {
+	matTag := builder.genNewBindTag()
+	var matProjects []*plan.Expr
+	colSlots := make(map[[2]int32]int32)
+
+	forwardCol := func(col *plan.ColRef, typ plan.Type) int32 {
+		key := [2]int32{col.RelPos, col.ColPos}
+		if slot, ok := colSlots[key]; ok {
+			return slot
+		}
+		slot := int32(len(matProjects))
+		colSlots[key] = slot
+		matProjects = append(matProjects, GetColExpr(typ, col.RelPos, col.ColPos))
+		return slot
+	}
+	rewriteCols := func(expr *plan.Expr) *plan.Expr {
+		cloned := DeepCopyExpr(expr)
+		_ = visitPlanExprTree(cloned, func(e *plan.Expr) error {
+			if col := e.GetCol(); col != nil {
+				slot := forwardCol(col, e.Typ)
+				col.RelPos = matTag
+				col.ColPos = slot
+			}
+			return nil
+		})
+		return cloned
+	}
+
+	newGroups := make([]*plan.Expr, len(groups))
+	for i, expr := range groups {
+		if volatileMask[i] {
+			slot := int32(len(matProjects))
+			matProjects = append(matProjects, expr)
+			newGroups[i] = GetColExpr(expr.Typ, matTag, slot)
+		} else {
+			newGroups[i] = rewriteCols(expr)
+		}
+	}
+	newAggs := make([]*plan.Expr, len(aggList))
+	for i, agg := range aggList {
+		newAggs[i] = rewriteCols(agg)
+	}
+
+	nodeID = builder.appendNode(&plan.Node{
+		NodeType:     plan.Node_PROJECT,
+		ProjectList:  matProjects,
+		Children:     []int32{nodeID},
+		BindingTags:  []int32{matTag},
+		NotCacheable: true,
+	}, ctx)
+	return nodeID, newGroups, newAggs
+}
+
 func (builder *QueryBuilder) appendAggNode(
 	ctx *BindContext,
 	nodeID int32,
@@ -9778,9 +9940,12 @@ func (builder *QueryBuilder) appendAggNode(
 	}
 
 	groups := ctx.groups
+	aggList := ctx.aggregates
 	groupingFlags := ctx.groupingFlag
 	var hashKeys []int32
 	var physical []*plan.Expr
+	var volatileMask []bool
+	hasVolatilePhysical := false
 	for i, expr := range groups {
 		if i < len(groupingFlags) && !groupingFlags[i] {
 			continue
@@ -9795,6 +9960,30 @@ func (builder *QueryBuilder) appendAggNode(
 				physical = slices.Clone(groups)
 			}
 			physical[i] = key
+			if scalarResultMayChangeWhenRepeated(expr) {
+				if volatileMask == nil {
+					volatileMask = make([]bool, len(groups))
+				}
+				volatileMask[i] = true
+				hasVolatilePhysical = true
+			}
+		}
+	}
+	if hasVolatilePhysical {
+		nodeID, groups, aggList = builder.materializeVolatileGroupExprs(ctx, nodeID, groups, aggList, volatileMask)
+		physical = slices.Clone(groups)
+		for i, expr := range groups {
+			if i < len(groupingFlags) && !groupingFlags[i] {
+				continue
+			}
+			key, ok, keyErr := PhysicalEqualityKey(builder.GetContext(), expr)
+			if keyErr != nil {
+				err = keyErr
+				return
+			}
+			if ok && key != expr {
+				physical[i] = key
+			}
 		}
 	}
 	if len(groupingPayloads) > 0 && len(groupingPayloads[0]) > 0 {
@@ -9823,7 +10012,7 @@ func (builder *QueryBuilder) appendAggNode(
 		GroupBy:        groups,
 		GroupByHashKey: hashKeys,
 		GroupingFlag:   groupingFlags,
-		AggList:        ctx.aggregates,
+		AggList:        aggList,
 		BindingTags:    []int32{ctx.groupTag, ctx.aggregateTag},
 		SpillMem:       builder.aggSpillMem,
 	}, ctx)
@@ -10148,10 +10337,11 @@ func (builder *QueryBuilder) appendSortNode(ctx *BindContext, nodeID int32, boun
 	}, ctx)
 }
 
-// appendDistinctOrderProjectionNode materializes derived DISTINCT ordering
-// expressions after duplicate elimination. This keeps the DISTINCT tuple
-// unchanged and preserves the column-only sort-key shape used by optimizer and
-// spill paths.
+// appendDistinctOrderProjectionNode materializes derived ORDER BY expressions
+// (such as DISTINCT derived expressions and UCA sort keys) from the already-
+// projected row. This keeps the DISTINCT tuple unchanged, avoids re-evaluating
+// volatile projections (e.g. NEXTVAL()), and preserves the column-only sort-key
+// shape used by optimizer and spill paths.
 func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
@@ -12041,7 +12231,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		}
 
 		if node.NodeType == plan.Node_TABLE_SCAN {
-			node.TableDef = bindRawTextKeys(node.TableDef)
+			node.TableDef = bindColumnCollations(builder.GetContext(), node.TableDef)
 		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)

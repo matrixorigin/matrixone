@@ -4577,15 +4577,24 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 
 func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) ([]*Scope, error) {
 	gn := new(plan.Node)
-	gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
-	for i := range gn.GroupBy {
-		gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
-		gn.GroupBy[i].Typ.NotNullable = false
-	}
-	var err error
-	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node.GroupByHashKey)
-	if err != nil {
-		return nil, err
+	if len(node.GroupBy) > 0 {
+		gn.GroupBy = make([]*plan.Expr, len(node.GroupBy))
+		for i := range node.GroupBy {
+			gn.GroupBy[i] = plan2.DeepCopyExpr(node.GroupBy[i])
+			gn.GroupBy[i].Typ.NotNullable = false
+		}
+		gn.GroupByHashKey = slices.Clone(node.GroupByHashKey)
+	} else {
+		gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
+		for i := range gn.GroupBy {
+			gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
+			gn.GroupBy[i].Typ.NotNullable = false
+		}
+		var err error
+		gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node.GroupByHashKey)
+		if err != nil {
+			return nil, err
+		}
 	}
 	left = c.mergeShuffleScopesIfNeeded(left, false)
 	right = c.mergeShuffleScopesIfNeeded(right, false)
@@ -4611,39 +4620,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 
 // setEqualityKeys appends canonical keys without replacing output values.
 func (c *Compile) setEqualityKeys(exprs []*plan.Expr, indexes []int32) ([]*plan.Expr, []int32, error) {
-	if len(indexes) == 0 {
-		var physical []*plan.Expr
-		for i, expr := range exprs {
-			key, ok, err := plan2.PhysicalEqualityKey(c.proc.Ctx, expr)
-			if err != nil {
-				return nil, nil, err
-			}
-			if ok && key != expr {
-				if physical == nil {
-					physical = slices.Clone(exprs)
-				}
-				physical[i] = key
-			}
-		}
-		return plan2.CompactPhysicalGroupKeys(exprs, physical)
-	}
-	keys := slices.Clone(indexes)
-	for i, pos := range keys {
-		if pos < 0 || int(pos) >= len(exprs) {
-			return nil, nil, moerr.NewInternalError(c.proc.Ctx, "invalid set-operation equality key")
-		}
-		expr := exprs[pos]
-		key, ok, err := plan2.PhysicalEqualityKey(c.proc.Ctx, expr)
-		if err != nil {
-			return nil, nil, err
-		}
-		if ok && key != expr {
-			keys[i] = int32(len(exprs))
-			exprs = append(exprs, key)
-		}
-	}
-	slices.Sort(keys)
-	return exprs, slices.Compact(keys), nil
+	return plan2.MaterializeSetEqualityKeys(c.proc.Ctx, exprs, indexes)
 }
 
 func (c *Compile) compileTpMinusAndIntersect(left []*Scope, right []*Scope, nodeType plan.Node_NodeType, hashKey []int32) ([]*Scope, error) {
@@ -4695,27 +4672,35 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) ([]*Scope, error) {
 	var hashKey []int32
 	var inputProjection []*plan.Expr
-	needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
-		return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
-			(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
-	})
-	if needsKeys {
-		inputProjection = make([]*plan.Expr, len(node.ProjectList))
-		for i, expr := range node.ProjectList {
-			inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
+	if len(node.GroupBy) > 0 {
+		inputProjection = make([]*plan.Expr, len(node.GroupBy))
+		for i := range node.GroupBy {
+			inputProjection[i] = plan2.DeepCopyExpr(node.GroupBy[i])
 		}
-		var err error
-		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node.GroupByHashKey)
-		if err != nil {
-			return nil, err
-		}
-		if len(inputProjection) > len(node.ProjectList) {
-			for _, scope := range append(slices.Clone(left), right...) {
-				op := projection.NewArgument()
-				op.ProjectList = inputProjection
-				op.SetAnalyzeControl(c.anal.curNodeIdx, false)
-				scope.setRootOperator(op)
+		hashKey = slices.Clone(node.GroupByHashKey)
+	} else {
+		needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
+			return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
+				(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
+		})
+		if needsKeys {
+			inputProjection = make([]*plan.Expr, len(node.ProjectList))
+			for i, expr := range node.ProjectList {
+				inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
 			}
+			var err error
+			inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node.GroupByHashKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(inputProjection) > len(node.ProjectList) {
+		for _, scope := range append(slices.Clone(left), right...) {
+			op := projection.NewArgument()
+			op.ProjectList = inputProjection
+			op.SetAnalyzeControl(c.anal.curNodeIdx, false)
+			scope.setRootOperator(op)
 		}
 	}
 	var rs []*Scope

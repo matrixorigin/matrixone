@@ -437,9 +437,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 	if err != nil {
 		return nil, err
 	}
-	expr, err := BindFuncExprImplByPlanExpr(bc.binder.GetContext(), "=", []*plan.Expr{leftEq, rightEq})
-
-	return expr, err
+	return bindUsingEqExpr(bc, leftEq, rightEq)
 }
 
 // buildUsingEqOperand returns the operand for one side of a USING equality.
@@ -817,6 +815,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		}
 
 	case *tree.CastExpr:
+		exprImpl.Expr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
+
+	case *tree.CollateExpr:
 		exprImpl.Expr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
 
 	case *tree.IsNullExpr:

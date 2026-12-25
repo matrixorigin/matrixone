@@ -1535,6 +1535,7 @@ func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varA
 		if !vec.IsConstNull() && !vec.GetNulls().Any() {
 			vec.InplaceSortAndCompact()
 		}
+		sanitizeNativeVectorCollation(vec)
 		data, err := vec.MarshalBinary()
 		if err != nil {
 			return nil, err
@@ -1599,6 +1600,7 @@ func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varA
 	}
 
 	if isVec {
+		sanitizeNativeVectorCollation(vec)
 		data, err := vec.MarshalBinary()
 		if err != nil {
 			return expr, nil
@@ -3677,6 +3679,7 @@ func EvalFoldExpr(proc *process.Process, expr *Expr, executors *[]colexec.Expres
 			if !vec.IsConstNull() && !vec.GetNulls().Any() {
 				vec.InplaceSortAndCompact()
 			}
+			sanitizeNativeVectorCollation(vec)
 			data, err = vec.MarshalBinary()
 			if err != nil {
 				return err

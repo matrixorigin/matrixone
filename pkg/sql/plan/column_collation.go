@@ -46,6 +46,41 @@ func bindRawTextKeys(table *TableDef) *TableDef {
 	return bound
 }
 
+// bindColumnCollations applies declared UCA column collations (utf8mb4_0900_ai_ci
+// and utf8mb4_unicode_ci) onto the scan schema without altering catalog storage.
+func bindColumnCollations(ctx context.Context, table *TableDef) *TableDef {
+	bound := bindRawTextKeys(table)
+	declared, _ := declaredColumnCollations(ctx, bound)
+	if len(declared) == 0 {
+		return bound
+	}
+	for i, col := range bound.Cols {
+		if !supportsColumnCharset(&col.Typ) || hasRawTextKey(bound, col.Name) {
+			continue
+		}
+		name, ok := declared[col.Name]
+		if !ok {
+			continue
+		}
+		var identity uint32
+		switch name {
+		case "utf8mb4_0900_ai_ci":
+			identity = uca0900AICollation
+		case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
+			identity = unicodeCILiteralCollation
+		default:
+			continue
+		}
+		if bound == table {
+			bound = CloneTableDefForPlan(table, true)
+		}
+		copied := *bound.Cols[i]
+		copied.Typ.EnumEncoding = identity
+		bound.Cols[i] = &copied
+	}
+	return bound
+}
+
 func hasRawTextKey(table *TableDef, name string) bool {
 	pk := table.Pkey
 	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))

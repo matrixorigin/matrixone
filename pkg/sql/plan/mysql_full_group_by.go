@@ -119,7 +119,7 @@ func (builder *QueryBuilder) groupByIncludesNotNullUniqueKey(ctx *BindContext, b
 		complete := true
 		for _, pos := range positions {
 			if int(pos) >= len(binding.cols) || node.TableDef.Cols[pos].Default.NullAbility ||
-				!groupByContainsColumn(ctx, binding.tag, pos) {
+				!groupByContainsColumn(ctx, binding.tag, pos, node.TableDef.Cols[pos].Typ) {
 				complete = false
 				break
 			}
@@ -176,7 +176,7 @@ func (builder *QueryBuilder) groupByIncludesPrimaryKey(ctx *BindContext, binding
 	}
 	for _, colPos := range primaryKeyPositions {
 		if colPos < 0 || int(colPos) >= len(binding.cols) ||
-			!groupByContainsColumn(ctx, binding.tag, colPos) {
+			!groupByContainsColumn(ctx, binding.tag, colPos, node.TableDef.Cols[colPos].Typ) {
 			return false
 		}
 	}
@@ -312,16 +312,32 @@ func isMySQLFullGroupBySingleValueExpr(expr *Expr) bool {
 	}
 }
 
-func groupByContainsColumn(ctx *BindContext, tag, columnPos int32) bool {
+func groupByContainsColumn(ctx *BindContext, tag, columnPos int32, expectedType pbplan.Type) bool {
 	for pos, group := range ctx.groups {
 		if col := group.GetCol(); col != nil && col.RelPos == tag && col.ColPos == columnPos {
+			if !fullGroupByGroupMatchesColumnType(group.Typ, expectedType) {
+				continue
+			}
 			// ROLLUP and CUBE share the complete group expression list across
 			// their grouping-set branches. A key column only establishes a
 			// functional dependency in branches where that group is active.
-			return len(ctx.groupingFlag) == 0 || pos < len(ctx.groupingFlag) && ctx.groupingFlag[pos]
+			if len(ctx.groupingFlag) == 0 || (pos < len(ctx.groupingFlag) && ctx.groupingFlag[pos]) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func fullGroupByGroupMatchesColumnType(groupTyp, colTyp pbplan.Type) bool {
+	// Synthetic unit-test group placeholders omit Typ (Id == 0 and no collation
+	// metadata); real bound ColRefs always populate Id and must preserve the
+	// column's exact SQL equality domain.
+	if groupTyp.Id == 0 && groupTyp.EnumEncoding == 0 && groupTyp.EnumCollation == 0 && groupTyp.Enumvalues == "" {
+		return true
+	}
+	return fullGroupBySameValueType(groupTyp, colTyp) &&
+		primaryKeyColumnTypeSupportsSQLEqualityProof(groupTyp)
 }
 
 func primaryKeyColumnPositions(tableDef *pbplan.TableDef) ([]int32, bool) {

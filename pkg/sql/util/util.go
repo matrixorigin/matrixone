@@ -370,6 +370,12 @@ func ConvertAccountToAccountIdWithTableCheck(astExpr tree.Expr, isSystemAccount 
 		if converted {
 			return &tree.ParenExpr{Expr: newExpr}, true
 		}
+
+	case *tree.CollateExpr:
+		newExpr, converted := ConvertAccountToAccountIdWithTableCheck(expr.Expr, isSystemAccount, currentAccountName, currentAccountID, tableAliasMap, accountIdResolver)
+		if converted {
+			return &tree.CollateExpr{Expr: newExpr, Collation: expr.Collation}, true
+		}
 	}
 
 	return astExpr, false

@@ -302,6 +302,8 @@ func rowLocalExpr(expr tree.Expr, allowDML bool) bool {
 		return rowLocalExpr(e.Expr, allowDML)
 	case *tree.ParenExpr:
 		return rowLocalExpr(e.Expr, allowDML)
+	case *tree.CollateExpr:
+		return rowLocalExpr(e.Expr, allowDML)
 	case *tree.UnaryExpr:
 		return rowLocalExpr(e.Expr, allowDML)
 	case *tree.IsNullExpr:

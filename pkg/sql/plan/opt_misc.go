@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1041,32 +1042,148 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 	if node.NodeType != plan.Node_DISTINCT {
 		return nil
 	}
-	project := builder.qry.Nodes[node.Children[0]]
-	if project.NodeType != plan.Node_PROJECT {
+	var filters []*plan.Node
+	curID := node.Children[0]
+	for {
+		cur := builder.qry.Nodes[curID]
+		if cur.NodeType != plan.Node_FILTER {
+			break
+		}
+		if len(cur.Children) != 1 || len(cur.BindingTags) != 0 || len(cur.ProjectList) != 0 ||
+			cur.Limit != nil || cur.Offset != nil {
+			return nil
+		}
+		filters = append(filters, cur)
+		curID = cur.Children[0]
+	}
+	project := builder.qry.Nodes[curID]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		(len(filters) > 0 && (len(project.BindingTags) != 1 || project.Limit != nil || project.Offset != nil)) {
 		return nil
 	}
 	if builder.qry.Nodes[project.Children[0]].NodeType == plan.Node_VALUE_SCAN {
 		return nil
 	}
 
-	groups, hashKeys, err := builder.distinctGroupKeys(project)
+	origProjects := project.ProjectList
+	origTags := slices.Clone(project.BindingTags)
+	groups, hashKeys, childID, err := builder.distinctGroupKeysWithMaterialization(project, len(filters) > 0)
 	if err != nil {
 		return err
+	}
+	if len(filters) > 0 {
+		matTag := project.BindingTags[0]
+		for _, filter := range filters {
+			for _, expr := range filter.FilterList {
+				replaceColRefTag(expr, origTags[0], matTag)
+			}
+		}
+		childID = filters[0].NodeId
 	}
 	node.NodeType = plan.Node_AGG
 	node.GroupBy = groups
 	node.GroupByHashKey = hashKeys
 	if len(hashKeys) > 0 {
-		node.ProjectList = make([]*plan.Expr, len(project.ProjectList))
-		for i, expr := range project.ProjectList {
+		node.ProjectList = make([]*plan.Expr, len(origProjects))
+		for i, expr := range origProjects {
 			node.ProjectList[i] = GetColExpr(expr.Typ, -1, int32(i))
 		}
 	}
-	node.BindingTags = project.BindingTags
-	node.BindingTags = append(node.BindingTags, builder.genNewBindTag())
-	node.Children[0] = project.Children[0]
+	node.BindingTags = append(origTags, builder.genNewBindTag())
+	for _, tag := range node.BindingTags {
+		builder.tag2NodeID[tag] = node.NodeId
+	}
+	node.Children[0] = childID
 	node.SpillMem = builder.aggSpillMem
 	return nil
+}
+
+// distinctGroupKeysWithMaterialization constructs the complete DISTINCT
+// aggregation tuple before optimization and column pruning. When any expression
+// that needs a separate physical equality key may change across evaluations, or
+// when an intervening filter sits between PROJECT and DISTINCT (e.g. HAVING on
+// a bare SELECT alias), it materializes the full logical tuple (and any
+// non-volatile physical equality keys such as raw ENUM ordinals) once in the
+// child PROJECT so the tagged AGG preserves single evaluation, post-projection
+// filtering, and complete tuple identity.
+func (builder *QueryBuilder) distinctGroupKeysWithMaterialization(project *plan.Node, materialize bool) ([]*Expr, []int32, int32, error) {
+	var physical []*plan.Expr
+	var volatileMask []bool
+	hasVolatilePhysical := false
+	for i, expr := range project.ProjectList {
+		key, ok, err := PhysicalEqualityKey(builder.GetContext(), expr)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if ok && key != expr {
+			if physical == nil {
+				physical = slices.Clone(project.ProjectList)
+			}
+			physical[i] = key
+			if scalarResultMayChangeWhenRepeated(expr) {
+				if volatileMask == nil {
+					volatileMask = make([]bool, len(project.ProjectList))
+				}
+				volatileMask[i] = true
+				hasVolatilePhysical = true
+			}
+		}
+	}
+	if !hasVolatilePhysical && !materialize {
+		groups, hashKeys, err := builder.finalizeDistinctGroupKeys(project, project.ProjectList, physical)
+		return groups, hashKeys, project.Children[0], err
+	}
+
+	matTag := builder.genNewBindTag()
+	matProjects := slices.Clone(project.ProjectList)
+	aggGroups := make([]*plan.Expr, len(project.ProjectList))
+	var aggPhysical []*plan.Expr
+	if physical != nil {
+		aggPhysical = make([]*plan.Expr, len(project.ProjectList))
+	}
+	for i, expr := range project.ProjectList {
+		aggGroups[i] = GetColExpr(expr.Typ, matTag, int32(i))
+	}
+	if physical != nil {
+		for i, expr := range project.ProjectList {
+			if volatileMask != nil && volatileMask[i] {
+				key, _, err := PhysicalEqualityKey(builder.GetContext(), aggGroups[i])
+				if err != nil {
+					return nil, nil, 0, err
+				}
+				aggPhysical[i] = key
+				continue
+			}
+			if physical[i] == expr {
+				aggPhysical[i] = aggGroups[i]
+				continue
+			}
+			keySlot := int32(-1)
+			for j, existing := range matProjects {
+				if proto.Equal(existing, physical[i]) {
+					keySlot = int32(j)
+					break
+				}
+			}
+			if keySlot < 0 {
+				keySlot = int32(len(matProjects))
+				matProjects = append(matProjects, DeepCopyExpr(physical[i]))
+			}
+			aggPhysical[i] = GetColExpr(physical[i].Typ, matTag, keySlot)
+		}
+	}
+
+	groups, hashKeys, err := builder.finalizeDistinctGroupKeys(project, aggGroups, aggPhysical)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	project.ProjectList = matProjects
+	project.BindingTags = []int32{matTag}
+	if hasVolatilePhysical {
+		project.NotCacheable = true
+	}
+	builder.tag2NodeID[matTag] = project.NodeId
+	return groups, hashKeys, project.NodeId, nil
 }
 
 // distinctGroupKeys supplies both DISTINCT aggregation and consumers of its
@@ -1085,22 +1202,25 @@ func (builder *QueryBuilder) distinctGroupKeys(project *plan.Node) ([]*Expr, []i
 			physical[i] = key
 		}
 	}
+	return builder.finalizeDistinctGroupKeys(project, project.ProjectList, physical)
+}
+
+func (builder *QueryBuilder) finalizeDistinctGroupKeys(project *plan.Node, groups, physical []*plan.Expr) ([]*Expr, []int32, error) {
 	if project.NodeId >= 0 && int(project.NodeId) < len(builder.ctxByNode) {
 		if ctx := builder.ctxByNode[project.NodeId]; ctx != nil &&
 			len(project.BindingTags) == 1 && project.BindingTags[0] == ctx.projectTag {
 			// Raw positions belong to the original projection, not to later
 			// result projections that may share its binding context.
 			for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
-				if visible >= 0 && raw >= 0 && int(visible) < len(project.ProjectList) && int(raw) < len(project.ProjectList) {
+				if visible >= 0 && raw >= 0 && int(visible) < len(groups) && int(raw) < len(groups) {
 					if physical == nil {
-						physical = slices.Clone(project.ProjectList)
+						physical = slices.Clone(groups)
 					}
 					physical[raw] = physical[visible]
 				}
 			}
 		}
 	}
-	groups := project.ProjectList
 	return CompactPhysicalGroupKeys(groups, physical)
 }
 

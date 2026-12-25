@@ -39,6 +39,10 @@ func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, 
 		name = "_enum_general_ci_key"
 	case uint32(types.CharsetUTF8MB4Bin):
 		name = "_collation_utf8_bin_key"
+	case unicodeCILiteralCollation:
+		name = "_unicode_ci_key"
+	case uca0900AICollation:
+		name = "_uca0900_ai_ci_key"
 	default:
 		return expr, false, nil
 	}
@@ -124,4 +128,42 @@ func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr, groupingFlags ..
 	}
 	// Executors and spill reload require an ascending subset of retained slots.
 	return groups, hashKeys, nil
+}
+
+// MaterializeSetEqualityKeys appends canonical equality keys for set-operation
+// and DISTINCT inputs without replacing the visible output slots.
+func MaterializeSetEqualityKeys(ctx context.Context, exprs []*pbplan.Expr, indexes []int32) ([]*pbplan.Expr, []int32, error) {
+	if len(indexes) == 0 {
+		var physical []*pbplan.Expr
+		for i, expr := range exprs {
+			key, ok, err := PhysicalEqualityKey(ctx, expr)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok && key != expr {
+				if physical == nil {
+					physical = slices.Clone(exprs)
+				}
+				physical[i] = key
+			}
+		}
+		return CompactPhysicalGroupKeys(exprs, physical)
+	}
+	out := slices.Clone(exprs)
+	keys := slices.Clone(indexes)
+	for i, pos := range keys {
+		if pos < 0 || int(pos) >= len(out) {
+			return nil, nil, moerr.NewInternalError(ctx, "invalid set-operation equality key")
+		}
+		key, ok, err := PhysicalEqualityKey(ctx, out[pos])
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && key != out[pos] {
+			keys[i] = int32(len(out))
+			out = append(out, key)
+		}
+	}
+	slices.Sort(keys)
+	return out, slices.Compact(keys), nil
 }

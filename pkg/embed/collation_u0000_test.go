@@ -1,0 +1,1407 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCollationU0000IgnorableWeights(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		exec := func(q string) {
+			t.Helper()
+			_, execErr := conn.ExecContext(ctx, q)
+			require.NoError(t, execErr, q)
+		}
+		queryInt := func(q string) int {
+			t.Helper()
+			var got int
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&got), q)
+			return got
+		}
+		queryNullInt := func(q string) sql.NullInt64 {
+			t.Helper()
+			var got sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&got), q)
+			return got
+		}
+		queryString := func(q string) string {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&got), q)
+			return got
+		}
+		queryIntList := func(q string) []int {
+			t.Helper()
+			rows, qErr := conn.QueryContext(ctx, q)
+			require.NoError(t, qErr, q)
+			defer rows.Close()
+			var out []int
+			for rows.Next() {
+				var v int
+				require.NoError(t, rows.Scan(&v), q)
+				out = append(out, v)
+			}
+			require.NoError(t, rows.Err(), q)
+			return out
+		}
+
+		exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+
+		// 1. Controls: HEX/LENGTH/CHAR_LENGTH, general_ci, bin, NULL safety.
+		t.Run("controls_bytes_general_ci_bin", func(t *testing.T) {
+			var hexVal string
+			var byteLen, charLen int
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"SELECT HEX(CONVERT(0x00 USING utf8mb4)), LENGTH(CONVERT(0x00 USING utf8mb4)), CHAR_LENGTH(CONVERT(0x00 USING utf8mb4))",
+			).Scan(&hexVal, &byteLen, &charLen))
+			require.Equal(t, "00", hexVal)
+			require.Equal(t, 1, byteLen)
+			require.Equal(t, 1, charLen)
+
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"SELECT HEX(CHAR(0 USING utf8mb4)), LENGTH(CHAR(0 USING utf8mb4)), CHAR_LENGTH(CHAR(0 USING utf8mb4))",
+			).Scan(&hexVal, &byteLen, &charLen))
+			require.Equal(t, "00", hexVal)
+			require.Equal(t, 1, byteLen)
+			require.Equal(t, 1, charLen)
+
+			require.Equal(t, 0, queryInt("SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_general_ci) = ''"))
+			require.Equal(t, 0, queryInt("SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_bin) = ''"))
+			require.Equal(t, 0, queryInt("SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_general_ci) = ''"))
+			require.Equal(t, 0, queryInt("SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_bin) = ''"))
+			require.Equal(t, 1, queryInt("SELECT (CONVERT(0x00 USING utf8mb4)) IS NOT NULL"))
+			require.False(t, queryNullInt("SELECT (CONVERT(0x00 USING utf8mb4)) = NULL").Valid)
+			require.Equal(t, 0, queryInt("SELECT (CONVERT(0x00 USING utf8mb4)) <=> NULL"))
+		})
+
+		// 2. Exact #34980 repro & explicit COLLATE expressions across all operators.
+		t.Run("explicit_collate_u0000_matrix", func(t *testing.T) {
+			for _, tc := range []struct {
+				sql  string
+				want int
+			}{
+				// Exact #34980 repro statements
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ''", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_unicode_ci) = ''", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_general_ci) = ''", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_bin) = ''", 0},
+				// CHAR(0 USING utf8mb4)
+				{"SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ''", 1},
+				{"SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_unicode_ci) = ''", 1},
+				{"SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_general_ci) = ''", 0},
+				{"SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_bin) = ''", 0},
+				// Embedded U+0000
+				{"SELECT (CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_0900_ai_ci) = 'ab'", 1},
+				{"SELECT (CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_unicode_ci) = 'ab'", 1},
+				{"SELECT (CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_general_ci) = 'ab'", 0},
+				{"SELECT (CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_bin) = 'ab'", 0},
+				{"SELECT ('a\\0b' COLLATE utf8mb4_0900_ai_ci) = 'AB'", 1},
+				{"SELECT ('a\\0b' COLLATE utf8mb4_unicode_ci) = 'AB'", 1},
+				// NO PAD (0900_ai_ci) vs PAD SPACE (unicode_ci, general_ci, bin)
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ' '", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) < ' '", 1},
+				{"SELECT ('a' COLLATE utf8mb4_0900_ai_ci) = 'a '", 0},
+				{"SELECT ('a' COLLATE utf8mb4_0900_ai_ci) < 'a '", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_unicode_ci) = ' '", 1},
+				{"SELECT ('a' COLLATE utf8mb4_unicode_ci) = 'a '", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_general_ci) < ''", 1},
+				{"SELECT ('a' COLLATE utf8mb4_general_ci) = 'a '", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_bin) < ''", 1},
+				// All comparison operators under 0900_ai_ci & unicode_ci
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) != ''", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) <> ''", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) <=> ''", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) <= ''", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) >= ''", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) < ''", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) > ''", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) IN ('', 'z')", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) NOT IN ('', 'z')", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) BETWEEN '' AND ''", 1},
+				{"SELECT '' BETWEEN (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) AND 'a'", 1},
+				{"SELECT ' ' BETWEEN (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) AND ''", 0},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) NOT BETWEEN '' AND 'a'", 0},
+				{"SELECT CASE (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) WHEN '' THEN 1 ELSE 0 END", 1},
+				{"SELECT CASE (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_unicode_ci) WHEN ' ' THEN 1 ELSE 0 END", 1},
+				{"SELECT CASE (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_general_ci) WHEN '' THEN 1 ELSE 0 END", 0},
+				// NULL interactions & byte preservation with explicit COLLATE
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) IS NOT NULL", 1},
+				{"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) <=> NULL", 0},
+				{"SELECT NULL <=> (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)", 0},
+				{"SELECT LENGTH(CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)", 1},
+				{"SELECT CHAR_LENGTH(CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)", 1},
+			} {
+				require.Equal(t, tc.want, queryInt(tc.sql), tc.sql)
+			}
+
+			var hexPreserved string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT HEX(CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)").Scan(&hexPreserved))
+			require.Equal(t, "00", hexPreserved)
+			require.False(t, queryNullInt("SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = NULL").Valid)
+
+			// Explicit conflict produces MySQL error 1267.
+			var dummy int
+			err := conn.QueryRowContext(ctx, "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ('' COLLATE utf8mb4_bin)").Scan(&dummy)
+			require.Error(t, err)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.Equal(t, uint16(moerr.ER_CANT_AGGREGATE_2COLLATIONS), mysqlErr.Number)
+		})
+
+		// 3. Column-level COLLATE across WHERE, ORDER BY, GROUP BY, DISTINCT, JOIN, IN, BETWEEN, CASE, PREPARE.
+		t.Run("column_level_and_operators", func(t *testing.T) {
+			exec("DROP DATABASE IF EXISTS test_u0000_collation")
+			exec("CREATE DATABASE test_u0000_collation")
+			defer func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cleanCancel()
+				_, _ = conn.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS test_u0000_collation")
+			}()
+			exec("USE test_u0000_collation")
+
+			exec(`CREATE TABLE t_col (
+				id INT PRIMARY KEY,
+				c0900 VARCHAR(32) COLLATE utf8mb4_0900_ai_ci,
+				cuni  VARCHAR(32) COLLATE utf8mb4_unicode_ci,
+				cgen  VARCHAR(32) COLLATE utf8mb4_general_ci,
+				cbin  VARCHAR(32) COLLATE utf8mb4_bin,
+				cdef  VARCHAR(32)
+			)`)
+			exec(`INSERT INTO t_col VALUES
+				(1, CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4)),
+				(2, '', '', '', '', ''),
+				(3, ' ', ' ', ' ', ' ', ' '),
+				(4, 'a', 'a', 'a', 'a', 'a'),
+				(5, 'a ', 'a ', 'a ', 'a ', 'a '),
+				(6, 'A', 'A', 'A', 'A', 'A'),
+				(7, CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b'), CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b'), CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b'), CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b'), CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b')),
+				(8, 'ab', 'ab', 'ab', 'ab', 'ab'),
+				(9, 'B', 'B', 'B', 'B', 'B'),
+				(10, NULL, NULL, NULL, NULL, NULL)`)
+
+			// Raw storage preserved for id=1 (U+0000).
+			var h1, h2 string
+			var l1, cl1 int
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"SELECT HEX(c0900), HEX(cuni), LENGTH(c0900), CHAR_LENGTH(c0900) FROM t_col WHERE id = 1",
+			).Scan(&h1, &h2, &l1, &cl1))
+			require.Equal(t, "00", h1)
+			require.Equal(t, "00", h2)
+			require.Equal(t, 1, l1)
+			require.Equal(t, 1, cl1)
+
+			// WHERE = ''
+			require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM t_col WHERE c0900 = '' ORDER BY id"))
+			require.Equal(t, []int{1, 2, 3}, queryIntList("SELECT id FROM t_col WHERE cuni = '' ORDER BY id"))
+			require.Equal(t, []int{2, 3}, queryIntList("SELECT id FROM t_col WHERE cgen = '' ORDER BY id"))
+			require.Equal(t, []int{2}, queryIntList("SELECT id FROM t_col WHERE cbin = '' ORDER BY id"))
+			require.Equal(t, []int{2}, queryIntList("SELECT id FROM t_col WHERE cdef = '' ORDER BY id"))
+
+			// WHERE = 'ab' (embedded U+0000)
+			require.Equal(t, []int{7, 8}, queryIntList("SELECT id FROM t_col WHERE c0900 = 'ab' ORDER BY id"))
+			require.Equal(t, []int{7, 8}, queryIntList("SELECT id FROM t_col WHERE cuni = 'ab' ORDER BY id"))
+			require.Equal(t, []int{8}, queryIntList("SELECT id FROM t_col WHERE cgen = 'ab' ORDER BY id"))
+			require.Equal(t, []int{8}, queryIntList("SELECT id FROM t_col WHERE cbin = 'ab' ORDER BY id"))
+
+			// Explicit COLLATE override on columns (utf8mb4_bin is PAD SPACE: excludes U+0000 id=1, matches '' id=2 and ' ' id=3)
+			require.Equal(t, []int{2, 3}, queryIntList("SELECT id FROM t_col WHERE (c0900 COLLATE utf8mb4_bin) = '' ORDER BY id"))
+			require.Equal(t, []int{4, 5, 6}, queryIntList("SELECT id FROM t_col WHERE (cbin COLLATE utf8mb4_general_ci) = 'a' ORDER BY id"))
+			require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM t_col WHERE (cdef COLLATE utf8mb4_0900_ai_ci) = '' ORDER BY id"))
+			require.Equal(t, []int{1, 2, 3}, queryIntList("SELECT id FROM t_col WHERE (cdef COLLATE utf8mb4_unicode_ci) = '' ORDER BY id"))
+
+			// IN, BETWEEN, CASE WHEN on column
+			require.Equal(t, []int{1, 2, 7, 8}, queryIntList("SELECT id FROM t_col WHERE c0900 IN ('', 'AB') ORDER BY id"))
+			require.Equal(t, []int{1, 2, 3, 4, 6}, queryIntList("SELECT id FROM t_col WHERE c0900 BETWEEN '' AND 'a' ORDER BY id"))
+			require.Equal(t, []int{1, 2, 3, 4, 5, 6}, queryIntList("SELECT id FROM t_col WHERE cuni BETWEEN '' AND 'a' ORDER BY id"))
+			require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM t_col WHERE (CASE c0900 WHEN '' THEN 1 ELSE 0 END) = 1 ORDER BY id"))
+			require.Equal(t, []int{10}, queryIntList("SELECT id FROM t_col WHERE c0900 <=> NULL ORDER BY id"))
+			require.Equal(t, 9, queryInt("SELECT COUNT(*) FROM t_col WHERE c0900 IS NOT NULL"))
+
+			// GROUP BY & DISTINCT:
+			// c0900 groups (non-null): {1,2}, {3}, {4,6}, {5}, {7,8}, {9} -> 6 non-null + 1 NULL = 7 groups
+			require.Equal(t, 7, queryInt("SELECT COUNT(*) FROM (SELECT c0900 FROM t_col GROUP BY c0900) g"))
+			require.Equal(t, 7, queryInt("SELECT COUNT(*) FROM (SELECT DISTINCT c0900 FROM t_col) d"))
+			require.Equal(t, 6, queryInt("SELECT COUNT(DISTINCT c0900) FROM t_col"))
+			// cuni groups (non-null): {1,2,3}, {4,5,6}, {7,8}, {9} -> 4 non-null + 1 NULL = 5 groups
+			require.Equal(t, 5, queryInt("SELECT COUNT(*) FROM (SELECT cuni FROM t_col GROUP BY cuni) g"))
+			require.Equal(t, 5, queryInt("SELECT COUNT(*) FROM (SELECT DISTINCT cuni FROM t_col) d"))
+			require.Equal(t, 4, queryInt("SELECT COUNT(DISTINCT cuni) FROM t_col"))
+
+			// ORDER BY under 0900_ai_ci (NO PAD) vs unicode_ci (PAD SPACE) with tiebreaker id:
+			// c0900 non-null order: {1,2} < {3} < {4,6} < {5} < {7,8} < {9}
+			require.Equal(t, []int{1, 2, 3, 4, 6, 5, 7, 8, 9},
+				queryIntList("SELECT id FROM t_col WHERE c0900 IS NOT NULL ORDER BY c0900 ASC, id ASC"))
+			// cuni non-null order: {1,2,3} < {4,5,6} < {7,8} < {9}
+			require.Equal(t, []int{1, 2, 3, 4, 5, 6, 7, 8, 9},
+				queryIntList("SELECT id FROM t_col WHERE cuni IS NOT NULL ORDER BY cuni ASC, id ASC"))
+			// DISTINCT + ORDER BY on collated column
+			require.Equal(t, 6, len(queryIntList("SELECT LENGTH(v) FROM (SELECT DISTINCT c0900 AS v FROM t_col WHERE c0900 IS NOT NULL ORDER BY c0900) s")))
+
+			// JOIN (ON and USING)
+			exec(`CREATE TABLE t_rhs (
+				rid INT PRIMARY KEY,
+				c0900 VARCHAR(32) COLLATE utf8mb4_0900_ai_ci,
+				cuni  VARCHAR(32) COLLATE utf8mb4_unicode_ci,
+				cdef  VARCHAR(32)
+			)`)
+			exec(`INSERT INTO t_rhs VALUES (100, '', '', ''), (200, 'AB', 'AB', 'ab')`)
+
+			require.Equal(t, []int{1, 2, 7, 8},
+				queryIntList("SELECT l.id FROM t_col l JOIN t_rhs r ON l.c0900 = r.c0900 ORDER BY l.id"))
+			require.Equal(t, []int{1, 2, 3, 7, 8},
+				queryIntList("SELECT l.id FROM t_col l JOIN t_rhs r ON l.cuni = r.cuni ORDER BY l.id"))
+			require.Equal(t, []int{1, 2, 7, 8},
+				queryIntList("SELECT t_col.id FROM t_col JOIN t_rhs USING (c0900) ORDER BY t_col.id"))
+			require.Equal(t, []int{1, 2, 7, 8},
+				queryIntList("SELECT l.id FROM t_col l JOIN t_rhs r ON (l.cdef COLLATE utf8mb4_0900_ai_ci) = r.cdef ORDER BY l.id"))
+
+			// PREPARE / EXECUTE
+			exec("PREPARE p_expr FROM 'SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ?'")
+			defer exec("DEALLOCATE PREPARE p_expr")
+			exec("SET @empty = '', @sp = ' ', @nul = NULL")
+			require.Equal(t, 1, queryInt("EXECUTE p_expr USING @empty"))
+			require.Equal(t, 0, queryInt("EXECUTE p_expr USING @sp"))
+			require.False(t, queryNullInt("EXECUTE p_expr USING @nul").Valid)
+
+			exec("PREPARE p_param FROM 'SELECT (? COLLATE utf8mb4_0900_ai_ci) = ?'")
+			defer exec("DEALLOCATE PREPARE p_param")
+			exec("SET @z = CONVERT(0x00 USING utf8mb4)")
+			require.Equal(t, 1, queryInt("EXECUTE p_param USING @z, @empty"))
+			require.Equal(t, 0, queryInt("EXECUTE p_param USING @z, @sp"))
+
+			exec("PREPARE p_col FROM 'SELECT id FROM t_col WHERE c0900 = ? ORDER BY id'")
+			defer exec("DEALLOCATE PREPARE p_col")
+			require.Equal(t, []int{1, 2}, queryIntList("EXECUTE p_col USING @empty"))
+
+			exec("PREPARE p_uni FROM 'SELECT id FROM t_col WHERE cuni = ? ORDER BY id'")
+			defer exec("DEALLOCATE PREPARE p_uni")
+			require.Equal(t, []int{1, 2, 3}, queryIntList("EXECUTE p_uni USING @empty"))
+
+			// M4: Real SQL LIKE & REGEXP on stored 0900_ai_ci column, plus CHAR and TEXT columns.
+			t.Run("M4_like_regexp_char_text", func(t *testing.T) {
+				require.Equal(t, []int{1}, queryIntList("SELECT id FROM t_col WHERE c0900 LIKE CONVERT(0x00 USING utf8mb4) ORDER BY id"))
+				require.Equal(t, []int{7}, queryIntList("SELECT id FROM t_col WHERE c0900 LIKE CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') ORDER BY id"))
+				require.Equal(t, []int{4, 6}, queryIntList("SELECT id FROM t_col WHERE c0900 LIKE 'A' ORDER BY id"))
+				require.Equal(t, []int{4, 6}, queryIntList("SELECT id FROM t_col WHERE c0900 REGEXP '^A$' ORDER BY id"))
+
+				exec(`CREATE TABLE t_char_text (
+					id INT PRIMARY KEY,
+					ch CHAR(16) COLLATE utf8mb4_0900_ai_ci,
+					tx TEXT COLLATE utf8mb4_0900_ai_ci,
+					txu TEXT COLLATE utf8mb4_unicode_ci
+				)`)
+				exec(`INSERT INTO t_char_text VALUES
+					(1, CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4)),
+					(2, '', '', ''),
+					(3, ' ', ' ', ' ')`)
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM t_char_text WHERE ch = '' ORDER BY id"))
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM t_char_text WHERE tx = '' ORDER BY id"))
+				require.Equal(t, []int{1, 2, 3}, queryIntList("SELECT id FROM t_char_text WHERE txu = '' ORDER BY id"))
+			})
+
+			// H2: Mixed implicit UCA collations reject commutatively with MySQL 1267.
+			t.Run("H2_mixed_implicit_collations", func(t *testing.T) {
+				assertIllegalMix := func(q string) {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(t, qErr, q)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, qErr, &mysqlErr, q)
+					require.Equal(t, uint16(moerr.ER_CANT_AGGREGATE_2COLLATIONS), mysqlErr.Number, q)
+				}
+				exec(`CREATE TABLE t_mix (
+					id INT PRIMARY KEY,
+					a VARCHAR(10) COLLATE utf8mb4_0900_ai_ci,
+					b VARCHAR(10) COLLATE utf8mb4_unicode_ci
+				)`)
+				exec("INSERT INTO t_mix VALUES (1, '', ' ')")
+				assertIllegalMix("SELECT a = b FROM t_mix")
+				assertIllegalMix("SELECT b = a FROM t_mix")
+				assertIllegalMix("SELECT CONCAT('a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci)")
+				assertIllegalMix("SELECT CONCAT(a, b) = ' ' FROM t_mix")
+				assertIllegalMix("SELECT a FROM t_mix UNION SELECT b FROM t_mix")
+				require.Equal(t, 0, queryInt("SELECT a = (b COLLATE utf8mb4_0900_ai_ci) FROM t_mix"))
+				require.Equal(t, 1, queryInt("SELECT a = (b COLLATE utf8mb4_unicode_ci) FROM t_mix"))
+				require.Equal(t, 1, queryInt("SELECT (CONCAT(a, b) COLLATE utf8mb4_0900_ai_ci) = ' ' FROM t_mix"))
+			})
+
+			// H3: ROLLUP with CollateExpr-wrapped window (lone and mixed with unwrapped window).
+			t.Run("H3_rollup_window_collate", func(t *testing.T) {
+				exec("CREATE TABLE r_rollup (c VARCHAR(8))")
+				exec("INSERT INTO r_rollup VALUES ('a'), ('b')")
+				queryStrings := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var c sql.NullString
+						var rn string
+						require.NoError(t, rows.Scan(&c, &rn), q)
+						out = append(out, rn)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				loneRNs := queryStrings("SELECT c, CAST(ROW_NUMBER() OVER (ORDER BY c) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS rn FROM r_rollup GROUP BY c WITH ROLLUP ORDER BY rn")
+				require.Equal(t, []string{"1", "2", "3"}, loneRNs)
+
+				rowsMix, qErr := conn.QueryContext(ctx, "SELECT c, ROW_NUMBER() OVER (ORDER BY c) AS rn_raw, CAST(ROW_NUMBER() OVER (ORDER BY c) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS rn_col FROM r_rollup GROUP BY c WITH ROLLUP ORDER BY rn_raw")
+				require.NoError(t, qErr)
+				defer rowsMix.Close()
+				var rawRNs []int
+				var colRNs []string
+				for rowsMix.Next() {
+					var c sql.NullString
+					var raw int
+					var col string
+					require.NoError(t, rowsMix.Scan(&c, &raw, &col))
+					rawRNs = append(rawRNs, raw)
+					colRNs = append(colRNs, col)
+				}
+				require.NoError(t, rowsMix.Err())
+				require.Equal(t, []int{1, 2, 3}, rawRNs)
+				require.Equal(t, []string{"1", "2", "3"}, colRNs)
+			})
+
+			// H4: Direct SQL & schema calls to internal collation builtins are rejected,
+			// while legitimate COLLATE in generated/CHECK/DEFAULT/VIEW succeeds.
+			t.Run("H4_reject_internal_builtins", func(t *testing.T) {
+				for _, badSQL := range []string{
+					"SELECT _uca0900_ai_ci_key('a')",
+					"SELECT _unicode_ci_order_key('a')",
+					"SELECT _uca0900_ai_ci_like('a', 'a', '!')",
+					"CREATE VIEW v_bad_fn AS SELECT _uca0900_ai_ci_key('a')",
+					"CREATE TABLE t_bad_gen (a VARCHAR(10), g VARBINARY(64) AS (_uca0900_ai_ci_key(a)) STORED)",
+					"CREATE TABLE t_bad_chk (a VARCHAR(10), CHECK (_uca0900_ai_ci_key(a) = _uca0900_ai_ci_key('a')))",
+					"CREATE TABLE t_bad_def (a VARBINARY(64) DEFAULT (_uca0900_ai_ci_key('a')))",
+					"PREPARE p_bad_fn FROM 'SELECT _uca0900_ai_ci_key(?)'",
+				} {
+					_, badErr := conn.ExecContext(ctx, badSQL)
+					require.Error(t, badErr, badSQL)
+				}
+				exec("CREATE TABLE t_good_schema (id INT PRIMARY KEY, a VARCHAR(10), g BOOL AS ((a COLLATE utf8mb4_0900_ai_ci) = '') STORED, CHECK ((a COLLATE utf8mb4_0900_ai_ci) != 'bad'))")
+				exec("INSERT INTO t_good_schema (id, a) VALUES (1, CONVERT(0x00 USING utf8mb4))")
+				require.Equal(t, 1, queryInt("SELECT g FROM t_good_schema WHERE id = 1"))
+			})
+
+			// H1: CTAS & VIEW persistence and subsequent writes/queries without charset escape.
+			t.Run("H1_ctas_and_view_persistence", func(t *testing.T) {
+				exec("CREATE TABLE t_ctas AS SELECT c0900, cuni FROM t_col WHERE id IN (1, 2, 3)")
+				exec("INSERT INTO t_ctas VALUES ('', ' '), (CONVERT(0x00 USING utf8mb4), 'x')")
+				require.Equal(t, 5, queryInt("SELECT COUNT(*) FROM t_ctas"))
+				exec("CREATE VIEW v_col AS SELECT id, c0900, cuni FROM t_col")
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM v_col WHERE c0900 = '' ORDER BY id"))
+				require.Equal(t, []int{1, 2, 3}, queryIntList("SELECT id FROM v_col WHERE cuni = '' ORDER BY id"))
+			})
+
+			// R3-H1a: Prepared VALUES ROW(? COLLATE ...), PREPARE SET, direct SET, and DISTINCT over VALUES ROW.
+			t.Run("R3_H1a_prepared_values_set_and_distinct_values", func(t *testing.T) {
+				exec("PREPARE pv_r3 FROM 'SELECT HEX(v), LENGTH(v) FROM (VALUES ROW(? COLLATE utf8mb4_0900_ai_ci)) AS d(v)'")
+				exec("SET @pv_in = CONVERT(0x00 USING utf8mb4)")
+				var hexVal string
+				var lenVal int
+				require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE pv_r3 USING @pv_in").Scan(&hexVal, &lenVal))
+				require.Equal(t, "00", hexVal)
+				require.Equal(t, 1, lenVal)
+				exec("DEALLOCATE PREPARE pv_r3")
+
+				exec("PREPARE ps_r3 FROM 'SET @ps_out = (''a'' COLLATE utf8mb4_0900_ai_ci)'")
+				exec("EXECUTE ps_r3")
+				require.Equal(t, "a", queryString("SELECT @ps_out"))
+				exec("DEALLOCATE PREPARE ps_r3")
+
+				exec("SET @direct_set_r3 = ('a' COLLATE utf8mb4_0900_ai_ci)")
+				require.Equal(t, "a", queryString("SELECT @direct_set_r3"))
+				exec("SET @direct_eq_r3 = ((CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = '')")
+				require.Equal(t, 1, queryInt("SELECT @direct_eq_r3"))
+
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT DISTINCT v FROM (VALUES ROW(CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci), ROW('' COLLATE utf8mb4_0900_ai_ci)) AS d(v)) x"))
+
+				exec("CREATE TABLE t_odku_r3 (id INT PRIMARY KEY, c VARCHAR(16) COLLATE utf8mb4_0900_ai_ci)")
+				exec("INSERT INTO t_odku_r3 VALUES (1, 'a' COLLATE utf8mb4_0900_ai_ci)")
+				exec("INSERT INTO t_odku_r3 VALUES (1, 'b' COLLATE utf8mb4_0900_ai_ci) ON DUPLICATE KEY UPDATE c = (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)")
+				require.Equal(t, "00", queryString("SELECT HEX(c) FROM t_odku_r3 WHERE id = 1"))
+				require.Equal(t, 1, queryInt("SELECT c = '' FROM t_odku_r3 WHERE id = 1"))
+			})
+
+			// R3-H1b: UNION, INTERSECT, EXCEPT, INTERSECT ALL, EXCEPT ALL, and UNION ALL
+			// under both utf8mb4_0900_ai_ci (NO PAD) and utf8mb4_unicode_ci (PAD SPACE).
+			t.Run("R3_H1b_set_operations_union_intersect_except", func(t *testing.T) {
+				exec("CREATE TABLE s1_0900 (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_0900_ai_ci)")
+				exec("CREATE TABLE s2_0900 (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_0900_ai_ci)")
+				exec("CREATE TABLE s3_0900 (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_0900_ai_ci)")
+				exec("INSERT INTO s1_0900 VALUES (1, CONVERT(0x00 USING utf8mb4))")
+				exec("INSERT INTO s2_0900 VALUES (1, '')")
+				exec("INSERT INTO s3_0900 VALUES (1, ' ')")
+
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 UNION SELECT c FROM s2_0900) u"))
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 INTERSECT SELECT c FROM s2_0900) u"))
+				require.Equal(t, 0, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 EXCEPT SELECT c FROM s2_0900) u"))
+				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 UNION ALL SELECT c FROM s2_0900) u"))
+				require.Equal(t, "00", queryString("SELECT HEX(c) FROM (SELECT c FROM s1_0900 INTERSECT SELECT c FROM s2_0900) u"))
+
+				// 0900_ai_ci NO PAD: NUL != ' '.
+				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 UNION SELECT c FROM s3_0900) u"))
+				require.Equal(t, 0, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 INTERSECT SELECT c FROM s3_0900) u"))
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_0900 EXCEPT SELECT c FROM s3_0900) u"))
+
+				// INTERSECT ALL / EXCEPT ALL preserve multiplicity under UCA equality.
+				exec("CREATE TABLE s1_dup (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_0900_ai_ci)")
+				exec("INSERT INTO s1_dup VALUES (1, CONVERT(0x00 USING utf8mb4)), (2, CONVERT(0x00 USING utf8mb4))")
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_dup INTERSECT ALL SELECT c FROM s2_0900) u"))
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_dup EXCEPT ALL SELECT c FROM s2_0900) u"))
+
+				// utf8mb4_unicode_ci PAD SPACE: NUL = '' = ' '.
+				exec("CREATE TABLE s1_uni (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_unicode_ci)")
+				exec("CREATE TABLE s2_uni (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_unicode_ci)")
+				exec("CREATE TABLE s3_uni (id INT PRIMARY KEY, c VARCHAR(8) COLLATE utf8mb4_unicode_ci)")
+				exec("INSERT INTO s1_uni VALUES (1, CONVERT(0x00 USING utf8mb4))")
+				exec("INSERT INTO s2_uni VALUES (1, '')")
+				exec("INSERT INTO s3_uni VALUES (1, ' ')")
+
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni UNION SELECT c FROM s2_uni) u"))
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni INTERSECT SELECT c FROM s2_uni) u"))
+				require.Equal(t, 0, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni EXCEPT SELECT c FROM s2_uni) u"))
+				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni UNION ALL SELECT c FROM s2_uni) u"))
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni UNION SELECT c FROM s3_uni) u"))
+				require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni INTERSECT SELECT c FROM s3_uni) u"))
+				require.Equal(t, 0, queryInt("SELECT COUNT(*) FROM (SELECT c FROM s1_uni EXCEPT SELECT c FROM s3_uni) u"))
+			})
+
+			// R3-H2: Order-independent multi-operand permutations (IN, BETWEEN, CONCAT, CASE, 3-way UNION)
+			// plus unicode_ci vs general_ci REGEXP / REGEXP_LIKE conflict enforcement.
+			t.Run("R3_H2_three_operand_permutations_and_regexp", func(t *testing.T) {
+				assertIllegalMix := func(q string) {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(t, qErr, q)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, qErr, &mysqlErr, q)
+					require.Equal(t, uint16(moerr.ER_CANT_AGGREGATE_2COLLATIONS), mysqlErr.Number, q)
+				}
+				exec(`CREATE TABLE t_perm (
+					id INT PRIMARY KEY,
+					a VARCHAR(10) COLLATE utf8mb4_0900_ai_ci,
+					b VARCHAR(10) COLLATE utf8mb4_unicode_ci,
+					g VARCHAR(10) COLLATE utf8mb4_general_ci,
+					k VARBINARY(10)
+				)`)
+				exec("INSERT INTO t_perm VALUES (1, '', ' ', '', '')")
+
+				require.Equal(t, 1, queryInt("SELECT a IN (b, k) FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT a IN (k, b) FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT k IN (a, b) FROM t_perm"))
+				require.Equal(t, 0, queryInt("SELECT a BETWEEN b AND k FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT a BETWEEN k AND b FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT CONCAT(a, b, k) = ' ' FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT CONCAT(a, k, b) = ' ' FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT CASE WHEN id = 1 THEN a WHEN id = 2 THEN b ELSE k END = '' FROM t_perm"))
+				require.Equal(t, 1, queryInt("SELECT CASE WHEN id = 1 THEN a WHEN id = 2 THEN k ELSE b END = '' FROM t_perm"))
+				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT a FROM t_perm UNION SELECT b FROM t_perm UNION SELECT k FROM t_perm) u"))
+				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT a FROM t_perm UNION SELECT k FROM t_perm UNION SELECT b FROM t_perm) u"))
+
+				assertIllegalMix("SELECT b REGEXP g FROM t_perm")
+				assertIllegalMix("SELECT g REGEXP b FROM t_perm")
+				assertIllegalMix("SELECT REGEXP_LIKE(b, g) FROM t_perm")
+				assertIllegalMix("SELECT REGEXP_LIKE(g, b) FROM t_perm")
+				require.Equal(t, 1, queryInt("SELECT 'a' COLLATE utf8mb4_unicode_ci REGEXP '^A$'"))
+			})
+
+			// R4-H1a.2 & R4-H2: Constant-list IN/NOT IN folding with VARBINARY
+			// plus PREPARE / @var IN & NOT IN mixed-UCA conflict preservation.
+			t.Run("R4_H1a2_constant_list_fold_and_H2_param_in_conflicts", func(t *testing.T) {
+				assertIllegalMix := func(q string) {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(t, qErr, q)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, qErr, &mysqlErr, q)
+					require.Equal(t, uint16(moerr.ER_CANT_AGGREGATE_2COLLATIONS), mysqlErr.Number, q)
+				}
+				assertPrepareIllegalMix := func(q string) {
+					t.Helper()
+					_, pErr := conn.ExecContext(ctx, q)
+					require.Error(t, pErr, q)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, pErr, &mysqlErr, q)
+					require.Equal(t, uint16(moerr.ER_CANT_AGGREGATE_2COLLATIONS), mysqlErr.Number, q)
+				}
+
+				// R3-H1a.2: raw/binary IN & NOT IN constant list folding on both 0900_ai_ci & unicode_ci.
+				exec(`CREATE TABLE uca_fold (
+					id INT PRIMARY KEY,
+					a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci,
+					u VARCHAR(16) COLLATE utf8mb4_unicode_ci,
+					k VARBINARY(16)
+				)`)
+				exec("INSERT INTO uca_fold VALUES (1, 'x', 'x', 'z'), (2, 'w', 'w', 'w'), (3, CONVERT(0x00 USING utf8mb4), CONVERT(0x00 USING utf8mb4), '')")
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM uca_fold WHERE a IN ('x', 'y', k) ORDER BY id"))
+				require.Equal(t, []int{3}, queryIntList("SELECT id FROM uca_fold WHERE a NOT IN ('x', 'y', k) ORDER BY id"))
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM uca_fold WHERE a IN (k, 'x', 'y') ORDER BY id"))
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM uca_fold WHERE u IN ('x', 'y', k) ORDER BY id"))
+				require.Equal(t, []int{3}, queryIntList("SELECT id FROM uca_fold WHERE u NOT IN ('x', 'y', k) ORDER BY id"))
+
+				// R3-H2: PREPARE and @var IN / NOT IN preserve mixed-UCA conflict,
+				// while legal binary-winner and explicit-override controls succeed.
+				exec(`CREATE TABLE uca_param (
+					id INT PRIMARY KEY,
+					a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci,
+					b VARCHAR(16) COLLATE utf8mb4_unicode_ci,
+					k VARBINARY(16)
+				)`)
+				exec("INSERT INTO uca_param VALUES (1, '', ' ', '')")
+				exec("SET @v_r4 = 'z'")
+				exec("SET @v_nul_r4 = CONVERT(0x00 USING utf8mb4)")
+
+				assertPrepareIllegalMix("PREPARE s_r4_1 FROM 'SELECT a IN (b, ?) FROM uca_param'")
+				assertPrepareIllegalMix("PREPARE s_r4_2 FROM 'SELECT a IN (?, b) FROM uca_param'")
+				assertPrepareIllegalMix("PREPARE s_r4_3 FROM 'SELECT b IN (a, ?) FROM uca_param'")
+				assertPrepareIllegalMix("PREPARE s_r4_4 FROM 'SELECT a NOT IN (b, ?) FROM uca_param'")
+				assertPrepareIllegalMix("PREPARE s_r4_5 FROM 'SELECT a NOT IN (?, b) FROM uca_param'")
+				assertIllegalMix("SELECT a IN (b, @v_r4) FROM uca_param")
+				assertIllegalMix("SELECT a IN (@v_r4, b) FROM uca_param")
+				assertIllegalMix("SELECT a NOT IN (b, @v_r4) FROM uca_param")
+
+				exec("PREPARE ok_bin_r4 FROM 'SELECT a IN (b, k, ?) FROM uca_param'")
+				require.Equal(t, 1, queryInt("EXECUTE ok_bin_r4 USING @v_r4"))
+				exec("DEALLOCATE PREPARE ok_bin_r4")
+
+				exec("PREPARE ok_exp_r4 FROM 'SELECT a IN (b COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_param'")
+				require.Equal(t, 1, queryInt("EXECUTE ok_exp_r4 USING @v_nul_r4"))
+				exec("DEALLOCATE PREPARE ok_exp_r4")
+
+				exec("PREPARE ok_exp2_r4 FROM 'SELECT a IN (b, ''z'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_param'")
+				require.Equal(t, 1, queryInt("EXECUTE ok_exp2_r4 USING @v_nul_r4"))
+				exec("DEALLOCATE PREPARE ok_exp2_r4")
+
+				// Whole-list explicit collation overrides a's implicit 0900_ai_ci (NO PAD)
+				// with unicode_ci (PAD SPACE) across both constant-list and row-fallback items.
+				require.Equal(t, 1, queryInt("SELECT a IN (' ' COLLATE utf8mb4_unicode_ci, 'z') FROM uca_param"))
+				require.Equal(t, 1, queryInt("SELECT a IN (' ', 'z', b COLLATE utf8mb4_unicode_ci) FROM uca_param"))
+				require.Equal(t, 0, queryInt("SELECT a IN (' ', 'z', b COLLATE utf8mb4_0900_ai_ci) FROM uca_param"))
+			})
+
+			// R5-H2: Explicit textual UCA winner over weaker VARBINARY LHS or binary RHS
+			// MUST validate UTF-8 identically across direct =, no-param IN, PREPARE ?, and @var,
+			// while preserving valid NUL/PAD comparisons and binary-winner controls.
+			t.Run("R5_H2_binary_left_explicit_uca_in_validation", func(t *testing.T) {
+				exec(`CREATE TABLE uca_binary_left (
+					id INT PRIMARY KEY,
+					k VARBINARY(16),
+					a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci
+				)`)
+				exec("INSERT INTO uca_binary_left VALUES (1, 0xff, 'x')")
+				exec("SET @v_r5 = 'z'")
+				exec("SET @v_bin_r5 = 0xff")
+
+				assertInvalidUTF8 := func(q string) {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(t, qErr, q)
+					require.ErrorContains(t, qErr, "Cannot convert string", q)
+				}
+				assertPreparedInvalidUTF8 := func(name, prepSQL string) {
+					t.Helper()
+					exec(prepSQL)
+					defer exec("DEALLOCATE PREPARE " + name)
+					assertInvalidUTF8("EXECUTE " + name + " USING @v_r5")
+				}
+
+				assertInvalidUTF8("SELECT k = 'x' COLLATE utf8mb4_0900_ai_ci FROM uca_binary_left")
+				assertInvalidUTF8("SELECT k = 'x' COLLATE utf8mb4_unicode_ci FROM uca_binary_left")
+				assertInvalidUTF8("SELECT k IN ('x' COLLATE utf8mb4_0900_ai_ci, 'z') FROM uca_binary_left")
+				assertInvalidUTF8("SELECT k IN ('x' COLLATE utf8mb4_unicode_ci, 'z') FROM uca_binary_left")
+				assertPreparedInvalidUTF8("p_r5_1", "PREPARE p_r5_1 FROM 'SELECT k IN (''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'")
+				assertPreparedInvalidUTF8("p_r5_2", "PREPARE p_r5_2 FROM 'SELECT k IN (?, ''x'' COLLATE utf8mb4_0900_ai_ci) FROM uca_binary_left'")
+				assertPreparedInvalidUTF8("p_r5_3", "PREPARE p_r5_3 FROM 'SELECT k NOT IN (''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'")
+				assertPreparedInvalidUTF8("p_r5_4", "PREPARE p_r5_4 FROM 'SELECT k IN (''x'' COLLATE utf8mb4_unicode_ci, ?) FROM uca_binary_left'")
+				assertPreparedInvalidUTF8("p_r5_5", "PREPARE p_r5_5 FROM 'SELECT k NOT IN (?, ''x'' COLLATE utf8mb4_unicode_ci) FROM uca_binary_left'")
+				assertPreparedInvalidUTF8("p_r5_6", "PREPARE p_r5_6 FROM 'SELECT k IN (''x'' COLLATE utf8mb4_0900_ai_ci, ''z'', ?) FROM uca_binary_left'")
+				assertInvalidUTF8("SELECT k IN ('x' COLLATE utf8mb4_0900_ai_ci, @v_r5) FROM uca_binary_left")
+				assertInvalidUTF8("SELECT k NOT IN (@v_r5, 'x' COLLATE utf8mb4_unicode_ci) FROM uca_binary_left")
+				assertPreparedInvalidUTF8("p_r5_7", "PREPARE p_r5_7 FROM 'SELECT a IN (0xff, ''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'")
+
+				// Binary-winner controls on the same invalid-UTF8 row MUST succeed.
+				exec("PREPARE p_r5_bin1 FROM 'SELECT k IN (''x'', ?) FROM uca_binary_left'")
+				require.Equal(t, 0, queryInt("EXECUTE p_r5_bin1 USING @v_r5"))
+				require.Equal(t, 1, queryInt("EXECUTE p_r5_bin1 USING @v_bin_r5"))
+				exec("DEALLOCATE PREPARE p_r5_bin1")
+
+				exec("PREPARE p_r5_bin2 FROM 'SELECT k IN (''x'' COLLATE binary, ?) FROM uca_binary_left'")
+				require.Equal(t, 0, queryInt("EXECUTE p_r5_bin2 USING @v_r5"))
+				require.Equal(t, 1, queryInt("EXECUTE p_r5_bin2 USING @v_bin_r5"))
+				exec("DEALLOCATE PREPARE p_r5_bin2")
+
+				exec("PREPARE p_r5_bin3 FROM 'SELECT k IN (a, ?) FROM uca_binary_left'")
+				require.Equal(t, 0, queryInt("EXECUTE p_r5_bin3 USING @v_r5"))
+				exec("DEALLOCATE PREPARE p_r5_bin3")
+
+				// Valid UTF-8 / NUL / PAD rows under explicit UCA IN / NOT IN with ? and @var.
+				exec(`CREATE TABLE uca_binary_valid (
+					id INT PRIMARY KEY,
+					k VARBINARY(16)
+				)`)
+				exec("INSERT INTO uca_binary_valid VALUES (1, 0x00), (2, ' '), (3, 'A')")
+				exec("SET @v_emp_r5 = ''")
+
+				exec("PREPARE p_r5_v0900 FROM 'SELECT id FROM uca_binary_valid WHERE k IN (''a'' COLLATE utf8mb4_0900_ai_ci, ?) ORDER BY id'")
+				require.Equal(t, []int{1, 3}, queryIntList("EXECUTE p_r5_v0900 USING @v_emp_r5"))
+				exec("DEALLOCATE PREPARE p_r5_v0900")
+
+				exec("PREPARE p_r5_vuni FROM 'SELECT id FROM uca_binary_valid WHERE k IN (''a'' COLLATE utf8mb4_unicode_ci, ?) ORDER BY id'")
+				require.Equal(t, []int{1, 2, 3}, queryIntList("EXECUTE p_r5_vuni USING @v_emp_r5"))
+				exec("DEALLOCATE PREPARE p_r5_vuni")
+
+				require.Equal(t, []int{2}, queryIntList("SELECT id FROM uca_binary_valid WHERE k NOT IN ('a' COLLATE utf8mb4_0900_ai_ci, @v_emp_r5) ORDER BY id"))
+			})
+
+			// R6-H2: Numeric, decimal, and temporal IN / NOT IN MUST preserve
+			// non-text comparison semantics even when the RHS contains hex/binary
+			// values alongside explicit UCA string collations, while heterogeneous
+			// textual-LHS lists continue to validate losing binary operands.
+			t.Run("R6_H2_numeric_temporal_in_preserves_domain", func(t *testing.T) {
+				exec(`CREATE TABLE uca_num_in (
+					id INT PRIMARY KEY,
+					dec_col DECIMAL(10, 2),
+					dt DATE,
+					k VARBINARY(16),
+					a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci,
+					b VARCHAR(16) COLLATE utf8mb4_unicode_ci
+				)`)
+				exec("INSERT INTO uca_num_in VALUES (255, 255.00, '2026-01-01', 0xff, '255', '256'), (256, 256.00, '2026-01-02', '256', '999', '256')")
+				exec("SET @v_num_r6 = 999")
+
+				// Direct pairwise equality oracles.
+				require.Equal(t, []int{1, 0}, queryIntList("SELECT id = 0xff FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{0, 1}, queryIntList("SELECT id = '256' COLLATE utf8mb4_0900_ai_ci FROM uca_num_in ORDER BY id"))
+
+				// Numeric IN / NOT IN across both UCA collations, permutations, PREPARE ?, and @var.
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT id IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{0, 0}, queryIntList("SELECT id NOT IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT id IN ('256' COLLATE utf8mb4_0900_ai_ci, 0xff) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT id IN (0xff, '256' COLLATE utf8mb4_unicode_ci) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{0, 0}, queryIntList("SELECT id NOT IN (0xff, '256' COLLATE utf8mb4_unicode_ci) FROM uca_num_in ORDER BY id"))
+
+				exec("PREPARE pn_r6_1 FROM 'SELECT id IN (0xff, ''256'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_num_in ORDER BY id'")
+				require.Equal(t, []int{1, 1}, queryIntList("EXECUTE pn_r6_1 USING @v_num_r6"))
+				exec("DEALLOCATE PREPARE pn_r6_1")
+
+				exec("PREPARE pn_r6_2 FROM 'SELECT id NOT IN (?, ''256'' COLLATE utf8mb4_unicode_ci, 0xff) FROM uca_num_in ORDER BY id'")
+				require.Equal(t, []int{0, 0}, queryIntList("EXECUTE pn_r6_2 USING @v_num_r6"))
+				exec("DEALLOCATE PREPARE pn_r6_2")
+
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT id IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci, @v_num_r6) FROM uca_num_in ORDER BY id"))
+
+				// Decimal, temporal, binary-column RHS, and mixed-UCA-RHS under numeric LHS.
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT dec_col IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{0, 0}, queryIntList("SELECT dec_col NOT IN (0xff, '256' COLLATE utf8mb4_unicode_ci) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT id IN (a, b) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT dt IN (0x323032362d30312d3031, '2026-01-02' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in ORDER BY id"))
+				require.Equal(t, []int{1}, queryIntList("SELECT id IN (k, '999' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in WHERE id = 256"))
+				// On the row where k = 0xff, id IN (k, '255' COLLATE ...) stays in the
+				// numeric domain (matching direct id = k: integer cast error, NOT UTF-8 conversion).
+				var binColErr error
+				binRows, binColErr := conn.QueryContext(ctx, "SELECT id IN (k, '255' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in WHERE id = 255")
+				if binColErr == nil {
+					defer binRows.Close()
+					for binRows.Next() {
+					}
+					binColErr = binRows.Err()
+				}
+				require.Error(t, binColErr)
+				require.ErrorContains(t, binColErr, "invalid argument cast to int")
+				require.NotContains(t, binColErr.Error(), "Cannot convert string")
+
+				// Heterogeneous textual-LHS control MUST STILL validate losing binary RHS.
+				rows, qErr := conn.QueryContext(ctx, "SELECT a IN (0xff, 1, 'x' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in")
+				if qErr == nil {
+					defer rows.Close()
+					for rows.Next() {
+					}
+					qErr = rows.Err()
+				}
+				require.Error(t, qErr)
+				require.ErrorContains(t, qErr, "Cannot convert string")
+			})
+
+			// R7-H1: Full-arity REGEXP_INSTR/6, REGEXP_SUBSTR/5, REGEXP_REPLACE/6
+			// with implicit & explicit UCA collations (utf8mb4_unicode_ci / utf8mb4_0900_ai_ci),
+			// conflict checks, binary/utf8mb4_bin precedence, CHAR/TEXT, PREPARE ?, and
+			// downstream logical UCA value-result semantics.
+			t.Run("R7_H1_regexp_match_type_uca_collations", func(t *testing.T) {
+				exec(`CREATE TABLE r6_regexp_pattern (
+					id INT PRIMARY KEY,
+					p VARCHAR(16) COLLATE utf8mb4_unicode_ci,
+					p0900 VARCHAR(16) COLLATE utf8mb4_0900_ai_ci,
+					g VARCHAR(16) COLLATE utf8mb4_general_ci,
+					ubin VARCHAR(16) COLLATE utf8mb4_bin,
+					vplain VARCHAR(16),
+					k VARBINARY(16),
+					c0900 CHAR(16) COLLATE utf8mb4_0900_ai_ci,
+					tuni TEXT COLLATE utf8mb4_unicode_ci
+				)`)
+				exec("INSERT INTO r6_regexp_pattern VALUES (1, 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'Abc abc', 'Abc abc')")
+
+				queryStr := func(q string) string {
+					t.Helper()
+					var s string
+					require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&s), q)
+					return s
+				}
+				assertIllegalMix := func(q string) {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(t, qErr, q)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, qErr, &mysqlErr, q)
+					require.Equal(t, uint16(moerr.ER_CANT_AGGREGATE_2COLLATIONS), mysqlErr.Number, q)
+				}
+
+				// Exact Codex repro: declared utf8mb4_unicode_ci pattern column p & general_ci control g.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc', p, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, "Abc", queryStr("SELECT REGEXP_SUBSTR('Abc abc', p, 1, 1, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, "X X", queryStr("SELECT REGEXP_REPLACE('Abc abc', p, 'X', 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc', g, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+
+				// Empty match_type '' and explicit 'c' / 'i' override controls.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc', p, 1, 1, 0, '') FROM r6_regexp_pattern"))
+				require.Equal(t, 5, queryInt("SELECT REGEXP_INSTR('Abc abc', p, 1, 1, 0, 'c') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc', ubin, 1, 1, 0, 'i') FROM r6_regexp_pattern"))
+
+				// Implicit & explicit utf8mb4_0900_ai_ci (255) as subject or pattern, plus CHAR/TEXT and uncollated vplain.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc', p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, "Abc", queryStr("SELECT REGEXP_SUBSTR('Abc abc', p0900, 1, 1, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, "X X", queryStr("SELECT REGEXP_REPLACE('Abc abc', p0900, 'X', 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc', 1, 1, 0, 'u')"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc', 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 0, 'u')"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR(c0900, 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR(tuni, 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR(c0900, vplain, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR(tuni, vplain, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, ubin, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+
+				// Binary / utf8mb4_bin precedence controls (case-sensitive => position 5).
+				require.Equal(t, 5, queryInt("SELECT REGEXP_INSTR(c0900, ubin, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 5, queryInt("SELECT REGEXP_INSTR(tuni, ubin, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 5, queryInt("SELECT REGEXP_INSTR(c0900, k, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 5, queryInt("SELECT REGEXP_INSTR(tuni, k, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+
+				// Invalid UTF-8 binary subject losing to explicit UCA pattern validates UTF-8.
+				invRows, invErr := conn.QueryContext(ctx, "SELECT REGEXP_INSTR(CAST(0xff AS VARBINARY(4)), 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 0, 'u')")
+				if invErr == nil {
+					defer invRows.Close()
+					for invRows.Next() {
+					}
+					invErr = invRows.Err()
+				}
+				require.Error(t, invErr)
+				require.ErrorContains(t, invErr, "Cannot convert string")
+
+				// Incompatible implicit/explicit ties & rank-1 NONE raise ER_CANT_AGGREGATE_2COLLATIONS.
+				assertIllegalMix("SELECT REGEXP_INSTR(p, g, 1, 1, 0, 'u') FROM r6_regexp_pattern")
+				assertIllegalMix("SELECT REGEXP_SUBSTR(p, p0900, 1, 1, 'u') FROM r6_regexp_pattern")
+				assertIllegalMix("SELECT REGEXP_REPLACE(p0900, g, 'X', 1, 0, 'u') FROM r6_regexp_pattern")
+				assertIllegalMix("SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc' COLLATE utf8mb4_unicode_ci, 1, 1, 0, 'u')")
+				assertIllegalMix("SELECT REGEXP_INSTR(CONCAT(p, g), 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern")
+
+				// Downstream consumers of REGEXP_SUBSTR/5 & REGEXP_REPLACE/6 preserve logical UCA identity & PAD/NO PAD.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_0900_ai_ci, '^a.*$', 1, 1, 'u') = 'ab'"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_0900_ai_ci, '^a.*$', 1, 1, 'u') = 'ab '"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_unicode_ci, '^a.*$', 1, 1, 'u') = 'ab '"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('a' COLLATE utf8mb4_0900_ai_ci, 'A' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') = 'a'"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc abc', p, 1, 1, 'u') = 'abc ' FROM r6_regexp_pattern"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR('Abc abc', p0900, 1, 1, 'u') = 'abc ' FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_REPLACE('Abc abc', p0900, 'X', 1, 0, 'u') = 'x x' FROM r6_regexp_pattern"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'abc', 1, 1, 'u') REGEXP '^ABC$'"))
+
+				// User variable @var and PREPARE ? controls (string => CI 1; binary => CS 5).
+				exec("SET @v_r7_s = 'Abc abc'")
+				exec("SET @v_r7_b = BINARY 'Abc abc'")
+				exec("SET @v_r7_p = 'abc'")
+				exec("SET @v_r7_bp = BINARY 'abc'")
+
+				require.Equal(t, 1, queryInt("SELECT REGEXP_INSTR(@v_r7_s, p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+				require.Equal(t, 5, queryInt("SELECT REGEXP_INSTR(@v_r7_b, p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern"))
+
+				exec("PREPARE pr_r7_1 FROM 'SELECT REGEXP_INSTR(?, p0900, 1, 1, 0, ''u'') FROM r6_regexp_pattern'")
+				require.Equal(t, 1, queryInt("EXECUTE pr_r7_1 USING @v_r7_s"))
+				require.Equal(t, 5, queryInt("EXECUTE pr_r7_1 USING @v_r7_b"))
+				exec("DEALLOCATE PREPARE pr_r7_1")
+
+				exec("PREPARE pr_r7_2 FROM 'SELECT REGEXP_INSTR(c0900, ?, 1, 1, 0, ''u'') FROM r6_regexp_pattern'")
+				require.Equal(t, 1, queryInt("EXECUTE pr_r7_2 USING @v_r7_p"))
+				require.Equal(t, 5, queryInt("EXECUTE pr_r7_2 USING @v_r7_bp"))
+				exec("DEALLOCATE PREPARE pr_r7_2")
+			})
+
+			// R8-H1: Enclosing expressions with user variables in match_type,
+			// replacement, numeric pos, pattern, or subject MUST preserve both
+			// restored logical UCA result domain (NO PAD / PAD SPACE / U+0000 /
+			// explicit rank 0) AND runtime CharsetUTF8 CI matching.
+			t.Run("R8_H1_regexp_match_type_user_var_enclosing_domain", func(t *testing.T) {
+				exec(`CREATE TABLE r8_regexp_uv (
+					id INT PRIMARY KEY,
+					p VARCHAR(16) COLLATE utf8mb4_unicode_ci,
+					p0900 VARCHAR(16) COLLATE utf8mb4_0900_ai_ci
+				)`)
+				exec("INSERT INTO r8_regexp_uv VALUES (1, 'abc', 'abc')")
+				exec("SET @r7_flag = 'u'")
+				exec("SET @r7_repl = 'X'")
+				exec("SET @r7_pat = 'Abc'")
+				exec("SET @r7_subj = 'Abc abc'")
+				exec("SET @r7_pos = 1")
+				exec("SET @r7_bin = BINARY 'Abc'")
+				exec("SET @r7_bin_subj = BINARY 'Abc abc'")
+
+				// Fixed-flag control vs flag-only user variable (exact Codex R7 repro).
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, 'u') = 'Abc' COLLATE utf8mb4_0900_ai_ci"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) = 'Abc' COLLATE utf8mb4_0900_ai_ci"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) = 'Abc '"))
+
+				// REGEXP_REPLACE/6 with replacement, pos, and flag user variables.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_REPLACE('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', @r7_repl, @r7_pos, 0, @r7_flag) = 'X' COLLATE utf8mb4_0900_ai_ci"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_REPLACE('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', @r7_repl, 1, 0, @r7_flag) = 'X '"))
+
+				// Pattern user variable (string and binary losing to explicit rank 0).
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, @r7_pat, 1, 1, 'u') = 'Abc' COLLATE utf8mb4_0900_ai_ci"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, @r7_pat, 1, 1, 'u') = 'Abc '"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, @r7_bin, 1, 1, 'u') = 'Abc '"))
+
+				// Subject user variable: preserves BOTH runtime CI ('Abc') AND logical UCA 0900 NO PAD.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(@r7_subj, 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') = 'Abc' COLLATE utf8mb4_0900_ai_ci"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(@r7_subj, 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') = 'Abc '"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(@r7_subj, p0900, 1, 1, @r7_flag) = 'Abc' FROM r8_regexp_uv"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(@r7_subj, p0900, 1, 1, @r7_flag) = 'Abc ' FROM r8_regexp_uv"))
+
+				// Binary-winner control: implicit UCA column vs binary user variable stays binary CS.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(@r7_bin_subj, p0900, 1, 1, @r7_flag) = 'abc' FROM r8_regexp_uv"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(@r7_bin_subj, p0900, 1, 1, @r7_flag) = 'Abc' FROM r8_regexp_uv"))
+
+				// U+0000 ignorable weights + utf8mb4_unicode_ci PAD SPACE vs utf8mb4_0900_ai_ci NO PAD with @var.
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_0900_ai_ci, '^a.*$', 1, 1, @r7_flag) = 'ab'"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_0900_ai_ci, '^a.*$', 1, 1, @r7_flag) = 'ab '"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_unicode_ci, '^a.*$', 1, 1, @r7_flag) = 'ab '"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc abc', p, 1, 1, @r7_flag) = 'abc ' FROM r8_regexp_uv"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR('Abc abc', p0900, 1, 1, @r7_flag) = 'abc ' FROM r8_regexp_uv"))
+
+				// Enclosing CONCAT, CASE, IN, nested REGEXP_SUBSTR, and PREPARE / EXECUTE.
+				require.Equal(t, 0, queryInt("SELECT CONCAT(REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag), '!') = 'Abc! '"))
+				require.Equal(t, 0, queryInt("SELECT CASE WHEN id = 1 THEN REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) ELSE 'z' END = 'Abc ' FROM r8_regexp_uv"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc', 1, 1, @r7_flag), @r7_pat, 1, 1, @r7_flag) = 'Abc '"))
+				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) IN ('abc', 'xyz')"))
+				require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) IN ('abc ', 'xyz')"))
+
+				exec("PREPARE pr_r8_1 FROM 'SELECT REGEXP_SUBSTR(''Abc'' COLLATE utf8mb4_0900_ai_ci, ''Abc'', 1, 1, ?) = ''Abc '' COLLATE utf8mb4_0900_ai_ci'")
+				require.Equal(t, 0, queryInt("EXECUTE pr_r8_1 USING @r7_flag"))
+				exec("DEALLOCATE PREPARE pr_r8_1")
+			})
+
+			// R9-H1: ONLY_FULL_GROUP_BY MUST NOT prove storage-key uniqueness when an
+			// explicit COLLATE changes the grouping or equality equivalence domain
+			// (PAD SPACE / CI / UCA) relative to the raw VARCHAR storage key.
+			t.Run("R9_H1_only_full_group_by_collated_group_keys", func(t *testing.T) {
+				var prevSQLMode string
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode").Scan(&prevSQLMode))
+				exec("SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'")
+				defer func() {
+					_, _ = conn.ExecContext(ctx, fmt.Sprintf("SET SESSION sql_mode = '%s'", prevSQLMode))
+				}()
+
+				assertErrCode := func(q string, code uint16) {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(t, qErr, q)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, qErr, &mysqlErr, q)
+					require.Equal(t, code, mysqlErr.Number, q)
+				}
+				assertErr1055 := func(q string) {
+					t.Helper()
+					assertErrCode(q, uint16(moerr.ER_WRONG_FIELD_WITH_GROUP))
+				}
+				assertErr1140 := func(q string) {
+					t.Helper()
+					assertErrCode(q, uint16(moerr.ER_MIX_OF_GROUP_FUNC_AND_FIELDS))
+				}
+
+				// Exact Codex R8 repro 1: NOT NULL UNIQUE raw utf8mb4_bin key with PAD SPACE fold.
+				exec(`CREATE TABLE r8_fd (
+					k VARCHAR(16) COLLATE utf8mb4_bin NOT NULL,
+					payload VARCHAR(20),
+					UNIQUE KEY uk_bin(k)
+				)`)
+				exec("INSERT INTO r8_fd VALUES ('a', 'p1'), ('a ', 'p2')")
+
+				require.Equal(t, []int{1, 1}, queryIntList("SELECT COUNT(*) FROM r8_fd GROUP BY k"))
+				require.Equal(t, []int{2}, queryIntList("SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci"))
+				require.Equal(t, []int{2}, queryIntList("SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_bin"))
+
+				// Projecting the exact grouped collated expression itself remains valid.
+				var gk string
+				var gcnt int
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT k COLLATE utf8mb4_unicode_ci, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci").Scan(&gk, &gcnt))
+				require.Equal(t, 2, gcnt)
+
+				// Valid raw-key FD controls (bare k, k COLLATE ..., k, and exact WHERE k = 'a').
+				queryPayloadCounts := func(q string) ([]string, []int) {
+					t.Helper()
+					rows, rErr := conn.QueryContext(ctx, q)
+					require.NoError(t, rErr, q)
+					defer rows.Close()
+					var payloads []string
+					var counts []int
+					for rows.Next() {
+						var p string
+						var c int
+						require.NoError(t, rows.Scan(&p, &c), q)
+						payloads = append(payloads, p)
+						counts = append(counts, c)
+					}
+					require.NoError(t, rows.Err(), q)
+					return payloads, counts
+				}
+
+				ps1, cs1 := queryPayloadCounts("SELECT payload, COUNT(*) FROM r8_fd GROUP BY k ORDER BY payload")
+				require.Equal(t, []string{"p1", "p2"}, ps1)
+				require.Equal(t, []int{1, 1}, cs1)
+
+				ps2, cs2 := queryPayloadCounts("SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci, k ORDER BY payload")
+				require.Equal(t, []string{"p1", "p2"}, ps2)
+				require.Equal(t, []int{1, 1}, cs2)
+
+				var wp string
+				var wc int
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT payload, COUNT(*) FROM r8_fd WHERE k = 'a'").Scan(&wp, &wc))
+				require.Equal(t, "p1", wp)
+				require.Equal(t, 1, wc)
+
+				// Folded grouping / equality domains MUST reject ungrouped columns (1055 with GROUP BY, 1140 without GROUP BY).
+				assertErr1055("SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci")
+				assertErr1055("SELECT k, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci")
+				assertErr1055("SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_bin")
+				assertErr1055("SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_general_ci")
+				assertErr1055("SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci, k WITH ROLLUP")
+				assertErr1055("SELECT k COLLATE utf8mb4_unicode_ci AS gk, payload, COUNT(*) FROM r8_fd GROUP BY gk")
+				assertErr1055("SELECT k COLLATE utf8mb4_unicode_ci AS gk, payload, COUNT(*) FROM r8_fd GROUP BY 1")
+				assertErr1055("SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci HAVING payload = 'p1'")
+				assertErr1055("SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci ORDER BY payload")
+				assertErr1055("SELECT payload, COUNT(*) FROM r8_fd WHERE k COLLATE utf8mb4_unicode_ci = 'a' GROUP BY k COLLATE utf8mb4_unicode_ci")
+				assertErr1140("SELECT payload, COUNT(*) FROM r8_fd WHERE k COLLATE utf8mb4_unicode_ci = 'a'")
+				assertErr1055("SELECT a.payload, b.payload, COUNT(*) FROM r8_fd a JOIN r8_fd b ON a.k COLLATE utf8mb4_unicode_ci = b.k COLLATE utf8mb4_unicode_ci GROUP BY a.k")
+				assertErr1055("WITH d AS (SELECT k COLLATE utf8mb4_unicode_ci AS gk, payload FROM r8_fd) SELECT payload, COUNT(*) FROM d GROUP BY gk")
+
+				// Exact Codex R8 repro 2: raw utf8mb4_bin PRIMARY KEY with NO PAD CI fold.
+				exec("CREATE TABLE r8_fd_pk (k VARCHAR(16) COLLATE utf8mb4_bin PRIMARY KEY, v INT)")
+				exec("INSERT INTO r8_fd_pk VALUES ('a', 1), ('A', 2)")
+				require.Equal(t, []int{2}, queryIntList("SELECT COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci"))
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT k COLLATE utf8mb4_0900_ai_ci, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci").Scan(&gk, &gcnt))
+				require.Equal(t, 2, gcnt)
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT v FROM r8_fd_pk GROUP BY k ORDER BY v"))
+				require.Equal(t, []int{1, 2}, queryIntList("SELECT v FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci, k ORDER BY v"))
+				assertErr1055("SELECT v, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci")
+				assertErr1055("SELECT COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci HAVING v > 0")
+
+				// Composite PK variant: (id, k COLLATE utf8mb4_0900_ai_ci) folds ('a'/'A').
+				exec("CREATE TABLE r8_fd_cpk (id INT, k VARCHAR(16) COLLATE utf8mb4_bin, v INT, PRIMARY KEY (id, k))")
+				exec("INSERT INTO r8_fd_cpk VALUES (1, 'a', 10), (1, 'A', 20)")
+				require.Equal(t, []int{2}, queryIntList("SELECT COUNT(*) FROM r8_fd_cpk GROUP BY id, k COLLATE utf8mb4_0900_ai_ci"))
+				require.Equal(t, []int{10, 20}, queryIntList("SELECT v FROM r8_fd_cpk GROUP BY id, k ORDER BY v"))
+				assertErr1055("SELECT v, COUNT(*) FROM r8_fd_cpk GROUP BY id, k COLLATE utf8mb4_0900_ai_ci")
+			})
+
+			// R10-CR6508539253: UCA ORDER BY / DISTINCT / GROUP BY MUST derive sort
+			// and equality keys from the materialized projection/group column so
+			// volatile expressions such as NEXTVAL() are evaluated only once per row.
+			t.Run("R10_CR6508539253_volatile_uca_order_single_eval", func(t *testing.T) {
+				queryStringList := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(t, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryStringPairs := func(q string) [][2]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][2]string
+					for rows.Next() {
+						var a, b string
+						require.NoError(t, rows.Scan(&a, &b), q)
+						out = append(out, [2]string{a, b})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+
+				exec("CREATE TABLE t_r10 (id INT)")
+				exec("INSERT INTO t_r10 VALUES (1), (2)")
+
+				// Exact CR 6508539253 repro: non-DISTINCT 0900_ai_ci ASC.
+				exec("CREATE SEQUENCE s_r10_asc START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_asc') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_asc')"))
+
+				// DESC ordering: '9', '10' with only 2 sequence draws.
+				exec("CREATE SEQUENCE s_r10_desc START WITH 9")
+				require.Equal(t, []string{"9", "10"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_desc') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k DESC"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_desc')"))
+
+				// utf8mb4_unicode_ci ordering.
+				exec("CREATE SEQUENCE s_r10_uni START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_uni') COLLATE utf8mb4_unicode_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_uni')"))
+
+				// LIMIT 1 with UCA ORDER BY.
+				exec("CREATE SEQUENCE s_r10_lim START WITH 9")
+				require.Equal(t, []string{"10"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_lim') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k LIMIT 1"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_lim')"))
+
+				// Positional ORDER BY 1.
+				exec("CREATE SEQUENCE s_r10_pos START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_pos') COLLATE utf8mb4_0900_ai_ci FROM t_r10 ORDER BY 1"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_pos')"))
+
+				// SELECT DISTINCT + UCA ORDER BY (0900_ai_ci and unicode_ci).
+				exec("CREATE SEQUENCE s_r10_dist0900 START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT DISTINCT NEXTVAL('s_r10_dist0900') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_dist0900')"))
+
+				exec("CREATE SEQUENCE s_r10_distuni START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT DISTINCT NEXTVAL('s_r10_distuni') COLLATE utf8mb4_unicode_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_distuni')"))
+
+				// GROUP BY volatile UCA expression + ORDER BY.
+				exec("CREATE SEQUENCE s_r10_grp START WITH 9")
+				require.Equal(t, []string{"10", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_grp') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 GROUP BY k ORDER BY k"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_grp')"))
+
+				// Non-selected ORDER BY volatile UCA expression.
+				exec("CREATE SEQUENCE s_r10_ordonly START WITH 9")
+				ordIDs := queryIntList(
+					"SELECT id FROM t_r10 ORDER BY NEXTVAL('s_r10_ordonly') COLLATE utf8mb4_0900_ai_ci")
+				require.ElementsMatch(t, []int{1, 2}, ordIDs)
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_ordonly')"))
+
+				// Multi-column multiple volatile expressions with distinct UCA collations.
+				exec("CREATE SEQUENCE s_r10_m1 START WITH 9")
+				exec("CREATE SEQUENCE s_r10_m2 START WITH 99")
+				require.Equal(t, [][2]string{{"10", "100"}, {"9", "99"}}, queryStringPairs(
+					"SELECT NEXTVAL('s_r10_m1') COLLATE utf8mb4_0900_ai_ci AS k1, NEXTVAL('s_r10_m2') COLLATE utf8mb4_unicode_ci AS k2 FROM t_r10 ORDER BY k1, k2"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('s_r10_m1')"))
+				require.Equal(t, 100, queryInt("SELECT CURRVAL('s_r10_m2')"))
+
+				// UNION ALL + UCA ORDER BY (2 branches x 2 rows = 4 draws total, not 8).
+				exec("CREATE SEQUENCE s_r10_u START WITH 9")
+				require.Equal(t, []string{"10", "11", "12", "9"}, queryStringList(
+					"SELECT NEXTVAL('s_r10_u') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 UNION ALL SELECT NEXTVAL('s_r10_u') COLLATE utf8mb4_0900_ai_ci AS k FROM t_r10 ORDER BY k"))
+				require.Equal(t, 12, queryInt("SELECT CURRVAL('s_r10_u')"))
+
+				// Non-volatile controls: column, UPPER, CONCAT, and U+0000 ordering/ties.
+				exec("CREATE TABLE t_r10_nv (id INT PRIMARY KEY, s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(16) COLLATE utf8mb4_unicode_ci)")
+				exec("INSERT INTO t_r10_nv VALUES (1, 'b', 'b'), (2, CONCAT('a', CONVERT(0x00 USING utf8mb4)), CONCAT('a', CONVERT(0x00 USING utf8mb4))), (3, 'A', 'A ')")
+				require.Equal(t, []int{2, 3, 1}, queryIntList("SELECT id FROM t_r10_nv ORDER BY s, id"))
+				require.Equal(t, []string{"A\x00", "A", "B"}, queryStringList("SELECT UPPER(s) AS k FROM t_r10_nv ORDER BY k, id"))
+				require.Equal(t, []string{"A !", "a\x00!", "b!"}, queryStringList("SELECT CONCAT(u, '!') AS k FROM t_r10_nv ORDER BY k, id"))
+				require.Equal(t, []int{2, 3, 1}, queryIntList("SELECT id FROM t_r10_nv ORDER BY u, id"))
+			})
+
+			// R11-H1: DISTINCT with volatile physical-key projections MUST retain the
+			// complete logical tuple before column pruning (H1a) and preserve stored
+			// ENUM ordinal equality when mixed with volatile UCA projections (H1b).
+			t.Run("R11_H1_distinct_tuple_retention_and_enum_provenance", func(t *testing.T) {
+				queryStringList := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(t, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryStringPairs := func(q string) [][2]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][2]string
+					for rows.Next() {
+						var a, b string
+						require.NoError(t, rows.Scan(&a, &b), q)
+						out = append(out, [2]string{a, b})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+
+				// H1a exact repro: outer projection omits volatile UCA key (both 0900_ai_ci & unicode_ci).
+				exec("CREATE TABLE r10_prune (id INT)")
+				exec("INSERT INTO r10_prune VALUES (7), (7)")
+
+				exec("CREATE SEQUENCE r10_prune_seq_0900 START WITH 9")
+				require.Equal(t, []int{7, 7}, queryIntList(
+					"SELECT id FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq_0900') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_seq_0900')"))
+
+				exec("CREATE SEQUENCE r10_prune_seq_uni START WITH 9")
+				require.Equal(t, []int{7, 7}, queryIntList(
+					"SELECT id FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_seq_uni') COLLATE utf8mb4_unicode_ci AS k FROM r10_prune) AS d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_seq_uni')"))
+
+				// CTE and COUNT(*) with completely omitted volatile UCA key.
+				exec("CREATE SEQUENCE r10_prune_cte_seq START WITH 9")
+				require.Equal(t, []int{7, 7}, queryIntList(
+					"WITH d AS (SELECT DISTINCT id, NEXTVAL('r10_prune_cte_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) SELECT id FROM d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_cte_seq')"))
+
+				exec("CREATE SEQUENCE r10_prune_cnt_seq START WITH 9")
+				require.Equal(t, 2, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT id, NEXTVAL('r10_prune_cnt_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r10_prune) AS d"))
+				require.Equal(t, 10, queryInt("SELECT CURRVAL('r10_prune_cnt_seq')"))
+
+				// Hidden deterministic distinguishing column with constant volatile visible output.
+				exec("CREATE TABLE r11_det (id INT)")
+				exec("INSERT INTO r11_det VALUES (1), (2)")
+				require.Equal(t, []string{"0", "0"}, queryStringList(
+					"SELECT k FROM (SELECT DISTINCT id, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r11_det) AS d"))
+
+				// H1b exact repro: mixed ENUM (ordinal 0 vs empty member ordinal 2) + volatile UCA.
+				exec("CREATE TABLE r10_enum (e ENUM('x',''))")
+				exec("INSERT IGNORE INTO r10_enum VALUES (0), (2)")
+				require.Equal(t, [][2]string{{"", "0"}, {"", "0"}}, queryStringPairs(
+					"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_enum"))
+				require.Equal(t, [][2]string{{"", "0"}, {"", "0"}}, queryStringPairs(
+					"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_unicode_ci AS k FROM r10_enum"))
+				require.Equal(t, []string{"", ""}, queryStringList(
+					"SELECT e FROM (SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k FROM r10_enum) AS d"))
+
+				// Duplicate-but-canonically-equal and NO PAD vs PAD SPACE controls with volatile UCA DISTINCT.
+				exec("CREATE TABLE r11_dup (c VARCHAR(16))")
+				exec("INSERT INTO r11_dup VALUES ('a'), ('A'), (CONCAT('a', CONVERT(0x00 USING utf8mb4)))")
+				require.Equal(t, 1, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, CAST(SLEEP(0) AS CHAR)) COLLATE utf8mb4_0900_ai_ci AS k FROM r11_dup) AS d"))
+				require.Equal(t, 1, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, CAST(SLEEP(0) AS CHAR)) COLLATE utf8mb4_unicode_ci AS k FROM r11_dup) AS d"))
+
+				exec("CREATE TABLE r11_space (c VARCHAR(16))")
+				exec("INSERT INTO r11_space VALUES ('a'), ('a ')")
+				require.Equal(t, 2, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, IF(SLEEP(0) = 0, '', '')) COLLATE utf8mb4_0900_ai_ci AS k FROM r11_space) AS d"))
+				require.Equal(t, 1, queryInt(
+					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, IF(SLEEP(0) = 0, '', '')) COLLATE utf8mb4_unicode_ci AS k FROM r11_space) AS d"))
+			})
+
+			// R12-H1: SELECT DISTINCT with bare SELECT alias in HAVING inserts a
+			// Node_FILTER between Node_PROJECT and Node_DISTINCT; early DISTINCT
+			// lowering must traverse that filter so derived-table pruning cannot
+			// drop volatile UCA keys or raw ENUM ordinals while preserving exact
+			// post-projection HAVING filtering and single volatile evaluation.
+			t.Run("R12_H1_distinct_having_alias_tuple_and_enum", func(t *testing.T) {
+				queryStringList := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(t, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryEnumRows := func(q string) [][3]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][3]string
+					for rows.Next() {
+						var a, b, c string
+						require.NoError(t, rows.Scan(&a, &b, &c), q)
+						out = append(out, [3]string{a, b, c})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryStringIntPairs := func(q string) [][2]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][2]string
+					for rows.Next() {
+						var a, b string
+						require.NoError(t, rows.Scan(&a, &b), q)
+						out = append(out, [2]string{a, b})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+
+				// Exact R11-H1a fixture: derived DISTINCT + HAVING bare alias omitting volatile UCA key.
+				t.Run("H1a_having_alias_volatile_tuple", func(t *testing.T) {
+					exec("CREATE TABLE r12_having_prune (id INT)")
+					exec("INSERT INTO r12_having_prune VALUES (7), (7)")
+
+					exec("CREATE SEQUENCE r12_having_seq_0900 START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq_0900') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_seq_0900')"))
+
+					exec("CREATE SEQUENCE r12_having_seq_uni START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq_uni') COLLATE utf8mb4_unicode_ci AS k FROM r12_having_prune HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_seq_uni')"))
+
+					// CTE, COUNT(*), ORDER BY k, and HAVING referencing volatile alias k itself.
+					exec("CREATE SEQUENCE r12_having_cte_seq START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"WITH d AS (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_cte_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) SELECT visible_id FROM d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_cte_seq')"))
+
+					exec("CREATE SEQUENCE r12_having_cnt_seq START WITH 9")
+					require.Equal(t, 2, queryInt(
+						"SELECT COUNT(*) FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_cnt_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_cnt_seq')"))
+
+					exec("CREATE SEQUENCE r12_having_ord_seq START WITH 9")
+					require.Equal(t, []string{"10", "9"}, queryStringList(
+						"SELECT k FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_ord_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id ORDER BY k) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_ord_seq')"))
+
+					exec("CREATE SEQUENCE r12_having_k_seq START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_k_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING k) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_k_seq')"))
+
+					// HAVING filtering out falsy rows: post-projection filter drops id=0 while
+					// preserving exact surviving distinct tuple and single per-row NEXTVAL draw.
+					exec("CREATE TABLE r12_having_filter (id INT)")
+					exec("INSERT INTO r12_having_filter VALUES (0), (7), (7)")
+					exec("CREATE SEQUENCE r12_having_filter_seq START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_filter_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_filter HAVING visible_id) AS d"))
+					require.Equal(t, 11, queryInt("SELECT CURRVAL('r12_having_filter_seq')"))
+
+					exec("CREATE TABLE r12_having_zero (id INT)")
+					exec("INSERT INTO r12_having_zero VALUES (0), (0)")
+					exec("CREATE SEQUENCE r12_having_zero_seq START WITH 9")
+					require.Empty(t, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_zero_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_zero HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_zero_seq')"))
+				})
+
+				// Exact R11-H1b fixture: mixed ENUM (ordinal 0 vs empty member ordinal 2) +
+				// volatile UCA + HAVING bare alias, plus filtered falsy row (0, 0).
+				t.Run("H1b_having_alias_enum_provenance", func(t *testing.T) {
+					exec("CREATE TABLE r12_having_enum (e ENUM('x',''), id INT)")
+					exec("INSERT IGNORE INTO r12_having_enum VALUES (0, 1), (2, 1), (0, 0)")
+
+					require.Equal(t, [][3]string{{"", "0", "1"}, {"", "0", "1"}}, queryEnumRows(
+						"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row"))
+					require.Equal(t, [][3]string{{"", "0", "1"}, {"", "0", "1"}}, queryEnumRows(
+						"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_unicode_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row"))
+					require.Equal(t, []string{"", ""}, queryStringList(
+						"SELECT e FROM (SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row) AS d"))
+					require.Equal(t, [][2]string{{"", "1"}, {"", "1"}}, queryStringIntPairs(
+						"SELECT DISTINCT e, id AS keep_row FROM r12_having_enum HAVING keep_row"))
+				})
+			})
+		})
+	})
+}

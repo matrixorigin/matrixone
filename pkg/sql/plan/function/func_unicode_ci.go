@@ -14,6 +14,7 @@ package function
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -23,17 +24,29 @@ import (
 )
 
 // MySQL collation 224 is utf8mb4_unicode_ci (UCA 4.0, PAD SPACE).
+// MySQL collation 255 is utf8mb4_0900_ai_ci (UCA 9.0, NO PAD).
 // LIKE matches the original value including terminal spaces.
-var unicodeCI = colldata.Lookup(224)
+var (
+	unicodeCI = colldata.Lookup(224)
+	uca0900AI = colldata.Lookup(255)
+)
 
 func unicodeCICharacterLike(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
+	return ucaCharacterLike(unicodeCI, args, result, proc, rows, selected)
+}
+
+func uca0900AICharacterLike(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
+	return ucaCharacterLike(uca0900AI, args, result, proc, rows, selected)
+}
+
+func ucaCharacterLike(col colldata.Collation, args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
 	escape, enabled, err := likeEscape(args[2], proc, false)
 	if err != nil {
 		return err
 	}
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](args[:2], result, proc, rows,
 		func(value, pattern []byte) (bool, error) {
-			return matchUnicodeCI(proc.Ctx, value, pattern, escape, enabled)
+			return matchCollationLike(proc.Ctx, col, value, pattern, escape, enabled)
 		}, selected)
 }
 
@@ -41,6 +54,10 @@ func unicodeCICharacterLike(args []*vector.Vector, result vector.FunctionResultW
 // complete weights one character at a time. Only the last % needs a retry
 // position: it can absorb everything that earlier wildcards could consume.
 func matchUnicodeCI(ctx context.Context, value, pattern []byte, escape rune, enabled bool) (bool, error) {
+	return matchCollationLike(ctx, unicodeCI, value, pattern, escape, enabled)
+}
+
+func matchCollationLike(ctx context.Context, col colldata.Collation, value, pattern []byte, escape rune, enabled bool) (bool, error) {
 	var retryValue, retryPattern []byte
 	for steps := 0; ; steps++ {
 		if steps&4095 == 0 && ctx.Err() != nil {
@@ -66,7 +83,7 @@ func matchUnicodeCI(ctx context.Context, value, pattern []byte, escape rune, ena
 			}
 			if len(value) > 0 {
 				v, width := utf8.DecodeRune(value)
-				if (!escaped && p == '_') || v == p || unicodeCI.Collate(value[:width], pattern[:size], false) == 0 {
+				if (!escaped && p == '_') || v == p || col.Collate(value[:width], pattern[:size], false) == 0 {
 					value, pattern = value[width:], pattern[size:]
 					continue
 				}
@@ -118,7 +135,100 @@ func unicodeCILike(args []*vector.Vector, result vector.FunctionResultWrapper, _
 	return nil
 }
 
-var unicodeSpaceWeight = unicodeCI.WeightString(nil, []byte(" "), 0)
+var (
+	unicodeSpaceWeight    = unicodeCI.WeightString(nil, []byte(" "), 0)
+	unicodeSpaceWeightVal = binary.BigEndian.Uint16(unicodeSpaceWeight)
+)
+
+// appendUnicodeCIOrderKey encodes PAD SPACE UCA 4.0.0 primary weights into a
+// byte-comparable sort key that preserves spaces before characters sorting
+// below or above space while collapsing trailing spaces and ignorable weights.
+func appendUnicodeCIOrderKey(dst, weights []byte) []byte {
+	for bytes.HasSuffix(weights, unicodeSpaceWeight) {
+		weights = weights[:len(weights)-len(unicodeSpaceWeight)]
+	}
+	spaces := 0
+	for i := 0; i+1 < len(weights); i += 2 {
+		w := binary.BigEndian.Uint16(weights[i : i+2])
+		if w == unicodeSpaceWeightVal {
+			spaces++
+			continue
+		}
+		if w < unicodeSpaceWeightVal {
+			for range spaces {
+				dst = append(dst, 0x19)
+			}
+			dst = append(dst, 0x10, weights[i], weights[i+1])
+		} else {
+			for range spaces {
+				dst = append(dst, 0x29)
+			}
+			dst = append(dst, 0x30, weights[i], weights[i+1])
+		}
+		spaces = 0
+	}
+	return append(dst, 0x20)
+}
+
+func unicodeCIOrderKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	input := vector.GenerateFunctionStrParameter(args[0])
+	out := vector.MustFunctionResult[types.Varlena](result)
+	var weights, key []byte
+	for row := uint64(0); row < uint64(rows); row++ {
+		v, null := input.GetStrValue(row)
+		null = null || selected.Contains(row)
+		key = key[:0]
+		if !null {
+			weights = unicodeCI.WeightString(weights[:0], v, 0)
+			key = appendUnicodeCIOrderKey(key, weights)
+		}
+		if err := out.AppendBytes(key, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func uca0900AIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	input := vector.GenerateFunctionStrParameter(args[0])
+	out := vector.MustFunctionResult[types.Varlena](result)
+	var key []byte
+	for row := uint64(0); row < uint64(rows); row++ {
+		v, null := input.GetStrValue(row)
+		null = null || selected.Contains(row)
+		key = key[:0]
+		if !null {
+			key = uca0900AI.WeightString(key, v, 0)
+		}
+		if err := out.AppendBytes(key, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compareUCA0900AI(left, right string) int {
+	return uca0900AI.Collate([]byte(left), []byte(right), false)
+}
+
+func uca0900AICompare(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	left := vector.GenerateFunctionStrParameter(args[0])
+	right := vector.GenerateFunctionStrParameter(args[1])
+	out := vector.MustFunctionResult[int64](result)
+	for row := uint64(0); row < uint64(rows); row++ {
+		l, ln := left.GetStrValue(row)
+		r, rn := right.GetStrValue(row)
+		null := ln || rn || selected.Contains(row)
+		var cmp int64
+		if !null {
+			cmp = int64(uca0900AI.Collate(l, r, false))
+		}
+		if err := out.Append(cmp, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // PAD SPACE compares primary weights, including expansions and ignorable
 // characters. Pad the shorter sequence only after its common prefix.

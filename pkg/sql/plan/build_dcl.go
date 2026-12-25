@@ -611,12 +611,14 @@ func buildSetVariablesWithQuery(
 				return nil, nil, err
 			}
 		}
+		SanitizePlanExprCollations(item.Value, item.Reserved)
 		items[idx] = item
 	}
 
 	setVariables := &plan.SetVariables{
 		Items: items,
 	}
+	sanitizeQueryPlanCollations(builder.qry)
 
 	return &Plan{
 		Plan: &plan.Plan_Dcl{

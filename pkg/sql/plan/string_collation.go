@@ -15,16 +15,42 @@
 package plan
 
 import (
+	"context"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
 // stringCollation describes the result of an expression. Coercibility is a
 // property of that result, not of every expression evaluated to produce it.
+// Equal-rank incompatible collations record a deterministic conflict pair
+// (rank 0 for EXPLICIT conflicts, rank 1 for derived NONE conflicts).
 type stringCollation struct {
-	identity uint32
-	rank     uint32
+	identity      uint32
+	rank          uint32
+	conflictLeft  uint32
+	conflictRight uint32
+}
+
+func (c stringCollation) hasConflict() bool {
+	return c.conflictLeft != 0 || c.rank == 1
+}
+
+func (c stringCollation) conflictError(ctx context.Context, op string) error {
+	if !c.hasConflict() {
+		return nil
+	}
+	if c.conflictLeft == 0 {
+		return moerr.NewIllegalMixOfCollations(ctx, "NONE", "NONE", "NONE", "NONE", op)
+	}
+	coercibility := "IMPLICIT"
+	if c.rank == 0 {
+		coercibility = "EXPLICIT"
+	}
+	return moerr.NewIllegalMixOfCollations(ctx,
+		explicitCollationName(c.conflictLeft), coercibility,
+		explicitCollationName(c.conflictRight), coercibility, op)
 }
 
 func userVariableStringCollation(identity uint8) stringCollation {
@@ -37,6 +63,12 @@ func userVariableStringCollation(identity uint8) stringCollation {
 }
 
 func (c stringCollation) apply(typ *Type) {
+	if c.hasConflict() {
+		typ.EnumEncoding = 0
+		typ.CollationCoercibility = c.rank
+		typ.CollationCoercibilitySet = true
+		return
+	}
 	typ.EnumEncoding = c.identity
 	typ.CollationCoercibility = c.rank
 	typ.CollationCoercibilitySet = true
@@ -47,7 +79,13 @@ func expressionStringCollation(expr *Expr) (stringCollation, bool) {
 		return stringCollation{}, false
 	}
 	if isNullLiteralExpr(expr) {
+		if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 {
+			return stringCollation{identity: expr.Typ.EnumEncoding, rank: 0}, true
+		}
 		return stringCollation{rank: 6}, true
+	}
+	if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 && types.T(expr.Typ.Id).IsMySQLString() {
+		return stringCollation{identity: expr.Typ.EnumEncoding, rank: 0}, true
 	}
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
 		return stringCollation{identity: raw.Typ.EnumCollation, rank: 2}, true
@@ -67,6 +105,9 @@ func expressionStringCollation(expr *Expr) (stringCollation, bool) {
 		identity = uint32(types.CharsetBinary)
 	}
 	if expr.Typ.CollationCoercibilitySet {
+		if expr.Typ.CollationCoercibility == 1 {
+			return stringCollation{rank: 1}, true
+		}
 		return stringCollation{identity: identity, rank: expr.Typ.CollationCoercibility}, true
 	}
 	rank := uint32(4)
@@ -81,25 +122,108 @@ func expressionStringCollation(expr *Expr) (stringCollation, bool) {
 	return stringCollation{identity: identity, rank: rank}, true
 }
 
-// mergeStringCollation applies the SQL precedence relation. The legacy text
-// identity has the bytewise behavior of an implicit 4.2 string column.
+// stringCollationAccumulator combines any number of string operands without
+// depending on traversal order. Conflict synthesis happens once in result()
+// after inspecting every operand at the strongest (lowest) original rank, so a
+// later binary, legacy, or utf8mb4_bin operand at the same rank cannot lose to
+// an intermediate CI tie.
+type stringCollationAccumulator struct {
+	hasAny  bool
+	minRank uint32
+	ids     [8]uint32
+	idCount int
+}
+
+func (a *stringCollationAccumulator) resetTo(rank uint32) {
+	a.hasAny = true
+	a.minRank = rank
+	a.idCount = 0
+}
+
+func (a *stringCollationAccumulator) addIdentity(id uint32) {
+	for i := 0; i < a.idCount; i++ {
+		if a.ids[i] == id {
+			return
+		}
+	}
+	if a.idCount < len(a.ids) {
+		a.ids[a.idCount] = id
+		a.idCount++
+	}
+}
+
+func (a *stringCollationAccumulator) add(c stringCollation) {
+	if !a.hasAny || c.rank < a.minRank {
+		a.resetTo(c.rank)
+	} else if c.rank > a.minRank {
+		return
+	}
+	if c.rank == 1 {
+		return
+	}
+	a.addIdentity(c.identity)
+}
+
+func smallestTwoDistinct(ids []uint32) (uint32, uint32) {
+	first, second := ids[0], ids[1]
+	if second < first {
+		first, second = second, first
+	}
+	for _, id := range ids[2:] {
+		if id < first {
+			second, first = first, id
+		} else if id < second {
+			second = id
+		}
+	}
+	return first, second
+}
+
+func (a *stringCollationAccumulator) result() stringCollation {
+	if !a.hasAny {
+		return stringCollation{}
+	}
+	if a.minRank == 1 {
+		return stringCollation{rank: 1}
+	}
+	if a.minRank == 0 {
+		if a.idCount >= 2 {
+			left, right := smallestTwoDistinct(a.ids[:a.idCount])
+			return stringCollation{rank: 0, conflictLeft: left, conflictRight: right}
+		}
+		return stringCollation{identity: a.ids[0], rank: 0}
+	}
+	has := func(target uint32) bool {
+		for i := 0; i < a.idCount; i++ {
+			if a.ids[i] == target {
+				return true
+			}
+		}
+		return false
+	}
+	if has(uint32(types.CharsetBinary)) {
+		return stringCollation{identity: uint32(types.CharsetBinary), rank: a.minRank}
+	}
+	if has(types.EnumCollationLegacy) {
+		return stringCollation{identity: types.EnumCollationLegacy, rank: a.minRank}
+	}
+	if has(types.EnumCollationUTF8Bin) {
+		return stringCollation{identity: types.EnumCollationUTF8Bin, rank: a.minRank}
+	}
+	if a.idCount == 1 {
+		return stringCollation{identity: a.ids[0], rank: a.minRank}
+	}
+	left, right := smallestTwoDistinct(a.ids[:a.idCount])
+	return stringCollation{rank: 1, conflictLeft: left, conflictRight: right}
+}
+
+// mergeStringCollation applies the SQL precedence relation commutatively.
+// The legacy text identity has the bytewise behavior of an implicit 4.2 string column.
 func mergeStringCollation(left, right stringCollation) stringCollation {
-	if left.rank < right.rank {
-		return left
-	}
-	if right.rank < left.rank {
-		return right
-	}
-	if left.identity == uint32(types.CharsetBinary) || right.identity == uint32(types.CharsetBinary) {
-		return stringCollation{identity: uint32(types.CharsetBinary), rank: left.rank}
-	}
-	if left.identity == types.EnumCollationLegacy || right.identity == types.EnumCollationLegacy {
-		return stringCollation{identity: types.EnumCollationLegacy, rank: left.rank}
-	}
-	if left.identity == types.EnumCollationUTF8Bin || right.identity == types.EnumCollationUTF8Bin {
-		return stringCollation{identity: types.EnumCollationUTF8Bin, rank: left.rank}
-	}
-	return left
+	var acc stringCollationAccumulator
+	acc.add(left)
+	acc.add(right)
+	return acc.result()
 }
 
 // stringResultValueIndexes is shared result-type metadata: a function either
@@ -158,41 +282,40 @@ func stringResultValueIndexes(name string, count int) []int {
 	return nil
 }
 
-func stringResultCollation(name string, args []*Expr, typ *Type) {
+func stringResultCollation(ctx context.Context, name string, args []*Expr, typ *Type) error {
 	if !types.T(typ.Id).IsMySQLString() {
-		return
+		return nil
 	}
 	// Both CONVERT USING and CHAR USING carry the target charset as
 	// their second argument; CHAR USING adds an internal validation marker.
 	if name == "binary" || name == "char" ||
 		(name == "convert" && (len(args) == 2 || len(args) == 3) && strings.EqualFold(args[1].GetLit().GetSval(), "binary")) {
 		(stringCollation{identity: uint32(types.CharsetBinary), rank: 2}).apply(typ)
-		return
+		return nil
 	}
 	indexes := stringResultValueIndexes(name, len(args))
-	var result stringCollation
-	found := false
+	var acc stringCollationAccumulator
 	for _, index := range indexes {
 		if candidate, ok := expressionStringCollation(args[index]); ok {
-			if !found {
-				result, found = candidate, true
-			} else {
-				result = mergeStringCollation(result, candidate)
-			}
+			acc.add(candidate)
 		}
 	}
-	if found {
+	if acc.hasAny {
+		result := acc.result()
+		if result.rank == 0 && result.hasConflict() {
+			return result.conflictError(ctx, name)
+		}
 		// A coercible result with the type's own default needs no additional
 		// metadata. In particular, keep ordinary binary-valued functions
 		// indistinguishable from an equivalent declared binary type.
 		if result.rank != 4 || !stringCollationIsTypeDefault(result.identity, types.T(typ.Id)) {
 			result.apply(typ)
 		}
-		return
+		return nil
 	}
 	// Independent string results (for example HEX or SHA2) take their own
 	// domain rather than inheriting the collation of an input value.
-	result.rank = 4
+	result := stringCollation{rank: 4}
 	switch name {
 	case "user", "current_user", "version", "database", "schema":
 		result.rank = 3
@@ -206,6 +329,7 @@ func stringResultCollation(name string, args []*Expr, typ *Type) {
 	if result.rank != 4 || !stringCollationIsTypeDefault(result.identity, types.T(typ.Id)) {
 		result.apply(typ)
 	}
+	return nil
 }
 
 // These scalar functions produce new character text rather than returning a

@@ -249,8 +249,11 @@ func exactHashJoinEquality(left, right *Expr) bool {
 		if !leftOK || !rightOK {
 			return false
 		}
-		id := mergeStringCollation(l, r).identity
-		return id == types.EnumCollationLegacy || id == uint32(types.CharsetBinary)
+		merged := mergeStringCollation(l, r)
+		if merged.hasConflict() {
+			return false
+		}
+		return merged.identity == types.EnumCollationLegacy || merged.identity == uint32(types.CharsetBinary)
 	}
 	return true
 }

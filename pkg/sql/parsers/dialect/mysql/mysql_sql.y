@@ -12610,12 +12610,16 @@ simple_expr:
     }
 |   simple_expr COLLATE collate_name
     {
-        $$ = $1
         if lit := parenthesizedCollationLiteral($1); lit != nil {
             switch strings.ToLower($3) {
-            case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
+            case "utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin",
+                "utf8_unicode_ci", "utf8_general_ci", "utf8_bin",
+                "utf8mb3_unicode_ci", "utf8mb3_general_ci", "utf8mb3_bin":
                 lit.ExplicitCollation = $3
             }
+            $$ = $1
+        } else {
+            $$ = &tree.CollateExpr{Expr: $1, Collation: $3}
         }
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
