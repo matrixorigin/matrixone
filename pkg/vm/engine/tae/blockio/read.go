@@ -1175,7 +1175,7 @@ func blockDataReadWithFilter(
 			}
 		}
 
-		if exactWholeBlocks(applyFilter, colTypes) && tombstones.IsEmpty() && len(earlyColumns) == len(columns) &&
+		if applyFilter.Exact != nil && applyFilter.ExactWholeBlocks && tombstones.IsEmpty() && len(earlyColumns) == len(columns) &&
 			orderByLimit == nil && !info.IsAppendable() && phyAddrColumnPos < 0 {
 			defer tombstones.Release()
 			return readExactRows(ctx, info, columns, colTypes, nil, policy, outputBat, mp, fs, applyFilter, preFilterRows)

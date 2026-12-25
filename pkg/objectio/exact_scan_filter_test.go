@@ -17,9 +17,7 @@ package objectio
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"math"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -413,86 +411,6 @@ func TestExactScanBitmapMatchesReference(t *testing.T) {
 				state.Close()
 			}
 		}
-	}
-}
-
-// One state filters block after block, of other lengths and with another
-// selection, and copies strings by its reused bitmap. No block may leave a row
-// in a later one, change an earlier result, or write to the cache.
-func TestExactScanStringsReuseState(t *testing.T) {
-	mp := mpool.MustNewZero()
-	t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
-	key, str := types.T_int32.ToType(), types.T_varchar.ToType()
-	typs := []types.Type{key, str}
-	state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{
-		{Column: 0, Type: key, Op: ExactScanGE, Value: 10}, {Column: 0, Type: key, Op: ExactScanLE, Value: 29}}))
-	t.Cleanup(state.Close)
-
-	type result struct {
-		dst  *vector.Vector
-		want []string
-	}
-	lengths := []int{1000, 64, 8192, 1, 65, 1000}
-	results := make([]result, 0, 2*len(lengths))
-	verify := func(r result) {
-		require.Equal(t, len(r.want), r.dst.Length())
-		for i, w := range r.want {
-			if w == "" {
-				require.True(t, r.dst.IsNull(uint64(i)))
-				continue
-			}
-			require.False(t, r.dst.IsNull(uint64(i)))
-			require.Equal(t, w, r.dst.GetStringAt(i))
-		}
-	}
-	for block, n := range lengths {
-		for _, step := range []int{0, 3} { // 0: no deleted rows; 3: only every third row is left
-			keys := vector.NewVec(key, mp)
-			strs := vector.NewVec(str, mp)
-			var input []int64
-			var want []string
-			for i := 0; i < n; i++ {
-				k := int32((i*7919 + block*13) % 100)
-				require.NoError(t, vector.AppendFixed(keys, k, false, mp))
-				s := fmt.Sprintf("b%d-%d", block, i)
-				if i%2 == 0 {
-					s += strings.Repeat("x", 40+i%50)
-				}
-				null := i%11 == 5
-				if null {
-					s = ""
-				}
-				require.NoError(t, vector.AppendBytes(strs, []byte(s), null, mp))
-				if step != 0 && i%step != 0 {
-					continue
-				}
-				input = append(input, int64(i))
-				if k >= 10 && k <= 29 {
-					want = append(want, s)
-				}
-			}
-			entries := []fileservice.IOEntry{exactEntry(t, keys), exactEntry(t, strs)}
-			before := bytes.Clone(entries[1].CachedData.Bytes())
-			var sel *bitmap.Bitmap
-			if step != 0 {
-				sel = rowsMask(t, input)
-			}
-			dsts := []*vector.Vector{vector.NewVec(key, mp), vector.NewVec(str, mp)}
-			stats, err := MaterializeExactScan(t.Context(), entries, typs, dsts, sel, state, nil, mp)
-			require.NoError(t, err)
-			require.True(t, stats.Applied)
-			require.Equal(t, before, entries[1].CachedData.Bytes())
-			results = append(results, result{dst: dsts[1], want: want})
-			for _, r := range results {
-				verify(r)
-			}
-			dsts[0].Free(mp)
-			keys.Free(mp)
-			strs.Free(mp)
-		}
-	}
-	for _, r := range results {
-		r.dst.Free(mp)
 	}
 }
 

@@ -31,6 +31,14 @@ import (
 func (tableScan *TableScan) selectReaderFilter(proc *process.Process, bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
 	tableScan.recordFilterInput(bat, loaded)
 	tableScan.ctr.filterLateMaterialized = loaded != nil && len(loaded) < len(tableScan.Types)
+	if tableScan.ctr.between != nil && len(tableScan.ctr.allFilterExecutors) == 1 {
+		if kept, count, ok := tableScan.ctr.between.SelectRows(bat.Vecs, bat.RowCount()); ok {
+			if count == bat.RowCount() {
+				return engine.ReaderFilterResult{All: true}, nil
+			}
+			return engine.ReaderFilterResult{Mask: kept}, nil
+		}
+	}
 	return tableScan.selectPredicateMask(proc, bat, loaded)
 }
 

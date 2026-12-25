@@ -16,6 +16,7 @@ package table_scan
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -283,6 +284,14 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 		(!oneBetween || selectable && len(tableScan.Attrs) == len(tableScan.Types)) {
 		program = compileExactScanFilter(tableScan.FilterExprs, tableScan.Types)
 	}
+	if program != nil && oneBetween && slices.ContainsFunc(tableScan.Types, func(typ pb.Type) bool {
+		return types.T(typ.Id).ToType().IsVarlen()
+	}) {
+		// The ordinary read tests both bounds in one pass too, and strings
+		// take most of its time and memory. Leave the reading and copying to
+		// it, so that both stay as they are, and only select the rows here.
+		tableScan.ctr.between, program = objectio.NewExactScanState(program), nil
+	}
 	if program != nil && len(tableScan.ctr.earlyColumns) == 0 {
 		tableScan.ctr.earlyColumns = make([]int, len(tableScan.Types))
 		for i := range tableScan.ctr.earlyColumns {
@@ -357,4 +366,6 @@ func (tableScan *TableScan) closeExactScan() {
 	}
 	tableScan.ctr.parkedExact.Close()
 	tableScan.ctr.parkedExact = nil
+	tableScan.ctr.between.Close()
+	tableScan.ctr.between = nil
 }
