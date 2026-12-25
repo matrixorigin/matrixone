@@ -184,6 +184,12 @@ func ConvertScalar(value bytejson.ByteJson, typ types.Type, loc *time.Location) 
 			if typ.Width > 0 && len(text) > int(typ.Width) {
 				return NullValue, OutOfRange
 			}
+			// A typed BINARY result can be stored without another cast.
+			if typ.Oid == types.T_binary && len(text) < int(typ.Width) {
+				padded := make([]byte, typ.Width)
+				copy(padded, text)
+				return Value{V: padded}, NoFailure
+			}
 		}
 		return Value{V: []byte(text)}, NoFailure
 	case types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
