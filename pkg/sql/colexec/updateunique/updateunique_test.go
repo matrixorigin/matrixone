@@ -268,19 +268,28 @@ func testAdmissionLateErrorAndReuse(t *testing.T, replace bool) {
 	require.True(t, vector.GetFixedAtNoTypeCheck[bool](result.Batch.Vecs[10], 0))
 }
 
-func TestAdmissionCancelledBeforeInput(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	ctx, cancel := context.WithCancel(proc.Ctx)
-	proc.Ctx = ctx
-	op, _, account := admissionOperator(t, proc)
-	child := colexec.NewMockOperator()
-	op.AppendChild(child)
-	require.NoError(t, op.Prepare(proc))
-	cancel()
-	result, err := op.Call(proc)
-	require.Nil(t, result.Batch)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, account.Snapshot().Used)
+func TestAdmissionCancellation(t *testing.T) {
+	for _, atEnd := range []bool{false, true} {
+		proc := testutil.NewProcess(t)
+		ctx, cancel := context.WithCancel(proc.Ctx)
+		proc.Ctx = ctx
+		op, _, account := admissionOperator(t, proc)
+		child := colexec.NewMockOperator()
+		t.Cleanup(func() { child.Free(proc, false, nil) })
+		if atEnd {
+			op.RowID, op.Active, op.KeepLast = -1, -1, true
+			input := admissionBatch(t, proc.Mp(), admissionRow{id: 1, newU: 10, newV: 20})
+			child.WithBatchs([]*batch.Batch{input}).WithEndOfDataCallback(cancel)
+		} else {
+			cancel()
+		}
+		op.AppendChild(child)
+		require.NoError(t, op.Prepare(proc))
+		result, err := op.Call(proc)
+		require.Nil(t, result.Batch)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, account.Snapshot().Used)
+	}
 }
 
 func TestInsertIgnoreReservesOnlySurvivingRowsAcrossBatches(t *testing.T) {
@@ -319,15 +328,20 @@ func TestReplaceClaimsAcrossBatches(t *testing.T) {
 	op.RowID, op.Active, op.KeepLast = -1, -1, true
 	first := admissionBatch(t, proc.Mp(),
 		admissionRow{id: 1, newU: 1, newV: 10},
-		admissionRow{id: 2, newU: 2, newV: 10})
+		admissionRow{id: 2, newU: 2, newV: 20})
+	// Row 3 replaces row 2 on V, then loses to row 4 on U.
 	second := admissionBatch(t, proc.Mp(),
-		admissionRow{id: 3, newU: 2, newV: 20},
+		admissionRow{id: 3, newU: 3, newV: 20},
 		admissionRow{id: 4, newU: 3, newV: 30})
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
+	// The first batch's unmodified owner must still be found.
+	third := admissionBatch(t, proc.Mp(),
+		admissionRow{id: 5, newU: 1, newV: 40},
+		admissionRow{id: 6, newU: 4, newV: 50})
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second, third})
 	t.Cleanup(func() { child.Free(proc, false, nil) })
 	op.AppendChild(child)
 	require.NoError(t, op.Prepare(proc))
-	for i, expected := range [][]bool{{false, false}, {true, true}} {
+	for i, expected := range [][]bool{{false, false}, {false, true}, {true, true}} {
 		result, err := op.Call(proc)
 		require.NoError(t, err)
 		require.NotNil(t, result.Batch)

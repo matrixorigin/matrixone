@@ -369,22 +369,15 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 			return err
 		}
 	}
+	// The child can observe cancellation and return a clean end of input.
+	// Never replay the partial stream as a completed set of decisions.
+	if err := context.Cause(proc.Ctx); err != nil {
+		return err
+	}
 	op.ctr.source.Finish(nil)
 	// REPLACE has already recorded all displacements while collecting.
-	for pos := 0; !op.KeepLast; pos++ {
-		bat, reservation, end, err := op.ctr.source.Next(proc.Ctx, 0, pos)
-		if err != nil {
-			return err
-		}
-		if end {
-			break
-		}
-		err = op.decideBatch(proc, bat)
-		bat.Clean(proc.Mp())
-		if reservation != nil {
-			reservation.Release()
-		}
-		if err != nil {
+	if !op.KeepLast {
+		if err := op.decideUpdates(proc); err != nil {
 			return err
 		}
 	}
@@ -395,6 +388,23 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 	op.ctr.ledgers = nil
 	op.ctr.decided = true
 	return nil
+}
+
+func (op *UpdateUnique) decideUpdates(proc *process.Process) error {
+	for pos := 0; ; pos++ {
+		bat, reservation, end, err := op.ctr.source.Next(proc.Ctx, 0, pos)
+		if err != nil || end {
+			return err
+		}
+		err = op.decideBatch(proc, bat)
+		bat.Clean(proc.Mp())
+		if reservation != nil {
+			reservation.Release()
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (op *UpdateUnique) collectBatch(proc *process.Process, bat *batch.Batch) error {

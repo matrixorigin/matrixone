@@ -3990,7 +3990,8 @@ func TestReplaceWriterCardinality(t *testing.T) {
 		"replace into dept values (1, 'Sales', 'NY'), (2, 'Legal', 'SF'), (3, 'Ops', 'LA')")
 	require.NoError(t, err)
 	nodes := p.GetQuery().Nodes
-	for _, n := range nodes {
+	for id := range reachablePlanNodes(p.GetQuery()) {
+		n := nodes[id]
 		if n.NodeType != plan.Node_FILTER {
 			continue
 		}

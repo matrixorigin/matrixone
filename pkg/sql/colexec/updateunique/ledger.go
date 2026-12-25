@@ -226,29 +226,38 @@ func (l *updateKeyLedger) replace(ctx context.Context, mp *mpool.MPool, key *vec
 		return err
 	}
 	rows := accepted.Length() - offset
+	winners := vector.MustFixedColNoTypeCheck[bool](accepted)
 	for start := 0; start < rows; start += hashmap.UnitLimit {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 		n := min(hashmap.UnitLimit, rows-start)
+		prior := l.keys.GroupCount()
 		groups, nonnull, err := l.iter.Insert(start, n, []*vector.Vector{key})
 		if err != nil {
 			return err
 		}
-		added := int(l.keys.GroupCount()) - l.live.Length()
-		if added > 0 {
+		// Group IDs follow first occurrence. Until the first NULL or
+		// duplicate, group g always belongs to row g-1.
+		count := int(l.keys.GroupCount())
+		if count == offset+start+n {
+			continue
+		}
+		if added := count - l.live.Length(); added > 0 {
 			if err := vector.AppendMultiFixed(l.live, int64(-1), false, added, mp); err != nil {
 				return err
 			}
 		}
 		owners := vector.MustFixedColNoTypeCheck[int64](l.live)
-		winners := vector.MustFixedColNoTypeCheck[bool](accepted)
 		for row, group := range groups {
 			if nonnull[row] == 0 || group == 0 {
 				continue
 			}
 			if prev := owners[group-1]; prev >= 0 {
 				winners[prev] = false
+			} else if group <= prior {
+				// The original owner predates the explicit mapping.
+				winners[group-1] = false
 			}
 			owners[group-1] = int64(offset + start + row)
 		}
