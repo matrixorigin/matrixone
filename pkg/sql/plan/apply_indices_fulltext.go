@@ -918,6 +918,17 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 			ftNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{pSpec}
 		}
 
+		if secondScanNode == baseSecondScan && len(wrappedMatchFilters) == 0 &&
+			len(filterids) == 1 && len(projids) == 1 && len(eqmap) == 1 && len(indexDefs) == 1 &&
+			catalog.IsFullTextIndexAlgo(indexDefs[0].IndexAlgo) &&
+			builder.classicFulltextPKPage(projNode, scanNode, projids[0]) {
+			// The exact inner join already checked the residuals and membership.
+			// Return its base PK, never the potentially stale index doc_id.
+			projNode.ProjectList[1-projids[0]] = GetColExpr(pkType, secondProjectTag, 0)
+			err := builder.recordPreparedPluginDependencies(scanNode)
+			return innerJoinNodeID, ret_filter_node_ids, ret_proj_node_ids, served, err
+		}
+
 		// Outer join: (scanNode JOIN innerJoin)
 		outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
 			{
@@ -1077,6 +1088,36 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		return -1, nil, nil, nil, err
 	}
 	return joinnodeID, ret_filter_node_ids, ret_proj_node_ids, served, nil
+}
+
+// classicFulltextPKPage accepts only SORT -> PROJECT(pk, shared score) -> SCAN.
+// The outer score sort owns the whole page, including OFFSET.
+func (builder *QueryBuilder) classicFulltextPKPage(project, scan *plan.Node, scorePos int32) bool {
+	if project == nil || builder.sqlCalcFoundRows || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
+		len(project.Children) != 1 || project.Children[0] != scan.NodeId ||
+		len(project.ProjectList) != 2 || len(project.BindingTags) != 1 || len(project.FilterList) != 0 ||
+		project.RankOption != nil || project.Limit != nil || project.Offset != nil ||
+		scan.RankOption != nil || scan.Limit != nil || scan.Offset != nil || len(scan.BindingTags) != 1 {
+		return false
+	}
+	guard := builder.projectSpecialGuards[project.NodeId]
+	if guard == nil || guard.fulltextPage == nil {
+		return false
+	}
+	page := guard.fulltextPage
+	if len(page.FilterList) != 0 || len(page.OrderBy) != 1 || page.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return false
+	}
+	key := page.OrderBy[0].GetExpr().GetCol()
+	pk := project.ProjectList[1-scorePos].GetCol()
+	pkPos, ok := scan.TableDef.Name2ColIndex[scan.TableDef.Pkey.PkeyColName]
+	if !ok || key == nil || key.RelPos != project.BindingTags[0] || key.ColPos != scorePos ||
+		pk == nil || pk.RelPos != scan.BindingTags[0] || pk.ColPos != pkPos {
+		return false
+	}
+	bound, ok := buildCandidateLimit(page.Limit, page.Offset)
+	k, literal := getLiteralUint64(bound)
+	return ok && literal && k <= math.MaxInt32
 }
 
 // fullTextCandidateLimitRule reports whether the fulltext search may be bounded by the

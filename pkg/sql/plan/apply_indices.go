@@ -87,8 +87,9 @@ const (
 )
 
 type specialIndexGuard struct {
-	kinds       specialIndexKind
-	scanNodeIDs []int32
+	fulltextPage *plan.Node
+	kinds        specialIndexKind
+	scanNodeIDs  []int32
 }
 
 type regularIndexTopSortContext struct {
@@ -545,6 +546,13 @@ func (builder *QueryBuilder) applyIndicesWithOrder(nodeID int32, colRefCnt map[[
 
 	node := builder.qry.Nodes[nodeID]
 	childOrderOverwritten := fullTextOrderOverwritten(node, orderOverwritten)
+	// Only a direct score page can reuse the prefilter's PK. The inherited
+	// order proof alone also crosses projections and filters.
+	if node.NodeType == plan.Node_SORT && childOrderOverwritten && node.Limit != nil && len(node.Children) == 1 {
+		if guard := builder.projectSpecialGuards[node.Children[0]]; guard != nil && guard.kinds&specialIndexKindFullText != 0 {
+			guard.fulltextPage = node
+		}
+	}
 	for i, childID := range node.Children {
 		if node.NodeType == plan.Node_JOIN && joinCanConsumeIndexHints(node) &&
 			builder.qry.Nodes[childID].NodeType == plan.Node_TABLE_SCAN && builder.scanForcesJoinIndex(childID) &&

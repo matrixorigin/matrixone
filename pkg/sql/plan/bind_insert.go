@@ -4468,6 +4468,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					CheckInsertFk:          checkInsertFK,
 					CountFoundRows:         countFoundRows,
 					EmitActionRows:         emitODKUActionRows,
+					CheckLabels:            !builder.isInsertIgnore,
 				}
 				// ODKU result tracking is attached only to the main UPDATE join.
 				// The old/probe auto-increment value is the protocol fallback target;
