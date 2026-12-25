@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -759,6 +760,37 @@ func TestAcquireAppliedLogtailReadBarrierFailsClosed(t *testing.T) {
 		)
 		require.ErrorContains(t, err, "before read barrier")
 	})
+}
+
+func TestSubscriptionPollSharesReadLock(t *testing.T) {
+	var c PushClient
+	ent := &subEntry{state: Subscribing}
+	c.subscribed.m = map[uint64]*subEntry{2: ent}
+	// Simulate a concurrent logtail reader. Polls of existing records must
+	// not queue a writer and block other readers.
+	c.subscribed.rw.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ok, state, current, created, err := c.isNotSubscribingAttempt(t.Context(), 1, 2)
+		assert.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, Subscribing, state)
+		assert.Same(t, ent, current)
+		assert.False(t, created)
+		ok, state, err = c.isNotUnsubscribing(t.Context(), 1, 2)
+		assert.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, Subscribing, state)
+	}()
+	select {
+	case <-done:
+		c.subscribed.rw.RUnlock()
+	case <-time.After(2 * time.Second):
+		c.subscribed.rw.RUnlock()
+		<-done
+		t.Fatal("polling an existing subscription required a write lock")
+	}
 }
 
 func TestPushClient_GetState(t *testing.T) {
@@ -3723,6 +3755,92 @@ func TestLoadAndConsumeLatestCkp_Concurrent(t *testing.T) {
 	c.subscribed.rw.RLock()
 	assert.Equal(t, Subscribed, c.subscribed.m[100].state)
 	c.subscribed.rw.RUnlock()
+}
+
+func TestSubscriptionLostBeforeSnapshot(t *testing.T) {
+	for _, mode := range []string{"replacement", "resubscribe", "cancel", "send failure"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const dbID, tableID = uint64(1000), uint64(100)
+				var c PushClient
+				c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+				c.subscribed.eng = c.eng
+				c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived}}
+				c.subscriber = newLogTailSubscriber()
+				c.subscriber.setReady()
+				sends := 0
+				c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+					sends++
+					if mode == "resubscribe" {
+						return nil
+					}
+					return io.ErrClosedPipe
+				}
+
+				// Pause replay at its deferred gate release, after publishing Subscribed.
+				gate := make(chan struct{})
+				c.checkpointReplay = gate
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var ps *logtailreplay.PartitionState
+				var pending bool
+				var err error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					ps, err = c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db", &pending)
+				}()
+				<-gate
+				synctest.Wait()
+				require.Equal(t, Subscribed, c.subscribed.m[tableID].state)
+				c.subscriber.setNotReady()
+				delete(c.subscribed.m, tableID)
+				delete(c.eng.partitions, [2]uint64{dbID, tableID})
+				c.checkpointReplay = nil
+				close(gate)
+				synctest.Wait()
+
+				switch mode {
+				case "resubscribe":
+					c.subscriber.setReady()
+					synctest.Wait()
+					require.Equal(t, 1, sends)
+					c.subscribed.setTableSubRspReceived(dbID, tableID)
+					<-done
+					require.NoError(t, err)
+					require.NotNil(t, ps)
+					require.Same(t, c.subscribed.m[tableID].partition.Snapshot(), ps)
+					require.False(t, pending)
+					require.Equal(t, 1, sends)
+				case "replacement":
+					part := c.eng.GetOrCreateLatestPart(ctx, 0, dbID, tableID)
+					ent := c.subscribed.newEntry(dbID, tableID, Subscribed)
+					ent.partition = part
+					ent.pendingTo.Store(&timestamp.Timestamp{PhysicalTime: 1})
+					c.subscribed.m[tableID] = ent
+					c.subscriber.setReady()
+					<-done
+					require.NoError(t, err)
+					require.Same(t, part.Snapshot(), ps)
+					require.True(t, pending)
+					require.Zero(t, sends)
+				case "cancel":
+					cancel()
+					<-done
+					require.ErrorIs(t, err, context.Canceled)
+					require.Nil(t, ps)
+					require.Zero(t, sends)
+				case "send failure":
+					c.subscriber.setReady()
+					<-done
+					require.ErrorIs(t, err, io.ErrClosedPipe)
+					require.Nil(t, ps)
+					require.Equal(t, 1, sends)
+					require.Empty(t, c.subscribed.m)
+				}
+			})
+		})
+	}
 }
 
 func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
