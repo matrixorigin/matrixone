@@ -2076,602 +2076,147 @@ class MatrixOneCLI(cmd.Cmd):
             return
 
         try:
-            # If -a flag is set, get all secondary indexes for the table
-            if include_all:
-                include_tombstone = True
-                # Get all secondary indexes for the table (include UNIQUE, exclude PRIMARY)
-                try:
-                    index_list = self.client.get_secondary_index_tables(table_name, database)
-                    if index_list:
-                        # Extract index names from physical table names
-                        # Physical table names are like: __mo_index_secondary_xxxxx
-                        # We need to get the actual index names from mo_indexes
-                        # Filter out PRIMARY KEY and system indexes, but include UNIQUE, MULTIPLE, vector, fulltext indexes
-                        sql = """
-                            SELECT DISTINCT mo_indexes.name
-                            FROM mo_catalog.mo_indexes
-                            JOIN mo_catalog.mo_tables ON mo_indexes.table_id = mo_tables.rel_id
-                            WHERE mo_tables.relname = ?
-                              AND mo_tables.reldatabase = ?
-                              AND mo_indexes.name NOT IN ('PRIMARY', '__mo_rowid_idx')
-                              AND mo_indexes.type != 'PRIMARY KEY'
-                        """
-                        result = self.client.execute(sql, (table_name, database))
-                        include_indexes = [row[0] for row in result.fetchall()]
-                        if not include_indexes:
-                            include_indexes = None  # No secondary indexes
-                except Exception as e:
-                    print(f"⚠️  Warning: Could not fetch index list: {e}")
-                    include_indexes = None
-
-            if show_detail:
-                # Check if showing all indexes (-a -d together = hierarchical view)
-                if include_all:
-                    # Show hierarchical view: Table -> Index Name -> Physical Table (with type) -> Object List
-                    print(f"\n📊 Detailed Table Statistics for '{database}.{table_name}':")
-                    print("=" * 150)
-
-                    # Helper functions
-                    def format_size(size_bytes):
-                        if isinstance(size_bytes, str):
-                            return size_bytes
-                        if size_bytes >= 1024 * 1024:
-                            return f"{size_bytes / (1024 * 1024):.2f} MB"
-                        elif size_bytes >= 1024:
-                            return f"{size_bytes / 1024:.2f} KB"
-                        else:
-                            return f"{size_bytes} B"
-
-                    def deduplicate_objects(objects):
-                        seen = set()
-                        unique_objects = []
-                        for obj in objects:
-                            # Handle both dict and MetadataRow objects
-                            if hasattr(obj, 'object_name'):
-                                obj_name = getattr(obj, 'object_name', None)
-                            elif isinstance(obj, dict):
-                                obj_name = obj.get('object_name')
-                            else:
-                                obj_name = None
-                            if obj_name and obj_name not in seen:
-                                seen.add(obj_name)
-                                unique_objects.append(obj)
-                        return unique_objects
-
-                    # Get table_id for main table
-                    try:
-                        table_id_result = self.client.execute(
-                            "SELECT rel_id FROM mo_catalog.mo_tables WHERE relname = ? AND reldatabase = ?",
-                            (table_name, database),
-                        )
-                        table_id_row = table_id_result.fetchone()
-                        table_id = table_id_row[0] if table_id_row else "N/A"
-                    except Exception:
-                        table_id = "N/A"
-
-                    # 1. Show main table
-                    print(f"\n{bold('Table:')} {Colors.CYAN}{table_name}:{table_id}{Colors.RESET}")
-
-                    # 1a. Show Data (non-tombstone objects)
-                    try:
-                        main_table_objects = self.client.metadata.scan(
-                            database, table_name, is_tombstone=False, columns="*"
-                        )
-                        if main_table_objects:
-                            unique_objs = deduplicate_objects(list(main_table_objects))
-                            total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_objs)
-                            total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_objs)
-                            total_origin = sum(getattr(obj, 'origin_size', 0) or 0 for obj in unique_objs)
-                            total_compress = sum(getattr(obj, 'compress_size', 0) or 0 for obj in unique_objs)
-
-                            print(f"  └─ {bold('Data')}")
-                            print(
-                                f"     Objects: {len(unique_objs)} | Rows: {total_rows:,} | "
-                                f"Null: {total_null:,} | Original: {format_size(total_origin)} | "
-                                f"Compressed: {format_size(total_compress)}"
-                            )
-
-                            # Show object details
-                            if unique_objs:
-                                print(f"\n     {bold('Objects:')}")
-                                print(
-                                    f"     {'Object Name':<50} | {'Rows':<12} | {'Null Cnt':<10} | "
-                                    f"{'Original Size':<15} | {'Compressed Size':<15}"
-                                )
-                                print("     " + "-" * 148)
-                                for obj in unique_objs:
-                                    obj_name = getattr(obj, 'object_name', 'N/A')
-                                    rows = getattr(obj, 'rows_cnt', 0) or 0
-                                    nulls = getattr(obj, 'null_cnt', 0) or 0
-                                    orig_size = getattr(obj, 'origin_size', 0) or 0
-                                    comp_size = getattr(obj, 'compress_size', 0) or 0
-                                    print(
-                                        f"     {obj_name:<50} | {rows:<12,} | {nulls:<10,} | "
-                                        f"{format_size(orig_size):<15} | {format_size(comp_size):<15}"
-                                    )
-                    except Exception:
-                        pass
-
-                    # 1b. Show Tombstone if requested
-                    if include_tombstone:
-                        try:
-                            tombstone_objects = self.client.metadata.scan(
-                                database, table_name, is_tombstone=True, columns="*"
-                            )
-                            if tombstone_objects:
-                                unique_tomb_objs = deduplicate_objects(list(tombstone_objects))
-                                if unique_tomb_objs:
-                                    total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_tomb_objs)
-                                    total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_tomb_objs)
-                                    total_origin = sum(getattr(obj, 'origin_size', 0) or 0 for obj in unique_tomb_objs)
-                                    total_compress = sum(
-                                        getattr(obj, 'compress_size', 0) or 0 for obj in unique_tomb_objs
-                                    )
-
-                                    print(f"\n  └─ {bold('Tombstone')}")
-                                    print(
-                                        f"     Objects: {len(unique_tomb_objs)} | Rows: {total_rows:,} | "
-                                        f"Null: {total_null:,} | Original: {format_size(total_origin)} | "
-                                        f"Compressed: {format_size(total_compress)}"
-                                    )
-
-                                    # Show tombstone object details
-                                    print(f"\n     {bold('Objects:')}")
-                                    print(
-                                        f"     {'Object Name':<50} | {'Rows':<12} | {'Null Cnt':<10} | "
-                                        f"{'Original Size':<15} | {'Compressed Size':<15}"
-                                    )
-                                    print("     " + "-" * 148)
-                                    for obj in unique_tomb_objs:
-                                        obj_name = getattr(obj, 'object_name', 'N/A')
-                                        rows = getattr(obj, 'rows_cnt', 0) or 0
-                                        nulls = getattr(obj, 'null_cnt', 0) or 0
-                                        orig_size = getattr(obj, 'origin_size', 0) or 0
-                                        comp_size = getattr(obj, 'compress_size', 0) or 0
-                                        print(
-                                            f"     {obj_name:<50} | {rows:<12,} | {nulls:<10,} | "
-                                            f"{format_size(orig_size):<15} | {format_size(comp_size):<15}"
-                                        )
-                        except Exception:
-                            pass
-
-                    # 2. Get all indexes and their physical tables
-                    try:
-                        indexes = self.client.get_table_indexes_detail(table_name, database)
-
-                        if indexes:
-                            # Group indexes by index name
-                            indexes_by_name = {}
-                            for idx in indexes:
-                                idx_name = idx['index_name']
-                                if idx_name not in indexes_by_name:
-                                    indexes_by_name[idx_name] = []
-                                indexes_by_name[idx_name].append(idx)
-
-                            # Display each index with its physical tables
-                            for idx_name, idx_tables in indexes_by_name.items():
-                                print(f"\n{bold('Index:')} {Colors.CYAN}{idx_name}{Colors.RESET}")
-
-                                # Check if this is a multi-table index (IVF/HNSW with multiple physical tables)
-                                has_multiple_tables = len(idx_tables) > 1
-
-                                # Show each physical table for this index
-                                for idx_table in idx_tables:
-                                    physical_table = idx_table['physical_table_name']
-                                    table_type = (
-                                        idx_table['algo_table_type'] if idx_table['algo_table_type'] else 'index'
-                                    )
-
-                                    # Get physical table's table_id
-                                    try:
-                                        phys_table_id_result = self.client.execute(
-                                            "SELECT rel_id FROM mo_catalog.mo_tables WHERE relname = ? AND reldatabase = ?",
-                                            (physical_table, database),
-                                        )
-                                        phys_table_id_row = phys_table_id_result.fetchone()
-                                        phys_table_id = phys_table_id_row[0] if phys_table_id_row else "N/A"
-                                    except Exception:
-                                        phys_table_id = "N/A"
-
-                                    # Color code by table type
-                                    if table_type == 'metadata':
-                                        type_display = f"{Colors.YELLOW}{table_type}{Colors.RESET}"
-                                    elif table_type == 'centroids':
-                                        type_display = f"{Colors.GREEN}{table_type}{Colors.RESET}"
-                                    elif table_type == 'entries':
-                                        type_display = f"{Colors.CYAN}{table_type}{Colors.RESET}"
-                                    else:
-                                        type_display = table_type
-
-                                    # Always show the physical table name with table_id
-                                    if has_multiple_tables:
-                                        # For multi-table indexes, show type in parentheses
-                                        print(f"  └─ ({type_display}): {physical_table}:{phys_table_id}")
-                                    else:
-                                        # For single-table indexes, just show the physical table
-                                        print(f"  └─ {physical_table}:{phys_table_id}")
-
-                                    data_indent = "     "
-                                    obj_indent = "        "
-
-                                    # Get Data (non-tombstone objects)
-                                    try:
-                                        phys_objects = self.client.metadata.scan(
-                                            database, physical_table, is_tombstone=False, columns="*"
-                                        )
-                                        if phys_objects:
-                                            unique_objs = deduplicate_objects(list(phys_objects))
-                                            total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_objs)
-                                            total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_objs)
-                                            total_origin = sum(
-                                                getattr(obj, 'origin_size', 0) or 0 for obj in unique_objs
-                                            )
-                                            total_compress = sum(
-                                                getattr(obj, 'compress_size', 0) or 0 for obj in unique_objs
-                                            )
-
-                                            print(f"{data_indent}└─ {bold('Data')}")
-                                            print(
-                                                f"{obj_indent}Objects: {len(unique_objs)} | Rows: {total_rows:,} | "
-                                                f"Null: {total_null:,} | Original: {format_size(total_origin)} | "
-                                                f"Compressed: {format_size(total_compress)}"
-                                            )
-
-                                            # Show object details
-                                            if unique_objs:
-                                                print(f"\n{obj_indent}{bold('Objects:')}")
-                                                print(
-                                                    f"{obj_indent}{'Object Name':<50} | {'Rows':<12} | "
-                                                    f"{'Null Cnt':<10} | {'Original Size':<15} | "
-                                                    f"{'Compressed Size':<15}"
-                                                )
-                                                print(obj_indent + "-" * 148)
-                                                for obj in unique_objs:
-                                                    obj_name = getattr(obj, 'object_name', 'N/A')
-                                                    rows = getattr(obj, 'rows_cnt', 0) or 0
-                                                    nulls = getattr(obj, 'null_cnt', 0) or 0
-                                                    orig_size = getattr(obj, 'origin_size', 0) or 0
-                                                    comp_size = getattr(obj, 'compress_size', 0) or 0
-                                                    print(
-                                                        f"{obj_indent}{obj_name:<50} | {rows:<12,} | "
-                                                        f"{nulls:<10,} | {format_size(orig_size):<15} | "
-                                                        f"{format_size(comp_size):<15}"
-                                                    )
-                                    except Exception:
-                                        pass
-
-                                    # Show tombstone objects for this index physical table if requested
-                                    if include_tombstone:
-                                        try:
-                                            tomb_objects = self.client.metadata.scan(
-                                                database, physical_table, is_tombstone=True, columns="*"
-                                            )
-                                            if tomb_objects:
-                                                unique_tomb_objs = deduplicate_objects(list(tomb_objects))
-                                                if unique_tomb_objs:
-                                                    total_rows = sum(
-                                                        getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_tomb_objs
-                                                    )
-                                                    total_null = sum(
-                                                        getattr(obj, 'null_cnt', 0) or 0 for obj in unique_tomb_objs
-                                                    )
-                                                    total_origin = sum(
-                                                        getattr(obj, 'origin_size', 0) or 0 for obj in unique_tomb_objs
-                                                    )
-                                                    total_compress = sum(
-                                                        getattr(obj, 'compress_size', 0) or 0
-                                                        for obj in unique_tomb_objs
-                                                    )
-
-                                                    print(f"\n{data_indent}└─ {bold('Tombstone')}")
-                                                    print(
-                                                        f"{obj_indent}Objects: {len(unique_tomb_objs)} | "
-                                                        f"Rows: {total_rows:,} | Null: {total_null:,} | "
-                                                        f"Original: {format_size(total_origin)} | "
-                                                        f"Compressed: {format_size(total_compress)}"
-                                                    )
-
-                                                    print(f"\n{obj_indent}{bold('Objects:')}")
-                                                    print(
-                                                        f"{obj_indent}{'Object Name':<50} | {'Rows':<12} | "
-                                                        f"{'Null Cnt':<10} | {'Original Size':<15} | "
-                                                        f"{'Compressed Size':<15}"
-                                                    )
-                                                    print(obj_indent + "-" * 148)
-                                                    for obj in unique_tomb_objs:
-                                                        obj_name = getattr(obj, 'object_name', 'N/A')
-                                                        rows = getattr(obj, 'rows_cnt', 0) or 0
-                                                        nulls = getattr(obj, 'null_cnt', 0) or 0
-                                                        orig_size = getattr(obj, 'origin_size', 0) or 0
-                                                        comp_size = getattr(obj, 'compress_size', 0) or 0
-                                                        print(
-                                                            f"{obj_indent}{obj_name:<50} | {rows:<12,} | "
-                                                            f"{nulls:<10,} | {format_size(orig_size):<15} | "
-                                                            f"{format_size(comp_size):<15}"
-                                                        )
-                                        except Exception:
-                                            pass
-                    except Exception:
-                        pass
-
-                    print("\n" + "=" * 150)
-                    print()
-                    return
-
-                # Regular detailed view (not hierarchical)
-                # Get detailed statistics with object list
-                stats = self.client.metadata.get_table_detail_stats(
-                    dbname=database,
-                    tablename=table_name,
-                    include_tombstone=include_tombstone,
-                    include_indexes=include_indexes,
-                )
-
-                if not stats:
-                    print(f"⚠️  No statistics available for table '{database}.{table_name}'")
-                    return
-
-                print(f"\n📊 Detailed Table Statistics for '{database}.{table_name}':")
-                print("=" * 150)
-
-                # Helper function to format object row
-                def format_obj_row(obj):
-                    # Try different possible key names
-                    object_name = obj.get('object_name', 'N/A')
-                    create_ts = obj.get('create_ts', 'N/A')
-
-                    # Safely convert to int or string for formatting
-                    def safe_value(value, default=0):
-                        # If value is already a string (formatted), return as is
-                        if isinstance(value, str):
-                            return value
-                        try:
-                            return int(value) if value is not None else default
-                        except (ValueError, TypeError):
-                            return default
-
-                    rows_cnt = safe_value(obj.get('rows_cnt', obj.get('row_cnt', 0)))
-                    null_cnt = safe_value(obj.get('null_cnt', 0))
-
-                    # Size fields might already be formatted strings (e.g., "1.5 MB")
-                    origin_size = obj.get('origin_size', obj.get('original_size', 0))
-                    compress_size = obj.get('compress_size', obj.get('compressed_size', 0))
-
-                    # Format row based on whether sizes are numbers or strings
-                    if isinstance(rows_cnt, str):
-                        rows_str = f"{rows_cnt:<12}"
-                    else:
-                        rows_str = f"{rows_cnt:<12,}"
-
-                    if isinstance(null_cnt, str):
-                        null_str = f"{null_cnt:<10}"
-                    else:
-                        null_str = f"{null_cnt:<10,}"
-
-                    if isinstance(origin_size, str):
-                        orig_str = f"{origin_size:<15}"
-                    else:
-                        orig_str = f"{origin_size:<15,}"
-
-                    if isinstance(compress_size, str):
-                        comp_str = f"{compress_size:<15}"
-                    else:
-                        comp_str = f"{compress_size:<15,}"
-
-                    return f"{object_name:<50} | {create_ts:<20} | {rows_str} | {null_str} | {orig_str} | {comp_str}"
-
-                # Helper function to deduplicate objects by object_name
-                def deduplicate_objects(objects):
-                    """Deduplicate objects by object_name, keeping first occurrence"""
-                    seen = set()
-                    unique_objects = []
-                    for obj in objects:
-                        obj_name = obj.get('object_name', 'N/A')
-                        if obj_name not in seen:
-                            seen.add(obj_name)
-                            unique_objects.append(obj)
-                    return unique_objects
-
-                # Show main table details
-                if table_name in stats:
-                    unique_objs = deduplicate_objects(stats[table_name])
-                    print(f"\n{Colors.BOLD}Table: {table_name}{Colors.RESET} ({len(unique_objs)} objects)")
-                    print("-" * 150)
-                    print(
-                        f"{'Object Name':<50} | {'Create Time':<20} | {'Rows':<12} | "
-                        f"{'Null Cnt':<10} | {'Original Size':<15} | {'Compressed Size':<15}"
-                    )
-                    print("-" * 150)
-                    for obj in unique_objs:
-                        print(format_obj_row(obj))
-
-                # Show tombstone details
-                if include_tombstone and 'tombstone' in stats:
-                    unique_objs = deduplicate_objects(stats['tombstone'])
-                    print(f"\n{Colors.BOLD}Tombstone{Colors.RESET} ({len(unique_objs)} objects)")
-                    print("-" * 150)
-                    print(
-                        f"{'Object Name':<50} | {'Create Time':<20} | {'Rows':<12} | "
-                        f"{'Null Cnt':<10} | {'Original Size':<15} | {'Compressed Size':<15}"
-                    )
-                    print("-" * 150)
-                    for obj in unique_objs:
-                        print(format_obj_row(obj))
-
-                # Show index details
-                for index_name, objects in stats.items():
-                    if index_name != table_name and not (include_tombstone and index_name == 'tombstone'):
-                        unique_objs = deduplicate_objects(objects)
-                        print(f"\n{Colors.BOLD}Index: {index_name}{Colors.RESET} ({len(unique_objs)} objects)")
-                        print("-" * 150)
-                        print(
-                            f"{'Object Name':<50} | {'Create Time':<20} | {'Rows':<12} | "
-                            f"{'Null Cnt':<10} | {'Original Size':<15} | {'Compressed Size':<15}"
-                        )
-                        print("-" * 150)
-                        for obj in unique_objs:
-                            print(format_obj_row(obj))
-
-                print("=" * 150)
+            if show_detail and not include_all:
+                self._show_object_list(database, table_name, include_tombstone, include_indexes)
             else:
-                # Get brief statistics (summary)
-                stats = self.client.metadata.get_table_brief_stats(
-                    dbname=database,
-                    tablename=table_name,
-                    include_tombstone=include_tombstone,
-                    include_indexes=include_indexes,
+                self._show_physical_stats(
+                    database, table_name, include_all, include_tombstone, include_indexes, show_detail
                 )
-
-                if not stats:
-                    print(f"⚠️  No statistics available for table '{database}.{table_name}'")
-                    return
-
-                print(f"\n📊 Table Statistics for '{database}.{table_name}':")
-                print("=" * 120)
-                print(
-                    f"{'Component':<30} | {'Objects':<10} | {'Rows':<15} | "
-                    f"{'Null Count':<12} | {'Original Size':<15} | {'Compressed Size':<15}"
-                )
-                print("-" * 120)
-
-                # Show main table stats
-                if table_name in stats:
-                    table_stats = stats[table_name]
-                    if isinstance(table_stats, dict):  # Type guard for mypy
-                        print(
-                            f"{table_name:<30} | {table_stats['total_objects']:<10} | "
-                            f"{table_stats['row_cnt']:<15,} | {table_stats['null_cnt']:<12,} | "
-                            f"{table_stats['original_size']:<15} | {table_stats['compress_size']:<15}"
-                        )
-
-                # Show tombstone stats
-                if include_tombstone and 'tombstone' in stats:
-                    tomb_stats = stats['tombstone']
-                    if isinstance(tomb_stats, dict):  # Type guard for mypy
-                        print(
-                            f"{'  └─ tombstone':<30} | {tomb_stats['total_objects']:<10} | "
-                            f"{tomb_stats['row_cnt']:<15,} | {tomb_stats['null_cnt']:<12,} | "
-                            f"{tomb_stats['original_size']:<15} | {tomb_stats['compress_size']:<15}"
-                        )
-
-                # Show index stats - use get_table_indexes_detail to get all physical tables
-                if include_indexes:
-                    try:
-                        index_details = self.client.get_table_indexes_detail(table_name, database)
-
-                        # Keep every physical table of each requested logical index.
-                        requested_indexes = set(include_indexes)
-                        indexes_by_name = {}
-                        for idx in index_details:
-                            idx_name = idx['index_name']
-                            if not include_all and idx_name not in requested_indexes:
-                                continue
-                            if idx_name not in indexes_by_name:
-                                indexes_by_name[idx_name] = []
-                            indexes_by_name[idx_name].append(idx)
-
-                        # Helper function for size formatting
-                        def format_size(size_bytes):
-                            if isinstance(size_bytes, str):
-                                return size_bytes
-                            if size_bytes >= 1024 * 1024:
-                                return f"{size_bytes / (1024 * 1024):.2f} MB"
-                            elif size_bytes >= 1024:
-                                return f"{size_bytes / 1024:.2f} KB"
-                            else:
-                                return f"{size_bytes} B"
-
-                        # Helper function to deduplicate objects
-                        def deduplicate_objects(objects):
-                            seen_objects = set()
-                            unique_objs = []
-                            for obj in objects:
-                                obj_name = getattr(obj, 'object_name', None)
-                                if obj_name and obj_name not in seen_objects:
-                                    seen_objects.add(obj_name)
-                                    unique_objs.append(obj)
-                            return unique_objs
-
-                        # Display each index
-                        for idx_name, idx_tables in indexes_by_name.items():
-                            has_multiple_tables = len(idx_tables) > 1
-
-                            for idx_table in idx_tables:
-                                physical_table = idx_table['physical_table_name']
-                                table_type = idx_table['algo_table_type'] if idx_table['algo_table_type'] else 'index'
-
-                                # Get data statistics for this physical table
-                                try:
-                                    phys_objects = self.client.metadata.scan(
-                                        database, physical_table, is_tombstone=False, columns="*"
-                                    )
-                                    if phys_objects:
-                                        unique_objs = deduplicate_objects(list(phys_objects))
-                                        total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_objs)
-                                        total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_objs)
-                                        total_origin = sum(getattr(obj, 'origin_size', 0) or 0 for obj in unique_objs)
-                                        total_compress = sum(
-                                            getattr(obj, 'compress_size', 0) or 0 for obj in unique_objs
-                                        )
-
-                                        # Format display label
-                                        if has_multiple_tables:
-                                            label = f"  └─ index: {idx_name} ({table_type})"
-                                        else:
-                                            label = f"  └─ index: {idx_name}"
-
-                                        print(
-                                            f"{label:<30} | {len(unique_objs):<10} | {total_rows:<15,} | "
-                                            f"{total_null:<12,} | {format_size(total_origin):<15} | "
-                                            f"{format_size(total_compress):<15}"
-                                        )
-
-                                        # Show tombstone if requested
-                                        if include_tombstone:
-                                            try:
-                                                tomb_objects = self.client.metadata.scan(
-                                                    database, physical_table, is_tombstone=True, columns="*"
-                                                )
-                                                if tomb_objects:
-                                                    unique_tomb_objs = deduplicate_objects(list(tomb_objects))
-                                                    if unique_tomb_objs:
-                                                        total_rows = sum(
-                                                            getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_tomb_objs
-                                                        )
-                                                        total_null = sum(
-                                                            getattr(obj, 'null_cnt', 0) or 0 for obj in unique_tomb_objs
-                                                        )
-                                                        total_origin = sum(
-                                                            getattr(obj, 'origin_size', 0) or 0
-                                                            for obj in unique_tomb_objs
-                                                        )
-                                                        total_compress = sum(
-                                                            getattr(obj, 'compress_size', 0) or 0
-                                                            for obj in unique_tomb_objs
-                                                        )
-
-                                                        tomb_label = "      └─ tombstone"
-                                                        print(
-                                                            f"{tomb_label:<30} | {len(unique_tomb_objs):<10} | "
-                                                            f"{total_rows:<15,} | {total_null:<12,} | "
-                                                            f"{format_size(total_origin):<15} | "
-                                                            f"{format_size(total_compress):<15}"
-                                                        )
-                                            except Exception:
-                                                pass
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
-
-                print("=" * 120)
-                print(
-                    "\nTip: Use '-t' for tombstone, '-i idx1,idx2' for indexes, '-a' for all, '-d' for detailed object list"
-                )
-            print()
-
         except Exception as e:
             print(f"❌ Error: {e}")
+
+    def _read_stats_source(self, database, table, *, is_tombstone=False, indexname=None):
+        source = f"{database}.{table}"
+        if is_tombstone:
+            source += ".#"
+        elif indexname:
+            source += f".?{indexname}"
+        try:
+            objects = self.client.metadata._diagnostic_objects(
+                database, table, is_tombstone=is_tombstone, indexname=indexname
+            )
+        except Exception as exc:
+            print(f"❌ Error reading statistics for {source}: {exc}")
+            return []
+        if not objects and not is_tombstone:
+            print(f"⚠️  No statistics available for '{source}'")
+        return objects
+
+    def _show_object_list(self, database, table, tombstones, indexes):
+        metadata = self.client.metadata
+        print(f"\n📊 Detailed Table Statistics for '{database}.{table}':")
+        print("=" * 150)
+        sources = [(f"Table: {table}", {})]
+        if tombstones:
+            sources.append(("Tombstone", {"is_tombstone": True}))
+        sources.extend((f"Index: {name}", {"indexname": name}) for name in dict.fromkeys(indexes or []))
+        for label, options in sources:
+            objects = self._read_stats_source(database, table, **options)
+            if not objects:
+                continue
+            print(f"\n{bold(label)} ({len(objects)} objects)")
+            print("-" * 150)
+            print(
+                f"{'Object Name':<50} | {'Create Time':<20} | {'Rows':<12} | "
+                f"{'Null Cnt':<10} | {'Original Size':<15} | {'Compressed Size':<15}"
+            )
+            print("-" * 150)
+            for obj in objects:
+                print(
+                    f"{obj['object_name']:<50} | {str(obj['create_ts']):<20} | {obj['rows_cnt']:<12,} | "
+                    f"{obj['null_cnt']:<10,} | {metadata._format_size(obj['origin_size']):<15} | "
+                    f"{metadata._format_size(obj['compress_size']):<15}"
+                )
+        print("=" * 150)
+
+    def _show_physical_stats(self, database, table, include_all, tombstones, indexes, detailed):
+        tombstones = tombstones or include_all
+        width = 150 if detailed else 120
+        title = "Detailed Table Statistics" if detailed else "Table Statistics"
+        print(f"\n📊 {title} for '{database}.{table}':")
+        print("=" * width)
+        if not detailed:
+            print(
+                f"{'Component':<30} | {'Objects':<10} | {'Rows':<15} | "
+                f"{'Null Count':<12} | {'Original Size':<15} | {'Compressed Size':<15}"
+            )
+            print("-" * width)
+
+        def table_id(name):
+            try:
+                result = self.client.execute(
+                    "SELECT rel_id FROM mo_catalog.mo_tables WHERE relname = ? AND reldatabase = ?", (name, database)
+                )
+                row = result.fetchone()
+                return row[0] if row else "N/A"
+            except Exception as exc:
+                print(f"⚠️  Cannot read table ID for {database}.{name}: {exc}")
+                return "N/A"
+
+        if detailed:
+            print(f"\n{bold('Table:')} {Colors.CYAN}{table}:{table_id(table)}{Colors.RESET}")
+        self._show_stats_source(database, table, table, detailed, tombstones, is_index=False)
+        grouped = {}
+        if include_all or indexes:
+            selected = set(indexes or [])
+            for index in self.client.get_table_indexes_detail(table, database):
+                name = index['index_name']
+                if include_all or name in selected:
+                    grouped.setdefault(name, []).append(index)
+            if not include_all:
+                for missing in sorted(selected.difference(grouped)):
+                    print(f"⚠️  No physical tables found for index '{missing}'")
+        for name, parts in grouped.items():
+            if detailed:
+                print(f"\n{bold('Index:')} {Colors.CYAN}{name}{Colors.RESET}")
+            for part in parts:
+                physical = part['physical_table_name']
+                kind = part['algo_table_type'] or 'index'
+                label = f"  └─ index: {name}"
+                if len(parts) > 1:
+                    label += f" ({kind})"
+                if detailed:
+                    prefix = f"({kind}): " if len(parts) > 1 else ""
+                    print(f"  └─ {prefix}{physical}:{table_id(physical)}")
+                self._show_stats_source(database, physical, label, detailed, tombstones, is_index=True)
+        print("=" * width)
+        if not detailed:
+            print(
+                "\nTip: Use '-t' for tombstone, '-i idx1,idx2' for indexes, '-a' for all, '-d' for detailed object list"
+            )
+
+    def _show_stats_source(self, database, table, label, detailed, tombstones, *, is_index):
+        metadata = self.client.metadata
+        for deleted in ([False, True] if tombstones else [False]):
+            objects = self._read_stats_source(database, table, is_tombstone=deleted)
+            if not objects:
+                continue
+            stats = metadata._summarize_objects(objects)
+            if not detailed:
+                component = label if not deleted else ("      └─ tombstone" if is_index else "  └─ tombstone")
+                print(
+                    f"{component:<30} | {len(objects):<10} | {stats['row_cnt']:<15,} | "
+                    f"{stats['null_cnt']:<12,} | {stats['original_size']:<15} | {stats['compress_size']:<15}"
+                )
+                continue
+            indent = "     " if is_index else "  "
+            print(f"{indent}└─ {bold('Tombstone' if deleted else 'Data')}")
+            indent += "   "
+            print(
+                f"{indent}Objects: {len(objects)} | Rows: {stats['row_cnt']:,} | Null: {stats['null_cnt']:,} | "
+                f"Original: {stats['original_size']} | Compressed: {stats['compress_size']}"
+            )
+            print(f"\n{indent}{bold('Objects:')}")
+            print(
+                f"{indent}{'Object Name':<50} | {'Rows':<12} | {'Null Cnt':<10} | "
+                f"{'Original Size':<15} | {'Compressed Size':<15}"
+            )
+            print(indent + "-" * 148)
+            for obj in objects:
+                print(
+                    f"{indent}{obj['object_name']:<50} | {obj['rows_cnt']:<12,} | {obj['null_cnt']:<10,} | "
+                    f"{metadata._format_size(obj['origin_size']):<15} | {metadata._format_size(obj['compress_size']):<15}"
+                )
 
     def do_flush_table(self, arg):
         """Flush table and all its secondary index tables
