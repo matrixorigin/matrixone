@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -150,6 +151,7 @@ type Source struct {
 	// nil means not initialized; non-nil empty means this execution admitted no block filters.
 	remoteBlockFilters []*plan.Expr
 	allowReplayFilter  bool
+	markKeyRuns        bool // the scan has a GroupHaving
 	node               *plan.Node
 	// indexSearchScanTemplate retains the immutable prepared-plan expressions.
 	// Each execution folds a fresh copy into node.IndexSearchScan.
@@ -247,11 +249,21 @@ type Scope struct {
 	// roleRuleRenameAdmissionChecked certifies that a complete RENAME TABLE
 	// batch passed admission before any child rename mutates catalog state.
 	roleRuleRenameAdmissionChecked bool
+	// renamedEvolvedTarget records an evolved table renamed by alterTableInplace
+	// so doAlterTable / RenameTable verifies I1 after all D/T/physical locks.
+	renamedEvolvedTarget *SchemaEvolutionTarget
+	// renamedEvolvedBatch collects evolved targets across a multi-table
+	// RENAME TABLE statement so A is acquired once after all child renames.
+	renamedEvolvedBatch *[]SchemaEvolutionTarget
 
 	// resourceExecutedLocally distinguishes a planned remote scope that fell
 	// back to MergeRun from a scope that was actually dispatched. It is
 	// execution-local state and must be cleared before scope reuse.
 	resourceExecutedLocally bool
+
+	// buildFailed is set by MergeRun when a join build of the scope failed, or
+	// one below a pre-scope that it reads.
+	buildFailed bool
 
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
@@ -302,6 +314,12 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	// nullAwarePlain maps a null-aware ANTI join that runs as main's plain
+	// ANTI join on a reused shuffle (nullAwareStaysPlainOnReuse) to the copy
+	// of its node that its operators are built from.
+	nullAwarePlain map[*plan.Node]*plan.Node
+	// nullAwareLimit: see NullAwareSessionLimit.
+	nullAwareLimit nullAwareLimit
 	// Unprepared source metadata owners, never scheduled or run.
 	dependentSourceScopes []*Scope
 	scopes                []*Scope
@@ -416,11 +434,15 @@ type Compile struct {
 	stepRegs map[int32][][2]int32
 
 	materializedSinkScanNodes map[int32][]int32
+	sequencePublications      map[int32]bool
 	materializedSources       map[int32]*materialized.Source
 	// productL2IgnoredOf holds, by product_l2 join node, how it treats the rows its IVF-FLAT index
 	// cannot store.
 	productL2IgnoredOf    map[*plan.Node]*productl2.Ignored
 	materializedReaderIDs map[[2]int32]int
+	// serialSinkScans caches materializedScanIsSerial for the compiled query.
+	serialSinkScans   map[int32]bool
+	serialSinkScansOf *plan.Query
 
 	// cnLabel is the CN labels which is received from proxy when build connection.
 	cnLabel map[string]string
@@ -447,6 +469,9 @@ type Compile struct {
 	// Protect both the registry and its mutable executors for the whole operation.
 	filterExprMu   sync.Mutex
 	filterExprExes []colexec.ExpressionExecutor
+	// recursivePaginationShare is execution-local memo state for a recursive
+	// CTE's volatile OFFSET and its non-feedback result consumer.
+	recursivePaginationShare *colexec.PaginationExpressionShare
 
 	// compiledLocalRuntimeFilterNodes records SINGLE nodes with current-CN
 	// runtime-filter producers which were actually visited by compilePlanScope.
@@ -491,6 +516,13 @@ type Compile struct {
 
 	// ncpu set as system.GoRoutines() while NewCompile, instead of global static value.
 	ncpu int
+	// queryNCPU is an execution-local budget. ncpu remains the immutable
+	// physical CN capacity used for placement and identity metadata.
+	queryNCPU           int32
+	adaptiveMarker      *moruntime.QueryConcurrencyMarker
+	dopReleased         atomic.Bool
+	adaptiveWrappedCtx  context.Context
+	adaptivePreviousTop context.Context
 
 	adjustTableExtraFunc     func(*api.SchemaExtra) error
 	disableDropAutoIncrement bool

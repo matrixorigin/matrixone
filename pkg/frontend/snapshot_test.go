@@ -395,10 +395,11 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 		createSQL  = "create sequence `db1`.`seq1` as BIGINT increment by 3 minvalue 1 maxvalue 100 start with 7 no cycle"
 	)
 	sequence := &tableInfo{
-		dbName:    "db1",
-		tblName:   "seq1",
-		relKind:   catalog.SystemSequenceRel,
-		createSql: createSQL,
+		dbName:        "db1",
+		tblName:       "seq1",
+		relKind:       catalog.SystemSequenceRel,
+		createSql:     createSQL,
+		sourceAccount: 10,
 	}
 	accountCtx := defines.AttachAccountId(context.Background(), uint32(10))
 
@@ -468,6 +469,61 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 		require.Error(t, err)
 		require.Empty(t, bh.executedSQLs)
 	})
+}
+
+type sequenceRestoreExec struct {
+	*backgroundExecTest
+	from, to uint32
+}
+
+func (e *sequenceRestoreExec) ExecRestore(ctx context.Context, sql string, from, to uint32) error {
+	e.from, e.to = from, to
+	return e.backgroundExecTest.ExecRestore(ctx, sql, from, to)
+}
+
+func TestRecreateTableSequenceUsesHistoricalSourceAccount(t *testing.T) {
+	const (
+		snapshotTS = int64(12345)
+		createSQL  = "create sequence `db1`.`seq1` as BIGINT increment by 3 minvalue 1 maxvalue 100 start with 7 no cycle"
+	)
+
+	for _, tc := range []struct {
+		name    string
+		invoker uint32
+		source  uint32
+		target  uint32
+	}{
+		{name: "sys invoked same account restore", invoker: 0, source: 10, target: 10},
+		{name: "sys invoked cross account restore", invoker: 0, source: 10, target: 20},
+		{name: "owner invoked same account restore", invoker: 10, source: 10, target: 10},
+		{name: "system source control", invoker: 0, source: 0, target: 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := &sequenceRestoreExec{backgroundExecTest: &backgroundExecTest{}}
+			bh.init()
+			currentObjectSQL := setCurrentRestoreObject(
+				bh.backgroundExecTest, "db1", "seq1", tc.target, catalog.SystemSequenceRel)
+			info := &tableInfo{
+				dbName:        "db1",
+				tblName:       "seq1",
+				relKind:       catalog.SystemSequenceRel,
+				createSql:     createSQL,
+				sourceAccount: tc.source,
+			}
+			ctx := defines.AttachAccountId(context.Background(), tc.invoker)
+
+			require.NoError(t, recreateTable(ctx, "", bh, "snapshot1", info, tc.target, snapshotTS, false))
+			require.Equal(t, tc.source, bh.from)
+			require.Equal(t, tc.target, bh.to)
+			require.Equal(t, []string{
+				currentObjectSQL,
+				"drop sequence if exists `db1`.`seq1`",
+				createSQL,
+				"delete from `db1`.`seq1` where true",
+				"insert into `db1`.`seq1` select * from `db1`.`seq1` {MO_TS = 12345}",
+			}, bh.executedSQLs)
+		})
+	}
 }
 
 func TestMongoDBMappingsFollowExternalTableRestoreSkipPolicy(t *testing.T) {
@@ -3726,4 +3782,39 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		require.Contains(t, bh.executedSQLs, dropTableIfExistsSQL("", info.tblName))
 		require.Contains(t, bh.executedSQLs, restoreTableDataByTsSQL(info.dbName, info.tblName, 123))
 	})
+}
+
+func TestTenantRestoreSnapshotLookup(t *testing.T) {
+	tenant := &TenantInfo{Tenant: "protected_a", TenantID: 42}
+	ctx := defines.AttachAccountId(t.Context(), tenant.GetTenantID())
+	const local = "select * from mo_catalog.mo_snapshots where sname = 'snap'"
+	const managed = local + " and level = 'account' and obj_id = 42 and account_name = 'protected_a' and kind != 'branch' and sname not like 'ccpr_%'"
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[local] = newMrsForSqlForShowDatabases(nil)
+	bh.sql2result[managed] = newMrsForSnapshotRecord("1", "snap", 100, "account", "protected_a", "", "", 42)
+
+	_, err := getSnapshotByName(ctx, bh, "snap")
+	require.ErrorContains(t, err, "find 0 snapshot records")
+	require.Equal(t, []uint32{42}, bh.executionAccountIDs)
+	record, err := lookupSnapshotByName(ctx, bh, "snap", tenant)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), record.ts)
+	require.Equal(t, []uint32{42, 42, 0}, bh.executionAccountIDs)
+
+	pinned := context.WithValue(ctx, restoreAccountSnapshotKey{}, record)
+	got, err := resolveSnapshotRecord(pinned, bh, "snap")
+	require.NoError(t, err)
+	require.Same(t, record, got)
+	_, err = resolveSnapshotRecord(defines.AttachAccountId(pinned, 43), bh, "snap")
+	require.ErrorContains(t, err, "find 0 snapshot records")
+
+	bh.sql2result[local] = newMrsForSnapshotRecord("2", "snap", 200, "account", "protected_a", "", "", 42)
+	got, err = lookupSnapshotByName(ctx, bh, "snap", tenant)
+	require.NoError(t, err)
+	require.Equal(t, int64(200), got.ts)
+	bh.sql2err[local] = errors.New("catalog read failed")
+	_, err = lookupSnapshotByName(ctx, bh, "snap", tenant)
+	require.ErrorIs(t, err, bh.sql2err[local])
+	require.Equal(t, []uint32{42, 42, 0, 43, 42, 42}, bh.executionAccountIDs)
 }

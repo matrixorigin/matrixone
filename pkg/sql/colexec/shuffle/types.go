@@ -32,6 +32,17 @@ import (
 var _ vm.Operator = new(Shuffle)
 
 type Shuffle struct {
+	// CopyNullKey is set on the shuffle of the list of a null-aware ANTI join
+	// (x NOT IN (list)) whose list key may be NULL: each producer also sends
+	// its first row with a NULL key to every bucket, so that every bucket sees
+	// that the list has a NULL key. A NULL key enters no hash table, so the
+	// copy costs no probe.
+	CopyNullKey bool
+	// SendRowMark sends batch.NewListHasRowMark to bucket 0 once this producer
+	// has a row: "the list has a row" for a null-aware ANTI join whose outer
+	// key may be NULL and whose buckets do not share one hashjoin.ListFacts
+	// (a bucket on another CN). Outer rows with a NULL key go to bucket 0.
+	SendRowMark        bool
 	ctr                container
 	CurrentShuffleIdx  int32
 	ShuffleColIdx      int32
@@ -108,6 +119,9 @@ type container struct {
 	pendingOffset        int
 	shufflePool          *ShufflePool
 	runtimeFilterHandled bool
+	nullKeySent          bool // CopyNullKey: this producer sent its NULL-key row
+	rowMarkSent          bool // SendRowMark: the mark is queued or sent
+	rowMarkPending       bool
 	stableStringHash     bool
 	exprExec             colexec.ExpressionExecutor
 	held                 bool
@@ -139,6 +153,39 @@ type container struct {
 	selectionBacking  []int64
 	selectionOffsets  []int64
 	selectionMetadata *process.ExecutionTransientMemoryReservation
+
+	// stages hold a local producer's small writes per destination bucket, one
+	// batch per bucket reused for the producer's life, so the producer takes
+	// a bucket lock once per staged batch rather than once per input batch
+	// and bucket. Only the producer goroutine touches the stage fields, and it
+	// frees them before it ends.
+	stages []*batch.Batch
+	// A stage is written at stageFlushRows rows or stageFlushBytes bytes; a
+	// stage below both can take any small write, of at most stageWriteBytes.
+	stageFlushRows  int
+	stageFlushBytes int
+	stageWriteBytes int
+	// stageLimit is a stage's byte limit.
+	stageLimit int
+	// stageAllocated is each stage's allocation as last noted; stagedMemory
+	// is their sum, and stagedCounted the part counted in the pool's memory.
+	stageAllocated []int64
+	stagedCounted  int64
+	// stageWriting is the bucket whose stage is the pending batch, or -1.
+	stageWriting int
+	stageCursor  int
+	stagedMemory int64
+	// stageDrain writes partial stages too: the child has ended (childDone)
+	// or a recursive marker (heldLast) waits behind the rows.
+	stageDrain bool
+	// stagesFull lists the buckets whose stages filled and are not written
+	// yet, so the producer looks only at those.
+	stagesFull []int
+	// stageClosedSeen is the pool's closed-bucket count at the producer's
+	// last look for closed stages.
+	stageClosedSeen int32
+	childDone       bool
+	heldLast        *batch.Batch
 }
 
 type directHandoff struct {
@@ -232,6 +279,12 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 		shuffle.ctr.shufflePool.abort(proc.Mp())
 	}
 	if !shuffle.DrainAllBuckets {
+		// A successful early stop can reset a fixed bucket before Prepare.
+		// Retire its reader and writer through the same pool accounting as
+		// a prepared clone. Other buckets may still start and need their rows.
+		if !shuffle.ctr.held && shuffle.ctr.shufflePool != nil && !pipelineFailed && err == nil {
+			shuffle.ctr.held = shuffle.ctr.shufflePool.hold()
+		}
 		if shuffle.ctr.held {
 			shuffle.ackDirectBatch()
 			if shuffle.ctr.buf != nil && shuffle.ctr.bufFromPool && shuffle.ctr.shufflePool != nil {
@@ -286,6 +339,8 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 	shuffle.ctr.pendingOffset = 0
 	shuffle.ctr.pendingWholeBucket = false
 	shuffle.ctr.runtimeFilterHandled = false
+	shuffle.ctr.nullKeySent = false
+	shuffle.ctr.rowMarkSent, shuffle.ctr.rowMarkPending = false, false
 	shuffle.ctr.stableStringHash = false
 	shuffle.ctr.held = false
 	shuffle.ctr.writingStopped = false
@@ -336,6 +391,9 @@ func (shuffle *Shuffle) closeLocalConsumer(proc *process.Process) {
 }
 
 func (shuffle *Shuffle) stopLocalProducer(failed bool, err error) {
+	if !shuffle.ctr.producerStarted {
+		shuffle.stopWritingOnce()
+	}
 	if shuffle.ctr.producerProc == nil {
 		return
 	}
@@ -347,8 +405,6 @@ func (shuffle *Shuffle) stopLocalProducer(failed bool, err error) {
 	}
 	if shuffle.ctr.producerStarted && shuffle.ctr.producerDone != nil {
 		<-shuffle.ctr.producerDone
-	} else if shuffle.ctr.held {
-		shuffle.stopWritingOnce()
 	}
 	shuffle.ctr.producerProc.Cancel(nil)
 }

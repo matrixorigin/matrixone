@@ -33,6 +33,9 @@ condition uses it. Indexed all-NULL content without a search result also has sco
 zero; a non-NULL indexed sibling can still match. Scalar NULL values keep SQL
 three-valued logic, so a predicate is retained by WHERE only when it is true.
 
+For the defaults and session settings that determine the score, see
+[Relevance scoring for FULLTEXT and FULLTEXT2](fulltext-relevance.md).
+
 Projected or ordered copies of a served MATCH use that same score. Missing
 scores on real base rows become zero before enclosing user outer joins; a
 missing table instance produced by an outer join remains NULL. Explicit

@@ -236,6 +236,12 @@ func getDeclaredColumnTypeFromAst(
 	}
 	typ, err := getTypeFromAst(ctx, parseType)
 	if err != nil {
+		if !internal && astType != nil && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			family := strings.ToLower(astType.InternalType.FamilyString)
+			if (family == "char" || family == "binary") && astType.InternalType.DisplayWith > types.MaxCharLen {
+				return plan.Type{}, moerr.NewTooBigFieldLength(ctx, column.Name.ColNameOrigin(), types.MaxCharLen)
+			}
+		}
 		return plan.Type{}, err
 	}
 	// Reconstructed DDL already has a target schema. When its domain matches,
@@ -1388,35 +1394,14 @@ func buildDefaultExprWithColumnsForceDomain(
 		lit.Src = DeepCopyExpr(defaultExpr)
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(originExpr, originExpr, false)
-	originString := fmtCtx.String()
-	if !isExpressionDefault && (bareSignedDecimalCharFamilyDefault(typ, semanticExpr) ||
-		bareExactPlainDecimalIntegerDefault(typ, semanticExpr)) {
-		// An authored bare signed plain-decimal into CHAR/VARCHAR or an exact
-		// integer destination must keep its bare origin. Every consumer — the catalog rebind that
-		// re-evaluates defaults on INSERT, the ALTER column round-trip and
-		// the table-dump analysis — reparses the origin string, and a
-		// formatter-inserted pair of parentheses there silently reclassifies
-		// this tree's literal default as an older era's expression default
-		// on every one of those paths (a leading-zero literal would be
-		// folded back to its truncated text '0' instead of the stored
-		// normalized value). Legacy catalogs keep their historical
-		// parenthesized origins; the persisted reading above keeps
-		// accepting both producer forms.
-		if unary, ok := semanticExpr.(*tree.UnaryExpr); ok {
-			if num, okNum := unary.Expr.(*tree.NumVal); okNum && num.String() != "" {
-				// Keep the actual authored unary operator: every persisted
-				// consumer reparses this text, so an unconditional minus
-				// would silently rebind the negative of the stored value
-				// for a unary plus default.
-				sign := "-"
-				if unary.Op == tree.UNARY_PLUS {
-					sign = "+"
-				}
-				originString = sign + num.String()
-			}
-		}
+	// PrintExpr treats the root unary operator as its own right operand,
+	// adding parentheses that would turn a literal into an expression
+	// default on replay. Only the original AST can tell the two apart.
+	originString := signedNumericDefaultOrigin(originExpr)
+	if originString == "" {
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+		fmtCtx.PrintExpr(originExpr, originExpr, false)
+		originString = fmtCtx.String()
 	}
 	return &plan.Default{
 		NullAbility:  nullAbility,
@@ -1631,6 +1616,33 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
+	genExpr, err := bindGeneratedExprAST(bindCtx, genAttr.Expr, colNameOrigin, typ, existingCols, "", proc)
+	if err != nil {
+		return nil, err
+	}
+
+	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+	if astContainsDefaultFunc(genAttr.Expr) {
+		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())
+	}
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, fmtOpts...)
+	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
+	return &plan.GeneratedCol{
+		Expr:         genExpr,
+		OriginString: fmtCtx.String(),
+		IsStored:     genAttr.Stored,
+	}, nil
+}
+
+func bindGeneratedExprAST(
+	bindCtx context.Context,
+	astExpr tree.Expr,
+	colNameOrigin string,
+	typ plan.Type,
+	existingCols []*ColDef,
+	ownerDb string,
+	proc *process.Process,
+) (*plan.Expr, error) {
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
@@ -1640,10 +1652,11 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	binder.setDefaultFuncContext(existingCols, colNameOrigin, ownerDb, proc)
 	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
 		binder.enableDisplayMySQLSpecialTypes()
 	}
-	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
+	planExpr, err := binder.bindPersistedExpr(astExpr, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1666,16 +1679,17 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	// stored reference too, so the bitmap passes through unmodified; string
 	// targets and differing ENUM/SET declarations keep the displayed label
 	// semantics of this repair.
-	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
-		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
-		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
-			planExpr = raw
-		}
+	if raw, ok := bareColumnDisplayRootToStorageRef(astExpr, planExpr, colNames, colTypes); ok &&
+		((!types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ)) || mysqlSpecialOrderTypesCompatible(&raw.Typ, &typ)) {
+		planExpr = raw
 	}
 	if err = preservePersistedFormatCompatibility(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
+		return nil, err
+	}
+	if planExpr, err = foldConstMySQLSpecialTypeDisplayWrappers(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 
@@ -1710,14 +1724,7 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, genExpr); err != nil {
 		return nil, err
 	}
-
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	return &plan.GeneratedCol{
-		Expr:         genExpr,
-		OriginString: fmtCtx.String(),
-		IsStored:     genAttr.Stored,
-	}, nil
+	return genExpr, nil
 }
 
 func isTemporalBigIntAssignment(source, target plan.Type) bool {
@@ -3661,17 +3668,41 @@ func makeForeignKeyLockExpr(ctx context.Context, child *Expr, parent plan.Type, 
 	return expr, false, err
 }
 
-// InnoDB matches TIME foreign keys using the packed index value, which has
-// zero, one, two or three fractional bytes for precisions 0, 1–2, 3–4 and 5–6.
-// Different lengths cannot match. Within a length, the encoding represents
-// the same value on both sides and the ordinary TIME comparison suffices.
-func foreignKeyTimeTypesCanMatch(child, parent plan.Type) bool {
-	return child.Id != int32(types.T_time) || parent.Id != int32(types.T_time) ||
-		(child.Scale+1)/2 == (parent.Scale+1)/2
+// InnoDB compares packed index values in foreign key lookups. TIME and
+// cross-table DECIMAL keys with different packed lengths cannot match.
+func foreignKeyTypesCanMatch(child, parent plan.Type, selfReference bool) bool {
+	if child.Id != parent.Id {
+		return true
+	}
+	if selfReference {
+		return true
+	}
+	oid := types.T(child.Id)
+	if oid == types.T_time {
+		// Precisions 0, 1–2, 3–4 and 5–6 use 0, 1, 2 and 3 fractional bytes.
+		return (child.Scale+1)/2 == (parent.Scale+1)/2
+	}
+	// Legacy self FKs can reach row-level validation with the physical table ID.
+	// Keep the existing numeric DECIMAL comparison for those checks.
+	if !oid.IsDecimal() || child.Width == parent.Width && child.Scale == parent.Scale {
+		return true
+	}
+	childBytes, parentBytes := mysqlDecimalPackedBytes(child), mysqlDecimalPackedBytes(parent)
+	return childBytes == 0 || parentBytes == 0 || childBytes == parentBytes
 }
 
-// A cross-table FK with different packed TIME widths cannot identify any
-// child rows for a parent action. Self references retain their existing rules.
+// mysqlDecimalPackedBytes returns zero for declarations outside MySQL's range.
+// The integer and fractional parts are each packed in nine-digit groups.
+func mysqlDecimalPackedBytes(typ plan.Type) int32 {
+	if typ.Width < 1 || typ.Width > 65 || typ.Scale < 0 || typ.Scale > 30 || typ.Scale > typ.Width {
+		return 0
+	}
+	integerDigits := typ.Width - typ.Scale
+	return 4*(integerDigits/9+typ.Scale/9) + (integerDigits%9+1)/2 + (typ.Scale%9+1)/2
+}
+
+// An external FK whose packed lengths differ cannot identify any child rows
+// for a parent action. Self references retain their existing rules.
 func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *plan.TableDef) bool {
 	if child.TblId == parent.TblId {
 		return fk.ForeignTbl == 0 || fk.ForeignTbl == parent.TblId
@@ -3680,16 +3711,17 @@ func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *
 		return false
 	}
 	for i, id := range fk.Cols {
-		for _, col := range child.Cols {
-			if col.ColId != id || col.Typ.Id != int32(types.T_time) {
-				continue
-			}
-			for _, refCol := range parent.Cols {
-				if refCol.ColId == fk.ForeignCols[i] && !foreignKeyTimeTypesCanMatch(col.Typ, refCol.Typ) {
-					return false
-				}
-			}
-			break
+		col := FindColumnByColId(child.Cols, id)
+		if col == nil {
+			continue
+		}
+		oid := types.T(col.Typ.Id)
+		if oid != types.T_time && !oid.IsDecimal() {
+			continue
+		}
+		refCol := FindColumnByColId(parent.Cols, fk.ForeignCols[i])
+		if refCol != nil && !foreignKeyTypesCanMatch(col.Typ, refCol.Typ, false) {
+			return false
 		}
 	}
 	return true
@@ -3743,7 +3775,7 @@ func genSqlForCheckFKConstraints(ctx context.Context,
 		for i, childID := range fkey.Cols {
 			child := FindColumnByColId(colsOfChild, childID)
 			parent := FindColumnByColId(colsOfParent, fkey.ForeignCols[i])
-			if !foreignKeyTimeTypesCanMatch(child.Typ, parent.Typ) {
+			if !foreignKeyTypesCanMatch(child.Typ, parent.Typ, false) {
 				// A composite foreign key with any NULL is exempt under MATCH SIMPLE.
 				return fmt.Sprintf("select count(*) = 0 from %s %s", childTableClause, where), nil
 			}

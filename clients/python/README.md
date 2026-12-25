@@ -775,6 +775,45 @@ if client.check_version_compatibility('3.0.0', '>='):
     print("Backend supports 3.0.0+ features")
 ```
 
+### Model and result lifetimes
+
+Define models on `client.Base` to use `client.create_all()` and `client.drop_all()`.
+Each client owns its own metadata. If your application already has a declarative
+base, pass it explicitly to both methods. A failed drop raises an exception.
+
+A full model loaded by `session.query(Model).first()` or `.all()` participates in
+the session identity map. Changes are flushed on commit. Projections and
+historical snapshot reads stay outside that identity map.
+SDK reads, including projections, counts and scalars, honor Session autoflush
+and the `no_autoflush` context.
+
+Choose the database before loading or adding ORM objects. The SDK rejects
+`USE` while objects are tracked because unqualified models could otherwise
+read cached rows or flush pending changes into a different database. Use
+separate sessions for different databases or explicitly qualified models.
+On MySQL-compatible connections, the SDK checks the active database before
+ORM work and again when a session retaining objects starts another transaction.
+If a pooled connection now selects a different database, roll back and open a
+new session with the intended database selected before loading objects.
+
+With `wrap_session=existing` the caller owns connection management. The SDK
+checks `USE` through the wrapper's `execute` and `execute_driver` methods only.
+The original session and direct connection calls bypass these checks. Use
+`client.session()` for guarded connection access and cross-transaction checks.
+
+Bulk updates and deletes through `session.query(...)` explicitly flush pending
+work first, even inside `no_autoflush` or with `autoflush=False`. This prevents
+expiration from discarding edits. Newly added rows can match the bulk write.
+On success, the SDK expires loaded objects mapped to the target table, even
+when you write through another model, an alias or a table name. An unqualified
+name can match multiple schemas. A raw table expression whose target cannot be
+resolved expires all loaded objects. In async code, await a fresh query or
+`session.refresh(obj)` before accessing expired attributes. For raw writes via
+`session.execute(sql)`, manage ORM refresh explicitly.
+
+Iteration, `fetchone()`, `fetchmany()` and `fetchall()` share one forward-only
+position on SDK result sets. Use `result.rows` to revisit the buffered rows.
+
 ## MatrixOne Version Support
 
 The SDK uses MatrixOne 4.2.9 as its common behavior baseline and targets official
@@ -994,8 +1033,10 @@ ivf_health_demo_docs           | idx_embedding_ivf_v2      | embedding          
 
 #### Table Statistics
 
-**`show_table_stats <table> [database] [-t] [-a] [-d]`**
-- Display table metadata and statistics
+**`show_table_stats <table> [database] [--null-counts] [-t] [-i indexes] [-a] [-d]`**
+- The default summary reads object totals once and shows `N/A` for NULL cells.
+- Use `--null-counts` to scan column metadata. Expanded views also request counts.
+- A literal `*` column cannot be addressed by metadata_scan. Its source shows `N/A` with a warning.
 - `-t`: Include tombstone statistics
 - `-a`: Include all indexes (hierarchical view with -d)
 - `-d`: Show detailed object lists

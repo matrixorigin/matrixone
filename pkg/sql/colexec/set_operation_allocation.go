@@ -92,7 +92,45 @@ func (a *SetOperationAllocation) NewIntHashMap(proc *process.Process) (*hashmap.
 	return hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), a.hash)
 }
 
+// NewHashTable returns a table of hash states, charged as the hash maps are.
+func (a *SetOperationAllocation) NewHashTable(proc *process.Process) (*hashtable.StringHashMap, error) {
+	table := &hashtable.StringHashMap{}
+	if err := table.InitWithAllocation(proc.Mp(), a.hash); err != nil {
+		return nil, err
+	}
+	return table, nil
+}
+
+// NewIntHashTable returns a table of 64-bit hashes, charged as the hash maps
+// are.
+func (a *SetOperationAllocation) NewIntHashTable(proc *process.Process) (*hashtable.Int64HashMap, error) {
+	table := &hashtable.Int64HashMap{}
+	if err := table.InitWithAllocation(proc.Mp(), a.hash); err != nil {
+		return nil, err
+	}
+	return table, nil
+}
+
+// NewRowHasher returns a hasher of rows as the maps of NewHashMap hash them,
+// its scratch charged as theirs.
+func (a *SetOperationAllocation) NewRowHasher(proc *process.Process) *hashmap.RowHasher {
+	return hashmap.NewRowHasher(proc.Mp(), a.iterator)
+}
+
 func (a *SetOperationAllocation) Scratch() ([]uint8, []uint8) { return a.selected[:], a.zeroes[:] }
+
+// AccountRoom returns how much more the bound account allows, and false
+// without an account.
+func (a *SetOperationAllocation) AccountRoom() (uint64, bool) {
+	if a.account == nil {
+		return 0, false
+	}
+	snapshot := a.account.Snapshot()
+	if snapshot.Used >= snapshot.Limit {
+		return 0, true
+	}
+	return snapshot.Limit - snapshot.Used, true
+}
 
 // HasAllocationAccount reports whether an account is bound.
 func (a *SetOperationAllocation) HasAllocationAccount() bool {

@@ -142,6 +142,9 @@ type tunnel struct {
 	// transferIntent is the reason to retry at the next safe response
 	// boundary. Passive rebalance only schedules deferred drains.
 	transferIntent atomic.Uint32
+	completed      atomic.Uint64
+	activeMove     atomic.Pointer[loadMove]
+	nextMove       time.Time // protected by mu
 	// expectedCacheQuit indicates this tunnel already intercepted a client QUIT
 	// for connection caching, so the follow-up client EOF should not tear down
 	// the backend session that is being cached.
@@ -752,6 +755,9 @@ func (t *tunnel) finishTrackedResponseLocked(status uint16, successful bool) {
 	if t.requestBoundary.pendingLongDataOverflow {
 		t.requestBoundary.pendingLongDataOverflowFenced = true
 	}
+	if t.rebalancer != nil && t.rebalancer.load != nil && !t.connCacheEnabled && t.rebalancePolicy == RebalancePolicyActive {
+		t.completed.Add(1)
+	}
 	t.resetTrackedRequestLocked()
 }
 
@@ -1212,6 +1218,10 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool, typ transfe
 
 // transfer transfers the serverConn of tunnel to a new one.
 func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
+	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) || t.completed.Load() != 0) {
+		t.finishTransferAttempt(noTransferIntent)
+		return nil
+	}
 	t.mu.Lock()
 	if t.mu.closed {
 		t.mu.Unlock()
@@ -1226,7 +1236,11 @@ func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
 	// Must check if it is safe to start the transfer.
 	if _, ok := t.admitTransfer(false); !ok {
 		t.logger.Info("cannot start transfer safely")
-		t.finishTransferAttempt(typ)
+		if plannedMove(ctx) != nil {
+			t.finishTransferAttempt(noTransferIntent)
+		} else {
+			t.finishTransferAttempt(typ)
+		}
 		t.counterSet.connMigrationCannotStart.Add(1)
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
@@ -1275,6 +1289,12 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 	}
 	typ := t.claimTransferIntent()
 	if typ == noTransferIntent {
+		if move := t.claimActiveMove(); move != nil {
+			typ = transferByRebalance
+			ctx = context.WithValue(ctx, moveKey{}, move)
+		}
+	}
+	if typ == noTransferIntent {
 		return nil
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, moerr.CauseTransferSync)
@@ -1311,6 +1331,9 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 // getNewServerConn selects a new CN server and connects to it then
 // returns the new connection.
 func (t *tunnel) getNewServerConn(ctx context.Context, typ transferType) (ServerConn, *MySQLConn, error) {
+	if move := plannedMove(ctx); move != nil && !t.validMove(move) {
+		return nil, nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
@@ -1582,7 +1605,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe, ready <-chan struct{}) (
 				}
 			}
 			p.tun.trackServerResponse(tempBuf)
-			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated {
+			if !p.mu.inTxn && (p.tun.hasTransferIntent() || p.tun.activeMoveReady()) && !rotated {
 				armSyncTransfer = true
 			}
 			if len(tempBuf) > 3 {

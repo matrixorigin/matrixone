@@ -80,6 +80,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/parquet-go/parquet-go"
@@ -1507,22 +1508,39 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	filePath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt", GetFilePath())
 	filePath = path.Clean("/" + filePath)
 	fileSize := []int64{int64(colexec.WriteS3Threshold) * 2}
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
+	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	param.Strict = false
-	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	// This fixture is shorter than the nominal split, so the fast probe
 	// reaches EOF. The compiler must pass on only the remaining whole range.
 	require.NotEmpty(t, ss)
 	ext := ss[0].RootOp.(*external.External)
 	require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[0].Offset)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
-	require.NoError(t, err)
-	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
 	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
+	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
+	shared, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, path.Dir(filePath))
+	require.NoError(t, err)
+	t.Cleanup(func() { shared.Close(t.Context()) })
+	param.FileService = shared
+	param.Filepath = fileservice.JoinPath(shared.Name(), path.Base(filePath))
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{param.Filepath}, fileSize, false, -1)
+	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	require.Len(t, ss, 2)
 	require.Equal(t, []int64{0, -1}, ss[0].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
 	require.Empty(t, ss[1].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
@@ -4104,6 +4122,34 @@ func TestDependentSourceAppliesScanReadPolicy(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.want, op.ReadPolicy)
 			require.NoError(t, source.Close())
+		})
+	}
+}
+
+func TestScopePartialScanScopeContext(t *testing.T) {
+	baseCtx := context.Background()
+	c := &Compile{proc: &process.Process{Ctx: baseCtx}}
+	for _, tc := range []struct {
+		name        string
+		isRemote    bool
+		cnCnt       int32
+		wantPartial bool
+	}{
+		{name: "single_cn_local", isRemote: false, cnCnt: 1, wantPartial: false},
+		{name: "non_distributed_local_zero", isRemote: false, cnCnt: 0, wantPartial: false},
+		{name: "single_cn_remote_full_owner", isRemote: true, cnCnt: 1, wantPartial: false},
+		{name: "multi_cn_local_subset", isRemote: false, cnCnt: 2, wantPartial: true},
+		{name: "multi_cn_remote_subset", isRemote: true, cnCnt: 2, wantPartial: true},
+		{name: "remote_unknown_cn_count", isRemote: true, cnCnt: 0, wantPartial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Scope{
+				IsRemote: tc.isRemote,
+				NodeInfo: engine.Node{CNCNT: tc.cnCnt},
+			}
+			require.Equal(t, tc.wantPartial, s.isPartialScanScope())
+			ctx := s.readerBuildContext(c)
+			require.Equal(t, tc.wantPartial, readutil.IsPartialScanScope(ctx))
 		})
 	}
 }

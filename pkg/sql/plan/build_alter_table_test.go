@@ -211,6 +211,37 @@ func TestAlterTableAutoIncrementPlan(t *testing.T) {
 	}
 }
 
+func TestAlterCopyNewPrimaryKeyRowValue(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE pk_copy (a INT)")
+	for _, tc := range []struct {
+		name, clause string
+		wantNull     bool
+	}{
+		{"inline key", "ADD COLUMN b DATETIME PRIMARY KEY", true},
+		{"composite key", "ADD COLUMN b INT, ADD PRIMARY KEY (a,b)", true},
+		{"explicit default", "ADD COLUMN b INT DEFAULT 7 PRIMARY KEY", false},
+		{"auto increment", "ADD COLUMN b INT AUTO_INCREMENT PRIMARY KEY", false},
+		{"existing fill", "ADD COLUMN b INT NOT NULL PRIMARY KEY", false},
+		{"generated key", "ADD COLUMN b INT AS (a+1) STORED PRIMARY KEY", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE pk_copy "+tc.clause)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			key := FindColumn(alter.CopyTableDef.Cols, "b")
+			require.True(t, key.NotNull)
+			require.False(t, key.Default.NullAbility)
+			if tc.wantNull {
+				require.Contains(t, alter.InsertTmpDataSql, "(`a`, `b`) SELECT `a`, NULL FROM")
+			} else {
+				require.NotContains(t, alter.InsertTmpDataSql, "NULL")
+			}
+		})
+	}
+}
+
 func TestBuildAlterInsertDataSQLQuotesIdentifiers(t *testing.T) {
 	alterCtx := &AlterTableContext{
 		schemaName:      "db`name",
@@ -342,7 +373,7 @@ func TestCaseOnlyChangeColumnUsesCopyAlterAndUpdatesForeignKeyCatalog(t *testing
 	// These update the child-side column_name and parent-side refer_column_name
 	// entries respectively, so either side of an FK relation retains the new
 	// spelling after the COPY replacement.
-	require.Equal(t, getSqlForRenameColumn("tpch", "metadata_only", "v", "V"), alter.UpdateFkSqls)
+	require.Equal(t, getSqlForRenameColumn("tpch", "metadata_only", "v", "v", "V"), alter.UpdateFkSqls)
 }
 
 func newMetadataOnlyChangeColumnOptimizer(t *testing.T) *MockOptimizer {
@@ -2872,4 +2903,40 @@ func TestSchemaEvolutionCopyClearsFeature(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, features.IsSchemaEvolved(copied.FeatureFlag))
 	require.True(t, features.IsSchemaEvolved(table.FeatureFlag))
+}
+
+func TestAstFindDefaultFuncLikeEscape(t *testing.T) {
+	stmts, err := mysql.Parse(t.Context(), "SELECT a LIKE 'x%' ESCAPE DEFAULT(e)", 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	sel, ok := stmts[0].(*tree.Select)
+	require.True(t, ok)
+	sc, ok := sel.Select.(*tree.SelectClause)
+	require.True(t, ok)
+	require.Len(t, sc.Exprs, 1)
+
+	expr := sc.Exprs[0].Expr
+	require.True(t, astFindDefaultFunc(expr, "e"))
+	require.True(t, astFindDefaultFunc(expr, "E"))
+	require.True(t, astFindDefaultFunc(expr, ""))
+	require.False(t, astFindDefaultFunc(expr, "a"))
+
+	defStmts, err := mysql.Parse(t.Context(), "SELECT DEFAULT(a)", 1)
+	require.NoError(t, err)
+	defA := defStmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+	serialExpr := &tree.SerialExtractExpr{SerialExpr: defA}
+	require.True(t, astFindDefaultFunc(serialExpr, "a"))
+	require.False(t, astFindDefaultFunc(serialExpr, "b"))
+	serialIdxExpr := &tree.SerialExtractExpr{IndexExpr: defA}
+	require.True(t, astFindDefaultFunc(serialIdxExpr, "a"))
+
+	intervalExpr := &tree.IntervalExpr{Expr: defA}
+	require.True(t, astFindDefaultFunc(intervalExpr, "a"))
+
+	matchExpr := &tree.FullTextMatchExpr{Pattern: defA}
+	require.True(t, astFindDefaultFunc(matchExpr, "a"))
+
+	exprList := &tree.ExprList{Exprs: tree.Exprs{defA}}
+	require.True(t, astFindDefaultFunc(exprList, "a"))
+	require.False(t, astFindDefaultFunc(exprList, "b"))
 }

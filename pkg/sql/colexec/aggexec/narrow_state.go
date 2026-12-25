@@ -289,6 +289,52 @@ func narrowArg[A sumAvgDecimalArg](v A) (int64, bool) {
 	return 0, false
 }
 
+// tryNarrowSum prepares typed chunk views before mutating any accumulator.
+func (exec *sumAvgDecExec[A, S]) tryNarrowSum(offset int, groups []uint64, args []A, vec *vector.Vector) (int, bool) {
+	type view struct {
+		cells     []int64
+		nullOwner *vector.Vector
+	}
+	var dir [64]view
+	for i := range exec.state {
+		if len(exec.state[i].vecs) == 0 {
+			return 0, false
+		}
+		chunk := exec.state[i].vecs[0]
+		if chunk == nil || !isNarrow(chunk) {
+			return 0, false
+		}
+		dir[i].cells = vector.MustFixedColNoTypeCheck[int64](chunk)
+		if chunk.HasNull() {
+			dir[i].nullOwner = chunk
+		}
+	}
+	hasNull := vec.HasNull()
+	for i, grp := range groups {
+		if grp == GroupNotMatched || (hasNull && vec.IsNull(uint64(offset+i))) {
+			continue
+		}
+		v, ok := narrowArg(args[offset+i])
+		if !ok {
+			return i, true
+		}
+		g := grp - 1
+		chunk := &dir[g>>aggBatchSizeShift]
+		y := g & aggBatchSizeMask
+		if chunk.nullOwner != nil && chunk.nullOwner.IsNull(y) {
+			chunk.nullOwner.UnsetNull(y)
+			chunk.cells[y] = v
+			continue
+		}
+		n, ok := addNarrow(chunk.cells[y], v)
+		if !ok {
+			return i, true
+		}
+		chunk.cells[y] = n
+	}
+	return len(groups), true
+}
+
 // batchFillNarrowRows adds each row straight to its group's narrow sum, and for
 // an AVG to its count. It returns the number of rows it added, all of them unless a row's value does
 // not fit int64, its sum would overflow, or its chunk is not narrow; the
@@ -299,6 +345,11 @@ func narrowArg[A sumAvgDecimalArg](v A) (int64, bool) {
 // rows of one group in a call reach the same cache line.
 func (exec *sumAvgDecExec[A, S]) batchFillNarrowRows(offset int, groups []uint64, vec *vector.Vector) int {
 	args, _, isConst := fixedAggregateInput[A](vec)
+	if exec.isSum && !isConst && len(exec.state) <= 64 && len(groups) >= len(exec.state) {
+		if done, ok := exec.tryNarrowSum(offset, groups, args, vec); ok {
+			return done
+		}
+	}
 	hasNull := vec.HasNull()
 	lastX := -1
 	var sumVec *vector.Vector

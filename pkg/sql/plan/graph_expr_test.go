@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -182,7 +183,7 @@ func TestGraphExprRewriterLeavesInputUnchanged(t *testing.T) {
 		columns (a.name))`)
 	where := firstGraphTable(t, stmt).Where.Expr
 	before := tree.String(where, 0)
-	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}, aliases: map[string]bool{}}
 	rewritten, err := r.rewriteGraphExpr(where)
 	require.NoError(t, err)
 	require.Equal(t, before, tree.String(where, 0))
@@ -190,4 +191,97 @@ func TestGraphExprRewriterLeavesInputUnchanged(t *testing.T) {
 	require.Contains(t, tree.String(rewritten, 0), "t.c = a_0.id")
 	require.True(t, r.sawSubquery)
 	require.True(t, r.aliases["t"])
+}
+
+// A table name hides a graph variable in its block and the blocks inside it,
+// also after an inner block that declares the same name closes, and no longer
+// once its own block closes.
+func TestGraphExprRewriterShadowsByBlock(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	for _, c := range []struct {
+		where string
+		err   string
+		kept  []string // left to the subquery
+		read  []string // read from the graph
+	}{
+		{where: "exists (select 1 from t as a where exists (select 1 from u as a where a.x = 1) and a.y = 2) and a.id = 3",
+			kept: []string{"a.x = 1", "a.y = 2"}, read: []string{"a_0.id = 3"}},
+		{where: "exists (select 1 from t as a, u as a where a.y = 2) and exists (select 1 from u where a.id = 4)",
+			kept: []string{"a.y = 2"}, read: []string{"a_0.id = 4"}},
+		{where: "exists (select 1 from t as a where exists (select 1 from u where a.x = 1)) and exists (select 1 from v where a.z = 5)",
+			kept: []string{"a.x = 1"}, read: []string{"a_0.z = 5"}},
+		{where: "exists (select 1 from t as a where exists (select 1 from u as b where element_id(a) = 1))", err: "graph function"},
+	} {
+		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
+		r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+		rewritten, err := r.rewriteGraphExpr(firstGraphTable(t, stmt).Where.Expr)
+		require.Empty(t, r.shadow, c.where)
+		require.Empty(t, r.shadowed, c.where)
+		if c.err != "" {
+			require.ErrorContains(t, err, c.err, c.where)
+			continue
+		}
+		require.NoError(t, err, c.where)
+		text := tree.String(rewritten, 0)
+		for _, kept := range c.kept {
+			require.Contains(t, text, kept, c.where)
+		}
+		for _, read := range c.read {
+			require.Contains(t, text, read, c.where)
+		}
+	}
+}
+
+// An inspection walks the syntax tree itself, so it must put back every node,
+// also those the values replace and those above an error halfway.
+func TestGraphExprRewriterInspectLeavesInputUnchanged(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	for _, c := range []struct {
+		where string
+		err   string
+	}{
+		{"case when a.name like 'A%' then a.id between 1 and 9 else exists (select 1 from t where t.c = a.id) end", ""},
+		{"not (a.id in (select c from t where t.c = a.id) or property_exists(a, name) or abs(a.id) + rand() > 0)", ""},
+		// An inspection needs only to know that it failed, not the message.
+		{"(a.id > 0 or (a.name = 'x' and element_id(a) = 1))", "inspection failed"},
+		{"cast(a.id as signed) > 0 or (a.id in (select c from t where t.c = a.id) and path_length(p) > 2)", "unknown graph path variable"},
+		{"a.id between 1 and path_length(p) + a.id", "unknown graph path variable"},
+	} {
+		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
+		where := firstGraphTable(t, stmt).Where.Expr
+		before := tree.String(where, 0)
+		r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+		err := r.inspectGraphExpr(where)
+		if c.err == "" {
+			require.NoError(t, err, c.where)
+		} else {
+			require.ErrorContains(t, err, c.err, c.where)
+		}
+		require.Equal(t, before, tree.String(where, 0), c.where)
+	}
+}
+
+// Only the name of a graph variable can shadow one, so a subquery block keeps
+// no other name, and the set of every alias exists only for the caller that
+// asks for it.
+func TestGraphExprRewriterHidesOnlyVariables(t *testing.T) {
+	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}}
+	scope := map[string]bool{}
+	r.enter(scope)
+	for i := 0; i < 64; i++ {
+		r.hide(scope, fmt.Sprintf("T%d", i))
+	}
+	require.Empty(t, scope)
+	require.Empty(t, r.shadowed)
+	require.Nil(t, r.aliases)
+	r.hide(scope, "A")
+	r.hide(scope, "a")
+	require.Equal(t, map[string]bool{"a": true}, scope)
+	require.Equal(t, map[string]int{"a": 1}, r.shadowed)
+	r.leave()
+	require.Empty(t, r.shadowed)
+
+	probe := graphExprRewriter{variables: r.variables, aliases: map[string]bool{}}
+	probe.hide(map[string]bool{}, "T1")
+	require.Equal(t, map[string]bool{"t1": true}, probe.aliases)
 }

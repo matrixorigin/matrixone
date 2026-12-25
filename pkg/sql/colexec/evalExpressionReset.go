@@ -113,6 +113,7 @@ func (expr *FunctionExpressionExecutor) ResetForNextQuery() {
 	expr.functionInformationForEval.reset()
 	expr.bindByteRoundTrip()
 	expr.freeIffNullResults()
+	expr.dictEval.free(expr.m)
 
 	// reset its parameters.
 	for i, param := range expr.parameterExecutor {
@@ -249,9 +250,11 @@ func (expr *FunctionExpressionExecutor) tryFoldFlowControl(
 			if err != nil || !folded {
 				return folded, err
 			}
-			condition := vector.GenerateFunctionFixedTypeParameter[bool](expr.parameterResults[conditionIndex])
-			value, isNull := condition.GetValue(0)
-			if !isNull && value {
+			truth, err := scalarCaseConditionTruthy(proc, expr.parameterResults[conditionIndex])
+			if err != nil {
+				return false, err
+			}
+			if truth {
 				selected := conditionIndex + 1
 				folded, err = expr.tryFoldParameter(proc, atRuntime, selected)
 				return folded, err

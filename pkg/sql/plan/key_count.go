@@ -28,31 +28,35 @@ func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 	agg, join, fact, dim *plan.Node, side int, fk *plan.Expr, pk int32,
 	factTags map[int32]bool, outputs map[[2]int32]*plan.Expr,
 ) (int32, bool) {
-	if len(agg.AggList) != 1 || (len(agg.GroupingFlag) != 0 && len(agg.GroupingFlag) != len(agg.GroupBy)) ||
-		len(agg.GroupByHashKey) != 0 || len(agg.GroupBy) <= 1 ||
-		join.Stats == nil || agg.Stats == nil || dim.TableDef == nil || len(dim.FilterList) != 0 ||
-		len(dim.BlockFilterList) != 0 || !types.T(fk.Typ.Id).IsInteger() {
-		return 0, false
-	}
+	sameKey := builder.keyAggregateLookup(agg, join, fact, dim, fk, pk, factTags)
 	m := agg.AggList[0]
-	fn := m.GetF()
-	if fn == nil || fn.Func == nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || fn.Args[0].GetLit() == nil ||
-		fn.Args[0].GetLit().Src != nil || fn.AggConfig != nil {
-		return 0, false
-	}
-	if id, overload := function.DecodeOverloadID(fn.Func.Obj); id != function.STARCOUNT || overload != 0 {
-		return 0, false
-	}
-	for _, f := range agg.FilterList {
-		p := f.GetF()
-		if !isTruncationSafePredicateExpr(f) || p == nil || len(p.Args) != 2 {
+	if !sameKey {
+		if len(agg.AggList) != 1 || (len(agg.GroupingFlag) != 0 && len(agg.GroupingFlag) != len(agg.GroupBy)) ||
+			len(agg.GroupByHashKey) != 0 || len(agg.GroupBy) <= 1 ||
+			join.Stats == nil || agg.Stats == nil || dim.TableDef == nil || len(dim.FilterList) != 0 ||
+			len(dim.BlockFilterList) != 0 || !types.T(fk.Typ.Id).IsInteger() {
 			return 0, false
 		}
-		c := p.Args[0].GetCol()
-		if c == nil || c.RelPos != agg.BindingTags[1] || c.ColPos != 0 ||
-			p.Args[1].GetLit() == nil || p.Args[1].GetLit().Src != nil {
+
+		fn := m.GetF()
+		if fn == nil || fn.Func == nil ||
+			uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || fn.Args[0].GetLit() == nil ||
+			fn.Args[0].GetLit().Src != nil || fn.AggConfig != nil {
 			return 0, false
+		}
+		if id, overload := function.DecodeOverloadID(fn.Func.Obj); id != function.STARCOUNT || overload != 0 {
+			return 0, false
+		}
+		for _, f := range agg.FilterList {
+			p := f.GetF()
+			if !isTruncationSafePredicateExpr(f) || p == nil || len(p.Args) != 2 {
+				return 0, false
+			}
+			c := p.Args[0].GetCol()
+			if c == nil || c.RelPos != agg.BindingTags[1] || c.ColPos != 0 ||
+				p.Args[1].GetLit() == nil || p.Args[1].GetLit().Src != nil {
+				return 0, false
+			}
 		}
 	}
 	dimTag := dim.BindingTags[0]
@@ -89,7 +93,7 @@ func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 			keys = append(keys, DeepCopyExpr(g))
 		}
 	}
-	if !containsPK || !payload {
+	if !containsPK || (!payload && !sameKey) {
 		return 0, false
 	}
 	var keyTypes []plan.Type
@@ -102,8 +106,8 @@ func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 	// applies predicate selectivity, even for COUNT(*) > 0. Charge the new
 	// hash keys for the worst case: every fact row, including orphans, is distinct.
 	oldGroups := agg.Stats.GetHashmapStats().GetHashmapSize()
-	if !wok || !nok || !finitePositive(fact.Stats.Outcnt) || !finitePositive(join.Stats.Outcnt) ||
-		!finitePositive(oldGroups) || fact.Stats.Outcnt*narrow >= min(oldGroups, join.Stats.Outcnt)*wide {
+	if !sameKey && (!wok || !nok || !finitePositive(fact.Stats.Outcnt) || !finitePositive(join.Stats.Outcnt) ||
+		!finitePositive(oldGroups) || fact.Stats.Outcnt*narrow >= min(oldGroups, join.Stats.Outcnt)*wide) {
 		return 0, false
 	}
 	tags := []int32{builder.genNewBindTag(), builder.genNewBindTag()}
@@ -137,4 +141,79 @@ func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 	}
 	return builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{join.NodeId},
 		ProjectList: project, BindingTags: []int32{projTag}}, ctx), true
+}
+
+// For a group equal to the unique lookup key, no final merge is needed.
+// The join is *not* eliminated: it still discards orphans and NULL keys.
+func (builder *QueryBuilder) keyAggregateLookup(agg, join, fact, dim *plan.Node, fk *plan.Expr, pk int32, tags map[int32]bool) bool {
+	if len(agg.GroupBy) != 1 || len(agg.GroupByHashKey) != 0 || len(agg.GroupingFlag) > 1 || len(agg.FilterList) != 0 ||
+		len(agg.AggList) != 1 || join.Stats == nil || agg.Stats == nil || dim.TableDef == nil || len(dim.FilterList) != 0 || len(dim.BlockFilterList) != 0 ||
+		!types.T(fk.Typ.Id).IsInteger() || fk.PreparedNumeric != nil || fk.AuxId < 0 {
+		return false
+	}
+	k := agg.GroupBy[0]
+	c := k.GetCol()
+	fc := fk.GetCol()
+	if c == nil || fc == nil || k.Typ.Id != fk.Typ.Id || k.PreparedNumeric != nil || k.AuxId < 0 ||
+		!((c.RelPos == dim.BindingTags[0] && c.ColPos == pk) || (c.RelPos == fc.RelPos && c.ColPos == fc.ColPos)) {
+		return false
+	}
+	m := agg.AggList[0]
+	if !builder.canPreaggregateMeasure(m, tags) && !builder.exactProductAggregate(m, tags) {
+		return false
+	}
+	groups := getExprNdv(fk, builder)
+	if !finitePositive(groups) || !finitePositive(fact.Stats.Outcnt) || !finitePositive(join.Stats.Outcnt) {
+		return false
+	}
+	w1, yes1 := MaterializedDeclaredRowSize([]plan.Type{fk.Typ, m.GetF().Args[0].Typ})
+	w2, yes2 := MaterializedDeclaredRowSize([]plan.Type{fk.Typ, m.Typ})
+	return yes1 && yes2 && (groups+1)*w2 < min(join.Stats.Outcnt, fact.Stats.Outcnt)*w1
+}
+
+// A complete aggregate below a filter also sees orphans. Check *declared*
+// domains of both operands. Decimal multiplication must neither round nor
+// overflow, including during the implicit conversion of an integer input.
+func (builder *QueryBuilder) exactProductAggregate(m *plan.Expr, tags map[int32]bool) bool {
+	f := m.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 1 || f.AggConfig != nil || uint64(f.Func.Obj)&function.Distinct != 0 ||
+		!validDecimalPlanType(m.Typ) || !canonicalBoundFunction(builder.GetContext(), m, "sum") {
+		return false
+	}
+	id, _ := BuiltinFunctionID(f)
+	product := f.Args[0]
+	op := product.GetF()
+	if id != function.SUM || op == nil || op.Func == nil || op.Func.ObjName != "*" || len(op.Args) != 2 ||
+		!validDecimalPlanType(product.Typ) || m.Typ.Width < product.Typ.Width+20 || m.Typ.Scale != product.Typ.Scale ||
+		product.AuxId < 0 || product.PreparedNumeric != nil || !canonicalBoundFunction(builder.GetContext(), product, "*") {
+		return false
+	}
+	var width, scale int32
+	for _, a := range op.Args {
+		if a == nil || a.AuxId < 0 || a.PreparedNumeric != nil || !validDecimalPlanType(a.Typ) {
+			return false
+		}
+		col := a.GetCol()
+		if col == nil {
+			x := a.GetF()
+			if x == nil || len(x.Args) != 2 || x.Args[1].GetT() == nil || a.Typ.Scale != 0 || !canonicalExactAffineIntegerCast(builder.GetContext(), a) {
+				return false
+			}
+			src := x.Args[0]
+			if src == nil || src.PreparedNumeric != nil || src.AuxId < 0 {
+				return false
+			}
+			col = src.GetCol()
+			domain, ok := affineIntegerTypeRange(types.T(src.Typ.Id))
+			if !ok || int(a.Typ.Width) < max(signedIntegerLiteralDigits(domain.min), signedIntegerLiteralDigits(domain.max)) {
+				return false
+			}
+		}
+		if col == nil || !tags[col.RelPos] {
+			return false
+		}
+		width += a.Typ.Width
+		scale += a.Typ.Scale
+	}
+	return width <= product.Typ.Width && scale == product.Typ.Scale
 }

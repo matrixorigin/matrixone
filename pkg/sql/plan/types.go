@@ -409,6 +409,10 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
+	// this statement, each reference of a view or CTE again. NOT IN gets its
+	// NULL-correct join only when it is the only one (markNullAwareAnti).
+	quantifiedSubqueries int
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
@@ -475,6 +479,7 @@ type QueryBuilder struct {
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
 	discardedExistenceAggs  map[[2]int32]bool
+	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,
 	// including lock keys across CHECK/FK barriers and conflict-action slots.
 	materializedDMLProjects map[int32]struct{}
@@ -519,10 +524,15 @@ type QueryBuilder struct {
 	validationPrivilegeCarriers    []*plan.Node
 	validationPrivilegeCarrierKeys map[string]struct{}
 	nameByColRef                   map[[2]int32]string
-	protectedScans                 map[int32]int
+	// Logical SQL bindings for scan projections, keyed by the scan's binding tag.
+	// Regular index scans keep their physical column names in nameByColRef.
+	scanTableAliasByTag map[int32]string
+	protectedScans      map[int32]int
 	// vectorRowFetchScans holds the base-table scans that fetch the rows of vector index
 	// candidates; a secondary index on such a scan may only replace it (index-only).
 	vectorRowFetchScans map[int32]struct{}
+	// Vector PRE producers survive the reset of the early project guards.
+	vectorMembershipScans map[int32]struct{}
 	// indexOnlyAccess restricts the regular-index rewrite in progress to index-only scans.
 	indexOnlyAccess      bool
 	updateTargetScans    map[int32]struct{}
@@ -534,6 +544,7 @@ type QueryBuilder struct {
 	// column information and with it the index-only scan.
 	projectAnchoredSorts   map[int32]struct{}
 	setBitmapByDisplayNode map[[2]int32]int32
+	usingMemberLists       memberLists
 	indexHintsByScan       map[int32]*indexHintSet
 	indexHintOwnerByNode   map[int32]int32
 	// normalizedForcedJoins records INNER joins whose forced table was moved
@@ -577,6 +588,8 @@ type QueryBuilder struct {
 	// column that owns its exchange. Both maps are planner-local; HashMapStats
 	// carries the final physical decision after shuffle planning.
 	distinctKeyShuffleCols map[*plan.Node]int32
+	// Candidate-specific input estimate after a group domain filter. Never an admission bound.
+	filteredGroupBuildRows map[*plan.Node]float64
 
 	// base-table joins built by the fulltext rewrite whose driving search an outer score
 	// sort may bound like the implicit LIMIT, keyed by join node id.
@@ -596,6 +609,9 @@ type QueryBuilder struct {
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
+	// sinkScanNdvVisiting holds the Sink Scans whose column NDV is being
+	// followed into their producer (sinkScanColNdv).
+	sinkScanNdvVisiting map[int32]bool
 	// syntheticNDVCols is an explicit allowlist for planner-generated column
 	// bindings whose Expr.Ndv was copied from a real source expression. Unknown
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
@@ -710,6 +726,23 @@ type QueryBuilder struct {
 	// optimizationHistory records key optimization steps for debugging remap errors
 	// Only records when optimizations actually change the plan structure
 	optimizationHistory []string
+
+	// orderingJoins is set from the start of a step's optimization until its
+	// joins are ordered and rotated. Estimates that are right on average but
+	// compound an input's underestimate are left out then: see
+	// fewKeysJoinRows.
+	orderingJoins bool
+
+	// capacityRows holds each node's output rows under the estimate join
+	// ordering uses, recorded once its joins are ordered. A filter sized
+	// before its input runs is sized for the larger of these and the final
+	// estimate: too small a filter passes most of what it should reject.
+	capacityRows map[*plan.Node]float64
+
+	// runtimeFilterScans holds, for each join whose runtime filter scaled a
+	// scan of its probe input, that scan and the rows it was scaled to. The
+	// join's estimate then must not apply the build side's filtering again.
+	runtimeFilterScans map[*plan.Node]runtimeFilterScan
 
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested
@@ -882,6 +915,9 @@ type OptimizerHints struct {
 	// rollupSort: 1 forces the sort rollup path, 2 forces the legacy hash/
 	// grouping-set path, and 0 selects using the ROLLUP cost model.
 	rollupSort int
+	// lateGroupFetch: non-zero keeps the wide group columns of a table in
+	// GROUP BY instead of reading them after ORDER BY ... LIMIT.
+	lateGroupFetch int
 }
 
 // cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
@@ -1101,9 +1137,10 @@ type BindContext struct {
 	integerPrecisionTransparentBoundary bool
 	integerPrecision                    *integerPrecisionBuilder
 	// The current subquery directly forwards BIT_COUNT's scalar source.
-	bitCountScalarForward bool
-	existentialBlock      uint64
-	subqueryNestingDepth  uint32
+	bitCountScalarForward   bool
+	existentialBlock        uint64
+	discardSQLUDFProjection bool
+	subqueryNestingDepth    uint32
 
 	binder Binder
 
@@ -1183,6 +1220,7 @@ type BindContext struct {
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
+	hasLimitOrOffset             bool
 	hasHaving                    bool // query-block ownership survives constant HAVING elimination
 	normalizeGroupingSetDistinct bool
 	// groupingSetOrderHiddenCount marks the generated ORDER BY projections at
@@ -1308,7 +1346,8 @@ type BindContext struct {
 
 	projectColByAst map[string]int32
 
-	projectByAst []SelectField
+	projectByAst          []SelectField
+	groupedAnyValueHaving bool
 	// graphOutputColumns keeps the natural name of a rewritten projection
 	// by position after star expansion. An empty entry denotes an expression
 	// that was anonymous before it was rewritten to a slot.
@@ -1323,7 +1362,10 @@ type BindContext struct {
 	// boundaries that must preserve output AST categories and bound identity.
 	orderResolution *orderResolutionMetadata
 
-	numericProjectionTypes          []Type
+	numericProjectionTypes []Type
+	// Only the SELECT writing the row owns its assignment targets. Numeric
+	// inference may propagate into a subquery or set arm independently.
+	assignmentTargets               []*Type
 	numericTableProjectionTypes     map[*tree.Select][]Type
 	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
@@ -1468,6 +1510,7 @@ type Binder interface {
 	BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
+	BindDefaultFunc(*tree.UnresolvedName, int32) (*plan.Expr, error)
 	GetContext() context.Context
 }
 
@@ -1487,10 +1530,10 @@ type baseBinder struct {
 	// default/assignment target must not pre-convert their numeric literals.
 	integerArgumentSourceContext     bool
 	preparedFieldArgumentContext     bool
+	conditionalSQLUDFCall            bool
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
-	mysqlSpecialTargetType           *Type
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
 	// suppressDefaultValueBindType prevents a destination column type from
@@ -1524,6 +1567,7 @@ type DefaultBinder struct {
 	typ           Type
 	cols          []string // Name-only SHOW scope; mutually exclusive with columns.
 	columns       []*ColDef
+	tableDef      *plan.TableDef
 	allowSubquery bool
 }
 
@@ -1556,6 +1600,10 @@ type OndupUpdateBinder struct {
 	targetDBName        string
 	targetTableName     string
 	lowerCaseTableNames int64
+	// Whether the table has an ENUM or SET column, and which column of the
+	// assignment is read as its label instead of its number, if any.
+	hasEnumOrSet bool
+	readsLabel   *tree.UnresolvedName
 }
 
 type TableBinder struct {

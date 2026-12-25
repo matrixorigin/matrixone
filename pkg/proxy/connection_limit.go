@@ -92,8 +92,9 @@ func (l *connectionAdmissionListener) Accept() (net.Conn, error) {
 // handler's existing defer is the sole release owner.
 type connectionAdmissionConn struct {
 	net.Conn
-	mu    sync.Mutex
-	lease *connectionLease
+	mu        sync.Mutex
+	lease     *connectionLease
+	closeOnce sync.Once
 }
 
 func (c *connectionAdmissionConn) takeAdmission() *connectionLease {
@@ -107,15 +108,23 @@ func (c *connectionAdmissionConn) takeAdmission() *connectionLease {
 	return lease
 }
 
+// Close executes the transport close at most once. Only the caller performing
+// that first close receives its error; repeated cleanup is an idempotent no-op.
 func (c *connectionAdmissionConn) Close() error {
-	lease := c.takeAdmission()
-	if lease != nil {
-		lease.release()
-	}
-	if c == nil || c.Conn == nil {
+	if c == nil {
 		return nil
 	}
-	return c.Conn.Close()
+	var closeErr error
+	c.closeOnce.Do(func() {
+		lease := c.takeAdmission()
+		if lease != nil {
+			lease.release()
+		}
+		if c.Conn != nil {
+			closeErr = c.Conn.Close()
+		}
+	})
+	return closeErr
 }
 
 func takeConnectionAdmission(conn net.Conn) (*connectionLease, bool) {

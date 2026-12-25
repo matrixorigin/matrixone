@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -227,6 +228,15 @@ func (rt *Routine) setSession(ses *Session) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	rt.ses = ses
+}
+
+func (rt *Routine) publishResetSession(oldSession, newSession *Session) {
+	rt.setSession(newSession)
+	// The replacement inherits the UUID. Publish it in the same inventory slot
+	// before closing the old session so a GC sweep always sees the owner.
+	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	oldSession.ReserveConn()
+	oldSession.Close()
 }
 
 func (rt *Routine) getSession() *Session {
@@ -583,7 +593,7 @@ func (rt *Routine) changeUserWithContext(ctx context.Context, data []byte) error
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
-	if err = oldSession.closeForReset(operationCtx); err != nil {
+	if err = oldSession.prepareForReset(operationCtx); err != nil {
 		return err
 	}
 
@@ -598,8 +608,7 @@ func (rt *Routine) changeUserWithContext(ctx context.Context, data []byte) error
 	if protocol.tcpConn != nil {
 		protocol.tcpConn.allowedPacketSize = int(maxPacketSize)
 	}
-	rt.setSession(newSession)
-	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	rt.publishResetSession(oldSession, newSession)
 	committed = true
 	return nil
 }
@@ -909,20 +918,46 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.LastAffectedRows = ses.GetLastAffectedRows()
 	resp.LastInsertID = ses.GetLastInsertID()
 	resp.LastInsertIDExported = true
+	var needsSystemSnapshot bool
 	requiredVersions := make([]int64, len(prepareStmts))
 	for i, st := range prepareStmts {
 		if st == nil || st.rewritePolicyInvalidated.Load() {
 			continue
+		}
+		// MigrateConnTo re-prepares every handle under the one exported DB.
+		// It cannot restore a different prepare-time database or a remap.
+		if st.defaultDatabase != resp.DB || len(st.remapDb) != 0 {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		// A procedure's PREPARE of DO owns its stored mode through reprepare.
+		// The replay contract carries SQL but cannot preserve that binding.
+		if st.storedSQLMode {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		// DO is reparsed on import. Even an unchanged inherited mode may
+		// differ on a fresh target, so raw SET replay is insufficient.
+		if _, ok := st.PrepareStmt.(*tree.Do); ok {
+			if st.schedulingSQLMode != sessionSQLModeForParser(ses) {
+				return moerr.GetOkExpectedNotSafeToStartTransfer()
+			}
+			needsSystemSnapshot = true
+			requiredVersions[i] = defines.MORPCVersion22
 		}
 		features, err := plan.RequiredRemoteExpressionFeatures(st.PreparePlan)
 		if err != nil {
 			return err
 		}
 		if features.DependentPrograms {
+			requiredVersions[i] = max(requiredVersions[i], defines.MORPCVersion119)
+		}
+		if requiredVersions[i] != 0 && len(preparedStatementProtocolSupported) > 0 && !preparedStatementProtocolSupported[0] {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		if features.GuardedLiteralCase {
 			if len(preparedStatementProtocolSupported) > 0 && !preparedStatementProtocolSupported[0] {
 				return moerr.GetOkExpectedNotSafeToStartTransfer()
 			}
-			requiredVersions[i] = defines.MORPCVersion119
+			requiredVersions[i] = defines.MORPCVersion135
 		}
 		// The migration payload cannot preserve execution-resolved FIELD
 		// return types. Reject under the request owner before exporting handles.
@@ -952,11 +987,8 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.PreparedStmtLongDataChecked = true
 	resp.FoundRows = ses.GetLastFoundRows()
 	if currentProtocolVersion(ses.proc) >= defines.MORPCVersion22 {
-		// Typed snapshots can only be replayed by a v22 target when the proxy's
-		// raw COM_QUERY history did not observe every assignment (for example,
-		// prepared SET values). Keep that fact explicit for target negotiation.
 		resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
-		resp.SystemVariablesReplayable = !ses.hasUnreplayableMigrationSystemVars()
+		resp.SystemVariablesReplayable = !needsSystemSnapshot && !ses.hasUnreplayableMigrationSystemVars()
 		var userVars []*query.MigrateUserDefinedVar
 		var userVarsExported bool
 		vars, err := ses.snapshotUserDefinedVars(operationCtx)
@@ -980,8 +1012,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 			// A complete raw replay remains valid for a pre-v22 target, but a
 			// v22 target cannot safely consume the system-only projection. Keep
 			// the reason explicit so the proxy can negotiate that distinction.
-			if !isMigrationSnapshotSizeLimitError(err) ||
-				ses.hasUnreplayableMigrationSystemVars() {
+			if !resp.SystemVariablesReplayable || !isMigrationSnapshotSizeLimitError(err) {
 				return err
 			}
 			resp.SystemVariablesSnapshotTooLarge = true
@@ -992,6 +1023,10 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		resp.UserDefinedVarsExported = userVarsExported
 		resp.SystemVariables = systemVars
 		resp.SystemVariablesExported = systemVarsExported
+	} else if needsSystemSnapshot || ses.hasUnreplayableMigrationUserVars() {
+		// Legacy exports cannot carry the mode of prepared DO or evaluated
+		// user variables from statements such as DO.
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	for i, st := range prepareStmts {
 		// A rewrite-policy-invalidated handle cannot be replayed on the target
@@ -1139,7 +1174,7 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
-	if err = oldSession.closeForReset(operationCtx); err != nil {
+	if err = oldSession.prepareForReset(operationCtx); err != nil {
 		return err
 	}
 
@@ -1157,8 +1192,7 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	protocol.m.Lock()
 	protocol.authString = append(protocol.authString[:0], authString...)
 	protocol.m.Unlock()
-	rt.setSession(newSession)
-	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	rt.publishResetSession(oldSession, newSession)
 	resp.Success = true
 	resp.AuthString = append([]byte(nil), authString...)
 	committed = true
@@ -1259,8 +1293,7 @@ func (rt *Routine) resetSessionWithAdmission(
 	}
 	// reset the new session in other instances.
 	protocol.Reset(newSession)
-	rt.setSession(newSession)
-	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	rt.publishResetSession(oldSession, newSession)
 	resetCommitted = true
 
 	// update the password filed in response.

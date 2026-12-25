@@ -54,6 +54,15 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 			return err
 		}
 	}
+	return readExactRows(ctx, info, columns, typs, rows, policy, output, mp, fs, filter, preFilterRows)
+}
+
+// readExactRows runs the exact filter on the given rows of a block, or on all
+// of them when rows is nil.
+func readExactRows(ctx context.Context, info *objectio.BlockInfo,
+	columns []uint16, typs []types.Type, rows *bitmap.Bitmap, policy fileservice.Policy,
+	output *batch.Batch, mp *mpool.MPool, fs fileservice.FileService,
+	filter *engine.ReaderFilterRequest, preFilterRows *int) error {
 	out := exactScanOutput(filter, len(columns), len(output.Vecs))
 	stats, err := ioutil.LoadColumnsDataByExactFilter(ctx, columns, typs, fs, info.MetaLocation(), output.Vecs[:len(columns)], rows, filter.Exact, out, mp, policy)
 	if stats.Applied && filter.Observe != nil {

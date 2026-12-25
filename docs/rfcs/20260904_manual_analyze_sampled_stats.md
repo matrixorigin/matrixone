@@ -299,12 +299,22 @@ An integer-domain cap must be a proven superset, never sampled min/max alone;
 skip it if object coverage, type, numeric precision or metadata budget is
 insufficient. Missing optional metadata must not prevent publication.
 
-**Execution.** Keep one column per default pass. Within a fixed-width integer
-or DECIMAL64 pass, split disjoint persisted blocks between at most eight
-workers, subject to CPU, session DOP, block count and transient-memory
-admission. Scan the memory range once, serially. Each worker owns its reader,
-batch and partial state. Merge after all workers exit: every globally retained
-hash is retained in each shard that saw it. Sum its block counts, not its row
+**Execution.** Keep one column per default pass. Within an integer, DECIMAL64,
+date or time pass, and for CHAR and VARCHAR up to 1024 characters, split
+disjoint persisted blocks between at most eight workers, subject to CPU, session
+DOP, block count and transient-memory admission. Other types are scanned
+serially. The string row sample keeps the rows with the smallest hash
+priorities, so merging the workers' samples gives the sample of a serial scan.
+Dates and strings fall back to one worker without a reservation when memory is
+not admitted. Otherwise one request reserves the sketches and the workers'
+batches, up to about 300 MiB, so a refused attempt never holds a part. Their
+workers free the batch before the next block, so a batch never holds more than
+one block needs. A worker that cannot allocate a batch stops at that block; what
+was read is kept, the reservation is released, and one worker reads the
+remaining blocks. For integers and DECIMAL64, which need their reservation, a
+failed allocation fails the statement. Scan the memory range once, serially.
+Each worker owns its reader, batch and partial state. Merge after all workers
+exit: every globally retained hash is retained in each shard that saw it. Sum its block counts, not its row
 counts. One coordinator publishes only after all passes succeed. Cancellation
 or a reader error must join workers and release reservations without publishing.
 Reducing workers must not change the sample or the sketch result; if even a

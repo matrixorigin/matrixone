@@ -229,8 +229,8 @@ drop snapshot if exists sp10;
 create snapshot sp10 for account acc02;
 
 create database db09 clone test102 {snapshot = 'sp10'};
-drop account acc02;
 drop snapshot sp10;
+drop account acc02;
 drop database db09;
 
 
@@ -289,3 +289,4 @@ drop database test10;
 drop snapshot sp10;
 drop account acc06;
 drop snapshot sp06;
+drop account acc03;

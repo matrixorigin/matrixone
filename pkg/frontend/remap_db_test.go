@@ -573,7 +573,7 @@ func TestRemapDbInStmtRewritesExecutableWrapperReferences(t *testing.T) {
 
 	t.Run("do and merge", func(t *testing.T) {
 		doColumn := qualifiedColumn("do_table", "value")
-		remapDbInStmt(&tree.Do{Exprs: tree.Exprs{doColumn}}, remap)
+		remapDbInStmt(&tree.Do{Exprs: []tree.DoExpr{{Expr: doColumn}}}, remap)
 		assertColumn(t, doColumn)
 
 		target := qualifiedTable("merge_target")
@@ -845,4 +845,12 @@ func TestApplyRemapDbByStatementKeepsPolicyBoundaries(t *testing.T) {
 	err = applyRemapDbByStatement(ctx, stmts, []map[string]string{{"src": "only_one"}}, 1)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "remapdb policies")
+}
+
+func TestMCAPRemapsAllTargets(t *testing.T) {
+	out := applyRemapDbToSQL(t, "load data infile {'filepath'='r.mcap','format'='mcap'} into table db1.t from '/a', into table db2.t from '/b'", map[string]string{"db1": "newdb1", "db2": "newdb2"})
+	load := parseSingleStatement(t, out).(*tree.Load)
+	require.Equal(t, tree.Identifier("newdb1"), load.MCAPMappings[0].Table.SchemaName)
+	require.Equal(t, tree.Identifier("newdb2"), load.MCAPMappings[1].Table.SchemaName)
+	require.Same(t, load.Table, load.MCAPMappings[0].Table)
 }

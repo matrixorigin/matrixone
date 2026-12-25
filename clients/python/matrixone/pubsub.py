@@ -21,9 +21,9 @@ Unified PubSub management supporting sync/async and client/session executors.
 from datetime import datetime
 from typing import List, Optional
 
-from ._sql_literals import sql_literal, string_grammar_token
+from ._sql_literals import sql_identifier, sql_literal, string_grammar_token
 
-from .exceptions import PubSubError
+from .exceptions import PubSubError, metadata_readback
 from ._utils import rows_from_result
 
 
@@ -176,6 +176,19 @@ class BasePubSubManager:
             return 'SHOW PUBLICATIONS'
         return 'SHOW PUBLICATIONS ILIKE ' + string_grammar_token(pattern)
 
+    def _filtered_publications(self, rows, account, database):
+        publications = []
+        for row in rows:
+            pub = self._row_to_publication(row)
+            if database and pub.database != database:
+                continue
+            if account and not any(
+                target.strip() in ('*', account) for target in (pub.sub_account or '').split(',')
+            ):
+                continue
+            publications.append(pub)
+        return publications
+
     def _filtered_subscriptions(self, rows, pub_account, pub_database):
         subscriptions = [self._row_to_subscription(row) for row in rows]
         return [
@@ -198,6 +211,19 @@ class BasePubSubManager:
             comments=row[7] if len(row) > 7 else None,
         )
 
+    def _find_subscription(self, result, name):
+        # SHOW SUBSCRIPTIONS can include publications without a local database.
+        key = name.lower()
+        normalized = None
+        for row in rows_from_result(result):
+            if row[6] == name:
+                return self._row_to_subscription(row)
+            if row[6] == key:
+                normalized = row
+        if normalized is not None:
+            return self._row_to_subscription(normalized)
+        raise PubSubError(f"Subscription '{name}' not found")
+
     def _row_to_subscription(self, row: tuple) -> Subscription:
         """Convert database row to Subscription object"""
         return Subscription(
@@ -209,7 +235,7 @@ class BasePubSubManager:
             pub_comment=row[4] if len(row) > 4 else None,
             pub_time=row[5] if len(row) > 5 else None,
             sub_time=row[7] if len(row) > 7 else None,
-            status=0,
+            status=row[8] if len(row) > 8 else 0,
         )
 
 
@@ -323,14 +349,8 @@ class PubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create database publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     def create_table_publication(self, name: str, database: str, table: str, account: str) -> Publication:
         """Create table-level publication"""
@@ -342,14 +362,8 @@ class PubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create table publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     def get_publication(self, name: str) -> Publication:
         """Get publication by name"""
@@ -373,23 +387,7 @@ class PubSubManager(BasePubSubManager):
             sql = "SHOW PUBLICATIONS"
             result = self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                return []
-
-            publications = []
-            for row in rows:
-                pub = self._row_to_publication(row)
-
-                # Apply filters
-                if account and account not in pub.sub_account:
-                    continue
-                if database and pub.database != database:
-                    continue
-
-                publications.append(pub)
-
-            return publications
+            return self._filtered_publications(rows_from_result(result), account, database)
 
         except Exception as e:
             raise PubSubError(f"Failed to list publications: {e}") from e
@@ -408,10 +406,10 @@ class PubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to alter publication '{name}'")
 
-            return self.get_publication(name)
-
         except Exception as e:
             raise PubSubError(f"Failed to alter publication '{name}': {e}") from e
+        with metadata_readback(PubSubError, f"alter publication '{name}'"):
+            return self.get_publication(name)
 
     def drop_publication(self, name: str) -> bool:
         """Drop publication"""
@@ -448,29 +446,26 @@ class PubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to create subscription '{subscription_name}'")
 
-            return self.get_subscription(subscription_name)
-
         except Exception as e:
             raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}") from e
+        with metadata_readback(PubSubError, f"create subscription '{subscription_name}'"):
+            return self.get_subscription(subscription_name)
+
+    def drop_subscription(self, name: str) -> bool:
+        """Drop a subscription database, refusing ordinary databases."""
+        subscription = self.get_subscription(name)
+        try:
+            sql = f"DROP DATABASE {sql_identifier(subscription.sub_name, force=True)}"
+            result = self._get_executor().execute(sql)
+            return result is not None
+        except Exception as e:
+            raise PubSubError(f"Failed to drop subscription '{name}': {e}") from e
 
     def get_subscription(self, name: str) -> Subscription:
         """Get subscription by name"""
         try:
-            # SHOW SUBSCRIPTIONS doesn't support WHERE clause
-            sql = "SHOW SUBSCRIPTIONS"
-            result = self._get_executor().execute(sql)
-
-            rows = rows_from_result(result)
-            if not rows:
-                raise PubSubError(f"Subscription '{name}' not found")
-
-            # Find subscription with matching name
-            for row in rows:
-                if row[6] == name:  # sub_name is in 7th column (index 6)
-                    return self._row_to_subscription(row)
-
-            raise PubSubError(f"Subscription '{name}' not found")
-
+            result = self._get_executor().execute("SHOW SUBSCRIPTIONS")
+            return self._find_subscription(result, name)
         except Exception as e:
             raise PubSubError(f"Failed to get subscription '{name}': {e}") from e
 
@@ -513,14 +508,8 @@ class AsyncPubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create database publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return await self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     async def create_table_publication(self, name: str, database: str, table: str, account: str) -> Publication:
         """Create table-level publication asynchronously"""
@@ -532,14 +521,8 @@ class AsyncPubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create table publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return await self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     async def get_publication(self, name: str) -> Publication:
         """Get publication by name asynchronously"""
@@ -565,23 +548,7 @@ class AsyncPubSubManager(BasePubSubManager):
             sql = "SHOW PUBLICATIONS"
             result = await self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                return []
-
-            publications = []
-            for row in rows:
-                pub = self._row_to_publication(row)
-
-                # Apply filters
-                if account and account not in pub.sub_account:
-                    continue
-                if database and pub.database != database:
-                    continue
-
-                publications.append(pub)
-
-            return publications
+            return self._filtered_publications(rows_from_result(result), account, database)
 
         except Exception as e:
             raise PubSubError(f"Failed to list publications: {e}")
@@ -600,10 +567,10 @@ class AsyncPubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to alter publication '{name}'")
 
-            return await self.get_publication(name)
-
         except Exception as e:
-            raise PubSubError(f"Failed to alter publication '{name}': {e}")
+            raise PubSubError(f"Failed to alter publication '{name}': {e}") from e
+        with metadata_readback(PubSubError, f"alter publication '{name}'"):
+            return await self.get_publication(name)
 
     async def drop_publication(self, name: str) -> bool:
         """Drop publication asynchronously"""
@@ -640,29 +607,26 @@ class AsyncPubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to create subscription '{subscription_name}'")
 
+        except Exception as e:
+            raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}") from e
+        with metadata_readback(PubSubError, f"create subscription '{subscription_name}'"):
             return await self.get_subscription(subscription_name)
 
+    async def drop_subscription(self, name: str) -> bool:
+        """Drop a subscription database, refusing ordinary databases."""
+        subscription = await self.get_subscription(name)
+        try:
+            sql = f"DROP DATABASE {sql_identifier(subscription.sub_name, force=True)}"
+            result = await self._get_executor().execute(sql)
+            return result is not None
         except Exception as e:
-            raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}")
+            raise PubSubError(f"Failed to drop subscription '{name}': {e}") from e
 
     async def get_subscription(self, name: str) -> Subscription:
         """Get subscription by name asynchronously"""
         try:
-            # SHOW SUBSCRIPTIONS doesn't support WHERE clause
-            sql = "SHOW SUBSCRIPTIONS"
-            result = await self._get_executor().execute(sql)
-
-            rows = rows_from_result(result)
-            if not rows:
-                raise PubSubError(f"Subscription '{name}' not found")
-
-            # Find subscription with matching name
-            for row in rows:
-                if row[6] == name:  # sub_name is in 7th column (index 6)
-                    return self._row_to_subscription(row)
-
-            raise PubSubError(f"Subscription '{name}' not found")
-
+            result = await self._get_executor().execute("SHOW SUBSCRIPTIONS")
+            return self._find_subscription(result, name)
         except Exception as e:
             raise PubSubError(f"Failed to get subscription '{name}': {e}")
 

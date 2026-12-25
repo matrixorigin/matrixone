@@ -24,7 +24,7 @@ from ._sql_literals import sql_string_token, sql_identifier, substitute_paramete
 
 from collections.abc import Mapping, Set
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 
 def _validate_mutation_clauses(joins, group_by, having, ctes=()):
@@ -98,9 +98,14 @@ class MatrixOneSQLBuilder:
         self._update_set_values = []
         return self
 
+    def _require_select(self):
+        if self._query_type != 'SELECT':
+            raise ValueError(f'Cannot add SELECT clauses to {self._query_type}; call reset() or use a new builder')
+
     # SELECT clause methods
     def select(self, *columns: Union[str, List[str]]) -> "MatrixOneSQLBuilder":
         """Add SELECT columns"""
+        self._require_select()
         for col in columns:
             if isinstance(col, list):
                 self._select_columns.extend(col)
@@ -110,6 +115,7 @@ class MatrixOneSQLBuilder:
 
     def select_all(self) -> "MatrixOneSQLBuilder":
         """Select all columns (*)"""
+        self._require_select()
         self._select_columns = ["*"]
         return self
 
@@ -121,6 +127,7 @@ class MatrixOneSQLBuilder:
         alias: str = "distance",
     ) -> "MatrixOneSQLBuilder":
         """Add vector distance calculation to SELECT"""
+        self._require_select()
         vector_str = "[" + ",".join(map(str, query_vector)) + "]"
         token = sql_string_token(vector_str, context='Vector')
         distance_expr = f"{distance_func.value}({vector_column}, {token}) as {alias}"
@@ -150,7 +157,7 @@ class MatrixOneSQLBuilder:
 
         from .base_client import insert_row_values
 
-        values_row = insert_row_values(kwargs, self._insert_columns)
+        values_row = insert_row_values(kwargs, self._insert_columns, allow_missing=True)
 
         self._insert_values.append(values_row)
         return self
@@ -199,9 +206,15 @@ class MatrixOneSQLBuilder:
         if self._query_type != "UPDATE":
             raise ValueError("set() can only be used with UPDATE operations")
 
+        from sqlalchemy.sql.elements import ClauseElement
+        from ._query_compilation import compile_expression
+
         for key, value in kwargs.items():
-            self._update_set_columns.append(f"{key} = ?")
-            self._update_set_values.append(value)
+            if isinstance(value, ClauseElement):
+                self._update_set_columns.append(f"{key} = {compile_expression(value)}")
+            else:
+                self._update_set_columns.append(f"{key} = ?")
+                self._update_set_values.append(value)
         return self
 
     # DELETE methods
@@ -214,6 +227,7 @@ class MatrixOneSQLBuilder:
     # FROM clause methods
     def from_table(self, table_name: str, snapshot: Optional[str] = None) -> "MatrixOneSQLBuilder":
         """Set FROM table with optional snapshot"""
+        self._require_select()
         self._from_table = table_name
         self._from_snapshot = snapshot
         return self
@@ -278,19 +292,23 @@ class MatrixOneSQLBuilder:
         """Add WHERE column <= value"""
         return self.where(f"{column} <= ?", value)
 
-    def where_in(self, column: str, values: List[Any]) -> "MatrixOneSQLBuilder":
-        """Add WHERE column IN (values)"""
-        if not values:
-            return self.where("1=0")  # Always false for empty IN
-        placeholders = ",".join(["?" for _ in values])
-        return self.where(f"{column} IN ({placeholders})", *values)
+    def _where_membership(self, column, values, *, negate):
+        if isinstance(values, (str, bytes, bytearray, memoryview, Mapping)):
+            raise TypeError('Membership values must be an iterable of SQL values')
+        # Materialize once before mutating the builder. Only an explicitly
+        # empty collection may produce an unconditional NOT IN predicate.
+        items = list(values)
+        if not items:
+            return self.where("1=1" if negate else "1=0")
+        operator = "NOT IN" if negate else "IN"
+        placeholders = ",".join(["?"] * len(items))
+        return self.where(f"{column} {operator} ({placeholders})", *items)
 
-    def where_nin(self, column: str, values: List[Any]) -> "MatrixOneSQLBuilder":
-        """Add WHERE column NOT IN (values)"""
-        if not values:
-            return self.where("1=1")  # Always true for empty NOT IN
-        placeholders = ",".join(["?" for _ in values])
-        return self.where(f"{column} NOT IN ({placeholders})", *values)
+    def where_in(self, column: str, values: Iterable[Any]) -> "MatrixOneSQLBuilder":
+        return self._where_membership(column, values, negate=False)
+
+    def where_nin(self, column: str, values: Iterable[Any]) -> "MatrixOneSQLBuilder":
+        return self._where_membership(column, values, negate=True)
 
     def where_like(self, column: str, pattern: str) -> "MatrixOneSQLBuilder":
         """Add WHERE column LIKE pattern"""

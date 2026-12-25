@@ -1523,6 +1523,8 @@ func TestOperatorClosePreservesDependenciesAfterServiceDrainFailure(t *testing.T
 
 	op := &operator{state: started}
 	op.reset.svc = svc
+	cnCtx, cancelCN := context.WithCancel(t.Context())
+	op.reset.cancelCN = cancelCN
 	op.reset.stopper = stop
 	op.reset.fs = fs
 
@@ -1530,6 +1532,7 @@ func TestOperatorClosePreservesDependenciesAfterServiceDrainFailure(t *testing.T
 	require.Equal(t, int32(1), svc.closeCount.Load())
 	require.Equal(t, int32(0), fs.closeCount.Load())
 	require.True(t, op.needsCleanup())
+	require.NoError(t, cnCtx.Err(), "an incomplete drain still needs logtail")
 	select {
 	case <-taskStopped:
 		t.Fatal("operator stopper closed after service drain failure")
@@ -1540,6 +1543,7 @@ func TestOperatorClosePreservesDependenciesAfterServiceDrainFailure(t *testing.T
 	require.NoError(t, op.Close())
 	require.Equal(t, int32(1), fs.closeCount.Load())
 	require.False(t, op.needsCleanup())
+	require.ErrorIs(t, cnCtx.Err(), context.Canceled)
 	select {
 	case <-taskStopped:
 	case <-time.After(time.Second):
@@ -1895,4 +1899,15 @@ func TestTestingTNWakeupIsClusterLocal(t *testing.T) {
 	require.Equal(t, 1, cap(first))
 	require.Equal(t, 1, cap(second))
 	require.True(t, first != second)
+}
+
+// waitForLatestCommit makes a completed write visible before the next read.
+// The reader may use a different SQL connection even on the same CN.
+func waitForLatestCommit(t *testing.T, ctx context.Context, writer, reader cnservice.Service) {
+	t.Helper()
+	commit := writer.GetTxnClient().GetLatestCommitTS()
+	require.False(t, commit.IsEmpty())
+	applied, err := reader.GetTxnClient().WaitLogTailAppliedAt(ctx, commit)
+	require.NoError(t, err)
+	require.True(t, commit.Less(applied))
 }

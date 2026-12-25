@@ -50,7 +50,11 @@ def _vector_result(value):
     if not isinstance(value, str):
         return value
     try:
-        contents = value.strip().strip("[]").strip()
+        contents = value.strip()
+        if contents.startswith("[") and contents.endswith("]"):
+            contents = contents[1:-1].strip()
+        elif "[" in contents or "]" in contents or not contents:
+            return value
         return [float(item.strip()) for item in contents.split(",")] if contents else []
     except ValueError:
         return value
@@ -429,7 +433,7 @@ class VectorColumn(Column):
 
     def inner_product(self, other: Union[List[float], str, Column]) -> func:
         """
-            Calculate inner product (dot product) between vectors.
+            Calculate MatrixOne inner-product distance (negative dot product).
 
             Args::
 
@@ -442,7 +446,7 @@ class VectorColumn(Column):
             Example
 
         query = session.query(Document).order_by(
-                    Document.embedding.inner_product([1, 2, 3]).desc()
+                    Document.embedding.inner_product([1, 2, 3]).asc()
                 )
         """
         from sqlalchemy import literal
@@ -519,15 +523,7 @@ class VectorColumn(Column):
                     Document.embedding.within_distance([1, 2, 3], max_distance=1.0)
                 )
         """
-        if distance_type == "l2":
-            return self.l2_distance(other) < max_distance
-        elif distance_type == "cosine":
-            return self.cosine_distance(other) < max_distance
-        elif distance_type == "inner_product":
-            # For inner product, higher values are more similar
-            return self.inner_product(other) > max_distance
-        else:
-            raise ValueError(f"Unsupported distance type: {distance_type}")
+        return within_distance(self, other, max_distance, distance_type)
 
     def most_similar(self, other: Union[List[float], str, Column], distance_type: str = "l2", limit: int = 10) -> func:
         """
@@ -549,15 +545,7 @@ class VectorColumn(Column):
                     Document.embedding.most_similar([1, 2, 3])
                 ).limit(10)
         """
-        if distance_type == "l2":
-            return self.l2_distance(other)
-        elif distance_type == "cosine":
-            return self.cosine_distance(other)
-        elif distance_type == "inner_product":
-            # For inner product, we want descending order (higher is better)
-            return self.inner_product(other).desc()
-        else:
-            raise ValueError(f"Unsupported distance type: {distance_type}")
+        return most_similar(self, other, distance_type)
 
 
 # Independent distance functions for more flexible API
@@ -665,7 +653,7 @@ def cosine_distance(column: Column, other: Union[List[float], str, Column]) -> f
 
 def inner_product(column: Column, other: Union[List[float], str, Column]) -> func:
     """
-    Calculate inner product (dot product) between vectors.
+    Calculate MatrixOne inner-product distance (negative dot product).
 
     Args::
 
@@ -680,7 +668,7 @@ def inner_product(column: Column, other: Union[List[float], str, Column]) -> fun
         from matrixone.sqlalchemy_ext import inner_product
 
         result = session.query(Document).order_by(
-        inner_product(Document.embedding, [1, 2, 3]).desc()
+        inner_product(Document.embedding, [1, 2, 3]).asc()
         )
     """
     if isinstance(other, list):
@@ -826,15 +814,8 @@ def within_distance(
         within_distance(Document.embedding, [1, 2, 3], max_distance=1.0)
         )
     """
-    if distance_type == "l2":
-        return l2_distance(column, query_vector) < max_distance
-    elif distance_type == "cosine":
-        return cosine_distance(column, query_vector) < max_distance
-    elif distance_type == "inner_product":
-        # For inner product, higher values are more similar
-        return inner_product(column, query_vector) > max_distance
-    else:
-        raise ValueError(f"Unsupported distance type: {distance_type}")
+    # Native inner_product is the negative dot product. All distances sort ascending.
+    return vector_similarity_search(column, query_vector, distance_type) < max_distance
 
 
 def most_similar(column: Column, query_vector: Union[List[float], str, Column], distance_type: str = "l2") -> func:
@@ -858,15 +839,8 @@ def most_similar(column: Column, query_vector: Union[List[float], str, Column], 
         most_similar(Document.embedding, [1, 2, 3])
         ).limit(10)
     """
-    if distance_type == "l2":
-        return l2_distance(column, query_vector)
-    elif distance_type == "cosine":
-        return cosine_distance(column, query_vector)
-    elif distance_type == "inner_product":
-        # For inner product, we want descending order (higher is better)
-        return inner_product(column, query_vector).desc()
-    else:
-        raise ValueError(f"Unsupported distance type: {distance_type}")
+    # Native inner_product is the negative dot product. All distances sort ascending.
+    return vector_similarity_search(column, query_vector, distance_type)
 
 
 def vector_distance_functions():

@@ -211,9 +211,12 @@ type JoinMap struct {
 	runtimeFilter_In bool
 	valid            bool
 	hasNullKey       bool
-	rowCnt           int64 // for debug purpose
+	nullKeyRows      *bitmap.Bitmap // owned: the build rows with a NULL key (RecordNullKeyRows)
+	rowCnt           int64          // for debug purpose
 	refCnt           refs.Count
-	mpool            *mpool.MPool
+	// loan is read-locked while TryLend has lent the map.
+	loan  sync.RWMutex
+	mpool *mpool.MPool
 	// batchesMP is the pool the retained batches were created with; nil means
 	// mpool.
 	batchesMP *mpool.MPool
@@ -236,6 +239,11 @@ type JoinMap struct {
 	payloadCheckMu      sync.Mutex
 	payloadCheckLimit   int64
 	payloadColumnChecks []uint8
+
+	// columnSources[c] is column c of batches prepared for gathers, once for
+	// all consumers; see ColumnSources.
+	columnSourcesOnce sync.Once
+	columnSources     []columnSources
 
 	// A resident JoinMap may be broadcast to multiple consumers, but a spill
 	// payload is move-only. Keep the complete payload behind one lock so files
@@ -576,6 +584,43 @@ func (jm *JoinMap) BuildPayloadExceeds(column int, limit int64) bool {
 	return jm.payloadColumnChecks[column] == exceeds
 }
 
+type columnSources struct {
+	once    sync.Once
+	sources *vector.RowSources
+}
+
+// ColumnSources returns one column of the retained batches prepared for
+// gathers, or nil when a gather from it needs the general path (see
+// vector.RowSources.Add). The first consumer that asks prepares the column and
+// the others share it: it takes a few words per batch, and the batches do not
+// change once the map is published. A caller must hold its JoinMap reference
+// while it uses the result.
+func (jm *JoinMap) ColumnSources(column int) *vector.RowSources {
+	if jm == nil || column < 0 {
+		return nil
+	}
+	jm.columnSourcesOnce.Do(func() {
+		if len(jm.batches) != 0 {
+			jm.columnSources = make([]columnSources, len(jm.batches[0].Vecs))
+		}
+	})
+	if column >= len(jm.columnSources) {
+		return nil
+	}
+	c := &jm.columnSources[column]
+	c.once.Do(func() {
+		vecs := make([]*vector.Vector, len(jm.batches))
+		for i, bat := range jm.batches {
+			if column >= len(bat.Vecs) {
+				return
+			}
+			vecs[i] = bat.Vecs[column]
+		}
+		c.sources, _ = vector.NewRowSources(vecs)
+	})
+	return c.sources
+}
+
 // SetBatchRowEnds transfers the allocation-accounted directory to the map
 // before broadcast. It is immutable after publication.
 func (jm *JoinMap) SetBatchRowEnds(ends []int64) {
@@ -638,6 +683,22 @@ func (jm *JoinMap) SetHasNullKey(hasNull bool) {
 
 func (jm *JoinMap) HasNullKey() bool {
 	return jm != nil && jm.hasNullKey
+}
+
+// SetNullKeyRows hands over the bitmap of the build rows whose key is NULL,
+// for a null-aware RIGHT ANTI join; FreeMemory frees it.
+func (jm *JoinMap) SetNullKeyRows(rows *bitmap.Bitmap) {
+	if jm != nil {
+		jm.nullKeyRows = rows
+	}
+}
+
+// NullKeyRows returns the build rows whose key is NULL, or nil.
+func (jm *JoinMap) NullKeyRows() *bitmap.Bitmap {
+	if jm == nil {
+		return nil
+	}
+	return jm.nullKeyRows
 }
 
 func (jm *JoinMap) GetGroupCount() uint64 {
@@ -772,6 +833,8 @@ func (jm *JoinMap) FreeMemory() {
 	// The join map owns delRows, which the hash builder handed over.
 	jm.delRows.Free()
 	jm.delRows = nil
+	jm.nullKeyRows.Free()
+	jm.nullKeyRows = nil
 	if jm.ihm != nil {
 		jm.ihm.Free()
 		jm.ihm = nil
@@ -796,16 +859,41 @@ func (jm *JoinMap) FreeMemory() {
 		jm.ownedPool = nil
 	}
 	jm.payloadColumnChecks = nil
+	jm.columnSources = nil
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false
 }
 
-func (jm *JoinMap) Free() {
-	if !jm.refCnt.TryRelease() {
-		return
+// TryLend lets a caller that holds no reference read the published map's
+// batches until it calls Return. It reports false once the map's last reference
+// is gone. While the map is lent, Free waits: the memory is freed no later than
+// its last owner returns from Free, as without a loan. So a borrower must be
+// quick, must not wait for an owner of the map, and must not call Free.
+//
+// FreeMemory does not wait. Its callers free a map that was never published, or
+// run after every reader has stopped.
+func (jm *JoinMap) TryLend() bool {
+	jm.loan.RLock()
+	if jm.refCnt.Load() > 0 {
+		return true
 	}
-	jm.FreeMemory()
+	jm.loan.RUnlock()
+	return false
+}
+
+// Return ends a loan of TryLend.
+func (jm *JoinMap) Return() {
+	jm.loan.RUnlock()
+}
+
+func (jm *JoinMap) Free() {
+	jm.loan.Lock()
+	last := jm.refCnt.TryRelease()
+	jm.loan.Unlock()
+	if last {
+		jm.FreeMemory()
+	}
 }
 
 func (jm *JoinMap) Size() int64 {

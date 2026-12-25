@@ -125,6 +125,10 @@ type memoExpressionState struct {
 	cached      *vector.Vector
 	textRows    textRows
 	hasTextRows bool
+	// Pagination owners also share an evaluation error for the current execution.
+	// Ordinary memo roots retain their existing error behavior.
+	evaluationError error
+	cacheErrors     bool
 	// narrow caches the executor's EvalNarrow result once narrowDone.
 	narrow     []int64
 	narrowDone bool
@@ -135,6 +139,7 @@ type memoExpressionState struct {
 // clear forgets the cached results, before the owner's next evaluation.
 func (s *memoExpressionState) clear() {
 	s.cached = nil
+	s.evaluationError = nil
 	s.textRows = textRows{}
 	s.narrow = nil
 	s.narrowDone = false
@@ -152,6 +157,9 @@ func (expr *memoExpressionExecutor) Eval(
 	if state.cached != nil {
 		return state.cached, nil
 	}
+	if state.cacheErrors && state.evaluationError != nil {
+		return nil, state.evaluationError
+	}
 	if state.narrowOK {
 		// Another reader took the result as int64; reuse that evaluation.
 		if w, ok := state.executor.(narrowDecimalWidener); ok {
@@ -168,6 +176,8 @@ func (expr *memoExpressionExecutor) Eval(
 		if state.hasTextRows {
 			state.textRows, _ = executorTextRows(state.executor)
 		}
+	} else if state.cacheErrors {
+		state.evaluationError = err
 	}
 	return result, err
 }
@@ -216,6 +226,9 @@ type memoRootExpressionExecutor struct {
 	states   []*memoExpressionState
 	// values are the root's shared value-pick evaluations.
 	values []*valueCallState
+	// Scalar pagination roots share memo state across operator owners. Their
+	// cache is reset by ResetForNextQuery, not by the second owner's Eval.
+	preserveMemoAcrossEval bool
 }
 
 func (expr *memoRootExpressionExecutor) resetCachedValues() {
@@ -230,14 +243,18 @@ func (expr *memoRootExpressionExecutor) resetCachedValues() {
 func (expr *memoRootExpressionExecutor) Eval(
 	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
-	expr.resetCachedValues()
+	if !expr.preserveMemoAcrossEval {
+		expr.resetCachedValues()
+	}
 	return expr.executor.Eval(proc, batches, selectList)
 }
 
 func (expr *memoRootExpressionExecutor) EvalWithoutResultReusing(
 	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
-	expr.resetCachedValues()
+	if !expr.preserveMemoAcrossEval {
+		expr.resetCachedValues()
+	}
 	return expr.executor.EvalWithoutResultReusing(proc, batches, selectList)
 }
 
@@ -254,10 +271,11 @@ func (expr *memoRootExpressionExecutor) IsColumnExpr() bool { return expr.execut
 func (expr *memoRootExpressionExecutor) TypeName() string   { return expr.executor.TypeName() }
 
 type expressionExecutorBuildContext struct {
-	memos          map[int32]*memoExpressionState
-	states         []*memoExpressionState
-	joinActivation *[]ExpressionExecutor
-	jsonBindings   map[*plan.Function]*jsonProjectionBinding
+	memos           map[int32]*memoExpressionState
+	cacheMemoErrors bool
+	states          []*memoExpressionState
+	joinActivation  *[]ExpressionExecutor
+	jsonBindings    map[*plan.Function]*jsonProjectionBinding
 	// valueCalls groups the value picks that share an evaluation
 	// (bindValueCalls); values are the root's groups (not a list's).
 	valueCalls map[*plan.Function]*valueCallGroup
@@ -270,7 +288,9 @@ func (buildCtx *expressionExecutorBuildContext) root(executor ExpressionExecutor
 	if len(buildCtx.states) == 0 && len(buildCtx.values) == 0 {
 		return executor
 	}
-	return &memoRootExpressionExecutor{executor: executor, states: buildCtx.states, values: buildCtx.values}
+	return &memoRootExpressionExecutor{
+		executor: executor, states: buildCtx.states, values: buildCtx.values,
+	}
 }
 
 type temporalDiagnosticMode uint8
@@ -510,7 +530,10 @@ func newExpressionExecutorWithAllocation(
 			return nil, err
 		}
 		_, hasTextRows := executorTextRows(executor)
-		state := &memoExpressionState{executor: executor, refs: 1, hasTextRows: hasTextRows}
+		state := &memoExpressionState{
+			executor: executor, refs: 1, hasTextRows: hasTextRows,
+			cacheErrors: buildCtx.cacheMemoErrors,
+		}
 		buildCtx.memos[planExpr.AuxId] = state
 		buildCtx.states = append(buildCtx.states, state)
 		return &memoExpressionExecutor{state: state}, nil
@@ -909,6 +932,7 @@ type FunctionExpressionExecutor struct {
 	// only selected rows, and scatter the result back to the original row
 	// positions. These buffers are allocated lazily and reused across batches.
 	parameterGather
+	dictEval           dictEval
 	selectedResult     vector.FunctionResultWrapper
 	selectedNullResult *vector.Vector
 
@@ -922,6 +946,9 @@ type FunctionExpressionExecutor struct {
 	jsonProjection *jsonProjectionBinding
 	byteRoundTrip  byteRoundTripKind
 	iffNullResults [2]*vector.Vector
+	// absorbedParameter is an executor-owned, non-NULL placeholder for a
+	// proven-unobservable AND RHS or zero-count REPEAT source.
+	absorbedParameter *vector.Vector
 }
 
 type ColumnExpressionExecutor struct {
@@ -1723,6 +1750,21 @@ func (expr *FunctionExpressionExecutor) iffNullResult(index, length int) (*vecto
 	return result, nil
 }
 
+func nativeJSONCaseError(proc *process.Process) error {
+	return moerr.NewNotSupported(proc.Ctx,
+		"JSON CASE condition requires the MySQL conditional boolean contracts; a MatrixOne native-mode session cannot evaluate it")
+}
+
+// Folding and dependent expressions choose an arm before the CASE kernel
+// runs. They must agree with EvalCase even when the condition stays JSON.
+func scalarCaseConditionTruthy(proc *process.Process, condition *vector.Vector) (bool, error) {
+	mode := function.CompatibilityModeFromProcess(proc)
+	if condition.GetType().Oid == types.T_json && mode != function.SQLCompatibilityMySQL {
+		return false, nativeJSONCaseError(proc)
+	}
+	return function.IffConditionTruthyAt(condition, 0, false, mode)
+}
+
 func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (err error) {
 	rowCount := expressionRowCount(batches)
 	mode := function.CompatibilityModeFromProcess(proc)
@@ -1747,8 +1789,7 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 					// cross-mode. Fail closed with the typed error instead of
 					// letting the BOOL parameter decoding assert on a T_json
 					// vector and never decode JSON as BOOL.
-					return moerr.NewNotSupported(proc.Ctx,
-						"JSON CASE condition requires the MySQL conditional boolean contracts; a MatrixOne native-mode session cannot evaluate it")
+					return nativeJSONCaseError(proc)
 				}
 				// A JSON condition keeps its own domain through the searched CASE
 				// and evaluates per row with MySQL conditional numeric coercion,
@@ -2110,14 +2151,19 @@ func (expr *FunctionExpressionExecutor) removeNullRows(selectList *bitmap.Bitmap
 
 // evaluatesArgumentsOnSubsets reports whether Eval may evaluate an argument
 // on fewer rows than it was given: the branches of IFF, CASE, COALESCE and
-// JSON ELT. Every other function evaluates each argument on its own rows and
-// selection. Keep in step with Eval's dispatch below.
+// JSON ELT, or a proven-absorbing AND/REPEAT argument. Every other function
+// evaluates each argument on its own rows and selection. Keep in step with
+// Eval's dispatch below.
 func (expr *FunctionExpressionExecutor) evaluatesArgumentsOnSubsets() bool {
 	switch expr.fid {
 	case function.IFF, function.CASE, function.COALESCE:
 		return true
 	case function.ELT:
 		return int32(expr.overloadID) == 1
+	case function.AND:
+		return expr.canSkipAndRHS()
+	case function.REPEAT:
+		return expr.canSkipRepeatSource()
 	}
 	return false
 }
@@ -2177,6 +2223,14 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		if err != nil {
 			return nil, err
 		}
+	} else if expr.canSkipAndRHS() {
+		if err = expr.evalAbsorbingAnd(proc, batches, selectList); err != nil {
+			return nil, err
+		}
+	} else if expr.canSkipRepeatSource() {
+		if err = expr.evalAbsorbingRepeat(proc, batches, selectList); err != nil {
+			return nil, err
+		}
 	} else {
 		for i := range expr.parameterExecutor {
 			expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selectList)
@@ -2186,6 +2240,20 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	return expr.evalWithParameters(proc, batches, selectList, selectedCount, rowCount)
+}
+
+// evalWithParameters owns the normal post-parameter evaluation path. An
+// absorbing proof may call it with exactly the parameters it has already
+// evaluated, rather than repeating those arguments on a fallback.
+func (expr *FunctionExpressionExecutor) evalWithParameters(
+	proc *process.Process,
+	batches []*batch.Batch,
+	selectList *bitmap.Bitmap,
+	selectedCount int,
+	rowCount int,
+) (*vector.Vector, error) {
+	var err error
 	if expr.strict && rowCount > 0 {
 		if hasConstNull(expr.parameterResults) {
 			return expr.makeNullResult(rowCount)
@@ -2205,7 +2273,8 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	}
 
 	// Bound consumers share the same row demand and use physical row indexes.
-	if bound := expr.jsonProjection; bound != nil && bound.group.frame.input == batches[0] &&
+	bound := expr.rowJSONProjection()
+	if bound != nil && bound.group.frame.input == batches[0] &&
 		expr.parameterResults[0].GetType().Oid != types.T_json {
 		expr.resetResultType(expr.resultVector)
 		if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
@@ -2223,6 +2292,12 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 		if selectedCount < rowCount {
 			return expr.evalSelectedRows(proc, rowCount, selectList)
+		}
+	}
+
+	if rowCount > 0 && bound == nil {
+		if out, ok, err := expr.evalOnDict(proc, rowCount); err != nil || ok {
+			return out, err
 		}
 	}
 
@@ -2363,6 +2438,11 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.selectedNullResult = nil
 	}
 	expr.parameterGather.free(expr.m)
+	expr.dictEval.free(expr.m)
+	if expr.absorbedParameter != nil {
+		expr.absorbedParameter.Free(expr.m)
+		expr.absorbedParameter = nil
+	}
 	for _, p := range expr.parameterExecutor {
 		if p != nil {
 			p.Free()

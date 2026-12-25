@@ -48,9 +48,11 @@ import (
 
 type issue31401CopyObserver struct {
 	executor.SQLExecutor
-	copies   atomic.Int32
-	retired  atomic.Int32
-	replicas sync.Map
+	copies       atomic.Int32
+	retired      atomic.Int32
+	refreshes    atomic.Int32
+	afterRefresh func() error
+	replicas     sync.Map
 	// Optional barriers/failure injection operate at existing nested SQL calls.
 	hooksMu          sync.RWMutex
 	beforeCreate     func(context.Context, string, executor.Options) error
@@ -451,6 +453,7 @@ func (o *issue31401CopyObserver) Exec(ctx context.Context, q string, opts execut
 	// callbacks under the lock, then release it before callbacks issue nested SQL.
 	o.hooksMu.RLock()
 	beforeCreate, afterCopy, afterRetire := o.beforeCreate, o.afterCopy, o.afterRetire
+	afterRefresh := o.afterRefresh
 	beforeRetire, beforeRecreate, beforeSourceDrop := o.beforeRetire, o.beforeRecreate, o.beforeSourceDrop
 	o.hooksMu.RUnlock()
 	if beforeCreate != nil && strings.HasPrefix(strings.ToLower(q), "create table ") {
@@ -501,6 +504,13 @@ func (o *issue31401CopyObserver) Exec(ctx context.Context, q string, opts execut
 		}
 	}
 	result, err := o.SQLExecutor.Exec(ctx, q, opts)
+	if err == nil && afterRefresh != nil && strings.HasPrefix(q, "update ") && strings.Contains(q, " as dst join ") {
+		o.refreshes.Add(1)
+		if err = afterRefresh(); err != nil {
+			result.Close()
+			return executor.Result{}, err
+		}
+	}
 	if err == nil && retiring && afterRetire != nil {
 		if err = afterRetire(ctx); err != nil {
 			result.Close()
@@ -1091,5 +1101,134 @@ func TestIssue34727AlterCopyAutoIncrementMaximum(t *testing.T) {
 				require.Equal(t, tc.next, next)
 			})
 		}
+	})
+}
+
+func TestAlterCopyRefreshCommittedKeys(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		writer, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer writer.Close()
+		for _, tc := range []struct {
+			name, index, extra string
+			failure            error
+		}{
+			{name: "plain"},
+			{name: "indexed", index: ",index ix(v)"},
+			{name: "insert", extra: "insert into %s(id,v) values (4,40)"},
+			{name: "delete", extra: "delete from %s where id=3"},
+			{name: "error", index: ",index ix(v)", failure: errors.New("injected refresh failure")},
+			{name: "cancel", index: ",index ix(v)", failure: context.Canceled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				name := fmt.Sprintf("refresh_%s_%d", tc.name, time.Now().UnixNano())
+				table := name + ".t"
+				t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
+				execSQLRequire(t, ctx, db, "create database "+name)
+				execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key auto_increment,v int"+tc.index+")")
+				execSQLRequire(t, ctx, db, "insert into "+table+" values (1,10),(2,20),(3,30)")
+				observer := issue31401Observe(t, cn.ServiceID())
+				observer.hooksMu.Lock()
+				observer.afterCopy = func(_ context.Context, n int32) error {
+					if n != 1 {
+						return nil
+					}
+					for _, q := range []string{"update %s set v=-v where id in (1,2)", "update %s set v=v-1 where id=1", tc.extra} {
+						if q != "" {
+							if _, err := writer.ExecContext(ctx, fmt.Sprintf(q, table)); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				}
+				observer.afterRefresh = func() error { return tc.failure }
+				observer.hooksMu.Unlock()
+				alter := "alter table " + table + " add column d int default 7"
+				_, err := db.ExecContext(ctx, alter)
+				want := [][3]int{{1, -11, 7}, {2, -20, 7}, {3, 30, 7}}
+				if tc.failure != nil {
+					require.Error(t, err)
+					require.Equal(t, [][3]int{{1, -11, 0}, {2, -20, 0}, {3, 30, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+table+" order by id"))
+					require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_columns where att_database=? and att_relname='t' and attname='d'", name))
+					require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", name))
+				} else {
+					require.NoError(t, err)
+				}
+				if tc.extra != "" {
+					require.EqualValues(t, 2, observer.copies.Load())
+					require.EqualValues(t, 1, observer.retired.Load())
+					require.Zero(t, observer.refreshes.Load())
+					if tc.name == "insert" {
+						want = append(want, [3]int{4, 40, 7})
+					} else {
+						want = want[:2]
+					}
+				} else {
+					require.EqualValues(t, 1, observer.copies.Load())
+					require.Zero(t, observer.retired.Load())
+					require.EqualValues(t, 1, observer.refreshes.Load())
+				}
+				if tc.failure != nil {
+					execSQLRequire(t, ctx, db, alter)
+				}
+				require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+table+" order by id"))
+				if tc.index != "" {
+					require.Equal(t, want[:2], issue31401Rows(t, ctx, db, "select id,v,d from "+table+" force index(ix) where v<0 order by id"))
+					require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(ix) where v in (10,20)"))
+				}
+				execSQLRequire(t, ctx, db, "insert into "+table+"(v) values(90)")
+				require.Equal(t, 1, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" where v=90 and d=7 and id>3"))
+			})
+		}
+	})
+}
+
+func TestAlterCopyRefreshMixedKeys(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		other, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		defer db.Close()
+		writer := openIssue277xxDB(t, other.GetServiceConfig().CN.Frontend.Port)
+		defer writer.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		name := fmt.Sprintf("refresh_mixed_%d", time.Now().UnixNano())
+		table := name + ".t"
+		execSQLRequire(t, ctx, db, "create database "+name)
+		defer func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) }()
+		execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key auto_increment,v int,index ix(v))")
+		// Exercise a private replica backed by multiple workspace objects.
+		execSQLRequire(t, ctx, db, "insert into "+table+" select result,result from generate_series(1,1000000) g")
+		waitForAuthCatalogReplay(t, ctx, cluster)
+		observer := issue31401Observe(t, cn.ServiceID())
+		observer.hooksMu.Lock()
+		observer.afterCopy = func(_ context.Context, n int32) error {
+			if n != 1 {
+				return nil
+			}
+			if _, err := writer.ExecContext(ctx, "update "+table+" set v=-1 where id=1"); err != nil {
+				return err
+			}
+			_, err := writer.ExecContext(ctx, "insert into "+table+" values(-1,-2)")
+			return err
+		}
+		observer.hooksMu.Unlock()
+		execSQLRequire(t, ctx, db, "alter table "+table+" add column d int default 7")
+		require.EqualValues(t, 2, observer.copies.Load())
+		require.EqualValues(t, 1, observer.retired.Load())
+		require.Equal(t, 1000001, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table))
+		require.Equal(t, 1000001, queryIssue277xxInt(t, ctx, db, "select count(distinct id) from "+table+
+			" where d=7 and ((id between 1 and 1000000 and v=if(id=1,-1,id)) or (id=-1 and v=-2))"))
+		require.Equal(t, [][3]int{{-1, -2, 7}, {1, -1, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+table+" force index(ix) where v<0 order by id"))
 	})
 }

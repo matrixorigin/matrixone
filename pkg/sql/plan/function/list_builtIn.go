@@ -761,7 +761,7 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: BINARY,
 		class:      plan.Function_STRICT,
 		layout:     CAST_EXPRESSION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    binaryTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -769,6 +769,16 @@ var supportedStringBuiltIns = []FuncNew{
 				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_binary.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return BinaryLegacy
+				},
+			},
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return binaryStringResultType(declaredStringByteBound(parameters[0]))
 				},
 				newOp: func() executeLogicOfOverload {
 					return Binary
@@ -16417,6 +16427,23 @@ var supportedOthersBuiltIns = []FuncNew{
 		}},
 	},
 
+	// function `mo_enum_ignore_fill` (plan-internal, no SQL name)
+	{
+		functionId: MO_ENUM_IGNORE_FILL,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_enum, types.T_enum},
+				retType:    func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:      func() executeLogicOfOverload { return enumIgnoreFill },
+			},
+		},
+	},
+
 	// function `cast_index_value_to_index`
 	{
 		functionId: CAST_INDEX_VALUE_TO_INDEX,
@@ -17594,6 +17621,87 @@ var supportedOthersBuiltIns = []FuncNew{
 
 	fkIgnoreCheckBuiltin(LOAD_FK_IGNORE_CHECK),
 	fkIgnoreCheckBuiltin(FK_IGNORE_CHECK),
+
+	{
+		functionId: STATEMENT_DIGEST_TEXT,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonStringConsumerUnaryFixedTypeMatch,
+		Overloads: []overload{
+			{
+				overloadId:      0,
+				args:            []types.T{types.T_varchar},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestText
+				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_text},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestText
+				},
+			},
+			{
+				overloadId:      2,
+				args:            []types.T{types.T_blob},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestText
+				},
+			},
+			{
+				overloadId:      3,
+				args:            []types.T{types.T_varchar},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestTextUndisclosed
+				},
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_text},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestTextUndisclosed
+				},
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_blob},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestTextUndisclosed
+				},
+			},
+		},
+	},
 
 	{
 		functionId: MO_ASSERT_SNAPSHOT_AFTER,

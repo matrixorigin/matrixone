@@ -95,9 +95,9 @@ func TestPreparedRuntimeAPCacheReusesPlanNotTopology(t *testing.T) {
 			require.Nil(t, cw.proc.GetMessageBoard())
 
 			// A prepare-time TP cache must not override a plan-only AP hit.
-			prepared.compile = compile.NewCompile("", "", prepared.Sql, "", "", nil,
+			prepared.compiles.first = compile.NewCompile("", "", prepared.Sql, "", "", nil,
 				cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-			prepared.compile.SetIsPrepare(true)
+			prepared.compiles.first.SetIsPrepare(true)
 			for _, writable := range []bool{false, true} {
 				op.wp.readonly = !writable
 				retained, nextPlan, _, _, _, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)

@@ -19,9 +19,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -29,13 +32,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
-	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
+	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
-	"github.com/matrixorigin/matrixone/pkg/txn/clock"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -49,34 +55,26 @@ func (s *fakeSession) GetTenantName() string                       { return s.te
 func (s *fakeSession) StatusSession() *status.Session              { return nil }
 func (s *fakeSession) SetSessionRoutineStatus(status string) error { return nil }
 
-// stubExecutor implements executor.SQLExecutor
 type stubExecutor struct {
-	queryResult executor.Result
-	drops       []string
+	executor.SQLExecutor
+	query         func() executor.Result
+	drops         []string
+	dropCaseModes []int64
+	drop          func(context.Context) error
 }
 
 func (e *stubExecutor) Exec(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
 	if strings.HasPrefix(strings.ToLower(sql), "select") {
-		return e.queryResult, nil
+		return e.query(), nil
 	}
 	e.drops = append(e.drops, sql)
+	e.dropCaseModes = append(e.dropCaseModes, opts.LowerCaseTableNames())
+	if e.drop != nil {
+		return executor.Result{}, e.drop(ctx)
+	}
 	return executor.Result{}, nil
 }
 
-func (e *stubExecutor) ExecTxn(ctx context.Context, execFunc func(txn executor.TxnExecutor) error, opts executor.Options) error {
-	return execFunc(&stubTxnExec{exec: e})
-}
-
-type stubTxnExec struct{ exec *stubExecutor }
-
-func (t *stubTxnExec) Use(db string)                {}
-func (t *stubTxnExec) LockTable(table string) error { return nil }
-func (t *stubTxnExec) Exec(sql string, option executor.StatementOption) (executor.Result, error) {
-	return t.exec.Exec(context.Background(), sql, executor.Options{})
-}
-func (t *stubTxnExec) Txn() client.TxnOperator { return nil }
-
-// buildResult constructs executor.Result with two varchar columns.
 func buildResult(dbs, names []string) executor.Result {
 	mp := mpool.MustNewZeroNoFixed()
 	vecDB := vector.NewVec(types.T_varchar.ToType(), mp)
@@ -87,177 +85,157 @@ func buildResult(dbs, names []string) executor.Result {
 	for _, v := range names {
 		_ = vector.AppendBytes(vecName, []byte(v), false, mp)
 	}
-	bat := batch.NewWithSize(2)
+	accounts := vector.NewVec(types.T_uint32.ToType(), mp)
+	_ = vector.AppendFixedList(accounts, make([]uint32, len(names)), nil, mp)
+	bat := batch.NewWithSize(3)
 	bat.SetRowCount(len(dbs))
 	bat.Vecs[0] = vecDB
 	bat.Vecs[1] = vecName
+	bat.Vecs[2] = accounts
 	return executor.Result{
 		Batches: []*batch.Batch{bat},
 		Mp:      mp,
 	}
 }
 
-// TestCleanOrphanTempTables ensures only non-active session temp tables are dropped.
-func TestCleanOrphanTempTables(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	// Setup runtime with internal executor
-	rt := moruntime.NewRuntime(metadata.ServiceType_CN, "cn-ut", nil, moruntime.WithClock(clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, time.Duration(0))))
-	moruntime.SetupServiceBasedRuntime("cn-ut", rt)
-
-	exec := &stubExecutor{
-		queryResult: buildResult(
-			[]string{"db1", "db2"},
-			[]string{"__mo_tmp_active_t1", "__mo_tmp_dead_t1"},
-		),
-	}
+func newTempGCRoutineManager(t *testing.T, service string, exec executor.SQLExecutor) *RoutineManager {
+	t.Helper()
+	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, nil)
 	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
-
-	// active session matches first table
-	rm := &RoutineManager{
-		ctx:            context.Background(),
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(service, rt) })
+	ctrl := gomock.NewController(t)
+	return &RoutineManager{
+		ctx:            t.Context(),
+		service:        service,
 		sessionManager: queryservice.NewSessionManager(),
-	}
-	rm.sessionManager.AddSession(&fakeSession{id: "active", tenant: "t"})
-
-	// mock ExecWithResult
-	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		return exec.Exec(ctx, sql, executor.Options{})
-	}
-	defer func() { iscp.ExecWithResult = origExecWithResult }()
-
-	mo := &MOServer{
-		rm:      rm,
-		service: "cn-ut",
 		pu: &config.ParameterUnit{
 			StorageEngine: mock_frontend.NewMockEngine(ctrl),
 			TxnClient:     mock_frontend.NewMockTxnClient(ctrl),
 		},
-	}
-
-	err := mo.cleanOrphanTempTables()
-	if err != nil {
-		t.Fatalf("cleanOrphanTempTables err: %v", err)
-	}
-
-	// Should drop only the dead table
-	if len(exec.drops) != 1 || !strings.Contains(exec.drops[0], "__mo_tmp_dead_t1") {
-		t.Fatalf("unexpected drops: %+v", exec.drops)
 	}
 }
 
-// TestStartTempTableGC_Lifecycle verifies the GC loop runs and can be stopped.
-func TestStartTempTableGC_Lifecycle(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	rt := moruntime.NewRuntime(metadata.ServiceType_CN, "cn-ut-gc", nil, moruntime.WithClock(clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, time.Duration(0))))
-	moruntime.SetupServiceBasedRuntime("cn-ut-gc", rt)
-
-	// We only care that cleanOrphanTempTables is called.
-	// We mock ExecWithResult to signal via a channel.
-	called := make(chan struct{}, 1)
-	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		select {
-		case called <- struct{}{}:
-		default:
-		}
-		// return empty result to avoid further processing/errors in cleanOrphanTempTables
-		return buildResult(nil, nil), nil
+func TestCleanOrphanTempTables(t *testing.T) {
+	const local, peer = "cn-gc-local", "cn_gc_PEER"
+	active, orphan := uuid.New(), uuid.New()
+	plain := defines.GenTempTableNameForCN(local, orphan, "db", "plain")
+	quoted := defines.GenTempTableNameForCN(local, orphan, "Db`Name", "Quoted`Name")
+	legacy := defines.GenTempTableName(orphan, "db", "legacy")
+	exec := &stubExecutor{}
+	rm := newTempGCRoutineManager(t, local, exec)
+	exec.query = func() executor.Result {
+		// A session published during candidate discovery must be observed.
+		rm.sessionManager.AddSession(&fakeSession{id: active.String(), tenant: "sys"})
+		return buildResult([]string{"db", "db", "db", "Db`Name", "db", "db", "db"}, []string{
+			defines.GenTempTableNameForCN(local, active, "db", "live"),
+			defines.GenTempTableNameForCN(peer, uuid.New(), "db", "peer"),
+			plain, quoted, legacy, "permanent", defines.GenTempTableName(orphan, "db", "cn$bad_alias"),
+		})
 	}
-	defer func() { iscp.ExecWithResult = origExecWithResult }()
-
-	// Setup minimal server
-	ctx, cancel := context.WithCancel(context.Background())
-	rm := &RoutineManager{
-		ctx:            ctx,
-		sessionManager: queryservice.NewSessionManager(),
+	require.NoError(t, rm.cleanOrphanTempTables())
+	require.Len(t, exec.drops, 3)
+	for i, want := range [][2]string{{"db", plain}, {"Db`Name", quoted}, {"db", legacy}} {
+		stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, exec.drops[i], exec.dropCaseModes[i])
+		require.NoError(t, err, exec.drops[i])
+		require.Len(t, stmts, 1)
+		drop := stmts[0].(*tree.DropTable)
+		defer drop.Free()
+		require.True(t, drop.IfExists)
+		require.Len(t, drop.Names, 1)
+		require.Equal(t, want[0], string(drop.Names[0].SchemaName))
+		require.Equal(t, want[1], string(drop.Names[0].ObjectName))
 	}
-	// Inject a valid executor for the check inside cleanOrphanTempTables
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &stubExecutor{})
-
-	mo := &MOServer{
-		rm:      rm,
-		service: "cn-ut-gc",
-		pu: &config.ParameterUnit{
-			StorageEngine: mock_frontend.NewMockEngine(ctrl),
-			TxnClient:     mock_frontend.NewMockTxnClient(ctrl),
-		},
-	}
-
-	// Start GC with short interval
-	mo.startTempTableGC(time.Millisecond * 10)
-
-	// valid it runs
-	select {
-	case <-called:
-		// success
-	case <-time.After(time.Second):
-		t.Fatal("GC loop did not run within timeout")
-	}
-
-	// Stop
-	cancel()
-	mo.wg.Wait()
 }
 
-// TestStartTempTableGC_PanicRecovery verifies the GC loop recovers from panics.
-func TestStartTempTableGC_PanicRecovery(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+// Report only the collecting CN, as HAKeeper does after a peer's heartbeat
+// expires. The peer still has a live SQL session.
+type tempGCKeeper struct {
+	logservice.CNHAKeeperClient
+}
 
-	rt := moruntime.NewRuntime(metadata.ServiceType_CN, "cn-ut-panic", nil, moruntime.WithClock(clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, time.Duration(0))))
-	moruntime.SetupServiceBasedRuntime("cn-ut-panic", rt)
+func (tempGCKeeper) GetClusterState(context.Context) (logpb.CheckerState, error) {
+	var state logpb.CheckerState
+	state.CNState.Stores = map[string]logpb.CNStoreInfo{"gc-survivor": {}}
+	return state, nil
+}
 
-	var callCount atomic.Int32
-	recovered := make(chan struct{}, 1)
+func TestCleanOrphanTempTablesMissingLivePeer(t *testing.T) {
+	const local, peer = "gc-survivor", "gc-missing"
+	live := uuid.New()
+	exec := &stubExecutor{query: func() executor.Result {
+		return buildResult([]string{"db"}, []string{defines.GenTempTableNameForCN(peer, live, "db", "live")})
+	}}
+	survivor := newTempGCRoutineManager(t, local, exec)
+	owner := newTempGCRoutineManager(t, peer, exec)
+	session := &fakeSession{id: live.String(), tenant: "sys"}
+	owner.sessionManager.AddSession(session)
+	survivor.pu.HAKeeperClient = tempGCKeeper{}
+	require.NoError(t, survivor.cleanOrphanTempTables())
+	require.NoError(t, owner.cleanOrphanTempTables())
+	require.Empty(t, exec.drops)
 
-	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		n := callCount.Add(1)
-		if n == 1 {
-			panic("simulated panic in GC")
-		}
-		// Subsequent calls success
-		select {
-		case recovered <- struct{}{}:
-		default:
-		}
-		return buildResult(nil, nil), nil
-	}
-	defer func() { iscp.ExecWithResult = origExecWithResult }()
+	owner.sessionManager.RemoveSession(session)
+	require.NoError(t, owner.cleanOrphanTempTables())
+	require.Len(t, exec.drops, 1)
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	rm := &RoutineManager{
-		ctx:            ctx,
-		sessionManager: queryservice.NewSessionManager(),
-	}
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &stubExecutor{})
+func TestStartTempTableGC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		exec := &stubExecutor{query: func() executor.Result {
+			if calls.Add(1) == 1 {
+				panic("startup scan failed")
+			}
+			return executor.Result{}
+		}}
+		rm := newTempGCRoutineManager(t, "gc-loop", exec)
+		rm.ctx, rm.cancel = context.WithCancel(t.Context())
+		mo := &MOServer{rm: rm}
+		mo.startTempTableGC(24 * time.Hour)
+		synctest.Wait()
+		require.Equal(t, int32(1), calls.Load(), "startup sweep must not wait for the first tick")
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
+		require.Equal(t, int32(2), calls.Load(), "a failed sweep must not stop periodic GC")
+		require.NoError(t, mo.Stop())
+	})
+}
 
-	mo := &MOServer{
-		rm:      rm,
-		service: "cn-ut-panic",
-		pu: &config.ParameterUnit{
-			StorageEngine: mock_frontend.NewMockEngine(ctrl),
-			TxnClient:     mock_frontend.NewMockTxnClient(ctrl),
-		},
-	}
+func TestStopDrainsTemporaryTableCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const service = "gc-drain"
+		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+		pu.SV.SetDefaultValues()
+		InitServerLevelVars(service)
+		setPu(service, pu)
+		rm, err := NewRoutineManager(t.Context(), service)
+		require.NoError(t, err)
+		mo := &MOServer{rm: rm}
+		var finished bool
+		exec := &stubExecutor{drop: func(ctx context.Context) error {
+			<-ctx.Done()
+			finished = true
+			return ctx.Err()
+		}}
+		rt := moruntime.DefaultRuntime()
+		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+		moruntime.SetupServiceBasedRuntime(service, rt)
+		defer moruntime.CompareAndDeleteServiceBasedRuntime(service, rt)
 
-	// Start GC
-	mo.startTempTableGC(time.Millisecond * 10)
+		ses := NewSession(t.Context(), service, &testMysqlWriter{}, nil)
+		ses.setRoutineManager(rm)
+		ses.AddTempTable("db", "a", "physical_a")
+		ses.AddTempTable("db", "b", "physical_b")
+		ses.Close()
+		synctest.Wait()
+		require.Len(t, exec.drops, 1)
+		require.False(t, finished, "ordinary disconnect must not wait on DROP")
 
-	// Wait for recovery (second call)
-	select {
-	case <-recovered:
-		// success
-	case <-time.After(time.Second):
-		t.Fatal("GC loop did not recover from panic within timeout")
-	}
-
-	// Stop
-	cancel()
-	mo.wg.Wait()
+		start := time.Now()
+		require.NoError(t, mo.Stop())
+		require.True(t, finished, "stop must join the cancelled DROP")
+		require.Equal(t, tempTableCleanupGrace, time.Since(start))
+		require.Len(t, exec.drops, 1, "do not start another DROP after cancellation")
+	})
 }

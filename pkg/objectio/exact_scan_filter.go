@@ -62,7 +62,20 @@ type ExactScanPredicate struct {
 }
 
 // ExactScanFilter is immutable after admission and owns its scalar descriptors.
-type ExactScanFilter struct{ predicates []ExactScanPredicate }
+type ExactScanFilter struct {
+	predicates []ExactScanPredicate
+	steps      []exactStep
+}
+
+// exactStep is what runs in one pass over the rows: one predicate, or several
+// that compare the same column with constants.
+type exactStep struct {
+	ps []ExactScanPredicate
+	// The values that pass all of ps, if they have no gap: from lo to lo+span, as
+	// bits of the column's type.
+	isRange, none bool
+	lo, span      uint64
+}
 
 func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 	if len(predicates) == 0 {
@@ -88,7 +101,57 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 			return nil
 		}
 	}
-	return &ExactScanFilter{predicates: predicates}
+	return &ExactScanFilter{predicates: predicates, steps: exactSteps(predicates)}
+}
+
+// exactSteps splits ps into the steps of a filter. Neighbors that compare a
+// column with constants are one step.
+func exactSteps(ps []ExactScanPredicate) []exactStep {
+	var steps []exactStep
+	var seen uint64 // the columns with bounds, modulo 64
+	again := false
+	for rest := ps; len(rest) > 0; {
+		step := exactStep{ps: exactConstRun(rest)}
+		rest = rest[len(step.ps):]
+		if step.isBounds() {
+			column := uint64(1) << (uint(step.ps[0].Column) % 64)
+			again = again || seen&column != 0
+			seen |= column
+		}
+		steps = append(steps, step)
+	}
+	if again {
+		steps = joinExactBounds(steps)
+	}
+	for i := range steps {
+		if len(steps[i].ps) > 1 {
+			steps[i].setRange()
+		}
+	}
+	return steps
+}
+
+// joinExactBounds joins a step of bounds to the first one of its column, whose
+// pass over the rows runs anyway. Only whole steps join, so no other step gains or
+// loses a predicate. It reuses steps.
+func joinExactBounds(steps []exactStep) []exactStep {
+	firstOf := make(map[int]int) // column -> its first step of bounds in joined
+	joined := steps[:0]
+	for _, step := range steps {
+		if step.isBounds() {
+			p := &step.ps[0]
+			first, ok := firstOf[p.Column]
+			if ok && joined[first].ps[0].Type.Oid == p.Type.Oid {
+				joined[first].ps = append(joined[first].ps, step.ps...)
+				continue
+			}
+			if !ok {
+				firstOf[p.Column] = len(joined)
+			}
+		}
+		joined = append(joined, step)
+	}
+	return joined
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
@@ -264,6 +327,7 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		stats.Selection = kept
 		return stats, nil
 	}
+	keepDict := DictOutput(ctx)
 	for i := range destinations {
 		if stats.Applied && out.skips(i) {
 			continue
@@ -272,12 +336,20 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, err
 		}
 		dm := exactDestinationMP(destinations[i], mp)
+		view := &state.views[i]
+		// Under WithDictOutput a DICT column keeps its codes: the 1-byte
+		// codes are compacted and the dictionary is copied.
+		coded := keepDict && count > 0 && view.IsDict() && destinations[i].Length() == 0
 		switch {
 		case count == 0:
+		case coded && kept == nil:
+			_, err = vector.CopyDict(destinations[i], view, dm)
+		case coded:
+			_, err = vector.CopyDictByMask(destinations[i], view, kept, dm)
 		case kept == nil:
-			err = destinations[i].UnionBatch(&state.views[i], 0, n, nil, dm)
+			err = destinations[i].UnionBatch(view, 0, n, nil, dm)
 		default:
-			err = destinations[i].UnionByMask(&state.views[i], kept, dm)
+			err = destinations[i].UnionByMask(view, kept, dm)
 		}
 		if err != nil {
 			return stats, err
@@ -321,10 +393,30 @@ func exactDestinationMP(vec *vector.Vector, mp *mpool.MPool) *mpool.MPool {
 	return mp
 }
 
+// SelectRows evaluates the filter over the first n rows of columns, which the
+// caller has read, and leaves them as they are. It returns the kept rows, a
+// read-only view valid until the state is next used, and their count. ok is
+// false, and nothing is evaluated, when the filter does not fit the columns.
+func (s *ExactScanState) SelectRows(columns []*vector.Vector, n int) (kept *bitmap.Bitmap, count int, ok bool) {
+	for i := range s.filter.predicates {
+		p := &s.filter.predicates[i]
+		if p.Compare || p.Column >= len(columns) || columns[p.Column] == nil || columns[p.Column].Length() != n ||
+			columns[p.Column].GetType().Oid != p.Type.Oid || columns[p.Column].GetType().Scale != p.Type.Scale {
+			return nil, 0, false
+		}
+	}
+	kept, count = s.selectRowsOf(func(column int) *vector.Vector { return columns[column] }, nil, n)
+	return kept, count, true
+}
+
 // selectRows evaluates every predicate over the block's n rows, starting from
 // selection (nil: every row), into the state's bitmap. It returns the kept
 // rows, a read-only view valid until the state is next used, and their count.
 func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
+	return s.selectRowsOf(func(column int) *vector.Vector { return &s.views[column] }, selection, n)
+}
+
+func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
 	const header = bitmap.MarshalHeaderSize / 8
 	nw := (n + 63) / 64
 	if cap(s.sel) < header+nw {
@@ -344,39 +436,41 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 			words[nw-1] = 1<<uint(tail) - 1
 		}
 	}
-	for i := range s.filter.predicates {
-		p := &s.filter.predicates[i]
-		v := &s.views[p.Column]
+	for i := range s.filter.steps {
+		step := &s.filter.steps[i]
+		p := &step.ps[0]
+		v := column(p.Column)
 		if p.Compare {
-			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
+			andExactColumnsOf(v, column(p.Against), p, words, n)
 			continue
 		}
 		if p.Op == ExactScanIn {
 			andExactStringIn(v, p.members, words, n)
 			continue
 		}
+		// typeswitch:partial the filter admits no other types (NewExactScanFilter)
 		switch p.Type.Oid {
 		case types.T_int8:
-			andExactOrdered[int8, int8](v, p, words, n)
+			andExactOrdered[int8, int8, uint8](v, step, words, n)
 		case types.T_int16:
-			andExactOrdered[int16, int16](v, p, words, n)
+			andExactOrdered[int16, int16, uint16](v, step, words, n)
 		case types.T_int32:
-			andExactOrdered[int32, int32](v, p, words, n)
+			andExactOrdered[int32, int32, uint32](v, step, words, n)
 		case types.T_date:
-			andExactOrdered[types.Date, int32](v, p, words, n)
+			andExactOrdered[types.Date, int32, uint32](v, step, words, n)
 		case types.T_int64:
-			andExactOrdered[int64, int64](v, p, words, n)
+			andExactOrdered[int64, int64, uint64](v, step, words, n)
 		case types.T_decimal64:
 			// Keep the physical slice typed Decimal64; compare its signed coefficients.
-			andExactOrdered[types.Decimal64, int64](v, p, words, n)
+			andExactOrdered[types.Decimal64, int64, uint64](v, step, words, n)
 		case types.T_uint8:
-			andExactOrdered[uint8, uint8](v, p, words, n)
+			andExactOrdered[uint8, uint8, uint8](v, step, words, n)
 		case types.T_uint16:
-			andExactOrdered[uint16, uint16](v, p, words, n)
+			andExactOrdered[uint16, uint16, uint16](v, step, words, n)
 		case types.T_uint32:
-			andExactOrdered[uint32, uint32](v, p, words, n)
+			andExactOrdered[uint32, uint32, uint32](v, step, words, n)
 		case types.T_uint64:
-			andExactOrdered[uint64, uint64](v, p, words, n)
+			andExactOrdered[uint64, uint64, uint64](v, step, words, n)
 		default:
 			panic(moerr.NewInternalErrorNoCtx("unadmitted exact scan type"))
 		}
@@ -390,60 +484,82 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 	return &s.kept, count
 }
 
+// exactConstRun returns the first of ps and, if it is a comparison with a constant,
+// those right after it that compare the same column with a constant too. Appending
+// to the result copies it.
+func exactConstRun(ps []ExactScanPredicate) []ExactScanPredicate {
+	n := 1
+	if ps[0].Compare || ps[0].Op == ExactScanIn {
+		return ps[:n:n]
+	}
+	for n < len(ps) && ps[n].Column == ps[0].Column && ps[n].Type.Oid == ps[0].Type.Oid &&
+		!ps[n].Compare && ps[n].Op != ExactScanIn {
+		n++
+	}
+	return ps[:n:n]
+}
+
+// isBounds reports whether the step only compares a column with constants, and
+// the values that pass have no gap.
+func (step *exactStep) isBounds() bool {
+	for i := range step.ps {
+		if p := &step.ps[i]; p.Compare || p.Op == ExactScanIn || p.Op == ExactScanNE {
+			return false
+		}
+	}
+	return true
+}
+
 type exactOrdered interface {
 	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64
 }
 
+type exactUnsigned interface {
+	~uint8 | ~uint16 | ~uint32 | ~uint64
+}
+
 // andExactOrdered clears in words, the kept rows of the block's n rows, every
-// row where v fails p. NULL never passes.
-func andExactOrdered[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
+// row where v fails one of the step's predicates. NULL never passes. C is the type T compares as, U
+// the unsigned type of the same width.
+func andExactOrdered[T, C exactOrdered, U exactUnsigned](v *vector.Vector, step *exactStep, words []uint64, n int) {
+	ps := step.ps
 	if v.IsConstNull() {
 		clear(words)
 		return
 	}
 	if v.IsDict() {
-		andExactDict[T, C](v, p, words, n)
+		andExactDict[T, C](v, ps, words, n)
 		return
 	}
 	values := vector.MustFixedColNoTypeCheck[T](v)
-	bound := C(p.Value)
 	if v.IsConst() {
-		value := C(values[0])
-		keep := false
-		switch p.Op {
-		case ExactScanEQ:
-			keep = value == bound
-		case ExactScanNE:
-			keep = value != bound
-		case ExactScanLT:
-			keep = value < bound
-		case ExactScanLE:
-			keep = value <= bound
-		case ExactScanGT:
-			keep = value > bound
-		case ExactScanGE:
-			keep = value >= bound
-		}
-		if !keep {
-			clear(words)
+		for i := range ps {
+			if !exactCompare(C(values[0]), C(ps[i].Value), ps[i].Op) {
+				clear(words)
+				return
+			}
 		}
 		return
 	}
 	values = values[:n]
-	switch p.Op {
-	case ExactScanEQ:
-		andExactEQ[T, C](values, bound, words)
-	case ExactScanNE:
-		andExactNE[T, C](values, bound, words)
-	case ExactScanLT:
-		andExactLT[T, C](values, bound, words)
-	case ExactScanLE:
-		andExactLE[T, C](values, bound, words)
-	case ExactScanGT:
-		andExactGT[T, C](values, bound, words)
-	case ExactScanGE:
-		andExactGE[T, C](values, bound, words)
+	switch {
+	case step.none:
+		clear(words)
+		return
+	case step.isRange:
+		andExactRange(values, U(step.lo), U(step.span), words)
+		andNotNull(v, words)
+	default:
+		for i := range ps {
+			andExactCompare[T, C](values, C(ps[i].Value), ps[i].Op, words)
+			if i == 0 {
+				andNotNull(v, words) // now, so that the others need not test these rows
+			}
+		}
 	}
+}
+
+func andNotNull(v *vector.Vector, words []uint64) {
 	if nulls := v.GetNulls(); !nulls.IsEmpty() {
 		nb := nulls.GetBitmap()
 		for i := range words {
@@ -452,27 +568,135 @@ func andExactOrdered[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate,
 	}
 }
 
-// andExactDict is andExactOrdered for a DICT vector: p is tested once per
+// setRange looks for the range of values that pass all comparisons of the step.
+func (step *exactStep) setRange() {
+	// typeswitch:partial the filter admits no other types (NewExactScanFilter)
+	switch step.ps[0].Type.Oid {
+	case types.T_int8:
+		setExactRange[int8](step)
+	case types.T_int16:
+		setExactRange[int16](step)
+	case types.T_int32, types.T_date:
+		setExactRange[int32](step)
+	case types.T_int64, types.T_decimal64:
+		setExactRange[int64](step)
+	case types.T_uint8:
+		setExactRange[uint8](step)
+	case types.T_uint16:
+		setExactRange[uint16](step)
+	case types.T_uint32:
+		setExactRange[uint32](step)
+	case types.T_uint64:
+		setExactRange[uint64](step)
+	}
+}
+
+func setExactRange[C exactOrdered](step *exactStep) {
+	lo, hi, ok := exactRange[C](step.ps)
+	step.isRange, step.none = ok, ok && lo > hi
+	step.lo, step.span = uint64(lo), uint64(hi)-uint64(lo)
+}
+
+// exactRange returns the smallest and the largest value that pass all of ps, lo >
+// hi if none does. It reports false if the values that pass have a gap.
+func exactRange[C exactOrdered](ps []ExactScanPredicate) (lo, hi C, ok bool) {
+	least, most := exactLimits[C]()
+	lo, hi = least, most
+	for i := range ps {
+		bound := C(ps[i].Value)
+		switch ps[i].Op {
+		case ExactScanEQ:
+			lo, hi = max(lo, bound), min(hi, bound)
+		case ExactScanGE:
+			lo = max(lo, bound)
+		case ExactScanLE:
+			hi = min(hi, bound)
+		case ExactScanGT:
+			if bound == most {
+				return most, least, true
+			}
+			lo = max(lo, bound+1)
+		case ExactScanLT:
+			if bound == least {
+				return most, least, true
+			}
+			hi = min(hi, bound-1)
+		default:
+			return 0, 0, false
+		}
+	}
+	return lo, hi, true
+}
+
+// exactLimits returns the smallest and the largest value of C.
+func exactLimits[C exactOrdered]() (least, most C) {
+	var zero C
+	if zero-1 > 0 {
+		return 0, zero - 1
+	}
+	// The sign bit alone.
+	for least = 1; least<<1 != 0; least <<= 1 {
+	}
+	return least, least - 1
+}
+
+func andExactCompare[T, C exactOrdered](values []T, bound C, op ExactScanOp, words []uint64) {
+	switch op {
+	case ExactScanEQ:
+		andExactEQ(values, bound, words)
+	case ExactScanNE:
+		andExactNE(values, bound, words)
+	case ExactScanLT:
+		andExactLT(values, bound, words)
+	case ExactScanLE:
+		andExactLE(values, bound, words)
+	case ExactScanGT:
+		andExactGT(values, bound, words)
+	case ExactScanGE:
+		andExactGE(values, bound, words)
+	}
+}
+
+// andExactDict is andExactOrdered for a DICT vector: ps are tested once per
 // dictionary entry, and each row looks its code up. The NULL code never
-// passes.
-func andExactDict[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
+// passes. Like the comparison kernels below, it looks up only the kept rows of
+// a word that keeps few.
+func andExactDict[T, C exactOrdered](v *vector.Vector, ps []ExactScanPredicate, words []uint64, n int) {
 	var dict vector.Vector
 	v.DictEntries(&dict)
 	values := vector.MustFixedColNoTypeCheck[T](&dict)
-	bound := C(p.Value)
-	var pass [256]bool
+	var pass [256]uint8
+	bound := C(ps[0].Value)
 	for c, value := range values {
-		pass[c] = exactCompare(C(value), bound, p.Op)
+		pass[c] = uint8(b2u(exactCompare(C(value), bound, ps[0].Op)))
+	}
+	for i := range ps[1:] {
+		p := &ps[i+1]
+		bound := C(p.Value)
+		for c, value := range values {
+			pass[c] &= uint8(b2u(exactCompare(C(value), bound, p.Op)))
+		}
 	}
 	codes := v.DictCodes()[:n]
 	for w, word := range words {
 		if word == 0 {
 			continue
 		}
-		rows := codes[w*64 : min(w*64+64, n)]
+		base := w * 64
 		var keep uint64
-		for b, code := range rows {
-			keep |= b2u(pass[code]) << uint(b)
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				keep |= uint64(pass[codes[base+i]]) << (uint(i) & 63)
+			}
+		} else if base+64 <= n {
+			for i, code := range (*[64]uint8)(codes[base : base+64]) {
+				keep |= uint64(pass[code]) << (uint(i) & 63)
+			}
+		} else {
+			for i, code := range codes[base:] {
+				keep |= uint64(pass[code]) << (uint(i) & 63)
+			}
 		}
 		words[w] = word & keep
 	}
@@ -675,6 +899,52 @@ func andExactGE[T, C exactOrdered](values []T, bound C, words []uint64) {
 			for i, v := range values[base:] {
 				m |= b2u(C(v) >= bound) << (uint(i) & 63)
 			}
+		}
+		words[w] = word & m
+	}
+}
+
+// andExactRange keeps the values from lo to lo+span. The difference to lo wraps
+// around for a smaller value and is then larger than span, signed or not. This is
+// one more step for a row than a single comparison takes, so the loops are written to
+// save at least that: a range must not cost more than its first bound alone, which
+// may remove all rows.
+func andExactRange[T exactOrdered, U exactUnsigned](values []T, lo, span U, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		sparse := bits.OnesCount64(word) <= exactSparseBits
+		if sparse && base+64 <= len(values) {
+			rows := (*[64]T)(values[base : base+64])
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m) & 63
+				word &^= b2u(U(rows[i])-lo > span) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		rows := values[base:min(base+64, len(values))]
+		if sparse {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(U(rows[i])-lo > span) << (uint(i) & 63)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		i := 0
+		for ; i+8 <= len(rows); i += 8 {
+			r := (*[8]T)(rows[i : i+8])
+			m |= (b2u(U(r[0])-lo <= span) | b2u(U(r[1])-lo <= span)<<1 |
+				b2u(U(r[2])-lo <= span)<<2 | b2u(U(r[3])-lo <= span)<<3 |
+				b2u(U(r[4])-lo <= span)<<4 | b2u(U(r[5])-lo <= span)<<5 |
+				b2u(U(r[6])-lo <= span)<<6 | b2u(U(r[7])-lo <= span)<<7) << (uint(i) & 63)
+		}
+		for ; i < len(rows); i++ {
+			m |= b2u(U(rows[i])-lo <= span) << (uint(i) & 63)
 		}
 		words[w] = word & m
 	}

@@ -923,6 +923,20 @@ func caseCheckTypes(_ []overload, inputs []types.Type) checkResult {
 			return newCheckResultWithCast(0, finalTypes)
 		}
 
+		if retType, handled, valid := conditionalJSONType(source); handled {
+			if !valid {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			finalTypes := make([]types.Type, l)
+			for i := range finalTypes {
+				if isValue(i) {
+					finalTypes[i] = retType
+				} else {
+					finalTypes[i] = caseConditionFinalType(inputs, i)
+				}
+			}
+			return newCheckResultWithCast(0, finalTypes)
+		}
 		if retType, ok := binaryStringCommonType(source); ok {
 			finalTypes := make([]types.Type, len(inputs))
 			for i := range finalTypes {
@@ -1399,6 +1413,12 @@ func iffCheckTypes(_ []overload, inputs []types.Type) checkResult {
 				return newCheckResultWithCast(0, finalTypes)
 			}
 		}
+		if retType, handled, valid := conditionalJSONType(source); handled {
+			if !valid {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
+		}
 		if retType, ok := binaryStringCommonType(source); ok {
 			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
 		}
@@ -1716,18 +1736,31 @@ func unaryMinusMatch(overloads []overload, inputs []types.Type) checkResult {
 			// subtraction. The temporal-to-FLOAT64 cast preserves its numeric
 			// calendar representation and session-time-zone interpretation.
 			return newCheckResultWithCast(5, []types.Type{types.T_float64.ToType()})
+		case types.T_enum:
+			// An ordinal goes up to 65535.
+			return newCheckResultWithCast(3, []types.Type{types.T_int64.ToType()})
+		}
+		if inputs[0].Oid.IsMySQLString() {
+			// Read a string as BIGINT, like binary arithmetic does. TEXT, BLOB,
+			// BINARY and VARBINARY cast to every integer type at the same cost,
+			// so fixedTypeMatch takes the first one, which has 8 bits.
+			return newCheckResultWithCast(3, []types.Type{types.T_int64.ToType()})
 		}
 	}
 	return fixedTypeMatch(overloads, inputs)
 }
 
-// unaryPlusMatch widens a low-precision float operand to float32 (overload 8); every
-// other type keeps its existing unary-plus overload.
+// unaryPlusMatch widens a low-precision float operand to float32 (overload 8) and
+// a string operand to BIGINT (overload 7); every other type keeps its existing
+// unary-plus overload.
 func unaryPlusMatch(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 1 {
 		switch inputs[0].Oid {
 		case types.T_bf16, types.T_float16, types.T_float8, types.T_float4:
 			return newCheckResultWithCast(8, []types.Type{types.T_float32.ToType()})
+		}
+		if inputs[0].Oid.IsMySQLString() {
+			return newCheckResultWithCast(7, []types.Type{types.T_int64.ToType()})
 		}
 	}
 	return fixedTypeMatch(overloads, inputs)

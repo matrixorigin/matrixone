@@ -641,7 +641,7 @@ func (ctr *container) probe(
 			rowCountIncrease++
 
 		case plan.Node_SEMI, plan.Node_ANTI:
-			matches, _, _, _, scanErr := ctr.scanProbeMatches(
+			matches, _, _, hasNull, scanErr := ctr.scanProbeMatches(
 				ap, proc, inbat, i, mpbat, 1)
 			if scanErr != nil {
 				return scanErr
@@ -651,7 +651,7 @@ func (ctr *container) probe(
 				return nil
 			}
 			emit := ap.JoinType == plan.Node_SEMI && matches > 0 ||
-				ap.JoinType == plan.Node_ANTI && matches == 0
+				ap.JoinType == plan.Node_ANTI && matches == 0 && !(ap.NullAware && hasNull)
 			if !emit {
 				break
 			}

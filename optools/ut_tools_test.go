@@ -177,6 +177,7 @@ func TestInstallGoUTAnalysisChecksCachedVersion(t *testing.T) {
 }
 
 func TestUTSummaryUsesInstalledAnalyzer(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		useGOPATH      bool
@@ -304,6 +305,7 @@ ut_process_group_alive 42 || status=$?
 }
 
 func TestUTProcessGroupsEscalateAfterTerm(t *testing.T) {
+	t.Parallel()
 	processPath, err := filepath.Abs("ut_process.bash")
 	if err != nil {
 		t.Fatal(err)

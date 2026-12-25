@@ -61,3 +61,37 @@ def test_tensor_functions_need_torch(monkeypatch):
     ):
         with pytest.raises(ImportError, match="matrixone-python-sdk\\[torch\\]"):
             call()
+
+
+@pytest.mark.parametrize(
+    "fmt,format_code,dim,expected_scales,expected_elements",
+    [
+        ("vecf8", 1, 31, 1, 31),
+        ("vecf8", 1, 32, 1, 32),
+        ("vecf8", 1, 33, 2, 33),
+        ("vecf8", 1, 63, 2, 63),
+        ("vecf8", 1, 64, 2, 64),
+        ("vecf8", 1, 65, 3, 65),
+        ("vecf4", 2, 15, 1, 8),
+        ("vecf4", 2, 16, 1, 8),
+        ("vecf4", 2, 17, 2, 9),
+        ("vecf4", 2, 31, 2, 16),
+        ("vecf4", 2, 32, 2, 16),
+        ("vecf4", 2, 33, 3, 17),
+    ],
+)
+def test_cell_layout_at_block_boundaries(fmt, format_code, dim, expected_scales, expected_elements):
+    # Build a synthetic zero-valued cell with the documented wire layout
+    # independently of the SDK size helpers. Odd vecf4 dimensions occupy
+    # a whole final packed byte, and only the next block adds a scale.
+    cell = (
+        bytes([1, format_code, 0, 0])
+        + dim.to_bytes(4, "little")
+        + bytes.fromhex("0000803f")
+        + bytes(expected_scales + expected_elements)
+    )
+    assert vecblock.scale_count(fmt, dim) == expected_scales
+    assert vecblock.element_bytes(fmt, dim) == expected_elements
+    assert vecblock.cell_size(fmt, dim) == len(cell)
+    assert vecblock.cell_format(cell) == fmt
+    assert vecblock.cell_sql(cell) == f"CAST(CAST(x'{cell.hex()}' AS BLOB) AS {fmt}({dim}))"

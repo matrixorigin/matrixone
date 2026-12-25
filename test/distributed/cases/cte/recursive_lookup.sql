@@ -51,6 +51,8 @@ with recursive r(v) as (select 5 union select e.dst from r join edge e on e.src 
 -- @regex("lookup join", true)
 explain phyplan with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r;
 with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r order by d, v;
+-- a recursion that starts from a whole table joins the tables before it
+with recursive r(v, d) as (select id, 0 from reply union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 2) select d, count(*), sum(v) from r group by d order by d;
 -- a small table on both ends of the lookup
 -- @regex("lookup join", true)
 explain phyplan with recursive r(v, d) as (select cast(5 as signed), 0 union all select b.id, r.d + 1 from r, vertex a, edge e, vertex b where a.id = r.v and a.kind > 0 and e.src = a.id and b.id = e.dst and r.d < 6) select * from r;

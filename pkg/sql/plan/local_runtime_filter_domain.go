@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -562,7 +563,7 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 			continue
 		}
 		domain := &planpb.LocalRuntimeFilterDomain{SourceScanNodeId: source,
-			SourceColumnName: hint.SourceColumnName, KeyType: hint.KeyType}
+			SourceColumnName: hint.SourceColumnName, KeyType: hint.KeyType, BuildRows: hint.BuildRows, KeyBitmap: hint.KeyBitmap}
 		for _, target := range hint.Targets {
 			if target == nil {
 				continue
@@ -605,11 +606,11 @@ func deriveFoldedLocalDomains(q *planpb.Query, ctx CompilerContext) []*planpb.Lo
 	if cache == nil {
 		return nil
 	}
-	return LocalRuntimeFilterDomains(q, func(scan *planpb.Node, column string) float64 {
-		stats := cache.Get(scan.TableDef.TblId)
-		if !stats.Exists() || stats.GetStats() == nil {
-			return -1
+	return localRuntimeFilterDomainsWithStats(q, func(tableID uint64) *pb.StatsInfo {
+		stats := cache.Get(tableID)
+		if !stats.Exists() {
+			return nil
 		}
-		return stats.GetStats().NdvMap[column]
+		return stats.GetStats()
 	})
 }

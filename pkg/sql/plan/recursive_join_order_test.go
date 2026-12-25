@@ -75,36 +75,75 @@ func TestRecursiveStepJoinOrder(t *testing.T) {
 			if strings.Contains(tc.step, "partsupp") {
 				first = "select c_custkey from customer where c_custkey = 1"
 			}
-			sql := "with recursive r(k) as (" + first + " union " + tc.step + ") select count(*) from r"
-			ctx := &recursiveStepContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), cache: NewStatsCache()}
-			p, err := BuildPlan(ctx, parseRecursiveStep(t, sql), false, nil)
-			require.NoError(t, err)
-			query := p.GetQuery()
-			var shape func(id int32) string
-			shape = func(id int32) string {
-				node := query.Nodes[id]
-				switch node.NodeType {
-				case planpb.Node_RECURSIVE_SCAN:
-					return "r"
-				case planpb.Node_TABLE_SCAN:
-					return node.TableDef.Name
-				case planpb.Node_JOIN:
-					return fmt.Sprintf("(%s %s)", shape(node.Children[0]), shape(node.Children[1]))
-				}
-				require.Len(t, node.Children, 1, node.NodeType.String())
-				return shape(node.Children[0])
-			}
-			var steps []string
-			for _, step := range query.Steps {
-				for _, node := range query.Nodes {
-					if node.NodeType == planpb.Node_RECURSIVE_CTE && len(node.SourceStep) == 2 && node.SourceStep[1] < int32(len(query.Steps)) && query.Steps[node.SourceStep[1]] == step {
-						steps = append(steps, shape(step))
-					}
-				}
-			}
-			require.Equal(t, []string{tc.want}, steps, strings.TrimSpace(sql))
+			require.Equal(t, tc.want, recursiveStepShape(t, first, tc.step))
 		})
 	}
+}
+
+// Lookups stop once a round has an eighth of the rows of the table. A recursion
+// that starts from whole tables of that size would read every table completely,
+// one after another, so the tables are joined in parallel before it. Only what
+// the first round reads counts, never an estimate.
+func TestRecursiveStepJoinOrderFromWholeTables(t *testing.T) {
+	const orders = "select c_nationkey from r, orders, customer where o_orderkey = r.k and c_custkey = o_custkey"
+	const lookups, parallel = "((r orders) customer)", "(r (orders customer))"
+	for _, tc := range []struct{ name, first, want string }{
+		{"whole table", "select o_orderkey from orders", parallel},
+		{"whole table without NULL", "select o_orderkey from orders where o_orderkey is not null", parallel},
+		{"join of whole tables", "select o_orderkey from orders, lineitem where l_orderkey = o_orderkey", parallel},
+		{"literal", "select 1", lookups},
+		{"key", "select o_orderkey from orders where o_orderkey = 1", lookups},
+		// The estimates for these are large, and can be far too large.
+		{"keys", "select o_orderkey from orders where o_orderkey in (1, 2, 3)", lookups},
+		{"pattern", "select o_orderkey from orders where o_comment like 'abc%'", lookups},
+		{"range", "select o_orderkey from orders where o_orderkey > 10", lookups},
+		{"small table", "select cast(n_nationkey as bigint) from nation", lookups},
+		{"join with a small table", "select o_orderkey from orders, nation where n_nationkey = o_custkey", lookups},
+		{"subquery", "select o_orderkey from orders where o_custkey in (select n_nationkey from nation)", lookups},
+		{"limit", "select o_orderkey from (select o_orderkey from orders limit 5) t", lookups},
+		{"aggregate", "select max(o_orderkey) from orders", lookups},
+		// 150,000 customers are a tenth of the orders.
+		{"table below an eighth", "select cast(c_custkey as bigint) from customer", lookups},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, recursiveStepShape(t, tc.first, orders))
+		})
+	}
+}
+
+// recursiveStepShape plans a recursive CTE r(k) and returns the join tree of
+// its recursive member.
+func recursiveStepShape(t *testing.T, first, step string) string {
+	t.Helper()
+	sql := "with recursive r(k) as (" + first + " union " + step + ") select count(*) from r"
+	ctx := &recursiveStepContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), cache: NewStatsCache()}
+	p, err := BuildPlan(ctx, parseRecursiveStep(t, sql), false, nil)
+	require.NoError(t, err)
+	query := p.GetQuery()
+	var shape func(id int32) string
+	shape = func(id int32) string {
+		node := query.Nodes[id]
+		switch node.NodeType {
+		case planpb.Node_RECURSIVE_SCAN:
+			return "r"
+		case planpb.Node_TABLE_SCAN:
+			return node.TableDef.Name
+		case planpb.Node_JOIN:
+			return fmt.Sprintf("(%s %s)", shape(node.Children[0]), shape(node.Children[1]))
+		}
+		require.Len(t, node.Children, 1, node.NodeType.String())
+		return shape(node.Children[0])
+	}
+	var steps []string
+	for _, step := range query.Steps {
+		for _, node := range query.Nodes {
+			if node.NodeType == planpb.Node_RECURSIVE_CTE && len(node.SourceStep) == 2 && node.SourceStep[1] < int32(len(query.Steps)) && query.Steps[node.SourceStep[1]] == step {
+				steps = append(steps, shape(step))
+			}
+		}
+	}
+	require.Len(t, steps, 1, strings.TrimSpace(sql))
+	return steps[0]
 }
 
 func parseRecursiveStep(t *testing.T, sql string) tree.Statement {

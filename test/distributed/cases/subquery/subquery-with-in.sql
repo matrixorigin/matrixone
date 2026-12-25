@@ -670,6 +670,25 @@ INSERT INTO t1 VALUES (1),(2),(3),(4);
 INSERT INTO t2 VALUES (1),(2),(3);
 SELECT t1.a FROM t1 where t1.a in (select t2.a from t2 order by t2.a desc) ;
 
+-- Bounded sorts select different members.
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2 ORDER BY a ASC LIMIT 1) ORDER BY a;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2 ORDER BY a DESC LIMIT 1) ORDER BY a;
+
+-- Hidden sort keys do not change membership, even with NULL and duplicate rows.
+ALTER TABLE t2 ADD COLUMN pattern VARCHAR(20) DEFAULT 'a';
+INSERT INTO t2 VALUES (3, 'z'), (NULL, 'x');
+INSERT INTO t3 VALUES (3), (NULL), (4);
+SELECT a FROM t3 WHERE a IN (SELECT a FROM t2 ORDER BY pattern DESC) ORDER BY a DESC;
+SELECT a FROM t3 WHERE a IN (SELECT a FROM t2) ORDER BY a DESC;
+
+-- Evaluating an invalid pattern in a hidden sort key still raises an error.
+INSERT INTO t2 VALUES (4, '[');
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2 ORDER BY regexp_substr('abc', pattern)) ORDER BY a;
+
+TRUNCATE TABLE t2;
+SELECT a FROM t3 WHERE a IN (SELECT a FROM t2 ORDER BY pattern DESC) ORDER BY a DESC;
+SELECT a FROM t3 WHERE a IN (SELECT a FROM t2) ORDER BY a DESC;
+
 -- @case
 -- @desc:test for [in] subquery with compound index
 -- @label:bvt

@@ -27,6 +27,11 @@ import (
 // costs about as much.
 const minRecursiveLookupRows = 100_000
 
+// maxRecursiveLookupFraction is the part of a table, as 1/n of its rows, from
+// which a round does not look its keys up but reads the whole table. It is the
+// hashedFraction of lookupjoin.
+const maxRecursiveLookupFraction = 8
+
 // RecursiveLookup describes a join of a recursive CTE's previous round with a
 // table on the table's leading key column, so that each round can read only
 // the table rows its keys select.

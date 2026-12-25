@@ -63,6 +63,16 @@ func describeColRef(col *plan.ColRef, buf *bytes.Buffer) {
 	}
 }
 
+// recursiveDedupKeyColumns names the columns a recursive CTE compares, in the
+// notation of its "Output" line; none when it compares the whole row.
+func recursiveDedupKeyColumns(node *plan.Node) []string {
+	columns := make([]string, len(node.RecursiveDedupKey))
+	for i, pos := range node.RecursiveDedupKey {
+		columns[i] = fmt.Sprintf("#[0,%d]", pos)
+	}
+	return columns
+}
+
 func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions, buf *bytes.Buffer) error {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
@@ -204,6 +214,8 @@ func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions,
 			} else {
 				buf.WriteString("@@session." + exprImpl.V.Name)
 			}
+		} else if name, local := strings.CutPrefix(exprImpl.V.Name, plan2.StoredProcedureVariablePrefix); local {
+			buf.WriteString(name)
 		} else {
 			buf.WriteString("@" + exprImpl.V.Name)
 		}

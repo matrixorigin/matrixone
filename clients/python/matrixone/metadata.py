@@ -122,6 +122,8 @@ class BaseMetadataManager:
         indexname: Optional[str] = None,
         distinct_object_name: Optional[bool] = None,
         source_column: Optional[str] = None,
+        *,
+        counts_only: bool = False,
     ) -> str:
         """
         Build metadata_scan SQL query.
@@ -159,8 +161,19 @@ class BaseMetadataManager:
         # Build the SQL query
         if distinct_object_name:
             return f"SELECT DISTINCT object_name FROM metadata_scan({table_token}, {column_param}) g"
-        else:
-            return f"SELECT * FROM metadata_scan({table_token}, {column_param}) g"
+        projection = 'object_name, col_name, rows_cnt, null_cnt' if counts_only else '*'
+        return f"SELECT {projection} FROM metadata_scan({table_token}, {column_param}) g"
+
+    @staticmethod
+    def _scan_columns(columns, distinct_object_name):
+        if isinstance(columns, (str, MetadataColumn)) and columns != '*':
+            columns = [columns]
+        if columns and columns != '*':
+            columns = [MetadataColumn(column).value for column in columns]
+        if distinct_object_name and columns is not None:
+            if columns != ['object_name']:
+                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        return columns
 
     @staticmethod
     def _needs_column_statistics(columns, source_column, distinct):
@@ -168,10 +181,7 @@ class BaseMetadataManager:
             return False
         if columns == '*' or columns == []:
             return True
-        return any(
-            (column.value if isinstance(column, MetadataColumn) else column) in ('min', 'max', 'sum')
-            for column in columns
-        )
+        return any(column in ('min', 'max', 'sum') for column in columns)
 
     def _column_scan_sql(self, rows, dbname, tablename, is_tombstone, indexname):
         names = dict.fromkeys(row._mapping['col_name'] for row in rows)
@@ -222,13 +232,7 @@ class BaseMetadataManager:
                 rows = []
                 for row in result.fetchall():
                     metadata_row = MetadataRow.from_sqlalchemy_row(row)
-                    # Filter to only requested columns
-                    filtered_row = {}
-                    for col in columns:
-                        col_name = col.value if isinstance(col, MetadataColumn) else col
-                        if hasattr(metadata_row, col_name):
-                            filtered_row[col_name] = getattr(metadata_row, col_name)
-                    rows.append(filtered_row)
+                    rows.append({name: getattr(metadata_row, name) for name in columns})
                 return rows
 
         # Return raw SQLAlchemy Result
@@ -317,12 +321,20 @@ class BaseMetadataManager:
         if not rows:
             return {}
 
-        objects = self._object_rows(rows)
+        return self._summarize_objects(self._object_rows(rows))
+
+    def _summarize_objects(self, objects):
         total_objects = len(objects)
         total_original_size = sum(row.get('origin_size', 0) for row in objects)
         total_compress_size = sum(row.get('compress_size', 0) for row in objects)
         total_row_cnt = sum(row.get('rows_cnt', 0) for row in objects)
-        total_null_cnt = sum(row.get('null_cnt', 0) for row in objects)
+        total_null_cnt = 0
+        for row in objects:
+            count = row.get('null_cnt', 0)
+            if count is None:
+                total_null_cnt = None
+                break
+            total_null_cnt += count
 
         return {
             "total_objects": total_objects,
@@ -528,9 +540,7 @@ class MetadataManager(BaseMetadataManager):
             # Get all structured results
             rows = client.metadata.scan("test_db", "users", columns="*")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column
@@ -552,6 +562,54 @@ class MetadataManager(BaseMetadataManager):
         if distinct_object_name and columns is not None:
             return [{'object_name': row[0]} for row in result.fetchall()]
         return self._process_scan_result(result, columns)
+
+    def _diagnostic_objects(self, dbname, tablename, *, is_tombstone=False, indexname=None, count_nulls=True):
+        """Read object sizes from the wildcard scan and NULL cells from named columns."""
+        rows = self.scan(dbname, tablename, is_tombstone=is_tombstone, indexname=indexname).fetchall()
+        objects = self._object_rows(rows)
+        if not objects:
+            return []
+
+        # Ordinary wildcard scans can report zero NULLs without reading column
+        # metadata. Named scans, in turn, report column sizes, not object sizes.
+        # The second metadata_scan argument has no escape for the wildcard.
+        # A literal '*' column cannot be addressed, even on a one-column table.
+        if not count_nulls or any(row._mapping['col_name'] == '*' for row in rows):
+            for obj in objects:
+                obj['null_cnt'] = None
+            return objects
+
+        pending = {}
+        for row in rows:
+            values = row._mapping
+            key = (values['object_name'], values['col_name'])
+            if key in pending:
+                raise ValueError(f'Duplicate object column in metadata scan: {key}')
+            pending[key] = values['rows_cnt']
+        del rows
+
+        by_name = {obj['object_name']: obj for obj in objects}
+        for obj in objects:
+            obj['null_cnt'] = 0
+        # Bound UNION size on wide tables without a round trip per column.
+        batch_size = 32
+        names = list(dict.fromkeys(column for _, column in pending))
+        for start in range(0, len(names), batch_size):
+            sql = ' UNION ALL '.join(
+                self._build_metadata_scan_sql(
+                    dbname, tablename, is_tombstone, indexname, source_column=name, counts_only=True
+                )
+                for name in names[start : start + batch_size]
+            )
+            for row in self._get_executor().execute(sql).fetchall():
+                values = row._mapping
+                key = (values['object_name'], values['col_name'])
+                if key not in pending or pending.pop(key) != values['rows_cnt']:
+                    raise ValueError(f'Metadata changed during statistics scan: {key}')
+                by_name[key[0]]['null_cnt'] += values['null_cnt']
+        if pending:
+            raise ValueError(f'Missing object column during statistics scan: {next(iter(pending))}')
+        return objects
 
     def get_table_brief_stats(
         self,
@@ -742,7 +800,7 @@ class AsyncMetadataManager(BaseMetadataManager):
         tablename: str,
         is_tombstone: Optional[bool] = None,
         indexname: Optional[str] = None,
-        columns: Optional[List[Union[MetadataColumn, str]]] = None,
+        columns: Optional[Union[List[Union[MetadataColumn, str]], str]] = None,
         distinct_object_name: Optional[bool] = None,
         source_column: Optional[str] = None,
     ) -> Union[Result, List[MetadataRow]]:
@@ -777,9 +835,7 @@ class AsyncMetadataManager(BaseMetadataManager):
             # Scan specific index
             result = await client.metadata.scan("test_db", "users", indexname="idx_name")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column

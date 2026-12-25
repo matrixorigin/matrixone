@@ -1585,10 +1585,13 @@ func doSetVar(
 				// them separately can execute dead CASE branches and loses the
 				// AST-to-plan identity after runtime parameter specialization.
 				var leafIsBin *bool
-				// A scalar subquery result is a computed value. Only a prepared
-				// expression that already reduced to a leaf can carry this flag.
+				// A scalar subquery is a computed value. A leaf or a transparent
+				// SQL UDF argument guard can retain binary provenance.
 				switch preparedItems[index].Value.Expr.(type) {
 				case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V:
+					leafIsBin = &isBin
+				}
+				if plan.IsGuardedLiteralCase(preparedItems[index].Value.GetF()) {
 					leafIsBin = &isBin
 				}
 				value, valueType, evalErr = getExprValueWithPrepareMeta(
@@ -2123,6 +2126,42 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 	return nil
 }
 
+func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
+	prepared := preparedSetExpression(execCtx)
+	if !prepared && stmt.HasParameterMarkers {
+		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
+	}
+	prevReqCtx := execCtx.reqCtx
+	execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+	defer func() { execCtx.reqCtx = prevReqCtx }()
+	for _, item := range stmt.Exprs {
+		var domain types.RuntimeStringDomain
+		var isBin bool
+		var binaryFlag *bool
+		if item.Target != nil {
+			binaryFlag = &isBin
+		}
+		value, typ, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, &domain, binaryFlag)
+		if err != nil {
+			return err
+		}
+		if item.Target == nil {
+			continue
+		}
+		value, typ, err = systemVariableNumericCopy(execCtx.ses, item.Expr, value, typ)
+		if err != nil {
+			return err
+		}
+		// The proxy records raw SET history only. A DO assignment must
+		// migrate as an evaluated, typed value and must never be replayed.
+		if err := ses.setUserDefinedVarWithTypeAndReplayability(
+			item.Target.Name, value, execCtx.sqlOfStmt, isBin, typ, false, domain); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func preparedSetExpression(execCtx *ExecCtx) bool {
 	if execCtx == nil {
 		return false
@@ -2350,6 +2389,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		likePattern = strings.ToLower(sv.Like.Right.String())
 	}
 
+	escapeEnabled := hasLike && !ses.sqlModeParserFlags().Has(mysql.SQLModeNoBackslashEscapes)
 	rows := make([][]interface{}, 0, len(gSysVarsDefs))
 	for name, def := range gSysVarsDefs {
 		if hasLike {
@@ -2357,7 +2397,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 			if isIlike {
 				s = strings.ToLower(s)
 			}
-			if !WildcardMatch(likePattern, s) {
+			if !wildcardMatch(likePattern, s, escapeEnabled) {
 				continue
 			}
 		}
@@ -3016,7 +3056,7 @@ func doPrepareStmtInSession(
 	sql string,
 	paramTypes []byte,
 ) (*PrepareStmt, error) {
-	originSql, err := extractPrepareStmtSQL(execCtx.reqCtx, sql, sessionSQLModeForParser(owner))
+	originSql, err := extractPrepareStmtSQL(execCtx.reqCtx, sql, prepareSQLMode(execCtx, owner))
 	if err != nil {
 		return nil, err
 	}
@@ -3117,14 +3157,22 @@ func capturePreparedOwnerPolicy(execCtx *ExecCtx, owner *Session) (bool, func(),
 	}, nil
 }
 
+func prepareSQLMode(execCtx *ExecCtx, owner *Session) string {
+	if execCtx.input != nil && execCtx.input.useParserSQLMode {
+		return execCtx.input.parserSQLMode
+	}
+	return sessionSQLModeForParser(owner)
+}
+
 func doPrepareStringWithParamTypes(owner *Session, executionSes FeSession, execCtx *ExecCtx, st *tree.PrepareString, paramTypes []byte) (*PrepareStmt, error) {
 	capturedNow, restore, err := capturePreparedOwnerPolicy(execCtx, owner)
 	if err != nil {
 		return nil, err
 	}
 	defer restore()
+	sqlMode := prepareSQLMode(execCtx, owner)
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql ||
-		statementSQLSource(st.Sql, sessionSQLModeForParser(owner)) == constant.CloudNoUserSql
+		statementSQLSource(st.Sql, sqlMode) == constant.CloudNoUserSql
 	var rewritten string
 	var innerStmt tree.Statement
 	var remapDb map[string]string
@@ -3132,7 +3180,7 @@ func doPrepareStringWithParamTypes(owner *Session, executionSes FeSession, execC
 		// A materialized outer hint does not exist on this producer. Apply the
 		// actual owner snapshot to the raw inner SQL, including mandatory rules
 		// when the optional enable_remap_hint switch is disabled.
-		rewritten, err = execCtx.input.rewritePolicy.rewrite(execCtx.reqCtx, st.Sql, sessionSQLModeForParser(owner))
+		rewritten, err = execCtx.input.rewritePolicy.rewrite(execCtx.reqCtx, st.Sql, sqlMode)
 		if err == nil {
 			rewritten, innerStmt, remapDb, err = parsePreparedStatement(execCtx, owner, rewritten)
 		}
@@ -3178,7 +3226,7 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string) (string,
 			sessionEnabled = execCtx.input.rewritePolicy.sessionEnabled
 		}
 		rewritten, err = rewriteSQLFromMaterializedPolicyWithSQLModeAndSessionEnabled(
-			execCtx.reqCtx, execCtx.sqlOfStmt, sql, sessionSQLModeForParser(ses),
+			execCtx.reqCtx, execCtx.sqlOfStmt, sql, prepareSQLMode(execCtx, ses),
 			sessionEnabled, parserLowerCaseTableNames(ses))
 		if err != nil {
 			return sql, nil, nil, err
@@ -3193,11 +3241,12 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 		return rewritten, nil, nil, err
 	}
 
+	sqlMode := prepareSQLMode(execCtx, ses)
 	stmts, jsonTablePolicyWarnings, err := mysql.ParseWithSQLModeAndJSONTablePolicyWarnings(
 		execCtx.reqCtx,
 		rewritten,
 		v.(int64),
-		sessionSQLModeForParser(ses),
+		sqlMode,
 	)
 	if err != nil {
 		// The inner statement's syntax failures arrive as plain parser
@@ -3221,13 +3270,12 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 
 	var remapDb map[string]string
 	if execCtx.rewriteEnabled {
-		parserSQLMode := sessionSQLModeForParser(ses)
 		if err = parsers.AddRewriteHintsWithSQLModeAndLowerCaseTableNames(
-			execCtx.reqCtx, stmts, rewritten, parserSQLMode, v.(int64)); err != nil {
+			execCtx.reqCtx, stmts, rewritten, sqlMode, v.(int64)); err != nil {
 			stmts[0].Free()
 			return rewritten, nil, nil, err
 		}
-		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, parserSQLMode)
+		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, sqlMode)
 		if err != nil {
 			stmts[0].Free()
 			return rewritten, nil, nil, err
@@ -3288,6 +3336,17 @@ func createPrepareStmtInSession(
 	if executionSes.IsBackgroundSession() {
 		executionProc = execCtx.proc
 	}
+	sqlMode := prepareSQLMode(execCtx, owner)
+	_, isDoPrepared := saveStmt.(*tree.Do)
+	if isDoPrepared {
+		prevReqCtx := execCtx.reqCtx
+		execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+		defer func() { execCtx.reqCtx = prevReqCtx }()
+	}
+	storedSQLMode := isDoPrepared && execCtx.input.procedureStatement && execCtx.input.useParserSQLMode
+	if storedSQLMode {
+		defer execCtx.bindPreparedSQLMode(sqlMode)()
+	}
 	var preparePlan *plan.Plan
 	protocolVersion := currentProtocolVersion(executionProc)
 	execCtx.directIndexReadAdmitted = false
@@ -3314,9 +3373,7 @@ func createPrepareStmtInSession(
 	}
 	groupConcatFloor := groupConcatLimit
 
-	schedulingSQLMode := sessionSQLModeForParser(owner)
-	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(
-		owner, originSQL, schedulingSQLMode)
+	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
@@ -3334,7 +3391,7 @@ func createPrepareStmtInSession(
 			false,
 			originSQL,
 			originSQL,
-			&schedulingSQLMode,
+			&sqlMode,
 			saveStmt,
 			prepareControl.Plan,
 			&prepareTs,
@@ -3366,13 +3423,13 @@ func createPrepareStmtInSession(
 		groupConcatMaxLenFloor:   groupConcatFloor,
 		Name:                     preparePlan.GetDcl().GetPrepare().GetName(),
 		Sql:                      originSQL,
-		compile:                  comp,
+		compiles:                 preparedCompiles{first: comp},
 		PreparePlan:              preparePlan,
 		PrepareStmt:              saveStmt,
-		NativeMode:               owner.sqlModeHasMatrixOneNative(),
-		OnlyFullGroupBy:          owner.sqlModeHasOnlyFullGroupBy(),
-		BoolSumAvg:               owner.sqlModeHasEnableBoolSumAvg(),
-		NoUnsignedSubtraction:    owner.sqlModeHasNoUnsignedSubtraction(),
+		NativeMode:               mysql.HasMatrixOneNativeSQLMode(sqlMode),
+		OnlyFullGroupBy:          mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
+		BoolSumAvg:               mysql.HasEnableBoolSumAvgSQLMode(sqlMode),
+		NoUnsignedSubtraction:    mysql.HasSQLMode(sqlMode, "NO_UNSIGNED_SUBTRACTION"),
 		divPrecisionIncrement:    owner.currentDivPrecisionIncrement(),
 		sqlModeFlagsSet:          true,
 		divPrecisionIncrementSet: true,
@@ -3402,7 +3459,8 @@ func createPrepareStmtInSession(
 		hasPaginationParams:        hasPaginationParams,
 		hasLagLeadParams:           hasLagLeadParams,
 		getFromSendLongData:        make(map[int]struct{}),
-		schedulingSQLMode:          schedulingSQLMode,
+		schedulingSQLMode:          sqlMode,
+		storedSQLMode:              storedSQLMode,
 	}
 	prepareStmt.refreshGenerateSeriesParamMetadata(prepareControl.Plan)
 	if execCtx.input != nil && execCtx.input.rewritePolicy != nil &&
@@ -3826,6 +3884,14 @@ func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, b
 	return nil
 }
 
+// refreshCallerSequenceStateAfterCall replaces the reused caller process's
+// sequence snapshot after a successful top-level CALL. InitSeq clears pending
+// additions and deletion keys before the session-owned state is copied.
+func refreshCallerSequenceStateAfterCall(ses *Session, proc *process.Process) {
+	proc.InitSeq()
+	ses.CopySeqToProc(proc)
+}
+
 func procedureCallerAffectedRows(execCtx *ExecCtx) int64 {
 	if execCtx.proc == nil {
 		return 0
@@ -3967,6 +4033,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		likePattern = strings.ToLower(sc.Like.Right.String())
 	}
 
+	escapeEnabled := hasLike && !ses.sqlModeParserFlags().Has(mysql.SQLModeNoBackslashEscapes)
 	// Construct the rows.
 	rows := make([][]interface{}, 0, len(Collations))
 	for _, collation := range Collations {
@@ -3975,7 +4042,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 			if isIlike {
 				s = strings.ToLower(s)
 			}
-			if !WildcardMatch(likePattern, s) {
+			if !wildcardMatch(likePattern, s, escapeEnabled) {
 				continue
 			}
 		}
@@ -4503,6 +4570,9 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 		baseContext = context.Background()
 	}
 	planContext := baseContext
+	if plan2.ForceCopyAddColumnRequested(reqCtx) && !plan2.ForceCopyAddColumnRequested(planContext) {
+		planContext = plan2.ForceCopyAddColumn(planContext)
+	}
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -4850,6 +4920,11 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
 		stmts = append(stmts, execCtx.input.getStmt())
+		// A derived scalar SELECT has no SQL text from which to recover
+		// the remap captured when its parent statement was prepared.
+		if execCtx.input.isSetExpression {
+			statementRemaps = []map[string]string{execCtx.input.remapDb}
+		}
 	} else if isCmdFieldListSql(execCtx.input.getSql()) {
 		cmdFieldStmt, err = parseCmdFieldList(execCtx.reqCtx, execCtx.input.getSql())
 		if err != nil {
@@ -5076,9 +5151,14 @@ func sessionSQLModeForParser(ses FeSession) string {
 }
 
 func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
-	refreshStatementScopedSessionInfoWithSQLMode(sessionSQLMode(ses), proc)
 	if proc == nil || proc.Base == nil {
 		return
+	}
+	// Derived client statements replace SessionInfo even though they run
+	// within the prepared statement's request.
+	refreshStatementScopedSessionInfoWithSQLMode(preparedBindingSQLMode(proc.GetTopContext(), ses), proc)
+	if ses != nil {
+		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
 	}
 	// Refresh the authenticated snapshot at every statement boundary, including
 	// later statements within a COM_QUERY and prepared EXECUTE.
@@ -5152,6 +5232,7 @@ func resolvePositiveSessionUint64(ses FeSession, name string, previous uint64) u
 }
 
 func refreshStatementScopedSessionInfoWithSQLMode(sqlMode string, proc *process.Process) {
+	proc.GetSessionInfo().SqlMode = sqlMode
 	refreshStatementScopedSessionInfoWithNativeMode(mysql.HasMatrixOneNativeSQLMode(sqlMode), proc)
 }
 
@@ -6100,7 +6181,7 @@ func executeStmtWithTxn(ses FeSession,
 	// statement's catalog snapshot, so discard entries before planning/dispatch.
 	execCtx.proc.GetStageCache().Clear()
 	if !ses.IsDerivedStmt() {
-		err = executeStmtWithWorkspace(ses, statsArr, execCtx)
+		err = executeStmtWithWorkspaceAndInstantAddFallback(ses, statsArr, execCtx)
 	} else {
 
 		txnOp := ses.GetTxnHandler().GetTxn()
@@ -6133,6 +6214,9 @@ func executeStmtWithTxn(ses FeSession,
 		}
 
 		err = dispatchStmt(ses, statsArr, execCtx)
+		if plan2.IsInstantAddCopyFallback(err) {
+			err = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, err)
+		}
 		recordSessionDDL(ses, execCtx, err)
 	}
 	// Compile resolves EXECUTE to its actual statement. Keep the current
@@ -6148,30 +6232,41 @@ func effectiveStatementForTxn(
 	ses FeSession,
 	stmt tree.Statement,
 ) (tree.Statement, string, error) {
+	effective, prepared, err := resolveTxnStatement(ctx, ses, stmt)
+	if prepared == nil {
+		return effective, "", err
+	}
+	return effective, prepared.defaultDatabase, err
+}
+
+// Keep the binding together with the innermost saved AST so background
+// EXECUTE can restore the same database and remap without another lookup.
+func resolveTxnStatement(
+	ctx context.Context,
+	ses FeSession,
+	stmt tree.Statement,
+) (tree.Statement, *PrepareStmt, error) {
 	seen := make(map[string]struct{})
-	defaultDatabase := ""
+	var binding *PrepareStmt
 	for {
 		execute, ok := stmt.(*tree.Execute)
 		if !ok {
-			return stmt, defaultDatabase, nil
+			return stmt, binding, nil
 		}
 		name := strings.ToLower(string(execute.Name))
 		if _, ok = seen[name]; ok {
-			return nil, "", moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
+			return nil, nil, moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
 		}
 		seen[name] = struct{}{}
-		prepared, err := ses.GetPrepareStmt(ctx, name)
+		prepared, err := getSQLExecutePreparedStmt(ctx, ses, name)
 		if err != nil {
-			return nil, "", err
+			return nil, nil, err
 		}
 		if prepared == nil || prepared.PrepareStmt == nil {
-			return nil, "", moerr.NewInternalError(ctx, "prepared statement has no executable statement")
+			return nil, nil, moerr.NewInternalError(ctx, "prepared statement has no executable statement")
 		}
 		stmt = prepared.PrepareStmt
-		// Unqualified names in the saved AST were bound against this database.
-		// Admission must resolve them exactly like the prepared plan, regardless
-		// of the session database when EXECUTE runs.
-		defaultDatabase = prepared.defaultDatabase
+		binding = prepared
 	}
 }
 
@@ -6557,7 +6652,30 @@ func dispatchStmt(ses FeSession,
 		return err
 	}
 
-	//6. execute stmt within txn
+	// The client and background paths both resolve and compile EXECUTE before
+	// dispatching its body, and procedures execute direct DO under their saved
+	// creation SQL mode. Keep the mode bound until the body and any retries
+	// return, including frontend statements that issue a derived query.
+	stmt := execCtx.stmt
+	switch explain := stmt.(type) {
+	case *tree.ExplainAnalyze:
+		stmt = explain.Statement
+	case *tree.ExplainPhyPlan:
+		stmt = explain.Statement
+	}
+	var prepared *PrepareStmt
+	if execute, ok := stmt.(*tree.Execute); ok {
+		prepared, err = getSQLExecutePreparedStmt(execCtx.reqCtx, ses, string(execute.Name))
+		if err != nil {
+			return err
+		}
+	} else if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
+		prepared = execCtx.prepareStmt
+	}
+	if mode, ok := dispatchStoredSQLMode(execCtx, stmt, prepared); ok {
+		defer execCtx.bindPreparedSQLMode(mode)()
+	}
+
 	switch sesImpl := ses.(type) {
 	case *Session:
 		return executeStmt(sesImpl, execCtx)
@@ -6566,6 +6684,18 @@ func dispatchStmt(ses FeSession,
 	default:
 		return moerr.NewInternalError(execCtx.reqCtx, "no such session implementation")
 	}
+}
+
+func dispatchStoredSQLMode(execCtx *ExecCtx, stmt tree.Statement, prepared *PrepareStmt) (string, bool) {
+	if prepared != nil && prepared.storedSQLMode {
+		return prepared.schedulingSQLMode, true
+	}
+	if _, isDo := stmt.(*tree.Do); isDo &&
+		execCtx != nil && execCtx.input != nil &&
+		execCtx.input.procedureStatement && execCtx.input.useParserSQLMode {
+		return execCtx.input.parserSQLMode, true
+	}
+	return "", false
 }
 
 func statementExportParam(stmt tree.Statement) *tree.ExportParam {
@@ -6609,6 +6739,9 @@ func executeStmt(ses *Session,
 ) (err error) {
 	ses.EnterFPrint(FPExecStmt)
 	defer ses.ExitFPrint(FPExecStmt)
+	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
+		defer clearExecuteParams(execCtx.proc, execCtx.cw)
+	}
 	var cmpBegin time.Time
 	var ret interface{}
 
@@ -6705,11 +6838,13 @@ func executeStmt(ses *Session,
 				txnCw.completeCompileExecution(c, err)
 			}
 
-			// Capture detached diagnostics before the current generation is released.
-			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
-				_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
-			} else {
-				_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
+			if !(execCtx.suppressFallbackRollbackAccounting && plan2.IsInstantAddCopyFallback(err)) {
+				// Capture detached diagnostics before the current generation is released.
+				if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
+					_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
+				} else {
+					_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
+				}
 			}
 			c.Release()
 		}
@@ -7460,9 +7595,19 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		execCtx.input = currentInput
 
 		err = executeStmtWithResponse(ses, execCtx)
+		if execCtx.cw != nil && execCtx.cw != cws[i] {
+			cws[i] = execCtx.cw
+		}
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
+		}
+		if _, ok := stmt.(*tree.CallStmt); ok &&
+			isTopLevelClientStatement(ses, execCtx, currentInput) &&
+			!ses.GetIsInternal() {
+			// The procedure published through its own process. Refresh this reused
+			// caller process before a later statement can read stale sequence state.
+			refreshCallerSequenceStateAfterCall(ses, proc)
 		}
 
 		if stagedSQLMode && hasMoreStatements {

@@ -35,6 +35,8 @@ func TestCountEliminatesUnobservedSort(t *testing.T) {
 		{"distinct tuples", "select count(*) from (select distinct ename, deptno from constraint_test.emp order by ename, deptno) s", 2},
 		{"aliases", "select count(name) from (select ename as name from constraint_test.emp order by name) s", 0},
 		{"multiple counts", "select count(*), count(comm) from (select comm from constraint_test.emp order by comm) s", 0},
+		{"mixed exact bigint sum", "select count(*), sum(a) from (select a from bvt_test1.t1 order by a) s", 0},
+		{"mixed exact bigint sum non-key", "select count(*), sum(b) from (select b from bvt_test2.t2 order by b) s", 0},
 		{"join", `select count(1) from (
 			select distinct e.ename, d.dname from constraint_test.emp e
 			join constraint_test.dept d on e.deptno = d.deptno order by e.ename, d.dname
@@ -61,7 +63,7 @@ func TestCountEliminatesUnobservedSort(t *testing.T) {
 			require.NoError(t, err)
 			query := logical.GetQuery()
 			require.NotNil(t, query)
-			require.False(t, reachableNodeType(query, planpb.Node_SORT), "COUNT must not retain an unobserved Sort")
+			require.False(t, reachableNodeType(query, planpb.Node_SORT), "COUNT or exact BIGINT SUM must not retain an unobserved Sort:\n%s", query)
 			count := firstReachableNode(query, planpb.Node_AGG)
 			require.NotNil(t, count)
 			require.Empty(t, count.GroupBy)
@@ -75,6 +77,36 @@ func TestCountEliminatesUnobservedSort(t *testing.T) {
 	}
 }
 
+func TestCountAndExactBigIntSumEliminateUnionAllInputSort(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		sql  string
+	}{
+		{"count only", `select count(*), count(a) from (
+			(select a from bvt_test1.t1 order by a+0)
+			union all
+			select a from bvt_test1.t1
+		) q`},
+		{"exact bigint sums and total expressions", `select count(*), sum(a), sum(mod(a,7)) from (
+			(select a from bvt_test1.t1 order by a+0)
+			union all
+			select a from bvt_test1.t1
+		) q`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			require.NoError(t, err)
+			query := logical.GetQuery()
+			require.NotNil(t, query)
+			require.True(t, reachableNodeType(query, planpb.Node_UNION_ALL))
+			require.False(t, reachableNodeType(query, planpb.Node_SORT), "an eligible UNION ALL input must not retain an unobserved Sort")
+			agg := firstReachableNode(query, planpb.Node_AGG)
+			require.NotNil(t, agg)
+			require.Empty(t, agg.GroupBy)
+		})
+	}
+}
+
 func TestCountKeepsObservableOrUnsafeSort(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -82,7 +114,29 @@ func TestCountKeepsObservableOrUnsafeSort(t *testing.T) {
 	}{
 		{"limit", "select count(comm) from (select comm from constraint_test.emp order by comm limit 2) s"},
 		{"offset", "select count(*) from (select ename from constraint_test.emp order by ename limit 2 offset 1) s"},
+		// sal is DECIMAL(7,2), not the exact BIGINT SUM admitted by this rule.
 		{"mixed aggregate", "select count(*), sum(sal) from (select sal from constraint_test.emp order by sal) s"},
+		{"floating sum", "select count(*), sum(cast(a as double)) from (select a from bvt_test1.t1 order by a) s"},
+		{"distinct sum", "select count(*), sum(distinct a) from (select a from bvt_test1.t1 order by a) s"},
+		{"unrelated aggregate", "select count(*), avg(a) from (select a from bvt_test1.t1 order by a) s"},
+		{"overflowing sum", "select count(*), sum(a+1) from (select a from bvt_test1.t1 order by a) s"},
+		{"overflowing order", "select count(*), sum(a) from (select a from bvt_test1.t1 order by a+1) s"},
+		{"zero modulus", "select count(*), sum(mod(a,0)) from (select a from bvt_test1.t1 order by a) s"},
+		{"bounded union branch", `select count(*), sum(a) from (
+			(select a from bvt_test1.t1 order by a+0 limit 2)
+			union all
+			select a from bvt_test1.t1
+		) q`},
+		{"distinct union", `select count(*), sum(a) from (
+			(select a from bvt_test1.t1 order by a+0)
+			union
+			select a from bvt_test1.t1
+		) q`},
+		{"volatile union order", `select count(*), sum(a) from (
+			(select a from bvt_test1.t1 order by rand())
+			union all
+			select a from bvt_test1.t1
+		) q`},
 		{"count distinct", "select count(distinct deptno) from (select deptno from constraint_test.emp order by deptno) s"},
 		{"volatile order", "select count(*) from (select ename from constraint_test.emp order by rand()) s"},
 		// Explicit text casts are lenient per MySQL (0 + warning), so the
@@ -137,14 +191,27 @@ func TestCountSortKeepsReleasedDiagnosticLeftJoin(t *testing.T) {
 }
 
 func TestCountSortEliminationPreservesOuterOrder(t *testing.T) {
-	logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"select count(*) from (select ename from constraint_test.emp order by ename) s order by count(*)")
-	require.NoError(t, err)
-	query := logical.GetQuery()
-	require.Equal(t, 1, reachableNodeTypeCount(query, planpb.Node_SORT))
-	count := firstReachableNode(query, planpb.Node_AGG)
-	require.NotNil(t, count)
-	require.NotEqual(t, planpb.Node_SORT, query.Nodes[count.Children[0]].NodeType)
+	for _, tt := range []struct {
+		name string
+		sql  string
+	}{
+		{"direct count", "select count(*) from (select ename from constraint_test.emp order by ename) s order by count(*)"},
+		{"union mixed aggregate", `select count(*), sum(a) from (
+			(select a from bvt_test1.t1 order by a+0)
+			union all
+			select a from bvt_test1.t1
+		) q order by sum(a)`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			require.NoError(t, err)
+			query := logical.GetQuery()
+			require.Equal(t, 1, reachableNodeTypeCount(query, planpb.Node_SORT))
+			agg := firstReachableNode(query, planpb.Node_AGG)
+			require.NotNil(t, agg)
+			require.NotEqual(t, planpb.Node_SORT, query.Nodes[agg.Children[0]].NodeType)
+		})
+	}
 }
 
 func newCountSortTestBuilder(t *testing.T) *QueryBuilder {
@@ -168,6 +235,118 @@ func newCountSortTestBuilder(t *testing.T) *QueryBuilder {
 	}}
 }
 
+func TestCountSortEliminationRejectsProjectedSort(t *testing.T) {
+	builder := newCountSortTestBuilder(t)
+	builder.qry.Nodes[2].ProjectList = builder.qry.Nodes[1].ProjectList
+	builder.removeUnobservedCountSorts(3)
+	require.Equal(t, []int32{2}, builder.qry.Nodes[3].Children)
+}
+
+func newCountSortPositionalTestBuilder(t *testing.T) *QueryBuilder {
+	t.Helper()
+	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
+	sum, err := BindFuncExprImplByPlanExpr(optimizer.CurrentContext().GetContext(), "sum",
+		[]*planpb.Expr{GetColExpr(typ, 0, 0)})
+	require.NoError(t, err)
+	return &QueryBuilder{compCtx: optimizer.CurrentContext(), qry: &planpb.Query{
+		Steps: []int32{2},
+		Nodes: []*planpb.Node{
+			{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{10},
+				TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "a", Typ: typ}, {Name: "b", Typ: typ}}}},
+			{NodeId: 1, NodeType: planpb.Node_SORT, Children: []int32{0},
+				OrderBy: []*planpb.OrderBySpec{{Expr: GetColExpr(typ, 10, 0)}}},
+			{NodeId: 2, NodeType: planpb.Node_AGG, BindingTags: []int32{20, 21},
+				Children: []int32{1}, AggList: []*planpb.Expr{sum}},
+		},
+	}}
+}
+
+func TestCountSortEliminationRejectsNonIdentitySortProjection(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		projection func(planpb.Type) []*planpb.Expr
+	}{
+		{"swap columns", func(typ planpb.Type) []*planpb.Expr {
+			return []*planpb.Expr{GetColExpr(typ, 10, 1), GetColExpr(typ, 10, 0)}
+		}},
+		{"nonzero column", func(typ planpb.Type) []*planpb.Expr {
+			return []*planpb.Expr{GetColExpr(typ, 10, 1)}
+		}},
+		{"constant", func(typ planpb.Type) []*planpb.Expr {
+			return []*planpb.Expr{makePlan2Int64ConstExprWithType(7)}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := newCountSortPositionalTestBuilder(t)
+			typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
+			builder.qry.Nodes[1].ProjectList = tt.projection(typ)
+			builder.removeUnobservedCountSorts(2)
+			require.Equal(t, []int32{1}, builder.qry.Nodes[2].Children,
+				"the positional SUM must not bypass a value-changing Sort projection")
+		})
+	}
+}
+
+func TestCountSortEliminationRejectsUnsafeTraversedProjection(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		expr func(*testing.T, *QueryBuilder) *planpb.Expr
+	}{
+		{"volatile", func(t *testing.T, builder *QueryBuilder) *planpb.Expr {
+			expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "rand", nil)
+			require.NoError(t, err)
+			return expr
+		}},
+		{"diagnostic", func(t *testing.T, builder *QueryBuilder) *planpb.Expr {
+			expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "regexp_substr",
+				[]*planpb.Expr{makePlan2StringConstExprWithType("abc"), makePlan2StringConstExprWithType("[")})
+			require.NoError(t, err)
+			return expr
+		}},
+		{"prepared metadata", func(t *testing.T, builder *QueryBuilder) *planpb.Expr {
+			expr := makePlan2Int64ConstExprWithType(1)
+			expr.PreparedNumeric = &planpb.PreparedNumericMetadata{}
+			return expr
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := newCountSortPositionalTestBuilder(t)
+			typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
+			builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{
+				NodeId: 3, NodeType: planpb.Node_PROJECT, Children: []int32{1},
+				ProjectList: []*planpb.Expr{GetColExpr(typ, 10, 0), tt.expr(t, builder)},
+			})
+			builder.qry.Nodes[2].Children[0] = 3
+			builder.removeUnobservedCountSorts(2)
+			require.Equal(t, []int32{1}, builder.qry.Nodes[3].Children,
+				"every expression in a traversed PROJECT must be safe across ordering")
+		})
+	}
+}
+
+func TestCountSortEliminationSkipsUnrelatedStepsWithoutOwnershipNeed(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		prepare func(*QueryBuilder)
+	}{
+		{"direct candidate", func(builder *QueryBuilder) {}},
+		{"no candidate", func(builder *QueryBuilder) {
+			builder.qry.Nodes[3].Children[0] = 1
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := newCountSortTestBuilder(t)
+			tt.prepare(builder)
+			// An unrelated step is irrelevant unless a candidate needs ownership
+			// analysis. This sentinel makes an eager all-step walk fail here.
+			builder.qry.Steps = append(builder.qry.Steps, 99)
+			builder.removeUnobservedCountSorts(3)
+			require.Equal(t, []int32{1}, builder.qry.Nodes[3].Children)
+		})
+	}
+}
+
 func TestCountSortEliminationRewiresOnlyItsConsumer(t *testing.T) {
 	builder := newCountSortTestBuilder(t)
 	builder.qry.Steps = append(builder.qry.Steps, 2) // another consumer observes the Sort
@@ -180,15 +359,83 @@ func TestCountSortEliminationRewiresOnlyItsConsumer(t *testing.T) {
 	require.Equal(t, []int32{1}, builder.qry.Nodes[3].Children)
 }
 
+func newCountSortUnionTestBuilder(t *testing.T) *QueryBuilder {
+	t.Helper()
+	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	// Native bound BIGINT keeps the unspecified scale sentinel.
+	typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
+	sum, err := BindFuncExprImplByPlanExpr(optimizer.CurrentContext().GetContext(), "sum",
+		[]*planpb.Expr{GetColExpr(typ, 60, 0)})
+	require.NoError(t, err)
+	return &QueryBuilder{compCtx: optimizer.CurrentContext(), qry: &planpb.Query{
+		Steps: []int32{6},
+		Nodes: []*planpb.Node{
+			{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{10},
+				TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "a", Typ: typ}}}},
+			{NodeId: 1, NodeType: planpb.Node_PROJECT, BindingTags: []int32{20},
+				Children: []int32{0}, ProjectList: []*planpb.Expr{GetColExpr(typ, 10, 0)}},
+			{NodeId: 2, NodeType: planpb.Node_SORT, Children: []int32{1},
+				OrderBy: []*planpb.OrderBySpec{{Expr: GetColExpr(typ, 20, 0)}}},
+			{NodeId: 3, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{40},
+				TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "a", Typ: typ}}}},
+			{NodeId: 4, NodeType: planpb.Node_PROJECT, BindingTags: []int32{50},
+				Children: []int32{3}, ProjectList: []*planpb.Expr{GetColExpr(typ, 40, 0)}},
+			{NodeId: 5, NodeType: planpb.Node_UNION_ALL, BindingTags: []int32{60},
+				Children: []int32{2, 4}, ProjectList: []*planpb.Expr{GetColExpr(typ, 20, 0)}},
+			{NodeId: 6, NodeType: planpb.Node_AGG, BindingTags: []int32{70, 71},
+				Children: []int32{5}, AggList: []*planpb.Expr{sum}},
+		},
+	}}
+}
+
+func TestCountSortEliminationRewiresUnionAllInput(t *testing.T) {
+	builder := newCountSortUnionTestBuilder(t)
+	builder.removeUnobservedCountSorts(6)
+	require.Equal(t, []int32{1, 4}, builder.qry.Nodes[5].Children)
+	require.Equal(t, []int32{5}, builder.qry.Nodes[6].Children)
+}
+
+func TestCountSortEliminationKeepsSharedUnionAllInput(t *testing.T) {
+	builder := newCountSortUnionTestBuilder(t)
+	builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{
+		NodeId: 7, NodeType: planpb.Node_PROJECT, Children: []int32{5},
+		ProjectList: []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 60, 0)},
+	})
+	builder.qry.Steps = append(builder.qry.Steps, 7)
+	builder.removeUnobservedCountSorts(6)
+	require.Equal(t, []int32{2, 4}, builder.qry.Nodes[5].Children)
+	require.Equal(t, []int32{1}, builder.qry.Nodes[2].Children)
+	require.Len(t, builder.qry.Nodes[2].OrderBy, 1)
+}
+
+func TestCountSortEliminationKeepsSharedUnionBranchProjection(t *testing.T) {
+	builder := newCountSortUnionTestBuilder(t)
+	typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
+	builder.qry.Nodes = append(builder.qry.Nodes,
+		&planpb.Node{NodeId: 7, NodeType: planpb.Node_PROJECT, Children: []int32{2},
+			ProjectList: []*planpb.Expr{GetColExpr(typ, 20, 0)}},
+		&planpb.Node{NodeId: 8, NodeType: planpb.Node_PROJECT, Children: []int32{7},
+			ProjectList: []*planpb.Expr{GetColExpr(typ, 0, 0)}},
+	)
+	builder.qry.Nodes[5].Children[0] = 7
+	builder.qry.Steps = append(builder.qry.Steps, 8)
+	builder.removeUnobservedCountSorts(6)
+	require.Equal(t, []int32{2}, builder.qry.Nodes[7].Children,
+		"rewiring a shared branch projection would remove another step's Sort")
+	require.Equal(t, []int32{7, 4}, builder.qry.Nodes[5].Children)
+	require.Len(t, builder.qry.Nodes[2].OrderBy, 1)
+}
+
 func TestCountSortEliminationRejectsUnprovenBoundaries(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		mutate func(*QueryBuilder)
 	}{
 		{"found rows", func(b *QueryBuilder) { b.sqlCalcFoundRows = true }},
+		{"for update", func(b *QueryBuilder) { b.isForUpdate = true }},
 		{"sort limit", func(b *QueryBuilder) { b.qry.Nodes[2].Limit = makePlan2Uint64ConstExprWithType(1) }},
+		{"sort rank option", func(b *QueryBuilder) { b.qry.Nodes[2].RankOption = &planpb.RankOption{Mode: "force"} }},
 		{"sort offset", func(b *QueryBuilder) { b.qry.Nodes[2].Offset = makePlan2Uint64ConstExprWithType(1) }},
-		{"sort projection", func(b *QueryBuilder) { b.qry.Nodes[2].ProjectList = b.qry.Nodes[1].ProjectList }},
 		{"sort filter", func(b *QueryBuilder) {
 			b.qry.Nodes[2].FilterList = []*planpb.Expr{makePlan2BoolConstExprWithType(true)}
 		}},

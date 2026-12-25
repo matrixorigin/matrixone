@@ -15,6 +15,7 @@
 package function
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -182,6 +183,60 @@ func TestUnaryMinusInt64Overflow(t *testing.T) {
 					require.True(t, out.GetResultVector().GetNulls().Contains(i))
 				}
 			})
+		}
+	}
+}
+
+func TestUnarySignOperandOverload(t *testing.T) {
+	stringTypes := []types.T{types.T_char, types.T_varchar, types.T_text, types.T_blob, types.T_binary, types.T_varbinary}
+	check := func(ctx context.Context, name string, oid types.T, wantOverload int32, wantTarget types.T) {
+		t.Helper()
+		resolved, err := GetFunctionByName(ctx, name, []types.Type{oid.ToType()})
+		require.NoError(t, err)
+		_, overloadID := DecodeOverloadID(resolved.GetEncodedOverloadID())
+		require.Equal(t, wantOverload, overloadID, "%s(%s)", name, oid)
+		targets, needCast := resolved.ShouldDoImplicitTypeCast()
+		require.True(t, needCast)
+		require.Equal(t, []types.Type{wantTarget.ToType()}, targets, "%s(%s)", name, oid)
+		require.Equal(t, wantTarget, resolved.GetReturnType().Oid)
+	}
+
+	for _, oid := range stringTypes {
+		check(t.Context(), "unary_minus", oid, 3, types.T_int64)
+		check(t.Context(), "unary_plus", oid, 7, types.T_int64)
+	}
+	check(t.Context(), "unary_minus", types.T_enum, 3, types.T_int64)
+	check(t.Context(), "unary_plus", types.T_enum, 1, types.T_uint16)
+
+	// Stored expressions keep the tree their catalog was written with.
+	stored := WithStoredUnaryOperandBinding(t.Context())
+	for _, oid := range []types.T{types.T_text, types.T_blob, types.T_binary, types.T_varbinary} {
+		check(stored, "unary_minus", oid, 0, types.T_int8)
+		check(stored, "unary_plus", oid, 0, types.T_uint8)
+	}
+	check(stored, "unary_minus", types.T_enum, 0, types.T_int8)
+	check(stored, "unary_plus", types.T_enum, 1, types.T_uint16)
+	for _, oid := range []types.T{types.T_char, types.T_varchar} {
+		check(stored, "unary_minus", oid, 3, types.T_int64)
+		check(stored, "unary_plus", oid, 7, types.T_int64)
+	}
+}
+
+// Only a NULL without a type may take an 8-bit overload by a cast: every other
+// operand has values that do not fit.
+func TestUnarySignNeverNarrowsOperand(t *testing.T) {
+	for oid := range types.T(math.MaxUint8) {
+		if oid == types.T_any {
+			continue
+		}
+		for _, name := range []string{"unary_minus", "unary_plus"} {
+			resolved, err := GetFunctionByName(t.Context(), name, []types.Type{{Oid: oid}})
+			if err != nil {
+				continue // the operand has no unary sign
+			}
+			if targets, needCast := resolved.ShouldDoImplicitTypeCast(); needCast {
+				require.NotContains(t, []types.T{types.T_int8, types.T_uint8}, targets[0].Oid, "%s(%d)", name, oid)
+			}
 		}
 	}
 }
