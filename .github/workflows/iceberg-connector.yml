@@ -47,7 +47,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          # PR-scoped Go caches compete with shared SCA caches for repository space.
+          cache: false
 
       - name: Run local Nessie/MinIO/MO Iceberg E2E
         run: make test-iceberg-e2e-local
