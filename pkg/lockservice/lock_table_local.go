@@ -821,6 +821,11 @@ func (l *localLockTable) doAcquireLock(c *lockContext) error {
 }
 
 func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
+	if c.opts.Policy == pb.WaitPolicy_FastFail && c.opts.ExactRows {
+		if err := l.validateFastFailRowsLocked(c); err != nil {
+			return err
+		}
+	}
 	n := len(c.rows)
 	for idx := c.offset; idx < n; idx++ {
 		row := c.rows[idx]
@@ -904,6 +909,44 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 	return nil
 }
 
+// validateFastFailRowsLocked checks every row under l.mu before mutating the
+// store or transaction ledger so a multi-row FastFail conflict leaves zero
+// partial row grants, zero waiter allocations, and zero premature upgrades.
+func (l *localLockTable) validateFastFailRowsLocked(c *lockContext) error {
+	for idx := c.offset; idx < len(c.rows); idx++ {
+		row := c.rows[idx]
+		for {
+			key, lock, ok := l.mu.store.Seek(row)
+			if !ok || (!bytes.Equal(key, row) && !lock.isLockRangeEnd()) {
+				break
+			}
+			if lock.isEmpty() {
+				l.deleteEmptyLockLocked(key, lock)
+				continue
+			}
+			if lock.holders.contains(c.txn.txnID) {
+				if lock.isShared() && c.opts.Mode == pb.LockMode_Exclusive {
+					if lock.holders.size() > 1 {
+						return ErrLockConflict
+					}
+					if !lock.isLockRow() {
+						return moerr.NewNotSupported(c.ctx, "NOWAIT cannot upgrade a covering shared range lock for a point row")
+					}
+				}
+				break
+			}
+			if c.opts.ExactRows && !lock.isLockRow() {
+				return ErrLockConflict
+			}
+			if !lock.canHold(c) {
+				return ErrLockConflict
+			}
+			break
+		}
+	}
+	return nil
+}
+
 func (l *localLockTable) acquireRangeLockLocked(c *lockContext) error {
 	n := len(c.rows)
 	for i := c.offset; i < n; i += 2 {
@@ -920,6 +963,9 @@ func (l *localLockTable) acquireRangeLockLocked(c *lockContext) error {
 			return err
 		}
 		if len(conflict) > 0 {
+			if c.opts.Policy == pb.WaitPolicy_FastFail {
+				return ErrLockConflict
+			}
 			if c.w == nil {
 				c.w = acquireWaiter(c.waitTxn, "acquireRangeLockLocked", l.logger)
 			}

@@ -358,6 +358,8 @@ const (
 	ErrForwardBindBusy uint16 = 20712
 	// ErrLockTableBindLookupTimeout means a binding RPC exhausted its own deadline.
 	ErrLockTableBindLookupTimeout uint16 = 20713
+	// ErrLockNowait indicates a NOWAIT locking read hit an immediate lock conflict.
+	ErrLockNowait uint16 = 20714
 
 	// Group 8: partition
 	ErrPartitionFunctionIsNotAllowed       uint16 = 20801
@@ -711,6 +713,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrLockWaitTimeout:            {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
 	ErrForwardBindBusy:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "coordinator is busy resolving forwarded lock bindings"},
 	ErrLockTableBindLookupTimeout: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table binding lookup timed out"},
+	ErrLockNowait:                 {ER_LOCK_NOWAIT, []string{"HY000"}, "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."},
 
 	// Group 8: partition
 	ErrPartitionFunctionIsNotAllowed:       {ER_PARTITION_FUNCTION_IS_NOT_ALLOWED, []string{MySQLDefaultSqlState}, "This partition function is not allowed"},
@@ -1977,6 +1980,10 @@ func NewForwardBindBusy(ctx context.Context) *Error {
 
 func NewLockWaitTimeout(ctx context.Context) *Error {
 	return newError(ctx, ErrLockWaitTimeout)
+}
+
+func NewLockNowait(ctx context.Context) *Error {
+	return newError(ctx, ErrLockNowait)
 }
 
 func NewPartitionFunctionIsNotAllowed(ctx context.Context) *Error {

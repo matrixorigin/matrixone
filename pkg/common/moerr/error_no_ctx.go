@@ -454,6 +454,10 @@ func NewLockWaitTimeoutNoCtx() *Error {
 	return newError(Context(), ErrLockWaitTimeout)
 }
 
+func NewLockNowaitNoCtx() *Error {
+	return newError(Context(), ErrLockNowait)
+}
+
 func NewLockNeedUpgradeNoCtx() *Error {
 	return newError(Context(), ErrLockNeedUpgrade)
 }
