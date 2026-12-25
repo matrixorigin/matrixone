@@ -111,13 +111,13 @@ data branch merge composite_src into composite_dst when conflict accept;
 select tag, note, hex(serial(f32)), hex(serial(f64)) from composite_dst order by tag, note;
 
 -- Other key types share the predicate formatter.
-create table control_base(d decimal(10,2), i int, e enum('one', 'two'), b binary(2), note varchar(16), primary key(d, i, e, b));
+create table control_base(d decimal(10,2), i int, e enum('one', 'two'), b binary(2), note varchar(16), primary key(d, i, b));
 insert into control_base values (1.25, 1, 'one', x'6100', 'base'), (1.25, 1, 'one', x'6200', 'peer');
 data branch create table control_src from control_base;
 data branch create table control_dst from control_base;
-update control_src set note = 'source' where b = x'6100';
+update control_src set e = 'two', note = 'source' where b = x'6100';
 update control_dst set note = 'destination' where b = x'6100';
-data branch pick control_src into control_dst keys(select d, i, cast(e as unsigned), b from control_src where note = 'source') when conflict accept;
+data branch pick control_src into control_dst keys(select d, i, b from control_src where note = 'source') when conflict accept;
 select d, i, e, hex(b), note from control_dst order by b;
 
 drop snapshot branch_float_keys_hi;
