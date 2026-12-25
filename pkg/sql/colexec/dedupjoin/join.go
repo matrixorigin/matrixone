@@ -281,7 +281,7 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 	}
-	if err = dedupJoin.ctr.prepareSetChecks(proc, dedupJoin.UpdateColExprList, dedupJoin.UpdateColIdxList); err != nil {
+	if err = dedupJoin.ctr.prepareSetChecks(proc, dedupJoin.UpdateColExprList, dedupJoin.UpdateColIdxList, dedupJoin.Result); err != nil {
 		dedupJoin.ctr.cleanEvalVectors()
 		dedupJoin.ctr.cleanExprExecutor()
 		return err
@@ -1273,7 +1273,7 @@ func (ctr *container) withRestoredJoinBat1Vectors(updateCols []int32, fn func() 
 func (ctr *container) applyUpdateExpressions(
 	proc *process.Process,
 	updateCols, checkCols []int32,
-	lastAction bool, // no other action follows for this row
+	checkLabels bool, // no other action follows for this row
 ) (updateOutcome, error) {
 	// Callers seed joinBat1 from SetJoinBatchValues; after the first action this
 	// method leaves it materialized in stableUpdateVecs. Thus the current image
@@ -1316,7 +1316,7 @@ func (ctr *container) applyUpdateExpressions(
 	changed := snapshotChanged(ctr.actionBeforeVecs, ctr.joinBat1, checkCols)
 	if !changed {
 		restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
-		if lastAction {
+		if checkLabels {
 			ctr.checkFinishedRow()
 		}
 		return updateUnchanged, nil
@@ -1348,7 +1348,7 @@ func (ctr *container) applyUpdateExpressions(
 		}
 	}
 
-	if lastAction {
+	if checkLabels {
 		ctr.checkFinishedRow()
 	}
 	if err := ctr.stabilizeUpdateVectors(proc); err != nil {
@@ -2275,7 +2275,7 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 							ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 						}
 						outcome, err := ctr.applyUpdateExpressions(
-							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, actionIdx == len(actionSels)-1)
+							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, false) // see checkProbedRows
 						if err != nil {
 							return err
 						}
@@ -2307,6 +2307,9 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 	}
 	if warningsEnabled {
 		duplicateWarnings.Flush(proc)
+	}
+	if err := ctr.checkProbedRows(bat); err != nil {
+		return err
 	}
 	result.Batch = ctr.rbat
 	ap.ctr.lastPos = 0

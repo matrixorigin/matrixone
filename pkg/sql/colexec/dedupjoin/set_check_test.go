@@ -17,6 +17,7 @@ package dedupjoin
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -80,7 +81,7 @@ func TestODKUChecksSetNumbers(t *testing.T) {
 			}
 			defer ctr.cleanExprExecutor()
 			defer ctr.cleanStableUpdateVecs(proc)
-			require.NoError(t, ctr.prepareSetChecks(proc, exprs, cols))
+			require.NoError(t, ctr.prepareSetChecks(proc, exprs, cols, []colexec.ResultPos{{Rel: 1, Pos: 0}}))
 			require.Equal(t, test.sqlMode == "", ctr.setChecks == nil)
 
 			require.NoError(t, ctr.withRestoredJoinBat1Vectors(cols, func() error {
@@ -118,12 +119,74 @@ func TestPrepareSetChecks(t *testing.T) {
 		proc.SetStmtProfile(&process.StmtProfile{}) // clears the runtime profile
 		proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", ignore)
 		var ctr container
-		require.NoError(t, ctr.prepareSetChecks(proc, []*plan.Expr{expr(""), expr("a"), expr("x,y"), expr("a")}, []int32{0, 3, 2, 3}))
+		require.NoError(t, ctr.prepareSetChecks(proc, []*plan.Expr{expr(""), expr("a"), expr("x,y"), expr("a")}, []int32{0, 3, 2, 3},
+			[]colexec.ResultPos{{Rel: 1, Pos: 2}, {Rel: 0, Pos: 3}, {Rel: 1, Pos: 3}}))
 		if ignore {
 			require.Empty(t, ctr.setChecks)
 		} else {
-			require.Equal(t, []setCheck{{col: 3, assignment: 1, unknown: ^uint64(1)}, {col: 2, assignment: 2, unknown: ^uint64(3)}}, ctr.setChecks)
+			require.Equal(t, []setCheck{{col: 3, assignment: 1, result: 2, unknown: ^uint64(1)}, {col: 2, assignment: 2, result: 0, unknown: ^uint64(3)}}, ctr.setChecks)
 		}
 		proc.Free()
+	}
+}
+
+// TestCheckProbedRows checks a result with one row for each third row of the
+// input. Every input row had the number 9 before, only row 297 had 8.
+func TestCheckProbedRows(t *testing.T) {
+	const rows = hashmap.UnitLimit + 50
+	const last = 297 / 3 // the result row of input row 297, in the second unit
+	for _, test := range []struct {
+		name    string
+		numbers map[int]uint64 // by result row, 1 in all others
+		found   uint64
+	}{
+		{name: "all have labels"},
+		{name: "NULL", numbers: map[int]uint64{last: noValue}},
+		{name: "the same number as before", numbers: map[int]uint64{0: 9, last: 8}},
+		{name: "another number than before", numbers: map[int]uint64{0: 9, last: 9}, found: 9},
+		{name: "another number in the first row", numbers: map[int]uint64{0: 8, last: 8}, found: 8},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			number := func(vec *vector.Vector, value uint64) {
+				require.NoError(t, vector.AppendFixed(vec, value, value == noValue, proc.Mp()))
+			}
+			input, result := batch.NewWithSize(2), batch.NewWithSize(1)
+			defer input.Clean(proc.Mp())
+			defer result.Clean(proc.Mp())
+			input.Vecs[0], input.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp()), vector.NewVec(types.T_uint64.ToType(), proc.Mp())
+			result.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), proc.Mp())
+			keys := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			defer keys.Free(proc.Mp())
+			for i := range rows {
+				before := uint64(9)
+				if i == 297 {
+					before = 8
+				}
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(i), false, proc.Mp()))
+				number(input.Vecs[1], before)
+				if i%3 == 0 {
+					require.NoError(t, vector.AppendFixed(keys, int64(i), false, proc.Mp()))
+					value, ok := test.numbers[i/3]
+					if !ok {
+						value = 1
+					}
+					number(result.Vecs[0], value)
+				}
+			}
+			input.SetRowCount(rows)
+			result.SetRowCount(keys.Length())
+			groups, err := hashmap.NewIntHashMap(false, proc.Mp())
+			require.NoError(t, err)
+			defer groups.Free()
+			_, _, err = groups.NewIterator().Insert(0, keys.Length(), []*vector.Vector{keys})
+			require.NoError(t, err)
+
+			ctr := &container{rbat: result, vecs: input.Vecs[:1], cachedItr: groups.NewIterator(),
+				setChecks: []setCheck{{col: 1, unknown: ^uint64(3)}}}
+			require.NoError(t, ctr.checkProbedRows(input))
+			require.Equal(t, process.ODKUResultSummary{UnknownSetNumber: test.found}, ctr.odkuSummary)
+		})
 	}
 }
