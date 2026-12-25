@@ -318,6 +318,7 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 		return moerr.NewQueryInterrupted(proc.Ctx)
 	}
 	joinMapOwned = false
+	hashBuild.offerLocalDomainTable(jm, spillMode)
 	return nil
 }
 

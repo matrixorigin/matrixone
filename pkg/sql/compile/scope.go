@@ -2209,6 +2209,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 	if err != nil {
 		return
 	}
+	s.addLocalDomainProbeRows()
 	// Classify the actual ranges before readers take ownership and Data is
 	// cleared. Unknown and composite implementations have no proven ordering
 	// contract; calling their GetType can itself be unsupported.
