@@ -44,19 +44,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
-const (
-	// Backup protection update interval
-	backupProtectionUpdateInterval = 5 * time.Minute
-	// mo_ctl command prefix for backup protection
-	backupProtectionCmdPrefix = "add_checker.backup."
-	backupProtectionRemoveCmd = "remove_checker.backup."
-)
+const backupProtectionUpdateInterval = 5 * time.Minute
 
 // execBackupControl decodes mo_ctl while the result still owns the vector bytes.
 func execBackupControl(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string, out any) error {
@@ -1255,30 +1250,16 @@ func (c backupFileCopier) streamCopyFile(
 	return hasher.Sum(nil), nil
 }
 
-// getSQLExecutor tries to get SQL executor from runtime
-// Returns (executor, opts) if available, (nil, empty opts) otherwise
-//func getSQLExecutor(sid string) (executor.SQLExecutor, executor.Options) {
-//	v, ok := runtime.ServiceRuntime(sid).GetGlobalVariables(runtime.InternalSQLExecutor)
-//	if !ok {
-//		return nil, executor.Options{}
-//	}
-//	return v.(executor.SQLExecutor), executor.Options{}
-//}
-
-// buildBackupProtectionSQL builds the SQL command for backup protection
-func buildBackupProtectionSQL(protectedTS types.TS) string {
-	tsValue := protectedTS.ToString()
-	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s%s')", backupProtectionCmdPrefix, tsValue)
-}
-
-// buildRemoveBackupProtectionSQL builds the SQL command to remove backup protection
-func buildRemoveBackupProtectionSQL() string {
-	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s')", backupProtectionRemoveCmd)
+func backupProtectionSQL(op string, owner types.Uuid) string {
+	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s.%s')", op, owner.String())
 }
 
 // execProtectionSQL requires a positive acknowledgement from every TN.
 // mo_ctl can succeed with an empty result when no TN shard was found.
 func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string) error {
+	// A late acknowledgement may refer to an already expired lease.
+	ctx, cancel := context.WithTimeout(ctx, backupProtectionUpdateInterval)
+	defer cancel()
 	var response struct {
 		Result []struct {
 			ReturnStr string `json:"returnStr"`
@@ -1295,40 +1276,35 @@ func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts exec
 			return moerr.NewInternalErrorf(ctx, "backup protection rejected: %s", ack.ReturnStr)
 		}
 	}
-	return nil
+	return context.Cause(ctx)
 }
 
 // withBackupProtection covers checkpoint selection, resume validation and copy.
-// Process skips the entire GC cycle while active. This nonzero marker identifies
-// the protection time, not the restore timestamp (which comes from the checkpoint).
+// Each invocation owns one TN lease, including retries of the same backup.
 func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, backup func(context.Context) error) error {
-	sql := buildBackupProtectionSQL(types.BuildTS(time.Now().UnixNano(), 0))
-	// Bound both initial admission and refresh well within the 20-minute
-	// lease. A late OK may describe protection that has already expired.
-	register := func(parent context.Context) error {
-		request, stop := context.WithTimeout(parent, backupProtectionUpdateInterval)
-		defer stop()
-		if err := execProtectionSQL(request, exec, opts, sql); err != nil {
-			return err
-		}
-		return context.Cause(request)
-	}
-	if err := register(ctx); err != nil {
+	owner, err := types.BuildUuid()
+	if err != nil {
 		return err
 	}
-
+	// Registration may have succeeded on only a subset of TNs. Removal is
+	// owner-scoped and idempotent, so also attempt it on an ambiguous failure.
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer stop()
+		if err := execProtectionSQL(cleanup, exec, opts, backupProtectionSQL(cmd_util.UnregisterBackupProtection, owner)); err != nil {
+			logutil.Errorf("backup: failed to remove backup protection %s: %v", owner.String(), err)
+		}
+	}()
+	if err := execProtectionSQL(ctx, exec, opts, backupProtectionSQL(cmd_util.RegisterBackupProtection, owner)); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	defer func() {
 		cancel(nil)
-		<-done
-		// Removal must follow the last renewal, even on caller cancellation.
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer stop()
-		if err := execProtectionSQL(cleanup, exec, opts, buildRemoveBackupProtectionSQL()); err != nil {
-			logutil.Errorf("backup: failed to remove backup protection: %v", err)
-		}
+		<-done // Stop renewal before releasing the lease, even on cancellation.
 	}()
+	sql := backupProtectionSQL(cmd_util.RenewBackupProtection, owner)
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(backupProtectionUpdateInterval)
@@ -1338,14 +1314,14 @@ func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts e
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := register(ctx); err != nil {
+				if err := execProtectionSQL(ctx, exec, opts, sql); err != nil {
 					cancel(err)
 					return
 				}
 			}
 		}
 	}()
-	err := backup(ctx)
+	err = backup(ctx)
 	if cause := context.Cause(ctx); cause != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return cause
 	}
