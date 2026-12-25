@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -445,8 +446,8 @@ func BenchmarkSetLinearInterpolatedValueDecimal256(b *testing.B) {
 }
 
 func resetChildren(arg *Fill, m *mpool.MPool) *colexec.MockOperator {
-	bat1 := colexec.MakeMockBatchsWithNullVec1(m)
-	bat := colexec.MakeMockBatchsWithNullVec(m)
+	bat1 := testbatch.WithNulls(m, 1)
+	bat := testbatch.WithNulls(m, 0, 1)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat, bat})
 	arg.Children = nil
 	arg.AppendChild(op)
