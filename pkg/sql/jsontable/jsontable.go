@@ -210,6 +210,11 @@ func isLiteral(value bytejson.ByteJson, literal byte) bool {
 // scalarText is the text MySQL stores for a JSON scalar in a string column:
 // a string without quotes, otherwise the JSON text.
 func scalarText(value bytejson.ByteJson) (string, bool) {
+	// A decoded JSON string already holds its value. Unquote would also strip
+	// quotes that belong to the data, such as the string "\"ABC\"".
+	if value.Type == bytejson.TpCodeString {
+		return string(value.GetString()), true
+	}
 	if isStringLike(value) {
 		text, err := value.Unquote()
 		return text, err == nil

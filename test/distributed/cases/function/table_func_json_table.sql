@@ -85,6 +85,12 @@ execute s1 using @doc;
 set @doc = '[{"a":9,"b":[]}]';
 execute s1 using @doc;
 deallocate prepare s1;
+-- quotes inside a JSON string are data: nested VARCHAR keeps them, and INT rejects them
+prepare s3 from 'select jt.o, hex(jt.v) from json_table(?, ''$[*]'' columns(o for ordinality, nested path ''$.items[*]'' columns(v varchar(10) path ''$''))) as jt';
+set @doc = '[{"items":["\\"ABC\\"","ABC"]},{"items":[]}]';
+execute s3 using @doc;
+deallocate prepare s3;
+select * from json_table('["\\"5\\"","5"]', '$[*]' columns(a int path '$' default '-1' on error)) as jt;
 prepare s2 from 'select d.id, jt.v from docs d, json_table(d.txt, ''$[*]'' columns(v int path ''$'')) as jt where d.id = ? order by jt.v';
 set @id = 1;
 execute s2 using @id;

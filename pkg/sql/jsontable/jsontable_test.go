@@ -58,6 +58,8 @@ func TestConvertScalarIntegers(t *testing.T) {
 		{`1e300`, int32Type, nil, CastOutOfRange},
 		{`-1`, uint32Type, nil, OutOfRange},
 		{`"-1"`, uint32Type, nil, OutOfRange},
+		// Quotes inside a JSON string are data, so this is not the number 5.
+		{`"\"5\""`, int32Type, nil, InvalidValue},
 		{`18446744073709551615`, types.T_uint64.ToType(), uint64(18446744073709551615), NoFailure},
 		{`[1]`, int32Type, nil, Composite},
 		{`{"a":1}`, int32Type, nil, Composite},
@@ -81,6 +83,12 @@ func TestConvertScalarOtherTypes(t *testing.T) {
 	require.Equal(t, []byte("héé"), value.V)
 	_, failure = ConvertScalar(parseJSON(t, `"toolong"`), varchar3, nil)
 	require.Equal(t, OutOfRange, failure)
+	// Quotes inside a JSON string are kept; only the JSON syntax is removed.
+	for json, want := range map[string]string{`"\"ABC\""`: `"ABC"`, `"ABC"`: `ABC`, `"\""`: `"`, `"\"\""`: `""`} {
+		value, failure = ConvertScalar(parseJSON(t, json), types.New(types.T_varchar, 10, 0), nil)
+		require.Equal(t, NoFailure, failure, json)
+		require.Equal(t, []byte(want), value.V, json)
+	}
 	value, failure = ConvertScalar(parseJSON(t, `true`), types.New(types.T_varchar, 10, 0), nil)
 	require.Equal(t, NoFailure, failure)
 	require.Equal(t, []byte("true"), value.V)

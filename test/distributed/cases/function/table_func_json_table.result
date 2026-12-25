@@ -233,6 +233,18 @@ execute s1 using @doc;
 ➤ o[-5,64,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
 1  ¦  9  ¦  null
 deallocate prepare s1;
+prepare s3 from 'select jt.o, hex(jt.v) from json_table(?, ''$[*]'' columns(o for ordinality, nested path ''$.items[*]'' columns(v varchar(10) path ''$''))) as jt';
+set @doc = '[{"items":["\\"ABC\\"","ABC"]},{"items":[]}]';
+execute s3 using @doc;
+➤ o[-5,64,0]  ¦  hex(jt.v)[12,-1,0]  𝄀
+1  ¦  2241424322  𝄀
+1  ¦  414243  𝄀
+2  ¦  null
+deallocate prepare s3;
+select * from json_table('["\\"5\\"","5"]', '$[*]' columns(a int path '$' default '-1' on error)) as jt;
+➤ a[4,32,0]  𝄀
+-1  𝄀
+5
 prepare s2 from 'select d.id, jt.v from docs d, json_table(d.txt, ''$[*]'' columns(v int path ''$'')) as jt where d.id = ? order by jt.v';
 set @id = 1;
 execute s2 using @id;
