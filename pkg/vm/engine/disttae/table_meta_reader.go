@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -96,7 +97,12 @@ type TableMetaReader struct {
 // where normal workspace limits govern spilling. This applies only to local
 // clones with identical physical column layouts. Immutable objects and their
 // tombstones still go through the object-sharing path.
+// Schema-evolved tables opt out so A1-Keep always materializes visible rows
+// into fresh full-column non-appendable S3 objects validated by TN.
 func (r *TableMetaReader) UseCloneRowWrites(ctx context.Context, destination engine.Relation) {
+	if features.IsSchemaEvolved(r.table.tableDef.FeatureFlag) {
+		return
+	}
 	target := cloneSourceTable(destination)
 	if r.table.accountId != target.accountId || target.db.op.IsSnapOp() {
 		return
@@ -157,6 +163,12 @@ func (r *TableMetaReader) ReadForClone(ctx context.Context, mp *mpool.MPool, out
 
 func (r *TableMetaReader) retainCloneTail(isTombstone bool) func([]*batch.Batch) {
 	if !r.cloneTail.enabled {
+		return nil
+	}
+	// A1-Keep requires evolved table clones to materialize into fresh
+	// full-column non-appendable objects rather than in-memory appendable
+	// row tails.
+	if !isTombstone && features.IsSchemaEvolved(r.table.tableDef.FeatureFlag) {
 		return nil
 	}
 	return func(batches []*batch.Batch) {
@@ -454,6 +466,16 @@ func (r *TableMetaReader) collect(
 		}
 	}
 
+	// A1-Keep (Native Schema Evolution v1): evolved tables materialize all
+	// visible rows through NewLocalDataSource (applying ColumnReadSpec and
+	// Policy_CheckAll tombstones) into fresh full-column objects. Because no
+	// historical data objects are shared, zero source tombstones carry over.
+	materializeEvolved := !r.immutableOnly && features.IsSchemaEvolved(r.table.tableDef.FeatureFlag)
+	if materializeEvolved && isTombstone {
+		outBatch.SetRowCount(0)
+		return nil, nil
+	}
+
 	var (
 		iter       objectio.ObjectIter
 		objRelData readutil.ObjListRelData
@@ -482,7 +504,7 @@ func (r *TableMetaReader) collect(
 				r.table.tableName,
 			)
 		}
-		if stats.GetCNCreated() || !stats.GetAppendable() {
+		if !materializeEvolved && (stats.GetCNCreated() || !stats.GetAppendable()) {
 			if r.immutableOnly && r.maxObjects > 0 && r.objectCount >= r.maxObjects {
 				return moerr.NewInvalidInputNoCtxf(
 					"table %s contains more than %d objects",

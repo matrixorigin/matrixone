@@ -38,8 +38,10 @@ from ._query_compilation import (
     selectable_of,
     statement_compilation,
     compile_cte,
-    cte_reference,
+    collect_native_ctes,
+    mapped_label,
     normalize_expression,
+    validate_alias_field,
 )
 from ._projection import EntitySlot, Projection, RowData, entity_columns, join_name, materialize
 from ._utils import rows_from_result
@@ -50,6 +52,7 @@ from functools import cached_property
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
 from sqlalchemy import Column
+from sqlalchemy.sql.elements import Label
 from sqlalchemy.sql.selectable import CTE as NativeCTE, TableClause
 from sqlalchemy.orm import ColumnProperty, InstrumentedAttribute
 
@@ -123,7 +126,10 @@ def _computed_attribute(column):
 
 
 def _project(column):
-    return column.label(column.key) if _computed_attribute(column) else normalize_expression(column)
+    if _computed_attribute(column):
+        # Relabeling a column_property would otherwise discard its ORM namespace.
+        return column.label(column.key)._annotate({'parententity': column.parent, 'proxy_key': column.key})
+    return normalize_expression(column)
 
 
 def _entity_info(target):
@@ -148,10 +154,25 @@ def _subtype_predicate(entity):
     return getattr(entity, prop.key).in_(identities)
 
 
-def _projection_scope(statement, source, model=None):
+def _projection_entities(statement):
+    entities = {}
+    for desc in statement.column_descriptions:
+        entity = desc.get('entity')
+        # A relabeled property can describe its underlying table instead of
+        # the alias that owns the expression.
+        if isinstance(desc.get('expr'), Label):
+            owner, mapped = mapped_label(desc['expr'])
+            if mapped is not None:
+                entity = owner.entity
+        if entity is not None:
+            entities[entity] = None
+    return list(entities)
+
+
+def _projection_scope(entities, source, model=None):
     """Only constrain the root here. Joined subtypes belong in their ON clause."""
-    for entity in dict.fromkeys(d.get('entity') for d in statement.column_descriptions):
-        if entity is None or entity is model:
+    for entity in entities:
+        if entity is model:
             continue
         predicate = _subtype_predicate(entity)
         if predicate is not None and selectable_of(entity)._deannotate() is source._deannotate():
@@ -204,12 +225,18 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
         expressions = [item for item in projection if not isinstance(item, str)]
         statement = select(*expressions) if expressions else None
         sources = statement.get_final_froms() if statement is not None else []
+        entities = _projection_entities(statement) if statement is not None else []
+        # A mapped scalar subquery can have no outer FROM of its own.
+        if not sources and len(entities) == 1:
+            sources = [selectable_of(entities[0])]
         if sources:
             query._source_selectable = query._root_selectable = sources[0]
             query._table_name = getattr(sources[0], 'name', None)
             query._check_projection_sources = True
+            if len(sources) == 1 and len(entities) == 1:
+                query._filter_entity = entities[0]
             # Retain the original source scope even if select() later replaces the output.
-            for predicate in _projection_scope(statement, sources[0]):
+            for predicate in _projection_scope(entities, sources[0]):
                 query.filter(predicate)
         else:
             for item in projection:
@@ -1001,6 +1028,7 @@ class BaseMatrixOneQuery:
         self._joined_selectables = []
         self._raw_join_names = []
         self._check_projection_sources = False
+        self._filter_entity = None
         self._having_conditions = []
         self._having_params = []
         self._order_by_columns = []
@@ -1034,6 +1062,7 @@ class BaseMatrixOneQuery:
                 inspected = inspect(model_class)
                 # The selectable owns alias identity and is rendered only when
                 # building a statement, inside its binding scope.
+                self._filter_entity = model_class
                 self._table_name = None if inspected.is_aliased_class else _model_table_name(model_class)
                 mapper = inspected.mapper
                 self._columns = {prop.key: getattr(model_class, prop.key) for prop in mapper.column_attrs}
@@ -1209,15 +1238,31 @@ class BaseMatrixOneQuery:
                     alias=self._table_alias,
                     table=self._table_name,
                     _table_supplier=source,
-                    _column_compiler=lambda column: self._compile(column, join_limit=join_limit),
+                    _compiler=lambda expr: self._compile(expr, join_limit=join_limit),
                 )
             return compile_predicate(expression, params, self.model_class, self._table_alias, **context)
         return compile_expression(expression, self.model_class, self._table_alias, projection, **context)
+
+    def _validate_discarded_projection(self):
+        # Normal SELECTs validate fields during compilation. When only the
+        # inferred FROM survives, check its inputs without evaluating binds.
+        if not self._check_projection_sources:
+            return
+        from sqlalchemy.sql import visitors
+        from sqlalchemy.sql.elements import ClauseElement, ColumnClause
+
+        for column in self._projection.columns:
+            if not isinstance(column, ClauseElement):
+                continue
+            for node in visitors.iterate(column):
+                if isinstance(node, (ColumnClause, Label)):
+                    validate_alias_field(node)
 
     def _check_mutation_source(self):
         from sqlalchemy.sql.selectable import TableClause
 
         _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions, self._ctes)
+        self._validate_discarded_projection()
         source = self._physical_source()
         if source is not None and not isinstance(source, TableClause):
             raise ValueError('Derived query sources cannot mutate a physical table')
@@ -1332,6 +1377,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
+        self._validate_discarded_projection()
         self._projection = _project_columns(columns, self)
         return self
 
@@ -1539,14 +1585,18 @@ class BaseMatrixOneQuery:
 
     def filter_by(self, **kwargs):
         """Filter named columns; unknown model fields cannot broaden a query."""
-        if self._is_sqlalchemy_model:
-            from sqlalchemy import inspect
-
-            mapper = inspect(self.model_class).mapper
-            for key in kwargs:
-                if key not in self._columns and key not in mapper.synonyms:
+        entity = self._filter_entity
+        if entity is not None:
+            info = _entity_info(entity)
+            mapper = info.mapper
+            predicates = []
+            for key, value in kwargs.items():
+                if key not in mapper.column_attrs and key not in mapper.synonyms:
                     raise ValueError(f'Unknown model field: {key}')
-            predicates = [getattr(self.model_class, key) == value for key, value in kwargs.items()]
+                field = getattr(entity, key)
+                if info.is_aliased_class:
+                    validate_alias_field(field.expression)
+                predicates.append(field == value)
             return self.filter(*predicates) if predicates else self
 
         renders = []
@@ -1603,7 +1653,9 @@ class BaseMatrixOneQuery:
             from sqlalchemy import select
 
             statement = select(*(col for col in self._projection.columns if not isinstance(col, str)))
-            for predicate in _projection_scope(statement, self._source_selectable, self.model_class):
+            for predicate in _projection_scope(
+                _projection_entities(statement), self._source_selectable, self.model_class
+            ):
                 clauses.append(self._compile(predicate, predicate=True))
         return clauses
 
@@ -1626,26 +1678,10 @@ class BaseMatrixOneQuery:
         self._validate_projection_sources()
         builder = MatrixOneSQLBuilder()
 
-        for source in (self._root_selectable, *self._joined_selectables):
-            if isinstance(source, NativeCTE):
-                reference = cte_reference(source)
-                builder.with_cte(
-                    reference.name,
-                    compile_expression(source.element, cte=reference),
-                    recursive=source.recursive,
-                )
-
-        # Build CTE clause if any CTEs are defined
-        if self._ctes:
-            for cte in self._ctes:
-                if isinstance(cte, CTE):
-                    cte_sql, cte_params = cte.as_sql()
-                    builder._ctes.append(
-                        {'name': cte.name, 'sql': cte_sql, 'params': cte_params, 'recursive': cte.recursive}
-                    )
-                else:
-                    # Handle legacy CTE format
-                    builder._ctes.append(cte)
+        definitions = collect_native_ctes((self._root_selectable, *self._joined_selectables))
+        for cte in self._ctes:
+            cte_sql, cte_params = cte.as_sql()
+            builder.with_cte(cte.name, cte_sql, *cte_params, recursive=cte.recursive)
 
         if self._projection:
             builder._select_columns = [
@@ -1689,14 +1725,14 @@ class BaseMatrixOneQuery:
         if self._offset_count is not None:
             builder.offset(self._offset_count)
 
-        # Build the final SQL and combine parameters
-        sql, params = builder.build()
+        # Fragments such as scalar subqueries can contribute more definitions.
+        native_with = compile_expression(definitions).rstrip() if definitions.sources else ''
+        sql, params = builder._build_select(native_with)
         if self._snapshot_name:
             from ._snapshot_sql import rewrite_snapshot
 
             sql = rewrite_snapshot(sql, self._snapshot_name)
 
-        # Parameters are already combined in builder.build() since we added CTEs to builder._ctes
         return sql, params
 
     def update(self, *args, **kwargs) -> "BaseMatrixOneQuery":
@@ -2476,12 +2512,9 @@ class MatrixOneQuery(BaseMatrixOneQuery):
             - If filename is not provided, exports to local file on server
             - For better clarity, consider using export_to_stage() or export_to_file() directly
         """
-        if filename:
-            # Export to stage
-            return self.export_to_stage(stage_or_filepath, filename, **kwargs)
-        else:
-            # Export to file
+        if filename is None:
             return self.export_to_file(stage_or_filepath, **kwargs)
+        return self.export_to_stage(stage_or_filepath, filename, **kwargs)
 
 
 # Helper functions for ORDER BY
@@ -2522,16 +2555,25 @@ class LogicalIn:
     def compile_for_query(self, model, alias):
         return self.compile(model=model, alias=alias, table=model if isinstance(model, str) else None)
 
-    def compile(
-        self, compile_kwargs=None, model=None, alias=None, table=None, _table_supplier=None, _column_compiler=None
-    ):
-        if hasattr(self.column, 'compile'):
-            column = (
-                _column_compiler(self.column) if _column_compiler else compile_expression(self.column, model, alias)
-            )
-        else:
-            column = str(self.column)
-        values = self.values
+    def compile(self, compile_kwargs=None, model=None, alias=None, table=None, _table_supplier=None, _compiler=None):
+        from sqlalchemy import literal_column
+        from sqlalchemy.sql.selectable import ScalarSelect, SelectBase
+
+        def render(expr):
+            return _compiler(expr) if _compiler else compile_expression(expr, model, alias)
+
+        column, values = self.column, self.values
+        # Keep native operands together. The enclosing compiler owns correlation,
+        # expanding binds and the column's type processors.
+        if isinstance(values, (SelectBase, ScalarSelect)):
+            lhs = literal_column(column) if isinstance(column, str) else column
+            return render(lhs.in_(values))
+        if isinstance(values, (list, tuple)) and not values:
+            return '1=0'
+        if hasattr(column, 'in_') and not hasattr(values, 'compile') and not hasattr(values, '_build_sql'):
+            return render(column.in_(values if isinstance(values, (list, tuple)) else [values]))
+
+        column = render(column) if hasattr(column, 'compile') else str(column)
         if hasattr(values, 'query_builder'):
             source = _table_supplier() if _table_supplier is not None else None
             if source is None:
@@ -2543,8 +2585,6 @@ class LogicalIn:
         elif hasattr(values, 'compile'):
             body = compile_expression(values)
         elif isinstance(values, (list, tuple)):
-            if not values:
-                return '1=0'
             body = ','.join(sql_literal(value) for value in values)
         else:
             body = sql_literal(values)
