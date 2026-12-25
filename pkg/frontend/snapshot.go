@@ -929,7 +929,7 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 			return nil, err
 		}
 		versions := make(map[string]map[uint64]bool)
-		sources := make(map[string][2]uint64)
+		sources := make(map[string]restorePolicySource)
 		for _, result := range rows {
 			for i := uint64(0); i < result.GetRowCount(); i++ {
 				policy, err := result.GetString(sysCtx, i, 0)
@@ -944,7 +944,19 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 				if err != nil {
 					return nil, err
 				}
-				sources[policy] = [2]uint64{id, logical}
+				account, err := result.GetUint64(sysCtx, i, 3)
+				if err != nil {
+					return nil, err
+				}
+				db, err := result.GetString(sysCtx, i, 4)
+				if err != nil {
+					return nil, err
+				}
+				table, err := result.GetString(sysCtx, i, 5)
+				if err != nil {
+					return nil, err
+				}
+				sources[policy] = restorePolicySource{recoveryTableName{uint32(account), db, table}, id, logical}
 				versions[policy] = make(map[uint64]bool)
 			}
 		}
@@ -952,11 +964,7 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 		if err := collectPitrVersions(sysCtx, ses, bh, at, end, versions); err != nil {
 			return nil, err
 		}
-		verified := make(map[string]bool, len(sources))
-		for policy, ids := range sources {
-			verified[policy] = versions[policy][ids[0]] || (ids[1] != 0 && versions[policy][ids[1]])
-		}
-		return verified, nil
+		return verifyRestoreSources(sysCtx, ses, bh, at, end, sources, versions)
 	}
 	return compile.RebindRestoredPitrs(ctx, verifiedPolicy, at, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), verify, func(sql string) error {
 		bh.ClearExecResultSet()

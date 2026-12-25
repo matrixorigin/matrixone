@@ -448,3 +448,53 @@ func isAmbiguousRecoveryWindowTimestamp(t time.Time, loc *time.Location) bool {
 	}
 	return false
 }
+
+type restorePolicySource struct {
+	name              recoveryTableName
+	physical, logical uint64
+}
+
+// A clone gets a new logical ID. For snapshots older than CREATE PITR,
+// bridge a previous physical replacement through the retained mo_tables
+// version of the exact object bound to this policy UUID.
+func verifyRestoreSources(ctx context.Context, ses *Session, bh BackgroundExec, start, end int64, sources map[string]restorePolicySource, versions map[string]map[uint64]bool) (map[string]bool, error) {
+	verified := make(map[string]bool, len(sources))
+	pending := make(map[uint64][]string)
+	for policy, source := range sources {
+		objects := versions[policy]
+		verified[policy] = objects[source.physical] || (source.logical != 0 && objects[source.logical])
+		if verified[policy] || source.name.table == "" {
+			continue
+		}
+		for id := range objects {
+			pending[id] = append(pending[id], policy)
+		}
+	}
+	if len(pending) == 0 {
+		return verified, nil
+	}
+	_, _, rel, err := ses.GetTxnHandler().GetStorage().GetRelationById(ctx, backgroundExecTxnOperator(bh), catalog.MO_TABLES_ID)
+	if err != nil {
+		return nil, err
+	}
+	err = visitRecoveryChanges(ctx, ses, rel, start, end, func(data, _ *batch.Batch) error {
+		if data == nil {
+			return nil
+		}
+		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[catalog.MO_TABLES_REL_ID_IDX])
+		accounts := vector.MustFixedColWithTypeCheck[uint32](data.Vecs[catalog.MO_TABLES_ACCOUNT_ID_IDX])
+		logicals := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[catalog.MO_TABLES_LOGICAL_ID_IDX])
+		for i, id := range ids {
+			for _, policy := range pending[id] {
+				source := sources[policy]
+				if logicals[i] != 0 && (logicals[i] == source.physical || logicals[i] == source.logical) &&
+					accounts[i] == source.name.account && data.Vecs[catalog.MO_TABLES_RELDATABASE_IDX].UnsafeGetStringAt(i) == source.name.db &&
+					data.Vecs[catalog.MO_TABLES_REL_NAME_IDX].UnsafeGetStringAt(i) == source.name.table {
+					verified[policy] = true
+				}
+			}
+		}
+		return nil
+	})
+	return verified, err
+}

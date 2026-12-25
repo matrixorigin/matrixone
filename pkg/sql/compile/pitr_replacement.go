@@ -124,7 +124,7 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 				scope.account, level, strings.Join(ids, ","))
 			// A snapshot may predate the policy. After an earlier restore, the
 			// current binding alone cannot identify the original source.
-			candidates := fmt.Sprintf("select p.pitr_id, %s, ifnull(%s,0) from mo_catalog.mo_pitr p %s%s "+
+			candidates := fmt.Sprintf("select p.pitr_id, %s, ifnull(%s,0), p.account_id, p.database_name, if(p.level = 'table',p.table_name,'') from mo_catalog.mo_pitr p %s%s "+
 				"and h.obj_id is null and %s is not null and p.obj_id not in (%s,ifnull(%s,0))",
 				sourceID, logical, source, filter, sourceID, sourceID, logical)
 			match := fmt.Sprintf("ifnull(h.obj_id,p.obj_id) in (%s,%s)", sourceID, logical)

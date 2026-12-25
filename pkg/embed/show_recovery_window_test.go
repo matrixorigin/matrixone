@@ -548,7 +548,7 @@ func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 		for _, level := range []string{"database", "table"} {
 			scenarios := []string{"expired", "recreated"}
 			if level == "table" {
-				scenarios = append(scenarios, "truncate", "copy", "copy-internal")
+				scenarios = append(scenarios, "truncate", "truncate-internal", "copy", "copy-internal")
 			}
 			for _, scenario := range scenarios {
 				t.Run(level+"/"+scenario, func(t *testing.T) {
@@ -571,7 +571,7 @@ func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 						exec("create table restore31918.t(id int primary key)")
 					}
 					create()
-					replacement := scenario == "truncate" || scenario == "copy" || scenario == "copy-internal"
+					replacement := scenario != "expired" && scenario != "recreated"
 					if replacement {
 						exec("insert into restore31918.t values (42)")
 					}
@@ -583,7 +583,7 @@ func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 					policy += " range 1 'h'"
 					const restore = "restore database sys.restore31918{snapshot='old31918'}"
 					if replacement {
-						if scenario == "truncate" {
+						if scenario == "truncate" || scenario == "truncate-internal" {
 							exec("truncate table restore31918.t")
 						} else {
 							exec("alter table restore31918.t add column z int, add index(z)")
@@ -592,7 +592,7 @@ func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 						var replaced bool
 						require.NoError(t, db.QueryRowContext(ctx, "select rel_id <> rel_logical_id from mo_catalog.mo_tables where account_id=0 and reldatabase='restore31918' and relname='t'").Scan(&replaced))
 						require.True(t, replaced)
-						if scenario == "copy-internal" {
+						if scenario == "copy-internal" || scenario == "truncate-internal" {
 							policy += " internal"
 						}
 						exec(policy)
@@ -620,18 +620,28 @@ func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 						return id
 					}
 					before := binding()
-					_, err := db.ExecContext(ctx, restore)
-					want := 31918
+					restores := []string{restore}
 					if replacement {
-						require.NoError(t, err)
-						want = 42
-					} else {
-						require.ErrorContains(t, err, "cannot verify PITR policy")
+						const tableRestore = "restore table restore31918.t{snapshot='old31918'}"
+						restores = append(restores, restore, tableRestore, tableRestore)
 					}
-					require.Equal(t, before, binding())
-					var marker int
-					require.NoError(t, db.QueryRowContext(ctx, "select id from restore31918.t").Scan(&marker))
-					require.Equal(t, want, marker)
+					for i, statement := range restores {
+						if i > 0 {
+							exec("update restore31918.t set id=31918")
+						}
+						_, err := db.ExecContext(ctx, statement)
+						want := 31918
+						if replacement {
+							require.NoError(t, err)
+							want = 42
+						} else {
+							require.ErrorContains(t, err, "cannot verify PITR policy")
+						}
+						require.Equal(t, before, binding())
+						var marker int
+						require.NoError(t, db.QueryRowContext(ctx, "select id from restore31918.t").Scan(&marker))
+						require.Equal(t, want, marker)
+					}
 				})
 			}
 		}
