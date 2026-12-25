@@ -475,6 +475,23 @@ class TestCLIBasicCommands:
         assert "1" in output or "returned" in output
 
 
+def test_show_table_stats_counts_null_cells_across_column_batches(client, cli_instance):
+    # One persisted object, more columns than fit in one diagnostic query.
+    # NULL cells can legitimately outnumber rows.
+    table = "cli_stats_wide"
+    columns = ", ".join(f"c{i} INT" for i in range(35))
+    client.execute(f"CREATE TABLE {table} ({columns})")
+    try:
+        client.execute(f"INSERT INTO {table} VALUES ({', '.join(['NULL'] * 35)}), ({', '.join(['1'] * 35)})")
+        client.moctl.flush_table(online_config.database, table)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            cli_instance.onecmd(f"show_table_stats {table} -a -d")
+        assert "Objects: 1 | Rows: 2 | Null: 35 |" in output.getvalue()
+    finally:
+        client.drop_table(table)
+
+
 class TestCLIRegularIndexes:
     """Test CLI commands with regular (secondary) indexes"""
 
