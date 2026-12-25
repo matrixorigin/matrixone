@@ -1508,22 +1508,39 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	filePath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt", GetFilePath())
 	filePath = path.Clean("/" + filePath)
 	fileSize := []int64{int64(colexec.WriteS3Threshold) * 2}
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
+	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	param.Strict = false
-	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	// This fixture is shorter than the nominal split, so the fast probe
 	// reaches EOF. The compiler must pass on only the remaining whole range.
 	require.NotEmpty(t, ss)
 	ext := ss[0].RootOp.(*external.External)
 	require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[0].Offset)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
-	require.NoError(t, err)
-	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
 	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
+	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
+	shared, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, path.Dir(filePath))
+	require.NoError(t, err)
+	t.Cleanup(func() { shared.Close(t.Context()) })
+	param.FileService = shared
+	param.Filepath = fileservice.JoinPath(shared.Name(), path.Base(filePath))
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{param.Filepath}, fileSize, false, -1)
+	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	require.Len(t, ss, 2)
 	require.Equal(t, []int64{0, -1}, ss[0].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
 	require.Empty(t, ss[1].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
