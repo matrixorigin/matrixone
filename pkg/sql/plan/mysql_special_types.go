@@ -129,17 +129,18 @@ func mysqlSpecialDisplayColumn(expr *plan.Expr) *plan.Expr {
 	return raw
 }
 
-// Direct columns and single-value subqueries use their ordinal or bitmap
-// in boolean contexts. Explicit string expressions keep their semantics.
+// A direct column or a singleton SELECT without FROM can expose a stored
+// ordinal or bitmap. A materialized scalar is an ordinary SQL value.
 func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
 	operand := expr
 	switch unwrapParenExpr(ast).(type) {
 	case *tree.Subquery:
-		if !isEnumOrSetDisplayValueExpr(expr) {
-			operand = builder.noFromSpecialScalarProjection(bindCtx, ast, expr)
-			if operand == nil {
-				return expr, nil
+		operand = builder.noFromSpecialScalarProjection(bindCtx, ast, expr)
+		if operand == nil {
+			if builder.scalarMemberLabel(expr) {
+				return appendCastBeforeExpr(ctx, expr, makeSimplePlan2Type(types.T_float64))
 			}
+			return expr, nil
 		}
 	case *tree.UnresolvedName:
 		if mysqlSpecialDisplayColumn(expr) != nil {
@@ -1046,54 +1047,80 @@ func rejectNonReversibleCorrelatedNumeric(ctx context.Context, bindCtx *BindCont
 	return nil
 }
 
-// A scalar has the same display and numeric contracts as a column. Carry
-// the stored value through the scalar join and expose its display wrapper
-// to the consuming expression, after grouping and cardinality checks.
-func (b *baseBinder) bindScalarResult(ast *tree.Subquery, expr *plan.Expr) (*plan.Expr, error) {
+// DISTINCT retains a hidden storage key for a parent relation. A scalar
+// consumes the visible label, even when its caller later needs a number.
+func (b *baseBinder) useVisibleScalarResult(expr *plan.Expr) {
 	sub := expr.GetSub()
-	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 {
-		return expr, nil
+	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 || !isEnumOrSetPlanType(&expr.Typ) {
+		return
 	}
 	node, ctx := b.subqueryNodeAndContext(expr)
-	if node == nil || ctx == nil || node.NodeType != plan.Node_PROJECT || len(node.ProjectList) == 0 {
-		return expr, nil
+	if node == nil || node.NodeType != plan.Node_PROJECT || ctx == nil || len(ctx.results) != 1 || len(ctx.projects) == 0 || len(node.ProjectList) != 1 {
+		return
 	}
-	// A proven no-FROM column already has a consumer-aware binding.
-	// Preserve the scalar reference for lexical uses, IN-list validation
-	// and the single numeric recovery of a grouped display column.
-	if b.builder.noFromSpecialScalarProjection(b.ctx, ast, expr) != nil {
-		return expr, nil
+	raw, ok := ctx.mysqlSpecialRawProjectPositions[0]
+	col := node.ProjectList[0].GetCol()
+	if !ok || col == nil || col.ColPos != raw {
+		return
 	}
-	result := node.ProjectList[0]
-	if isEnumOrSetDisplayValueExpr(result) {
-		result = result.GetF().Args[1]
-		node.ProjectList[0], ctx.results[0] = result, result
-	}
-	if isEnumOrSetPlanType(&result.Typ) {
-		expr.Typ = result.Typ
-		expr.Typ.NotNullable = false
-		return makeEnumOrSetDisplayValue(b.GetContext(), expr)
-	}
-	// A grouped display column may no longer carry its physical value.
-	// Recover it only for a proven, lossless domain, outside the subquery.
-	if !types.T(result.Typ.Id).IsMySQLString() {
-		return expr, nil
-	}
-	typ := ctx.mysqlSpecialNumericTypeForProject(0)
-	if typ == nil || !mysqlSpecialOrderTypeReversible(typ) {
-		return expr, nil
-	}
+	display := GetColExpr(ctx.projects[0].Typ, col.RelPos, 0)
+	node.ProjectList[0], ctx.results[0] = display, display
+	expr.Typ = display.Typ
 	expr.Typ.NotNullable = false
-	raw, err := makeMySQLSpecialOrderKey(b.GetContext(), expr, typ)
-	if err != nil {
-		return nil, err
-	}
-	return makeEnumOrSetDisplayValue(b.GetContext(), raw)
 }
 
-// noFromSpecialScalarProjection exposes the same singleton projection that
-// flattenSubquery would expose, but only for a direct special-type column.
-// Keeping this proof narrow avoids moving subquery execution into an operand.
+// A string scalar is a member label only when the projection still has
+// its original ENUM/SET provenance. Explicit string expressions opt out.
+func (builder *QueryBuilder) scalarMemberLabel(expr *plan.Expr) bool {
+	sub := expr.GetSub()
+	if builder == nil || sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 ||
+		sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) || !types.T(expr.Typ.Id).IsMySQLString() {
+		return false
+	}
+	ctx := builder.ctxByNode[sub.NodeId]
+	return ctx != nil && ctx.mysqlSpecialNumericTypeForProject(0) != nil
+}
+
+// A singleton may have extra projections for DISTINCT. Only look through
+// operators that preserve its one implicit row, within the same query block.
+// The caller has already excluded nonconstant predicates and expressions.
+func (builder *QueryBuilder) singletonMemberProjection(id int32) *plan.Expr {
+	if builder.qry == nil || id < 0 || int(id) >= len(builder.ctxByNode) {
+		return nil
+	}
+	ctx := builder.ctxByNode[id]
+	if ctx == nil || len(ctx.projects) == 0 || len(ctx.results) != 1 {
+		return nil
+	}
+	for id >= 0 && int(id) < len(builder.qry.Nodes) && int(id) < len(builder.ctxByNode) && builder.ctxByNode[id] == ctx {
+		node := builder.qry.Nodes[id]
+		if node == nil || node.Offset != nil || node.RankOption != nil || len(node.OrderBy) != 0 {
+			return nil
+		}
+		if node.Limit != nil {
+			if n, literal := getLiteralUint64(node.Limit); !literal || n == 0 || node.Limit.GetLit().Src != nil {
+				return nil
+			}
+		}
+		switch node.NodeType {
+		case plan.Node_VALUE_SCAN:
+			if singleRowSetInput(node) {
+				return ctx.projects[0]
+			}
+			return nil
+		case plan.Node_PROJECT, plan.Node_DISTINCT, plan.Node_FILTER:
+			if len(node.Children) != 1 || node.Children[0] >= id {
+				return nil
+			}
+			id = node.Children[0]
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// Only expose a direct outer column when the SELECT cannot suppress its row.
 func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) *plan.Expr {
 	if builder == nil || bindCtx == nil || expr == nil || expr.GetSub() == nil ||
 		expr.GetSub().Typ != plan.SubqueryRef_SCALAR || expr.GetSub().RowSize != 1 {
@@ -1111,31 +1138,18 @@ func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext,
 		selectStmt = stmt.Select
 	}
 	if selectStmt == nil || selectStmt.With != nil || len(selectStmt.OrderBy) != 0 ||
-		selectStmt.Limit != nil || selectStmt.RankOption != nil || selectStmt.TimeWindow != nil {
+		selectStmt.RankOption != nil || selectStmt.TimeWindow != nil {
 		return nil
 	}
 	clause, ok := selectStmt.Select.(*tree.SelectClause)
-	if !ok || clause.Distinct || clause.Where != nil || clause.GroupBy != nil || clause.Having != nil ||
+	if !ok || (clause.Where != nil && !isTrueCondition(clause.Where.Expr)) || clause.GroupBy != nil || clause.Having != nil ||
 		len(clause.Exprs) != 1 || clause.From == nil || len(clause.From.Tables) != 1 {
 		return nil
 	}
 	if _, ok := unwrapParenExpr(clause.Exprs[0].Expr).(*tree.UnresolvedName); !ok {
 		return nil
 	}
-	from, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
-	if !ok {
-		return nil
-	}
-	table, ok := from.Expr.(*tree.TableName)
-	if !ok || table.ObjectName != "" {
-		return nil
-	}
-	node := builder.noFromSubqueryProject(expr.GetSub().NodeId)
-	if node == nil || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
-		len(node.ProjectList) != 1 || len(node.FilterList) != 0 || len(node.OrderBy) != 0 {
-		return nil
-	}
-	project := node.ProjectList[0]
+	project := builder.singletonMemberProjection(expr.GetSub().NodeId)
 	if project == nil {
 		return nil
 	}
@@ -1171,9 +1185,9 @@ func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext,
 	return exposed
 }
 
-// Apply the existing numeric-contract decision to the exposed projections,
-// publishing only operands that it actually recognizes as numeric.
-func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tree.Expr, args []*plan.Expr) ([]*plan.Expr, error) {
+// A singleton column can expose its storage value. A scalar label in a
+// numeric expression uses MySQL's string-to-number conversion instead.
+func (b *baseBinder) bindSpecialScalarArgs(name string, astArgs []tree.Expr, args []*plan.Expr) ([]*plan.Expr, error) {
 	if len(astArgs) != len(args) {
 		return args, nil
 	}
@@ -1187,19 +1201,52 @@ func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tre
 			}
 		}
 	}
-	var staged []*plan.Expr
+	var result, staged []*plan.Expr
 	var candidates []bool
-	for i := range args {
-		if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, astArgs[i], args[i]); exposed != nil {
+	var targets []types.Type
+	var resolved bool
+	for i, arg := range args {
+		if arg.GetSub() == nil {
+			continue
+		}
+		if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, astArgs[i], arg); exposed != nil {
 			if staged == nil {
-				staged = append([]*plan.Expr(nil), args...)
+				staged = slices.Clone(args)
 				candidates = make([]bool, len(args))
 			}
 			staged[i], candidates[i] = exposed, true
+			continue
 		}
+		if !b.builder.scalarMemberLabel(arg) {
+			continue
+		}
+		// Resolve once from the unmodified types so lexical comparisons stay
+		// lexical. Like a direct member, a label makes string + string numeric.
+		if name != "+" || !stringPlusConcatenates(args) {
+			if !resolved {
+				resolved = true
+				if t, ok := mysqlSpecialNumericFunctionTargets(b.GetContext(), name, args); ok {
+					targets = t
+				}
+			}
+			if targets == nil || !targets[i].IsNumeric() {
+				continue
+			}
+		}
+		if result == nil {
+			result = slices.Clone(args)
+		}
+		value, err := appendCastBeforeExpr(b.GetContext(), arg, makeSimplePlan2Type(types.T_float64))
+		if err != nil {
+			return nil, err
+		}
+		result[i] = value
 	}
 	if staged == nil {
-		return args, nil
+		if result == nil {
+			return args, nil
+		}
+		return result, nil
 	}
 	if candidates[0] && mysqlSpecialInListMayNeedNumeric(name, staged) && !mysqlSpecialNumericInList(name, staged) {
 		return nil, moerr.NewNYI(b.GetContext(), "numeric scalar IN list needs a proven lossless shared type")
@@ -1208,7 +1255,6 @@ func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tre
 	if err != nil {
 		return nil, err
 	}
-	var result []*plan.Expr
 	for i, candidate := range candidates {
 		if !candidate {
 			continue

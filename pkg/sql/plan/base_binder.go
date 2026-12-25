@@ -323,7 +323,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.Subquery:
 		expr, err = b.impl.BindSubquery(exprImpl, isRoot)
 		if err == nil {
-			expr, err = b.bindScalarResult(exprImpl, expr)
+			b.useVisibleScalarResult(expr)
 		}
 
 	case *tree.DefaultVal:
@@ -3267,7 +3267,7 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 	b.bindEnumVariableTypes(args)
 	var err error
-	args, err = b.useStoredNoFromSpecialScalarArgs(name, astArgs, args)
+	args, err = b.bindSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
 		return nil, err
 	}
