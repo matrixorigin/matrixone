@@ -246,6 +246,10 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, row.Scan(&viaCoalesce, &coalesceControl, &viaIfNull, &viaIf, &conditionalSum))
 			require.Equal(t, []int{0, 0, 0, 0}, []int{viaCoalesce, coalesceControl, viaIfNull, viaIf})
 			require.Equal(t, "0.3333", conditionalSum)
+			var signDirect, signConditional, signNegative, signControl, signEqual int
+			row = conn.QueryRowContext(ctx, "select sign(1/32768), sign(coalesce(1/32768,2/32768)), sign(-1/32768), sign(2/32768), sign(1/32768)=1")
+			require.NoError(t, row.Scan(&signDirect, &signConditional, &signNegative, &signControl, &signEqual))
+			require.Equal(t, []int{1, 1, -1, 1, 1}, []int{signDirect, signConditional, signNegative, signControl, signEqual})
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
