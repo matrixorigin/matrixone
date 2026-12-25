@@ -446,6 +446,8 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 	// expressions. Their values are resolved at statement execution.
 	if astExpr.System && (strings.EqualFold(astExpr.Name, "warning_count") || strings.EqualFold(astExpr.Name, "error_count")) {
 		typ = types.T_uint64.ToType()
+	} else if astExpr.System && strings.EqualFold(astExpr.Name, "timestamp") {
+		typ = types.T_float64.ToType()
 	}
 	var boundKind vector.PrepareParamKind
 	var frozen bool

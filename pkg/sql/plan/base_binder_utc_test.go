@@ -909,3 +909,23 @@ func TestFromUnixTimeAndDateFormatPreserveNullableWithNotNullInputs(t *testing.T
 		})
 	}
 }
+
+func TestBindSessionTimestampVariableType(t *testing.T) {
+	binder := &baseBinder{}
+	for _, tc := range []struct {
+		name   string
+		expr   *tree.VarExpr
+		wantID types.T
+	}{
+		{"sys_timestamp", &tree.VarExpr{Name: "timestamp", System: true}, types.T_float64},
+		{"sys_TIMESTAMP_upper", &tree.VarExpr{Name: "TIMESTAMP", System: true}, types.T_float64},
+		{"user_timestamp", &tree.VarExpr{Name: "timestamp", System: false}, types.T_text},
+		{"other_sysvar", &tree.VarExpr{Name: "time_zone", System: true}, types.T_text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, err := binder.baseBindVar(tc.expr, 0, true)
+			require.NoError(t, err)
+			require.Equal(t, int32(tc.wantID), bound.Typ.Id)
+		})
+	}
+}
