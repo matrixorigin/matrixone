@@ -4670,6 +4670,11 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
+	if tableDef.IsTemporary {
+		tableDef = DeepCopyTableDef(tableDef, true)
+		tableDef.Name = tableName
+	}
+
 	alterTable := &plan.AlterTable{
 		Actions:        make([]*plan.AlterTable_Action, len(stmt.Options)),
 		AlgorithmType:  plan.AlterTable_INPLACE,
@@ -5175,12 +5180,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				continue
 			}
 
-			// TODO ONLY Check
-			_, tableDef, err := ctx.Resolve(databaseName, newName, nil)
+			_, destination, err := ctx.Resolve(databaseName, newName, nil)
 			if err != nil {
 				return nil, err
 			}
-			if tableDef != nil {
+			if destination != nil && (!tableDef.IsTemporary || destination.IsTemporary) {
 				return nil, moerr.NewTableAlreadyExists(ctx.GetContext(), newName)
 			}
 
@@ -5193,7 +5197,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				},
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
 		case *tree.AlterOptionAlterCheck:
@@ -5317,7 +5321,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				columnCollations[newName] = name
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls,
 					getSqlForRenameColumn(tableDef.DbName,
 						alterTable.TableDef.Name,
