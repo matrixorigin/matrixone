@@ -619,7 +619,7 @@ type BindContext struct {
 	// Positions of bare ENUM group keys whose labels are rendered on read.
 	enumOrdinalGroups map[int32]bool
 
-	// Visible DISTINCT columns and their representative ENUM storage slots.
+	// Visible member columns and their representative ordinal or bitmap slots.
 	mysqlSpecialRawProjectPositions map[int32]int32
 
 	groupByAst      map[string]int32

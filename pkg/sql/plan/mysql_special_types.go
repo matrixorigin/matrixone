@@ -52,17 +52,21 @@ func enumHasEmptyMember(typ *plan.Type) bool {
 	return err == nil && slices.Contains(members, "")
 }
 
-// distinctEnumRawProject retains the representative ordinal alongside its
+// retainMemberProject keeps the typed ordinal or bitmap alongside its
 // visible label. The DISTINCT equality key excludes this payload slot.
-func distinctEnumRawProject(ctx *BindContext, visible int32) (int32, bool, error) {
+func retainMemberProject(ctx *BindContext, visible int32) (int32, bool, error) {
 	if pos, ok := ctx.mysqlSpecialRawProjectPositions[visible]; ok {
 		return pos, true, nil
 	}
 	if visible < 0 || int(visible) >= len(ctx.projects) {
 		return 0, false, nil
 	}
-	raw, ok := storedMySQLSpecialTypeExpr(ctx.projects[visible])
-	if !ok || !isEnumPlanType(&raw.Typ) {
+	display := ctx.projects[visible]
+	if !isEnumOrSetDisplayValueExpr(display) {
+		return 0, false, nil
+	}
+	raw := display.GetF().Args[1]
+	if !isEnumOrSetPlanType(&raw.Typ) {
 		return 0, false, nil
 	}
 	pos, err := appendOrderByProjectExpr(ctx, DeepCopyExpr(raw))

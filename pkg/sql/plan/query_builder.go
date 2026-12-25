@@ -5305,6 +5305,12 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 		resultLen = len(ctx.projects)
 	}
+	if !isRoot && branchOrders == nil && len(ctx.groups) > 0 {
+		groupingPayloads, err = builder.retainGroupedMembers(ctx, resultLen)
+		if err != nil {
+			return
+		}
+	}
 	// SHOW defines its own columns. Its internal SELECT must not expose catalog origins.
 	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT && builder.showMetadata == nil {
 		builder.qry.ResultOrigins = builder.bindResultOrigins(ctx)
@@ -5492,10 +5498,11 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 	}
 
-	// Preserve the representative ENUM ordinal across a DISTINCT subquery.
-	if ctx.isDistinct && !isRoot && !ctx.normalizeGroupingSetDistinct {
+	// An extra result projection can only see column references. Carry the
+	// member value through it instead of trying to invert a display label.
+	if !isRoot && !ctx.normalizeGroupingSetDistinct && (ctx.isDistinct || len(boundOrderBys) > 0 || (havingBinder != nil && havingBinder.rowAlias != nil)) {
 		for i := 0; i < resultLen; i++ {
-			if _, _, err = distinctEnumRawProject(ctx, int32(i)); err != nil {
+			if _, _, err = retainMemberProject(ctx, int32(i)); err != nil {
 				return
 			}
 		}
@@ -9007,6 +9014,33 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 	return result
 }
 
+// Group by the displayed value as before, but never reconstruct a member
+// from an ambiguous label. Carry one representative per group as payload.
+func (builder *QueryBuilder) retainGroupedMembers(ctx *BindContext, resultLen int) (map[int32]int32, error) {
+	var rawGroups, payloads map[int32]int32
+	for i, expr := range ctx.projects[:resultLen] {
+		col := expr.GetCol()
+		if col == nil || col.RelPos != ctx.groupTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.groups) {
+			continue
+		}
+		raw := mysqlSpecialDisplayColumn(ctx.groups[col.ColPos])
+		if raw == nil || mysqlSpecialOrderTypeReversible(&raw.Typ) {
+			continue
+		}
+		if rawGroups == nil {
+			rawGroups = make(map[int32]int32)
+			payloads = make(map[int32]int32)
+		}
+		pos, _ := retainGroupingSetRawGroup(ctx, col.ColPos, rawGroups, payloads)
+		display, err := makeEnumOrSetDisplayValue(builder.GetContext(), GetColExpr(raw.Typ, ctx.groupTag, pos))
+		if err != nil {
+			return nil, err
+		}
+		ctx.projects[i] = display
+	}
+	return payloads, nil
+}
+
 // retainGroupingSetRawGroup keeps the storage representative alongside a
 // grouped display value. The original grouping flag also controls the
 // representative, so an omitted grouping key remains NULL in both slots.
@@ -9568,7 +9602,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 
 	projectExpr := ctx.projects[col.ColPos]
 	if ctx.isDistinct {
-		pos, ok, err := distinctEnumRawProject(ctx, col.ColPos)
+		pos, ok, err := retainMemberProject(ctx, col.ColPos)
 		if err != nil {
 			return nil, err
 		}
@@ -10303,10 +10337,10 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 	return newNodeID, outputTag, nil
 }
 
-func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreEnum bool) int32 {
+func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreMember bool) int32 {
 	for i := 0; i < resultLen; i++ {
 		pos := int32(i)
-		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreEnum {
+		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
 		ctx.results = append(ctx.results, GetColExpr(ctx.projects[pos].Typ, sourceTag, pos))
@@ -12182,9 +12216,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		tag := subCtx.rootTag()
 		headings := subCtx.headings
 		projects := subCtx.projects
-		// A DISTINCT subquery can expose a representative storage value instead
+		// A nested query can expose a representative storage value instead
 		// of its display projection. Bind its consumers to the emitted type.
-		if subCtx.isDistinct && len(subCtx.mysqlSpecialRawProjectPositions) > 0 && len(subCtx.results) >= len(headings) {
+		if len(subCtx.mysqlSpecialRawProjectPositions) > 0 && len(subCtx.results) >= len(headings) {
 			projects = subCtx.results
 		}
 
