@@ -45,7 +45,11 @@ func (limit *Limit) Prepare(proc *process.Process) error {
 	}
 
 	if limit.ctr.limitExecutor == nil {
-		limit.ctr.limitExecutor, err = colexec.NewExpressionExecutor(proc, limit.LimitExpr)
+		if limit.PaginationShare != nil {
+			limit.ctr.limitExecutor, err = limit.PaginationShare.NewExpressionExecutor(proc, limit.LimitExpr)
+		} else {
+			limit.ctr.limitExecutor, err = colexec.NewExpressionExecutor(proc, limit.LimitExpr)
+		}
 		if err != nil {
 			return err
 		}

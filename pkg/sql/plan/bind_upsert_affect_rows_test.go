@@ -113,6 +113,7 @@ func TestDeepCopyUpdateCtxPreservesChangedRowsCol(t *testing.T) {
 func TestDeepCopyDedupJoinCtxPreservesActionMetadata(t *testing.T) {
 	original := &planpb.DedupJoinCtx{
 		EmitActionRows: true,
+		CheckLabels:    true,
 		ActionFinalCol: &planpb.ColRef{RelPos: 3, ColPos: 7},
 		ForeignKeyChecks: []planpb.ODKUForeignKeyCheck{{
 			ColIdxList: []int32{1, 2}, EligibilityCol: &planpb.ColRef{RelPos: 3, ColPos: 8},
@@ -204,6 +205,20 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 				require.GreaterOrEqual(t, preInsert.AutoIncrementGeneratedColumn, int32(0))
 				require.Greater(t, preInsert.OdkuOrdinalColumn, preInsert.AutoIncrementGeneratedColumn)
 				require.GreaterOrEqual(t, preInsert.OdkuAutoIncrementColumn, int32(0))
+			}
+		}
+	})
+
+	t.Run("only IGNORE turns off the check of labels", func(t *testing.T) {
+		for prefix, check := range map[string]bool{
+			"insert": true, "insert ignore": false,
+			"explain analyze insert": true, "explain analyze insert ignore": false,
+		} {
+			for _, values := range []string{"values (1, 'A', 'B')", "select 1, 'A', 'B'"} {
+				p, err := runOneStmt(mock, t, prefix+
+					" into constraint_test.dept(deptno, dname, loc) "+values+" on duplicate key update loc = values(loc)")
+				require.NoError(t, err)
+				require.Equal(t, check, odkuDedupCtx(t, p).CheckLabels, "%s %s", prefix, values)
 			}
 		}
 	})

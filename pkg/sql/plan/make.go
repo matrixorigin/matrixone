@@ -1140,7 +1140,7 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 	if err := targetType.ValidateCollation(); err != nil {
 		return nil, err
 	}
-	if _, err := types.DecodeEnumMembers(targetType.Enumvalues, targetType.GetEnumEncoding()); err != nil {
+	if err := types.ValidateEnumMembers(targetType.Enumvalues, targetType.GetEnumEncoding()); err != nil {
 		return nil, err
 	}
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {

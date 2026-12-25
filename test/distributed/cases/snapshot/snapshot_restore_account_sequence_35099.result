@@ -1,0 +1,127 @@
+drop snapshot if exists seqso35099_a_sp;
+drop snapshot if exists seqso35099_c_sp;
+drop snapshot if exists seqso35099_db_sp;
+drop account if exists seqso35099_a;
+drop account if exists seqso35099_b;
+drop account if exists seqso35099_c;
+drop account if exists seqso35099_d;
+create account seqso35099_a admin_name 'test_user' identified by '111';
+create account seqso35099_b admin_name 'test_user' identified by '111';
+create account seqso35099_c admin_name 'test_user' identified by '111';
+create account seqso35099_d admin_name 'test_user' identified by '111';
+create database seqso_plain;
+use seqso_plain;
+create sequence p as bigint increment by 2 start with 10 no cycle;
+select nextval('p');
+➤ nextval(p)[12,65535,0]  𝄀
+10
+select * from p;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1  ¦  9223372036854775807  ¦  10  ¦  2  ¦  0  ¦  1
+create sequence q as bigint increment by 5 start with 7 no cycle;
+select last_seq_num, is_called from q;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+7  ¦  0
+create sequence d as bigint increment by 3 start with 20 no cycle;
+select nextval('d');
+➤ nextval(d)[12,65535,0]  𝄀
+20
+create table t_default (id bigint primary key default nextval('d'), v int);
+create database ordinary_db;
+create table ordinary_db.t (v int);
+insert into ordinary_db.t values (1);
+create database seqfree_db;
+create table seqfree_db.t (v int);
+insert into seqfree_db.t values (42);
+create snapshot seqso35099_a_sp for account seqso35099_a;
+create snapshot seqso35099_c_sp for account seqso35099_c;
+restore account seqso35099_a{snapshot="seqso35099_a_sp"} to account seqso35099_b;
+internal error: non-sys account can't restore snapshot to another account
+use seqso_plain;
+select last_seq_num, is_called from p;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1
+restore account seqso35099_a{snapshot="seqso35099_a_sp"};
+use seqso_plain;
+select * from p;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1  ¦  9223372036854775807  ¦  10  ¦  2  ¦  0  ¦  1
+select nextval('p');
+➤ nextval(p)[12,65535,0]  𝄀
+12
+select last_seq_num, is_called from q;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+7  ¦  0
+select nextval('q');
+➤ nextval(q)[12,65535,0]  𝄀
+7
+select last_seq_num, is_called from d;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+20  ¦  1
+insert into t_default(v) values (1);
+select id, v from t_default;
+➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
+23  ¦  1
+select v from ordinary_db.t;
+➤ v[4,32,0]  𝄀
+1
+restore account seqso35099_a{snapshot="seqso35099_a_sp"} to account seqso35099_b;
+use seqso_plain;
+select * from p;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
+10  ¦  1  ¦  9223372036854775807  ¦  10  ¦  2  ¦  0  ¦  1
+select nextval('p');
+➤ nextval(p)[12,65535,0]  𝄀
+12
+select last_seq_num, is_called from q;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+7  ¦  0
+select nextval('q');
+➤ nextval(q)[12,65535,0]  𝄀
+7
+select last_seq_num, is_called from d;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+20  ¦  1
+insert into t_default(v) values (2);
+select id, v from t_default;
+➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
+23  ¦  2
+select v from ordinary_db.t;
+➤ v[4,32,0]  𝄀
+1
+select last_seq_num, is_called from p;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+12  ¦  1
+create snapshot seqso35099_db_sp for database seqso_plain;
+select nextval('p');
+➤ nextval(p)[12,65535,0]  𝄀
+14
+restore database seqso_plain{snapshot="seqso35099_db_sp"};
+select last_seq_num, is_called from p;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+12  ¦  1
+select nextval('p');
+➤ nextval(p)[12,65535,0]  𝄀
+14
+drop snapshot seqso35099_db_sp;
+select last_seq_num, is_called from p;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+12  ¦  1
+restore account seqso35099_c{snapshot="seqso35099_c_sp"};
+restore account seqso35099_c{snapshot="seqso35099_c_sp"} to account seqso35099_d;
+select v from seqfree_db.t;
+➤ v[4,32,0]  𝄀
+42
+select v from seqfree_db.t;
+➤ v[4,32,0]  𝄀
+42
+drop snapshot seqso35099_a_sp;
+drop snapshot seqso35099_c_sp;
+drop account seqso35099_a;
+drop account seqso35099_b;
+drop account seqso35099_c;
+drop account seqso35099_d;
+select account_name from mo_catalog.mo_account where account_name like 'seqso35099_%' order by account_name;
+➤ account_name[12,300,0]
+select sname from mo_catalog.mo_snapshots where sname like 'seqso35099_%' order by sname;
+➤ sname[12,64,0]

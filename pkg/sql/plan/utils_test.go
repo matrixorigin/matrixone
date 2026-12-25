@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
@@ -3400,6 +3401,7 @@ func TestInitInfileOrStageParamRetainsStageDependency(t *testing.T) {
 			}, ExParam: tree.ExParam{Ctx: ctx}}
 			require.NoError(t, InitInfileOrStageParam(param, proc))
 			require.Equal(t, "stage://binding_stage/input.csv", param.StageFilepath)
+			require.Equal(t, backing.Scheme == stage.S3_PROTOCOL, IsSharedETLSource(param, param.Filepath))
 			require.NotEqual(t, param.StageFilepath, param.Filepath)
 
 			param.Ctx = nil // Binding drops the execution context before serialization.
@@ -3778,4 +3780,17 @@ where (p_partkey = l_partkey and p_brand = 'Brand#12' and p_container = 'SM CASE
 	for range 20 {
 		require.Equal(t, want, scanFilters())
 	}
+}
+
+func TestPrepareDoExpressionParameters(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "prepare p from 'do @answer := cast(? as signed), abs(?)'", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+
+	p, err := BuildPlan(NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil)
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.GetParamTypes(), 2)
+	require.Empty(t, GetResultColumnsFromPlan(prepared.GetPlan()))
 }

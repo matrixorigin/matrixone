@@ -212,6 +212,7 @@ func Parse(ctx context.Context, sql string, lower int64) ([]tree.Statement, erro
 func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) (statements []tree.Statement, err error) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
 	defer PutScanner(lexer.scanner)
+	lexer.digestRoles, _ = ctx.Value(digestRolesKey{}).(*digestRoles)
 	if limits, ok := ctx.Value(parseLimitsKey{}).(ParseLimits); ok {
 		if cause := context.Cause(ctx); cause != nil {
 			return nil, cause
@@ -382,6 +383,7 @@ type Lexer struct {
 	tableParenStack       []bool
 	lastClosedTableParen  bool
 	topLevelSemicolonEnds []int
+	digestRoles           *digestRoles
 	sqlMode               SQLModeFlags
 	parseFirst            bool
 	stopLexing            bool
@@ -434,6 +436,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.tableParenStack = l.tableParenStack[:0]
 	l.lastClosedTableParen = false
 	l.topLevelSemicolonEnds = nil
+	l.digestRoles = nil
 	l.sqlMode = sqlMode
 	l.parseFirst = false
 	l.stopLexing = false
@@ -507,6 +510,7 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	} else {
 		typ, str = l.scanner.Scan()
 	}
+	scannedType := typ
 	lval.pos = l.scanner.Pos
 	if l.whereSources != nil && typ == WHERE && l.scanner.CommentFlag {
 		if l.whereInComment == nil {
@@ -602,6 +606,12 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		typ = ADMIN
 	}
 
+	// Record contextual changes in either direction. A later ident
+	// reduction can still classify a contextual token (e.g. ASOF) as a name.
+	if typ != scannedType {
+		l.markDigestToken(lval.pos, typ)
+	}
+
 	icebergRefName := l.previousToken == FOR_ICEBERG && l.lastToken == REF
 	if typ == ID && l.lastToken != int('.') && !icebergRefName &&
 		(len(str) == len("json_group_array") || len(str) == len("json_group_object")) {
@@ -669,6 +679,8 @@ func (l *Lexer) scanLockModePhrase(mode string) string {
 	for range consumed {
 		lookahead.parseControl.token()
 	}
+	// The final word (NOWAIT or LOCKED) scans as an identifier on its own.
+	l.markDigestToken(lookahead.Pos, digestKeyword)
 	*l.scanner = lookahead
 	return mode
 }
@@ -876,6 +888,7 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) {
 
 func (l *Lexer) AppendTopLevelSemicolon(end int) {
 	l.topLevelSemicolonEnds = append(l.topLevelSemicolonEnds, end)
+	l.markDigestToken(end, digestDelimiter)
 }
 
 func (l *Lexer) recordJSONTablePolicyWarning() {

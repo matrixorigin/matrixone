@@ -388,7 +388,12 @@ func TestCDCCases(t *testing.T) {
 			exec := testutils.GetSQLExecutor(cn1)
 
 			db := testutils.GetDatabaseName(t)
-			defer cleanupSQLIntegration(t, cn1, "drop database if exists "+db)
+			defer cleanupSQLIntegration(t, cn1,
+				"drop cdc all internal",
+				"drop pitr if exists pitr_cdc_account internal",
+				"drop pitr if exists pitr_db internal",
+				"drop database if exists "+db,
+			)
 			table := "table01"
 			noPKTable := "table_no_pk"
 			cdcTaskDB := "cdc_task_db"
@@ -417,7 +422,7 @@ func TestCDCCases(t *testing.T) {
 			mustExec(db, "create table "+table+" (col1 int primary key)")
 
 			// ensure PITR for CDC precondition
-			mustExec(db, "create pitr if not exists pitr_db for database "+db+" range 3 'h' internal")
+			mustExec(db, "create pitr pitr_db for database "+db+" range 3 'h' internal")
 
 			// helper: verify mo_catalog.mo_cdc_task by task_name
 			verifyTaskPresent := func(taskName string, expect bool) {
@@ -460,8 +465,14 @@ func TestCDCCases(t *testing.T) {
 			mustExec(db, "create cdc "+cdcTaskTbl+" '"+conn+"' 'matrixone' '"+conn+"' '"+db+"."+table+"' {'Level'='table'} internal")
 			verifyTaskPresent(cdcTaskTbl, true)
 
-			// Case 3: account-level CDC (all)
-			mustExec(db, "create cdc "+cdcTaskAcc+" '"+conn+"' 'matrixone' '"+conn+"' '*.*' {'Level'='account'} internal")
+			// Database PITR cannot cover an account-wide source.
+			createAccountCDC := "create cdc " + cdcTaskAcc + " '" + conn + "' 'matrixone' '" + conn + "' '*.*' {'Level'='account'} internal"
+			_, err = exec.Exec(ctx, createAccountCDC, executor.Options{}.WithDatabase(db))
+			require.ErrorContains(t, err, "PITR config of *.* insufficient (<2h)")
+			verifyTaskPresent(cdcTaskAcc, false)
+
+			mustExec(db, "create pitr pitr_cdc_account for account range 2 'h' internal")
+			mustExec(db, createAccountCDC)
 			verifyTaskPresent(cdcTaskAcc, true)
 
 			// Case 3.1: database-level with rich options
@@ -569,43 +580,24 @@ func TestCDCCases(t *testing.T) {
 			require.Error(t, err)
 			verifyTaskPresent(cdcTaskNoPK, false)
 
-			// Validation selects for presence
-			require.Greater(t, rows("", "select * from mo_catalog.mo_cdc_task"), 0)
-
-			// Drop specific task and validate absence
+			// Dropping one task must preserve every other task exactly once.
 			mustExec(db, "drop cdc task "+cdcTaskTbl+" internal")
-			verifyTaskPresent(cdcTaskTbl, false)
+			var remaining []string
+			testutils.ExecSQLWithReadResult(t, "", cn1, func(_ int, _ string, r executor.Result) {
+				r.ReadRows(func(n int, cols []*vector.Vector) bool {
+					for i := 0; i < n; i++ {
+						remaining = append(remaining, strings.Clone(cols[0].GetStringAt(i)))
+					}
+					return true
+				})
+			}, "select task_name from mo_catalog.mo_cdc_task")
+			require.ElementsMatch(t, []string{
+				cdcTaskDB, cdcTaskAcc, cdcTaskOpts1, cdcTaskAutoStart,
+				cdcTaskOpts2, cdcTaskStartOnly, cdcTaskEndOnly, cdcTaskExclude,
+			}, remaining)
 
-			// Wait for all remaining tasks to be visible before dropping
-			// This avoids flaky failures due to transaction snapshot visibility issues
-			expectedRemainingTasks := 7 // 8 created - 1 dropped (cdc_task_tbl)
-			waitForTaskCount := func(expectedCount int) {
-				deadline := time.Now().Add(5 * time.Second)
-				backoff := 50 * time.Millisecond
-				for {
-					cnt := rows("", "select * from mo_catalog.mo_cdc_task")
-					if cnt == expectedCount {
-						return
-					}
-					if time.Now().After(deadline) {
-						t.Logf("warning: expected %d tasks but found %d, proceeding anyway", expectedCount, cnt)
-						return
-					}
-					time.Sleep(backoff)
-					if backoff < 400*time.Millisecond {
-						backoff *= 2
-					}
-				}
-			}
-			waitForTaskCount(expectedRemainingTasks)
-
-			// Drop all and validate empty
 			mustExec(db, "drop cdc all internal")
-			waitForTaskCount(0)
-			require.Equal(t, 0, rows("", "select * from mo_catalog.mo_cdc_task"))
-
-			// cleanup PITR
-			mustExec(db, "drop pitr pitr_db internal")
+			require.Zero(t, rows("", "select * from mo_catalog.mo_cdc_task"))
 		},
 	)
 }

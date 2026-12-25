@@ -57,6 +57,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2197,4 +2198,121 @@ func TestLoopJoinNullAwareSurvivesDupAndRemote(t *testing.T) {
 	plain := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
 	defer plain.Release()
 	require.False(t, plain.NullAware)
+}
+
+// The null-aware fields of a NOT IN hash join, its build and the list's
+// shuffle survive parallel copies and the remote encoding, and the copies of
+// one local shuffle join share one ListFacts per generation.
+func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
+	join := hashjoin.NewArgument()
+	join.JoinType = plan.Node_ANTI
+	join.IsRightJoin = true
+	join.IsShuffle = true
+	join.ShuffleIdx = -1
+	join.NullAwareOuter, join.NullAwareList = true, true
+	join.EqConds = [][]*plan.Expr{{}, {}}
+	dupCtx := newOperatorDupContext()
+	j1 := dupOperatorWithContext(join, 0, 2, dupCtx).(*hashjoin.HashJoin)
+	j2 := dupOperatorWithContext(join, 1, 2, dupCtx).(*hashjoin.HashJoin)
+	require.True(t, j1.NullAwareOuter && j1.NullAwareList && j2.NullAwareOuter && j2.NullAwareList)
+	require.NotNil(t, j1.Facts)
+	require.Same(t, j1.Facts, j2.Facts)
+	require.NotSame(t, j1.Facts, dupOperatorWithContext(join, 0, 2, newOperatorDupContext()).(*hashjoin.HashJoin).Facts)
+	join.NullAwareOuter = false
+	require.Nil(t, dupOperatorWithContext(join, 0, 2, newOperatorDupContext()).(*hashjoin.HashJoin).Facts,
+		"only an unproven outer key needs the shared facts")
+
+	build := hashbuild.NewArgument()
+	build.NullAwareOuter, build.TrackNullKeys = true, true
+	b1 := dupOperator(build, 0, 1).(*hashbuild.HashBuild)
+	require.True(t, b1.NullAwareOuter && b1.TrackNullKeys)
+
+	shuf := shuffle.NewArgument()
+	shuf.BucketNum = 2
+	shuf.CopyNullKey, shuf.SendRowMark = true, true
+	s1 := dupOperatorWithContext(shuf, 0, 2, newOperatorDupContext()).(*shuffle.Shuffle)
+	require.True(t, s1.CopyNullKey && s1.SendRowMark)
+
+	_, in, err := convertToPipelineInstruction(s1, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, in.Shuffle.CopyNullKey && in.Shuffle.SendRowMark)
+	_, in, err = convertToPipelineInstruction(b1, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, in.HashBuild.NullAwareOuter)
+	j1.NullAwareOuter = true
+	_, in, err = convertToPipelineInstruction(j1, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, in.HashJoin.NullAwareOuter && in.HashJoin.NullAwareList)
+	decoded, err := convertToVmOperator(in, nil, nil)
+	require.NoError(t, err)
+	dj := decoded.(*hashjoin.HashJoin)
+	require.True(t, dj.NullAwareOuter && dj.NullAwareList)
+	dj.Release()
+}
+
+// A null-aware RIGHT ANTI join on a reused shuffle keeps main's plain join
+// when its list key is unproven, or its outer key is unproven and a bucket
+// runs on another CN; the plan node itself keeps the facts.
+func TestNullAwareStaysPlainOnReuse(t *testing.T) {
+	node := &plan.Node{JoinType: plan.Node_ANTI, IsRightJoin: true}
+	for _, tc := range []struct {
+		outer, list, reuse, remote, plain bool
+	}{
+		{false, true, true, false, true},
+		{true, false, true, true, true},
+		{true, false, true, false, false},
+		{true, true, false, true, false},
+		{false, false, true, true, false},
+	} {
+		node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
+		require.Equal(t, tc.plain, nullAwareStaysPlainOnReuse(node, tc.reuse, tc.remote), "%+v", tc)
+	}
+	node.NullAwareOuter, node.NullAwareList = true, true
+	plain := plainNullAwareJoin(node)
+	require.False(t, plain.NullAwareOuter || plain.NullAwareList)
+	require.True(t, node.NullAwareOuter && node.NullAwareList)
+	node.IsRightJoin = false
+	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
+}
+
+// The dedup join checks an assignment by the labels of its target, an ENUM or SET.
+func TestLabelAssignments(t *testing.T) {
+	number := plan.Type{Id: int32(types.T_uint64)}
+	set, other := number, number
+	set.Enumvalues, other.Enumvalues = "a,b", "x"
+	column := func(typ plan.Type) *plan.Expr {
+		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	}
+	enum := plan.Type{Id: int32(types.T_enum), Enumvalues: "1#1:e", Charset: types.EnumEncodingFramed}
+	oldEnum := plan.Type{Id: int32(types.T_enum), Enumvalues: "1#1:e"} // one label with the same text
+	targets := []*plan.Expr{column(number), column(set), column(enum)}
+
+	exprs := []*plan.Expr{column(set), column(number), column(other), column(set), column(enum), column(plan.Type{Id: enum.Id}), column(oldEnum)}
+	labeled := labelAssignments(exprs, []int32{0, 1, 1, 1, 2, 2, 2}, targets, true)
+	require.Len(t, labeled, len(exprs))
+	for i, typ := range []plan.Type{number, set, set, set, enum, enum, enum} {
+		require.Equal(t, typ, labeled[i].Typ, i)
+	}
+	require.Equal(t, "a,b", exprs[0].Typ.Enumvalues, "the plan must stay as it is")
+	require.Empty(t, exprs[1].Typ.Enumvalues)
+
+	unchanged := []*plan.Expr{column(number), column(set)}
+	require.Same(t, &unchanged[0], &labelAssignments(unchanged, []int32{0, 1}, targets, true)[0])
+	require.Empty(t, labelAssignments(nil, nil, targets, true))
+
+	for i, expr := range labelAssignments(exprs, []int32{0, 1, 1, 1, 2, 2, 2}, targets, false) {
+		require.Empty(t, expr.Typ.Enumvalues, "%d without check", i)
+	}
+}
+
+func TestUnknownLabelError(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	c := &Compile{proc: proc}
+	proc.MergeODKUResultSummary(process.ODKUResultSummary{HasAction: true})
+	require.NoError(t, c.unknownLabelError(t.Context()))
+	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownSetNumber: 9})
+	require.ErrorContains(t, c.unknownLabelError(t.Context()), "SET value: '9'")
+	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownEnumNumber: 4})
+	require.ErrorContains(t, c.unknownLabelError(t.Context()), "ENUM value: '4'")
 }

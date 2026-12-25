@@ -1033,8 +1033,10 @@ ivf_health_demo_docs           | idx_embedding_ivf_v2      | embedding          
 
 #### Table Statistics
 
-**`show_table_stats <table> [database] [-t] [-a] [-d]`**
-- Display table metadata and statistics
+**`show_table_stats <table> [database] [--null-counts] [-t] [-i indexes] [-a] [-d]`**
+- The default summary reads object totals once and shows `N/A` for NULL cells.
+- Use `--null-counts` to scan column metadata. Expanded views also request counts.
+- A literal `*` column cannot be addressed by metadata_scan. Its source shows `N/A` with a warning.
 - `-t`: Include tombstone statistics
 - `-a`: Include all indexes (hierarchical view with -d)
 - `-d`: Show detailed object lists

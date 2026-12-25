@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -262,4 +263,266 @@ func TestRangeCountGroupingCost(t *testing.T) {
 	require.False(t, b.rangeCountPays(input, outer, keys))
 	input.Stats.Outcnt = 100
 	require.False(t, b.rangeCountPays(input, outer, keys[:1]), "high NDV even within one batch")
+}
+
+// outerExtremumTestBuilder replaces the COUNT fixture's measure with name(v).
+func outerExtremumTestBuilder(t *testing.T, name string) (*QueryBuilder, int32) {
+	t.Helper()
+	b, root := outerCountTestBuilder(t)
+	right, agg := b.qry.Nodes[1], b.qry.Nodes[3]
+	measure, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, []*plan.Expr{
+		GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1)})
+	require.NoError(t, err)
+	agg.AggList[0] = measure
+	b.qry.Nodes[root].ProjectList[1] = GetColExpr(measure.Typ, agg.BindingTags[1], 0)
+	return b, root
+}
+
+func TestOuterExtremumPushdownPreservesOutputs(t *testing.T) {
+	for _, name := range []string{"min", "max"} {
+		for _, variant := range []string{"plain", "filtered", "not-null-column"} {
+			t.Run(name+"/"+variant, func(t *testing.T) {
+				b, root := outerExtremumTestBuilder(t, name)
+				join, right := b.qry.Nodes[2], b.qry.Nodes[1]
+				filtered := variant == "filtered"
+				if variant == "not-null-column" {
+					// The binder keeps NOT NULL on MIN of a NOT NULL nullable-side
+					// column; the restored reference must still be nullable.
+					measure := b.qry.Nodes[3].AggList[0]
+					measure.Typ.NotNullable = true
+					measure.GetF().Args[0].Typ.NotNullable = true
+				}
+				if filtered {
+					pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{
+						GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1), makePlan2Int64ConstExprWithType(5)})
+					require.NoError(t, err)
+					join.OnList = append(join.OnList, pred)
+				}
+				oldType := b.qry.Nodes[3].AggList[0].Typ
+				outType := oldType
+				outType.NotNullable = false
+				require.True(t, b.pushDownOuterCounts(root))
+				restored := b.qry.Nodes[3]
+				require.Equal(t, plan.Node_PROJECT, restored.NodeType)
+				require.Len(t, restored.ProjectList, 2)
+				require.Equal(t, outType, restored.ProjectList[1].Typ)
+				ref := restored.ProjectList[1].GetCol()
+				require.NotNil(t, ref, "MIN/MAX need no restoration")
+				require.Equal(t, int32(0), ref.ColPos)
+				require.Equal(t, restored.BindingTags[0], b.qry.Nodes[root].ProjectList[1].GetCol().RelPos)
+				require.Equal(t, int32(1), b.qry.Nodes[root].ProjectList[1].GetCol().ColPos)
+				require.Equal(t, outType, b.qry.Nodes[root].ProjectList[1].Typ)
+				require.Equal(t, plan.Node_LEFT, join.JoinType)
+				require.Len(t, join.OnList, 1)
+				partial := b.qry.Nodes[join.Children[1]]
+				require.Equal(t, plan.Node_AGG, partial.NodeType)
+				require.Equal(t, ref.RelPos, partial.BindingTags[1])
+				require.Equal(t, name, partial.AggList[0].GetF().Func.ObjName)
+				require.Equal(t, oldType, partial.AggList[0].Typ)
+				require.Equal(t, partial.BindingTags[0], join.OnList[0].GetF().Args[1].GetCol().RelPos)
+				input := b.qry.Nodes[partial.Children[0]]
+				if filtered {
+					require.Equal(t, plan.Node_FILTER, input.NodeType)
+					require.Len(t, input.FilterList, 1)
+					input = b.qry.Nodes[input.Children[0]]
+				}
+				require.Equal(t, right.NodeId, input.NodeId)
+				before := proto.Clone(b.qry)
+				require.False(t, b.pushDownOuterCounts(root))
+				require.True(t, proto.Equal(before, b.qry), "the rewritten shape is idempotent")
+			})
+		}
+	}
+}
+
+func TestOuterExtremumPushdownRejections(t *testing.T) {
+	for _, name := range []string{"expression", "left-column", "non-pk-group", "distinct", "two-aggs", "sum",
+		"retyped", "non-total", "cross-side", "small", "selective-preserved", "disabled"} {
+		t.Run(name, func(t *testing.T) {
+			b, root := outerExtremumTestBuilder(t, "min")
+			agg, join, left, right := b.qry.Nodes[3], b.qry.Nodes[2], b.qry.Nodes[0], b.qry.Nodes[1]
+			v := GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1)
+			bind := func(name string, args ...*plan.Expr) *plan.Expr {
+				expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
+				require.NoError(t, err)
+				return expr
+			}
+			switch name {
+			case "expression":
+				agg.AggList[0] = bind("min", bind("+", v, makePlan2Int64ConstExprWithType(1)))
+			case "left-column":
+				leftKey := GetColExpr(left.TableDef.Cols[0].Typ, left.BindingTags[0], 0)
+				leftKey.Typ.NotNullable = false
+				agg.AggList[0] = bind("min", leftKey)
+			case "non-pk-group":
+				agg.GroupBy[0] = GetColExpr(right.TableDef.Cols[0].Typ, right.BindingTags[0], 0)
+			case "distinct":
+				fn := agg.AggList[0].GetF()
+				fn.Func.Obj = int64(uint64(fn.Func.Obj) | function.Distinct)
+			case "two-aggs":
+				agg.AggList = append(agg.AggList, bind("max", v))
+			case "sum":
+				agg.AggList[0] = bind("sum", v)
+			case "retyped":
+				agg.AggList[0].Typ.Id = int32(types.T_int32)
+			case "non-total":
+				join.OnList = append(join.OnList, DeepCopyExpr(v))
+			case "cross-side":
+				join.OnList = append(join.OnList, bind("<", GetColExpr(left.TableDef.Cols[0].Typ, left.BindingTags[0], 0),
+					GetColExpr(right.TableDef.Cols[0].Typ, right.BindingTags[0], 0)))
+			case "small":
+				right.Stats.Outcnt = 1023
+			case "selective-preserved":
+				left.Stats.Outcnt = 1
+			case "disabled":
+				b.optimizerHints = &OptimizerHints{aggPushDown: 1}
+			}
+			before := proto.Clone(b.qry)
+			require.False(t, b.pushDownOuterCounts(root))
+			require.True(t, proto.Equal(before, b.qry), "rejected proposals must not mutate the plan")
+		})
+	}
+}
+
+func TestOuterExtremumCostBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		rows, groups, preserved float64
+		want                    bool
+	}{
+		// G >= P: admit iff 2G <= F.
+		{"half-groups", 1024, 512, 1024, true}, {"over-half", 1024, 513, 1024, false},
+		// G > P: admit iff 2G*G <= F*P.
+		{"fixture", 32768, 8206, 8192, true}, {"selective-boundary", 2048, 64, 4, true},
+		{"selective", 2048, 64, 3, false},
+		{"tiny", 1023, 1, 1023, false}, {"zero", 1024, 0, 100, false},
+		{"unknown", 1024, -1, 300, false}, {"nan", math.NaN(), 1, 300, false},
+		{"nan-preserved", 1024, 1, math.NaN(), false}, {"infinite", 1024, math.Inf(1), 300, false},
+		{"huge", 1024, math.MaxFloat64, math.MaxFloat64, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, outerExtremumCostAllows(&plan.Stats{Outcnt: tc.rows}, &plan.Stats{Outcnt: tc.preserved}, tc.groups))
+		})
+	}
+	require.False(t, outerExtremumCostAllows(nil, &plan.Stats{Outcnt: 1}, 1))
+	require.False(t, outerExtremumCostAllows(&plan.Stats{Outcnt: 4096}, nil, 1))
+	// COUNT keeps its stricter gate: the fixture estimate does not admit COUNT.
+	require.False(t, outerCountCostAllows(&plan.Stats{Outcnt: 32768}, &plan.Stats{Outcnt: 8192}, 8206))
+}
+
+// outerExtremumSQLPlan builds sql on the tpch mock with 1000 customers and
+// 10000 orders over 1016 o_custkey values.
+func outerExtremumSQLPlan(t *testing.T, sql string) *plan.Query {
+	t.Helper()
+	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
+		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+	}}
+	for _, name := range []string{"customer", "orders"} {
+		table := ctx.tables[name]
+		require.NotNil(t, table)
+		rows := float64(1000)
+		if name == "orders" {
+			rows = 10000
+		}
+		s := &statsinfo.StatsInfo{TableCnt: rows, BlockNumber: 1, TableName: name,
+			NdvMap: map[string]float64{}, SizeMap: map[string]uint64{}, DataTypeMap: map[string]uint64{},
+			MinValMap: map[string]float64{}, MaxValMap: map[string]float64{}}
+		for _, col := range table.Cols {
+			s.NdvMap[col.Name], s.SizeMap[col.Name], s.DataTypeMap[col.Name] = rows, uint64(rows*8), uint64(col.Typ.Id)
+			s.MinValMap[col.Name], s.MaxValMap[col.Name] = 1, rows
+		}
+		if name == "orders" {
+			s.NdvMap["o_custkey"], s.MaxValMap["o_custkey"] = 1016, 1016
+		}
+		ctx.statsCache.Set(table.TblId, s)
+	}
+	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	p, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	return p.GetQuery()
+}
+
+// outerExtremumAggShape reports the fact-side aggregates (directly over the
+// ORDERS scan) and whether any aggregate sits above a join.
+func outerExtremumAggShape(query *plan.Query) (partials []*plan.Node, final bool) {
+	seen := make(map[int32]bool)
+	var visit func(int32)
+	visit = func(id int32) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		n := query.Nodes[id]
+		if n.NodeType == plan.Node_AGG && len(n.AggList) == 1 {
+			child := query.Nodes[n.Children[0]]
+			for child.NodeType == plan.Node_FILTER || child.NodeType == plan.Node_PROJECT {
+				child = query.Nodes[child.Children[0]]
+			}
+			switch {
+			case child.NodeType == plan.Node_TABLE_SCAN && child.TableDef.Name == "orders":
+				partials = append(partials, n)
+			case child.NodeType == plan.Node_JOIN:
+				final = true
+			}
+		}
+		for _, child := range n.Children {
+			visit(child)
+		}
+	}
+	for _, root := range query.Steps {
+		visit(root)
+	}
+	return partials, final
+}
+
+func TestOuterExtremumSQLReachability(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		want      bool
+	}{
+		{"min", "select c_custkey, min(o_totalprice) from customer left join orders on c_custkey=o_custkey group by c_custkey", true},
+		{"max-filtered", "select c_custkey, max(o_shippriority) from customer left join orders on c_custkey=o_custkey and o_orderkey > 10 group by c_custkey", true},
+		{"selective-preserved", "select c_custkey, min(o_totalprice) from customer left join orders on c_custkey=o_custkey where c_nationkey = 5 group by c_custkey", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := outerExtremumSQLPlan(t, tc.sql)
+			partials, final := outerExtremumAggShape(query)
+			require.Equal(t, tc.want, len(partials) == 1, "fact-side aggregate: %s", query.String())
+			require.Equal(t, !tc.want, final, "aggregate above the join: %s", query.String())
+		})
+	}
+}
+
+// A varchar measure goes through the rewrite unchanged: the partial
+// aggregate keeps the bound MIN/MAX type and the output is its nullable form.
+func TestOuterExtremumVarcharSQLPath(t *testing.T) {
+	for _, tc := range []struct{ fn, col string }{{"min", "o_comment"}, {"max", "o_clerk"}} {
+		t.Run(tc.fn+"/"+tc.col, func(t *testing.T) {
+			query := outerExtremumSQLPlan(t, "select c_custkey, "+tc.fn+"("+tc.col+
+				") as m from customer left join orders on c_custkey=o_custkey group by c_custkey")
+			partials, final := outerExtremumAggShape(query)
+			require.Len(t, partials, 1, "fact-side aggregate: %s", query.String())
+			require.False(t, final, "aggregate above the join: %s", query.String())
+			measure := partials[0].AggList[0]
+			require.Equal(t, tc.fn, measure.GetF().Func.ObjName)
+			require.Equal(t, int32(types.T_varchar), measure.Typ.Id)
+			arg := measure.GetF().Args[0]
+			require.NotNil(t, arg.GetCol())
+			require.Equal(t, "orders."+tc.col, arg.GetCol().Name)
+			ref := plan.Expr{Typ: arg.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}
+			ref.Typ.NotNullable = false
+			want, err := BindFuncExprImplByPlanExpr(context.Background(), tc.fn, []*plan.Expr{&ref})
+			require.NoError(t, err)
+			out := query.Nodes[query.Steps[0]]
+			require.Equal(t, plan.Node_PROJECT, out.NodeType)
+			require.Len(t, out.ProjectList, 2)
+			got := out.ProjectList[1].Typ
+			require.Equal(t, want.Typ.Id, got.Id)
+			require.Equal(t, want.Typ.Width, got.Width)
+			require.Equal(t, want.Typ.Scale, got.Scale)
+			require.False(t, got.NotNullable, "an outer join measure is nullable")
+		})
+	}
 }

@@ -542,6 +542,8 @@ func (c *Compile) clear() {
 		c.anal.release()
 	}
 	c.productL2IgnoredOf = nil
+	c.nullAwarePlain = nil
+	c.nullAwareLimit = nullAwareLimitIgnored
 	// Materialized sources own allocation-account-backed retained and decoded
 	// batches but are not VM operators. Close their compile-owned safety nets
 	// before sealing the execution account, especially on partial-run failures
@@ -1478,6 +1480,9 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 // }
 
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
+	// Each physical generation gets fresh memo state. Cached plans retain only
+	// immutable AuxIds; prepared EXECUTE and retry generations never share values.
+	c.recursivePaginationShare = nil
 	if qry.Correlation != nil {
 		return c.compileDependentQuery(qry)
 	}
@@ -5436,7 +5441,25 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	var mcpu int
 	var ID2Addr map[int]int = make(map[int]int, 0)
 	testConfig, observeRanges := moruntime.GetLoadDataTestConfig(c.proc.GetService(), param.Filepath)
+	strictJSONLine := param.ExternType == int32(plan.ExternType_LOAD) && param.Format == tree.JSONLINE &&
+		param.Strict && param.Parallel && param.ParallelLoadRequested &&
+		!param.Local && param.ScanType != tree.INLINE &&
+		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS
 	stageNodes := c.externalScanStageNodes(node, param)
+	// Byte ranges must open the same file the ingress CN probed. Restrict
+	// only the readers, leaving query workers available to later stages.
+	if !strictJSONLine && param.ExternType == int32(plan.ExternType_LOAD) &&
+		!param.Local && param.ScanType != tree.INLINE && !plan2.IsSharedETLSource(param, fileList[0]) {
+		local := c.coordinatorStageNodes()
+		for _, worker := range stageNodes {
+			if worker.Addr == c.addr {
+				local[0].Mcpu = min(local[0].Mcpu, worker.Mcpu)
+				break
+			}
+		}
+		local[0].Mcpu = c.capFanoutByMaxDop(max(1, local[0].Mcpu))
+		stageNodes = local
+	}
 	if len(stageNodes) == 0 && loadTimeScanNeedsCoordinator(node, param) {
 		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(int(c.effectiveNCPU()), 1))}}
 	}
@@ -5474,10 +5497,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		parallelSize = externParallelSize(fileSize[0], mcpu, testConfig.MinSize)
 	}
 
-	if param.ExternType == int32(plan.ExternType_LOAD) && param.Format == tree.JSONLINE &&
-		param.Strict && param.Parallel && param.ParallelLoadRequested &&
-		!param.Local && param.ScanType != tree.INLINE &&
-		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS {
+	if strictJSONLine {
 		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, int(c.effectiveNCPU()))))
 		if param.ScanType == tree.S3 {
 			readers = min(readers, external.S3ParallelMaxnum)
@@ -7171,8 +7191,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) ||
-			isNullAwareAnti(node) {
+		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
@@ -7338,6 +7357,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 	}
 	reuse := !asofBuildLeft &&
 		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
+	if nullAwareStaysPlainOnReuse(node, reuse, false) {
+		node = plainNullAwareJoin(node)
+	}
 	// Every bucket of a local shuffle has its consumer on this CN. Counting
 	// the query workers again would add buckets that no consumer owns when
 	// the caller pinned the join to the coordinator.
@@ -7396,6 +7418,35 @@ func constructShuffleJoinOP(
 		c, shuffleJoins, node, left, right, sharedPool, false)
 }
 
+// nullAwareStaysPlainOnReuse reports whether a null-aware RIGHT ANTI join
+// whose list reuses the shuffle of the join below runs as main's plain ANTI
+// join, with main's reuse and main's answer. A reused shuffle cannot tell
+// the other buckets that the list has a NULL key (in bucket 0 only), and
+// across CNs nothing carries "the list has a row" for it.
+func nullAwareStaysPlainOnReuse(node *plan.Node, reuse, remote bool) bool {
+	return reuse && isNullAwareAnti(node) && node.IsRightJoin &&
+		(node.NullAwareList || node.NullAwareOuter && remote)
+}
+
+// plainNullAwareJoin returns a copy of node without the null-aware facts,
+// for building operators; the plan itself, which a prepared statement may
+// run again on another layout, keeps them.
+func plainNullAwareJoin(node *plan.Node) *plan.Node {
+	plain := *node
+	plain.NullAwareOuter, plain.NullAwareList = false, false
+	return &plain
+}
+
+// scopesRunInThisProcess reports whether every scope runs on this CN.
+func (c *Compile) scopesRunInThisProcess(ss []*Scope) bool {
+	for _, s := range ss {
+		if !sameExecutionAddr(s.NodeInfo.Addr, c.addr) {
+			return false
+		}
+	}
+	return len(ss) > 0
+}
+
 func constructShuffleJoinOPWithBuildLeft(
 	c *Compile,
 	shuffleJoins []*Scope,
@@ -7417,8 +7468,17 @@ func constructShuffleJoinOPWithBuildLeft(
 	switch node.JoinType {
 	case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_OUTER, plan.Node_MARK,
 		plan.Node_ASOF, plan.Node_ASOF_LEFT:
+		// The buckets of a null-aware ANTI join share "the list has a row"
+		// when all of them run in this process. A local shuffle join gets the
+		// object when its operator is copied (dupOperator); here every bucket
+		// has an operator of its own. Otherwise the list's shuffle sends a mark.
+		var facts *hashjoin.ListFacts
+		if !sharedPool && isNullAwareAnti(node) && node.NullAwareOuter && c.scopesRunInThisProcess(shuffleJoins) {
+			facts = hashjoin.NewListFacts(len(shuffleJoins))
+		}
 		for i := range shuffleJoins {
 			op := constructHashJoin(node, left, leftTypes, rightTypes, c.proc)
+			op.Facts = facts
 			op.AsofBuildLeft = asofBuildLeft
 			op.ShuffleIdx = int32(i)
 			if sharedPool {
@@ -7444,7 +7504,7 @@ func constructShuffleJoinOPWithBuildLeft(
 				panic(moerr.NewNYI(c.proc.Ctx, "shuffle DedupJoin with OldColCapture is not supported"))
 			}
 			for i := range shuffleJoins {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
@@ -7476,6 +7536,9 @@ func (c *Compile) compileDistributedShuffleJoin(
 	}
 	shuffleJoins := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
+	if plain, ok := c.nullAwarePlain[node]; ok {
+		node = plain
+	}
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
@@ -7604,7 +7667,7 @@ func (c *Compile) broadcastJoinUsesHash(node *plan.Node) bool {
 	if isMixedJSONNumericAsof(node) {
 		return true
 	}
-	isEq := plan2.IsEquiJoin2(node.OnList) && !isNullAwareAnti(node)
+	isEq := plan2.IsEquiJoin2(node.OnList)
 	if isEq && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT ||
 		node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_SEMI ||
 		node.JoinType == plan.Node_ANTI || node.JoinType == plan.Node_SINGLE ||
@@ -7744,7 +7807,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			rs = c.newProbeScopeListForBroadcastJoin(probeScopes, broadcastJoinForcesOneCN(node, isEq))
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
@@ -8257,6 +8320,11 @@ func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	switch {
 	case node.Limit != nil && node.Offset == nil && len(node.OrderBy) > 0: // top
+		if plan2.ContainsVolatileFunction(node.Limit) {
+			// Local and global Top operators each evaluate their limit. Keep a
+			// side-effecting expression on one merged Limit owner instead.
+			return c.compileLimit(node, c.compileOrder(node, ss))
+		}
 		return c.compileTop(node, node.Limit, ss)
 
 	case node.Limit == nil && node.Offset == nil && len(node.OrderBy) > 0: // top
@@ -8623,13 +8691,35 @@ func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
 	return []*Scope{rs}
 }
 
+func (c *Compile) paginationShareFor(node *plan.Node) *colexec.PaginationExpressionShare {
+	if node == nil {
+		return nil
+	}
+	var expr *plan.Expr
+	switch node.NodeType {
+	case plan.Node_RECURSIVE_CTE:
+		expr = node.Limit
+	case plan.Node_SINK_SCAN:
+		expr = node.Offset
+	default:
+		return nil
+	}
+	if expr == nil || !plan2.ContainsVolatileFunction(expr) {
+		return nil
+	}
+	if c.recursivePaginationShare == nil {
+		c.recursivePaginationShare = colexec.NewPaginationExpressionShare()
+	}
+	return c.recursivePaginationShare
+}
+
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 	if c.ownsFoundRows(node) {
 		// OFFSET owns the pre-offset count for SQL_CALC_FOUND_ROWS, so it must
 		// run on the coordinator as well. This keeps remote workers stateless and
 		// lets the following coordinator Limit preserve this complete count.
 		rs := c.newMergeScope(ss)
-		arg := constructOffset(node)
+		arg := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 		arg.WithFoundRows(true)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 		rs.setRootOperator(arg)
@@ -8639,7 +8729,7 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		op := constructOffset(node)
+		op := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		c.anal.isFirst = false
@@ -8649,7 +8739,7 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructOffset(node)
+	arg := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -8662,18 +8752,19 @@ func (c *Compile) compileLimit(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, drainOnly bool) []*Scope {
-	if c.ownsFoundRows(node) || drainOnly {
+	singleVolatileOwner := plan2.ContainsVolatileFunction(node.Limit) && !c.IsSingleScope(ss)
+	if c.ownsFoundRows(node) || drainOnly || singleVolatileOwner {
 		// Keep FOUND_ROWS-aware Limits on the coordinator. Installing them on
 		// producer scopes would either publish partial counts from local workers
-		// or stop a producer before the downstream owner observes EOF. Merging the
-		// complete producer streams first gives draining and publication one
-		// deterministic coordinator path.
+		// or stop a producer before the downstream owner observes EOF. A volatile
+		// limit also needs one owner: every producer-local operator would otherwise
+		// evaluate the expression again. Merge first for one deterministic path.
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
-		arg := constructLimit(node)
+		arg := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		if c.ownsFoundRows(node) {
 			arg.WithFoundRows(true)
-		} else {
+		} else if drainOnly {
 			arg.WithFoundRowsDrain(true)
 		}
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
@@ -8684,7 +8775,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		op := constructLimit(node)
+		op := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		c.anal.isFirst = false
@@ -8694,7 +8785,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
 		//c.anal.isFirst = currentFirstFlag
-		op := constructLimit(node)
+		op := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(op)
 	}
@@ -8704,7 +8795,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag = c.anal.isFirst
-	arg := constructLimit(node)
+	arg := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -10714,6 +10805,17 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
 		reuse = false
 	}
+	// A bucket on another CN cannot share "the list has a row" through one
+	// hashjoin.ListFacts; the list's shuffle then sends it as a mark.
+	nullAwareRemote := !(len(cnlist) == 1 && sameExecutionAddr(cnlist[0].Addr, c.addr))
+	if nullAwareStaysPlainOnReuse(node, reuse, nullAwareRemote) {
+		plain := plainNullAwareJoin(node)
+		if c.nullAwarePlain == nil {
+			c.nullAwarePlain = make(map[*plan.Node]*plan.Node)
+		}
+		c.nullAwarePlain[node] = plain
+		node = plain
+	}
 	if !reuse {
 		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 	}
@@ -10784,6 +10886,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 			}
 			shuffleProbeOp.DrainAllBuckets = true
+			shuffleProbeOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
+				isNullAwareListShuffle(node, probeIsLogicalLeft)
 			//shuffleProbeOp.SetIdx(c.anal.curNodeIdx)
 			shuffleProbeOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			probeScopes[i].setRootOperator(shuffleProbeOp)
@@ -10809,6 +10913,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 			shuffleBuildOp.RuntimeFilterSpec = nil
 		}
 		shuffleBuildOp.DrainAllBuckets = true
+		shuffleBuildOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
+			isNullAwareListShuffle(node, !probeIsLogicalLeft)
 		//shuffleBuildOp.SetIdx(c.anal.curNodeIdx)
 		shuffleBuildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		buildScopes[i].setRootOperator(shuffleBuildOp)

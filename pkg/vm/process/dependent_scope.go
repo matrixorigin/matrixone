@@ -86,7 +86,7 @@ func (proc *Process) NewDependentProcess(program uint32, slots []*vector.Vector,
 	child.dependentOwner = true
 	child.dependent.context.outerContext = proc.GetTopContext()
 	child.dependent.context.queryContext = child.Ctx
-	child.dependent.context.queryCancel = func() { child.Cancel(context.Canceled) }
+	child.dependent.context.queryCancel = func(err error) { child.Cancel(err) }
 	return child, nil
 }
 

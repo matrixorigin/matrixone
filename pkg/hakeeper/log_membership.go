@@ -147,8 +147,9 @@ func (s *stateMachine) logMembershipDeliverable(uuid string, cmd pb.ScheduleComm
 	var expired []string
 	for _, members := range []map[uint64]string{shard.Replicas, shard.NonVotingReplicas} {
 		for _, member := range members {
-			if store, ok := s.state.LogState.Stores[member]; ok &&
-				commandDeliveryStoreExpired(store.Tick, s.state.Tick, s.state.LogStoreTimeoutPolicyTicks) {
+			// A never-registered store reads as tick 0, matching the checker.
+			if commandDeliveryStoreExpired(s.state.LogState.Stores[member].Tick,
+				s.state.Tick, s.state.LogStoreTimeoutPolicyTicks) {
 				expired = append(expired, member)
 			}
 		}
