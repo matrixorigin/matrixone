@@ -1659,8 +1659,15 @@ func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput)
 }
 
 func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) {
-	if isTopLevelClientStatement(ses, execCtx, input) && !isDiagnosticsStatement(stmt) {
-		ses.resetDiagnostics()
+	if isTopLevelClientStatement(ses, execCtx, input) {
+		if !isDiagnosticsStatement(stmt) {
+			ses.resetDiagnostics()
+			beginJSONMergeWarningStatement(ses, execCtx, input, stmt)
+		}
+		return
+	}
+	if ses != nil && !ses.IsDerivedStmt() {
+		suppressJSONMergeWarningStatement(ses, execCtx)
 	}
 }
 
@@ -3879,11 +3886,23 @@ func beginStatementPlanBuild(ctx plan2.CompilerContext, ses FeSession) func(erro
 
 	// The planner uses the context on CompilerContext, not the request context.
 	baseContext := ctx.GetContext()
-	stats := statistic.StatsInfoFromContext(baseContext)
+	if baseContext == nil {
+		baseContext = context.Background()
+	}
+	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(baseContext)
+	if !ok {
+		warningOrigin = plan2.JSONMergeWarningUser
+	}
+	var warningSink plan2.JSONMergeWarningSink
+	if ses != nil && warningOrigin == plan2.JSONMergeWarningUser {
+		warningSink, _ = ses.(plan2.JSONMergeWarningSink)
+	}
+	planContext := plan2.AttachJSONMergeWarningContext(baseContext, warningSink, warningOrigin)
+	stats := statistic.StatsInfoFromContext(planContext)
 	stats.PlanStart()
 
 	crs := new(perfcounter.CounterSet)
-	planContext := perfcounter.AttachBuildPlanMarkKey(baseContext, crs)
+	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
 	return func(err error) {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
@@ -3993,6 +4012,13 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
 	if !input.canUsePlanCache() {
+		return nil
+	}
+	if containsJSONMergeCallWithSQLMode(input.getSql(), sqlModeForJSONMergeScan(ses, input)) {
+		// A pre-existing entry may have been created before this compatibility
+		// guard was reached. Remove it so a later request cannot bypass binding
+		// and silently lose warning 1287.
+		ses.removeCachedPlan(input.getHash())
 		return nil
 	}
 	return ses.getCachedPlan(input.getHash())
@@ -5877,7 +5903,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.p = nil
 	}()
 
-	canCache := !stagedSQLMode && input.canUsePlanCache()
+	canCache := !stagedSQLMode && input.canUsePlanCache() &&
+		!containsJSONMergeCallWithSQLMode(input.getSql(), sqlModeForJSONMergeScan(ses, input))
 	var sqlRecord []string
 	if !stagedSQLMode && !input.isBinaryProtExecute {
 		sqlRecord, err = sqlForRecordByStatementWithSQLMode(execCtx.reqCtx, input.getSql(), sessionSQLModeForParser(ses))

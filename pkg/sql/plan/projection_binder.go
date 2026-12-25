@@ -36,19 +36,30 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	astStr := windowExprAstKey(astExpr)
 
 	if colPos, ok := b.ctx.timeByAst[astStr]; ok {
-		return makeTimeWindowProjectionExpr(b.GetContext(), b.ctx, astExpr, colPos)
+		expr, err := makeTimeWindowProjectionExpr(b.GetContext(), b.ctx, astExpr, colPos)
+		if err == nil {
+			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
+		}
+		return expr, err
 	}
 
 	if colPos, ok := b.ctx.groupByAst[astStr]; ok {
 		value, err := b.groupedColumnRef(colPos, 0)
 		if err != nil || b.numericTargetType == nil {
+			if err == nil {
+				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
+			}
 			return value, err
 		}
 		typ := b.ctx.mysqlSpecialNumericTypeForExpr(value)
 		if typ == nil || (b.numericTargetType.Id != int32(types.T_year) && !isEnumPlanType(typ)) {
+			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 			return value, nil
 		}
 		if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
+			if err == nil {
+				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
+			}
 			return raw, err
 		}
 		if isSetPlanType(typ) {
@@ -61,6 +72,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 			raw.Typ.Enumvalues = ""
 			raw.Typ.EnumEncoding = 0
 			raw.Typ.EnumCollation = 0
+			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 			return raw, nil
 		}
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
@@ -79,6 +91,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		}
 	}
 	if found {
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return &plan.Expr{
 			Typ: b.ctx.aggregates[colPos].Typ,
 			Expr: &plan.Expr_Col{
@@ -91,6 +104,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	if colPos, ok := b.ctx.windowByAst[astStr]; ok {
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return &plan.Expr{
 			Typ: b.ctx.windows[colPos].Typ,
 			Expr: &plan.Expr_Col{
@@ -103,6 +117,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return &plan.Expr{
 			Typ: b.ctx.sampleFunc.columns[colPos].Typ,
 			Expr: &plan.Expr_Col{

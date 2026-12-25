@@ -4192,6 +4192,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 						"visible grouping order expression did not resolve to a visible projection",
 					)
 				}
+				appendJSONMergeWarningsInExpr(builder.GetContext(), order.Expr)
 				expr = GetColExpr(
 					ctx.projects[branchCol.ColPos].Typ,
 					ctx.projectTag,
@@ -4216,6 +4217,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if usesGroupConcat && !bound {
 					for _, field := range branchCtx.projectByAst {
 						if field.pos >= 0 && int(field.pos) < resultLen && orderExprEqual(qualifiedOrderExpr, field.ast) {
+							appendJSONMergeWarningsInExpr(builder.GetContext(), qualifiedOrderExpr)
 							expr = GetColExpr(ctx.projects[field.pos].Typ, ctx.projectTag, field.pos)
 							break
 						}
@@ -5161,7 +5163,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			}
 			selectClause.GroupBy.GroupByExprsList = groupByExprsList
 			if len(groupByExprsList) > 1 && !selectClause.GroupBy.Apart {
-				if rewrittenSelect, hasWindow := rewriteRollupWindowSelect(selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
+				if rewrittenSelect, hasWindow := rewriteRollupWindowSelectWithContext(builder.GetContext(), selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
 					if rewrittenSelect == nil {
 						return 0, moerr.NewNotSupported(builder.GetContext(), "window functions with ROLLUP or CUBE for this expression")
 					}
@@ -6585,6 +6587,16 @@ func rewriteRollupWindowSelect(
 	astLimit *tree.Limit,
 	astRankOption *tree.RankOption,
 ) (*tree.Select, bool) {
+	return rewriteRollupWindowSelectWithContext(context.TODO(), selectClause, astOrderBy, astLimit, astRankOption)
+}
+
+func rewriteRollupWindowSelectWithContext(
+	ctx context.Context,
+	selectClause *tree.SelectClause,
+	astOrderBy tree.OrderBy,
+	astLimit *tree.Limit,
+	astRankOption *tree.RankOption,
+) (*tree.Select, bool) {
 	if selectClause == nil {
 		return nil, false
 	}
@@ -6610,6 +6622,7 @@ func rewriteRollupWindowSelect(
 	}
 
 	rewriteState := newRollupWindowRewriteState(selectClause.Exprs)
+	rewriteState.ctx = ctx
 	outerExprs, ok := buildRollupWindowSelectExprs(selectClause.Exprs, rewriteState)
 	if !ok {
 		return nil, true
@@ -6690,6 +6703,7 @@ func rewriteRollupWindowSelect(
 const rollupWindowInternalAliasPrefix = "__mo_rollup_window_col_"
 
 type rollupWindowRewriteState struct {
+	ctx               context.Context
 	innerExprs        tree.SelectExprs
 	exprAliases       map[tree.Expr]string
 	outputAliases     map[string]string
@@ -6912,6 +6926,7 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 			}
 			next.WindowSpec = windowSpec
 		}
+		recordJSONMergeClone(state.ctx, e, &next)
 		return &next, true
 	case *tree.BinaryExpr:
 		left, ok := rewriteRollupWindowExpr(e.Left, state)
@@ -8550,7 +8565,7 @@ func prepareGroupingSetOrderByProjects(
 
 	for i, order := range astOrderBy {
 		orderCopy := *order
-		orderCopy.Expr = cloneTreeExpr(order.Expr)
+		orderCopy.Expr = cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 		unionOrderBy[i] = &orderCopy
 
 		if _, isOrdinal := order.Expr.(*tree.NumVal); isOrdinal {
@@ -8568,7 +8583,7 @@ func prepareGroupingSetOrderByProjects(
 					// Let the branch detect ambiguity among explicit aliases and
 					// visible source columns for a bare ORDER BY name.
 					resolve.bindVisible[i] = true
-					resolve.visibleExpr[i] = cloneTreeExpr(order.Expr)
+					resolve.visibleExpr[i] = cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 					break
 				}
 			}
@@ -8587,13 +8602,13 @@ func prepareGroupingSetOrderByProjects(
 					// The ORDER BY syntax itself names the selected expression.
 					// Rebind the SELECT spelling so identifier-case differences
 					// cannot miss the branch projection's AST key.
-					resolve.visibleExpr[i] = cloneTreeExpr(matchedSelectExpr)
+					resolve.visibleExpr[i] = cloneTreeExprWithContext(builder.GetContext(), matchedSelectExpr)
 				} else {
 					// The match was produced by AliasBeforeColumn rewriting.
 					// Preserve the ORDER BY alias so the branch binder resolves
 					// it to the visible projection rather than recomputing the
 					// selected expression against source columns.
-					resolve.visibleExpr[i] = cloneTreeExpr(order.Expr)
+					resolve.visibleExpr[i] = cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 				}
 				continue
 			}
@@ -8829,7 +8844,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		if operandBinder == nil {
 			operandBinder = newMaterializedOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)), !distinct)
 		}
-		expr := cloneTreeExpr(order.Expr)
+		expr := cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 		type operand struct {
 			name     *tree.UnresolvedName
 			original tree.UnresolvedName
@@ -8915,8 +8930,9 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		if !available || (len(referenced) == 0 && !reuseMaterialized) {
 			continue
 		}
+		probeCtx := WithJSONMergeWarningOrigin(builder.GetContext(), JSONMergeWarningInternalReprepare)
 		probe := &groupingSetStorageProbe{
-			GeneratedColBinder: NewGeneratedColBinder(builder.GetContext(), probeNames, probeTypes),
+			GeneratedColBinder: NewGeneratedColBinder(probeCtx, probeNames, probeTypes),
 			calls:              calls,
 		}
 		probe.impl = probe
@@ -9102,7 +9118,7 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 				ctx.groupByAst[ast] = rawPos
 			}
 		}
-		orderExpr := cloneTreeExpr(orders[order.index].Expr)
+		orderExpr := cloneTreeExprWithContext(builder.GetContext(), orders[order.index].Expr)
 		protectedNames := protectGroupingFunctionArguments(orderExpr)
 		qualified, err := ctx.qualifyColumnNames(orderExpr, AliasBeforeColumn)
 		restoreProtectedGroupingFunctionArguments(protectedNames)
@@ -9174,7 +9190,7 @@ func qualifyGroupingOrderExpr(
 	astExpr tree.Expr,
 	useAlias bool,
 ) (tree.Expr, error) {
-	qualified := cloneTreeExpr(astExpr)
+	qualified := cloneTreeExprWithContext(builder.GetContext(), astExpr)
 	if !useAlias {
 		return qualified, nil
 	}
@@ -9208,7 +9224,11 @@ func qualifyGroupingOrderExpr(
 // expressions, so they bind with NoAlias and retain concrete relation identity;
 // the surrounding ORDER BY expression then binds with AliasBeforeColumn.
 func qualifyBoundGroupingOrderExpr(ctx *BindContext, astExpr tree.Expr) (tree.Expr, error) {
-	qualified := cloneTreeExpr(astExpr)
+	var cloneCtx context.Context
+	if ctx != nil && ctx.binder != nil {
+		cloneCtx = ctx.binder.GetContext()
+	}
+	qualified := cloneTreeExprWithContext(cloneCtx, astExpr)
 	var bindErr error
 	walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
 		funcExpr, ok := expr.(*tree.FuncExpr)
@@ -9251,14 +9271,22 @@ func qualifyBoundGroupingOrderExpr(ctx *BindContext, astExpr tree.Expr) (tree.Ex
 }
 
 func cloneTreeExpr(astExpr tree.Expr) tree.Expr {
+	return cloneTreeExprWithContext(context.TODO(), astExpr)
+}
+
+func cloneTreeExprWithContext(ctx context.Context, astExpr tree.Expr) tree.Expr {
 	if astExpr == nil {
 		return nil
 	}
-	return cloneTreeNode(astExpr)
+	return cloneTreeNodeWithContext(ctx, astExpr)
 }
 
 func cloneTreeNode[T tree.NodeFormatter](node T) T {
-	cloned := cloneTreeValue(reflect.ValueOf(node), make(map[treeClonePointer]reflect.Value))
+	return cloneTreeNodeWithContext(context.TODO(), node)
+}
+
+func cloneTreeNodeWithContext[T tree.NodeFormatter](ctx context.Context, node T) T {
+	cloned := cloneTreeValueWithContext(ctx, reflect.ValueOf(node), make(map[treeClonePointer]reflect.Value))
 	return cloned.Interface().(T)
 }
 
@@ -9267,7 +9295,7 @@ type treeClonePointer struct {
 	ptr uintptr
 }
 
-func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Value) reflect.Value {
+func cloneTreeValueWithContext(ctx context.Context, value reflect.Value, visited map[treeClonePointer]reflect.Value) reflect.Value {
 	if !value.IsValid() {
 		return value
 	}
@@ -9277,7 +9305,7 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
 		}
-		cloned := cloneTreeValue(value.Elem(), visited)
+		cloned := cloneTreeValueWithContext(ctx, value.Elem(), visited)
 		result := reflect.New(value.Type()).Elem()
 		result.Set(cloned)
 		return result
@@ -9293,15 +9321,22 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		visited[key] = result
 		if value.Elem().Kind() == reflect.Struct {
 			result.Elem().Set(value.Elem())
-			cloneTreeStructFields(result.Elem(), value.Elem(), visited)
+			cloneTreeStructFieldsWithContext(ctx, result.Elem(), value.Elem(), visited)
 		} else {
-			result.Elem().Set(cloneTreeValue(value.Elem(), visited))
+			result.Elem().Set(cloneTreeValueWithContext(ctx, value.Elem(), visited))
+		}
+		if ctx != nil && value.CanInterface() {
+			if srcFn, ok := value.Interface().(*tree.FuncExpr); ok {
+				if dstFn, ok := result.Interface().(*tree.FuncExpr); ok {
+					recordJSONMergeClone(ctx, srcFn, dstFn)
+				}
+			}
 		}
 		return result
 	case reflect.Struct:
 		result := reflect.New(value.Type()).Elem()
 		result.Set(value)
-		cloneTreeStructFields(result, value, visited)
+		cloneTreeStructFieldsWithContext(ctx, result, value, visited)
 		return result
 	case reflect.Map:
 		if value.IsNil() {
@@ -9314,7 +9349,7 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		result := reflect.MakeMapWithSize(value.Type(), value.Len())
 		visited[key] = result
 		for entry := value.MapRange(); entry.Next(); {
-			result.SetMapIndex(entry.Key(), cloneTreeValue(entry.Value(), visited))
+			result.SetMapIndex(entry.Key(), cloneTreeValueWithContext(ctx, entry.Value(), visited))
 		}
 		return result
 	case reflect.Slice:
@@ -9323,13 +9358,13 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		}
 		result := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValue(value.Index(i), visited))
+			result.Index(i).Set(cloneTreeValueWithContext(ctx, value.Index(i), visited))
 		}
 		return result
 	case reflect.Array:
 		result := reflect.New(value.Type()).Elem()
 		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValue(value.Index(i), visited))
+			result.Index(i).Set(cloneTreeValueWithContext(ctx, value.Index(i), visited))
 		}
 		return result
 	default:
@@ -9337,12 +9372,12 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 	}
 }
 
-func cloneTreeStructFields(dst, src reflect.Value, visited map[treeClonePointer]reflect.Value) {
+func cloneTreeStructFieldsWithContext(ctx context.Context, dst, src reflect.Value, visited map[treeClonePointer]reflect.Value) {
 	for i := 0; i < src.NumField(); i++ {
 		if src.Type().Field(i).PkgPath != "" {
 			continue
 		}
-		dst.Field(i).Set(cloneTreeValue(src.Field(i), visited))
+		dst.Field(i).Set(cloneTreeValueWithContext(ctx, src.Field(i), visited))
 	}
 }
 
@@ -10923,6 +10958,10 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		builder.isForUpdate = savedIsForUpdate
 		builder.viewBindingMode = savedMode
 	}()
+	previousWarningContext := builder.compCtx.GetContext()
+	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
+		previousWarningContext, JSONMergeWarningStoredView))
+	defer builder.compCtx.SetContext(previousWarningContext)
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
 	if err != nil {

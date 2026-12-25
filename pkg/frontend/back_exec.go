@@ -592,6 +592,7 @@ func doComQueryInBack(
 			beginInstant,
 			time.Duration(ParseDuration.Nanoseconds()/int64(len(cws))),
 		)
+		beginBackJSONMergeWarningStatement(backSes, execCtx, stmt)
 
 		tenant := backSes.GetTenantNameWithStmt(stmt)
 		if backSes.upstream != nil {
@@ -1561,6 +1562,13 @@ func (backSes *backSession) PublishWarningDiagnosticBatch(batch *process.Warning
 		return
 	}
 	backSes.procedure.diagnostics.PublishWarningDiagnosticBatch(batch)
+}
+
+func (backSes *backSession) AppendWarningDiagnostic(code uint16, msg string) {
+	if backSes == nil || backSes.procedure == nil || backSes.procedure.diagnostics == nil {
+		return
+	}
+	backSes.procedure.diagnostics.AppendWarningDiagnostic(code, msg)
 }
 
 func (backSes *backSession) GetBackgroundExec(ctx context.Context, opts ...*BackgroundExecOption) BackgroundExec {
