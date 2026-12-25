@@ -3884,6 +3884,14 @@ func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, b
 	return nil
 }
 
+// refreshCallerSequenceStateAfterCall replaces the reused caller process's
+// sequence snapshot after a successful top-level CALL. InitSeq clears pending
+// additions and deletion keys before the session-owned state is copied.
+func refreshCallerSequenceStateAfterCall(ses *Session, proc *process.Process) {
+	proc.InitSeq()
+	ses.CopySeqToProc(proc)
+}
+
 func procedureCallerAffectedRows(execCtx *ExecCtx) int64 {
 	if execCtx.proc == nil {
 		return 0
@@ -7593,6 +7601,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
+		}
+		if _, ok := stmt.(*tree.CallStmt); ok &&
+			isTopLevelClientStatement(ses, execCtx, currentInput) &&
+			!ses.GetIsInternal() {
+			// The procedure published through its own process. Refresh this reused
+			// caller process before a later statement can read stale sequence state.
+			refreshCallerSequenceStateAfterCall(ses, proc)
 		}
 
 		if stagedSQLMode && hasMoreStatements {
