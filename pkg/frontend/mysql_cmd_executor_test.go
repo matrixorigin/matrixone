@@ -6520,12 +6520,20 @@ func Test_getExplainOption(t *testing.T) {
 	})
 	require.NotNil(t, err)
 
+	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "tree"}})
+	require.Nil(t, err)
+	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TREE)
+
+	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "traditional"}})
+	require.Nil(t, err)
+	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TRADITIONAL)
+
 	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "dot"}})
 	require.NotNil(t, err)
 
 	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "???"}})
 	require.NotNil(t, err)
-	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "traditional"}})
+	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "xml"}})
 	require.NotNil(t, err)
 
 	// other

@@ -15,9 +15,12 @@
 package tree
 
 import (
+	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 )
 
@@ -265,6 +268,150 @@ func MakeExplainStmt(stmt Statement, options []OptionElem) Statement {
 	}
 }
 
+// ParsedExplainOptions holds normalized, validated EXPLAIN options shared
+// across planner admission, prepared-statement metadata, and frontend
+// execution/rendering.
+type ParsedExplainOptions struct {
+	Format    string
+	Verbose   bool
+	Analyze   bool
+	PhyPlan   bool
+	HasCheck  bool
+	CheckExpr []string
+}
+
+// ParseExplainOptions is the single authoritative validator and normalizer for
+// EXPLAIN options. forcedMode ("ANALYZE" or "PHYPLAN") enforces the execution
+// mode selected by the statement node even when options is empty.
+func ParseExplainOptions(ctx context.Context, options []OptionElem, forcedMode string) (ParsedExplainOptions, error) {
+	res := ParsedExplainOptions{Format: "text"}
+	if len(options) > 0 {
+		seen := make(map[string]struct{}, len(options))
+		for _, option := range options {
+			name := strings.ToLower(strings.TrimSpace(option.Name))
+			if _, exists := seen[name]; exists {
+				return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "duplicate explain option '%s'", option.Name)
+			}
+			seen[name] = struct{}{}
+
+			switch name {
+			case VerboseOption:
+				val, ok := parseExplainBool(option.Value)
+				if !ok {
+					return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s'", option.Name, option.Value)
+				}
+				res.Verbose = val
+			case AnalyzeOption:
+				val, ok := parseExplainBool(option.Value)
+				if !ok {
+					return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s'", option.Name, option.Value)
+				}
+				res.Analyze = val
+			case PhyPlanOption:
+				val, ok := parseExplainBool(option.Value)
+				if !ok {
+					return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s'", option.Name, option.Value)
+				}
+				res.PhyPlan = val
+			case FormatOption:
+				format, supported, ok := normalizeExplainFormat(option.Value)
+				if !supported {
+					return ParsedExplainOptions{}, moerr.NewNotSupportedf(ctx, "Unsupport explain format '%s'", option.Value)
+				}
+				if !ok {
+					return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s'", option.Name, option.Value)
+				}
+				res.Format = format
+			case CheckOption:
+				res.HasCheck = true
+				trimmed := strings.TrimSpace(option.Value)
+				if strings.EqualFold(trimmed, "NULL") {
+					return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s'", option.Name, option.Value)
+				}
+				if err := json.Unmarshal([]byte(option.Value), &res.CheckExpr); err != nil {
+					return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s': %s", option.Name, option.Value, err.Error())
+				}
+			default:
+				return ParsedExplainOptions{}, moerr.NewInvalidInputf(ctx, "invalid explain option '%s', valud '%s'", option.Name, option.Value)
+			}
+		}
+	}
+
+	switch strings.ToUpper(strings.TrimSpace(forcedMode)) {
+	case "ANALYZE":
+		res.Analyze = true
+	case "PHYPLAN":
+		res.PhyPlan = true
+	}
+
+	switch res.Format {
+	case "json":
+		if res.Analyze {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN ANALYZE FORMAT=JSON is not supported")
+		}
+		if res.PhyPlan {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN PHYPLAN FORMAT=JSON is not supported")
+		}
+		if res.HasCheck {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=JSON does not support CHECK")
+		}
+	case "traditional":
+		if res.Analyze {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN ANALYZE FORMAT=TRADITIONAL is not supported")
+		}
+		if res.PhyPlan {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN PHYPLAN FORMAT=TRADITIONAL is not supported")
+		}
+		if res.HasCheck {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=TRADITIONAL does not support CHECK")
+		}
+	case "tree":
+		if res.PhyPlan {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN PHYPLAN FORMAT=TREE is not supported")
+		}
+		if res.HasCheck {
+			return ParsedExplainOptions{}, moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=TREE does not support CHECK")
+		}
+	}
+
+	return res, nil
+}
+
+// ExplainOptionFormat extracts and normalizes the first FORMAT option value for
+// AST routing and fallback metadata lookup.
+func ExplainOptionFormat(options []OptionElem) string {
+	return explainOptionFormat(options)
+}
+
+func normalizeExplainFormat(raw string) (string, bool, bool) {
+	value := strings.ToUpper(strings.Trim(strings.TrimSpace(raw), "'\""))
+	switch value {
+	case "TEXT":
+		return "text", true, true
+	case "JSON":
+		return "json", true, true
+	case "TREE":
+		return "tree", true, true
+	case "TRADITIONAL":
+		return "traditional", true, true
+	case "DOT":
+		return "dot", false, false
+	default:
+		return "", true, false
+	}
+}
+
+func parseExplainBool(raw string) (bool, bool) {
+	value := strings.Trim(strings.TrimSpace(raw), "'\"")
+	if strings.EqualFold(value, "TRUE") || strings.EqualFold(value, "NULL") {
+		return true, true
+	}
+	if strings.EqualFold(value, "FALSE") {
+		return false, true
+	}
+	return false, false
+}
+
 func explainOptionFormat(options []OptionElem) string {
 	for _, elem := range options {
 		if !strings.EqualFold(elem.Name, FormatOption) {
@@ -274,14 +421,10 @@ func explainOptionFormat(options []OptionElem) string {
 		if value == "" {
 			break
 		}
-		switch strings.ToUpper(value) {
-		case "TEXT":
-			return "text"
-		case "JSON":
-			return "json"
-		default:
-			return strings.ToLower(value)
+		if format, _, ok := normalizeExplainFormat(value); ok {
+			return format
 		}
+		return strings.ToLower(value)
 	}
 	return "text"
 }
@@ -294,8 +437,8 @@ func explainOptionEnabled(options []OptionElem, option string) bool {
 		if !strings.EqualFold(elem.Name, option) {
 			continue
 		}
-		value := strings.Trim(strings.TrimSpace(elem.Value), "'\"")
-		return strings.EqualFold(value, "NULL") || strings.EqualFold(value, "TRUE")
+		val, ok := parseExplainBool(elem.Value)
+		return ok && val
 	}
 	return false
 }

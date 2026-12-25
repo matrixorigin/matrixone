@@ -3471,13 +3471,7 @@ unlock_table_stmt:
 
 prepareable_stmt:
     create_stmt
-|   describe_columns_stmt
-|   EXPLAIN ANALYZE select_stmt
-    {
-        $$ = tree.MakeExplainStmt($3, []tree.OptionElem{
-            tree.MakeOptionElem(tree.AnalyzeOption, "NULL"),
-        })
-    }
+|   explain_stmt
 |   alter_stmt
 |   insert_stmt
 |   replace_stmt
@@ -3706,6 +3700,15 @@ explain_option_key:
 explain_format_value:
     JSON
 |   TEXT
+|   ID
+    {
+        if strings.EqualFold($1, "tree") || strings.EqualFold($1, "traditional") {
+            $$ = $1
+        } else {
+            yylex.Error("invalid explain format")
+            goto ret1
+        }
+    }
 
 prepare_sym:
     PREPARE
@@ -3735,7 +3738,11 @@ utility_option_list:
     }
 
 utility_option_elem:
-    utility_option_name utility_option_arg
+    utility_option_name
+    {
+        $$ = tree.MakeOptionElem($1, "NULL")
+    }
+|   utility_option_name utility_option_arg
     {
         $$ = tree.MakeOptionElem($1, $2)
     }

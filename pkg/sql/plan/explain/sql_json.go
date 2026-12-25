@@ -134,10 +134,7 @@ type sqlJSONPlanBuilder struct {
 	edges      []sqlJSONEdge
 }
 
-// BuildSQLJSONPlan serializes a query plan for the SQL EXPLAIN FORMAT=JSON
-// interface. It intentionally uses a separate model from the internal
-// diagnostic/UI JSON schema so the SQL contract can evolve independently.
-func BuildSQLJSONPlan(ctx context.Context, query *plan.Query) ([]byte, error) {
+func newSQLJSONPlanBuilder(ctx context.Context, query *plan.Query) (*sqlJSONPlanBuilder, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -167,6 +164,18 @@ func BuildSQLJSONPlan(ctx context.Context, query *plan.Query) ([]byte, error) {
 		}
 		builder.byID[node.NodeId] = node
 	}
+	return builder, nil
+}
+
+// BuildSQLJSONPlan serializes a query plan for the SQL EXPLAIN FORMAT=JSON
+// interface. It intentionally uses a separate model from the internal
+// diagnostic/UI JSON schema so the SQL contract can evolve independently.
+func BuildSQLJSONPlan(ctx context.Context, query *plan.Query) ([]byte, error) {
+	builder, err := newSQLJSONPlanBuilder(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	ctx = builder.ctx
 
 	result := sqlJSONPlan{
 		QueryBlock: sqlJSONQueryBlock{SelectID: 1},
@@ -491,11 +500,17 @@ type sqlJSONTableAccess struct {
 	joinIdxKey   bool
 }
 
+type joinAccessRefs struct {
+	keyRefs map[string]string
+	idxRef  string
+}
+
 type sqlJSONQueryBlockCollector struct {
 	builder       *sqlJSONPlanBuilder
 	visited       map[int32]bool
 	consumedSteps map[int32]bool
 	hasUserJoin   bool
+	joinRefs      map[*sqlJSONTableAccess]*joinAccessRefs
 }
 
 func (b *sqlJSONPlanBuilder) populateQueryBlock(qb *sqlJSONQueryBlock) error {
@@ -743,7 +758,34 @@ func (c *sqlJSONQueryBlockCollector) recordJoinKeyConstraints(
 		}
 	}
 
-	markRightJoinKey := func(acc *sqlJSONTableAccess, leafScan *plan.Node, leafCol *plan.ColRef) {
+	var leftByTag map[int32]*plan.Node
+	if c.joinRefs != nil {
+		leftByTag = make(map[int32]*plan.Node, len(left)*2)
+		for _, acc := range left {
+			for _, scan := range []*plan.Node{acc.baseScan, acc.indexScan} {
+				if scan == nil {
+					continue
+				}
+				for _, tag := range scan.BindingTags {
+					leftByTag[tag] = scan
+				}
+			}
+		}
+	}
+
+	recordRef := func(acc *sqlJSONTableAccess) *joinAccessRefs {
+		if c.joinRefs == nil {
+			return nil
+		}
+		refs := c.joinRefs[acc]
+		if refs == nil {
+			refs = &joinAccessRefs{}
+			c.joinRefs[acc] = refs
+		}
+		return refs
+	}
+
+	markRightJoinKey := func(acc *sqlJSONTableAccess, leafScan *plan.Node, leafCol *plan.ColRef, leftRefName string) {
 		if acc == nil || leafScan == nil || leafCol == nil {
 			return
 		}
@@ -751,14 +793,30 @@ func (c *sqlJSONQueryBlockCollector) recordJoinKeyConstraints(
 		if leafScan == acc.indexScan {
 			if isIndexKeyColExpr(acc.indexScan, &plan.Expr{Expr: &plan.Expr_Col{Col: leafCol}}) {
 				acc.joinIdxKey = true
+				if leftRefName != "" {
+					if refs := recordRef(acc); refs != nil && refs.idxRef == "" {
+						refs.idxRef = leftRefName
+					}
+				}
 			}
 		}
 		if leafScan == acc.baseScan {
 			if colName := resolveScanColName(acc.baseScan, leafCol); colName != "" {
+				lower := strings.ToLower(colName)
 				if acc.joinKeyCols == nil {
 					acc.joinKeyCols = make(map[string]struct{})
 				}
-				acc.joinKeyCols[strings.ToLower(colName)] = struct{}{}
+				acc.joinKeyCols[lower] = struct{}{}
+				if leftRefName != "" {
+					if refs := recordRef(acc); refs != nil {
+						if refs.keyRefs == nil {
+							refs.keyRefs = make(map[string]string)
+						}
+						if _, exists := refs.keyRefs[lower]; !exists {
+							refs.keyRefs[lower] = leftRefName
+						}
+					}
+				}
 			}
 		}
 	}
@@ -792,34 +850,44 @@ func (c *sqlJSONQueryBlockCollector) recordJoinKeyConstraints(
 		// child ProjectList slot. Trace the right child's output slot down to
 		// its underlying scan column first so remapped plans work accurately.
 		if rightChild != nil && ((c0.RelPos == 0 && c1.RelPos == 1) || (c0.RelPos == 1 && c1.RelPos == 0)) {
-			rightRef := c1
+			leftRef, rightRef := c0, c1
 			if c0.RelPos == 1 {
-				rightRef = c0
+				leftRef, rightRef = c1, c0
+			}
+			leftRefName := ""
+			if c.joinRefs != nil && leftChild != nil {
+				if lScan, lCol := c.resolveJoinOutputCol(leftChild, leftRef.ColPos, make(map[int32]bool)); lScan != nil {
+					leftRefName = formatJoinColRef(lScan, lCol)
+				}
 			}
 			if leafScan, leafCol := c.resolveJoinOutputCol(rightChild, rightRef.ColPos, make(map[int32]bool)); leafScan != nil {
 				if acc, ok := rightByScan[leafScan]; ok {
-					markRightJoinKey(acc, leafScan, leafCol)
+					markRightJoinKey(acc, leafScan, leafCol, leftRefName)
 					return
 				}
 			}
 		}
 
 		// Fallback for unremapped plans whose OnList still uses BindingTags.
-		var rightCol *plan.ColRef
+		var leftCol, rightCol *plan.ColRef
 		var acc *sqlJSONTableAccess
 		if candidate, ok := rightByTag[c0.RelPos]; ok && leftTags[c1.RelPos] {
-			rightCol, acc = c0, candidate
+			leftCol, rightCol, acc = c1, c0, candidate
 		} else if candidate, ok := rightByTag[c1.RelPos]; ok && leftTags[c0.RelPos] {
-			rightCol, acc = c1, candidate
+			leftCol, rightCol, acc = c0, c1, candidate
 		}
 		if acc == nil || rightCol == nil {
 			return
 		}
+		leftRefName := ""
+		if c.joinRefs != nil {
+			leftRefName = formatJoinColRef(leftByTag[leftCol.RelPos], leftCol)
+		}
 		if acc.indexScan != nil && nodeHasTag(acc.indexScan, rightCol.RelPos) {
-			markRightJoinKey(acc, acc.indexScan, rightCol)
+			markRightJoinKey(acc, acc.indexScan, rightCol, leftRefName)
 		}
 		if acc.baseScan != nil && nodeHasTag(acc.baseScan, rightCol.RelPos) {
-			markRightJoinKey(acc, acc.baseScan, rightCol)
+			markRightJoinKey(acc, acc.baseScan, rightCol, leftRefName)
 		}
 	}
 	for _, expr := range onList {
