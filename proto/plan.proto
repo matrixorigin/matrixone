@@ -3029,6 +3029,10 @@ message LocalRuntimeFilterDomain {
   // larger than the join's hashmap size: an estimate the planner keeps for
   // capacity. Zero means the hashmap size.
   double build_rows = 5;
+  // Set for a join-build domain whose keys come from a narrow integer column
+  // and whose probe scan is large and read to its end: once the scan has read
+  // enough rows, an exact bitmap of the keys takes the bloom filter's place.
+  bool key_bitmap = 6;
 }
 
 // A table default that the 4.2 ENUM implementation could not inherit.

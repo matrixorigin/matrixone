@@ -960,6 +960,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				if err != nil {
 					return err
 				}
+				ctr.uniqueResidual.valid = false
 				ctr.vsIdx = 0
 				ctr.probeState = psBatchRow
 			} else {
@@ -1098,7 +1099,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 						ctr.rightRowsMatched.Add(uint64(idx))
 					}
 				} else {
-					ok, err := ctr.evalNonEqCondition(ctr.leftBat, row.leftRow, proc, idx1, idx2)
+					ok, err := ctr.uniqueResidualHolds(hashJoin, proc, ctr.vsIdx-1, row.leftRow)
 					if err != nil {
 						return err
 					}
