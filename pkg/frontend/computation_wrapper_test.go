@@ -639,6 +639,12 @@ func TestPreparedDDLNeedsCatalogRefresh(t *testing.T) {
 		{sql: "create database sub from pub publication p", expected: true},
 		{sql: "drop database db", expected: true},
 		{sql: "create table dst clone src", expected: true},
+		{sql: "alter table t add column c int", expected: false},
+		{sql: "alter table t rename to u", expected: false},
+		{sql: "alter table a.t rename to u", expected: false},
+		{sql: "alter table t rename to db2.u", expected: true},
+		{sql: "alter table a.t rename to b.u", expected: true},
+		{sql: "alter table a.t add column c int, rename to b.u", expected: true},
 		{sql: "truncate table t", expected: false},
 	}
 	for _, testCase := range testCases {

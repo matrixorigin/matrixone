@@ -278,7 +278,7 @@ col1    col2
 1997-01-13 00:00:00    342ewfyuehcdeiuopwu4jo3lekwdfhiu48woi3jrdnefrbwui34f
 2012-01-13 23:23:59    63298ufh3jcweuiv4h32jhf432ouy4hu3enjwfnwje4n3bj24f34573
 alter table temp01 add constraint primary key (col2);
-alter table for temporary table is not yet implemented
+not supported: blob type in primary key
 select * from temp01;
 col1    col2
 1997-01-13 00:00:00    342ewfyuehcdeiuopwu4jo3lekwdfhiu48woi3jrdnefrbwui34f

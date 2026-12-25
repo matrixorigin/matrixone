@@ -1625,6 +1625,18 @@ func (ses *Session) mysqlDDLCompat() bool {
 	return err == nil && enabled
 }
 
+func (ses *Session) updateChangedRows() bool {
+	if ses == nil || ses.GetIsInternal() {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("mo_update_changed_rows")
+	if err != nil {
+		return false
+	}
+	enabled, err := valueIsBoolTrue(value)
+	return err == nil && enabled
+}
+
 // Temporary tables do not end the current transaction. Keep transactional
 // CREATE TABLE for native mode and MO-specific table kinds.
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
@@ -2710,6 +2722,7 @@ func createPrepareStmtInSession(
 		protocolVersion:       protocolVersion,
 		getFromSendLongData:   make(map[int]struct{}),
 		schedulingSQLMode:     sqlMode,
+		countChangedRows:      owner.updateChangedRows(),
 		roleRules:             roleRules,
 		optionalRewrites:      optionalRewrites,
 	}

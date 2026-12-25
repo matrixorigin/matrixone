@@ -8165,3 +8165,30 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 		t.Fatal("native TRUNCATE must stay transactional even with mo_mysql_ddl_compat enabled")
 	}
 }
+
+func TestUpdateChangedRowsOptIn(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 81)
+	require.False(t, ses.updateChangedRows(), "changed-row counting must be opt-in")
+	scalarSQL(t, ses, wire, "set session mo_update_changed_rows=1")
+	require.True(t, ses.updateChangedRows())
+	scalarSQL(t, ses, wire, "set session mo_update_changed_rows=0")
+	require.False(t, ses.updateChangedRows())
+}
+
+func TestClientUpdateCountsRequestScope(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 82)
+	exec := &ExecCtx{reqCtx: context.Background(), ses: ses, stmt: &tree.Update{}}
+	compiler := &TxnCompilerContext{execCtx: exec}
+	require.False(t, compiler.ClientUpdateCounts())
+	scalarSQL(t, ses, wire, "set session mo_update_changed_rows=1")
+	require.True(t, compiler.ClientUpdateCounts())
+	exec.stmt = &tree.ExplainStmt{}
+	require.False(t, compiler.ClientUpdateCounts())
+	exec.stmt = &tree.ExplainAnalyze{}
+	require.False(t, compiler.ClientUpdateCounts())
+	exec.stmt = &tree.Update{}
+	ses.mu.Lock()
+	ses.isInternal = true
+	ses.mu.Unlock()
+	require.False(t, compiler.ClientUpdateCounts(), "internal updates must count matched rows even when the session opts in")
+}
