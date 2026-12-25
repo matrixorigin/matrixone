@@ -499,3 +499,19 @@ func TestNamedWindowErrorContracts(t *testing.T) {
 		})
 	}
 }
+
+func TestErrLockNowaitContract(t *testing.T) {
+	for name, err := range map[string]*Error{
+		"ctx":    NewLockNowait(context.Background()),
+		"no-ctx": NewLockNowaitNoCtx(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, ErrLockNowait, err.ErrorCode())
+			require.Equal(t, uint16(20714), err.ErrorCode())
+			require.Equal(t, ER_LOCK_NOWAIT, err.MySQLCode())
+			require.Equal(t, uint16(3572), err.MySQLCode())
+			require.Equal(t, "HY000", err.SqlState())
+			require.Equal(t, "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.", err.Error())
+		})
+	}
+}

@@ -366,6 +366,10 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     snapshotObject tree.ObjectInfo
     allCDCOption   *tree.AllOrNotCDC
 
+    jsonTableColumn *tree.JSONTableColumn
+    jsonTableColumns []*tree.JSONTableColumn
+    jsonTableResponse *tree.JSONTableResponse
+    jsonTableCharset *string
 }
 
 %token LEX_ERROR
@@ -478,6 +482,14 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 // MO table option
 %token <str> PROPERTIES
+
+// JSON_TABLE
+%token <str> JSON_TABLE JSON_TABLE_PATH JSON_TABLE_NESTED JSON_TABLE_ORDINALITY JSON_TABLE_EMPTY JSON_TABLE_ERROR
+%type <jsonTableColumn> json_table_column json_table_policies
+%type <jsonTableColumns> json_table_columns
+%type <jsonTableResponse> json_table_response json_table_on_empty json_table_on_error
+%type <str> json_table_path_opt
+%type <jsonTableCharset> json_table_charset_opt
 
 // Secondary Index
 %token <str> PARSER VISIBLE INVISIBLE BTREE HASH RTREE BSI IVFFLAT MASTER HNSW CAGRA IVFPQ BM25
@@ -7651,7 +7663,20 @@ table_subquery:
     }
 
 table_function:
-    ident '(' expression_list_opt ')'
+    JSON_TABLE '(' expression ',' STRING COLUMNS '(' json_table_columns ')' ')'
+    {
+        name := tree.NewUnresolvedName(tree.NewCStr("json_table", 1))
+        $$ = &tree.TableFunction{
+            Func: &tree.FuncExpr{
+                Func: tree.FuncName2ResolvableFunctionReference(name),
+                FuncName: tree.NewCStr("json_table", 1),
+                Exprs: tree.Exprs{$3},
+                Type: tree.FUNC_TYPE_TABLE,
+            },
+            JSONTable: &tree.JSONTable{Path: $5, Columns: $8},
+        }
+    }
+|   ident '(' expression_list_opt ')'
     {
         name := yylex.(*Lexer).tableFunctionName($1)
         $$ = &tree.TableFunction{
@@ -7662,6 +7687,103 @@ table_function:
         	        Type: tree.FUNC_TYPE_TABLE,
                 },
         }
+    }
+
+json_table_columns:
+    json_table_column
+    {
+        $$ = []*tree.JSONTableColumn{$1}
+    }
+|   json_table_columns ',' json_table_column
+    {
+        $$ = append($1, $3)
+    }
+
+json_table_column:
+    ident FOR JSON_TABLE_ORDINALITY
+    {
+        $$ = &tree.JSONTableColumn{Name: $1.Origin(), Kind: tree.JSONTableColumnOrdinality}
+    }
+|   ident column_type json_table_charset_opt JSON_TABLE_PATH STRING json_table_policies
+    {
+        $$ = $6
+        $$.Name = $1.Origin()
+        $$.Kind = tree.JSONTableColumnPath
+        $$.Type = $2
+        $$.Charset = $3
+        $$.Path = $5
+    }
+|   ident column_type json_table_charset_opt EXISTS JSON_TABLE_PATH STRING
+    {
+        $$ = &tree.JSONTableColumn{Name: $1.Origin(), Kind: tree.JSONTableColumnExists, Type: $2, Charset: $3, Path: $6}
+    }
+|   JSON_TABLE_NESTED json_table_path_opt STRING COLUMNS '(' json_table_columns ')'
+    {
+        $$ = &tree.JSONTableColumn{Kind: tree.JSONTableColumnNested, Path: $3, Children: $6}
+    }
+
+json_table_charset_opt:
+    {
+        $$ = nil
+    }
+|   charset_keyword charset_name
+    {
+        charset := $2
+        $$ = &charset
+    }
+
+json_table_path_opt:
+    {
+        $$ = ""
+    }
+|   JSON_TABLE_PATH
+    {
+        $$ = $1
+    }
+
+json_table_response:
+    NULL
+    {
+        $$ = &tree.JSONTableResponse{Action: tree.JSONTableResponseNull}
+    }
+|   JSON_TABLE_ERROR
+    {
+        $$ = &tree.JSONTableResponse{Action: tree.JSONTableResponseError}
+    }
+|   DEFAULT STRING
+    {
+        $$ = &tree.JSONTableResponse{Action: tree.JSONTableResponseDefault, Default: $2}
+    }
+
+json_table_policies:
+    {
+        $$ = &tree.JSONTableColumn{}
+    }
+|   json_table_response ON JSON_TABLE_EMPTY json_table_on_error
+    {
+        $$ = &tree.JSONTableColumn{OnEmpty: $1, OnError: $4}
+    }
+|   json_table_response ON JSON_TABLE_ERROR json_table_on_empty
+    {
+        $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}
+    }
+
+json_table_on_empty:
+    {
+        $$ = nil
+    }
+|   json_table_response ON JSON_TABLE_EMPTY
+    {
+        $$ = $1
+    }
+
+json_table_on_error:
+    {
+        $$ = nil
+    }
+|   json_table_response ON JSON_TABLE_ERROR
+    {
+        $$ = $1
     }
 
 aliased_table_name:
@@ -13835,6 +13957,7 @@ name_confict:
 |   HOUR
 |   IF
 |   FORMAT
+|   JSON_TABLE_EMPTY
 |   LEFT
 |   MICROSECOND
 |   MINUTE
@@ -15452,6 +15575,11 @@ equal_opt:
 
 non_reserved_keyword:
     ACCOUNT
+|   JSON_TABLE_PATH
+|   JSON_TABLE_NESTED
+|   JSON_TABLE_ORDINALITY
+|   JSON_TABLE_EMPTY
+|   JSON_TABLE_ERROR
 |   ACCOUNTS
 |   AGAINST
 |   ALWAYS

@@ -327,8 +327,10 @@ func (s *service) Lock(
 			result = r
 			err = e
 		})
-	if err == nil {
-		if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l); e != nil {
+	isConflictOrReject := moerr.IsMoErrCode(err, moerr.ErrLockConflict) ||
+		(options.ExactRows && moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	if err == nil || isConflictOrReject {
+		if e := s.checkBindChangedBeforeLockSuccess(txn, txnID, l, isConflictOrReject); e != nil {
 			result = pb.Result{}
 			err = e
 		}
@@ -1672,6 +1674,7 @@ func (s *service) checkBindChangedBeforeLockSuccess(
 	txn *activeTxn,
 	txnID []byte,
 	expected lockTable,
+	checkDeadlock bool,
 ) error {
 	// Let any pending bind-change fence complete before reporting lock success.
 	// Keep the lock order consistent with Lock: bindChangeMu before txn.Lock.
@@ -1690,6 +1693,9 @@ func (s *service) checkBindChangedBeforeLockSuccess(
 	if !sameLockTableForTxn(s.tableGroups.get(bind.Group, bind.Table), expected) {
 		txn.markBindChangedLocked(s.logger)
 		return ErrLockTableBindChanged
+	}
+	if checkDeadlock && txn.deadlockFound {
+		return ErrDeadLockDetected
 	}
 	return nil
 }

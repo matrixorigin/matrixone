@@ -93,6 +93,23 @@ func (lockOp *LockOp) OpType() vm.OpType {
 }
 
 func (lockOp *LockOp) Prepare(proc *process.Process) error {
+	if lockOp.NoWait {
+		txnOp := proc.GetTxnOperator()
+		if txnOp == nil || !txnOp.Txn().IsPessimistic() {
+			return moerr.NewNotSupported(proc.Ctx, "NOWAIT requires pessimistic transactions")
+		}
+		if proc.GetLockService() == nil {
+			return moerr.NewNotSupported(proc.Ctx, "NOWAIT requires lock service")
+		}
+		if len(lockOp.targets) != 1 {
+			return moerr.NewNotSupported(proc.Ctx, "NOWAIT requires a single lock target")
+		}
+		for _, target := range lockOp.targets {
+			if !target.requireExactRows || target.lockTable || target.lockTableAtTheEnd {
+				return moerr.NewNotSupported(proc.Ctx, "NOWAIT requires exact row lock targets")
+			}
+		}
+	}
 	if lockOp.OpAnalyzer == nil {
 		lockOp.OpAnalyzer = process.NewAnalyzer(lockOp.GetIdx(), lockOp.IsFirst, lockOp.IsLast, "lock_op")
 	} else {
@@ -141,13 +158,229 @@ func (lockOp *LockOp) Prepare(proc *process.Process) error {
 // whether the latest data needs to be read.
 func (lockOp *LockOp) Call(proc *process.Process) (vm.CallResult, error) {
 	txnOp := proc.GetTxnOperator()
-	if !txnOp.Txn().IsPessimistic() {
+	if txnOp == nil || !txnOp.Txn().IsPessimistic() {
+		if lockOp.NoWait {
+			return vm.CallResult{}, moerr.NewNotSupported(proc.Ctx, "NOWAIT requires pessimistic transactions")
+		}
 		return vm.Exec(lockOp.GetChildren(0), proc)
+	}
+	if lockOp.NoWait {
+		if proc.GetLockService() == nil {
+			return vm.CallResult{}, moerr.NewNotSupported(proc.Ctx, "NOWAIT requires lock service")
+		}
+		return callNoWait(proc, lockOp)
 	}
 
 	// for the case like `select for update`, need to lock whole batches before send it to next operator
 	// currently, this is implemented by blocking a output operator below, instead of calling func callBlocking
 	return callNonBlocking(proc, lockOp)
+}
+
+// callNoWait collects all candidate batches for a single-target NOWAIT scan
+// up to MaxLockRowCount before issuing one atomic FastFail row-lock request.
+// Rejecting overflow before Dup or Lock guarantees single-attempt exact-row
+// atomicity (zero partial user-row grants or premature point upgrades on
+// direct conflict or overflow) with bounded memory. Grants already acquired by
+// an earlier statement, catalog metadata pre-lock (lockMeta), or an earlier RC
+// snapshot-refresh attempt (ErrTxnNeedRetry) remain transaction-owned in
+// activeTxn until COMMIT or ROLLBACK (matching upstream/main without a per-key
+// unlock ledger or row-level unlock RPC).
+func callNoWait(
+	proc *process.Process,
+	lockOp *LockOp,
+) (vm.CallResult, error) {
+	lockOp.cleanNoWaitOutput(proc)
+	analyzer := lockOp.OpAnalyzer
+
+	if !lockOp.ctr.noWaitCollected {
+		lockOp.ctr.noWaitCollected = true
+		maxRows := int(proc.GetLockService().GetConfig().MaxLockRowCount)
+		for {
+			result, err := vm.ChildrenCall(lockOp.GetChildren(0), proc, analyzer)
+			if err != nil {
+				lockOp.cleanNoWaitBatches(proc)
+				return result, err
+			}
+			if result.Batch == nil {
+				break
+			}
+			if result.Batch.IsEmpty() {
+				continue
+			}
+			rowCount := int64(result.Batch.RowCount())
+			if maxRows > 0 && lockOp.ctr.lockCount+rowCount > int64(maxRows) {
+				lockOp.cleanNoWaitBatches(proc)
+				return vm.CallResult{}, moerr.NewNotSupportedf(
+					proc.Ctx,
+					"NOWAIT cannot lock more than %d rows atomically",
+					maxRows,
+				)
+			}
+			dup, err := result.Batch.Dup(proc.Mp())
+			if err != nil {
+				lockOp.cleanNoWaitBatches(proc)
+				return result, err
+			}
+			lockOp.ctr.noWaitBatches = append(lockOp.ctr.noWaitBatches, dup)
+			lockOp.ctr.lockCount += rowCount
+		}
+
+		if len(lockOp.ctr.noWaitBatches) == 0 {
+			if lockOp.ctr.retryError == nil {
+				if err := lockTalbeIfLockCountIsZero(proc, lockOp); err != nil {
+					return vm.CallResult{}, err
+				}
+			}
+			return vm.CallResult{Batch: nil, Status: vm.ExecStop}, lockOp.ctr.retryError
+		}
+
+		var err error
+		if len(lockOp.ctr.noWaitBatches) == 1 {
+			err = performLock(lockOp.ctr.noWaitBatches[0], proc, lockOp, analyzer, -1)
+		} else {
+			var lockBat *batch.Batch
+			lockBat, err = combineNoWaitLockBatches(proc, lockOp.targets, lockOp.ctr.noWaitBatches)
+			if err == nil {
+				defer lockBat.Clean(proc.Mp())
+				err = performLock(lockBat, proc, lockOp, analyzer, -1)
+				if err == nil {
+					err = distributeNoWaitRefreshTS(proc, lockOp.targets, lockBat, lockOp.ctr.noWaitBatches)
+				}
+			}
+		}
+		if err != nil {
+			lockOp.cleanNoWaitBatches(proc)
+			return vm.CallResult{}, err
+		}
+		if lockOp.ctr.retryError != nil {
+			retryErr := lockOp.ctr.retryError
+			lockOp.cleanNoWaitBatches(proc)
+			return vm.CallResult{}, retryErr
+		}
+	}
+
+	if lockOp.ctr.noWaitNextIdx >= len(lockOp.ctr.noWaitBatches) {
+		lockOp.ctr.noWaitBatches = nil
+		lockOp.ctr.noWaitNextIdx = 0
+		return vm.CallResult{Batch: nil, Status: vm.ExecStop}, nil
+	}
+
+	bat := lockOp.ctr.noWaitBatches[lockOp.ctr.noWaitNextIdx]
+	lockOp.ctr.noWaitBatches[lockOp.ctr.noWaitNextIdx] = nil
+	lockOp.ctr.noWaitNextIdx++
+	lockOp.ctr.noWaitOutput = bat
+	return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
+}
+
+func combineNoWaitLockBatches(
+	proc *process.Process,
+	targets []lockTarget,
+	batches []*batch.Batch,
+) (*batch.Batch, error) {
+	maxVecs := 0
+	totalRows := 0
+	for _, b := range batches {
+		if len(b.Vecs) > maxVecs {
+			maxVecs = len(b.Vecs)
+		}
+		totalRows += b.RowCount()
+	}
+	combined := batch.NewWithSize(maxVecs)
+	mp := proc.Mp()
+
+	copyCol := func(colIdx int32) error {
+		if colIdx < 0 || int(colIdx) >= maxVecs || combined.GetVector(colIdx) != nil {
+			return nil
+		}
+		src0 := batches[0].GetVector(colIdx)
+		if src0 == nil {
+			return nil
+		}
+		dst := vector.NewOffHeapVecWithType(*src0.GetType())
+		for _, b := range batches {
+			if err := dst.UnionBatch(b.GetVector(colIdx), 0, b.RowCount(), nil, mp); err != nil {
+				dst.Free(mp)
+				return err
+			}
+		}
+		combined.SetVector(colIdx, dst)
+		return nil
+	}
+
+	for _, target := range targets {
+		for _, col := range [2]int32{target.primaryColumnIndexInBatch, target.partitionColumnIndexInBatch} {
+			if err := copyCol(col); err != nil {
+				combined.Clean(mp)
+				return nil, err
+			}
+		}
+		if idx := target.refreshTimestampIndexInBatch; idx >= 0 && int(idx) < maxVecs && combined.GetVector(idx) == nil {
+			if src := batches[0].GetVector(idx); src != nil {
+				combined.SetVector(idx, vector.NewOffHeapVecWithType(*src.GetType()))
+			}
+		}
+	}
+	combined.SetRowCount(totalRows)
+	return combined, nil
+}
+
+func distributeNoWaitRefreshTS(
+	proc *process.Process,
+	targets []lockTarget,
+	combined *batch.Batch,
+	batches []*batch.Batch,
+) error {
+	if proc.Base.TxnClient == nil || !proc.Base.TxnClient.RefreshExpressionEnabled() {
+		return nil
+	}
+	seen := make(map[int32]struct{}, len(targets))
+	for _, target := range targets {
+		idx := target.refreshTimestampIndexInBatch
+		if idx < 0 {
+			continue
+		}
+		if _, dup := seen[idx]; dup {
+			continue
+		}
+		seen[idx] = struct{}{}
+		src := combined.GetVector(idx)
+		if src == nil || src.Length() == 0 {
+			continue
+		}
+		offset := 0
+		for _, b := range batches {
+			n := b.RowCount()
+			if err := b.GetVector(idx).UnionBatch(src, int64(offset), n, nil, proc.Mp()); err != nil {
+				return err
+			}
+			offset += n
+		}
+	}
+	return nil
+}
+
+func (lockOp *LockOp) cleanNoWaitOutput(proc *process.Process) {
+	if lockOp.ctr.noWaitOutput != nil {
+		if proc != nil {
+			lockOp.ctr.noWaitOutput.Clean(proc.Mp())
+		}
+		lockOp.ctr.noWaitOutput = nil
+	}
+}
+
+func (lockOp *LockOp) cleanNoWaitBatches(proc *process.Process) {
+	lockOp.cleanNoWaitOutput(proc)
+	for i := lockOp.ctr.noWaitNextIdx; i < len(lockOp.ctr.noWaitBatches); i++ {
+		if lockOp.ctr.noWaitBatches[i] != nil {
+			if proc != nil {
+				lockOp.ctr.noWaitBatches[i].Clean(proc.Mp())
+			}
+			lockOp.ctr.noWaitBatches[i] = nil
+		}
+	}
+	lockOp.ctr.noWaitBatches = nil
+	lockOp.ctr.noWaitNextIdx = 0
+	lockOp.ctr.noWaitCollected = false
 }
 
 func callNonBlocking(
@@ -353,6 +586,9 @@ func performLock(
 		}
 		target = lockOp.targets[primaryIdx]
 		if proc.GetTxnOperator().LockSkipped(target.tableID, target.mode) {
+			if lockOp.NoWait {
+				return moerr.NewNotSupported(proc.Ctx, "NOWAIT cannot bypass physical lock admission")
+			}
 			if _, marked := defines.QueryPublicationSourcePublisher(proc.Ctx); marked && target.requireExactRows {
 				return moerr.NewInternalError(proc.Ctx, "query publication publisher lock was skipped")
 			}
@@ -402,6 +638,7 @@ func performLock(
 		opts.forShare = target.forShare
 		opts.requireExactRows = target.requireExactRows
 		opts.skipLocked = lockOp.SkipLocked
+		opts.noWait = lockOp.NoWait
 		locked, defChanged, refreshTS, err := doLock(
 			proc.Ctx,
 			lockOp.engine,
@@ -798,6 +1035,9 @@ func doLock(
 
 	txn := txnOp.Txn()
 	if !txn.IsPessimistic() {
+		if opts.noWait {
+			return false, false, timestamp.Timestamp{}, moerr.NewNotSupported(ctx, "NOWAIT requires pessimistic transactions")
+		}
 		return false, false, timestamp.Timestamp{}, nil
 	}
 
@@ -812,6 +1052,13 @@ func doLock(
 	}
 	if opts.requireExactRows && !opts.lockTable && bat != nil && opts.maxCountPerLock > 0 {
 		if keys := bat.GetVector(idx); keys != nil && keys.Length() > opts.maxCountPerLock {
+			if opts.noWait {
+				return false, false, timestamp.Timestamp{}, moerr.NewNotSupportedf(
+					ctx,
+					"NOWAIT cannot lock more than %d rows atomically",
+					opts.maxCountPerLock,
+				)
+			}
 			return doLockExactRowBatches(ctx, eng, analyzer, rel, tableID, proc, bat, idx, pkType, partitionIdx, opts)
 		}
 	}
@@ -878,8 +1125,13 @@ func doLock(
 
 	// An internal catalog statement with a bounded key set must never acquire
 	// a covering range, even if an unexpected plan asks for a table lock.
-	if g != lock.Granularity_Row && opts.requireExactRows {
-		return false, false, timestamp.Timestamp{}, moerr.NewLockNeedUpgradeNoCtx()
+	if g != lock.Granularity_Row {
+		if opts.noWait {
+			return false, false, timestamp.Timestamp{}, moerr.NewNotSupported(ctx, "NOWAIT requires exact row lock targets")
+		}
+		if opts.requireExactRows {
+			return false, false, timestamp.Timestamp{}, moerr.NewLockNeedUpgradeNoCtx()
+		}
 	}
 
 	if g == lock.Granularity_Row && len(rows) > 1 {
@@ -894,9 +1146,9 @@ func doLock(
 		Sharding:         opts.sharding,
 		Group:            opts.group,
 		SnapShotTs:       txnOp.CreateTS(),
-		BypassLocalProxy: BypassLocalProxy(txnOp, opts.forShare),
+		BypassLocalProxy: BypassLocalProxy(txnOp, opts.forShare) || opts.noWait || opts.skipLocked,
 	}
-	if opts.skipLocked {
+	if opts.skipLocked || opts.noWait {
 		options.Policy = lock.WaitPolicy_FastFail
 	}
 	if opts.requireExactRows {
@@ -957,6 +1209,12 @@ func doLock(
 	opts.lockRead.Finish(lockCtx, resource.LockReadAcquisition, acquisitionStart, err)
 	opts.lockRead.ObserveAcquisitionConflict(result.HasConflict, err)
 	if err != nil {
+		// Only a direct, settled lock conflict translates to MySQL ER_LOCK_NOWAIT (3572).
+		// Joined/wrapped errors, bind changes, fences, transport errors, cancellations,
+		// timeouts, and deadlocks retain their original error identity.
+		if opts.noWait && moerr.IsMoErrCode(err, moerr.ErrLockConflict) {
+			return false, false, timestamp.Timestamp{}, moerr.NewLockNowait(ctx)
+		}
 		return false, false, timestamp.Timestamp{}, err
 	}
 
@@ -1251,6 +1509,17 @@ func lockWithRetry(
 	options, err = refreshLockWaitOptions(options)
 	if err != nil {
 		return result, err
+	}
+	if opts.noWait {
+		result, err = LockWithMayUpgrade(ctx, lockService, tableID, rows, txnID, options, fetchFunc, vec, opts, pkType)
+		if err == lockservice.ErrLockTableOwnerChanged && ctx.Err() == nil && !txnOp.HasLockTable(tableID) {
+			options, err = refreshLockWaitOptions(options)
+			if err != nil {
+				return result, err
+			}
+			result, err = lockService.Lock(ctx, tableID, rows, txnID, options)
+		}
+		return result, getLockRetryExitError(ctx, err, nil, options)
 	}
 	result, err = LockWithMayUpgrade(ctx, lockService, tableID, rows, txnID, options, fetchFunc, vec, opts, pkType)
 	for canRetryLock(ctx, tableID, txnOp, err, &retryState, options.LockWaitDeadline) {
@@ -1633,6 +1902,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 // This is used by dupOperator to avoid sharing targets slice during parallel execution.
 func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
 	lockOp.SkipLocked = src.SkipLocked
+	lockOp.NoWait = src.NoWait
 	if len(src.targets) == 0 {
 		lockOp.targets = nil
 		return
@@ -1853,6 +2123,7 @@ func (lockOp *LockOp) AddLockTargetWithPartitionAndMode(
 }
 
 func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	lockOp.cleanNoWaitBatches(proc)
 	lockOp.resetParker()
 	lockOp.ctr.retryError = nil
 	lockOp.ctr.defChanged = false
@@ -1861,6 +2132,7 @@ func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err erro
 
 // Free free mem
 func (lockOp *LockOp) Free(proc *process.Process, pipelineFailed bool, err error) {
+	lockOp.cleanNoWaitBatches(proc)
 	lockOp.cleanParker()
 	lockOp.ctr.relations = nil
 }
