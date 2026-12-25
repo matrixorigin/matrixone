@@ -4687,8 +4687,9 @@ func (s *Scope) DropSequence(c *Compile) error {
 	// logical object identity as table/view grants.
 	droppedObjectID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
 
-	// Delete the stored session value.
-	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, rel.GetTableID(c.proc.Ctx))
+	// Delete the stored session value using the same stable identity as
+	// NEXTVAL/SETVAL publication and CURRVAL lookup.
+	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, function.SequenceSessionKey(c.proc.Ctx, rel))
 
 	if err = dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
