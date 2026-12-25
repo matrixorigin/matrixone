@@ -383,6 +383,13 @@ const (
 	ErrTooManyPartitionFuncFields          uint16 = 20823
 	ErrTooManyParameter                    uint16 = 20824
 	ErrCteMemoryQuotaExceeded              uint16 = 20825
+	ErrTooManyWindows                      uint16 = 20826
+	ErrWindowNoSuchWindow                  uint16 = 20827
+	ErrWindowCircularityInWindowGraph      uint16 = 20828
+	ErrWindowNoChildPartitioning           uint16 = 20829
+	ErrWindowNoInheritFrame                uint16 = 20830
+	ErrWindowNoRedefineOrderBy             uint16 = 20831
+	ErrWindowDuplicateName                 uint16 = 20832
 
 	ErrOnlyOnRangeListPartition     uint16 = 20833
 	ErrAddPartitionNoNewPartition   uint16 = 20834
@@ -728,6 +735,13 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrTooManyPartitionFuncFields:          {ER_TOO_MANY_PARTITION_FUNC_FIELDS_ERROR, []string{MySQLDefaultSqlState}, "Too many fields in '%-.192s'"},
 	ErrTooManyParameter:                    {ER_PS_MANY_PARAM, []string{MySQLDefaultSqlState}, "Prepared statement contains too many placeholders"},
 	ErrCteMemoryQuotaExceeded:              {ErrCteMemoryQuotaExceeded, []string{MySQLDefaultSqlState}, "recursive CTE memory quota exceeded on this CN: projected %d bytes, query limit %d bytes; increase @@cte_max_memory_bytes or rewrite the query to converge"},
+	ErrTooManyWindows:                      {ER_TOO_MANY_WINDOWS, []string{MySQLDefaultSqlState}, "Too many windows in SELECT: %d. Maximum allowed is %d. Use named windows to share windows between window functions."},
+	ErrWindowNoSuchWindow:                  {ER_WINDOW_NO_SUCH_WINDOW, []string{MySQLDefaultSqlState}, "Window name '%s' is not defined."},
+	ErrWindowCircularityInWindowGraph:      {ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH, []string{MySQLDefaultSqlState}, "There is a circularity in the window dependency graph."},
+	ErrWindowNoChildPartitioning:           {ER_WINDOW_NO_CHILD_PARTITIONING, []string{MySQLDefaultSqlState}, "A window which depends on another cannot define partitioning."},
+	ErrWindowNoInheritFrame:                {ER_WINDOW_NO_INHERIT_FRAME, []string{MySQLDefaultSqlState}, "Window '%s' has a frame definition, so cannot be referenced by another window."},
+	ErrWindowNoRedefineOrderBy:             {ER_WINDOW_NO_REDEFINE_ORDER_BY, []string{MySQLDefaultSqlState}, "Window '%s' cannot inherit '%s' since both contain an ORDER BY clause."},
+	ErrWindowDuplicateName:                 {ER_WINDOW_DUPLICATE_NAME, []string{MySQLDefaultSqlState}, "Window '%s' is defined twice."},
 
 	ErrOnlyOnRangeListPartition:     {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
 	ErrAddPartitionNoNewPartition:   {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
@@ -2197,6 +2211,34 @@ func NewErrTaskNotFound(ctx context.Context, taskID uint64) *Error {
 
 func NewErrTooManyParameter(ctx context.Context) *Error {
 	return newError(ctx, ErrTooManyParameter)
+}
+
+func NewErrTooManyWindows(ctx context.Context, count, maximum int) *Error {
+	return newError(ctx, ErrTooManyWindows, count, maximum)
+}
+
+func NewWindowNoSuchWindow(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrWindowNoSuchWindow, name)
+}
+
+func NewWindowCircularityInWindowGraph(ctx context.Context) *Error {
+	return newError(ctx, ErrWindowCircularityInWindowGraph)
+}
+
+func NewWindowNoChildPartitioning(ctx context.Context) *Error {
+	return newError(ctx, ErrWindowNoChildPartitioning)
+}
+
+func NewWindowNoInheritFrame(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrWindowNoInheritFrame, name)
+}
+
+func NewWindowNoRedefineOrderBy(ctx context.Context, childName, baseName string) *Error {
+	return newError(ctx, ErrWindowNoRedefineOrderBy, childName, baseName)
+}
+
+func NewWindowDuplicateName(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrWindowDuplicateName, name)
 }
 
 func NewErrFKRowIsReferenced(ctx context.Context) *Error {
