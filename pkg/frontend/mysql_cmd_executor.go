@@ -3423,7 +3423,7 @@ func createPrepareStmtInSession(
 		groupConcatMaxLenFloor:   groupConcatFloor,
 		Name:                     preparePlan.GetDcl().GetPrepare().GetName(),
 		Sql:                      originSQL,
-		compile:                  comp,
+		compiles:                 preparedCompiles{first: comp},
 		PreparePlan:              preparePlan,
 		PrepareStmt:              saveStmt,
 		NativeMode:               mysql.HasMatrixOneNativeSQLMode(sqlMode),

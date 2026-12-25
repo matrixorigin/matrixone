@@ -1041,7 +1041,7 @@ func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrap
 // BINARY/VARBINARY and TEXT/BLOB limits count every assigned byte, including spaces.
 func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	mode := castModeAssignment
-	if !asksSqlModeLate(parameters) && isStrictSqlMode(proc) {
+	if !asksSqlModeLate(parameters) && !isOneFittingText(parameters, length) && isStrictSqlMode(proc) {
 		mode = castModeStrictStringWidth
 	}
 	return newCast(parameters, result, proc, length, mode, true)
