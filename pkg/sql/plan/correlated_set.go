@@ -1396,6 +1396,21 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	var constrainedFilters []*Expr
 	filtersByScan := make(map[int32][]*Expr)
 	setPage := builder.isExistentialSetPage(subID, kind)
+	collectColumns := func(e *Expr) bool {
+		compatible := true
+		_ = visitPlanExprTree(e, func(expr *Expr) error {
+			if corr := expr.GetCorr(); corr != nil {
+				if corr.Depth != 1 {
+					compatible = false
+				} else if ref := [2]int32{corr.RelPos, corr.ColPos}; !columnSet[ref] {
+					columnSet[ref] = true
+					columns = append(columns, DeepCopyExpr(expr))
+				}
+			}
+			return nil
+		})
+		return compatible
+	}
 	var check func(int32, bool) bool
 	check = func(id int32, inSet bool) bool {
 		node := builder.qry.Nodes[id]
@@ -1482,7 +1497,21 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		for _, exprs := range [][]*Expr{node.ProjectList, node.GroupBy, node.BlockFilterList} {
 			for _, expr := range exprs {
 				if hasCorrCol(expr) {
-					return false
+					// A direct arm projects before DISTINCT counts the page. Its
+					// domain columns are still visible through a scan or filter.
+					if !setPage || !inSet || node.NodeType != plan.Node_PROJECT || len(node.Children) != 1 ||
+						!correlatedSetExpressionSafe(expr) || !collectColumns(expr) {
+						return false
+					}
+					input := builder.qry.Nodes[node.Children[0]]
+					if input.NodeType == plan.Node_FILTER && len(input.Children) == 1 {
+						input = builder.qry.Nodes[input.Children[0]]
+					}
+					if input.NodeType != plan.Node_TABLE_SCAN && input.NodeType != plan.Node_VALUE_SCAN {
+						return false
+					}
+					correlationNeedsDomain, needsPartitioning = true, true
+					continue
 				}
 				if mysqlSpecialDisplayColumn(expr) != nil || paginationExpressionSafeWithLiteralCasts(expr, true) ||
 					setPage && node.NodeType == plan.Node_PROJECT && unionIntegerTextSource(expr) != nil {
@@ -1499,34 +1528,23 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		}
 		for _, filter := range node.FilterList {
 			if !correlatedSetExpressionSafe(filter) {
-				if !hasCorrCol(filter) {
-					// A local comparison binds its parameter once per execution.
-					// Do not move a potentially failing conversion out of a
-					// conditional branch or use it as a correlation key.
-					if setPage && !selective && builder.isPrepareStatement && containsDynamicParam(filter) &&
-						correlatedScalarDomainPredicateSafe(filter) {
+				// Bound parameters are stable during this execution. Keep
+				// correlated predicates above the parameter domain join.
+				if setPage && !selective && builder.isPrepareStatement && containsDynamicParam(filter) &&
+					correlatedScalarDomainPredicateSafe(filter) {
+					if !hasCorrCol(filter) {
 						continue
 					}
+				} else if !hasCorrCol(filter) {
 					return false
+				} else {
+					constrainedFilters = append(constrainedFilters, filter)
 				}
-				constrainedFilters = append(constrainedFilters, filter)
 			}
 			if !hasCorrCol(filter) {
 				continue
 			}
-			compatible := true
-			_ = visitPlanExprTree(filter, func(expr *Expr) error {
-				if corr := expr.GetCorr(); corr != nil {
-					if corr.Depth != 1 {
-						compatible = false
-					} else if ref := [2]int32{corr.RelPos, corr.ColPos}; !columnSet[ref] {
-						columnSet[ref] = true
-						columns = append(columns, DeepCopyExpr(expr))
-					}
-				}
-				return nil
-			})
-			if !compatible {
+			if !collectColumns(filter) {
 				return false
 			}
 			unsafeEquality = unsafeEquality || unsafeCorrelatedSetEquality(filter)
@@ -1841,9 +1859,13 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		}
 		node.Children[0] = left
 		switch node.NodeType {
-		case plan.Node_FILTER:
-			for _, filter := range node.FilterList {
-				err = visitPlanExprTree(filter, func(expr *Expr) error {
+		case plan.Node_FILTER, plan.Node_PROJECT:
+			exprs := node.FilterList
+			if node.NodeType == plan.Node_PROJECT {
+				exprs = node.ProjectList
+			}
+			for _, input := range exprs {
+				err = visitPlanExprTree(input, func(expr *Expr) error {
 					if c := expr.GetCorr(); c != nil {
 						col := mapping[[2]int32{c.RelPos, c.ColPos}]
 						if col == nil {
@@ -1856,6 +1878,9 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 				if err != nil {
 					return 0, nil, nil, err
 				}
+			}
+			if node.NodeType == plan.Node_PROJECT {
+				key = builder.pullupThroughProj(ctx, node, node.BindingTags[0], key)
 			}
 		case plan.Node_WINDOW:
 			builder.addWindowPartitionKeys(node, []*Expr{key}, ctx)
@@ -1872,8 +1897,6 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 					return 0, nil, nil, err
 				}
 			}
-		case plan.Node_PROJECT:
-			key = builder.pullupThroughProj(ctx, node, node.BindingTags[0], key)
 		default:
 			if isSetOperation(node.NodeType) {
 				node.Children[1], _, _, err = partition(node.Children[1])

@@ -39,6 +39,12 @@ prepare p from 'select o.id from page_outer o where o.id=? and exists (select x.
 execute p using @first_key;
 execute p using @second_key;
 deallocate prepare p;
+-- The same scan key can yield different DISTINCT pages as the outer value and bound parameter change.
+insert into page_outer values (4,1,1),(5,1,2),(6,1,null);
+prepare p from 'select o.id from page_outer o where exists (select case when x.v=o.b then 1 else 2 end from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 1 from inner_t y where y.k=o.a limit 1 offset 1) order by o.id';
+execute p using @first_key;
+execute p using @second_key;
+deallocate prepare p;
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;
