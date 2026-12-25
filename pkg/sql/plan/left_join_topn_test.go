@@ -166,3 +166,34 @@ func TestLeftJoinTopNKeepsDeterministicCandidates(t *testing.T) {
 		})
 	}
 }
+
+func TestLeftJoinTopNRejectsVolatilePagination(t *testing.T) {
+	for _, kind := range []string{"limit", "nested-limit", "offset"} {
+		t.Run(kind, func(t *testing.T) {
+			builder, join, leftTag, rightTag := newLeftJoinTopNTestBuilder(t)
+			join.OnList = []*planpb.Expr{leftJoinTopNTestEquality(t, leftTag, rightTag)}
+			sort := builder.qry.Nodes[3]
+			nextval := bindLeftJoinTopNTestExpr(t, "nextval",
+				MakePlan2StringConstExprWithType("left_join_topn_seq"),
+				MakePlan2StringConstExprWithType("test"),
+			)
+			require.True(t, ContainsVolatileFunction(nextval))
+			switch kind {
+			case "limit":
+				sort.Limit = nextval
+				sort.Offset = nil
+			case "nested-limit":
+				sort.Limit = bindLeftJoinTopNTestExpr(t, "isnull", nextval)
+				sort.Offset = nil
+			case "offset":
+				sort.Offset = nextval
+			}
+
+			builder.pushdownTopThroughLeftJoin(3)
+
+			require.Equal(t, []int32{0, 1}, join.Children,
+				"volatile pagination must have one execution owner above the LEFT JOIN")
+			require.Len(t, builder.qry.Nodes, 4)
+		})
+	}
+}

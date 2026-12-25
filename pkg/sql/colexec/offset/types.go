@@ -33,9 +33,10 @@ type container struct {
 	inputRows      uint64
 }
 type Offset struct {
-	ctr           container
-	OffsetExpr    *plan.Expr
-	calcFoundRows bool
+	ctr             container
+	OffsetExpr      *plan.Expr
+	PaginationShare *colexec.PaginationExpressionShare
+	calcFoundRows   bool
 
 	vm.OperatorBase
 }
@@ -67,6 +68,11 @@ func NewArgument() *Offset {
 
 func (offset *Offset) WithOffset(offsetExpr *plan.Expr) *Offset {
 	offset.OffsetExpr = offsetExpr
+	return offset
+}
+
+func (offset *Offset) WithPaginationShare(share *colexec.PaginationExpressionShare) *Offset {
+	offset.PaginationShare = share
 	return offset
 }
 
