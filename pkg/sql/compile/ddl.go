@@ -3731,9 +3731,35 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	defer s.ScopeAnalyzer.Stop()
 
 	truncate := s.Plan.GetDdl().GetTruncateTable()
-	oldID := truncate.GetTableId()
 	db := truncate.GetDatabase()
 	table := truncate.GetTable()
+	relationName := table
+	var session process.Session
+	isTemp := false
+	if session = c.proc.GetSession(); session != nil {
+		if realName, ok := session.GetTempTable(db, table); ok {
+			relationName = realName
+			isTemp = true
+
+			// Internal DROP/CREATE statements must carry the original frontend
+			// session so they resolve and re-register the temporary alias
+			// instead of touching a same-named permanent table, while explicitly
+			// propagating the parent process's authoritative SessionId so
+			// stored-procedure backSessions keep the client owner UUID.
+			savedCtx := c.proc.Ctx
+			ctx := savedCtx
+			if ctx == nil {
+				ctx = c.proc.GetTopContext()
+				if ctx == nil {
+					ctx = context.Background()
+				}
+			}
+			ctx = attachInternalExecutorSession(ctx, session)
+			ctx = attachInternalExecutorSessionID(ctx, c.proc.GetSessionInfo().SessionId)
+			c.proc.Ctx = ctx
+			defer func() { c.proc.Ctx = savedCtx }()
+		}
+	}
 
 	c.db = db
 
@@ -3747,9 +3773,17 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return convertDBEOB(c.proc.Ctx, err, db)
 	}
 
-	rel, err := dbSource.Relation(c.proc.Ctx, table, nil)
+	rel, err := dbSource.Relation(c.proc.Ctx, relationName, nil)
 	if err != nil {
 		return err
+	}
+	oldID := rel.GetTableID(c.proc.Ctx)
+	if plannedID := truncate.GetTableId(); plannedID != 0 && plannedID != oldID {
+		// The visible name can switch between a session temporary table and a
+		// same-named permanent table while a prepared plan is cached. Never
+		// apply a stale plan to whichever relation happens to be returned by
+		// the current name lookup.
+		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
 
 	// Check if target table is a CCPR shared table (from publication)
@@ -3761,14 +3795,14 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return nil
 	}
 
-	protectQueryPublication := queryPublicationDependencySource(db, table, rel.GetTableDef(c.proc.Ctx))
+	protectQueryPublication := !isTemp && queryPublicationDependencySource(db, table, rel.GetTableDef(c.proc.Ctx))
 	if protectQueryPublication {
 		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
 			return err
 		}
 	}
 
-	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+	if !isTemp && c.proc.GetTxnOperator().Txn().IsPessimistic() {
 		if err := lockMoDatabase(c, db, lock.LockMode_Shared); err != nil {
 			return err
 		}
@@ -3797,6 +3831,15 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	// delete from tables => truncate, need keep increment value
 	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
 	source := rel.GetTableDef(c.proc.Ctx)
+	if isTemp {
+		// Catalog TableDefs store the physical temporary name with IsTemporary=false.
+		// Copy before reconstructing DDL so CREATE TEMPORARY TABLE targets the
+		// session alias without mutating engine-cached metadata.
+		tempSource := *source
+		tempSource.Name = table
+		tempSource.IsTemporary = true
+		source = &tempSource
+	}
 	if protectQueryPublication {
 		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
 			return err
@@ -3834,7 +3877,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		c.adjustTableExtraFunc,
 		protectQueryPublication,
 		identity.LogicalID,
-		rel.GetTableID(c.proc.Ctx),
+		oldID,
 		tableDef.Version,
 	); adjustExtra != nil {
 		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(adjustExtra)
@@ -3852,8 +3895,25 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// drop table
+	dropSQL := fmt.Sprintf("drop table %s", sqlquote.QualifiedIdent(db, table))
+	if isTemp {
+		dropSQL = fmt.Sprintf("drop temporary table %s", sqlquote.QualifiedIdent(db, table))
+	}
+	restoreTempAlias := isTemp
+	if isTemp {
+		// Install alias restoration before DROP runs: dropTableSingle removes
+		// the session alias immediately after deleting the owner table and
+		// before fallible index/auto-increment/metadata cleanup, so any error
+		// during DROP or CREATE must restore the original mapping while the
+		// enclosing transaction rolls back storage.
+		defer func() {
+			if restoreTempAlias {
+				session.AddTempTable(db, table, relationName)
+			}
+		}()
+	}
 	if err = c.runSqlWithAccountIdAndOptions(
-		fmt.Sprintf("drop table `%s`.`%s`", db, table),
+		dropSQL,
 		int32(accountID),
 		dropOpts,
 	); err != nil {
@@ -3872,22 +3932,32 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	created.Close()
 
-	rel, err = dbSource.Relation(c.proc.Ctx, table, nil)
+	newRelationName := relationName
+	if isTemp {
+		var ok bool
+		newRelationName, ok = session.GetTempTable(db, table)
+		if !ok {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+	}
+	rel, err = dbSource.Relation(c.proc.Ctx, newRelationName, nil)
 	if err != nil {
 		return err
 	}
 	replacement := rel.GetTableDef(c.proc.Ctx)
-	mapping := make(map[uint64]*plan.ColDef)
-	for _, old := range tableDef.Cols {
-		if old.Hidden {
-			continue
+	if !isTemp {
+		mapping := make(map[uint64]*plan.ColDef)
+		for _, old := range tableDef.Cols {
+			if old.Hidden {
+				continue
+			}
+			if newCol := plan2.FindColumn(replacement.Cols, old.Name); newCol != nil {
+				mapping[old.ColId] = newCol
+			}
 		}
-		if newCol := plan2.FindColumn(replacement.Cols, old.Name); newCol != nil {
-			mapping[old.ColId] = newCol
+		if err := c.updateQueryPublicationDependencies(db, table, tableDef, replacement, mapping, false); err != nil {
+			return err
 		}
-	}
-	if err := c.updateQueryPublicationDependencies(db, table, tableDef, replacement, mapping, false); err != nil {
-		return err
 	}
 
 	newID := rel.GetTableID(c.proc.Ctx)
@@ -3908,6 +3978,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 	}
 
+	restoreTempAlias = false
 	return nil
 }
 
