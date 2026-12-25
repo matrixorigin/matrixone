@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -100,6 +101,37 @@ func TestNullAwareUnderJoins(t *testing.T) {
 			c := &Compile{}
 			restore := c.clearNullAwareWithoutFullConsumer(qry)
 			require.Equal(t, tc.keeps, anti.NullAwareOuter)
+			restore()
+		})
+	}
+}
+
+// A cached prepared compile is built for the session's sql_select_limit at
+// compile time, and records it only when it decided a join.
+func TestNullAwareSessionLimitOfPreparedCompile(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		limit            uint64
+		root             *plan.Node
+		keeps, sensitive bool
+		limited          bool
+	}{
+		{"unlimited session, rows to the client", ^uint64(0), &plan.Node{NodeType: plan.Node_PROJECT}, true, true, false},
+		{"finite limit, rows to the client", 1, &plan.Node{NodeType: plan.Node_PROJECT}, false, true, true},
+		{"finite limit, a sort reads everything", 1, &plan.Node{NodeType: plan.Node_SORT}, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qry, join := naQuery(true, tc.root)
+			qry.ApplySqlSelectLimit = true
+			proc := testutil.NewProcess(t)
+			proc.Base.SessionInfo.ApplySQLSelectLimit = true
+			proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return tc.limit, nil })
+			c := &Compile{isPrepare: true, proc: proc}
+			restore := c.clearNullAwareWithoutFullConsumer(qry)
+			require.Equal(t, tc.keeps, join.NullAwareOuter && join.NullAwareList)
+			sensitive, limited := c.NullAwareSessionLimit()
+			require.Equal(t, tc.sensitive, sensitive)
+			require.Equal(t, tc.limited, limited)
 			restore()
 		})
 	}

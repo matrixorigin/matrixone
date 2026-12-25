@@ -16,8 +16,11 @@ package plan
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -235,6 +238,9 @@ func NewOndupUpdateBinder(
 	if len(rowAliases) > 0 {
 		b.rowAlias = rowAliases[0]
 	}
+	b.hasEnumOrSet = slices.ContainsFunc(tableDef.Cols, func(col *plan.ColDef) bool {
+		return col != nil && isEnumOrSetPlanType(&col.Typ)
+	})
 	b.sysCtx = sysCtx
 	b.builder = builder
 	// The conflict row is a lexical owner. Nested subqueries capture this
@@ -276,27 +282,15 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 			if !ok || (b.rowAlias != nil && b.tableDef.Cols[idx].Hidden) {
 				return nil, moerr.NewBadFieldErrorf(b.GetContext(), "invalid input: column '%s' does not exist", col.ColNameOrigin())
 			}
-			if depth > 0 {
-				return &plan.Expr{Typ: b.tableDef.Cols[idx].Typ,
-					Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: b.selectTag, ColPos: idx, Depth: depth}}}, nil
-			}
-
-			return &plan.Expr{
-				Typ: b.tableDef.Cols[idx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.selectTag,
-						ColPos: int32(idx),
-						Name:   colName,
-					},
-				},
-			}, nil
+			return b.makeColRef(int(idx), int(idx), depth, col, colName, b.selectTag)
 		}
 	}
 
 	return b.baseBindExpr(astExpr, depth, isRoot)
 }
 
+// BindAssignmentExpr binds the value of an assignment to a column of the target
+// type.
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
 	expr, err := b.bindAssignmentSource(astExpr, target)
 	if err != nil {
@@ -306,7 +300,17 @@ func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (
 }
 
 func (b *OndupUpdateBinder) bindAssignmentSource(astExpr tree.Expr, target Type) (*plan.Expr, error) {
+	if b.hasEnumOrSet {
+		b.readsLabel = b.labelToRead(astExpr, &target)
+	}
 	if !useNumericAssignmentContext(target, b.builder.isInsertIgnore) {
+		if b.readsLabel == nil {
+			return b.BindExpr(astExpr, 0, true)
+		}
+		if cast, ok := unwrapParenExpr(astExpr).(*tree.CastExpr); ok {
+			// The label is already the text that CAST(label AS CHAR) returns.
+			astExpr = cast.Expr
+		}
 		return b.BindExpr(astExpr, 0, true)
 	}
 	if isPreparedAssignmentParam(b.builder, astExpr) {
@@ -346,13 +350,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		if !ok {
 			return nil, moerr.NewBadFieldErrorf(b.GetContext(), "invalid input: column '%s' does not exist", astExpr.ColNameOrigin())
 		}
-		if depth > 0 {
-			return &plan.Expr{Typ: b.tableDef.Cols[idx].Typ,
-				Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: b.scanTag, ColPos: idx, Depth: depth}}}, nil
-		}
-		return &plan.Expr{Typ: b.tableDef.Cols[idx].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: b.scanTag, ColPos: int32(idx), Name: colName,
-		}}}, nil
+		return b.makeColRef(int(idx), int(idx), depth, astExpr, colName, b.scanTag)
 	}
 	colName := astExpr.ColName()
 	tableName := astExpr.TblName()
@@ -372,7 +370,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 			return nil, moerr.NewBadFieldErrorf(b.GetContext(),
 				"invalid input: column '%s' does not exist", astExpr.ColNameOrigin())
 		}
-		return b.makeColRef(column.targetIdx, column.incomingPos, depth, colName, b.selectTag), nil
+		return b.makeColRef(column.targetIdx, column.incomingPos, depth, astExpr, colName, b.selectTag)
 	}
 	if depth == 0 {
 		if err := validateInsertColumnQualifiers(b.GetContext(), []*tree.UnresolvedName{astExpr},
@@ -396,7 +394,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 			return nil, moerr.NewBadFieldErrorf(b.GetContext(),
 				"invalid input: column '%s' does not exist", astExpr.ColNameOrigin())
 		}
-		return b.makeColRef(int(idx), int(idx), depth, colName, b.scanTag), nil
+		return b.makeColRef(int(idx), int(idx), depth, astExpr, colName, b.scanTag)
 	}
 
 	if b.rowAlias != nil {
@@ -409,12 +407,12 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		}
 		if incoming {
 			column := b.rowAlias.cols[aliasKey]
-			return b.makeColRef(column.targetIdx, column.incomingPos, depth, colName, b.selectTag), nil
+			return b.makeColRef(column.targetIdx, column.incomingPos, depth, astExpr, colName, b.selectTag)
 		}
 	}
 
 	if idx, ok := lookupInsertTableColumn(b.tableDef, colName, b.lowerCaseTableNames); ok && (b.rowAlias == nil || !b.tableDef.Cols[idx].Hidden) {
-		return b.makeColRef(int(idx), int(idx), depth, colName, b.scanTag), nil
+		return b.makeColRef(int(idx), int(idx), depth, astExpr, colName, b.scanTag)
 	}
 	if depth > 0 {
 		return b.bindOuterColRef(astExpr, depth, isRoot)
@@ -444,7 +442,7 @@ func (b *OndupUpdateBinder) bindOuterColRef(astExpr *tree.UnresolvedName, depth 
 	return expr, err
 }
 
-func (b *OndupUpdateBinder) makeColRef(targetIdx, colPos int, depth int32, name string, relPos int32) *plan.Expr {
+func (b *OndupUpdateBinder) makeColRef(targetIdx, colPos int, depth int32, ref *tree.UnresolvedName, name string, relPos int32) (*plan.Expr, error) {
 	expr := &plan.Expr{Typ: b.tableDef.Cols[targetIdx].Typ}
 	if depth == 0 {
 		expr.Expr = &plan.Expr_Col{Col: &plan.ColRef{
@@ -459,7 +457,98 @@ func (b *OndupUpdateBinder) makeColRef(targetIdx, colPos int, depth int32, name 
 			Depth:  depth,
 		}}
 	}
-	return expr
+	if b.readsLabel != nil && b.readsLabel == ref {
+		return makeEnumOrSetDisplayValue(b.GetContext(), expr)
+	}
+	return expr, nil
+}
+
+// labelToRead returns the ENUM or SET column of an assignment that is read as its
+// label instead of its number. That is so only if the whole assignment has one of
+// these forms:
+//
+//	text column = label
+//	text column = CAST(label AS CHAR)
+//	integer column = LENGTH(label)
+//
+// A label is an ENUM or SET column, VALUES() of it or its name in the row alias. It
+// meets no other text here, so it can have any collation.
+//
+// In every other assignment these columns are numbers. A label in only a part of
+// it could let a statement run that failed before, and another part would then
+// store a number instead of text.
+func (b *OndupUpdateBinder) labelToRead(expr tree.Expr, target *Type) *tree.UnresolvedName {
+	isText := isTextPlanType(target)
+	if column := b.labelColumn(expr); column != nil && isText {
+		return column
+	}
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.CastExpr:
+		if isText && isPlainCharCast(e) {
+			return b.labelColumn(e.Expr)
+		}
+	case *tree.FuncExpr:
+		if numericAstFunctionName(e) == "length" && len(e.Exprs) == 1 &&
+			types.T(target.Id).IsInteger() && !isSetPlanType(target) {
+			return b.labelColumn(e.Exprs[0])
+		}
+	}
+	return nil
+}
+
+// labelColumn returns the column if expr is only an ENUM or SET column or VALUES()
+// of one.
+func (b *OndupUpdateBinder) labelColumn(expr tree.Expr) *tree.UnresolvedName {
+	if column, isValues := bareColumn(expr); column != nil {
+		if isEnumOrSetPlanType(b.columnType(column, isValues)) {
+			return column
+		}
+	}
+	return nil
+}
+
+// isPlainCharCast reports whether expr is CAST(... AS CHAR) without a length or a
+// character set. The parser gives CHAR the name varchar, and VARCHAR the name that
+// the statement has.
+func isPlainCharCast(expr *tree.CastExpr) bool {
+	target, ok := expr.Type.(*tree.T)
+	return ok && strings.EqualFold(target.InternalType.FamilyString, "varchar") && target.InternalType.DisplayWith < 0 &&
+		!target.InternalType.CastCharsetSpecified
+}
+
+func isTextPlanType(typ *Type) bool {
+	return types.T(typ.Id).IsMySQLString() || types.T(typ.Id).IsRune()
+}
+
+// bareColumn returns the column of an operand that is only a column or VALUES().
+func bareColumn(expr tree.Expr) (column *tree.UnresolvedName, isValues bool) {
+	expr = unwrapParenExpr(expr)
+	if fn, ok := expr.(*tree.FuncExpr); ok && len(fn.Exprs) == 1 && numericAstFunctionName(fn) == "values" {
+		expr, isValues = fn.Exprs[0], true
+	}
+	column, _ = expr.(*tree.UnresolvedName)
+	return column, isValues
+}
+
+// columnType returns the type of a column of the target table, or nil.
+func (b *OndupUpdateBinder) columnType(name *tree.UnresolvedName, isValues bool) *Type {
+	idx, ok := int32(0), false
+	// The row alias can give the name of one column to another one, but VALUES()
+	// always names a column of the target table.
+	if b.rowAlias != nil && !isValues {
+		table := tree.NewCStr(name.TblName(), b.lowerCaseTableNames).Compare()
+		if table == "" || table == b.rowAlias.name {
+			var column insertRowAliasColumn
+			column, ok = b.rowAlias.cols[normalizeInsertColumnName(name.ColName())]
+			idx = int32(column.targetIdx)
+		}
+	}
+	if !ok {
+		if idx, ok = lookupInsertTableColumn(b.tableDef, name.ColName(), b.lowerCaseTableNames); !ok {
+			return nil
+		}
+	}
+	return &b.tableDef.Cols[idx].Typ
 }
 
 func (b *OndupUpdateBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
