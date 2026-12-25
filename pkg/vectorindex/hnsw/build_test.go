@@ -15,7 +15,10 @@
 package hnsw
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -456,13 +459,8 @@ func TestBuildMultiWorkerLastItemError(t *testing.T) {
 	require.Contains(t, err.Error(), "dimension not match")
 }
 
-// TestBuildMultiWorkerRollover is a regression for the capacity-rollover race that
-// multi-threaded build re-enables. getIndexForAddSync() reserves a slot under the lock
-// but idx.Add() runs after the lock is released; when a peer worker crosses
-// IndexCapacity it receives the previous index as save_idx and SaveToFile() saves then
-// destroys it. Without an in-flight barrier that save+destroy can race a peer worker's
-// idx.Add() on the same index (use-after-destroy / partial save). With the barrier all
-// keys survive and finalization succeeds. Run with -race to exercise the race directly.
+// A rollover must drain every assigned Add before saving and destroying
+// the model, even when many workers hit the boundary together.
 func TestBuildMultiWorkerRollover(t *testing.T) {
 	m := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
@@ -506,4 +504,74 @@ func TestBuildMultiWorkerRollover(t *testing.T) {
 	}
 	require.Equal(t, int64(nitem), total)
 	require.Equal(t, (nitem+int(capacity)-1)/int(capacity), len(build.indexes))
+}
+
+// A failed save must leave only the original model for Destroy. In particular,
+// no worker may allocate the next native index while its predecessor is live.
+func TestBuildRolloverSaveFailure(t *testing.T) {
+	for _, threads := range []int64{1, 8} {
+		t.Run(fmt.Sprint(threads), func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			cfg := vectorindex.IndexConfig{Usearch: usearch.DefaultConfig(4), IndexCapacity: 4}
+			build, err := NewHnswBuild[float32](sqlexec.NewSqlProcess(proc), "test", 1, cfg, vectorindex.IndexTableConfig{ThreadsBuild: threads})
+			require.NoError(t, err)
+			build.tmpDir = t.TempDir()
+			defer build.Destroy()
+
+			fail := errors.New("rollover checksum failed")
+			old := saveToFileCheckSum
+			defer func() { saveToFileCheckSum = old }()
+			saveToFileCheckSum = func(string) (string, error) { return "", fail }
+
+			for i := range 12 {
+				err = build.Add(int64(i), []float32{1, 2, 3, float32(i)})
+				if err != nil {
+					break
+				}
+			}
+			waitErr := build.CloseAndWait()
+			require.ErrorIs(t, errors.Join(err, waitErr), fail)
+			require.Len(t, build.indexes, 1)
+			first := build.indexes[0]
+			require.NotNil(t, first.Index)
+			require.EqualValues(t, 4, first.Len.Load())
+			_ = build.Destroy()
+			require.Nil(t, first.Index)
+			files, err := os.ReadDir(build.tmpDir)
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
+}
+
+// Cancellation during serialization must not start a new reservation or
+// leave workers waiting on the rollover.
+func TestBuildRolloverCancellation(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	ctx, cancel := context.WithCancelCause(proc.Ctx)
+	defer cancel(nil)
+	proc.Ctx = ctx
+	cfg := vectorindex.IndexConfig{Usearch: usearch.DefaultConfig(4), IndexCapacity: 4}
+	build, err := NewHnswBuild[float32](sqlexec.NewSqlProcess(proc), "test", 1, cfg, vectorindex.IndexTableConfig{ThreadsBuild: 8})
+	require.NoError(t, err)
+	fail := errors.New("cancel rollover")
+	old := saveToFileCheckSum
+	defer func() { saveToFileCheckSum = old }()
+	defer build.Destroy()
+	saveToFileCheckSum = func(path string) (string, error) {
+		cancel(fail)
+		return old(path)
+	}
+	for i := range 32 {
+		if err := build.Add(int64(i), []float32{1, 2, 3, float32(i)}); err != nil {
+			break
+		}
+	}
+	require.ErrorIs(t, build.CloseAndWait(), fail)
+	require.Len(t, build.indexes, 1)
+	require.Nil(t, build.indexes[0].Index)
+	path := build.indexes[0].Path
+	require.FileExists(t, path)
+	require.ErrorIs(t, build.Destroy(), fail)
+	require.NoFileExists(t, path)
 }
