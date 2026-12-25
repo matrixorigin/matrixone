@@ -85,7 +85,7 @@ func TestVerifyRejectsChangedInputIdentity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	for _, table := range d.Tables {
-		if _, err := db.ExecContext(ctx, table.ddl()); err != nil {
+		if _, err := db.ExecContext(ctx, table.ddl("duckdb")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -103,13 +103,13 @@ func TestVerifyRejectsChangedInputIdentity(t *testing.T) {
 		{"integer width", "region", "r_regionkey INTEGER", "r_regionkey BIGINT"},
 		{"unsigned integer", "region", "r_regionkey INTEGER", "r_regionkey UINTEGER"},
 		{"nullable column", "region", "r_comment VARCHAR(152) NOT NULL", "r_comment VARCHAR(152)"},
-		{"missing primary key", "region", ",PRIMARY KEY (r_regionkey)", ""},
-		{"extra column", "region", ",PRIMARY KEY", ",extra INTEGER DEFAULT 0,PRIMARY KEY"},
+		{"unexpected primary key", "region", "r_comment VARCHAR(152) NOT NULL", "r_comment VARCHAR(152) NOT NULL,PRIMARY KEY (r_regionkey)"},
+		{"extra column", "region", "r_comment VARCHAR(152) NOT NULL", "r_comment VARCHAR(152) NOT NULL,extra INTEGER DEFAULT 0"},
 		{"decimal scale", "supplier", "DECIMAL(15,2)", "DECIMAL(15,3)"},
 		{"decimal precision", "supplier", "DECIMAL(15,2)", "DECIMAL(14,2)"},
 		{"decimal becomes float", "supplier", "DECIMAL(15,2)", "DOUBLE"},
 		{"date becomes text", "orders", "o_orderdate DATE", "o_orderdate VARCHAR"},
-		{"composite key order", "partsupp", "PRIMARY KEY (ps_partkey,ps_suppkey)", "PRIMARY KEY (ps_suppkey,ps_partkey)"},
+		{"unexpected composite key", "partsupp", "ps_comment VARCHAR(199) NOT NULL", "ps_comment VARCHAR(199) NOT NULL,PRIMARY KEY (ps_partkey,ps_suppkey)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var table Table
@@ -118,15 +118,15 @@ func TestVerifyRejectsChangedInputIdentity(t *testing.T) {
 					table = candidate
 				}
 			}
-			ddl := strings.Replace(table.ddl(), tc.from, tc.to, 1)
-			if ddl == table.ddl() {
+			ddl := strings.Replace(table.ddl("duckdb"), tc.from, tc.to, 1)
+			if ddl == table.ddl("duckdb") {
 				t.Fatal("schema mutation did not change the fixture")
 			}
 			if _, err := db.ExecContext(ctx, "DROP TABLE "+table.Name); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				for _, sql := range []string{"DROP TABLE IF EXISTS " + table.Name, table.ddl()} {
+				for _, sql := range []string{"DROP TABLE IF EXISTS " + table.Name, table.ddl("duckdb")} {
 					if _, err := db.ExecContext(ctx, sql); err != nil {
 						t.Error(err)
 					}

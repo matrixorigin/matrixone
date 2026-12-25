@@ -70,7 +70,7 @@ func TestNativePlanSemanticsRemainExact(t *testing.T) {
 	if stats["rows"].(json.Number).String() != "9007199254740993" {
 		t.Fatal(stats)
 	}
-	if metricMeanings()["mo.DiskIO"].Quality == "" || !strings.Contains(metricMeanings()["duckdb.CPU_TIME"].Aggregation, "operator") {
+	if metricMeanings()["mo.DiskIO"].Quality == "" || !strings.Contains(metricMeanings()["duckdb.query.cpu_time"].Aggregation, "operator") {
 		t.Fatal("metric semantics lost")
 	}
 }
@@ -123,8 +123,9 @@ func TestActualDuckDBOperatorProfile(t *testing.T) {
 			for i, statement := range q.Statements {
 				path := filepath.Join(output, native.prefix+"-statement-"+strconv.Itoa(i)+".json")
 				value, err := readJSON[map[string]any](path)
-				if err != nil || value["query_name"] != statement {
-					t.Fatalf("statement %d lost its own native profile: %v %v", i, err, value["query_name"])
+				query, _ := value["query"].(map[string]any)
+				if err != nil || query["sql"] != statement || value["optimizer"] == nil {
+					t.Fatalf("statement %d lost its own native profile: %v %v", i, err, query["sql"])
 				}
 			}
 			if err := normalizeNativeCapture(root, "duckdb"); err != nil {
