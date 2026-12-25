@@ -3486,12 +3486,18 @@ func (b *baseBinder) bindFuncWithArgs(
 			}
 			// A conditional predicate tests truth at working precision, like a
 			// comparison, independent of whether the result is projected.
+			// Only a predicate gets its own context. Other arguments must keep
+			// writing to the shared context: it lazily creates the display map
+			// that records each operand's display scale.
+			condition := isControlFlowCondition(name, idx, len(astArgs))
 			outerDivision := b.division
-			if isControlFlowCondition(name, idx, len(astArgs)) {
+			if condition {
 				b.division = divisionContext{consume: true}
 			}
 			expr, err := b.impl.BindExpr(arg, depth, false)
-			b.division = outerDivision
+			if condition {
+				b.division = outerDivision
+			}
 			b.numericParamType = paramType
 			b.numericSubqueryTarget = subqueryTarget
 			if err != nil {
