@@ -127,14 +127,20 @@ const (
 	ErrWindowInvalidUse     uint16 = 20323
 	ErrViewSelectTmpTable   uint16 = 20324
 	ErrCannotConvertString  uint16 = 20337
+
+	ErrIllegalMixOfCollations uint16 = 20338
 	// Keep the serialized code distinct from errors already allocated on main.
-	ErrDupValueInType          uint16 = 20353
-	ErrInvalidJSONPathWildcard uint16 = 20340
-	ErrInvalidJSONPath         uint16 = 20359
+	ErrDupValueInType           uint16 = 20353
+	ErrInvalidJSONPathWildcard  uint16 = 20340
+	ErrInvalidJSONPath          uint16 = 20359
+	ErrInvalidJSONPathArrayCell uint16 = 20372
 
 	ErrInvalidJSONCharset      uint16 = 20331
 	ErrInvalidJSONTextInParam  uint16 = 20366
 	ErrInvalidTypeForJSONParam uint16 = 20368
+	ErrJSONDocumentNullKey     uint16 = 20369
+	ErrJSONVacuousPath         uint16 = 20370
+	ErrJSONBadOneOrAllArg      uint16 = 20371
 
 	ErrDropNonExistsTable    uint16 = 20345
 	ErrBadNullError          uint16 = 20364
@@ -377,6 +383,13 @@ const (
 	ErrTooManyPartitionFuncFields          uint16 = 20823
 	ErrTooManyParameter                    uint16 = 20824
 	ErrCteMemoryQuotaExceeded              uint16 = 20825
+	ErrTooManyWindows                      uint16 = 20826
+	ErrWindowNoSuchWindow                  uint16 = 20827
+	ErrWindowCircularityInWindowGraph      uint16 = 20828
+	ErrWindowNoChildPartitioning           uint16 = 20829
+	ErrWindowNoInheritFrame                uint16 = 20830
+	ErrWindowNoRedefineOrderBy             uint16 = 20831
+	ErrWindowDuplicateName                 uint16 = 20832
 
 	ErrOnlyOnRangeListPartition     uint16 = 20833
 	ErrAddPartitionNoNewPartition   uint16 = 20834
@@ -503,6 +516,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSubqueryNo1Row:       {ER_SUBQUERY_NO_1_ROW, []string{"21000"}, "Subquery returns more than 1 row"},
 	ErrInvalidTypeForJSON:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, invalidTypeForJSONMessage},
 	ErrCannotConvertString:  {ER_CANNOT_CONVERT_STRING, []string{MySQLDefaultSqlState}, "Cannot convert string '%.64s' from %s to %s"},
+
+	ErrIllegalMixOfCollations: {ER_CANT_AGGREGATE_2COLLATIONS, []string{MySQLDefaultSqlState}, "Illegal mix of collations (%s,%s) and (%s,%s) for operation '%s'"},
+
 	ErrUnknownStmtHandler:   {ER_UNKNOWN_STMT_HANDLER, []string{MySQLDefaultSqlState}, "Unknown prepared statement handler (%s) given to %s"},
 	ErrViewWrongList:        {ER_VIEW_WRONG_LIST, []string{MySQLDefaultSqlState}, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"},
 	ErrWrongArguments:       {ER_WRONG_ARGUMENTS, []string{MySQLDefaultSqlState}, "Incorrect arguments to %s"},
@@ -520,11 +536,15 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
-	ErrInvalidTypeForJSONParam: {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
-	ErrInvalidJSONCharset:      {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
-	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
-	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
-	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
+	ErrInvalidTypeForJSONParam:  {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
+	ErrInvalidJSONCharset:       {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
+	ErrInvalidJSONTextInParam:   {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONPath:          {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
+	ErrInvalidJSONPathArrayCell: {ER_INVALID_JSON_PATH_ARRAY_CELL, []string{"42000"}, "A path expression is not a path to a cell in an array."},
+	ErrInvalidJSONPathWildcard:  {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
+	ErrJSONDocumentNullKey:      {ER_JSON_DOCUMENT_NULL_KEY, []string{"22032"}, "JSON documents may not contain NULL member names."},
+	ErrJSONVacuousPath:          {ER_JSON_VACUOUS_PATH, []string{"42000"}, "The path expression '$' is not allowed in this context."},
+	ErrJSONBadOneOrAllArg:       {ER_JSON_BAD_ONE_OR_ALL_ARG, []string{"42000"}, "The oneOrAll argument to %s may take these values: 'one' or 'all'."},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -715,6 +735,13 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrTooManyPartitionFuncFields:          {ER_TOO_MANY_PARTITION_FUNC_FIELDS_ERROR, []string{MySQLDefaultSqlState}, "Too many fields in '%-.192s'"},
 	ErrTooManyParameter:                    {ER_PS_MANY_PARAM, []string{MySQLDefaultSqlState}, "Prepared statement contains too many placeholders"},
 	ErrCteMemoryQuotaExceeded:              {ErrCteMemoryQuotaExceeded, []string{MySQLDefaultSqlState}, "recursive CTE memory quota exceeded on this CN: projected %d bytes, query limit %d bytes; increase @@cte_max_memory_bytes or rewrite the query to converge"},
+	ErrTooManyWindows:                      {ER_TOO_MANY_WINDOWS, []string{MySQLDefaultSqlState}, "Too many windows in SELECT: %d. Maximum allowed is %d. Use named windows to share windows between window functions."},
+	ErrWindowNoSuchWindow:                  {ER_WINDOW_NO_SUCH_WINDOW, []string{MySQLDefaultSqlState}, "Window name '%s' is not defined."},
+	ErrWindowCircularityInWindowGraph:      {ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH, []string{MySQLDefaultSqlState}, "There is a circularity in the window dependency graph."},
+	ErrWindowNoChildPartitioning:           {ER_WINDOW_NO_CHILD_PARTITIONING, []string{MySQLDefaultSqlState}, "A window which depends on another cannot define partitioning."},
+	ErrWindowNoInheritFrame:                {ER_WINDOW_NO_INHERIT_FRAME, []string{MySQLDefaultSqlState}, "Window '%s' has a frame definition, so cannot be referenced by another window."},
+	ErrWindowNoRedefineOrderBy:             {ER_WINDOW_NO_REDEFINE_ORDER_BY, []string{MySQLDefaultSqlState}, "Window '%s' cannot inherit '%s' since both contain an ORDER BY clause."},
+	ErrWindowDuplicateName:                 {ER_WINDOW_DUPLICATE_NAME, []string{MySQLDefaultSqlState}, "Window '%s' is defined twice."},
 
 	ErrOnlyOnRangeListPartition:     {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
 	ErrAddPartitionNoNewPartition:   {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
@@ -1227,6 +1254,14 @@ func NewBadConfig(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrBadConfig, msg)
 }
 
+// NewDropGeneratedDependency keeps the internal invalid-input classification
+// while returning the MySQL diagnostic for DROP COLUMN.
+func NewDropGeneratedDependency(ctx context.Context, column, dependent string) *Error {
+	err := NewInvalidInputf(ctx, "Cannot modify column '%s': generated column '%s' depends on it", column, dependent)
+	err.mysqlCode = ER_DEPENDENT_BY_GENERATED_COLUMN
+	return err
+}
+
 func NewInvalidInputf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrInvalidInput, msg)
@@ -1279,12 +1314,36 @@ func NewInvalidJSONPath(ctx context.Context) *Error {
 	return newError(ctx, ErrInvalidJSONPath)
 }
 
+func NewInvalidJSONPathArrayCell(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPathArrayCell)
+}
+
 func NewInvalidJSONPathWildcard(ctx context.Context) *Error {
 	return newError(ctx, ErrInvalidJSONPathWildcard)
 }
 
+func NewJSONDocumentNullKey(ctx context.Context) *Error {
+	return newError(ctx, ErrJSONDocumentNullKey)
+}
+
+func NewJSONDocumentNullKeyNoCtx() *Error {
+	return NewJSONDocumentNullKey(Context())
+}
+
+func NewJSONVacuousPath(ctx context.Context) *Error {
+	return newError(ctx, ErrJSONVacuousPath)
+}
+
+func NewJSONBadOneOrAllArg(ctx context.Context, function string) *Error {
+	return newError(ctx, ErrJSONBadOneOrAllArg, function)
+}
+
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {
 	return newError(ctx, ErrInvalidTypeForJSON, argument, function)
+}
+
+func NewIllegalMixOfCollations(ctx context.Context, left, leftRank, right, rightRank, operation string) *Error {
+	return newError(ctx, ErrIllegalMixOfCollations, left, leftRank, right, rightRank, operation)
 }
 
 func NewCannotConvertString(ctx context.Context, value, from, to string) *Error {
@@ -2152,6 +2211,34 @@ func NewErrTaskNotFound(ctx context.Context, taskID uint64) *Error {
 
 func NewErrTooManyParameter(ctx context.Context) *Error {
 	return newError(ctx, ErrTooManyParameter)
+}
+
+func NewErrTooManyWindows(ctx context.Context, count, maximum int) *Error {
+	return newError(ctx, ErrTooManyWindows, count, maximum)
+}
+
+func NewWindowNoSuchWindow(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrWindowNoSuchWindow, name)
+}
+
+func NewWindowCircularityInWindowGraph(ctx context.Context) *Error {
+	return newError(ctx, ErrWindowCircularityInWindowGraph)
+}
+
+func NewWindowNoChildPartitioning(ctx context.Context) *Error {
+	return newError(ctx, ErrWindowNoChildPartitioning)
+}
+
+func NewWindowNoInheritFrame(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrWindowNoInheritFrame, name)
+}
+
+func NewWindowNoRedefineOrderBy(ctx context.Context, childName, baseName string) *Error {
+	return newError(ctx, ErrWindowNoRedefineOrderBy, childName, baseName)
+}
+
+func NewWindowDuplicateName(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrWindowDuplicateName, name)
 }
 
 func NewErrFKRowIsReferenced(ctx context.Context) *Error {

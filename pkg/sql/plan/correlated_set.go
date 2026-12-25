@@ -29,7 +29,7 @@ import (
 
 func isSetOperation(t plan.Node_NodeType) bool {
 	switch t {
-	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS:
+	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL:
 		return true
 	default:
 		return false
@@ -87,10 +87,9 @@ func (builder *QueryBuilder) subtreeContainsCorrelation(root int32) bool {
 }
 
 // correlatedUnionExistenceInputs proves that EXISTS can be distributed over
-// row-preserving UNION operands. Non-equality and uncorrelated operands prefer
-// mark joins; other operands can use the outer-domain set path when available.
+// row-preserving UNION operands. Common keys can cross the set directly.
 func (builder *QueryBuilder) correlatedUnionExistenceInputs(subID int32, kind plan.SubqueryRef_Type, allowDeep bool) (inputs []int32, preferMark, commonKeys bool) {
-	return builder.correlatedExistenceInputs(subID, kind, false, allowDeep)
+	return builder.correlatedExistenceInputs(subID, kind, unionExistence, allowDeep)
 }
 
 type correlatedExistenceProof struct {
@@ -98,25 +97,39 @@ type correlatedExistenceProof struct {
 	preferMark, commonKeys bool
 }
 
+type existenceMode uint8
+
+const (
+	unionExistence existenceMode = iota
+	distinctExistence
+	firstPageExistence
+	unionAllCardinality
+)
+
 // The same totality proof also applies to a standalone DISTINCT, including a
 // UNION whose identical inputs were folded to DISTINCT during binding.
-func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.SubqueryRef_Type, includeDistinct, allowDeep bool) (inputs []int32, preferMark, commonKeys bool) {
+func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.SubqueryRef_Type, mode existenceMode, allowDeep bool) (inputs []int32, preferMark, commonKeys bool) {
 	if kind != plan.SubqueryRef_EXISTS && kind != plan.SubqueryRef_NOT_EXISTS {
 		return nil, false, false
 	}
 	foundSet := false
 	nonEquality := false
+	singleHashKeys := true
 
 	var collect func(int32) bool
 	collect = func(id int32) bool {
 		node := builder.qry.Nodes[id]
+		// Cardinality is additive only for UNION ALL, including repeated arms.
+		if mode == unionAllCardinality && (node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_DISTINCT) {
+			return false
+		}
 		if node.Limit != nil || node.Offset != nil || len(node.OrderBy) != 0 || node.RankOption != nil ||
 			node.NotCacheable || len(node.SourceStep) != 0 {
 			return false
 		}
 		for _, expr := range node.ProjectList {
-			if hasCorrCol(expr) || !repeatableUnionExpr(expr) ||
-				(mysqlSpecialDisplayColumn(expr) == nil && !paginationExpressionSafeWithLiteralCasts(expr, true)) {
+			if hasCorrCol(expr) || !repeatableUnionExpr(expr) || (mode == unionAllCardinality && containsDynamicParam(expr)) ||
+				(mysqlSpecialDisplayColumn(expr) == nil && !paginationExpressionSafeWithLiteralCasts(expr, true) && unionIntegerTextSource(expr) == nil) {
 				return false
 			}
 		}
@@ -134,12 +147,12 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 			if !collect(node.Children[1]) {
 				return false
 			}
-			if middle == first+1 && len(inputs) == middle+1 &&
+			if mode != unionAllCardinality && middle == first+1 && len(inputs) == middle+1 &&
 				builder.sameUnionExistenceInput(inputs[first], inputs[middle]) {
 				inputs = inputs[:middle]
 			}
 		case plan.Node_DISTINCT:
-			foundSet = foundSet || includeDistinct
+			foundSet = foundSet || mode == distinctExistence
 			return len(node.Children) == 1 && collect(node.Children[0])
 		case plan.Node_PROJECT:
 			return len(node.Children) == 1 && collect(node.Children[0])
@@ -147,19 +160,37 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 			if len(node.Children) != 1 || !correlatedExistenceScan(builder.qry.Nodes[node.Children[0]]) {
 				return false
 			}
-			for _, expr := range node.FilterList {
+			filters := node.FilterList
+			if mode == unionAllCardinality {
+				filters = splitTotalCorrelatedConjunctions(filters)
+			}
+			keys := 0
+			for _, expr := range filters {
 				deep := !allCorrColsAtDepthOne(expr)
 				if !correlatedSetExpressionSafe(expr) || (deep && (!allowDeep || exprHasColRef(expr))) {
 					return false
 				}
-				// A deeper predicate independent of this arm's rows is a gate on
-				// that arm's existence, not a common set key.
-				nonEquality = nonEquality || deep
-				if unsafeCorrelatedSetEquality(expr) {
-					// Keep the SQL comparison as a residual MARK predicate.
-					nonEquality = true
+				if !hasCorrCol(expr) {
+					continue
 				}
-				nonEquality = nonEquality || (hasCorrCol(expr) && !correlatedSetEquality(expr))
+				// A deep predicate gates just this arm. Only an exact, ordinary
+				// equality can identify a single group for the outer row.
+				keys++
+				inner, nullSafe := correlatedEqualityOperand(expr)
+				exact := !deep && !nullSafe && inner.GetCol() != nil && !unsafeCorrelatedSetEquality(expr)
+				nonEquality = nonEquality || !exact
+				integerKey := exact && types.T(inner.Typ.Id).IsInteger()
+				if mode == unionAllCardinality && !integerKey {
+					return false
+				}
+				singleHashKeys = singleHashKeys && integerKey
+			}
+			singleHashKeys = singleHashKeys && keys == 1
+			inputs = append(inputs, id)
+		case plan.Node_VALUE_SCAN:
+			// SELECT without FROM contributes one row, including SELECT NULL.
+			if !singleRowSetInput(node) {
+				return false
 			}
 			inputs = append(inputs, id)
 		case plan.Node_TABLE_SCAN:
@@ -175,23 +206,271 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 	if !collect(subID) || !foundSet {
 		return nil, false, false
 	}
+	if mode == unionAllCardinality {
+		return inputs, false, false
+	}
 	if !nonEquality {
 		uncorrelated := false
 		filters := make([][]*Expr, len(inputs))
 		for i, input := range inputs {
 			filters[i] = builder.qry.Nodes[input].FilterList
-			correlated := false
-			for _, filter := range filters[i] {
-				correlated = correlated || hasCorrCol(filter)
-			}
-			uncorrelated = uncorrelated || !correlated
+			uncorrelated = uncorrelated || !slices.ContainsFunc(filters[i], hasCorrCol)
 		}
 		if sameCorrelatedSetFilters(filters) {
 			return inputs, false, true
 		}
+		// A first-page match can be witnessed by one non-NULL group key
+		// only when each arm has a single ordinary integer equality.
+		if mode == firstPageExistence && !uncorrelated && !singleHashKeys {
+			return nil, false, false
+		}
 		return inputs, uncorrelated, false
 	}
 	return inputs, true, false
+}
+
+// Prefer filtered groups only when the outer keys can prune each arm.
+// Otherwise a MARK join avoids grouping the entire input.
+func (builder *QueryBuilder) selectiveExistenceInputs(outerID int32, inputs []int32) bool {
+	// SELECT binding precedes both hint parsing and scan estimation.
+	// Use the normal snapshot-aware statistics lookup, not the placeholder
+	// Outcnt or a session cache that may be empty at PREPARE time.
+	if builder.optimizerHints == nil {
+		builder.parseOptimizeHints()
+	}
+	outer := builder.qry.Nodes[outerID]
+	for outer.NodeType == plan.Node_FILTER && len(outer.Children) == 1 {
+		outer = builder.qry.Nodes[outer.Children[0]]
+	}
+	if !correlatedSetScan(outer) || outer.ObjRef == nil || !builder.setProbeEnabled() {
+		return false
+	}
+	domain, err := builder.compCtx.Stats(outer.ObjRef, outer.ScanSnapshot)
+	if err != nil || domain == nil || !builder.setProbeFits(domain.TableCnt) {
+		return false
+	}
+	for _, input := range inputs {
+		arm := builder.qry.Nodes[input]
+		if arm.NodeType != plan.Node_FILTER || len(arm.Children) != 1 {
+			return false
+		}
+		scan := builder.qry.Nodes[arm.Children[0]]
+		if scan.ObjRef == nil {
+			return false
+		}
+		stats, err := builder.compCtx.Stats(scan.ObjRef, scan.ScanSnapshot)
+		if err != nil || stats == nil {
+			return false
+		}
+		for _, filter := range arm.FilterList {
+			if !hasCorrCol(filter) {
+				continue
+			}
+			key, _ := correlatedEqualityOperand(filter)
+			col := key.GetCol()
+			if col == nil || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) {
+				return false
+			}
+			ndv := stats.NdvMap[scan.TableDef.Cols[col.ColPos].Name]
+			if !selectiveSetKeys(domain.TableCnt, ndv) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// A positive existential page only asks whether the input has more than
+// OFFSET rows. For UNION ALL, count each arm by its own correlation keys.
+// The left joins preserve duplicate outer rows and contribute zero for a
+// missing group, including a NULL key that cannot satisfy ordinary equality.
+func (builder *QueryBuilder) flattenExistentialSetPage(outerID, subID int32, kind plan.SubqueryRef_Type, ctx *BindContext) (int32, *Expr, bool, error) {
+	page := builder.qry.Nodes[subID]
+	limit, _ := getLiteralUint64(page.Limit)
+	offset, err := builder.correlatedPageOffset(page, limit)
+	if err != nil {
+		// Preserve the normal boundary checks and their diagnostics.
+		return outerID, nil, false, nil
+	}
+	mode := unionAllCardinality
+	if offset == 0 {
+		mode = firstPageExistence
+	} else if builder.qry.Nodes[page.Children[0]].NodeType != plan.Node_UNION_ALL {
+		return outerID, nil, false, nil
+	}
+	inputs, preferMark, commonKeys := builder.correlatedExistenceInputs(page.Children[0], kind, mode, false)
+	if len(inputs) == 0 || commonKeys {
+		return outerID, nil, false, nil
+	}
+	if preferMark || offset == 0 && !builder.selectiveExistenceInputs(outerID, inputs) {
+		root, result, err := builder.flattenCorrelatedSetExists(outerID, inputs, kind, ctx)
+		return root, result, true, err
+	}
+
+	// Group each arm by its correlation keys. Only a positive offset
+	// needs the number of matches, including duplicates and NULL rows.
+	values := make([]*Expr, 0, len(inputs))
+	for _, input := range inputs {
+		if singleRowSetInput(builder.qry.Nodes[input]) {
+			values = append(values, makePlan2Int64ConstExprWithType(1))
+			continue
+		}
+		var value *Expr
+		outerID, value, err = builder.joinUnionArm(outerID, input, kind, ctx, offset > 0)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		values = append(values, value)
+	}
+	if offset == 0 {
+		op := "or"
+		if kind == plan.SubqueryRef_NOT_EXISTS {
+			op = "and"
+		}
+		result, err := combinePlanExprsBalanced(builder.GetContext(), op, values)
+		return outerID, result, true, err
+	}
+	total, err := combinePlanExprsBalanced(builder.GetContext(), "+", values)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	op := ">"
+	if kind == plan.SubqueryRef_NOT_EXISTS {
+		op = "<="
+	}
+	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*Expr{total, makePlan2Int64ConstExprWithType(int64(offset))})
+	return outerID, result, true, err
+}
+
+func (builder *QueryBuilder) newSetGroup(inner int32, countRows bool) (*plan.Node, error) {
+	groupTag, aggTag := builder.genNewBindTag(), builder.genNewBindTag()
+	agg := &plan.Node{
+		NodeType: plan.Node_AGG, Children: []int32{inner}, BindingTags: []int32{groupTag, aggTag},
+		SpillMem: builder.aggSpillMem,
+	}
+	if countRows {
+		count, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "starcount", []*Expr{makePlan2Int64ConstExprWithType(1)})
+		if err != nil {
+			return nil, err
+		}
+		agg.AggList = []*Expr{count}
+	}
+	return agg, nil
+}
+
+func (builder *QueryBuilder) joinUnionArm(outerID, input int32, kind plan.SubqueryRef_Type, ctx *BindContext, countRows bool) (int32, *Expr, error) {
+	inner, preds, err := builder.pullupCorrelatedPredicates(input, ctx, kind, false, predicatePullup{byteKeyBoundary: -1, preserveBoundary: -1})
+	if err != nil {
+		return 0, nil, err
+	}
+	agg, err := builder.newSetGroup(inner, countRows)
+	if err != nil {
+		return 0, nil, err
+	}
+	for _, pred := range preds {
+		builder.pullupThroughAgg(ctx, agg, agg.BindingTags[0], pred)
+	}
+	_, on := decreaseDepthAndDispatch(preds)
+	if !countRows && (len(agg.GroupBy) != 1 || len(on) != 1) {
+		return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing existential set match key")
+	}
+	if len(on) == 0 {
+		on = []*Expr{constTrue}
+	}
+	grouped := builder.appendNode(agg, ctx)
+	if len(agg.GroupBy) == 1 && len(on) == 1 {
+		builder.registerSetProbeGroup(grouped, plan.Node_RIGHT)
+	}
+	outerID = builder.appendNode(&plan.Node{
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT, Children: []int32{outerID, grouped},
+		OnList: on, SpillMem: builder.joinSpillMem,
+	}, ctx)
+	if !countRows {
+		// Ordinary equality excludes NULL matches. A missing group is
+		// NULL-extended by the LEFT JOIN, even for a NOT NULL source.
+		key := GetColExpr(agg.GroupBy[0].Typ, agg.BindingTags[0], 0)
+		key.Typ.NotNullable = false
+		test := "isnotnull"
+		if kind == plan.SubqueryRef_NOT_EXISTS {
+			test = "isnull"
+		}
+		match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), test, []*Expr{key})
+		return outerID, match, err
+	}
+	ref := GetColExpr(agg.AggList[0].Typ, agg.BindingTags[1], 0)
+	ref.Typ.NotNullable = false
+	n, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*Expr{ref, makePlan2Int64ConstExprWithType(0)})
+	return outerID, n, err
+}
+
+// Only the grouped inputs created for an existential set page may receive
+// a scan filter through the aggregation. Remember the join orientation that
+// can discard unmatched groups after the optimizer chooses the build side.
+func (builder *QueryBuilder) registerSetProbeGroup(id int32, joinType plan.Node_JoinType) {
+	if builder.setProbeGroups == nil {
+		builder.setProbeGroups = make(map[int32]plan.Node_JoinType)
+	}
+	builder.setProbeGroups[id] = joinType
+}
+
+func (builder *QueryBuilder) setGroupProbe(join, group *plan.Node) *plan.Node {
+	kind, ok := builder.setProbeGroups[join.Children[0]]
+	if !ok || kind != join.JoinType || len(join.OnList) != 1 ||
+		len(group.GroupBy) == 0 || len(group.Children) != 1 || len(group.BindingTags) != 2 ||
+		len(group.FilterList) != 0 || group.Limit != nil || group.Offset != nil ||
+		builder.optimizerHints != nil && builder.optimizerHints.forceOneCN != 0 {
+		return nil
+	}
+	scan := builder.qry.Nodes[group.Children[0]]
+	col := group.GroupBy[0].GetCol()
+	if !correlatedExistenceScan(scan) || col == nil || col.RelPos != scan.BindingTags[0] {
+		return nil
+	}
+	return scan
+}
+
+// smallSetCountDomain estimates the number of keys that can survive a
+// count probe. A build-side join may repeat a column but cannot invent new
+// values for it. Use the source scan, not a join's fallback selectivity.
+// A literal range on a unique integer key can narrow that estimate even
+// when the source table itself is large.
+func (builder *QueryBuilder) smallSetCountDomain(key *Expr, budget int32) bool {
+	col := key.GetCol()
+	if col == nil {
+		return false
+	}
+	id, ok := builder.tag2NodeID[col.RelPos]
+	if !ok {
+		return false
+	}
+	scan := builder.qry.Nodes[id]
+	if !correlatedSetScan(scan) || scan.Stats == nil || scan.Stats.TableCnt <= 0 {
+		return false
+	}
+	if scan.Stats.TableCnt <= float64(budget) || singletonPKScan(scan, scan.FilterList, false) {
+		return true
+	}
+	pk := scan.TableDef.Pkey
+	if pk == nil || len(pk.Names) != 1 || len(scan.FilterList) != 1 {
+		return false
+	}
+	pos, ok := scan.TableDef.Name2ColIndex[pk.PkeyColName]
+	bound, literal := rangeSelectivityGroupKey(scan.FilterList[0])
+	if !ok || !literal || bound.colFnName != "" || bound.relPos != col.RelPos || bound.colPos != pos ||
+		!types.T(scan.TableDef.Cols[pos].Typ.Id).IsInteger() {
+		return false
+	}
+	sel, ok := estimateConjunctiveRangeSelectivity(scan.FilterList, builder)
+	return ok && sel*scan.Stats.TableCnt <= float64(budget)
+}
+
+// SELECT without FROM has a single implicit row. VALUES and filtered
+// inputs cannot be replaced by one row per outer binding.
+func singleRowSetInput(node *plan.Node) bool {
+	return node.NodeType == plan.Node_VALUE_SCAN && node.TableDef == nil && node.RowsetData == nil &&
+		len(node.Children) == 0 && len(node.FilterList) == 0 && len(node.BlockFilterList) == 0 &&
+		len(node.ProjectList) == 0 && node.DirectView == "" && len(node.OriginViews) == 0 &&
+		node.ExtraOptions == "" && node.QueryPublicationRef == 0 && !node.QueryPublicationBarrier
 }
 
 func correlatedExistenceScan(node *plan.Node) bool {
@@ -478,7 +757,8 @@ func (builder *QueryBuilder) unionMembershipArms(root int32) ([]int32, bool) {
 	seen := make(map[int32]bool)
 	var arms []int32
 	sameType := func(left, right plan.Type) bool {
-		left.NotNullable = right.NotNullable
+		// Column provenance and nullability may differ between arms.
+		left.Table, left.NotNullable = right.Table, right.NotNullable
 		return equalPlanType(&left, &right)
 	}
 	var visit func(int32) bool
@@ -557,7 +837,7 @@ func (builder *QueryBuilder) unionMembershipArms(root int32) ([]int32, bool) {
 			}
 			return visit(node.Children[0])
 		}
-		if child.NodeType != plan.Node_FILTER && child.NodeType != plan.Node_TABLE_SCAN {
+		if child.NodeType != plan.Node_FILTER && child.NodeType != plan.Node_TABLE_SCAN && builder.noFromSubqueryProject(id) == nil {
 			return false
 		}
 		for i, expr := range node.ProjectList {
@@ -583,6 +863,107 @@ func (builder *QueryBuilder) unionMembershipArms(root int32) ([]int32, bool) {
 		return nil, false
 	}
 	return arms, true
+}
+
+// A wide VARCHAR can represent every decimal integer including its sign.
+// Restrict the proof to direct columns, literals and NULL, never arbitrary text.
+func unionIntegerTextSource(expr *Expr) *Expr {
+	f := expr.GetF()
+	if f == nil || f.Func == nil || f.Func.ObjName != "cast" || len(f.Args) != 2 ||
+		types.T(expr.Typ.Id) != types.T_varchar || expr.Typ.Width < 20 {
+		return nil
+	}
+	src := f.Args[0]
+	if isNullLiteralExpr(src) || (src.GetCol() != nil || src.GetLit() != nil) && types.T(src.Typ.Id).IsInteger() {
+		return src
+	}
+	return nil
+}
+
+// A typed NULL can promote the set to VARCHAR. The comparison's cast
+// back is total only if every non-NULL arm originated in that integer type.
+func (builder *QueryBuilder) unionIntegerRoundTrip(comparison *Expr, arms []int32, tag int32) bool {
+	eq := comparison.GetF()
+	if eq == nil || eq.Func == nil || eq.Func.ObjName != "=" || len(eq.Args) != 2 {
+		return false
+	}
+	rhs := eq.Args[1]
+	cast := rhs.GetF()
+	if cast == nil || cast.Func == nil || cast.Func.ObjName != "cast" || len(cast.Args) != 2 || !types.T(rhs.Typ.Id).IsInteger() ||
+		!paginationExpressionSafeWithLiteralCasts(eq.Args[0], true) {
+		return false
+	}
+	col := cast.Args[0].GetCol()
+	if col == nil || col.RelPos != tag || col.ColPos != 0 {
+		return false
+	}
+	for _, id := range arms {
+		values := builder.qry.Nodes[id].ProjectList
+		if len(values) != 1 {
+			return false
+		}
+		src := unionIntegerTextSource(values[0])
+		if src == nil || !isNullLiteralExpr(src) && src.Typ.Id != rhs.Typ.Id {
+			return false
+		}
+	}
+	return true
+}
+
+// A singleton NULL arm makes the disjunction of scalar equality marks
+// UNKNOWN unless some arm matches. Only the set of TRUE matches matters
+// in the other arms. Negation for NOT IN is applied after the disjunction.
+func (builder *QueryBuilder) unionHasNullArm(arms []int32) bool {
+	for _, id := range arms {
+		project := builder.noFromSubqueryProject(id)
+		if project == nil || len(project.ProjectList) != 1 || !singleRowSetInput(builder.qry.Nodes[project.Children[0]]) {
+			continue
+		}
+		value := project.ProjectList[0]
+		for f := value.GetF(); f.GetFunc().GetObjName() == "cast" && len(f.Args) == 2; f = value.GetF() {
+			value = f.Args[0]
+		}
+		if isNullLiteralExpr(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// Combine exact integer equalities into one nullable hash key. serial
+// returns NULL for any NULL input. This preserves TRUE but can turn FALSE
+// into UNKNOWN, so the caller must already have an unconditional NULL arm.
+func (builder *QueryBuilder) unionMatchKey(left, right int32, filters []*Expr, comparison *Expr) (*Expr, error) {
+	leftTags := builder.collectBindingTags(builder.qry.Nodes[left])
+	rightTags := builder.collectBindingTags(builder.qry.Nodes[right])
+	predicates := append(filters, comparison)
+	lhs, rhs := make([]*Expr, len(predicates)), make([]*Expr, len(predicates))
+	for i, pred := range predicates {
+		if !safeCorrelatedIntegerHashEquality(pred, leftTags, rightTags) {
+			return nil, nil
+		}
+		fn := pred.GetF()
+		if fn.Func.ObjName == "istrue" {
+			fn = fn.Args[0].GetF()
+		}
+		a, b := fn.Args[0], fn.Args[1]
+		if a.Typ.Id != b.Typ.Id {
+			return nil, nil
+		}
+		if getJoinSide(a, leftTags, rightTags, 0) == JoinSideRight {
+			a, b = b, a
+		}
+		lhs[i], rhs[i] = a, b
+	}
+	l, err := BindFuncExprImplByPlanExpr(builder.GetContext(), function.SerialFunctionName, lhs)
+	if err != nil {
+		return nil, err
+	}
+	r, err := BindFuncExprImplByPlanExpr(builder.GetContext(), function.SerialFunctionName, rhs)
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{l, r})
 }
 
 // Quantified comparisons distribute over UNION in three-valued logic when
@@ -654,9 +1035,11 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 			return 0, nil, false, err
 		}
 	}
-	if !paginationExpressionSafeWithLiteralCasts(comparison, true) || unsafeCorrelatedSetMembership(comparison) {
+	if unsafeCorrelatedSetMembership(comparison) ||
+		!paginationExpressionSafeWithLiteralCasts(comparison, true) && !builder.unionIntegerRoundTrip(comparison, arms, subCtx.rootTag()) {
 		return outerID, nil, false, nil
 	}
+	nullArm := comparison.GetF().GetFunc().GetObjName() == "=" && builder.unionHasNullArm(arms)
 	marks := make([]*Expr, 0, len(arms))
 	for _, armID := range arms {
 		arm, preds, pullErr := builder.pullupCorrelatedPredicates(armID, ctx, subquery.Typ, false, predicatePullup{byteKeyBoundary: -1, preserveBoundary: -1})
@@ -664,12 +1047,21 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 			return 0, nil, false, pullErr
 		}
 		_, joinPreds := decreaseDepthAndDispatch(preds)
+		armComparison := DeepCopyExpr(comparison)
+		replaceColRefTag(armComparison, subCtx.rootTag(), builder.qry.Nodes[arm].BindingTags[0])
+		if nullArm && len(joinPreds) > 0 {
+			key, err := builder.unionMatchKey(outerID, arm, joinPreds, armComparison)
+			if err != nil {
+				return 0, nil, false, err
+			}
+			if key != nil {
+				joinPreds, armComparison = nil, key
+			}
+		}
 		joinPreds, err = builder.qualifyMarkPredicates(outerID, arm, joinPreds, false)
 		if err != nil {
 			return 0, nil, false, err
 		}
-		armComparison := DeepCopyExpr(comparison)
-		replaceColRefTag(armComparison, subCtx.rootTag(), builder.qry.Nodes[arm].BindingTags[0])
 		allPreds := append(slices.Clone(joinPreds), armComparison)
 		armComparison.Typ.NotNullable = builder.markPredicatesNeverUnknown(outerID, arm, allPreds)
 		var mark *Expr
@@ -969,6 +1361,20 @@ func (builder *QueryBuilder) hasCorrelatedDerivedSetBoundary(id int32) bool {
 	return false
 }
 
+func (builder *QueryBuilder) isExistentialSetPage(id int32, kind plan.SubqueryRef_Type) bool {
+	if kind != plan.SubqueryRef_EXISTS && kind != plan.SubqueryRef_NOT_EXISTS {
+		return false
+	}
+	n := builder.qry.Nodes[id]
+	if n.Limit == nil || n.NodeType != plan.Node_PROJECT || len(n.Children) != 1 || n.RankOption != nil || len(n.OrderBy) != 0 {
+		return false
+	}
+	child := builder.qry.Nodes[n.Children[0]]
+	limit, literal := getLiteralUint64(n.Limit)
+	// Binding folds identical UNION arms into a single DISTINCT.
+	return literal && limit > 0 && (child.NodeType == plan.Node_UNION || child.NodeType == plan.Node_UNION_ALL || child.NodeType == plan.Node_DISTINCT)
+}
+
 // A non-equality predicate can select several inner keys for one outer row.
 // Deduplicating on the inner key before filtering would count those keys as
 // separate scalar results. Join each set operand to the outer row domain
@@ -989,10 +1395,14 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	var scans []int32
 	var constrainedFilters []*Expr
 	filtersByScan := make(map[int32][]*Expr)
+	setPage := builder.isExistentialSetPage(subID, kind)
 	var check func(int32, bool) bool
 	check = func(id int32, inSet bool) bool {
 		node := builder.qry.Nodes[id]
-		if node.Limit != nil || node.Offset != nil || len(node.OrderBy) > 0 && node.NodeType != plan.Node_PARTITION && node.NodeType != plan.Node_SORT ||
+		if (node.Limit != nil || node.Offset != nil) && (id != subID || !setPage) {
+			return false
+		}
+		if len(node.OrderBy) > 0 && node.NodeType != plan.Node_PARTITION && node.NodeType != plan.Node_SORT ||
 			node.RankOption != nil || node.NotCacheable || len(node.SourceStep) > 0 {
 			return false
 		}
@@ -1029,6 +1439,10 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 			if len(node.Children) != 1 {
 				return false
 			}
+		case setPage && inSet && singleRowSetInput(node):
+			// A constant arm has no inner key to pull up. It contributes
+			// once to every binding, including those with no table matches.
+			needsPartitioning = true
 		case node.NodeType == plan.Node_TABLE_SCAN:
 			if !correlatedSetScan(node) {
 				return false
@@ -1070,7 +1484,8 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 				if hasCorrCol(expr) {
 					return false
 				}
-				if mysqlSpecialDisplayColumn(expr) != nil || paginationExpressionSafeWithLiteralCasts(expr, true) {
+				if mysqlSpecialDisplayColumn(expr) != nil || paginationExpressionSafeWithLiteralCasts(expr, true) ||
+					setPage && node.NodeType == plan.Node_PROJECT && unionIntegerTextSource(expr) != nil {
 					continue
 				}
 				// A repeatable scalar arm can still fail on rows outside its
@@ -1085,6 +1500,13 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		for _, filter := range node.FilterList {
 			if !correlatedSetExpressionSafe(filter) {
 				if !hasCorrCol(filter) {
+					// A local comparison binds its parameter once per execution.
+					// Do not move a potentially failing conversion out of a
+					// conditional branch or use it as a correlation key.
+					if setPage && !selective && builder.isPrepareStatement && containsDynamicParam(filter) &&
+						correlatedScalarDomainPredicateSafe(filter) {
+						continue
+					}
 					return false
 				}
 				constrainedFilters = append(constrainedFilters, filter)
@@ -1234,9 +1656,11 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 			outerTags = scanTags
 		}
 	}
-	// Repeated parameters must not multiply the rows sorted by a window.
-	// Keep a scan identity when it is already part of the parameter tuple.
-	if foundWindow && scanDomain && !columnSet[[2]int32{sourceTag, outerKey.GetCol().ColPos}] &&
+	// Keep bounded inputs intact. Only share a plain scan across page
+	// evaluations when the parameter tuples can benefit from grouping.
+	sharePage := setPage && outerID == outerRoot && scanDomain && outerScan.NodeId == outerID &&
+		builder.mayRepeatSetKeys(outerScan.TableDef, columns, nil)
+	if (foundWindow || sharePage) && scanDomain && !columnSet[[2]int32{sourceTag, outerKey.GetCol().ColPos}] &&
 		builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate && builder.correlatedSetValueDomainSafe(outerScan.NodeId, columns) {
 		outerID, scanDomain, valueDomainSafe = outerScan.NodeId, false, true
 	}
@@ -1397,8 +1821,12 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	var partition func(int32) (int32, *Expr, map[[2]int32]*Expr, error)
 	partition = func(id int32) (int32, *Expr, map[[2]int32]*Expr, error) {
 		node := builder.qry.Nodes[id]
-		if node.NodeType == plan.Node_TABLE_SCAN {
+		if node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_VALUE_SCAN {
 			source, key, mapping := outerDomain()
+			if node.NodeType == plan.Node_VALUE_SCAN {
+				// The constant projection can read the domain directly.
+				return source, key, mapping, nil
+			}
 			join := builder.appendNode(&plan.Node{
 				NodeType: plan.Node_JOIN,
 				JoinType: plan.Node_INNER,
@@ -1452,6 +1880,10 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 				if err != nil {
 					return 0, nil, nil, err
 				}
+				if setPage && node.NodeType == plan.Node_UNION {
+					// Recheck the actual inputs after join ordering and projection pruning.
+					builder.distinctPageUnions = append(builder.distinctPageUnions, id)
+				}
 				key = builder.pullupThroughProj(ctx, node, node.BindingTags[0], key)
 			}
 		}
@@ -1461,8 +1893,153 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	if err != nil {
 		return subID, nil, false, false, err
 	}
+	if setPage {
+		root, key, err = builder.filterExistentialSetPage(root, key, ctx)
+		if err != nil {
+			return 0, nil, false, false, err
+		}
+	}
 	predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{outerKey, key})
 	return root, predicate, guarded, false, err
+}
+
+// UnionDistinctProbe permits local suppression of identical probe rows
+// before an INNER join expands them. The parent UNION still performs the
+// complete DISTINCT, so dropping this hint is always safe.
+const UnionDistinctProbe = "union_distinct_probe"
+
+// Match the direct arm again after physical orientation and column remapping.
+// A LIMIT, a computed value or a residual predicate between the scan and
+// UNION could observe either multiplicity or evaluation count.
+func (builder *QueryBuilder) distinctProbeJoin(id int32) *plan.Node {
+	plain := func(n *plan.Node) bool {
+		if n.Limit != nil || n.Offset != nil || n.RankOption != nil || len(n.FilterList) != 0 ||
+			len(n.OrderBy) != 0 || n.NotCacheable || n.ExtraOptions != "" {
+			return false
+		}
+		for _, expr := range n.ProjectList {
+			if expr.GetCol() == nil {
+				return false
+			}
+		}
+		return true
+	}
+	join := builder.qry.Nodes[id]
+	if join.NodeType == plan.Node_PROJECT && len(join.Children) == 1 && plain(join) {
+		join = builder.qry.Nodes[join.Children[0]]
+	}
+	if join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_INNER || join.IsRightJoin ||
+		len(join.Children) != 2 || len(join.OnList) != 1 || !plain(join) {
+		return nil
+	}
+	eq := join.OnList[0].GetF()
+	if !IsEqualFunc(eq.GetFunc().GetObj()) || len(eq.Args) != 2 {
+		return nil
+	}
+	for _, arg := range eq.Args {
+		if arg.GetCol() == nil || !types.T(arg.Typ.Id).IsInteger() {
+			return nil
+		}
+	}
+	probe := builder.qry.Nodes[join.Children[0]]
+	if !ordinarySetScan(probe) {
+		return nil
+	}
+	for _, expr := range probe.ProjectList {
+		if expr.GetCol() == nil || !types.T(expr.Typ.Id).IsInteger() {
+			return nil
+		}
+	}
+	return join
+}
+
+func (builder *QueryBuilder) canUseDistinctPageProbe() bool {
+	return len(builder.qry.Steps) == 1 && builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate
+}
+
+// A UNION (never UNION ALL) discards duplicates across the whole row.
+// In a direct scan arm, equal integer inputs to both the projection and
+// predicate are interchangeable. Collapse them before joining hot keys
+// to the parameter domain. The UNION still removes cross-arm duplicates.
+func (builder *QueryBuilder) groupDistinctSetArm(id int32) {
+	// Prefer the bounded probe path over a blocking full-table DISTINCT.
+	if builder.canUseDistinctPageProbe() && builder.distinctProbeJoin(id) != nil {
+		return
+	}
+	project := builder.qry.Nodes[id]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 || len(project.FilterList) != 0 {
+		return
+	}
+	join := builder.qry.Nodes[project.Children[0]]
+	if join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_INNER || len(join.OnList) == 0 || len(join.ProjectList) != 0 {
+		return
+	}
+	// Even a small domain can repeat one hot join key across many bindings.
+	// Deduplicate before that fanout. A selective domain can still filter
+	// the scan on the join key, which groupSetScan collects first.
+	input := join.Children[0]
+	grouped := builder.groupSetScan(input, builder.ctxByNode[id], join,
+		join.OnList, join.FilterList, project.ProjectList)
+	if grouped != input {
+		join.Children[0] = grouped
+		builder.registerSetProbeGroup(grouped, plan.Node_INNER)
+	}
+}
+
+// This is a cost estimate only. Runtime filter generation validates the
+// final join orientation, delivery and exact key encoding independently.
+func (builder *QueryBuilder) selectiveSetArm(arm *plan.Node, keyNDV float64) bool {
+	if arm == nil || len(arm.OnList) != 1 {
+		return false
+	}
+	eq := arm.OnList[0].GetF()
+	if !IsEqualFunc(eq.GetFunc().GetObj()) || len(eq.Args) != 2 || eq.Args[0].GetCol() == nil || eq.Args[1].GetCol() == nil {
+		return false
+	}
+	rows := builder.qry.Nodes[arm.Children[1]].GetStats().GetOutcnt()
+	return builder.setProbeEnabled() && builder.setProbeFits(rows) && selectiveSetKeys(rows, keyNDV)
+}
+
+func (builder *QueryBuilder) setProbeEnabled() bool {
+	return builder.optimizerHints == nil || builder.optimizerHints.runtimeFilter == 0 && builder.optimizerHints.forceOneCN == 0
+}
+
+func (builder *QueryBuilder) setProbeFits(rows float64) bool {
+	return rows > 0 && rows <= float64(GetInFilterCardLimit(builder.compCtx.GetProcess().GetService()))
+}
+
+func selectiveSetKeys(rows, keyNDV float64) bool {
+	return keyNDV > 0 && rows/keyNDV < runtimeFilterMaxBuildRatio
+}
+
+// After the complete set has applied its own duplicate semantics, a
+// positive LIMIT has a witness iff more than OFFSET rows remain per key.
+// Count rows (including NULL) without sorting or numbering the partition.
+func (builder *QueryBuilder) filterExistentialSetPage(root int32, key *Expr, ctx *BindContext) (int32, *Expr, error) {
+	page := builder.qry.Nodes[root]
+	limit, _ := getLiteralUint64(page.Limit)
+	offset, err := builder.correlatedPageOffset(page, limit)
+	if err != nil {
+		return 0, nil, err
+	}
+	page.Limit, page.Offset = nil, nil
+	if offset == 0 {
+		return root, key, nil
+	}
+	agg, err := builder.newSetGroup(root, true)
+	if err != nil {
+		return 0, nil, err
+	}
+	agg.GroupBy = []*Expr{key}
+	ref := GetColExpr(agg.AggList[0].Typ, agg.BindingTags[1], 0)
+	more, err := BindFuncExprImplByPlanExpr(builder.GetContext(), ">", []*Expr{ref, makePlan2Int64ConstExprWithType(int64(offset))})
+	if err != nil {
+		return 0, nil, err
+	}
+	// This is a HAVING condition, never a predicate on the input. Give it
+	// one owner even when a semi join pushes both inferred and local filters.
+	agg.FilterList = []*Expr{more}
+	return builder.appendNode(agg, ctx), GetColExpr(key.Typ, agg.BindingTags[0], 0), nil
 }
 
 // Scalar UNION DISTINCT can use the common-key path if every aggregate arm
@@ -1545,9 +2122,14 @@ func (builder *QueryBuilder) completeCorrelatedSetAggregate(id int32, groupKey *
 }
 
 func correlatedSetScan(node *plan.Node) bool {
+	return len(node.BindingTags) == 1 && ordinarySetScan(node)
+}
+
+// Physical scans no longer have their logical binding tags.
+func ordinarySetScan(node *plan.Node) bool {
 	return node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil &&
 		node.TableDef.TableType == catalog.SystemOrdinaryRel &&
 		!node.TableDef.IsTemporary && !node.TableDef.IsDynamic && node.TableDef.ViewSql == nil &&
-		len(node.Children) == 0 && len(node.BindingTags) == 1 && !node.NotCacheable &&
+		len(node.Children) == 0 && !node.NotCacheable &&
 		node.Limit == nil && node.Offset == nil && len(node.OrderBy) == 0 && node.RankOption == nil
 }

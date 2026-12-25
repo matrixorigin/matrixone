@@ -72,6 +72,7 @@ type HashmapBuilder struct {
 	dedupDeleteMarkerColIdx   int32
 	dedupDeleteKeepColIdxList []int32
 	DelRows                   *bitmap.Bitmap
+	deletedZeroKeys           *vector.Vector
 	budget                    *process.HashBuildBudgetGeneration
 	keyExprs                  []*plan.Expr
 	// retainedSpillTailSelected is the logical spill materialization of the
@@ -129,6 +130,9 @@ func (hb *HashmapBuilder) GetSize() int64 {
 	if hb.DelRows != nil {
 		sz += int64(hb.DelRows.Size())
 	}
+	if hb.deletedZeroKeys != nil {
+		sz += int64(hb.deletedZeroKeys.Size())
+	}
 	return sz
 }
 
@@ -140,6 +144,7 @@ func (hb *HashmapBuilder) GetJoinMap(mp *mpool.MPool) *message.JoinMap {
 	hb.Sels = message.GroupSels{}
 	jmDelRows := hb.DelRows
 	jm := message.NewJoinMap(sels, hb.IntHashMap, hb.StrHashMap, jmDelRows, hb.Batches.Buf, mp)
+	jm.DeletedZeroKeys, hb.deletedZeroKeys = hb.deletedZeroKeys, nil
 	jm.SetBatchRowEnds(hb.batchRowEnds)
 	hb.batchRowEnds = nil
 	jm.SetHasNullKey(hb.HasNullKey)
@@ -408,7 +413,7 @@ func (hb *HashmapBuilder) hasGroupingKey() bool {
 
 func (hb *HashmapBuilder) BuildHashmap(hashOnPK bool, needAllocateSels bool, needUniqueVec bool, proc *process.Process) (retErr error) {
 	return hb.buildHashmapWithRuntimeFilterLimit(
-		hashOnPK, needAllocateSels, needUniqueVec, -1, proc)
+		hashOnPK, needAllocateSels, needUniqueVec, -1, nil, proc)
 }
 
 // buildHashmapWithRuntimeFilterLimit bounds optional exact-runtime-filter key
@@ -421,6 +426,7 @@ func (hb *HashmapBuilder) buildHashmapWithRuntimeFilterLimit(
 	needAllocateSels bool,
 	needUniqueVec bool,
 	runtimeFilterLimit int32,
+	filterInput *plan.ColRef,
 	proc *process.Process,
 ) (retErr error) {
 	hb.runtimeFilterCollectionFallback = false
@@ -434,6 +440,7 @@ func (hb *HashmapBuilder) buildHashmapWithRuntimeFilterLimit(
 		needAllocateSels,
 		needUniqueVec,
 		runtimeFilterLimit,
+		filterInput,
 		hb.DedupBuildKeepLast,
 		proc,
 	)
@@ -475,6 +482,7 @@ func (hb *HashmapBuilder) buildHashmap(
 	needAllocateSels bool,
 	needUniqueVec bool,
 	runtimeFilterLimit int32,
+	filterInput *plan.ColRef,
 	dedupBuildKeepLast bool,
 	proc *process.Process,
 ) (retErr error) {
@@ -617,6 +625,7 @@ func (hb *HashmapBuilder) buildHashmap(
 		vOld                   uint64
 		cardinality            uint64
 		lastBatch              = -1
+		filterKeys             []*vector.Vector
 		lastRows               []int64
 		ignoreSurvivorRows     []int64
 		ignoreSurvivorOwnsKey  []bool
@@ -730,6 +739,13 @@ buildUnits:
 				return err
 			}
 			hb.observeNullKeys(hb.curVecs)
+			// Keep the join on the evaluated key. Collect the same selected
+			// rows from the typed column for a serialized float filter.
+			filterKeys = hb.curVecs
+			if needUniqueVec && filterInput != nil {
+				pos := filterInput.ColPos
+				filterKeys = hb.Batches.Buf[vecIdx1].Vecs[pos : pos+1]
+			}
 			lastBatch = vecIdx1
 		}
 		vals, zvals, err := itr.Insert(vecIdx2, n, hb.curVecs)
@@ -841,7 +857,7 @@ buildUnits:
 
 		if needUniqueVec {
 			if hashOnPK {
-				err = hb.appendUniqueKeys(proc, vecIdx2, n, nil)
+				err = hb.appendUniqueKeys(proc, filterKeys, vecIdx2, n, nil)
 			} else {
 				if hb.uniqueSels == nil {
 					hb.uniqueSels = make([]int64, 0, hashmap.UnitLimit)
@@ -854,7 +870,7 @@ buildUnits:
 					}
 				}
 				hb.uniqueSels = newSels
-				err = hb.appendUniqueKeys(proc, 0, len(newSels), newSels)
+				err = hb.appendUniqueKeys(proc, filterKeys, 0, len(newSels), newSels)
 			}
 			if err != nil {
 				cause := err
@@ -896,7 +912,7 @@ buildUnits:
 		if err != nil {
 			return err
 		}
-		if err := hb.buildHashmap(hashOnPK, needAllocateSels, needUniqueVec, runtimeFilterLimit, false, proc); err != nil {
+		if err := hb.buildHashmap(hashOnPK, needAllocateSels, needUniqueVec, runtimeFilterLimit, filterInput, false, proc); err != nil {
 			return err
 		}
 		hb.InputBatchRowCount = totalRowCount
@@ -926,7 +942,7 @@ buildUnits:
 		if err != nil {
 			return err
 		}
-		return hb.buildHashmap(hashOnPK, needAllocateSels, needUniqueVec, runtimeFilterLimit, false, proc)
+		return hb.buildHashmap(hashOnPK, needAllocateSels, needUniqueVec, runtimeFilterLimit, filterInput, false, proc)
 	}
 
 	if hb.delColIdx != -1 {
@@ -1011,7 +1027,24 @@ buildUnits:
 					}
 				}
 				hb.DelRows.Add(v - 1)
+				// Keep only the physical zero keys actually released by this
+				// UPDATE, including keys released by a different row in a swap.
+				if !hb.DedupBuildKeepLast && len(hb.dedupDeleteKeepColIdxList) == 2 && colexec.MayMatchBothZeroSigns(tmpVecs[0], vecIdx2+k) {
+					if hb.deletedZeroKeys == nil {
+						hb.deletedZeroKeys, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_varbinary.ToType(), hb.batchAllocation)
+						if err != nil {
+							return err
+						}
+					}
+					raw := hb.Batches.Buf[vecIdx1].Vecs[hb.dedupDeleteKeepColIdxList[1]]
+					if err = vector.AppendBytes(hb.deletedZeroKeys, raw.GetRawBytesAt(vecIdx2+k), false, proc.Mp()); err != nil {
+						return err
+					}
+				}
 			}
+		}
+		if hb.deletedZeroKeys != nil {
+			hb.deletedZeroKeys.InplaceSort()
 		}
 	}
 

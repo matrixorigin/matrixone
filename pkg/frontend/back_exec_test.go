@@ -67,6 +67,9 @@ func TestBackSessionProcedureScope(t *testing.T) {
 	back.PublishWarningDiagnosticBatch(batch)
 	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "duplicate"}}, ses.diagnosticsSnapshot().records)
 	ses.resetDiagnostics()
+	count, err := back.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
 
 	// Internal background executors do not publish into the user session.
 	budget := process.NewWarningDiagnosticBudget(1024)
@@ -74,8 +77,40 @@ func TestBackSessionProcedureScope(t *testing.T) {
 	orphan.AddNote(1291, func() string { return "internal" })
 	back.procedure = nil
 	back.PublishWarningDiagnosticBatch(orphan)
+	count, err = back.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
 	require.Zero(t, budget.Used())
 	require.Empty(t, ses.diagnosticsSnapshot().records)
+}
+
+func TestBackSessionErrorCount(t *testing.T) {
+	back := &backSession{}
+	count, err := back.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+	back.procedure = &procedureExecutionScope{}
+	count, err = back.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+	ses := &Session{errInfo: &errInfo{}}
+	back.procedure.diagnostics = ses
+	ses.appendErrorDiagnostic(1050, "duplicate table")
+	ses.resetDiagnostics()
+	count, err = back.GetSessionSysVar("ERROR_COUNT")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	ses.resetDiagnostics()
+	count, err = back.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
+
+func TestBackSessionWarningCountWithoutDiagnostics(t *testing.T) {
+	back := &backSession{procedure: &procedureExecutionScope{}}
+	count, err := back.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
 }
 
 type frontendBackSchedulingTestEngine struct {

@@ -1207,6 +1207,17 @@ func TestProxySharedHandoffAllowsAnotherReader(t *testing.T) {
 		_, err = client.Lock(ctx, table, [][]byte{{0}, {2}}, follower, newTestRangeExclusiveOptions())
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{}))
+		followerEntry := owner.activeTxnHolder.peekTxn(follower)
+		require.NotNil(t, followerEntry.txn)
+		require.True(t, followerEntry.txn.TryLock())
+		intent := followerEntry.txn.lockHolders[0].tableBindIntents[table]
+		require.Equal(t, client.serviceID, followerEntry.remoteService)
+		require.Equal(t, cachedSourceEpoch(client.tableGroups.get(0, table)), intent.bind.SourceEpoch,
+			"proxy follower must retain the requester's retirement proof")
+		recovery := recoveryTarget{client.serviceID, string(follower), followerEntry.txn, followerEntry.generation, intent.bind}
+		require.True(t, recovery.matchesLocked(followerEntry.txn),
+			"the handed-off holder must satisfy retired-source recovery authorization")
+		followerEntry.txn.Unlock()
 
 		_, err = owner.Lock(ctx, table, rows, reader, shared)
 		require.NoError(t, err, "the surviving transaction acquired a shared lock")
@@ -3482,6 +3493,26 @@ func (t *pausedProxyHandoffTable) lock(
 	t.lockTable.lock(ctx, txn, rows, options, cb)
 }
 
+func prepareProxyHandoff(
+	t *testing.T, ctx context.Context, client *service, table uint64, rows [][]byte, unlockErr error,
+) (*localLockTableProxy, *pausedProxyHandoffTable) {
+	t.Helper()
+	// Install the one-shot gate before client transactions start. Wait-list
+	// RPCs can outlive those transactions, so never swap the remote back.
+	require.NoError(t, client.remote.keeper.Close())
+	lt, err := client.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+	require.NoError(t, err)
+	proxy := lt.(*localLockTableProxy)
+	gate := &pausedProxyHandoffTable{
+		lockTable: proxy.remote,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+		unlockErr: unlockErr,
+	}
+	proxy.remote = gate
+	return proxy, gate
+}
+
 func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 	const table = uint64(36)
 	lost := errors.New("handoff response lost")
@@ -3532,6 +3563,7 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 				_, err := owner.Lock(ctx, table, rows, seed, shared)
 				require.NoError(t, err)
 				unlock(owner, seed)
+				proxy, gate := prepareProxyHandoff(t, ctx, client, table, rows, tc.unlockErr)
 				lockReader := func() {
 					t.Helper()
 					_, err := client.Lock(ctx, table, rows[:1], reader, shared)
@@ -3563,22 +3595,10 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					_, err = client.Lock(ctx, table, directRows, upgrader, bypass)
 					require.NoError(t, err)
 				}
-				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
 				local := owner.tableGroups.get(0, table).(*localLockTable)
 				txn := client.activeTxnHolder.getActiveTxn(upgrader, false, "")
 				require.NotNil(t, txn)
 
-				// The keeper reads proxy.remote, so join it before installing the
-				// gate and keep the gate installed until both requests have joined.
-				require.NoError(t, client.remote.keeper.Close())
-				remote := proxy.remote
-				gate := &pausedProxyHandoffTable{
-					lockTable: remote,
-					entered:   make(chan struct{}),
-					release:   make(chan struct{}),
-					unlockErr: tc.unlockErr,
-				}
-				proxy.remote = gate
 				resume := sync.OnceFunc(func() { close(gate.release) })
 				released := make(chan error, 1)
 				go func() {
@@ -3589,7 +3609,6 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					resume()
 					for range released {
 					}
-					proxy.remote = remote
 				}()
 				select {
 				case <-gate.entered:
@@ -3945,6 +3964,7 @@ func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
 				_, err := owner.Lock(ctx, table, rows, other, shared)
 				require.NoError(t, err)
 				unlock(owner, other)
+				proxy, gate := prepareProxyHandoff(t, ctx, client, table, rows, nil)
 
 				defer unlock(client, leader)
 				for _, row := range rows[:2] {
@@ -3973,7 +3993,6 @@ func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
 					defer unlock(owner, other)
 				}
 
-				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
 				local := owner.tableGroups.get(0, table).(*localLockTable)
 				txn := client.activeTxnHolder.getActiveTxn(upgrader, false, "")
 				require.NotNil(t, txn)
@@ -3985,14 +4004,6 @@ func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
 					}
 				}()
 
-				require.NoError(t, client.remote.keeper.Close())
-				remote := proxy.remote
-				gate := &pausedProxyHandoffTable{
-					lockTable: remote,
-					entered:   make(chan struct{}),
-					release:   make(chan struct{}),
-				}
-				proxy.remote = gate
 				resume := sync.OnceFunc(func() { close(gate.release) })
 				waitCtx, stop := context.WithCancel(ctx)
 				var workers sync.WaitGroup
@@ -4000,7 +4011,6 @@ func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
 					stop()
 					resume()
 					workers.Wait()
-					proxy.remote = remote
 				}()
 				start := func(fn func() error) <-chan error {
 					done := make(chan error, 1)
@@ -4424,7 +4434,9 @@ func TestProxyNormalUnlockDuringBindingRefresh(t *testing.T) {
 				}
 				locked, err := client.Lock(ctx, table, rows[:1], probe, shared)
 				require.NoError(t, err)
-				require.Equal(t, newBind, locked.LockedOn)
+				expected := newBind
+				expected.SourceEpoch = remote.sourceEpoch
+				require.Equal(t, expected, locked.LockedOn)
 				require.NoError(t, client.UnlockWithContext(ctx, probe, timestamp.Timestamp{}))
 			}, WithWait(func(ctx context.Context) error {
 				if ctx.Value(siblingAdmissionKey{}) == nil {
@@ -4644,7 +4656,9 @@ func TestProxyUnlockBindingRefresh(t *testing.T) {
 				// The new proxy can cache a fresh grant on the same row.
 				result, err := client.Lock(ctx, table, rows, probe, shared)
 				require.NoError(t, err)
-				require.Equal(t, newBind, result.LockedOn)
+				expected := newBind
+				expected.SourceEpoch = remote.sourceEpoch
+				require.Equal(t, expected, result.LockedOn)
 				require.NoError(t, client.unlockWithContext(ctx, probe, timestamp.Timestamp{}))
 			})
 		})

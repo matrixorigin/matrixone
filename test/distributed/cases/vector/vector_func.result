@@ -35,7 +35,11 @@ select SUMMATION(NULL);
 SUMMATION(null)
 null
 select id, SUMMATION(vecf32_3) from vtab32 group by id order by id;
-SQL syntax error: column "vtab32.vecf32_3" must appear in the GROUP BY clause or be used in an aggregate function
+id    SUMMATION(vecf32_3)
+1    null
+2    1.9714266657829285
+3    33.89660960435867
+4    837.3288311958313
 select id, count(vecf32_3) from vtab32 group by id having id > 1 order by id ;
 id    count(vecf32_3)
 2    1
@@ -161,7 +165,11 @@ select inner_product(NULL,NULL);
 inner_product(null, null)
 null
 select id, inner_product(vecf32_3,vecf32_3) from vtab32 group by id order by id;
-SQL syntax error: column "vtab32.vecf32_3" must appear in the GROUP BY clause or be used in an aggregate function
+id    inner_product(vecf32_3, vecf32_3)
+1    null
+2    -1.3494319915771484
+3    -937.032958984375
+4    -675766.875
 select count(*), inner_product(vecf32_3,vecf32_3) from vtab32 group by inner_product(vecf32_3,vecf32_3) Having inner_product(vecf32_3,vecf32_3) > 937.0329415976587 order by inner_product(vecf32_3,vecf32_3) desc ;
 count(*)    inner_product(vecf32_3, vecf32_3)
 select * from vtab32 where inner_product(vecf32_3,vecf32_3) is null;

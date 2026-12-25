@@ -658,6 +658,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			HashOnPk:               t.HashOnPK,
 			SingleDistinctKey:      t.SingleDistinctKey,
 			CanSkipProbe:           t.CanSkipProbe,
+			DistinctProbe:          t.DistinctProbe,
 			IsShuffle:              t.IsShuffle,
 			ShuffleIdx:             t.ShuffleIdx,
 			RelList:                relList,
@@ -1161,6 +1162,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.RuntimeFilterSpecs = t.RuntimeFilterBuildList
 		arg.HashOnPK = t.HashOnPk
 		arg.CanSkipProbe = t.CanSkipProbe
+		arg.DistinctProbe = t.DistinctProbe
 		arg.IsShuffle = t.IsShuffle
 		arg.ShuffleIdx = t.ShuffleIdx
 		arg.JoinMapTag = t.JoinMapTag
@@ -1219,7 +1221,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := top.NewArgument().WithLimit(opr.Limit).WithFs(opr.OrderBy)
 		arg.TopValueTag = opr.TopValueTag
 		op = arg
-	case vm.Intersect, vm.IntersectAll, vm.Minus:
+	case vm.Intersect, vm.IntersectAll, vm.Minus, vm.MinusAll:
 		setOp := opr.GetSetOp()
 		if setOp == nil {
 			return nil, moerr.NewInternalErrorNoCtx("missing set-operation instruction")
@@ -1229,8 +1231,9 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 			arg := intersect.NewArgument()
 			arg.HashKey = setOp.HashKey
 			op = arg
-		case vm.IntersectAll:
+		case vm.IntersectAll, vm.MinusAll:
 			arg := intersectall.NewArgument()
+			arg.Except = vm.OpType(opr.Op) == vm.MinusAll
 			arg.HashKey = setOp.HashKey
 			op = arg
 		case vm.Minus:

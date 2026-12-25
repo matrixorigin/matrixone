@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -291,6 +292,99 @@ func TestArrayAppendRejectsTooDeepResult(t *testing.T) {
 		[]ByteJson{mustParseByteJson(t, "2")},
 		JsonModifyArrayAppend,
 	)
+	require.ErrorContains(t, err, "json document nesting depth exceeds 100")
+}
+
+func TestArrayInsert(t *testing.T) {
+	for _, tc := range []struct {
+		name, document, path, want string
+	}{
+		{"nested array", `[{"a":[1,2]}]`, "$[last].a[1]", `[{"a": [1, null, 2]}]`},
+		{"object member", `{"a":[1,2]}`, "$.a[1]", `{"a": [1, null, 2]}`},
+		{"object index zero", `{"a":[1,2]}`, "$[0].a[1]", `{"a": [1, 2]}`},
+		{"object index last", `{"a":[1,2]}`, "$[last].a[1]", `{"a": [1, 2]}`},
+		{"missing intermediate index", `[[1]]`, "$[last-1][0]", `[[1]]`},
+		{"empty array", `[]`, "$[last]", `[null]`},
+		{"forward overflow", `[1,2]`, "$[99]", `[1, 2, null]`},
+		{"reverse underflow", `[1,2]`, "$[last-99]", `[null, 1, 2]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			document := mustParseByteJson(t, tc.document)
+			original := append([]byte(nil), document.Data...)
+			path, err := ParseJsonPath(tc.path)
+			require.NoError(t, err)
+			got, err := document.Modify([]*Path{&path}, []ByteJson{Null}, JsonModifyArrayInsert)
+			require.NoError(t, err)
+			require.Equal(t, original, document.Data)
+			require.Equal(t, tc.want, mustMarshalByteJson(t, got))
+		})
+	}
+}
+
+func TestArrayInsertPathErrors(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		code uint16
+	}{
+		{"$", 3165},
+		{"$.a", 3165},
+		{"$[0].a", 3165},
+		{"$[*]", 3149},
+		{"$**[0]", 3149},
+		{"$.*", 3149},
+		{"$[0 to 2]", 3149},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			document := mustParseByteJson(t, `[1,2]`)
+			path, err := ParseJsonPath(tc.path)
+			require.NoError(t, err)
+			_, err = document.ArrayInsert(&path, func() (ByteJson, error) {
+				t.Fatal("invalid path evaluated its value")
+				return Null, nil
+			})
+			var pathErr *moerr.Error
+			require.ErrorAs(t, err, &pathErr)
+			require.Equal(t, tc.code, pathErr.MySQLCode())
+			require.Equal(t, "42000", pathErr.SqlState())
+			_, err = document.Modify([]*Path{&path}, []ByteJson{Null}, JsonModifyArrayInsert)
+			require.ErrorAs(t, err, &pathErr)
+			require.Equal(t, tc.code, pathErr.MySQLCode())
+		})
+	}
+}
+
+func TestArrayInsertValueEvaluation(t *testing.T) {
+	document := mustParseByteJson(t, `{"a":[],"b":1}`)
+	for _, pathString := range []string{"$.missing[0]", "$.b[0]"} {
+		t.Run(pathString, func(t *testing.T) {
+			path, err := ParseJsonPath(pathString)
+			require.NoError(t, err)
+			got, err := document.ArrayInsert(&path, func() (ByteJson, error) {
+				t.Fatal("missing or non-array parent evaluated its value")
+				return Null, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, document, got)
+		})
+	}
+	path, err := ParseJsonPath("$.a[0]")
+	require.NoError(t, err)
+	valueErr := moerr.NewInvalidInputNoCtx("invalid value")
+	_, err = document.ArrayInsert(&path, func() (ByteJson, error) { return Null, valueErr })
+	require.Same(t, valueErr, err)
+	_, err = document.ArrayInsert(nil, func() (ByteJson, error) {
+		t.Fatal("nil path evaluated its value")
+		return Null, nil
+	})
+	require.Error(t, err)
+}
+
+func TestArrayInsertRejectsTooDeepResult(t *testing.T) {
+	depth := JSONDocumentMaxNestingDepth
+	document := mustParseByteJson(t, nestedJSONArrayForLimit(depth, "1"))
+	path, err := ParseJsonPath("$" + strings.Repeat("[0]", depth))
+	require.NoError(t, err)
+	_, err = document.Modify([]*Path{&path}, []ByteJson{mustParseByteJson(t, "[]")}, JsonModifyArrayInsert)
 	require.ErrorContains(t, err, "json document nesting depth exceeds 100")
 }
 

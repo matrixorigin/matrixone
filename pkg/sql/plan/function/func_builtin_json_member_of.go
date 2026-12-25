@@ -52,36 +52,8 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 		return bytejson.CreateByteJSON(uint64(vector.GetFixedAtNoTypeCheck[types.MoYear](v, row)))
 	}
 	if v.GetType().Oid.IsMySQLString() {
-		// The prepared transport is text, not necessarily the SQL scalar type.
-		kind := v.GetPrepareParamKind()
-		switch kind {
-		case vector.PrepareParamDate:
-			return newTypedByteJson(bytejson.TpCodeDate, string(v.GetBytesAt(row))), nil
-		case vector.PrepareParamTime:
-			return newTypedByteJson(bytejson.TpCodeTime, string(v.GetBytesAt(row))), nil
-		case vector.PrepareParamDatetime:
-			return newTypedByteJson(bytejson.TpCodeDatetime, string(v.GetBytesAt(row))), nil
-		case vector.PrepareParamBinaryString:
-			return newTypedByteJson(bytejson.TpCodeOpaque, string(v.GetBytesAt(row))), nil
-		case vector.PrepareParamDecimal:
-			// The wire payload is decimal text. Parsing it as a JSON number
-			// would round fractional values through float64 before comparison.
-			value := string(v.GetBytesAt(row))
-			if !validDecimalParameter(value) {
-				return bytejson.ByteJson{}, moerr.NewInvalidInput(proc.Ctx, "invalid decimal parameter for MEMBER OF")
-			}
-			return newTypedByteJson(bytejson.TpCodeDecimal, value), nil
-		case vector.PrepareParamFloat32:
-			value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
-			if err != nil {
-				return bytejson.ByteJson{}, err
-			}
-			return bytejson.CreateByteJSON(value)
-		case vector.PrepareParamBoolean:
-			return bytejson.CreateByteJSON(string(v.GetBytesAt(row)) == "1" || string(v.GetBytesAt(row)) == "true")
-		}
-		if !kind.IsString() {
-			return types.ParseSliceToByteJson(v.GetBytesAt(row))
+		if value, handled, err := jsonPreparedScalar(proc, v, row, "MEMBER OF"); handled {
+			return value, err
 		}
 	}
 	x, err := (&opBuiltInJsonArray{}).convertToAny(proc, v, row)
@@ -97,7 +69,7 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[int64](result)
 	left, input := parameters[0], parameters[1]
-	right := jsonOverlapOperand{parameter: input, functionName: "member of"}
+	right := jsonOverlapOperand{parameter: input}
 	typ, kind := input.GetType(), input.GetPrepareParamKind()
 	binaryDoc := typ.Oid.IsMySQLString() && (typ.Charset == types.CharsetBinary ||
 		types.CharsetType(typ.Oid) == types.CharsetBinary || input.GetIsBin() ||
@@ -120,9 +92,9 @@ func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapp
 			if binaryDoc {
 				return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 			}
-			return moerr.NewInvalidTypeForJSON(proc.Ctx, 2, right.functionName)
+			return moerr.NewInvalidTypeForJSON(proc.Ctx, 2, "member of")
 		}
-		doc, null, err := right.documentAt(row, proc)
+		doc, null, err := right.documentAt(row, proc, 2, "member of")
 		if err != nil {
 			return err
 		}

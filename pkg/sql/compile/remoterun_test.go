@@ -380,6 +380,20 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.Equal(t, original.SingleDistinctKey, restored.(*loopjoin.LoopJoin).SingleDistinctKey)
 	})
 
+	t.Run("HashDistinctProbe", func(t *testing.T) {
+		for _, enabled := range []bool{true, false} {
+			original := hashjoin.NewArgument()
+			original.JoinType = planpb.Node_INNER
+			original.DistinctProbe = enabled
+			typ := plan.MakePlan2Int64ConstExprWithType(0).Typ
+			original.EqConds = [][]*planpb.Expr{{plan.GetColExpr(typ, 0, 0)}, {plan.GetColExpr(typ, 1, 0)}}
+			restored := roundTrip(t, original)
+			require.Equal(t, enabled, restored.(*hashjoin.HashJoin).DistinctProbe)
+			restored.Release()
+			original.Release()
+		}
+	})
+
 	t.Run("HashSingleDistinctKey", func(t *testing.T) {
 		original := hashjoin.NewArgument()
 		defer original.Release()
@@ -424,6 +438,12 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		new  func() vm.Operator
 	}{
 		{"intersect", func() vm.Operator { op := intersect.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
+		{"except all", func() vm.Operator {
+			op := intersectall.NewArgument()
+			op.Except = true
+			op.HashKey = []int32{1, 3}
+			return op
+		}},
 		{"intersect all", func() vm.Operator { op := intersectall.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
 		{"minus", func() vm.Operator { op := minus.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
 	} {
@@ -449,10 +469,11 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 			}
 			require.Equal(t, original.OpType(), restored.OpType())
 			require.Equal(t, []int32{1, 3}, hashKey(restored))
+			require.Equal(t, original.OpType(), copied.OpType())
 			require.Equal(t, []int32{1, 3}, hashKey(copied))
 		})
 	}
-	for _, op := range []vm.OpType{vm.Intersect, vm.IntersectAll, vm.Minus} {
+	for _, op := range []vm.OpType{vm.Intersect, vm.IntersectAll, vm.Minus, vm.MinusAll} {
 		_, err := convertToVmOperator(&pipeline.Instruction{Op: int32(op)}, ctx, nil)
 		require.ErrorContains(t, err, "missing set-operation instruction")
 	}

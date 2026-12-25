@@ -1351,6 +1351,9 @@ func handleBranchMerge(
 	ses *Session,
 	stmt *tree.DataBranchMerge,
 ) (err error) {
+	if stmt.DstTable.AtTsExpr != nil {
+		return moerr.NewInvalidInputNoCtx("destination snapshot option is not supported for DATA BRANCH MERGE")
+	}
 	if dataBranchMergeTxnNotAllowed(ses) {
 		return moerr.NewInternalError(execCtx.reqCtx, dataBranchMergePickTxnErrorInfo())
 	}
@@ -1523,6 +1526,25 @@ func reconcileDataBranchEndpointSchema(
 		resolveBaseColumn = func(tarCol *plan.ColDef) *plan.ColDef {
 			return dataBranchEndpointColumnDef(baseDef, tarCol)
 		}
+		// The LCA probe reads the table at the earlier of the two snapshots,
+		// so it must use the column names visible there.
+		tarSP, baseSP := tables.resolvedSnapshots(ses)
+		baseAnchorsProbe := baseSP.LT(&tarSP)
+		tables.def.lcaColNames = make([]string, len(tables.def.colNames))
+		for _, tarCol := range tarDef.Cols {
+			if tarCol.Name == catalog.Row_ID {
+				continue
+			}
+			idx := dataBranchColumnIndexByName(tables.def.colNames, tarCol.Name)
+			baseCol := resolveBaseColumn(tarCol)
+			if idx < 0 || baseCol == nil {
+				continue
+			}
+			tables.def.lcaColNames[idx] = tarCol.Name
+			if baseAnchorsProbe {
+				tables.def.lcaColNames[idx] = baseCol.Name
+			}
+		}
 	} else if dagInfo.hasLCA() {
 		tarSP, baseSP := tables.resolvedSnapshots(ses)
 		tarDefs, tarLCAVisibleAt, err := dataBranchPathTableDefs(
@@ -1561,22 +1583,6 @@ func reconcileDataBranchEndpointSchema(
 		if err != nil {
 			return err
 		}
-		tables.def.lcaColNames = make([]string, len(tables.def.colNames))
-		for _, tarCol := range tarDef.Cols {
-			if tarCol.Name == catalog.Row_ID {
-				continue
-			}
-			reachesLCA, lcaCol, redefined := dataBranchColumnReachesLCA(
-				tarDefs, dagInfo.pathFromLCAToTarLineageOnly, tarCol,
-			)
-			if !reachesLCA || redefined || lcaCol == nil {
-				continue
-			}
-			idx := dataBranchColumnIndexByName(tables.def.colNames, tarCol.Name)
-			if idx >= 0 {
-				tables.def.lcaColNames[idx] = lcaCol.Name
-			}
-		}
 		resolveBaseColumn = func(tarCol *plan.ColDef) *plan.ColDef {
 			if baseCol := endpointColumns[sqlcompat.ToLower(tarCol.Name)]; baseCol != nil {
 				return baseCol
@@ -1585,6 +1591,44 @@ func reconcileDataBranchEndpointSchema(
 				return catalog.FindLineageColumnByName(baseDef, tarCol)
 			}
 			return nil
+		}
+		// Each side names a column as its fork parent did. The probe reads
+		// the LCA at the earlier anchor (lcaProbeSnapshots), so it uses that
+		// side's names.
+		tarLCAColNames := make([]string, len(tables.def.colNames))
+		baseLCAColNames := make([]string, len(tables.def.colNames))
+		for _, tarCol := range tarDef.Cols {
+			if tarCol.Name == catalog.Row_ID {
+				continue
+			}
+			idx := dataBranchColumnIndexByName(tables.def.colNames, tarCol.Name)
+			if idx < 0 {
+				continue
+			}
+			reaches, tarLCACol, tarForkCol, redefined := dataBranchColumnAtFork(
+				tarDefs, dagInfo.pathFromLCAToTarLineageOnly, tarCol,
+			)
+			if !reaches || redefined || tarLCACol == nil {
+				continue
+			}
+			tarLCAColNames[idx] = tarLCACol.Name
+			if tarForkCol != nil {
+				tarLCAColNames[idx] = tarForkCol.Name
+			}
+			// Keep the target's lineage name as a default when the base has no
+			// lineage match.
+			baseLCAColNames[idx] = tarLCAColNames[idx]
+			if reaches, _, baseForkCol, redefined := dataBranchColumnAtFork(
+				baseDefs, dagInfo.pathFromLCAToBaseLineageOnly, resolveBaseColumn(tarCol),
+			); reaches && !redefined && baseForkCol != nil {
+				baseLCAColNames[idx] = baseForkCol.Name
+			}
+		}
+		tables.def.tarLCAColNames, tables.def.baseLCAColNames = tarLCAColNames, baseLCAColNames
+		tarAnchor, baseAnchor, _ := dagInfo.lcaProbeAnchors(tarSP, baseSP)
+		tables.def.lcaColNames = tarLCAColNames
+		if baseAnchor.LT(&tarAnchor) {
+			tables.def.lcaColNames = baseLCAColNames
 		}
 	}
 
@@ -2571,8 +2615,26 @@ func dataBranchColumnReachesLCA(
 	lineageOnly []bool,
 	endpointCol *plan.ColDef,
 ) (reachesLCA bool, lcaCol *plan.ColDef, redefined bool) {
+	reachesLCA, lcaCol, _, redefined = dataBranchColumnAtFork(pathDefs, lineageOnly, endpointCol)
+	return
+}
+
+// dataBranchColumnAtFork follows endpointCol back to the LCA and also returns
+// the column as named in the parent the endpoint first forked from.
+func dataBranchColumnAtFork(
+	pathDefs []*plan.TableDef,
+	lineageOnly []bool,
+	endpointCol *plan.ColDef,
+) (reachesLCA bool, lcaCol, forkCol *plan.ColDef, redefined bool) {
 	if len(pathDefs) == 0 || len(pathDefs) != len(lineageOnly) || endpointCol == nil {
-		return false, nil, false
+		return false, nil, nil, false
+	}
+	forkParentIdx := 0
+	if forkIdx, ok := firstDataBranchForkIndex(lineageOnly, len(pathDefs)); ok {
+		forkParentIdx = forkIdx - 1
+	}
+	if forkParentIdx == len(pathDefs)-1 {
+		forkCol = endpointCol
 	}
 	current := endpointCol
 	for i := len(pathDefs) - 2; i >= 0; i-- {
@@ -2594,14 +2656,17 @@ func dataBranchColumnReachesLCA(
 		if previous == nil {
 			for j := i - 1; j >= 0; j-- {
 				if catalog.FindLineageColumnByName(pathDefs[j], endpointCol) != nil {
-					return false, nil, true
+					return false, nil, forkCol, true
 				}
 			}
-			return false, nil, false
+			return false, nil, forkCol, false
 		}
 		current = previous
+		if i == forkParentIdx {
+			forkCol = current
+		}
 	}
-	return true, current, false
+	return true, current, forkCol, false
 }
 
 func dataBranchLCASchemaContainsColumn(lcaDef *plan.TableDef, col *plan.ColDef) bool {

@@ -16,6 +16,7 @@ package lockservice
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -175,6 +176,7 @@ type CommitSequenceProvider interface {
 // A zero value is reserved for legacy/internal callers and is rejected while a
 // persistent unknown-commit fence is active.
 type CommitRequestMeta struct {
+	Recovery         RecoveryStamp
 	DeadlineUnixNano int64
 	Sequence         uint64
 }
@@ -298,7 +300,8 @@ type Server interface {
 
 // LockOptions options for lock
 type LockOptions struct {
-	shared *sharedOps // local proxy batch, never sent to the owner
+	shared      *sharedOps // local proxy batch, never sent to the owner
+	proxyShared bool       // remote shared lock may represent proxy readers
 	pb.LockOptions
 	async                      bool
 	remoteLockOwnerWaitTimeout time.Duration
@@ -327,6 +330,9 @@ type Lock struct {
 }
 
 type holders struct {
+	// Allocated on contention only. Detached on release so an old waiter
+	// never observes grants from a reused lock.
+	grants *atomic.Uint64
 	// all active transactions which hold this lock. Every waiter has a reference to the lock
 	// waiters.
 	txns map[string]pb.WaitTxn

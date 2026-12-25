@@ -2543,8 +2543,63 @@ func TestBranchMetaInfoLCASnapshotIgnoresAlterLineageEdges(t *testing.T) {
 		pathFromLCAToBaseLineageOnly: []bool{false, false},
 	}
 
-	require.Equal(t, forkTS, info.tarLCASnapshot(baseSP))
-	require.Equal(t, forkTS, info.baseLCASnapshot(tarSP))
+	require.Equal(t, forkTS, info.lcaProbeSnapshot(tarSP, baseSP))
+	tarProbe, baseProbe := info.lcaProbeSnapshots(tarSP, baseSP, true)
+	require.Equal(t, forkTS, tarProbe)
+	require.Equal(t, forkTS, baseProbe)
+}
+
+func TestBranchMetaInfoLCASnapshotUsesEarlierObservation(t *testing.T) {
+	old := types.BuildTS(100, 1)
+	alter := types.BuildTS(200, 1)
+	fork := types.BuildTS(300, 1)
+	secondFork := types.BuildTS(400, 1)
+	now := types.BuildTS(500, 1)
+
+	for _, tc := range []struct {
+		name                    string
+		tarPath, basePath       []types.TS
+		tarLineage, baseLineage []bool
+		tarSP, baseSP, want     types.TS
+		wantPickBase            types.TS
+	}{
+		{name: "clone against old ancestor", tarPath: []types.TS{{}, fork}, tarSP: now, baseSP: old, want: old},
+		{name: "old ancestor against clone", basePath: []types.TS{{}, fork}, tarSP: old, baseSP: now, want: old},
+		{name: "multi-hop clone", tarPath: []types.TS{{}, fork, secondFork}, tarSP: now, baseSP: old, want: old},
+		{
+			name:    "old ancestor before copy alter",
+			tarPath: []types.TS{{}, alter, fork}, tarLineage: []bool{false, true, false},
+			tarSP: now, baseSP: old, want: old,
+		},
+		{
+			name:    "alter-only ancestor path is not a branch",
+			tarPath: []types.TS{{}, alter}, tarLineage: []bool{false, true},
+			basePath: []types.TS{{}, secondFork}, tarSP: fork, baseSP: now, want: fork,
+		},
+		{name: "live ancestor", tarPath: []types.TS{{}, fork}, tarSP: now, baseSP: now, want: fork},
+		{
+			name: "siblings", tarPath: []types.TS{{}, fork}, basePath: []types.TS{{}, secondFork},
+			tarSP: now, baseSP: now, want: fork, wantPickBase: secondFork,
+		},
+		{name: "same table", tarSP: now, baseSP: old, want: old},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := branchMetaInfo{
+				pathFromLCAToTarTS:           tc.tarPath,
+				pathFromLCAToBaseTS:          tc.basePath,
+				pathFromLCAToTarLineageOnly:  tc.tarLineage,
+				pathFromLCAToBaseLineageOnly: tc.baseLineage,
+			}
+			require.Equal(t, tc.want, info.lcaProbeSnapshot(tc.tarSP, tc.baseSP))
+			tarProbe, baseProbe := info.lcaProbeSnapshots(tc.tarSP, tc.baseSP, true)
+			wantPickBase := tc.want
+			if !tc.wantPickBase.IsEmpty() {
+				wantPickBase = tc.wantPickBase
+			}
+			require.Equal(t, tc.want, tarProbe)
+			require.Equal(t, wantPickBase, baseProbe)
+		})
+	}
 }
 
 func TestLCAStartFromVisibility(t *testing.T) {
@@ -2580,4 +2635,51 @@ func TestLCAStartFromVisibility(t *testing.T) {
 		require.Equal(t, transition, info.lcaStartFromVisibility(endpoint, endpoint, transition, earlyFork))
 		require.Equal(t, types.TS{}, info.lcaStartFromVisibility(endpoint, endpoint, types.TS{}, earlyFork))
 	})
+}
+
+func TestDataBranchMergeRejectsDestinationSnapshot(t *testing.T) {
+	stmt, err := mysql.ParseOne(context.Background(), "data branch merge t1 into t0{snapshot='s'} when conflict fail", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	err = handleBranchMerge(nil, nil, stmt.(*tree.DataBranchMerge))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	require.ErrorContains(t, err, "destination snapshot option is not supported for DATA BRANCH MERGE")
+}
+
+func TestDataBranchSiblingPickProbeGenerationSelection(t *testing.T) {
+	const oldID, newID, earlyID, lateID = uint64(1), uint64(2), uint64(3), uint64(4)
+	earlyFork, copyAlter, lateFork := types.BuildTS(100, 0), types.BuildTS(200, 0), types.BuildTS(300, 0)
+	now := types.BuildTS(400, 0)
+	info := branchMetaInfo{
+		lcaTableId:                   oldID,
+		pathFromLCAToTar:             []uint64{oldID, newID, lateID},
+		pathFromLCAToTarTS:           []types.TS{{}, copyAlter, lateFork},
+		pathFromLCAToTarLineageOnly:  []bool{false, true, false},
+		pathFromLCAToBase:            []uint64{oldID, earlyID},
+		pathFromLCAToBaseTS:          []types.TS{{}, earlyFork},
+		pathFromLCAToBaseLineageOnly: []bool{false, false},
+	}
+	tarID, baseID := info.lcaProbeTableIDs(true)
+	require.Equal(t, newID, tarID)
+	require.Equal(t, oldID, baseID)
+	tarID, baseID = info.lcaProbeTableIDs(false)
+	require.Equal(t, oldID, tarID)
+	require.Equal(t, oldID, baseID)
+
+	var tables tableStuff
+	tables.def.lcaColNames = []string{"id", "v"}
+	tables.def.tarLCAColNames = []string{"id", "w"}
+	tables.def.baseLCAColNames = []string{"id", "v"}
+	pick := compositeOption{preservePickConflicts: true}
+	late := sideTableStuffForLCAProbe(tables, pick, info, now, now, false)
+	require.Equal(t, newID, late.lcaProbeTableId)
+	require.Equal(t, []string{"id", "w"}, late.def.lcaColNames)
+	early := sideTableStuffForLCAProbe(tables, pick, info, now, now, true)
+	require.Zero(t, early.lcaProbeTableId)
+	require.Equal(t, []string{"id", "v"}, early.def.lcaColNames)
+	for _, forBase := range []bool{false, true} {
+		diff := sideTableStuffForLCAProbe(tables, compositeOption{}, info, now, now, forBase)
+		require.Zero(t, diff.lcaProbeTableId)
+		require.Equal(t, []string{"id", "v"}, diff.def.lcaColNames)
+	}
 }

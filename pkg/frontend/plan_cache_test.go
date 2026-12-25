@@ -553,6 +553,7 @@ func TestSessionSQLModePresenceChangeClearsPlanCache(t *testing.T) {
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
 
 	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
 	stmt := &trackedStatement{}
 	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
 	require.True(t, ses.planCache.isCached("cached-sql"))
@@ -561,6 +562,12 @@ func TestSessionSQLModePresenceChangeClearsPlanCache(t *testing.T) {
 	require.True(t, ses.planCache.isCached("cached-sql"))
 	require.Zero(t, stmt.freed)
 
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY"))
+	require.False(t, ses.planCache.isCached("cached-sql"))
+	require.Equal(t, 1, stmt.freed)
+
+	stmt = &trackedStatement{}
+	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
 	require.NoError(t, ses.SetSessionSysVar(ctx, "SQL_MODE", "STRICT_TRANS_TABLES,MATRIXONE_NATIVE"))
 	require.False(t, ses.planCache.isCached("cached-sql"))
 	require.Equal(t, 1, stmt.freed)
@@ -608,6 +615,40 @@ func TestSessionOptimizerHintsChangeKeepsPreparedHandleAndClearsPlanCache(t *tes
 	require.NotEqual(t, prepared.optimizerHints, "") // EXECUTE must rebuild this generation.
 }
 
+// Text UPDATE plans fix the change-count projection when planned, so an
+// effective mode change must drop them. Prepared handles keep their mode.
+func TestSessionUpdateChangedRowsChangeClearsPlanCache(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_update_changed_rows", int64(0)))
+	prepared := &PrepareStmt{Name: "counted"}
+	require.NoError(t, ses.SetPrepareStmt(ctx, "counted", prepared))
+
+	for _, step := range []struct {
+		value   int64
+		cleared bool
+	}{
+		{0, false}, // unchanged control
+		{1, true},  // off -> on
+		{1, false}, // unchanged control
+		{0, true},  // on -> off
+	} {
+		stmt := &trackedStatement{}
+		ses.cacheTestPlan("cached-update", []tree.Statement{stmt}, []*plan.Plan{{}})
+		require.NoError(t, ses.SetSessionSysVar(ctx, "mo_update_changed_rows", step.value))
+		require.Equal(t, !step.cleared, ses.planCache.isCached("cached-update"), "value=%d", step.value)
+		if step.cleared {
+			require.Equal(t, 1, stmt.freed)
+		} else {
+			ses.cleanCache()
+		}
+	}
+	stillPrepared, err := ses.GetPrepareStmt(ctx, "counted")
+	require.NoError(t, err)
+	require.Same(t, prepared, stillPrepared)
+}
+
 func TestSessionProtocolVersionChangeInvalidatesPlanCache(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
@@ -647,4 +688,20 @@ func TestSessionSQLModePresenceMatcherUsesExactToken(t *testing.T) {
 	has, ok = sqlModeHasMatrixOneNativeValue("STRICT_TRANS_TABLES, MATRIXONE_NATIVE_EXTRA")
 	require.True(t, ok)
 	require.False(t, has)
+
+	has, ok = sqlModeHasOnlyFullGroupByValue("STRICT_TRANS_TABLES, ONLY_FULL_GROUP_BY")
+	require.True(t, ok)
+	require.True(t, has)
+
+	has, ok = sqlModeHasOnlyFullGroupByValue("STRICT_TRANS_TABLES, ONLY_FULL_GROUP_BY_EXTRA")
+	require.True(t, ok)
+	require.False(t, has)
+
+	has, ok = sqlModeHasOnlyFullGroupByValue(123)
+	require.False(t, ok)
+	require.False(t, has)
+
+	var nilSes *Session
+	require.False(t, nilSes.sqlModeHasOnlyFullGroupBy())
+	require.True(t, (&Session{}).sqlModeHasOnlyFullGroupBy())
 }

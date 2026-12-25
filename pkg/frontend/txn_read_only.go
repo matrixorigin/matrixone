@@ -27,41 +27,78 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-func setTransactionAccessMode(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransaction) error {
-	mode := tree.ACCESS_MODE_NONE
-	var level string
-	for _, item := range stmt.CharacterList {
-		if item.IsLevel && stmt.Session {
-			switch item.Isolation {
-			case tree.ISOLATION_LEVEL_REPEATABLE_READ:
-				level = "REPEATABLE-READ"
-			case tree.ISOLATION_LEVEL_READ_COMMITTED:
-				level = "READ-COMMITTED"
-			default:
-				level = ""
-			}
-		} else if !item.IsLevel {
-			mode = item.Access
-		}
-	}
-	if level != "" {
-		if err := setSystemVariable(ses, execCtx, "transaction_isolation", level, false); err != nil {
+func setTransactionCharacteristics(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransaction) error {
+	ctx := execCtx.reqCtx
+	if stmt.Global {
+		if err := doCheckRole(ctx, ses); err != nil {
 			return err
 		}
 	}
-	if mode == tree.ACCESS_MODE_NONE {
+	th := ses.GetTxnHandler()
+	next := !stmt.Session && !stmt.Global
+	if next {
+		th.mu.Lock()
+		defer th.mu.Unlock()
+		if th.inActiveTxnUnsafe() {
+			return moerr.NewCantChangeTxCharacteristics(ctx)
+		}
+	}
+
+	// Keep the last clause of each kind, as in the 4.2 access-mode implementation.
+	mode := tree.ACCESS_MODE_NONE
+	isolation := tree.ISOLATION_LEVEL_NONE
+	isolationClauses := 0
+	for _, item := range stmt.CharacterList {
+		if item.IsLevel {
+			isolation = item.Isolation
+			isolationClauses++
+		} else {
+			mode = item.Access
+		}
+	}
+	var level string
+	switch isolation {
+	case tree.ISOLATION_LEVEL_READ_COMMITTED:
+		level = "READ-COMMITTED"
+	case tree.ISOLATION_LEVEL_REPEATABLE_READ:
+		level = "REPEATABLE-READ"
+	case tree.ISOLATION_LEVEL_NONE:
+	default:
+		if isolationClauses <= 1 {
+			return moerr.NewNotSupported(ctx, isolation.String())
+		}
+		// Legacy multi-isolation lists ignore an unsupported final level and still apply access mode.
+	}
+	if next {
+		if level != "" {
+			th.nextTxnIsolation = isolation
+		}
+		if mode != tree.ACCESS_MODE_NONE {
+			th.nextAccessMode = mode
+		}
 		return nil
 	}
-	if stmt.Session || stmt.Global {
-		return setSystemVariable(ses, execCtx, "transaction_read_only", mode == tree.ACCESS_MODE_READ_ONLY, stmt.Global)
+
+	var assignments []globalSysVarAssignment
+	if level != "" {
+		assignments = append(assignments, globalSysVarAssignment{name: "transaction_isolation", value: level})
 	}
-	th := ses.GetTxnHandler()
-	th.mu.Lock()
-	defer th.mu.Unlock()
-	if th.inActiveTxnUnsafe() {
-		return moerr.NewCantChangeTxCharacteristics(execCtx.reqCtx)
+	if mode != tree.ACCESS_MODE_NONE {
+		var readOnly int64
+		if mode == tree.ACCESS_MODE_READ_ONLY {
+			readOnly = 1
+		}
+		assignments = append(assignments, globalSysVarAssignment{name: "transaction_read_only", value: readOnly})
 	}
-	th.nextAccessMode = mode
+	if stmt.Global {
+		return ses.applyGlobalSysVars(ctx, assignments, nil)
+	}
+	for _, assignment := range assignments {
+		if err := ses.SetSessionSysVar(ctx, assignment.name, assignment.value); err != nil {
+			return err
+		}
+		applySetSystemVariableEffects(ses, execCtx, assignment.name, assignment.value, false)
+	}
 	return nil
 }
 
@@ -88,13 +125,22 @@ func (th *TxnHandler) setNextAccessMode(mode tree.AccessModeType) {
 	th.nextAccessMode = mode
 }
 
-func (th *TxnHandler) hasPendingAccessMode() bool {
+func (th *TxnHandler) hasPendingCharacteristics() bool {
 	if th == nil {
 		return false
 	}
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	return th.nextAccessMode != tree.ACCESS_MODE_NONE
+	return th.hasPendingCharacteristicsUnsafe()
+}
+
+func (th *TxnHandler) hasPendingCharacteristicsUnsafe() bool {
+	return th.nextAccessMode != tree.ACCESS_MODE_NONE || th.nextTxnIsolation != tree.ISOLATION_LEVEL_NONE
+}
+
+func (th *TxnHandler) clearPendingCharacteristicsUnsafe() {
+	th.nextAccessMode = tree.ACCESS_MODE_NONE
+	th.nextTxnIsolation = tree.ISOLATION_LEVEL_NONE
 }
 
 func (th *TxnHandler) readOnlyMode() (active, readOnly bool) {
@@ -128,10 +174,22 @@ func transactionStatement(ses *Session, execCtx *ExecCtx) (tree.Statement, error
 	return execCtx.stmt, nil
 }
 
-func setsNextTransactionReadOnly(stmt tree.Statement) bool {
+func isTransactionIsolationAssignment(assignment *tree.VarAssignmentExpr) bool {
+	return assignment.System && canonicalSystemVariableName(assignment.Name) == "transaction_isolation"
+}
+
+func setsNextTransactionIsolation(assignment *tree.VarAssignmentExpr) bool {
+	return assignment.Unqualified && !assignment.Global && isTransactionIsolationAssignment(assignment)
+}
+
+func setsNextTransactionCharacteristic(assignment *tree.VarAssignmentExpr) bool {
+	return assignment.SetsNextTransactionReadOnly() || setsNextTransactionIsolation(assignment)
+}
+
+func setsNextTransactionCharacteristics(stmt tree.Statement) bool {
 	if set, ok := stmt.(*tree.SetVar); ok {
 		for _, assignment := range set.Assignments {
-			if assignment.SetsNextTransactionReadOnly() {
+			if setsNextTransactionCharacteristic(assignment) {
 				return true
 			}
 		}
@@ -139,47 +197,77 @@ func setsNextTransactionReadOnly(stmt tree.Statement) bool {
 	return false
 }
 
+func transactionIsolationValue(ctx context.Context, value any) (tree.IsolationLevelType, error) {
+	converted, err := gSysVarsDefs["transaction_isolation"].GetType().Convert(value)
+	if err != nil {
+		return tree.ISOLATION_LEVEL_NONE, err
+	}
+	switch converted {
+	case "READ-COMMITTED":
+		return tree.ISOLATION_LEVEL_READ_COMMITTED, nil
+	case "REPEATABLE-READ":
+		return tree.ISOLATION_LEVEL_REPEATABLE_READ, nil
+	default:
+		return tree.ISOLATION_LEVEL_NONE, moerr.NewNotSupportedf(ctx, "transaction isolation level %s is not supported", converted)
+	}
+}
+
+func (th *TxnHandler) publishNextCharacteristics(mode tree.AccessModeType, isolation tree.IsolationLevelType) {
+	if mode == tree.ACCESS_MODE_NONE && isolation == tree.ISOLATION_LEVEL_NONE {
+		return
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if mode != tree.ACCESS_MODE_NONE {
+		th.nextAccessMode = mode
+	}
+	if isolation != tree.ISOLATION_LEVEL_NONE {
+		th.nextTxnIsolation = isolation
+	}
+}
+
 // A pending characteristic survives session workspaces and scalar queries.
 // SELECT and DO start provisionally and the bound query decides if they
 // actually use the application transaction.
-func (th *TxnHandler) startingAccessMode(execCtx *ExecCtx, stmt tree.Statement) (readOnly, sessionWorkspace bool) {
+func (th *TxnHandler) startingCharacteristics(execCtx *ExecCtx, stmt tree.Statement) (readOnly, sessionWorkspace bool, isolation tree.IsolationLevelType) {
 	client, ok := execCtx.ses.(*Session)
 	if !ok || execCtx.inMigration {
-		return false, false
+		return false, false, tree.ISOLATION_LEVEL_NONE
 	}
 	value, _ := client.GetSessionSysVar("transaction_read_only")
 	readOnly = value == int64(1)
 	pending := th.nextAccessMode
+	isolation = th.nextTxnIsolation
 	switch st := stmt.(type) {
 	case *tree.BeginTransaction:
 		switch st.Modes.RwMode {
 		case tree.READ_WRITE_MODE_READ_ONLY:
-			return true, false
+			return true, false, isolation
 		case tree.READ_WRITE_MODE_READ_WRITE:
-			return false, false
+			return false, false, isolation
 		}
 	case *tree.SetVar:
-		return readOnly || pending == tree.ACCESS_MODE_READ_ONLY, true
+		return readOnly || pending == tree.ACCESS_MODE_READ_ONLY, true, tree.ISOLATION_LEVEL_NONE
 	case *tree.PrepareStmt, *tree.PrepareString, *tree.PrepareVar, *tree.Deallocate,
 		*tree.Reset, *tree.Use, *tree.ShowVariables, *tree.ShowWarnings, *tree.ShowErrors, *tree.ShowStatus:
-		return readOnly, true
+		return readOnly, true, tree.ISOLATION_LEVEL_NONE
 	case *tree.Select:
-		sessionWorkspace = st.Ep == nil && pending != tree.ACCESS_MODE_NONE
+		sessionWorkspace = st.Ep == nil && th.hasPendingCharacteristicsUnsafe()
 	case *tree.ParenSelect, *tree.Do:
-		sessionWorkspace = pending != tree.ACCESS_MODE_NONE
+		sessionWorkspace = th.hasPendingCharacteristicsUnsafe()
 	}
 	if pending != tree.ACCESS_MODE_NONE {
 		readOnly = pending == tree.ACCESS_MODE_READ_ONLY
 	}
-	return readOnly, sessionWorkspace
+	return readOnly, sessionWorkspace, isolation
 }
 
-func (th *TxnHandler) consumePendingAccessMode() {
+func (th *TxnHandler) consumePendingCharacteristics() {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	if th.txnSessionWorkspace {
 		th.txnSessionWorkspace = false
-		th.nextAccessMode = tree.ACCESS_MODE_NONE
+		th.clearPendingCharacteristicsUnsafe()
 	}
 }
 
@@ -187,7 +275,7 @@ func sequenceMutator(id int32) bool {
 	return id == function.NEXTVAL || id == function.SETVAL
 }
 
-func consumesAccessMode(q *plan.Query) bool {
+func consumesTransactionCharacteristics(q *plan.Query) bool {
 	for _, node := range q.GetNodes() {
 		switch node.GetNodeType() {
 		case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_FUNCTION_SCAN,
@@ -219,8 +307,8 @@ func checkTransactionPlan(ctx context.Context, ses FeSession, execCtx *ExecCtx, 
 		(execCtx.input == nil || !execCtx.input.isSetExpression || execCtx.input.isDoExpression) {
 		switch stmt.(type) {
 		case *tree.Select, *tree.ParenSelect:
-			if th := ses.GetTxnHandler(); th != nil && th.hasSessionWorkspace() && consumesAccessMode(q) {
-				th.consumePendingAccessMode()
+			if th := ses.GetTxnHandler(); th != nil && th.hasSessionWorkspace() && consumesTransactionCharacteristics(q) {
+				th.consumePendingCharacteristics()
 			}
 		}
 	}

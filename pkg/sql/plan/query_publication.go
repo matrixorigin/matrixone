@@ -166,6 +166,8 @@ func firstQueryPublicationSelectIssue(stmt *tree.Select) queryPublicationSelectI
 		return queryPublicationSelectIssue{feature: "GROUP BY"}
 	case clause.Having != nil:
 		return queryPublicationSelectIssue{feature: "HAVING"}
+	case len(clause.Windows) != 0:
+		return queryPublicationSelectIssue{feature: "WINDOW"}
 	case stmt.TimeWindow != nil:
 		return queryPublicationSelectIssue{feature: "time window"}
 	case len(stmt.OrderBy) != 0:
@@ -408,12 +410,16 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 	}
 	previousBinding, previousForUpdate := builder.queryPublication, builder.isForUpdate
 	builder.queryPublication, builder.isForUpdate = binding, false
-	previousCompatibility, previousUnsignedSubtraction := builder.mysqlCompatible, builder.noUnsignedSubtraction
-	builder.mysqlCompatible = !mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
+	previousCompatibility, previousFullGroupByCompat, previousUnsignedSubtraction :=
+		builder.mysqlCompatible, builder.mysqlFullGroupByCompat, builder.noUnsignedSubtraction
+	onlyFullGroupBy := mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
+	builder.mysqlCompatible = !onlyFullGroupBy
+	builder.mysqlFullGroupByCompat = onlyFullGroupBy && !mysql.HasMatrixOneNativeSQLMode(mode)
 	builder.noUnsignedSubtraction = mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
 	defer func() {
 		builder.queryPublication, builder.isForUpdate = previousBinding, previousForUpdate
 		builder.mysqlCompatible = previousCompatibility
+		builder.mysqlFullGroupByCompat = previousFullGroupByCompat
 		builder.noUnsignedSubtraction = previousUnsignedSubtraction
 	}()
 	ctx := NewBindContext(builder, nil)
@@ -594,7 +600,7 @@ func queryPublicationExprIsTotalWithParams(expr *Expr, proof *queryPublicationPa
 		return false
 	}
 	overload, exists := function.GetFunctionByIdWithoutError(fn.Func.Obj)
-	if !exists || overload.CannotFold() || overload.IsRealTimeRelated() {
+	if !exists || overload.CannotFold() || overload.HasRowScopedDiagnostics() || overload.IsRealTimeRelated() {
 		return false
 	}
 	id, overloadID := function.DecodeOverloadID(fn.Func.Obj)

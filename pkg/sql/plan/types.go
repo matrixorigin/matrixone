@@ -276,12 +276,15 @@ type ViewData struct {
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
-	FreshEpochSemantics     bool    `json:"fresh_epoch_semantics,omitempty"`
+	// Absent on released views. Only newly authored views opt in.
+	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
+	FreshEpochSemantics    bool `json:"fresh_epoch_semantics,omitempty"`
 }
 
 // These switches belong to a single view body. A nested view supplies its own.
 type viewBindingMode struct {
 	legacyRightJoinUsingStar bool
+	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
 
@@ -318,7 +321,10 @@ type QueryBuilder struct {
 	hasUntrackedSessionDependency bool
 
 	ctxByNode                        []*BindContext
+	windowValidationScans            []*plan.Node
 	correlatedDerivedSetBoundary     map[int32]struct{}
+	distinctPageUnions               []int32
+	setProbeGroups                   map[int32]plan.Node_JoinType
 	flattenedCorrelatedSets          map[int32]flattenedCorrelatedSet
 	nameByColRef                     map[[2]int32]string
 	protectedScans                   map[int32]int
@@ -362,17 +368,18 @@ type QueryBuilder struct {
 	zeroScalarScanIDs             []int32
 
 	// SQL_CALC_FOUND_ROWS 不允许新增会提前截断原关系的候选改写。
-	sqlCalcFoundRows      bool
-	isPrepareStatement    bool
-	mysqlCompatible       bool
-	noUnsignedSubtraction bool
-	isForUpdate           bool // if it's a query plan for update
-	inLockingSelect       bool // includes enclosing SELECTs while binding nested queries
-	isRestore             bool
-	isRestoreByTs         bool
-	isSkipResolveTableDef bool
-	skipStats             bool
-	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	sqlCalcFoundRows       bool
+	isPrepareStatement     bool
+	mysqlCompatible        bool
+	mysqlFullGroupByCompat bool
+	noUnsignedSubtraction  bool
+	isForUpdate            bool // if it's a query plan for update
+	inLockingSelect        bool // includes enclosing SELECTs while binding nested queries
+	isRestore              bool
+	isRestoreByTs          bool
+	isSkipResolveTableDef  bool
+	skipStats              bool
+	isInsertIgnore         bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
 
 	// Only a SELECT can request expression warnings independently of the
 	// write policy. Legacy DML also starts with a Query_SELECT plan.
@@ -534,6 +541,7 @@ type aliasItem struct {
 }
 
 type BindContext struct {
+	insertAlias *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
 	queryPublication bool
@@ -690,6 +698,12 @@ type BindContext struct {
 
 	groupingFlag []bool
 
+	// Only GROUP BY validation consumes this query-block-local proof. It is
+	// never a physical uniqueness property or prepared-execution state.
+	fullGroupByInputNode  int32
+	fullGroupByInputReady bool
+	fullGroupByProof      *fullGroupByDependencyProof
+
 	remapOption *tree.RewriteOption
 }
 
@@ -742,12 +756,18 @@ type baseBinder struct {
 	builder                          *QueryBuilder
 	ctx                              *BindContext
 	impl                             Binder
-	boundCols                        []string
+	boundCols                        []boundColumn
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
+}
+
+type boundColumn struct {
+	name      string
+	relation  int32
+	columnPos int32
 }
 
 type DefaultBinder struct {
@@ -801,6 +821,7 @@ type GroupBinder struct {
 
 type HavingBinder struct {
 	baseBinder
+	rowAlias     *aliasItem
 	insideAgg    bool
 	rollupHaving bool
 }

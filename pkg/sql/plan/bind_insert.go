@@ -90,6 +90,14 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// createQuery from the materialized new-row image. HNSW/CAGRA/IVF-PQ are cron-
 	// maintained and ride the modern path with no inline sub-plan.
 	tableDef := dmlCtx.tableDefs[0]
+	if stmt.RowAlias != nil {
+		alias, aliasErr := resolveInsertAlias(builder.GetContext(), stmt, tableDef)
+		if aliasErr != nil {
+			return 0, aliasErr
+		}
+		bindCtx.insertAlias = alias
+		defer func() { bindCtx.insertAlias = nil }()
+	}
 	dmlCtx.repartitionUnchanged = builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	declaredIndexes := slices.Clone(tableDef.Indexes)
 	if stmt.HasReturning() {
@@ -122,7 +130,7 @@ func (builder *QueryBuilder) canSkipDedup(tableDef *plan.TableDef) bool {
 		return true
 	}
 
-	if builder.qry.LoadTag || builder.isRestore {
+	if builder.isRestore || (builder.qry.LoadTag && !hasFloatingConstraint(tableDef)) {
 		return true
 	}
 
@@ -147,30 +155,16 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 		},
 	}
 
-	length := prefixLengths[colName]
-	if length == unicodeCIWeightPart {
+	transform := prefixLengths[colName]
+	if transform == unicodeCIWeightPart {
 		return unicodeWeight(builder.GetContext(), expr)
 	}
+	length, binaryBytesV1 := decodeIndexPrefixTransform(transform)
 	if length <= 0 {
 		return expr, nil
 	}
 
-	prefixExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "substring", []*plan.Expr{
-		expr,
-		makePlan2Int64ConstExprWithType(1),
-		makePlan2Int64ConstExprWithType(int64(length)),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if prefixType, ok := indexTableKeyTypeForPrefix(colType); ok {
-		prefixExpr, err = appendCastBeforeExpr(builder.GetContext(), prefixExpr, prefixType)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return prefixExpr, nil
+	return bindIndexPrefixExpr(builder.GetContext(), expr, length, binaryBytesV1)
 }
 
 func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
@@ -179,30 +173,16 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
-	length := prefixLengths[colName]
-	if length == unicodeCIWeightPart {
+	transform := prefixLengths[colName]
+	if transform == unicodeCIWeightPart {
 		return unicodeWeight(builder.GetContext(), expr)
 	}
+	length, binaryBytesV1 := decodeIndexPrefixTransform(transform)
 	if length <= 0 {
 		return expr, nil
 	}
 
-	prefixExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "substring", []*plan.Expr{
-		expr,
-		makePlan2Int64ConstExprWithType(1),
-		makePlan2Int64ConstExprWithType(int64(length)),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if prefixType, ok := indexTableKeyTypeForPrefix(inputExpr.Typ); ok {
-		prefixExpr, err = appendCastBeforeExpr(builder.GetContext(), prefixExpr, prefixType)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return prefixExpr, nil
+	return bindIndexPrefixExpr(builder.GetContext(), expr, length, binaryBytesV1)
 }
 
 func (builder *QueryBuilder) makeInsertIndexPartExpr(
@@ -1007,17 +987,14 @@ func (builder *QueryBuilder) buildODKUInput(
 		}
 	}
 	ordinalExpr := makePlan2Int64ConstExprWithType(1)
-	ordinalType := ordinalExpr.Typ
 	if !singleRow {
-		rowNumber, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
+		var err error
+		lastNodeID, ordinalExpr, err = builder.numberDMLRows(bindCtx, lastNodeID)
 		if err != nil {
 			return 0, 0, err
 		}
-		ordinalType = rowNumber.Typ
-		ordinalTag := builder.genNewBindTag()
-		ordinalExpr = &plan.Expr{Typ: ordinalType, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: ordinalTag, ColPos: 0}}}
-		lastNodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_WINDOW, Children: []int32{lastNodeID}, BindingTags: []int32{ordinalTag}, WinSpecList: []*plan.Expr{{Typ: ordinalType, Expr: &plan.Expr_W{W: &plan.WindowSpec{Name: "row_number", WindowFunc: rowNumber, Frame: &plan.FrameClause{Type: plan.FrameClause_ROWS, Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true}, End: &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true}}}}}}}, bindCtx)
 	}
+	ordinalType := ordinalExpr.Typ
 	keyExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
 	targetExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
 
@@ -1040,11 +1017,11 @@ func (builder *QueryBuilder) buildODKUInput(
 			RelPos: probeTag, ColPos: pkColIdx,
 		}}}
 		var err error
-		inputPK, err = bindPrimaryKeyIdentityExpr(builder, inputPK, pkTyp)
+		inputPK, err = bindPrimaryKeyIdentityExpr(builder, constraintKey(tableDef, tableDef.Pkey.Names, inputPK), pkTyp)
 		if err != nil {
 			return 0, 0, err
 		}
-		existingPK, err = bindPrimaryKeyIdentityExpr(builder, existingPK, pkTyp)
+		existingPK, err = bindPrimaryKeyIdentityExpr(builder, constraintKey(tableDef, tableDef.Pkey.Names, existingPK), pkTyp)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -1133,6 +1110,8 @@ func (builder *QueryBuilder) buildODKUInput(
 		if err != nil {
 			return 0, 0, err
 		}
+		incomingValExpr = constraintKey(tableDef, idxDef.Parts, incomingValExpr)
+		existingKey = constraintKey(tableDef, idxDef.Parts, existingKey)
 		joinCond, err := bindStoredKeyEquality(builder, existingKey, incomingValExpr, idxColTyp)
 		if err != nil {
 			return 0, 0, err
@@ -1157,7 +1136,7 @@ func (builder *QueryBuilder) buildODKUInput(
 		}
 		actions.Constraints = append(actions.Constraints, &plan.OdkuConstraint{
 			Name: strings.Join(idxDef.Parts, ","), Types: keyTypes,
-			TargetEligible: !skipUniqueIdx[i], CurrentKey: currentKey, LookupRef: idxObjRef,
+			TargetEligible: !skipUniqueIdx[i], CurrentKey: constraintKey(tableDef, idxDef.Parts, currentKey), LookupRef: idxObjRef,
 		})
 	}
 
@@ -1245,8 +1224,9 @@ func (builder *QueryBuilder) buildODKUInput(
 		key.PriorTarget = keyRef(targetExprs[i])
 	}
 	if !singleRow {
-		lastNodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_SORT, Children: []int32{lastNodeID}, OrderBy: []*plan.OrderBySpec{{Expr: DeepCopyExpr(ordinalExpr), Flag: plan.OrderBySpec_ASC | plan.OrderBySpec_INTERNAL}}, SpillMem: builder.sortSpillMem}, bindCtx)
+		lastNodeID = builder.restoreDMLOrder(bindCtx, lastNodeID, ordinalExpr)
 	}
+
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		ProjectList: projectList,
@@ -1482,7 +1462,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 					if err != nil {
 						return 0, nil, err
 					}
-					prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(matchedIndex.IndexAlgoParams)
+					prefixLengths, err := indexPartTransforms(matchedIndex)
 					if err != nil {
 						return 0, nil, err
 					}
@@ -1758,6 +1738,11 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 	for _, assignment := range assignments {
 		if assignment == nil || len(assignment.Names) != 1 {
 			return nil, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "invalid ON DUPLICATE KEY UPDATE assignment")
+		}
+		if bindCtx != nil && bindCtx.insertAlias != nil {
+			if err := binder.checkTargetQualifier(assignment.Names[0]); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		colName := assignment.Names[0].ColName()
 		index, ok := tableDef.Name2ColIndex[colName]
@@ -2222,13 +2207,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		if col.Name == pkName && (pkName != catalog.FakePrimaryKeyColName || useTargetPk) {
 			lockPkPos := colName2Idx[tableDef.Name+"."+col.Name]
 			lockPkTyp := col.Typ
-			if useTargetPk && firstUniqueIdxPos >= 0 {
+			claim := constraintKey(tableDef, tableDef.Pkey.Names, selectNode.ProjectList[lockPkPos])
+			packedClaim := len(tableDef.Pkey.Names) > 1 && claim != selectNode.ProjectList[lockPkPos]
+			if useTargetPk && (firstUniqueIdxPos >= 0 || packedClaim) {
 				// Lock the existing row selected by a unique-key conflict. A new
 				// row has a NULL target_pk, so retain its incoming PK as the lock
 				// identity without changing the DEDUP join's NULL-means-INSERT key.
 				lockPkExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*plan.Expr{
 					DeepCopyExpr(selectNode.ProjectList[targetPkPos]),
-					DeepCopyExpr(selectNode.ProjectList[lockPkPos]),
+					DeepCopyExpr(claim),
 				})
 				if err != nil {
 					return 0, err
@@ -2236,6 +2223,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				lockPkPos = int32(len(selectNode.ProjectList))
 				selectNode.ProjectList = append(selectNode.ProjectList, lockPkExpr)
 				lockPkTyp = lockPkExpr.Typ
+			} else if packedClaim {
+				lockPkPos = int32(len(selectNode.ProjectList))
+				selectNode.ProjectList = append(selectNode.ProjectList, DeepCopyExpr(claim))
 			}
 			lockTarget := &plan.LockTarget{
 				TableId:            tableDef.TblId,
@@ -2294,7 +2284,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		lockTarget := &plan.LockTarget{
 			TableId:            idxTableDef.TblId,
 			ObjRef:             idxObjRef,
-			PrimaryColIdxInBat: pkIdxInBat,
+			PrimaryColIdxInBat: constraintPos(tableDef, idxDef.Parts, &selectNode.ProjectList, pkIdxInBat),
 			PrimaryColRelPos:   selectTag,
 			PrimaryColTyp:      selectNode.ProjectList[int(pkIdxInBat)].Typ,
 		}
@@ -2439,15 +2429,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		appendedUniqueProjs[idxIdxColName] = idxIndexColExpr
 	}
 
-	// handle primary/unique key confliction
-	//
+	var ignoreKeys []*plan.Expr
+
 	// ON DUPLICATE KEY UPDATE always resolves the original row image, even on
 	// tables canSkipDedup would otherwise skip (e.g. the index
 	// metadata table, a secondary-index-named real-PK table that index maintenance
 	// upserts a version counter into). Plain index-maintenance inserts (onDupAction
 	// != UPDATE) keep skipping dedup as before.
 	if builder.canSkipDedup(tableDef) && onDupAction != plan.Node_UPDATE {
-		// load do not handle primary/unique key confliction
+		// Physical-only writes still maintain index tables.
 		for i, idxDef := range tableDef.Indexes {
 			if skipUniqueIdx[i] {
 				continue
@@ -2476,8 +2466,46 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			skipUniqueIdxDedup = option.SkipUniqueIdxDedup
 		}
 
+		checkPK := !useTargetPk && !skipPkDedup && !isFakePK
+		var ordinal *plan.Expr
+		if onDupAction == plan.Node_IGNORE && !builder.odkuSourceAtMostOne(selectNode.NodeId) {
+			count := 0
+			if checkPK {
+				count++
+			}
+			for i, idx := range tableDef.Indexes {
+				if idx.Unique && !skipUniqueIdx[i] && !skipUniqueIdxDedup[idx.IndexName] && (option == nil || !option.SkipIndexesCopy[idx.IndexName]) {
+					count++
+				}
+			}
+			if count > 1 {
+				lastNodeID, ordinal, err = builder.numberDMLRows(bindCtx, lastNodeID)
+				if err != nil {
+					return 0, err
+				}
+			}
+		}
+		// A rejected row must not consume any other key. With multiple keys,
+		// filter only stored conflicts here and admit whole rows after all probes.
+		appendProbe := func(scan int32, cond, key *plan.Expr, name string, keyTypes []plan.Type, action plan.Node_OnDuplicateAction) {
+			n := &plan.Node{NodeType: plan.Node_JOIN, OnList: []*plan.Expr{cond}}
+			if ordinal != nil {
+				n.JoinType = plan.Node_ANTI
+				n.Children = []int32{lastNodeID, scan}
+				n.IsRightJoin = true
+				ignoreKeys = append(ignoreKeys, DeepCopyExpr(key))
+			} else {
+				n.Children = []int32{scan, lastNodeID}
+				n.JoinType = plan.Node_DEDUP
+				n.OnDuplicateAction = action
+				n.DedupColName = name
+				n.DedupColTypes = keyTypes
+			}
+			lastNodeID = builder.appendNode(n, bindCtx)
+		}
+
 		// Deduplicate against the real or resolved physical primary key.
-		if !useTargetPk && !skipPkDedup && !isFakePK {
+		if checkPK {
 			builder.addNameByColRef(scanTag, tableDef)
 
 			scanNodeID := builder.appendNode(&plan.Node{
@@ -2500,11 +2528,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				Typ:  pkTyp,
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: rightPkPos}},
 			}
-			leftPK, err = bindPrimaryKeyIdentityExpr(builder, leftPK, pkTyp)
+			leftPK, err = bindPrimaryKeyIdentityExpr(builder, constraintKey(tableDef, tableDef.Pkey.Names, leftPK), pkTyp)
 			if err != nil {
 				return 0, err
 			}
-			rightPK, err = bindPrimaryKeyIdentityExpr(builder, rightPK, pkTyp)
+			rightPK, err = bindPrimaryKeyIdentityExpr(builder, constraintKey(tableDef, tableDef.Pkey.Names, rightPK), pkTyp)
 			if err != nil {
 				return 0, err
 			}
@@ -2524,17 +2552,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				dedupColTypes[j] = tableDef.Cols[tableDef.Name2ColIndex[part]].Typ
 			}
 
-			dedupJoinNode := &plan.Node{
-				NodeType:          plan.Node_JOIN,
-				Children:          []int32{scanNodeID, lastNodeID},
-				JoinType:          plan.Node_DEDUP,
-				OnList:            []*plan.Expr{joinCond},
-				OnDuplicateAction: onDupAction,
-				DedupColName:      dedupColName,
-				DedupColTypes:     dedupColTypes,
-			}
-
-			lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
+			appendProbe(scanNodeID, joinCond, rightPK, dedupColName, dedupColTypes, onDupAction)
 		}
 
 		// dedup#2:handle unique key dedup
@@ -2663,6 +2681,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			if bindErr != nil {
 				return 0, bindErr
 			}
+			if len(idxDef.Parts) > 1 {
+				leftExpr = constraintKey(tableDef, idxDef.Parts, leftExpr)
+				rightExpr = constraintKey(tableDef, idxDef.Parts, rightExpr)
+			}
 			joinCond, bindErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{leftExpr, rightExpr})
 			if bindErr != nil {
 				return 0, bindErr
@@ -2694,16 +2716,13 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				idxOnDupAction = plan.Node_FAIL
 			}
 
-			lastNodeID = builder.appendNode(&plan.Node{
-				NodeType:          plan.Node_JOIN,
-				Children:          []int32{idxTableNodeID, lastNodeID},
-				JoinType:          plan.Node_DEDUP,
-				OnList:            []*plan.Expr{joinCond},
-				OnDuplicateAction: idxOnDupAction,
-				DedupColName:      dedupColName,
-				DedupColTypes:     dedupColTypes,
-			}, bindCtx)
-
+			if ordinal != nil && len(idxDef.Parts) == 1 {
+				rightExpr = constraintKey(tableDef, idxDef.Parts, rightExpr)
+			}
+			appendProbe(idxTableNodeID, joinCond, rightExpr, dedupColName, dedupColTypes, idxOnDupAction)
+		}
+		if ordinal != nil {
+			lastNodeID = builder.restoreDMLOrder(bindCtx, lastNodeID, ordinal)
 		}
 	}
 
@@ -2807,24 +2826,38 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			// append projections for secondary index tables
 			idxTableName := idxDef.IndexTableName
 
-			serialIdxPkExpr := func(idxDef *plan.IndexDef) (*plan.Expr, error) {
+			serialIdxPkExpr := func(idxDef *plan.IndexDef, idxTableDef *plan.TableDef) (*plan.Expr, error) {
 				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return nil, err
 				}
+				var keyExpr *plan.Expr
 				if !indexTableStoresSerializedKey(idxDef) {
-					return builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryPartName(idxDef), prefixLengths)
+					keyExpr, err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryPartName(idxDef), prefixLengths)
+				} else {
+					args := make([]*plan.Expr, len(idxDef.Parts))
+					for k, part := range idxDef.Parts {
+						args[k], err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, part, prefixLengths)
+						if err != nil {
+							return nil, err
+						}
+					}
+					keyExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
 				}
-
-				args := make([]*plan.Expr, len(idxDef.Parts))
-				for k, part := range idxDef.Parts {
-					var err error
-					args[k], err = builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, part, prefixLengths)
+				if err != nil {
+					return nil, err
+				}
+				if idxTableDef != nil {
+					keyPos, posErr := builder.indexTableColumnPosition(idxTableDef, catalog.IndexTableIndexColName)
+					if posErr != nil {
+						return nil, posErr
+					}
+					keyExpr, err = bindIndexKeyStorageExpr(builder, keyExpr, idxTableDef.Cols[keyPos].Typ)
 					if err != nil {
 						return nil, err
 					}
 				}
-				return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
+				return keyExpr, nil
 			}
 
 			projForAppendAllInputRows := func() error {
@@ -2832,7 +2865,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				// append __mo_index_pri_col projection for primary key
 				colName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = pkPos
 				// append __mo_index_idx_col projection for index columns, normal serial_full expression
-				idxExpr, err := serialIdxPkExpr(idxDef)
+				idxExpr, err := serialIdxPkExpr(idxDef, idxTableDefs[i])
 				if err != nil {
 					return err
 				}
@@ -2872,7 +2905,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				colName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = int32(len(newProjList))
 				newProjList = append(newProjList, idxPrimaryColExpr)
 
-				idxExpr, err := serialIdxPkExpr(idxDef)
+				idxExpr, err := serialIdxPkExpr(idxDef, idxTableDefs[i])
 				if err != nil {
 					return 0, err
 				}
@@ -2897,12 +2930,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			newProjList = append(newProjList, deferredKeep)
 		}
 		selectTag = finalProjTag
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_PROJECT,
-			ProjectList: newProjList,
-			Children:    []int32{lastNodeID},
-			BindingTags: []int32{selectTag},
-		}, bindCtx)
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys)
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
@@ -4082,4 +4110,58 @@ func (builder *QueryBuilder) buildValueScan(
 	}, bindCtx)
 
 	return nodeID, nil
+}
+
+// Number incoming rows before snapshot probes, which can reorder the source.
+// Conflict decisions must follow input order, independent of join order.
+func (builder *QueryBuilder) numberDMLRows(bindCtx *BindContext, id int32) (int32, *plan.Expr, error) {
+	fn, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	tag := builder.genNewBindTag()
+	window := &plan.WindowSpec{Name: "row_number", WindowFunc: fn, Frame: &plan.FrameClause{
+		Type: plan.FrameClause_ROWS, Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
+		End: &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true},
+	}}
+	id = builder.appendNode(&plan.Node{NodeType: plan.Node_WINDOW, Children: []int32{id}, BindingTags: []int32{tag},
+		WinSpecList: []*plan.Expr{{Typ: fn.Typ, Expr: &plan.Expr_W{W: window}}}}, bindCtx)
+	return id, GetColExpr(fn.Typ, tag, 0), nil
+}
+
+func (builder *QueryBuilder) restoreDMLOrder(bindCtx *BindContext, lastNodeID int32, ordinalExpr *plan.Expr) int32 {
+	return builder.appendNode(&plan.Node{NodeType: plan.Node_SORT, Children: []int32{lastNodeID}, OrderBy: []*plan.OrderBySpec{{Expr: DeepCopyExpr(ordinalExpr), Flag: plan.OrderBySpec_ASC | plan.OrderBySpec_INTERNAL}}, SpillMem: builder.sortSpillMem}, bindCtx)
+}
+
+// projectInsertRows keeps writer slots stable. Reuse projected columns for
+// plain keys and add private input slots only for computed comparison keys.
+func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr) int32 {
+	project := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{id},
+		BindingTags: []int32{tag}, ProjectList: cols}
+	if len(keys) == 0 {
+		return builder.appendNode(project, ctx)
+	}
+	inputTag := builder.genNewBindTag()
+	project.BindingTags[0] = inputTag
+	positions := make([]plan.UpdateUniqueKey, len(keys))
+	for i, key := range keys {
+		pos := -1
+		if ref := key.GetCol(); ref != nil {
+			pos = slices.IndexFunc(cols, func(col *plan.Expr) bool {
+				c := col.GetCol()
+				return c != nil && ref.RelPos == c.RelPos && ref.ColPos == c.ColPos
+			})
+		}
+		if pos < 0 {
+			pos = len(project.ProjectList)
+			project.ProjectList = append(project.ProjectList, key)
+		}
+		positions[i].Proposed = int32(pos)
+	}
+	id = builder.appendNode(project, ctx)
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_UPDATE_UNIQUE, Children: []int32{id}, BindingTags: []int32{tag},
+		ProjectList:     getProjectionByLastNodeWithTag(builder, id, inputTag),
+		UpdateUniqueCtx: &plan.UpdateUniqueCtx{RowId: -1, Active: -1, Keys: positions},
+	}, ctx)
 }

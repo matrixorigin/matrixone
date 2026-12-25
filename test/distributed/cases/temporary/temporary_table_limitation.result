@@ -7,8 +7,9 @@ data varchar(50)
 );
 insert into temp_truncate_test values (1, 'test1');
 insert into temp_truncate_test values (2, 'test2');
-truncate table temp_truncate_test;  -- 失败
-no such table unnormal_db.temp_truncate_test
+truncate table temp_truncate_test;
+select * from temp_truncate_test;
+➤ id[4,32,0]  ¦  data[12,-1,0]
 delete from temp_truncate_test;
 select * from temp_truncate_test;  -- 应该返回空结果
 ➤ id[4,32,0]  ¦  data[12,-1,0]
@@ -69,37 +70,32 @@ create temporary table temp_alter_column (
 id int,
 name varchar(50)
 );
-alter table temp_alter_column add column age int;  -- 失败
-alter table for temporary table is not yet implemented
+alter table temp_alter_column add column age int;
 drop table temp_alter_column;
 create temporary table temp_drop_column (
 id int,
 name varchar(50),
 age int
 );
-alter table temp_drop_column drop column age;  -- 失败
-alter table for temporary table is not yet implemented
+alter table temp_drop_column drop column age;
 drop table temp_drop_column;
 create temporary table temp_modify_column (
 id int,
 name varchar(50)
 );
-alter table temp_modify_column modify column name varchar(100);  -- 失败
-alter table for temporary table is not yet implemented
+alter table temp_modify_column modify column name varchar(100);
 drop table temp_modify_column;
 create temporary table temp_rename_column (
 id int,
 old_name varchar(50)
 );
-alter table temp_rename_column rename column old_name to new_name;  -- 失败
-alter table for temporary table is not yet implemented
+alter table temp_rename_column rename column old_name to new_name;
 drop table temp_rename_column;
 create temporary table temp_old_name (
 id int
 );
-alter table temp_old_name rename to temp_new_name;  -- 失败
-alter table for temporary table is not yet implemented
-drop table temp_old_name;
+alter table temp_old_name rename to temp_new_name;
+drop temporary table temp_new_name;
 create temporary table temp_duplicate (
 id int
 );

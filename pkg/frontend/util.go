@@ -288,10 +288,11 @@ func evalScalarExpression(
 
 	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
-		reqCtx:       execCtx.reqCtx,
-		ses:          ses,
-		remapDb:      execCtx.remapDb,
-		setVariables: execCtx.setVariables,
+		reqCtx:            execCtx.reqCtx,
+		ses:               ses,
+		remapDb:           execCtx.remapDb,
+		setVariables:      execCtx.setVariables,
+		statementUnixTime: execCtx.statementUnixTime,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the
@@ -1300,32 +1301,13 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 				}
 			}
 		case types.T_int8:
-			for rowIdx, row := range rows {
-				var val int8
-				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(int8)
-				}
-				err := vector.AppendFixed[int8](bat.Vecs[colIndex], val, false, pool)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
+			err = appendResultIntegerColumn[int8](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
+		case types.T_uint8:
+			err = appendResultIntegerColumn[uint8](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
 		case types.T_int16:
-			for rowIdx, row := range rows {
-				var val int16
-				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(int16)
-				}
-
-				err := vector.AppendFixed[int16](bat.Vecs[colIndex], val, false, pool)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
+			err = appendResultIntegerColumn[int16](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
+		case types.T_uint16:
+			err = appendResultIntegerColumn[uint16](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
 		case types.T_year:
 			for rowIdx, row := range rows {
 				var val types.MoYear
@@ -1341,33 +1323,13 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 				}
 			}
 		case types.T_int32:
-			for rowIdx, row := range rows {
-				var val int32
-				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(int32)
-				}
-
-				err := vector.AppendFixed[int32](bat.Vecs[colIndex], val, false, pool)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
+			err = appendResultIntegerColumn[int32](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
+		case types.T_uint32:
+			err = appendResultIntegerColumn[uint32](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
 		case types.T_int64:
-			for rowIdx, row := range rows {
-				var val int64
-				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(int64)
-				}
-
-				err := vector.AppendFixed[int64](bat.Vecs[colIndex], val, false, pool)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
+			err = appendResultIntegerColumn[int64](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
+		case types.T_uint64:
+			err = appendResultIntegerColumn[uint64](bat.Vecs[colIndex], rows, colIndex, nsp, pool)
 		case types.T_float64:
 			for rowIdx, row := range rows {
 				var val float64
@@ -1522,9 +1484,40 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			return nil, nil, moerr.NewInternalErrorNoCtxf("unsupported type %d", typ.Oid)
 		}
 
+		if err != nil {
+			bat.Clean(pool)
+			return nil, nil, err
+		}
 		bat.Vecs[colIndex].SetNulls(nsp)
 	}
 	return bat, planColDefs, nil
+}
+
+// appendResultIntegerColumn preserves the exact integer width and signedness
+// advertised by the result metadata. A mismatched producer returns a
+// conversion error.
+func appendResultIntegerColumn[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](
+	vec *vector.Vector, rows [][]any, colIndex int, nsp *nulls.Nulls, pool *mpool.MPool,
+) error {
+	for rowIdx, row := range rows {
+		if colIndex >= len(row) {
+			return moerr.NewInternalErrorNoCtxf("missing integer result column %d in row %d", colIndex, rowIdx)
+		}
+		var val T
+		if row[colIndex] == nil {
+			nsp.Add(uint64(rowIdx))
+		} else {
+			var ok bool
+			val, ok = row[colIndex].(T)
+			if !ok {
+				return moerr.NewInternalErrorNoCtxf("invalid integer result column %d in row %d: expected %T, got %T", colIndex, rowIdx, val, row[colIndex])
+			}
+		}
+		if err := vector.AppendFixed(vec, val, false, pool); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func getDecimal64FromRowValue(v any, typ types.Type) (types.Decimal64, error) {
@@ -1601,15 +1594,19 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 			}
 			tType = types.New(types.T_text, types.MaxVarcharLen, 0)
 		case defines.MYSQL_TYPE_TINY:
-			pType = plan.Type{
-				Id: int32(types.T_int8),
+			oid := types.T_int8
+			if !col.IsSigned() {
+				oid = types.T_uint8
 			}
-			tType = types.New(types.T_int8, 0, 0)
+			pType = plan.Type{Id: int32(oid)}
+			tType = types.New(oid, 0, 0)
 		case defines.MYSQL_TYPE_SHORT:
-			pType = plan.Type{
-				Id: int32(types.T_int16),
+			oid := types.T_int16
+			if !col.IsSigned() {
+				oid = types.T_uint16
 			}
-			tType = types.New(types.T_int16, 0, 0)
+			pType = plan.Type{Id: int32(oid)}
+			tType = types.New(oid, 0, 0)
 		case defines.MYSQL_TYPE_YEAR:
 			pType = plan.Type{
 				Id:    int32(types.T_year),
@@ -1617,15 +1614,19 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 			}
 			tType = types.T_year.ToType()
 		case defines.MYSQL_TYPE_LONG:
-			pType = plan.Type{
-				Id: int32(types.T_int32),
+			oid := types.T_int32
+			if !col.IsSigned() {
+				oid = types.T_uint32
 			}
-			tType = types.New(types.T_int32, 0, 0)
+			pType = plan.Type{Id: int32(oid)}
+			tType = types.New(oid, 0, 0)
 		case defines.MYSQL_TYPE_LONGLONG:
-			pType = plan.Type{
-				Id: int32(types.T_int64),
+			oid := types.T_int64
+			if !col.IsSigned() {
+				oid = types.T_uint64
 			}
-			tType = types.New(types.T_int64, 0, 0)
+			pType = plan.Type{Id: int32(oid)}
+			tType = types.New(oid, 0, 0)
 		case defines.MYSQL_TYPE_DOUBLE:
 			pType = plan.Type{
 				Id: int32(types.T_float64),

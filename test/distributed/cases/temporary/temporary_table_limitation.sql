@@ -3,11 +3,11 @@
 -- ============================================================================
 
 -- ============================================================================
--- 测试分类 1: truncate table (不支持)
+-- 测试分类 1: truncate table
 -- ============================================================================
 
 -- 测试用例 1.1: truncate 临时表
--- 预期结果: 报错，不支持 truncate
+-- 预期结果: 临时表被清空
 drop database if exists unnormal_db;
 create database unnormal_db;
 use unnormal_db;
@@ -19,7 +19,8 @@ create temporary table temp_truncate_test (
 insert into temp_truncate_test values (1, 'test1');
 insert into temp_truncate_test values (2, 'test2');
 
-truncate table temp_truncate_test;  -- 失败
+truncate table temp_truncate_test;
+select * from temp_truncate_test;
 
 -- 替代方案: 使用 delete
 delete from temp_truncate_test;
@@ -110,63 +111,63 @@ partition by range (year(sale_date)) (
 );  -- 失败
 
 -- ============================================================================
--- 测试分类 5: alter table 限制 (仅支持索引操作)
+-- 测试分类 5: alter table 列和表名变更
 -- ============================================================================
 
 -- 测试用例 5.1: alter table add column
--- 预期结果: 失败
+-- 预期结果: 成功
 create temporary table temp_alter_column (
     id int,
     name varchar(50)
 );
 
-alter table temp_alter_column add column age int;  -- 失败
+alter table temp_alter_column add column age int;
 
 drop table temp_alter_column;
 
 -- 测试用例 5.2: alter table drop column
--- 预期结果: 可能不支持
+-- 预期结果: 成功
 create temporary table temp_drop_column (
     id int,
     name varchar(50),
     age int
 );
 
-alter table temp_drop_column drop column age;  -- 失败
+alter table temp_drop_column drop column age;
 
 drop table temp_drop_column;
 
 -- 测试用例 5.3: alter table modify column
--- 预期结果: 不支持
+-- 预期结果: 成功
 create temporary table temp_modify_column (
     id int,
     name varchar(50)
 );
 
-alter table temp_modify_column modify column name varchar(100);  -- 失败
+alter table temp_modify_column modify column name varchar(100);
 
 drop table temp_modify_column;
 
 -- 测试用例 5.4: alter table rename column
--- 预期结果: 不支持
+-- 预期结果: 成功
 create temporary table temp_rename_column (
     id int,
     old_name varchar(50)
 );
 
-alter table temp_rename_column rename column old_name to new_name;  -- 失败
+alter table temp_rename_column rename column old_name to new_name;
 
 drop table temp_rename_column;
 
 -- 测试用例 5.5: alter table rename table
--- 预期结果: 不支持
+-- 预期结果: 成功
 create temporary table temp_old_name (
     id int
 );
 
-alter table temp_old_name rename to temp_new_name;  -- 失败
+alter table temp_old_name rename to temp_new_name;
 
-drop table temp_old_name;
+drop temporary table temp_new_name;
 
 -- ============================================================================
 -- 测试分类 6: 重复创建

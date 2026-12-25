@@ -414,7 +414,12 @@ drop table if exists t_odku_fk_uk_parent;
 -- select two original rows. Point probes also verify both index payloads.
 drop table if exists t_odku_float_identity;
 create table t_odku_float_identity(id double primary key, u int unique, v int);
+-- Seed a pre-upgrade pair. Restore admission before all writes under test.
+set @odku_saved_hints=@@optimizer_hints;
+set session optimizer_hints='skipDedup=1';
 insert into t_odku_float_identity values(cast('-0' as double),10,100),(cast('0' as double),20,200);
+set session optimizer_hints=@odku_saved_hints;
+insert into t_odku_float_identity values(0,30,300);
 select u, v from t_odku_float_identity order by u;
 insert into t_odku_float_identity values(2,20,1),(3,10,1) on duplicate key update v=v+values(v);
 select u, v from t_odku_float_identity order by u;

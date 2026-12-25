@@ -16,8 +16,10 @@ package frontend
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +54,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	plan0 "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
@@ -84,6 +87,238 @@ func mockRecordStatement(ctx context.Context) (context.Context, *gostub.Stubs) {
 		return ctx, nil
 	})
 	return ctx, stubs
+}
+
+func TestSessionTimestampToUnixNano(t *testing.T) {
+	maximum := float64(math.MaxInt64) / 1e9
+	for _, tc := range []struct {
+		name    string
+		seconds float64
+		want    int64
+	}{
+		{"whole", 1704067200, 1704067200000000000},
+		{"one_microsecond", 1704067200.000001, 1704067200000001000},
+		{"fraction_123456", 1704067200.123456, 1704067200123456000},
+		{"fraction_125000", 1704067200.125, 1704067200125000000},
+		{"fraction_250000", 1704067200.25, 1704067200250000000},
+		{"fraction_375000", 1704067200.375, 1704067200375000000},
+		{"fraction_500000", 1704067200.5, 1704067200500000000},
+		{"fraction_625000", 1704067200.625, 1704067200625000000},
+		{"fraction_750000", 1704067200.75, 1704067200750000000},
+		{"fraction_875000", 1704067200.875, 1704067200875000000},
+		{"fraction_999999", 1704067200.999999, 1704067200999999000},
+		{"zero", 0, 0},
+		{"smallest_positive", math.SmallestNonzeroFloat64, 0},
+		{"below_half_microsecond", math.Nextafter(0.0000005, 0), 0},
+		{"half_microsecond_even_down", 0.0000005, 0},
+		{"above_half_microsecond", math.Nextafter(0.0000005, 1), 1000},
+		{"half_microsecond_even_up", 0.0000015, 2000},
+		{"binary_half_even_down", 1.0078125, 1007812000},
+		{"binary_half_even_up", 1.0234375, 1023438000},
+		{"below_whole_second", math.Nextafter(1, 0), 999999000},
+		{"fraction_does_not_carry", 1.9999999, 1999999000},
+		{"maximum_whole", 9223372036, 9223372036000000000},
+		{"below_maximum", math.Nextafter(maximum, 0), 9223372036854774000},
+		{"maximum", maximum, 9223372036854775000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sessionTimestampToUnixNano(tc.seconds)
+			require.Equal(t, tc.want, got)
+			require.Zero(t, got%int64(time.Microsecond))
+			require.GreaterOrEqual(t, got, int64(0))
+		})
+	}
+}
+
+func TestSessionTimestampConversionDomain(t *testing.T) {
+	variable := gSysVarsDefs["timestamp"]
+	maximum := float64(math.MaxInt64) / 1e9
+	for _, value := range []float64{0, math.SmallestNonzeroFloat64, maximum} {
+		converted, err := variable.Type.Convert(value)
+		require.NoError(t, err)
+		require.Equal(t, value, converted)
+	}
+	for _, value := range []float64{-1, math.NaN(), math.Inf(-1), math.Inf(1), math.Nextafter(maximum, math.Inf(1))} {
+		_, err := variable.Type.Convert(value)
+		require.Error(t, err)
+	}
+}
+
+func TestStatementUnixTimeNanoAndOverrideHelpers(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+
+	// Cover every numeric/non-numeric branch in sessionTimestampOverrideValue.
+	for _, tc := range []struct {
+		raw      any
+		want     float64
+		override bool
+	}{
+		{float64(1704067200.125), 1704067200.125, true},
+		{float32(1704067200), float64(float32(1704067200)), true},
+		{int64(1704067200), 1704067200, true},
+		{uint64(1704067200), 1704067200, true},
+		{float64(0), 0, false},
+		{int64(-5), 0, false},
+		{"invalid", 0, false},
+		{nil, 0, false},
+	} {
+		got, ok := sessionTimestampOverrideValue(tc.raw)
+		require.Equal(t, tc.override, ok)
+		require.Equal(t, tc.want, got)
+	}
+
+	// Nil session and empty session gracefully return wall clock.
+	var nilSes *Session
+	_, ok := nilSes.rawSessionTimestampOverride()
+	require.False(t, ok)
+	before := time.Now().UnixNano()
+	require.GreaterOrEqual(t, statementUnixTimeNano(nil, nil), before)
+
+	ses, _ := newScalarSQLTestSession(t, 705)
+	ses.SetTenantInfo(getDefaultAccount())
+	ses.proc.Base.UnixTime = 0
+	live := ses.currentTimestampSysVar()
+	require.GreaterOrEqual(t, live, float64(before/int64(time.Microsecond))/1e6-1)
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", 1704067200.125))
+	require.Equal(t, int64(1704067200125000000), statementUnixTimeNano(ses, nil))
+
+	// Staged multi-assignment overlay takes precedence for both override and reset.
+	stagedOverride := &ExecCtx{setVariables: &setVariableOverlay{session: map[string]any{"timestamp": 1700000000.123456}}}
+	require.Equal(t, int64(1700000000123456000), statementUnixTimeNano(ses, stagedOverride))
+
+	beforeReset := time.Now().UnixNano()
+	stagedReset := &ExecCtx{setVariables: &setVariableOverlay{session: map[string]any{"timestamp": float64(0)}}}
+	gotReset := statementUnixTimeNano(ses, stagedReset)
+	require.GreaterOrEqual(t, gotReset, beforeReset)
+
+	// backSession walks parentBackSession chain to upstream override and executes via doComQueryInBack.
+	parentBack := &backSession{feSessionImpl: feSessionImpl{upstream: ses}}
+	nestedBack := &backSession{parentBackSession: parentBack, procedure: &procedureExecutionScope{}}
+	require.Equal(t, int64(1704067200125000000), statementUnixTimeNano(nestedBack, nil))
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", float64(0)))
+	require.GreaterOrEqual(t, statementUnixTimeNano(nestedBack, nil), beforeReset)
+
+	// Exercise doComQueryInBack procedure timestamp path end-to-end.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", 1704067200.25))
+	getPu(ses.GetService()).StorageEngine = ses.GetTxnHandler().GetStorage()
+	be := ses.GetBackgroundExec(ctx).(*backExec)
+	defer be.Close()
+	be.backSes.procedure = &procedureExecutionScope{}
+	require.NoError(t, be.Exec(ctx, "select unix_timestamp()"))
+	results := be.GetExecResultSet()
+	require.Len(t, results, 1)
+	gotUnix, err := results[0].(ExecResult).GetInt64(ctx, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1704067200), gotUnix)
+
+	// Cover latched unoverriddenUnixTime overlay + nil-session fallback + migration decode/range errors.
+	latchedNano := int64(1750000123456000000)
+	stagedLatched := &ExecCtx{setVariables: &setVariableOverlay{
+		session:              map[string]any{"timestamp": float64(0)},
+		unoverriddenUnixTime: latchedNano,
+	}}
+	require.Equal(t, latchedNano, statementUnixTimeNano(ses, stagedLatched))
+	ses.GetTxnCompileCtx().SetExecCtx(stagedLatched)
+	resolvedLatched, err := ses.GetTxnCompileCtx().ResolveVariable("timestamp", true, false)
+	require.NoError(t, err)
+	require.Equal(t, 1750000123.456, resolvedLatched)
+	require.GreaterOrEqual(t, currentStatementTimestampSysVar(nil, nil), float64(beforeReset/int64(time.Microsecond))/1e6-1)
+
+	// Old proxy without snapshot support refuses transfer after session timestamp was reset too.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", float64(0)))
+	_, err = exportMigrationSnapshot(ses, false)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+
+	// Cover evaluateStoredProcedureExprMode seeding and restoring proc.Base.UnixTime.
+	callerStale := int64(1750000000111000000)
+	ses.proc.Base.UnixTime = callerStale
+	ses.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses, proc: ses.proc})
+	scopes := []map[string]interface{}{{}}
+	typeScopes := []map[string]plan.Type{{}}
+	interp := &Interpreter{
+		ctx:          ctx,
+		ses:          ses,
+		bh:           be,
+		varScope:     &scopes,
+		varTypeScope: &typeScopes,
+		procedure:    be.backSes.procedure,
+	}
+	parsedExprStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select unix_timestamp()", 1)
+	require.NoError(t, err)
+	defer parsedExprStmt.Free()
+	exprVal, err := interp.evaluateStoredProcedureExpr(parsedExprStmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr, nil)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, exprVal.(int64), beforeReset/int64(time.Second))
+	require.Equal(t, callerStale, ses.proc.Base.UnixTime)
+
+	// Cover multi-assignment SET staging an unoverridden timestamp reset.
+	sesStage, wireStage := newScalarSQLTestSession(t, 708)
+	scalarSQL(t, sesStage, wireStage, "set timestamp = 1700000000")
+	scalarSQL(t, sesStage, wireStage, "set timestamp = 0, @same = (floor(@@timestamp) = unix_timestamp())")
+	requireScalarText(t, scalarSQL(t, sesStage, wireStage, "select @same"), "1")
+
+	// Cover latchUnoverriddenStatementUnixTime and beginProcedureStatementClock guard paths.
+	gotZero, restoreZero := latchUnoverriddenStatementUnixTime(ses, nil)
+	require.Zero(t, gotZero)
+	restoreZero()
+
+	ecNoProc := &ExecCtx{reqCtx: ctx, ses: ses}
+	latchedLive, restoreLive := latchUnoverriddenStatementUnixTime(ses, ecNoProc)
+	require.GreaterOrEqual(t, latchedLive, beforeReset)
+	reentrant, restoreReentrant := latchUnoverriddenStatementUnixTime(ses, ecNoProc)
+	require.Equal(t, latchedLive, reentrant)
+	restoreReentrant()
+	require.Equal(t, latchedLive, ecNoProc.statementUnixTime)
+	restoreLive()
+	require.Zero(t, ecNoProc.statementUnixTime)
+
+	nilExecBack := &backSession{
+		feSessionImpl: feSessionImpl{txnCompileCtx: &TxnCompilerContext{}},
+		procedure:     &procedureExecutionScope{},
+	}
+	nilExecInterp := &Interpreter{ses: nilExecBack, bh: be}
+	restoreNilExec := nilExecInterp.beginProcedureStatementClock()
+	require.False(t, nilExecInterp.statementClockActive)
+	restoreNilExec()
+
+	nilProcBack := &backSession{
+		feSessionImpl: feSessionImpl{txnCompileCtx: &TxnCompilerContext{execCtx: &ExecCtx{}}},
+		procedure:     &procedureExecutionScope{},
+	}
+	nilProcInterp := &Interpreter{ses: nilProcBack, bh: be}
+	restoreNilProc := nilProcInterp.beginProcedureStatementClock()
+	require.False(t, nilProcInterp.statementClockActive)
+	restoreNilProc()
+
+	// Corrupted or out-of-range migration snapshot payloads fail closed on Migrate.
+	stubSeededRoleRuleCache(t)
+	badDst, _ := newScalarSQLTestSession(t, 709)
+	badDst.SetTenantInfo(getDefaultAccount())
+	defer badDst.SetTenantInfo(nil)
+	badDst.ruleCache = &roleRuleCache{}
+	role := migrationRoleState(badDst)
+	corruptPayload := append(bytes.Clone(migrationSnapshotTimestampPrefix), []byte("corrupt")...)
+	err = Migrate(ctx, badDst, &query.MigrateConnToRequest{
+		ConnID:          709,
+		RoleState:       role,
+		UserDefinedVars: corruptPayload,
+	})
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+
+	var invalidSnapBuf bytes.Buffer
+	invalidSnapBuf.Write(migrationSnapshotTimestampPrefix)
+	require.NoError(t, gob.NewEncoder(&invalidSnapBuf).Encode(migrationSnapshot{
+		AccessMode:        tree.ACCESS_MODE_READ_WRITE,
+		TimestampOverride: -5,
+	}))
+	err = Migrate(ctx, badDst, &query.MigrateConnToRequest{
+		ConnID:          709,
+		RoleState:       role,
+		UserDefinedVars: invalidSnapBuf.Bytes(),
+	})
+	require.Error(t, err)
 }
 
 func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {
@@ -169,6 +404,285 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	snapshot := ses.diagnosticsSnapshot()
 	snapshot.records[0].Code = 2000
 	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().records[0].Code)
+}
+
+func TestCreateTableNoteWarningCountSessionVariable(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{}}
+	batch := ses.NewWarningDiagnosticBatch()
+	batch.AddNote(1050, func() string { return "Table 't' already exists" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.ShowWarnings{})
+	require.EqualValues(t, 1, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err := ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	require.Zero(t, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err = ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	// The SQL variable reports the full total, unlike the saturated wire count.
+	ses.errInfo.total = 65536
+	require.EqualValues(t, 65535, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err = ses.GetSessionSysVar("WARNING_COUNT")
+	require.NoError(t, err)
+	require.EqualValues(t, 65536, count)
+	_, err = ses.GetGlobalSysVar("warning_count")
+	require.Error(t, err)
+	require.Error(t, ses.SetSessionSysVar(t.Context(), "warning_count", uint64(0)))
+}
+
+func TestWarningCountIncludesErrorDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		warnings uint64
+		errors   int
+		sealed   bool
+		overflow bool
+		retained int
+		want     uint64
+	}{
+		{name: "error_only", limit: 1024, errors: 1, retained: 1, want: 1},
+		{name: "warnings_and_error", limit: 1024, warnings: 2, errors: 1, retained: 3, want: 3},
+		{name: "max_error_count_zero", errors: 1, want: 1},
+		{name: "sealed_error", limit: 1024, warnings: 1, errors: 1, sealed: true, retained: 1, want: 2},
+		{name: "saturated_total", limit: 1024, errors: 2, overflow: true, retained: 2, want: math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{}}
+			ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": tc.limit}}
+			if tc.warnings != 0 {
+				batch := ses.NewWarningDiagnosticBatch()
+				for i := uint64(0); i < tc.warnings; i++ {
+					batch.AddWarning(1265, func() string { return "truncated" })
+				}
+				ses.PublishWarningDiagnosticBatch(batch)
+			}
+			ses.errInfo.sealed = tc.sealed
+			if tc.overflow {
+				ses.errInfo.total = math.MaxUint64 - 1
+			}
+			for i := 0; i < tc.errors; i++ {
+				ses.appendErrorDiagnostic(1050, "table t already exists")
+			}
+			// Only non-error conditions contribute to OK/EOF warning counts.
+			wireCount := tc.warnings
+			if tc.overflow {
+				wireCount = math.MaxUint16
+			}
+			require.EqualValues(t, wireCount, ses.statementWarningCount())
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.ShowWarnings{})
+			require.Len(t, ses.diagnosticsSnapshot().records, tc.retained)
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+			count, err := ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, count)
+			errorCount, err := ses.GetSessionSysVar("error_count")
+			require.NoError(t, err)
+			require.EqualValues(t, tc.errors, errorCount)
+			require.Empty(t, ses.diagnosticsSnapshot().records)
+			require.Zero(t, ses.statementWarningCount())
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+			count, err = ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+	t.Run("saturated_error_counter", func(t *testing.T) {
+		ses := &Session{errInfo: &errInfo{errorTotal: math.MaxUint64}}
+		ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": int64(0)}}
+		ses.appendErrorDiagnostic(1050, "table t already exists")
+		require.Equal(t, uint64(math.MaxUint64), ses.errInfo.errorTotal)
+		require.Zero(t, ses.statementWarningCount())
+		ses.resetDiagnostics()
+		count, err := ses.GetSessionSysVar("warning_count")
+		require.NoError(t, err)
+		require.Equal(t, uint64(math.MaxUint64), count)
+		require.Zero(t, ses.errInfo.errorTotal)
+		errorCount, err := ses.GetSessionSysVar("error_count")
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(math.MaxUint64), errorCount)
+	})
+}
+
+func TestShowDiagnosticCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		info             *errInfo
+		warnings, errors uint64
+	}{
+		{"no area", nil, 0, 0},
+		{"mixed", &errInfo{total: 3, errorTotal: 2}, 5, 2},
+		{"saturation", &errInfo{total: math.MaxUint64, errorTotal: math.MaxUint64}, math.MaxUint64, math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: tc.info}
+			for _, show := range []struct {
+				stmt       tree.Statement
+				errorsOnly bool
+				header     string
+				want       uint64
+			}{
+				{&tree.ShowWarnings{Count: true}, false, "@@session.warning_count", tc.warnings},
+				{&tree.ShowErrors{Count: true}, true, "@@session.error_count", tc.errors},
+			} {
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				execCtx := &ExecCtx{reqCtx: t.Context(), stmt: show.stmt}
+				resetDiagnosticsForStatement(ses, execCtx, &UserInput{}, show.stmt)
+				require.NoError(t, doShowErrors(ses, execCtx, show.errorsOnly))
+				mrs := ses.GetMysqlResultSet()
+				require.Len(t, mrs.Columns, 1)
+				col := mrs.Columns[0].(*MysqlColumn)
+				require.Equal(t, show.header, col.Name())
+				require.Equal(t, defines.MYSQL_TYPE_LONGLONG, col.ColumnType())
+				require.False(t, col.IsSigned())
+				require.Equal(t, [][]interface{}{{show.want}}, mrs.Data)
+			}
+			ses.resetDiagnostics()
+			warningCount, err := ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			require.Equal(t, tc.warnings, warningCount)
+			errorCount, err := ses.GetSessionSysVar("ERROR_COUNT")
+			require.NoError(t, err)
+			require.Equal(t, tc.errors, errorCount)
+			ses.resetDiagnostics()
+			errorCount, err = ses.GetSessionSysVar("error_count")
+			require.NoError(t, err)
+			require.Zero(t, errorCount)
+		})
+	}
+}
+
+func TestShowDiagnosticCountRetentionAndLimit(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{}}
+	ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": int64(3)}}
+	ses.appendErrorDiagnostic(1001, "first")
+	batch := ses.NewWarningDiagnosticBatch()
+	batch.AddWarning(1265, func() string { return "warning" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	ses.appendErrorDiagnostic(1002, "second")
+	ses.appendErrorDiagnostic(1003, "omitted")
+	require.Len(t, ses.diagnosticsSnapshot().records, 3)
+	warnings, errors := ses.diagnosticCounts()
+	require.EqualValues(t, 4, warnings)
+	require.EqualValues(t, 3, errors)
+
+	for _, tc := range []struct {
+		sql     string
+		want    [][]interface{}
+		invalid bool
+	}{
+		{"show errors limit 1, 1", [][]interface{}{{"Error", int16(1002), "second"}}, false},
+		{"show warnings limit 1 offset 1", [][]interface{}{{"Warning", int16(1265), "warning"}}, false},
+		{"show errors limit 0", nil, false},
+		{"show errors limit 99,1", nil, false},
+		{"show warnings limit ( +1 )", [][]interface{}{{"Error", int16(1001), "first"}}, false},
+		{"show errors limit 18446744073709551615", [][]interface{}{{"Error", int16(1001), "first"}, {"Error", int16(1002), "second"}}, false},
+		{"show errors limit -1", nil, true},
+		{"show errors limit 1.5", nil, true},
+		{"show errors limit -1, 2", nil, true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, errorsOnly := stmt.(*tree.ShowErrors)
+			ses.SetMysqlResultSet(&MysqlResultSet{})
+			err = doShowErrors(ses, &ExecCtx{reqCtx: t.Context(), stmt: stmt}, errorsOnly)
+			if tc.invalid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ses.GetMysqlResultSet().Data)
+		})
+	}
+	_, _, err := parseDiagnosticLimit(t.Context(), &tree.Limit{})
+	require.Error(t, err)
+	ses.resetDiagnostics()
+	count, err := ses.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, count)
+	require.Error(t, ses.SetSessionSysVar(t.Context(), "error_count", uint64(1)))
+	_, err = ses.GetGlobalSysVar("error_count")
+	require.Error(t, err)
+}
+
+func TestShowDiagnosticCountSavedBatch(t *testing.T) {
+	for _, stmt := range []tree.Statement{&tree.ShowWarnings{Count: true}, &tree.ShowErrors{Count: true}} {
+		t.Run(stmt.GetStatementType(), func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{total: math.MaxUint64 - 1, errorTotal: 1}}
+			ses.SetMysqlResultSet(&MysqlResultSet{})
+			_, errorsOnly := stmt.(*tree.ShowErrors)
+			require.NoError(t, doShowErrors(ses, &ExecCtx{reqCtx: t.Context(), stmt: stmt}, errorsOnly))
+			mrs := ses.GetMysqlResultSet()
+			pool := mpool.MustNewZero()
+			defer mpool.DeleteMPool(pool)
+			require.NotPanics(t, func() {
+				data, defs, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+				require.NoError(t, err)
+				defer data.Clean(pool)
+				require.EqualValues(t, types.T_uint64, defs.ResultCols[0].Typ.Id)
+				want := uint64(math.MaxUint64)
+				if errorsOnly {
+					want = 1
+				}
+				require.Equal(t, []uint64{want}, vector.MustFixedColNoTypeCheck[uint64](data.Vecs[0]))
+			})
+			require.Zero(t, pool.CurrNB())
+		})
+	}
+}
+
+func TestFailedDiagnosticStatementReplacesArea(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		internal, migration, derived bool
+	}{
+		{name: "client"},
+		{name: "internal", internal: true},
+		{name: "migration", migration: true},
+		{name: "derived", derived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{}}
+			ses.ReplaceDerivedStmt(tc.derived)
+			batch := ses.NewWarningDiagnosticBatch()
+			batch.AddNote(1050, func() string { return "old note" })
+			batch.AddWarning(1265, func() string { return "old warning" })
+			ses.PublishWarningDiagnosticBatch(batch)
+			ses.appendErrorDiagnostic(1050, "old error")
+			execCtx := &ExecCtx{reqCtx: t.Context(), input: &UserInput{isInternalInput: tc.internal}, inMigration: tc.migration}
+			for _, sql := range []string{"show warnings limit -1", "show errors limit 1.5", "show errors limit -1, 2"} {
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				execCtx.stmt = stmt
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				_, errorsOnly := stmt.(*tree.ShowErrors)
+				err = handleShowErrors(ses, execCtx, errorsOnly)
+				stmt.Free()
+				require.ErrorContains(t, err, "SHOW diagnostics LIMIT")
+				if tc.internal || tc.migration || tc.derived {
+					warnings, errors := ses.diagnosticCounts()
+					require.EqualValues(t, 3, warnings)
+					require.EqualValues(t, 1, errors)
+					require.Len(t, ses.diagnosticsSnapshot().records, 3)
+					continue
+				}
+				// The client ERR packet records the failure after the handler.
+				ses.appendErrorDiagnostic(20101, err.Error())
+				warnings, errors := ses.diagnosticCounts()
+				require.EqualValues(t, 1, warnings)
+				require.EqualValues(t, 1, errors)
+				require.Equal(t, []process.WarningDiagnostic{{Level: "Error", Code: 20101, Message: err.Error()}}, ses.diagnosticsSnapshot().records)
+			}
+			ses.resetDiagnostics()
+		})
+	}
 }
 
 func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
@@ -7620,6 +8134,9 @@ func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 
 func TestClientDDLCommitBoundary(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 80)
+	if !requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("default TRUNCATE must commit")
+	}
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("default CREATE must stay transactional")
 	}
@@ -7644,4 +8161,34 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("native CREATE must stay transactional")
 	}
+	if requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("native TRUNCATE must stay transactional even with mo_mysql_ddl_compat enabled")
+	}
+}
+
+func TestUpdateChangedRowsOptIn(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 81)
+	require.False(t, ses.updateChangedRows(), "changed-row counting must be opt-in")
+	scalarSQL(t, ses, wire, "set session mo_update_changed_rows=1")
+	require.True(t, ses.updateChangedRows())
+	scalarSQL(t, ses, wire, "set session mo_update_changed_rows=0")
+	require.False(t, ses.updateChangedRows())
+}
+
+func TestClientUpdateCountsRequestScope(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 82)
+	exec := &ExecCtx{reqCtx: context.Background(), ses: ses, stmt: &tree.Update{}}
+	compiler := &TxnCompilerContext{execCtx: exec}
+	require.False(t, compiler.ClientUpdateCounts())
+	scalarSQL(t, ses, wire, "set session mo_update_changed_rows=1")
+	require.True(t, compiler.ClientUpdateCounts())
+	exec.stmt = &tree.ExplainStmt{}
+	require.False(t, compiler.ClientUpdateCounts())
+	exec.stmt = &tree.ExplainAnalyze{}
+	require.False(t, compiler.ClientUpdateCounts())
+	exec.stmt = &tree.Update{}
+	ses.mu.Lock()
+	ses.isInternal = true
+	ses.mu.Unlock()
+	require.False(t, compiler.ClientUpdateCounts(), "internal updates must count matched rows even when the session opts in")
 }

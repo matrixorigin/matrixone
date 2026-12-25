@@ -76,7 +76,7 @@ func (builder *QueryBuilder) applyEnumSetHashKeys() {
 			continue
 		}
 		switch builder.qry.Nodes[nodeID].NodeType {
-		case plan.Node_UNION, plan.Node_MINUS, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+		case plan.Node_UNION, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
 		default:
 			continue
 		}

@@ -42,7 +42,7 @@ func bindAndOptimizeSelectQueryWithValidator(
 	skipStats bool,
 	allowZeroScalarRewrite bool,
 	mode viewBindingMode,
-	validate func(*Query, *BindContext) error,
+	validate func(*QueryBuilder, *BindContext) error,
 ) (*Plan, error) {
 	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, mode, validate, nil, nil)
 }
@@ -52,7 +52,7 @@ func buildSelectWithMetadata(
 	ctx CompilerContext,
 	stmt *tree.Select,
 	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
-	validate func(*Query, *BindContext) error,
+	validate func(*QueryBuilder, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
 ) (*Plan, error) {
@@ -65,7 +65,7 @@ func buildSelectWithOptions(
 	stmt *tree.Select,
 	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
 	mode viewBindingMode,
-	validate func(*Query, *BindContext) error,
+	validate func(*QueryBuilder, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
 ) (*Plan, error) {
@@ -102,7 +102,7 @@ func buildSelectWithOptions(
 	}
 	builder.qry.Steps = append(builder.qry.Steps, rootId)
 	if validate != nil {
-		if err = validate(builder.qry, bindCtx); err != nil {
+		if err = validate(builder, bindCtx); err != nil {
 			return nil, err
 		}
 	}
@@ -137,6 +137,9 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	}
 	builder.returningRequested = stmt.HasReturning()
 
+	if !stmt.Overwrite && len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "INSERT with explicit PARTITION selection")
+	}
 	rootId, err := builder.bindInsert(stmt, bindCtx)
 	if err != nil {
 		if stmt.HasReturning() {
@@ -215,6 +218,9 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "REPLACE with explicit PARTITION selection")
+	}
 	rootId, err := builder.bindReplace(stmt, bindCtx)
 	if err != nil {
 		// REPLACE is the one DML entry point with no legacy-planner fallback:
@@ -369,6 +375,9 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	}
 	builder.returningRequested = stmt.HasReturning()
 
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "DELETE with explicit PARTITION selection")
+	}
 	rootId, err := builder.bindDelete(ctx, stmt, bindCtx)
 	if err != nil {
 		if stmt.HasReturning() {
@@ -754,6 +763,8 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*P
 		return buildShowColumns(stmt, ctx)
 	case *tree.ShowTableStatus:
 		return buildShowTableStatus(stmt, ctx)
+	case *tree.ShowCollation:
+		return buildShowCollation(stmt, ctx)
 	case *tree.ShowTarget:
 		return buildShowTarget(stmt, ctx)
 	case *tree.ShowIndex:
@@ -765,7 +776,7 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*P
 	case *tree.ShowStatus:
 		return buildShowStatus(stmt, ctx)
 	case *tree.ShowProcessList:
-		return buildShowProcessList(ctx)
+		return buildShowProcessList(stmt, ctx)
 	case *tree.ShowLocks:
 		return buildShowLocks(stmt, ctx)
 	case *tree.ShowNodeList:

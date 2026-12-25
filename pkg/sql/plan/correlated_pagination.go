@@ -103,7 +103,7 @@ func zeroLimitScalarSourceSafe(statement tree.SelectStatement, ctx *BindContext)
 	}
 	clause, ok := selectNode.Select.(*tree.SelectClause)
 	if !ok || clause == nil || clause.Distinct || clause.GroupBy != nil ||
-		clause.Having != nil || clause.Option != 0 || clause.From == nil ||
+		clause.Having != nil || len(clause.Windows) != 0 || clause.Option != 0 || clause.From == nil ||
 		len(clause.From.Tables) != 1 || len(clause.Exprs) != 1 ||
 		clause.Exprs[0].Expr == nil {
 		return false
@@ -1217,7 +1217,7 @@ func paginationPreservableExpr(expr *plan.Expr) bool {
 		}
 		overloadID := item.F.Func.Obj & function.DistinctMask
 		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
-		if !ok || overload.CannotFold() {
+		if !ok || overload.CannotFold() || overload.HasRowScopedDiagnostics() {
 			return false
 		}
 		for _, arg := range item.F.Args {
@@ -1660,6 +1660,21 @@ func (builder *QueryBuilder) appendPaginationWindow(
 	return input, GetColExpr(fn.Typ, tag, 0), nil
 }
 
+func (builder *QueryBuilder) correlatedPageOffset(node *plan.Node, limit uint64) (uint64, error) {
+	offset := uint64(0)
+	if node.Offset != nil {
+		var ok bool
+		offset, ok = getLiteralUint64(node.Offset)
+		if !ok {
+			return 0, moerr.NewNYI(builder.GetContext(), "dynamic OFFSET in correlated subquery")
+		}
+	}
+	if offset > math.MaxInt64 || limit > uint64(math.MaxInt64)-offset {
+		return 0, moerr.NewNYI(builder.GetContext(), "correlated LIMIT or OFFSET larger than INT64_MAX")
+	}
+	return offset, nil
+}
+
 // rewriteCorrelatedPagination preserves the evaluation boundary of LIMIT and
 // OFFSET while decorrelating an equality-correlated subquery. Before predicate
 // pull-up, pagination runs once for every outer correlation key. After pull-up,
@@ -1689,16 +1704,9 @@ func (builder *QueryBuilder) rewriteCorrelatedPagination(
 		return nodeID, nil
 	}
 
-	offset := uint64(0)
-	if node.Offset != nil {
-		var ok bool
-		offset, ok = getLiteralUint64(node.Offset)
-		if !ok {
-			return 0, moerr.NewNYI(builder.GetContext(), "dynamic OFFSET in correlated subquery")
-		}
-	}
-	if offset > math.MaxInt64 || limit > uint64(math.MaxInt64)-offset {
-		return 0, moerr.NewNYI(builder.GetContext(), "correlated LIMIT or OFFSET larger than INT64_MAX")
+	offset, err := builder.correlatedPageOffset(node, limit)
+	if err != nil {
+		return 0, err
 	}
 	if node.RankOption != nil {
 		return 0, moerr.NewNYI(builder.GetContext(), "correlated LIMIT with BY RANK")
@@ -1749,7 +1757,6 @@ func (builder *QueryBuilder) rewriteCorrelatedPagination(
 				"correlated LIMIT partition key type %s", makeTypeByPlan2Expr(key))
 		}
 	}
-
 	inputID := nodeID
 	if node.NodeType == plan.Node_SORT {
 		if len(node.Children) != 1 {

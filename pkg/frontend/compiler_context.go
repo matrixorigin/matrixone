@@ -180,18 +180,26 @@ func (tcc *TxnCompilerContext) MySQLDDLCompat() bool {
 	return ok && ses.mysqlDDLCompat()
 }
 
-// ClientUpdateCounts opts in only for foreground MySQL requests. Background
-// executors use the matched count for internal state transitions.
+// ClientUpdateCounts opts in only for foreground MySQL requests that set
+// mo_update_changed_rows. Background executors use the matched count for
+// internal state transitions.
 func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {
 	if tcc.execCtx == nil || tcc.execCtx.reqCtx == nil || defines.IsInternalExecutor(tcc.execCtx.reqCtx) {
 		return false
 	}
 	ses, ok := tcc.GetSession().(*Session)
-	if !ok || ses == nil || ses.GetIsInternal() {
+	if !ok || ses == nil {
+		return false
+	}
+	if frozen := tcc.execCtx.preparedCountChangedRows; frozen != nil {
+		if !*frozen || ses.GetIsInternal() {
+			return false
+		}
+	} else if !ses.updateChangedRows() {
 		return false
 	}
 	switch tcc.execCtx.stmt.(type) {
-	case *tree.ExplainStmt, *tree.ExplainAnalyze:
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 		return false
 	}
 	return true
@@ -306,6 +314,14 @@ func (tcc *TxnCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 		return false
 	}
 	return execCtx.input.restoreView.legacyRightJoinUsingStar
+}
+
+// GetRestoreViewLegacyIntegerCast applies only while replaying stored CREATE VIEW SQL.
+func (tcc *TxnCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	return execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil && execCtx.input.restoreView.legacyIntegerCast
 }
 
 // GetRestoreViewLegacyEpoch applies only while replaying stored CREATE VIEW SQL.
@@ -1014,7 +1030,17 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 			if isGlobalVar {
 				variables = staged.global
 			}
-			if value, ok := variables[canonicalSystemVariableName(varName)]; ok {
+			canonical := canonicalSystemVariableName(varName)
+			if value, ok := variables[canonical]; ok {
+				if !isGlobalVar && canonical == "timestamp" {
+					if seconds, overridden := sessionTimestampOverrideValue(value); overridden {
+						return seconds, nil
+					}
+					if staged.unoverriddenUnixTime > 0 {
+						return unixNanoToTimestampSysVar(staged.unoverriddenUnixTime), nil
+					}
+					return currentStatementTimestampSysVar(tcc.execCtx, tcc.GetSession()), nil
+				}
 				return value, nil
 			}
 		}

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -216,20 +217,38 @@ func init() {
 	gob.Register([]types.Float16{})
 }
 
+// Prefix migration snapshots carrying an active session timestamp override so
+// older destinations reject the transfer instead of silently dropping it.
+var migrationSnapshotTimestampPrefix = []byte("mo:mig:ts:v1\x00")
+
 // The proxy forwards UserDefinedVars as opaque bytes. Keep the read
 // minimum and evaluated values in one snapshot so a map-only decoder
 // rejects the transfer instead of silently dropping the read minimum.
 type migrationSnapshot struct {
-	LastCommitTS timestamp.Timestamp
-	FoundRows    uint64
-	ShowFields   uint64
-	UserVars     map[string]*UserDefinedVar
-	AccessMode   tree.AccessModeType
+	LastCommitTS             timestamp.Timestamp
+	FoundRows                uint64
+	ShowFields               uint64
+	UserVars                 map[string]*UserDefinedVar
+	AccessMode               tree.AccessModeType
+	SessionIsolation         string
+	ImplicitSessionIsolation string
+	TimestampOverride        float64
+}
+
+func decodeMigrationSnapshot(data []byte) (migrationSnapshot, error) {
+	payload := bytes.TrimPrefix(data, migrationSnapshotTimestampPrefix)
+	snapshot := migrationSnapshot{
+		UserVars: make(map[string]*UserDefinedVar),
+	}
+	if err := gob.NewDecoder(bytes.NewReader(payload)).Decode(&snapshot); err != nil {
+		return migrationSnapshot{}, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	return snapshot, nil
 }
 
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	// Check after the routine's in-flight gate, including multi-statement SET.
-	if ses.hasSessionDefault.Load() || ses.GetTxnHandler().hasPendingAccessMode() {
+	if ses.hasSessionDefault.Load() || ses.GetTxnHandler().hasPendingCharacteristics() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	snapshot := migrationSnapshot{
@@ -240,12 +259,24 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	if value, _ := ses.GetSessionSysVar("transaction_read_only"); value == int64(1) {
 		snapshot.AccessMode = tree.ACCESS_MODE_READ_ONLY
 	}
+	value, _ := ses.GetSessionSysVar("transaction_isolation")
+	level, _ := value.(string)
+	if ses.isolationExplicit.Load() {
+		snapshot.SessionIsolation = level
+	} else {
+		snapshot.ImplicitSessionIsolation = level
+	}
+	if seconds, overridden := ses.rawSessionTimestampOverride(); overridden {
+		snapshot.TimestampOverride = seconds
+	}
 	ses.mu.Lock()
 	snapshot.FoundRows = ses.lastFoundRows
 	if !supported {
 		hasUserVars := len(ses.userDefinedVars) != 0
 		ses.mu.Unlock()
-		if snapshot.FoundRows != 0 || snapshot.ShowFields != 0 || hasUserVars || !snapshot.LastCommitTS.IsEmpty() || snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY {
+		if snapshot.FoundRows != 0 || snapshot.ShowFields != 0 || hasUserVars || !snapshot.LastCommitTS.IsEmpty() ||
+			snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY || snapshot.SessionIsolation != "" ||
+			snapshot.TimestampOverride > 0 || ses.hasTimestampSet.Load() {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		return nil, nil
@@ -253,6 +284,9 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	snapshot.UserVars = maps.Clone(ses.userDefinedVars)
 	ses.mu.Unlock()
 	var data bytes.Buffer
+	if snapshot.TimestampOverride > 0 {
+		data.Write(migrationSnapshotTimestampPrefix)
+	}
 	if err := gob.NewEncoder(&data).Encode(snapshot); err != nil {
 		return nil, err
 	}
@@ -262,6 +296,10 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 // Validate the whole SET before applying any assignments. In particular,
 // DEFAULT late in a list must not leave earlier session or CN changes behind.
 func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error) {
+	return migrationSetAssignmentsForReplay(sv, false)
+}
+
+func migrationSetAssignmentsForReplay(sv *tree.SetVar, skipTimestamp bool) ([]*tree.VarAssignmentExpr, error) {
 	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
 	for _, assign := range sv.Assignments {
 		if !assign.SetNames && (!assign.System || assign.Global) {
@@ -269,7 +307,13 @@ func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error)
 		}
 		// The evaluated session default is restored from the snapshot.
 		// A previously consumed one-shot assignment has no state to replay.
-		if assign.SetsNextTransactionReadOnly() {
+		if setsNextTransactionCharacteristic(assign) {
+			continue
+		}
+		// When a migration snapshot is present, it owns the evaluated session
+		// timestamp override (or unoverridden zero), avoiding stale/drifting
+		// replay of computed or deduplicated SET timestamp statements.
+		if skipTimestamp && assign.System && !assign.Global && canonicalSystemVariableName(assign.Name) == "timestamp" {
 			continue
 		}
 		if !migrationReplayableSetValue(assign.Value) ||
@@ -292,7 +336,7 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 	case *tree.NumVal, *tree.StrVal, *tree.UnresolvedName:
 		return true
 	case *tree.VarExpr:
-		return e.System && !e.Global
+		return e.System && !e.Global && !strings.EqualFold(e.Name, "timestamp")
 	case *tree.ParenExpr:
 		return migrationReplayableSetValue(e.Expr)
 	case *tree.UnaryExpr:
@@ -326,7 +370,7 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 }
 
 // Replay client SQL after role equivalence is established on the destination.
-func replayMigrationVariables(ctx context.Context, ses *Session, statements []string) (map[string]any, error) {
+func replayMigrationVariables(ctx context.Context, ses *Session, statements []string, skipTimestamp bool) (map[string]any, error) {
 	pending := make(map[string]any)
 	for _, sql := range statements {
 		stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, parserLowerCaseTableNames(ses), sessionSQLModeForParser(ses))
@@ -339,7 +383,13 @@ func replayMigrationVariables(ctx context.Context, ses *Session, statements []st
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 
-		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true, migrationRuntimeVars: pending}
+		ec := &ExecCtx{
+			reqCtx:                 ctx,
+			ses:                    ses,
+			inMigration:            true,
+			migrationSkipTimestamp: skipTimestamp,
+			migrationRuntimeVars:   pending,
+		}
 		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_QUERY, data: []byte(sql)})
 		ec.Close()
 		if err != nil {
@@ -362,7 +412,8 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		!migrationTempTablesMatch(ses, stmt) ||
 		stmt.defaultDatabase != ses.GetDatabaseName() ||
 		stmt.schedulingSQLMode != sessionSQLModeForParser(ses) ||
-		stmt.NativeMode != ses.sqlModeHasMatrixOneNative() {
+		stmt.NativeMode != ses.sqlModeHasMatrixOneNative() ||
+		stmt.onlyFullGroupBySet && stmt.OnlyFullGroupBy != ses.sqlModeHasOnlyFullGroupBy() {
 		return nil
 	}
 	if !canReplayMigrationStatement(stmt.PrepareStmt) {
@@ -373,6 +424,11 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		return nil
 	}
 	principal := currentAuthorizationPrincipal(ses)
+	// The destination replays session settings before it prepares statements,
+	// so a PREPARE-time UPDATE counting mode that differs from the replayed
+	// session value must fail the proof. Omitted when false or not an UPDATE so
+	// other statements keep their previous digest.
+	_, isUpdate := stmt.PrepareStmt.(*tree.Update)
 	proof, err := json.Marshal(struct {
 		Account, User, Role uint32
 		Secondary, Native   bool
@@ -382,12 +438,14 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		ParameterCount      int
 		LowerCaseTableNames int64
 		OptimizerHints      string
+		CountChangedRows    bool `json:",omitempty"`
 	}{
 		Account: principal.account, User: principal.user, Role: principal.role,
 		Secondary: principal.secondary, Native: stmt.NativeMode,
 		Name: stmt.Name, SQL: stmt.Sql, DB: stmt.defaultDatabase, Mode: stmt.schedulingSQLMode,
 		ParamTypes: stmt.ParamTypes, Columns: stmt.ColDefData, ParameterCount: len(control.ParamTypes),
 		LowerCaseTableNames: parserLowerCaseTableNames(ses), OptimizerHints: stmt.optimizerHints,
+		CountChangedRows: isUpdate && stmt.countChangedRows,
 	})
 	if err != nil {
 		return nil

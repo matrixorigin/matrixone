@@ -527,6 +527,9 @@ func (svdt SystemVariableDoubleType) String() string {
 func (svdt SystemVariableDoubleType) Convert(value interface{}) (interface{}, error) {
 	cv1 := func(x float64) (interface{}, error) {
 		if x >= svdt.minimum && x <= svdt.maximum {
+			if x == 0 {
+				return float64(0), nil
+			}
 			return x, nil
 		}
 		return nil, errorConvertToDoubleFailed
@@ -1608,6 +1611,16 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:    InitSystemVariableBoolType("mo_mysql_ddl_compat"),
 		Default: int8(0),
 	},
+	// MySQL reports changed rather than matched rows for UPDATE. Computing it
+	// reads the old value of every assigned column, which adds a column decode
+	// to each point UPDATE, so clients opt in.
+	"mo_update_changed_rows": {
+		Name:    "mo_update_changed_rows",
+		Scope:   ScopeBoth,
+		Dynamic: true,
+		Type:    InitSystemVariableBoolType("mo_update_changed_rows"),
+		Default: int8(0),
+	},
 	//whether TN does primary key uniqueness check against transaction's workspace or not.
 	"mo_pk_check_by_dn": {
 		Name:              "mo_pk_check_by_dn",
@@ -2076,6 +2089,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("explicit_defaults_for_timestamp"),
 		Default:           int64(1),
+	},
+	"timestamp": {
+		Name:              "timestamp",
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableDoubleType("timestamp", 0, float64(math.MaxInt64)/1e9),
+		Default:           float64(0),
 	},
 	"external_user": {
 		Name:              "external_user",
@@ -2571,6 +2592,22 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("max_digest_length", 0, 1048576, false),
 		Default:           int64(1024),
+	},
+	"warning_count": {
+		Name:              "warning_count",
+		Scope:             ScopeSession,
+		Dynamic:           false,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableUintType("warning_count", 0, math.MaxUint64),
+		Default:           uint64(0),
+	},
+	"error_count": {
+		Name:              "error_count",
+		Scope:             ScopeSession,
+		Dynamic:           false,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableUintType("error_count", 0, math.MaxUint64),
+		Default:           uint64(0),
 	},
 	"max_error_count": {
 		Name:              "max_error_count",

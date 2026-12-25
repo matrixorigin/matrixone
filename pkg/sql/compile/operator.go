@@ -231,6 +231,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.JoinMapTag = t.JoinMapTag
 		op.HashOnPK = t.HashOnPK
 		op.CanSkipProbe = t.CanSkipProbe
+		op.DistinctProbe = t.DistinctProbe
 		op.IsShuffle = t.IsShuffle
 		if !t.IsShuffle {
 			mailbox := dupCtx.hashJoinMailboxes[t]
@@ -357,8 +358,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashKey = sourceOp.(*minus.Minus).HashKey
 		op.SetInfo(&info)
 		return op
-	case vm.IntersectAll:
+	case vm.IntersectAll, vm.MinusAll:
 		op := intersectall.NewArgument()
+		op.Except = sourceOp.(*intersectall.IntersectAll).Except
 		op.HashKey = sourceOp.(*intersectall.IntersectAll).HashKey
 		op.SetInfo(&info)
 		return op
@@ -1393,6 +1395,7 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.EqConds = constructJoinConditions(eqConds, proc)
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
+	arg.DistinctProbe = node.ExtraOptions == plan2.UnionDistinctProbe
 	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN
 	arg.IsShuffle = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
 	arg.SpillThreshold = node.SpillMem
@@ -1461,7 +1464,9 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 		if (node.OnDuplicateAction == plan.Node_FAIL || node.OnDuplicateAction == plan.Node_IGNORE) && len(node.DedupJoinCtx.OldColList) > 0 {
 			arg.DelColIdx = node.DedupJoinCtx.OldColList[0].ColPos
 			if len(node.DedupJoinCtx.OldColList) > 1 {
-				arg.DedupDeleteMarkerColIdx = node.DedupJoinCtx.OldColList[1].ColPos
+				if arg.DedupBuildKeepLast {
+					arg.DedupDeleteMarkerColIdx = node.DedupJoinCtx.OldColList[1].ColPos
+				}
 				arg.DedupDeleteKeepColIdxList = dedupDeleteKeepColIdxList(node)
 			}
 		}

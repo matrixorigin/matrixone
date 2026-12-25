@@ -484,6 +484,7 @@ func TestRemoteNewBindRefreshHonorsContext(t *testing.T) {
 }
 
 func TestLockRemote(t *testing.T) {
+	var proxyShared atomic.Bool
 	runRemoteLockTableTests(
 		t,
 		pb.LockTable{ServiceID: "s1"},
@@ -496,6 +497,7 @@ func TestLockRemote(t *testing.T) {
 					req *pb.Request,
 					resp *pb.Response,
 					cs morpc.ClientSession) {
+					proxyShared.Store(req.Lock.ProxyShared)
 					writeResponse(getLogger(""), cancel, resp, nil, cs)
 				},
 			)
@@ -507,9 +509,10 @@ func TestLockRemote(t *testing.T) {
 			defer cancel()
 			txn.Lock()
 			defer txn.Unlock()
-			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{}, func(r pb.Result, err error) {
+			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{proxyShared: true}, func(r pb.Result, err error) {
 				assert.NoError(t, err)
 			})
+			require.True(t, proxyShared.Load(), "forwarded remote locks must preserve proxy cohort evidence")
 			reuse.Free(txn, nil)
 		},
 		func(lt pb.LockTable) {},

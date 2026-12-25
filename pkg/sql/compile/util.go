@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -159,12 +160,16 @@ func genInsertIndexTableSql(originTableDef *plan.TableDef, indexDef *plan.IndexD
 	if err != nil {
 		return "", err
 	}
+	binaryBytesV1, err := catalog.HasBinaryPrefixBytesV1Encoding(indexDef.IndexAlgoParams)
+	if err != nil {
+		return "", err
+	}
 	parts := indexDef.Parts
 	spatialIndex := catalog.IsRTreeIndexAlgo(indexDef.IndexAlgo)
 	if spatialIndex && len(parts) > 0 {
 		parts = parts[:1]
 	}
-	temp := strings.Join(indexPartExpressions(parts, prefixLengths), ",")
+	temp := strings.Join(indexPartExpressions(originTableDef, parts, prefixLengths, binaryBytesV1), ",")
 	if len(originTableDef.Pkey.PkeyColName) == 0 {
 		if len(indexDef.Parts) == 1 || spatialIndex {
 			insertSQL = fmt.Sprintf(insertIntoSingleIndexTableWithoutPKeyFormat, DBName, indexDef.IndexTableName, temp, DBName, originTableDef.Name, temp)
@@ -508,13 +513,43 @@ func (s *Scope) checkTableWithValidIndexes(c *Compile, relation engine.Relation)
 	return nil
 }
 
-func indexPartExpressions(parts []string, prefixLengths map[string]int) []string {
+func isBinaryIndexPrefixColumn(tableDef *plan.TableDef, colName string) bool {
+	if tableDef == nil || len(tableDef.Cols) == 0 {
+		return false
+	}
+	var col *plan.ColDef
+	if pos, ok := tableDef.Name2ColIndex[colName]; ok && pos >= 0 && int(pos) < len(tableDef.Cols) {
+		col = tableDef.Cols[pos]
+	} else {
+		for _, candidate := range tableDef.Cols {
+			if candidate != nil && candidate.Name == colName {
+				col = candidate
+				break
+			}
+		}
+	}
+	if col == nil {
+		return false
+	}
+	switch types.T(col.Typ.Id) {
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		return true
+	default:
+		return false
+	}
+}
+
+func indexPartExpressions(tableDef *plan.TableDef, parts []string, prefixLengths map[string]int, binaryBytesV1 bool) []string {
 	expressions := make([]string, len(parts))
 	for i, part := range parts {
 		part = catalog.ResolveAlias(part)
 		expr := quoteMySQLQualifiedIdent(part)
 		if length := prefixLengths[part]; length > 0 {
-			expr = fmt.Sprintf("substring(%s, 1, %d)", expr, length)
+			if binaryBytesV1 && isBinaryIndexPrefixColumn(tableDef, part) {
+				expr = fmt.Sprintf("_index_binary_prefix(%s, %d)", expr, length)
+			} else {
+				expr = fmt.Sprintf("substring(%s, 1, %d)", expr, length)
+			}
 		}
 		expressions[i] = expr
 	}

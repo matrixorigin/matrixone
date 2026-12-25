@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -172,6 +173,127 @@ func TestDeriveForeignQueryList(t *testing.T) {
 	got, err = DeriveForeignQueryList(ctx, node, proc)
 	require.NoError(t, err)
 	require.Empty(t, got)
+
+	// A diagnostic integer CAST inside a column-free __mo_query predicate
+	// still constructs the foreign query input while FilterFileList keeps it
+	// out of pre-execution file pruning.
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	castType := plan.Type{Id: int32(types.T_int64)}
+	cast := &plan.Expr{Typ: castType, Expr: &plan.Expr_F{F: &plan.Function{
+		Func:               &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 1)},
+		SyntaxExplicitCast: true,
+		Args: []*plan.Expr{
+			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "2x"}}}},
+			{Typ: castType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		},
+	}}}
+	textCastType := plan.Type{Id: int32(types.T_varchar), Width: 20}
+	textCast := &plan.Expr{Typ: textCastType, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 0)},
+		Args: []*plan.Expr{
+			cast,
+			{Typ: textCastType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		},
+	}}}
+	concat, err := function.GetFunctionByName(ctx, "concat", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	queryText := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "concat", Obj: concat.GetEncodedOverloadID()},
+		Args: []*plan.Expr{lit("select id from src where id = "), textCast},
+	}}}
+	pred := eq(queryCol, queryText)
+	node.FilterList = []*plan.Expr{pred}
+	require.False(t, isFileLevelFilter(node, pred))
+	got, err = DeriveForeignQueryList(ctx, node, proc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"select id from src where id = 2"}, got)
+}
+
+func TestDeriveForeignQueryListSkipsDiagnosticOrWithRowSibling(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctx := context.Background()
+	node := foreignQueryTestNode("id", "name")
+	queryCol := filePruningColumn(2, catalog.ExternalQuery)
+	physCol := filePruningColumn(0, "id")
+	lit := filePruningStringLiteral
+
+	eqID := int64(function.EQUAL) << 32
+	orID := int64(function.OR) << 32
+	likeFn, err := function.GetFunctionByName(ctx, "like", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	eq := func(l, r *plan.Expr) *plan.Expr { return foreignQueryFn("=", eqID, l, r) }
+
+	castType := plan.Type{Id: int32(types.T_int64)}
+	diagCast := &plan.Expr{Typ: castType, Expr: &plan.Expr_F{F: &plan.Function{
+		Func:               &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 1)},
+		SyntaxExplicitCast: true,
+		Args: []*plan.Expr{
+			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "5x"}}}},
+			{Typ: castType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		},
+	}}}
+	textCastType := plan.Type{Id: int32(types.T_varchar), Width: 20}
+	textCast := &plan.Expr{Typ: textCastType, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 0)},
+		Args: []*plan.Expr{
+			diagCast,
+			{Typ: textCastType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		},
+	}}}
+	concat, err := function.GetFunctionByName(ctx, "concat", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	diagQueryText := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "concat", Obj: concat.GetEncodedOverloadID()},
+		Args: []*plan.Expr{lit("select id from src where id = "), textCast},
+	}}}
+	diagBranch := eq(queryCol, diagQueryText)
+
+	// Under STRICT_ALL_TABLES INSERT, an OR containing a non-generating sibling
+	// (physical column or LIKE) must be rejected before evaluating any earlier
+	// diagnostic CAST branch, so the scan falls back to its default query.
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.Base.SessionInfo.SqlMode = "STRICT_ALL_TABLES"
+
+	node.FilterList = []*plan.Expr{
+		foreignQueryFn("or", orID, diagBranch, eq(physCol, lit("1"))),
+	}
+	got, err := DeriveForeignQueryList(ctx, node, proc)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	likeBranch := foreignQueryFn("like", likeFn.GetEncodedOverloadID(), queryCol, lit("select%"))
+	node.FilterList = []*plan.Expr{
+		foreignQueryFn("or", orID, diagBranch, likeBranch),
+	}
+	got, err = DeriveForeignQueryList(ctx, node, proc)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	// Nested OR with a row-dependent branch also skips evaluation cleanly.
+	node.FilterList = []*plan.Expr{
+		foreignQueryFn("or", orID,
+			foreignQueryFn("or", orID, diagBranch, eq(queryCol, lit("select 2"))),
+			eq(physCol, lit("1")),
+		),
+	}
+	got, err = DeriveForeignQueryList(ctx, node, proc)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	// Positive controls: a complete column-free OR still evaluates its inputs
+	// (failing with 1292 under strict INSERT and deriving both queries under SELECT).
+	node.FilterList = []*plan.Expr{
+		foreignQueryFn("or", orID, diagBranch, eq(queryCol, lit("select 2"))),
+	}
+	_, err = DeriveForeignQueryList(ctx, node, proc)
+	require.ErrorContains(t, err, "Truncated incorrect INTEGER value: '5x'")
+
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	got, err = DeriveForeignQueryList(ctx, node, proc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"select id from src where id = 5", "select 2"}, got)
 }
 
 // TestForeignQueryIsFileLevel proves the generalized classifier accepts

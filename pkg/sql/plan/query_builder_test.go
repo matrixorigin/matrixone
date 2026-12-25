@@ -2674,6 +2674,36 @@ func TestQueryBuilder_bindOrderByOrdinalPosition(t *testing.T) {
 	require.Equal(t, int64(1), funcExpr.F.Args[1].Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I64Val).I64Val)
 }
 
+func TestSelectIntegerCastWarningPlan(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		count uint32
+	}{
+		{"select cast('5x' as unsigned), convert('-7z', signed)", 2},
+		{"select cast('  5  ' as unsigned), cast(42 as signed), cast(null as signed)", 0},
+		{"select cast(n_name as signed) from nation", 1},
+		{"select cast('5.5' as decimal(8,2))", 0},
+		{"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 0},
+		{"update nation set n_regionkey=cast('5x' as signed)", 0},
+		{"values row(cast('5x' as signed))", 1},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.count, logicPlan.GetQuery().GetWarningExpressionCount(), tc.sql)
+	}
+
+	// Legacy INSERT initially binds its input as Query_SELECT. An explicit
+	// cast must not switch on adjustment of unrelated strict assignments.
+	ctx := NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	write, err := buildInsert(stmt.(*tree.Insert), ctx, false)
+	require.NoError(t, err)
+	require.Zero(t, write.GetQuery().GetWarningExpressionCount())
+}
+
 func TestQueryBuilder_buildSetOperationOrderByNull(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -8145,6 +8175,28 @@ func groupingSetDerivedSortKey(t *testing.T, query *plan.Query, keyIndex int) *p
 		key = child.ProjectList[col.ColPos]
 	}
 	return key
+}
+
+func TestHavingBareRowAlias(t *testing.T) {
+	for _, stmt := range []string{
+		"select n_nationkey, (n_regionkey > 0) is not true as off from nation having off order by n_nationkey",
+		"select n_regionkey as flag from nation having (flag) limit 1",
+		"select distinct n_regionkey>0 as flag from nation having flag",
+		"select 0 as flag having flag",
+	} {
+		p, err := buildSingleStmt(NewMockOptimizer(true), t, stmt)
+		require.NoError(t, err, stmt)
+		hasFilter := false
+		for _, n := range p.GetQuery().Nodes {
+			if !strings.Contains(stmt, "distinct") {
+				require.NotEqual(t, plan.Node_AGG, n.NodeType, stmt)
+			}
+			hasFilter = hasFilter || n.NodeType == plan.Node_FILTER
+		}
+		require.True(t, hasFilter, stmt)
+	}
+	_, err := buildSingleStmt(NewMockOptimizer(true), t, "select n_regionkey>0 as flag,count(*) from nation having flag")
+	require.Error(t, err)
 }
 
 func TestBindExistingViewCycle(t *testing.T) {

@@ -155,10 +155,30 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 				},
 			},
 		}, nil
+	} else if b.builder.mysqlFullGroupByCompat {
+		expr, err := b.baseBindColRef(astExpr, depth, isRoot)
+		if err != nil {
+			return nil, err
+		}
+
+		corr := expr.GetCorr()
+		if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
+			corr = raw.GetCorr()
+		}
+		if corr != nil && (b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr)) {
+			return expr, nil
+		}
+		if b.ctx.sampleFunc.hasSampleFunc || !b.builder.mysqlFullGroupByAllowsColRef(b.ctx, expr) {
+			return nil, b.newGroupByColumnError(astExpr)
+		}
+		// Keep the raw input reference here. Once SELECT, HAVING, and ORDER BY
+		// finish binding, wrapBareColRefsInAnyValue materializes ANY_VALUE only
+		// if this query block is genuinely grouped or aggregated.
+		return expr, nil
 	} else {
 		if expr, err := b.baseBindColRef(astExpr, depth, isRoot); err == nil {
 			corr := expr.GetCorr()
-			if raw := enumDisplayColumn(expr); raw != nil {
+			if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
 				corr = raw.GetCorr()
 			}
 			if b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr) {

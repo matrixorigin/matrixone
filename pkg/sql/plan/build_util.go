@@ -1021,6 +1021,16 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	if matches(bindCtx, cols) || matches(context.WithValue(bindCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 		return true
 	}
+	// A released literal CAST('5x' AS SIGNED) was constant-folded to a literal
+	// (either standalone or nested in a larger expression), leaving no CAST
+	// node for schemaExprRebindContext to inspect.
+	if bindCtx.Value(legacyIntegerCastBindingKey{}) == nil && !exprHasFreshIntegerCast(gen.Expr) {
+		legacyCastCtx := context.WithValue(bindCtx, legacyIntegerCastBindingKey{}, true)
+		if matches(legacyCastCtx, cols) ||
+			matches(context.WithValue(legacyCastCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
+			return true
+		}
+	}
 
 	// Released direct text references can survive replay with scale zero while
 	// the input column gains the utf8mb4_bin selector. Restore the released
@@ -1281,6 +1291,10 @@ func checkSchemaExprFunctions(ctx context.Context, expr *plan.Expr) error {
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
+		fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
+		if fid == function.INDEX_BINARY_PREFIX || strings.EqualFold(e.F.Func.ObjName, indexBinaryPrefixFuncName) {
+			return moerr.NewNotSupported(ctx, indexBinaryPrefixFuncName)
+		}
 		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
 		// ENUM/SET display is deterministic for a bound domain and stored value.
 		// Its volatile classification is used to prevent unrelated folding.
@@ -1417,10 +1431,11 @@ func substituteColRefsInExpr(expr *plan.Expr, projList []*plan.Expr, offset int3
 			Typ: expr.Typ,
 			Expr: &plan.Expr_F{
 				F: &plan.Function{
-					Func:          e.F.Func,
-					Args:          newArgs,
-					AggConfig:     bytes.Clone(e.F.AggConfig),
-					AggConfigType: e.F.AggConfigType,
+					Func:               e.F.Func,
+					Args:               newArgs,
+					AggConfig:          bytes.Clone(e.F.AggConfig),
+					AggConfigType:      e.F.AggConfigType,
+					SyntaxExplicitCast: e.F.SyntaxExplicitCast,
 				},
 			},
 		}

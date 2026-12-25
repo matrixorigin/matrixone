@@ -43,6 +43,7 @@ func canDeleteRewriteToTruncate(ctx CompilerContext, dmlCtx *DMLContext) (bool, 
 	for i, tableDef := range dmlCtx.tableDefs {
 		// Truncating a parent replaces its physical ID without updating its children.
 		if len(tableDef.RefChildTbls) > 0 ||
+			tableDef.IsTemporary ||
 			tableDef.ViewSql != nil ||
 			(dmlCtx.isClusterTable[i] && accountId != catalog.System_Account) ||
 			dmlCtx.objRefs[i].PubInfo != nil ||
@@ -459,10 +460,11 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				leftExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), fnName, args)
 			}
 
-			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-				leftExpr,
-				rightExpr,
-			})
+			// A pre-upgrade index can contain both signs. Delete only the stored key.
+			joinCond, err := bindStoredKeyEquality(builder, leftExpr, rightExpr, rightExpr.Typ)
+			if err != nil {
+				return 0, err
+			}
 
 			joinType := plan.Node_INNER
 			if idxDef.Unique || isSpatialIndexDef(idxDef) {

@@ -128,3 +128,142 @@ SELECT c REGEXP '^alice$' AS char_ci, t REGEXP '^alice$' AS text_ci, b REGEXP '^
 char_ci    text_ci    char_bin    not_char_ci
 1    1    0    0
 DROP TABLE regexp_subject_collation;
+SELECT 'AAB' COLLATE utf8mb4_unicode_ci REGEXP 'a(?=b)' AS op_ci, REGEXP_LIKE('AAB' COLLATE utf8mb4_unicode_ci, 'a(?=b)') AS fn_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'n') AS flag_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'c') AS flag_cs;
+op_ci    fn_ci    flag_ci    flag_cs
+1    1    1    0
+SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' COLLATE utf8mb4_bin LIKE '_' AS one_character, '中' COLLATE utf8mb4_bin LIKE '__' AS two_characters;
+paren_ci    one_character    two_characters
+1    1    0
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'ß' LIKE 's%' COLLATE utf8mb4_unicode_ci AS partial_weight, 'ß' COLLATE utf8mb4_unicode_ci LIKE 'ss' AS two_literals, 'ß' LIKE '_' COLLATE utf8mb4_unicode_ci AS one_char, 'S' LIKE 's%' COLLATE utf8mb4_unicode_ci AS folded;
+partial_weight    two_literals    one_char    folded
+0    0    1    1
+SELECT 'ß' LIKE 's%' COLLATE utf8mb4_general_ci AS general_ci, 'É_' COLLATE utf8mb4_unicode_ci LIKE 'e!_' ESCAPE '!' AS escaped_char;
+general_ci    escaped_char
+1    1
+SELECT 'S' LIKE 's%' COLLATE utf8mb4_unicode_ci ESCAPE '!' COLLATE utf8mb4_bin AS pattern_ci, 'ß' LIKE 's%' COLLATE utf8mb4_unicode_ci ESCAPE '!' COLLATE utf8mb4_general_ci AS full_weight;
+pattern_ci    full_weight
+1    0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' COLLATE utf8mb4_general_ci AS v;
+Illegal mix of collations (utf8mb4_unicode_ci,EXPLICIT) and (utf8mb4_general_ci,EXPLICIT) for operation '='
+SELECT 'STRASSE' COLLATE utf8mb4_general_ci = 'straße' COLLATE utf8mb4_unicode_ci AS v;
+Illegal mix of collations (utf8mb4_general_ci,EXPLICIT) and (utf8mb4_unicode_ci,EXPLICIT) for operation '='
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' AS v;
+v
+1
+SELECT 'straße' = 'STRASE' COLLATE utf8mb4_unicode_ci AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASE' AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <> 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <=> 'STRASSE' AS v;
+v
+1
+SELECT 'STRASSE ' = (('straße')) COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_unicode_ci IN ('STRASSE','xyz') AS v;
+v
+1
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'aab' REGEXP 'a(?=b)' AS v;
+v
+1
+SELECT 'aab' REGEXP 'a(?!c)' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?<=a)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?<!c)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?>a)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(a)\\1' AS v;
+v
+1
+SELECT 'aac' REGEXP 'a(?=b)' AS v;
+v
+0
+SELECT 'ac' REGEXP 'a(?!c)' AS v;
+v
+0
+SELECT 'cb' REGEXP '(?<=a)b' AS v;
+v
+0
+SELECT 'cb' REGEXP '(?<!c)b' AS v;
+v
+0
+SELECT 'ac' REGEXP '(?>a)b' AS v;
+v
+0
+SELECT 'ab' REGEXP '(a)\\1' AS v;
+v
+0
+SELECT REGEXP_LIKE('a\nb', '^b', 'mu') AS unix_lf, REGEXP_LIKE('a\rb', '^b', 'mu') AS unix_cr;
+unix_lf    unix_cr
+1    0
+DROP TABLE IF EXISTS t_regexp_match_type;
+CREATE TABLE t_regexp_match_type (id INT, s VARCHAR(40), p VARCHAR(20), r VARCHAR(8), mt VARCHAR(8));
+INSERT INTO t_regexp_match_type VALUES (1, 'Abc', 'abc', 'X', 'i'), (2, 'Abc', 'abc', 'X', 'c'), (3, 'abc', 'abc', 'X', 'u'), (4, 'Abc', 'abc', 'X', NULL);
+SELECT id, REGEXP_LIKE(s, p, mt) AS is_match, REGEXP_INSTR(s, p, 1, 1, 0, mt) AS start_pos, REGEXP_SUBSTR(s, p, 1, 1, mt) AS substr_value, REGEXP_REPLACE(s, p, r, 1, 0, mt) AS replaced FROM t_regexp_match_type ORDER BY id;
+id    is_match    start_pos    substr_value    replaced
+1    1    1    Abc    X
+2    0    0    null    Abc
+3    1    1    abc    X
+4    null    null    null    null
+DROP TABLE t_regexp_match_type;
+DROP TABLE IF EXISTS t_regexp_line_terminators;
+CREATE TABLE t_regexp_line_terminators (id INT, name VARCHAR(8), s VARCHAR(16));
+INSERT INTO t_regexp_line_terminators VALUES (1, 'cr', CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b')), (2, 'lf', CONCAT('a', CONVERT(CHAR(10) USING utf8mb4), 'b')), (3, 'crlf', CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'b')), (4, 'vt', CONCAT('a', CONVERT(CHAR(11) USING utf8mb4), 'b')), (5, 'ff', CONCAT('a', CONVERT(CHAR(12) USING utf8mb4), 'b')), (6, 'nel', CONCAT('a', CONVERT(UNHEX('C285') USING utf8mb4), 'b')), (7, 'ls', CONCAT('a', CONVERT(UNHEX('E280A8') USING utf8mb4), 'b')), (8, 'ps', CONCAT('a', CONVERT(UNHEX('E280A9') USING utf8mb4), 'b'));
+SELECT id, name, REGEXP_LIKE(s, '^b', 'm') AS like_m, REGEXP_LIKE(s, '^b', 'mu') AS like_mu, REGEXP_INSTR(s, '^b', 1, 1, 0, 'm') AS instr_m, REGEXP_INSTR(s, '^b', 1, 1, 0, 'mu') AS instr_mu, HEX(REGEXP_SUBSTR(s, '^b', 1, 1, 'm')) AS substr_m_hex, HEX(REGEXP_SUBSTR(s, '^b', 1, 1, 'mu')) AS substr_mu_hex, HEX(REGEXP_REPLACE(s, '^b', 'X', 1, 0, 'm')) AS replace_m_hex, HEX(REGEXP_REPLACE(s, '^b', 'X', 1, 0, 'mu')) AS replace_mu_hex FROM t_regexp_line_terminators ORDER BY id;
+id    name    like_m    like_mu    instr_m    instr_mu    substr_m_hex    substr_mu_hex    replace_m_hex    replace_mu_hex
+1    cr    1    0    3    0    62    null    610D58    610D62
+2    lf    1    1    3    3    62    62    610A58    610A58
+3    crlf    1    1    4    4    62    62    610D0A58    610D0A58
+4    vt    1    0    3    0    62    null    610B58    610B62
+5    ff    1    0    3    0    62    null    610C58    610C62
+6    nel    1    0    3    0    62    null    61C28558    61C28562
+7    ls    1    0    3    0    62    null    61E280A858    61E280A862
+8    ps    1    0    3    0    62    null    61E280A958    61E280A962
+DROP TABLE t_regexp_line_terminators;
+SELECT REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'b'), '^\\n', 'm') AS crlf_sealed_single_m, REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '^\\nx', 'm') AS crlf_exempt_run_m, REGEXP_INSTR(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '^\\nx', 1, 1, 0, 'm') AS crlf_exempt_run_instr_m, HEX(REGEXP_SUBSTR(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '^\\nx', 1, 1, 'm')) AS crlf_exempt_run_substr_m, REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '^\\n$\\nx', 'm') AS crlf_assertion_sealed_m, REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '^\\n\\nx', 'm') AS crlf_adjacent_run_m;
+crlf_sealed_single_m    crlf_exempt_run_m    crlf_exempt_run_instr_m    crlf_exempt_run_substr_m    crlf_assertion_sealed_m    crlf_adjacent_run_m
+0    1    3    0A78    0    1
+SELECT REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), '(?=[\\s\\S])^b', 'm') AS r2_cr_m, REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), '(?=[\\s\\S])^b', 'mu') AS r2_cr_mu, REGEXP_LIKE(CONCAT('a', CONVERT(UNHEX('E280A8') USING utf8mb4), 'b'), '(?=[\\s\\S])^b', 'm') AS r2_ls_m, REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(11) USING utf8mb4), 'b'), '(?=[\\s\\S])^b', 'm') AS r2_vt_m;
+r2_cr_m    r2_cr_mu    r2_ls_m    r2_vt_m
+1    0    1    1

@@ -43,12 +43,13 @@ const (
 
 // a localLockTable instance manages the locks on a table
 type localLockTable struct {
-	bind      pb.LockTable
-	fsp       *fixedSlicePool
-	clock     clock.Clock
-	events    *waiterEvents
-	txnHolder activeTxnHolder
-	logger    *log.MOLogger
+	sourceEpoch uint64
+	bind        pb.LockTable
+	fsp         *fixedSlicePool
+	clock       clock.Clock
+	events      *waiterEvents
+	txnHolder   activeTxnHolder
+	logger      *log.MOLogger
 
 	mu struct {
 		sync.RWMutex
@@ -73,13 +74,16 @@ func newLocalLockTable(
 	txnHolder activeTxnHolder,
 	logger *log.MOLogger,
 ) lockTable {
+	epoch := bind.SourceEpoch
+	bind.SourceEpoch = 0
 	l := &localLockTable{
-		bind:      bind,
-		fsp:       fsp,
-		clock:     clock,
-		events:    events,
-		txnHolder: txnHolder,
-		logger:    logger,
+		sourceEpoch: epoch,
+		bind:        bind,
+		fsp:         fsp,
+		clock:       clock,
+		events:      events,
+		txnHolder:   txnHolder,
+		logger:      logger,
 	}
 	l.mu.store = newBtreeBasedStorage()
 	l.mu.ownerLocalWaits = make(map[ownerLocalTxnKey][]ownerLocalWaitEdge)
@@ -127,6 +131,9 @@ func (l *localLockTable) doLock(
 				l.detachFailedWaiter(c, w)
 				c.done(err)
 				return
+			}
+			if c.opts.proxyShared && c.result.SharedRow {
+				c.txn.markProxyShared(l.bind)
 			}
 			// no waiter, all locks are added
 			if c.w == nil {
@@ -427,7 +434,7 @@ func (l *localLockTable) releaseLocks(
 		}) {
 			return ErrLockTimeout
 		}
-		if err := l.stageHandoffTargetsLocked(replacements); err != nil {
+		if err := l.stageHandoffTargetsLocked(txn, replacements); err != nil {
 			return err
 		}
 	}
@@ -534,11 +541,12 @@ func (l *localLockTable) releaseLocks(
 }
 
 type lockHandoffTarget struct {
-	txn      *activeTxn
-	created  bool
-	rows     [][]byte
-	staged   *cowSlice
-	adoptRef bool
+	txn         *activeTxn
+	created     bool
+	rows        [][]byte
+	staged      *cowSlice
+	adoptRef    bool
+	proxyShared bool
 }
 
 func (l *localLockTable) findHandoffTargetsLocked(
@@ -575,6 +583,7 @@ func (l *localLockTable) findHandoffTargetsLocked(
 				targets[key] = &lockHandoffTarget{}
 			}
 			targets[key].rows = append(targets[key].rows, row)
+			targets[key].proxyShared = targets[key].proxyShared || lock.isShared()
 			stagedRows[i] = struct{}{}
 			return true
 		}
@@ -583,7 +592,7 @@ func (l *localLockTable) findHandoffTargetsLocked(
 	return targets, err
 }
 
-func (l *localLockTable) stageHandoffTargetsLocked(targets map[string]*lockHandoffTarget) error {
+func (l *localLockTable) stageHandoffTargetsLocked(source *activeTxn, targets map[string]*lockHandoffTarget) error {
 	for _, target := range targets {
 		if target.txn.fenceReplacedLockTableLocked(l.bind, l, l.logger) {
 			// Nothing was transferred. Keep the source's retry ownership
@@ -620,11 +629,38 @@ func (l *localLockTable) stageHandoffTargetsLocked(targets map[string]*lockHando
 		}
 		group.tableKeys[l.bind.Table] = target.staged
 		group.tableBinds[l.bind.Table] = l.bind
-		target.adoptRef = target.txn.lockTableBindTouched(l.bind, l)
+		bind := l.handoffBind(source, target.txn)
+		target.adoptRef = target.txn.lockTableBindTouched(bind, l)
+		if target.proxyShared && target.txn.remoteService != "" {
+			target.txn.markProxyShared(bind)
+		}
 		group.markLocksConfirmed(l.bind.Table, target.rows)
 		target.staged = nil
 	}
 	return nil
+}
+
+func (l *localLockTable) handoffBind(source, target *activeTxn) pb.LockTable {
+	bind := l.bind
+	if source.remoteService == "" || source.remoteService != target.remoteService {
+		return bind
+	}
+	sourceGroup := source.lockHolders[l.bind.Group]
+	if sourceGroup == nil {
+		return bind
+	}
+	sourceIntent, ok := sourceGroup.tableBindIntents[l.bind.Table]
+	if !ok {
+		return bind
+	}
+	proof := sourceIntent.bind
+	if proof.SourceEpoch == 0 || proof.AllocatorID != l.bind.AllocatorID ||
+		proof.ServiceID != l.bind.ServiceID || proof.Group != l.bind.Group ||
+		proof.Table != l.bind.Table || sourceIntent.table != l {
+		return bind
+	}
+	bind.SourceEpoch = proof.SourceEpoch
+	return bind
 }
 
 func (l *localLockTable) lockHandoffTargets(source *activeTxn, targets map[string]*lockHandoffTarget) error {
@@ -966,6 +1002,7 @@ func (l *localLockTable) handleLockConflictLocked(
 	// Set waiter to blocking before adding to events.mu.blockedWaiters so
 	// waiter_events.check() won't remove it (check removes only non-blocking).
 	c.txn.setBlocked(c.w, l.logger)
+	c.w.prompt = promptCheck{grants: conflictWith.holders.watchGrants()}
 	l.addOwnerLocalWaitEdgeLocked(c, conflictWith)
 	l.events.add(c)
 

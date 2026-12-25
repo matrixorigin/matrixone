@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
@@ -141,11 +142,19 @@ func checkIndexKeypartSupportability(context context.Context, keyParts []*tree.K
 }
 
 func indexTableKeyTypeForSinglePart(col *ColDef, keyPart *tree.KeyPart) Type {
+	return indexTableKeyTypeForSinglePartWithEncoding(col, keyPart, true)
+}
+
+func indexTableKeyTypeForSinglePartWithEncoding(col *ColDef, keyPart *tree.KeyPart, binaryBytesV1 bool) Type {
 	if col == nil {
 		return Type{}
 	}
 	if keyPart != nil && keyPart.Length > 0 {
-		if prefixType, ok := indexTableKeyTypeForPrefix(col.Typ); ok {
+		if binaryBytesV1 {
+			if prefixType, ok := indexTableKeyTypeForPrefix(col.Typ); ok {
+				return prefixType
+			}
+		} else if prefixType, ok := legacyIndexTableKeyTypeForPrefix(col.Typ); ok {
 			return prefixType
 		}
 	}
@@ -165,7 +174,26 @@ func indexTableKeyTypeForSinglePart(col *ColDef, keyPart *tree.KeyPart) Type {
 	}
 }
 
+const indexBinaryPrefixFuncName = "_index_binary_prefix"
+
 func indexTableKeyTypeForPrefix(colType Type) (Type, bool) {
+	switch colType.Id {
+	case int32(types.T_text):
+		return Type{
+			Id:    int32(types.T_varchar),
+			Width: types.MaxVarcharLen,
+		}, true
+	case int32(types.T_binary), int32(types.T_blob):
+		return Type{
+			Id:    int32(types.T_varbinary),
+			Width: types.MaxVarBinaryLen,
+		}, true
+	default:
+		return Type{}, false
+	}
+}
+
+func legacyIndexTableKeyTypeForPrefix(colType Type) (Type, bool) {
 	switch colType.Id {
 	case int32(types.T_text):
 		return Type{
@@ -180,6 +208,56 @@ func indexTableKeyTypeForPrefix(colType Type) (Type, bool) {
 	default:
 		return Type{}, false
 	}
+}
+
+func isBinaryIndexPrefixType(typeId int32) bool {
+	switch types.T(typeId) {
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasBinaryPrefixKeyPart(colMap map[string]*ColDef, keyParts []*tree.KeyPart) bool {
+	for _, keyPart := range keyParts {
+		if keyPart == nil || keyPart.ColName == nil || keyPart.Length <= 0 {
+			continue
+		}
+		col := colMap[keyPart.ColName.ColName()]
+		if col != nil && isBinaryIndexPrefixType(col.Typ.Id) {
+			return true
+		}
+	}
+	return false
+}
+
+// indexNeedsBinaryPrefixBytesV1Upgrade reports whether a regular index carries
+// a BINARY/VARBINARY/BLOB prefix key part stored under the pre-bytes_v1 legacy
+// representation (no binary_prefix_encoding marker).
+func indexNeedsBinaryPrefixBytesV1Upgrade(table *TableDef, idx *IndexDef) (bool, error) {
+	return catalog.IndexUsesLegacyBinaryPrefix(table, idx)
+}
+
+func bindIndexPrefixExpr(ctx context.Context, expr *Expr, length int, binaryBytesV1 bool) (*Expr, error) {
+	if binaryBytesV1 && isBinaryIndexPrefixType(expr.Typ.Id) {
+		return BindFuncExprImplByPlanExpr(ctx, indexBinaryPrefixFuncName, []*Expr{
+			expr,
+			makePlan2Int64ConstExprWithType(int64(length)),
+		})
+	}
+	prefixExpr, err := BindFuncExprImplByPlanExpr(ctx, "substring", []*Expr{
+		expr,
+		makePlan2Int64ConstExprWithType(1),
+		makePlan2Int64ConstExprWithType(int64(length)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if prefixType, ok := legacyIndexTableKeyTypeForPrefix(expr.Typ); ok {
+		return appendCastBeforeExpr(ctx, prefixExpr, prefixType)
+	}
+	return prefixExpr, nil
 }
 
 func indexColumnCheckKind(indexType tree.IndexType) string {
@@ -211,6 +289,12 @@ func checkIndexColumnSupportability(ctx context.Context, col *ColDef, keyPart *t
 	if (indexKind == "secondary" || indexKind == "unique") && keyPart.Length > 0 &&
 		(col.Typ.Id == int32(types.T_enum) || isSetPlanType(&col.Typ)) {
 		return moerr.NewNotSupportedf(ctx, "index prefix on ENUM or SET column '%s'", colName)
+	}
+	if keyPart.Length > types.MaxVarBinaryLen && isBinaryIndexPrefixType(col.Typ.Id) &&
+		!(col.Typ.Id == int32(types.T_blob) && indexKind == "primary") {
+		return moerr.NewInvalidInputf(ctx,
+			"prefix length %d for binary column '%s' exceeds maximum key width %d",
+			keyPart.Length, colName, types.MaxVarBinaryLen)
 	}
 
 	switch col.Typ.Id {

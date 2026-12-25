@@ -31,6 +31,32 @@ import (
 	"go.uber.org/zap"
 )
 
+// Batch new edges briefly so ordinary short lock handoffs need no graph walk.
+const (
+	deadlockCheckBatchDelay = 10 * time.Millisecond
+	// Grants are a scheduling hint, never proof that the wait is acyclic.
+	maxProgressDelay = 100 * time.Millisecond
+	promptRetryDelay = 100 * time.Millisecond
+)
+
+type promptStage uint8
+
+const (
+	promptInactive promptStage = iota
+	promptInitial
+	promptInFlight
+	promptRetry
+	promptDone
+)
+
+type promptCheck struct {
+	grants   *atomic.Uint64
+	observed uint64
+	result   *atomic.Uint32
+	retryAt  time.Duration
+	stage    promptStage
+}
+
 var (
 	defaultLazyCheckDuration atomic.Value
 	waitTooLong              = time.Minute
@@ -181,6 +207,8 @@ type waiterEvents struct {
 	mu struct {
 		sync.RWMutex
 		blockedWaiters []*waiter
+		promptTimer    *time.Timer
+		orphanCursor   int
 	}
 }
 
@@ -227,6 +255,10 @@ func (mw *waiterEvents) close() {
 	// drain owner for either case.
 	mw.drainEvents()
 	mw.mu.Lock()
+	if mw.mu.promptTimer != nil {
+		mw.mu.promptTimer.Stop()
+		mw.mu.promptTimer = nil
+	}
 	for _, w := range mw.mu.blockedWaiters {
 		w.close("waiterEvents close", mw.logger)
 	}
@@ -272,6 +304,97 @@ func (mw *waiterEvents) addToLazyCheckDeadlockC(w *waiter) {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
 	mw.mu.blockedWaiters = append(mw.mu.blockedWaiters, w)
+	if mw.detector != nil {
+		w.prompt.stage = promptInitial
+		if w.prompt.grants != nil {
+			w.prompt.observed = w.prompt.grants.Load()
+		}
+		if mw.mu.promptTimer == nil {
+			mw.mu.promptTimer = time.AfterFunc(deadlockCheckBatchDelay, mw.checkNewWaiters)
+		}
+	}
+}
+
+// Both removal paths preserve order, so new registrations form a suffix.
+// Never retain a waiter outside the registry lock: it can be pooled or
+// requeued on another row. The periodic sweep retries busy or failed checks.
+func (mw *waiterEvents) checkNewWaiters() {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	if mw.checkNewWaitersLocked(time.Now()) {
+		mw.mu.promptTimer.Reset(deadlockCheckBatchDelay)
+	} else {
+		mw.mu.promptTimer = nil
+	}
+}
+
+// Retire only a contiguous prefix. A stalled wait behind a progressing
+// queue must still be checked promptly, even if registered later.
+func (mw *waiterEvents) checkNewWaitersLocked(now time.Time) bool {
+	waiters := mw.mu.blockedWaiters
+	first := len(waiters)
+	for first > 0 && waiters[first-1].prompt.stage != promptInactive {
+		first--
+	}
+	pending, busy := false, false
+	for _, w := range waiters[first:] {
+		p := &w.prompt
+		if w.getStatus() != blocking {
+			p.stage = promptDone
+		}
+		if p.stage != promptDone {
+			age := now.Sub(w.waitAt.Load().(time.Time))
+			busy = mw.advancePrompt(w, age, busy)
+		}
+		if p.stage != promptDone {
+			pending = true
+		} else if !pending {
+			p.stage = promptInactive
+		}
+	}
+	return pending
+}
+
+// Called under mw.mu. Stop submitting for this batch on backpressure.
+func (mw *waiterEvents) advancePrompt(w *waiter, age time.Duration, busy bool) bool {
+	p := &w.prompt
+	switch p.stage {
+	case promptInitial:
+		if age < deadlockCheckBatchDelay {
+			return busy
+		}
+		if p.grants != nil && age < maxProgressDelay {
+			if n := p.grants.Load(); n != p.observed {
+				p.observed = n
+				return busy
+			}
+		}
+		if !busy {
+			p.result = new(atomic.Uint32)
+			busy = mw.addToDeadlockCheck(w, p.result) == ErrDeadlockCheckBusy
+		}
+		if busy {
+			p.stage, p.retryAt = promptRetry, age+promptRetryDelay
+		} else {
+			p.stage = promptInFlight
+		}
+	case promptInFlight:
+		// Back off from completion: a slow RPC may itself outlast the delay.
+		switch p.result.Load() {
+		case checkComplete:
+			p.stage = promptDone
+		case checkRetry:
+			p.stage, p.retryAt = promptRetry, age+promptRetryDelay
+		}
+	case promptRetry:
+		if age >= p.retryAt {
+			if !busy {
+				busy = mw.addToDeadlockCheck(w, nil) == ErrDeadlockCheckBusy
+			}
+			p.stage = promptDone // Further retries belong to the periodic sweep.
+		}
+	}
+	return busy
 }
 
 // removeBlockedWaiter stops the background checker from retaining a waiter
@@ -280,9 +403,14 @@ func (mw *waiterEvents) removeBlockedWaiter(w *waiter) {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
 
+	orphanCursor := mw.mu.orphanCursor
+	removedBeforeCursor := 0
 	blocked := mw.mu.blockedWaiters[:0]
-	for _, current := range mw.mu.blockedWaiters {
+	for i, current := range mw.mu.blockedWaiters {
 		if current == w {
+			if i < orphanCursor {
+				removedBeforeCursor++
+			}
 			current.close("waiterEvents remove blocked waiter", mw.logger)
 			continue
 		}
@@ -290,6 +418,18 @@ func (mw *waiterEvents) removeBlockedWaiter(w *waiter) {
 	}
 	clear(mw.mu.blockedWaiters[len(blocked):])
 	mw.mu.blockedWaiters = blocked
+	mw.mu.orphanCursor = adjustOrphanCursor(orphanCursor, removedBeforeCursor, len(blocked))
+}
+
+func adjustOrphanCursor(cursor, removedBeforeCursor, waiters int) int {
+	if removedBeforeCursor > cursor {
+		removedBeforeCursor = cursor
+	}
+	cursor -= removedBeforeCursor
+	if cursor >= waiters {
+		return 0
+	}
+	return cursor
 }
 
 func (mw *waiterEvents) wakeCheck() {
@@ -415,17 +555,21 @@ func (mw *waiterEvents) check(timeout time.Duration) {
 
 	now := time.Now()
 	var timedOut []*lockContext
+	orphanCursor := mw.mu.orphanCursor
+	removedBeforeCursor := 0
 	newBlockedWaiters := mw.mu.blockedWaiters[:0]
 	for i, w := range mw.mu.blockedWaiters {
 		// remove if not in blocking state
 		if w.getStatus() != blocking {
+			if i < orphanCursor {
+				removedBeforeCursor++
+			}
 			w.close("waiterEvents check", mw.logger)
 			mw.mu.blockedWaiters[i] = nil
 			continue
 		}
 
 		wait := now.Sub(w.waitAt.Load().(time.Time))
-		mw.addToOrphanCheck(w, wait)
 
 		// Enforce async lock wait timeout. The sync path enforces the
 		// session-level timeout via context.WithTimeoutCause in doLock.
@@ -455,17 +599,33 @@ func (mw *waiterEvents) check(timeout time.Duration) {
 			if w.notifyWithoutEvent(notifyValue{err: err}, mw.logger) && w.event.c != nil {
 				timedOut = append(timedOut, w.event.c)
 			}
+			if i < orphanCursor {
+				removedBeforeCursor++
+			}
 			w.close("waiterEvents check timeout", mw.logger)
 			mw.mu.blockedWaiters[i] = nil
 			continue
 		}
 
 		if wait >= timeout {
-			mw.addToDeadlockCheck(w)
+			mw.addToDeadlockCheck(w, nil)
 		}
 		newBlockedWaiters = append(newBlockedWaiters, w)
 	}
 	mw.mu.blockedWaiters = newBlockedWaiters
+	mw.mu.orphanCursor = adjustOrphanCursor(orphanCursor, removedBeforeCursor, len(newBlockedWaiters))
+	// Resume at the first unsent waiter instead of repeatedly feeding
+	// the same prefix to the workers when the channel is full.
+	for range newBlockedWaiters {
+		if mw.mu.orphanCursor >= len(newBlockedWaiters) {
+			mw.mu.orphanCursor = 0
+		}
+		w := newBlockedWaiters[mw.mu.orphanCursor]
+		if !mw.addToOrphanCheck(w, now.Sub(w.waitAt.Load().(time.Time))) {
+			break
+		}
+		mw.mu.orphanCursor++
+	}
 	mw.mu.Unlock()
 
 	// Complete timed-out async waits outside mw.mu. doLock removes the waiter
@@ -479,9 +639,9 @@ func (mw *waiterEvents) check(timeout time.Duration) {
 	}
 }
 
-func (mw *waiterEvents) addToDeadlockCheck(w *waiter) error {
+func (mw *waiterEvents) addToDeadlockCheck(w *waiter, result *atomic.Uint32) error {
 	for _, holder := range w.waitFor {
-		if err := mw.detector.enqueue(holder, w.waitTxn(), w); err != nil {
+		if err := mw.detector.enqueue(holder, w.waitTxn(), w, result); err != nil {
 			return err
 		}
 	}
@@ -529,44 +689,22 @@ func (mw *waiterEvents) checkOrphan(v checkOrphan) {
 	}
 
 	for _, h := range holders {
-		if !mw.txnHolder.hasRemoteLockBind(h.CreatedOn, v.lt.bind, mw.remoteLockTimeout) {
-			canUnlock, fenceTS := mw.txnHolder.canUnlockRemoteTxn(h)
-			if !canUnlock {
-				mw.logger.Warn("found stale remote lock without bind heartbeat, but txn may still commit",
-					zap.String("bind", v.lt.bind.DebugString()),
-					bytesArrayField("txns", [][]byte{h.TxnID}))
-				continue
-			}
-			mw.logger.Warn("found stale remote lock without bind heartbeat",
-				zap.String("bind", v.lt.bind.DebugString()),
-				zap.String("fence-ts", fenceTS.DebugString()),
-				bytesArrayField("txns", [][]byte{h.TxnID}))
-			_ = mw.unlock(context.Background(), h.TxnID, fenceTS)
+		fenceTS := mw.txnHolder.remoteOrphanFence(h, &v.lt.bind, mw.remoteLockTimeout)
+		if fenceTS.IsEmpty() {
 			continue
 		}
-		// When you have determined that a remote transaction is an orphaned transaction, you
-		// can release the lock that the remote transaction has placed on the current cn.
-		if !mw.txnHolder.isValidRemoteTxn(h) {
-			canUnlock, fenceTS := mw.txnHolder.canUnlockRemoteTxn(h)
-			if !canUnlock {
-				mw.logger.Warn("remote txn is inactive but cannot be confirmed safe to unlock",
-					zap.String("bind", v.lt.bind.DebugString()),
-					bytesArrayField("txns", [][]byte{h.TxnID}))
-				continue
-			}
-			mw.logger.Warn("found orphan remote txn, unlock with fence timestamp",
-				zap.String("bind", v.lt.bind.DebugString()),
-				zap.String("fence-ts", fenceTS.DebugString()),
-				bytesArrayField("txns", [][]byte{h.TxnID}))
-			_ = mw.unlock(context.Background(), h.TxnID, fenceTS)
-		}
+		mw.logger.Warn("found orphan remote txn, unlock with fence timestamp",
+			zap.String("bind", v.lt.bind.DebugString()),
+			zap.String("fence-ts", fenceTS.DebugString()),
+			bytesArrayField("txns", [][]byte{h.TxnID}))
+		_ = mw.unlock(context.Background(), h.TxnID, fenceTS)
 	}
 }
 
 func (mw *waiterEvents) addToOrphanCheck(
 	w *waiter,
 	wait time.Duration,
-) {
+) bool {
 	ck := *w.conflictKey.Load()
 	logWaitTooLong := wait >= waitTooLong && w.waitTooLongLogged.CompareAndSwap(false, true)
 	v := checkOrphan{
@@ -579,11 +717,13 @@ func (mw *waiterEvents) addToOrphanCheck(
 
 	select {
 	case mw.checkOrphanC <- v:
+		return true
 	default:
 		if logWaitTooLong {
 			// The warning was not queued. Let a later check retry it.
 			w.waitTooLongLogged.Store(false)
 		}
+		return false
 	}
 }
 

@@ -208,6 +208,9 @@ func newPreparedExecuteEnvForSQL(t testing.TB, stmtID uint32, sql string) (*Sess
 		Sql:                 prepareString.Sql,
 		PreparePlan:         preparePlan,
 		PrepareStmt:         stmts[0],
+		NativeMode:          ses.sqlModeHasMatrixOneNative(),
+		OnlyFullGroupBy:     ses.sqlModeHasOnlyFullGroupBy(),
+		onlyFullGroupBySet:  true,
 		getFromSendLongData: make(map[int]struct{}),
 		protocolVersion:     currentProtocolVersion(proc),
 		timeZone:            ses.GetTimeZone(),
@@ -350,6 +353,33 @@ func TestInitExecuteStmtParamPreservesNumericProtocolProvenance(t *testing.T) {
 	for i := 0; i < prepareStmt.params.Length(); i++ {
 		require.Equal(t, vector.PrepareParamNone, cw.proc.GetPrepareParamKind(i),
 			"parameter %d retained stale numeric metadata", i)
+	}
+}
+
+func TestInitExecuteStmtJSONArrayInsertParameterKinds(t *testing.T) {
+	const query = "select json_array_insert('[0]', ?, ?, ?, ?)"
+	ses, stmt, cw, execCtx := newPreparedExecuteEnvForSQL(t, 105, query)
+	defer func() {
+		cw.proc.SetPrepareParams(nil)
+		stmt.Close()
+	}()
+
+	stmt.params = vector.NewVec(types.T_text.ToType())
+	for _, value := range []string{"$[0]", "0.1", "$[last]", "9"} {
+		require.NoError(t, vector.AppendBytes(stmt.params, []byte(value), false, cw.proc.Mp()))
+	}
+	stmt.ParamTypes = []byte{
+		byte(defines.MYSQL_TYPE_VAR_STRING), 0,
+		byte(defines.MYSQL_TYPE_FLOAT), 0,
+		byte(defines.MYSQL_TYPE_VAR_STRING), 0,
+		byte(defines.MYSQL_TYPE_LONGLONG), 0,
+	}
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, stmt.Name)
+	require.NoError(t, err)
+	for i, want := range []vector.PrepareParamKind{
+		vector.PrepareParamNone, vector.PrepareParamFloat32, vector.PrepareParamNone, vector.PrepareParamInteger,
+	} {
+		require.Equal(t, want, cw.proc.GetPrepareParamKind(i), "parameter %d", i)
 	}
 }
 
@@ -612,6 +642,12 @@ func TestPreparedDDLNeedsCatalogRefresh(t *testing.T) {
 		{sql: "create database sub from pub publication p", expected: true},
 		{sql: "drop database db", expected: true},
 		{sql: "create table dst clone src", expected: true},
+		{sql: "alter table t add column c int", expected: false},
+		{sql: "alter table t rename to u", expected: false},
+		{sql: "alter table a.t rename to u", expected: false},
+		{sql: "alter table t rename to db2.u", expected: true},
+		{sql: "alter table a.t rename to b.u", expected: true},
+		{sql: "alter table a.t add column c int, rename to b.u", expected: true},
 		{sql: "truncate table t", expected: false},
 	}
 	for _, testCase := range testCases {
@@ -1235,6 +1271,33 @@ func TestInitExecuteStmtParamRebuildsPreparedPlanWhenSQLModePresenceChanges(t *t
 	require.NotNil(t, retStmt)
 	require.True(t, prepareStmt.NativeMode)
 	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
+}
+
+func TestInitExecuteStmtParamRebuildsPreparedPlanWhenOnlyFullGroupByChanges(t *testing.T) {
+	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 109)
+	defer prepareStmt.Close()
+
+	execCtx.reqCtx = defines.AttachAccountId(execCtx.reqCtx, catalog.System_Account)
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", ""))
+	prepareStmt.OnlyFullGroupBy = false
+	prepareStmt.onlyFullGroupBySet = true
+	originalPlan := prepareStmt.PreparePlan
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY"))
+
+	retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.Nil(t, retComp)
+	require.NotNil(t, retPlan)
+	require.NotNil(t, retStmt)
+	require.True(t, prepareStmt.OnlyFullGroupBy)
+	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
+
+	rebuiltPlan := prepareStmt.PreparePlan
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", ""))
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.False(t, prepareStmt.OnlyFullGroupBy)
+	require.NotSame(t, rebuiltPlan, prepareStmt.PreparePlan)
 }
 
 func TestInitExecuteStmtParamRebuildsWhenTimeZoneChanges(t *testing.T) {

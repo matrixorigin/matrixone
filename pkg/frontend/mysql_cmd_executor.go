@@ -183,7 +183,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// set StatementID
 	var stmID uuid.UUID
 	var statement tree.Statement = nil
-	var text string
+	text := envStmt
 	if cw != nil {
 		copy(stmID[:], cw.GetUUID())
 		statement = cw.GetAst()
@@ -192,26 +192,19 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 		ses.ast = statement
 		binExec, prepareName := cw.BinaryExecute()
 		execSql := makeExecuteSql(ctx, ses, statement, binExec, prepareName)
+		text = envStmt
 		if len(execSql) != 0 {
-			bb := strings.Builder{}
-			bb.WriteString(envStmt)
-			bb.WriteString(" // ")
-			bb.WriteString(execSql)
-			text = commonutil.Abbreviate(bb.String(), int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
-		} else {
-			// ignore envStmt == ""
-			// case: exec `set @t = 2;` will trigger an internal query with the same session.
-			// If you need real sql, can try:
-			//	+ fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-			//	+ cw.GetAst().Format(fmtCtx)
-			//  + envStmt = fmtCtx.String()
-			text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
+			text += " // " + execSql
+		}
+		// Same-session derived SQL is implementation work of the client command.
+		if !ses.IsDerivedStmt() {
+			ses.setProcessListInfo(text)
 		}
 	} else {
 		u, _ := util.FastUuid()
 		stmID = uuid.UUID(u)
-		text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	}
+	text = commonutil.Abbreviate(text, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	ses.SetStmtId(stmID)
 	stmtTyp := getStatementType(statement).GetStatementType()
 	queryTyp := getStatementType(statement).GetQueryType()
@@ -1049,10 +1042,11 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 // user-variable assignments left to right; direct text SET leaves user nil so
 // user-variable reads observe pre-statement values and types.
 type setVariableOverlay struct {
-	user     map[string]*UserDefinedVar
-	session  map[string]any
-	global   map[string]any
-	timeZone *time.Location
+	user                 map[string]*UserDefinedVar
+	session              map[string]any
+	global               map[string]any
+	timeZone             *time.Location
+	unoverriddenUnixTime int64
 }
 
 func (staged *setVariableOverlay) stageUser(ses *Session, name string, value any, sql string, valueType types.Type) error {
@@ -1079,7 +1073,7 @@ func doSetVar(
 	assignments := sv.Assignments
 	if execCtx.migrationRuntimeVars != nil {
 		var err error
-		assignments, err = migrationSetAssignments(sv)
+		assignments, err = migrationSetAssignmentsForReplay(sv, execCtx.migrationSkipTimestamp)
 		if err != nil {
 			return err
 		}
@@ -1103,9 +1097,13 @@ func doSetVar(
 		userType           types.Type
 		charset, collation string
 		nextAccessMode     tree.AccessModeType
+		nextTxnIsolation   tree.IsolationLevelType
 		skipGlobal         bool
 		useDefault         bool
 	}
+	stmtUnixTime, restoreStmtClock := latchUnoverriddenStatementUnixTime(ses, execCtx)
+	defer restoreStmtClock()
+
 	// Evaluate left to right while keeping all assignment targets staged.
 	// Direct text SET reads pre-statement user-variable values and types
 	// (#34587), while prepared SET keeps left-to-right user-variable
@@ -1114,8 +1112,9 @@ func doSetVar(
 	var staged *setVariableOverlay
 	if len(assignments) > 1 {
 		staged = &setVariableOverlay{
-			session: make(map[string]any),
-			global:  make(map[string]any),
+			session:              make(map[string]any),
+			global:               make(map[string]any),
+			unoverriddenUnixTime: stmtUnixTime,
 		}
 		if preparedExpression {
 			staged.user = make(map[string]*UserDefinedVar)
@@ -1144,7 +1143,15 @@ func doSetVar(
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
 			pending.value = def.Default
-			if !assign.Global && def.Scope == ScopeBoth {
+			if setsNextTransactionIsolation(assign) {
+				var found bool
+				if staged != nil {
+					pending.value, found = staged.session[name]
+				}
+				if !found {
+					pending.value, err = ses.GetSessionSysVar(name)
+				}
+			} else if !assign.Global && def.Scope == ScopeBoth {
 				var found bool
 				if staged != nil {
 					pending.value, found = staged.global[name]
@@ -1171,6 +1178,10 @@ func doSetVar(
 					pending.nextAccessMode = tree.ACCESS_MODE_READ_ONLY
 				}
 				return nil
+			}
+			if setsNextTransactionIsolation(assign) {
+				pending.nextTxnIsolation, err = transactionIsolationValue(execCtx.reqCtx, pending.value)
+				return err
 			}
 			if name == "transaction_read_only" {
 				converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, pending.value)
@@ -1211,7 +1222,7 @@ func doSetVar(
 			}
 			continue
 		}
-		if assign.SetsNextTransactionReadOnly() {
+		if setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		if staged == nil {
@@ -1226,6 +1237,11 @@ func doSetVar(
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
 			staged.session[name] = pending.session.value
+			if name == "timestamp" {
+				if _, overridden := sessionTimestampOverrideValue(pending.session.value); !overridden && staged.unoverriddenUnixTime == 0 {
+					staged.unoverriddenUnixTime = time.Now().UnixNano()
+				}
+			}
 			if pending.session.timeZone != nil {
 				staged.timeZone = pending.session.timeZone
 			}
@@ -1242,7 +1258,7 @@ func doSetVar(
 	var autocommit, autocommitSeen, autocommitChanged, enableAutocommit, commit bool
 	var pkCheckByDN, commitPKCheck *int8
 	for i, assign := range assignments {
-		if !assign.System || assign.Global || assign.SetNames || assign.SetsNextTransactionReadOnly() {
+		if !assign.System || assign.Global || assign.SetNames || setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		name := canonicalSystemVariableName(assign.Name)
@@ -1289,6 +1305,7 @@ func doSetVar(
 		ses.GetTxnHandler().initAutocommit(autocommit)
 	}
 	nextMode := tree.ACCESS_MODE_NONE
+	nextIsolation := tree.ISOLATION_LEVEL_NONE
 	for i, assign := range assignments {
 		pending := values[i]
 		switch {
@@ -1303,6 +1320,9 @@ func doSetVar(
 		case assign.SetsNextTransactionReadOnly():
 			nextMode = pending.nextAccessMode
 			continue
+		case setsNextTransactionIsolation(assign):
+			nextIsolation = pending.nextTxnIsolation
+			continue
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
 			ses.applySessionSysVar(name, pending.session)
@@ -1313,49 +1333,18 @@ func doSetVar(
 			}
 			continue
 		}
-		if pending.useDefault {
+		if pending.useDefault && (!assign.System || assign.Global || canonicalSystemVariableName(assign.Name) != "timestamp") {
 			ses.hasSessionDefault.Store(true)
 		}
 		if assign.IsTransactionReadOnly() && !assign.Global {
 			nextMode = tree.ACCESS_MODE_NONE
 		}
+		if isTransactionIsolationAssignment(assign) && !assign.Global {
+			nextIsolation = tree.ISOLATION_LEVEL_NONE
+		}
 	}
 	execCtx.txnOpt.nextAccessMode = nextMode
-	return nil
-}
-
-func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
-	name = canonicalSystemVariableName(name)
-	if name == "transaction_read_only" {
-		converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, value)
-		if err != nil {
-			return err
-		}
-		value = converted
-	}
-	if global {
-		if name == "clear_privilege_cache" {
-			return nil
-		}
-		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
-			return err
-		}
-		prepared, err := ses.prepareGlobalSysVar(execCtx.reqCtx, name, value)
-		if err != nil {
-			return err
-		}
-		if err := ses.applyGlobalSysVars(execCtx.reqCtx, []globalSysVarAssignment{{name: name, value: prepared}}, nil); err != nil {
-			return err
-		}
-		applySetSystemVariableEffects(ses, execCtx, name, prepared, true)
-		return nil
-	}
-	prepared, err := ses.prepareSessionSysVar(execCtx.reqCtx, name, value)
-	if err != nil {
-		return err
-	}
-	ses.applySessionSysVar(name, prepared)
-	applySetSystemVariableEffects(ses, execCtx, name, prepared.value, false)
+	execCtx.txnOpt.nextTxnIsolation = nextIsolation
 	return nil
 }
 
@@ -1392,6 +1381,14 @@ func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, 
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
+	case "transaction_isolation":
+		if !global {
+			if th := ses.GetTxnHandler(); th != nil {
+				th.mu.Lock()
+				th.nextTxnIsolation = tree.ISOLATION_LEVEL_NONE
+				th.mu.Unlock()
+			}
+		}
 	case "transaction_read_only":
 		if !global {
 			ses.GetTxnHandler().setNextAccessMode(tree.ACCESS_MODE_NONE)
@@ -1422,6 +1419,8 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	if !prepared && stmt.HasParameterMarkers {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
+	_, restoreStmtClock := latchUnoverriddenStatementUnixTime(ses, execCtx)
+	defer restoreStmtClock()
 	if stmt.HasForUpdate && len(stmt.Exprs) > 1 && readOnlyTxn(ses) {
 		for _, item := range stmt.Exprs {
 			if _, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, scalarCheckReadOnly, nil); err != nil {
@@ -1469,6 +1468,21 @@ func preparedSetExpression(execCtx *ExecCtx) bool {
 }
 
 func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
+	var countOnly bool
+	var limit *tree.Limit
+	switch stmt := execCtx.stmt.(type) {
+	case *tree.ShowErrors:
+		countOnly, limit = stmt.Count, stmt.Limit
+	case *tree.ShowWarnings:
+		countOnly, limit = stmt.Count, stmt.Limit
+	}
+	if countOnly {
+		return doShowDiagnosticCount(ses, execCtx, errorsOnly)
+	}
+	offset, rowCount, err := parseDiagnosticLimit(execCtx.reqCtx, limit)
+	if err != nil {
+		return err
+	}
 
 	levelCol := new(MysqlColumn)
 	levelCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
@@ -1489,10 +1503,19 @@ func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 	mrs.AddColumn(MsgCol)
 
 	info := ses.diagnosticsSnapshot()
+	var skipped, added uint64
 	for _, condition := range info.records {
 		if errorsOnly && condition.Level != "Error" {
 			continue
 		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		if added >= rowCount {
+			break
+		}
+		added++
 		row := make([]interface{}, 3)
 		row[0] = condition.Level
 		row[1] = int16(condition.Code)
@@ -1502,10 +1525,81 @@ func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
 }
 
-func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
-	err := doShowErrors(ses.(*Session), execCtx, errorsOnly)
+func doShowDiagnosticCount(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
+	warningCount, errorCount := ses.diagnosticCounts()
+	name := "@@session.warning_count"
+	value := warningCount
+	if errorsOnly {
+		name = "@@session.error_count"
+		value = errorCount
+	}
+
+	column := new(MysqlColumn)
+	column.SetName(name)
+	column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	column.SetSigned(false)
+
+	mrs := ses.GetMysqlResultSet()
+	mrs.AddColumn(column)
+	mrs.AddRow([]interface{}{value})
+	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
+}
+
+func parseDiagnosticLimit(ctx context.Context, limit *tree.Limit) (offset, rowCount uint64, err error) {
+	if limit == nil {
+		return 0, math.MaxUint64, nil
+	}
+	if limit.Count == nil {
+		return 0, 0, moerr.NewInvalidInput(ctx, "SHOW diagnostics LIMIT requires a row count")
+	}
+	if limit.Offset != nil {
+		offset, err = parseDiagnosticLimitExpr(ctx, limit.Offset, "offset")
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	rowCount, err = parseDiagnosticLimitExpr(ctx, limit.Count, "row count")
 	if err != nil {
-		return err
+		return 0, 0, err
+	}
+	return offset, rowCount, nil
+}
+
+func parseDiagnosticLimitExpr(ctx context.Context, expr tree.Expr, part string) (uint64, error) {
+	switch value := expr.(type) {
+	case *tree.ParenExpr:
+		return parseDiagnosticLimitExpr(ctx, value.Expr, part)
+	case *tree.UnaryExpr:
+		if value.Op == tree.UNARY_PLUS {
+			return parseDiagnosticLimitExpr(ctx, value.Expr, part)
+		}
+		return 0, moerr.NewInvalidInputf(ctx,
+			"SHOW diagnostics LIMIT %s must be a non-negative integer", part)
+	case *tree.NumVal:
+		switch value.ValType {
+		case tree.P_int64:
+			v, ok := value.Int64()
+			if ok && v >= 0 && !value.Negative() {
+				return uint64(v), nil
+			}
+		case tree.P_uint64:
+			v, ok := value.Uint64()
+			if ok && !value.Negative() {
+				return v, nil
+			}
+		}
+	}
+	return 0, moerr.NewInvalidInputf(ctx,
+		"SHOW diagnostics LIMIT %s must be a non-negative integer", part)
+}
+
+func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
+	session := ses.(*Session)
+	err := doShowErrors(session, execCtx, errorsOnly)
+	if err != nil && isTopLevelClientStatement(session, execCtx, execCtx.input) {
+		// Only a successful diagnostic statement preserves the previous
+		// area. The ERR packet will record this statement's own condition.
+		session.resetDiagnostics()
 	}
 	return err
 }
@@ -1531,12 +1625,26 @@ func (ses *Session) mysqlDDLCompat() bool {
 	return err == nil && enabled
 }
 
+func (ses *Session) updateChangedRows() bool {
+	if ses == nil || ses.GetIsInternal() {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("mo_update_changed_rows")
+	if err != nil {
+		return false
+	}
+	enabled, err := valueIsBoolTrue(value)
+	return err == nil && enabled
+}
+
 // Temporary tables do not end the current transaction. Keep transactional
 // CREATE TABLE for native mode and MO-specific table kinds.
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	switch t := stmt.(type) {
 	case *tree.TruncateTable:
-		return true
+		// Preserve MySQL's default boundary, but let native clients roll
+		// back a reload and any preceding writes in the same transaction.
+		return !ses.sqlModeHasMatrixOneNative()
 	case *tree.CreateTable:
 		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
 			t.MongoDBParam == nil && t.DataStreamParam == nil && t.ForeignParam == nil && t.KafkaParam == nil &&
@@ -2605,6 +2713,8 @@ func createPrepareStmtInSession(
 		recheckPublishedView:  manifestChanged,
 		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
 		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		OnlyFullGroupBy:       mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
+		onlyFullGroupBySet:    true,
 		timeZone:              executionSes.GetTimeZone(),
 		remapDb:               maps.Clone(execCtx.remapDb),
 		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
@@ -2614,6 +2724,7 @@ func createPrepareStmtInSession(
 		protocolVersion:       protocolVersion,
 		getFromSendLongData:   make(map[int]struct{}),
 		schedulingSQLMode:     sqlMode,
+		countChangedRows:      owner.updateChangedRows(),
 		roleRules:             roleRules,
 		optionalRewrites:      optionalRewrites,
 	}
@@ -3161,6 +3272,14 @@ func handleShowRecoveryWindow(ses FeSession, execCtx *ExecCtx, srw *tree.ShowRec
 		return err
 	}
 	return err
+}
+
+// A prepared SHOW COLLATION has a compiled catalog query. Stream its rows
+// using the prepared column types instead of sending a text-protocol result.
+type preparedShowCollation struct{ *tree.ShowCollation }
+
+func (*preparedShowCollation) StmtKind() tree.StmtKind {
+	return tree.MakeStmtKind(tree.OUTPUT_RESULT_ROW, tree.RESP_STREAM_RESULT_ROW, tree.EXEC_IN_ENGINE)
 }
 
 // handleShowCollation lists the info of collation
@@ -4919,7 +5038,7 @@ func executeStmtWithWorkspace(ses FeSession,
 		if err != nil {
 			return err
 		}
-		if setsNextTransactionReadOnly(txnStmt) && th.InActiveTxn() {
+		if setsNextTransactionCharacteristics(txnStmt) && th.InActiveTxn() {
 			return moerr.NewCantChangeTxCharacteristics(execCtx.reqCtx)
 		}
 	}
@@ -4947,8 +5066,8 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
-			if mode := execCtx.txnOpt.nextAccessMode; err == nil && mode != tree.ACCESS_MODE_NONE {
-				th.setNextAccessMode(mode)
+			if err == nil {
+				th.publishNextCharacteristics(execCtx.txnOpt.nextAccessMode, execCtx.txnOpt.nextTxnIsolation)
 			}
 		}
 	}()
@@ -5415,6 +5534,9 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if sc, ok := execCtx.stmt.(*tree.ShowCollation); ok && ret != nil {
+		execCtx.stmt = &preparedShowCollation{sc}
+	}
 	if execCtx.input.isBinaryProtExecute {
 		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
 			return err
@@ -5896,8 +6018,10 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			}
 		}
 
-		// update UnixTime for new query, which is used for now() / CURRENT_TIMESTAMP
-		proc.Base.UnixTime = time.Now().UnixNano()
+		// Update UnixTime for the new query, which is used for NOW() /
+		// CURRENT_TIMESTAMP. MySQL's session timestamp override freezes these
+		// expressions for deterministic replay; zero restores the wall clock.
+		proc.Base.UnixTime = statementUnixTimeNano(ses, execCtx)
 		if ses.proc != nil {
 			ses.proc.Base.UnixTime = proc.Base.UnixTime
 		}
@@ -5999,6 +6123,112 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}
 
 	return nil
+}
+
+func sessionTimestampOverrideValue(raw interface{}) (float64, bool) {
+	var seconds float64
+	switch value := raw.(type) {
+	case float64:
+		seconds = value
+	case float32:
+		seconds = float64(value)
+	case int64:
+		seconds = float64(value)
+	case uint64:
+		seconds = float64(value)
+	default:
+		return 0, false
+	}
+	if seconds > 0 {
+		return seconds, true
+	}
+	return 0, false
+}
+
+func unixNanoToTimestampSysVar(unixNano int64) float64 {
+	return float64(unixNano/int64(time.Microsecond)) / 1e6
+}
+
+// sessionTimestampToUnixNano converts a validated timestamp system variable.
+// Round only the fractional seconds: multiplying the full epoch by 1e9 can
+// round just below a microsecond boundary before temporal functions truncate it.
+func sessionTimestampToUnixNano(seconds float64) int64 {
+	whole, fraction := math.Modf(seconds)
+	fractionMicros := min(int64(math.RoundToEven(fraction*1e6)), 999999)
+	// Like MySQL, cap the rounded fraction rather than carrying into a new second.
+	unixMicros := int64(whole)*1e6 + fractionMicros
+	// The accepted DOUBLE upper endpoint can round above MaxInt64 nanoseconds.
+	// Keep the last complete microsecond representable by the statement clock.
+	unixMicros = min(unixMicros, math.MaxInt64/int64(time.Microsecond))
+	return unixMicros * int64(time.Microsecond)
+}
+
+func rawSessionTimestampOverride(ses FeSession) (float64, bool) {
+	switch s := ses.(type) {
+	case *Session:
+		return s.rawSessionTimestampOverride()
+	case *backSession:
+		for cur := s; cur != nil; cur = cur.parentBackSession {
+			if cur.upstream != nil {
+				return cur.upstream.rawSessionTimestampOverride()
+			}
+		}
+	}
+	return 0, false
+}
+
+func currentStatementTimestampSysVar(execCtx *ExecCtx, ses FeSession) float64 {
+	if execCtx != nil && execCtx.proc != nil && execCtx.proc.Base != nil && execCtx.proc.Base.UnixTime > 0 {
+		return unixNanoToTimestampSysVar(execCtx.proc.Base.UnixTime)
+	}
+	if s, ok := ses.(*Session); ok {
+		return s.currentTimestampSysVar()
+	}
+	return unixNanoToTimestampSysVar(time.Now().UnixNano())
+}
+
+func latchUnoverriddenStatementUnixTime(ses FeSession, execCtx *ExecCtx) (int64, func()) {
+	if execCtx == nil {
+		return 0, func() {}
+	}
+	if _, overridden := rawSessionTimestampOverride(ses); overridden {
+		return 0, func() {}
+	}
+	if execCtx.statementUnixTime > 0 {
+		return execCtx.statementUnixTime, func() {}
+	}
+	prev := execCtx.statementUnixTime
+	var unixTime int64
+	if execCtx.proc != nil && execCtx.proc.Base != nil && execCtx.proc.Base.UnixTime > 0 {
+		unixTime = execCtx.proc.Base.UnixTime
+	} else {
+		unixTime = time.Now().UnixNano()
+	}
+	execCtx.statementUnixTime = unixTime
+	return unixTime, func() {
+		execCtx.statementUnixTime = prev
+	}
+}
+
+func statementUnixTimeNano(ses FeSession, execCtx *ExecCtx) int64 {
+	if execCtx != nil && execCtx.setVariables != nil {
+		if staged, ok := execCtx.setVariables.session["timestamp"]; ok {
+			if seconds, overridden := sessionTimestampOverrideValue(staged); overridden {
+				return sessionTimestampToUnixNano(seconds)
+			}
+			if execCtx.setVariables.unoverriddenUnixTime > 0 {
+				return execCtx.setVariables.unoverriddenUnixTime
+			}
+			return time.Now().UnixNano()
+		}
+	}
+	if seconds, overridden := rawSessionTimestampOverride(ses); overridden {
+		return sessionTimestampToUnixNano(seconds)
+	}
+	if execCtx != nil && execCtx.statementUnixTime > 0 {
+		return execCtx.statementUnixTime
+	}
+	return time.Now().UnixNano()
 }
 
 // sqlForRecordByStatement keeps the sanitized per-statement text aligned with
@@ -6141,7 +6371,8 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
-	ses.SetCmd(req.GetCmd())
+	ses.beginProcessListCommand(req.GetCmd())
+	defer ses.finishProcessListCommand()
 	switch req.GetCmd() {
 	case COM_QUIT:
 		return resp, moerr.GetMysqlClientQuit()

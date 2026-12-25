@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/dlclark/regexp2"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
@@ -31,6 +33,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp/syntax"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexpclass"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -49,7 +53,7 @@ type opBuiltInRegexp struct {
 func newOpBuiltInRegexp() *opBuiltInRegexp {
 	return &opBuiltInRegexp{
 		regMap: regexpSet{
-			mp: make(map[string]*regexp.Regexp, mapSizeForRegexp),
+			mp: make(map[regexpCacheKey]*regexp.Regexp, mapSizeForRegexp),
 		},
 	}
 }
@@ -64,6 +68,20 @@ func patternCharset(parameters []*vector.Vector) (bool, bool) {
 	}
 	generalCI := charset == types.CharsetUTF8 && !binary
 	return binary, generalCI
+}
+
+func regexpMatchTypeDefaultCI(parameters []*vector.Vector) bool {
+	if parameters[0].GetType().Charset != types.CharsetUTF8 {
+		return false
+	}
+	for _, parameter := range parameters[:2] {
+		if parameter.GetType().Charset == types.CharsetBinary ||
+			parameter.GetIsBin() ||
+			parameter.GetPrepareParamKind() == vector.PrepareParamBinaryString {
+			return false
+		}
+	}
+	return true
 }
 
 func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -88,22 +106,39 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 			op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, false, true), selectList)
 	}
 
+	return op.likeFnDefault(parameters, result, proc, length, selectList, false, false)
+}
+
+// Persisted LIKE plans use the released behavior regardless of the vector
+// charset. Only fresh overloads infer binary or case-insensitive matching.
+func (op *opBuiltInRegexp) legacyLikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if len(parameters) == 3 {
+		return op.likeFnWithEscape(parameters, result, proc, length, selectList, false, false, false)
+	}
+	return op.likeFnDefault(parameters, result, proc, length, selectList, false, true)
+}
+
+func (op *opBuiltInRegexp) likeFnDefault(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, caseInsensitive, legacyByteEdges bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[bool](result)
 
-	// optimize rule for some special case.
 	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, func(i []byte) []byte {
-			return i
-		})
-		if canOptimize {
+		fold := func(value []byte) []byte { return value }
+		if caseInsensitive {
+			fold = sqlcompat.ToLowerBytes
+			if legacyByteEdges {
+				fold = bytes.ToLower
+			}
+		}
+		optimized, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, fold, legacyByteEdges)
+		if optimized {
 			return err
 		}
 	}
 
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, false, false), selectList)
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, caseInsensitive, false), selectList)
 }
 
 // Constant literal and prefix patterns are common for ENUM filters. Compare
@@ -147,20 +182,11 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 		return op.likeFnWithEscape(parameters, result, proc, length, selectList, true, false, false)
 	}
 
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	p2 := vector.GenerateFunctionStrParameter(parameters[1])
-	rs := vector.MustFunctionResult[bool](result)
+	return op.likeFnDefault(parameters, result, proc, length, selectList, true, false)
+}
 
-	// optimize rule for some special case.
-	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, sqlcompat.ToLowerBytes)
-		if canOptimize {
-			return err
-		}
-	}
-
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, true, false), selectList)
+func (op *opBuiltInRegexp) legacyILikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return op.likeFnDefault(parameters, result, proc, length, selectList, true, true)
 }
 
 func (op *opBuiltInRegexp) likeFnWithEscape(
@@ -173,14 +199,26 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	generalCI bool,
 	binary bool,
 ) error {
-	if !parameters[2].IsConst() {
-		return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+	escape, escapeEnabled, err := likeEscape(parameters[2], proc, binary)
+	if err != nil {
+		return err
 	}
+	if binary {
+		return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
+			op.regMap.byteLikeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled), selectList)
+	}
+	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, caseInsensitive, generalCI), selectList)
+}
 
+func likeEscape(arg *vector.Vector, proc *process.Process, binary bool) (rune, bool, error) {
+	if !arg.IsConst() {
+		return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+	}
 	var escapeBytes []byte
-	escapeIsNull := parameters[2].IsConstNull()
+	escapeIsNull := arg.IsConstNull()
 	if !escapeIsNull {
-		escapeParam := vector.GenerateFunctionStrParameter(parameters[2])
+		escapeParam := vector.GenerateFunctionStrParameter(arg)
 		var isNull bool
 		escapeBytes, isNull = escapeParam.GetStrValue(0)
 		escapeIsNull = isNull
@@ -190,10 +228,10 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	var escape rune
 	if !escapeIsNull {
 		if (binary && len(escapeBytes) > 1) || (!binary && (!utf8.Valid(escapeBytes) || utf8.RuneCount(escapeBytes) > 1)) {
-			return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+			return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 		}
 		if len(escapeBytes) == 0 && sessionNoBackslashEscapes(proc) {
-			return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+			return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 		}
 
 		escapeEnabled = len(escapeBytes) != 0
@@ -205,12 +243,7 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 			}
 		}
 	}
-	if binary {
-		return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-			op.regMap.byteLikeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled), selectList)
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, caseInsensitive, generalCI), selectList)
+	return escape, escapeEnabled, nil
 }
 
 // Go regexp operates on runes. Represent each byte as one rune to retain its
@@ -264,7 +297,21 @@ func likeBatchCanceled(ctx context.Context, row uint64) bool {
 }
 
 func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWrapper[types.Varlena], rs *vector.FunctionResult[bool], length int,
-	specialFnForV func([]byte) []byte) (bool, error) {
+	specialFnForV func([]byte) []byte, legacyByteEdges bool) (bool, error) {
+	firstWidth := func(value []byte) int { _, width := utf8.DecodeRune(value); return width }
+	lastWidth := func(value []byte) int { _, width := utf8.DecodeLastRune(value); return width }
+	if legacyByteEdges {
+		// v4.2.9's fast paths count '_' as one byte. Its non-fast
+		// regexp fallback continues to match characters.
+		byteWidth := func(value []byte) int {
+			if len(value) == 0 {
+				return 0
+			}
+			return 1
+		}
+		firstWidth, lastWidth = byteWidth, byteWidth
+	}
+
 	pat, null := p2.GetStrValue(0)
 	if null {
 		nulls.AddRange(rs.GetResultVector().GetNulls(), 0, uint64(length))
@@ -300,8 +347,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.2: single char matches _
-	// XXX in UTF8 world, should we do single RUNE matches _?
+	// opt rule #2.2: a single wildcard consumes one text or legacy byte edge.
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -309,7 +355,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			}
 			v1, null1 := p1.GetStrValue(i)
 			v1 = specialFnForV(v1)
-			if err := rs.Append(len(v1) == 1, null1); err != nil {
+			width := firstWidth(v1)
+			if err := rs.Append(width != 0 && width == len(v1), null1); err != nil {
 				return true, err
 			}
 		}
@@ -362,7 +409,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) == len(literal)+1 && bytes.Equal(literal, v1[1:]), null1); err != nil {
+					width := firstWidth(v1)
+					if err := rs.Append(width != 0 && bytes.Equal(literal, v1[width:]), null1); err != nil {
 						return true, err
 					}
 				}
@@ -392,7 +440,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) == len(prefix)+1 && bytes.Equal(prefix, v1[:len(prefix)]), null1); err != nil {
+					width := lastWidth(v1)
+					if err := rs.Append(width != 0 && bytes.Equal(prefix, v1[:len(v1)-width]), null1); err != nil {
 						return true, err
 					}
 				}
@@ -437,7 +486,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) > 0 && bytes.HasSuffix(v1[:len(v1)-1], suffix), null1); err != nil {
+					width := lastWidth(v1)
+					if err := rs.Append(width != 0 && bytes.HasSuffix(v1[:len(v1)-width], suffix), null1); err != nil {
 						return true, err
 					}
 				}
@@ -452,7 +502,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) > 0 && bytes.HasPrefix(v1[1:], prefix), null1); err != nil {
+					width := firstWidth(v1)
+					if err := rs.Append(width != 0 && bytes.HasPrefix(v1[width:], prefix), null1); err != nil {
 						return true, err
 					}
 				}
@@ -547,222 +598,268 @@ func optimizeAnchoredLikeSegments(ctx context.Context, p1 vector.FunctionParamet
 func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
+		matched, err := op.regMap.matchPredicate(v2, v1, ci)
 		if err != nil {
 			return false, err
 		}
-		return reg.MatchString(v1), nil
+		return matched, nil
 	}, selectList)
 }
 
 func (op *opBuiltInRegexp) builtInNotRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
+		matched, err := op.regMap.matchPredicate(v2, v1, ci)
 		if err != nil {
 			return false, err
 		}
-		return !reg.MatchString(v1), nil
+		return !matched, nil
 	}, selectList)
 }
 
+func regexpRowMasked(selectList *FunctionSelectList, row uint64) bool {
+	return selectList != nil && (selectList.IgnoreAllRow() || selectList.Contains(row))
+}
+
+func appendRegexpNullBytes(rs *vector.FunctionResult[types.Varlena], length int) error {
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := rs.AppendBytes(nil, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if (selectList != nil && selectList.IgnoreAllRow()) || (len(parameters) == 5 && parameters[4].IsConstNull()) {
+		return appendRegexpNullBytes(rs, length)
+	}
+
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
+	var positions, occurrences vector.FunctionParameterWrapper[int64]
+	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
+	var defaultCI bool
+	if len(parameters) >= 3 {
+		positions = vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
+	}
+	if len(parameters) >= 4 {
+		occurrences = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
+	}
+	if len(parameters) == 5 {
+		matchTypes = vector.GenerateFunctionStrParameter(parameters[4])
+		defaultCI = regexpMatchTypeDefaultCI(parameters)
+	}
 
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	switch len(parameters) {
-	case 2:
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			if null1 || null2 || len(v2) == 0 {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
+	for i := uint64(0); i < uint64(length); i++ {
+		masked := regexpRowMasked(selectList, i)
+		pureMatchType := ""
+		if !masked && matchTypes != nil {
+			mt, null5 := matchTypes.GetStrValue(i)
+			if null5 {
+				masked = true
 			} else {
-				expr, pat := functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2)
-				match, res, err := op.regMap.regularSubstr(pat, expr, 1, 1)
+				var err error
+				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
-					return err
-				}
-				if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
 					return err
 				}
 			}
 		}
-
-	case 3:
-		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
-		for i := uint64(0); i < uint64(length); i++ {
+		if !masked {
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
-			pos, null3 := positions.GetValue(i)
-			if null1 || null2 || null3 || len(v2) == 0 {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-			} else {
-				expr, pat := functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2)
-				match, res, err := op.regMap.regularSubstr(pat, expr, pos, 1)
-				if err != nil {
-					return err
-				}
-				if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
-					return err
+			pos, null3 := int64(1), false
+			if positions != nil {
+				pos, null3 = positions.GetValue(i)
+			}
+			ocur, null4 := int64(1), false
+			if occurrences != nil {
+				ocur, null4 = occurrences.GetValue(i)
+			}
+			if !null2 {
+				pat := functionUtil.QuickBytesToStr(v2)
+				otherNull := null1 || null3 || null4
+				if matchTypes != nil {
+					reg, err := op.regMap.compileRegexpSubstrPattern(pat, pureMatchType)
+					if err != nil {
+						return err
+					}
+					if !otherNull {
+						match, res, err := regularSubstrWithCompiled(reg, functionUtil.QuickBytesToStr(v1), pos, ocur)
+						if err != nil {
+							return err
+						}
+						if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
+							return err
+						}
+						continue
+					}
+				} else if !otherNull && len(v2) != 0 {
+					match, res, err := op.regMap.regularSubstr(pat, functionUtil.QuickBytesToStr(v1), pos, ocur)
+					if err != nil {
+						return err
+					}
+					if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
+						return err
+					}
+					continue
 				}
 			}
 		}
-
-	case 4:
-		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
-		occurrences := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			pos, null3 := positions.GetValue(i)
-			ocur, null4 := occurrences.GetValue(i)
-			if null1 || null2 || null3 || null4 || len(v2) == 0 {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-			} else {
-				expr, pat := functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2)
-				match, res, err := op.regMap.regularSubstr(pat, expr, pos, ocur)
-				if err != nil {
-					return err
-				}
-				if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
-					return err
-				}
-			}
+		if err := rs.AppendBytes(nil, true); err != nil {
+			return err
 		}
-		return nil
-
 	}
 	return nil
 }
 
 func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	p2 := vector.GenerateFunctionStrParameter(parameters[1])
-
 	rs := vector.MustFunctionResult[int64](result)
-	switch len(parameters) {
-	case 2:
+	if len(parameters) == 2 {
 		return opBinaryStrStrToFixedWithErrorCheck[int64](parameters, result, proc, length, func(v1, v2 string) (int64, error) {
 			return op.regMap.regularInstr(v2, v1, 1, 1, 0)
 		}, selectList)
-
-	case 3:
-		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			pos, null3 := positions.GetValue(i)
-			if null1 || null2 || null3 {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-			} else {
-				expr, pat := functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2)
-				index, err := op.regMap.regularInstr(pat, expr, pos, 1, 0)
-				if err != nil {
-					return err
-				}
-				if err = rs.Append(index, false); err != nil {
-					return err
-				}
-			}
-		}
-
-	case 4:
-		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
-		occurrences := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			pos, null3 := positions.GetValue(i)
-			ocur, null4 := occurrences.GetValue(i)
-			if null1 || null2 || null3 || null4 {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-			} else {
-				expr, pat := functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2)
-				index, err := op.regMap.regularInstr(pat, expr, pos, ocur, 0)
-				if err != nil {
-					return err
-				}
-				if err = rs.Append(index, false); err != nil {
-					return err
-				}
-			}
-		}
+	}
+	if (selectList != nil && selectList.IgnoreAllRow()) || (len(parameters) == 6 && parameters[5].IsConstNull()) {
+		nulls.AddRange(rs.GetResultVector().GetNulls(), 0, uint64(length))
 		return nil
+	}
 
-	case 5:
-		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
-		occurrences := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
-		resultOption := vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			pos, null3 := positions.GetValue(i)
-			ocur, null4 := occurrences.GetValue(i)
-			resOp, null5 := resultOption.GetValue(i)
-			if null1 || null2 || null3 || null4 || null5 {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
+	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	p2 := vector.GenerateFunctionStrParameter(parameters[1])
+	positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
+	var occurrences vector.FunctionParameterWrapper[int64]
+	var resultOption vector.FunctionParameterWrapper[int8]
+	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
+	var defaultCI bool
+	if len(parameters) >= 4 {
+		occurrences = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
+	}
+	if len(parameters) >= 5 {
+		resultOption = vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+	}
+	if len(parameters) == 6 {
+		matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
+		defaultCI = regexpMatchTypeDefaultCI(parameters)
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		masked := regexpRowMasked(selectList, i)
+		pureMatchType := ""
+		if !masked && matchTypes != nil {
+			mt, null6 := matchTypes.GetStrValue(i)
+			if null6 {
+				masked = true
 			} else {
-				expr, pat := functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2)
-				index, err := op.regMap.regularInstr(pat, expr, pos, ocur, resOp)
+				var err error
+				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
-				if err = rs.Append(index, false); err != nil {
-					return err
+			}
+		}
+		if !masked {
+			v1, null1 := p1.GetStrValue(i)
+			v2, null2 := p2.GetStrValue(i)
+			pos, null3 := positions.GetValue(i)
+			ocur, null4 := int64(1), false
+			if occurrences != nil {
+				ocur, null4 = occurrences.GetValue(i)
+			}
+			resOp, null5 := int8(0), false
+			if resultOption != nil {
+				resOp, null5 = resultOption.GetValue(i)
+			}
+			if !null2 {
+				pat := functionUtil.QuickBytesToStr(v2)
+				otherNull := null1 || null3 || null4 || null5
+				if matchTypes != nil {
+					if err := op.regMap.validateRegexpBeforeNullableResult(pat, pureMatchType, "regexp_instr", otherNull); err != nil {
+						return err
+					}
+				}
+				if !otherNull {
+					expr := functionUtil.QuickBytesToStr(v1)
+					index, err := op.regMap.regularInstrWithMatchType(pat, expr, pos, ocur, resOp, pureMatchType)
+					if err != nil {
+						return err
+					}
+					if err = rs.Append(index, false); err != nil {
+						return err
+					}
+					continue
 				}
 			}
+		}
+		if err := rs.Append(0, true); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
 func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	_, defaultCI := patternCharset(parameters[:2])
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[bool](result)
 
 	if len(parameters) == 2 {
 		return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-			match, err := op.regMap.regularLike(v2, v1, "c")
+			match, err := op.regMap.regularLike(v2, v1, "", defaultCI)
 			return match, err
 		}, selectList)
 	} else if len(parameters) == 3 {
-		if parameters[2].IsConstNull() {
+		if (selectList != nil && selectList.IgnoreAllRow()) || parameters[2].IsConstNull() {
 			nulls.AddRange(rs.GetResultVector().GetNulls(), 0, uint64(length))
 			return nil
 		}
 
 		p3 := vector.GenerateFunctionStrParameter(parameters[2])
 		for i := uint64(0); i < uint64(length); i++ {
-			expr, null1 := p1.GetStrValue(i)
-			pat, null2 := p2.GetStrValue(i)
-			mt, null3 := p3.GetStrValue(i)
-			if null1 || null2 || null3 {
-				if err := rs.Append(false, true); err != nil {
-					return err
+			masked := regexpRowMasked(selectList, i)
+			pureMatchType := ""
+			if !masked {
+				mt, null3 := p3.GetStrValue(i)
+				if null3 {
+					masked = true
+				} else {
+					var err error
+					pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+					if err != nil {
+						return err
+					}
 				}
-			} else {
-				match, err := op.regMap.regularLike(string(pat), string(expr), string(mt))
-				if err != nil {
-					return err
+			}
+			if !masked {
+				expr, null1 := p1.GetStrValue(i)
+				pat, null2 := p2.GetStrValue(i)
+				if !null2 {
+					patStr := functionUtil.QuickBytesToStr(pat)
+					if null1 {
+						if err := op.regMap.validatePredicatePattern(patStr, pureMatchType); err != nil {
+							return err
+						}
+					} else {
+						match, err := op.regMap.regularLikeWithPureMatchType(
+							patStr,
+							functionUtil.QuickBytesToStr(expr),
+							pureMatchType,
+						)
+						if err != nil {
+							return err
+						}
+						if err = rs.Append(match, false); err != nil {
+							return err
+						}
+						continue
+					}
 				}
-				if err = rs.Append(match, false); err != nil {
-					return err
-				}
+			}
+			if err := rs.Append(false, true); err != nil {
+				return err
 			}
 		}
 	}
@@ -770,123 +867,585 @@ func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result
 }
 
 func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if (selectList != nil && selectList.IgnoreAllRow()) ||
+		(len(parameters) == 6 && parameters[5].IsConstNull()) ||
+		(len(parameters) < 6 && (parameters[0].IsConstNull() || parameters[1].IsConstNull() || parameters[2].IsConstNull())) {
+		return appendRegexpNullBytes(rs, length)
+	}
+
 	p1 := vector.GenerateFunctionStrParameter(parameters[0]) // expr
 	p2 := vector.GenerateFunctionStrParameter(parameters[1]) // pat
 	p3 := vector.GenerateFunctionStrParameter(parameters[2]) // repl
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	if parameters[0].IsConstNull() || parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		for i := uint64(0); i < uint64(length); i++ {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		}
-		return nil
+	var p4, p5 vector.FunctionParameterWrapper[int64]
+	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
+	var defaultCI bool
+	if len(parameters) >= 4 {
+		p4 = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
+	}
+	if len(parameters) >= 5 {
+		p5 = vector.GenerateFunctionFixedTypeParameter[int64](parameters[4])
+	}
+	if len(parameters) == 6 {
+		matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
+		defaultCI = regexpMatchTypeDefaultCI(parameters)
 	}
 
-	switch len(parameters) {
-	case 3:
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			v3, null3 := p3.GetStrValue(i)
-			if null1 || null2 || null3 {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
+	for i := uint64(0); i < uint64(length); i++ {
+		masked := regexpRowMasked(selectList, i)
+		pureMatchType := ""
+		if !masked && matchTypes != nil {
+			mt, null6 := matchTypes.GetStrValue(i)
+			if null6 {
+				masked = true
 			} else {
-				val, err := op.regMap.regularReplace(functionUtil.QuickBytesToStr(v2), functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v3), 1, 0)
+				var err error
+				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
-					return err
-				}
-				if err = rs.AppendBytes([]byte(val), false); err != nil {
 					return err
 				}
 			}
 		}
-
-	case 4:
-		p4 := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
-		for i := uint64(0); i < uint64(length); i++ {
+		if !masked {
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			v3, null3 := p3.GetStrValue(i)
-			v4, null4 := p4.GetValue(i)
-			if null1 || null2 || null3 || null4 {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
+			pos, null4 := int64(1), false
+			if p4 != nil {
+				pos, null4 = p4.GetValue(i)
+			}
+			ocur, null5 := int64(0), false
+			if p5 != nil {
+				ocur, null5 = p5.GetValue(i)
+			}
+			if !null2 {
+				pat := functionUtil.QuickBytesToStr(v2)
+				otherNull := null1 || null3 || null4 || null5
+				if matchTypes != nil {
+					if err := op.regMap.validateRegexpBeforeNullableResult(pat, pureMatchType, "regexp_replace", otherNull); err != nil {
+						return err
+					}
 				}
-			} else {
-				val, err := op.regMap.regularReplace(functionUtil.QuickBytesToStr(v2), functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v3), v4, 0)
-				if err != nil {
-					return err
-				}
-				if err = rs.AppendBytes([]byte(val), false); err != nil {
-					return err
+				if !otherNull {
+					val, err := op.regMap.regularReplaceWithMatchType(
+						pat,
+						functionUtil.QuickBytesToStr(v1),
+						functionUtil.QuickBytesToStr(v3),
+						pos, ocur, pureMatchType,
+					)
+					if err != nil {
+						return err
+					}
+					if err = rs.AppendBytes(functionUtil.QuickStrToBytes(val), false); err != nil {
+						return err
+					}
+					continue
 				}
 			}
 		}
-
-	case 5:
-		p4 := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
-		p5 := vector.GenerateFunctionFixedTypeParameter[int64](parameters[4])
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			v3, null3 := p3.GetStrValue(i)
-			v4, null4 := p4.GetValue(i)
-			v5, null5 := p5.GetValue(i)
-			if null1 || null2 || null3 || null4 || null5 {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-			} else {
-				val, err := op.regMap.regularReplace(functionUtil.QuickBytesToStr(v2), functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v3), v4, v5)
-				if err != nil {
-					return err
-				}
-				if err = rs.AppendBytes([]byte(val), false); err != nil {
-					return err
-				}
-			}
+		if err := rs.AppendBytes(nil, true); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+type regexpCacheKey struct {
+	pattern  string
+	lineMode regexp.LineMode
+}
+
 type regexpSet struct {
-	mp map[string]*regexp.Regexp
+	extended      map[regexpCacheKey]*regexp2.Regexp
+	mp            map[regexpCacheKey]*regexp.Regexp
+	mayMatchEmpty map[regexpCacheKey]bool
 }
 
 func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
-	var err error
+	reg, _, err := rs.getRegularMatcherInfoWithLineMode(pat, regexp.UnixLines)
+	return reg, err
+}
 
-	reg, ok := rs.mp[pat]
+func (rs *regexpSet) getRegularMatcherInfoWithLineMode(pat string, lineMode regexp.LineMode) (*regexp.Regexp, bool, error) {
+	key := regexpCacheKey{pattern: pat, lineMode: lineMode}
+	reg, ok := rs.mp[key]
 	if !ok {
 		if len(rs.mp) == mapSizeForRegexp {
-			for key := range rs.mp {
-				delete(rs.mp, key)
+			for k := range rs.mp {
+				delete(rs.mp, k)
+				delete(rs.mayMatchEmpty, k)
 				break
 			}
 		}
 
-		reg, err = regexp.Compile(pat)
+		// pat can be a zero-copy string backed by a reusable input vector.
+		key.pattern = strings.Clone(pat)
+		var err error
+		reg, err = regexp.CompileWithLineMode(key.pattern, lineMode)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		rs.mp[pat] = reg
+		parsed, _ := syntax.Parse(key.pattern, syntax.Perl)
+		if rs.mayMatchEmpty == nil {
+			rs.mayMatchEmpty = make(map[regexpCacheKey]bool, mapSizeForRegexp)
+		}
+		rs.mp[key] = reg
+		rs.mayMatchEmpty[key] = regexpSyntaxMayMatchEmpty(parsed)
 	}
-	return reg, nil
+	return reg, rs.mayMatchEmpty[key], nil
 }
 
-func (rs *regexpSet) getRegularMatcherForMatch(pat string, ci bool) (*regexp.Regexp, error) {
-	if pat == "" {
-		return nil, moerr.NewRegexpIllegalArgumentNoCtx()
+// regexpSyntaxMayMatchEmpty reports whether any successful match path can
+// consume zero input units. It lets ordinary replace-all calls keep
+// ReplaceAllLiteralString's fast path while routing anchors, boundaries, and
+// nullable repetitions through the MySQL/ICU zero-width iterator.
+func regexpSyntaxMayMatchEmpty(expr *syntax.Regexp) bool {
+	switch expr.Op {
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary,
+		syntax.OpNoWordBoundary, syntax.OpStar, syntax.OpQuest:
+		return true
+	case syntax.OpCapture, syntax.OpPlus:
+		return len(expr.Sub) == 1 && regexpSyntaxMayMatchEmpty(expr.Sub[0])
+	case syntax.OpRepeat:
+		return expr.Min == 0 || (len(expr.Sub) == 1 && regexpSyntaxMayMatchEmpty(expr.Sub[0]))
+	case syntax.OpConcat:
+		for _, sub := range expr.Sub {
+			if !regexpSyntaxMayMatchEmpty(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpAlternate:
+		for _, sub := range expr.Sub {
+			if regexpSyntaxMayMatchEmpty(sub) {
+				return true
+			}
+		}
 	}
+	return false
+}
+
+// Keep the linear matcher for ordinary patterns. Only retry unsupported
+// predicate constructs, and bound the backtracking engine's execution time.
+func (rs *regexpSet) matchPredicate(pat, str string, ci bool) (bool, error) {
+	pureMatchType := ""
 	if ci {
-		pat = "(?i)" + pat
+		pureMatchType = "i"
 	}
-	return rs.getRegularMatcher(pat)
+	return rs.matchPredicateWithMatchType(pat, str, pureMatchType)
+}
+
+func (rs *regexpSet) matchPredicateWithMatchType(pat, str, pureMatchType string) (bool, error) {
+	reg, ext, err := rs.compilePredicateMatcher(pat, pureMatchType)
+	if err != nil {
+		return false, err
+	}
+	if reg != nil {
+		return reg.MatchString(str), nil
+	}
+	return ext.MatchString(str)
+}
+
+func (rs *regexpSet) validatePredicatePattern(pat, pureMatchType string) error {
+	_, _, err := rs.compilePredicateMatcher(pat, pureMatchType)
+	return err
+}
+
+const regexp2MaxPatternBytes = 1 << 20
+
+func (rs *regexpSet) compilePredicateMatcher(pat, pureMatchType string) (*regexp.Regexp, *regexp2.Regexp, error) {
+	return rs.compilePredicateMatcherWithLimit(pat, pureMatchType, regexp2MaxPatternBytes)
+}
+
+func (rs *regexpSet) compilePredicateMatcherWithLimit(pat, pureMatchType string, maxBytes int) (*regexp.Regexp, *regexp2.Regexp, error) {
+	if err := validateRegexpRawPattern(pat); err != nil {
+		return nil, nil, err
+	}
+	lineMode := regexpLineMode(pureMatchType)
+	rule := regexpPatternWithPureMatchType(pat, pureMatchType)
+	key := regexpCacheKey{pattern: rule, lineMode: lineMode}
+	if re := rs.extended[key]; re != nil {
+		return nil, re, nil
+	}
+	reg, _, err := rs.getRegularMatcherInfoWithLineMode(rule, lineMode)
+	if err == nil {
+		return reg, nil, nil
+	}
+	if !extendedPredicateSyntax(pat) {
+		return nil, nil, err
+	}
+	r2Pat, limitErr := buildRegexp2Pattern(pat, pureMatchType, lineMode, maxBytes)
+	if limitErr != nil {
+		return nil, nil, limitErr
+	}
+	// Clone both key and compiled source so neither can alias a reusable zero-copy vector buffer.
+	ownedKey := strings.Clone(rule)
+	ownedR2Pat := strings.Clone(r2Pat)
+	re, compileErr := regexp2.Compile(ownedR2Pat, regexp2.RE2)
+	if compileErr != nil {
+		return nil, nil, err
+	}
+	re.MatchTimeout = 100 * time.Millisecond
+	if rs.extended == nil || len(rs.extended) >= mapSizeForRegexp {
+		rs.extended = make(map[regexpCacheKey]*regexp2.Regexp)
+	}
+	key.pattern = ownedKey
+	rs.extended[key] = re
+	return nil, re, nil
+}
+
+// Wide multiline lookaround equivalents for the regexp2 extended-predicate fallback:
+// recognizes CR, LF, CRLF, VT, FF, NEL (U+0085), LS (U+2028) and PS (U+2029).
+// CRLF-interior start suppression is applied via regexp2SuppressCRLFStart only
+// when regexp.SuppressCRLFInterior reports a masked line-anchored pattern (#31125).
+const (
+	regexp2WideMultilineCaret  = `(?:\A|(?<=\n)|(?<=[\r\v\f\u0085\u2028\u2029])(?!\z))`
+	regexp2WideMultilineDollar = `(?:\z|(?=[\r\v\f\u0085\u2028\u2029])|(?<!\r)(?=\n))`
+	regexp2SuppressCRLFStart   = `(?!(?<=\r)(?=\n))`
+)
+
+func regexp2PatternTooLargeErr(maxBytes int) error {
+	return moerr.NewInvalidInputNoCtxf("regular expression pattern exceeds the maximum supported size of %d bytes", maxBytes)
+}
+
+// buildRegexp2Pattern enforces the #30646 raw and generated pattern admission
+// bound before allocating an expanded fallback pattern.
+func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, maxBytes int) (string, error) {
+	if len(pat) > maxBytes {
+		return "", regexp2PatternTooLargeErr(maxBytes)
+	}
+	flags := strings.ReplaceAll(pureMatchType, "u", "")
+	prefix := ""
+	if flags != "" {
+		prefix = "(?" + flags + ")"
+	}
+	wideMultiline := lineMode == regexp.WideTextLines
+	guard := ""
+	if wideMultiline && regexpclass.Classify(prefix+pat, regexpclass.DialectRegexp2Binary).SuppressCRLFInterior() {
+		guard = regexp2SuppressCRLFStart
+	}
+	bodyLimit := maxBytes - len(prefix) - len(guard)
+	if bodyLimit < 0 {
+		return "", regexp2PatternTooLargeErr(maxBytes)
+	}
+	body := pat
+	if wideMultiline || strings.Contains(pat, `\Q`) {
+		var err error
+		body, err = rewriteRegexp2Pattern(pat, wideMultiline, bodyLimit, maxBytes)
+		if err != nil {
+			return "", err
+		}
+	} else if len(body) > bodyLimit {
+		return "", regexp2PatternTooLargeErr(maxBytes)
+	}
+	return prefix + guard + body, nil
+}
+
+// rewriteRegexp2Pattern translates \Q...\E quotes (not supported natively by
+// dlclark/regexp2) and, when wideMultiline is true, rewrites active multiline
+// ^ and $ anchors outside character classes (including nested POSIX/subtraction
+// classes), quotes, (?#...) comments, and (?x) free-spacing # line comments,
+// while bounding every append to bodyLimit.
+func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes int) (string, error) {
+	var b strings.Builder
+	b.Grow(min(len(pat), bodyLimit))
+	type mode struct{ multiline, freeSpacing bool }
+	current := mode{multiline: wideMultiline}
+	var scopes []mode
+	for i := 0; i < len(pat); {
+		end := i + 1
+		replacement := ""
+		if current.freeSpacing && pat[i] == '#' {
+			for end < len(pat) && pat[end] != '\n' {
+				end++
+			}
+		} else if strings.HasPrefix(pat[i:], "(?#") {
+			end = len(pat)
+			if closeIdx := strings.IndexByte(pat[i+3:], ')'); closeIdx >= 0 {
+				end = i + 3 + closeIdx + 1
+			}
+		} else {
+			switch pat[i] {
+			case '\\':
+				if i+1 < len(pat) && pat[i+1] == 'Q' {
+					litStart := i + 2
+					litEnd := len(pat)
+					nextIdx := len(pat)
+					if endRel := strings.Index(pat[litStart:], `\E`); endRel >= 0 {
+						litEnd = litStart + endRel
+						nextIdx = litEnd + 2
+					}
+					if litEnd-litStart > bodyLimit-b.Len() {
+						return "", regexp2PatternTooLargeErr(maxBytes)
+					}
+					for j := litStart; j < litEnd; {
+						r, sz := utf8.DecodeRuneInString(pat[j:litEnd])
+						esc := regexp2.Escape(string(r))
+						if len(esc) > bodyLimit-b.Len() {
+							return "", regexp2PatternTooLargeErr(maxBytes)
+						}
+						b.WriteString(esc)
+						j += max(sz, 1)
+					}
+					i = nextIdx
+					continue
+				}
+				end = i + regexp2EscapeTokenLen(pat, i, false)
+			case '[':
+				end = regexp2CharClassEnd(pat, i)
+			case '(':
+				if next, nextM, nextX, scoped, ok := regexp2InlineOptions(pat, i, current.multiline, current.freeSpacing); ok {
+					if scoped {
+						scopes = append(scopes, current)
+					}
+					current = mode{multiline: nextM, freeSpacing: nextX}
+					end = next
+				} else {
+					scopes = append(scopes, current)
+				}
+			case ')':
+				if n := len(scopes); n > 0 {
+					current = scopes[n-1]
+					scopes = scopes[:n-1]
+				}
+			case '^':
+				if wideMultiline && current.multiline {
+					replacement = regexp2WideMultilineCaret
+				}
+			case '$':
+				if wideMultiline && current.multiline {
+					replacement = regexp2WideMultilineDollar
+				}
+			}
+		}
+		if replacement == "" {
+			replacement = pat[i:end]
+		}
+		if len(replacement) > bodyLimit-b.Len() {
+			return "", regexp2PatternTooLargeErr(maxBytes)
+		}
+		b.WriteString(replacement)
+		i = end
+	}
+	return b.String(), nil
+}
+
+func isRegexpHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// regexp2EscapeTokenLen returns the byte length of the backslash escape at
+// start according to pinned dlclark/regexp2@v1.10.0 RE2-compat parsing
+// (syntax/parser.go). Notably, \U is a 2-byte literal 'U', \x/\u validate hex
+// digits before consuming, \c validates ASCII control letters, and \k<name> /
+// \k'name' applies only outside character classes.
+func regexp2EscapeTokenLen(pat string, start int, inClass bool) int {
+	if start+1 >= len(pat) {
+		return 1
+	}
+	switch pat[start+1] {
+	case 'p', 'P':
+		if start+2 < len(pat) && pat[start+2] == '{' {
+			if closeIdx := strings.IndexByte(pat[start+3:], '}'); closeIdx >= 0 {
+				return closeIdx + 4
+			}
+		}
+		if start+2 < len(pat) && ((pat[start+2] >= 'A' && pat[start+2] <= 'Z') || (pat[start+2] >= 'a' && pat[start+2] <= 'z')) {
+			return 3
+		}
+	case 'x':
+		if start+2 < len(pat) && pat[start+2] == '{' {
+			if closeIdx := strings.IndexByte(pat[start+3:], '}'); closeIdx > 0 {
+				valid := true
+				for j := start + 3; j < start+3+closeIdx; j++ {
+					if !isRegexpHexDigit(pat[j]) {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					return closeIdx + 4
+				}
+			}
+		}
+		if start+4 <= len(pat) && isRegexpHexDigit(pat[start+2]) && isRegexpHexDigit(pat[start+3]) {
+			return 4
+		}
+	case 'u':
+		if start+6 <= len(pat) &&
+			isRegexpHexDigit(pat[start+2]) && isRegexpHexDigit(pat[start+3]) &&
+			isRegexpHexDigit(pat[start+4]) && isRegexpHexDigit(pat[start+5]) {
+			return 6
+		}
+	case 'c':
+		if start+2 < len(pat) && ((pat[start+2] >= '@' && pat[start+2] <= '_') || (pat[start+2] >= 'a' && pat[start+2] <= 'z')) {
+			return 3
+		}
+	case 'k':
+		if !inClass && start+3 < len(pat) && (pat[start+2] == '<' || pat[start+2] == '\'') {
+			term := byte('>')
+			if pat[start+2] == '\'' {
+				term = '\''
+			}
+			if closeIdx := strings.IndexByte(pat[start+3:], term); closeIdx > 0 {
+				return closeIdx + 4
+			}
+		}
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		end := start + 2
+		for end < len(pat) && end < start+4 && pat[end] >= '0' && pat[end] <= '7' {
+			end++
+		}
+		return end - start
+	}
+	_, sz := utf8.DecodeRuneInString(pat[start+1:])
+	return 1 + max(sz, 1)
+}
+
+func isRegexpWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+// regexp2PosixClassEnd matches pinned dlclark/regexp2@v1.10.0's RE2 POSIX
+// bracket token [:name:] / [:^name:] starting at start (parser.go:1541-1565).
+// Returns the index after ":]" only when properly terminated; otherwise 0 so
+// the caller treats '[' as a literal character (matching parser backtrack).
+func regexp2PosixClassEnd(pat string, start int) int {
+	if start+2 >= len(pat) || pat[start+1] != ':' {
+		return 0
+	}
+	j := start + 2
+	if j+1 < len(pat) && pat[j] == '^' {
+		j++
+	}
+	for j < len(pat) && isRegexpWordByte(pat[j]) {
+		j++
+	}
+	if j+1 < len(pat) && pat[j] == ':' && pat[j+1] == ']' {
+		return j + 2
+	}
+	return 0
+}
+
+// regexp2CharClassEnd returns the byte index right after the character class
+// starting at start, matching pinned dlclark/regexp2@v1.10.0/syntax/parser.go
+// (scanCharSet): leading ']', class escapes, [:name:] / [:^name:] POSIX tokens
+// only (never [. or [=), and nested -[... ] subtraction.
+func regexp2CharClassEnd(pat string, start int) int {
+	i := start + 1
+	if i < len(pat) && pat[i] == '^' {
+		i++
+	}
+	first := true
+	inRange := false
+	for i < len(pat) {
+		if pat[i] == ']' && !first {
+			return i + 1
+		}
+		if pat[i] == '\\' {
+			// \d/\D/\s/\S/\w/\W/\p/\P/\- never start or complete a range/subtraction.
+			n := regexp2EscapeTokenLen(pat, i, true)
+			var esc byte
+			if i+1 < len(pat) {
+				esc = pat[i+1]
+			}
+			i += n
+			if esc == 'd' || esc == 'D' || esc == 's' || esc == 'S' ||
+				esc == 'w' || esc == 'W' || esc == 'p' || esc == 'P' || esc == '-' {
+				first = false
+				continue
+			}
+			if inRange {
+				inRange = false
+			} else if i+1 < len(pat) && pat[i] == '-' && pat[i+1] != ']' {
+				inRange = true
+				i++
+			}
+			first = false
+			continue
+		}
+		if pat[i] == '[' && !inRange {
+			if end := regexp2PosixClassEnd(pat, i); end > 0 {
+				i = end
+				first = false
+				continue
+			}
+		}
+		_, size := utf8.DecodeRuneInString(pat[i:])
+		if inRange {
+			inRange = false
+			if pat[i] == '[' && !first {
+				i = regexp2CharClassEnd(pat, i)
+				first = false
+				continue
+			}
+			i += size
+			first = false
+			continue
+		}
+		if pat[i] == '-' && !first && i+1 < len(pat) && pat[i+1] == '[' {
+			i = regexp2CharClassEnd(pat, i+1)
+			first = false
+			continue
+		}
+		if i+size+1 < len(pat) && pat[i+size] == '-' && pat[i+size+1] != ']' {
+			inRange = true
+			i += size + 1
+			first = false
+			continue
+		}
+		i += size
+		first = false
+	}
+	return len(pat)
+}
+
+func regexp2InlineOptions(pat string, start int, curM, curX bool) (next int, multiline, freeSpacing, scoped, ok bool) {
+	if start+2 >= len(pat) || pat[start] != '(' || pat[start+1] != '?' {
+		return 0, curM, curX, false, false
+	}
+	i := start + 2
+	neg := false
+	m, x := curM, curX
+	sawFlag := false
+	for i < len(pat) {
+		switch pat[i] {
+		case '-':
+			neg = true
+		case '+':
+			neg = false
+		case 'm', 'M':
+			m, sawFlag = !neg, true
+		case 'x', 'X':
+			x, sawFlag = !neg, true
+		case 'i', 'I', 's', 'S', 'U', 'u', 'n', 'N', 'c', 'C', 'd', 'D', 'e', 'E':
+			sawFlag = true
+		case ':', ')':
+			return i + 1, m, x, pat[i] == ':', sawFlag
+		default:
+			return 0, curM, curX, false, false
+		}
+		i++
+	}
+	return 0, curM, curX, false, false
+}
+
+func extendedPredicateSyntax(pat string) bool {
+	for i := 0; i < len(pat); i++ {
+		if pat[i] == '\\' {
+			i++
+			if i < len(pat) && pat[i] >= '1' && pat[i] <= '9' {
+				return true
+			}
+			continue
+		}
+		if pat[i] == '(' && (strings.HasPrefix(pat[i:], "(?=") || strings.HasPrefix(pat[i:], "(?!") ||
+			strings.HasPrefix(pat[i:], "(?<=") || strings.HasPrefix(pat[i:], "(?<!") || strings.HasPrefix(pat[i:], "(?>")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (rs *regexpSet) regularMatchForLikeOp(pat []byte, str []byte) (match bool, err error) {
@@ -1017,15 +1576,68 @@ func regexpStartOffset(str string, pos int64) int {
 	return start
 }
 
+func regexpLineMode(pureMatchType string) regexp.LineMode {
+	if strings.ContainsRune(pureMatchType, 'm') && !strings.ContainsRune(pureMatchType, 'u') {
+		return regexp.WideTextLines
+	}
+	return regexp.UnixLines
+}
+
+func regexpPatternWithPureMatchType(pat, pureMatchType string) string {
+	flags := strings.ReplaceAll(pureMatchType, "u", "")
+	if flags == "" {
+		return pat
+	}
+	return "(?" + flags + ")" + pat
+}
+
+func validateRegexpRawPattern(pat string) error {
+	if pat == "" {
+		return moerr.NewRegexpIllegalArgumentNoCtx()
+	}
+	return nil
+}
+
+func regexpCompileError(functionName, pat string, err error) error {
+	if functionName == "regexp_instr" || functionName == "regexp_replace" {
+		return moerr.NewInvalidArgNoCtx(functionName+" have invalid regexp pattern arg", "["+pat+"]")
+	}
+	return err
+}
+
+func (rs *regexpSet) validateRegexpBeforeNullableResult(pat, pureMatchType, functionName string, otherArgNull bool) error {
+	if err := validateRegexpRawPattern(pat); err != nil {
+		return err
+	}
+	if otherArgNull {
+		_, _, err := rs.getRegularMatcherInfoWithLineMode(
+			regexpPatternWithPureMatchType(pat, pureMatchType),
+			regexpLineMode(pureMatchType),
+		)
+		if err != nil {
+			return regexpCompileError(functionName, pat, err)
+		}
+	}
+	return nil
+}
+
+func (rs *regexpSet) compileRegexpSubstrPattern(pat, pureMatchType string) (*regexp.Regexp, error) {
+	if err := validateRegexpRawPattern(pat); err != nil {
+		return nil, err
+	}
+	reg, _, err := rs.getRegularMatcherInfoWithLineMode(
+		regexpPatternWithPureMatchType(pat, pureMatchType),
+		regexpLineMode(pureMatchType),
+	)
+	return reg, err
+}
+
 func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64) (match bool, substr string, err error) {
-	// check position
+	// Preserve legacy 4.2-dev range-before-compile precedence for 2/3/4-arg arities.
 	start := regexpStartOffset(str, pos)
-	// A position immediately after the last character is searchable;
-	// offsets beyond it map to the same byte offset but remain invalid.
 	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
 		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
-	// check occurrence
 	if occurrence < 1 {
 		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
 	}
@@ -1033,19 +1645,44 @@ func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64
 	if err != nil {
 		return false, "", err
 	}
-
-	// match and return
-	matches := reg.FindAllStringSubmatchIndexFrom(str, start, -1)
-	if l := int64(len(matches)); l < occurrence {
+	selected, found := regexpNthMatchFrom(reg, str, start, occurrence)
+	if !found {
 		return false, "", nil
 	}
-	m := matches[occurrence-1]
-	return true, str[m[0]:m[1]], nil
+	return true, str[selected[0]:selected[1]], nil
+}
+
+func regularSubstrWithCompiled(reg *regexp.Regexp, str string, pos, occurrence int64) (match bool, substr string, err error) {
+	start := regexpStartOffset(str, pos)
+	// A position immediately after the last character is searchable;
+	// offsets beyond it map to the same byte offset but remain invalid.
+	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
+		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
+	}
+	if occurrence < 1 {
+		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+	}
+	selected, found := regexpNthMatchFrom(reg, str, start, occurrence)
+	if !found {
+		return false, "", nil
+	}
+	return true, str[selected[0]:selected[1]], nil
 }
 
 func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, occurrence int64) (r string, err error) {
+	return rs.regularReplaceWithMatchType(pat, str, repl, pos, occurrence, "")
+}
+
+func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl string, pos, occurrence int64, pureMatchType string) (r string, err error) {
+	reg, mayMatchEmpty, err := rs.getRegularMatcherInfoWithLineMode(
+		regexpPatternWithPureMatchType(pat, pureMatchType),
+		regexpLineMode(pureMatchType),
+	)
+	if err != nil {
+		return "", regexpCompileError("regexp_replace", pat, err)
+	}
 	start := regexpStartOffset(str, pos)
-	if pos < 1 || start == len(str) {
+	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
 		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence
@@ -1053,110 +1690,69 @@ func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, oc
 		return "", moerr.NewInvalidInputNoCtxf("regexp_replace have Index out of bounds in regular expression search, return occurrence %d", occurrence)
 	}
 
-	reg, err := rs.getRegularMatcher(pat)
-	if err != nil {
-		pat = "[" + pat + "]"
-		return "", moerr.NewInvalidArgNoCtx("regexp_replace have invalid regexp pattern arg", pat)
-	}
-
-	expand := strings.ContainsAny(repl, "$\\")
-	if !expand && occurrence == 0 {
-		return reg.ReplaceAllLiteralStringFrom(str, repl, start), nil
-	}
-	limit := -1
-	if occurrence > 0 {
-		if occurrence-1 > int64(len(str)-start) {
-			return str, nil
-		}
-		limit = int(occurrence)
-	}
-	matches := reg.FindAllStringSubmatchIndexFrom(str, start, limit)
-	if len(matches) == 0 || occurrence > int64(len(matches)) {
+	// MySQL returns an empty subject unchanged, even for patterns like ^$.
+	if len(str) == 0 {
 		return str, nil
 	}
-	if occurrence > 0 {
-		matches = matches[occurrence-1 : occurrence]
+	if regexpReplacementNeedsExpansion(repl) {
+		return regularReplaceWithTemplate(reg, str, repl, start, occurrence, regexpReplaceMaxResultBytes)
 	}
-	if expand {
-		repl, err = regexpReplacementTemplate(repl, reg)
-		if err != nil {
-			return "", err
+	if len(repl) > 0 {
+		if upperBound, ok := regexpReplaceOutputUpperBound(len(str), len(repl)); !ok ||
+			upperBound > uint64(regexpReplaceMaxResultBytes/2) {
+			return regexpReplaceLiteralWithLimit(reg, str, repl, start, occurrence, regexpReplaceMaxResultBytes)
 		}
 	}
-
-	var result []byte
-	end := 0
-	for _, match := range matches {
-		result = append(result, str[end:match[0]]...)
-		if expand {
-			result = reg.ExpandString(result, repl, str, match)
-		} else {
-			result = append(result, repl...)
-		}
-		end = match[1]
-	}
-	return string(append(result, str[end:]...)), nil
+	return regularReplaceLiteral(reg, str, repl, start, occurrence, mayMatchEmpty), nil
 }
 
-// regexpReplacementTemplate translates ICU replacement references into the
-// braced numeric references accepted by Go's regexp expander.
-func regexpReplacementTemplate(replacement string, reg *regexp.Regexp) (string, error) {
-	var template strings.Builder
-	maxGroup := reg.NumSubexp()
-	for i := 0; i < len(replacement); {
-		switch replacement[i] {
-		case '\\':
-			i++
-			if i < len(replacement) {
-				if replacement[i] == '$' {
-					template.WriteByte('$')
-				}
-				template.WriteByte(replacement[i])
-				i++
-			}
-		case '$':
-			i++
-			group := -1
-			if i < len(replacement) && replacement[i] == '{' {
-				end := strings.IndexByte(replacement[i+1:], '}')
-				if end >= 0 {
-					group = reg.SubexpIndex(replacement[i+1 : i+1+end])
-					i += end + 2
-				}
-			} else if i < len(replacement) && replacement[i] >= '0' && replacement[i] <= '9' {
-				group = int(replacement[i] - '0')
-				i++
-				// ICU consumes another digit only if it can name a group.
-				for i < len(replacement) && replacement[i] >= '0' && replacement[i] <= '9' {
-					digit := int(replacement[i] - '0')
-					if digit > maxGroup || group > (maxGroup-digit)/10 {
-						break
-					}
-					group = group*10 + digit
-					i++
-				}
-			}
-			if group < 0 || group > maxGroup {
-				return "", moerr.NewInvalidInputNoCtx("regexp_replace: invalid replacement template")
-			}
-			template.WriteString("${")
-			template.WriteString(strconv.Itoa(group))
-			template.WriteByte('}')
-		default:
-			template.WriteByte(replacement[i])
-			i++
-		}
+func regularReplaceLiteral(reg *regexp.Regexp, str, repl string, startByte int, occurrence int64, mayMatchEmpty bool) string {
+	if startByte == 0 && occurrence == 0 && !mayMatchEmpty {
+		return reg.ReplaceAllLiteralString(str, repl)
 	}
-	return template.String(), nil
+	if occurrence == 0 {
+		var b strings.Builder
+		b.Grow(len(str))
+		last := 0
+		matched := false
+		_, _ = regexpVisitSubmatchesFrom(reg, str, startByte, 0, func(indices []int) error {
+			matched = true
+			b.WriteString(str[last:indices[0]])
+			b.WriteString(repl)
+			last = indices[1]
+			return nil
+		})
+		if !matched {
+			return str
+		}
+		b.WriteString(str[last:])
+		return b.String()
+	}
+	match, found := regexpNthMatchFrom(reg, str, startByte, occurrence)
+	if !found {
+		return str
+	}
+	return str[:match[0]] + repl + str[match[1]:]
 }
 
 // regularInstr return an index indicating the starting or ending position of the match.
 // it depends on the value of retOption, if 0 then return start, if 1 then return end.
 // return 0 if match failed.
 func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64, retOption int8) (index int64, err error) {
+	return rs.regularInstrWithMatchType(pat, str, pos, occurrence, retOption, "")
+}
+
+func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occurrence int64, retOption int8, pureMatchType string) (index int64, err error) {
+	reg, _, err := rs.getRegularMatcherInfoWithLineMode(
+		regexpPatternWithPureMatchType(pat, pureMatchType),
+		regexpLineMode(pureMatchType),
+	)
+	if err != nil {
+		return 0, regexpCompileError("regexp_instr", pat, err)
+	}
 	// check position
 	start := regexpStartOffset(str, pos)
-	if pos < 1 || start == len(str) {
+	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
 		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence
@@ -1168,66 +1764,65 @@ func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64,
 		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return option %d", retOption)
 	}
 
-	reg, err := rs.getRegularMatcher(pat)
-	if err != nil {
-		pat = "[" + pat + "]"
-		return 0, moerr.NewInvalidArgNoCtx("regexp_instr have invalid regexp pattern arg", pat)
-	}
-
 	// The start position defines the input to the matcher, including its
 	// beginning-of-string assertions. Report positions in the original string.
-	matches := reg.FindAllStringSubmatchIndex(str[start:], -1)
-	if int64(len(matches)) < occurrence {
+	match, found := regexpNthMatchFrom(reg, str[start:], 0, occurrence)
+	if !found {
 		return 0, nil
 	}
-	return int64(utf8.RuneCountInString(str[:start+matches[occurrence-1][retOption]])) + 1, nil
+	return int64(utf8.RuneCountInString(str[:start+match[retOption]])) + 1, nil
 }
 
-func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool, error) {
-	mt, err := getPureMatchType(matchType)
+func (rs *regexpSet) regularLike(pat string, str string, matchType string, defaultCI bool) (bool, error) {
+	mt, err := getPureMatchType(matchType, defaultCI)
 	if err != nil {
 		return false, err
 	}
-	if pat == "" {
-		return false, moerr.NewRegexpIllegalArgumentNoCtx()
-	}
-	rule := fmt.Sprintf("(?%s)%s", mt, pat)
-
-	reg, err := rs.getRegularMatcher(rule)
-	if err != nil {
-		return false, err
-	}
-
-	match := reg.MatchString(str)
-	return match, nil
+	return rs.regularLikeWithPureMatchType(pat, str, mt)
 }
 
-// Support four arguments:
+func (rs *regexpSet) regularLikeWithPureMatchType(pat string, str string, pureMatchType string) (bool, error) {
+	return rs.matchPredicateWithMatchType(pat, str, pureMatchType)
+}
+
+// Parse MySQL match_type flags:
 // i: case insensitive.
 // c: case sensitive.
-// m: multiple line mode.
+// m: multiple line mode (wide MySQL line terminators unless u is also set).
 // n: '.' can match line terminator.
-func getPureMatchType(input string) (string, error) {
+// u: Unix-only line endings (LF-only multiline boundary policy).
+func getPureMatchType(input string, defaultCI bool) (string, error) {
 	retstring := ""
 	caseType := ""
+	if defaultCI {
+		caseType = "i"
+	}
 	foundn := false
 	foundm := false
+	foundu := false
 
 	for _, c := range input {
-		switch string(c) {
-		case "i":
+		switch c {
+		case 'i':
 			caseType = "i"
-		case "c":
+		case 'c':
 			caseType = ""
-		case "m":
+		case 'm':
 			if !foundm {
 				retstring += "m"
 				foundm = true
 			}
-		case "n":
+		case 'n':
 			if !foundn {
 				retstring += "s"
 				foundn = true
+			}
+		case 'u':
+			// Keep u in the normalized flag key so m (wide terminators) and
+			// mu (LF-only) select distinct line modes and cache entries.
+			if !foundu {
+				retstring += "u"
+				foundu = true
 			}
 		default:
 			return "", moerr.NewInvalidInputNoCtx("regexp_like got invalid match_type input!")

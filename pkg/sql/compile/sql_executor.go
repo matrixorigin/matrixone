@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -81,7 +82,8 @@ func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts exe
 	tableDefault := opts.InheritedTableDefault()
 	domains, defaults := opts.InheritedEnumSetTypes(), opts.InheritedDefaults()
 	checks, generated := opts.InheritedChecks(), opts.InheritedGenerated()
-	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
+	legacyBinaryPrefix := opts.InheritedLegacyBinaryPrefixIndexes()
+	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 || len(legacyBinaryPrefix) > 0 {
 		if len(stmts) != 1 {
 			return moerr.NewInternalError(ctx, "inherited schema definitions require one CREATE TABLE")
 		}
@@ -94,6 +96,7 @@ func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts exe
 		create.InheritedDefaults = defaults
 		create.InheritedChecks = checks
 		create.InheritedGenerated = generated
+		create.InheritedLegacyBinaryPrefixIndexes = legacyBinaryPrefix
 	}
 	return nil
 }
@@ -474,6 +477,10 @@ func (exec *txnExecutor) Exec(
 	// Attach original frontend session to support session-scoped metadata
 	// (e.g. temporary-table alias mapping) in internal SQL compilation.
 	proc.Session = getInternalExecutorSession(exec.ctx)
+	if sessionID, ok := exec.ctx.Value(internalTemporaryTableSessionIDKey{}).(uuid.UUID); ok {
+		// Nested temporary CREATEs use the owner's physical-name prefix.
+		proc.Base.SessionInfo.SessionId = sessionID
+	}
 	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
 		proc.SetFoundRows(foundRows)
 	}
@@ -893,3 +900,7 @@ func attachCatalogCheck(ctx context.Context, stmts []tree.Statement, check *exec
 	}
 	return nil
 }
+
+// internalTemporaryTableSessionIDKey carries the physical-name owner through
+// an ALTER's synchronous internal SQL, including background execution.
+type internalTemporaryTableSessionIDKey struct{}

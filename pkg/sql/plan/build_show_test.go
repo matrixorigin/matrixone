@@ -161,12 +161,29 @@ func TestCoverage_buildShowStatus(t *testing.T) {
 }
 
 func TestCoverage_buildShowProcessList(t *testing.T) {
-	mock := NewMockOptimizer(false)
-
-	sqls := []string{
-		"show processlist",
+	ctx := NewMockOptimizer(false).CurrentContext()
+	for _, sql := range []string{"show processlist", "show full processlist"} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(p)
+			names := make([]string, len(cols))
+			for i, col := range cols {
+				names[i] = col.Name
+			}
+			require.Equal(t, []string{"Id", "User", "Host", "db", "Command", "Time", "State", "Info"}, names)
+			require.Equal(t, int32(types.T_int64), cols[0].Typ.Id)
+			require.Equal(t, int32(types.T_int32), cols[5].Typ.Id)
+			width := int32(100)
+			if stmt.(*tree.ShowProcessList).Full {
+				width = types.MaxVarcharLen
+			}
+			require.Equal(t, width, cols[7].Typ.Width)
+		})
 	}
-	runTestShouldPass(mock, t, sqls, false, false)
 }
 
 func TestCoverage_buildShowVariables(t *testing.T) {
@@ -1097,7 +1114,21 @@ func TestStrToDateMixedTimestampPrecision(t *testing.T) {
 				require.True(t, function.IsFullPrecisionTemporalComparison(predicate.GetF().Func.Obj), predicate)
 				require.Same(t, ts, predicate.GetF().Args[tc.rawPos])
 				if operand.name == "format parameter" && tc.name == "equality" {
-					require.True(t, serializedIndexComparisonUsable(predicate.GetF(), ts.Typ))
+					// Unfolded STR_TO_DATE carries row-scoped diagnostics and must stay
+					// out of scan-bound index lookups; a warning-free folded literal still qualifies.
+					require.False(t, serializedIndexComparisonUsable(predicate.GetF(), ts.Typ))
+					foldedLiteral, err := ConstantFold(
+						batch.EmptyForConstFoldBatch,
+						parsed(makePlan2StringConstExprWithType("2024-02-29 13:14:15.900001"), makePlan2StringConstExprWithType(format)),
+						proc,
+						false,
+						true,
+					)
+					require.NoError(t, err)
+					require.NotNil(t, foldedLiteral.GetLit())
+					foldedPred, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{ts, foldedLiteral})
+					require.NoError(t, err)
+					require.True(t, serializedIndexComparisonUsable(foldedPred.GetF(), ts.Typ))
 				}
 				eval, err := colexec.NewExpressionExecutor(proc, predicate)
 				require.NoError(t, err)
@@ -1452,4 +1483,19 @@ func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShowPluginsResultColumns(t *testing.T) {
+	ctx := NewMockOptimizer(false).CurrentContext()
+	stmt, err := mysql.ParseOne(ctx.GetContext(), "show plugins", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	cols := GetResultColumnsFromPlan(p)
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
+		names = append(names, col.Name)
+	}
+	require.Equal(t, []string{"Name", "Status", "Type", "Library", "License"}, names)
 }

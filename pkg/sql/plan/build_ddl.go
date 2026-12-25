@@ -80,6 +80,9 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyEpoch() bool }); ok {
 		mode.legacyEpoch = provider.GetRestoreViewLegacyEpoch()
 	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyIntegerCast() bool }); ok {
+		mode.legacyIntegerCast = provider.GetRestoreViewLegacyIntegerCast()
+	}
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
 		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
 	}
@@ -210,23 +213,33 @@ func catalogCreateForeignKeyColumns(ctx context.Context, def *TableDef, names []
 	return renderDef, nil
 }
 
+func rejectViewTemporaryTables(ctx context.Context, nodes []*plan.Node) error {
+	for _, node := range nodes {
+		if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
+			continue
+		}
+		if !node.TableDef.IsTemporary && node.TableDef.TableType != catalog.SystemTemporaryTable {
+			continue
+		}
+
+		tableName := node.TableDef.OriginalName
+		if tableName == "" {
+			tableName = node.TableDef.Name
+		}
+		return moerr.NewViewSelectTmpTable(ctx, tableName)
+	}
+	return nil
+}
+
 func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
 	var tableDef plan.TableDef
 	var domainTypes map[int]*plan.Type
-	validate := func(query *Query, bindCtx *BindContext) error {
-		for _, node := range query.Nodes {
-			if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
-				continue
-			}
-			if !node.TableDef.IsTemporary && node.TableDef.TableType != catalog.SystemTemporaryTable {
-				continue
-			}
-
-			tableName := node.TableDef.OriginalName
-			if tableName == "" {
-				tableName = node.TableDef.Name
-			}
-			return moerr.NewViewSelectTmpTable(ctx.GetContext(), tableName)
+	validate := func(builder *QueryBuilder, bindCtx *BindContext) error {
+		if err := rejectViewTemporaryTables(ctx.GetContext(), builder.qry.Nodes); err != nil {
+			return err
+		}
+		if err := rejectViewTemporaryTables(ctx.GetContext(), builder.windowValidationScans); err != nil {
+			return err
 		}
 		// ENUM/SET are projected as display strings. Preserve their exact
 		// logical provenance before optimization remaps those projections;
@@ -296,6 +309,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
 	if err != nil {
@@ -411,14 +425,61 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 	for i, expr := range output {
 		// Preserve CTAS-only nullability (explicit DATETIME casts) even if
 		// optimization folds the expression into a non-NULL literal.
-		ctasNullable := cols[i].Typ.NotNullable && cols[i].Default.NullAbility
-		cols[i].Typ.NotNullable = expr.Typ.NotNullable
-		cols[i].Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+		col := cols[i]
+		ctasNullable := col.Typ.NotNullable && col.Default.NullAbility
+		col.Typ.NotNullable = expr.Typ.NotNullable
+		col.Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+
+		// CTAS infers a new table schema. Strip the source's AUTO_INCREMENT
+		// attribute and use the integer type's zero default for required
+		// columns. Nullable projections keep their NULL default. Explicit
+		// target definitions are applied later by buildTableDefs.
+		inheritedAutoIncr := col.Typ.AutoIncr
+		col.Typ.AutoIncr = false
+		if inheritedAutoIncr && !col.Default.NullAbility && col.Default.Expr == nil && col.Default.OriginString == "" {
+			if zero, ok := ctasAutoIncrZeroDefaultExpr(col.Typ); ok {
+				col.Default.Expr = zero
+				col.Default.OriginString = "0"
+			}
+		}
 	}
 	if prepareQuery != nil {
 		query = prepareQuery
 	}
 	return cols, query, nil
+}
+
+func ctasAutoIncrZeroDefaultExpr(typ plan.Type) (*plan.Expr, bool) {
+	var lit *plan.Expr_Lit
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		lit = makePlan2Int8ConstExpr(0)
+	case types.T_int16:
+		lit = makePlan2Int16ConstExpr(0)
+	case types.T_int32:
+		lit = makePlan2Int32ConstExpr(0)
+	case types.T_int64:
+		lit = makePlan2Int64ConstExpr(0)
+	case types.T_uint8:
+		lit = makePlan2Uint8ConstExpr(0)
+	case types.T_uint16:
+		lit = makePlan2Uint16ConstExpr(0)
+	case types.T_uint32:
+		lit = makePlan2Uint32ConstExpr(0)
+	case types.T_uint64:
+		if isSetPlanType(&typ) {
+			return nil, false
+		}
+		lit = makePlan2Uint64ConstExpr(0)
+	default:
+		return nil, false
+	}
+	typ.NotNullable = true
+	typ.AutoIncr = false
+	return &plan.Expr{
+		Expr: lit,
+		Typ:  typ,
+	}, true
 }
 
 func ctasExprCanBeNull(expr *Expr) bool {
@@ -780,10 +841,12 @@ func bindLegacyChecks(
 		Name: tableDef.Name,
 		Cols: tableDef.Cols,
 	}
+	// Pre-upgrade tables with SQL-only CHECKs predate diagnostic integer CAST.
+	legacyBindCtx := context.WithValue(ctx.GetContext(), legacyIntegerCastBindingKey{}, true)
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
+			if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -803,7 +866,7 @@ func bindLegacyChecks(
 						typedDef.Name.ColNameOrigin(),
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
+				if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
 					return nil, true, err
 				}
 			}
@@ -1075,6 +1138,13 @@ func buildCreateTable(
 			stmtLike.InheritedGenerated = tree.InheritedGeneratedForReplay(tableDef)
 			if includeChecks {
 				stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
+			}
+			if cloneStmt != nil {
+				legacyBinaryPrefix, err := catalog.LegacyBinaryPrefixIndexNames(tableDef)
+				if err != nil {
+					return nil, err
+				}
+				stmtLike.InheritedLegacyBinaryPrefixIndexes = legacyBinaryPrefix
 			}
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
@@ -2256,7 +2326,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 	// build index table
 	if len(uniqueIndexInfos) != 0 {
-		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, ctx)
+		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, stmt.InheritedLegacyBinaryPrefixIndexes, ctx)
 		if err == nil {
 			err = markUnicodeCIIndexes(stmt, createTable)
 		}
@@ -2271,7 +2341,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	if len(secondaryIndexInfos) != 0 {
-		err = buildSecondaryIndexDef(createTable, secondaryIndexInfos, colMap, nil, pkeyName, ctx)
+		err = buildSecondaryIndexDef(createTable, secondaryIndexInfos, colMap, nil, pkeyName, stmt.InheritedLegacyBinaryPrefixIndexes, ctx)
 		if err != nil {
 			return err
 		}
@@ -2331,6 +2401,19 @@ func appendCheckDef(
 	inherited map[string]tree.InheritedSchemaExpr,
 	enforced bool,
 ) error {
+	return appendCheckDefWithContext(ctx, ctx.GetContext(), tableDef, name, astExpr, columnPos, inherited, enforced)
+}
+
+func appendCheckDefWithContext(
+	ctx CompilerContext,
+	bindCtx context.Context,
+	tableDef *TableDef,
+	name string,
+	astExpr tree.Expr,
+	columnPos int,
+	inherited map[string]tree.InheritedSchemaExpr,
+	enforced bool,
+) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
 	}
@@ -2339,7 +2422,6 @@ func appendCheckDef(
 	}
 
 	originSQL := formatCheckConstraintExpr(astExpr)
-	bindCtx := ctx.GetContext()
 	checkExpr, changed, err := inheritBoundSchemaExpr(bindCtx, inherited[sqlcompat.ToLower(name)], astExpr, originSQL, tableDef.Cols, true)
 	if err != nil {
 		return err
@@ -2988,8 +3070,16 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 	return nil
 }
 
-func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, ctx CompilerContext) error {
+func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, legacyBinaryPrefix map[string]bool, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
+		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
+		for _, part := range indexInfo.KeyParts {
+			if part == nil || part.Expr != nil || part.ColName == nil {
+				return moerr.NewNotSupported(ctx.GetContext(), "unique expression indexes")
+			}
+		}
+		indexName := indexInfo.GetIndexName()
+		binaryPrefixBytesV1 := !legacyBinaryPrefix[sqlcompat.ToLower(indexName)]
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
 		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
@@ -3025,7 +3115,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			colDef := &ColDef{
 				Name: keyName,
 				Alg:  plan.CompressType_Lz4,
-				Typ:  indexTableKeyTypeForSinglePart(colMap[colName], keyPart),
+				Typ:  indexTableKeyTypeForSinglePartWithEncoding(colMap[colName], keyPart, binaryPrefixBytesV1),
 				Default: &plan.Default{
 					NullAbility:  false,
 					Expr:         nil,
@@ -3091,7 +3181,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			}})
 
 		// indexDef.IndexName = indexInfo.Name
-		indexDef.IndexName = indexInfo.GetIndexName()
+		indexDef.IndexName = indexName
 		indexDef.IndexTableName = indexTableName
 		indexDef.Parts = indexParts
 		indexDef.TableExist = true
@@ -3107,6 +3197,12 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
 		if err != nil {
 			return err
+		}
+		if binaryPrefixBytesV1 && hasBinaryPrefixKeyPart(colMap, indexInfo.KeyParts) {
+			indexDef.IndexAlgoParams, err = catalog.AddBinaryPrefixBytesV1EncodingToParams(indexDef.IndexAlgoParams)
+			if err != nil {
+				return err
+			}
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
@@ -3132,7 +3228,7 @@ func buildIndexAlgoParams(indexInfo *tree.Index) (string, error) {
 	return catalog.IndexParamsToJsonString(indexInfo)
 }
 
-func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.Index, colMap map[string]*ColDef, existedIndexes []*plan.IndexDef, pkeyName string, ctx CompilerContext) (err error) {
+func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.Index, colMap map[string]*ColDef, existedIndexes []*plan.IndexDef, pkeyName string, legacyBinaryPrefix map[string]bool, ctx CompilerContext) (err error) {
 	if len(pkeyName) == 0 {
 		return moerr.NewInternalErrorNoCtx("primary key cannot be empty for secondary index")
 	}
@@ -3150,7 +3246,7 @@ func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.In
 		var tableDef []*TableDef
 		switch indexInfo.KeyType {
 		case tree.INDEX_TYPE_BTREE, tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_RTREE:
-			indexDef, tableDef, err = buildRegularSecondaryIndexDef(ctx, indexInfo, colMap, pkeyName)
+			indexDef, tableDef, err = buildRegularSecondaryIndexDef(ctx, indexInfo, colMap, pkeyName, legacyBinaryPrefix)
 		case tree.INDEX_TYPE_MASTER:
 			indexDef, tableDef, err = buildMasterSecondaryIndexDef(ctx, indexInfo, colMap, pkeyName)
 		default:
@@ -3347,7 +3443,7 @@ func buildMasterSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, co
 //	primary key __mo_index_idx_col,
 //
 // )
-func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, colMap map[string]*ColDef, pkeyName string) ([]*plan.IndexDef, []*TableDef, error) {
+func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, colMap map[string]*ColDef, pkeyName string, legacyBinaryPrefix map[string]bool) ([]*plan.IndexDef, []*TableDef, error) {
 
 	// 1. indexDef init
 	indexDef := &plan.IndexDef{}
@@ -3390,19 +3486,30 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		indexParts = append(indexParts, catalog.CreateAlias(pkeyName))
 	}
 
+	indexName := indexInfo.Name
+	if indexName == "" {
+		firstPart := indexInfo.KeyParts[0].ColName.ColName()
+		nameCount[firstPart]++
+		count := nameCount[firstPart]
+		indexName = firstPart
+		if count > 1 {
+			indexName = firstPart + "_" + strconv.Itoa(count)
+		}
+	}
+	binaryPrefixBytesV1 := !legacyBinaryPrefix[sqlcompat.ToLower(indexName)]
+
 	var keyName string
 	if len(indexParts) == 1 {
 		// This means indexParts only contains the primary key column
 		keyName = catalog.IndexTableIndexColName
+		var singleKeyPart *tree.KeyPart
+		if len(indexInfo.KeyParts) == 1 {
+			singleKeyPart = indexInfo.KeyParts[0]
+		}
 		colDef := &ColDef{
 			Name: keyName,
 			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				// don't copy auto increment
-				Id:    colMap[pkeyName].Typ.Id,
-				Width: colMap[pkeyName].Typ.Width,
-				Scale: colMap[pkeyName].Typ.Scale,
-			},
+			Typ:  indexTableKeyTypeForSinglePartWithEncoding(colMap[pkeyName], singleKeyPart, binaryPrefixBytesV1),
 			Default: &plan.Default{
 				NullAbility:  false,
 				Expr:         nil,
@@ -3477,18 +3584,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 			},
 		}})
 
-	if indexInfo.Name == "" {
-		firstPart := indexInfo.KeyParts[0].ColName.ColName()
-		nameCount[firstPart]++
-		count := nameCount[firstPart]
-		indexName := firstPart
-		if count > 1 {
-			indexName = firstPart + "_" + strconv.Itoa(count)
-		}
-		indexDef.IndexName = indexName
-	} else {
-		indexDef.IndexName = indexInfo.Name
-	}
+	indexDef.IndexName = indexName
 
 	indexDef.IndexTableName = indexTableName
 	indexDef.Parts = indexParts
@@ -3516,6 +3612,12 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
 		if err != nil {
 			return nil, nil, err
+		}
+		if binaryPrefixBytesV1 && hasBinaryPrefixKeyPart(colMap, indexInfo.KeyParts) {
+			indexDef.IndexAlgoParams, err = catalog.AddBinaryPrefixBytesV1EncodingToParams(indexDef.IndexAlgoParams)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	return []*plan.IndexDef{indexDef}, []*TableDef{tableDef}, nil
@@ -4238,7 +4340,7 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 
 	indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
 	if uIdx != nil {
-		if err := buildUniqueIndexTable(indexInfo, []*tree.UniqueIndex{uIdx}, colMap, oriPriKeyName, ctx); err != nil {
+		if err := buildUniqueIndexTable(indexInfo, []*tree.UniqueIndex{uIdx}, colMap, oriPriKeyName, nil, ctx); err != nil {
 			return nil, err
 		}
 		createIndex.TableExist = true
@@ -4250,7 +4352,7 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 		createIndex.TableExist = true
 	}
 	if sIdx != nil {
-		if err := buildSecondaryIndexDef(indexInfo, []*tree.Index{sIdx}, colMap, tableDef.Indexes, oriPriKeyName, ctx); err != nil {
+		if err := buildSecondaryIndexDef(indexInfo, []*tree.Index{sIdx}, colMap, tableDef.Indexes, oriPriKeyName, nil, ctx); err != nil {
 			return nil, err
 		}
 		createIndex.TableExist = true
@@ -4571,6 +4673,11 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
+	if tableDef.IsTemporary {
+		tableDef = DeepCopyTableDef(tableDef, true)
+		tableDef.Name = tableName
+	}
+
 	alterTable := &plan.AlterTable{
 		Actions:        make([]*plan.AlterTable_Action, len(stmt.Options)),
 		AlgorithmType:  plan.AlterTable_INPLACE,
@@ -4795,6 +4902,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					[]*tree.UniqueIndex{def},
 					colMap,
 					oriPriKeyName,
+					nil,
 					ctx,
 				); err != nil {
 					return nil, err
@@ -4919,6 +5027,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					colMap,
 					tableDef.Indexes,
 					oriPriKeyName,
+					nil,
 					ctx,
 				); err != nil {
 					return nil, err
@@ -5074,12 +5183,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				continue
 			}
 
-			// TODO ONLY Check
-			_, tableDef, err := ctx.Resolve(databaseName, newName, nil)
+			_, destination, err := ctx.Resolve(databaseName, newName, nil)
 			if err != nil {
 				return nil, err
 			}
-			if tableDef != nil {
+			if destination != nil && (!tableDef.IsTemporary || destination.IsTemporary) {
 				return nil, moerr.NewTableAlreadyExists(ctx.GetContext(), newName)
 			}
 
@@ -5092,7 +5200,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				},
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
 		case *tree.AlterOptionAlterCheck:
@@ -5216,7 +5324,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				columnCollations[newName] = name
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls,
 					getSqlForRenameColumn(tableDef.DbName,
 						alterTable.TableDef.Name,

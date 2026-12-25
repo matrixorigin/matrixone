@@ -308,6 +308,7 @@ type txnOperator struct {
 		txn                    txn.TxnMeta
 		cachedWrites           map[uint64][]txn.TxnRequest
 		lockTables             []lock.LockTable
+		lockServiceTouched     bool
 		callbacks              *txnEventCallbacks
 		retry                  bool
 		lockSeq                uint64
@@ -320,6 +321,7 @@ type txnOperator struct {
 	reset struct {
 		fixedSnapshot                      bool
 		repeatableReads                    bool
+		recovery                           lockservice.RecoveryStamp
 		txnID                              []byte
 		parent                             atomic.Pointer[txnOperator]
 		waiter                             *activeTxnWaiter
@@ -765,6 +767,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.fixedSnapshot = false
 	tc.reset.repeatableReads = false
+	tc.reset.recovery = lockservice.RecoveryStamp{}
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil
@@ -811,6 +814,7 @@ func (tc *txnOperator) initProtectedFields(sealTerminalCall bool) {
 	tc.mu.lastLockTableBindCheck = time.Time{}
 	tc.mu.lockTableBindChanged = false
 	tc.mu.lockTables = tc.mu.lockTables[:0]
+	tc.mu.lockServiceTouched = false
 	if tc.mu.cachedWrites != nil {
 		for k := range tc.mu.cachedWrites {
 			delete(tc.mu.cachedWrites, k)
@@ -926,6 +930,16 @@ func (tc *txnOperator) AddWorkspace(workspace Workspace) {
 
 func (tc *txnOperator) GetWorkspace() Workspace {
 	return tc.reset.workspace
+}
+
+// RetainsResources reports whether this transaction holds workspace writes or
+// lock-table bindings. A missing workspace is treated as retaining resources.
+func (tc *txnOperator) RetainsResources() bool {
+	tc.mu.RLock()
+	locked := len(tc.mu.lockTables) > 0
+	tc.mu.RUnlock()
+	workspace := tc.reset.workspace
+	return locked || workspace == nil || !workspace.Readonly()
 }
 
 func (tc *txnOperator) adjust() {
@@ -1435,7 +1449,7 @@ func (tc *txnOperator) CheckLockTableBinds(ctx context.Context) error {
 		invalid,
 		func(bind lock.LockTable) bool {
 			for _, hold := range lockTables {
-				if hold.Table == bind.Table && !hold.Changed(bind) {
+				if hold.Table == bind.Table && !hold.Changed(bind) && hold.SourceEpoch == bind.SourceEpoch {
 					return true
 				}
 			}
@@ -1460,7 +1474,7 @@ func (tc *txnOperator) doAddLockTableLocked(value lock.LockTable) error {
 	for _, l := range tc.mu.lockTables {
 		if l.Group == value.Group &&
 			l.Table == value.Table {
-			if l.Changed(value) {
+			if l.Changed(value) || l.SourceEpoch != value.SourceEpoch {
 				return moerr.NewLockTableBindChangedNoCtx()
 			}
 			return nil
@@ -1640,9 +1654,11 @@ func (tc *txnOperator) doWrite(
 			Method: commitMethod,
 			Flag:   txn.SkipResponseFlag,
 			CommitRequest: &txn.TxnCommitRequest{
-				Payload:          txnReqs,
-				DeadlineUnixNano: commitDeadline.UnixNano(),
-				CommitSequence:   commitSequence,
+				Payload:             txnReqs,
+				DeadlineUnixNano:    commitDeadline.UnixNano(),
+				CommitSequence:      commitSequence,
+				RetiredEpoch:        tc.reset.recovery.Epoch,
+				RecoveryAllocatorID: tc.reset.recovery.AllocatorID,
 			}})
 	}
 	if commit && tc.markAbortedLocked() {
@@ -1891,7 +1907,7 @@ func (tc *txnOperator) handleErrorResponse(ctx context.Context, resp txn.TxnResp
 				resp.CommitResponse.InvalidLockTables,
 				func(bind lock.LockTable) bool {
 					for _, hold := range tc.mu.lockTables {
-						if hold.Table == bind.Table && !hold.Changed(bind) {
+						if hold.Table == bind.Table && !hold.Changed(bind) && hold.SourceEpoch == bind.SourceEpoch {
 							return true
 						}
 					}
@@ -2040,7 +2056,7 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 			}
 			return err
 		}
-		if readOnlyWithoutLocks {
+		if readOnlyWithoutLocks && !tc.mu.lockServiceTouched {
 			return nil
 		}
 	}
@@ -2260,6 +2276,10 @@ func (tc *txnOperator) publishTerminalOutcome(err error, completedNormally bool)
 func (tc *txnOperator) AddWaitLock(tableID uint64, rows [][]byte, opt lock.LockOptions) uint64 {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+	// A failed first lock can still register this transaction in LockService.
+	// Keep rollback responsible for cleaning that registration after the waiter
+	// is removed, even if no lock table binding was returned.
+	tc.mu.lockServiceTouched = true
 	if tc.mu.waitLocks == nil {
 		tc.mu.waitLocks = make(map[uint64]Lock)
 	}

@@ -442,6 +442,41 @@ func (ct CommandType) String() string {
 	}
 }
 
+func (ct CommandType) processListName() string {
+	switch ct {
+	case COM_SLEEP:
+		return "Sleep"
+	case COM_QUERY:
+		return "Query"
+	case COM_INIT_DB:
+		return "Init DB"
+	case COM_FIELD_LIST:
+		return "Field List"
+	case COM_STMT_PREPARE:
+		return "Prepare"
+	case COM_STMT_EXECUTE:
+		return "Execute"
+	case COM_STMT_SEND_LONG_DATA:
+		return "Long Data"
+	case COM_STMT_CLOSE:
+		return "Close stmt"
+	case COM_STMT_RESET:
+		return "Reset stmt"
+	case COM_STMT_FETCH:
+		return "Fetch"
+	case COM_STATISTICS:
+		return "Statistics"
+	case COM_PING:
+		return "Ping"
+	case COM_QUIT:
+		return "Quit"
+	case COM_SET_OPTION:
+		return "Set option"
+	default:
+		return ct.String()
+	}
+}
+
 // reference to sql/query_options.h in mysql server 8.0.23
 const (
 	OPTION_AUTOCOMMIT                     uint32 = 1 << 8

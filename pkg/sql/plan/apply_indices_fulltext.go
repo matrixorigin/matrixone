@@ -24,7 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -144,9 +146,13 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		}
 	}
 
+	pkPage := sortNode == nil && paginationLimit == nil && paginationOffset == nil &&
+		len(filterids) == 1 && len(scanNode.FilterList) > 1 && len(projids) == 1 && len(eqmap) == 1 &&
+		len(wrappedExprs) == 0 && !catalog.IsFullText2IndexAlgo(filterIndexDefs[0].IndexAlgo) &&
+		builder.classicFulltextPKPage(projNode, scanNode, projids[0])
 	idxID, filter_node_ids, proj_node_ids, served, err := builder.applyJoinFullTextIndicesWithWrapped(nodeID, projNode, scanNode,
 		internalLimit, internalOffset, filterids, filterIndexDefs, projids, projIndexDef,
-		wrappedExprs, wrappedIndexDefs, eqmap, colRefCnt, idxColMap)
+		wrappedExprs, wrappedIndexDefs, eqmap, pkPage, colRefCnt, idxColMap)
 	if err != nil {
 		return -1, err
 	}
@@ -160,7 +166,8 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		sortNode.Children[0] = idxID
 		sortNode.Limit = DeepCopyExpr(paginationLimit)
 		sortNode.Offset = DeepCopyExpr(paginationOffset)
-
+	} else if pkPage {
+		projNode.Children[0] = idxID
 	} else {
 
 		// create sort node with order by score DESC
@@ -263,6 +270,36 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 	return nodeID, nil
 }
 
+// classicFulltextPKPage recognizes a direct projection of the base PK and
+// one classic MATCH shared by SELECT and WHERE. Only the outer score sort
+// may paginate: even a high-scoring doc_id can be stale or filtered out.
+func (builder *QueryBuilder) classicFulltextPKPage(project, scan *plan.Node, scorePos int32) bool {
+	guard := builder.projectSpecialGuards[project.NodeId]
+	if guard == nil || guard.fulltextPage == nil || builder.sqlCalcFoundRows ||
+		builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
+		len(project.ProjectList) != 2 || len(project.BindingTags) != 1 || len(project.FilterList) != 0 ||
+		project.RankOption != nil || scan.RankOption != nil || len(scan.BindingTags) != 1 {
+		return false
+	}
+	page := guard.fulltextPage
+	if page.RankOption != nil || len(page.FilterList) != 0 || len(page.OrderBy) != 1 ||
+		page.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return false
+	}
+	key := page.OrderBy[0].GetExpr().GetCol()
+	if key == nil || key.RelPos != project.BindingTags[0] || key.ColPos != scorePos {
+		return false
+	}
+	pk := project.ProjectList[1-scorePos].GetCol()
+	pos, ok := scan.TableDef.Name2ColIndex[scan.TableDef.Pkey.PkeyColName]
+	if !ok || pk == nil || pk.RelPos != scan.BindingTags[0] || pk.ColPos != pos {
+		return false
+	}
+	bound, ok := buildCandidateLimit(page.Limit, page.Offset)
+	k, literal := getLiteralUint64(bound)
+	return ok && literal && k <= math.MaxInt32
+}
+
 // mysql> explain select count(*) from src where match(title, body) against('d');
 // +----------------------------------------------------------------+
 // | TP QURERY PLAN                                                 |
@@ -290,7 +327,7 @@ func (builder *QueryBuilder) applyIndicesForAggUsingFullTextIndex(nodeID int32, 
 
 	idxID, _, _, _, err := builder.applyJoinFullTextIndicesWithWrapped(nodeID, projNode, scanNode,
 		scanNode.Limit, scanNode.Offset, filterids, filterIndexDefs, projids, projIndexDefs,
-		wrappedExprs, wrappedIndexDefs, eqmap, colRefCnt, idxColMap)
+		wrappedExprs, wrappedIndexDefs, eqmap, false, colRefCnt, idxColMap)
 	if err != nil {
 		return -1, err
 	}
@@ -309,7 +346,7 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	paginationLimit, paginationOffset *plan.Expr,
 	filterids []int32, filter_indexDefs []*plan.IndexDef,
 	projids []int32, proj_indexDefs []*plan.IndexDef,
-	wrappedExprs []*plan.Expr, wrapped_indexDefs []*plan.IndexDef, eqmap map[int32]int32,
+	wrappedExprs []*plan.Expr, wrapped_indexDefs []*plan.IndexDef, eqmap map[int32]int32, pkPage bool,
 	colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, []int32, []int32, []fulltextServedMatch, error) {
 
 	ctx := builder.ctxByNode[nodeID]
@@ -727,6 +764,14 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			ftNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{pSpec}
 		}
 
+		if pkPage && secondScanNode == baseSecondScan && len(wrappedMatchFilters) == 0 {
+			// Keep the exact join. A membership filter can return false positives.
+			// Its filtered base PK is the only base column the page needs.
+			projNode.ProjectList[1-projids[0]] = GetColExpr(pkType, secondProjectTag, 0)
+			err := builder.recordPreparedPluginDependencies(scanNode)
+			return innerJoinNodeID, ret_filter_node_ids, ret_proj_node_ids, served, err
+		}
+
 		// The inner join already checked membership, including when the
 		// runtime filter was approximate. A row fetch must not resample it.
 		scanNode.FilterList = slices.DeleteFunc(scanNode.FilterList, scalarResultMayChangeWhenRepeated)
@@ -866,6 +911,116 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 		return -1, nil, nil, served, err
 	}
 	return joinnodeID, ret_filter_node_ids, ret_proj_node_ids, served, nil
+}
+
+// pushFulltext2ScoreLimit handles the explicit SQL sort above the projection.
+// Before rewriting, this was SORT -> PROJECT -> a single indexed table scan.
+// A secondary key can change which ties survive the cutoff.
+// The fulltext rewrite inserts its own relevance sort and, for an uncovered
+// projection, a PK lookup. Only that lookup can stand between us and the TVF.
+// As with implicit LIMIT, a stale index entry removed by the lookup may leave
+// a short page until the fulltext cache refreshes.
+func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
+	if builder.sqlCalcFoundRows || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
+		len(scan.FilterList) != 0 || len(sort.FilterList) != 0 || sort.RankOption != nil ||
+		len(sort.OrderBy) != 1 || sort.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return
+	}
+	project := builder.qry.Nodes[sort.Children[0]]
+	key := sort.OrderBy[0].GetExpr().GetCol()
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		len(project.BindingTags) != 1 || key == nil || key.RelPos != project.BindingTags[0] ||
+		key.ColPos < 0 || int(key.ColPos) >= len(project.ProjectList) {
+		return
+	}
+	clearPath := func(n *plan.Node) bool {
+		return n.Limit == nil && n.Offset == nil && n.RankOption == nil && len(n.FilterList) == 0
+	}
+	inner := builder.qry.Nodes[project.Children[0]]
+	if !clearPath(project) || !clearPath(inner) || inner.NodeType != plan.Node_SORT ||
+		len(inner.Children) != 1 || len(inner.OrderBy) != 1 || inner.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return
+	}
+	search := builder.qry.Nodes[inner.Children[0]]
+	if search.NodeType == plan.Node_JOIN {
+		if !clearPath(search) || search.JoinType != plan.Node_INNER || len(search.Children) != 2 ||
+			search.Children[0] != scan.NodeId || !clearPath(scan) {
+			return
+		}
+		search = builder.qry.Nodes[search.Children[1]]
+	}
+	// Argument 4 is a score range. Its SQL recheck needs the full stream.
+	if search.NodeType != plan.Node_FUNCTION_SCAN || search.TableDef.GetTblFunc().GetName() != fulltext2_search_func_name ||
+		!clearPath(search) || len(search.BindingTags) != 1 || len(search.TblFuncExprList) > 4 ||
+		!fulltext2StableTopKScore(search.TblFuncExprList) {
+		return
+	}
+	isScore := func(expr *plan.Expr) bool {
+		col := expr.GetCol()
+		return col != nil && col.RelPos == search.BindingTags[0] && col.ColPos == 1
+	}
+	if !isScore(project.ProjectList[key.ColPos]) || !isScore(inner.OrderBy[0].Expr) {
+		return
+	}
+	bound, ok := buildCandidateLimit(sort.Limit, sort.Offset)
+	if !ok {
+		return
+	}
+	// The TVF clamps K to MaxInt32. A prepared LIMIT may exceed it at
+	// execution, so only bound pages we can prove fit at planning time.
+	if k, literal := getLiteralUint64(bound); !literal || k > math.MaxInt32 {
+		return
+	}
+	search.Limit = bound
+}
+
+// searchWAND reorders cursors, whereas streamWAND scores in clause order.
+// Two unit-weight terms need only one float32 addition. A third term or a
+// fused multiply-add with a non-unit weight can change even the winning row.
+func fulltext2StableTopKScore(args []*plan.Expr) bool {
+	if len(args) < 3 {
+		return false
+	}
+	mode, ok := args[2].GetLit().GetValue().(*plan.Literal_I64Val)
+	if !ok {
+		return false
+	}
+	switch tree.FullTextSearchType(mode.I64Val) {
+	case tree.FULLTEXT_DEFAULT, tree.FULLTEXT_NL:
+		return true // Both paths score the same positional phrase.
+	case tree.FULLTEXT_BOOLEAN:
+		// Each plain word produces at most one unweighted SHOULD clause.
+	case tree.FULLTEXT_BM25:
+		// Dictionary segmentation can turn one word into many OR terms.
+		switch fulltext2ParserFromParams(args[0].GetLit().GetSval()) {
+		case "", fulltext2.ParserDefault, fulltext2.ParserNgram, fulltext2.ParserJSON, fulltext2.ParserJSONValue:
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+
+	// Accept only one or two plain Latin runs. This excludes Boolean
+	// operators, punctuation, ngrams and patterns bound at execution.
+	words, inWord := 0, false
+	for _, r := range args[1].GetLit().GetSval() {
+		if r == ' ' {
+			inWord = false
+			continue
+		}
+		if !tokenizer.IsNgramLatin(r) || tokenizer.IsNgramSeparator(r) {
+			return false
+		}
+		if !inWord {
+			words++
+			if words > 2 {
+				return false
+			}
+			inWord = true
+		}
+	}
+	return words != 0
 }
 
 func (builder *QueryBuilder) buildFullTextCandidateLimit(
@@ -1210,6 +1365,7 @@ func (builder *QueryBuilder) applyFullTextFiltersForScanInJoin(nodeID int32, sca
 		wrappedExprs,
 		wrappedIndexDefs,
 		map[int32]int32{},
+		false,
 		colRefCnt,
 		idxColMap,
 	)
