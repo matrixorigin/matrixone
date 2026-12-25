@@ -213,23 +213,33 @@ func catalogCreateForeignKeyColumns(ctx context.Context, def *TableDef, names []
 	return renderDef, nil
 }
 
+func rejectViewTemporaryTables(ctx context.Context, nodes []*plan.Node) error {
+	for _, node := range nodes {
+		if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
+			continue
+		}
+		if !node.TableDef.IsTemporary && node.TableDef.TableType != catalog.SystemTemporaryTable {
+			continue
+		}
+
+		tableName := node.TableDef.OriginalName
+		if tableName == "" {
+			tableName = node.TableDef.Name
+		}
+		return moerr.NewViewSelectTmpTable(ctx, tableName)
+	}
+	return nil
+}
+
 func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
 	var tableDef plan.TableDef
 	var domainTypes map[int]*plan.Type
-	validate := func(query *Query, bindCtx *BindContext) error {
-		for _, node := range query.Nodes {
-			if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
-				continue
-			}
-			if !node.TableDef.IsTemporary && node.TableDef.TableType != catalog.SystemTemporaryTable {
-				continue
-			}
-
-			tableName := node.TableDef.OriginalName
-			if tableName == "" {
-				tableName = node.TableDef.Name
-			}
-			return moerr.NewViewSelectTmpTable(ctx.GetContext(), tableName)
+	validate := func(builder *QueryBuilder, bindCtx *BindContext) error {
+		if err := rejectViewTemporaryTables(ctx.GetContext(), builder.qry.Nodes); err != nil {
+			return err
+		}
+		if err := rejectViewTemporaryTables(ctx.GetContext(), builder.windowValidationScans); err != nil {
+			return err
 		}
 		// ENUM/SET are projected as display strings. Preserve their exact
 		// logical provenance before optimization remaps those projections;
@@ -4649,6 +4659,11 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
+	if tableDef.IsTemporary {
+		tableDef = DeepCopyTableDef(tableDef, true)
+		tableDef.Name = tableName
+	}
+
 	alterTable := &plan.AlterTable{
 		Actions:        make([]*plan.AlterTable_Action, len(stmt.Options)),
 		AlgorithmType:  plan.AlterTable_INPLACE,
@@ -5152,12 +5167,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				continue
 			}
 
-			// TODO ONLY Check
-			_, tableDef, err := ctx.Resolve(databaseName, newName, nil)
+			_, destination, err := ctx.Resolve(databaseName, newName, nil)
 			if err != nil {
 				return nil, err
 			}
-			if tableDef != nil {
+			if destination != nil && (!tableDef.IsTemporary || destination.IsTemporary) {
 				return nil, moerr.NewTableAlreadyExists(ctx.GetContext(), newName)
 			}
 
@@ -5170,7 +5184,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				},
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
 		case *tree.AlterOptionAlterCheck:
@@ -5294,7 +5308,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				columnCollations[newName] = name
 			}
 
-			if !IsFkBannedDatabase(databaseName) {
+			if !tableDef.IsTemporary && !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls,
 					getSqlForRenameColumn(tableDef.DbName,
 						alterTable.TableDef.Name,

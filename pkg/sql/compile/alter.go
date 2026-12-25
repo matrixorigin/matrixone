@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -53,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -1184,9 +1186,10 @@ func convertDBEOBToNoSuchTable(ctx context.Context, e error, dbName, tblName str
 }
 
 type alterCopyAutoIncrementCleanup struct {
-	c        *Compile
-	tableIDs []uint64
-	tracked  map[uint64]struct{}
+	c                 *Compile
+	tableIDs          []uint64
+	tracked           map[uint64]struct{}
+	publishTempRename func() error
 }
 
 func newAlterCopyAutoIncrementCleanup(c *Compile) *alterCopyAutoIncrementCleanup {
@@ -1207,6 +1210,11 @@ func (cleanup *alterCopyAutoIncrementCleanup) track(tableID uint64) {
 func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 	if *statementErr == nil && cleanup.c.proc.Ctx != nil {
 		*statementErr = cleanup.c.proc.Ctx.Err()
+	}
+	// Alias publication can fail. Retain statement-level allocator restore
+	// history until the temporary rename has succeeded.
+	if *statementErr == nil && cleanup.publishTempRename != nil {
+		*statementErr = cleanup.publishTempRename()
 	}
 	if len(cleanup.tableIDs) == 0 {
 		return
@@ -1765,6 +1773,17 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		dbName = c.db
 	}
 	tblName := qry.GetTableDef().GetName()
+	aliasName := tblName
+	isTemp := qry.TableDef.IsTemporary
+	if isTemp {
+		tblName, err = resolveAlterTemporaryTable(c, dbName, qry.TableDef)
+		if err != nil {
+			return err
+		}
+		originalCtx := c.proc.Ctx
+		c.proc.Ctx = attachAlterTemporaryTableSession(c)
+		defer func() { c.proc.Ctx = originalCtx }()
+	}
 	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
 		return convertDBEOBToNoSuchTable(c.proc.Ctx, err, dbName, tblName)
@@ -1781,6 +1800,9 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	oldId := originRel.GetTableID(c.proc.Ctx)
+	if isTemp && oldId != qry.TableDef.TblId {
+		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+	}
 	lineagePlan := alterDataBranchLineagePlan{}
 	lineageSnapshotAdvanced := false
 	lineageCloneTS := int64(0)
@@ -1860,7 +1882,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		if retryErr != nil {
 			return retryErr
 		}
-		if shouldAdvanceAlterDataBranchLineageSnapshot(
+		if !isTemp && shouldAdvanceAlterDataBranchLineageSnapshot(
 			lineageTxnOp.Txn().IsPessimistic(), lineageTxnOp.Txn().IsRCIsolation(),
 		) {
 			// The source metadata lock excludes new current-source branch clones.
@@ -1951,6 +1973,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	if isTemp {
+		// Clone the selected logical plan after any replan, before resolving
+		// the replacement's physical name or mutating its execution options.
+		qry = proto.Clone(qry).(*plan.AlterTable)
+	}
+
 	if err = c.validateAlterEnumSetDomains(qry); err != nil {
 		return err
 	}
@@ -1989,7 +2017,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		if lineagePlan, err = c.prepareSharedAlterCopyPublication(qry, accountId, oldId, originRel.GetDBID(c.proc.Ctx)); err != nil {
 			return err
 		}
-	} else {
+	} else if !isTemp {
 		if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
 			return err
 		}
@@ -2039,7 +2067,16 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	//4. obtain relation for new tables
-	newRel, err := dbSource.Relation(c.proc.Ctx, qry.CopyTableDef.Name, nil)
+	copyTableName := qry.CopyTableDef.Name
+	if isTemp {
+		defer c.proc.GetSession().RemoveTempTable(dbName, qry.CopyTableDef.Name)
+		copyTableName, err = resolveAlterTemporaryTable(c, dbName, qry.CopyTableDef)
+		if err != nil {
+			return err
+		}
+		qry.Options.TargetTableName = copyTableName
+	}
+	newRel, err := dbSource.Relation(c.proc.Ctx, copyTableName, nil)
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "obtain new relation for copy table for alter table",
 			zap.String("databaseName", dbName),
@@ -2166,13 +2203,15 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	newId := newRel.GetTableID(c.proc.Ctx)
-	if err = c.preserveAlterDataBranchLineage(
-		lineagePlan, oldId, newId, dbName, tblName,
-	); err != nil {
-		return err
+	if !isTemp {
+		if err = c.preserveAlterDataBranchLineage(
+			lineagePlan, oldId, newId, dbName, tblName,
+		); err != nil {
+			return err
+		}
 	}
 
-	if !plan2.IsFkBannedDatabase(qry.Database) {
+	if !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
 		// Apply ALTER actions to the source rows first, then make those rows
 		// follow the replacement relation. This preserves catalog-only forward
 		// references and avoids exposing a half-renamed self reference.
@@ -2209,6 +2248,9 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	// 7. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
+	if isTemp {
+		dropSql = "drop temporary table " + sqlquote.QualifiedIdent(dbName, aliasName)
+	}
 	// COPY's private drop retains table-level publications. A replacement
 	// with an already published successor only retires the old lineage row.
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().
@@ -2216,7 +2258,13 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	if lineagePlan.scopedReplacement {
 		dropOpts = dropOpts.WithAlterCopyLineageReplacement()
 	}
-	if err := c.runSqlWithOptions(dropSql, dropOpts); err != nil {
+	err = c.runSqlWithOptions(dropSql, dropOpts)
+	if isTemp {
+		// Internal DROP unregisters the source alias. It is still the public
+		// name of the replacement, and must survive rollback or a failed COPY.
+		c.proc.GetSession().AddTempTable(dbName, aliasName, tblName)
+	}
+	if err != nil {
 		c.proc.Error(c.proc.Ctx, "drop original table for alter table",
 			zap.String("databaseName", dbName),
 			zap.String("origin tableName", qry.GetTableDef().Name),
@@ -2236,7 +2284,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		return err
 	}
 
-	if !plan2.IsFkBannedDatabase(qry.Database) {
+	if !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
 		_, finalizeFkSqls := plan2.GetSqlForTransferAlterCopyFk(
 			qry.Database,
 			qry.TableDef.Name,
@@ -2253,14 +2301,21 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	// transfer remain atomic. Apply RENAME TO only after that publication. The
 	// rename is transaction-owned, so a collision or any later failure restores
 	// the original source relation during rollback.
-	finalTableName := alterCopyTargetTableName(qry)
+	finalAlias := alterCopyTargetTableName(qry)
+	finalTableName := finalAlias
+	if isTemp {
+		finalTableName, err = alterTemporaryRenameTarget(c, dbName, aliasName, tblName, finalAlias)
+		if err != nil {
+			return err
+		}
+	}
 	if finalTableName != tblName {
 		databaseID := newRel.GetDBID(c.proc.Ctx)
 		req := api.NewRenameTableReq(databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName)
 		if err = newRel.AlterTable(c.proc.Ctx, nil, []*api.AlterTableReq{req}); err != nil {
 			return err
 		}
-		if !plan2.IsFkBannedDatabase(qry.Database) {
+		if !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
 			for _, sql := range plan2.GetSqlForRenameTable(qry.Database, tblName, finalTableName) {
 				if err = c.runSql(sql); err != nil {
 					return err
@@ -2468,6 +2523,11 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Uint64("copy table id", newId),
 			zap.Error(err))
 		return err
+	}
+	if isTemp && finalAlias != aliasName {
+		cleanup.publishTempRename = func() error {
+			return renameTemporaryTableAlias(c, dbName, aliasName, finalAlias, finalTableName)
+		}
 	}
 	return nil
 }
@@ -2847,6 +2907,8 @@ func (s *Scope) doAlterTable(c *Compile, cleanup *alterCopyAutoIncrementCleanup)
 		return err
 	}
 
+	// The planner omits temporary-table FK mutations, but retains
+	// table-ID-scoped index metadata updates in this shared list.
 	for _, sql := range qry.UpdateFkSqls {
 		if err = c.runSql(sql); err != nil {
 			return err
@@ -3249,4 +3311,41 @@ func cloneUnaffectedIndexes(
 	}
 
 	return nil
+}
+
+// resolveAlterTemporaryTable refuses a stale session alias; callers also
+// check the relation ID before taking locks or mutating its definition.
+func resolveAlterTemporaryTable(c *Compile, dbName string, def *plan.TableDef) (string, error) {
+	if session := c.proc.GetSession(); session != nil {
+		if name, ok := session.GetTempTable(dbName, def.Name); ok {
+			return name, nil
+		}
+	}
+	return "", moerr.NewNoSuchTable(c.proc.Ctx, dbName, def.Name)
+}
+
+func alterTemporaryRenameTarget(c *Compile, dbName, oldAlias, physicalName, newAlias string) (string, error) {
+	if oldAlias == newAlias {
+		return physicalName, nil
+	}
+	if _, exists := c.proc.GetSession().GetTempTable(dbName, newAlias); exists {
+		return "", moerr.NewTableAlreadyExists(c.proc.Ctx, newAlias)
+	}
+	return defines.GenTempTableName(c.proc.GetSessionInfo().SessionId, dbName, newAlias), nil
+}
+
+func renameTemporaryTableAlias(c *Compile, dbName, oldAlias, newAlias, physicalName string) error {
+	owner, ok := c.proc.GetSession().(interface {
+		RenameTempTable(context.Context, client.TxnOperator, string, string, string, string) error
+	})
+	if !ok {
+		return moerr.NewInternalError(c.proc.Ctx, "temporary table rename requires a session owner")
+	}
+	return owner.RenameTempTable(c.proc.Ctx, c.proc.GetTxnOperator(), dbName, oldAlias, newAlias, physicalName)
+}
+
+func attachAlterTemporaryTableSession(c *Compile) context.Context {
+	ctx := attachInternalExecutorSession(c.proc.Ctx, c.proc.GetSession())
+	// A background session can have a different ID from its frontend owner.
+	return context.WithValue(ctx, internalTemporaryTableSessionIDKey{}, c.proc.GetSessionInfo().SessionId)
 }

@@ -5916,3 +5916,161 @@ func TestPreparedDescribeColumns(t *testing.T) {
 		stmt.Free()
 	}
 }
+
+func TestNamedWindowClause(t *testing.T) {
+	sql := "select sum(v) over win, rank() over (base_win order by v) from t " +
+		"window win as (partition by g order by v), base_win as (partition by g)"
+	stmt, err := ParseOne(context.Background(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	selectStmt, ok := stmt.(*tree.Select)
+	require.True(t, ok)
+	clause, ok := selectStmt.Select.(*tree.SelectClause)
+	require.True(t, ok)
+	require.Len(t, clause.Windows, 2)
+	require.Equal(t, "win", clause.Windows[0].Name.Compare())
+	require.Nil(t, clause.Windows[0].Spec.RefName)
+	require.Equal(t, "base_win", clause.Windows[1].Name.Compare())
+
+	first, ok := clause.Exprs[0].Expr.(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "win", first.WindowSpec.RefName.Compare())
+	require.True(t, first.WindowSpec.ReferencedOnly)
+	second, ok := clause.Exprs[1].Expr.(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "base_win", second.WindowSpec.RefName.Compare())
+	require.False(t, second.WindowSpec.ReferencedOnly)
+	require.Len(t, second.WindowSpec.OrderBy, 1)
+
+	require.Equal(t, sql, tree.String(stmt, dialect.MYSQL))
+
+	// SELECT ... INTO @v ... WINDOW w AS (...) parses and round-trips.
+	intoSQL := "select sum(v) over w into @total from t window w as (partition by g)"
+	intoStmt, err := ParseOne(context.Background(), intoSQL, 1)
+	require.NoError(t, err)
+	defer intoStmt.Free()
+	require.Equal(t, intoSQL, tree.String(intoStmt, dialect.MYSQL))
+}
+
+func TestRangeRemainsNonReservedWithWindowClauses(t *testing.T) {
+	tests := []string{
+		"select 1 as query, 1 as query_result, 1 as random, 1 as range, 1 as read, 1 as real, 1 as redundant, 1 as reference, 1 as release, 1 as reload",
+		"select sum(v) over (order by v range between unbounded preceding and current row) from t",
+		"select sum(v) over win from t window win as (order by v range between unbounded preceding and current row)",
+		"select sum(v) over `range` from t window `range` as (partition by g order by v)",
+	}
+
+	for _, sql := range tests {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), sql, 1)
+			require.NoError(t, err)
+			stmt.Free()
+		})
+	}
+}
+
+func TestNamedWindowR2LegacyUnquotedIdentifiers(t *testing.T) {
+	tests := []string{
+		"select 1 as window",
+		"select 1 window",
+		"create table window (window int)",
+		"create table t (window int as (1))",
+		"create table t (a int, window int as (1))",
+		"alter table t add window int as (1)",
+		"alter table t add column window int as (1)",
+		"alter table t modify window int as (1)",
+		"alter table t change old_col window int as (1)",
+		"alter table t change column old_col window int as (1)",
+		"alter table t change t.old_col window int as (1)",
+		"select window from window",
+		"select window from window window",
+		"select window from window window window window as (order by window)",
+		"select 1 from t window window w as ()",
+		"select 1 window w as ()",
+		"with window as (select 1) select * from window",
+		"create view v as select 1 as window",
+		"select row_number() over window from t window window as (order by a)",
+		"select row_number() over (window) from t window window as (order by a)",
+		"select row_number() over window window window as ()",
+		"select 1 from t window /* c */ w /* c */ as /* c */ ()",
+	}
+
+	for _, sql := range tests {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), sql, 1)
+			require.NoError(t, err, "sql: %s", sql)
+			stmt.Free()
+		})
+	}
+
+	// Verify table alias + WINDOW clause parses both the alias and the window declaration.
+	stmt, err := ParseOne(context.Background(), "select window.a, row_number() over w from t window window w as (order by window.a)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+	require.Len(t, clause.Windows, 1)
+	require.Equal(t, "w", clause.Windows[0].Name.Compare())
+	require.Equal(t,
+		"select window.a, row_number() over w from t as window window w as (order by window.a)",
+		tree.String(stmt, dialect.MYSQL),
+	)
+}
+
+func TestNamedWindowR2FormatReparseQuotedNames(t *testing.T) {
+	quoteIdent := func(name string) string {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+	}
+
+	roundTrip := func(t *testing.T, sql string) string {
+		t.Helper()
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err, "initial parse failed: %s", sql)
+		formatted := tree.String(stmt, dialect.MYSQL)
+		stmt.Free()
+
+		reparsed, err := ParseOne(context.Background(), formatted, 1)
+		require.NoError(t, err, "reparse failed for %q (from %q)", formatted, sql)
+		reformatted := tree.String(reparsed, dialect.MYSQL)
+		reparsed.Free()
+		require.Equal(t, formatted, reformatted, "format not idempotent for %q", sql)
+		return formatted
+	}
+
+	// Ordinary identifiers stay unquoted; special and contextual names keep required quotes.
+	require.Equal(t,
+		"select row_number() over win from t window win as ()",
+		roundTrip(t, "select row_number() over win from t window win as ()"),
+	)
+	require.Equal(t,
+		"select row_number() over (`range`) from t window range as ()",
+		roundTrip(t, "select row_number() over (`range`) from t window `range` as ()"),
+	)
+	require.Equal(t,
+		"select row_number() over `select` from t window `select` as ()",
+		roundTrip(t, "select row_number() over `select` from t window `select` as ()"),
+	)
+	require.Equal(t,
+		"select row_number() over `my win` from t window `my win` as ()",
+		roundTrip(t, "select row_number() over `my win` from t window `my win` as ()"),
+	)
+	require.Equal(t,
+		"select row_number() over `a``b` from t window `a``b` as ()",
+		roundTrip(t, "select row_number() over `a``b` from t window `a``b` as ()"),
+	)
+
+	// Exhaustively verify every parser keyword and special name across all three window-name positions.
+	candidates := make([]string, 0, len(keywords)+8)
+	for kw := range keywords {
+		candidates = append(candidates, kw)
+	}
+	candidates = append(candidates, "window", "range", "select", "my win", "a`b", "123", "win", "ordered_win")
+
+	for _, name := range candidates {
+		q := quoteIdent(name)
+		roundTrip(t, "select row_number() over "+q+" from t window "+q+" as ()")
+		roundTrip(t, "select row_number() over "+q+" window "+q+" as ()")
+		roundTrip(t, "select row_number() over ("+q+") from t window "+q+" as ()")
+		roundTrip(t, "select row_number() over ("+q+" order by a) from t window "+q+" as ()")
+	}
+}

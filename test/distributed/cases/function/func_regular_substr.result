@@ -107,3 +107,12 @@ drop table t;
 SELECT REGEXP_SUBSTR('猫', '.', 2) AS at_end, REGEXP_SUBSTR('猫', '.', 1) AS at_start;
 at_end    at_start
 null    猫
+SELECT REGEXP_SUBSTR('Abc abc', 'abc', 1, 1, 'i') AS insensitive, REGEXP_SUBSTR('Abc abc', 'abc', 1, 1, 'c') AS sensitive;
+insensitive    sensitive
+Abc    abc
+SELECT REGEXP_SUBSTR('a\nb', '^b', 3, 1, 'm') AS multiline, REGEXP_SUBSTR('a\nb', '^b', 3, 1, 'c') AS singleline, REGEXP_SUBSTR('a\rb', '^b', 1, 1, 'm') AS wide_cr, REGEXP_SUBSTR('a\rb', '^b', 1, 1, 'mu') AS unix_cr;
+multiline    singleline    wide_cr    unix_cr
+b    null    b    null
+SELECT REGEXP_SUBSTR('Abc abc', 'abc', 1, 1, NULL) AS null_mt;
+null_mt
+null

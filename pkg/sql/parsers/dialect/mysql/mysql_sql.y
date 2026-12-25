@@ -69,6 +69,26 @@ func sqlTaskInt64(v any) int64 {
         panic(fmt.Sprintf("unexpected integral type %T", v))
     }
 }
+
+func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.OrderBy, frame *tree.FrameClause) *tree.WindowSpec {
+    hasFrame := frame != nil
+    if frame == nil {
+        frame = &tree.FrameClause{Type: tree.Range}
+        frame.Start = &tree.FrameBound{Type: tree.Preceding, UnBounded: true}
+        if orderBy == nil {
+            frame.End = &tree.FrameBound{Type: tree.Following, UnBounded: true}
+        } else {
+            frame.End = &tree.FrameBound{Type: tree.CurrentRow}
+        }
+    }
+    return &tree.WindowSpec{
+        RefName: refName,
+        PartitionBy: partitionBy,
+        OrderBy: orderBy,
+        Frame: frame,
+        HasFrame: hasFrame,
+    }
+}
 %}
 
 %struct {
@@ -218,6 +238,8 @@ func sqlTaskInt64(v any) int64 {
     clusterByOption *tree.ClusterByOption
     partitionBy *tree.PartitionBy
     windowSpec *tree.WindowSpec
+    windowDefinition *tree.WindowDefinition
+    windowDefinitions tree.WindowDefinitions
     frameClause *tree.FrameClause
     frameBound *tree.FrameBound
     frameType tree.FrameType
@@ -440,7 +462,8 @@ func sqlTaskInt64(v any) int64 {
 %token <str> MAX_ROWS MIN_ROWS PACK_KEYS ROW_FORMAT STATS_AUTO_RECALC STATS_PERSISTENT STATS_SAMPLE_PAGES
 %token <str> DYNAMIC COMPRESSED REDUNDANT COMPACT FIXED COLUMN_FORMAT AUTO_RANDOM ENGINE_ATTRIBUTE SECONDARY_ENGINE_ATTRIBUTE INSERT_METHOD
 %token <str> RESTRICT CASCADE ACTION PARTIAL SIMPLE CHECK ENFORCED
-%token <str> RANGE LIST ALGORITHM LINEAR PARTITIONS SUBPARTITION SUBPARTITIONS CLUSTER
+%nonassoc <str> RANGE
+%token <str> LIST ALGORITHM LINEAR PARTITIONS SUBPARTITION SUBPARTITIONS CLUSTER
 %token <str> TYPE ANY SOME EXTERNAL LOCALFILE URL
 %token <str> PREPARE DEALLOCATE RESET
 %token <str> EXTENSION
@@ -876,7 +899,10 @@ func sqlTaskInt64(v any) int64 {
 %type <partitionOption> partition_by_opt
 %type <clusterByOption> cluster_by_opt
 %type <partitionBy> partition_method sub_partition_method sub_partition_opt
-%type <windowSpec> window_spec_opt window_spec
+%type <windowSpec> window_spec_opt window_spec window_spec_body
+%type <windowDefinition> window_definition
+%type <windowDefinitions> window_clause_opt window_definition_list
+%type <cstr> window_name_opt
 %type <frameClause> window_frame_clause window_frame_clause_opt
 %type <frameBound> frame_bound frame_bound_start
 %type <frameType> frame_type
@@ -997,6 +1023,11 @@ func sqlTaskInt64(v any) int64 {
 %type <boolVal> gapfill_opt
 %type <timeFill> fill_opt
 %type <fillMode> fill_mode
+
+// Named window clause. Keep new tokens at the end of the token declarations
+// so regenerating the parser does not renumber every existing token.
+%token <str> WINDOW
+%nonassoc WINDOW_NAME_EMPTY
 
 %start start_command
 
@@ -1122,7 +1153,7 @@ normal_stmt:
     {
         $$ = $1
     }
-|   SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt order_by_opt limit_opt
+|   SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt window_clause_opt order_by_opt limit_opt
     {
         distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
         if distinct && $2 & tree.QuerySpecOptionAll != 0 {
@@ -1134,9 +1165,9 @@ normal_stmt:
         }
         clause := &tree.SelectClause{
             Distinct: distinct,
-            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Option: $2,
+            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Windows: $10, Option: $2,
         }
-        $$ = &tree.Select{Select: clause, OrderBy: $10, Limit: $11}
+        $$ = &tree.Select{Select: clause, OrderBy: $11, Limit: $12}
     }
 |   kill_stmt
 |   backup_stmt
@@ -7079,7 +7110,7 @@ union_op:
     }
 
 simple_select_clause:
-    SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt
+    SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt window_clause_opt
     {
         distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
         if distinct && $2 & tree.QuerySpecOptionAll != 0 {
@@ -7093,6 +7124,7 @@ simple_select_clause:
             Where: $5,
             GroupBy: $6,
             Having: $7,
+            Windows: $8,
             Option: $2,
         }
         if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
@@ -12908,29 +12940,58 @@ window_spec_opt:
 |	window_spec
 
 window_spec:
-    OVER '(' window_partition_by_opt order_by_opt window_frame_clause_opt ')'
+    OVER ident
     {
-    	hasFrame := true
-    	var f *tree.FrameClause
-    	if $5 != nil {
-    		f = $5
-    	} else {
-    		hasFrame = false
-    		f = &tree.FrameClause{Type: tree.Range}
-    		if $4 == nil {
-				f.Start = &tree.FrameBound{Type: tree.Preceding, UnBounded: true}
-                f.End = &tree.FrameBound{Type: tree.Following, UnBounded: true}
-    		} else {
-    			f.Start = &tree.FrameBound{Type: tree.Preceding, UnBounded: true}
-            	f.End = &tree.FrameBound{Type: tree.CurrentRow}
-    		}
-    	}
-        $$ = &tree.WindowSpec{
-            PartitionBy: $3,
-            OrderBy: $4,
-            Frame: f,
-            HasFrame: hasFrame,
-        }
+        $$ = makeWindowSpec($2, nil, nil, nil)
+        $$.ReferencedOnly = true
+    }
+|   OVER '(' window_spec_body ')'
+    {
+        $$ = $3
+    }
+
+window_spec_body:
+    window_name_opt window_partition_by_opt order_by_opt window_frame_clause_opt
+    {
+        $$ = makeWindowSpec($1, $2, $3, $4)
+    }
+
+window_name_opt:
+    // RANGE remains a non-reserved identifier outside a window specification.
+    // Here it must start a frame instead of being consumed as a base-window
+    // name; a named window called `range` can still be quoted.
+    %prec WINDOW_NAME_EMPTY
+    {
+        $$ = nil
+    }
+|   ident
+    {
+        $$ = $1
+    }
+
+window_clause_opt:
+    {
+        $$ = nil
+    }
+|   WINDOW window_definition_list
+    {
+        $$ = $2
+    }
+
+window_definition_list:
+    window_definition
+    {
+        $$ = tree.WindowDefinitions{$1}
+    }
+|   window_definition_list ',' window_definition
+    {
+        $$ = append($1, $3)
+    }
+
+window_definition:
+    ident AS '(' window_spec_body ')'
+    {
+        $$ = &tree.WindowDefinition{Name: $1, Spec: $4}
     }
 
 function_call_aggregate:

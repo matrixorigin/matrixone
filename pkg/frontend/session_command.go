@@ -65,10 +65,7 @@ func (rt *Routine) resetClientSession(ctx context.Context, old *Session) error {
 	}()
 	tenant := candidate.GetTenantInfo()
 	ctx = defines.AttachAccount(ctx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
-	bh := candidate.GetBackgroundExec(ctx)
-	err := candidate.InitSystemVariables(ctx, bh)
-	bh.Close()
-	if err != nil {
+	if err := candidate.loadCommittedLoginDefaults(ctx); err != nil {
 		return err
 	}
 	packetSize, err := resolveSessionPacketSize(ctx, candidate)

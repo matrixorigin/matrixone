@@ -647,11 +647,22 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 	return name, operands, err
 }
 
+func isRegexpMatchTypeValueFunc(name string, argc int) bool {
+	return (name == "regexp_substr" && argc == 5) ||
+		((name == "regexp_instr" || name == "regexp_replace") && argc == 6)
+}
+
 func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
 	switch name {
 	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
 		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
 		if len(args) >= 2 {
+			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		if isRegexpMatchTypeValueFunc(name, len(args)) {
 			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
 				return nil, err
 			}
@@ -733,6 +744,9 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		}
 		return args, nil
 	}
+	if isRegexpMatchTypeValueFunc(name, len(args)) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+		return rewriteRegexpMatchTypeOperands(ctx, args, bindCtx)
+	}
 	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
 		// COLLATE on the escape character must not choose the comparison
 		// collation. Keep the existing byte semantics of ESCAPE BINARY.
@@ -762,6 +776,66 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		return args, nil
 	}
 	return rewriteCollatedOperands(ctx, name, args, bindCtx)
+}
+
+func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stringCollation) ([]*Expr, error) {
+	converted, err := enumLikeWithCharset(ctx, args, resolved.identity)
+	if err != nil {
+		return nil, err
+	}
+	resolved.apply(&converted[0].Typ)
+	if fn := converted[0].GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "cast" && len(fn.Args) == 2 {
+		resolved.apply(&fn.Args[1].Typ)
+	}
+	return converted, nil
+}
+
+func rewriteRegexpMatchTypeOperands(ctx context.Context, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
+	operands := args[:2]
+	explicit := func(e *Expr) bool {
+		return e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0
+	}
+	if explicit(operands[0]) || explicit(operands[1]) {
+		selected, found := enumComparisonCollation(operands, bindCtx)
+		if found && selected.identity != types.EnumCollationLegacy {
+			converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)
+			if err != nil {
+				return nil, err
+			}
+			// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
+			if selected.identity == unicodeCILiteralCollation {
+				selected.identity = types.EnumCollationGeneralCI
+			}
+			converted, err = regexpOperandWithCollation(ctx, converted, selected)
+			if err != nil {
+				return nil, err
+			}
+			return append(converted, args[2:]...), nil
+		}
+		return args, nil
+	}
+
+	left, _ := expressionStringCollation(operands[0])
+	right, _ := expressionStringCollation(operands[1])
+	var resolved stringCollation
+	switch {
+	case left.identity == types.EnumCollationGeneralCI && right.identity == uint32(types.CharsetBinary):
+		resolved = stringCollation{identity: uint32(types.CharsetBinary), rank: min(left.rank, right.rank)}
+	case left.identity == types.EnumCollationGeneralCI &&
+		(right.identity == types.EnumCollationUTF8Bin || hasExplicitUTF8MB4Bin(&operands[1].Typ)):
+		resolved = stringCollation{identity: types.EnumCollationUTF8Bin, rank: min(left.rank, right.rank)}
+	case !isNullLiteralExpr(operands[0]) && left.identity == types.EnumCollationLegacy &&
+		!hasExplicitUTF8MB4Bin(&operands[0].Typ) && left.rank > right.rank &&
+		right.identity == types.EnumCollationGeneralCI:
+		resolved = stringCollation{identity: types.EnumCollationGeneralCI, rank: right.rank}
+	default:
+		return args, nil
+	}
+	converted, err := regexpOperandWithCollation(ctx, operands, resolved)
+	if err != nil {
+		return nil, err
+	}
+	return append(converted, args[2:]...), nil
 }
 
 func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
