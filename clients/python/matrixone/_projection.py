@@ -555,23 +555,25 @@ class RowData:
 
     @classmethod
     def from_rows(cls, rows, labels):
-        # Keep exact labels authoritative. Offer legacy dot access only
-        # when one distinct label maps to an otherwise unused spelling.
-        if not any(' ' in label for label in labels):
+        if len(set(labels)) == len(labels) and not any(' ' in label for label in labels):
             return [cls(row, labels) for row in rows]
-        names = set(labels)
-        aliases = {}
-        for name in names:
-            alias = name.replace(' ', '_')
-            if alias not in names and alias != '_values':
-                aliases[alias] = name if alias not in aliases else None
-        pairs = [(alias, name) for alias, name in aliases.items() if name is not None]
-        return [cls(row, labels, pairs) for row in rows]
 
-    def __init__(self, values, labels, aliases=()):
-        self.__dict__.update(zip(labels, values))
-        for alias, name in aliases:
-            self.__dict__[alias] = self.__dict__[name]
+        # Resolve duplicate labels and space-normalized aliases once per result.
+        # Exact names win, and ambiguous alias spellings stay unavailable.
+        first, aliases = {}, {}
+        for i, name in enumerate(labels):
+            first.setdefault(name, i)
+        for name, i in first.items():
+            alias = name.replace(' ', '_')
+            if alias not in first and alias != '_values':
+                aliases[alias] = i if alias not in aliases else None
+        first.update((alias, i) for alias, i in aliases.items() if i is not None)
+        positions = first.values()
+        return [cls(row, first, positions) for row in rows]
+
+    def __init__(self, values, labels, positions=None):
+        fields = values if positions is None else (values[i] for i in positions)
+        self.__dict__.update(zip(labels, fields))
         self._values = values
 
     def __getitem__(self, index):

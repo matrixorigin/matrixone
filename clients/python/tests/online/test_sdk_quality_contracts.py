@@ -835,3 +835,27 @@ async def test_session_timeout_releases_single_connection(server, client, tables
         assert client.execute(f'SELECT label FROM {table} WHERE id=1').scalar() == 'persisted'
     finally:
         await single.disconnect()
+
+
+def test_query_preserves_mapped_aliases_and_correlation(client, tables):
+    model, other = tables
+    left, right = sa.orm.aliased(model), sa.orm.aliased(model)
+    joined = client.query(left.id.label('a'), right.id.label('b')).join(right, left.v == right.id)
+    assert [tuple(row) for row in joined.order_by(left.id).all()] == [(1, 2), (2, 1)]
+    assert client.query(left.label).filter_by(id=2).one()[0] == 'blue'
+    duplicate = client.query(model.id.label('dup'), model.v.label('dup')).filter_by(id=1).one()
+    assert tuple(duplicate) == (1, 2) and duplicate.dup == 1
+    ref = sa.table(other, sa.column('id'), sa.column('ref'))
+    # Only outer row 2 can see ref 1. An independent subquery would admit row 1.
+    sub = sa.select(ref.c.ref).where(ref.c.id == model.id * 5)
+    assert client.query(model.id).logical_in(model.id, sub).all() == []
+    assert client.query(model.id).logical_in(model.id, sub.correlate(None)).one()[0] == 1
+
+    from enum import Enum
+
+    class Color(Enum):
+        red = 1
+        blue = 2
+
+    typed = sa.type_coerce(model.label, sa.Enum(Color))
+    assert client.query(model.id).logical_in(typed, [Color.blue]).one()[0] == 2
