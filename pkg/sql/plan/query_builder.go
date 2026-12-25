@@ -95,6 +95,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 	var mysqlCompatible bool
 	var mysqlFullGroupByCompat bool
 	var noUnsignedSubtraction bool
+	var noBackslashEscapes bool
 
 	mode, err := ctx.ResolveVariable("sql_mode", true, false)
 	if err == nil {
@@ -103,6 +104,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 			mysqlCompatible = !onlyFullGroupBy
 			mysqlFullGroupByCompat = onlyFullGroupBy && !mysql.HasMatrixOneNativeSQLMode(modeStr)
 			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
+			noBackslashEscapes = mysql.HasSQLMode(modeStr, "NO_BACKSLASH_ESCAPES")
 		}
 	}
 
@@ -158,6 +160,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		mysqlCompatible:                  mysqlCompatible,
 		mysqlFullGroupByCompat:           mysqlFullGroupByCompat,
 		noUnsignedSubtraction:            noUnsignedSubtraction,
+		noBackslashEscapes:               noBackslashEscapes,
 		aggSpillMem:                      aggSpillMem,
 		joinSpillMem:                     joinSpillMem,
 		sortSpillMem:                     sortSpillMem,

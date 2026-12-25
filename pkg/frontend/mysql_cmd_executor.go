@@ -2717,6 +2717,8 @@ func createPrepareStmtInSession(
 		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
 		OnlyFullGroupBy:       mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
 		onlyFullGroupBySet:    true,
+		NoBackslashEscapes:    mysql.HasSQLMode(sqlMode, "NO_BACKSLASH_ESCAPES"),
+		noBackslashEscapesSet: true,
 		timeZone:              executionSes.GetTimeZone(),
 		remapDb:               maps.Clone(execCtx.remapDb),
 		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
