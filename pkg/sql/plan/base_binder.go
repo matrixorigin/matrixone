@@ -3215,14 +3215,36 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 		// Text consumers must see the same scale in projections and predicates.
 		// Conditional results pass their selected value to the comparison.
 		// Nested text functions still establish their own display boundary.
+		// A conditional's selected value flows to its consumer, so it keeps the
+		// consumer's numeric context and reports a display type of its own.
 		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
-		if b.division.project || (b.division.consume && !conditional) {
+		if !conditional && (b.division.project || b.division.consume) {
 			outer := b.division
 			b.division = divisionContext{}
 			defer func() { b.division = outer }()
 		}
 	}
 	return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
+}
+
+// conditionalDisplayScale returns the display scale of a conditional whose
+// selectable values include a division bound at working precision.
+func (b *baseBinder) conditionalDisplayScale(name string, args []*Expr) (int32, bool) {
+	if len(b.division.display) == 0 {
+		return 0, false
+	}
+	changed := false
+	scale := int32(0)
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		typ, ok := b.division.display[args[i]]
+		if ok {
+			changed = true
+		} else {
+			typ = args[i].Typ
+		}
+		scale = max(scale, typ.Scale)
+	}
+	return scale, changed
 }
 
 func (b *baseBinder) arithmeticDisplayType(name string, args []*Expr) (Type, bool) {
@@ -3577,8 +3599,14 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	if b.builder != nil {
 		display, hasDisplay := b.arithmeticDisplayType(name, args)
+		conditionalScale, conditionalChanged := b.conditionalDisplayScale(name, args)
 		e, err := b.bindFunction(name, args)
 		if err == nil {
+			if !hasDisplay && conditionalChanged && types.T(e.Typ.Id).IsDecimal() && conditionalScale < e.Typ.Scale {
+				display, hasDisplay = e.Typ, true
+				display.Width -= e.Typ.Scale - conditionalScale
+				display.Scale = conditionalScale
+			}
 			// Do not expose the quotient's guard digits when the requested
 			// precision exceeds its declared scale.
 			if (name == "round" || name == "truncate") && len(args) > 0 && types.T(e.Typ.Id).IsDecimal() {

@@ -238,6 +238,14 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			row = conn.QueryRowContext(ctx, "select round(16383/32768), truncate(32767/32768,0), round(1/3,6), truncate(1/3,6)")
 			require.NoError(t, row.Scan(&rounded, &truncated, &wideRound, &wideTruncate))
 			require.Equal(t, []string{"0", "0", "0.3333", "0.3333"}, []string{rounded, truncated, wideRound, wideTruncate})
+			// Conditional results keep the working quotient for rounding and
+			// arithmetic consumers and still display at the session scale.
+			var viaCoalesce, coalesceControl, viaIfNull, viaIf int
+			var conditionalSum string
+			row = conn.QueryRowContext(ctx, "select floor(coalesce(32767/32768,32767/32768)), floor(coalesce(32766/32768,32766/32768)), floor(ifnull(32767/32768,0)), floor(if(1,32767/32768,0)), coalesce(1/3,1/3)+0")
+			require.NoError(t, row.Scan(&viaCoalesce, &coalesceControl, &viaIfNull, &viaIf, &conditionalSum))
+			require.Equal(t, []int{0, 0, 0, 0}, []int{viaCoalesce, coalesceControl, viaIfNull, viaIf})
+			require.Equal(t, "0.3333", conditionalSum)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
