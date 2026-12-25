@@ -17,6 +17,11 @@ load data infile {'filepath'='stage://parquet_roundtrip/empty.parquet','format'=
 select count(*) from dst;
 load data infile {'filepath'='stage://parquet_roundtrip/data.parquet','format'='parquet'} into table dst;
 select count(*) from src join dst on src.id=dst.id where src.n <=> dst.n and src.stamp <=> dst.stamp;
+set @saved_mode = @@sql_mode;
+set sql_mode = '';
+insert into src values (5,0,'0000-00-00 00:00:00');
+set sql_mode = @saved_mode;
+select stamp from src where id=5 into outfile 'stage://parquet_roundtrip/zero.parquet' format 'parquet';
 set time_zone = @saved_zone;
 remove files from stage if exists 'stage://parquet_roundtrip/*';
 drop stage parquet_roundtrip;

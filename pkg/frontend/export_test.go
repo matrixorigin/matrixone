@@ -1473,11 +1473,19 @@ func TestParquetUnsignedAndTimestamp(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.UnixMicroToTimestamp(1234567), i == 4, mp))
 	}
 	bat.SetRowCount(5)
-	require.NoError(t, pw.WriteBatch(bat, mp, time.FixedZone("UTC+8", 8*3600)))
+	zone := time.FixedZone("UTC+8", 8*3600)
+	// Reject the entire batch, even when the zero timestamp follows valid rows.
+	require.NoError(t, vector.SetFixedAtNoTypeCheck(bat.Vecs[1], 4, types.ZeroTimestamp))
+	bat.Vecs[1].UnsetNull(4)
+	require.ErrorContains(t, pw.WriteBatch(bat, mp, zone), "cannot export zero TIMESTAMP to Parquet")
+	// The same payload under a SQL NULL must not be interpreted as an instant.
+	bat.Vecs[1].SetNull(4)
+	require.NoError(t, pw.WriteBatch(bat, mp, zone))
 	data, err := pw.Close()
 	require.NoError(t, err)
 	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
 	require.NoError(t, err)
+	require.Equal(t, int64(5), f.NumRows())
 	ts := f.Schema().Fields()[1].Type().LogicalType().Timestamp
 	require.NotNil(t, ts)
 	require.True(t, ts.IsAdjustedToUTC)

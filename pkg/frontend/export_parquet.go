@@ -215,6 +215,9 @@ func vectorValueToParquet(vec *vector.Vector, i int, timeZone *time.Location) (a
 		// stores microseconds since the Unix epoch, so subtract the same epoch
 		// offset here. This representation is independent of the session zone.
 		val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i)
+		if val == types.ZeroTimestamp {
+			return nil, moerr.NewInvalidInputNoCtx("cannot export zero TIMESTAMP to Parquet. Cast it to text or replace it with NULL")
+		}
 		return int64(val) - int64(types.UnixMicroToTimestamp(0)), nil
 	case types.T_decimal64:
 		scale := vec.GetType().Scale
