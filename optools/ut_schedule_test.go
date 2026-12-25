@@ -184,6 +184,25 @@ exit 127
 	return out, err
 }
 
+func TestRunUTCheckpointUsesUTCAndLogUsesLocalTime(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+checkpoint_ut_event probe
+logger INF probe > "$CASE_DIR/stdout"
+cmp "$CASE_DIR/stdout" "$G_WKSP/$LOG" || exit 1
+grep -q ' +0800] .*\[INF\] probe$' "$CASE_DIR/stdout" || exit 2
+awk '{print $2}' "$UT_CHECKPOINT"`
+	start := time.Now().Truncate(time.Second)
+	out, err := scheduleHarness(t, script, "TZ=UTC-8")
+	if err != nil {
+		t.Fatalf("local log: %v\n%s", err, out)
+	}
+	stamp, err := time.Parse("time=2006-01-02T15:04:05Z", strings.TrimSpace(string(out)))
+	if err != nil || stamp.Before(start) || stamp.After(time.Now()) {
+		t.Fatalf("unexpected checkpoint time %q: %v", out, err)
+	}
+}
+
 func TestRunUTPreservesInheritedLibraryPath(t *testing.T) {
 	for _, inherited := range []string{"", "/toolcache/python/lib"} {
 		name := "empty"
@@ -1314,6 +1333,7 @@ exit 0
 }
 
 func TestCancellationSummarizesUnmergedFailureReports(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"joined", "prebuilt", "empty-main", "light", "engine", "plan", "prebuilt-symlink", "prebuilt-nonnumeric", "midpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			script := `source ./run_ut.sh UT
@@ -1406,6 +1426,7 @@ exit 0
 }
 
 func TestCancellationSummarizesMainWhenHelperHasNoSource(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"absent", "missing-ready-base"} {
 		t.Run(mode, func(t *testing.T) {
 			script := `source ./run_ut.sh UT

@@ -385,16 +385,17 @@ cleanup_embedded_prebuild || exit 92
 	}
 }
 
+func TestEmbeddedPrebuildDefaultsIgnoreHostSettings(t *testing.T) {
+	t.Setenv("UT_PREBUILD_EMBEDDED", "0")
+	t.Setenv("UT_HARD_TIMEOUT", "1s")
+	if out, err := scheduleHarness(t, `source ./run_ut.sh UT
+[[ "$UT_PREBUILD_EMBEDDED" == 1 && "$UT_HARD_TIMEOUT" == 120m ]]`); err != nil {
+		t.Fatalf("inherited runner settings leaked into the fixture: %v\n%s", err, out)
+	}
+}
+
 func TestEmbeddedPrebuildAuthoritativeExecution(t *testing.T) {
 	t.Parallel()
-	defaultScript := `unset UT_PREBUILD_EMBEDDED
-source ./run_ut.sh UT
-	[[ "$UT_PREBUILD_EMBEDDED" == 1 ]] || exit 80
-`
-	if out, err := scheduleHarness(t, defaultScript); err != nil {
-		t.Fatalf("embedded prebuild default-on control: %v\n%s", err, out)
-	}
-
 	for _, mode := range []string{"success", "reclaim", "build-failure", "no-binary", "metadata-failure", "low-disk", "off", "test-failure", "execution-undrained"} {
 		t.Run(mode, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -564,15 +565,13 @@ cat "$UT_REPORT"
 // Exercise preparation and consumption as well as admission. Compilation
 // indices intentionally differ from execution indices after pkg/embed moves.
 func TestEmbeddedPrebuiltAdmission(t *testing.T) {
-	t.Setenv("UT_PREBUILD_EMBEDDED", "0")
-	t.Setenv("UT_HARD_TIMEOUT", "1s")
+	t.Parallel()
 	for _, tc := range []struct {
 		name, parallel, mode string
 	}{
 		{"serial", "1", "success"},
 		{"pool", "2", "success"},
 		{"heavy-failure", "2", "heavy-failure"},
-		{"slow-prebuild", "1", "slow-prebuild"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -593,11 +592,9 @@ artifact_dir=$CLUSTER_PREBUILD_DIR
 (
  trap release_children EXIT
  trap 'exit 143' TERM INT
- # The harness deadline bounds the fixture, including prebuild and metadata
- # discovery. FIFO reads assert event ordering, not preparation latency.
- # Model expiry of any readiness-local clock without a wall-clock sleep.
- # This override belongs only to the controller; dispatcher and child reads
- # stay real. Untimed reads must consume all five real readiness messages.
+ # Reject a per-event timeout deterministically, even on a fast prebuild.
+ # Only the controller overrides read. All five messages must arrive on
+ # the real FIFO within the harness deadline.
  ready_observations=0
  function read() {
   local argument
@@ -678,8 +675,6 @@ fi
 if [[ "$1" == test ]]; then
  package=${!#}; leaf=${package##*/}
  [[ " $* " == *' -c '* ]] || exit 120
- # Exceed the old per-event timeout before execution can publish any event.
- if [[ "$MODE" == slow-prebuild && "$leaf" == bootstrap ]]; then sleep 6; fi
  while [[ "$1" != -o ]]; do shift; done
  output=$2
  printf '%s\n' "$output" > "$CASE_DIR/binary-$leaf"

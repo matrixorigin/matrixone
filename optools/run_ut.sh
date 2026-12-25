@@ -36,7 +36,8 @@ source ./ut_tools.bash
 source ./ut_process.bash
 go version
 
-BUILD_WKSP=$(dirname "$PWD") && cd $BUILD_WKSP
+cd .. || exit 1
+BUILD_WKSP=$PWD
 
 
 LOG="$G_TS-$TEST_TYPE.log"
@@ -390,7 +391,7 @@ function checkpoint_ut_event(){
     # Checkpoints are intentionally append-only.  A partially written final
     # line is still more useful after a hard runner kill than a last-state file
     # that was never flushed.
-    timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    TZ=UTC0 format_ut_time timestamp '%Y-%m-%dT%H:%M:%SZ'
     stage=${stage//$'\t'/ }
     label=${label//$'\t'/ }
     status=${status//$'\t'/ }
