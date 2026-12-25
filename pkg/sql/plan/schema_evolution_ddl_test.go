@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
@@ -217,25 +218,18 @@ func TestCheckSchemaEvolvedAddIndexAllowed(t *testing.T) {
 	}
 }
 
-type evolvedIndexTestCtx struct {
-	CompilerContext
-	ctx     context.Context
-	rootSQL string
-}
-
-func (c *evolvedIndexTestCtx) GetContext() context.Context { return c.ctx }
-func (c *evolvedIndexTestCtx) GetRootSql() string          { return c.rootSQL }
-func (c *evolvedIndexTestCtx) ResolveVariable(varName string, _, _ bool) (any, error) {
-	if varName == "sql_mode" {
-		return "", nil
-	}
-	return nil, nil
-}
-
 func TestSchemaEvolvedParsedIndexAdmission(t *testing.T) {
 	ctx := context.Background()
 	evolved := &TableDef{Name: "t", FeatureFlag: features.SchemaEvolved}
 	ordinary := &TableDef{Name: "t"}
+
+	newIndexContext := func(t *testing.T, rootSQL string) CompilerContext {
+		c := NewMockCompilerContext2(gomock.NewController(t))
+		c.EXPECT().GetContext().Return(ctx).AnyTimes()
+		c.EXPECT().GetRootSql().Return(rootSQL).AnyTimes()
+		c.EXPECT().ResolveVariable("sql_mode", gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
+		return c
+	}
 
 	createCases := []struct {
 		name      string
@@ -331,7 +325,7 @@ func TestSchemaEvolvedParsedIndexAdmission(t *testing.T) {
 			if rootSQL == "" {
 				rootSQL = tc.sql
 			}
-			cctx := &evolvedIndexTestCtx{ctx: ctx, rootSQL: rootSQL}
+			cctx := newIndexContext(t, rootSQL)
 			err = checkSchemaEvolvedAlterAddIndexes(cctx, evolved, at.Options)
 			if tc.wantAllow {
 				require.NoError(t, err)
@@ -378,7 +372,7 @@ func TestSchemaEvolvedParsedIndexAdmission(t *testing.T) {
 
 			reparsed, err := parsers.ParseOne(ctx, dialect.MYSQL, reserialized, 1)
 			require.NoError(t, err, "WithPreserveIndexType SQL must remain valid: %s", reserialized)
-			err = checkSchemaEvolvedAlterAddIndexes(&evolvedIndexTestCtx{ctx: ctx}, evolved, reparsed.(*tree.AlterTable).Options)
+			err = checkSchemaEvolvedAlterAddIndexes(newIndexContext(t, ""), evolved, reparsed.(*tree.AlterTable).Options)
 			reparsed.Free()
 			require.Error(t, err, "re-parsed SQL must still reject evolved table: %s", reserialized)
 			require.ErrorContains(t, err, "ALGORITHM=COPY")
