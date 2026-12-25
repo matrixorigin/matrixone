@@ -41,12 +41,18 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 			(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
 			from page_outer o order by o.k limit 1`, false, 0)
 	})
-	t.Run("prepared exists", func(t *testing.T) {
-		checkSetPageBranches(t, ctx, `select o.k, exists (
-			select i.v from page_inner i where i.k=o.k and (i.v=o.v or i.v=?)
-			union select 99 limit 1 offset 1)
-			from page_outer o order by o.k limit 1 offset 2`, true, 2)
-	})
+	const page = `exists (select i.v from page_inner i where i.k=o.k and (i.v=o.v or i.v=?)
+		union select 99 limit 1 offset 1) from page_outer o `
+	for _, tc := range []struct{ name, projection, order string }{
+		{"prepared exists", "o.k", "o.k"},
+		{"uncacheable projection", "o.k, now()", "o.k"},
+		{"computed alias", "o.k + 0 as x", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "select " + tc.projection + ", " + page + "order by " + tc.order + " limit 1 offset 2"
+			checkSetPageBranches(t, ctx, sql, true, 2)
+		})
+	}
 }
 
 func checkSetPageBranches(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool, wantOffset uint64) {

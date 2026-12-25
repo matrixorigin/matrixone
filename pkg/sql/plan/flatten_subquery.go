@@ -192,24 +192,18 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 	nodeID int32,
 	resultLen int,
 	hasHaving bool,
-	notCacheable bool,
 	orderBys []*plan.OrderBySpec,
-	limit, offset *Expr,
 	rankOption *plan.RankOption,
 ) ([]*plan.OrderBySpec, bool) {
 	if ctx == nil || nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) ||
-		builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || notCacheable ||
+		builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate ||
 		ctx.isDistinct || ctx.normalizeGroupingSetDistinct || len(ctx.groups) != 0 ||
 		len(ctx.aggregates) != 0 || len(ctx.windows) != 0 ||
 		len(ctx.times) != 0 || ctx.sampleFunc.hasSampleFunc || hasHaving || rankOption != nil ||
-		(limit == nil && offset == nil) || resultLen < 0 || resultLen > len(ctx.projects) {
+		resultLen < 0 || resultLen > len(ctx.projects) {
 		return nil, false
 	}
 
-	// A zero-row page already discards every projection.
-	if n, ok := getLiteralUint64(limit); ok && n == 0 {
-		return nil, false
-	}
 	found := false
 	for _, project := range ctx.projects {
 		if builder.hasDeferredSetSubquery(project) {
@@ -232,11 +226,17 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 			if col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
 				return nil, false
 			}
-			if int(col.ColPos) < resultLen && ctx.projects[col.ColPos].GetCol() == nil {
-				return nil, false
-			}
 			usedProjects[col.ColPos] = true
 			expr = ctx.projects[col.ColPos]
+			if expr.GetCol() == nil {
+				// Only the order is needed before pagination. Retain the
+				// original expression and type in the visible projection.
+				if column := integerSourceColumn(expr, true); column != nil {
+					expr = column
+				} else if int(col.ColPos) < resultLen {
+					return nil, false
+				}
+			}
 		}
 		if hasSubquery(expr) || !containsOnlyTags(expr, inputTags) || exprMayChangeWhenRepeated(expr) {
 			return nil, false
@@ -996,7 +996,9 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 		var identity *plan.Expr
 		if singleDistinctKey == nil {
-			subID, identity, guardedPartition, commonSetInput, err = builder.partitionCorrelatedInput(nodeID, subID, subquery.Typ, ctx, selective && !totalExistence, demand, strictSetKeys)
+			subID, identity, guardedPartition, commonSetInput, err = builder.partitionCorrelatedInput(
+				nodeID, subID, subquery.Typ, ctx, selective && !totalExistence, demand, strictSetKeys, canEvaluateAllRows,
+			)
 			if err != nil {
 				return 0, nil, err
 			}

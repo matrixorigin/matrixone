@@ -5515,10 +5515,18 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 	}
 	resultSourceTag := ctx.projectTag
-	preProjectionOrderBys, deferSetProjection := builder.canDeferCorrelatedSetProjection(
-		ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, notCacheable, boundOrderBys,
-		boundCountExpr, boundOffsetExpr, rankOption,
-	)
+	// LIMIT 0 keeps the original bindings but never demands a projected row.
+	// Cacheability belongs to the projection, not to the input page.
+	if n, ok := getLiteralUint64(boundCountExpr); ok && n == 0 {
+		allowDemand = true
+	}
+	var preProjectionOrderBys []*plan.OrderBySpec
+	var deferSetProjection bool
+	if !allowDemand {
+		preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
+			ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, rankOption,
+		)
+	}
 	if deferSetProjection {
 		// ORDER BY is proven to use only the current input. Select the output
 		// rows first, then evaluate correlated set projections for those rows.
@@ -5537,7 +5545,6 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 	} else {
-		// append PROJECT node
 		if ctx.normalizeGroupingSetDistinct {
 			nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
 		} else {

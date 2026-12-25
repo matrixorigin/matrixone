@@ -54,6 +54,12 @@ deallocate prepare p;
 prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by o.id limit 1 offset 6';
 execute p using @invalid_key;
 deallocate prepare p;
+-- Preserve the computed value while using the primary key to select the same page.
+prepare p from 'select o.id+1 as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+execute p using @invalid_key;
+deallocate prepare p;
+-- An unproven sort key must not fall back to evaluating the entire input.
+prepare unsafe_page from 'select abs(o.id) as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;

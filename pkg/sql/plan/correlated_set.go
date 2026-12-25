@@ -1379,7 +1379,10 @@ func (builder *QueryBuilder) isExistentialSetPage(id int32, kind plan.SubqueryRe
 // Deduplicating on the inner key before filtering would count those keys as
 // separate scalar results. Join each set operand to the outer row domain
 // before its DISTINCT or GROUP BY, and carry the row identity in the set key.
-func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind plan.SubqueryRef_Type, ctx *BindContext, selective bool, demand *Expr, strictKeys bool) (int32, *plan.Expr, bool, bool, error) {
+func (builder *QueryBuilder) partitionCorrelatedInput(
+	outerID, subID int32, kind plan.SubqueryRef_Type, ctx *BindContext,
+	selective bool, demand *Expr, strictKeys, canEvaluateAllRows bool,
+) (int32, *plan.Expr, bool, bool, error) {
 	// Prove the inner boundary before copying any outer input. Spectator outer
 	// rows must not introduce errors or repeat side effects.
 	var columns []*Expr
@@ -1571,6 +1574,11 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		return subID, nil, false, false, nil
 	}
 	if requiresExactDomain {
+		// A plain scan may still include rows that a pending LIMIT or
+		// OFFSET will discard. A fallible arm must never see those rows.
+		if !canEvaluateAllRows {
+			return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
+		}
 		if !foundSet || unsafeSetValues || foundWindow || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
 			return subID, nil, false, false, nil
 		}
