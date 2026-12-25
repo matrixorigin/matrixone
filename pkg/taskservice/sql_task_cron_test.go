@@ -17,6 +17,7 @@ package taskservice
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,11 +129,20 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 	require.Len(t, ts.sqlCrons.jobs, 1)
 	require.Equal(t, sqlTask.CronExpr, ts.sqlCrons.jobs[sqlTask.TaskID].task.CronExpr)
 
-	sqlTask.CronExpr = "0 */2 * * * *"
+	job := ts.sqlCrons.jobs[sqlTask.TaskID]
+	sqlTask.CronExpr = "0 0 0 1 7 *"
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
+	// A scheduled run can see the edited row before the refresh loop does.
+	// Seeing its commit does not imply the job has published its progress.
+	var runs sync.WaitGroup
+	runs.Go(job.Run)
+	defer runs.Wait()
+	waitHasTasks(t, store, 5*time.Second, WithTaskParentTaskIDCond(EQ, fmt.Sprintf("sql-task:%d", sqlTask.TaskID)))
 	ts.loadSQLTasks(context.Background())
 	require.Len(t, ts.sqlCrons.jobs, 1)
-	require.Equal(t, "0 */2 * * * *", ts.sqlCrons.jobs[sqlTask.TaskID].task.CronExpr)
+	refreshed := ts.sqlCrons.jobs[sqlTask.TaskID]
+	schedule := refreshed.cron.Entry(refreshed.entry).Schedule
+	require.Equal(t, time.July, schedule.Next(time.Now().UTC()).Month())
 
 	sqlTask.Enabled = false
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))

@@ -107,7 +107,7 @@ func (s *taskService) loadSQLTasks(ctx context.Context) {
 		current[t.TaskID] = t
 		if job, ok := s.sqlCrons.jobs[t.TaskID]; !ok {
 			s.addSQLTask(t)
-		} else if sqlTaskNeedsRefresh(job.task, t) {
+		} else if job.needsRefresh(t) {
 			s.replaceSQLTask(t)
 		}
 	}
@@ -217,11 +217,25 @@ func (j *sqlTaskCronJob) Run() {
 	asyncTask.ParentTaskID = fmt.Sprintf("sql-task:%d", current.TaskID)
 	asyncTask.CreateAt = now.UnixMilli()
 
-	if _, err := j.s.store.TriggerSQLTask(queryCtx, current, asyncTask); err != nil {
+	n, err := j.s.store.TriggerSQLTask(queryCtx, current, asyncTask)
+	if err != nil {
 		j.s.rt.Logger().Error("trigger sql task failed", zap.Uint64("task-id", current.TaskID), zap.Error(moerr.AttachCause(queryCtx, err)))
 		return
 	}
-	j.task = current
+	if n > 0 {
+		// Only publish committed progress. The registered cron spec stays
+		// unchanged until the refresh loop replaces this job.
+		j.state.Lock()
+		j.task.TriggerCount = current.TriggerCount
+		j.task.NextFireTime = current.NextFireTime
+		j.state.Unlock()
+	}
+}
+
+func (j *sqlTaskCronJob) needsRefresh(t SQLTask) bool {
+	j.state.Lock()
+	defer j.state.Unlock()
+	return sqlTaskNeedsRefresh(j.task, t)
 }
 
 func sqlTaskNeedsRefresh(oldTask, newTask SQLTask) bool {
