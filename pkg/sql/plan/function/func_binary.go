@@ -262,76 +262,16 @@ func CeilFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return generalMathMulti("ceil", ivecs, result, proc, length, ceilFloat64, selectList)
 }
 
-func ceilDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) types.Decimal64 {
-	if digits > 19 {
-		digits = 19
-	}
-	if digits < -18 {
-		digits = -18
-	}
-	return x.Ceil(scale, int32(digits), isConst)
-}
-
-func ceilDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
-	if digits > 39 {
-		digits = 19
-	}
-	if digits < -38 {
-		digits = -38
-	}
-	return x.Ceil(scale, int32(digits), isConst)
-}
-
 func CeilDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-18 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal64", "ceil(decimal64(18,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal64, digits int64) types.Decimal64 {
-		return ceilDecimal64(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("ceil", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal64Rounding("ceil", decimalRoundCeil, ivecs, result, proc, length, selectList)
 }
 
 func CeilDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-38 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal128", "ceil(decimal128(38,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal128, digits int64) types.Decimal128 {
-		return ceilDecimal128(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("ceil", ivecs, result, proc, length, cb, selectList)
-}
-
-func ceilDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Ceil(scale, int32(digits), isConst)
+	return evalDecimal128Rounding("ceil", decimalRoundCeil, ivecs, result, proc, length, selectList)
 }
 
 func CeilDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-65 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "ceil(decimal256(65,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return ceilDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("ceil", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal256Rounding("ceil", decimalRoundCeil, ivecs, result, proc, length, selectList)
 }
 
 var MaxUint64digits = numOfDigits(math.MaxUint64) // 20
@@ -421,79 +361,16 @@ func FloorFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 	return generalMathMulti("floor", ivecs, result, proc, length, floorFloat64, selectList)
 }
 
-func floorDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) types.Decimal64 {
-	if digits > 19 {
-		digits = 19
-	}
-	if digits < -18 {
-		digits = -18
-	}
-	return x.Floor(scale, int32(digits), isConst)
-}
-
-func floorDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
-	if digits > 39 {
-		digits = 39
-	}
-	if digits < -38 {
-		digits = -38
-	}
-	return x.Floor(scale, int32(digits), isConst)
-}
-
 func FloorDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-18 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal64", "floor(decimal64(18,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal64, digits int64) types.Decimal64 {
-		return floorDecimal64(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-
-	return generalMathMulti("floor", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal64Rounding("floor", decimalRoundFloor, ivecs, result, proc, length, selectList)
 }
 
 func FloorDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-38 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal128", "floor(decimal128(38,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal128, digits int64) types.Decimal128 {
-		return floorDecimal128(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-
-	return generalMathMulti("floor", ivecs, result, proc, length, cb, selectList)
-}
-
-func floorDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Floor(scale, int32(digits), isConst)
+	return evalDecimal128Rounding("floor", decimalRoundFloor, ivecs, result, proc, length, selectList)
 }
 
 func FloorDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-65 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "floor(decimal256(65,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return floorDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-
-	return generalMathMulti("floor", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal256Rounding("floor", decimalRoundFloor, ivecs, result, proc, length, selectList)
 }
 
 func FloorStr(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
@@ -726,162 +603,28 @@ func TruncateFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 	return generalMathMulti("truncate", ivecs, result, proc, length, truncateFloat64, selectList)
 }
 
-func truncateDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) types.Decimal64 {
-	if digits > 19 {
-		digits = 19
-	}
-	if digits < -18 {
-		digits = -18
-	}
-	// Truncate to D decimal places (towards zero)
-	// Similar to Floor but works correctly for both positive and negative
-	if int32(digits) >= scale {
-		return x
-	}
-	k := scale - int32(digits)
-	if k > 18 {
-		k = 18
-	}
-	// Remove the fractional part beyond D digits
-	y, _, _ := x.Mod(types.Decimal64(1), k, 0)
-	x, _ = x.Sub64(y)
-	if isConst {
-		if int32(digits) < 0 {
-			k = scale
-		}
-		x, _ = x.Scale(-k)
-	}
-	return x
-}
-
 func TruncateDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	cb := func(x types.Decimal64, digits int64) types.Decimal64 {
-		return truncateDecimal64(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("truncate", ivecs, result, proc, length, cb, selectList)
-}
-
-func truncateDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
-	if digits > 39 {
-		digits = 39
-	}
-	if digits < -38 {
-		digits = -38
-	}
-	// Truncate to D decimal places (towards zero)
-	if int32(digits) >= scale {
-		return x
-	}
-	k := scale - int32(digits)
-	if k > 38 {
-		k = 38
-	}
-	// Remove the fractional part beyond D digits
-	y, _, _ := x.Mod(types.Decimal128{B0_63: 1, B64_127: 0}, k, 0)
-	x, _ = x.Sub128(y)
-	if isConst {
-		if int32(digits) < 0 {
-			k = scale
-		}
-		x, _ = x.Scale(-k)
-	}
-	return x
+	return evalDecimal64Rounding("truncate", decimalRoundTruncate, ivecs, result, proc, length, selectList)
 }
 
 func TruncateDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	cb := func(x types.Decimal128, digits int64) types.Decimal128 {
-		return truncateDecimal128(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("truncate", ivecs, result, proc, length, cb, selectList)
-}
-
-func truncateDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	if int32(digits) >= scale {
-		return x
-	}
-	k := scale - int32(digits)
-	if k > 65 {
-		k = 65
-	}
-	y, _, _ := x.Mod(types.Decimal256{B0_63: 1}, k, 0)
-	x, _ = x.Sub256(y)
-	if isConst {
-		if int32(digits) < 0 {
-			k = scale
-		}
-		x, _ = x.Scale(-k)
-	}
-	return x
+	return evalDecimal128Rounding("truncate", decimalRoundTruncate, ivecs, result, proc, length, selectList)
 }
 
 func TruncateDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return truncateDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("truncate", ivecs, result, proc, length, cb, selectList)
-}
-
-func roundDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) types.Decimal64 {
-	if digits > 19 {
-		digits = 19
-	}
-	if digits < -18 {
-		digits = -18
-	}
-	return x.Round(scale, int32(digits), isConst)
-}
-
-func roundDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
-	if digits > 39 {
-		digits = 39
-	}
-	if digits < -38 {
-		digits = -38
-	}
-	return x.Round(scale, int32(digits), isConst)
-}
-
-func roundDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Round(scale, int32(digits), isConst)
+	return evalDecimal256Rounding("truncate", decimalRoundTruncate, ivecs, result, proc, length, selectList)
 }
 
 func RoundDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	cb := func(x types.Decimal64, digits int64) types.Decimal64 {
-		return roundDecimal64(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("round", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal64Rounding("round", decimalRoundNearest, ivecs, result, proc, length, selectList)
 }
 
 func RoundDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	cb := func(x types.Decimal128, digits int64) types.Decimal128 {
-		return roundDecimal128(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("round", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal128Rounding("round", decimalRoundNearest, ivecs, result, proc, length, selectList)
 }
 
 func RoundDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	scale := ivecs[0].GetType().Scale
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return roundDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-	return generalMathMulti("round", ivecs, result, proc, length, cb, selectList)
+	return evalDecimal256Rounding("round", decimalRoundNearest, ivecs, result, proc, length, selectList)
 }
 
 type NormalType interface {
@@ -6333,6 +6076,51 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 			if err = rs.AppendBytes(functionUtil.QuickStrToBytes(r), false); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// IndexBinaryPrefix extracts up to limit leading raw bytes for BINARY,
+// VARBINARY, and BLOB index prefix keys without UTF-8 rune decoding or padding.
+// The output byte length is bounded against the declared VARBINARY width so a
+// BLOB value can never produce an over-width varbinary payload.
+func IndexBinaryPrefix(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	vs := vector.GenerateFunctionStrParameter(ivecs[0])
+	lens := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
+	maxWidth := int64(types.MaxVarBinaryLen)
+	if outType := result.GetResultVector().GetType(); outType.Oid == types.T_varbinary && outType.Width > 0 && int64(outType.Width) < maxWidth {
+		maxWidth = int64(outType.Width)
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		skipped := selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(i)
+		var out []byte
+		isNull := skipped
+		if !skipped {
+			v, null1 := vs.GetStrValue(i)
+			l, null2 := lens.GetValue(i)
+			isNull = null1 || null2
+			if !isNull && l > 0 {
+				if l < int64(len(v)) {
+					out = v[:l]
+				} else {
+					out = v
+				}
+				if int64(len(out)) > maxWidth {
+					var ctx context.Context
+					if proc != nil {
+						ctx = proc.Ctx
+					}
+					return moerr.NewInvalidInputf(ctx,
+						"binary prefix result length %d exceeds varbinary width %d",
+						len(out), maxWidth)
+				}
+			}
+		}
+		if err := rs.AppendBytes(out, isNull); err != nil {
+			return err
 		}
 	}
 	return nil

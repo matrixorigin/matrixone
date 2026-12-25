@@ -106,6 +106,14 @@ func alterCopyCloneIndexes(old, target *TableDef, ctx *AlterTableContext, preser
 				valid = false
 				break
 			}
+			needsUpgrade, err := indexNeedsBinaryPrefixBytesV1Upgrade(old, oldIdx)
+			if err != nil {
+				return nil, err
+			}
+			if needsUpgrade {
+				valid = false
+				break
+			}
 			oldInclude, err := indexDefIncludedColumns(oldIdx)
 			if err != nil {
 				return nil, err

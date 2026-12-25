@@ -23,7 +23,9 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
@@ -142,9 +144,15 @@ const (
 	IndexAlgoParamPrefixLengths = "prefix_lengths"
 	// IndexAlgoParamPrefixLengthsV2 stores a JSON object when a quoted column
 	// name contains a delimiter used by the legacy prefix encoding.
-	IndexAlgoParamPrefixLengthsV2     = "prefix_lengths_v2"
-	IndexAlgoParamMaxPostingsCapacity = "max_postings_capacity"
-	IndexAlgoParamPositionFree        = "position_free"
+	IndexAlgoParamPrefixLengthsV2 = "prefix_lengths_v2"
+	// IndexAlgoParamBinaryPrefixEncoding marks the binary-prefix key extraction
+	// representation persisted in mo_indexes.algo_params. Pre-upgrade indexes
+	// omit this key and keep legacy substring behavior; newly created or rebuilt
+	// binary-prefix indexes stamp IndexBinaryPrefixEncodingBytesV1.
+	IndexAlgoParamBinaryPrefixEncoding = "binary_prefix_encoding"
+	IndexBinaryPrefixEncodingBytesV1   = "bytes_v1"
+	IndexAlgoParamMaxPostingsCapacity  = "max_postings_capacity"
+	IndexAlgoParamPositionFree         = "position_free"
 	// IndexAlgoParamVersion identifies the index engine; v2 is the WAND
 	// FULLTEXT2 engine and absent/1 is the classic FULLTEXT engine.
 	IndexAlgoParamVersion = "version"
@@ -397,6 +405,7 @@ func SetIndexPrefixLengthsInParamMap(params map[string]string, prefixLengths map
 	delete(params, IndexAlgoParamPrefixLengths)
 	delete(params, IndexAlgoParamPrefixLengthsV2)
 	if len(prefixLengths) == 0 {
+		delete(params, IndexAlgoParamBinaryPrefixEncoding)
 		return nil
 	}
 	for part := range prefixLengths {
@@ -502,6 +511,113 @@ func IndexPrefixLengthsFromParamsWithError(indexParams string) (map[string]int, 
 	return prefixLengths, nil
 }
 
+// AddBinaryPrefixBytesV1EncodingToParams marks a newly created or rebuilt
+// binary-prefix index with the byte-exact bytes_v1 key representation while
+// preserving existing algo_params (including nested session_vars).
+func AddBinaryPrefixBytesV1EncodingToParams(indexParams string) (string, error) {
+	params := make(map[string]string)
+	var sessionVars json.RawMessage
+	if indexParams != "" {
+		existing, sv, err := unmarshalIndexParams(indexParams)
+		if err != nil {
+			return "", err
+		}
+		params = existing
+		sessionVars = sv
+	}
+	params[IndexAlgoParamBinaryPrefixEncoding] = IndexBinaryPrefixEncodingBytesV1
+	return IndexParamsMapToJsonStringWithSessionVars(params, sessionVars)
+}
+
+// HasBinaryPrefixBytesV1Encoding reports whether algo_params explicitly opts
+// into the bytes_v1 binary-prefix representation. Unknown non-empty encoding
+// markers fail closed.
+func HasBinaryPrefixBytesV1Encoding(indexParams string) (bool, error) {
+	if indexParams == "" {
+		return false, nil
+	}
+	params, err := IndexParamsStringToMap(indexParams)
+	if err != nil {
+		return false, err
+	}
+	encoding, ok := params[IndexAlgoParamBinaryPrefixEncoding]
+	if !ok || encoding == "" {
+		return false, nil
+	}
+	if encoding == IndexBinaryPrefixEncodingBytesV1 {
+		return true, nil
+	}
+	return false, moerr.NewInvalidInputNoCtxf("unsupported binary prefix encoding %q", encoding)
+}
+
+func isBinaryIndexPrefixType(typeID int32) bool {
+	switch types.T(typeID) {
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		return true
+	default:
+		return false
+	}
+}
+
+// IndexUsesLegacyBinaryPrefix reports whether a regular non-spatial index
+// carries a BINARY/VARBINARY/BLOB prefix key part stored under the pre-bytes_v1
+// legacy representation (no binary_prefix_encoding marker). Unknown encoding
+// markers fail closed.
+func IndexUsesLegacyBinaryPrefix(table *plan.TableDef, idx *plan.IndexDef) (bool, error) {
+	if table == nil || idx == nil || !IsRegularIndexAlgo(idx.IndexAlgo) || IsRTreeIndexAlgo(idx.IndexAlgo) {
+		return false, nil
+	}
+	bytesV1, err := HasBinaryPrefixBytesV1Encoding(idx.IndexAlgoParams)
+	if err != nil {
+		return false, err
+	}
+	prefixLengths, err := IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
+	if err != nil {
+		return false, err
+	}
+	if bytesV1 || len(prefixLengths) == 0 {
+		return false, nil
+	}
+	for _, part := range idx.Parts {
+		if IsAlias(part) || prefixLengths[part] <= 0 {
+			continue
+		}
+		for _, col := range table.Cols {
+			if col != nil && col.Name == part {
+				if isBinaryIndexPrefixType(col.Typ.Id) {
+					return true, nil
+				}
+				break
+			}
+		}
+	}
+	return false, nil
+}
+
+// LegacyBinaryPrefixIndexNames returns the lowercased names of all regular
+// non-spatial indexes on table that use the legacy unmarked binary-prefix
+// representation. Unknown binary_prefix_encoding values fail closed.
+func LegacyBinaryPrefixIndexNames(table *plan.TableDef) (map[string]bool, error) {
+	if table == nil {
+		return nil, nil
+	}
+	var legacy map[string]bool
+	for _, idx := range table.Indexes {
+		isLegacy, err := IndexUsesLegacyBinaryPrefix(table, idx)
+		if err != nil {
+			return nil, err
+		}
+		if !isLegacy {
+			continue
+		}
+		if legacy == nil {
+			legacy = make(map[string]bool)
+		}
+		legacy[sqlcompat.ToLower(idx.IndexName)] = true
+	}
+	return legacy, nil
+}
+
 /* 2. ToMap Functions */
 
 // IndexParamSessionVars is the reserved algo_params key whose value is a
@@ -511,26 +627,33 @@ func IndexPrefixLengthsFromParamsWithError(indexParams string) (map[string]int, 
 // are unaffected), and it is read back via IndexParamsSessionVars.
 const IndexParamSessionVars = "session_vars"
 
-// IndexParamsStringToMap used by buildShowCreateTable and restoreDDL.
-// The reserved IndexParamSessionVars key (a nested typed object) is skipped so
-// flat-string consumers stay unchanged; read it via IndexParamsSessionVars.
-func IndexParamsStringToMap(indexParams string) (map[string]string, error) {
+func unmarshalIndexParams(indexParams string) (map[string]string, json.RawMessage, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(indexParams), &raw); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	result := make(map[string]string, len(raw))
+	var sessionVars json.RawMessage
 	for k, v := range raw {
 		if k == IndexParamSessionVars {
+			sessionVars = v
 			continue // nested typed object — see IndexParamsSessionVars
 		}
 		var s string
 		if err := json.Unmarshal(v, &s); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		result[k] = s
 	}
-	return result, nil
+	return result, sessionVars, nil
+}
+
+// IndexParamsStringToMap used by buildShowCreateTable and restoreDDL.
+// The reserved IndexParamSessionVars key (a nested typed object) is skipped so
+// flat-string consumers stay unchanged; read it via IndexParamsSessionVars.
+func IndexParamsStringToMap(indexParams string) (map[string]string, error) {
+	result, _, err := unmarshalIndexParams(indexParams)
+	return result, err
 }
 
 // IndexParamsSessionVars extracts the nested session_vars object (the
