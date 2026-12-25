@@ -29,14 +29,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func requireMySQLErrCode(t *testing.T, err error, wantCode uint16, sqlText string) {
-	t.Helper()
-	require.Error(t, err, "expected MySQL error %d for: %s", wantCode, sqlText)
-	var mysqlErr *mysql.MySQLError
-	require.True(t, errors.As(err, &mysqlErr), "expected *mysql.MySQLError for %q, got %T: %v", sqlText, err, err)
-	require.Equal(t, wantCode, mysqlErr.Number, "unexpected MySQL error number for %q: %v", sqlText, err)
-}
-
 func queryAllRowsWithCols(t *testing.T, ctx context.Context, conn *sql.Conn, query string) ([]string, [][]string) {
 	t.Helper()
 	rows, err := conn.QueryContext(ctx, query)
@@ -170,6 +162,14 @@ func parseBVTSQLStatements(content string) []string {
 }
 
 func TestOnlyFullGroupByFunctionalDependenciesMySQLWire(t *testing.T) {
+	requireMySQLErrCode := func(t *testing.T, err error, wantCode uint16, sqlText string) {
+		t.Helper()
+		require.Error(t, err, "expected MySQL error %d for: %s", wantCode, sqlText)
+		var mysqlErr *mysql.MySQLError
+		require.True(t, errors.As(err, &mysqlErr), "expected *mysql.MySQLError for %q, got %T: %v", sqlText, err, err)
+		require.Equal(t, wantCode, mysqlErr.Number, "unexpected MySQL error number for %q: %v", sqlText, err)
+	}
+
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
