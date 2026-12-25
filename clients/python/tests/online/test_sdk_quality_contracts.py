@@ -162,10 +162,12 @@ def client(server):
     c = Client(sql_log_mode='off')
     c.connect(**server)
     try:
+        assert c.get_login_info() is not None
         yield c
     finally:
         assert c._engine.pool.checkedout() == 0
         c.disconnect()
+        assert c.get_login_info() is None
 
 
 @pytest_asyncio.fixture
@@ -173,10 +175,12 @@ async def async_client(server):
     c = AsyncClient(sql_log_mode='off')
     await c.connect(**server)
     try:
+        assert c.get_login_info() is not None
         yield c
     finally:
         assert c._engine.pool.checkedout() == 0
         await c.disconnect()
+        assert c.get_login_info() is None
 
 
 @pytest.fixture

@@ -2512,12 +2512,9 @@ class MatrixOneQuery(BaseMatrixOneQuery):
             - If filename is not provided, exports to local file on server
             - For better clarity, consider using export_to_stage() or export_to_file() directly
         """
-        if filename:
-            # Export to stage
-            return self.export_to_stage(stage_or_filepath, filename, **kwargs)
-        else:
-            # Export to file
+        if filename is None:
             return self.export_to_file(stage_or_filepath, **kwargs)
+        return self.export_to_stage(stage_or_filepath, filename, **kwargs)
 
 
 # Helper functions for ORDER BY

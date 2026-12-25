@@ -192,3 +192,30 @@ def test_pinecone_metric_scores(metric, distances, scores):
     rows = [{'id': i, 'distance': d} for i, d in enumerate(distances)]
     result = index._materialize_matches(rows, 'id', {'id': 'id'}, {'metric': metric}, '')
     assert [(m.id, m.score) for m in result.matches] == [(str(i), s) for i, s in enumerate(scores)]
+
+
+def test_export_empty_stage_filename_never_writes_a_local_file():
+    query = Client().query('items')
+    query.export_to_file = Mock()
+    with pytest.raises(ValueError, match='filename'):
+        query.export_to('archive', '')
+    query.export_to_file.assert_not_called()
+    query.export_to('archive')
+    query.export_to_file.assert_called_once_with('archive')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('client_type', [Client, AsyncClient])
+async def test_failed_connect_does_not_publish_login_info(client_type, monkeypatch):
+    from matrixone.exceptions import ConnectionError
+
+    client = client_type()
+    factory = '_create_engine' if client_type is Client else '_create_async_engine'
+    monkeypatch.setattr(client, factory, Mock(side_effect=RuntimeError('connection failed')))
+    with pytest.raises(ConnectionError):
+        if client_type is Client:
+            client.connect(user='previous', database='test')
+        else:
+            await client.connect(user='previous', database='test')
+    assert not client.connected()
+    assert client.get_login_info() is None
