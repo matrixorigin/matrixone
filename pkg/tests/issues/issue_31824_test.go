@@ -38,19 +38,21 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
-		defer conn.Close()
 		name := strings.ToLower(testutils.GetDatabaseName(t))
-		_, err = conn.ExecContext(ctx, "create database `"+name+"`")
+		_, err = db.ExecContext(ctx, "create database `"+name+"`")
 		require.NoError(t, err)
 		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 			defer stop()
 			if _, e := db.ExecContext(cleanup, "drop database if exists `"+name+"`"); e != nil {
 				t.Errorf("cleanup: %v", e)
 			}
 		}()
+
+		// Return the session to the pool before DROP DATABASE needs a connection.
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
 		_, err = conn.ExecContext(ctx, "use `"+name+"`")
 		require.NoError(t, err)
 		execSQL := func(t *testing.T, statements ...string) {
