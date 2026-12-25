@@ -16,6 +16,7 @@ package types
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -81,8 +82,7 @@ func DecodeEnumMembers(payload string, encoding uint32) (EnumMembers, error) {
 	return parseEnumMembers(payload, encoding, true)
 }
 
-// ValidateEnumMembers checks the complete-domain contract. Framed domains do
-// not need member headers when a caller only needs validation.
+// ValidateEnumMembers checks the complete-domain contract without materializing members.
 func ValidateEnumMembers(payload string, encoding uint32) error {
 	_, err := parseEnumMembers(payload, encoding, false)
 	return err
@@ -94,7 +94,7 @@ func parseEnumMembers(payload string, encoding uint32, collect bool) (EnumMember
 	}
 	if encoding == EnumEncodingLegacy {
 		count, err := legacyEnumMemberCount(payload)
-		if err != nil {
+		if err != nil || !collect {
 			return nil, err
 		}
 		// The checked count gives the exact number of comma boundaries.
@@ -166,35 +166,23 @@ func readEnumDomainSize(input string, delimiter byte, limit uint64) (uint64, str
 
 // EqualEnumMembers compares complete domain definitions, not physical types.
 func EqualEnumMembers(left string, leftEncoding uint32, right string, rightEncoding uint32) (bool, error) {
-	if err := ValidateEnumEncoding(leftEncoding); err != nil {
-		return false, err
-	}
-	if err := ValidateEnumEncoding(rightEncoding); err != nil {
-		return false, err
-	}
-	if leftEncoding == EnumEncodingLegacy && rightEncoding == EnumEncodingLegacy && left == right {
-		if _, err := legacyEnumMemberCount(left); err != nil {
+	// Both formats are canonical within their own encoding. Validate even
+	// identical bytes, and only split the domains for cross-format comparisons.
+	if leftEncoding == rightEncoding {
+		if err := ValidateEnumMembers(left, leftEncoding); err != nil {
 			return false, err
 		}
-		return true, nil
+		if left == right {
+			return true, nil
+		}
+		return false, ValidateEnumMembers(right, rightEncoding)
 	}
 	a, err := DecodeEnumMembers(left, leftEncoding)
 	if err != nil {
 		return false, err
 	}
-	if leftEncoding == rightEncoding && left == right {
-		return true, nil
-	}
 	b, err := DecodeEnumMembers(right, rightEncoding)
-	if err != nil || len(a) != len(b) {
-		return false, err
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false, nil
-		}
-	}
-	return true, nil
+	return err == nil && slices.Equal(a, b), err
 }
 
 // EnumMembersEqual is the predicate form used by schema compatibility checks.
