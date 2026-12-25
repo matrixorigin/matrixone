@@ -1792,12 +1792,20 @@ func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool
 	}
 }
 
-// A missing row is a NULL of the scalar's result type. An untyped NULL
-// would promote ENUM to an integer and discard its domain.
+// Give the missing row the member domain only when the scalar carries
+// one. Other types keep the ordinary CASE promotion and lifting rules.
+func scalarMissingType(value *plan.Expr) plan.Type {
+	if !isEnumOrSetPlanType(&value.Typ) {
+		return plan.Type{Id: int32(types.T_any)}
+	}
+	typ := value.Typ
+	typ.NotNullable = false
+	return typ
+}
+
 func (builder *QueryBuilder) guardScalarValue(match, value *plan.Expr) (*plan.Expr, error) {
 	missing := makePlan2NullConstExprWithType()
-	missing.Typ = value.Typ
-	missing.Typ.NotNullable = false
+	missing.Typ = scalarMissingType(value)
 	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{match, value, missing})
 	if err != nil {
 		return nil, err
@@ -1805,7 +1813,8 @@ func (builder *QueryBuilder) guardScalarValue(match, value *plan.Expr) (*plan.Ex
 	if !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(value)) {
 		return nil, moerr.NewNYI(builder.GetContext(), "correlated scalar result type")
 	}
-	result.Typ = missing.Typ
+	result.Typ = value.Typ
+	result.Typ.NotNullable = false
 	return result, nil
 }
 
@@ -1814,7 +1823,7 @@ func (builder *QueryBuilder) casePreservesType(expr *plan.Expr) bool {
 	caseFn, err := function.GetFunctionByName(builder.GetContext(), "case", []types.Type{
 		types.T_bool.ToType(),
 		sourceType,
-		sourceType,
+		makeTypeByPlan2Type(scalarMissingType(expr)),
 	})
 	return err == nil && caseFn.GetReturnType().Eq(sourceType)
 }

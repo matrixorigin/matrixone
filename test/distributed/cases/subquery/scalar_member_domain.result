@@ -22,6 +22,12 @@ select id from picked where id = (select cast(e as char) from members where id=1
 select if((select e from members where id=3),1,0) as truth_value, not (select distinct s from members where id=3) as negated;
 ➤ truth_value[-5,64,0]  ¦  negated[-7,1,0]  𝄀
 1  ¦  0
+select id, if((select e),1,0) as et, not (select s) as sn from members group by id,e,s order by id;
+➤ id[4,32,0]  ¦  et[-5,64,0]  ¦  sn[-7,1,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  1  ¦  0  𝄀
+3  ¦  1  ¦  0  𝄀
+4  ¦  0  ¦  null
 create table saved(n int, v varchar(20));
 insert into saved select (select s from members where id=1),(select distinct e from members where id=3);
 select * from saved;

@@ -16,6 +16,7 @@ select id from picked where id in (select e from members where id=1);
 select id from picked where id = any (select distinct e from members where id=1);
 select id from picked where id = (select cast(e as char) from members where id=1);
 select if((select e from members where id=3),1,0) as truth_value, not (select distinct s from members where id=3) as negated;
+select id, if((select e),1,0) as et, not (select s) as sn from members group by id,e,s order by id;
 create table saved(n int, v varchar(20));
 insert into saved select (select s from members where id=1),(select distinct e from members where id=3);
 select * from saved;

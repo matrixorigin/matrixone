@@ -219,7 +219,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
 		if makeTypeByPlan2Type(typ).IsNumeric() {
-			if exposed := b.noFromSpecialScalarProjection(exprImpl.Expr, expr); exposed != nil {
+			if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, exprImpl.Expr, expr); exposed != nil {
 				expr = exposed
 				if _, raw := storedMySQLSpecialTypeExpr(expr); !raw {
 					if special := b.ctx.mysqlSpecialNumericTypeForExpr(expr); special != nil {
@@ -323,7 +323,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.Subquery:
 		expr, err = b.impl.BindSubquery(exprImpl, isRoot)
 		if err == nil {
-			expr, err = b.bindScalarResult(expr)
+			expr, err = b.bindScalarResult(exprImpl, expr)
 		}
 
 	case *tree.DefaultVal:

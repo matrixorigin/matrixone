@@ -128,28 +128,19 @@ func mysqlSpecialDisplayColumn(expr *plan.Expr) *plan.Expr {
 // Direct columns and single-value subqueries use their ordinal or bitmap
 // in boolean contexts. Explicit string expressions keep their semantics.
 func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
-	var raw *plan.Expr
+	operand := expr
 	switch unwrapParenExpr(ast).(type) {
-	case *tree.UnresolvedName:
-		raw = mysqlSpecialDisplayColumn(expr)
 	case *tree.Subquery:
 		if !isEnumOrSetDisplayValueExpr(expr) {
-			return expr, nil
+			operand = builder.noFromSpecialScalarProjection(bindCtx, ast, expr)
+			if operand == nil {
+				return expr, nil
+			}
 		}
-		raw = expr.GetF().Args[1]
-	default:
-		return expr, nil
-	}
-	if raw != nil && isSetPlanType(&raw.Typ) {
-		if builder != nil && builder.queryPublication != nil {
-			// The publication binder validates the logical operand before
-			// its SET type is erased by a cast from the raw bitmap.
-			return expr, nil
+	case *tree.UnresolvedName:
+		if mysqlSpecialDisplayColumn(expr) != nil {
+			break
 		}
-		bitmap, _ := storedSetBitmapExpr(expr)
-		return makePlan2CastExpr(ctx, bitmap, plan.Type{Id: int32(types.T_bool)})
-	}
-	if raw == nil {
 		// A transparent projection can carry only the display value. If its
 		// domain has no empty member, the empty display uniquely denotes the
 		// zero ordinal; every nonempty display denotes a true ordinal.
@@ -162,6 +153,22 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 			return nil, err
 		}
 		return BindFuncExprImplByPlanExpr(ctx, ">", []*plan.Expr{length, makePlan2Int64ConstExprWithType(0)})
+	default:
+		return expr, nil
+	}
+	raw, ok, err := storedMySQLSpecialNumericExpr(ctx, bindCtx, operand)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, moerr.NewNYI(ctx, "numeric scalar with non-reversible ENUM/SET display")
+	}
+	if !isEnumPlanType(&raw.Typ) {
+		// Publication validation needs the logical SET before bitmap erasure.
+		if builder != nil && builder.queryPublication != nil {
+			return expr, nil
+		}
+		return makePlan2CastExpr(ctx, raw, plan.Type{Id: int32(types.T_bool)})
 	}
 	ordinal, err := appendCastBeforeExpr(ctx, raw, plan.Type{Id: int32(types.T_uint16)})
 	if err != nil {
@@ -1038,13 +1045,19 @@ func rejectNonReversibleCorrelatedNumeric(ctx context.Context, bindCtx *BindCont
 // A scalar has the same display and numeric contracts as a column. Carry
 // the stored value through the scalar join and expose its display wrapper
 // to the consuming expression, after grouping and cardinality checks.
-func (b *baseBinder) bindScalarResult(expr *plan.Expr) (*plan.Expr, error) {
+func (b *baseBinder) bindScalarResult(ast *tree.Subquery, expr *plan.Expr) (*plan.Expr, error) {
 	sub := expr.GetSub()
 	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 {
 		return expr, nil
 	}
 	node, ctx := b.subqueryNodeAndContext(expr)
 	if node == nil || ctx == nil || node.NodeType != plan.Node_PROJECT || len(node.ProjectList) == 0 {
+		return expr, nil
+	}
+	// A proven no-FROM column already has a consumer-aware binding.
+	// Preserve the scalar reference for lexical uses, IN-list validation
+	// and the single numeric recovery of a grouped display column.
+	if b.builder.noFromSpecialScalarProjection(b.ctx, ast, expr) != nil {
 		return expr, nil
 	}
 	result := node.ProjectList[0]
@@ -1077,8 +1090,8 @@ func (b *baseBinder) bindScalarResult(expr *plan.Expr) (*plan.Expr, error) {
 // noFromSpecialScalarProjection exposes the same singleton projection that
 // flattenSubquery would expose, but only for a direct special-type column.
 // Keeping this proof narrow avoids moving subquery execution into an operand.
-func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Expr) *plan.Expr {
-	if b == nil || b.builder == nil || b.ctx == nil || expr == nil || expr.GetSub() == nil ||
+func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) *plan.Expr {
+	if builder == nil || bindCtx == nil || expr == nil || expr.GetSub() == nil ||
 		expr.GetSub().Typ != plan.SubqueryRef_SCALAR || expr.GetSub().RowSize != 1 {
 		return nil
 	}
@@ -1113,7 +1126,7 @@ func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Exp
 	if !ok || table.ObjectName != "" {
 		return nil
 	}
-	node := b.builder.noFromSubqueryProject(expr.GetSub().NodeId)
+	node := builder.noFromSubqueryProject(expr.GetSub().NodeId)
 	if node == nil || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
 		len(node.ProjectList) != 1 || len(node.FilterList) != 0 || len(node.OrderBy) != 0 {
 		return nil
@@ -1148,7 +1161,7 @@ func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Exp
 	if remainsCorrelated {
 		return nil
 	}
-	if _, raw := storedMySQLSpecialTypeExpr(exposed); !raw && b.ctx.mysqlSpecialNumericTypeForExpr(exposed) == nil {
+	if _, raw := storedMySQLSpecialTypeExpr(exposed); !raw && bindCtx.mysqlSpecialNumericTypeForExpr(exposed) == nil {
 		return nil
 	}
 	return exposed
@@ -1164,7 +1177,7 @@ func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tre
 		args[1].GetList() != nil && !mysqlSpecialInOperandIsLexical(args[0]) {
 		if tuple, ok := unwrapParenExpr(astArgs[1]).(*tree.Tuple); ok && len(tuple.Exprs) == len(args[1].GetList().List) {
 			for i, member := range args[1].GetList().List {
-				if b.noFromSpecialScalarProjection(tuple.Exprs[i], member) != nil {
+				if b.builder.noFromSpecialScalarProjection(b.ctx, tuple.Exprs[i], member) != nil {
 					return nil, moerr.NewNYI(b.GetContext(), "numeric scalar IN list needs a proven lossless shared type")
 				}
 			}
@@ -1173,7 +1186,7 @@ func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tre
 	var staged []*plan.Expr
 	var candidates []bool
 	for i := range args {
-		if exposed := b.noFromSpecialScalarProjection(astArgs[i], args[i]); exposed != nil {
+		if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, astArgs[i], args[i]); exposed != nil {
 			if staged == nil {
 				staged = append([]*plan.Expr(nil), args...)
 				candidates = make([]bool, len(args))
