@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -304,6 +305,58 @@ func TestUniqueLeftProbePartialCopyDoesNotPublish(t *testing.T) {
 				filler = nil
 			}
 			require.Zero(t, account.Snapshot().Used)
+		})
+	}
+}
+
+// The first insert unit is dense. A later duplicate must still join to
+// the first row, and a skipped NULL must not shift the next payload.
+func TestHashOnPKUsesBuiltRowMapping(t *testing.T) {
+	for _, skipped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("null=%t", skipped), func(t *testing.T) {
+			arg, build, proc, _ := uniqueLeftProbeFixture(t, false)
+			arg.LeftTypes = arg.LeftTypes[:1]
+			arg.RightTypes = append(arg.RightTypes, types.T_int64.ToType())
+			arg.ResultCols = []colexec.ResultPos{{Rel: 0, Pos: 0}, {Rel: 1, Pos: 1}}
+			const n = hashmap.UnitLimit
+			keys, payload := make([]int64, n+2), make([]int64, n+2)
+			for i := range keys {
+				keys[i], payload[i] = int64(i), int64(i)
+			}
+			keys[n] = 0
+			right := batch.NewWithSize(2)
+			right.Vecs[0] = testutil.MakeInt64Vector(keys, nil, proc.Mp())
+			if skipped {
+				right.Vecs[0].GetNulls().Add(n)
+			}
+			right.Vecs[1] = testutil.MakeInt64Vector(payload, nil, proc.Mp())
+			right.SetRowCount(len(keys))
+			left := batch.NewWithSize(1)
+			left.Vecs[0] = testutil.MakeInt64Vector([]int64{0, n - 1, n + 1}, nil, proc.Mp())
+			left.SetRowCount(3)
+			build.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{right}))
+			arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{left}))
+			require.NoError(t, arg.Prepare(proc))
+			require.NoError(t, build.Prepare(proc))
+			_, err := build.Call(proc)
+			require.NoError(t, err)
+			var got [][2]int64
+			for {
+				out, err := arg.Call(proc)
+				require.NoError(t, err)
+				if out.Batch == nil {
+					break
+				}
+				for row := range out.Batch.RowCount() {
+					require.False(t, out.Batch.Vecs[1].IsNull(uint64(row)))
+					got = append(got, [2]int64{vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[0], row), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[1], row)})
+				}
+			}
+			want := [][2]int64{{0, 0}, {n - 1, n - 1}, {n + 1, n + 1}}
+			if !skipped {
+				want = append(want, [2]int64{0, n})
+			}
+			require.ElementsMatch(t, want, got)
 		})
 	}
 }

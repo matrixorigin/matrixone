@@ -96,15 +96,15 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 			defer mpool.DeleteMPool(mp)
 			var calls []string
 			rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
-				switch sql {
-				case "select mo_ctl('dn','Backup','')":
+				switch {
+				case sql == "select mo_ctl('dn','Backup','')":
 					calls = append(calls, "checkpoint")
 					return executor.Result{}, queryErr
-				case buildRemoveBackupProtectionSQL():
+				case strings.Contains(sql, "unregister_backup_protection."):
 					calls = append(calls, "remove")
 					return backupControlResponse(mp, protectionOK)
 				default:
-					require.Contains(t, sql, backupProtectionCmdPrefix)
+					require.Contains(t, sql, "'register_backup_protection.")
 					calls = append(calls, "register")
 					if tc.registerErr != nil || tc.payload == "" {
 						return executor.Result{}, tc.registerErr
@@ -119,8 +119,9 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 			}
 			want := []string{"register"}
 			if tc.errorWant == queryErr {
-				want = append(want, "checkpoint", "remove")
+				want = append(want, "checkpoint")
 			}
+			want = append(want, "remove")
 			require.Equal(t, want, calls)
 			require.Zero(t, mp.CurrNB())
 		})
@@ -143,7 +144,7 @@ func TestBackupProtectionLateAcknowledgement(t *testing.T) {
 			return nil
 		})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Equal(t, 1, calls)
+		require.Equal(t, 2, calls) // Attempt owner cleanup even after an ambiguous admission.
 		require.Zero(t, mp.CurrNB())
 	})
 }
@@ -167,8 +168,9 @@ func TestBackupProtectionRenewal(t *testing.T) {
 		})
 		require.ErrorIs(t, err, lost)
 		require.Len(t, calls, 3)
-		require.Equal(t, calls[0], calls[1])
-		require.Equal(t, buildRemoveBackupProtectionSQL(), calls[2])
+		require.Contains(t, calls[0], "'register_backup_protection.")
+		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "renew_backup_protection.", 1), calls[1])
+		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "unregister_backup_protection.", 1), calls[2])
 		require.Zero(t, mp.CurrNB())
 	})
 }
@@ -190,7 +192,7 @@ func TestBackupProtectionCleanup(t *testing.T) {
 				stopped := make(chan struct{})
 				registered, removed := false, false
 				exec := &mockSQLExecutor{execFunc: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
-					if sql == buildRemoveBackupProtectionSQL() {
+					if strings.Contains(sql, "unregister_backup_protection.") {
 						require.NoError(t, ctx.Err())
 						_, bounded := ctx.Deadline()
 						require.True(t, bounded)
@@ -707,14 +709,14 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	defer mpool.DeleteMPool(mp)
 	var calls []string
 	rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
-		switch sql {
-		case "select mo_ctl('dn','Backup','')":
+		switch {
+		case sql == "select mo_ctl('dn','Backup','')":
 			calls = append(calls, "checkpoint")
 			return backupControlResponse(mp, fmt.Sprintf(`{"result":[%q]}`, strings.Join(names, ";")))
-		case buildRemoveBackupProtectionSQL():
+		case strings.Contains(sql, "unregister_backup_protection."):
 			calls = append(calls, "remove")
 		default:
-			require.Contains(t, sql, backupProtectionCmdPrefix)
+			require.Contains(t, sql, "'register_backup_protection.")
 			calls = append(calls, "register")
 			if len(calls) == 1 {
 				return executor.Result{}, moerr.NewGCIsRunningNoCtx()
@@ -725,9 +727,9 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	cfg := &Config{Parallelism: 1, BackupType: "full"}
 	err = BackupData(ctx, sid, src, dst, "", cfg, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrGCIsRunning), "%v", err)
-	require.Equal(t, []string{"register"}, calls)
+	require.Equal(t, []string{"register", "remove"}, calls)
 	require.NoError(t, BackupData(ctx, sid, src, dst, "", cfg, nil))
-	require.Equal(t, []string{"register", "register", "checkpoint", "remove"}, calls)
+	require.Equal(t, []string{"register", "remove", "register", "checkpoint", "remove"}, calls)
 	require.Zero(t, mp.CurrNB())
 	_, compactedMeta := ioutil.TryDecodeTSRangeFile(compactedMetaName)
 	_, err = dst.StatFile(ctx, compactedMeta.GetCKPFullName())
