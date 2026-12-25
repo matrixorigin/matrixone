@@ -90,6 +90,14 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// createQuery from the materialized new-row image. HNSW/CAGRA/IVF-PQ are cron-
 	// maintained and ride the modern path with no inline sub-plan.
 	tableDef := dmlCtx.tableDefs[0]
+	if stmt.RowAlias != nil {
+		alias, aliasErr := resolveInsertAlias(builder.GetContext(), stmt, tableDef)
+		if aliasErr != nil {
+			return 0, aliasErr
+		}
+		bindCtx.insertAlias = alias
+		defer func() { bindCtx.insertAlias = nil }()
+	}
 	dmlCtx.repartitionUnchanged = builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	declaredIndexes := slices.Clone(tableDef.Indexes)
 	if stmt.HasReturning() {
@@ -1730,6 +1738,11 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 	for _, assignment := range assignments {
 		if assignment == nil || len(assignment.Names) != 1 {
 			return nil, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "invalid ON DUPLICATE KEY UPDATE assignment")
+		}
+		if bindCtx != nil && bindCtx.insertAlias != nil {
+			if err := binder.checkTargetQualifier(assignment.Names[0]); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		colName := assignment.Names[0].ColName()
 		index, ok := tableDef.Name2ColIndex[colName]

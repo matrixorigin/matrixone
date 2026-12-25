@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"net"
@@ -168,6 +167,9 @@ type Session struct {
 	// The proxy journals only standalone SETs and cannot reproduce a
 	// DEFAULT resolved on this session. A session reset clears the pin.
 	hasSessionDefault atomic.Bool
+	// Records that this session explicitly assigned session timestamp so an
+	// old proxy without snapshot transfer cannot replay stale SET journals.
+	hasTimestampSet atomic.Bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: database and alias, Value: realName
 	tempTables map[tempTableEntry]string
@@ -3072,14 +3074,16 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Replayed statements must observe at least the source session's commits.
 	var snapshot migrationSnapshot
-	if len(req.UserDefinedVars) != 0 {
-		snapshot.UserVars = make(map[string]*UserDefinedVar)
-		if err := gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&snapshot); err != nil {
-			return moerr.GetOkExpectedNotSafeToStartTransfer()
+	hasSnapshot := len(req.UserDefinedVars) != 0
+	if hasSnapshot {
+		var decodeErr error
+		snapshot, decodeErr = decodeMigrationSnapshot(req.UserDefinedVars)
+		if decodeErr != nil {
+			return decodeErr
 		}
 		ses.updateLastCommitTS(snapshot.LastCommitTS)
 	}
-	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts)
+	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts, hasSnapshot)
 	if err != nil {
 		return err
 	}
@@ -3114,6 +3118,14 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 			return err
 		}
 		ses.isolationExplicit.Store(explicitIsolation)
+	}
+	if hasSnapshot {
+		_, dstOverridden := ses.rawSessionTimestampOverride()
+		if snapshot.TimestampOverride != 0 || dstOverridden {
+			if err := ses.SetSessionSysVar(migrationCtx, "timestamp", snapshot.TimestampOverride); err != nil {
+				return err
+			}
+		}
 	}
 	if snapshot.UserVars != nil {
 		ses.mu.Lock()

@@ -194,9 +194,10 @@ function run_tests(){
         fi
 
         # These packages need exclusive runner access. NewTestService callers
-        # bind fixed ports; the embedded cluster and first-replay tests need
+        # bind fixed ports; the clone matrix and first-replay tests need
         # enough capacity to start and recover their control plane.
         if ! serial_test_scope=$(go list ${GO_MODULE_MODE} \
+            ./pkg/embed/clonecommit \
             ./pkg/embed/firstreplay \
             ./pkg/logservice \
             ./pkg/vm/engine/tae/logstore \

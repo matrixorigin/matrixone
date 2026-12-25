@@ -143,7 +143,11 @@ func lcaProbeColumnLayout(
 	targetColTypes []types.Type,
 	targetOnlyIdxes []int,
 	lcaColNames []string,
+	resolvedSnapshot bool,
 ) (lcaProbeLayout, error) {
+	if lcaDef == nil {
+		return lcaProbeLayout{}, moerr.NewInternalErrorNoCtx("DATA BRANCH LCA table definition is unavailable")
+	}
 	targetOnly := make(map[int]struct{}, len(targetOnlyIdxes))
 	for _, idx := range targetOnlyIdxes {
 		targetOnly[idx] = struct{}{}
@@ -211,7 +215,9 @@ func lcaProbeColumnLayout(
 		if lcaCol == nil {
 			continue
 		}
-		if lcaAttrName == "" {
+		// A definition read at the probe snapshot carries the column name the
+		// time-travel SQL must use at that snapshot.
+		if resolvedSnapshot || lcaAttrName == "" {
 			lcaAttrName = lcaCol.Name
 		}
 		derivedCompositePK := isDataBranchDerivedCompositePKColumn(
@@ -231,6 +237,36 @@ func lcaProbeColumnLayout(
 		layout.enumValues = append(layout.enumValues, lcaCol.Typ.Enumvalues)
 	}
 	return layout, nil
+}
+
+// lcaProbeRelationAtSnapshot opens the probed LCA generation at the probe
+// snapshot. It returns nil when that generation cannot be read there (the
+// caller then keeps the current definition, as before).
+func lcaProbeRelationAtSnapshot(
+	ctx context.Context, ses *Session, tblStuff tableStuff, snapshotTS types.TS,
+) (engine.Relation, *plan2.TableDef) {
+	if ses == nil || tblStuff.lcaRel == nil || snapshotTS.IsEmpty() {
+		return nil, nil
+	}
+	handler := ses.GetTxnHandler()
+	if handler == nil {
+		return nil, nil
+	}
+	storage, txnOp := handler.GetStorage(), handler.GetTxn()
+	if storage == nil || txnOp == nil {
+		return nil, nil
+	}
+	_, _, rel, err := storage.GetRelationById(
+		ctx, txnOp.CloneSnapshotOp(snapshotTS.ToTimestamp()), tblStuff.lcaProbeTableID(ctx),
+	)
+	if err != nil || rel == nil {
+		return nil, nil
+	}
+	def := rel.GetTableDef(ctx)
+	if def == nil {
+		return nil, nil
+	}
+	return rel, def
 }
 
 // should read the LCA table to get all column values.
@@ -258,15 +294,34 @@ func handleDelsOnLCA(
 		expandedPKColIdxes = tblStuff.def.pkColIdxes
 		snapshotTS         = types.TimestampToTS(snapshot)
 	)
-	lcaLayout, err := lcaProbeColumnLayout(
-		lcaTblDef, targetTblDef, tblStuff.def.colNames, tblStuff.def.colTypes,
-		tblStuff.def.tarOnlyIdxes, tblStuff.def.lcaColNames,
-	)
-	if err != nil {
-		return nil, err
+	forceReaderProbe := tblStuff.lcaReaderProbeMode != nil && tblStuff.lcaReaderProbeMode.Load()
+	// The probe snapshot can precede a rename of the LCA table or of its
+	// columns. The SQL probe resolves both by name at that snapshot, so take
+	// the names from the definition visible there.
+	resolvedSnapshot := false
+	var lcaSnapshotRel engine.Relation
+	var lcaLayout lcaProbeLayout
+	if !forceReaderProbe {
+		if snapshotRel, snapshotDef := lcaProbeRelationAtSnapshot(ctx, ses, tblStuff, snapshotTS); snapshotDef != nil {
+			lcaSnapshotRel, lcaTblDef, resolvedSnapshot = snapshotRel, snapshotDef, true
+		}
+		if !resolvedSnapshot && tblStuff.lcaProbeTableId != 0 {
+			// lcaRel is another generation; neither its definition nor its reader
+			// can stand in for the probed fork parent.
+			return nil, moerr.NewInternalErrorNoCtxf(
+				"DATA BRANCH LCA table %d definition is unavailable at snapshot %s",
+				tblStuff.lcaProbeTableId, snapshotTS.ToString(),
+			)
+		}
+		// Reader mode builds its own layout from the generation it opens.
+		if lcaLayout, err = lcaProbeColumnLayout(
+			lcaTblDef, targetTblDef, tblStuff.def.colNames, tblStuff.def.colTypes,
+			tblStuff.def.tarOnlyIdxes, tblStuff.def.lcaColNames, resolvedSnapshot,
+		); err != nil {
+			return nil, err
+		}
 	}
 
-	forceReaderProbe := tblStuff.lcaReaderProbeMode != nil && tblStuff.lcaReaderProbeMode.Load()
 	if forceReaderProbe {
 		sqlRet, err = runLCAProbeWithReaderFallback(ctx, ses, tBat, tblStuff, snapshotTS)
 		if err != nil {
@@ -437,7 +492,9 @@ func handleDelsOnLCA(
 					zap.String("snapshot-ts", snapshotTS.ToString()),
 					zap.Error(err),
 				)
-				sqlRet, err = runLCAProbeWithReaderFallback(ctx, ses, tBat, tblStuff, snapshotTS)
+				sqlRet, err = runLCAProbeWithReaderFallbackWithPreopened(
+					ctx, ses, tBat, tblStuff, snapshotTS, lcaSnapshotRel, lcaTblDef,
+				)
 				if err != nil {
 					logutil.Error(
 						"DataBranch-LCA-SQL-Fallback-Error",
@@ -653,6 +710,20 @@ func runLCAProbeWithReaderFallback(
 	tBat *batch.Batch,
 	tblStuff tableStuff,
 	snapshotTS types.TS,
+) (executor.Result, error) {
+	return runLCAProbeWithReaderFallbackWithPreopened(ctx, ses, tBat, tblStuff, snapshotTS, nil, nil)
+}
+
+// runLCAProbeWithReaderFallbackWithPreopened accepts the probed generation
+// when the caller already opened it at snapshotTS.
+func runLCAProbeWithReaderFallbackWithPreopened(
+	ctx context.Context,
+	ses *Session,
+	tBat *batch.Batch,
+	tblStuff tableStuff,
+	snapshotTS types.TS,
+	preopenedRel engine.Relation,
+	preopenedDef *plan2.TableDef,
 ) (sqlRet executor.Result, err error) {
 	start := time.Now()
 	sqlRet.Mp = ses.proc.Mp()
@@ -686,10 +757,28 @@ func runLCAProbeWithReaderFallback(
 		inputKeys[string(pkVec.GetRawBytesAt(i))] = struct{}{}
 	}
 	lcaTblDef := tblStuff.lcaRel.GetTableDef(ctx)
+	lcaScanRel := tblStuff.lcaRel
+	resolvedSnapshot := false
+	if tblStuff.lcaProbeTableId != 0 {
+		// Sibling PICK across COPY ALTER probes a fork-parent generation other
+		// than lcaRel. Read that generation and its layout at the snapshot.
+		lcaScanRel, lcaTblDef = preopenedRel, preopenedDef
+		if lcaTblDef == nil || lcaScanRel == nil {
+			lcaScanRel, lcaTblDef = lcaProbeRelationAtSnapshot(ctx, ses, tblStuff, snapshotTS)
+		}
+		if lcaTblDef == nil || lcaScanRel == nil {
+			return executor.Result{}, moerr.NewInternalErrorNoCtxf(
+				"DATA BRANCH LCA table %d definition is unavailable at snapshot %s",
+				tblStuff.lcaProbeTableId, snapshotTS.ToString(),
+			)
+		}
+		resolvedSnapshot = true
+	}
 	targetTblDef := tblStuff.tarRel.GetTableDef(ctx)
 	lcaLayout, err := lcaProbeColumnLayout(
 		lcaTblDef, targetTblDef, tblStuff.def.colNames, tblStuff.def.colTypes,
 		tblStuff.def.tarOnlyIdxes, tblStuff.def.lcaColNames,
+		resolvedSnapshot,
 	)
 	if err != nil {
 		return executor.Result{}, err
@@ -729,7 +818,7 @@ func runLCAProbeWithReaderFallback(
 	)
 	logutil.Info(
 		"DataBranch-LCA-ReaderFallback-ScanStart",
-		zap.Uint64("table-id", tblStuff.lcaRel.GetTableID(ctx)),
+		zap.Uint64("table-id", tblStuff.lcaProbeTableID(ctx)),
 		zap.String("table-name", lcaTblDef.Name),
 		zap.Int("input-pk-rows", rowCount),
 		zap.Int("input-unique-keys", len(inputKeys)),
@@ -738,7 +827,7 @@ func runLCAProbeWithReaderFallback(
 
 	defer func() {
 		fields := []zap.Field{
-			zap.Uint64("table-id", tblStuff.lcaRel.GetTableID(ctx)),
+			zap.Uint64("table-id", tblStuff.lcaProbeTableID(ctx)),
 			zap.String("table-name", lcaTblDef.Name),
 			zap.Int("input-pk-rows", rowCount),
 			zap.Int("input-unique-keys", len(inputKeys)),
@@ -768,9 +857,9 @@ func runLCAProbeWithReaderFallback(
 		ctx,
 		"lca-reader-fallback",
 		ses,
-		tblStuff.lcaRel.GetTableID(ctx),
+		tblStuff.lcaProbeTableID(ctx),
 		snapshotTS,
-		tblStuff.lcaRel,
+		lcaScanRel,
 		lcaLayout.attrs,
 		lcaLayout.types,
 		pkFilterExpr,
@@ -825,7 +914,7 @@ func runLCAProbeWithReaderFallback(
 	}
 	logutil.Info(
 		"DataBranch-LCA-ReaderFallback-ScanDone",
-		zap.Uint64("table-id", tblStuff.lcaRel.GetTableID(ctx)),
+		zap.Uint64("table-id", tblStuff.lcaProbeTableID(ctx)),
 		zap.String("table-name", lcaTblDef.Name),
 		zap.Int("scan-batch-cnt", scannedBatchCnt),
 		zap.Int("scan-row-cnt", scannedRowCnt),
@@ -919,7 +1008,7 @@ func runLCAProbeWithReaderFallback(
 	outputCost = time.Since(outputStart)
 	logutil.Info(
 		"DataBranch-LCA-ReaderFallback-Output",
-		zap.Uint64("table-id", tblStuff.lcaRel.GetTableID(ctx)),
+		zap.Uint64("table-id", tblStuff.lcaProbeTableID(ctx)),
 		zap.String("table-name", lcaTblDef.Name),
 		zap.Int("output-rows", rowCount),
 		zap.Bool("has-any-hit", hasAnyHit),
@@ -1153,6 +1242,33 @@ func (keys dataBranchKeySet) discardSkippedUpdates(
 	return nil
 }
 
+// sideTableStuffForLCAProbe makes sibling PICK probe each side's own fork
+// parent generation with that side's column names, so the conflict baseline
+// is the state each side inherited.
+func sideTableStuffForLCAProbe(
+	tblStuff tableStuff, copt compositeOption, dagInfo branchMetaInfo, tarSP, baseSP types.TS, forBase bool,
+) tableStuff {
+	if copt.preservePickConflicts {
+		_, _, bothForked := dagInfo.lcaProbeAnchors(tarSP, baseSP)
+		if bothForked {
+			tarTableID, baseTableID := dagInfo.lcaProbeTableIDs(true)
+			probeTableID := tarTableID
+			names := tblStuff.def.tarLCAColNames
+			if forBase {
+				probeTableID = baseTableID
+				names = tblStuff.def.baseLCAColNames
+			}
+			if probeTableID != 0 && probeTableID != dagInfo.lcaTableId {
+				tblStuff.lcaProbeTableId = probeTableID
+			}
+			if len(names) > 0 {
+				tblStuff.def.lcaColNames = names
+			}
+		}
+	}
+	return tblStuff
+}
+
 func hashDiffIfHasLCA(
 	ctx context.Context,
 	ses *Session,
@@ -1167,13 +1283,9 @@ func hashDiffIfHasLCA(
 	baseTombstoneHashmap databranchutils.BranchHashmap,
 ) (err error) {
 
-	// Resolve per-side LCA snapshots once: each side's tombstone
-	// resolution probes the LCA at "the moment THIS side forked off
-	// the LCA" (or, when the side IS the LCA, at the OTHER side's
-	// snapshot — see branchMetaInfo helper docs).
+	// Resolve the LCA probe snapshots once; see lcaProbeSnapshots.
 	tarSP, baseSP := tblStuff.resolvedSnapshots(ses)
-	tarLCAProbe := dagInfo.tarLCASnapshot(baseSP)
-	baseLCAProbe := dagInfo.baseLCASnapshot(tarSP)
+	tarLCAProbe, baseLCAProbe := dagInfo.lcaProbeSnapshots(tarSP, baseSP, copt.preservePickConflicts)
 	// A parent created earlier in the same explicit transaction has no
 	// catalog state at the pre-commit CloneTS recorded by its child.  Both
 	// tables become visible together, so the parent's creation commit is the
@@ -1548,6 +1660,7 @@ func hashDiffIfHasLCA(
 		}
 
 		wg.Add(1)
+		sideStuff := sideTableStuffForLCAProbe(tblStuff, copt, dagInfo, tarSP, baseSP, forBase)
 		if err2 = tblStuff.worker.Submit(func() {
 			defer func() {
 				close(tmpCh)
@@ -1556,7 +1669,7 @@ func hashDiffIfHasLCA(
 			}()
 
 			if err3 := findDeleteAndUpdateBat(
-				newCtx, ses, bh, tblStuff, name,
+				newCtx, ses, bh, sideStuff, name,
 				func() int {
 					if forBase {
 						return diffSideBase
@@ -3739,6 +3852,8 @@ func dataBranchHistoricalProbeStuff(
 ) tableStuff {
 	probeStuff := tblStuff
 	probeStuff.lcaRel = endpointRel
+	// Hydration reads endpointRel itself, not a sibling fork-parent generation.
+	probeStuff.lcaProbeTableId = 0
 	endpointTableID := endpointRel.GetTableID(ctx)
 	if endpointTableID == tblStuff.tarRel.GetTableID(ctx) {
 		// Target-side hydration restores the current values of columns that
