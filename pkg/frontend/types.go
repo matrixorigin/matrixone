@@ -342,6 +342,7 @@ type PrepareStmt struct {
 	// EXECUTE must not reinterpret optimizer comments after session sql_mode
 	// changes.
 	schedulingSQLMode string
+	countChangedRows  bool
 	// optimizerHints is the session value used to build this prepared plan.
 	// EXECUTE rebuilds when it changes without dropping the statement handle.
 	optimizerHints   string
@@ -923,13 +924,14 @@ type rootSQLSource struct {
 }
 
 type ExecCtx struct {
-	intoResult             *selectIntoResult
-	reqCtx                 context.Context
-	boundUserVariableTypes []userVariableTypeDependency
-	selectExecutionLimit   *selectExecutionLimit
-	prepareStmt            *PrepareStmt
-	setVariables           *setVariableOverlay
-	runResult              *util.RunResult
+	intoResult               *selectIntoResult
+	reqCtx                   context.Context
+	boundUserVariableTypes   []userVariableTypeDependency
+	preparedCountChangedRows *bool
+	selectExecutionLimit     *selectExecutionLimit
+	prepareStmt              *PrepareStmt
+	setVariables             *setVariableOverlay
+	runResult                *util.RunResult
 	// Authorization uses a statement view independently of an old user SI transaction.
 	authorizationMu             sync.Mutex
 	authorizationSnapshot       timestamp.Timestamp
@@ -1011,6 +1013,7 @@ func (execCtx *ExecCtx) Close() {
 	}
 	execCtx.reqCtx = nil
 	execCtx.boundUserVariableTypes = nil
+	execCtx.preparedCountChangedRows = nil
 	execCtx.selectExecutionLimit = nil
 	execCtx.prepareStmt = nil
 	execCtx.setVariables = nil
@@ -1690,6 +1693,10 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	oldNoUnsignedSubtraction := false
 	oldOptimizerHints := ""
 	oldTimeZone := ses.GetTimeZone()
+	oldUpdateChangedRows := false
+	if name == "mo_update_changed_rows" {
+		oldUpdateChangedRows = ses.updateChangedRows()
+	}
 	var oldForeignKeyChecks any
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
@@ -1724,6 +1731,11 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 		ses.cleanCache()
 	}
 	if name == "time_zone" && oldTimeZone != ses.GetTimeZone() {
+		ses.cleanCache()
+	}
+	// Cached text UPDATE plans fix the change-count projection at planning.
+	// Prepared statements keep their PREPARE-time mode separately.
+	if name == "mo_update_changed_rows" && oldUpdateChangedRows != ses.updateChangedRows() {
 		ses.cleanCache()
 	}
 	if name == "foreign_key_checks" && oldForeignKeyChecks != val {
