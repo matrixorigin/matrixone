@@ -329,6 +329,40 @@ func TestGuardedMembershipRechecksQueuedVoterRemoval(t *testing.T) {
 	}
 }
 
+// The RSM revalidates a removal with the checker's repair rule. A member whose
+// store never registered must be removable once the store timeout passes.
+func TestGuardedMembershipRemovesNeverRegisteredMember(t *testing.T) {
+	s := NewStateMachine(0, 1).(*stateMachine)
+	shard := pb.LogShardInfo{ShardID: 1, Epoch: 7, Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"}}
+	s.state.ClusterInfo.LogShards = []metadata.LogShardRecord{{ShardID: 1, NumberOfReplicas: 3}}
+	s.state.CommandDeliveryEnabled = true
+	installMembershipPolicy(t, s, 2)
+	report := func() {
+		t.Helper()
+		for _, member := range []struct {
+			uuid string
+			id   uint64
+		}{{"a", 1}, {"c", 3}} {
+			membershipHeartbeat(t, s, pb.LogStoreHeartbeat{UUID: member.uuid, CommandDeliverySupported: true,
+				Replicas: []pb.LogReplicaInfo{{LogShardInfo: shard, ReplicaID: member.id}}}, true)
+		}
+	}
+	remove := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica,
+			Replica: pb.Replica{ShardID: 1, ReplicaID: 2, UUID: "b", Epoch: 7}}}
+
+	report()
+	require.False(t, s.logMembershipDeliverable("a", remove), "a member may still be starting within the store timeout")
+	for range 3 {
+		_, err := s.Update(sm.Entry{Index: s.state.Index + 1, Cmd: GetTickCmd()})
+		require.NoError(t, err)
+	}
+	report()
+	_, registered := s.state.LogState.Stores["b"]
+	require.False(t, registered)
+	require.True(t, s.logMembershipDeliverable("a", remove))
+}
+
 func TestRejectedRemovalRetainsLostResponseStart(t *testing.T) {
 	for _, returning := range []bool{false, true} {
 		t.Run(fmt.Sprintf("target-returning=%t", returning), func(t *testing.T) {

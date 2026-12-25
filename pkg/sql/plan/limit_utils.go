@@ -48,11 +48,12 @@ func getLiteralUint64(expr *plan.Expr) (uint64, bool) {
 // the returned expression as an internal LIMIT, but OFFSET itself must remain
 // on the final result node.
 //
-// Dynamic LIMIT without OFFSET is safe to forward. When OFFSET is dynamic, or
-// literal LIMIT+OFFSET overflows uint64, the optimizer must leave the internal
-// path unbounded instead of risking a wrong result.
+// Dynamic LIMIT without OFFSET is safe to forward only when it is not volatile.
+// A copied candidate must not evaluate volatile pagination independently. When
+// OFFSET is dynamic, or literal LIMIT+OFFSET overflows uint64, the optimizer
+// must leave the internal path unbounded instead of risking a wrong result.
 func buildCandidateLimit(limit, offset *plan.Expr) (*plan.Expr, bool) {
-	if limit == nil {
+	if limit == nil || ContainsVolatileFunction(limit) {
 		return nil, false
 	}
 	if offset == nil {
