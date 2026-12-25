@@ -135,6 +135,8 @@ func TestClientUpdateCounts(t *testing.T) {
 	ctx := t.Context()
 
 	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses, stmt: &tree.Update{}})
+	require.False(t, tcc.ClientUpdateCounts(), "changed-row counting is opt-in")
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_update_changed_rows", int8(1)))
 	require.True(t, tcc.ClientUpdateCounts())
 
 	for _, stmt := range []tree.Statement{
