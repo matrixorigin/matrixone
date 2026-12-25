@@ -14,6 +14,7 @@ import (
 )
 
 func TestUTIncrementalActiveCases(t *testing.T) {
+	t.Parallel()
 	out, err := exec.Command("python3", "testdata/active_ut_incremental_test.py", "-v").CombinedOutput()
 	if err != nil {
 		t.Fatalf("incremental reader: %v\n%s", err, out)
@@ -37,6 +38,7 @@ grep -q '^unfinished UT case at package exit: .*test=TestOne .*package_result=fa
 }
 
 func TestUTHeartbeatCancelsReader(t *testing.T) {
+	t.Parallel()
 	script := `source ./run_ut.sh UT
 mkfifo "$CASE_DIR/reader-ready" "$CASE_DIR/reader-block"
 exec 9<> "$CASE_DIR/reader-ready"

@@ -185,8 +185,9 @@ type container struct {
 
 	nonEqCondExec colexec.ExpressionExecutor
 
-	joinBats []*batch.Batch
-	residual residualMarks
+	joinBats       []*batch.Batch
+	residual       residualMarks
+	uniqueResidual uniqueResiduals
 
 	cfs1 []func(*vector.Vector, *vector.Vector, int64, int) error
 	cfs2 []func(*vector.Vector, *vector.Vector, int64, int) error
@@ -520,6 +521,7 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 	ctr.bitmapSynced = false
 	ctr.probeMark = false
 	ctr.probeResidualMarks = false
+	ctr.uniqueResidual.valid = false
 	ctr.buildHasNullKey = false
 	ctr.asofLeftCol = -1
 	ctr.asofStrict = false
