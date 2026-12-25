@@ -887,6 +887,7 @@ func initExecuteStmtParamWithResolverInSession(
 	originSQL := prepareStmt.Sql
 	preparePlan := prepareStmt.PreparePlan.GetDcl().GetPrepare()
 	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(sqlMode)
+	currentOnlyFullGroupBy := mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY")
 	currentOptimizerHintsValue, err := owner.GetSessionSysVar("optimizer_hints")
 	if err != nil {
 		return nil, nil, nil, "", false, err
@@ -974,7 +975,8 @@ func initExecuteStmtParamWithResolverInSession(
 	// observe the current setting.
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
-		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction
+		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
+		prepareStmt.onlyFullGroupBySet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy
 	currentTimeZone := executionSes.GetTimeZone()
 	timeZoneChanged := prepareStmt.timeZone != nil && prepareStmt.timeZone != currentTimeZone
 	protocolVersion := currentProtocolVersion(cwft.proc)
@@ -1055,6 +1057,8 @@ func initExecuteStmtParamWithResolverInSession(
 		rebuiltColDefData = newColDefData
 		prepareStmt.NativeMode = currentNativeMode
 		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
+		prepareStmt.OnlyFullGroupBy = currentOnlyFullGroupBy
+		prepareStmt.onlyFullGroupBySet = true
 		prepareStmt.timeZone = currentTimeZone
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
@@ -97,6 +98,9 @@ func (l Lock) addHolder(
 	c *lockContext,
 ) {
 	l.holders.add(c.waitTxn)
+	if l.holders.grants != nil {
+		l.holders.grants.Add(1)
+	}
 	l.waiters.removeByTxnID(c.waitTxn.TxnID)
 	logHolderAdded(logger, c, l)
 	if l.isLockRow() && c.opts.Mode == pb.LockMode_Shared {
@@ -425,7 +429,16 @@ func (h *holders) replace(
 	h.txns[util.UnsafeBytesToString(to.TxnID)] = to
 }
 
+// Called under the table lock. The timer reads only the standalone counter.
+func (h *holders) watchGrants() *atomic.Uint64 {
+	if h.grants == nil {
+		h.grants = new(atomic.Uint64)
+	}
+	return h.grants
+}
+
 func (h *holders) clear() {
+	h.grants = nil
 	for k := range h.txns {
 		delete(h.txns, k)
 	}

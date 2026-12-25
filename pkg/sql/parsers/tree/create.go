@@ -972,6 +972,10 @@ type CreateTable struct {
 	// Bound expressions for internal schema reconstruction.
 	InheritedChecks    map[string]InheritedSchemaExpr
 	InheritedGenerated map[string]InheritedSchemaExpr
+	// InheritedLegacyBinaryPrefixIndexes carries lowercased names of regular
+	// indexes that must retain pre-bytes_v1 legacy representation during
+	// physical CLONE / snapshot restore and in-place partition operations.
+	InheritedLegacyBinaryPrefixIndexes map[string]bool
 }
 
 // InheritedTableDefault carries the persisted ENUM/SET defaults during replay.

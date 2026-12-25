@@ -78,16 +78,20 @@ func TestSessionSQLModeHasNoUnsignedSubtractionUsesRegisteredDefault(t *testing.
 
 func TestSessionUpdateSqlModeCachesCleansPlanCacheOnlyWhenBindingModeChanges(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		oldNative     bool
-		oldNoUnsigned bool
-		val           any
-		wantCleaned   bool
+		name               string
+		oldNative          bool
+		oldNoUnsigned      bool
+		oldOnlyFullGroupBy bool
+		val                any
+		wantCleaned        bool
 	}{
 		{name: "non-string value keeps cache", oldNative: false, oldNoUnsigned: true, val: int64(1), wantCleaned: false},
 		{name: "enable NO_UNSIGNED_SUBTRACTION", oldNoUnsigned: false, val: "STRICT_TRANS_TABLES,NO_UNSIGNED_SUBTRACTION", wantCleaned: true},
 		{name: "disable NO_UNSIGNED_SUBTRACTION", oldNoUnsigned: true, val: "STRICT_TRANS_TABLES", wantCleaned: true},
 		{name: "NO_UNSIGNED_SUBTRACTION kept", oldNoUnsigned: true, val: "NO_UNSIGNED_SUBTRACTION,STRICT_TRANS_TABLES", wantCleaned: false},
+		{name: "enable ONLY_FULL_GROUP_BY", oldOnlyFullGroupBy: false, val: "STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY", wantCleaned: true},
+		{name: "disable ONLY_FULL_GROUP_BY", oldOnlyFullGroupBy: true, val: "STRICT_TRANS_TABLES", wantCleaned: true},
+		{name: "ONLY_FULL_GROUP_BY kept", oldOnlyFullGroupBy: true, val: "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES", wantCleaned: false},
 		{name: "neither mode set", val: "STRICT_TRANS_TABLES", wantCleaned: false},
 		{name: "enable MATRIXONE_NATIVE", oldNative: false, val: "MATRIXONE_NATIVE", wantCleaned: true},
 		{name: "disable MATRIXONE_NATIVE", oldNative: true, val: "STRICT_TRANS_TABLES", wantCleaned: true},
@@ -98,7 +102,7 @@ func TestSessionUpdateSqlModeCachesCleansPlanCacheOnlyWhenBindingModeChanges(t *
 			ses.planCache.cache(&cachedPlan{sql: "cached-sql"})
 			require.True(t, ses.planCache.isCached("cached-sql"))
 
-			ses.updateSqlModeCaches(tc.oldNative, tc.oldNoUnsigned, tc.val)
+			ses.updateSqlModeCaches(tc.oldNative, tc.oldNoUnsigned, tc.oldOnlyFullGroupBy, tc.val)
 			require.Equal(t, !tc.wantCleaned, ses.planCache.isCached("cached-sql"))
 		})
 	}

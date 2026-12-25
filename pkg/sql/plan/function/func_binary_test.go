@@ -14484,3 +14484,644 @@ func TestMoWinTruncateTimestampPropagatesNull(t *testing.T) {
 		types.Timestamp(types.MicroSecsPerSec),
 	}, vector.MustFixedColNoTypeCheck[types.Timestamp](got))
 }
+
+func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	decimalType := types.New(types.T_decimal128, 19, 0)
+	values := make([]types.Decimal128, 0, 6)
+	for _, value := range []string{
+		"9223372036854775807",
+		"9223372036854775808",
+		"-9223372036854775808",
+		"-9223372036854775809",
+		"9999999999999999999",
+		"-9999999999999999999",
+	} {
+		decimal, err := types.ParseDecimal128(value, decimalType.Width, decimalType.Scale)
+		require.NoError(t, err)
+		values = append(values, decimal)
+	}
+	nulls := make([]bool, len(values))
+
+	functions := []struct {
+		name string
+		fn   fEvalFn
+	}{
+		{name: "ceil", fn: CeilDecimal128},
+		{name: "floor", fn: FloorDecimal128},
+	}
+	for _, function := range functions {
+		t.Run(function.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{NewFunctionTestInput(decimalType, values, nulls)},
+				NewFunctionTestResult(decimalType, false, values, nulls),
+				function.fn)
+			succeeded, info := testCase.Run()
+			require.True(t, succeeded, info)
+		})
+	}
+}
+
+func TestDecimalRoundingReducedScaleRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		f64, f128 fEvalFn
+		digits    int64
+		scale     int32
+		want64    []types.Decimal64
+	}{
+		{"round_positive", RoundDecimal64, RoundDecimal128, 1, 1, []types.Decimal64{100}},
+		{"truncate_zero", TruncateDecimal64, TruncateDecimal128, 0, 0, []types.Decimal64{9}},
+		{"ceil_zero", CeilDecimal64, CeilDecimal128, 0, 0, []types.Decimal64{10}},
+		{"floor_positive", FloorDecimal64, FloorDecimal128, 1, 1, []types.Decimal64{99}},
+		{"round_negative", RoundDecimal64, RoundDecimal128, -1, 0, []types.Decimal64{10}},
+		{"truncate_negative", TruncateDecimal64, TruncateDecimal128, -1, 0, []types.Decimal64{0}},
+		{"ceil_negative", CeilDecimal64, CeilDecimal128, -1, 0, []types.Decimal64{10}},
+		{"floor_negative", FloorDecimal64, FloorDecimal128, -1, 0, []types.Decimal64{0}},
+		{"round_excess", RoundDecimal64, RoundDecimal128, 4, 2, []types.Decimal64{999}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			digits := NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false})
+			want64 := append(tc.want64, 0)
+			c64 := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.New(types.T_decimal64, 3, 2), []types.Decimal64{999, 0}, []bool{false, true}), digits,
+			}, NewFunctionTestResult(types.New(types.T_decimal64, 3, tc.scale), false, want64, []bool{false, true}), tc.f64)
+			ok, info := c64.Run()
+			require.True(t, ok, info)
+			want128 := []types.Decimal128{{B0_63: uint64(want64[0])}, {}}
+			c128 := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.New(types.T_decimal128, 19, 2), []types.Decimal128{{B0_63: 999}, {}}, []bool{false, true}), digits,
+			}, NewFunctionTestResult(types.New(types.T_decimal128, 19, tc.scale), false, want128, []bool{false, true}), tc.f128)
+			ok, info = c128.Run()
+			require.True(t, ok, info)
+		})
+	}
+}
+
+func TestDecimalRoundingRepresentabilityAndExtremeNegativeDigits(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	parseD64 := func(s string, w, sc int32) types.Decimal64 {
+		v, err := types.ParseDecimal64(s, w, sc)
+		require.NoError(t, err)
+		return v
+	}
+	parseD128 := func(s string, w, sc int32) types.Decimal128 {
+		v, err := types.ParseDecimal128(s, w, sc)
+		require.NoError(t, err)
+		return v
+	}
+	parseD256 := func(s string, w, sc int32) types.Decimal256 {
+		v, err := types.ParseDecimal256(s, w, sc)
+		require.NoError(t, err)
+		return v
+	}
+
+	const (
+		d18CarryStr = "9999999999999999.99"
+		d18NoCarry  = "9999999999999999.49"
+		d38CarryStr = "999999999999999999999999999999999999.99"
+		d38NoCarry  = "999999999999999999999999999999999999.49"
+		d38BelowH   = "499999999999999999950000000000000000.00"
+		d38Half     = "500000000000000000000000000000000000.00"
+		d38Ten36    = "1000000000000000000000000000000000000"
+		d38Ten37    = "10000000000000000000000000000000000000"
+		d65CarryStr = "999999999999999999999999999999999999999999999999999999999999999.99"
+		d65Ten63    = "1000000000000000000000000000000000000000000000000000000000000000"
+	)
+
+	t.Run("decimal64_max_carry_and_negative_digits", func(t *testing.T) {
+		src := types.New(types.T_decimal64, 18, 2)
+		dstSame := types.New(types.T_decimal64, 18, 2)
+		dstZero := types.New(types.T_decimal64, 18, 0)
+		dCarry := parseD64(d18CarryStr, 18, 2)
+		dNoCarry := parseD64(d18NoCarry, 18, 2)
+		dNegCarry := dCarry.Minus()
+
+		// Unknown-scale carry overflows Decimal64(18,2); non-carry fits.
+		for _, tc := range []struct {
+			name string
+			fn   fEvalFn
+			val  types.Decimal64
+		}{
+			{"round_overflow", RoundDecimal64, dCarry},
+			{"ceil_overflow", CeilDecimal64, dCarry},
+			{"floor_neg_overflow", FloorDecimal64, dNegCarry},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src, []types.Decimal64{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+				}, NewFunctionTestResult(dstSame, true, []types.Decimal64{0}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+		cNonCarry := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src, []types.Decimal64{dNoCarry}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+		}, NewFunctionTestResult(dstSame, false, []types.Decimal64{parseD64("9999999999999999.00", 18, 2)}, []bool{false}), RoundDecimal64)
+		ok, info := cNonCarry.Run()
+		require.True(t, ok, info)
+
+		// Negative digits -16 -> 10^16, -17 -> 0, -18 -> 0, MinInt64 -> 0; dstWidth=0 defaults to 18.
+		for _, tc := range []struct {
+			name   string
+			digits int64
+			want   types.Decimal64
+			dst    types.Type
+		}{
+			{"neg16", -16, parseD64("10000000000000000", 18, 0), dstZero},
+			{"neg17", -17, 0, dstZero},
+			{"neg18", -18, 0, dstZero},
+			{"min_int64", math.MinInt64, 0, types.New(types.T_decimal64, 0, 0)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src, []types.Decimal64{dCarry}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(tc.dst, false, []types.Decimal64{tc.want}, []bool{false}), RoundDecimal64)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+
+		// Non-const digits rejected; directed MinInt64 out-of-range; zero input returns 0.
+		cNotConst := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src, []types.Decimal64{dCarry}, []bool{false}),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+		}, NewFunctionTestResult(dstSame, true, []types.Decimal64{0}, []bool{false}), RoundDecimal64)
+		ok, info = cNotConst.Run()
+		require.True(t, ok, info)
+
+		cCeilMin := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src, []types.Decimal64{dCarry}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{math.MinInt64}, []bool{false}),
+		}, NewFunctionTestResult(dstZero, true, []types.Decimal64{0}, []bool{false}), CeilDecimal64)
+		ok, info = cCeilMin.Run()
+		require.True(t, ok, info)
+
+		cCeilZero := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src, []types.Decimal64{0}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-18}, []bool{false}),
+		}, NewFunctionTestResult(dstZero, false, []types.Decimal64{0}, []bool{false}), CeilDecimal64)
+		ok, info = cCeilZero.Run()
+		require.True(t, ok, info)
+	})
+
+	t.Run("decimal128_max_carry_and_negative_digits", func(t *testing.T) {
+		src := types.New(types.T_decimal128, 38, 2)
+		dstSame := types.New(types.T_decimal128, 38, 2)
+		dstZero := types.New(types.T_decimal128, 38, 0)
+		dCarry := parseD128(d38CarryStr, 38, 2)
+		dNoCarry := parseD128(d38NoCarry, 38, 2)
+		dBelowH := parseD128(d38BelowH, 38, 2)
+		dHalf := parseD128(d38Half, 38, 2)
+		dTen36 := parseD128(d38Ten36, 38, 0)
+		dTen37 := parseD128(d38Ten37, 38, 0)
+
+		// Unknown-scale carry overflows Decimal128(38,2); non-carry succeeds.
+		for _, tc := range []struct {
+			name string
+			fn   fEvalFn
+			val  types.Decimal128
+		}{
+			{"round_overflow", RoundDecimal128, dCarry},
+			{"ceil_overflow", CeilDecimal128, dCarry},
+			{"floor_neg_overflow", FloorDecimal128, dCarry.Minus()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src, []types.Decimal128{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+				}, NewFunctionTestResult(dstSame, true, []types.Decimal128{{}}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+
+		cNonCarry := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src, []types.Decimal128{dNoCarry}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+		}, NewFunctionTestResult(dstSame, false, []types.Decimal128{parseD128("999999999999999999999999999999999999.00", 38, 2)}, []bool{false}), RoundDecimal128)
+		ok, info := cNonCarry.Run()
+		require.True(t, ok, info)
+
+		// Negative digits: -36 -> 10^36, -37 -> 0, -38 -> 0, MinInt64 -> 0; no double-rounding at 4.999...5*10^37.
+		for _, tc := range []struct {
+			name   string
+			fn     fEvalFn
+			val    types.Decimal128
+			digits int64
+			want   types.Decimal128
+		}{
+			{"round_neg36_carry", RoundDecimal128, dCarry, -36, dTen36},
+			{"round_neg36_below_half", RoundDecimal128, dBelowH, -36, types.Decimal128{}},
+			{"round_neg36_exact_half", RoundDecimal128, dHalf, -36, dTen36},
+			{"round_neg37_zero", RoundDecimal128, dCarry, -37, types.Decimal128{}},
+			{"round_neg38_zero", RoundDecimal128, dCarry, -38, types.Decimal128{}},
+			{"round_min_int64_zero", RoundDecimal128, dCarry, math.MinInt64, types.Decimal128{}},
+			{"truncate_neg36_zero", TruncateDecimal128, dCarry, -36, types.Decimal128{}},
+			{"truncate_min_int64_zero", TruncateDecimal128, dCarry, math.MinInt64, types.Decimal128{}},
+			{"ceil_neg36", CeilDecimal128, dCarry, -36, dTen36},
+			{"ceil_neg37", CeilDecimal128, dCarry, -37, dTen37},
+			{"floor_neg37_neg", FloorDecimal128, dCarry.Minus(), -37, dTen37.Minus()},
+			{"ceil_max_int64_noop", CeilDecimal128, dCarry, math.MaxInt64, dCarry},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dst := dstZero
+				if tc.digits >= int64(src.Scale) {
+					dst = dstSame
+				}
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src, []types.Decimal128{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(dst, false, []types.Decimal128{tc.want}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+
+		// DECIMAL(38,0) max value rounded at -38 -> outShift=38 >= dstWidth=38 -> OutOfRange.
+		src0 := types.New(types.T_decimal128, 38, 0)
+		d38Max0 := parseD128("99999999999999999999999999999999999999", 38, 0)
+		cRound38Over := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src0, []types.Decimal128{d38Max0}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-38}, []bool{false}),
+		}, NewFunctionTestResult(dstZero, true, []types.Decimal128{{}}, []bool{false}), RoundDecimal128)
+		ok, info = cRound38Over.Run()
+		require.True(t, ok, info)
+
+		cCeil38Over := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src0, []types.Decimal128{{B0_63: 1}}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-38}, []bool{false}),
+		}, NewFunctionTestResult(dstZero, true, []types.Decimal128{{}}, []bool{false}), CeilDecimal128)
+		ok, info = cCeil38Over.Run()
+		require.True(t, ok, info)
+
+		cCeil38Zero := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src0, []types.Decimal128{{}}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-38}, []bool{false}),
+		}, NewFunctionTestResult(dstZero, false, []types.Decimal128{{}}, []bool{false}), CeilDecimal128)
+		ok, info = cCeil38Zero.Run()
+		require.True(t, ok, info)
+	})
+
+	t.Run("decimal256_max_carry_and_k77_extremes", func(t *testing.T) {
+		src := types.New(types.T_decimal256, 65, 2)
+		dstSame := types.New(types.T_decimal256, 65, 2)
+		dstZero := types.New(types.T_decimal256, 65, 0)
+		dCarry := parseD256(d65CarryStr, 65, 2)
+		dTen63 := parseD256(d65Ten63, 65, 0)
+
+		cOverflow := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(src, []types.Decimal256{dCarry}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+		}, NewFunctionTestResult(dstSame, true, []types.Decimal256{{}}, []bool{false}), RoundDecimal256)
+		ok, info := cOverflow.Run()
+		require.True(t, ok, info)
+
+		for _, tc := range []struct {
+			name   string
+			digits int64
+			want   types.Decimal256
+		}{
+			{"neg63", -63, dTen63},
+			{"neg64", -64, types.Decimal256{}},
+			{"neg65", -65, types.Decimal256{}},
+			{"min_int64", math.MinInt64, types.Decimal256{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src, []types.Decimal256{dCarry}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(dstZero, false, []types.Decimal256{tc.want}, []bool{false}), RoundDecimal256)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+
+		// DECIMAL(65,65) with digits=-12 exercises k=77 (>76) for CEIL, FLOOR, ROUND, TRUNCATE.
+		src65 := types.New(types.T_decimal256, 65, 65)
+		one := types.Decimal256{B0_63: 1}
+		ten12 := parseD256("1000000000000", 65, 0)
+		halfPow77, err := (types.Decimal256{B0_63: 5}).Scale(76)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name string
+			fn   fEvalFn
+			val  types.Decimal256
+			want types.Decimal256
+		}{
+			{"ceil_pos_k77", CeilDecimal256, one, ten12},
+			{"ceil_neg_k77", CeilDecimal256, one.Minus(), types.Decimal256{}},
+			{"floor_neg_k77", FloorDecimal256, one.Minus(), ten12.Minus()},
+			{"floor_pos_k77", FloorDecimal256, one, types.Decimal256{}},
+			{"round_k77_half", RoundDecimal256, halfPow77, ten12},
+			{"round_k77_zero", RoundDecimal256, one, types.Decimal256{}},
+			{"truncate_k77_zero", TruncateDecimal256, one, types.Decimal256{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src65, []types.Decimal256{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-12}, []bool{false}),
+				}, NewFunctionTestResult(dstZero, false, []types.Decimal256{tc.want}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+	})
+
+	t.Run("noop_scale_domain_validation_and_internal_wide_decimal256", func(t *testing.T) {
+		// R4-F1A: no-op path (digits >= srcScale) must still reject mismatched dstScale or narrow dstWidth.
+		src32 := types.New(types.T_decimal64, 3, 2)
+		val123 := parseD64("1.23", 3, 2)
+		for _, tc := range []struct {
+			name string
+			dst  types.Type
+		}{
+			{"mismatched_scale", types.New(types.T_decimal64, 2, 0)},
+			{"narrow_width", types.New(types.T_decimal64, 2, 2)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(src32, []types.Decimal64{val123}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
+				}, NewFunctionTestResult(tc.dst, true, []types.Decimal64{0}, []bool{false}), RoundDecimal64)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+		c128Narrow := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.New(types.T_decimal128, 38, 2), []types.Decimal128{parseD128(d38CarryStr, 38, 2)}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
+		}, NewFunctionTestResult(types.New(types.T_decimal128, 37, 2), true, []types.Decimal128{{}}, []bool{false}), RoundDecimal128)
+		ok, info := c128Narrow.Run()
+		require.True(t, ok, info)
+
+		// R4-F1B: internal Decimal256(76,38) (e.g. COALESCE(DECIMAL(38,0), DECIMAL(38,38))) preserves 76-digit physical domain.
+		wide76 := types.New(types.T_decimal256, 76, 38)
+		ten75, err := (types.Decimal256{B0_63: 1}).Scale(75)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name   string
+			fn     fEvalFn
+			digits int64
+		}{
+			{"truncate_0", TruncateDecimal256, 0},
+			{"truncate_38_noop", TruncateDecimal256, 38},
+			{"round_0", RoundDecimal256, 0},
+		} {
+			t.Run("wide76_"+tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(wide76, []types.Decimal256{ten75}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(wide76, false, []types.Decimal256{ten75}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+		// Carry past 76 digits on Decimal256(76,38) still fails closed with OutOfRange.
+		ten76, err := (types.Decimal256{B0_63: 1}).Scale(76)
+		require.NoError(t, err)
+		max76, err := ten76.Sub256(types.Decimal256{B0_63: 1})
+		require.NoError(t, err)
+		cWideOver := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(wide76, []types.Decimal256{max76}, []bool{false}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+		}, NewFunctionTestResult(wide76, true, []types.Decimal256{{}}, []bool{false}), RoundDecimal256)
+		ok, info = cWideOver.Run()
+		require.True(t, ok, info)
+	})
+
+	t.Run("directed_sign_aware_zero_vs_overflow_at_extremes", func(t *testing.T) {
+		// R4-F2: CEIL(neg, far_neg) == 0 and FLOOR(pos, far_neg) == 0 across all families,
+		// while CEIL(pos, far_neg) and FLOOR(neg, far_neg) fail closed with OutOfRange.
+		d64Typ := types.New(types.T_decimal64, 18, 12)
+		d64Dst := types.New(types.T_decimal64, 18, 0)
+		d64Pos := parseD64("123.342124124214", 18, 12)
+		d64Neg := d64Pos.Minus()
+		for _, tc := range []struct {
+			name    string
+			fn      fEvalFn
+			val     types.Decimal64
+			digits  int64
+			wantErr bool
+		}{
+			{"d64_ceil_neg_neg100_zero", CeilDecimal64, d64Neg, -100, false},
+			{"d64_floor_pos_neg100_zero", FloorDecimal64, d64Pos, -100, false},
+			{"d64_ceil_pos_neg100_err", CeilDecimal64, d64Pos, -100, true},
+			{"d64_floor_neg_neg100_err", FloorDecimal64, d64Neg, -100, true},
+			{"d64_ceil_neg_min_zero", CeilDecimal64, d64Neg, math.MinInt64, false},
+			{"d64_floor_pos_min_zero", FloorDecimal64, d64Pos, math.MinInt64, false},
+			{"d64_floor_neg_min_err", FloorDecimal64, d64Neg, math.MinInt64, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(d64Typ, []types.Decimal64{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(d64Dst, tc.wantErr, []types.Decimal64{0}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+
+		d128Typ := types.New(types.T_decimal128, 38, 0)
+		d128Pos := types.Decimal128{B0_63: 1}
+		d128Neg := d128Pos.Minus()
+		for _, tc := range []struct {
+			name    string
+			fn      fEvalFn
+			val     types.Decimal128
+			digits  int64
+			wantErr bool
+		}{
+			{"d128_ceil_neg_min_zero", CeilDecimal128, d128Neg, math.MinInt64, false},
+			{"d128_floor_pos_min_zero", FloorDecimal128, d128Pos, math.MinInt64, false},
+			{"d128_ceil_pos_min_err", CeilDecimal128, d128Pos, math.MinInt64, true},
+			{"d128_floor_neg_min_err", FloorDecimal128, d128Neg, math.MinInt64, true},
+			{"d128_ceil_neg_neg38_zero", CeilDecimal128, d128Neg, -38, false},
+			{"d128_floor_pos_neg38_zero", FloorDecimal128, d128Pos, -38, false},
+			{"d128_floor_neg_neg38_err", FloorDecimal128, d128Neg, -38, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(d128Typ, []types.Decimal128{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(d128Typ, tc.wantErr, []types.Decimal128{{}}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+
+		d256Typ := types.New(types.T_decimal256, 65, 0)
+		d256Pos := types.Decimal256{B0_63: 1}
+		d256Neg := d256Pos.Minus()
+		for _, tc := range []struct {
+			name    string
+			fn      fEvalFn
+			val     types.Decimal256
+			digits  int64
+			wantErr bool
+		}{
+			{"d256_ceil_neg_min_zero", CeilDecimal256, d256Neg, math.MinInt64, false},
+			{"d256_floor_pos_min_zero", FloorDecimal256, d256Pos, math.MinInt64, false},
+			{"d256_ceil_pos_min_err", CeilDecimal256, d256Pos, math.MinInt64, true},
+			{"d256_floor_neg_min_err", FloorDecimal256, d256Neg, math.MinInt64, true},
+			{"d256_ceil_neg_neg65_zero", CeilDecimal256, d256Neg, -65, false},
+			{"d256_floor_pos_neg65_zero", FloorDecimal256, d256Pos, -65, false},
+			{"d256_ceil_pos_neg65_err", CeilDecimal256, d256Pos, -65, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(d256Typ, []types.Decimal256{tc.val}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				}, NewFunctionTestResult(d256Typ, tc.wantErr, []types.Decimal256{{}}, []bool{false}), tc.fn)
+				ok, info := c.Run()
+				require.True(t, ok, info)
+			})
+		}
+	})
+}
+
+func BenchmarkDecimalRoundingScaleReduction(b *testing.B) {
+	const batchLen = 1024
+	proc := testutil.NewProcess(b)
+	mp := proc.Mp()
+
+	runBench := func(b *testing.B, fn fEvalFn, srcVec, digitsVec *vector.Vector, dstType types.Type) {
+		b.Helper()
+		res := vector.NewFunctionResultWrapper(dstType, mp)
+		defer res.Free()
+		if err := res.PreExtendAndReset(batchLen); err != nil {
+			b.Fatal(err)
+		}
+		ivecs := []*vector.Vector{srcVec, digitsVec}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := res.PreExtendAndReset(batchLen); err != nil {
+				b.Fatal(err)
+			}
+			if err := fn(ivecs, res, proc, batchLen, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("Decimal64_16_4_to_2", func(b *testing.B) {
+		srcType := types.New(types.T_decimal64, 16, 4)
+		dstType := types.New(types.T_decimal64, 15, 2)
+		srcVec := vector.NewVec(srcType)
+		defer srcVec.Free(mp)
+		for i := 0; i < batchLen; i++ {
+			v := types.Decimal64(123456789012345 + int64(i)*37)
+			if i%2 == 1 {
+				v = -v
+			}
+			if err := vector.AppendFixed(srcVec, v, false, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		digitsVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), batchLen, mp)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer digitsVec.Free(mp)
+		for _, op := range []struct {
+			name string
+			fn   fEvalFn
+		}{
+			{"round", RoundDecimal64},
+			{"truncate", TruncateDecimal64},
+			{"ceil", CeilDecimal64},
+			{"floor", FloorDecimal64},
+		} {
+			b.Run(op.name, func(b *testing.B) {
+				runBench(b, op.fn, srcVec, digitsVec, dstType)
+			})
+		}
+	})
+
+	b.Run("Decimal128_38_28_to_2", func(b *testing.B) {
+		srcType := types.New(types.T_decimal128, 38, 28)
+		dstType := types.New(types.T_decimal128, 13, 2)
+		srcVec := vector.NewVec(srcType)
+		defer srcVec.Free(mp)
+		base, err := types.ParseDecimal128("1234567890.1234567890123456789012345678", 38, 28)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < batchLen; i++ {
+			v, addErr := base.Add128(types.Decimal128{B0_63: uint64(i * 97)})
+			if addErr != nil {
+				b.Fatal(addErr)
+			}
+			if i%2 == 1 {
+				v = v.Minus()
+			}
+			if err := vector.AppendFixed(srcVec, v, false, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		digitsVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), batchLen, mp)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer digitsVec.Free(mp)
+		for _, op := range []struct {
+			name string
+			fn   fEvalFn
+		}{
+			{"round", RoundDecimal128},
+			{"truncate", TruncateDecimal128},
+			{"ceil", CeilDecimal128},
+			{"floor", FloorDecimal128},
+		} {
+			b.Run(op.name, func(b *testing.B) {
+				runBench(b, op.fn, srcVec, digitsVec, dstType)
+			})
+		}
+	})
+
+	b.Run("Decimal256_65_30_to_2", func(b *testing.B) {
+		srcType := types.New(types.T_decimal256, 65, 30)
+		dstType := types.New(types.T_decimal256, 38, 2)
+		srcVec := vector.NewVec(srcType)
+		defer srcVec.Free(mp)
+		base, err := types.ParseDecimal256("99999999999999999999999999999999998.123456789012345678901234567890", 65, 30)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < batchLen; i++ {
+			v, addErr := base.Add256(types.Decimal256{B0_63: uint64(i * 131)})
+			if addErr != nil {
+				b.Fatal(addErr)
+			}
+			if i%2 == 1 {
+				v = v.Minus()
+			}
+			if err := vector.AppendFixed(srcVec, v, false, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		digitsVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), batchLen, mp)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer digitsVec.Free(mp)
+		for _, op := range []struct {
+			name string
+			fn   fEvalFn
+		}{
+			{"round", RoundDecimal256},
+			{"truncate", TruncateDecimal256},
+			{"ceil", CeilDecimal256},
+			{"floor", FloorDecimal256},
+		} {
+			b.Run(op.name, func(b *testing.B) {
+				runBench(b, op.fn, srcVec, digitsVec, dstType)
+			})
+		}
+	})
+}

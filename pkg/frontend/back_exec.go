@@ -617,6 +617,9 @@ func doComQueryInBack(
 				return err
 			}
 		}
+		if backSes.procedure != nil {
+			proc.Base.UnixTime = statementUnixTimeNano(backSes, execCtx)
+		}
 		execCtx.txnOpt.Close()
 		execCtx.stmt = stmt
 		execCtx.isLastStmt = i >= len(cws)-1
@@ -993,10 +996,11 @@ func executeStmtInSameSession(
 	proc := ses.GetProc()
 	defer proc.BorrowPrepareParams()()
 	defer proc.Free()
-	defer func(zone *time.Location, nativeMode bool) {
+	defer func(zone *time.Location, nativeMode bool, unixTime int64) {
 		proc.Base.SessionInfo.TimeZone = zone
 		proc.Base.SessionInfo.MatrixOneNativeMode = nativeMode
-	}(proc.Base.SessionInfo.TimeZone, proc.Base.SessionInfo.MatrixOneNativeMode)
+		proc.Base.UnixTime = unixTime
+	}(proc.Base.SessionInfo.TimeZone, proc.Base.SessionInfo.MatrixOneNativeMode, proc.Base.UnixTime)
 
 	prevOutput := ses.outputCallback
 	ses.SetOutputCallback(output)
@@ -1525,6 +1529,17 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 			return backSes.procedure.diagnostics.GetSessionSysVar(name)
 		}
 		return uint64(0), nil
+	case "timestamp":
+		if backSes.procedure == nil {
+			return nil, nil
+		}
+		if seconds, overridden := rawSessionTimestampOverride(backSes); overridden {
+			return seconds, nil
+		}
+		if backSes.txnCompileCtx != nil {
+			return currentStatementTimestampSysVar(backSes.txnCompileCtx.execCtx, backSes), nil
+		}
+		return getUpstreamSysVar()
 	case queryMaxWorkers, queryPoolStrict, "optimizer_hints", "group_concat_max_len":
 		return getUpstreamSysVar()
 	case "foreign_key_checks", "mo_table_stats.force_update", "mo_table_stats.use_old_impl", "mo_table_stats.reset_update_time":

@@ -554,7 +554,7 @@ func appendRecursiveCascadeLockNode(
 			if _, ok := targetTables[indexTableDef.TblId]; ok {
 				continue
 			}
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(matchedIndex.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(matchedIndex)
 			if err != nil {
 				return 0, err
 			}
@@ -760,7 +760,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// Refer to this PR:https://github.com/matrixorigin/matrixone/pull/12093
 	// we have build SK using UK code path. So we might see UK in function signature even thought it could be for
 	// both UK and SK. To handle SK case, we will have flags to indicate if it's UK or SK.
-	canTruncate := delCtx.isDeleteWithoutFilters
+	// Temporary DELETE is transactional row DML. Lowering it to TRUNCATE would
+	// execute under its private physical name instead of its session alias.
+	canTruncate := delCtx.isDeleteWithoutFilters && !delCtx.tableDef.GetIsTemporary()
 
 	enabled, err := IsForeignKeyChecksEnabled(ctx)
 	if err != nil {
@@ -3398,7 +3400,7 @@ func appendPreInsertPlan(
 	var useColumns []int32
 	idxDef := tableDef.Indexes[indexIdx]
 	colsMap := make(map[string]int)
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+	prefixLengths, err := indexPartTransforms(idxDef)
 	if err != nil {
 		return 0, err
 	}
@@ -3621,7 +3623,7 @@ func appendDeleteIndexTablePlan(
 	// append join node
 	var joinConds []*Expr
 	var leftExpr *Expr
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(indexdef.IndexAlgoParams)
+	prefixLengths, err := indexPartTransforms(indexdef)
 	if err != nil {
 		return -1, err
 	}
@@ -3837,34 +3839,24 @@ func appendIndexPrefixProjection(
 		if !ok {
 			continue
 		}
-		length := prefixLengths[part]
+		length, binaryBytesV1 := decodeIndexPrefixTransform(prefixLengths[part])
 		if length <= 0 {
 			newUseColumns = append(newUseColumns, int32(pos))
 			continue
 		}
 
-		prefixExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "substring", []*Expr{
-			{
-				Typ: lastProject[pos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(pos),
-						Name:   part,
-					},
+		prefixExpr, err := bindIndexPrefixExpr(builder.GetContext(), &Expr{
+			Typ: lastProject[pos].Typ,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: 0,
+					ColPos: int32(pos),
+					Name:   part,
 				},
 			},
-			makePlan2Int64ConstExprWithType(1),
-			makePlan2Int64ConstExprWithType(int64(length)),
-		})
+		}, length, binaryBytesV1)
 		if err != nil {
 			return -1, nil, err
-		}
-		if prefixType, ok := indexTableKeyTypeForPrefix(lastProject[pos].Typ); ok {
-			prefixExpr, err = appendCastBeforeExpr(builder.GetContext(), prefixExpr, prefixType)
-			if err != nil {
-				return -1, nil, err
-			}
 		}
 		newUseColumns = append(newUseColumns, int32(len(projectProjection)))
 		projectProjection = append(projectProjection, prefixExpr)

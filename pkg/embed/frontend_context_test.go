@@ -475,6 +475,19 @@ func TestDatabaseContextAcrossStatements(t *testing.T) {
 		t.Run("switch", func(t *testing.T) {
 			check(t, "use "+d1+"; "+query+"; use "+d2+"; "+query, first, second)
 		})
+		t.Run("procedure local and qualified columns", func(t *testing.T) {
+			exec(t, "use "+d1)
+			exec(t, "create table t(id int primary key, x int, v int)")
+			exec(t, "insert into t values(1,5,0)")
+			exec(t, "create procedure shadow_x() 'begin declare x int default 99; update t set v=x where id=1; select x, t.x, v from t where id=1; end'")
+			var local, stored, updated int
+			require.NoError(t, conn.QueryRowContext(ctx, "call shadow_x()").Scan(&local, &stored, &updated))
+			require.Equal(t, []int{99, 5, 99}, []int{local, stored, updated})
+			exec(t, "create procedure upsert_x() 'begin declare x int default 99; insert into t values(1,7,11) as n on duplicate key update v=x*10000+n.x*1000+t.x*10+values(v); end'")
+			exec(t, "call upsert_x()")
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from t where id=1").Scan(&updated))
+			require.Equal(t, 997061, updated)
+		})
 		t.Run("prepared update count survives time zone rebuild", func(t *testing.T) {
 			exec(t, "use "+d1)
 			exec(t, "create table count_mode(id int primary key,v int)")

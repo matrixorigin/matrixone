@@ -653,6 +653,15 @@ func (opts StatementOption) WithInheritedGenerated(generated map[string]tree.Inh
 	return opts
 }
 
+func (opts StatementOption) InheritedLegacyBinaryPrefixIndexes() map[string]bool {
+	return opts.inheritedLegacyBinaryPrefixIndexes
+}
+
+func (opts StatementOption) WithInheritedLegacyBinaryPrefixIndexes(legacy map[string]bool) StatementOption {
+	opts.inheritedLegacyBinaryPrefixIndexes = legacy
+	return opts
+}
+
 // WithGeneratedDecimalReconcile requests a repair-only COPY of a catalog table.
 // A consistent table is left in place.
 func (opts StatementOption) WithGeneratedDecimalReconcile(cols []string) StatementOption {

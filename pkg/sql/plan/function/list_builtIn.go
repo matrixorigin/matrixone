@@ -13301,6 +13301,44 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 	{
+		functionId: INDEX_BINARY_PREFIX,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_varbinary, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[0]
+				},
+				newOp: func() executeLogicOfOverload {
+					return IndexBinaryPrefix
+				},
+			},
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_binary, types.T_int64},
+				retType: func(_ []types.Type) types.Type {
+					return types.T_varbinary.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return IndexBinaryPrefix
+				},
+			},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_blob, types.T_int64},
+				retType: func(_ []types.Type) types.Type {
+					return types.T_varbinary.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return IndexBinaryPrefix
+				},
+			},
+		},
+	},
+	{
 		functionId: IVF_F32_L2_SCORE,
 		class:      plan.Function_INTERNAL | plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,

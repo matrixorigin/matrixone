@@ -228,6 +228,13 @@ type RunSQLAdmissionOperator interface {
 	TryEnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql string) (uint64, error)
 }
 
+// RetainedResourceReporter is an additive capability reporting whether a
+// transaction currently retains workspace writes or lock-table bindings. An
+// operator that cannot prove it retains neither must report true.
+type RetainedResourceReporter interface {
+	RetainsResources() bool
+}
+
 // AutoIncrEpochFenceCommitter is an additive transaction capability used by
 // epoch-aware workspaces to require the V7-only terminal commit method.
 type AutoIncrEpochFenceCommitter interface {

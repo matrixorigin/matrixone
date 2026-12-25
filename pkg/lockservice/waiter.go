@@ -100,6 +100,7 @@ type waiter struct {
 	event          event
 	waitAt         atomic.Value
 	enableChecker  bool
+	prompt         promptCheck // protected by waiterEvents.mu while registered
 
 	// lockWaitTimeout is the session-level SET lock_wait_timeout value.
 	// A zero value means no caller timeout was attached at this raw lock-table
@@ -362,6 +363,7 @@ func (w *waiter) reset() {
 
 	w.txn = pb.WaitTxn{}
 	w.waitGeneration.Store(0)
+	w.prompt = promptCheck{}
 	w.event = event{}
 	w.waitFor = w.waitFor[:0]
 	w.conflictKey.Store(nil)

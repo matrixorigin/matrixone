@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -36,6 +37,13 @@ var (
 	fetchWhoWaitingListTaskCount = 4
 )
 
+// Keep one queued/running traversal per transaction. A waiter can move
+// to another row while that traversal is reading the old graph.
+type activeCheck struct {
+	latest  uint64
+	pending *deadlockTxn
+}
+
 type detector struct {
 	logger            *log.MOLogger
 	c                 chan deadlockTxn
@@ -46,7 +54,7 @@ type detector struct {
 	mu                struct {
 		sync.Mutex
 		closed         bool
-		activeCheckTxn map[string]struct{}
+		activeCheckTxn map[string]activeCheck
 		preCheckFunc   func(holdTxnID []byte, txn pb.WaitTxn) error
 	}
 }
@@ -68,7 +76,7 @@ func newDeadlockDetector(
 		stopper: stopper.NewStopper("deadlock-detector",
 			stopper.WithLogger(logger.RawLogger())),
 	}
-	d.mu.activeCheckTxn = make(map[string]struct{}, maxWaitingCheckCount)
+	d.mu.activeCheckTxn = make(map[string]activeCheck, maxWaitingCheckCount)
 	for i := 0; i < deadlockCheckTaskCount; i++ {
 		err := d.stopper.RunTask(d.doCheck)
 		if err != nil {
@@ -100,7 +108,7 @@ func (d *detector) txnClosed(txnID []byte) {
 	d.ignoreTxns.Delete(v)
 }
 
-func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter) error {
+func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter, result *atomic.Uint32) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.mu.closed {
@@ -116,7 +124,8 @@ func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter) error
 	}
 
 	key := util.UnsafeBytesToString(txn.TxnID)
-	if _, ok := d.mu.activeCheckTxn[key]; ok {
+	state, active := d.mu.activeCheckTxn[key]
+	if active && txn.WaitGeneration <= state.latest {
 		v2.TxnDeadlockDetectorEnqueueCounter.WithLabelValues("dedup_skipped").Inc()
 		v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
 		return nil
@@ -132,20 +141,38 @@ func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter) error
 		// The detector may outlive the caller's row buffer. Copy only after
 		// deduplication and never retain the pooled waiter itself.
 		check.row = bytes.Clone(*check.waitKey)
+		if result != nil {
+			// Only this completion word outlives the registration, never the waiter.
+			check.result = result
+			result.Store(checkRunning)
+		}
 	}
+	if active {
+		// Coalesce requeues into one follow-up with the latest wait seed.
+		if state.pending != nil {
+			state.pending.finishCheck(false)
+		}
+		pending := check
+		d.mu.activeCheckTxn[key] = activeCheck{latest: txn.WaitGeneration, pending: &pending}
+		return nil
+	}
+	return d.queueLocked(key, check)
+}
+
+func (d *detector) queueLocked(key string, check deadlockTxn) error {
 	select {
 	case d.c <- check:
-		d.mu.activeCheckTxn[key] = struct{}{}
+		d.mu.activeCheckTxn[key] = activeCheck{latest: check.waitTxn.WaitGeneration}
 		v2.TxnDeadlockDetectorEnqueueCounter.WithLabelValues("queued").Inc()
 	default:
-		// too many txns waiting for deadlock check, just return error
+		check.finishCheck(true)
 		v2.TxnDeadlockDetectorEnqueueCounter.WithLabelValues("busy").Inc()
 		v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
 		d.logger.Warn("deadlock_detector_enqueue_busy",
 			zap.Int("queue-depth", len(d.c)),
 			zap.Int("queue-capacity", cap(d.c)),
-			zap.String("wait-txn", hex.EncodeToString(txn.TxnID)),
-			zap.String("hold-txn", hex.EncodeToString(holdTxnID)))
+			zap.String("wait-txn", hex.EncodeToString(check.waitTxn.TxnID)),
+			zap.String("hold-txn", hex.EncodeToString(check.holdTxnID)))
 		return ErrDeadlockCheckBusy
 	}
 	v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
@@ -167,7 +194,9 @@ func (d *detector) doCheck(ctx context.Context) {
 			v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
 			w.reset(txn)
 			hasDeadlock, deadlockTxn, err := d.checkDeadlock(ctx, w)
-			if hasDeadlock && d.cycleStillWaiting(ctx, txn, w.deadlockNode()) {
+			confirmed := hasDeadlock && d.cycleStillWaiting(ctx, txn, w.deadlockNode())
+			retry := err != nil || (hasDeadlock && !confirmed)
+			if confirmed {
 				logDeadLockFound(d.logger, deadlockTxn, printPathFromRoot(w.deadlockNode()))
 				if err == nil {
 					err = ErrDeadLockDetected
@@ -175,7 +204,14 @@ func (d *detector) doCheck(ctx context.Context) {
 				d.waitTxnAbortFunc(deadlockTxn, err)
 			}
 			d.mu.Lock()
-			delete(d.mu.activeCheckTxn, util.UnsafeBytesToString(txn.waitTxn.TxnID))
+			key := util.UnsafeBytesToString(txn.waitTxn.TxnID)
+			pending := d.mu.activeCheckTxn[key].pending
+			delete(d.mu.activeCheckTxn, key)
+			txn.finishCheck(retry)
+			if pending != nil && !d.mu.closed {
+				// Rejoin at the tail for fairness. The periodic sweep retries on busy.
+				_ = d.queueLocked(key, *pending)
+			}
 			d.mu.Unlock()
 		}
 	}
@@ -469,7 +505,25 @@ func printPathFromRoot(node *lockNode) string {
 	return buf.String()
 }
 
+const (
+	checkComplete uint32 = iota // also covers a skipped or deduplicated seed
+	checkRunning
+	checkRetry
+)
+
+func (txn *deadlockTxn) finishCheck(retry bool) {
+	if txn.result == nil {
+		return
+	}
+	if retry {
+		txn.result.Store(checkRetry)
+	} else {
+		txn.result.Store(checkComplete)
+	}
+}
+
 type deadlockTxn struct {
+	result    *atomic.Uint32
 	holdTxnID []byte
 	waitTxn   pb.WaitTxn
 	table     *localLockTable

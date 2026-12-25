@@ -19,7 +19,8 @@ import "strings"
 // the INSERT statement.
 type Insert struct {
 	statementImpl
-	Table TableExpr
+	Table    TableExpr
+	RowAlias *AliasClause
 
 	Accounts          IdentifierList
 	PartitionNames    IdentifierList
@@ -78,6 +79,10 @@ func (node *Insert) Format(ctx *FmtCtx) {
 	if node.Rows != nil {
 		ctx.WriteByte(' ')
 		node.Rows.Format(ctx)
+	}
+	if node.RowAlias != nil {
+		ctx.WriteString(" as ")
+		node.RowAlias.Format(ctx)
 	}
 	if len(node.OnDuplicateUpdate) > 0 && !ignore {
 		ctx.WriteString(" on duplicate key update ")
