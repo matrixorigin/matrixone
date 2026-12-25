@@ -18,10 +18,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/prashantv/gostub"
 	"github.com/smartystreets/goconvey/convey"
 
@@ -950,12 +954,12 @@ func Test_vectorValueToParquet(t *testing.T) {
 			convey.So(val, convey.ShouldEqual, int32(100000))
 		})
 
-		// Test uint64 type (converted to int64 for parquet)
+		// Unsigned BIGINT uses decimal text across the entire domain.
 		convey.Convey("uint64 type", func() {
-			vec := testutil.NewVector(1, types.T_uint64.ToType(), mp, false, []uint64{1234567890})
+			vec := testutil.NewVector(1, types.T_uint64.ToType(), mp, false, []uint64{^uint64(0)})
 			val, err := vectorValueToParquet(vec, 0, nil)
 			convey.So(err, convey.ShouldBeNil)
-			convey.So(val, convey.ShouldEqual, int64(1234567890))
+			convey.So(val, convey.ShouldEqual, "18446744073709551615")
 		})
 
 		// Test float32 type
@@ -1410,4 +1414,88 @@ func TestOptionalOutfileEmptySeparator(t *testing.T) {
 	result := <-ch
 	require.NoError(t, result.err)
 	require.Equal(t, want, string(result.writeByte))
+}
+
+func TestParquetEmptyExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.parquet")
+	ep := &ExportConfig{ctx: t.Context(), proc: sysFileAccessTestProcess(), userConfig: &tree.ExportParam{FilePath: path, ExportFormat: "parquet"}}
+	require.Error(t, exportAllDataFromBatches(ep))
+	ep.mrs = &MysqlResultSet{}
+	id, n := new(MysqlColumn), new(MysqlColumn)
+	id.SetName("id")
+	id.SetColumnType(defines.MYSQL_TYPE_LONG)
+	n.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	n.SetFlag(uint16(defines.UNSIGNED_FLAG))
+	ep.mrs.AddColumn(id)
+	ep.mrs.AddColumn(n)
+	for _, alias := range []string{"id", "ID"} {
+		n.SetName(alias)
+		require.ErrorContains(t, exportAllDataFromBatches(ep), "duplicate column name")
+		require.NoFileExists(t, path)
+	}
+	n.SetName("n")
+	require.NoError(t, exportAllDataFromBatches(ep))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.Zero(t, f.NumRows())
+	require.Equal(t, [][]string{{"id"}, {"n"}}, f.Schema().Columns())
+	fields := f.Schema().Fields()
+	require.Equal(t, parquet.Int32, fields[0].Type().Kind())
+	require.NotNil(t, fields[1].Type().LogicalType().UTF8)
+	// A failed output write must not leave a closed writer attached.
+	ep.userConfig.FilePath = filepath.Join(path, "invalid.parquet")
+	require.Error(t, exportAllDataFromBatches(ep))
+	require.Nil(t, ep.parquetWriter)
+}
+
+func TestParquetUnsignedAndTimestamp(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	mrs := &MysqlResultSet{}
+	n, stamp := new(MysqlColumn), new(MysqlColumn)
+	n.SetName("n")
+	n.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	n.SetFlag(uint16(defines.UNSIGNED_FLAG))
+	stamp.SetName("stamp")
+	stamp.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
+	mrs.AddColumn(n)
+	mrs.AddColumn(stamp)
+	pw, err := NewParquetWriter(t.Context(), mrs)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
+	bat.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_timestamp.ToType())
+	for i, v := range []uint64{0, 1<<63 - 1, 1 << 63, 1<<64 - 1, 0} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], v, i == 4, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.UnixMicroToTimestamp(1234567), i == 4, mp))
+	}
+	bat.SetRowCount(5)
+	require.NoError(t, pw.WriteBatch(bat, mp, time.FixedZone("UTC+8", 8*3600)))
+	data, err := pw.Close()
+	require.NoError(t, err)
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	ts := f.Schema().Fields()[1].Type().LogicalType().Timestamp
+	require.NotNil(t, ts)
+	require.True(t, ts.IsAdjustedToUTC)
+	require.NotNil(t, ts.Unit.Micros)
+	r := f.RowGroups()[0].Rows()
+	defer r.Close()
+	rows := make([]parquet.Row, 5)
+	count, err := r.ReadRows(rows)
+	if err != io.EOF {
+		require.NoError(t, err)
+	}
+	require.Equal(t, 5, count)
+	for i, want := range []string{"0", "9223372036854775807", "9223372036854775808", "18446744073709551615"} {
+		require.Equal(t, want, rows[i][0].String())
+		require.Equal(t, int64(1234567), rows[i][1].Int64())
+	}
+	require.True(t, rows[4][0].IsNull())
+	require.True(t, rows[4][1].IsNull())
+	require.Equal(t, parquet.Int64, buildParquetNode(defines.MYSQL_TYPE_LONGLONG, 0).Type().Kind())
+	require.NotNil(t, buildParquetNode(defines.MYSQL_TYPE_DATETIME, 0).Type().LogicalType().UTF8)
 }

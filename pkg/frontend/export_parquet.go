@@ -17,6 +17,8 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -46,11 +48,17 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 
 	columnNames := make([]string, len(mrs.Columns))
 	columnTypes := make([]defines.MysqlType, len(mrs.Columns))
+	columnNamesSeen := make(map[string]struct{}, len(mrs.Columns))
 
 	// Build parquet schema from column definitions using Group (map[string]Node)
 	group := make(parquet.Group)
 	for i, col := range mrs.Columns {
 		columnNames[i] = col.Name()
+		columnKey := strings.ToLower(columnNames[i])
+		if _, exists := columnNamesSeen[columnKey]; exists {
+			return nil, moerr.NewInvalidInputf(ctx, "duplicate column name %q in parquet export", columnNames[i])
+		}
+		columnNamesSeen[columnKey] = struct{}{}
 		// Get the column type from MysqlColumn
 		mysqlCol, ok := col.(*MysqlColumn)
 		if !ok {
@@ -92,12 +100,20 @@ func buildParquetNode(typ defines.MysqlType, flag uint16) parquet.Node {
 	case defines.MYSQL_TYPE_BIT:
 		return parquet.Optional(parquet.Leaf(parquet.Int64Type))
 	case defines.MYSQL_TYPE_LONGLONG:
+		if isUnsigned {
+			// Parquet INT64 cannot represent the complete BIGINT UNSIGNED
+			// domain. Keep the decimal representation so LOAD can parse values
+			// above math.MaxInt64 without loss.
+			return parquet.Optional(parquet.String())
+		}
 		return parquet.Optional(parquet.Leaf(parquet.Int64Type))
 	case defines.MYSQL_TYPE_FLOAT:
 		return parquet.Optional(parquet.Leaf(parquet.FloatType))
 	case defines.MYSQL_TYPE_DOUBLE:
 		return parquet.Optional(parquet.Leaf(parquet.DoubleType))
-	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP, defines.MYSQL_TYPE_TIME:
+	case defines.MYSQL_TYPE_TIMESTAMP:
+		return parquet.Optional(parquet.TimestampAdjusted(parquet.Microsecond, true))
+	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIME:
 		// Use string representation for date/time types for simplicity and compatibility
 		return parquet.Optional(parquet.String())
 	case defines.MYSQL_TYPE_DECIMAL:
@@ -168,7 +184,7 @@ func vectorValueToParquet(vec *vector.Vector, i int, timeZone *time.Location) (a
 		// Use int64 to avoid overflow (uint32 max > int32 max)
 		return int64(vector.GetFixedAtNoTypeCheck[uint32](vec, i)), nil
 	case types.T_uint64:
-		return int64(vector.GetFixedAtNoTypeCheck[uint64](vec, i)), nil
+		return strconv.FormatUint(vector.GetFixedAtNoTypeCheck[uint64](vec, i), 10), nil
 	case types.T_bit:
 		return int64(vector.GetFixedAtNoTypeCheck[uint64](vec, i)), nil
 	case types.T_float32:
@@ -194,12 +210,12 @@ func vectorValueToParquet(vec *vector.Vector, i int, timeZone *time.Location) (a
 		val := vector.GetFixedAtNoTypeCheck[types.Time](vec, i).String2(scale)
 		return val, nil
 	case types.T_timestamp:
-		if timeZone == nil {
-			timeZone = time.UTC
-		}
-		scale := vec.GetType().Scale
-		val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i).String2(timeZone, scale)
-		return val, nil
+		// The internal timestamp stores the instant as microseconds since the
+		// Gregorian epoch used by MatrixOne. Parquet's adjusted UTC timestamp
+		// stores microseconds since the Unix epoch, so subtract the same epoch
+		// offset here. This representation is independent of the session zone.
+		val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i)
+		return int64(val) - int64(types.UnixMicroToTimestamp(0)), nil
 	case types.T_decimal64:
 		scale := vec.GetType().Scale
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, i).Format(scale)
