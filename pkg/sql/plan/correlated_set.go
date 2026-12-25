@@ -1204,7 +1204,7 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 				return false
 			}
 			key, ok := normalizeCorrelatedSetFilter(filter, func(col *plan.ColRef) bool {
-				col.RelPos, col.ColPos, col.Name, col.TblName, col.DbName = 0, ordinal, "", "", ""
+				col.RelPos, col.ColPos = 0, ordinal
 				ordinal++
 				return true
 			})
@@ -1243,8 +1243,14 @@ func normalizeCorrelatedSetFilter(expr *Expr, mapColumn func(*plan.ColRef) bool)
 	}
 	ok := true
 	_ = visitPlanExprTree(copy, func(e *Expr) error {
-		if col := e.GetCol(); col != nil && !mapColumn(col) {
-			ok = false
+		if col := e.GetCol(); col != nil {
+			// Compare the remapped binding and type. The original arm's
+			// display names do not identify the shared UNION output.
+			col.Name, col.TblName, col.DbName = "", "", ""
+			e.Typ.Table = ""
+			if !mapColumn(col) {
+				ok = false
+			}
 		}
 		return nil
 	})
@@ -1301,11 +1307,20 @@ func (builder *QueryBuilder) correlatedSetValuesHaveExactKeys(node *plan.Node) b
 	if len(values) == 0 {
 		return false
 	}
-	return builder.correlatedSetExprsHaveExactKeys(values)
+	return builder.correlatedSetExprsHaveExactKeys(node, values)
 }
 
-func (builder *QueryBuilder) correlatedSetExprsHaveExactKeys(values []*Expr) bool {
+func (builder *QueryBuilder) correlatedSetExprsHaveExactKeys(node *plan.Node, values []*Expr) bool {
 	for _, value := range values {
+		if value == nil {
+			return false
+		}
+		// UNION and DISTINCT group values. Adding the outer key preserves
+		// the grouping codec for floats, including signed zero and NaN.
+		// A correlation predicate still needs SQL equality, checked separately.
+		if (node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_DISTINCT) && types.T(value.Typ.Id).IsFloat() {
+			continue
+		}
 		_, canonical, err := PhysicalEqualityKey(builder.GetContext(), value)
 		if err != nil || (!canonical && !exactHashJoinEquality(value, value)) {
 			return false
@@ -1325,13 +1340,13 @@ func (builder *QueryBuilder) correlatedSetNodeHasExactKeys(node *plan.Node) bool
 		return builder.correlatedSetValuesHaveExactKeys(node)
 	case node.NodeType == plan.Node_AGG:
 		if len(node.GroupByHashKey) == 0 {
-			if !builder.correlatedSetExprsHaveExactKeys(node.GroupBy) {
+			if !builder.correlatedSetExprsHaveExactKeys(node, node.GroupBy) {
 				return false
 			}
 		} else {
 			for _, pos := range node.GroupByHashKey {
 				if pos < 0 || int(pos) >= len(node.GroupBy) ||
-					!builder.correlatedSetExprsHaveExactKeys(node.GroupBy[pos:pos+1]) {
+					!builder.correlatedSetExprsHaveExactKeys(node, node.GroupBy[pos:pos+1]) {
 					return false
 				}
 			}
@@ -1341,7 +1356,7 @@ func (builder *QueryBuilder) correlatedSetNodeHasExactKeys(node *plan.Node) bool
 			if f == nil || f.Func == nil {
 				return false
 			}
-			if uint64(f.Func.Obj)&function.Distinct != 0 && !builder.correlatedSetExprsHaveExactKeys(f.Args) {
+			if uint64(f.Func.Obj)&function.Distinct != 0 && !builder.correlatedSetExprsHaveExactKeys(node, f.Args) {
 				return false
 			}
 		}
@@ -1628,22 +1643,18 @@ func (builder *QueryBuilder) applyScalarUnionFilters(join *plan.Node, keyCount i
 	if err != nil {
 		return err
 	}
-	residual, err := builder.guardSetFilter(join.OnList, test)
+	// Keep both inputs inside CASE. A standalone arm predicate could
+	// be pushed to the scan, or run before the branch guard.
+	guard, err := combinePlanExprsBalanced(ctx, "and", DeepCopyExprList(join.OnList))
+	if err != nil {
+		return err
+	}
+	residual, err := BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{guard, test, DeepCopyExpr(constFalse)})
 	if err != nil {
 		return err
 	}
 	join.OnList = append(keys, residual)
 	return nil
-}
-
-// Keep both inputs inside CASE. A standalone arm predicate could be
-// pushed to the scan, or run before the branch guard.
-func (builder *QueryBuilder) guardSetFilter(keys []*Expr, test *Expr) (*Expr, error) {
-	guard, err := combinePlanExprsBalanced(builder.GetContext(), "and", DeepCopyExprList(keys))
-	if err != nil {
-		return nil, err
-	}
-	return BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*Expr{guard, test, DeepCopyExpr(constFalse)})
 }
 
 // A non-equality predicate can select several inner keys for one outer row.
@@ -1668,7 +1679,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	unsafeSetValues := false
 	var scans []int32
 	var constrainedFilters []*Expr
-	var guardedFilters []*plan.Node
+	guardedFilters := make(map[int32]bool)
 	filtersByScan := make(map[int32][]*Expr)
 	setPage := builder.isExistentialSetPage(subID, kind)
 	collectColumns := func(e *Expr) bool {
@@ -1767,7 +1778,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 					if kind != plan.SubqueryRef_SCALAR || !inSet || !aggregateDomainSafe(agg) {
 						return false
 					}
-					requiresExactDomain = true
+					requiresExactDomain, needsPartitioning = true, true
 				}
 				if ungrouped && aggexec.GetEmptyResultKind(agg.GetF().Func.Obj&function.DistinctMask) == aggexec.EmptyResultUnsupported {
 					return false
@@ -1796,7 +1807,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 					correlationNeedsDomain, needsPartitioning = true, true
 					continue
 				}
-				if mysqlSpecialDisplayColumn(expr) != nil || paginationExpressionSafeWithLiteralCasts(expr, true) ||
+				if mysqlSpecialDisplayColumn(expr) != nil || argumentComparisonSafe(expr) ||
 					setPage && node.NodeType == plan.Node_PROJECT && unionIntegerTextSource(expr) != nil {
 					continue
 				}
@@ -1856,13 +1867,19 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 			if len(filtersByScan[node.Children[0]]) == 0 {
 				return false
 			}
-			guardedFilters = append(guardedFilters, node)
+			guardedFilters[id] = true
+			needsPartitioning = true
 		}
 		for _, child := range node.Children {
 			if !check(child, inSet || set || distinct || node.NodeType == plan.Node_WINDOW,
 				beforeReduction || distinct || node.NodeType == plan.Node_AGG) {
 				return false
 			}
+		}
+		// A projected value that participates in duplicate elimination
+		// cannot be deferred to the final scalar lookup.
+		if requiresExactDomain && (node.NodeType == plan.Node_UNION || distinct) {
+			needsPartitioning = true
 		}
 		return true
 	}
@@ -1878,10 +1895,14 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		if !foundSet || unsafeSetValues || foundWindow || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
 			return subID, nil, false, false, nil
 		}
-		// A common key or a preserved scan can include unrequested rows.
-		// Restrict each arm to actual outer rows or their distinct tuples.
+		// A direct lookup can defer its value until the final match. A
+		// partitioned arm needs the scalar that decides demand before it
+		// filters or aggregates, even though SINGLE preserves row count.
+		input := builder.correlatedSetRowInput(outerID)
+		if !needsPartitioning || input == outerID || demand == nil || builder.scalarDemandAvailable(input, demand) {
+			outerID = input
+		}
 		needsPartitioning = true
-		outerID = builder.correlatedSetRowInput(outerID)
 	}
 	if foundWindow {
 		// Appending a GROUP BY key would lose the implicit empty group.
@@ -2058,7 +2079,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	guarded := selective
 	if guarded && !grouped {
 		if demand != nil && !hasCorrCol(demand) && containsOnlyTags(demand, outerTags) &&
-			paginationExpressionSafeWithLiteralCasts(demand, true) {
+			argumentComparisonSafe(demand) {
 			outerFilters = append(outerFilters, demand)
 		} else {
 			if strictKeys || hasUngrouped || fallibleWindow || requiresExactDomain || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
@@ -2121,20 +2142,6 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 			}
 		}
 	}
-	// Mutate only after the domain proof succeeds. The normal column
-	// remap below binds both the guard and the original predicate.
-	for _, n := range guardedFilters {
-		for i, f := range n.FilterList {
-			if hasCorrCol(f) || scalarUnionExprSafe(f) {
-				continue
-			}
-			masked, err := builder.guardSetFilter(filtersByScan[n.Children[0]], f)
-			if err != nil {
-				return subID, nil, false, false, err
-			}
-			n.FilterList[i] = masked
-		}
-	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {
 		if !scanDomain {
 			return builder.copyCorrelatedSetValueDomain(outerID, ctx, outerFilters, columns, outerKey)
@@ -2194,6 +2201,21 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		node.Children[0] = left
 		switch node.NodeType {
 		case plan.Node_FILTER, plan.Node_PROJECT:
+			if guardedFilters[id] {
+				// Leave the correlation on the join. Evaluate the local
+				// predicate in batches on matched rows before reduction.
+				var late []*Expr
+				early := node.FilterList[:0]
+				for _, f := range node.FilterList {
+					if hasCorrCol(f) || scalarUnionExprSafe(f) {
+						early = append(early, f)
+					} else {
+						late = append(late, f)
+					}
+				}
+				node.FilterList = early
+				id = builder.appendRowBoundFilter(ctx, id, late, nil)
+			}
 			exprs := node.FilterList
 			if node.NodeType == plan.Node_PROJECT {
 				exprs = node.ProjectList

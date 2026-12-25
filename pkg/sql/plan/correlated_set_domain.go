@@ -237,6 +237,16 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 			}
 			seenTags[tag] = true
 		}
+		if node.NodeType == plan.Node_SORT && mode == exactSetDomain && len(columns) > 0 &&
+			id == builder.correlatedSetRowInput(root) {
+			// The branch guard needs the preceding scalar on this page.
+			// Use the same boundary proof as a direct copy of the page.
+			scan, key, _, _ := builder.correlatedSetScanDomain(id, columns[0].GetCorr().RelPos)
+			page := builder.prepareCorrelatedSetPage(id, scan, key, columns, true)
+			// A shortened order would still copy unproved trailing expressions.
+			// Keep the input in this walk's shared binding and node checks.
+			return page != nil && len(page.OrderBy) == len(node.OrderBy) && visit(node.Children[0])
+		}
 		if node.Limit != nil || node.Offset != nil || node.RankOption != nil || node.NotCacheable ||
 			len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
 			return false
@@ -261,8 +271,10 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				!node.IsRightJoin && !node.IsEnd && len(node.BindingTags) == 1 &&
 				len(node.FilterList) == 0 && len(node.BlockFilterList) == 0 &&
 				slices.ContainsFunc(filters, func(e *Expr) bool { return containsTag(e, node.BindingTags[0]) })
+			single := mode == exactSetDomain && node.JoinType == plan.Node_SINGLE &&
+				!node.IsRightJoin && !node.IsEnd && node.SingleJoinDistinctKey == nil
 			ordinary := len(node.BindingTags) == 0 &&
-				(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT)
+				(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT || single)
 			if len(node.Children) != 2 || len(node.ProjectList) != 0 || !mark && !ordinary {
 				return false
 			}
@@ -271,7 +283,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				return false
 			}
 		case plan.Node_UNION_ALL:
-			if !forAggregate || len(node.Children) != 2 || len(node.BindingTags) != 1 || node.IsEnd ||
+			if mode == ordinarySetDomain || len(node.Children) != 2 || len(node.BindingTags) != 1 || node.IsEnd ||
 				len(node.OnList) != 0 || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 {
 				return false
 			}
@@ -285,11 +297,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				}
 				// Parameters are fixed for this execution, including in the
 				// original WHERE below an outer grouping.
-				if mode == exactSetDomain && id == root && node.NodeType == plan.Node_FILTER &&
-					correlatedScalarDomainPredicateSafe(expr) {
-					continue
-				}
-				if forAggregate && node.NodeType == plan.Node_FILTER {
+				if mode != ordinarySetDomain && node.NodeType == plan.Node_FILTER {
 					if !correlatedScalarDomainPredicateSafe(expr) {
 						return false
 					}
@@ -367,6 +375,9 @@ func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, 
 		for _, expr := range list {
 			remapCorrelatedSetDomainExpr(expr, tags)
 		}
+	}
+	for _, order := range copy.OrderBy {
+		remapCorrelatedSetDomainExpr(order.Expr, tags)
 	}
 	for i, old := range node.BindingTags {
 		copy.BindingTags[i] = builder.genNewBindTag()

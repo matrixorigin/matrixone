@@ -341,9 +341,16 @@ select coalesce((select v from scalar_i where k=o.id and v<0),(select k from fal
 select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id=4;
 select o.id,coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id in (2,4) order by o.id;
 select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>10 union select 0 from fallible where k=o.id and cast(s as signed)>20)) as n from scalar_o o where o.id=4;
+-- The two arms expose the same typed key from different tables.
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<>3 union all select v from scalar_i where k=o.id and k=3)) as n from scalar_o o where o.id>=2 order by o.id;
+-- Filter by the first scalar before duplicate elimination reads the value.
+select o.id,coalesce((select v from scalar_i where k=o.id union all select 0 from scalar_i where k=o.id and k<0),(select cast(s as signed) from fallible where k=o.id union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id in (2,4) order by o.id;
 -- A filter below grouping cannot be moved across it to the match.
 select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
-select coalesce((select v from scalar_i where k=o.id),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
+-- The first scalar shields bad text at key 2. The page also needs the fallback at 4.
+select o.id,coalesce((select v from scalar_i where k=o.id),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+select o.id,coalesce((select v from scalar_i where k=o.id),(select avg(k) from fallible where k=o.id and cast(s as signed)>0 group by k union select 4 from fallible where k=o.id and k>=4)) as n from scalar_o o where o.id>=2 order by o.id limit 2 offset 1;
+select o.id,coalesce((select v from scalar_i where k=o.id and k<>2),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id in (2,4) order by o.id;
 -- The alias decides if the second scalar is needed. Hoisting it would raise 1242.
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n>0,0,(select v from scalar_i)) limit 1;
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n<0,0,(select v from scalar_i)) limit 1;

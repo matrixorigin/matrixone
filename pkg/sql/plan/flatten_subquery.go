@@ -3189,8 +3189,11 @@ func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*pla
 		return nil, unsupported()
 	}
 	for i := baseWidth; i < len(left.ProjectList); i++ {
-		if !hashEqualityKeySupported(&left.ProjectList[i].Typ) ||
-			!equalPlanType(&left.ProjectList[i].Typ, &right.ProjectList[i].Typ) {
+		// A hidden key binds to the set output. Retain its complete type
+		// contract, but not the producing table's name.
+		l, r := left.ProjectList[i].Typ, right.ProjectList[i].Typ
+		l.Table, r.Table = "", ""
+		if !hashEqualityKeySupported(&l) || !equalPlanType(&l, &r) {
 			return nil, unsupported()
 		}
 	}
@@ -3201,7 +3204,7 @@ func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*pla
 				return false
 			}
 			used[col.ColPos] = struct{}{}
-			col.RelPos, col.Name = node.BindingTags[0], ""
+			col.RelPos = node.BindingTags[0]
 			return true
 		})
 	}
