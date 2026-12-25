@@ -1275,7 +1275,9 @@ func (builder *QueryBuilder) selectReplaceWriters(
 			return 0, err
 		}
 	}
-	return builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{id}, FilterList: []*Expr{keep}}, ctx), nil
+	// The decision belongs to this input/victim pair. With no conflicting
+	// inputs every row survives, so size downstream joins for the full input.
+	return builder.appendRowBoundFilter(ctx, id, []*Expr{keep}, nil), nil
 }
 
 func ensureName2ColIndexForReplace(tableDef *TableDef) {
