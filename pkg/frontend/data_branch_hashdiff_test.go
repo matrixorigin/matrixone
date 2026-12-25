@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2001,47 +2000,50 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 		require.ErrorIs(t, err, wantErr)
 	})
 
-	t.Run("float primary key join matches NaN explicitly", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+	for _, group := range dataBranchFloatLiterals {
+		t.Run(group.sqlType+" primary key probe preserves bits", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			tblStuff := newTestBranchTableStuff(ctrl)
+			lcaRel := mock_frontend.NewMockRelation(ctrl)
+			tblStuff.lcaRel = lcaRel
+			tblStuff.def.colTypes[0] = group.typ.ToType()
+			targetDef := tblStuff.tarRel.GetTableDef(context.Background())
+			targetDef.Cols[0].Typ = plan.Type{Id: int32(group.typ)}
+			baseDef := tblStuff.baseRel.GetTableDef(context.Background())
+			baseDef.Cols[0].Typ = plan.Type{Id: int32(group.typ)}
+			lcaDef := newTestBranchTableDef("lca_tbl", "name")
+			lcaDef.Cols[0].Typ = plan.Type{Id: int32(group.typ)}
+			lcaRel.EXPECT().GetTableDef(gomock.Any()).Return(lcaDef).AnyTimes()
+			lcaRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(76)).AnyTimes()
 
-		tblStuff := newTestBranchTableStuff(ctrl)
-		tblStuff.lcaRel = mock_frontend.NewMockRelation(ctrl)
-		tblStuff.def.colTypes[0] = types.T_float64.ToType()
-		targetDef := tblStuff.tarRel.GetTableDef(context.Background())
-		targetDef.Cols[0].Typ = plan.Type{Id: int32(types.T_float64)}
-		baseDef := tblStuff.baseRel.GetTableDef(context.Background())
-		baseDef.Cols[0].Typ = plan.Type{Id: int32(types.T_float64)}
-		lcaDef := newTestBranchTableDef("lca_tbl", "name")
-		lcaDef.Cols[0].Typ = plan.Type{Id: int32(types.T_float64)}
-		tblStuff.lcaRel.(*mock_frontend.MockRelation).EXPECT().GetTableDef(gomock.Any()).Return(lcaDef).AnyTimes()
-		tblStuff.lcaRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(uint64(76)).AnyTimes()
+			tBat := batch.NewWithSize(1)
+			tBat.Vecs[0] = vector.NewVec(group.typ.ToType())
+			defer tBat.Clean(ses.proc.Mp())
+			var wantRows []string
+			for i, value := range group.values {
+				require.NoError(t, vector.AppendAny(tBat.Vecs[0], value.value, false, ses.proc.Mp()))
+				wantRows = append(wantRows, fmt.Sprintf("row(%d,%s)", i, value.bitLiteral(group.sqlType)))
+			}
+			tBat.SetRowCount(len(group.values))
 
-		wantErr := moerr.NewInternalErrorNoCtx("stop after sql capture")
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, sql string) error {
-				require.Contains(t, sql,
-					"values row(0,bit_cast(unhex('010000000000f87f') as double)),row(1,cast(1.25 as double))")
-				right := "cast(pks.`__mo_data_branch_pk_0` as DOUBLE)"
-				require.Contains(t, sql, dataBranchSQLKeyEqual("lca.`id`", right, types.T_float64.ToType()))
-				return wantErr
-			}).
-			Times(1)
+			wantErr := moerr.NewInternalErrorNoCtx("stop after sql capture")
+			bh := mock_frontend.NewMockBackgroundExec(ctrl)
+			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, sql string) error {
+					require.Contains(t, sql, "values "+strings.Join(wantRows, ","))
+					right := "cast(pks.`__mo_data_branch_pk_0` as " + strings.ToUpper(group.sqlType) + ")"
+					require.Contains(t, sql, "serial(lca.`id`) = serial("+right+")")
+					return wantErr
+				}).
+				Times(1)
 
-		tBat := batch.NewWithSize(1)
-		tBat.Vecs[0] = vector.NewVec(types.T_float64.ToType())
-		require.NoError(t, vector.AppendFixed(tBat.Vecs[0], math.NaN(), false, ses.proc.Mp()))
-		require.NoError(t, vector.AppendFixed(tBat.Vecs[0], 1.25, false, ses.proc.Mp()))
-		tBat.SetRowCount(2)
-		defer tBat.Clean(ses.proc.Mp())
-
-		_, err := handleDelsOnLCA(
-			context.Background(), ses, bh, tBat, tblStuff,
-			types.BuildTS(10, 0).ToTimestamp(),
-		)
-		require.ErrorIs(t, err, wantErr)
-	})
+			_, err := handleDelsOnLCA(
+				context.Background(), ses, bh, tBat, tblStuff,
+				types.BuildTS(10, 0).ToTimestamp(),
+			)
+			require.ErrorIs(t, err, wantErr)
+		})
+	}
 
 	t.Run("internal aliases do not collide with user primary key", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
