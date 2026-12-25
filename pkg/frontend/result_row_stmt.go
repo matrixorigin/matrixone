@@ -814,6 +814,10 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 		}
 
 	case *tree.ExplainAnalyze:
+		if len(execCtx.proc.GetSessionInfo().SeqAddValues) != 0 {
+			ses.AddSeqValues(execCtx.proc)
+		}
+		ses.SetSeqLastValue(execCtx.proc)
 		queryPlan := execCtx.cw.Plan()
 		txnHaveDDL := false
 		ws := ses.proc.GetTxnOperator().GetWorkspace()

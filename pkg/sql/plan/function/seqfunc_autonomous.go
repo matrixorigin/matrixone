@@ -943,24 +943,25 @@ func emitAdvance[T constraints.Integer](ctx context.Context, lsn, minv, maxv, in
 }
 
 // checkSequenceGeneration verifies the caller's physical identity before
-// either NEXTVAL or SETVAL can touch the committed row.
-func checkSequenceGeneration(ctx context.Context, proc *process.Process, e engine.Engine, txn client.TxnOperator, db, name, wantDB string, wantRel uint64) error {
+// either NEXTVAL or SETVAL can touch the committed row. On success it returns
+// the stable identity used for session publication, not allocation retry.
+func checkSequenceGeneration(ctx context.Context, proc *process.Process, e engine.Engine, txn client.TxnOperator, db, name, wantDB string, wantRel uint64) (uint64, error) {
 	database, err := e.Database(ctx, db, txn)
 	if err != nil {
 		if isSeqNotVisibleErr(err) {
-			return errSeqLocalGeneration
+			return 0, errSeqLocalGeneration
 		}
-		return err
+		return 0, err
 	}
 	if database.GetDatabaseId(ctx) != wantDB {
-		return errSeqLocalGeneration
+		return 0, errSeqLocalGeneration
 	}
 	rel, err := database.Relation(ctx, name, nil)
 	if err != nil {
 		if isSeqNotVisibleErr(err) {
-			return errSeqLocalGeneration
+			return 0, errSeqLocalGeneration
 		}
-		return err
+		return 0, err
 	}
 	if rel.GetTableID(ctx) != wantRel {
 		// ALTER replaces the relation in the same database. Only the
@@ -968,11 +969,14 @@ func checkSequenceGeneration(ctx context.Context, proc *process.Process, e engin
 		// from a concurrent DROP and recreation by another transaction.
 		created, ok := proc.GetTxnOperator().GetWorkspace().(client.TableCreationView)
 		if ok && created.IsTableCreatedInTxn(wantRel) {
-			return errSeqLocalGeneration
+			return 0, errSeqLocalGeneration
 		}
-		return &seqStaleGenerationError{moerr.NewLockTableBindChanged(ctx)}
+		return 0, &seqStaleGenerationError{moerr.NewLockTableBindChanged(ctx)}
 	}
-	return requireSequence(ctx, rel)
+	if err := requireSequence(ctx, rel); err != nil {
+		return 0, err
+	}
+	return SequenceSessionKey(ctx, rel), nil
 }
 
 // nextvalAutonomousBatch allocates n values in one autonomous transaction.
@@ -993,10 +997,13 @@ func nextvalAutonomousBatch(tblname, db string, proc *process.Process, e engine.
 		return nil, err
 	}
 	var outs []string
+	var sessionKey uint64
 	fn := func(attemptCtx context.Context, te executor.TxnExecutor) error {
-		if err := checkSequenceGeneration(attemptCtx, proc, e, te.Txn(), db, tblname, wantDB, wantRel); err != nil {
+		key, err := checkSequenceGeneration(attemptCtx, proc, e, te.Txn(), db, tblname, wantDB, wantRel)
+		if err != nil {
 			return err
 		}
+		sessionKey = key
 		res, err := te.Exec("select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
 			sequenceTableName(db, tblname)+" for update", env.stmt)
 		if err != nil {
@@ -1066,7 +1073,7 @@ func nextvalAutonomousBatch(tblname, db string, proc *process.Process, e engine.
 		retryState.RemoveWatchByName(db, tblname)
 	}
 	for _, out := range outs {
-		proc.GetSessionInfo().SeqAddValues[wantRel] = out
+		proc.GetSessionInfo().SeqAddValues[sessionKey] = out
 	}
 	return outs, nil
 }
@@ -1189,7 +1196,7 @@ func nextvalLocal(tblname, db string, proc *process.Process, rel engine.Relation
 		return "", err
 	}
 	out := r.format(write.bits)
-	proc.GetSessionInfo().SeqAddValues[relID] = out
+	proc.GetSessionInfo().SeqAddValues[SequenceSessionKey(proc.Ctx, rel)] = out
 	return out, nil
 }
 
@@ -1244,10 +1251,13 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 		return "", err
 	}
 	var out string
+	var sessionKey uint64
 	fn := func(attemptCtx context.Context, te executor.TxnExecutor) error {
-		if err := checkSequenceGeneration(attemptCtx, proc, e, te.Txn(), db, tblname, wantDB, wantRel); err != nil {
+		key, err := checkSequenceGeneration(attemptCtx, proc, e, te.Txn(), db, tblname, wantDB, wantRel)
+		if err != nil {
 			return err
 		}
+		sessionKey = key
 		res, err := te.Exec("select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
 			sequenceTableName(db, tblname)+" for update", env.stmt)
 		if err != nil {
@@ -1283,7 +1293,7 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 		retryState.MarkSetvalCommitted()
 		retryState.RemoveWatchByName(db, tblname)
 	}
-	setvalPublish(proc, wantRel, out, iscalled)
+	setvalPublish(proc, sessionKey, out, iscalled)
 	return out, nil
 }
 
@@ -1313,7 +1323,7 @@ func setvalLocal(tblname, setnum string, iscalled bool, db string, proc *process
 		retry.MarkLocalSetval()
 	}
 	relID := rel.GetTableID(proc.Ctx)
-	setvalPublish(proc, relID, out, iscalled)
+	setvalPublish(proc, SequenceSessionKey(proc.Ctx, rel), out, iscalled)
 	if set := proc.GetSequenceObligationSet(); set != nil {
 		set.StageRemoval(relID)
 	}

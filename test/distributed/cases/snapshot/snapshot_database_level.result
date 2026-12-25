@@ -94,6 +94,8 @@ sn1    2025-07-19 05:51:20.510677    account    acc01            acc01
 drop snapshot if exists sn1;
 drop account if exists acc01;
 drop account if exists acc02;
+drop snapshot if exists before_fulltext_owner;
+create snapshot before_fulltext_owner for cluster;
 create account acc02 admin_name = 'test_account' identified by '111';
 drop database if exists test01;
 create database test01;
@@ -209,7 +211,8 @@ show create table v01;
 v01  ¦  create view `v01` as select `src`.`id` as `id`, `src`.`body` as `body`, `src`.`title` as `title` from `src`  ¦  utf8mb4  ¦  utf8mb4_general_ci
 drop snapshot if exists spsp02;
 create snapshot spsp02 for account acc02;
-drop account acc02;
+restore cluster{snapshot='before_fulltext_owner'};
+drop snapshot before_fulltext_owner;
 restore account acc02{snapshot="spsp02"};
 select count(*)
 from mo_catalog.__mo_index_unique_mo_tables_logical_id i

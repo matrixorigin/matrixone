@@ -1,0 +1,189 @@
+drop database if exists issue35477;
+create database issue35477;
+use issue35477;
+create table t(v int primary key);
+insert into t values(1),(2),(3);
+create sequence s as bigint start with 1 no cycle;
+explain select v from t order by v limit cast(nextval('s') as signed);
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: t.v INTERNAL  𝄀
+        Limit: cast(cast(nextval('s') AS BIGINT) AS BIGINT UNSIGNED)  𝄀
+        Send Message: [tag 1 , type MsgTopValue]  𝄀
+        ->  Table Scan on issue35477.t  𝄀
+              Sort Key: t.v INTERNAL  𝄀
+              Recv Message: [tag 1 , type MsgTopValue]
+select v from t order by v limit cast(nextval('s') as signed);
+➤ v[4,32,0]  𝄀
+1
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select v from t order by v limit cast(nextval('s') as signed);
+➤ v[4,32,0]  𝄀
+1  𝄀
+2
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence su as bigint start with 1 no cycle;
+select count(*) as n from (select v from t limit cast(nextval('su') as signed)) d;
+➤ n[-5,64,0]  𝄀
+1
+select last_seq_num,is_called from su;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select count(*) as n from (select v from t limit cast(nextval('su') as signed)) d;
+➤ n[-5,64,0]  𝄀
+2
+select last_seq_num,is_called from su;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence sp as bigint start with 1 no cycle;
+prepare stmt_next from 'select v from t order by v limit cast(nextval(''sp'') as signed)';
+select last_seq_num,is_called from sp;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  0
+execute stmt_next;
+➤ v[4,32,0]  𝄀
+1
+select last_seq_num,is_called from sp;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+execute stmt_next;
+➤ v[4,32,0]  𝄀
+1  𝄀
+2
+select last_seq_num,is_called from sp;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+deallocate prepare stmt_next;
+create sequence so as bigint start with 1 no cycle;
+select v from t order by v limit 2 offset cast(nextval('so') as signed);
+➤ v[4,32,0]  𝄀
+2  𝄀
+3
+select last_seq_num,is_called from so;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select v from t order by v limit 2 offset cast(nextval('so') as signed);
+➤ v[4,32,0]  𝄀
+3
+select last_seq_num,is_called from so;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+select v from t order by v limit cast(1 as signed);
+➤ v[4,32,0]  𝄀
+1
+select v from t order by v limit 1+0;
+➤ v[4,32,0]  𝄀
+1
+create table l(id int primary key);
+create table r(id int primary key,v int);
+insert into l values(1),(2),(3);
+insert into r values(1,10),(3,30);
+create sequence slj as bigint start with 1 no cycle;
+select l.id,r.v from l left join r on l.id=r.id order by l.id limit cast(nextval('slj') as signed);
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+select last_seq_num,is_called from slj;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select l.id,r.v from l left join r on l.id=r.id order by l.id limit cast(nextval('slj') as signed);
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  null
+select last_seq_num,is_called from slj;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create table tm(id int primary key,a varchar(20));
+create index idxm using master on tm(a);
+insert into tm values(1,'x'),(2,'x'),(3,'x'),(4,'y'),(5,'x');
+create sequence sm as bigint start with 1 no cycle;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm') as signed)) d;
+➤ n[-5,64,0]  𝄀
+1
+select last_seq_num,is_called from sm;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm') as signed)) d;
+➤ n[-5,64,0]  𝄀
+2
+select last_seq_num,is_called from sm;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence sm0 as bigint start with 1 no cycle;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
+➤ n[-5,64,0]  𝄀
+1
+select last_seq_num,is_called from sm0;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
+➤ n[-5,64,0]  𝄀
+2
+select last_seq_num,is_called from sm0;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence sr as bigint start with 1 no cycle;
+prepare stmt_recursive from 'with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset cast(nextval(''sr'') as signed)) select n from c order by n';
+select last_seq_num,is_called from sr;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  0
+execute stmt_recursive;
+➤ n[4,32,0]  𝄀
+2  𝄀
+3
+select last_seq_num,is_called from sr;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+execute stmt_recursive;
+➤ n[4,32,0]  𝄀
+3  𝄀
+4
+select last_seq_num,is_called from sr;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+deallocate prepare stmt_recursive;
+create sequence srl as bigint start with 2 no cycle;
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit cast(nextval('srl') as signed) offset 1) select n from c order by n;
+➤ n[4,32,0]  𝄀
+2  𝄀
+3
+select last_seq_num,is_called from srl;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence srll as bigint start with 2 no cycle;
+create sequence sro as bigint start with 1 no cycle;
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit cast(nextval('srll') as signed) offset cast(nextval('sro') as signed)) select n from c order by n;
+➤ n[4,32,0]  𝄀
+2  𝄀
+3
+select last_seq_num,is_called from srll;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+select last_seq_num,is_called from sro;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset 1) select n from c order by n;
+➤ n[4,32,0]  𝄀
+2  𝄀
+3
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset cast(nextval('missing_recursive_seq') as signed)) select n from c order by n;
+-- @regex("no such table", true)
+no such table issue35477.missing_recursive_seq
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset 1) select n from c order by n;
+➤ n[4,32,0]  𝄀
+2  𝄀
+3
+select v from t order by v limit cast(nextval('missing_seq') as signed);
+-- @regex("no such table", true)
+no such table issue35477.missing_seq
+select v from t order by v limit 1;
+➤ v[4,32,0]  𝄀
+1
+drop database issue35477;
+select count(*) as remaining from mo_catalog.mo_tables where reldatabase = 'issue35477';
+➤ remaining[-5,64,0]  𝄀
+0

@@ -191,7 +191,7 @@ prepare ps9 from 'insert all into seqs9 (seq, val) values (0, lo) into seqs9 (se
 not supported: multi-table INSERT where INTO clauses disagree on whether auto_increment column 'seq' of table 'seqs9' is generated (every clause must omit it or supply a value that cannot be NULL)
 set sql_mode = default;
 execute ps9;
-invalid state prepared statement 'ps9' does not exist
+Unknown prepared statement handler (ps9) given to EXECUTE
 select count(*) from seqs9;
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -202,7 +202,7 @@ prepare ps10 from 'insert all into seqs9 (seq, val) values (0, lo) into seqs9 (s
 not supported: multi-table INSERT where INTO clauses disagree on whether auto_increment column 'seq' of table 'seqs9' is generated (every clause must omit it or supply a value that cannot be NULL)
 set sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
 execute ps10;
-invalid state prepared statement 'ps10' does not exist
+Unknown prepared statement handler (ps10) given to EXECUTE
 select count(*) from seqs9;
 ➤ count(*)[-5,64,0]  𝄀
 0
