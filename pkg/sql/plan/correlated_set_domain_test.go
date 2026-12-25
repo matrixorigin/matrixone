@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
+func TestCorrelatedSetPageInputs(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
 	for id, name := range []string{"page_outer", "page_inner"} {
@@ -36,6 +36,15 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 		ctx.tables[name] = table
 		ctx.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(table.TblId)}
 	}
+	t.Run("sort sibling reuses scalar", func(t *testing.T) {
+		for _, suffix := range []string{"", " limit 1"} {
+			q := buildSetPageQuery(t, ctx, `select o.k,
+				(select cast(concat('1',i.v) as signed) from page_inner i where i.k=o.k
+				 union all select 0 from page_inner i where i.k=o.k and i.k<0) n
+				from page_outer o order by n+(select 1),o.k`+suffix, false)
+			require.Equal(t, 1, countReachableNodeType(q, plan.Node_UNION_ALL))
+		}
+	})
 	t.Run("scalar", func(t *testing.T) {
 		checkSetPageBranches(t, ctx, `select o.k,
 			(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
@@ -58,7 +67,7 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 	}
 }
 
-func checkSetPageBranches(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool, wantOffset uint64) {
+func buildSetPageQuery(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool) *plan.Query {
 	t.Helper()
 	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
 	require.NoError(t, err)
@@ -68,6 +77,12 @@ func checkSetPageBranches(t *testing.T, ctx *MockCompilerContext, sql string, pr
 	require.NoError(t, err)
 	q := p.GetQuery()
 	require.NotNil(t, q)
+	return q
+}
+
+func checkSetPageBranches(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool, wantOffset uint64) {
+	t.Helper()
+	q := buildSetPageQuery(t, ctx, sql, prepare)
 	var unions []*plan.Node
 	var findUnions func(int32)
 	findUnions = func(id int32) {

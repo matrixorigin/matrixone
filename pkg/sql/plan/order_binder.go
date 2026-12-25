@@ -182,6 +182,27 @@ func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bo
 }
 
 func (b *distinctOrderBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
+	if depth > 0 && b.hiddenInputs != nil {
+		// Resolve names and grouping in the original scope. Only references
+		// to this block cross the projection; leave deeper ancestors alone.
+		expr, err := b.hiddenInputs.BindColRef(astExpr, depth, isRoot)
+		if err != nil {
+			return nil, err
+		}
+		err = visitExecutablePlanExprTree(expr, func(e *Expr) error {
+			ref := e.GetCorr()
+			if ref == nil || ref.Depth != depth || ref.RelPos == b.ctx.projectTag {
+				return nil
+			}
+			pos, err := appendOrderByProjectExpr(b.ctx, GetColExpr(e.Typ, ref.RelPos, ref.ColPos))
+			if err != nil {
+				return err
+			}
+			ref.RelPos, ref.ColPos = b.ctx.projectTag, pos
+			return nil
+		})
+		return expr, err
+	}
 	pos, err := b.projectColPosition(astExpr, isRoot)
 	if err == errDistinctOrderNotProjected && b.hiddenInputs != nil {
 		return b.bindHiddenInput(astExpr, depth, isRoot)
@@ -394,8 +415,16 @@ func (b *distinctOrderBinder) BindWinFunc(_ string, astExpr *tree.FuncExpr, dept
 	return nil, errDistinctOrderNotProjected
 }
 
-func (b *distinctOrderBinder) BindSubquery(*tree.Subquery, bool) (*plan.Expr, error) {
-	return nil, errDistinctOrderNotProjected
+func (b *distinctOrderBinder) BindSubquery(ast *tree.Subquery, isRoot bool) (*plan.Expr, error) {
+	if b.hiddenInputs == nil {
+		return nil, errDistinctOrderNotProjected
+	}
+	// The sort subquery runs on the projected row, so bind references
+	// back to this block through the same slots used by the sort key.
+	parent := b.ctx.binder
+	b.ctx.binder = b
+	defer func() { b.ctx.binder = parent }()
+	return b.baseBindSubquery(ast, isRoot)
 }
 
 func (b *distinctOrderBinder) BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error) {
@@ -663,7 +692,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 }
 
 // A conditional reference alone cannot force a scalar before pagination.
-func (ctx *BindContext) requiredSortProjects(orders []*plan.OrderBySpec) []bool {
+func (builder *QueryBuilder) requiredSortProjects(ctx *BindContext, orders []*plan.OrderBySpec) []bool {
 	keys := make([]bool, len(ctx.projects))
 	mark := func(tag, pos int32) {
 		if tag == ctx.projectTag && pos >= 0 && int(pos) < len(keys) {
@@ -677,7 +706,7 @@ func (ctx *BindContext) requiredSortProjects(orders []*plan.OrderBySpec) []bool 
 			continue
 		}
 		refs := make(map[[2]int32]int)
-		if !collectScalarDemand(expr, refs, true) {
+		if !collectScalarDemand(expr, refs, builder) {
 			continue
 		}
 		for ref := range refs {

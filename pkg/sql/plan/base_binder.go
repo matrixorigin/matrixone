@@ -5471,7 +5471,7 @@ func evalConstantRoundingDigitsExpr(
 		switch fid {
 		case function.CASE:
 			for i := range fn.Args {
-				args[i] = typedNullRoundingArg(fn.Args[i].Typ)
+				args[i] = makeTypedNull(fn.Args[i].Typ)
 			}
 			matched := false
 			for i := 0; i+1 < len(fn.Args); i += 2 {
@@ -5500,7 +5500,7 @@ func evalConstantRoundingDigitsExpr(
 
 		case function.IFF:
 			for i := range fn.Args {
-				args[i] = typedNullRoundingArg(fn.Args[i].Typ)
+				args[i] = makeTypedNull(fn.Args[i].Typ)
 			}
 			cond, ok := evalConstantRoundingDigitsExpr(fn.Args[0], proc, isPrepared)
 			if !ok {
@@ -5523,7 +5523,7 @@ func evalConstantRoundingDigitsExpr(
 
 		case function.COALESCE:
 			for i := range fn.Args {
-				args[i] = typedNullRoundingArg(fn.Args[i].Typ)
+				args[i] = makeTypedNull(fn.Args[i].Typ)
 			}
 			for i, arg := range fn.Args {
 				val, ok := evalConstantRoundingDigitsExpr(arg, proc, isPrepared)
@@ -5591,14 +5591,6 @@ func evalConstantIffCondition(cond *plan.Expr, proc *process.Process) (bool, boo
 		}
 	}
 	return false, false
-}
-
-func typedNullRoundingArg(typ plan.Type) *plan.Expr {
-	typ.NotNullable = false
-	return &plan.Expr{
-		Typ:  typ,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
 }
 
 func isSqlModeDependentTemporalCastFn(fn *plan.Function) bool {

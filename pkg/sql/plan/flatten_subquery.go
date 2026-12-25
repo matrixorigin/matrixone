@@ -1196,6 +1196,18 @@ func (builder *QueryBuilder) flattenSubquery(
 			return nodeID, nil, err
 		}
 
+		// Predicate pull-up restricts matches, not the rows used to build
+		// SINGLE. Check the actual fallback even if the domain proof stopped
+		// before reaching a fallible projection.
+		if builder.hasCorrelatedSet && subCtx.isCorrelated && !partitionedSet && !commonSetInput &&
+			!finalizeProjection && scalarMatch == nil && !rootLimitIsZero && len(joinPreds) > 0 {
+			postJoinProjection, err = builder.scalarUnionPostJoinValue(subID, subCtx)
+			if err != nil {
+				return nodeID, nil, err
+			}
+			finalizeProjection = postJoinProjection != nil
+		}
+
 		nodeID = builder.appendNode(&plan.Node{
 			NodeType:              plan.Node_JOIN,
 			Children:              []int32{nodeID, subID},
@@ -1605,6 +1617,12 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 // an inner function below the join could raise an error for a row that was not
 // selected by the correlated subquery.
 func (builder *QueryBuilder) liftCorrelatedScalarProjection(ctx *BindContext, node *plan.Node, expr *plan.Expr) *plan.Expr {
+	return liftScalarLeaves(expr, func(col *Expr) *Expr {
+		return builder.pullupThroughProj(ctx, node, ctx.projectTag, col)
+	})
+}
+
+func liftScalarLeaves(expr *Expr, export func(*Expr) *Expr) *Expr {
 	var originals, projected []*plan.Expr
 	var lift func(*plan.Expr) *plan.Expr
 	lift = func(value *plan.Expr) *plan.Expr {
@@ -1618,7 +1636,7 @@ func (builder *QueryBuilder) liftCorrelatedScalarProjection(ctx *BindContext, no
 				}
 			}
 			originals = append(originals, DeepCopyExpr(value))
-			column := builder.pullupThroughProj(ctx, node, ctx.projectTag, value)
+			column := export(value)
 			projected = append(projected, column)
 			return DeepCopyExpr(column)
 		case *plan.Expr_F:

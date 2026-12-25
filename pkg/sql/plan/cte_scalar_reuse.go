@@ -97,7 +97,7 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 				if ref[0] != node.BindingTags[0] || ref[1] < 0 || int(ref[1]) >= len(node.ProjectList) {
 					return 0, false
 				}
-				if !collectScalarDemand(node.ProjectList[ref[1]], childDemand, false) {
+				if !collectScalarDemand(node.ProjectList[ref[1]], childDemand, nil) {
 					return 0, false
 				}
 			}
@@ -145,7 +145,7 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 				delete(childDemand, ref)
 			}
 			for _, order := range node.OrderBy {
-				if order == nil || !collectScalarDemand(order.Expr, childDemand, false) {
+				if order == nil || !collectScalarDemand(order.Expr, childDemand, nil) {
 					return 0, false
 				}
 			}
@@ -201,30 +201,65 @@ func cteScalarLimitCovers(limit *planpb.Expr, bound uint64) bool {
 // collectScalarDemand collects only unconditional dependencies. The caller
 // discards all collected references if the proof fails. Validate the whole
 // tree once, including any arguments that can be skipped at execution.
-func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int, sortKey bool) bool {
-	return expr != nil && exprCanRemoveProject(expr) && collectDemandRefs(expr, demand, sortKey)
+// Only a derived ORDER BY can consume a separately bound subquery. The
+// shared CTE proof passes no sort builder and keeps its full-drain rules.
+func collectScalarDemand(expr *planpb.Expr, demand map[[2]int32]int, order *QueryBuilder) bool {
+	if expr == nil || !exprCanRemoveProject(expr) {
+		return false
+	}
+	_, ok := collectDemandRefs(expr, demand, order)
+	return ok
 }
 
-func collectDemandRefs(expr *planpb.Expr, demand map[[2]int32]int, sortKey bool) bool {
+// Return whether the expression reads an unconditional input separately
+// from whether the proof succeeded. A subquery is an input but does not
+// have a projection slot of its own. Accumulate references in one pass.
+func collectDemandRefs(expr *planpb.Expr, demand map[[2]int32]int, order *QueryBuilder) (readsInput, ok bool) {
 	switch e := expr.Expr.(type) {
+	case *planpb.Expr_Sub:
+		if order == nil || e.Sub == nil {
+			return false, false
+		}
+		if e.Sub.Typ == planpb.SubqueryRef_SCALAR {
+			if p := order.noFromSubqueryProject(e.Sub.NodeId); p != nil {
+				// Flattening can replace SELECT without FROM by its value.
+				// A parameter, NULL or empty page must not force a sibling.
+				if p.Limit != nil || p.Offset != nil || len(p.ProjectList) != 1 {
+					return false, false
+				}
+				lit := p.ProjectList[0].GetLit()
+				return true, lit != nil && !lit.Isnull
+			}
+		}
+		if e.Sub.Child != nil {
+			if _, ok := collectDemandRefs(e.Sub.Child, demand, order); !ok {
+				return false, false
+			}
+		}
+		return true, true
 	case *planpb.Expr_Col:
 		demand[[2]int32{e.Col.RelPos, e.Col.ColPos}] = 1
+		return true, true
 	case *planpb.Expr_Lit, *planpb.Expr_T:
+		return false, true
 	case *planpb.Expr_F:
 		if e.F.Func == nil {
-			return false
+			return false, false
 		}
 		args := e.F.Args
 		// A bound sort key reads its operands as in evalWithMasks. A
 		// conditional only needs its first input. Logical expressions can
 		// short-circuit or simplify away either side.
-		if sortKey {
+		if order != nil {
 			id, _ := function.DecodeOverloadID(e.F.Func.Obj)
 			switch {
 			case hasSelectiveArgs(id):
-				return len(args) > 0 && args[0] != nil && collectDemandRefs(args[0], demand, sortKey)
+				if len(args) == 0 || args[0] == nil {
+					return false, false
+				}
+				return collectDemandRefs(args[0], demand, order)
 			case id == function.AND || id == function.OR:
-				return true
+				return false, true
 			}
 		}
 		switch e.F.Func.ObjName {
@@ -233,53 +268,51 @@ func collectDemandRefs(expr *planpb.Expr, demand map[[2]int32]int, sortKey bool)
 			// tested column is necessary regardless of which arm is selected.
 			// Other conditionals may fold away a syntactic column reference.
 			if len(args) != 3 || args[1].GetLit() == nil || !args[1].GetLit().Isnull {
-				return true
+				return false, true
 			}
 			condition := args[0].GetF()
 			if condition.GetFunc().GetObjName() != "=" || len(condition.Args) != 2 ||
 				condition.Args[0].GetCol() == nil || condition.Args[1].GetLit() == nil ||
 				condition.Args[1].GetLit().Isnull || !exprStructuralEqual(condition.Args[0], args[2]) {
-				return true
+				return false, true
 			}
-			return collectDemandRefs(condition.Args[0], demand, sortKey)
+			return collectDemandRefs(condition.Args[0], demand, order)
 		case "isnull", "is_null", "isnotnull", "is_not_null":
 			if len(args) != 1 || args[0] == nil {
-				return false
+				return false, false
 			}
 			if args[0].Typ.NotNullable {
-				return true
+				return false, true
 			}
 		case "+", "-", "*", "/", "=", "<>", "<", ">", "<=", ">=", "cast", "abs", "round", "format", "concat":
 			// Supported by both ordinary sort keys and scalar CTE reuse.
 		default:
 			// A shared CTE producer has the stronger full-drain contract.
-			if !sortKey {
-				return true
+			if order == nil {
+				return false, true
 			}
 		}
 		for _, arg := range args {
 			if arg == nil {
-				return false
+				return false, false
 			}
 			if literal := arg.GetLit(); literal != nil && literal.Isnull {
-				return true
+				return false, true
 			}
 		}
 		for _, arg := range args {
-			refs := make(map[[2]int32]int)
-			if !collectDemandRefs(arg, refs, sortKey) || arg.GetF() != nil && len(refs) == 0 && !cteScalarNonNullLiteralCast(arg) {
+			input, valid := collectDemandRefs(arg, demand, order)
+			if !valid || !input && arg.GetF() != nil && !cteScalarNonNullLiteralCast(arg) {
 				// A constant/conditional function argument can fold to NULL
 				// and erase its siblings. Do not evaluate it during this proof.
-				return false
+				return false, false
 			}
-			for ref := range refs {
-				demand[ref] = 1
-			}
+			readsInput = readsInput || input
 		}
+		return readsInput, true
 	default:
-		return false
+		return false, false
 	}
-	return true
 }
 
 // FORMAT's precision argument is bound as CAST(integer_literal AS VARCHAR).

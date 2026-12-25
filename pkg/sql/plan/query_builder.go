@@ -5526,7 +5526,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		if ctx.isDistinct {
 			allowDemand = true
 		} else {
-			sortKeys = ctx.requiredSortProjects(boundOrderBys)
+			sortKeys = builder.requiredSortProjects(ctx, boundOrderBys)
 			preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
 				ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, sortKeys, rankOption,
 			)
@@ -10188,7 +10188,6 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 	}
 
 	derivedByExpr := make(map[string]int32, len(boundOrderBys))
-	projectTags := map[int32]bool{ctx.projectTag: true}
 	notCacheable := false
 	for _, orderBy := range boundOrderBys {
 		orderExpr := orderBy.Expr
@@ -10197,8 +10196,18 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 			continue
 		}
 
-		if !containsOnlyTags(orderExpr, projectTags) {
-			return 0, 0, moerr.NewInternalError(builder.GetContext(), "ORDER BY expression escaped projection scope")
+		// Check source references, including the left operand of IN, before
+		// flattening adds its own tags above the SELECT projection.
+		var hasSub bool
+		err = visitExecutablePlanExprTree(orderExpr, func(e *Expr) error {
+			hasSub = hasSub || e.GetSub() != nil
+			if col := e.GetCol(); e.GetCorr() != nil || col != nil && col.RelPos != ctx.projectTag {
+				return moerr.NewInternalError(builder.GetContext(), "ORDER BY expression escaped projection scope")
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, 0, err
 		}
 		key, keyErr := projectExprKey(orderExpr)
 		if keyErr != nil {
@@ -10206,6 +10215,12 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 		}
 		pos, exists := derivedByExpr[key]
 		if !exists {
+			if hasSub {
+				nodeID, orderExpr, err = builder.flattenSubqueriesWithDemand(nodeID, orderExpr, ctx, true)
+				if err != nil {
+					return 0, 0, err
+				}
+			}
 			pos = int32(len(projects))
 			derivedByExpr[key] = pos
 			projects = append(projects, orderExpr)

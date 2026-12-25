@@ -322,6 +322,23 @@ select o.id,(select cast(s as signed) from fallible where k=o.id union all selec
 -- Ordering by an alias must consume the original subquery, including inside a sort expression.
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by ((n)) limit 1;
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by coalesce(n+0,0) desc limit 1;
+-- A separate scalar in the sort key must not rebind n.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n+(select max(v) from scalar_i) desc limit 1;
+-- The first scalar selects the fallback per row. The bad value for k=2 is never demanded.
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o order by o.id;
+-- Neither conversion nor the SINGLE cardinality check may fire in the skipped branch.
+select o.id,if((select v from scalar_i where k=o.id)>0,7,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=2 order by n+o.id limit 1;
+select coalesce((select v from scalar_i where k=o.id and v<0),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o where o.id=2;
+select coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=4;
+-- The alias decides if the second scalar is needed. Hoisting it would raise 1242.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n>0,0,(select v from scalar_i)) limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n<0,0,(select v from scalar_i)) limit 1;
+-- Only the chosen operand may run. The extra filter makes the copied domain unavailable.
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<=3 and abs(k)>0 union all select cast(s as signed)+k from fallible where k=o.id and k>3)) n from scalar_o o where o.id>=2 order by o.id;
+-- The hidden correlation key feeds the sort subquery only for n=50. Its NULL sorts first.
+select (select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n=10,0,(select v from scalar_i where k=o.id)),o.id limit 1;
+-- A no-FROM scalar can disappear when the key folds to NULL.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=2 order by n+(select null),o.id limit 1;
 -- A skipped conditional arm does not require n on all rows.
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by if(o.id=2,0,n) desc limit 1;
 select distinct o.id,(select cast(s as signed) from fallible where k=o.id union select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by 1 limit 1;

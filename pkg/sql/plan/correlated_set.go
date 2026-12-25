@@ -1375,6 +1375,125 @@ func (builder *QueryBuilder) isExistentialSetPage(id int32, kind plan.SubqueryRe
 	return literal && limit > 0 && (child.NodeType == plan.Node_UNION || child.NodeType == plan.Node_UNION_ALL || child.NodeType == plan.Node_DISTINCT)
 }
 
+// At this point pullupThroughUnion has aligned and validated the hidden
+// keys. A scalar UNION ALL needs only those keys and the row multiplicity
+// below SINGLE. An unused arm must not evaluate a fallible projection.
+// UNION DISTINCT, on the other hand, needs the actual values to deduplicate.
+func (builder *QueryBuilder) scalarUnionPostJoinValue(root int32, ctx *BindContext) (*Expr, error) {
+	out := builder.qry.Nodes[root]
+	if out.NodeType != plan.Node_PROJECT || len(out.Children) != 1 || len(out.ProjectList) == 0 {
+		return nil, nil
+	}
+	union := builder.qry.Nodes[out.Children[0]]
+	if union.NodeType != plan.Node_UNION_ALL && union.NodeType != plan.Node_UNION {
+		return nil, nil
+	}
+	unsupported := func() (*Expr, error) {
+		return nil, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
+	}
+	width := len(out.ProjectList)
+	var arms, sets, delayed []*plan.Node
+	var collect func(*plan.Node)
+	collect = func(n *plan.Node) {
+		if n.NodeType == plan.Node_UNION_ALL || n.NodeType == plan.Node_UNION {
+			sets = append(sets, n)
+			for _, child := range n.Children {
+				collect(builder.qry.Nodes[child])
+			}
+			return
+		}
+		arms = append(arms, n)
+		if n.NodeType == plan.Node_PROJECT && len(n.ProjectList) > 0 {
+			value := n.ProjectList[0]
+			if mysqlSpecialDisplayColumn(value) == nil && !argumentComparisonSafe(value) {
+				delayed = append(delayed, n)
+			}
+		}
+	}
+	collect(union)
+	if len(delayed) == 0 {
+		return nil, nil
+	}
+	ref := out.ProjectList[0].GetCol()
+	if len(out.BindingTags) != 1 || out.BindingTags[0] != ctx.projectTag || ref == nil ||
+		ref.ColPos != 0 || ref.RelPos != union.BindingTags[0] || out.Limit != nil || out.Offset != nil {
+		return unsupported()
+	}
+	for _, set := range sets {
+		if set.NodeType != plan.Node_UNION_ALL || len(set.ProjectList) != width {
+			return unsupported()
+		}
+	}
+	for _, arm := range arms {
+		if arm.NodeType != plan.Node_PROJECT || len(arm.ProjectList) != width || arm.Limit != nil || arm.Offset != nil {
+			return unsupported()
+		}
+	}
+	for _, arm := range delayed {
+		if value := arm.ProjectList[0]; !exprHasColRef(value) || !scalarProjectionLiftable(value) {
+			return unsupported()
+		}
+	}
+
+	// Share a discriminator and typed input slots across arms. In particular,
+	// N casts of the same type need one input column, not N padded columns.
+	addSlot := func(typ plan.Type) {
+		pos := int32(len(out.ProjectList))
+		typ.NotNullable = false
+		for _, set := range sets {
+			left := builder.qry.Nodes[set.Children[0]]
+			set.ProjectList = append(set.ProjectList, GetColExpr(typ, left.BindingTags[0], pos))
+		}
+		out.ProjectList = append(out.ProjectList, GetColExpr(typ, union.BindingTags[0], pos))
+	}
+	addSlot(makePlan2Int64ConstExprWithType(0).Typ)
+	var args []*Expr
+	for index, arm := range delayed {
+		marker := makePlan2Int64ConstExprWithType(int64(index + 1))
+		arm.ProjectList = append(arm.ProjectList, marker)
+		match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
+			GetColExpr(out.ProjectList[width].Typ, ctx.projectTag, int32(width)), DeepCopyExpr(marker),
+		})
+		if err != nil {
+			return nil, err
+		}
+		value := arm.ProjectList[0]
+		arm.ProjectList[0] = makeTypedNull(value.Typ)
+		lifted := liftScalarLeaves(value, func(col *Expr) *Expr {
+			typ := col.Typ
+			typ.NotNullable = false
+			for len(arm.ProjectList) < len(out.ProjectList) {
+				slot := out.ProjectList[len(arm.ProjectList)].Typ
+				if equalPlanType(&slot, &typ) {
+					break
+				}
+				arm.ProjectList = append(arm.ProjectList, makeTypedNull(slot))
+			}
+			if len(arm.ProjectList) == len(out.ProjectList) {
+				addSlot(typ)
+			}
+			return builder.pullupThroughProj(ctx, arm, ctx.projectTag, col)
+		})
+		args = append(args, match, lifted)
+	}
+	for _, arm := range arms {
+		for _, slot := range out.ProjectList[len(arm.ProjectList):] {
+			arm.ProjectList = append(arm.ProjectList, makeTypedNull(slot.Typ))
+		}
+	}
+	typ := out.ProjectList[0].Typ
+	typ.NotNullable = false
+	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", append(args, GetColExpr(typ, ctx.projectTag, 0)))
+	if err != nil {
+		return nil, err
+	}
+	if !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(out.ProjectList[0])) {
+		return unsupported()
+	}
+	result.Typ = typ
+	return result, nil
+}
+
 // A non-equality predicate can select several inner keys for one outer row.
 // Deduplicating on the inner key before filtering would count those keys as
 // separate scalar results. Join each set operand to the outer row domain
