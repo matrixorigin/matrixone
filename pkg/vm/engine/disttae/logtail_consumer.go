@@ -804,7 +804,12 @@ func (c *PushClient) toSubscribeTable(
 			}
 
 		case Unsubscribed:
-			panic("Impossible Path")
+			// Reconnect can clear the entry between observing Subscribed and
+			// taking the snapshot. Rejoin the current attempt or start one.
+			state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
+			if err != nil {
+				return nil, err
+			}
 
 		}
 
