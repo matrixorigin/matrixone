@@ -55,7 +55,7 @@ func ValidateODKUContext(ctx *plan.PreInsertUkCtx) error {
 			return moerr.NewInternalErrorNoCtx("unmaterialized ODKU source column")
 		}
 	}
-	if p := c.PhysicalChangedColumn; p != 0 && (len(c.ForeignKeyChecks) == 0 || uint64(p) > uint64(len(c.SourceColumns)) || c.SourceColumns[p-1].Typ.Id != int32(types.T_bool)) {
+	if p := c.PhysicalChangedColumn; p != 0 && ((len(c.ForeignKeyChecks) == 0 && c.ActionFinalColumn < 0) || uint64(p) > uint64(len(c.SourceColumns)) || c.SourceColumns[p-1].Typ.Id != int32(types.T_bool)) {
 		return moerr.NewInternalErrorNoCtx("invalid ODKU physical change column")
 	}
 	for i, e := range c.OldColumns {
@@ -94,7 +94,7 @@ func ValidateODKUContext(ctx *plan.PreInsertUkCtx) error {
 		}
 	}
 	if c.ActionFinalColumn < -1 || int(c.ActionFinalColumn) >= len(c.SourceColumns) ||
-		(c.ActionFinalColumn >= 0 && (c.SourceColumns[c.ActionFinalColumn].Typ.Id != int32(types.T_bool) || len(c.ForeignKeyChecks) == 0)) {
+		(c.ActionFinalColumn >= 0 && (c.SourceColumns[c.ActionFinalColumn].Typ.Id != int32(types.T_bool) || (len(c.ForeignKeyChecks) == 0 && c.PhysicalChangedColumn == 0))) {
 		return moerr.NewInternalErrorNoCtx("invalid ODKU action-final column")
 	}
 	for _, fk := range c.ForeignKeyChecks {

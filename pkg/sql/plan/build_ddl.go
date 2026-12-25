@@ -231,7 +231,7 @@ func rejectViewTemporaryTables(ctx context.Context, nodes []*plan.Node) error {
 	return nil
 }
 
-func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
+func genViewTableDef(ctx CompilerContext, dbName, viewName, algorithm string, stmt *tree.Select, colNames tree.IdentifierList, checkOption string) (*plan.TableDef, error) {
 	var tableDef plan.TableDef
 	var domainTypes map[int]*plan.Type
 	validate := func(builder *QueryBuilder, bindCtx *BindContext) error {
@@ -263,6 +263,11 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 	if len(colNames) > 0 && len(colNames) != len(projectList) {
 		return nil, moerr.NewViewWrongList(ctx.GetContext())
+	}
+	if tree.NormalizeViewCheckOption(checkOption) != "" {
+		if err := validateViewDefinitionForCheckOption(ctx, dbName, viewName, algorithm, stmt, colNames, validSnapshotOf(ctx)); err != nil {
+			return nil, err
+		}
 	}
 	cols := make([]*plan.ColDef, len(projectList))
 	for idx, expr := range projectList {
@@ -308,6 +313,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		DefaultDatabase:         ctx.DefaultDatabase(),
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
+		CheckOption:             tree.NormalizeViewCheckOption(checkOption),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
 		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
@@ -558,7 +564,7 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 		defer ctx.SetBuildingAlterView(false, "", "")
 	}
 
-	tableDef, err := genViewTableDef(ctx, stmt.AsSource, stmt.ColNames)
+	tableDef, err := genViewTableDef(ctx, createView.Database, string(viewName), stmt.Algorithm, stmt.AsSource, stmt.ColNames, stmt.CheckOption)
 	if err != nil {
 		return nil, err
 	}
@@ -4510,7 +4516,7 @@ func buildAlterView(stmt *tree.AlterView, ctx CompilerContext) (*Plan, error) {
 	defer func() {
 		ctx.SetBuildingAlterView(false, "", "")
 	}()
-	tableDef, err := genViewTableDef(ctx, stmt.AsSource, stmt.ColNames)
+	tableDef, err := genViewTableDef(ctx, alterView.Database, viewName, stmt.Algorithm, stmt.AsSource, stmt.ColNames, stmt.CheckOption)
 	if err != nil {
 		return nil, err
 	}

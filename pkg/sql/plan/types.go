@@ -275,6 +275,7 @@ type ViewData struct {
 	DefaultDatabase         string
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
+	CheckOption             string  `json:"check_option,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 	// Absent on released views. Only newly authored views opt in.
 	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
@@ -302,6 +303,7 @@ type QueryBuilder struct {
 	compCtx                          CompilerContext
 	publishedViews                   *publishedViewBuild
 	showMetadata                     *showMetadataRewrite
+	viewDMLCtx                       *viewDMLPlanContext
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
@@ -879,6 +881,8 @@ type Binding struct {
 	tableID uint64
 	// Index backfill expressions consume the physical values of this binding.
 	indexBackfillRaw bool
+	// Updatable-view predicate/check binding matched only by ViewBaseRow AST refs.
+	isViewBaseRow bool
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)

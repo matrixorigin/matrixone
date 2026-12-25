@@ -54,6 +54,10 @@ func isSyncMaintainedIrregularIndex(idxDef *plan.IndexDef) bool {
 }
 
 func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool) (p *Plan, err error) {
+	return buildTableUpdateWithViewCtx(stmt, ctx, isPrepareStmt, nil)
+}
+
+func buildTableUpdateWithViewCtx(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool, viewCtx *viewDMLPlanContext) (p *Plan, err error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildUpdateHistogram.Observe(time.Since(start).Seconds())
@@ -100,6 +104,7 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 
 	// new logic
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.viewDMLCtx = viewCtx
 	builder.legacyDMLSource = true
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 	queryBindCtx := NewBindContext(builder, nil)
@@ -111,7 +116,12 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 		}
 	}
 	if hasRepeatedUpdateTarget(tblInfo) || admit && (tblInfo.needAggFilter || len(tblInfo.tableDefs) > 1) {
-		return buildRepeatedUpdatePlan(stmt, ctx, builder, queryBindCtx, tblInfo)
+		rp, rpErr := buildRepeatedUpdatePlan(stmt, ctx, builder, queryBindCtx, tblInfo)
+		if rpErr != nil {
+			return nil, rpErr
+		}
+		applyViewDMLPlanMetadata(ctx, queryBindCtx, rp.GetQuery(), viewCtx, isPrepareStmt)
+		return rp, nil
 	}
 	lastNodeId, updatePlanCtxs, err := selectUpdateTables(builder, queryBindCtx, stmt, tblInfo, nil)
 	if err != nil {
@@ -178,6 +188,9 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	query, err := builder.createQuery()
 	if err != nil {
 		return nil, err
+	}
+	if builder.viewDMLCtx != nil {
+		builder.viewDMLCtx.sourceEndNodeID = int32(len(builder.qry.Nodes))
 	}
 
 	// if len(updatePlanCtxs) == 1 && updatePlanCtxs[0].updatePkCol {
@@ -252,6 +265,7 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	builder.tempOptimizeForDML()
 	reCheckifNeedLockWholeTable(builder)
 	query.StmtType = plan.Query_UPDATE
+	applyViewDMLPlanMetadata(ctx, queryBindCtx, query, viewCtx, isPrepareStmt)
 	return &Plan{
 		Plan: &plan.Plan_Query{
 			Query: query,

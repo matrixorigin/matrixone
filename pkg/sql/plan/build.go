@@ -126,12 +126,22 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	snapshot := validSnapshotOf(ctx)
+	rewrittenStmt, viewCtx, err := rewriteInsertForUpdatableView(ctx, stmt, snapshot)
+	if err != nil {
+		if !stmt.HasReturning() && moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) &&
+			len(stmt.OnDuplicateUpdate) == 0 {
+			return buildInsertWithViewCtx(stmt, ctx, isPrepareStmt, nil)
+		}
+		return nil, err
+	}
+	stmt = rewrittenStmt
+
 	builder := NewQueryBuilder(plan.Query_INSERT, ctx, isPrepareStmt, true)
+	builder.viewDMLCtx = viewCtx
 	builder.parseOptimizeHints()
 	bindCtx := NewBindContext(builder, nil)
-	if IsSnapshotValid(ctx.GetSnapshot()) {
-		bindCtx.snapshot = ctx.GetSnapshot()
-	}
+	bindCtx.snapshot = snapshot
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
 	}
@@ -151,7 +161,7 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 		// into an unsupported target can still use the existing fallback.
 		if !stmt.HasReturning() && moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) &&
 			len(stmt.OnDuplicateUpdate) == 0 {
-			return buildInsert(stmt, ctx, isPrepareStmt)
+			return buildInsertWithViewCtx(stmt, ctx, isPrepareStmt, viewCtx)
 		}
 		return nil, err
 	}
@@ -172,6 +182,7 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
+	applyViewDMLPlanMetadata(ctx, bindCtx, query, viewCtx, isPrepareStmt)
 
 	// Enforce foreign key constraints for the modern insert path. The child→parent
 	// parent-existence check is row-scoped and in-plan for every conflict action:
@@ -211,12 +222,18 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	snapshot := validSnapshotOf(ctx)
+	rewrittenStmt, viewCtx, err := rewriteReplaceForUpdatableView(ctx, stmt, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	stmt = rewrittenStmt
+
 	builder := NewQueryBuilder(plan.Query_INSERT, ctx, isPrepareStmt, true)
+	builder.viewDMLCtx = viewCtx
 	builder.parseOptimizeHints()
 	bindCtx := NewBindContext(builder, nil)
-	if IsSnapshotValid(ctx.GetSnapshot()) {
-		bindCtx.snapshot = ctx.GetSnapshot()
-	}
+	bindCtx.snapshot = snapshot
 
 	if len(stmt.PartitionNames) != 0 {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "REPLACE with explicit PARTITION selection")
@@ -252,6 +269,7 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
+	applyViewDMLPlanMetadata(ctx, bindCtx, query, viewCtx, isPrepareStmt)
 
 	// Generate DetectSqls for self-referencing FK constraint checks.
 	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, nil, nil, "replace")
@@ -364,12 +382,21 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 		v2.TxnStatementBuildDeleteHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	snapshot := validSnapshotOf(ctx)
+	rewrittenStmt, viewCtx, err := rewriteDeleteForUpdatableView(ctx, stmt, snapshot)
+	if err != nil {
+		if !stmt.HasReturning() && moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) {
+			return buildDeleteWithViewCtx(stmt, ctx, isPrepareStmt, nil)
+		}
+		return nil, err
+	}
+	stmt = rewrittenStmt
+
 	builder := NewQueryBuilder(plan.Query_DELETE, ctx, isPrepareStmt, true)
+	builder.viewDMLCtx = viewCtx
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 	bindCtx := NewBindContext(builder, nil)
-	if IsSnapshotValid(ctx.GetSnapshot()) {
-		bindCtx.snapshot = ctx.GetSnapshot()
-	}
+	bindCtx.snapshot = snapshot
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
 	}
@@ -389,7 +416,7 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 			if err.Error() == icebergRowLevelDMLUnsupportedMsg {
 				return buildIcebergDeletePlan(stmt, ctx, isPrepareStmt)
 			}
-			return buildDelete(stmt, ctx, isPrepareStmt)
+			return buildDeleteWithViewCtx(stmt, ctx, isPrepareStmt, viewCtx)
 		}
 		return nil, err
 	}
@@ -407,6 +434,7 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
+	applyViewDMLPlanMetadata(ctx, bindCtx, query, viewCtx, isPrepareStmt)
 	return &Plan{
 		Plan: &plan.Plan_Query{
 			Query: query,
@@ -423,12 +451,21 @@ func bindAndOptimizeUpdateQuery(ctx CompilerContext, stmt *tree.Update, isPrepar
 		return nil, err
 	}
 
+	snapshot := validSnapshotOf(ctx)
+	rewrittenStmt, viewCtx, err := rewriteUpdateForUpdatableView(ctx, stmt, snapshot)
+	if err != nil {
+		if !stmt.HasReturning() && moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) {
+			return buildTableUpdateWithViewCtx(stmt, ctx, isPrepareStmt, nil)
+		}
+		return nil, err
+	}
+	stmt = rewrittenStmt
+
 	builder := NewQueryBuilder(plan.Query_UPDATE, ctx, isPrepareStmt, true)
+	builder.viewDMLCtx = viewCtx
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 	bindCtx := NewBindContext(builder, nil)
-	if IsSnapshotValid(ctx.GetSnapshot()) {
-		bindCtx.snapshot = ctx.GetSnapshot()
-	}
+	bindCtx.snapshot = snapshot
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
 	}
@@ -446,7 +483,7 @@ func bindAndOptimizeUpdateQuery(ctx CompilerContext, stmt *tree.Update, isPrepar
 				}
 				return nil, returningNotSupported(builder, "legacy UPDATE path")
 			}
-			return buildTableUpdate(stmt, ctx, isPrepareStmt)
+			return buildTableUpdateWithViewCtx(stmt, ctx, isPrepareStmt, viewCtx)
 		case updatePlannerSpecialized:
 			recordUpdatePlannerRoute(route, reason, "selected")
 			if stmt.HasReturning() {
@@ -484,6 +521,7 @@ func bindAndOptimizeUpdateQuery(ctx CompilerContext, stmt *tree.Update, isPrepar
 	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
 	}
+	applyViewDMLPlanMetadata(ctx, bindCtx, query, viewCtx, isPrepareStmt)
 
 	enabled, err := IsForeignKeyChecksEnabled(ctx)
 	if err != nil {

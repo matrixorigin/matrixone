@@ -166,7 +166,24 @@ func appendCheckConstraintPlanWithColLookup(
 	lookupColPos func(name string, tablePos int32) (int32, bool),
 	ignoreMode bool,
 ) (int32, error) {
-	if len(tableDef.EnforcedChecks()) == 0 {
+	return appendCheckConstraintPlanWithColLookupAndAlias(
+		builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, inputTag, lookupColPos, ignoreMode,
+	)
+}
+
+func appendCheckConstraintPlanWithColLookupAndAlias(
+	builder *QueryBuilder,
+	bindCtx *BindContext,
+	tableDef *TableDef,
+	targetAlias string,
+	lastNodeID int32,
+	inputTag int32,
+	lookupColPos func(name string, tablePos int32) (int32, bool),
+	ignoreMode bool,
+) (int32, error) {
+	hasTableChecks := len(tableDef.EnforcedChecks()) > 0
+	hasViewChecks := builder.hasViewCheckOptions(tableDef, targetAlias)
+	if !hasTableChecks && !hasViewChecks {
 		return lastNodeID, nil
 	}
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
@@ -195,11 +212,38 @@ func appendCheckConstraintPlanWithColLookup(
 		}
 	}
 
-	filterList, err := buildCheckConstraintExprs(builder, tableDef, tableColProjList, ignoreMode)
-	if err != nil {
-		return 0, err
+	origProj := getProjectionByLastNodeIfAvailable(builder, lastNodeID)
+	var filterList []*plan.Expr
+	if hasTableChecks {
+		tableFilters, err := buildCheckConstraintExprs(builder, tableDef, tableColProjList, ignoreMode)
+		if err != nil {
+			return 0, err
+		}
+		filterList = append(filterList, tableFilters...)
 	}
-	return builder.appendRowBoundFilter(bindCtx, lastNodeID, filterList, getProjectionByLastNodeIfAvailable(builder, lastNodeID)), nil
+	if hasViewChecks {
+		viewFilters, err := buildViewCheckOptionExprs(builder, tableDef, tableColProjList, targetAlias)
+		if err != nil {
+			return 0, err
+		}
+		filterList = append(filterList, viewFilters...)
+	}
+	if len(filterList) > 0 {
+		lastNodeID = builder.appendRowBoundFilter(bindCtx, lastNodeID, filterList, origProj)
+	}
+	if hasViewChecks {
+		subqSpecs := builder.subqueryViewCheckSpecsForTarget(tableDef, targetAlias)
+		if len(subqSpecs) > 0 {
+			var err error
+			lastNodeID, err = appendSubqueryViewCheckSpecsOnNode(
+				builder, bindCtx, tableDef, subqSpecs, lastNodeID, inputTag, -1, false, lookupColPos,
+			)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	return lastNodeID, nil
 }
 
 func requireCheckConstraintProtocol(ctx context.Context, proc *process.Process) error {
@@ -372,6 +416,9 @@ func getUpdateTableInfo(ctx CompilerContext, stmt *tree.Update) (*dmlTableInfo, 
 		}
 		idx := tblInfo.alias[alias]
 		tblDef := tblInfo.tableDefs[idx]
+		if tblDef.TableType == catalog.SystemViewRel {
+			return nil, moerr.NewNonUpdatableTable(ctx.GetContext(), tblDef.Name, "UPDATE")
+		}
 		newTblInfo.objRef = append(newTblInfo.objRef, tblInfo.objRef[idx])
 		newTblInfo.tableDefs = append(newTblInfo.tableDefs, tblDef)
 		newTblInfo.isClusterTable = append(newTblInfo.isClusterTable, tblInfo.isClusterTable[idx])
@@ -483,8 +530,10 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		return moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 	}
 
-	if err := checkTableType(ctx.GetContext(), tableDef, tblInfo.typ); err != nil {
-		return err
+	if !(tblInfo.typ == "update" && tableDef.TableType == catalog.SystemViewRel) {
+		if err := checkTableType(ctx.GetContext(), tableDef, tblInfo.typ); err != nil {
+			return err
+		}
 	}
 
 	var newCols []*ColDef

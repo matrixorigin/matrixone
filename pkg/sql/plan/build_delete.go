@@ -23,6 +23,10 @@ import (
 )
 
 func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*Plan, error) {
+	return buildDeleteWithViewCtx(stmt, ctx, isPrepareStmt, nil)
+}
+
+func buildDeleteWithViewCtx(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool, viewCtx *viewDMLPlanContext) (*Plan, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildDeleteHistogram.Observe(time.Since(start).Seconds())
@@ -40,6 +44,7 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 		return nil, err
 	}
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.viewDMLCtx = viewCtx
 	builder.legacyDMLSource = true
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 
@@ -76,7 +81,7 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	}
 	// append delete plans
 	beginIdx := 0
-	isDeleteWithoutFilters := isUnrestrictedDelete(stmt, len(tblInfo.tableDefs))
+	isDeleteWithoutFilters := (viewCtx == nil || !viewCtx.hasWhereFilters()) && isUnrestrictedDelete(stmt, len(tblInfo.tableDefs))
 	needLockTable := isDeleteWithoutFilters
 	for i, tableDef := range tblInfo.tableDefs {
 		deleteBindCtx := NewBindContext(builder, nil)
@@ -115,6 +120,7 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	builder.tempOptimizeForDML()
 	reCheckifNeedLockWholeTable(builder)
 	query.StmtType = plan.Query_DELETE
+	applyViewDMLPlanMetadata(ctx, queryBindCtx, query, viewCtx, isPrepareStmt)
 	return &Plan{
 		Plan: &plan.Plan_Query{
 			Query: query,

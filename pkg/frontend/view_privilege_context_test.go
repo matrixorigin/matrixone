@@ -172,3 +172,22 @@ func TestViewOnlyRequirementWithoutChainFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, ok)
 }
+
+func TestExtractPrivilegeTipsLegacyUpdateInsertNodesUseUpdatePrivilege(t *testing.T) {
+	ref := &plan.ObjectRef{SchemaName: "db1", ObjName: "base_t"}
+	def := &plan.TableDef{DbName: "db1", Name: "base_t"}
+	updatePlan := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+		StmtType: plan.Query_UPDATE,
+		Nodes: []*plan.Node{
+			{NodeType: plan.Node_DELETE, ObjRef: ref, DeleteCtx: &plan.DeleteCtx{Ref: ref, TableDef: def}, OriginViews: []string{"db1.v1"}, DirectView: "db1.v1"},
+			{NodeType: plan.Node_PRE_INSERT, PreInsertCtx: &plan.PreInsertCtx{Ref: ref, TableDef: def}, OriginViews: []string{"db1.v1"}, DirectView: "db1.v1"},
+			{NodeType: plan.Node_INSERT, InsertCtx: &plan.InsertCtx{Ref: ref, TableDef: def}, OriginViews: []string{"db1.v1"}, DirectView: "db1.v1"},
+		},
+	}}}
+	tips := extractPrivilegeTipsFromPlan(updatePlan)
+	require.Len(t, tips, 3)
+	for _, tip := range tips {
+		require.Equal(t, PrivilegeTypeUpdate, tip.typ)
+		require.Equal(t, []string{"db1.v1"}, tip.originViews)
+	}
+}

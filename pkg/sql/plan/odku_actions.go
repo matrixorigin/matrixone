@@ -23,7 +23,7 @@ import (
 )
 
 func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, sourceTag int32, positions map[string]int32, names []string, assignments []*plan.Expr, affected map[string]bool, fks []*plan.OdkuForeignKeyCheck, final int32) (*plan.OdkuActionCtx, error) {
-	checkCount := len(table.EnforcedChecks())
+	checkCount := len(table.EnforcedChecks()) + len(builder.scalarViewCheckSpecsForTarget(table, table.OriginalName))
 	c := &plan.OdkuActionCtx{
 		PkColumn: table.Name2ColIndex[table.Pkey.PkeyColName], RowIdColumn: table.Name2ColIndex[catalog.Row_ID],
 		InputColumns: make([]int32, len(table.Cols)), ActionFinalColumn: final,
@@ -49,7 +49,7 @@ func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, so
 	if err != nil {
 		return nil, err
 	}
-	c.InputCheckCount = uint32(checkCount)
+	c.InputCheckCount = uint32(len(table.EnforcedChecks()))
 	for _, list := range [][]*plan.Expr{c.InsertChecks, c.UpdateChecks} {
 		for i, e := range list {
 			list[i], err = builder.normalizeODKUExpr(e, imageTag, sourceTag)

@@ -2138,12 +2138,18 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	var actionFKs []*plan.OdkuForeignKeyCheck
 	var odkuActions *plan.OdkuActionCtx
 	actionFinalPos := int32(-1)
+	hasSubqViewChecks := false
 	if useTargetPk {
 		lastNodeID, selectTag, selectNode = builder.preserveODKUSourceColumns(bindCtx, lastNodeID, selectTag, scanTag, selectNode, orderedExprs, updateExprs)
 		oldSelectTag := selectTag
 		actionFKs, actionFinalPos, err = builder.odkuForeignKeyChecks(tableDef, scanTag, selectTag, selectNode, affectedCols)
 		if err != nil {
 			return 0, err
+		}
+		hasSubqViewChecks = !dmlCtx.repartitionUnchanged && builder.hasSubqueryViewCheckOptions(tableDef, tableDef.OriginalName)
+		if hasSubqViewChecks && actionFinalPos < 0 {
+			actionFinalPos = int32(len(selectNode.ProjectList))
+			selectNode.ProjectList = append(selectNode.ProjectList, makePlan2BoolConstExprWithType(true))
 		}
 		orderedNames, orderedExprs, changeCount, changeColumns := orderODKUUpdatePhases(tableDef, orderedNames, orderedExprs, explicitAssignments, implicitAssignments, autoUpdateCols)
 		odkuActions, err = builder.buildODKUActions(tableDef, scanTag, selectTag, colName2Idx, orderedNames, orderedExprs, affectedCols, actionFKs, actionFinalPos)
@@ -2153,8 +2159,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		odkuActions.ChangeCheckAssignmentCount = uint32(changeCount)
 		odkuActions.AutoUpdateAssignmentCount = uint32(implicitAssignments)
 		odkuActions.ChangeCheckColumns = changeColumns
-		// Keep final FK validation ahead of physical no-op filtering.
-		if len(actionFKs) > 0 {
+		// Keep final FK and subquery view CHECK OPTION validation ahead of physical no-op filtering.
+		if len(actionFKs) > 0 || hasSubqViewChecks {
 			odkuActions.PhysicalChangedColumn = uint32(len(selectNode.ProjectList) + 1)
 			selectNode.ProjectList = append(selectNode.ProjectList, makePlan2BoolConstExprWithType(true))
 		}
@@ -2313,10 +2319,29 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		for _, fk := range actionFKs {
 			replaceColRefTag(fk.Eligibility, previousTag, selectTag)
 		}
-		if actionFinalPos >= 0 {
-			lastNodeID, err = builder.appendODKUActionFKChecks(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, actionFKs, actionFinalPos, selectNode.ProjectList)
+		if hasSubqViewChecks {
+			lastNodeID, err = appendSubqueryViewCheckOptionPlan(
+				builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, selectTag, colName2Idx,
+			)
 			if err != nil {
 				return 0, err
+			}
+		}
+		if actionFinalPos >= 0 {
+			if len(actionFKs) > 0 {
+				lastNodeID, err = builder.appendODKUActionFKChecks(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, actionFKs, actionFinalPos, selectNode.ProjectList)
+				if err != nil {
+					return 0, err
+				}
+			} else {
+				lastNodeID = builder.appendNode(&plan.Node{
+					NodeType: plan.Node_FILTER,
+					Children: []int32{lastNodeID},
+					FilterList: []*plan.Expr{{
+						Typ:  plan.Type{Id: int32(types.T_bool)},
+						Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: actionFinalPos}},
+					}},
+				}, bindCtx)
 			}
 		}
 	}
@@ -3543,6 +3568,9 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	// conversions, defaults, deduplication or write nodes.
 	if astSelect != nil && shareScalarSource {
 		lastNodeID = builder.reuseCTEs(lastNodeID, true)
+	}
+	if builder.viewDMLCtx != nil {
+		builder.viewDMLCtx.sourceEndNodeID = int32(len(builder.qry.Nodes))
 	}
 
 	lastNode := builder.qry.Nodes[lastNodeID]

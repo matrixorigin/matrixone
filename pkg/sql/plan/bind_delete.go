@@ -228,7 +228,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 	}
 
 	//FIXME: optimize truncate table?
-	if !stmt.HasReturning() && isUnrestrictedDelete(stmt, len(dmlCtx.tableDefs)) {
+	if !stmt.HasReturning() && (builder.viewDMLCtx == nil || !builder.viewDMLCtx.isViewDML) && isUnrestrictedDelete(stmt, len(dmlCtx.tableDefs)) {
 		var cantrucate bool
 		cantrucate, err = canDeleteRewriteToTruncate(ctx, dmlCtx)
 		if err != nil {

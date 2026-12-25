@@ -15,6 +15,8 @@
 package function
 
 import (
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -26,6 +28,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+// PublicAssertErrorTypePrefix is prepended by the SQL binder to the third
+// argument of every user-written 3-argument ASSERT() call. The runtime assert
+// executor strips this prefix once and rejects the planner-internal
+// "view_check_failed" discriminator for public calls without mutating any
+// non-reserved string or evaluating the argument more than once.
+const PublicAssertErrorTypePrefix = "\x00mo_public_assert:"
 
 func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
 	return overload{
@@ -15078,6 +15087,9 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+						if length == 0 {
+							return nil
+						}
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						errTypes := vector.GenerateFunctionStrParameter(parameters[2])
@@ -15086,14 +15098,22 @@ var supportedOthersBuiltIns = []FuncNew{
 							return moerr.NewInternalError(proc.Ctx, "the second parameter of assert() should not be null")
 						}
 						errMsg := functionUtil.QuickBytesToStr(value2)
-						value3, null := errTypes.GetStrValue(0)
-						if null {
-							return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
-						}
-						errType := functionUtil.QuickBytesToStr(value3)
 
 						res := vector.MustFunctionResult[bool](result)
 						for i := uint64(0); i < uint64(length); i++ {
+							value3, null3 := errTypes.GetStrValue(i)
+							if null3 {
+								return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
+							}
+							errType := functionUtil.QuickBytesToStr(value3)
+							publicCall := false
+							if strings.HasPrefix(errType, PublicAssertErrorTypePrefix) {
+								publicCall = true
+								errType = errType[len(PublicAssertErrorTypePrefix):]
+							}
+							if publicCall && strings.EqualFold(errType, "view_check_failed") {
+								return moerr.NewNotSupported(proc.Ctx, "internal assert error type 'view_check_failed'")
+							}
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
 								if errType == "bad_null" {
@@ -15110,6 +15130,13 @@ var supportedOthersBuiltIns = []FuncNew{
 								}
 								if errType == "fk_ambiguous_parent_mapping" || errType == "fk_action_not_supported" {
 									return moerr.NewNotSupported(proc.Ctx, errMsg)
+								}
+								if errType == "view_check_failed" {
+									db, view, ok := strings.Cut(errMsg, "\x00")
+									if !ok || db == "" || view == "" || strings.ContainsRune(view, '\x00') {
+										return moerr.NewInternalError(proc.Ctx, "invalid view CHECK OPTION payload")
+									}
+									return moerr.NewViewCheckFailed(proc.Ctx, db, view)
 								}
 								return moerr.NewInternalError(proc.Ctx, errMsg)
 							}

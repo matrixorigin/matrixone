@@ -144,6 +144,9 @@ func validateReturningSyntax(builder *QueryBuilder, stmt tree.Statement) error {
 }
 
 func validateReturningTarget(builder *QueryBuilder, tableDef *planpb.TableDef, objRef *planpb.ObjectRef) error {
+	if builder != nil && builder.viewDMLCtx != nil && builder.viewDMLCtx.isViewDML {
+		return returningNotSupported(builder, "view")
+	}
 	if tableDef == nil {
 		return returningNotSupported(builder, "non-table target")
 	}
@@ -152,6 +155,9 @@ func validateReturningTarget(builder *QueryBuilder, tableDef *planpb.TableDef, o
 	}
 	if tableDef.TableType == catalog.SystemExternalRel {
 		return returningNotSupported(builder, "external table")
+	}
+	if tableDef.TableType == catalog.SystemViewRel {
+		return returningNotSupported(builder, "view")
 	}
 	if tableDef.TableType != catalog.SystemOrdinaryRel {
 		return returningNotSupported(builder, "internal table")

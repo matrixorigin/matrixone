@@ -769,6 +769,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		exprImpl.To, err = bc.qualifyColumnNames(exprImpl.To, expandAlias)
 
 	case *tree.UnresolvedName:
+		if exprImpl.ViewBaseRow {
+			return astExpr, nil
+		}
 		if havingBinder, ok := bc.binder.(*HavingBinder); ok && havingBinder.rollupHaving &&
 			!exprImpl.Star && exprImpl.NumParts > 0 {
 			exprImpl.CStrParts[0] = tree.NewCStr(exprImpl.ColName(), 1)

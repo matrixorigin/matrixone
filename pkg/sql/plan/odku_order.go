@@ -91,6 +91,11 @@ func (builder *QueryBuilder) odkuActionChecks(t *plan.TableDef, tag int32, affec
 	if err != nil {
 		return nil, nil, err
 	}
+	viewChecks, err := buildViewCheckOptionExprs(builder, t, refs, t.OriginalName)
+	if err != nil {
+		return nil, nil, err
+	}
+	updates = append(updates, viewChecks...)
 	// Table CHECKs form the shared prefix of update checks, reused on each
 	// incoming row. NOT NULL checks below remain specific to the action.
 	inserts := make([]*plan.Expr, 0, len(t.Cols))

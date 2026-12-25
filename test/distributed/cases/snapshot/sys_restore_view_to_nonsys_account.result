@@ -58,7 +58,7 @@ col1    col2
 2    -1
 drop view v01;
 insert into v02 values (100, null, 'database');
-invalid input: cannot insert/update/delete from view
+Column count doesn't match value count at row 1
 drop view if exists v03;
 select * from v01;
 SQL parser error: table "v01" does not exist

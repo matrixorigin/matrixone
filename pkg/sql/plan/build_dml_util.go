@@ -4378,7 +4378,7 @@ func makePreUpdateDeletePlan(
 
 	// The target's selected row image feeds both the delete and the insert.
 	// Apply CHECK after dedup and the outer-join row-id guard, before any write.
-	if delCtx.updateColLength > 0 && delCtx.checkMode != skipUpdateCheck && len(delCtx.tableDef.Checks) > 0 {
+	if delCtx.updateColLength > 0 && delCtx.checkMode != skipUpdateCheck && (len(delCtx.tableDef.Checks) > 0 || builder.hasViewCheckOptions(delCtx.tableDef, delCtx.tableDef.OriginalName)) {
 		var err error
 		lastNodeId, err = appendCheckConstraintPlanWithColLookup(
 			builder, bindCtx, delCtx.tableDef, lastNodeId, rowTag,

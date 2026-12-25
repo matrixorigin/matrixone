@@ -27,7 +27,7 @@ import (
 // one role using the last accepted row. An inactive role first selects the
 // current values, so it cannot manufacture a candidate from absent inputs.
 func appendRepeatedCandidate(
-	builder *QueryBuilder, bindCtx *BindContext, last int32, table *planpb.TableDef,
+	builder *QueryBuilder, bindCtx *BindContext, last int32, table *planpb.TableDef, roleAlias string,
 	rowID, activePos int, current []int, names []string, values []int, isIgnore bool,
 ) (int32, []string, []int, int, error) {
 	generated, err := affectedGeneratedColumns(table, names)
@@ -35,7 +35,8 @@ func appendRepeatedCandidate(
 		return -1, nil, nil, 0, err
 	}
 	checks := table.EnforcedChecks()
-	if len(generated) == 0 && len(checks) == 0 {
+	viewChecks := builder.viewCheckSpecsForTarget(table, roleAlias)
+	if len(generated) == 0 && len(checks) == 0 && len(viewChecks) == 0 {
 		return last, names, values, activePos, nil
 	}
 	if len(names) != len(values) || len(current) != len(table.Cols) {
@@ -68,11 +69,13 @@ func appendRepeatedCandidate(
 		names = append(names, col.Name)
 		proposals = append(proposals, candidate[colIdx])
 	}
-	if len(checks) == 0 {
+	if len(checks) == 0 && len(viewChecks) == 0 {
 		return last, names, proposals, activePos, nil
 	}
-	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
-		return -1, nil, nil, 0, err
+	if len(checks) > 0 {
+		if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+			return -1, nil, nil, 0, err
+		}
 	}
 	input = getProjectionByLastNode(builder, last)
 	lookup := make([]*planpb.Expr, len(table.Cols))
@@ -116,14 +119,62 @@ func appendRepeatedCandidate(
 		}
 		assertions = append(assertions, assert)
 	}
-	if !isIgnore {
+	var subqViewChecks []viewCheckSpec
+	for _, spec := range viewChecks {
+		if spec.hasSubquery {
+			subqViewChecks = append(subqViewChecks, spec)
+			continue
+		}
+		checkExpr, err := bindViewCheckExprAgainstTable(builder, table, spec, lookup)
+		if err != nil {
+			return -1, nil, nil, 0, err
+		}
+		absent, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*planpb.Expr{DeepCopyExpr(input[activePos])})
+		if err != nil {
+			return -1, nil, nil, 0, err
+		}
+		pass, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*planpb.Expr{absent, checkExpr})
+		if err != nil {
+			return -1, nil, nil, 0, err
+		}
+		assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*planpb.Expr{
+			pass,
+			makePlan2StringConstExprWithType(spec.targetDB + "\x00" + spec.targetView),
+			makePlan2StringConstExprWithType(viewCheckFailedAssertType),
+		})
+		if err != nil {
+			return -1, nil, nil, 0, err
+		}
+		assertions = append(assertions, assertExpr)
+	}
+	if len(assertions) > 0 {
 		last = builder.appendNode(&planpb.Node{
 			NodeType: planpb.Node_FILTER, Children: []int32{last}, FilterList: assertions,
 			ProjectList: getProjectionByLastNode(builder, last),
 		}, bindCtx)
 		builder.markRepeatedUpdateCapacityFilter(last)
+	}
+	if len(subqViewChecks) > 0 {
+		last, err = appendSubqueryViewCheckSpecsOnNode(
+			builder, bindCtx, table, subqViewChecks, last, 0, activePos, true,
+			func(_ string, tablePos int32) (int32, bool) {
+				if int(tablePos) < 0 || int(tablePos) >= len(candidate) {
+					return -1, false
+				}
+				return int32(candidate[tablePos]), true
+			},
+		)
+		if err != nil {
+			return -1, nil, nil, 0, err
+		}
+	}
+	if !isIgnore {
 		return last, names, proposals, activePos, nil
 	}
+	if len(checks) == 0 {
+		return last, names, proposals, activePos, nil
+	}
+	input = getProjectionByLastNode(builder, last)
 	activePos = len(input)
 	input = append(input, active)
 	last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)

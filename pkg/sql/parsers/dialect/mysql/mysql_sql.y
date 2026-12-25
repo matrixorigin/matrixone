@@ -4093,13 +4093,26 @@ alter_sequence_stmt:
     }
 
 alter_view_stmt:
-    ALTER VIEW exists_opt table_name column_list_opt AS select_stmt
+    ALTER view_list_opt VIEW exists_opt table_name column_list_opt AS select_stmt view_tail
+    {
+        var ifExists = $4
+        var name = $5
+        var colNames = $6
+        var asSource = $8
+        av := tree.NewAlterView(ifExists, name, colNames, asSource)
+        av.Algorithm = tree.ExtractViewAlgorithm($2)
+        av.CheckOption = tree.NormalizeViewCheckOption($9)
+        $$ = av
+    }
+|   ALTER VIEW exists_opt table_name column_list_opt AS select_stmt view_tail
     {
         var ifExists = $3
         var name = $4
         var colNames = $5
         var asSource = $7
-        $$ = tree.NewAlterView(ifExists, name, colNames, asSource)
+        av := tree.NewAlterView(ifExists, name, colNames, asSource)
+        av.CheckOption = tree.NormalizeViewCheckOption($8)
+        $$ = av
     }
 
 alter_table_stmt:
@@ -8420,20 +8433,23 @@ func_handler:
     }
 
 create_view_stmt:
-    CREATE view_list_opt VIEW not_exists_opt table_name column_list_opt AS select_stmt view_tail
+    CREATE replace_opt view_list_opt VIEW not_exists_opt table_name column_list_opt AS select_stmt view_tail
     {
-        var Replace bool
-        var Name = $5
-        var ColNames = $6
-        var AsSource = $8
-        var IfNotExists = $4
-        $$ = tree.NewCreateView(
+        var Replace = $2
+        var Name = $6
+        var ColNames = $7
+        var AsSource = $9
+        var IfNotExists = $5
+        cv := tree.NewCreateView(
             Replace,
             Name,
             ColNames,
             AsSource,
             IfNotExists,
         )
+        cv.Algorithm = tree.ExtractViewAlgorithm($3)
+        cv.CheckOption = tree.NormalizeViewCheckOption($10)
+        $$ = cv
     }
 |   CREATE replace_opt VIEW not_exists_opt table_name column_list_opt AS select_stmt view_tail
     {
@@ -8442,13 +8458,15 @@ create_view_stmt:
         var ColNames = $6
         var AsSource = $8
         var IfNotExists = $4
-        $$ = tree.NewCreateView(
+        cv := tree.NewCreateView(
             Replace,
             Name,
             ColNames,
             AsSource,
             IfNotExists,
         )
+        cv.CheckOption = tree.NormalizeViewCheckOption($9)
+        $$ = cv
     }
 
 create_account_stmt:

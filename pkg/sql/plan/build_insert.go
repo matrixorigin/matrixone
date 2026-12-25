@@ -33,6 +33,10 @@ import (
 )
 
 func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p *Plan, err error) {
+	return buildInsertWithViewCtx(stmt, ctx, isPrepareStmt, nil)
+}
+
+func buildInsertWithViewCtx(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool, viewCtx *viewDMLPlanContext) (p *Plan, err error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
@@ -66,6 +70,7 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p 
 	}
 	tableDef := tblInfo.tableDefs[0]
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.viewDMLCtx = viewCtx
 	repartitionUnchanged := builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	if stmt.IsRestore {
 		builder.isRestore = true
@@ -95,6 +100,9 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p 
 	ifExistAutoPkCol, insertWithoutUniqueKeyMap, ifInsertFromUniqueColMap, err := initInsertStmt(builder, bindCtx, stmt, rewriteInfo)
 	if err != nil {
 		return nil, err
+	}
+	if viewCtx != nil {
+		viewCtx.sourceEndNodeID = int32(len(builder.qry.Nodes))
 	}
 	isIcebergMapping := false
 	if tableDef.TableType == catalog.SystemExternalRel {
@@ -165,6 +173,7 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p 
 	reduceSinkSinkScanNodes(query)
 	builder.tempOptimizeForDML()
 	reCheckifNeedLockWholeTable(builder)
+	applyViewDMLPlanMetadata(ctx, bindCtx, query, viewCtx, isPrepareStmt)
 
 	return &Plan{
 		Plan: &plan.Plan_Query{

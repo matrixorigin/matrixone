@@ -747,11 +747,10 @@ select * from v_year order by id;
 2  ¦  2021-01-01  ¦  b  𝄀
 3  ¦  2022-01-01  ¦  c
 update v_year set name = 'updated' where y = 2021;
-invalid input: cannot insert/update/delete from view
 select * from t_year_view_base order by id;
 ➤ id[4,32,0]  ¦  y[91,2147483647,0]  ¦  name[12,-1,0]  𝄀
 1  ¦  2020-01-01  ¦  a  𝄀
-2  ¦  2021-01-01  ¦  b  𝄀
+2  ¦  2021-01-01  ¦  updated  𝄀
 3  ¦  2022-01-01  ¦  c
 drop view v_year;
 drop table t_year_view_base;

@@ -622,9 +622,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		}
 		// Nullable join targets use the legacy per-target path. Here each row
 		// belongs to the one writable target and already has its final values.
-		if len(tableDef.Checks) > 0 {
-			lastNodeID, err = appendCheckConstraintPlanWithColLookup(
-				builder, bindCtx, tableDef, lastNodeID, selectNodeTag,
+		if len(tableDef.Checks) > 0 || builder.hasViewCheckOptions(tableDef, alias) {
+			lastNodeID, err = appendCheckConstraintPlanWithColLookupAndAlias(
+				builder, bindCtx, tableDef, alias, lastNodeID, selectNodeTag,
 				func(name string, _ int32) (int32, bool) { return lookup(name) }, stmt.Ignore)
 			if err != nil {
 				return 0, err

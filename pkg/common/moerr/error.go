@@ -126,6 +126,10 @@ const (
 	ErrUpdateTableUsed      uint16 = 20322
 	ErrWindowInvalidUse     uint16 = 20323
 	ErrViewSelectTmpTable   uint16 = 20324
+	ErrNonUpdatableTable    uint16 = 20373
+	ErrViewCheckFailed      uint16 = 20374
+	ErrNonInsertableTable   uint16 = 20375
+	ErrViewNonUpdCheck      uint16 = 20376
 	ErrCannotConvertString  uint16 = 20337
 
 	ErrIllegalMixOfCollations uint16 = 20338
@@ -531,6 +535,10 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUpdateTableUsed:      {ER_UPDATE_TABLE_USED, []string{MySQLDefaultSqlState}, "You can't specify target table '%-.192s' for update in FROM clause"},
 	ErrWindowInvalidUse:     {ER_WINDOW_INVALID_WINDOW_FUNC_USE, []string{"HY000"}, "You cannot use the window function '%s' in this context"},
 	ErrViewSelectTmpTable:   {ER_VIEW_SELECT_TMPTABLE, []string{MySQLDefaultSqlState}, "View's SELECT refers to a temporary table '%-.192s'"},
+	ErrNonUpdatableTable:    {ER_NON_UPDATABLE_TABLE, []string{MySQLDefaultSqlState}, "The target table %-.100s of the %s is not updatable"},
+	ErrViewCheckFailed:      {ER_VIEW_CHECK_FAILED, []string{MySQLDefaultSqlState}, "CHECK OPTION failed '%-.192s.%-.192s'"},
+	ErrNonInsertableTable:   {ER_NON_INSERTABLE_TABLE, []string{MySQLDefaultSqlState}, "The target table %-.100s of the %s is not insertable-into"},
+	ErrViewNonUpdCheck:      {ER_VIEW_NONUPD_CHECK, []string{MySQLDefaultSqlState}, "CHECK OPTION on non-updatable view '%-.192s.%-.192s'"},
 
 	ErrWrongParamCountToNativeFct: {ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameter count in the call to native function '%-.192s'"},
 	ErrAESInvalidIV:               {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
@@ -1883,6 +1891,22 @@ func NewViewWrongList(ctx context.Context) *Error {
 
 func NewViewSelectTmpTable(ctx context.Context, table string) *Error {
 	return newError(ctx, ErrViewSelectTmpTable, table)
+}
+
+func NewNonUpdatableTable(ctx context.Context, table, op string) *Error {
+	return newError(ctx, ErrNonUpdatableTable, table, op)
+}
+
+func NewViewCheckFailed(ctx context.Context, db, view string) *Error {
+	return newError(ctx, ErrViewCheckFailed, db, view)
+}
+
+func NewNonInsertableTable(ctx context.Context, table, op string) *Error {
+	return newError(ctx, ErrNonInsertableTable, table, op)
+}
+
+func NewViewNonUpdCheck(ctx context.Context, db, view string) *Error {
+	return newError(ctx, ErrViewNonUpdCheck, db, view)
 }
 
 func NewOperandColumns(ctx context.Context, columns int) *Error {

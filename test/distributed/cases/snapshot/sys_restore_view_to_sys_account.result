@@ -55,7 +55,7 @@ col1    col2
 2    -1
 drop view v01;
 insert into v02 values (100, null, 'database');
-invalid input: cannot insert/update/delete from view
+Column count doesn't match value count at row 1
 select * from v01{snapshot = 'sp100'};
 col1    col2    col3
 1    null    database

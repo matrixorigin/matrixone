@@ -1,0 +1,2311 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/stretchr/testify/require"
+)
+
+type viewTrackingMockContext struct {
+	*MockCompilerContext
+	views []string
+}
+
+func (m *viewTrackingMockContext) GetViews() []string {
+	return m.views
+}
+
+func (m *viewTrackingMockContext) SetViews(views []string) {
+	m.views = views
+}
+
+func registerMockUpdatableView(
+	t *testing.T,
+	ctx *MockCompilerContext,
+	db, name, createSQL string,
+	tblID uint64,
+	colNames []string,
+) {
+	t.Helper()
+	if db == "" {
+		db = ctx.DefaultDatabase()
+	}
+	viewJSON, err := json.Marshal(ViewData{
+		Stmt:            createSQL,
+		DefaultDatabase: db,
+		SecurityType:    "DEFINER",
+	})
+	require.NoError(t, err)
+	cols := make([]*plan.ColDef, len(colNames))
+	for i, cn := range colNames {
+		cols[i] = &plan.ColDef{
+			Name: cn,
+			Typ:  plan.Type{Id: int32(types.T_int32)},
+			Default: &plan.Default{
+				NullAbility: true,
+			},
+		}
+	}
+	def := &plan.TableDef{
+		DbName:    db,
+		Name:      name,
+		TblId:     tblID,
+		TableType: catalog.SystemViewRel,
+		Cols:      cols,
+		ViewSql:   &plan.ViewDef{View: string(viewJSON)},
+		Defs: []*plan.TableDef_DefType{
+			{
+				Def: &plan.TableDef_DefType_Properties{
+					Properties: &plan.PropertiesDef{
+						Properties: []*plan.Property{
+							{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemViewRel},
+							{Key: catalog.SystemRelAttr_CreateSQL, Value: createSQL},
+						},
+					},
+				},
+			},
+		},
+	}
+	obj := &plan.ObjectRef{
+		Obj:        int64(tblID),
+		SchemaName: db,
+		ObjName:    name,
+	}
+	ctx.tables[name] = def
+	ctx.objects[name] = obj
+}
+
+func buildMockPlanForSQL(t *testing.T, ctx CompilerContext, sql string, isPrepare bool) (*Plan, error) {
+	t.Helper()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err, sql)
+	defer stmt.Free()
+	return BuildPlan(ctx, stmt, isPrepare)
+}
+
+func countViewCheckAsserts(q *plan.Query) int {
+	if q == nil {
+		return 0
+	}
+	n := 0
+	var walk func(*plan.Expr)
+	walk = func(e *plan.Expr) {
+		if e == nil {
+			return
+		}
+		if fn := e.GetF(); fn != nil {
+			if fn.Func.GetObjName() == "assert" && len(fn.Args) == 3 {
+				if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == "view_check_failed" {
+					n++
+				}
+			}
+			for _, a := range fn.Args {
+				walk(a)
+			}
+		}
+	}
+	for _, node := range q.Nodes {
+		if node == nil {
+			continue
+		}
+		for _, f := range node.FilterList {
+			walk(f)
+		}
+		if actions := node.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+			for _, c := range actions.UpdateChecks {
+				walk(c)
+			}
+		}
+	}
+	return n
+}
+
+func assertMoMySQLErrorCode(t *testing.T, err error, wantMySQLCode uint16) {
+	t.Helper()
+	require.Error(t, err)
+	var me *moerr.Error
+	require.ErrorAs(t, err, &me, "expected *moerr.Error, got: %v", err)
+	require.Equal(t, wantMySQLCode, me.MySQLCode(), "unexpected MySQL error code: %v", err)
+	require.Equal(t, moerr.MySQLDefaultSqlState, me.SqlState(), "unexpected SQLSTATE: %v", err)
+}
+
+func TestUpdatableViewPlannerCore(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	ctx := opt.CurrentContext().(*MockCompilerContext)
+	db := ctx.DefaultDatabase()
+
+	// nation has columns: n_nationkey (int32 PK), n_name (varchar), n_regionkey (int32), n_comment (varchar)
+	registerMockUpdatableView(t, ctx, db, "v_simple",
+		"create view v_simple as select n_nationkey, n_name, n_regionkey from nation where n_regionkey > 0",
+		910001, []string{"n_nationkey", "n_name", "n_regionkey"})
+	registerMockUpdatableView(t, ctx, db, "v_star",
+		"create view v_star as select * from nation",
+		910002, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"})
+	registerMockUpdatableView(t, ctx, db, "v_alias",
+		"create view v_alias (k, nm, rk) as select n_nationkey, n_name, n_regionkey from nation where n_regionkey = 1 with check option",
+		910003, []string{"k", "nm", "rk"})
+	registerMockUpdatableView(t, ctx, db, "v_nested_local",
+		"create view v_nested_local as select n_nationkey, n_name, n_regionkey from v_simple where n_regionkey < 10 with local check option",
+		910004, []string{"n_nationkey", "n_name", "n_regionkey"})
+	registerMockUpdatableView(t, ctx, db, "v_nested_cascaded",
+		"create view v_nested_cascaded as select n_nationkey, n_name, n_regionkey from v_simple where n_regionkey < 10 with cascaded check option",
+		910005, []string{"n_nationkey", "n_name", "n_regionkey"})
+	registerMockUpdatableView(t, ctx, db, "v_computed",
+		"create view v_computed as select n_nationkey as id, n_regionkey + 1 as rk_plus from nation where n_regionkey > 0",
+		910006, []string{"id", "rk_plus"})
+	registerMockUpdatableView(t, ctx, db, "v_dup_base",
+		"create view v_dup_base as select n_nationkey as k1, n_nationkey as k2, n_name from nation",
+		910007, []string{"k1", "k2", "n_name"})
+
+	t.Run("simple INSERT UPDATE DELETE REPLACE plans succeed", func(t *testing.T) {
+		for _, q := range []string{
+			"insert into v_simple (n_nationkey, n_name, n_regionkey) values (100, 'x', 2)",
+			"insert into v_star values (101, 'y', 3, 'c')",
+			"insert into v_simple set n_nationkey = 102, n_name = 'z', n_regionkey = 4",
+			"replace into v_simple (n_nationkey, n_name, n_regionkey) values (100, 'r', 2)",
+			"update v_simple set n_name = 'u' where n_nationkey = 1",
+			"update v_simple as s set s.n_regionkey = s.n_regionkey + 1 where s.n_nationkey = 1 order by s.n_nationkey limit 1",
+			"delete from v_simple where n_nationkey = 1",
+			"delete from v_star",
+			"delete v_simple from v_simple where n_nationkey = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+			// DELETE FROM view must never rewrite to TRUNCATE TABLE.
+			require.Nil(t, p.GetDdl(), q)
+		}
+	})
+
+	t.Run("WITH CHECK OPTION local vs cascaded assert count", func(t *testing.T) {
+		pAlias, err := buildMockPlanForSQL(t, ctx, "insert into v_alias (k, nm, rk) values (10, 'ok', 1)", false)
+		require.NoError(t, err)
+		require.Equal(t, 1, countViewCheckAsserts(pAlias.GetQuery()))
+
+		pLocal, err := buildMockPlanForSQL(t, ctx, "insert into v_nested_local (n_nationkey, n_name, n_regionkey) values (10, 'l', 5)", false)
+		require.NoError(t, err)
+		// v_nested_local has LOCAL on itself and NONE on v_simple -> exactly 1 check assert.
+		require.Equal(t, 1, countViewCheckAsserts(pLocal.GetQuery()))
+
+		pCasc, err := buildMockPlanForSQL(t, ctx, "insert into v_nested_cascaded (n_nationkey, n_name, n_regionkey) values (10, 'c', 5)", false)
+		require.NoError(t, err)
+		// v_nested_cascaded has CASCADED -> checks BOTH v_nested_cascaded AND v_simple -> 2 check asserts.
+		require.Equal(t, 2, countViewCheckAsserts(pCasc.GetQuery()))
+
+		pUpd, err := buildMockPlanForSQL(t, ctx, "update v_nested_cascaded set n_regionkey = 8 where n_nationkey = 1", false)
+		require.NoError(t, err)
+		require.Equal(t, 2, countViewCheckAsserts(pUpd.GetQuery()))
+
+		pRepl, err := buildMockPlanForSQL(t, ctx, "replace into v_nested_cascaded (n_nationkey, n_name, n_regionkey) values (10, 'r', 5)", false)
+		require.NoError(t, err)
+		require.Equal(t, 2, countViewCheckAsserts(pRepl.GetQuery()))
+
+		pOdku, err := buildMockPlanForSQL(t, ctx, "insert into v_nested_cascaded (n_nationkey, n_name, n_regionkey) values (10, 'o', 5) on duplicate key update n_regionkey = 7", false)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, countViewCheckAsserts(pOdku.GetQuery()), 2)
+	})
+
+	t.Run("computed columns and duplicate base columns", func(t *testing.T) {
+		// Updating a direct base column while reading a computed column in WHERE succeeds.
+		p, err := buildMockPlanForSQL(t, ctx, "update v_computed set id = 2 where rk_plus > 3", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		// Deleting using a computed column in WHERE succeeds.
+		p, err = buildMockPlanForSQL(t, ctx, "delete from v_computed where rk_plus > 3", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		// Updating a computed column fails with 1288.
+		_, err = buildMockPlanForSQL(t, ctx, "update v_computed set rk_plus = 5 where id = 1", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+
+		// Inserting into a view with computed columns fails with 1471.
+		_, err = buildMockPlanForSQL(t, ctx, "insert into v_computed (id, rk_plus) values (1, 5)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+		_, err = buildMockPlanForSQL(t, ctx, "replace into v_computed (id, rk_plus) values (1, 5)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+
+		// Duplicate base column: INSERT/REPLACE rejected with 1471, conflicting UPDATE rejected with 1288, single alias UPDATE allowed.
+		_, err = buildMockPlanForSQL(t, ctx, "insert into v_dup_base (k1, k2, n_name) values (1, 2, 'a')", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+		_, err = buildMockPlanForSQL(t, ctx, "update v_dup_base set k1 = 1, k2 = 2", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+		p, err = buildMockPlanForSQL(t, ctx, "update v_dup_base set k1 = 1 where k2 = 2", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("hidden base columns cannot be referenced through view", func(t *testing.T) {
+		_, err := buildMockPlanForSQL(t, ctx, "update v_simple set n_name = 'x' where n_comment = 'secret'", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_simple where n_comment = 'secret'", false)
+		require.Error(t, err)
+	})
+
+	t.Run("OriginViews set on target write nodes and not user SELECT source", func(t *testing.T) {
+		p, err := buildMockPlanForSQL(t, ctx, "insert into v_simple (n_nationkey, n_name, n_regionkey) select n_nationkey, n_name, n_regionkey from nation", false)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		hasTaggedWrite := false
+		hasUntaggedSourceScan := false
+		for _, node := range q.Nodes {
+			if node == nil {
+				continue
+			}
+			switch node.NodeType {
+			case plan.Node_MULTI_UPDATE, plan.Node_PRE_INSERT, plan.Node_INSERT:
+				if len(node.OriginViews) > 0 {
+					hasTaggedWrite = true
+				}
+			case plan.Node_TABLE_SCAN:
+				if node.TableDef != nil && node.TableDef.Name == "nation" && len(node.OriginViews) == 0 {
+					hasUntaggedSourceScan = true
+				}
+			}
+		}
+		require.True(t, hasTaggedWrite, "target write node must carry OriginViews")
+		require.True(t, hasUntaggedSourceScan, "user SELECT source TABLE_SCAN must not inherit target view OriginViews")
+	})
+
+	t.Run("PREPARE tracks view schemas and does not mutate original AST", func(t *testing.T) {
+		trackCtx := &viewTrackingMockContext{MockCompilerContext: ctx}
+		stmt, err := parsers.ParseOne(trackCtx.GetContext(), dialect.MYSQL, "prepare ps from 'insert into v_nested_cascaded (n_nationkey, n_name, n_regionkey) values (?, ?, ?)'", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(trackCtx, stmt, false)
+		require.NoError(t, err)
+		prep := p.GetDcl().GetPrepare()
+		require.NotNil(t, prep)
+		seenViews := map[string]bool{}
+		for _, ref := range prep.Schemas {
+			if ref != nil {
+				seenViews[ref.ObjName] = true
+			}
+		}
+		require.True(t, seenViews["v_nested_cascaded"], "PREPARE must record outer view schema")
+		require.True(t, seenViews["v_simple"], "PREPARE must record inner view schema")
+
+		// Repeated BuildPlan on the same AST must keep stmt.Table pointing to v_simple.
+		rawIns, err := parsers.ParseOne(trackCtx.GetContext(), dialect.MYSQL, "insert into v_simple (n_nationkey, n_name, n_regionkey) values (1, 'a', 2)", 1)
+		require.NoError(t, err)
+		defer rawIns.Free()
+		origSQL := tree.String(rawIns, dialect.MYSQL)
+		_, err = BuildPlan(trackCtx, rawIns, false)
+		require.NoError(t, err)
+		require.Equal(t, origSQL, tree.String(rawIns, dialect.MYSQL))
+	})
+
+	t.Run("subquery_check_option_qualified_views_multitable_and_expression_forms", func(t *testing.T) {
+		// Qualified SELECT/WHERE + aliased FROM + qualified star + ALTER VIEW stored def.
+		registerMockUpdatableView(t, ctx, db, "v_qual",
+			"create view v_qual as select n.n_nationkey as k, n.n_name as nm, n.n_regionkey as rk from nation as n where n.n_regionkey between 0 and 10 and (not (n.n_name is null) or n.n_name is not null) and (n.n_regionkey > 0 xor n.n_nationkey < 0) and (cast(n.n_regionkey as signed) >= 0) and (case when n.n_regionkey = 1 then 1 else 2 end) > 0",
+			910020, []string{"k", "nm", "rk"})
+		registerMockUpdatableView(t, ctx, db, "v_qstar",
+			"create view v_qstar as select n.* from nation as n where (n.n_regionkey > 0) is true and (n.n_regionkey < 0) is not true and (n.n_regionkey < 0) is false and (n.n_regionkey > 0) is not false and (n.n_regionkey > 0) is not unknown",
+			910021, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"})
+		registerMockUpdatableView(t, ctx, db, "v_alter_stored",
+			"alter view v_alter_stored as select n_nationkey, n_name, n_regionkey from nation where n_regionkey > 0 with local check option",
+			910022, []string{"n_nationkey", "n_name", "n_regionkey"})
+		registerMockUpdatableView(t, ctx, db, "v_sub_other",
+			"create view v_sub_other as select n_nationkey, n_name, n_regionkey from nation where n_regionkey in (select r_regionkey from region where r_name is not null) with check option",
+			910023, []string{"n_nationkey", "n_name", "n_regionkey"})
+		registerMockUpdatableView(t, ctx, db, "v_ro_join",
+			"create view v_ro_join as select n.n_nationkey, r.r_regionkey from nation n join region r on n.n_regionkey = r.r_regionkey",
+			910024, []string{"n_nationkey", "r_regionkey"})
+
+		hasRawSubquery := func(q *plan.Query) bool {
+			if q == nil {
+				return false
+			}
+			found := false
+			var walk func(*plan.Expr)
+			walk = func(e *plan.Expr) {
+				if e == nil || found {
+					return
+				}
+				if e.GetSub() != nil {
+					found = true
+					return
+				}
+				if fn := e.GetF(); fn != nil {
+					for _, a := range fn.Args {
+						walk(a)
+					}
+				}
+			}
+			for _, node := range q.Nodes {
+				if node == nil {
+					continue
+				}
+				for _, f := range node.FilterList {
+					walk(f)
+				}
+				for _, p := range node.ProjectList {
+					walk(p)
+				}
+			}
+			return found
+		}
+
+		// Subquery WITH CHECK OPTION on INSERT / UPDATE / REPLACE / ODKU must flatten all Expr_Sub.
+		for _, q := range []string{
+			"insert into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)",
+			"insert ignore into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)",
+			"insert into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1) on duplicate key update n_name = 's2'",
+			"replace into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)",
+			"replace into v_sub_other set n_nationkey = 50, n_name = 's', n_regionkey = 1",
+			"update v_sub_other set n_name = 'u' where n_nationkey = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.False(t, hasRawSubquery(p.GetQuery()), "unflattened Expr_Sub in %s", q)
+			require.GreaterOrEqual(t, countViewCheckAsserts(p.GetQuery()), 1, q)
+		}
+
+		// Qualified views, ALTER VIEW stored def, ODKU VALUES()/AS row_alias, correlated subqueries in DML WHERE,
+		// multi-table UPDATE/DELETE with read-only joined view and other base tables, diverse expression forms.
+		for _, q := range []string{
+			"insert into v_qual (k, nm, rk) values (10, 'q', 1) on duplicate key update nm = values(nm), rk = rk + 1",
+			"insert into v_qual (k, nm, rk) values (10, 'q', 1) as nr on duplicate key update nm = nr.nm, rk = -nr.rk",
+			"insert into v_qual (k, nm, rk) values (10, 'q', 1) as nr(c1, c2, c3) on duplicate key update nm = nr.c2",
+			"insert into v_alter_stored (n_nationkey, n_name, n_regionkey) values (11, 'a', 1)",
+			"replace into v_qual set k = 12, nm = 'r', rk = 1 + 1",
+			"update v_qual set nm = case when rk between 1 and 5 then cast(rk as char) else 'x' end where (k, rk) = (1, 1) and exists (select 1 from region r where r.r_regionkey = v_qual.rk and r.r_name is not null)",
+			"update v_qstar set n_name = 'qs' where n_regionkey in (select r_regionkey from region where r_regionkey > 0 union select r_regionkey from region where r_regionkey = 0)",
+			"update v_qual as v join region as r on v.rk = r.r_regionkey set v.nm = r.r_name where r.r_regionkey = 1",
+			"update v_qual as v join v_ro_join as ro on v.k = ro.n_nationkey set v.nm = 'j' where ro.r_regionkey > 0",
+			"update nation join v_ro_join as ro on nation.n_nationkey = ro.n_nationkey set nation.n_name = 'ok'",
+			"delete v from v_qual as v join region as r on v.rk = r.r_regionkey where v.k = 1 and r.r_regionkey = 1",
+			"delete from v_qual where exists (select 1 from region r where r.r_regionkey = rk) order by k desc limit 1",
+			"delete v from v_qual as v join v_ro_join as ro on v.k = ro.n_nationkey where ro.r_regionkey = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+
+		// Bad field / ambiguous column / bad qualifier error paths on view DML.
+		_, err := buildMockPlanForSQL(t, ctx, "insert into v_qual (no_such_col) values (1)", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "replace into v_qual (no_such_col) values (1)", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "insert into v_qual (k, nm, rk) values (1, 'a', 1) on duplicate key update no_such_col = 2", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "insert into v_qual (k, nm, rk) values (1, 'a', 1) on duplicate key update other_tbl.k = 2", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update v_qual set no_such_col = 1", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update v_qual as v set other_db.v.nm = 'x'", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update v_qual as v join region as r on v.rk = r.r_regionkey set v.nm = 'x' where bad_col = 1", false)
+		require.Error(t, err)
+	})
+
+	t.Run("ddl_repeated_update_legacy_dml_and_subquery_coverage", func(t *testing.T) {
+		// CREATE VIEW and ALTER VIEW with CHECK OPTION through build_ddl.go & query_builder.go.
+		for _, ddl := range []string{
+			"create view v_ddl_chk as select n_nationkey, n_name, n_regionkey from nation where n_regionkey > 0 with check option",
+			"create view v_ddl_loc as select n_nationkey, n_name, n_regionkey from nation where n_regionkey > 0 with local check option",
+			"alter view v_simple as select n_nationkey, n_name, n_regionkey from nation where n_regionkey >= 0 with cascaded check option",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, ddl, false)
+			require.NoError(t, err, ddl)
+			require.NotNil(t, p.GetDdl(), ddl)
+		}
+
+		// Repeated self-join UPDATE (hits repeated_update_constraints.go & build_update.go).
+		repBase := DeepCopyTableDef(ctx.tables["nation"], true)
+		repBase.Name = "nation_rep"
+		repBase.TblId = 910899
+		repBase.Name2ColIndex = make(map[string]int32, len(repBase.Cols))
+		for i, c := range repBase.Cols {
+			repBase.Name2ColIndex[c.Name] = int32(i)
+		}
+		ctx.tables["nation_rep"] = repBase
+		ctx.objects["nation_rep"] = &plan.ObjectRef{Obj: int64(repBase.TblId), SchemaName: db, ObjName: "nation_rep"}
+		registerMockUpdatableView(t, ctx, db, "v_rep_chk",
+			"create view v_rep_chk as select n_nationkey, n_name, n_regionkey from nation_rep where n_regionkey > 0 with check option",
+			910898, []string{"n_nationkey", "n_name", "n_regionkey"})
+		for _, q := range []string{
+			"update v_rep_chk as v1 join v_rep_chk as v2 on v1.n_nationkey = v2.n_nationkey set v1.n_name = 'r1', v2.n_regionkey = 2 where v1.n_nationkey = 1",
+			"update ignore v_rep_chk as v1 join v_rep_chk as v2 on v1.n_nationkey = v2.n_nationkey set v1.n_name = 'r2', v2.n_regionkey = 3 where v1.n_nationkey = 1",
+			"update v_rep_chk as v1 left join region as r on v1.n_regionkey = r.r_regionkey set v1.n_name = 'lj'",
+			"update v_rep_chk set n_name = 'pf' from region where v_rep_chk.n_regionkey = region.r_regionkey",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+
+		// Multi-table DELETE / USING & legacy DML paths (via FK base table forcing legacy fallback).
+		fkBase := DeepCopyTableDef(repBase, true)
+		fkBase.Name = "nation_fk"
+		fkBase.TblId = 910900
+		fkBase.Fkeys = []*plan.ForeignKeyDef{{
+			Name:        "fk_region",
+			Cols:        []uint64{fkBase.Cols[2].ColId},
+			ForeignTbl:  ctx.tables["region"].TblId,
+			ForeignCols: []uint64{ctx.tables["region"].Cols[0].ColId},
+		}}
+		ctx.tables["nation_fk"] = fkBase
+		ctx.objects["nation_fk"] = &plan.ObjectRef{Obj: int64(fkBase.TblId), SchemaName: db, ObjName: "nation_fk"}
+		registerMockUpdatableView(t, ctx, db, "v_fk_chk",
+			"create view v_fk_chk as select n_nationkey, n_name, n_regionkey from nation_fk where n_regionkey > 0 with check option",
+			910901, []string{"n_nationkey", "n_name", "n_regionkey"})
+		registerMockUpdatableView(t, ctx, db, "v_fk_sub",
+			"create view v_fk_sub as select n_nationkey, n_name, n_regionkey from nation_fk where n_regionkey in (select r_regionkey from region) with check option",
+			910902, []string{"n_nationkey", "n_name", "n_regionkey"})
+		for _, q := range []string{
+			"insert into v_fk_chk (n_nationkey, n_name, n_regionkey) values (1, 'a', 1)",
+			"insert into v_fk_sub (n_nationkey, n_name, n_regionkey) values (1, 'a', 1)",
+			"update v_fk_chk set n_name = 'b' where n_nationkey = 1",
+			"delete from v_fk_chk where n_nationkey = 1",
+			"delete v_fk_chk from v_fk_chk join region on v_fk_chk.n_regionkey = region.r_regionkey",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+
+		// Correlated subquery with CTE, GROUP BY, HAVING, ORDER BY, JOIN ON, derived table.
+		registerMockUpdatableView(t, ctx, db, "v_dbqual",
+			"create view v_dbqual as select "+db+".nation.n_nationkey, "+db+".nation.n_name, "+db+".nation.n_regionkey from "+db+".nation where "+db+".nation.n_regionkey > 0",
+			910903, []string{"n_nationkey", "n_name", "n_regionkey"})
+		registerMockUpdatableView(t, ctx, db, "v_sub_nested_self",
+			"create view v_sub_nested_self as select n_nationkey from nation where n_nationkey in (with c as (select n_nationkey from v_simple) select n_nationkey from c join region on c.n_nationkey = region.r_regionkey group by n_nationkey having count(*) > 0 union select n_nationkey from (select n_nationkey from nation) d)",
+			910904, []string{"n_nationkey"})
+		for _, q := range []string{
+			"update v_dbqual set n_name = 'dq' where n_regionkey in (with rcte as (select r_regionkey from region) select r.r_regionkey from rcte join region r on rcte.r_regionkey = r.r_regionkey where r.r_regionkey = v_dbqual.n_regionkey group by r.r_regionkey having count(*) >= 1 order by r.r_regionkey)",
+			"update v_dbqual set n_name = 'dq2' where (n_regionkey > 0) is unknown or n_regionkey in (select r_regionkey from (select r_regionkey from region) dt)",
+			"delete from v_dbqual where n_nationkey = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+		_, err := buildMockPlanForSQL(t, ctx, "delete from v_sub_nested_self", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+
+		// Default-values INSERT on nullable-only table with PK default.
+		defTbl := &plan.TableDef{
+			DbName: db, Name: "t_all_def", TblId: 910910, TableType: catalog.SystemOrdinaryRel,
+			Cols: []*plan.ColDef{
+				{ColId: 0, Name: "a", Typ: plan.Type{Id: int32(types.T_int32), Width: 32}, Primary: true, Default: &plan.Default{NullAbility: true, Expr: &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}}}}}},
+				{ColId: 1, Name: catalog.Row_ID, Hidden: true, Typ: plan.Type{Id: int32(types.T_Rowid)}},
+			},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "a", Names: []string{"a"}},
+			Name2ColIndex: map[string]int32{"a": 0, catalog.Row_ID: 1},
+		}
+		ctx.tables["t_all_def"] = defTbl
+		ctx.objects["t_all_def"] = &plan.ObjectRef{Obj: int64(defTbl.TblId), SchemaName: db, ObjName: "t_all_def"}
+		registerMockUpdatableView(t, ctx, db, "v_all_def", "create view v_all_def as select a from t_all_def", 910911, []string{"a"})
+		pDef, err := buildMockPlanForSQL(t, ctx, "insert into v_all_def values ()", false)
+		require.NoError(t, err)
+		require.NotNil(t, pDef.GetQuery())
+
+		// System-DB view, external base table view, bad view JSON, bad qualifier -> rejection / ErrBadView.
+		extTbl := DeepCopyTableDef(defTbl, true)
+		extTbl.Name = "t_ext_base"
+		extTbl.TblId = 910912
+		extTbl.TableType = catalog.SystemExternalRel
+		ctx.tables["t_ext_base"] = extTbl
+		ctx.objects["t_ext_base"] = &plan.ObjectRef{Obj: int64(extTbl.TblId), SchemaName: db, ObjName: "t_ext_base"}
+		registerMockUpdatableView(t, ctx, db, "v_ext", "create view v_ext as select a from t_ext_base", 910913, []string{"a"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_ext", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+
+		registerMockUpdatableView(t, ctx, db, "v_bad_qual", "create view v_bad_qual as select other_db.nation.n_nationkey from nation", 910914, []string{"n_nationkey"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_bad_qual", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		registerMockUpdatableView(t, ctx, db, "v_bad_col", "create view v_bad_col as select no_such_col from nation", 910915, []string{"no_such_col"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_bad_col", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		registerMockUpdatableView(t, ctx, db, "v_bad_collist", "create view v_bad_collist (c1, c2) as select n_nationkey from nation", 910916, []string{"c1", "c2"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_bad_collist", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		badDef := DeepCopyTableDef(ctx.tables["v_simple"], true)
+		badDef.Name = "v_bad_json"
+		badDef.TblId = 910917
+		badDef.ViewSql = &plan.ViewDef{View: "{not-json"}
+		ctx.tables["v_bad_json"] = badDef
+		ctx.objects["v_bad_json"] = &plan.ObjectRef{Obj: int64(badDef.TblId), SchemaName: db, ObjName: "v_bad_json"}
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_bad_json", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		// Stored JSON containing a non-view statement -> ErrBadView.
+		registerMockUpdatableView(t, ctx, db, "v_nonview_stmt", "select 1", 910918, []string{"a"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_nonview_stmt", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		// Non-boolean CHECK OPTION predicates (scalar & subquery) cast to bool cleanly.
+		registerMockUpdatableView(t, ctx, db, "v_int_chk",
+			"create view v_int_chk as select n_nationkey, n_name, n_regionkey from nation where n_regionkey with check option",
+			910919, []string{"n_nationkey", "n_name", "n_regionkey"})
+		registerMockUpdatableView(t, ctx, db, "v_int_sub_chk",
+			"create view v_int_sub_chk as select n_nationkey, n_name, n_regionkey from nation where (select max(r_regionkey) from region) with check option",
+			910920, []string{"n_nationkey", "n_name", "n_regionkey"})
+		for _, q := range []string{
+			"insert into v_int_chk (n_nationkey, n_name, n_regionkey) values (1, 'a', 1)",
+			"insert into v_int_sub_chk (n_nationkey, n_name, n_regionkey) values (1, 'a', 1)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.GreaterOrEqual(t, countViewCheckAsserts(p.GetQuery()), 1, q)
+		}
+
+		// Legacy INSERT (SystemClusterRel triggers legacy buildInsertWithViewCtx + inputTag==0 subquery check)
+		// and legacy multi-table DELETE (buildDeleteWithViewCtx).
+		clusterBase := DeepCopyTableDef(repBase, true)
+		clusterBase.Name = "nation_cluster"
+		clusterBase.TblId = 910921
+		clusterBase.TableType = catalog.SystemClusterRel
+		ctx.tables["nation_cluster"] = clusterBase
+		ctx.objects["nation_cluster"] = &plan.ObjectRef{Obj: int64(clusterBase.TblId), SchemaName: db, ObjName: "nation_cluster"}
+		registerMockUpdatableView(t, ctx, db, "v_cluster_sub",
+			"create view v_cluster_sub as select n_nationkey, n_name, n_regionkey from nation_cluster where n_regionkey in (select r_regionkey from region) with check option",
+			910922, []string{"n_nationkey", "n_name", "n_regionkey"})
+		for _, q := range []string{
+			"insert into v_cluster_sub (n_nationkey, n_name, n_regionkey) values (1, 'a', 1)",
+			"delete v_simple, region from v_simple join region on v_simple.n_regionkey = region.r_regionkey",
+			"with c as (select r_regionkey from region) update v_simple set n_name = 'cte' where n_regionkey in (select r_regionkey from c order by r_regionkey)",
+			"with c as (select r_regionkey from region) delete from v_simple where n_regionkey in (select r_regionkey from c order by r_regionkey)",
+			"update (v_simple) set n_name = 'paren' where n_nationkey = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+
+		// Hidden base-column collision with another joined table & unqualified non-view column in UPDATE.
+		otherWithHidden := &plan.TableDef{
+			DbName: db, Name: "t_other_hid", TblId: 910923, TableType: catalog.SystemOrdinaryRel,
+			Cols: []*plan.ColDef{
+				{ColId: 0, Name: "oid", Typ: plan.Type{Id: int32(types.T_int32), Width: 32}, Primary: true, Default: &plan.Default{NullAbility: false}},
+				{ColId: 1, Name: "n_comment", Typ: plan.Type{Id: int32(types.T_varchar), Width: 64}, Default: &plan.Default{NullAbility: true}},
+				{ColId: 2, Name: catalog.Row_ID, Hidden: true, Typ: plan.Type{Id: int32(types.T_Rowid)}},
+			},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "oid", Names: []string{"oid"}},
+			Name2ColIndex: map[string]int32{"oid": 0, "n_comment": 1, catalog.Row_ID: 2},
+		}
+		ctx.tables["t_other_hid"] = otherWithHidden
+		ctx.objects["t_other_hid"] = &plan.ObjectRef{Obj: int64(otherWithHidden.TblId), SchemaName: db, ObjName: "t_other_hid"}
+		for _, q := range []string{
+			"update v_simple as v join t_other_hid as o on v.n_nationkey = o.oid set v.n_name = n_comment",
+			"update v_simple as v join region as r on v.n_regionkey = r.r_regionkey set n_name = r_name",
+			"update v_simple set n_name = _binary 'b' where n_nationkey = 1",
+			"update v_simple set n_name = 'ok' where n_name = (select group_concat(r_name order by r_regionkey) from region)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+
+		// Extra error paths: wrong DB in ODKU LHS, wrong DB in UPDATE/subquery, bad qualifier on star, ambiguous col.
+		_, err = buildMockPlanForSQL(t, ctx, "insert into v_simple (n_nationkey, n_name, n_regionkey) values (1, 'a', 1) on duplicate key update other_db.v_simple.n_name = 'x'", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update v_simple as v1 join v_simple as v2 on v1.n_nationkey = v2.n_nationkey set n_name = 'ambig'", false)
+		require.Error(t, err)
+		registerMockUpdatableView(t, ctx, db, "v_bad_qstar", "create view v_bad_qstar as select wrong_alias.* from nation as n", 910924, []string{"n_nationkey"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_bad_qstar", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		// Parenthesized SELECT/FROM in view definition, read-only joined view in multi-table UPDATE/DELETE,
+		// explicit db.view INSERT/REPLACE, and system-DB / empty / unparseable stored views.
+		registerMockUpdatableView(t, ctx, db, "v_paren_def",
+			"create view v_paren_def as (select n_nationkey, n_name, n_regionkey from (nation) where n_regionkey > 0)",
+			910925, []string{"n_nationkey", "n_name", "n_regionkey"})
+		for _, q := range []string{
+			"insert into " + db + ".v_paren_def (n_nationkey, n_name, n_regionkey) values (1, 'p', 1)",
+			"replace into " + db + ".v_paren_def (n_nationkey, n_name, n_regionkey) values (1, 'p', 1)",
+			"update v_simple as v join region as r on v.n_regionkey = r.r_regionkey set r.r_name = 'ro_view'",
+			"delete region from v_simple join region on v_simple.n_regionkey = region.r_regionkey",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+
+		emptyViewDef := DeepCopyTableDef(ctx.tables["v_simple"], true)
+		emptyViewDef.Name = "v_empty_sql"
+		emptyViewDef.TblId = 910926
+		emptyViewDef.ViewSql = &plan.ViewDef{View: ""}
+		ctx.tables["v_empty_sql"] = emptyViewDef
+		ctx.objects["v_empty_sql"] = &plan.ObjectRef{Obj: int64(emptyViewDef.TblId), SchemaName: db, ObjName: "v_empty_sql"}
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_empty_sql", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		registerMockUpdatableView(t, ctx, db, "v_bad_syntax", "create view v_bad_syntax as select from", 910927, []string{"a"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_bad_syntax", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		registerMockUpdatableView(t, ctx, "system", "v_sys_mock", "create view v_sys_mock as select n_nationkey from nation", 910928, []string{"n_nationkey"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from system.v_sys_mock", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+		_, err = buildMockPlanForSQL(t, ctx, "insert into system.v_sys_mock (n_nationkey) values (1)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+
+		// Combined table CHECK constraint + view WITH CHECK OPTION (INSERT & repeated UPDATE IGNORE),
+		// SELECT through ALTER VIEW stored definition, stored column-name mismatch, and subquery ORDER BY self-ref.
+		chkTbl := DeepCopyTableDef(repBase, true)
+		chkTbl.Name = "nation_chk"
+		chkTbl.TblId = 910929
+		rkPos := chkTbl.Name2ColIndex["n_regionkey"]
+		chkExpr, err := BindFuncExprImplByPlanExpr(
+			t.Context(),
+			">=",
+			[]*plan.Expr{
+				{Typ: chkTbl.Cols[rkPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: rkPos}}},
+				MakePlan2Int64ConstExprWithType(0),
+			},
+		)
+		require.NoError(t, err)
+		chkTbl.Checks = []*plan.CheckDef{{Name: "chk_rk", Check: chkExpr, OriginSql: "n_regionkey >= 0"}}
+		ctx.tables["nation_chk"] = chkTbl
+		ctx.objects["nation_chk"] = &plan.ObjectRef{Obj: int64(chkTbl.TblId), SchemaName: db, ObjName: "nation_chk"}
+		registerMockUpdatableView(t, ctx, db, "v_both_chk",
+			"create view v_both_chk as select n_nationkey, n_name, n_regionkey from nation_chk where n_regionkey < 100 with check option",
+			910930, []string{"n_nationkey", "n_name", "n_regionkey"})
+		for _, q := range []string{
+			"insert into v_both_chk (n_nationkey, n_name, n_regionkey) values (1, 'c', 5)",
+			"update ignore v_both_chk as v1 join v_both_chk as v2 on v1.n_nationkey = v2.n_nationkey set v1.n_name = 'c1', v2.n_regionkey = 6",
+			"select * from v_alter_stored",
+			"delete v_simple from (v_simple join region on n_regionkey = r_regionkey)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+		_, err = buildMockPlanForSQL(t, ctx, "update v_simple set n_name = 'x' where exists (select 1 from region r where r.r_regionkey = 1 and other_db.v_simple.n_nationkey = 1)", false)
+		require.Error(t, err)
+
+		registerMockUpdatableView(t, ctx, db, "v_col_mismatch", "create view v_col_mismatch as select n_nationkey from nation", 910931, []string{"wrong_col_name"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_col_mismatch", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		registerMockUpdatableView(t, ctx, db, "v_sub_orderby_self",
+			"create view v_sub_orderby_self as select n_nationkey from nation where n_nationkey in (select n_nationkey from nation order by n_nationkey)",
+			910932, []string{"n_nationkey"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_sub_orderby_self", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+	})
+}
+
+func TestUpdatableViewPlannerRejections(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	ctx := opt.CurrentContext().(*MockCompilerContext)
+	db := ctx.DefaultDatabase()
+
+	nonUpdatableCases := []struct {
+		name string
+		ddl  string
+		cols []string
+	}{
+		{"v_distinct", "create view v_distinct as select distinct n_regionkey from nation", []string{"n_regionkey"}},
+		{"v_groupby", "create view v_groupby as select n_regionkey from nation group by n_regionkey", []string{"n_regionkey"}},
+		{"v_having", "create view v_having as select n_regionkey from nation group by n_regionkey having count(*) > 1", []string{"n_regionkey"}},
+		{"v_union", "create view v_union as select n_nationkey from nation union select n_nationkey from nation", []string{"n_nationkey"}},
+		{"v_limit", "create view v_limit as select n_nationkey from nation limit 5", []string{"n_nationkey"}},
+		{"v_window", "create view v_window as select n_nationkey, row_number() over (order by n_nationkey) as rn from nation", []string{"n_nationkey", "rn"}},
+		{"v_agg", "create view v_agg as select count(*) as cnt from nation", []string{"cnt"}},
+		{"v_derived", "create view v_derived as select n_nationkey from (select n_nationkey from nation) dt", []string{"n_nationkey"}},
+		{"v_cte", "create view v_cte as with c as (select n_nationkey from nation) select n_nationkey from c", []string{"n_nationkey"}},
+		{"v_temptable", "create algorithm = temptable view v_temptable as select n_nationkey from nation", []string{"n_nationkey"}},
+		{"v_join", "create view v_join as select n.n_nationkey, r.r_regionkey from nation n join region r on n.n_regionkey = r.r_regionkey", []string{"n_nationkey", "r_regionkey"}},
+		{"v_nofrom", "create view v_nofrom as select 1 as a", []string{"a"}},
+		{"v_dual", "create view v_dual as select 1 as a from dual", []string{"a"}},
+		{"v_subq_select", "create view v_subq_select as select n_nationkey, (select count(*) from region) as rc from nation", []string{"n_nationkey", "rc"}},
+		{"v_subq_where_self", "create view v_subq_where_self as select n_nationkey from nation where n_nationkey in (select n_nationkey from nation)", []string{"n_nationkey"}},
+		{"v_snapshot", "create view v_snapshot as select n_nationkey from nation {snapshot = 'sp1'}", []string{"n_nationkey"}},
+	}
+
+	for i, tc := range nonUpdatableCases {
+		registerMockUpdatableView(t, ctx, db, tc.name, tc.ddl, uint64(920000+i), tc.cols)
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildMockPlanForSQL(t, ctx, "insert into "+tc.name+" ("+tc.cols[0]+") values (1)", false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+			_, err = buildMockPlanForSQL(t, ctx, "replace into "+tc.name+" ("+tc.cols[0]+") values (1)", false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+			_, err = buildMockPlanForSQL(t, ctx, "update "+tc.name+" set "+tc.cols[0]+" = 1", false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+			_, err = buildMockPlanForSQL(t, ctx, "delete from "+tc.name, false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+		})
+	}
+
+	t.Run("cycle, missing base table, and schema mismatch return ErrBadView", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "v_cyc_a", "create view v_cyc_a as select a from v_cyc_b", 921001, []string{"a"})
+		registerMockUpdatableView(t, ctx, db, "v_cyc_b", "create view v_cyc_b as select a from v_cyc_a", 921002, []string{"a"})
+		_, err := buildMockPlanForSQL(t, ctx, "delete from v_cyc_a", false)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		registerMockUpdatableView(t, ctx, db, "v_missing_base", "create view v_missing_base as select a from dropped_tbl_999", 921003, []string{"a"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_missing_base", false)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+		// Stored view schema has 2 cols, but SELECT * FROM nation expands to 4 cols.
+		registerMockUpdatableView(t, ctx, db, "v_stale_schema", "create view v_stale_schema as select * from nation", 921004, []string{"n_nationkey", "n_name"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_stale_schema", false)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+	})
+
+	t.Run("CreateView and AlterView format round-trip CHECK OPTION", func(t *testing.T) {
+		for _, tc := range []struct {
+			in, want string
+		}{
+			{"create view v1 as select n_nationkey from nation with check option", "with cascaded check option"},
+			{"create view v1 as select n_nationkey from nation with local check option", "with local check option"},
+			{"alter view v1 as select n_nationkey from nation with check option", "with cascaded check option"},
+			{"alter view v1 as select n_nationkey from nation with local check option", "with local check option"},
+		} {
+			st, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, tc.in, 1)
+			require.NoError(t, err, tc.in)
+			formatted := strings.ToLower(tree.String(st, dialect.MYSQL))
+			st.Free()
+			require.Contains(t, formatted, tc.want)
+			// Re-parsing formatted output must succeed cleanly.
+			st2, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, formatted, 1)
+			require.NoError(t, err, formatted)
+			st2.Free()
+		}
+	})
+}
+
+func TestUpdatableViewR2Regressions(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	ctx := opt.CurrentContext().(*MockCompilerContext)
+	db := ctx.DefaultDatabase()
+
+	// Helper to register a table with custom columns in the mock catalog.
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) *plan.TableDef {
+		td := &plan.TableDef{
+			TblId:         id,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: make(map[string]int32, len(cols)),
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: cols[0].Name, Names: []string{cols[0].Name}},
+		}
+		for i, c := range cols {
+			td.Name2ColIndex[c.Name] = int32(i)
+		}
+		ctx.tables[name] = td
+		ctx.objects[name] = &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		return td
+	}
+
+	intCol := func(name string, notNull bool, hasDefault bool) *plan.ColDef {
+		var defExpr *plan.Expr
+		if hasDefault {
+			defExpr = MakePlan2Int64ConstExprWithType(1)
+		}
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: notNull},
+			Default: &plan.Default{NullAbility: !notNull, Expr: defExpr},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Typ:    plan.Type{Id: int32(types.T_Rowid), NotNullable: true},
+		Hidden: true,
+	}
+
+	registerTable("r2_t", 930001, []*plan.ColDef{
+		intCol("id", true, false),
+		intCol("x", false, false),
+		intCol("y", false, false),
+		intCol("secret", false, false),
+		rowIDCol,
+	})
+	registerTable("r2_allowed", 930002, []*plan.ColDef{
+		intCol("id", true, false),
+		rowIDCol,
+	})
+	registerTable("r2_b", 930003, []*plan.ColDef{
+		intCol("id", true, false),
+		intCol("y", false, false),
+		rowIDCol,
+	})
+	registerTable("r2_u", 930004, []*plan.ColDef{
+		intCol("vid", true, false),
+		intCol("secret", false, false),
+		rowIDCol,
+	})
+	registerTable("r2_strict", 930005, []*plan.ColDef{
+		intCol("id", true, false),
+		intCol("req", true, false),
+		intCol("opt", false, true),
+		rowIDCol,
+	})
+	registerTable("r2_ts", 930006, []*plan.ColDef{
+		intCol("id", true, false),
+		{
+			Name:    "ts",
+			Typ:     plan.Type{Id: int32(types.T_timestamp), Scale: 3},
+			Default: &plan.Default{NullAbility: true},
+		},
+		intCol("x", false, false),
+		rowIDCol,
+	})
+
+	t.Run("F1 correlated view predicate preserves outer binding across scan and check", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_v_corr",
+			"create view r2_v_corr as select r2_t.id, r2_t.x from r2_t where exists (select 1 from r2_allowed a where a.id = r2_t.id) with check option",
+			930101, []string{"id", "x"})
+
+		// UPDATE r2_v_corr AS a: even though outer alias is `a` (same as subquery alias `a`),
+		// the JOIN condition for EXISTS must compare r2_t's tag with r2_allowed's tag (two distinct tags!).
+		p, err := buildMockPlanForSQL(t, ctx, "update r2_v_corr as a set a.x = a.x + 1", false)
+		require.NoError(t, err)
+		foundCorrelatedEq := false
+		for _, n := range p.GetQuery().GetNodes() {
+			if n != nil && n.NodeType == plan.Node_JOIN {
+				for _, cond := range n.OnList {
+					if fn := cond.GetF(); fn != nil && len(fn.Args) == 2 {
+						c0, c1 := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+						if c0 != nil && c1 != nil && c0.RelPos != c1.RelPos {
+							foundCorrelatedEq = true
+						}
+					}
+				}
+			}
+		}
+		require.True(t, foundCorrelatedEq, "correlated view WHERE must join outer r2_t.id with inner r2_allowed.id (distinct RelPos)")
+
+		// INSERT check option must also correlate outer offered id with r2_allowed.id.
+		pIns, err := buildMockPlanForSQL(t, ctx, "insert into r2_v_corr values (3, 30)", false)
+		require.NoError(t, err)
+		foundInsCorr := false
+		for _, n := range pIns.GetQuery().GetNodes() {
+			if n != nil && n.NodeType == plan.Node_JOIN {
+				for _, cond := range n.OnList {
+					if fn := cond.GetF(); fn != nil && len(fn.Args) == 2 {
+						c0, c1 := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+						if c0 != nil && c1 != nil && c0.RelPos != c1.RelPos {
+							foundInsCorr = true
+						}
+					}
+				}
+			}
+		}
+		require.True(t, foundInsCorr, "correlated view CHECK OPTION must join outer row id with r2_allowed.id")
+	})
+
+	t.Run("F2A DELETE explicit schema mismatch rejected before rewrite", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_v_del", "create view r2_v_del as select id from r2_t", 930102, []string{"id"})
+		_, err := buildMockPlanForSQL(t, ctx, "delete other_db.r2_v_del from "+db+".r2_v_del", false)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not match its source")
+
+		p, err := buildMockPlanForSQL(t, ctx, "delete "+db+".r2_v_del from "+db+".r2_v_del", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("F2B and F2C repeated UPDATE role check isolation and occurrence authorization", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_plain", "create view r2_plain as select id, x, y from r2_t", 930103, []string{"id", "x", "y"})
+		registerMockUpdatableView(t, ctx, db, "r2_pos", "create view r2_pos as select id, x, y from r2_t where x > 0 with check option", 930104, []string{"id", "x", "y"})
+		registerMockUpdatableView(t, ctx, db, "r2_subq_chk", "create view r2_subq_chk as select id, x, y from r2_t where id in (select id from r2_allowed) with check option", 930105, []string{"id", "x", "y"})
+
+		// Role 0 (plain) has no check; role 1 (pos) has WITH CHECK OPTION -> must emit assert!
+		p, err := buildMockPlanForSQL(t, ctx, "update r2_plain p join r2_pos q on p.id = q.id set p.y = 1, q.x = -1", false)
+		require.NoError(t, err)
+		require.Equal(t, 1, countViewCheckAsserts(p.GetQuery()), "second view role check option must not be dropped")
+
+		// Repeated UPDATE with subquery CHECK OPTION on second role must plan cleanly with assert!
+		pSub, err := buildMockPlanForSQL(t, ctx, "update r2_plain p join r2_subq_chk q on p.id = q.id set p.y = 1, q.x = 5", false)
+		require.NoError(t, err)
+		require.Equal(t, 1, countViewCheckAsserts(pSub.GetQuery()), "subquery check option on second repeated role must emit assert")
+
+		// Direct table + view over same base table: direct scan AND consolidated writer must NOT inherit view OriginViews.
+		pMix, err := buildMockPlanForSQL(t, ctx, "update r2_t dt join r2_plain vv on dt.id = vv.id set dt.y = 1, vv.x = 2", false)
+		require.NoError(t, err)
+		var directScans, viewScans, taggedWriters int
+		for _, n := range pMix.GetQuery().GetNodes() {
+			if n == nil {
+				continue
+			}
+			if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.TblId == 930001 {
+				if len(n.OriginViews) == 0 {
+					directScans++
+				} else {
+					viewScans++
+				}
+			}
+			if n.NodeType == plan.Node_INSERT || n.NodeType == plan.Node_DELETE || n.NodeType == plan.Node_MULTI_UPDATE {
+				if len(n.OriginViews) > 0 {
+					taggedWriters++
+				}
+			}
+		}
+		require.Equal(t, 1, directScans, "direct table scan must keep empty OriginViews")
+		require.Equal(t, 1, viewScans, "view scan must carry view OriginViews")
+		require.Equal(t, 0, taggedWriters, "consolidated writer shared with direct table must keep empty OriginViews")
+	})
+
+	t.Run("F3 DML RETURNING on view fails closed across INSERT UPDATE DELETE", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_v_ret", "create view r2_v_ret as select id, x from r2_t", 930106, []string{"id", "x"})
+		for _, q := range []string{
+			"insert into r2_v_ret values (1, 10) returning *",
+			"update r2_v_ret set x = 11 where id = 1 returning *",
+			"update r2_v_ret set x = 11 where id = 1 returning secret",
+			"delete from r2_v_ret where id = 1 returning *",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.Error(t, err, q)
+			require.Contains(t, err.Error(), "DML RETURNING does not support", q)
+		}
+	})
+
+	t.Run("F4 outer join predicate placement and USING NATURAL logical join columns", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_v_pos", "create view r2_v_pos as select id, x from r2_t where x > 0", 930107, []string{"id", "x"})
+		p, err := buildMockPlanForSQL(t, ctx, "update r2_b left join r2_v_pos on r2_b.id = r2_v_pos.id set r2_b.y = 1, r2_v_pos.x = 6", false)
+		require.NoError(t, err)
+		// Verify LEFT JOIN exists (not degraded to INNER JOIN by outer WHERE injection).
+		hasLeftJoin := false
+		for _, n := range p.GetQuery().GetNodes() {
+			if n != nil && n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_LEFT {
+				hasLeftJoin = true
+				break
+			}
+		}
+		require.True(t, hasLeftJoin, "LEFT JOIN must remain LEFT JOIN (view WHERE stays inside right child)")
+
+		registerMockUpdatableView(t, ctx, db, "r2_v_alias", "create view r2_v_alias as select id as vid, x from r2_t", 930108, []string{"vid", "x"})
+		pUsing, err := buildMockPlanForSQL(t, ctx, "update r2_v_alias join r2_u using (vid) set r2_v_alias.x = 7", false)
+		require.NoError(t, err)
+		require.NotNil(t, pUsing.GetQuery())
+		_, err = buildMockPlanForSQL(t, ctx, "update r2_v_alias join r2_u using (secret) set r2_v_alias.x = 7", false)
+		require.Error(t, err)
+		pNat, err := buildMockPlanForSQL(t, ctx, "update r2_v_alias natural join r2_u set r2_v_alias.x = 9", false)
+		require.NoError(t, err)
+		require.NotNil(t, pNat.GetQuery())
+	})
+
+	t.Run("F5 ODKU subquery CHECK OPTION enables per-action ActionFinalColumn", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_v_odku_sub",
+			"create view r2_v_odku_sub as select id, x from r2_t where id in (select id from r2_allowed) with check option",
+			930109, []string{"id", "x"})
+		p, err := buildMockPlanForSQL(t, ctx, "insert into r2_v_odku_sub values (1, 1), (1, 2) on duplicate key update x = values(x)", false)
+		require.NoError(t, err)
+		foundActionFinal := false
+		for _, n := range p.GetQuery().GetNodes() {
+			if n != nil && n.NodeType == plan.Node_PRE_INSERT_UK && n.PreInsertUkCtx != nil && n.PreInsertUkCtx.OdkuActions != nil {
+				act := n.PreInsertUkCtx.OdkuActions
+				if act.ActionFinalColumn >= 0 && act.PhysicalChangedColumn != 0 {
+					foundActionFinal = true
+				}
+			}
+		}
+		require.True(t, foundActionFinal, "ODKU with subquery view CHECK OPTION must emit intermediate rows via ActionFinalColumn")
+	})
+
+	t.Run("F6 persisted legacy ViewData epoch semantics preserved in DML filter and CHECK OPTION", func(t *testing.T) {
+		legacyRaw := `{"stmt":"create view r2_v_legacy_ts as select id, ts, x from r2_ts where unix_timestamp(ts) = 1709164800 with check option","default_database":"` + db + `"}`
+		vDef := &plan.TableDef{
+			TblId:         930110,
+			Name:          "r2_v_legacy_ts",
+			DbName:        db,
+			TableType:     catalog.SystemViewRel,
+			ViewSql:       &plan.ViewDef{View: legacyRaw},
+			Name2ColIndex: map[string]int32{"id": 0, "ts": 1, "x": 2},
+			Cols: []*plan.ColDef{
+				intCol("id", true, false),
+				{Name: "ts", Typ: plan.Type{Id: int32(types.T_timestamp), Scale: 3}},
+				intCol("x", false, false),
+			},
+		}
+		ctx.tables["r2_v_legacy_ts"] = vDef
+		ctx.objects["r2_v_legacy_ts"] = &plan.ObjectRef{Obj: int64(vDef.TblId), SchemaName: db, ObjName: "r2_v_legacy_ts"}
+
+		p, err := buildMockPlanForSQL(t, ctx, "update r2_v_legacy_ts set x = 1", false)
+		require.NoError(t, err)
+		// Walk expressions to verify unix_timestamp(ts) bound with legacy T_int64 (NOT fresh T_decimal128).
+		var foundUnixTsType types.T
+		var walkExpr func(e *plan.Expr)
+		walkExpr = func(e *plan.Expr) {
+			if e == nil {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "unix_timestamp") {
+					foundUnixTsType = types.T(e.Typ.Id)
+				}
+				for _, arg := range fn.Args {
+					walkExpr(arg)
+				}
+			}
+		}
+		for _, n := range p.GetQuery().GetNodes() {
+			if n == nil {
+				continue
+			}
+			for _, f := range n.FilterList {
+				walkExpr(f)
+			}
+		}
+		require.Equal(t, types.T_int64, foundUnixTsType, "legacy view without fresh_epoch_semantics must bind unix_timestamp(timestamp(3)) as INT64")
+	})
+
+	t.Run("F7 DDL WITH CHECK OPTION rejects non-updatable views with 1368", func(t *testing.T) {
+		for _, ddl := range []string{
+			"create view r2_chk_dist as select distinct id from r2_t with check option",
+			"create view r2_chk_grp as (select id from r2_t group by id) with local check option",
+			"create view r2_chk_hav as select id from r2_t group by id having count(*) > 0 with local check option",
+			"create algorithm = temptable view r2_chk_tmp as select id from r2_t with check option",
+			"create view r2_chk_expr as select id + 1 as k from r2_t with check option",
+			"alter view r2_plain as select distinct id from r2_t with local check option",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, ddl, false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_VIEW_NONUPD_CHECK)
+		}
+	})
+
+	t.Run("F8 ALGORITHM round-trip Format and ALTER VIEW", func(t *testing.T) {
+		for _, tc := range []struct {
+			in      string
+			wantAlg string
+			wantChk string
+		}{
+			{"create algorithm = temptable view v1 as select id from r2_t with local check option", "algorithm = temptable", "with local check option"},
+			{"create or replace algorithm = merge view v1 as select id from r2_t with check option", "algorithm = merge", "with cascaded check option"},
+			{"alter algorithm = temptable view `v1` as select `id` from `r2_t` with local check option", "algorithm = temptable", "with local check option"},
+		} {
+			st, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, tc.in, 1)
+			require.NoError(t, err, tc.in)
+			formatted := strings.ToLower(tree.String(st, dialect.MYSQL))
+			st.Free()
+			require.Contains(t, formatted, tc.wantAlg, tc.in)
+			require.Contains(t, formatted, tc.wantChk, tc.in)
+			// Re-parse formatted SQL and verify second Format matches identically.
+			st2, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, formatted, 1)
+			require.NoError(t, err, formatted)
+			formatted2 := strings.ToLower(tree.String(st2, dialect.MYSQL))
+			st2.Free()
+			require.Equal(t, formatted, formatted2)
+		}
+	})
+
+	t.Run("F9 omitted required base column fails INSERT and REPLACE with 1471", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_v_omit_req", "create view r2_v_omit_req as select id, opt from r2_strict", 930111, []string{"id", "opt"})
+		_, err := buildMockPlanForSQL(t, ctx, "insert into r2_v_omit_req values (1, 2)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+		_, err = buildMockPlanForSQL(t, ctx, "replace into r2_v_omit_req values (1, 2)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+
+		registerMockUpdatableView(t, ctx, db, "r2_v_with_req", "create view r2_v_with_req as select id, req, opt from r2_strict", 930112, []string{"id", "req", "opt"})
+		p, err := buildMockPlanForSQL(t, ctx, "insert into r2_v_with_req values (1, 10, 2)", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("F10 ordinary SQL cannot invoke internal view_check_failed assert", func(t *testing.T) {
+		for _, q := range []string{
+			"select assert(false, 'not_a_view', 'view_check_failed')",
+			"select assert(false, 'db1\x00v1', 'view_check_failed')",
+			"select assert(false, 'db1\x00v1', concat('view_check_', 'failed'))",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.Error(t, err, q)
+			if moerr.IsMoErrCode(err, moerr.ErrViewCheckFailed) {
+				t.Fatalf("unexpected 1369 from ordinary SQL %s: %v", q, err)
+			}
+		}
+		// Public 2-arg assert remains callable.
+		p, err := buildMockPlanForSQL(t, ctx, "select assert(true, 'ok')", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("temporary base shadow and outer DML snapshot ref rejected", func(t *testing.T) {
+		tmpTbl := registerTable("r2_tmp", 930099, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+		tmpTbl.IsTemporary = true
+		tmpTbl.TableType = catalog.SystemTemporaryTable
+		registerMockUpdatableView(t, ctx, db, "r2_v_tmp", "create view r2_v_tmp as select id from r2_tmp", 930113, []string{"id"})
+		_, err := buildMockPlanForSQL(t, ctx, "delete from r2_v_tmp", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+		_, err = buildMockPlanForSQL(t, ctx, "insert into r2_v_tmp values (1)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+	})
+
+	t.Run("F3 validateReturningTarget directly rejects view TableDef", func(t *testing.T) {
+		qb := NewQueryBuilder(plan.Query_UPDATE, ctx, false, true)
+		err := validateReturningTarget(qb, &plan.TableDef{Name: "r2_plain", TableType: catalog.SystemViewRel}, &plan.ObjectRef{SchemaName: db, ObjName: "r2_plain"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "view")
+	})
+
+	t.Run("F4 USING and NATURAL outer/right/full/paren join matrix", func(t *testing.T) {
+		for _, q := range []string{
+			"update r2_v_alias right join r2_u using (vid) set r2_v_alias.x = 1",
+			"update r2_v_alias full join r2_u using (vid) set r2_v_alias.x = 1",
+			"update (r2_v_alias) join r2_u using (vid) set r2_v_alias.x = 1",
+			"update r2_v_alias natural left join r2_u set r2_v_alias.x = 1",
+			"update r2_v_alias natural right join r2_u set r2_v_alias.x = 1",
+			"update r2_v_alias natural full join r2_u set r2_v_alias.x = 1",
+			"update r2_v_alias natural join r2_allowed set r2_v_alias.x = 1",
+			"delete r2_v_alias from r2_v_alias left join r2_u using (vid) where vid > 0",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+		// Known-schema derived table with USING / NATURAL on an updatable view rewrites cleanly;
+		// unknown-schema derived source (VALUES without column list) fails closed.
+		p, err := buildMockPlanForSQL(t, ctx, "update r2_v_alias join (select vid from r2_u) d using (vid) set r2_v_alias.x = 1", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+		p, err = buildMockPlanForSQL(t, ctx, "update r2_v_alias natural join (select vid from r2_u) d set r2_v_alias.x = 1", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+		_, err = buildMockPlanForSQL(t, ctx, "update r2_v_alias join (values row(1)) d using (vid) set r2_v_alias.x = 1", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update r2_v_alias natural join (values row(1)) d set r2_v_alias.x = 1", false)
+		require.Error(t, err)
+	})
+
+	t.Run("F6 legacy mode-sensitive derived columns rejected on DML", func(t *testing.T) {
+		legacyRaw, err := json.Marshal(ViewData{
+			Stmt:            "create view r2_v_leg_expr as select id, unix_timestamp(ts) as ut, cast(x as signed) as cx, x from r2_ts",
+			DefaultDatabase: db,
+			SecurityType:    "DEFINER",
+		})
+		require.NoError(t, err)
+		vLegDef := &plan.TableDef{
+			TblId:     930115,
+			DbName:    db,
+			Name:      "r2_v_leg_expr",
+			TableType: catalog.SystemViewRel,
+			ViewSql:   &plan.ViewDef{View: string(legacyRaw)},
+			Cols: []*plan.ColDef{
+				intCol("id", false, false),
+				intCol("ut", false, false),
+				intCol("cx", false, false),
+				intCol("x", false, false),
+			},
+			Name2ColIndex: map[string]int32{"id": 0, "ut": 1, "cx": 2, "x": 3},
+		}
+		ctx.tables["r2_v_leg_expr"] = vLegDef
+		ctx.objects["r2_v_leg_expr"] = &plan.ObjectRef{Obj: int64(vLegDef.TblId), SchemaName: db, ObjName: "r2_v_leg_expr"}
+		_, err = buildMockPlanForSQL(t, ctx, "update r2_v_leg_expr set x = 1 where ut > 0", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update r2_v_leg_expr set x = 1 where cx > 0", false)
+		require.Error(t, err)
+		// Updating base column without referencing the legacy derived columns succeeds.
+		p, err := buildMockPlanForSQL(t, ctx, "update r2_v_leg_expr set x = 1 where id = 1", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("F7 DDL WITH CHECK OPTION full non-updatable matrix", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r2_nonupd_dist", "create view r2_nonupd_dist as select distinct id from r2_t", 930116, []string{"id"})
+		for _, ddl := range []string{
+			"create view r2_c_union as select id from r2_t union select id from r2_t with check option",
+			"create view r2_c_limit as select id from r2_t limit 5 with check option",
+			"create view r2_c_join as select a.id from r2_t a join r2_u b on a.id = b.vid with check option",
+			"create view r2_c_nofrom as select 1 as a with check option",
+			"create view r2_c_derived as select id from (select id from r2_t) d with check option",
+			"create view r2_c_cte as with c as (select id from r2_t) select id from c with check option",
+			"create view r2_c_win as select id, row_number() over (order by id) as rn from r2_t with check option",
+			"create view r2_c_agg as select count(id) as c from r2_t with check option",
+			"create view r2_c_selsub as select id, (select max(vid) from r2_u) as m from r2_t with check option",
+			"create view r2_c_selfsub as select id from r2_t where id in (select id from r2_t) with check option",
+			"create view r2_c_nested_bad as select id from r2_nonupd_dist with check option",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, ddl, false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_VIEW_NONUPD_CHECK)
+		}
+	})
+
+	t.Run("F1 complex AST expressions and CTE/UNION/JOIN subqueries in view DML", func(t *testing.T) {
+		for _, q := range []string{
+			"update r2_plain set x = case when x between 1 and 10 then -x when x is null then 0 else cast(x as signed) end where not (x in (99, 100)) and (x > 0 or x <= 0) and exists (with c as (select id from r2_allowed union select vid as id from r2_u) select c.id from c join r2_allowed a on c.id = a.id where c.id = r2_plain.id group by c.id having count(*) > 0 order by c.id limit 1 offset 0)",
+			"update r2_plain set x = 1 where exists (select id from (select id from r2_allowed) sub where sub.id = r2_plain.id)",
+			"delete from r2_plain where id between 1 and 5 and x is not null and cast(id as char) like '1%' escape '!'",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+	})
+}
+
+func exprHasDistinctRelPosEquality(e *plan.Expr) bool {
+	if e == nil {
+		return false
+	}
+	f := e.GetF()
+	if f == nil {
+		return false
+	}
+	if f.Func != nil && f.Func.ObjName == "=" && len(f.Args) == 2 {
+		leftTags := make(map[int32]struct{})
+		rightTags := make(map[int32]struct{})
+		var collect func(ex *plan.Expr, dst map[int32]struct{})
+		collect = func(ex *plan.Expr, dst map[int32]struct{}) {
+			if ex == nil {
+				return
+			}
+			if c := ex.GetCol(); c != nil {
+				dst[c.RelPos] = struct{}{}
+				return
+			}
+			if corr := ex.GetCorr(); corr != nil {
+				dst[-1000-corr.RelPos] = struct{}{}
+				return
+			}
+			if fn := ex.GetF(); fn != nil {
+				for _, a := range fn.Args {
+					collect(a, dst)
+				}
+			}
+		}
+		collect(f.Args[0], leftTags)
+		collect(f.Args[1], rightTags)
+		for lt := range leftTags {
+			for rt := range rightTags {
+				if lt != rt {
+					return true
+				}
+			}
+		}
+	}
+	for _, a := range f.Args {
+		if exprHasDistinctRelPosEquality(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func queryHasCrossRelationJoinEquality(qry *plan.Query) bool {
+	if qry == nil {
+		return false
+	}
+	for _, n := range qry.Nodes {
+		if n == nil || n.NodeType != plan.Node_JOIN {
+			continue
+		}
+		for _, on := range n.OnList {
+			if exprHasDistinctRelPosEquality(on) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestUpdatableViewR3Regressions(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	tsCol := func(name string) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_timestamp), Width: 3, Scale: 3, NotNullable: false},
+			Default: &plan.Default{NullAbility: true},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:    catalog.Row_ID,
+		Hidden:  true,
+		Typ:     plan.Type{Id: int32(types.T_Rowid), NotNullable: true},
+		Default: &plan.Default{NullAbility: false},
+	}
+
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) *plan.TableDef {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ctx.tables[name] = td
+		ctx.objects[name] = &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		return td
+	}
+
+	registerViewWithMode := func(name, ddl string, id uint64, cols []string, vd ViewData) {
+		vd.Stmt = ddl
+		vd.DefaultDatabase = db
+		if vd.SecurityType == "" {
+			vd.SecurityType = "DEFINER"
+		}
+		raw, err := json.Marshal(vd)
+		require.NoError(t, err)
+		colDefs := make([]*plan.ColDef, len(cols))
+		name2Idx := make(map[string]int32, len(cols))
+		for i, c := range cols {
+			colDefs[i] = intCol(c, false, true)
+			name2Idx[c] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemViewRel,
+			ViewSql:       &plan.ViewDef{View: string(raw)},
+			Cols:          colDefs,
+			Name2ColIndex: name2Idx,
+		}
+		ctx.tables[name] = td
+		ctx.objects[name] = &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+	}
+
+	registerTable("r3_scope_t", 940001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), rowIDCol})
+	registerTable("r3_scope_allowed", 940002, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+	registerTable("r3_j_t", 940003, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), rowIDCol})
+	registerTable("r3_j_u", 940004, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+	registerTable("r3_j_w", 940005, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+	registerTable("r3_j_w2", 940006, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+	registerTable("r3_j_z", 940007, []*plan.ColDef{intCol("k", true, false), rowIDCol})
+	registerTable("r3_ts", 940008, []*plan.ColDef{intCol("id", true, false), tsCol("ts"), intCol("x", false, true), rowIDCol})
+
+	t.Run("R2-F1a derived wildcard and unspoofable ViewBaseRow correlation", func(t *testing.T) {
+		// Derived SELECT * in view WHERE + WITH CHECK OPTION must preserve local id vs outer t.id correlation.
+		registerMockUpdatableView(t, ctx, db, "r3_scope_v",
+			"create view r3_scope_v as select t.id, t.x from r3_scope_t as t where exists (select 1 from (select * from r3_scope_allowed) as d where id = t.id) with check option",
+			940101, []string{"id", "x"})
+		p, err := buildMockPlanForSQL(t, ctx, "update r3_scope_v set x = x + 1", false)
+		require.NoError(t, err)
+		require.True(t, queryHasCrossRelationJoinEquality(p.GetQuery()), "derived SELECT * must keep local id correlated against outer t.id")
+
+		// Local alias named __mo_view_base_row__ must NEVER capture outer view base-row references.
+		registerMockUpdatableView(t, ctx, db, "r3_scope_v_alias",
+			"create view r3_scope_v_alias as select t.id, t.x from r3_scope_t as t where exists (select 1 from (select * from r3_scope_allowed) as __mo_view_base_row__ where __mo_view_base_row__.id = t.id) with check option",
+			940102, []string{"id", "x"})
+		p, err = buildMockPlanForSQL(t, ctx, "update r3_scope_v_alias set x = x + 1", false)
+		require.NoError(t, err)
+		require.True(t, queryHasCrossRelationJoinEquality(p.GetQuery()), "alias __mo_view_base_row__ must not capture outer base-row ref")
+
+		// Nested derived table with alias.*, CTE with SELECT *, UNION with SELECT *, explicit derived column list, GROUP BY/HAVING, and joined subquery with duplicate id.
+		for idx, ddl := range []string{
+			"create view r3_scope_v_nested as select t.id, t.x from r3_scope_t as t where exists (select 1 from (select d.* from (select * from r3_scope_allowed) as d) as e where id = t.id) with check option",
+			"create view r3_scope_v_cte as select t.id, t.x from r3_scope_t as t where exists (with c as (select * from r3_scope_allowed) select 1 from c where id = t.id) with check option",
+			"create view r3_scope_v_union as select t.id, t.x from r3_scope_t as t where exists (select 1 from (select * from r3_scope_allowed union all select * from r3_scope_allowed) as u where id = t.id) with check option",
+			"create view r3_scope_v_cols as select t.id, t.x from r3_scope_t as t where exists (select 1 from (select * from r3_scope_allowed) as d(k) where k = t.id and id > 0) with check option",
+			"create view r3_scope_v_having as select t.id, t.x from r3_scope_t as t where exists (select 1 from r3_scope_allowed where id = t.id group by id having count(*) > 0) with check option",
+			"create view r3_scope_v_join_dup as select t.id, t.x from r3_scope_t as t where exists (select 1 from r3_scope_allowed a join r3_scope_allowed b on a.id = b.id where a.id = t.id) with check option",
+		} {
+			vname := []string{"r3_scope_v_nested", "r3_scope_v_cte", "r3_scope_v_union", "r3_scope_v_cols", "r3_scope_v_having", "r3_scope_v_join_dup"}[idx]
+			registerMockUpdatableView(t, ctx, db, vname, ddl, uint64(940103+idx), []string{"id", "x"})
+			p, err = buildMockPlanForSQL(t, ctx, "update "+vname+" set x = x + 1", false)
+			require.NoError(t, err, vname)
+			require.True(t, queryHasCrossRelationJoinEquality(p.GetQuery()), vname)
+		}
+	})
+
+	t.Run("R2-F4a enclosing join ambiguity preserved after USING and NATURAL", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "r3_j_v", "create view r3_j_v as select id, x from r3_j_t", 940120, []string{"id", "x"})
+		registerMockUpdatableView(t, ctx, db, "r3_j_v_nox", "create view r3_j_v_nox as select x from r3_j_t", 940121, []string{"x"})
+
+		// Enclosing ON-joined table contributes an independent id -> unqualified id MUST be rejected as ambiguous.
+		for _, q := range []string{
+			"update r3_j_v join r3_j_u using (id) join r3_j_w on r3_j_w.id = r3_j_u.id set r3_j_v.x = 11 where id = 1",
+			"delete r3_j_v from r3_j_v join r3_j_u using (id) join r3_j_w on r3_j_w.id = r3_j_u.id where id = 1",
+			"update r3_j_v natural join r3_j_u join r3_j_w on r3_j_w.id = r3_j_u.id set r3_j_v.x = 11 where id = 1",
+			"update (r3_j_v join r3_j_u using (id)) join r3_j_w on id = r3_j_w.id set r3_j_v.x = 11",
+			"update (r3_j_v join r3_j_u using (id)) join (r3_j_w join r3_j_w2 using (id)) on r3_j_v.id = r3_j_w.id set r3_j_v.x = 11 where id = 1",
+			"update (r3_j_v join r3_j_u using (id)) join (select * from r3_j_w) as d on d.id = r3_j_u.id set r3_j_v.x = 11 where id = 1",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.Error(t, err, q)
+			require.Contains(t, strings.ToLower(err.Error()), "ambiguous", q)
+		}
+
+		// Positive controls: qualified reference, non-colliding sibling table, and non-view USING joined with hidden-id view.
+		for _, q := range []string{
+			"update r3_j_v join r3_j_u using (id) join r3_j_w on r3_j_w.id = r3_j_u.id set r3_j_v.x = 11 where r3_j_v.id = 1",
+			"delete r3_j_v from r3_j_v join r3_j_u using (id) join r3_j_w on r3_j_w.id = r3_j_u.id where r3_j_v.id = 1",
+			"update r3_j_v join r3_j_u using (id) join r3_j_z on id = r3_j_z.k set r3_j_v.x = 11 where id = 1",
+			"update (r3_j_u join r3_j_w using (id)) join r3_j_v_nox on r3_j_v_nox.x = r3_j_u.id set r3_j_v_nox.x = 11 where id = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.NotNil(t, p.GetQuery(), q)
+		}
+	})
+
+	t.Run("R2-F6a transitive and independent persisted binding modes across nested views", func(t *testing.T) {
+		// Two-layer legacy views: outer wraps inner legacy UNIX_TIMESTAMP(ts) in u + 1.
+		registerViewWithMode("r3_mode_i",
+			"create view r3_mode_i as select id, x, ts, unix_timestamp(ts) as u from r3_ts",
+			940130, []string{"id", "x", "ts", "u"}, ViewData{})
+		registerViewWithMode("r3_mode_o",
+			"create view r3_mode_o as select id, x, u + 1 as w from r3_mode_i",
+			940131, []string{"id", "x", "w"}, ViewData{})
+		_, err := buildMockPlanForSQL(t, ctx, "update r3_mode_o set x = 1 where w = 1709164801", false)
+		require.Error(t, err, "wrapped legacy derived expression must fail closed in fresh DML")
+		p, err := buildMockPlanForSQL(t, ctx, "update r3_mode_o set x = 1 where id = 1", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		// Fresh outer wrapper over legacy inner view must also fail closed when w is referenced.
+		registerViewWithMode("r3_mode_o_fresh",
+			"create view r3_mode_o_fresh as select id, x, u + 1 as w from r3_mode_i",
+			940132, []string{"id", "x", "w"}, ViewData{
+				RightJoinUsingStarOrder: true,
+				IntegerCastDiagnostics:  true,
+				FreshEpochSemantics:     true,
+			})
+		_, err = buildMockPlanForSQL(t, ctx, "update r3_mode_o_fresh set x = 1 where w = 1709164801", false)
+		require.Error(t, err)
+		p, err = buildMockPlanForSQL(t, ctx, "update r3_mode_o_fresh set x = 1 where id = 1", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		// Independent mode bits: inner has legacyIntegerCast (fresh epoch), outer has legacyEpoch (fresh integer cast).
+		registerViewWithMode("r3_cast_i",
+			"create view r3_cast_i as select id, x, cast(x as signed) as c from r3_ts",
+			940133, []string{"id", "x", "c"}, ViewData{
+				RightJoinUsingStarOrder: true,
+				IntegerCastDiagnostics:  false,
+				FreshEpochSemantics:     true,
+			})
+		registerViewWithMode("r3_cast_o",
+			"create view r3_cast_o as select id, x, c from r3_cast_i where c > 0",
+			940134, []string{"id", "x", "c"}, ViewData{
+				RightJoinUsingStarOrder: true,
+				IntegerCastDiagnostics:  true,
+				FreshEpochSemantics:     false,
+			})
+		_, err = buildMockPlanForSQL(t, ctx, "update r3_cast_o set x = 2", false)
+		require.Error(t, err, "legacyEpoch on outer layer must not satisfy inner legacyIntegerCast requirement")
+
+		// Both layers fresh -> composed epoch expression succeeds in fresh DML.
+		registerViewWithMode("r3_fresh_i",
+			"create view r3_fresh_i as select id, x, ts, unix_timestamp(ts) as u from r3_ts",
+			940135, []string{"id", "x", "ts", "u"}, ViewData{
+				RightJoinUsingStarOrder: true,
+				IntegerCastDiagnostics:  true,
+				FreshEpochSemantics:     true,
+			})
+		registerViewWithMode("r3_fresh_o",
+			"create view r3_fresh_o as select id, x, u + 1 as w from r3_fresh_i",
+			940136, []string{"id", "x", "w"}, ViewData{
+				RightJoinUsingStarOrder: true,
+				IntegerCastDiagnostics:  true,
+				FreshEpochSemantics:     true,
+			})
+		p, err = buildMockPlanForSQL(t, ctx, "update r3_fresh_o set x = 1 where w = 1709164801.500", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("R2-F10a public 3-arg ASSERT contract preserved while internal discriminator blocked", func(t *testing.T) {
+		for _, okSQL := range []string{
+			"select assert(true, 'ok', 'bad_null')",
+			"select assert(true, 'ok', concat('bad_', 'null'))",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+		p, err := buildMockPlanForSQL(t, ctx, "select assert(true, 'ok', ?)", true)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		for _, badSQL := range []string{
+			"select assert(true, 'ok', 'view_check_failed')",
+			"select assert(false, 'db1\x00v1', 'view_check_failed')",
+			"select assert(true, 'ok', concat('view_', 'check_failed'))",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+			require.False(t, moerr.IsMoErrCode(err, moerr.ErrViewCheckFailed), badSQL)
+		}
+	})
+}
+
+func TestUpdatableViewR3EdgeCoverage(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	tsCol := func(name string) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_timestamp), Scale: 3, NotNullable: false},
+			Default: &plan.Default{NullAbility: true},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ctx.tables[name] = td
+		ctx.objects[name] = &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+	}
+	registerViewWithMode := func(name, ddl string, id uint64, cols []string, vd ViewData) {
+		vd.Stmt = ddl
+		vd.DefaultDatabase = db
+		if vd.SecurityType == "" {
+			vd.SecurityType = "DEFINER"
+		}
+		raw, err := json.Marshal(vd)
+		require.NoError(t, err)
+		colDefs := make([]*plan.ColDef, len(cols))
+		name2Idx := make(map[string]int32, len(cols))
+		for i, c := range cols {
+			colDefs[i] = intCol(c, false, true)
+			name2Idx[c] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemViewRel,
+			ViewSql:       &plan.ViewDef{View: string(raw)},
+			Cols:          colDefs,
+			Name2ColIndex: name2Idx,
+		}
+		ctx.tables[name] = td
+		ctx.objects[name] = &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+	}
+
+	registerTable("e_t", 950001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), intCol("y", false, true), tsCol("ts"), rowIDCol})
+	registerTable("e_u", 950002, []*plan.ColDef{intCol("id", true, false), intCol("k", false, true), rowIDCol})
+	registerTable("e_w", 950003, []*plan.ColDef{intCol("id", true, false), intCol("m", false, true), rowIDCol})
+	registerTable("e_z", 950004, []*plan.ColDef{intCol("z", true, false), rowIDCol})
+	registerTable("e_wcol", 950005, []*plan.ColDef{intCol("w", true, false), rowIDCol})
+
+	registerMockUpdatableView(t, ctx, db, "e_v", "create view e_v as select id, x, y from e_t", 950101, []string{"id", "x", "y"})
+	registerMockUpdatableView(t, ctx, db, "e_v_hide_id", "create view e_v_hide_id as select x from e_t", 950102, []string{"x"})
+	registerMockUpdatableView(t, ctx, db, "e_v_all_derived", "create view e_v_all_derived as select id + 1 as id1 from e_t", 950103, []string{"id1"})
+	registerMockUpdatableView(t, ctx, db, "e_v_ren", "create view e_v_ren (vid, vx) as select id, x from e_t", 950104, []string{"vid", "vx"})
+
+	t.Run("rich expression tree rewriting in view WHERE and DML", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "e_v_exprs",
+			"create view e_v_exprs as select id, x, y from e_t "+
+				"where (x between 1 and 100) and (x in (1, 2, 3) or not (y = 0)) "+
+				"and (x is not null) and (y is null or (x > 0) is true) "+
+				"and ((y > 0) is not true or (x < 0) is false or (y < 0) is not false) "+
+				"and (case when x > 5 then x + 1 else -x end > -100) "+
+				"and (cast(x as signed) xor y) >= 0 "+
+				"and (x, y) = (1, 2) with check option",
+			950110, []string{"id", "x", "y"})
+		p, err := buildMockPlanForSQL(t, ctx, "update e_v_exprs set x = case when y > 0 then -y else x end where id between 1 and 10", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+	})
+
+	t.Run("subquery CTEs, UNION, derived column lists, ORDER BY, LIMIT, GROUP BY, HAVING", func(t *testing.T) {
+		registerMockUpdatableView(t, ctx, db, "e_v_sub_cte",
+			"create view e_v_sub_cte as select t.id, t.x from e_t as t "+
+				"where exists (with c1(a) as (select id from e_u), c2 as (select a from c1) "+
+				"select * from c2 where a = t.id order by a limit 1 offset 0) with check option",
+			950111, []string{"id", "x"})
+		p, err := buildMockPlanForSQL(t, ctx, "update e_v_sub_cte set x = 5", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		registerMockUpdatableView(t, ctx, db, "e_v_sub_union",
+			"create view e_v_sub_union as select t.id, t.x from e_t as t "+
+				"where exists (select 1 from (select id from e_u union select id from e_w) as d(k) where k = t.id) "+
+				"and exists (select 1 from (e_u a join e_w b on a.id = b.id) where a.id = t.id) "+
+				"and exists (select 1 from (select 1 as one) as const_src where one = 1) "+
+				"and exists (select id as g from e_u where id = t.id group by g having count(*) > 0 order by g limit 1) "+
+				"with check option",
+			950112, []string{"id", "x"})
+		p, err = buildMockPlanForSQL(t, ctx, "update e_v_sub_union set x = 6", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+
+		// Shadowed single-view alias in user DML subquery: non-colliding base column vs colliding base column.
+		p, err = buildMockPlanForSQL(t, ctx, "update e_v set x = 1 where exists (select 1 from e_z as e_v where e_v.z = 1 and x > 0)", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+		_, err = buildMockPlanForSQL(t, ctx, "update e_v_ren set vx = 1 where exists (select 1 from e_u as e_v_ren where vid > 0)", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update e_v join e_u using (id) set e_v.x = 1 where exists (select 1 from e_z as e_v where id > 0)", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update (e_u natural join e_w) join e_v_hide_id on e_v_hide_id.x = e_u.id set e_v_hide_id.x = 1 where exists (select 1 from e_z as e_u where id > 0)", false)
+		require.Error(t, err)
+	})
+
+	t.Run("replaceViewTableExprs join scope edges (CTE, derived As.Cols, NATURAL, non-view coalescing, errors)", func(t *testing.T) {
+		for _, okSQL := range []string{
+			"with c1(id, k) as (select id, k from e_u), c2 as (select id from e_w) update e_v join c1 using (id) join c2 using (id) set e_v.x = 7",
+			"update e_v join (select id, k from e_u union select id, m from e_w) as d(id, k) using (id) set e_v.x = 8",
+			"update e_v join (select id from e_u) as d using (id) set e_v.x = 9",
+			"update (e_u natural join e_w) join e_v_hide_id on e_v_hide_id.x = e_u.id set e_v_hide_id.x = 10 where id = 1",
+			"update (e_u natural left join e_w) join e_v_hide_id on e_v_hide_id.x = e_u.id set e_v_hide_id.x = 11 where id = 1",
+			"update e_v natural join e_z set e_v.x = 12",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+
+		for _, badSQL := range []string{
+			"update e_v join e_u using (no_such_col) set e_v.x = 1",
+			"update (e_u join e_w on e_u.id = e_w.id) join e_v using (id) set e_v.x = 1",
+			"update (e_u join e_w on e_u.id = e_w.id) natural join e_v set e_v.x = 1",
+			"update e_v join (select * from no_such_table) as d using (id) set e_v.x = 1",
+			"update e_v natural join (select * from no_such_table) as d set e_v.x = 1",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+	})
+
+	t.Run("exprDirectModeReq and modeCompatible across legacy/fresh epoch and integer cast", func(t *testing.T) {
+		legacyEpochOnly := ViewData{RightJoinUsingStarOrder: true, IntegerCastDiagnostics: true, FreshEpochSemantics: false}
+		legacyCastOnly := ViewData{RightJoinUsingStarOrder: true, IntegerCastDiagnostics: false, FreshEpochSemantics: true}
+		freshAll := ViewData{RightJoinUsingStarOrder: true, IntegerCastDiagnostics: true, FreshEpochSemantics: true}
+
+		registerViewWithMode("e_fresh_ep", "create view e_fresh_ep as select id, x, from_unixtime(x) as ft from e_t", 950120, []string{"id", "x", "ft"}, freshAll)
+		registerViewWithMode("e_leg_wrap_ep", "create view e_leg_wrap_ep as select id, x, ft from e_fresh_ep where ft is not null", 950121, []string{"id", "x", "ft"}, legacyEpochOnly)
+		_, err := buildMockPlanForSQL(t, ctx, "update e_leg_wrap_ep set x = 1", false)
+		require.Error(t, err)
+
+		registerViewWithMode("e_fresh_cast", "create view e_fresh_cast as select id, x, convert(x, signed) as c from e_t", 950122, []string{"id", "x", "c"}, freshAll)
+		registerViewWithMode("e_leg_wrap_cast", "create view e_leg_wrap_cast as select id, x, c from e_fresh_cast where c > 0", 950123, []string{"id", "x", "c"}, legacyCastOnly)
+		_, err = buildMockPlanForSQL(t, ctx, "update e_leg_wrap_cast set x = 1", false)
+		require.Error(t, err)
+
+		registerViewWithMode("e_leg_ep_using", "create view e_leg_ep_using as select id, x, unix_timestamp(ts) as w from e_t", 950124, []string{"id", "x", "w"}, legacyEpochOnly)
+		_, err = buildMockPlanForSQL(t, ctx, "update e_leg_ep_using join e_wcol using (w) set e_leg_ep_using.x = 1", false)
+		require.Error(t, err)
+		_, err = buildMockPlanForSQL(t, ctx, "update e_leg_ep_using natural join e_wcol set e_leg_ep_using.x = 1", false)
+		require.Error(t, err)
+	})
+
+	t.Run("DDL WITH CHECK OPTION admission variants and guardPublicThreeArgAssert subquery/cast", func(t *testing.T) {
+		for _, okDDL := range []string{
+			"create view e_chk_star as select * from e_t with check option",
+			"create view e_chk_tstar as select e_t.* from e_t with check option",
+			"create view e_chk_dbtstar as select " + db + ".e_t.* from e_t with check option",
+			"create view e_chk_paren as select (id) as id, x from e_t with check option",
+			"create view e_chk_nested_ok as select * from e_v with local check option",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okDDL, false)
+			require.NoError(t, err, okDDL)
+			require.NotNil(t, p)
+		}
+		for _, badDDL := range []string{
+			"create view e_chk_bad_nested as select id1 from e_v_all_derived with check option",
+			"create view e_chk_bad_sub as select id, x from e_t where id in (select id from e_t) with check option",
+			"create view information_schema.e_chk_sys as select id from e_t with check option",
+			"create algorithm = temptable view e_chk_tmp as select id from e_t with check option",
+			"create view e_chk_dist as select distinct id from e_t with check option",
+			"create view e_chk_grp as select id from e_t group by id having id > 0 with check option",
+			"create view e_chk_lim as select id from e_t limit 1 with check option",
+			"create view e_chk_uni as select id from e_t union select id from e_u with check option",
+			"create view e_chk_join as select e_t.id from e_t join e_u on e_t.id = e_u.id with check option",
+			"create view e_chk_nofrom as select 1 as id with check option",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badDDL, false)
+			require.Error(t, err, badDDL)
+		}
+
+		// Qualified star (db.t.*), derived unknown-table fail-closed, bad fields, non-hidden coalesced, and DELETE/INSERT/REPLACE edges.
+		registerMockUpdatableView(t, ctx, db, "e_v_dbstar",
+			"create view e_v_dbstar as select "+db+".e_t.* from "+db+".e_t",
+			950130, []string{"id", "x", "y", "ts"})
+		for _, okSQL := range []string{
+			"update e_v_dbstar set x = 5 where id = 1",
+			"delete e_v from e_v join e_u using (id) where id = 1",
+			"update (e_u join e_w using (id)) join e_v on e_v.x = e_u.id set e_v.y = 2 where e_u.k = 1 and m = 1",
+			"update e_v_hide_id join e_u on e_v_hide_id.x = e_u.k set e_v_hide_id.x = 3 where id = 1",
+			"replace into e_v (id, x, y) values (1, 2, 3)",
+			"update e_v set x = 1 where exists (select 1 from e_u where e_u.id = e_v.id and exists (select 1 from e_w where e_w.id = e_u.id))",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+		for _, badSQL := range []string{
+			"update e_v set x = 1 where e_v.no_such_col = 1",
+			"update e_v set x = 1 where other_db.e_v.id = 1",
+			"insert into e_v (no_such_col) values (1)",
+			"insert into e_v (id, x) values (1, 2) on duplicate key update other_tbl.x = 3",
+			"insert into e_v (id, x) values (1, 2) on duplicate key update other_db.e_v.x = 3",
+			"insert into e_v (id, x) values (1, 2) on duplicate key update e_v.no_such = 3",
+			"insert into e_v_all_derived (id1) values (1)",
+			"replace into e_v_all_derived (id1) values (1)",
+			"replace into e_v (no_such_col) values (1)",
+			"update e_v set x = 1 where exists (select 1 from (select * from no_such_tbl) as d where id = 1)",
+			"update e_v set x = 1 where exists (with c as (select * from no_such_tbl) select 1 from c where id = 1)",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+
+		// Public 3-arg ASSERT with subquery and CHAR cast arguments.
+		for _, okSQL := range []string{
+			"select assert(true, 'ok', (select 'bad_null'))",
+			"select assert(true, 'ok', cast('bad_null' as char(20)))",
+			"select assert(true, 'ok', (select 'view_check_failed'))",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+		_, err := buildMockPlanForSQL(t, ctx, "select assert(true, 'ok', cast('view_check_failed' as char(20)))", false)
+		require.Error(t, err)
+	})
+}
+
+type crossDBMockContext struct {
+	*MockCompilerContext
+	byDBTables  map[string]*plan.TableDef
+	byDBObjects map[string]*plan.ObjectRef
+}
+
+func (m *crossDBMockContext) DatabaseExists(name string, snapshot *Snapshot) bool {
+	if strings.EqualFold(name, "other_db") {
+		return true
+	}
+	return m.MockCompilerContext.DatabaseExists(name, snapshot)
+}
+
+func (m *crossDBMockContext) Resolve(dbName, tableName string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	if dbName == "" {
+		dbName = m.DefaultDatabase()
+	}
+	key := strings.ToLower(dbName) + "." + strings.ToLower(tableName)
+	if td, ok := m.byDBTables[key]; ok {
+		return m.byDBObjects[key], DeepCopyTableDef(td, true), nil
+	}
+	return m.MockCompilerContext.Resolve(dbName, tableName, snapshot)
+}
+
+func TestUpdatableViewR4Regressions(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	textCol := func(name string) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_text), NotNullable: false},
+			Default: &plan.Default{NullAbility: true},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTableInDB := func(schema, name string, id uint64, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        schema,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: schema, ObjName: name}
+		ctx.byDBTables[strings.ToLower(schema)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(schema)+"."+strings.ToLower(name)] = ref
+		if schema == db {
+			ctx.tables[name] = td
+			ctx.objects[name] = ref
+		}
+	}
+
+	registerTableInDB(db, "r4_scope_b", 960001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), intCol("omitted", false, true), rowIDCol})
+	registerTableInDB(db, "r4_scope_src", 960002, []*plan.ColDef{intCol("k", true, false), rowIDCol})
+	registerTableInDB(db, "r4_on_b", 960003, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), rowIDCol})
+	registerTableInDB(db, "r4_on_u", 960004, []*plan.ColDef{intCol("k", true, false), rowIDCol})
+	registerTableInDB(db, "r4_on_w", 960005, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+	registerTableInDB(db, "r4_assert_dyn", 960006, []*plan.ColDef{intCol("id", true, false), textCol("et"), rowIDCol})
+
+	registerMockUpdatableView(t, baseCtx, db, "r4_scope_visible", "create view r4_scope_visible as select id, x from r4_scope_b", 960101, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r4_on_v", "create view r4_on_v as select id, x from r4_on_b", 960102, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r4_on_x", "create view r4_on_x as select x from r4_on_b", 960103, []string{"x"})
+
+	t.Run("R3-F1b caller subqueries cannot resolve omitted base columns and cross-db shadowing respects db", func(t *testing.T) {
+		for _, badSQL := range []string{
+			"update r4_scope_visible set x = x + 1 where exists (select 1 from r4_scope_src where omitted = 1)",
+			"delete from r4_scope_visible where exists (select 1 from r4_scope_src where omitted = 1)",
+			"update r4_scope_visible set x = (select omitted from r4_scope_src where k = 1)",
+			"insert into r4_scope_visible (id, x) values (1, 10) on duplicate key update x = (select omitted from r4_scope_src where k = 1)",
+			"update r4_on_x join r4_on_u on r4_on_x.x = r4_on_u.k set id = 99",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+		for _, okSQL := range []string{
+			"update r4_scope_visible set x = x + 1 where exists (select 1 from r4_scope_src where k = 1)",
+			"update r4_scope_visible set x = x + 1 where exists (select 1 from r4_scope_src where k = id)",
+			"delete from r4_scope_visible where exists (select 1 from r4_scope_src where k = id)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+
+		// Cross-database stored predicate: db.r4_x_t vs other_db.r4_x_t with explicit db.r4_x_t.id correlation.
+		registerTableInDB(db, "r4_x_t", 960010, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), rowIDCol})
+		registerTableInDB("other_db", "r4_x_t", 960011, []*plan.ColDef{intCol("id", true, false), rowIDCol})
+		registerMockUpdatableView(t, baseCtx, db, "r4_x_v",
+			"create view r4_x_v as select id, x from "+db+".r4_x_t where exists (select 1 from other_db.r4_x_t where "+db+".r4_x_t.id = r4_x_t.id) with check option",
+			960110, []string{"id", "x"})
+		p, err := buildMockPlanForSQL(t, ctx, "update r4_x_v set x = x + 1", false)
+		require.NoError(t, err)
+		require.True(t, queryHasCrossRelationJoinEquality(p.GetQuery()), "different-db inner table must not shadow db-qualified outer correlation")
+
+		// Cross-database same-name view (other_db.r4_x_t view over db.r4_x_t omitting hidden_c):
+		// caller subquery db.r4_x_t.hidden_c must be rejected cleanly.
+		registerTableInDB(db, "r4_same_t", 960012, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), intCol("hidden_c", false, true), rowIDCol})
+		registerMockUpdatableView(t, baseCtx, "other_db", "r4_same_t",
+			"create view other_db.r4_same_t as select id, x from "+db+".r4_same_t",
+			960112, []string{"id", "x"})
+		ctx.byDBTables["other_db.r4_same_t"] = baseCtx.tables["r4_same_t"]
+		ctx.byDBObjects["other_db.r4_same_t"] = baseCtx.objects["r4_same_t"]
+		_, err = buildMockPlanForSQL(t, ctx, "update other_db.r4_same_t set x = x + 1 where exists (select 1 from r4_scope_src where "+db+".r4_same_t.hidden_c = 1)", false)
+		require.Error(t, err)
+	})
+
+	t.Run("R3-F4b authoritative local joinScope for nested ON and derived/CTE hidden-base collision", func(t *testing.T) {
+		for _, okSQL := range []string{
+			"update (r4_on_v join r4_on_u on id = r4_on_u.k) join r4_on_w on r4_on_w.id = r4_on_v.id set r4_on_v.x = 11",
+			"update r4_on_x join (select k as id from r4_on_u) as d on r4_on_x.x = 10 set r4_on_x.x = 12 where id = 1",
+			"with c as (select k as id from r4_on_u) update r4_on_x join c on r4_on_x.x = 10 set r4_on_x.x = 12 where id = 1",
+			"delete r4_on_x from r4_on_x join (select k as id from r4_on_u) as d on r4_on_x.x = 10 where id = 1",
+			"update (r4_on_x join (select k as id from r4_on_u) as d on id = 1) join r4_on_w on r4_on_w.id = d.id set r4_on_x.x = 12",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+		for _, badSQL := range []string{
+			"update (r4_on_v join r4_on_u on id = r4_on_u.k) join r4_on_w on r4_on_w.id = r4_on_v.id set r4_on_v.x = 11 where id = 1",
+			"update r4_on_v join (select k as id from r4_on_u) as d on r4_on_v.id = d.id set r4_on_v.x = 12 where id = 1",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+	})
+
+	t.Run("R3-F10b dynamic public 3-arg ASSERT evaluates third argument once without substring REPLACE", func(t *testing.T) {
+		countNodes := func(e *plan.Expr) (replaces, cols, params int) {
+			var walk func(*plan.Expr)
+			walk = func(cur *plan.Expr) {
+				if cur == nil {
+					return
+				}
+				switch impl := cur.Expr.(type) {
+				case *plan.Expr_F:
+					if impl.F != nil && impl.F.Func != nil && impl.F.Func.ObjName == "replace" {
+						replaces++
+					}
+					for _, a := range impl.F.Args {
+						walk(a)
+					}
+				case *plan.Expr_Col:
+					cols++
+				case *plan.Expr_P:
+					params++
+				}
+			}
+			walk(e)
+			return
+		}
+		findAssertArg2 := func(q *plan.Query) *plan.Expr {
+			for _, n := range q.Nodes {
+				for _, e := range n.ProjectList {
+					if f := e.GetF(); f != nil && f.Func != nil && f.Func.ObjName == "assert" && len(f.Args) == 3 {
+						return f.Args[2]
+					}
+				}
+			}
+			return nil
+		}
+
+		pCol, err := buildMockPlanForSQL(t, ctx, "select assert(false, 'col1', et) from r4_assert_dyn where id = 1", false)
+		require.NoError(t, err)
+		arg2Col := findAssertArg2(pCol.GetQuery())
+		require.NotNil(t, arg2Col)
+		replaces, cols, _ := countNodes(arg2Col)
+		require.Equal(t, 0, replaces, "must not rewrite dynamic ASSERT error type with REPLACE")
+		require.Equal(t, 1, cols, "must evaluate dynamic ASSERT third argument exactly once")
+
+		pParam, err := buildMockPlanForSQL(t, ctx, "select assert(true, 'ok', ?)", true)
+		require.NoError(t, err)
+		arg2Param := findAssertArg2(pParam.GetQuery())
+		require.NotNil(t, arg2Param)
+		replaces, _, params := countNodes(arg2Param)
+		require.Equal(t, 0, replaces, "must not rewrite prepared ASSERT error type with REPLACE")
+		require.Equal(t, 1, params, "must evaluate prepared ASSERT parameter exactly once")
+	})
+}
+
+func TestUpdatableViewR5Regressions(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	registerTable("r5_alias_b", 970001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), intCol("omitted", false, true), rowIDCol})
+	registerTable("r5_alias_src", 970002, []*plan.ColDef{intCol("k", true, false), rowIDCol})
+
+	registerMockUpdatableView(t, baseCtx, db, "r5_alias_v", "create view r5_alias_v as select id as exposed_key, x from r5_alias_b", 970101, []string{"exposed_key", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r5_alias_collist", "create view r5_alias_collist (exposed_key, x) as select id, x from r5_alias_b", 970102, []string{"exposed_key", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r5_visible", "create view r5_visible as select id, x from r5_alias_b", 970103, []string{"id", "x"})
+
+	t.Run("R4-F1c-A renamed physical column absent from logical namespace rejected in caller subqueries", func(t *testing.T) {
+		for _, badSQL := range []string{
+			"update r5_alias_v set x = x + 1 where exists (select 1 from r5_alias_src where id = 1)",
+			"delete from r5_alias_v where exists (select 1 from r5_alias_src where id = 1)",
+			"update r5_alias_v set x = (select id from r5_alias_src where k = 1)",
+			"insert into r5_alias_v (exposed_key, x) values (1, 10) on duplicate key update x = (select id from r5_alias_src where k = 1)",
+			"update r5_alias_collist set x = x + 1 where exists (select 1 from r5_alias_src where id = 1)",
+			"delete from r5_alias_collist where exists (select 1 from r5_alias_src where id = 1)",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+		for _, okSQL := range []string{
+			"update r5_alias_v set x = x + 1 where exists (select 1 from r5_alias_src where exposed_key = 1)",
+			"delete from r5_alias_v where exists (select 1 from r5_alias_src where exposed_key = 1)",
+			"update r5_alias_collist set x = x + 1 where exists (select 1 from r5_alias_src where exposed_key = 1)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+	})
+
+	t.Run("R4-F1c-B explicit alias with database qualifier rejected in caller subquery", func(t *testing.T) {
+		for _, badSQL := range []string{
+			"update r5_visible as a set x = x + 1 where exists (select 1 from r5_alias_src where " + db + ".a.omitted = 1)",
+			"update r5_visible as a set x = x + 1 where exists (select 1 from r5_alias_src where " + db + ".a.id = 1)",
+			"delete a from r5_visible as a where exists (select 1 from r5_alias_src where " + db + ".a.omitted = 1)",
+			"update r5_alias_v as a set x = x + 1 where exists (select 1 from r5_alias_src where " + db + ".a.id = 1)",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+		// Positive control: unaliased exposed ref and unqualified explicit alias ref work.
+		for _, okSQL := range []string{
+			"update r5_visible as a set x = x + 1 where exists (select 1 from r5_alias_src where a.id = 1)",
+			"update r5_visible set x = x + 1 where exists (select 1 from r5_alias_src where " + db + ".r5_visible.id = 1)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+	})
+
+	t.Run("R4-F1c-C ODKU qualified physical target and unknown qualifiers rejected", func(t *testing.T) {
+		for _, badSQL := range []string{
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = r5_alias_b.omitted",
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = " + db + ".r5_alias_b.omitted",
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = r5_alias_b.x",
+			"insert into r5_alias_v (exposed_key, x) values (1, 10) on duplicate key update x = r5_alias_b.id",
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = (select r5_alias_b.omitted from r5_alias_src where k = 1)",
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = (select " + db + ".r5_alias_b.omitted from r5_alias_src where k = 1)",
+			"insert into r5_visible (id, x) values (1, 10) as nr on duplicate key update x = " + db + ".nr.x",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+		// Positive controls: logical view qualifier, DB-qualified logical view, row alias, and locally shadowed subquery table work.
+		for _, okSQL := range []string{
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = r5_visible.x + 1",
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = " + db + ".r5_visible.x + 1",
+			"insert into r5_alias_v (exposed_key, x) values (1, 10) on duplicate key update x = r5_alias_v.exposed_key + 1",
+			"insert into r5_alias_v (exposed_key, x) values (1, 10) as nr on duplicate key update x = nr.exposed_key + 1",
+			"insert into r5_visible (id, x) values (1, 10) on duplicate key update x = (select r5_alias_b.x from r5_alias_b where r5_alias_b.id = 1)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+	})
+
+	t.Run("R4-F1c-F4 derived and CTE ordinary column colliding with renamed physical base column", func(t *testing.T) {
+		for _, okSQL := range []string{
+			"update r5_alias_v join (select k as id from r5_alias_src) as d on r5_alias_v.exposed_key = d.id set r5_alias_v.x = 12 where id = 1",
+			"with c as (select k as id from r5_alias_src) update r5_alias_v join c on r5_alias_v.exposed_key = c.id set r5_alias_v.x = 13 where id = 1",
+			"delete r5_alias_v from r5_alias_v join (select k as id from r5_alias_src) as d on r5_alias_v.exposed_key = d.id where id = 1",
+			"update r5_alias_collist join (select k as id from r5_alias_src) as d on r5_alias_collist.exposed_key = d.id set r5_alias_collist.x = 14 where id = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+		// Unqualified SET targeting derived table column of renamed base name must not update base table.
+		_, err := buildMockPlanForSQL(t, ctx, "update r5_alias_v join (select k as id from r5_alias_src) as d on r5_alias_v.exposed_key = d.id set id = 99", false)
+		require.Error(t, err)
+	})
+}
+
+func TestUpdatableViewR6Regressions(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	registerTable("r6_scope_base", 980001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), intCol("omitted", false, true), rowIDCol})
+	registerTable("r6_scope_local", 980002, []*plan.ColDef{intCol("k", true, false), intCol("id", false, true), rowIDCol})
+	registerTable("r6_scope_local_x", 980003, []*plan.ColDef{intCol("k", true, false), intCol("x", false, true), rowIDCol})
+	registerMockUpdatableView(t, baseCtx, db, "r6_scope_v", "create view r6_scope_v as select id as exposed_key, x from r6_scope_base", 980101, []string{"exposed_key", "x"})
+
+	t.Run("R5-F1d ODKU and VALUES outer logical view references in subqueries fail closed instead of local capture", func(t *testing.T) {
+		for _, badODKUSQL := range []string{
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select r6_scope_v.exposed_key from r6_scope_local where k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select " + db + ".r6_scope_v.exposed_key from r6_scope_local where k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select exposed_key from r6_scope_local where k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select r6_scope_v.x from r6_scope_local_x where k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select r6_scope_v.exposed_key from r6_scope_base where id = 2)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select k from r6_scope_local where id = r6_scope_v.exposed_key)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select sub_v from (select r6_scope_v.exposed_key as sub_v from r6_scope_local where k = 1) as r6_scope_v)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select exposed_key from (select exposed_key from r6_scope_local where k = 1) as d(exposed_key))",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badODKUSQL, false)
+			require.Error(t, err, badODKUSQL)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML), "expected ErrUnsupportedDML for %s, got %v", badODKUSQL, err)
+		}
+		// INSERT/REPLACE VALUES subqueries referencing outer view columns also fail closed at the rewriter boundary.
+		for _, badValuesSQL := range []string{
+			"insert into r6_scope_v (exposed_key, x) values (3, (select r6_scope_v.exposed_key from r6_scope_local where k = 1))",
+			"insert into r6_scope_v (exposed_key, x) values (3, (select exposed_key from r6_scope_local where k = 1))",
+			"replace into r6_scope_v (exposed_key, x) values (1, (select r6_scope_v.exposed_key from r6_scope_local where k = 1))",
+		} {
+			stmts, parseErr := parsers.Parse(ctx.GetContext(), dialect.MYSQL, badValuesSQL, 1)
+			require.NoError(t, parseErr, badValuesSQL)
+			switch s := stmts[0].(type) {
+			case *tree.Insert:
+				_, _, err := rewriteInsertForUpdatableView(ctx, s, nil)
+				require.Error(t, err, badValuesSQL)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML), "expected ErrUnsupportedDML for %s, got %v", badValuesSQL, err)
+			case *tree.Replace:
+				_, _, err := rewriteReplaceForUpdatableView(ctx, s, nil)
+				require.Error(t, err, badValuesSQL)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML), "expected ErrUnsupportedDML for %s, got %v", badValuesSQL, err)
+			}
+			_, err := buildMockPlanForSQL(t, ctx, badValuesSQL, false)
+			require.Error(t, err, badValuesSQL)
+		}
+
+		// Positive controls: genuinely local qualified/unqualified refs, derived/column-list aliases,
+		// inner self-view reads, and outer ODKU logical refs mixed with local scalar subqueries.
+		for _, okSQL := range []string{
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select r6_scope_local.id from r6_scope_local where k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select id from r6_scope_local where k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select d.id from (select 1 as k, 41 as id) as d where d.k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select d.id from (select 1, 41) as d(k, id) where d.k = 1)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = (select r6_scope_v.exposed_key from r6_scope_v where exposed_key = 2)",
+			"insert into r6_scope_v (exposed_key, x) values (1, 99) on duplicate key update x = r6_scope_v.exposed_key + (select r6_scope_local.id from r6_scope_local where k = 1)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+	})
+
+	t.Run("R5-F1d sibling UPDATE and DELETE subquery correlation and shadowed-alias fail-closed controls", func(t *testing.T) {
+		for _, okSQL := range []string{
+			"update r6_scope_v set x = (select r6_scope_v.exposed_key from r6_scope_local where k = 1) where exposed_key = 1",
+			"update r6_scope_v set x = (select exposed_key from r6_scope_local where k = 1) where exposed_key = 1",
+			"update r6_scope_v set x = (select r6_scope_v.exposed_key from r6_scope_base where id = 2) where exposed_key = 1",
+			"update r6_scope_v set x = (select r6_scope_local.id from r6_scope_local where k = 1) where exposed_key = 1",
+			"delete from r6_scope_v where exists (select 1 from r6_scope_local where r6_scope_local.k = r6_scope_v.exposed_key and r6_scope_local.id = 41)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, okSQL, false)
+			require.NoError(t, err, okSQL)
+			require.NotNil(t, p.GetQuery(), okSQL)
+		}
+		for _, badSQL := range []string{
+			"update r6_scope_v set x = (select exposed_key from r6_scope_local as r6_scope_v where r6_scope_v.k = 1) where exposed_key = 1",
+			"delete from r6_scope_v where exists (select 1 from r6_scope_local as r6_scope_v where r6_scope_v.k = exposed_key)",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+		}
+	})
+}
