@@ -8189,7 +8189,7 @@ type DedupJoinCtx struct {
 	UpdateRowChecks []*Expr `protobuf:"bytes,18,rep,name=update_row_checks,json=updateRowChecks,proto3" json:"update_row_checks,omitempty"`
 	// A primary-key group with no stored target admits its first FK-valid input.
 	CheckInsertFk bool `protobuf:"varint,19,opt,name=check_insert_fk,json=checkInsertFk,proto3" json:"check_insert_fk,omitempty"`
-	// A number without a label in a SET column is an error. Not set with IGNORE.
+	// A number without a label in an ENUM or SET column is an error. Not set with IGNORE.
 	CheckLabels          bool     `protobuf:"varint,20,opt,name=check_labels,json=checkLabels,proto3" json:"check_labels,omitempty"`
 	XXX_NoUnkeyedLiteral struct{} `json:"-"`
 	XXX_unrecognized     []byte   `json:"-"`

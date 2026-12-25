@@ -82,6 +82,7 @@ type remoteODKUResultSummary struct {
 	LastSuccessfulOrdinal uint64 `json:"last_successful_ordinal"`
 	LastSuccessfulID      uint64 `json:"last_successful_id"`
 	UnknownSetNumber      uint64 `json:"unknown_set_number,omitempty"`
+	UnknownEnumNumber     uint64 `json:"unknown_enum_number,omitempty"`
 }
 
 func remoteODKUResultFromProcess(summary process.ODKUResultSummary) *remoteODKUResultSummary {
@@ -99,6 +100,7 @@ func remoteODKUResultFromProcess(summary process.ODKUResultSummary) *remoteODKUR
 		LastSuccessfulOrdinal: summary.LastSuccessfulOrdinal,
 		LastSuccessfulID:      summary.LastSuccessfulID,
 		UnknownSetNumber:      summary.UnknownSetNumber,
+		UnknownEnumNumber:     summary.UnknownEnumNumber,
 	}
 }
 
