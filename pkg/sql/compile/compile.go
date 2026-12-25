@@ -1480,6 +1480,9 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 // }
 
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
+	// Each physical generation gets fresh memo state. Cached plans retain only
+	// immutable AuxIds; prepared EXECUTE and retry generations never share values.
+	c.recursivePaginationShare = nil
 	if qry.Correlation != nil {
 		return c.compileDependentQuery(qry)
 	}
@@ -7486,7 +7489,7 @@ func constructShuffleJoinOPWithBuildLeft(
 				panic(moerr.NewNYI(c.proc.Ctx, "shuffle DedupJoin with OldColCapture is not supported"))
 			}
 			for i := range shuffleJoins {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
@@ -7789,7 +7792,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			rs = c.newProbeScopeListForBroadcastJoin(probeScopes, broadcastJoinForcesOneCN(node, isEq))
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
-				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op := constructDedupJoin(node, left, leftTypes, rightTypes, c.proc)
 				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
@@ -8302,6 +8305,11 @@ func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	switch {
 	case node.Limit != nil && node.Offset == nil && len(node.OrderBy) > 0: // top
+		if plan2.ContainsVolatileFunction(node.Limit) {
+			// Local and global Top operators each evaluate their limit. Keep a
+			// side-effecting expression on one merged Limit owner instead.
+			return c.compileLimit(node, c.compileOrder(node, ss))
+		}
 		return c.compileTop(node, node.Limit, ss)
 
 	case node.Limit == nil && node.Offset == nil && len(node.OrderBy) > 0: // top
@@ -8668,13 +8676,35 @@ func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
 	return []*Scope{rs}
 }
 
+func (c *Compile) paginationShareFor(node *plan.Node) *colexec.PaginationExpressionShare {
+	if node == nil {
+		return nil
+	}
+	var expr *plan.Expr
+	switch node.NodeType {
+	case plan.Node_RECURSIVE_CTE:
+		expr = node.Limit
+	case plan.Node_SINK_SCAN:
+		expr = node.Offset
+	default:
+		return nil
+	}
+	if expr == nil || !plan2.ContainsVolatileFunction(expr) {
+		return nil
+	}
+	if c.recursivePaginationShare == nil {
+		c.recursivePaginationShare = colexec.NewPaginationExpressionShare()
+	}
+	return c.recursivePaginationShare
+}
+
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 	if c.ownsFoundRows(node) {
 		// OFFSET owns the pre-offset count for SQL_CALC_FOUND_ROWS, so it must
 		// run on the coordinator as well. This keeps remote workers stateless and
 		// lets the following coordinator Limit preserve this complete count.
 		rs := c.newMergeScope(ss)
-		arg := constructOffset(node)
+		arg := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 		arg.WithFoundRows(true)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 		rs.setRootOperator(arg)
@@ -8684,7 +8714,7 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		op := constructOffset(node)
+		op := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		c.anal.isFirst = false
@@ -8694,7 +8724,7 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructOffset(node)
+	arg := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -8707,18 +8737,19 @@ func (c *Compile) compileLimit(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, drainOnly bool) []*Scope {
-	if c.ownsFoundRows(node) || drainOnly {
+	singleVolatileOwner := plan2.ContainsVolatileFunction(node.Limit) && !c.IsSingleScope(ss)
+	if c.ownsFoundRows(node) || drainOnly || singleVolatileOwner {
 		// Keep FOUND_ROWS-aware Limits on the coordinator. Installing them on
 		// producer scopes would either publish partial counts from local workers
-		// or stop a producer before the downstream owner observes EOF. Merging the
-		// complete producer streams first gives draining and publication one
-		// deterministic coordinator path.
+		// or stop a producer before the downstream owner observes EOF. A volatile
+		// limit also needs one owner: every producer-local operator would otherwise
+		// evaluate the expression again. Merge first for one deterministic path.
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
-		arg := constructLimit(node)
+		arg := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		if c.ownsFoundRows(node) {
 			arg.WithFoundRows(true)
-		} else {
+		} else if drainOnly {
 			arg.WithFoundRowsDrain(true)
 		}
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
@@ -8729,7 +8760,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		op := constructLimit(node)
+		op := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		c.anal.isFirst = false
@@ -8739,7 +8770,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
 		//c.anal.isFirst = currentFirstFlag
-		op := constructLimit(node)
+		op := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(op)
 	}
@@ -8749,7 +8780,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag = c.anal.isFirst
-	arg := constructLimit(node)
+	arg := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
