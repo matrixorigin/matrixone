@@ -258,6 +258,34 @@ select id, s + 0, n from paths;
 ➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
 1  ¦  10  ¦  2
 update paths set s = 1;
+explain analyze force execute p;
+Data truncated for SET value: '10'
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  ¦  2
+explain analyze force execute q;
+-- @regex("Multi Update", true)
+➤ tp query plan[12,-1,0]  𝄀
+Multi Update  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=49 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+  ->  Join  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=1 (min=1, max=1) InputSize=65 bytes OutputSize=49 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.19 KiB (min=16.06 KiB, max=16.13 KiB)  𝄀
+        Join Type: DEDUP (UPDATE)  𝄀
+        Join Cond: (paths.id = #[1,0])  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on odku_set_range.paths [ForceOneCN]  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=40 bytes OutputSize=40 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+              Runtime Filter Probe: paths.id  𝄀
+        ->  Lock  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=25 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
+              ->  Project  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=25 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=25 bytes (min=25 bytes, max=25 bytes)  𝄀
+                    ->  Values Scan "*VALUES*"   𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+select id, s + 0, n from paths;
+➤ id[4,32,0]  ¦  s + 0[-5,21,0]  ¦  n[4,32,0]  𝄀
+1  ¦  10  ¦  2
+update paths set s = 1;
 set session sql_mode = '';
 call odku_set_plain();
 select id, s + 0, n from paths;
