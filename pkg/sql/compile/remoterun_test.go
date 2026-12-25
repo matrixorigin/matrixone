@@ -529,6 +529,30 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.False(t, targets[0].LockTable)
 		require.Equal(t, lockpb.LockMode_Shared, targets[0].Mode)
 	})
+
+	t.Run("RejectRemoteNonBlockingLockOp", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			noWait     bool
+			skipLocked bool
+		}{
+			{"nowait", true, false},
+			{"skip_locked", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				op := lockop.NewArgumentByEngine(nil)
+				defer op.Release()
+				op.NoWait = tc.noWait
+				op.SkipLocked = tc.skipLocked
+				op.AddLockTargetWithMode(44, nil, lockpb.LockMode_Exclusive, 0,
+					types.T_int64.ToType(), -1, -1, nil, false)
+				op.RequireExactRows(44)
+				_, _, err := convertToPipelineInstruction(op, proc, ctx, 1)
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+			})
+		}
+	})
 }
 
 func TestExternalScanParquetRowGroupShardsRoundtrip(t *testing.T) {

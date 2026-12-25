@@ -1375,7 +1375,7 @@ var reservedWindowNameKeywords = map[string]struct{}{
 	"fulltext2": {}, "function": {}, "group": {}, "groups": {}, "having": {}, "high_priority": {}, "hour_microsecond": {}, "hour_minute": {},
 	"hour_second": {}, "if": {}, "ignore": {}, "ilike": {}, "in": {}, "index": {}, "infile": {}, "inner": {},
 	"inout": {}, "insert": {}, "int1": {}, "int2": {}, "int3": {}, "int4": {}, "int8": {}, "intersect": {},
-	"interval": {}, "into": {}, "is": {}, "iterate": {}, "join": {}, "key": {}, "kill": {}, "leading": {},
+	"interval": {}, "into": {}, "is": {}, "iterate": {}, "join": {}, "json_table": {}, "key": {}, "kill": {}, "leading": {},
 	"leave": {}, "left": {}, "like": {}, "limit": {}, "lines": {}, "load": {}, "localtime": {}, "localtimestamp": {},
 	"lock": {}, "loop": {}, "low_priority": {}, "m": {}, "match": {}, "maxvalue": {}, "minus": {}, "minute_microsecond": {},
 	"minute_second": {}, "mod": {}, "natural": {}, "not": {}, "ntile": {}, "null": {}, "of": {}, "on": {},
