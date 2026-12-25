@@ -17,7 +17,6 @@ package embed
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,7 +40,7 @@ func TestDataBranchDiffReplayFloatRows(t *testing.T) {
 			name    string
 			primary string
 			seed    string
-			change  string
+			change  func(src, dest string) string
 			verb    string
 			want    [][3]string
 		}{
@@ -49,18 +48,23 @@ func TestDataBranchDiffReplayFloatRows(t *testing.T) {
 				name:    "float_pk",
 				primary: ", primary key(f32, f64)",
 				seed:    "(1.25, 1, 'finite'), (bit_cast(unhex('ffff7f7f') as float), bit_cast(unhex('0100000000000000') as double), 'extreme')",
-				change:  "update %s set note = concat(note, ';updated')",
-				verb:    "update",
+				change: func(src, _ string) string {
+					return "update " + src + " set note = concat(note, ';updated')"
+				},
+				verb: "update",
 				want: [][3]string{
 					{"20BFA00000", "21BFF0000000000000", "finite;updated"},
 					{"20FF7FFFFF", "218000000000000001", "extreme;updated"},
 				},
 			},
 			{
-				name:   "fake_pk",
-				seed:   "(1.25, 1, 'duplicate'), (1.25, 1, 'duplicate'), (1.25, 2, 'duplicate')",
-				change: "delete from %s where f64 = 1 limit 1",
-				verb:   "delete",
+				name: "fake_pk",
+				seed: "(1.25, 1, 'duplicate'), (1.25, 2, 'duplicate')",
+				// Replaying the diff must delete exactly one extra copy from dest.
+				change: func(_, dest string) string {
+					return "insert into " + dest + " values (1.25, 1, 'duplicate')"
+				},
+				verb: "delete",
 				want: [][3]string{
 					{"20BFA00000", "21BFF0000000000000", "duplicate"},
 					{"20BFA00000", "21C000000000000000", "duplicate"},
@@ -74,7 +78,7 @@ func TestDataBranchDiffReplayFloatRows(t *testing.T) {
 				mustExec(t, db, "create table "+dest+" (f32 float, f64 double, note varchar(32)"+tc.primary+")")
 				mustExec(t, db, "insert into "+dest+" values "+tc.seed)
 				mustExec(t, db, "data branch create table "+src+" from "+dest)
-				mustExec(t, db, fmt.Sprintf(tc.change, src))
+				mustExec(t, db, tc.change(src, dest))
 
 				want := readBranchFloatRows(t, ctx, db, src)
 				require.Equal(t, tc.want, want)
