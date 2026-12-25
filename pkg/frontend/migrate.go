@@ -412,7 +412,8 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		!migrationTempTablesMatch(ses, stmt) ||
 		stmt.defaultDatabase != ses.GetDatabaseName() ||
 		stmt.schedulingSQLMode != sessionSQLModeForParser(ses) ||
-		stmt.NativeMode != ses.sqlModeHasMatrixOneNative() {
+		stmt.NativeMode != ses.sqlModeHasMatrixOneNative() ||
+		stmt.onlyFullGroupBySet && stmt.OnlyFullGroupBy != ses.sqlModeHasOnlyFullGroupBy() {
 		return nil
 	}
 	if !canReplayMigrationStatement(stmt.PrepareStmt) {

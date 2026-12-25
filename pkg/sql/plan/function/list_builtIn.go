@@ -2837,6 +2837,16 @@ var supportedStringBuiltIns = []FuncNew{
 					return newOpBuiltInRegexp().builtInRegexpInstr
 				},
 			},
+			{
+				overloadId: 4,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int8, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInRegexp().builtInRegexpInstr
+				},
+			},
 		},
 	},
 
@@ -2909,6 +2919,16 @@ var supportedStringBuiltIns = []FuncNew{
 					return newOpBuiltInRegexp().builtInRegexpReplace
 				},
 			},
+			{
+				overloadId: 3,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInRegexp().builtInRegexpReplace
+				},
+			},
 		},
 	},
 
@@ -2945,6 +2965,16 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInRegexp().builtInRegexpSubstr
+				},
+			},
+			{
+				overloadId: 3,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
@@ -13257,6 +13287,44 @@ var supportedOthersBuiltIns = []FuncNew{
 			{overloadId: 1, args: []types.T{types.T_float64}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return floatConstraintKey[float64] }},
 			{overloadId: 2, args: []types.T{types.T_varchar}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return tupleConstraintKey }},
 			{overloadId: 3, args: []types.T{types.T_varbinary}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return tupleConstraintKey }},
+		},
+	},
+	{
+		functionId: INDEX_BINARY_PREFIX,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_varbinary, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[0]
+				},
+				newOp: func() executeLogicOfOverload {
+					return IndexBinaryPrefix
+				},
+			},
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_binary, types.T_int64},
+				retType: func(_ []types.Type) types.Type {
+					return types.T_varbinary.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return IndexBinaryPrefix
+				},
+			},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_blob, types.T_int64},
+				retType: func(_ []types.Type) types.Type {
+					return types.T_varbinary.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return IndexBinaryPrefix
+				},
+			},
 		},
 	},
 	{

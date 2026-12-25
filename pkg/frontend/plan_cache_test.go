@@ -553,6 +553,7 @@ func TestSessionSQLModePresenceChangeClearsPlanCache(t *testing.T) {
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
 
 	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
 	stmt := &trackedStatement{}
 	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
 	require.True(t, ses.planCache.isCached("cached-sql"))
@@ -561,6 +562,12 @@ func TestSessionSQLModePresenceChangeClearsPlanCache(t *testing.T) {
 	require.True(t, ses.planCache.isCached("cached-sql"))
 	require.Zero(t, stmt.freed)
 
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY"))
+	require.False(t, ses.planCache.isCached("cached-sql"))
+	require.Equal(t, 1, stmt.freed)
+
+	stmt = &trackedStatement{}
+	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
 	require.NoError(t, ses.SetSessionSysVar(ctx, "SQL_MODE", "STRICT_TRANS_TABLES,MATRIXONE_NATIVE"))
 	require.False(t, ses.planCache.isCached("cached-sql"))
 	require.Equal(t, 1, stmt.freed)
@@ -681,4 +688,20 @@ func TestSessionSQLModePresenceMatcherUsesExactToken(t *testing.T) {
 	has, ok = sqlModeHasMatrixOneNativeValue("STRICT_TRANS_TABLES, MATRIXONE_NATIVE_EXTRA")
 	require.True(t, ok)
 	require.False(t, has)
+
+	has, ok = sqlModeHasOnlyFullGroupByValue("STRICT_TRANS_TABLES, ONLY_FULL_GROUP_BY")
+	require.True(t, ok)
+	require.True(t, has)
+
+	has, ok = sqlModeHasOnlyFullGroupByValue("STRICT_TRANS_TABLES, ONLY_FULL_GROUP_BY_EXTRA")
+	require.True(t, ok)
+	require.False(t, has)
+
+	has, ok = sqlModeHasOnlyFullGroupByValue(123)
+	require.False(t, ok)
+	require.False(t, has)
+
+	var nilSes *Session
+	require.False(t, nilSes.sqlModeHasOnlyFullGroupBy())
+	require.True(t, (&Session{}).sqlModeHasOnlyFullGroupBy())
 }

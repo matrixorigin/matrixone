@@ -395,6 +395,9 @@ func (s *storage) Redefine(
 			}
 
 			// 1. create a temporary table
+			// Whole-table repartition rebuilds every index by copying base rows,
+			// so upgrade legacy binary-prefix indexes to bytes_v1.
+			stmt.InheritedLegacyBinaryPrefixIndexes = nil
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
@@ -1299,7 +1302,8 @@ func partitionCreateOptions(stmt *tree.CreateTable, opts executor.StatementOptio
 		WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
 		WithInheritedDefaults(stmt.InheritedDefaults).
 		WithInheritedChecks(stmt.InheritedChecks).
-		WithInheritedGenerated(stmt.InheritedGenerated)
+		WithInheritedGenerated(stmt.InheritedGenerated).
+		WithInheritedLegacyBinaryPrefixIndexes(stmt.InheritedLegacyBinaryPrefixIndexes)
 }
 
 func (s *storage) replayPartitionCreate(ctx context.Context, def *plan.TableDef, txn executor.TxnExecutor) (*tree.CreateTable, error) {
@@ -1447,6 +1451,10 @@ func reconstructPartitionIndexes(ctx context.Context, table *plan.TableDef, invi
 			case catalog.IndexAlgoParamPrefixLengths, catalog.IndexAlgoParamPrefixLengthsV2, catalog.IndexAlgoParamKeyPartOrder,
 				"parser", catalog.IncludedColumns:
 				continue
+			case catalog.IndexAlgoParamBinaryPrefixEncoding:
+				if value == catalog.IndexBinaryPrefixEncodingBytesV1 {
+					continue
+				}
 			case catalog.Async, catalog.AutoUpdate, catalog.IndexAlgoParamPositionFree:
 				if value == "false" {
 					continue
@@ -1642,6 +1650,11 @@ func (s *storage) inheritPartitionColumns(ctx context.Context, stmt *tree.Create
 	stmt.InheritedDefaults = tree.InheritedDefaults(&source)
 	stmt.InheritedChecks = tree.InheritedChecks(&source)
 	stmt.InheritedGenerated = tree.InheritedGenerated(&source)
+	legacyBinaryPrefix, err := catalog.LegacyBinaryPrefixIndexNames(&source)
+	if err != nil {
+		return err
+	}
+	stmt.InheritedLegacyBinaryPrefixIndexes = legacyBinaryPrefix
 	for name, generated := range stmt.InheritedGenerated {
 		generated.RequireSameBinding = true
 		generated.AllowPlaceholder = placeholders[name].AllowPlaceholder

@@ -1851,3 +1851,12 @@ func newMrsForRewriteRules(rows [][]interface{}) *MysqlResultSet {
 
 	return mrs
 }
+
+func TestRewriteRuleSelectClauseWithNamedWindowNotMergeable(t *testing.T) {
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select id from t window w as (order by id)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+	require.False(t, rewriteRuleSelectClauseIsMergeable(clause))
+}

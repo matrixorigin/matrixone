@@ -6105,23 +6105,13 @@ func strToSigned[T constraints.Signed](
 			}
 		} else {
 			if isBinary {
-				var r int64
-				var num uint64
-				if len(v) == 0 {
-					return moerr.NewInvalidArg(ctx, "cast to int", v)
-				}
-				if len(v) > 8 {
-					return moerr.NewOutOfRange(ctx, "int", "")
-				}
-				for j := 0; j < len(v); j++ {
-					highNib := v[j] >> 4
-					lowNib := v[j] & 0x0F
-					num = (num << 8) | uint64(highNib)<<4 | uint64(lowNib)
-					if num > math.MaxInt64 {
+				r, err := parseBinarySignedInt64(v)
+				if err != nil {
+					if errors.Is(err, strconv.ErrRange) {
 						return moerr.NewOutOfRange(ctx, "int", "")
 					}
+					return moerr.NewInvalidArg(ctx, "cast to int", v)
 				}
-				r = int64(num)
 				result = T(r)
 			} else {
 				s := strings.TrimSpace(convertByteSliceToString(v))
@@ -6151,6 +6141,32 @@ func strToSigned[T constraints.Signed](
 		}
 	}
 	return nil
+}
+
+// ParseImplicitSignedInt64 parses a string or binary literal into int64 using
+// the same implicit cast rules as strToSigned(..., 64).
+func ParseImplicitSignedInt64(v []byte, isBin bool) (int64, error) {
+	if isBin {
+		return parseBinarySignedInt64(v)
+	}
+	return parseSignedCastString(strings.TrimSpace(string(v)), 64)
+}
+
+func parseBinarySignedInt64(v []byte) (int64, error) {
+	if len(v) == 0 {
+		return 0, strconv.ErrSyntax
+	}
+	if len(v) > 8 {
+		return 0, strconv.ErrRange
+	}
+	var num uint64
+	for _, b := range v {
+		num = (num << 8) | uint64(b)
+		if num > math.MaxInt64 {
+			return 0, strconv.ErrRange
+		}
+	}
+	return int64(num), nil
 }
 
 func splitCastNumericSign(s string) (trimmed string, body string, negative bool, hasSign bool) {

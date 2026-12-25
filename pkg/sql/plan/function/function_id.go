@@ -865,12 +865,15 @@ const (
 	UNICODE_CI_LIKE         = 661
 	MO_VIEW_SQL             = 662
 	// Generated only for DML comparison keys. Never persisted in table expressions.
-	CONSTRAINT_KEY      = 664
-	FUNCTION_END_NUMBER = 665
+	CONSTRAINT_KEY = 664
+	// Byte-exact prefix extraction for BINARY/VARBINARY/BLOB index keys.
+	INDEX_BINARY_PREFIX = 665
+	FUNCTION_END_NUMBER = 666
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
+	"_index_binary_prefix":         INDEX_BINARY_PREFIX,
 	"_unicode_ci_key":              UNICODE_CI_KEY,
 	"_mo_view_sql":                 MO_VIEW_SQL,
 	"_unicode_ci_like":             UNICODE_CI_LIKE,
