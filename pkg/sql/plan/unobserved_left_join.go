@@ -38,7 +38,7 @@ func (builder *QueryBuilder) duplicateInsensitiveChild(node *plan.Node, dupInsen
 	if builder.isDuplicateInsensitiveAgg(node) {
 		return 0
 	}
-	if !dupInsensitive || !duplicateTransparentNode(node) {
+	if !dupInsensitive || !builder.duplicateTransparentNode(node) {
 		return -1
 	}
 	switch node.NodeType {
@@ -101,17 +101,24 @@ func (o *leftJoinOwnership) rewired(kept int32) {
 	}
 }
 
-// duplicateTransparentNode admits a row-wise operator that maps equal input
-// tuples to equal output tuples. A volatile expression evaluated once per
-// duplicate could create new distinct values, and a limit counts rows.
-func duplicateTransparentNode(node *plan.Node) bool {
+// Removing a join can reduce the number of evaluations before deduplication.
+// Equal results alone do not suffice: even a deterministic cast can diagnose
+// once per input row. Require the same totality proofs as for the join itself.
+func (builder *QueryBuilder) duplicateTransparentNode(node *plan.Node) bool {
 	if node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
 		node.FilterIsBarrier || node.IsEnd {
 		return false
 	}
-	for _, list := range [][]*plan.Expr{node.ProjectList, node.FilterList, node.OnList} {
+	for _, list := range [][]*plan.Expr{node.ProjectList, node.GroupBy} {
 		for _, expr := range list {
-			if ContainsVolatileFunction(expr) {
+			if !builder.leftJoinValueIsTotal(expr) {
+				return false
+			}
+		}
+	}
+	for _, list := range [][]*plan.Expr{node.FilterList, node.OnList} {
+		for _, expr := range list {
+			if !builder.leftJoinPredicateIsTotal(expr) {
 				return false
 			}
 		}
@@ -126,17 +133,9 @@ func (builder *QueryBuilder) isDuplicateInsensitiveAgg(node *plan.Node) bool {
 		return false
 	}
 	if node.NodeType != plan.Node_AGG || len(node.Children) != 1 ||
-		node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
 		len(node.GroupingFlag) != 0 || len(node.WinSpecList) != 0 ||
-		node.ExtraOptions != "" || node.IsEnd {
+		node.ExtraOptions != "" || !builder.duplicateTransparentNode(node) {
 		return false
-	}
-	for _, list := range [][]*plan.Expr{node.GroupBy, node.FilterList, node.ProjectList} {
-		for _, expr := range list {
-			if ContainsVolatileFunction(expr) {
-				return false
-			}
-		}
 	}
 	for _, agg := range node.AggList {
 		fn := agg.GetF()
@@ -144,7 +143,7 @@ func (builder *QueryBuilder) isDuplicateInsensitiveAgg(node *plan.Node) bool {
 			return false
 		}
 		for _, arg := range fn.Args {
-			if ContainsVolatileFunction(arg) {
+			if !builder.leftJoinValueIsTotal(arg) {
 				return false
 			}
 		}
@@ -165,16 +164,16 @@ func (builder *QueryBuilder) unobservedLeftJoinIsEffectClosed(join *plan.Node) b
 		}
 	}
 	for _, expr := range join.OnList {
-		if !builder.leftJoinOnPredicateIsTotal(expr) {
+		if !builder.leftJoinPredicateIsTotal(expr) {
 			return false
 		}
 	}
 	return builder.prunableSubtreeIsEffectClosed(join.Children[1])
 }
 
-// leftJoinOnPredicateIsTotal extends the shared predicate proofs with integer
+// leftJoinPredicateIsTotal extends the shared predicate proofs with integer
 // MOD by a constant divisor, the usual shape of a bucketing equi-join key.
-func (builder *QueryBuilder) leftJoinOnPredicateIsTotal(expr *plan.Expr) bool {
+func (builder *QueryBuilder) leftJoinPredicateIsTotal(expr *plan.Expr) bool {
 	if isTruncationSafePredicateExpr(expr) || builder.existentialPredicateIsTotal(expr, nil) {
 		return true
 	}
@@ -188,8 +187,8 @@ func (builder *QueryBuilder) leftJoinOnPredicateIsTotal(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	switch id {
 	case function.AND:
-		return len(fn.Args) == 2 && builder.leftJoinOnPredicateIsTotal(fn.Args[0]) &&
-			builder.leftJoinOnPredicateIsTotal(fn.Args[1])
+		return len(fn.Args) == 2 && builder.leftJoinPredicateIsTotal(fn.Args[0]) &&
+			builder.leftJoinPredicateIsTotal(fn.Args[1])
 	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL,
 		function.LESS_THAN, function.LESS_EQUAL:
 		return len(fn.Args) == 2 && builder.leftJoinValueIsTotal(fn.Args[0]) &&

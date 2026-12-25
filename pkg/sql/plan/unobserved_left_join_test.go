@@ -127,6 +127,16 @@ func TestUnobservedLeftJoinRemoval(t *testing.T) {
 				unobservedLeftJoinBind(t, ">", unobservedLeftJoinCol(1), makePlan2Int64ConstExprWithType(0)),
 			}})
 		}},
+		{name: "fallible filter", keep: true, mutate: func(t *testing.T, b *QueryBuilder) {
+			insertAboveJoin(b, &planpb.Node{NodeType: planpb.Node_FILTER, FilterList: []*planpb.Expr{
+				unobservedLeftJoinMod(t, unobservedLeftJoinCol(1), makePlan2Int64ConstExprWithType(0)),
+			}})
+		}},
+		{name: "fallible project", keep: true, mutate: func(t *testing.T, b *QueryBuilder) {
+			insertAboveJoin(b, &planpb.Node{NodeType: planpb.Node_PROJECT, ProjectList: []*planpb.Expr{
+				unobservedLeftJoinBind(t, "%", unobservedLeftJoinCol(1), makePlan2Int64ConstExprWithType(0)),
+			}})
+		}},
 		{name: "volatile project", keep: true, mutate: func(t *testing.T, b *QueryBuilder) {
 			insertAboveJoin(b, &planpb.Node{NodeType: planpb.Node_PROJECT, ProjectList: []*planpb.Expr{
 				unobservedLeftJoinCol(1), unobservedLeftJoinRand(t),
@@ -468,6 +478,12 @@ func TestUnobservedLeftJoinSQL(t *testing.T) {
 			"(select c_nationkey d from customer left join orders on o_orderkey % 257 = c_custkey) q where q.d > 0) p"},
 		{name: "nested", sql: "select distinct c_nationkey from (customer left join orders on o_orderkey % 257 = c_custkey) " +
 			"left join nation on n_nationkey % 13 = c_custkey"},
+		{name: "warning in distinct key", keepJoin: true,
+			sql: "select distinct cast(c_name as signed) from customer left join orders on o_custkey = c_custkey"},
+		{name: "warning in aggregate argument", keepJoin: true,
+			sql: "select max(cast(c_name as signed)) from customer left join orders on o_custkey = c_custkey"},
+		{name: "external call", keepJoin: true,
+			sql: "select distinct llm_chat('echo', '', '', '', c_name) from customer left join orders on o_custkey = c_custkey"},
 		{name: "count consumer", keepJoin: true,
 			sql: "select c_nationkey, count(*) from customer left join orders on o_custkey = c_custkey group by c_nationkey"},
 		{name: "right column observed", keepJoin: true,

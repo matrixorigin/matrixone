@@ -6,24 +6,29 @@ create table r_8192(k bigint not null primary key, v bigint not null);
 insert into t_8192 select g.result, g.result, case when g.result%11=0 then null else g.result%257 end from generate_series(1,8192) g;
 insert into r_8192 select g.result, g.result from generate_series(1,8192) g;
 -- the nullable side is only joined under a duplicate-insensitive consumer
--- @regex("Join Type: LEFT", false)
+-- @regex("Join Type:", false)
 explain select count(*), min(d), max(d) from (select distinct t.d from t_8192 t left join r_8192 r on r.k%257=t.k) q;
 select count(*), min(d), max(d) from (select distinct t.d from t_8192 t left join r_8192 r on r.k%257=t.k) q;
 select count(*), min(d), max(d) from (select distinct t.d from t_8192 t) q;
--- @regex("Join Type: LEFT", false)
+-- @regex("Join Type:", false)
 explain select min(t.d), max(t.d) from t_8192 t left join r_8192 r on r.k%257=t.k;
 select min(t.d), max(t.d) from t_8192 t left join r_8192 r on r.k%257=t.k;
 select min(t.d), max(t.d) from t_8192 t;
--- @regex("Join Type: LEFT", false)
+-- @regex("Join Type:", false)
 explain select count(*), min(d), max(d) from (select distinct t.d from t_8192 t left join r_8192 r on r.v=t.v) q;
 select count(*), min(d), max(d) from (select distinct t.d from t_8192 t left join r_8192 r on r.v=t.v) q;
--- stable projections and filters between the consumer and the join keep the context
--- @regex("Join Type: LEFT", false)
+-- total projections and filters between the consumer and the join keep the context
+-- @regex("Join Type:", false)
+explain select count(*), min(x), max(x) from (select distinct q.d % 13 x from (select t.d from t_8192 t left join r_8192 r on r.k%257=t.k) q where q.d > 100) p;
+select count(*), min(x), max(x) from (select distinct q.d % 13 x from (select t.d from t_8192 t left join r_8192 r on r.k%257=t.k) q where q.d > 100) p;
+select count(*), min(x), max(x) from (select distinct t.d % 13 x from t_8192 t where t.d > 100) p;
+-- BIGINT + 1 can overflow even when the fixture contains only small values
+-- @regex("Join Type: (LEFT|RIGHT)", true)
 explain select count(*), min(x), max(x) from (select distinct q.d + 1 x from (select t.d from t_8192 t left join r_8192 r on r.k%257=t.k) q where q.d > 100) p;
 select count(*), min(x), max(x) from (select distinct q.d + 1 x from (select t.d from t_8192 t left join r_8192 r on r.k%257=t.k) q where q.d > 100) p;
 select count(*), min(x), max(x) from (select distinct t.d + 1 x from t_8192 t where t.d > 100) p;
 -- both joins of a nested left join chain are removable
--- @regex("Join Type: LEFT", false)
+-- @regex("Join Type:", false)
 explain select count(*), min(d), max(d) from (select distinct t.d from (t_8192 t left join r_8192 r1 on r1.k%257=t.k) left join r_8192 r2 on r2.k%13=t.k) q;
 select count(*), min(d), max(d) from (select distinct t.d from (t_8192 t left join r_8192 r1 on r1.k%257=t.k) left join r_8192 r2 on r2.k%13=t.k) q;
 -- a parameterized divisor is not a fixed literal
@@ -37,15 +42,15 @@ set @divisor = 0;
 execute s_mod using @divisor;
 deallocate prepare s_mod;
 -- a multiplicity-sensitive consumer keeps the join
--- @regex("Join Type: LEFT", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
 explain select count(*), sum(c) from (select t.d, count(*) c from t_8192 t left join r_8192 r on r.k%257=t.k group by t.d) q;
 select count(*), sum(c) from (select t.d, count(*) c from t_8192 t left join r_8192 r on r.k%257=t.k group by t.d) q;
 -- an observed nullable-side value keeps the join
--- @regex("Join Type: LEFT", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
 explain select count(*), min(d), max(d) from (select distinct t.d, r.v from t_8192 t left join r_8192 r on r.k%257=t.k) q;
 select count(*), min(d), max(d) from (select distinct t.d, r.v from t_8192 t left join r_8192 r on r.k%257=t.k) q;
 -- a fallible join condition keeps the join
--- @regex("Join Type: LEFT", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
 explain select count(*), min(d), max(d) from (select distinct t.d from t_8192 t left join r_8192 r on r.k%(t.k-t.k)=t.k) q;
 create table t_edge(k bigint not null primary key, d bigint);
 create table r_edge(k bigint not null primary key, v bigint);
