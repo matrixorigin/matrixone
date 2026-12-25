@@ -175,16 +175,20 @@ GROUP BY a HAVING SUM(1)>1 AND ROUND(sin(100)*10)<=2 ORDER BY a+r2+r1;
 a	r2	r1
 1	-5.0	2
 SELECT a,SUM(b) FROM t1 WHERE a=1 GROUP BY c;
-SQL syntax error: column "t1.a" must appear in the GROUP BY clause or be used in an aggregate function
+a	sum(b)
+1	5
 SELECT a*SUM(b) FROM t1 WHERE a=1 GROUP BY c;
-SQL syntax error: column "t1.a" must appear in the GROUP BY clause or be used in an aggregate function
+a * sum(b)
+5
 SELECT SUM(a)*SUM(b) FROM t1 WHERE a=1 GROUP BY c;
 sum(a) * sum(b)
 10
 SELECT a,SUM(b) FROM t1 WHERE a=1 GROUP BY c HAVING a=1;
-SQL syntax error: column "t1.a" must appear in the GROUP BY clause or be used in an aggregate function
+a	sum(b)
+1	5
 SELECT a AS d,SUM(b) FROM t1 WHERE a=1 GROUP BY c HAVING d=1;
-SQL syntax error: column "t1.a" must appear in the GROUP BY clause or be used in an aggregate function
+d	sum(b)
+1	5
 SELECT SUM(a)*SUM(b) AS d FROM t1 WHERE a=1 GROUP BY c HAVING d > 0;
 d
 10

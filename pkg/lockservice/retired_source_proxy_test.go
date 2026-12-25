@@ -120,6 +120,17 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					unlock(owner, []byte(id))
 					return err
 				}
+				// Each probe can enqueue recovery before returning. Drain it before
+				// the next probe tries to lock the same representative or we check the grant.
+				waitForRecovery := func() {
+					t.Helper()
+					gate := &owner.recovery
+					require.Eventually(t, func() bool {
+						gate.mu.Lock()
+						defer gate.mu.Unlock()
+						return gate.queue != nil && gate.workers == 0 && len(gate.pending) == 0
+					}, 3*time.Second, time.Millisecond)
+				}
 				if tc.live {
 					require.True(t, a.KeepLockTableBind(source.serviceID))
 					lt := owner.tableGroups.get(0, table).(*localLockTable)
@@ -131,8 +142,12 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					require.True(t, h.remoteOrphanFence(pb.WaitTxn{
 						TxnID: leader, CreatedOn: source.serviceID,
 					}, nil, 0).IsEmpty(), "service timeout cannot use the representative as the proxy cohort")
+					waitForRecovery()
 					require.NoError(t, owner.unlockRemoteOrphan(ctx, leader, timestamp.Timestamp{PhysicalTime: 1}))
+					waitForRecovery()
 					owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
+					waitForRecovery()
+					require.True(t, h.hasActiveTxn(leader))
 					require.True(t, moerr.IsMoErrCode(contender("live-still-shared", 0, table), moerr.ErrLockConflict),
 						"expiring the owner's bind must not release an active proxy cohort")
 					return
@@ -155,12 +170,7 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					h.mu.Unlock()
 					require.Equal(t, !expired, h.hasRemoteLockBind(source.serviceID, lt.bind, owner.cfg.RemoteLockTimeout.Duration))
 					owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
-					gate := &owner.recovery
-					require.Eventually(t, func() bool {
-						gate.mu.Lock()
-						defer gate.mu.Unlock()
-						return gate.queue != nil && gate.workers == 0 && len(gate.pending) == 0
-					}, 3*time.Second, time.Millisecond)
+					waitForRecovery()
 				}
 				if tc.otherTable != 0 {
 					require.True(t, moerr.IsMoErrCode(contender("other-before", tc.otherGroup, tc.otherTable), moerr.ErrLockConflict))
@@ -187,6 +197,7 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					h.mu.Unlock()
 					expired := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, make(map[string]timestamp.Timestamp), timeout)
 					require.NotContains(t, expired, leader, "service timeout authorized a protected representative")
+					waitForRecovery()
 				}
 				finish()
 				recoverTable(0, table, tc.expired)
