@@ -10142,6 +10142,10 @@ func splitWindowDependentHavingFilters(boundHavingList []*plan.Expr, windowTag i
 }
 
 func (builder *QueryBuilder) flattenProjectionSubqueries(ctx *BindContext, nodeID int32, allowDemand bool, sortKeys []bool) (int32, error) {
+	// Record a bare scalar before lowering replaces it with a join column.
+	if len(ctx.projects) > 0 && ctx.projects[0].GetSub() != nil {
+		ctx.projectsScalarMemberLabel = builder.scalarMemberLabel(ctx.projects[0])
+	}
 	for i, proj := range ctx.projects {
 		// ORDER BY and DISTINCT can append the raw operand of a visible
 		// ENUM/SET display. Both copies refer to the same subquery plan.

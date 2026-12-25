@@ -622,6 +622,10 @@ type BindContext struct {
 	// Visible member columns and their representative ordinal or bitmap slots.
 	mysqlSpecialRawProjectPositions map[int32]int32
 
+	// A scalar projecting another scalar can forward a member label but
+	// cannot expose its ordinal or bitmap to a relation consumer.
+	projectsScalarMemberLabel bool
+
 	groupByAst      map[string]int32
 	groupAstByPos   map[int32]tree.Expr // registered group expressions by output position
 	groupByParamAst map[string]int32

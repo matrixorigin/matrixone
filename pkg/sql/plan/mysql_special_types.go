@@ -137,10 +137,16 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 	case *tree.Subquery:
 		operand = builder.noFromSpecialScalarProjection(bindCtx, ast, expr)
 		if operand == nil {
-			if builder.scalarMemberLabel(expr) {
-				return appendCastBeforeExpr(ctx, expr, makeSimplePlan2Type(types.T_float64))
+			if !builder.scalarMemberLabel(expr) {
+				return expr, nil
 			}
-			return expr, nil
+			// Use the label's numeric prefix, then supply a boolean to all
+			// predicate consumers, including searched CASE.
+			number, err := appendCastBeforeExpr(ctx, expr, makeSimplePlan2Type(types.T_float64))
+			if err != nil {
+				return nil, err
+			}
+			return makePlan2CastExpr(ctx, number, plan.Type{Id: int32(types.T_bool)})
 		}
 	case *tree.UnresolvedName:
 		if mysqlSpecialDisplayColumn(expr) != nil {
@@ -1078,7 +1084,7 @@ func (builder *QueryBuilder) scalarMemberLabel(expr *plan.Expr) bool {
 		return false
 	}
 	ctx := builder.ctxByNode[sub.NodeId]
-	return ctx != nil && ctx.mysqlSpecialNumericTypeForProject(0) != nil
+	return ctx != nil && (ctx.projectsScalarMemberLabel || ctx.mysqlSpecialNumericTypeForProject(0) != nil)
 }
 
 // A singleton may have extra projections for DISTINCT. Only look through

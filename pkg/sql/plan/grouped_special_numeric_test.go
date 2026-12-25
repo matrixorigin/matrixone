@@ -154,6 +154,8 @@ func TestScalarMemberResultTypes(t *testing.T) {
 		{"select (select e from enum_order_t) + 0", types.T_float64},
 		{"select (select distinct s from enum_order_t) + 0", types.T_float64},
 		{"select (select e from enum_order_t) + (select s from enum_order_t)", types.T_float64},
+		{"select (select (select e from enum_order_t)) + 0", types.T_float64},
+		{"select case when (select s from enum_order_t) then 1 else 0 end", types.T_int64},
 		{"select not (select distinct s from enum_order_t)", types.T_bool},
 		{"select not (select 0)", types.T_bool},
 		{"select not exists (select e from enum_order_t)", types.T_bool},

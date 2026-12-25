@@ -31,6 +31,9 @@ select id from picked where id = all (select distinct e from members where id=1)
 select id from picked where id = (select distinct e from members where id=1);
 select id from picked where id = (select cast(e as char) from members where id=1);
 select if((select e from members where id=3),1,0) as truth_value, not (select distinct s from members where id=3) as negated;
+select o.id, not (select (select b.e from members b where b.id=a.id) from members a where a.id=o.id) as negated,
+       case when (select a.s from members a where a.id=o.id) then 1 else 0 end as truth_value
+from members o order by o.id;
 select not (select 0) as negated_zero, not exists (select 1 from members where id=99) as empty_result;
 select id, if((select e),1,0) as et, not (select s) as sn from members group by id,e,s order by id;
 create table saved(n int, v varchar(20));
