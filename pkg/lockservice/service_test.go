@@ -24,6 +24,7 @@ import (
 	"hash/crc32"
 	"hash/crc64"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -8801,4 +8802,60 @@ func TestDeadlockSameHolderReplacementWait(t *testing.T) {
 		require.NoError(t, s.Unlock(ctx, c, timestamp.Timestamp{}))
 		require.NoError(t, s.Unlock(ctx, b, timestamp.Timestamp{}))
 	})
+}
+
+// BenchmarkDeadlockCheckHotRow measures contention without a cycle: every
+// transaction acquires just one row, so no traversal can find a deadlock.
+func BenchmarkDeadlockCheckHotRow(b *testing.B) {
+	// The deeper queue also exercises waits that outlast the first batch.
+	for _, tc := range []struct {
+		name              string
+		remoteParallelism int
+	}{{"local", 0}, {"remote", 16}, {"remote-backlog", 80}} {
+		b.Run(tc.name, func(b *testing.B) {
+			defer defaultLazyCheckDuration.Store(defaultLazyCheckDuration.Load())
+			runLockServiceTestsWithLevel(b, zapcore.ErrorLevel, []string{"s1", "s2"}, 10*time.Second,
+				func(_ *lockTableAllocator, services []*service) {
+					s := services[0]
+					rows := [][]byte{{1}}
+					ctx := context.Background()
+					if tc.remoteParallelism > 0 {
+						// Establish the binding on the other CN before timing the contenders.
+						id := []byte("owner")
+						_, err := s.Lock(ctx, 10, rows, id, newTestRowExclusiveOptions())
+						require.NoError(b, err)
+						require.NoError(b, s.Unlock(ctx, id, timestamp.Timestamp{}))
+						s = services[1]
+						b.SetParallelism(tc.remoteParallelism)
+					}
+					samples := make([]int64, b.N)
+					var seq atomic.Uint64
+					b.ReportAllocs()
+					b.ResetTimer()
+					b.RunParallel(func(p *testing.PB) {
+						for p.Next() {
+							j := seq.Add(1)
+							start := time.Now()
+							id := buf.Uint64ToBytes(j)
+							if _, err := s.Lock(ctx, 10, rows, id, newTestRowExclusiveOptions()); err != nil {
+								b.Error(err)
+								return
+							}
+							if err := s.Unlock(ctx, id, timestamp.Timestamp{}); err != nil {
+								b.Error(err)
+								return
+							}
+							samples[j-1] = time.Since(start).Nanoseconds()
+						}
+					})
+					b.StopTimer()
+					slices.Sort(samples)
+					b.ReportMetric(float64(samples[b.N/2]), "p50-ns")
+					b.ReportMetric(float64(samples[b.N*99/100]), "p99-ns")
+				}, func(cfg *Config) {
+					defaultLazyCheckDuration.Store(5 * time.Second)
+					cfg.TxnIterFunc = func(fn func([]byte) bool) {}
+				})
+		})
+	}
 }

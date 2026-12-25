@@ -29,7 +29,7 @@ import (
 
 // check injects a synthetic graph edge without a local wait queue.
 func (d *detector) check(holder []byte, txn pb.WaitTxn) error {
-	return d.enqueue(holder, txn, nil)
+	return d.enqueue(holder, txn, nil, nil)
 }
 
 func TestCheckWithDeadlock(t *testing.T) {
@@ -332,7 +332,7 @@ func TestCheckBusyDoesNotLeaveTxnMarkedActive(t *testing.T) {
 			logger: runtime.DefaultRuntime().Logger(),
 			c:      make(chan deadlockTxn, 1),
 		}
-		d.mu.activeCheckTxn = make(map[string]struct{}, 1)
+		d.mu.activeCheckTxn = make(map[string]activeCheck, 1)
 		d.c <- deadlockTxn{}
 
 		assert.ErrorIs(t, d.check(holdTxn, waitTxn), ErrDeadlockCheckBusy)
@@ -677,4 +677,20 @@ func TestWaitGenerationRoundTrip(t *testing.T) {
 	var got pb.WaitTxn
 	require.NoError(t, got.Unmarshal(data))
 	require.Equal(t, want, got)
+}
+
+func TestDeadlockCheckCoalescesWaitGenerations(t *testing.T) {
+	d := &detector{c: make(chan deadlockTxn, 1)}
+	d.mu.activeCheckTxn = make(map[string]activeCheck)
+	txn := pb.WaitTxn{TxnID: []byte("waiter")}
+	for _, generation := range []uint64{1, 1, 2, 4, 3, 4} {
+		txn.WaitGeneration = generation
+		require.NoError(t, d.check([]byte{byte(generation)}, txn))
+	}
+	require.Len(t, d.c, 1)
+	require.Equal(t, uint64(1), (<-d.c).waitTxn.WaitGeneration)
+	pending := d.mu.activeCheckTxn["waiter"].pending
+	require.NotNil(t, pending)
+	require.Equal(t, uint64(4), pending.waitTxn.WaitGeneration)
+	require.Equal(t, []byte{4}, pending.holdTxnID)
 }
