@@ -8130,11 +8130,11 @@ func TestPitrMeta(t *testing.T) {
 		Cts: make([]engine.Constraint, 0),
 	}
 
-	pitrSchema.AppendCol("col0", types.T_varchar.ToType())
+	pitrSchema.AppendCol("col0", types.T_uuid.ToType())
 	pitrSchema.AppendCol("col1", types.T_varchar.ToType())
 	pitrSchema.AppendCol("col2", types.T_uint64.ToType())
-	pitrSchema.AppendCol("col3", types.T_uint64.ToType())
-	pitrSchema.AppendCol("col4", types.T_uint64.ToType())
+	pitrSchema.AppendCol("col3", types.T_int64.ToType())
+	pitrSchema.AppendCol("col4", types.T_int64.ToType())
 	pitrSchema.AppendPKCol("col5", types.T_varchar.ToType(), 0)
 	pkConstraint := &engine.PrimaryKeyDef{
 		Pkey: &plan.PrimaryKeyDef{
@@ -8174,19 +8174,19 @@ func TestPitrMeta(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
-	vecTypes := []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(),
-		types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_uint64.ToType(),
+	vecTypes := []types.Type{types.T_uuid.ToType(), types.T_varchar.ToType(),
+		types.T_uint64.ToType(), types.T_int64.ToType(), types.T_int64.ToType(),
 		types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_varchar.ToType(),
 		types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_uint64.ToType(),
 		types.T_uint8.ToType(), types.T_varchar.ToType()}
 	appendPitr := func(name string, id uint64) {
 		for i := 0; i < 4; i++ {
 			data := batch.NewBatchWithDeletesTypes(vecTypes, engine.DefaultAllocator)
-			data.Vecs[0].MustAppendValue([]byte("db"), false)
+			data.Vecs[0].MustAppendValue(types.Uuid{byte(i + 1)}, false)
 			data.Vecs[1].MustAppendValue([]byte("rel"), false)
 			data.Vecs[2].MustAppendValue(uint64(0), false)
-			data.Vecs[3].MustAppendValue(uint64(0), false)
-			data.Vecs[4].MustAppendValue(uint64(0), false)
+			data.Vecs[3].MustAppendValue(int64(0), false)
+			data.Vecs[4].MustAppendValue(int64(0), false)
 			if i == 0 {
 				data.Vecs[5].MustAppendValue([]byte("cluster"), false)
 				data.Vecs[10].MustAppendValue(uint64(0), false)

@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -507,6 +508,25 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	)
 	c.updateScanWaterMark(ckp)
 	compacted := c.checkpointCli.GetCompacted()
+	var pitrs *logtail.PitrInfo
+	if acctFile != "" || compacted != nil {
+		pitrs, err = c.GetPITRsLocked(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if acctFile != "" {
+		// Recover ownership once, before any PITR-based filtering. The
+		// incremental path obtains it while consuming the same catalog rows.
+		var readers []*logtail.CKPReader
+		for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
+			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
+				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs))
+		}
+		if err = c.mutation.snapshotMeta.ReplayPitrParents(ctx, c.fs, c.mp, pitrs.MinTS(), readers); err != nil {
+			return err
+		}
+	}
 	if compacted != nil {
 		start := time.Now()
 		end := compacted.GetEnd()
@@ -523,18 +543,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			return
 		}
 		var snapshots *logtail.SnapshotInfo
-		var pitrs *logtail.PitrInfo
-		pitrs, err = c.GetPITRsLocked(ctx)
-		if err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-PITRS_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
-			)
-			return
-		}
 		snapshots, err = c.GetSnapshotsLocked()
 		if err != nil {
 			logutil.Error(
