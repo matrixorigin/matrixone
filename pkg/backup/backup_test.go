@@ -151,15 +151,15 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 			defer mpool.DeleteMPool(mp)
 			var calls []string
 			rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
-				switch sql {
-				case "select mo_ctl('dn','Backup','')":
+				switch {
+				case sql == "select mo_ctl('dn','Backup','')":
 					calls = append(calls, "checkpoint")
 					return executor.Result{}, queryErr
-				case buildRemoveBackupProtectionSQL():
+				case strings.Contains(sql, "unregister_backup_protection."):
 					calls = append(calls, "remove")
 					return protectionResponse(mp, protectionOK)
 				default:
-					require.Contains(t, sql, backupProtectionCmdPrefix)
+					require.Contains(t, sql, "'register_backup_protection.")
 					calls = append(calls, "register")
 					if tc.registerErr != nil {
 						return executor.Result{}, tc.registerErr
@@ -174,8 +174,9 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 			}
 			want := []string{"register"}
 			if tc.errorWant == queryErr {
-				want = append(want, "checkpoint", "remove")
+				want = append(want, "checkpoint")
 			}
+			want = append(want, "remove")
 			require.Equal(t, want, calls)
 			require.Zero(t, mp.CurrNB())
 		})
@@ -201,8 +202,9 @@ func TestBackupProtectionRenewal(t *testing.T) {
 		})
 		require.ErrorIs(t, err, lost)
 		require.Len(t, calls, 3)
-		require.Equal(t, calls[0], calls[1])
-		require.Equal(t, buildRemoveBackupProtectionSQL(), calls[2])
+		require.Contains(t, calls[0], "'register_backup_protection.")
+		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "renew_backup_protection.", 1), calls[1])
+		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "unregister_backup_protection.", 1), calls[2])
 		require.Zero(t, mp.CurrNB())
 	})
 }
@@ -751,6 +753,90 @@ func TestCopyPythonArtifactFilesReusesOnlyIdenticalObjects(t *testing.T) {
 	value, err := readFile(ctx, dst, slot)
 	require.NoError(t, err)
 	require.Equal(t, "different reservation", string(value))
+}
+
+func TestBackupExcludesGlobalPublishedAfterSelection(t *testing.T) {
+	ctx := t.Context()
+	dst, err := fileservice.NewFileService(ctx, fileservice.Config{
+		Name: defines.LocalFileServiceName, Backend: "DISK", DataDir: t.TempDir(),
+	}, nil)
+	require.NoError(t, err)
+	defer dst.Close(context.Background())
+	schema := catalog.MockSchemaAll(2, 0)
+	const rows = 10
+	func() {
+		opts := config.WithLongScanAndCKPOpts(nil)
+		source := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+		defer opts.Fs.Close(context.Background())
+		defer func() { require.NoError(t, source.Close()) }()
+		source.BindSchema(schema)
+		data := testutils.MockSchemaBatch(schema, rows)
+		defer data.Close()
+		source.CreateRelAndAppend2(data, true)
+
+		special, err := source.ForceCheckpointForBackup(ctx, source.TxnMgr.Now())
+		require.NoError(t, err)
+		entries := source.BGCheckpointRunner.GetAllCheckpointsForBackup(nil)
+		locations := make([]string, 0, len(entries)+2)
+		locations = append(locations, time.Now().UTC().Format(time.DateTime), special)
+		for _, entry := range entries {
+			locations = append(locations, fmt.Sprintf("%s:%d", entry.GetLocation(), entry.GetVersion()))
+		}
+		// A GCKP over the same ICKP has an exclusive end exactly at the
+		// special checkpoint's start, but its objects are not in locations.
+		start := types.StringToTS(strings.Split(special, ":")[4])
+		require.NoError(t, source.ForceGlobalCheckpoint(ctx, start.Prev(), time.Second))
+		global := source.BGCheckpointRunner.MaxGlobalCheckpoint()
+		require.NotNil(t, global)
+		require.Equal(t, start, global.GetEnd())
+		late := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, start))
+		t.Run("cannot read root", func(t *testing.T) {
+			fault := errors.New("read checkpoint metadata")
+			src := &backupHistoryFaultFS{FileService: opts.Fs, failPath: late, readErr: fault}
+			_, _, err := (backupFileCopier{}).copyCheckpointDir(
+				ctx, "", src, dst, "ckp", start, map[string]*objectio.BackupObject{},
+			)
+			require.ErrorIs(t, err, fault)
+		})
+		t.Run("resume with unselected metadata", func(t *testing.T) {
+			resume := newBackupMemoryFS(t, "resume")
+			defer resume.Close(context.Background())
+			require.NoError(t, writeFile(ctx, resume, late, []byte("stale")))
+			copied, _, err := (backupFileCopier{}).copyCheckpointDir(
+				ctx, "", opts.Fs, resume, "ckp", start, map[string]*objectio.BackupObject{},
+			)
+			require.NoError(t, err)
+			_, _, err = (backupFileCopier{}).copyBackupTableIDHistory(ctx, "", opts.Fs, resume, start, copied)
+			require.ErrorContains(t, err, "unselected checkpoint")
+			got, err := readFile(ctx, resume, late)
+			require.NoError(t, err)
+			require.Equal(t, "stale", string(got))
+		})
+		t.Run("already backed up global", func(t *testing.T) {
+			resume := newBackupMemoryFS(t, "existing")
+			defer resume.Close(context.Background())
+			loc := global.GetLocation()
+			selected := map[string]*objectio.BackupObject{loc.Name().String(): {Location: loc, NeedCopy: false}}
+			files, minTS, err := (backupFileCopier{}).copyCheckpointDir(ctx, "", opts.Fs, resume, "ckp", start, selected)
+			require.NoError(t, err)
+			require.Equal(t, start, minTS)
+			require.Contains(t, taeFilePaths(files), late)
+		})
+
+		var files []*taeFile
+		require.NoError(t, execBackup(ctx, "", opts.Fs, dst, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
+		require.NotContains(t, taeFilePaths(files), late)
+		_, err = dst.StatFile(ctx, late)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "unexpected stat error: %v", err)
+	}()
+
+	opts := config.WithLongScanAndCKPOpts(nil)
+	opts.Fs = dst
+	restored := testutil.NewTestEngineWithDir(ctx, t.TempDir(), t, opts)
+	defer func() { require.NoError(t, restored.Close()) }()
+	txn, rel := testutil.GetDefaultRelation(t, restored.DB, schema.Name)
+	testutil.CheckAllColRowsByScan(t, rel, rows, true)
+	require.NoError(t, txn.Commit(ctx))
 }
 
 func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
@@ -1682,7 +1768,7 @@ func TestBackupProtectionCleanup(t *testing.T) {
 				stopped := make(chan struct{})
 				registered, removed := false, false
 				exec := &mockSQLExecutor{execFunc: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
-					if sql == buildRemoveBackupProtectionSQL() {
+					if strings.Contains(sql, "unregister_backup_protection.") {
 						require.NoError(t, ctx.Err())
 						_, bounded := ctx.Deadline()
 						require.True(t, bounded)
