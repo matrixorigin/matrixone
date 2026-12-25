@@ -57,7 +57,7 @@ func TestEnumMemberEncoding(t *testing.T) {
 	require.False(t, EnumMembersEqual("2#3:a,b1:c", 0, "2#3:a,b1:c", 1))
 	require.True(t, EnumMembersEqual("", 0, "1#0:", 1))
 	require.False(t, EnumMembersEqual("a,b", 0, "b,a", 0))
-	require.False(t, EnumMembersEqual("bad", 1, "bad", 1))
+	require.False(t, EnumMembersEqual("2#1:a1:b", 1, "2#1:b1:a", 1))
 	require.False(t, EnumMembersEqual("x", 256, "x", 0))
 	_, _, err := EncodeEnumMembers(nil)
 	require.Error(t, err)
@@ -105,6 +105,10 @@ func TestEnumMemberEncodingRejectsMalformed(t *testing.T) {
 		_, err := DecodeEnumMembers(payload, 1)
 		require.Error(t, err, "payload=%q", payload)
 		require.Error(t, ValidateEnumMembers(payload, 1), "payload=%q", payload)
+		_, err = EqualEnumMembers(payload, 1, payload, 1)
+		require.Error(t, err)
+		_, err = EqualEnumMembers("1#1:a", 1, payload, 1)
+		require.Error(t, err)
 	}
 	for _, encoding := range []uint32{2, 255, 256, ^uint32(0)} {
 		_, err := DecodeEnumMembers("a,b", encoding)
@@ -134,6 +138,14 @@ func BenchmarkEnumMemberValidation(b *testing.B) {
 			for range b.N {
 				if err := ValidateEnumMembers(payload, encoding); err != nil {
 					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"/equal", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if !EnumMembersEqual(payload, encoding, payload, encoding) {
+					b.Fatal("valid domain must compare equal to itself")
 				}
 			}
 		})
