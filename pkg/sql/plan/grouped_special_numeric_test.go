@@ -172,6 +172,51 @@ func TestScalarMemberResultTypes(t *testing.T) {
 	}
 }
 
+func TestSingletonMemberFilter(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true), false, true)
+	one := makePlan2Int64ConstExprWithType(1)
+	predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{one, DeepCopyExpr(one)})
+	require.NoError(t, err)
+	require.True(t, builder.singletonFilterTrue(predicate))
+	require.NotNil(t, predicate.GetF(), "probing a predicate must not fold the original plan")
+
+	// A cached value may differ when the prepared statement is executed again.
+	predicate.GetF().Args[0].GetLit().Src = &Expr{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+	require.False(t, builder.singletonFilterTrue(predicate))
+	require.False(t, builder.singletonFilterTrue(makePlan2NullConstExprWithType()))
+	require.False(t, builder.singletonFilterTrue(makePlan2BoolConstExprWithType(false)))
+}
+
+func TestScalarMemberComparisonDomain(t *testing.T) {
+	for _, tc := range []struct {
+		predicate string
+		exact     bool
+	}{
+		{"id=(select e from enum_order_t)", true},
+		{"(select distinct s from enum_order_t)<=>id", true},
+		{"id>=(select e from enum_order_t)", true},
+		{"id=(select (select e from enum_order_t))", true},
+		{"id=(select e from enum_order_t)+0", false},
+		{"v=(select e from enum_order_t)", false},
+		{"id in (select e from enum_order_t)", false},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, "select id from enum_order_t where "+tc.predicate)
+			require.NoError(t, err)
+			var exact int
+			for _, cast := range groupedNumericFunctions(p, "cast") {
+				if cast.GetF().Func.Obj == planfunction.EncodeOverloadID(planfunction.CAST, planfunction.NumericPrefixCastOverload) {
+					exact++
+				}
+				if tc.exact {
+					require.NotEqual(t, types.T_float64, types.T(cast.Typ.Id))
+				}
+			}
+			require.Equal(t, tc.exact, exact > 0)
+		})
+	}
+}
+
 func TestNoFromSpecialScalarInUsesOneRecovery(t *testing.T) {
 	for _, op := range []string{"in", "not in"} {
 		t.Run(op, func(t *testing.T) {

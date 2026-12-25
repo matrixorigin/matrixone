@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
 // validateGeometrySRID rejects SRIDs that cannot be stored in the type Width
@@ -1087,9 +1089,30 @@ func (builder *QueryBuilder) scalarMemberLabel(expr *plan.Expr) bool {
 	return ctx != nil && (ctx.projectsScalarMemberLabel || ctx.mysqlSpecialNumericTypeForProject(0) != nil)
 }
 
-// A singleton may have extra projections for DISTINCT. Only look through
-// operators that preserve its one implicit row, within the same query block.
-// The caller has already excluded nonconstant predicates and expressions.
+// A cached literal can still depend on a parameter or session value.
+func hasSourcedLiteral(expr *plan.Expr) bool {
+	if expr.GetLit().GetSrc() != nil {
+		return true
+	}
+	return slices.ContainsFunc(scalarExprChildren(expr), hasSourcedLiteral)
+}
+
+// Prove the bound predicate, not its SQL spelling. Parameters, session
+// inputs, volatile calls and warnings must stay on the execution path.
+func (builder *QueryBuilder) singletonFilterTrue(expr *plan.Expr) bool {
+	if lit := expr.GetLit(); lit != nil {
+		return lit.Src == nil && !lit.Isnull && lit.GetBval()
+	}
+	if builder.compCtx == nil || !rule.IsConstant(expr, false) || evaluationCountMatters(expr) || hasSourcedLiteral(expr) ||
+		defines.IsAuthorizationViewBinding(builder.GetContext()) || builder.odkuValidationParams != nil {
+		return false
+	}
+	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(expr), builder.compCtx.GetProcess(), false, true)
+	return err == nil && folded.GetLit() != nil && folded.GetLit().Src == nil && folded.GetLit().GetBval()
+}
+
+// Only look through operators that preserve one implicit row within the
+// same query block. In particular, no input-dependent filter may be lost.
 func (builder *QueryBuilder) singletonMemberProjection(id int32) *plan.Expr {
 	if builder.qry == nil || id < 0 || int(id) >= len(builder.ctxByNode) {
 		return nil
@@ -1100,8 +1123,26 @@ func (builder *QueryBuilder) singletonMemberProjection(id int32) *plan.Expr {
 	}
 	for id >= 0 && int(id) < len(builder.qry.Nodes) && int(id) < len(builder.ctxByNode) && builder.ctxByNode[id] == ctx {
 		node := builder.qry.Nodes[id]
-		if node == nil || node.Offset != nil || node.RankOption != nil || len(node.OrderBy) != 0 {
+		if node == nil || node.RankOption != nil || len(node.BlockFilterList) != 0 {
 			return nil
+		}
+		if node.Offset != nil {
+			if n, literal := getLiteralUint64(node.Offset); !literal || n != 0 || node.Offset.GetLit().Src != nil {
+				return nil
+			}
+		}
+		for _, filter := range node.FilterList {
+			if !builder.singletonFilterTrue(filter) {
+				return nil
+			}
+		}
+		// Ordering the lone result by itself (or its member key) is a no-op.
+		// Extra expressions may have effects or errors and cannot be elided.
+		for _, order := range node.OrderBy {
+			col := order.Expr.GetCol()
+			if col == nil || col.RelPos != ctx.projectTag || (col.ColPos != 0 && col.ColPos != ctx.mysqlSpecialRawProjectPositions[0]) {
+				return nil
+			}
 		}
 		if node.Limit != nil {
 			if n, literal := getLiteralUint64(node.Limit); !literal || n == 0 || node.Limit.GetLit().Src != nil {
@@ -1114,7 +1155,7 @@ func (builder *QueryBuilder) singletonMemberProjection(id int32) *plan.Expr {
 				return ctx.projects[0]
 			}
 			return nil
-		case plan.Node_PROJECT, plan.Node_DISTINCT, plan.Node_FILTER:
+		case plan.Node_PROJECT, plan.Node_DISTINCT, plan.Node_FILTER, plan.Node_SORT:
 			if len(node.Children) != 1 || node.Children[0] >= id {
 				return nil
 			}
@@ -1143,12 +1184,12 @@ func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext,
 	case *tree.ParenSelect:
 		selectStmt = stmt.Select
 	}
-	if selectStmt == nil || selectStmt.With != nil || len(selectStmt.OrderBy) != 0 ||
+	if selectStmt == nil || selectStmt.With != nil ||
 		selectStmt.RankOption != nil || selectStmt.TimeWindow != nil {
 		return nil
 	}
 	clause, ok := selectStmt.Select.(*tree.SelectClause)
-	if !ok || (clause.Where != nil && !isTrueCondition(clause.Where.Expr)) || clause.GroupBy != nil || clause.Having != nil ||
+	if !ok || clause.GroupBy != nil || clause.Having != nil ||
 		len(clause.Exprs) != 1 || clause.From == nil || len(clause.From.Tables) != 1 {
 		return nil
 	}
@@ -1189,6 +1230,47 @@ func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext,
 		return nil
 	}
 	return exposed
+}
+
+// A materialized label participates in arithmetic as a DOUBLE. Against
+// an exact number it needs the MySQL numeric prefix, without rounding
+// either the label or the other operand. The comparison key reserves one
+// integral digit for overflow and one fractional digit for a remainder.
+func (b *baseBinder) numericScalarLabel(name string, args []*Expr, label *Expr) (*Expr, error) {
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "between":
+		var whole, scale int32
+		for _, arg := range args {
+			if arg == label || isNullLiteralExpr(arg) || b.builder.scalarMemberLabel(arg) {
+				continue
+			}
+			t := makeTypeByPlan2Expr(arg)
+			if digits, ok := function.IntegerDecimalDigits(t); ok {
+				whole = max(whole, digits)
+			} else if t.IsDecimal() {
+				if t.Width <= 0 {
+					t.Width = t.Oid.ToType().Width
+				}
+				whole = max(whole, t.Width-t.Scale)
+				scale = max(scale, t.Scale)
+			} else {
+				return appendCastBeforeExpr(b.GetContext(), label, makeSimplePlan2Type(types.T_float64))
+			}
+		}
+		if whole+scale > 0 {
+			precision := whole + scale + 2
+			oid := types.T_decimal128
+			if precision > 38 {
+				oid = types.T_decimal256
+			}
+			if precision > 76 {
+				return nil, moerr.NewNotSupported(b.GetContext(), "exact scalar comparison exceeds decimal precision")
+			}
+			target := types.New(oid, precision, scale+1)
+			return appendCastBeforeExprWithOverload(b.GetContext(), label, makePlan2Type(&target), function.NumericPrefixCastOverload)
+		}
+	}
+	return appendCastBeforeExpr(b.GetContext(), label, makeSimplePlan2Type(types.T_float64))
 }
 
 // A singleton column can expose its storage value. A scalar label in a
@@ -1242,7 +1324,7 @@ func (b *baseBinder) bindSpecialScalarArgs(name string, astArgs []tree.Expr, arg
 		if result == nil {
 			result = slices.Clone(args)
 		}
-		value, err := appendCastBeforeExpr(b.GetContext(), arg, makeSimplePlan2Type(types.T_float64))
+		value, err := b.numericScalarLabel(name, args, arg)
 		if err != nil {
 			return nil, err
 		}

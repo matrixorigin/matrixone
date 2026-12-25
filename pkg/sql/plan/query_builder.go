@@ -4500,6 +4500,7 @@ func (builder *QueryBuilder) bindNoRecursiveCte(
 	cteRef *CTERef,
 	table string) (nodeID int32, err error) {
 	subCtx := newNonRecursiveCTEContext(builder, cteRef, table)
+	subCtx.memberConsumer = derivedMember
 	if targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(table)]; len(targets) > 0 {
 		subCtx.numericProjectionTypes = targets
 	}
@@ -5294,6 +5295,12 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	if resultLen, notCacheable, err = builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, branchOrders); err != nil {
 		return
 	}
+	// Simple IN/ANY/ALL can ignore duplicate inputs. When grouping or
+	// limiting affects the answer, membership sees the materialized rows.
+	if ctx.memberConsumer == quantifiedMember && (len(boundHavingList) > 0 ||
+		astLimit != nil || astRankOption != nil || ctx.isGroupingSet || len(ctx.aggregates) > 0 || len(ctx.windows) > 0) {
+		ctx.memberConsumer = derivedMember
+	}
 	var groupingPayloads map[int32]int32
 	if branchOrders != nil {
 		groupingPayloads, err = branchOrders.bind(projectionBinder, resultLen)
@@ -5304,12 +5311,6 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			notCacheable = notCacheable || detectedExprWhetherTimeRelated(project, builder)
 		}
 		resultLen = len(ctx.projects)
-	}
-	if !isRoot && branchOrders == nil && len(ctx.groups) > 0 {
-		groupingPayloads, err = builder.retainGroupedMembers(ctx, resultLen)
-		if err != nil {
-			return
-		}
 	}
 	// SHOW defines its own columns. Its internal SELECT must not expose catalog origins.
 	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT && builder.showMetadata == nil {
@@ -5506,6 +5507,14 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 				return
 			}
 		}
+	} else if ctx.memberConsumer == derivedMember && len(ctx.groups) == 0 && boundCountExpr == nil {
+		// A merged derived table still exposes the original column. Do not
+		// lose an ambiguous bitmap by emitting only its display string.
+		for i, expr := range ctx.projects[:resultLen] {
+			if raw := mysqlSpecialDisplayColumn(expr); raw.GetCol() != nil && ambiguousSetDisplay(expr) {
+				ctx.projects[i] = raw
+			}
+		}
 	}
 
 	var rowFilter *plan.Expr
@@ -5621,11 +5630,9 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		return
 	}
 
-	// append result PROJECT node
-	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
-		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot && !ctx.normalizeGroupingSetDistinct)
-	} else {
-		ctx.results = ctx.projects
+	nodeID, err = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot && !ctx.normalizeGroupingSetDistinct)
+	if err != nil {
+		return
 	}
 
 	if isRoot {
@@ -9014,33 +9021,6 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 	return result
 }
 
-// Group by the displayed value as before, but never reconstruct a member
-// from an ambiguous label. Carry one representative per group as payload.
-func (builder *QueryBuilder) retainGroupedMembers(ctx *BindContext, resultLen int) (map[int32]int32, error) {
-	var rawGroups, payloads map[int32]int32
-	for i, expr := range ctx.projects[:resultLen] {
-		col := expr.GetCol()
-		if col == nil || col.RelPos != ctx.groupTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.groups) {
-			continue
-		}
-		raw := mysqlSpecialDisplayColumn(ctx.groups[col.ColPos])
-		if raw == nil || mysqlSpecialOrderTypeReversible(&raw.Typ) {
-			continue
-		}
-		if rawGroups == nil {
-			rawGroups = make(map[int32]int32)
-			payloads = make(map[int32]int32)
-		}
-		pos, _ := retainGroupingSetRawGroup(ctx, col.ColPos, rawGroups, payloads)
-		display, err := makeEnumOrSetDisplayValue(builder.GetContext(), GetColExpr(raw.Typ, ctx.groupTag, pos))
-		if err != nil {
-			return nil, err
-		}
-		ctx.projects[i] = display
-	}
-	return payloads, nil
-}
-
 // retainGroupingSetRawGroup keeps the storage representative alongside a
 // grouped display value. The original grouping flag also controls the
 // representative, so an omitted grouping key remains NULL in both slots.
@@ -9057,10 +9037,10 @@ func retainGroupingSetRawGroup(
 	rawPos := int32(len(ctx.groups))
 	ctx.groups = append(ctx.groups, DeepCopyExpr(raw))
 	ctx.groupingFlag = append(ctx.groupingFlag, ctx.groupingFlag[groupPos])
-	if ctx.enumOrdinalGroups == nil {
-		ctx.enumOrdinalGroups = make(map[int32]bool)
+	if ctx.memberStorageGroups == nil {
+		ctx.memberStorageGroups = make(map[int32]bool)
 	}
-	ctx.enumOrdinalGroups[rawPos] = true
+	ctx.memberStorageGroups[rawPos] = true
 	rawGroups[groupPos] = rawPos
 	payloads[rawPos] = groupPos
 	return rawPos, true
@@ -9601,6 +9581,19 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	}
 
 	projectExpr := ctx.projects[col.ColPos]
+	// A bare ORDER BY on a grouped label orders the output members. An
+	// explicit numeric expression such as s+0 still reads the original bits.
+	if !ctx.isGroupingSet && ctx.memberConsumer != quantifiedMember && (ctx.isDistinct || len(ctx.groups) > 0) && ambiguousSetDisplay(projectExpr) {
+		key, err := builder.materializedSetBitmap(DeepCopyExpr(projectExpr), projectExpr.GetF().Args[1].Typ)
+		if err != nil {
+			return nil, err
+		}
+		pos, err := appendOrderByProjectExpr(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		return GetColExpr(key.Typ, ctx.projectTag, pos), nil
+	}
 	if ctx.isDistinct {
 		pos, ok, err := retainMemberProject(ctx, col.ColPos)
 		if err != nil {
@@ -9869,12 +9862,22 @@ func (builder *QueryBuilder) appendAggNode(
 		if i < len(groupingFlags) && !groupingFlags[i] {
 			continue
 		}
-		key, ok, keyErr := PhysicalEqualityKey(builder.GetContext(), expr)
+		equality := expr
+		// A grouped SET can expose its bitmap to a column reference while
+		// grouping by its visible label. Direct membership needs both bitmaps
+		// even when the empty member and the empty set display identically.
+		if ctx.memberStorageGroups[int32(i)] && isSetPlanType(&expr.Typ) && ctx.memberConsumer != quantifiedMember {
+			equality, err = makeEnumOrSetDisplayValue(builder.GetContext(), expr)
+			if err != nil {
+				return
+			}
+		}
+		key, _, keyErr := PhysicalEqualityKey(builder.GetContext(), equality)
 		if keyErr != nil {
 			err = keyErr
 			return
 		}
-		if ok && key != expr {
+		if key != expr {
 			if physical == nil {
 				physical = slices.Clone(groups)
 			}
@@ -10341,9 +10344,49 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 	return newNodeID, outputTag, nil
 }
 
-func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreMember bool) int32 {
-	for i := 0; i < resultLen; i++ {
+// A materialized SET is read back by name. With an empty member (or
+// duplicate labels) that can differ from the representative input bitmap.
+// Do this after grouping, DISTINCT and sorting, never on the source key.
+func ambiguousSetDisplay(expr *Expr) bool {
+	return isSetDisplayValueExpr(expr) && !mysqlSpecialOrderTypeReversible(&expr.GetF().Args[1].Typ)
+}
+
+func (builder *QueryBuilder) materializedSetBitmap(display *Expr, domain Type) (*Expr, error) {
+	// Use the visible string even when its raw input remains accessible.
+	member, err := BindFuncExprImplByPlanExpr(builder.GetContext(), moSetCastValueToIndexFun, mysqlSpecialTypeArgs(&domain, display))
+	if err != nil {
+		return nil, err
+	}
+	domain.NotNullable = display.Typ.NotNullable
+	member.Typ = domain
+	return member, nil
+}
+
+func (builder *QueryBuilder) appendResultProjectionNode(
+	ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreMember bool,
+) (int32, error) {
+	node := builder.qry.Nodes[nodeID]
+	// DISTINCT/GROUP BY materialize labels. LIMIT does so for a derived
+	// table, but never for a write's input projection. In particular, an
+	// ordered DELETE needs the original bitmap to remove its index entry.
+	// GROUPING SETS branches carry internal sort keys to the enclosing UNION.
+	materialize := restoreMember && !ctx.isGroupingSet &&
+		(ctx.memberConsumer == derivedMember || ctx.memberConsumer == projectedMember) &&
+		(ctx.isDistinct || len(ctx.groups) > 0 || (ctx.memberConsumer == derivedMember && node.Limit != nil))
+	if node.NodeType == plan.Node_PROJECT && (!materialize || !slices.ContainsFunc(ctx.projects[:resultLen], ambiguousSetDisplay)) {
+		ctx.results = ctx.projects
+		return nodeID, nil
+	}
+	for i, expr := range ctx.projects[:resultLen] {
 		pos := int32(i)
+		if materialize && ambiguousSetDisplay(expr) {
+			member, err := builder.materializedSetBitmap(GetColExpr(expr.Typ, sourceTag, pos), expr.GetF().Args[1].Typ)
+			if err != nil {
+				return 0, err
+			}
+			ctx.results = append(ctx.results, member)
+			continue
+		}
 		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
@@ -10356,7 +10399,7 @@ func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID
 		ProjectList: ctx.results,
 		Children:    []int32{nodeID},
 		BindingTags: []int32{ctx.resultTag},
-	}, ctx)
+	}, ctx), nil
 }
 
 type helpFunc struct {
@@ -11031,6 +11074,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	defer delete(builder.activeViews, viewPrivilegeKey)
 	viewCtx.cteName = table
 	viewCtx.cteDatabase = schema
+	viewCtx.memberConsumer = derivedMember
 
 	// A view body is a nested SELECT and must not inherit the outer FOR UPDATE
 	// state. Otherwise the view body could emit its own LOCK_OP (e.g. above an
@@ -11329,6 +11373,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 	switch tbl := stmt.(type) {
 	case *tree.Select:
 		subCtx := NewBindContext(builder, ctx)
+		subCtx.memberConsumer = derivedMember
 		// Nested SELECT must not inherit FOR UPDATE: the outer collectLockTargets
 		// recurses into all TABLE_SCAN nodes (including ones inside derived tables),
 		// so the derived subplan itself should be built without lock injection.
@@ -11923,6 +11968,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(string(tbl.As.Alias))]
 		if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
+			subCtx.memberConsumer = derivedMember
 			subCtx.numericProjectionTypes = targets
 			savedIsForUpdate := builder.isForUpdate
 			builder.isForUpdate = false
@@ -12222,7 +12268,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		projects := subCtx.projects
 		// A nested query can expose a representative storage value instead
 		// of its display projection. Bind its consumers to the emitted type.
-		if len(subCtx.mysqlSpecialRawProjectPositions) > 0 && len(subCtx.results) >= len(headings) {
+		if subCtx.resultTag > 0 && len(subCtx.results) >= len(headings) {
 			projects = subCtx.results
 		}
 

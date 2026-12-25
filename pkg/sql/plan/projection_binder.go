@@ -56,16 +56,10 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 			return value, nil
 		}
-		if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
-			if err == nil {
-				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-			}
-			return raw, err
-		}
 		if isSetPlanType(typ) {
-			// GROUP BY has already combined equal display values. Use the
-			// same canonical SET conversion as other equality boundaries.
-			raw, err := funcCastForSetType(b.GetContext(), value, *typ)
+			// YEAR consumes a number before the final result projection.
+			// Use the grouped label even when a representative bitmap exists.
+			raw, err := b.builder.materializedSetBitmap(value, *typ)
 			if err != nil {
 				return nil, err
 			}
@@ -74,6 +68,12 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 			raw.Typ.EnumCollation = 0
 			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 			return raw, nil
+		}
+		if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
+			if err == nil {
+				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
+			}
+			return raw, err
 		}
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}

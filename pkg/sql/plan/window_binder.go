@@ -591,7 +591,7 @@ func cloneBindContextForWindowValidation(ctx *BindContext) *BindContext {
 	cloned.timeByAst = cloneWindowValidationMap(ctx.timeByAst)
 	cloned.projectColByAst = cloneWindowValidationMap(ctx.projectColByAst)
 	cloned.groupConcatByExpr = cloneWindowValidationMap(ctx.groupConcatByExpr)
-	cloned.enumOrdinalGroups = cloneWindowValidationMap(ctx.enumOrdinalGroups)
+	cloned.memberStorageGroups = cloneWindowValidationMap(ctx.memberStorageGroups)
 	cloned.mysqlSpecialRawProjectPositions = cloneWindowValidationMap(ctx.mysqlSpecialRawProjectPositions)
 	cloned.mysqlSpecialOrderTypes = cloneWindowValidationMap(ctx.mysqlSpecialOrderTypes)
 	cloned.groups = append([]*plan.Expr(nil), ctx.groups...)

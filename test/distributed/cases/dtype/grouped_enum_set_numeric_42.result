@@ -344,10 +344,12 @@ select (select a.e='1' from grouped_values i where i.id=a.id)
 from ambiguous_labels a where a.id=1 group by a.id,a.e;
 ➤ (select a.e = 1 from grouped_values as i where i.id = a.id)[-7,1,0]  𝄀
 1
-select (select cast(a.s as unsigned) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.s;
--- @regex("numeric correlated value with non-reversible ENUM/SET display", true)
-numeric correlated value with non-reversible ENUM/SET display is not yet implemented
+select a.id, (select cast(a.s as unsigned) from grouped_values i where i.id=a.id) as bitmap
+from ambiguous_labels a group by a.id,a.s order by a.id;
+➤ id[4,32,0]  ¦  bitmap[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  0  𝄀
+3  ¦  null
 select a.id, (select concat(a.e,'') from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.e order by a.id;
 ➤ id[4,32,0]  ¦  (select concat(a.e, ) from grouped_values as i where i.id = a.id)[12,-1,0]  𝄀

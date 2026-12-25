@@ -263,16 +263,21 @@ func TestMySQLSpecialOrderProvenanceForNonReversibleEnum(t *testing.T) {
 	}
 }
 
-func TestMySQLSpecialOrderProvenanceRejectsSetWithEmptyMember(t *testing.T) {
+func TestMySQLSpecialOrderProvenanceKeepsSetWithEmptyMember(t *testing.T) {
 	logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(), t,
 		"select id, s from set_empty_member_t order by s")
 	require.NoError(t, err)
 	requireSingleSortKeyType(t, logicPlan, types.T_uint64)
 
-	_, err = runOneStmt(newMySQLSpecialOrderMock(), t,
+	logicPlan, err = runOneStmt(newMySQLSpecialOrderMock(), t,
 		"select id, s from (select id, s from set_empty_member_t) d order by s, id")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "ambiguous SET display values")
+	require.NoError(t, err)
+	sorts := collectReachableSortNodes(logicPlan.GetQuery())
+	require.Len(t, sorts, 1)
+	require.Len(t, sorts[0].OrderBy, 2)
+	require.Equal(t, int32(types.T_uint64), sorts[0].OrderBy[0].Expr.Typ.Id)
+	require.Equal(t, int32(types.T_int64), sorts[0].OrderBy[1].Expr.Typ.Id)
+	require.Empty(t, groupedNumericFunctions(logicPlan, moSetCastValueToIndexFun), "the display cannot recover the bitmap")
 }
 
 func TestMySQLSpecialOrderProvenanceInGroupConcat(t *testing.T) {

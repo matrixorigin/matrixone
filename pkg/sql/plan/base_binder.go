@@ -762,6 +762,10 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
 	subCtx.existenceOnly = astExpr.Exists
+	subCtx.memberConsumer = scalarMember
+	if b.quantifiedRight == astExpr {
+		subCtx.memberConsumer = quantifiedMember
+	}
 	zeroScalarSourceSafe := !astExpr.Exists && zeroLimitScalarSourceSafe(astExpr.Select, subCtx)
 	udfResolutionCount := uint64(0)
 	udfExpansionDepth := uint32(0)
@@ -2576,6 +2580,9 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 // representation of each output together with the corresponding left operand.
 func (b *baseBinder) bindQuantifiedRight(ast tree.Expr, depth int32) (*Expr, error) {
 	if sub, ok := scalarSubqueryExpr(ast); ok {
+		previous := b.quantifiedRight
+		b.quantifiedRight = sub
+		defer func() { b.quantifiedRight = previous }()
 		return b.impl.BindSubquery(sub, false)
 	}
 	return b.impl.BindExpr(ast, depth, false)

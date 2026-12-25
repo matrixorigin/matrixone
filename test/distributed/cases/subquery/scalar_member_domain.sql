@@ -88,4 +88,80 @@ select * from picked order by id;
 delete from picked where id=(select s from ambiguous order by id limit 1);
 select * from picked order by id;
 rollback;
+
+-- A constant-true filter keeps the implicit row. A parameter can still
+-- discard it, so its scalar result must be evaluated at execution time.
+create table scalar_outer(id int primary key, e enum('20','10'), mark int);
+insert into scalar_outer values (1,1,0),(20,1,0);
+begin;
+update scalar_outer set mark=1 where id=(select e where 1=1);
+select id from scalar_outer where mark=1;
+delete from scalar_outer where id=(select e where 2>1);
+select id from scalar_outer;
+rollback;
+select id, (select e where 2=3) as no_row, (select e order by 1 limit 1 offset 0)+0 as single_num
+from scalar_outer order by id;
+prepare filtered from 'select id,(select e where ?)+0 as n from scalar_outer order by id';
+set @f=1;
+execute filtered using @f;
+set @f=0;
+execute filtered using @f;
+deallocate prepare filtered;
+
+-- These adjacent primary keys round to the same DOUBLE. Check both
+-- operand orders, including the case where the target no longer exists.
+create table exact_src(id int primary key, e enum('9007199254740993','x','1.5','18446744073709551615','9007199254740993.125'), s set('9007199254740993','x'));
+insert into exact_src values (1,1,1),(2,2,2),(3,3,3),(4,4,0),(5,5,null);
+create table exact_dst(id bigint primary key, mark int);
+insert into exact_dst values (9007199254740992,0),(9007199254740993,0);
+prepare change_one from 'update exact_dst set mark=1 where id=(select e from exact_src where id=?)';
+set @f=1;
+begin;
+execute change_one using @f;
+select id,mark from exact_dst order by id;
+delete from exact_dst where (select distinct s from exact_src where id=1)=id;
+update exact_dst set mark=2 where id=(select e from exact_src where id=1);
+select id,mark from exact_dst order by id;
+rollback;
+deallocate prepare change_one;
+-- Identical endpoints must match the same single key as equality.
+select id from exact_dst where id between (select e from exact_src where id=1) and (select e from exact_src where id=1);
+create table precise(u bigint unsigned primary key, d decimal(38,3) unique key);
+insert into precise values (18446744073709551614,9007199254740993.124),(18446744073709551615,9007199254740993.125);
+select u from precise where u=(select e from exact_src where id=4);
+select d from precise where d>=(select e from exact_src where id=5);
+select 0=(select e from exact_src where id=2) as nonnumeric, 1=(select e from exact_src where id=3) as fractional,
+9007199254740993=(select s from exact_src where id=3) as prefix_match, null <=> (select s from exact_src where id=5) as both_null;
+
+-- A SET empty member and an empty set have identical labels. Direct
+-- membership uses the bitmap. A materialized row is read back by name.
+create table empty_member(id int primary key, s set('','x'));
+insert into empty_member values (1,1);
+insert into dml_check select 3,s from (select distinct s from empty_member) t;
+insert into dml_check select 4,s from (select s from empty_member group by s) t;
+insert into empty_member values (2,0);
+insert into dml_check select 5,s from (select distinct s from empty_member) t;
+insert into dml_check select 6,s from (select s from empty_member group by s) t;
+select e_n,s_n from dml_check where e_n>=3 order by e_n,s_n;
+select id, (select s where 1=1)+0 as member_num from empty_member group by id,s order by id;
+select id from picked where id in (select distinct s from empty_member) order by id;
+select id from picked where id=any (select s from empty_member group by s) order by id;
+select id from picked where id in (select s from empty_member group by s having count(*)>0) order by id;
+select id from picked where id in (select s from (select distinct s from empty_member) d) order by id;
+select s+0 as materialized_num, cast(s as unsigned) as bitmap from (select s from empty_member order by id limit 1) d;
+-- A limited table is materialized, while the input of an ordered write
+-- still needs the original bitmap to identify its secondary-index row.
+select s+0 as raw_num, cast(s as unsigned) as bitmap from (select s from empty_member where id=1) d;
+with d as (select s from empty_member order by id limit 1) select s+0 as cte_num from d;
+alter table empty_member add index bitmap_key(s,id);
+begin;
+delete from empty_member where id in (1,2) order by id limit 1;
+select row_count();
+select id,s+0 as remaining_num from empty_member order by id;
+rollback;
+truncate table empty_member;
+insert into empty_member values (1,0),(2,1);
+select s+0 as materialized_num, cast(s as unsigned) as bitmap from (select distinct s from empty_member) d;
+insert into ambiguous values (3,3,4),(4,3,0);
+select s,count(*) as n from ambiguous group by s order by s;
 drop database scalar_member_domain;
