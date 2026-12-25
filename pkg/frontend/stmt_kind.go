@@ -314,8 +314,10 @@ func statementCanBeExecutedInUncommittedTransaction(
 		// ANALYZE TABLE rewrites to a derived SELECT, so it follows the same
 		// transaction policy as SELECT.
 		return true, nil
-	case *tree.CheckTableStmt, *tree.ShowProfileStmt:
-		// These are not supported, but we let them reach the NotSupported handler
+	case *tree.CheckTableStmt, *tree.OptimizeTableStmt, *tree.RepairTableStmt, *tree.ChecksumTableStmt:
+		return true, nil
+	case *tree.ShowProfileStmt:
+		// This is not supported, but we let it reach the NotSupported handler
 		// instead of the generic unclassified-transaction error.
 		return true, nil
 	}
