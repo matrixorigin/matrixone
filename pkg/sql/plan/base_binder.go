@@ -6520,14 +6520,18 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 	if (len(fn.Args) != 2 && len(fn.Args) != 3) || fn.Args[1] == nil {
 		return expr, false
 	}
-	bitmap := DeepCopyExpr(fn.Args[1])
+	return setStorageBitmap(fn.Args[1]), true
+}
+
+func setStorageBitmap(raw *Expr) *Expr {
+	bitmap := DeepCopyExpr(raw)
 	// The hidden projection is the physical uint64 representation, not a SQL
 	// SET value. Clear the member metadata so downstream assignment treats it
 	// as an ordinary bitmap and does not convert it back through SET semantics.
 	bitmap.Typ.Enumvalues = ""
 	bitmap.Typ.EnumEncoding = 0
 	bitmap.Typ.EnumCollation = 0
-	return bitmap, true
+	return bitmap
 }
 
 // storedMySQLSpecialTypeExpr removes the presentation wrapper that column
