@@ -559,6 +559,12 @@ func (tableScan *TableScan) clearLoadedFilterColumns(
 	bat *batch.Batch,
 	loadedColumns []int,
 ) {
+	if loadedColumns == nil {
+		// Every column is loaded. One that kept its rows would not match the
+		// batch's row count.
+		bat.CleanOnlyData()
+		return
+	}
 	for _, pos := range loadedColumns {
 		bat.Vecs[pos].CleanOnlyData()
 	}
