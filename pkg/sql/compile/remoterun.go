@@ -580,6 +580,10 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			PreservedAutoCols:  t.PreservedAutoCols,
 		}
 	case *lockop.LockOp:
+		if t.NoWait || t.SkipLocked {
+			return ctxId, nil, moerr.NewNotSupportedNoCtx(
+				"NOWAIT and SKIP LOCKED lock operators must execute on the transaction coordinator")
+		}
 		in.LockOp = &pipeline.LockOp{
 			Targets: t.CopyToPipelineTarget(),
 		}

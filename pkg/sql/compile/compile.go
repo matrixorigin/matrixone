@@ -6380,10 +6380,95 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 	}
 }
 
+// validateNonBlockingLockPlan enforces NOWAIT and SKIP LOCKED admission rules at
+// Compile entry before catalog metadata pre-locks (lockMeta), scope construction,
+// or scheduling can publish work. Single-attempt exact-row admission is atomic
+// within one execution generation; any grant already acquired by an earlier
+// statement, catalog pre-lock, or earlier RC snapshot-refresh attempt remains
+// transaction-owned until COMMIT or ROLLBACK (matching upstream/main without a
+// per-key unlock ledger or row-level unlock RPC).
+func (c *Compile) validateNonBlockingLockPlan(ctx context.Context, logicalPlan *plan.Plan) error {
+	qry := logicalPlan.GetQuery()
+	if qry == nil {
+		return nil
+	}
+	totalLockOps := 0
+	hasNonBlocking := false
+	for _, node := range qry.GetNodes() {
+		if node == nil || node.NodeType != plan.Node_LOCK_OP {
+			continue
+		}
+		totalLockOps++
+		if node.ExtraOptions == plan2.LockNoWait || node.ExtraOptions == plan2.LockSkipLocked {
+			hasNonBlocking = true
+		}
+	}
+	if !hasNonBlocking {
+		return nil
+	}
+	for _, node := range qry.GetNodes() {
+		if node == nil || node.NodeType != plan.Node_LOCK_OP {
+			continue
+		}
+		if err := c.validateNonBlockingLockNode(ctx, node, totalLockOps); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Compile) validateNonBlockingLockNode(ctx context.Context, node *plan.Node, totalLockOps int) error {
+	skipLocked := node.ExtraOptions == plan2.LockSkipLocked
+	noWait := node.ExtraOptions == plan2.LockNoWait
+	if !skipLocked && !noWait {
+		return nil
+	}
+	policyName := "SKIP LOCKED"
+	if noWait {
+		policyName = "NOWAIT"
+	}
+	var txnOp client.TxnOperator
+	if c.proc != nil {
+		txnOp = c.proc.GetTxnOperator()
+	}
+	if txnOp == nil || !txnOp.Txn().IsPessimistic() {
+		return moerr.NewNotSupportedf(ctx, "%s requires pessimistic transactions", policyName)
+	}
+	if c.disableLock {
+		return moerr.NewNotSupportedf(ctx, "%s requires physical lock admission", policyName)
+	}
+	if noWait && totalLockOps > 1 {
+		return moerr.NewNotSupported(ctx, "NOWAIT requires a single lock operator")
+	}
+	if len(node.LockTargets) != 1 || (noWait && len(c.lockTables) > 0) {
+		return moerr.NewNotSupportedf(ctx, "%s requires a single lock target", policyName)
+	}
+	target := node.LockTargets[0]
+	if target == nil || !target.RequireExactRows || target.LockTable || target.LockTableAtTheEnd {
+		return moerr.NewNotSupportedf(ctx, "%s requires exact row lock targets", policyName)
+	}
+	if _, preLocked := c.lockTables[target.TableId]; preLocked {
+		return moerr.NewNotSupportedf(ctx, "%s requires exact row lock targets", policyName)
+	}
+	if txnOp.LockSkipped(target.TableId, target.Mode) {
+		return moerr.NewNotSupportedf(ctx, "%s requires physical lock admission", policyName)
+	}
+	return nil
+}
+
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	skipLocked := node.ExtraOptions == plan2.LockSkipLocked
-	if skipLocked && !c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		return nil, moerr.NewNotSupported(c.proc.Ctx, "SKIP LOCKED requires pessimistic transactions")
+	noWait := node.ExtraOptions == plan2.LockNoWait
+	totalLockOps := 0
+	if noWait {
+		for _, n := range c.pn.GetQuery().GetNodes() {
+			if n != nil && n.NodeType == plan.Node_LOCK_OP {
+				totalLockOps++
+			}
+		}
+	}
+	if err := c.validateNonBlockingLockNode(c.proc.Ctx, node, totalLockOps); err != nil {
+		return nil, err
 	}
 	_, publisherSnapshotCheck := defines.QueryPublicationSourcePublisher(c.proc.Ctx)
 	if publisherSnapshotCheck {
@@ -6430,7 +6515,8 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// The publisher snapshot check uses a statement-context marker. Keep
 	// the lock operator on the coordinator where that context is available.
 	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
-		((publisherSnapshotCheck || skipLocked) && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
+		((publisherSnapshotCheck || skipLocked || noWait) && (ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr))) ||
+		(noWait && ss[0].NodeInfo.Mcpu > 1) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -6441,6 +6527,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 		return nil, err
 	}
 	lockOpArg.SkipLocked = skipLocked
+	lockOpArg.NoWait = noWait
 	lockOpArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ss[0].doSetRootOperator(lockOpArg)
 	c.anal.isFirst = false

@@ -158,7 +158,7 @@ func (o *LockReadObservation) ObserveAcquisitionConflict(hasConflict bool, err e
 	var moErr *moerr.Error
 	if errors.As(err, &moErr) {
 		switch moErr.ErrorCode() {
-		case moerr.ErrLockConflict, moerr.ErrDeadLockDetected:
+		case moerr.ErrLockConflict, moerr.ErrLockNowait, moerr.ErrDeadLockDetected:
 			hasConflict = true
 		}
 	}

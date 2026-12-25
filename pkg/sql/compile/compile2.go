@@ -131,6 +131,12 @@ func (c *Compile) Compile(
 		v2.TxnStatementCompileDurationHistogram.Observe(time.Since(compileStart).Seconds())
 	}()
 
+	// Reject unsupported non-blocking lock plans before catalog pre-locks
+	// (lockMeta), source/scope construction, or query scheduling can publish work.
+	if err = c.validateNonBlockingLockPlan(execTopContext, queryPlan); err != nil {
+		return err
+	}
+
 	var validateFullText bool
 	// trace for pessimistic txn and check if it needs to lock meta table.
 	if txnOperator := c.proc.GetTxnOperator(); txnOperator != nil && txnOperator.Txn().IsPessimistic() {
@@ -1215,6 +1221,7 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	runC.generatedDecimalReconcile = c.generatedDecimalReconcile
 	runC.generatedDecimalRepairGuard = c.generatedDecimalRepairGuard
 	runC.alterCopyReplanner = c.alterCopyReplanner
+	runC.disableLock = c.disableLock
 	runC.executionGeneration = c.executionGeneration
 	runC.resourceAttemptOwnerEligible = c.resourceAttemptOwnerEligible
 	c.copyAllocationAccountLifecycleTo(runC)
