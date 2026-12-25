@@ -35,23 +35,15 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		system := openRecoveryWindowDB(t, port, "dump")
+		system := openRecoveryWindowSession(t, ctx, port, "dump")
 		exec := func(query string) {
 			t.Helper()
 			_, err := system.ExecContext(ctx, query)
 			require.NoError(t, err, query)
 		}
-		point := func() time.Time {
-			t.Helper()
-			var value string
-			require.NoError(t, system.QueryRowContext(ctx, "select now(6)").Scan(&value))
-			at, err := time.Parse("2006-01-02 15:04:05.999999", value)
-			require.NoError(t, err)
-			return at
-		}
 		restore := func(what, policy string, at time.Time) error {
 			_, err := system.ExecContext(ctx, fmt.Sprintf("restore %s from pitr %s '%s'",
-				what, policy, at.In(time.Local).Format("2006-01-02 15:04:05.999999")))
+				what, policy, system.timestamp(at)))
 			return err
 		}
 		assertID := func(table string, id int) {
@@ -85,13 +77,12 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		for _, statement := range cleanup {
 			exec(statement)
 		}
-		exec("set time_zone = '+00:00'")
 		exec("create database recovery_window_34635")
 		exec("create pitr recovery_window_34635_db for database recovery_window_34635 range 1 'h'")
-		beforeCreate := point()
+		beforeCreate := system.point(t, ctx)
 		exec("create table recovery_window_34635.after_t (id int primary key)")
 		exec("insert into recovery_window_34635.after_t values (1)")
-		t0 := point()
+		t0 := system.point(t, ctx)
 		for _, query := range recoveryWindowQueries("after_t") {
 			windows := readPitrWindows(t, ctx, system, query, "sys", "after_t", "recovery_window_34635_db")
 			if assert.Len(t, windows, 1, query) {
@@ -106,7 +97,7 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		exec("drop database recovery_window_34635")
 
 		exec("create account recovery_window_34635_other admin_name='admin' identified by '111'")
-		other := openRecoveryWindowDB(t, port, "recovery_window_34635_other#admin#accountadmin")
+		other := openRecoveryWindowSession(t, ctx, port, "recovery_window_34635_other#admin#accountadmin")
 		for _, query := range []string{
 			"create database recovery_window_34635",
 			"create table recovery_window_34635.t (id int primary key)",
@@ -127,15 +118,15 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		exec("create database recovery_window_34635")
 		exec("create table recovery_window_34635.t (id int primary key)")
 		exec("insert into recovery_window_34635.t values (11)")
-		tOld := point()
+		tOld := system.point(t, ctx)
 		time.Sleep(time.Second)
 		exec("drop database recovery_window_34635")
-		tGap := point()
+		tGap := system.point(t, ctx)
 		time.Sleep(time.Second)
 		exec("create database recovery_window_34635")
 		exec("create table recovery_window_34635.t (id int primary key)")
 		exec("insert into recovery_window_34635.t values (22)")
-		tNew := point()
+		tNew := system.point(t, ctx)
 
 		for _, query := range recoveryWindowQueries("t") {
 			windows := readPitrWindows(t, ctx, system, query, "sys", "t", "recovery_window_34635_account")
@@ -163,19 +154,11 @@ func TestAlterPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		system := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
-		defer system.Close()
+		system := openRecoveryWindowSession(t, ctx, cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		exec := func(query string) {
 			t.Helper()
 			_, err := system.ExecContext(ctx, query)
 			require.NoError(t, err, query)
-		}
-		point := func() time.Time {
-			var value string
-			require.NoError(t, system.QueryRowContext(ctx, "select now(6)").Scan(&value))
-			at, err := time.Parse("2006-01-02 15:04:05.999999", value)
-			require.NoError(t, err)
-			return at
 		}
 		cleanup := func() {
 			exec("drop pitr if exists recovery_window_34635_db")
@@ -184,29 +167,39 @@ func TestAlterPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		cleanup()
 		defer cleanup()
 
-		exec("set time_zone = '+00:00'")
 		exec("create database recovery_window_34635")
 		exec("create pitr recovery_window_34635_db for database recovery_window_34635 range 1 'd'")
 		exec("create table recovery_window_34635.after_t (id int primary key)")
 		exec("insert into recovery_window_34635.after_t values (1)")
-		oldPoint := point()
+		oldPoint := system.point(t, ctx)
 		exec("insert into recovery_window_34635.after_t values (2)")
 		exec("alter pitr recovery_window_34635_db range 1 'h'")
 		exec("insert into recovery_window_34635.after_t values (3)")
-		newPoint := point()
+		newPoint := system.point(t, ctx)
 
-		windows := readPitrWindows(t, ctx, system,
-			"show recovery_window for database recovery_window_34635",
-			"sys", "after_t", "recovery_window_34635_db")
-		require.Len(t, windows, 1)
-		window := windows[0]
-		require.True(t, window.covers(oldPoint), "altered PITR window must include the retained restore point")
-		require.True(t, window.covers(newPoint), "altered PITR window must include points after ALTER PITR")
+		readWindow := func() observedRecoveryWindow {
+			t.Helper()
+			windows := readPitrWindows(t, ctx, system,
+				"show recovery_window for database recovery_window_34635",
+				"sys", "after_t", "recovery_window_34635_db")
+			require.Len(t, windows, 1)
+			return windows[0]
+		}
+		// The start is fixed, while the end advances with each SHOW. Read the
+		// same boundary and restore the UTC points in a different session zone.
+		utcWindow := readWindow()
+		system.setOffset(t, ctx, 5*time.Hour+30*time.Minute)
+		window := readWindow()
+		require.True(t, window.start.Equal(utcWindow.start), "SHOW start changed from %v to %v", utcWindow.start, window.start)
+		for _, w := range []observedRecoveryWindow{utcWindow, window} {
+			require.True(t, w.covers(oldPoint), "window %v must include retained point %v", w, oldPoint)
+			require.True(t, w.covers(newPoint), "window %v must include point %v after ALTER PITR", w, newPoint)
+		}
 
-		restore := func(at time.Time, loc *time.Location) error {
+		restore := func(at time.Time) error {
 			_, err := system.ExecContext(ctx, fmt.Sprintf(
 				"restore database recovery_window_34635 from pitr recovery_window_34635_db '%s'",
-				at.In(loc).Format("2006-01-02 15:04:05.999999999")))
+				system.timestamp(at)))
 			return err
 		}
 		assertIDs := func(want string) {
@@ -222,12 +215,12 @@ func TestAlterPitrRecoveryWindowMatchesRestore(t *testing.T) {
 
 		// The exact SHOW start is an accepted restore boundary. The BVT also
 		// checks that a point before the table entered the window is rejected.
-		require.NoError(t, restore(window.start, time.Local))
+		require.NoError(t, restore(window.start))
 		assertIDs("")
 
-		require.NoError(t, restore(oldPoint, time.Local))
+		require.NoError(t, restore(oldPoint))
 		assertIDs("1")
-		require.NoError(t, restore(newPoint, time.Local))
+		require.NoError(t, restore(newPoint))
 		assertIDs("1,2,3")
 	})
 }
@@ -238,23 +231,15 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, ctx, cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		exec := func(query string) {
 			t.Helper()
 			_, err := db.ExecContext(ctx, query)
 			require.NoError(t, err, query)
 		}
-		point := func() time.Time {
-			t.Helper()
-			var raw string
-			require.NoError(t, db.QueryRowContext(ctx, "select now(6)").Scan(&raw))
-			at, err := time.Parse("2006-01-02 15:04:05.999999", raw)
-			require.NoError(t, err)
-			return at
-		}
 		restore := func(table, policy string, at time.Time) error {
 			_, err := db.ExecContext(ctx, fmt.Sprintf("restore database recovery_window_34635 table %s from pitr %s '%s'",
-				table, policy, at.In(time.Local).Format("2006-01-02 15:04:05.999999")))
+				table, policy, db.timestamp(at)))
 			return err
 		}
 		const tablePolicy, dbPolicy, accountPolicy = "rw34635_table", "rw34635_db", "rw34635_account"
@@ -275,17 +260,16 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 		for _, statement := range cleanup {
 			exec(statement)
 		}
-		exec("set time_zone = '+00:00'")
 		exec("create database recovery_window_34635")
 		exec("create table recovery_window_34635.t (id int primary key)")
 		exec("create pitr " + tablePolicy + " for table recovery_window_34635 t range 1 'h'")
 		exec("create pitr " + dbPolicy + " for database recovery_window_34635 range 1 'h'")
 		exec("create pitr " + accountPolicy + " for account range 1 'h'")
 		exec("insert into recovery_window_34635.t values (11)")
-		beforeRename := point()
+		beforeRename := db.point(t, ctx)
 		exec("rename table recovery_window_34635.t to recovery_window_34635.u")
 		exec("insert into recovery_window_34635.u values (12)")
-		renamed := point()
+		renamed := db.point(t, ctx)
 
 		checkRenamed := func() {
 			for _, query := range recoveryWindowQueries("u") {
@@ -301,7 +285,7 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 		checkRenamed()
 
 		exec("create table recovery_window_34635.t (id int primary key)")
-		recreated := point()
+		recreated := db.point(t, ctx)
 		for _, query := range recoveryWindowQueries("t") {
 			windows := readRecoveryWindowPolicies(t, ctx, db, query, "sys", "t")[tablePolicy]
 			if assert.Len(t, windows, 1, query) {
@@ -310,10 +294,10 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 		}
 		exec("drop table recovery_window_34635.t")
 		exec("alter table recovery_window_34635.u rename to t")
-		renamedBack := point()
+		renamedBack := db.point(t, ctx)
 		exec("truncate table recovery_window_34635.t")
 		exec("insert into recovery_window_34635.t values (13)")
-		truncated := point()
+		truncated := db.point(t, ctx)
 
 		checkRenamed()
 		for _, query := range recoveryWindowQueries("t") {
@@ -343,13 +327,47 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 	})
 }
 
-func openRecoveryWindowDB(t *testing.T, port int64, user string) *sql.DB {
+const recoveryWindowLayout = "2006-01-02 15:04:05.999999999"
+
+// Keep SET time_zone and every subsequent statement on the same SQL session.
+type recoveryWindowSession struct {
+	*sql.Conn
+	loc *time.Location
+}
+
+func openRecoveryWindowSession(t *testing.T, ctx context.Context, port int64, user string) *recoveryWindowSession {
 	t.Helper()
 	db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
 	require.NoError(t, err)
-	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	return db
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	s := &recoveryWindowSession{Conn: conn}
+	s.setOffset(t, ctx, 0)
+	return s
+}
+
+func (s *recoveryWindowSession) setOffset(t *testing.T, ctx context.Context, offset time.Duration) {
+	t.Helper()
+	loc := time.FixedZone("", int(offset/time.Second))
+	zone := time.Time{}.In(loc).Format("-07:00")
+	_, err := s.ExecContext(ctx, "set time_zone = '"+zone+"'")
+	require.NoError(t, err)
+	s.loc = loc
+}
+
+func (s *recoveryWindowSession) point(t *testing.T, ctx context.Context) time.Time {
+	t.Helper()
+	var value string
+	require.NoError(t, s.QueryRowContext(ctx, "select now(6)").Scan(&value))
+	at, err := time.ParseInLocation(recoveryWindowLayout, value, s.loc)
+	require.NoError(t, err)
+	return at
+}
+
+func (s *recoveryWindowSession) timestamp(at time.Time) string {
+	return at.In(s.loc).Format(recoveryWindowLayout)
 }
 
 func recoveryWindowQueries(table string) []string {
@@ -368,7 +386,7 @@ func (w observedRecoveryWindow) covers(at time.Time) bool {
 	return !at.Before(w.start) && !at.After(w.end)
 }
 
-func readPitrWindows(t *testing.T, ctx context.Context, db *sql.DB,
+func readPitrWindows(t *testing.T, ctx context.Context, db *recoveryWindowSession,
 	query, wantAccount, wantTable, wantPolicy string,
 ) []observedRecoveryWindow {
 	t.Helper()
@@ -378,7 +396,7 @@ func readPitrWindows(t *testing.T, ctx context.Context, db *sql.DB,
 	return policies[wantPolicy]
 }
 
-func readRecoveryWindowPolicies(t *testing.T, ctx context.Context, db *sql.DB,
+func readRecoveryWindowPolicies(t *testing.T, ctx context.Context, db *recoveryWindowSession,
 	query, wantAccount, wantTable string,
 ) map[string][]observedRecoveryWindow {
 	t.Helper()
@@ -409,9 +427,9 @@ func readRecoveryWindowPolicies(t *testing.T, ctx context.Context, db *sql.DB,
 		require.NoError(t, json.Unmarshal([]byte(strings.ReplaceAll(encoded, "'", "\"")), &values), query)
 		for _, value := range values {
 			assert.Equal(t, "pitr", value.Source, query)
-			start, err := time.ParseInLocation("2006-01-02 15:04:05.999999999", value.Start, time.Local)
+			start, err := time.ParseInLocation(recoveryWindowLayout, value.Start, db.loc)
 			require.NoError(t, err)
-			end, err := time.ParseInLocation("2006-01-02 15:04:05.999999999", value.End, time.Local)
+			end, err := time.ParseInLocation(recoveryWindowLayout, value.End, db.loc)
 			require.NoError(t, err)
 			assert.False(t, end.Before(start), query)
 			policies[value.Name] = append(policies[value.Name], observedRecoveryWindow{start, end})
