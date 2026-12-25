@@ -448,6 +448,7 @@ func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection
 			andExactStringIn(v, p.members, words, n)
 			continue
 		}
+		// typeswitch:partial the filter admits no other types (NewExactScanFilter)
 		switch p.Type.Oid {
 		case types.T_int8:
 			andExactOrdered[int8, int8, uint8](v, step, words, n)
