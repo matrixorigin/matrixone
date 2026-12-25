@@ -17,10 +17,12 @@ package taskservice
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,6 +59,38 @@ func TestScheduleSQLTaskCatchUpPersistsTriggerState(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.Equal(t, "sql-task:1:1", runs[0].Metadata.ID)
+}
+
+func TestSQLTaskCatchUpAfterStaleRefresh(t *testing.T) {
+	store := NewMemTaskStorage().(*memTaskStorage)
+	ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
+	ts.sqlCrons.jobs = make(map[uint64]*sqlTaskCronJob)
+	ts.sqlCrons.stopper = stopper.NewStopper("sql-task-crons")
+	defer func() {
+		ts.sqlCrons.stopper.Stop()
+		for id := range ts.sqlCrons.jobs {
+			ts.removeSQLTask(id)
+		}
+		require.NoError(t, ts.Close())
+	}()
+
+	row := newTestSQLTask("stale-refresh", 1)
+	row.CronExpr = "0 0 0 1 1 *"
+	row.NextFireTime = time.Now().Add(-time.Minute).UnixMilli()
+	mustAddTestSQLTask(t, store, 1, row)
+	stale := mustGetTestSQLTask(t, store, 1)[0]
+
+	// The first catch-up commits after the refresh query but before replacement.
+	ts.addSQLTask(stale)
+	waitHasTasks(t, store, 5*time.Second)
+	ts.replaceSQLTask(stale)
+	ts.sqlCrons.stopper.Stop() // Join the catch-up before checking both writes.
+
+	updated := mustGetTestSQLTask(t, store, 1)[0]
+	require.Equal(t, uint64(1), updated.TriggerCount)
+	runs, err := store.QueryAsyncTask(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
 }
 
 func TestScheduleSQLTaskSkipsManualOnlyTask(t *testing.T) {
@@ -128,11 +162,20 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 	require.Len(t, ts.sqlCrons.jobs, 1)
 	require.Equal(t, sqlTask.CronExpr, ts.sqlCrons.jobs[sqlTask.TaskID].task.CronExpr)
 
-	sqlTask.CronExpr = "0 */2 * * * *"
+	job := ts.sqlCrons.jobs[sqlTask.TaskID]
+	sqlTask.CronExpr = "0 0 0 1 7 *"
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
+	// A scheduled run can see the edited row before the refresh loop does.
+	// Seeing its commit does not imply the job has published its progress.
+	var runs sync.WaitGroup
+	runs.Go(job.Run)
+	defer runs.Wait()
+	waitHasTasks(t, store, 5*time.Second, WithTaskParentTaskIDCond(EQ, fmt.Sprintf("sql-task:%d", sqlTask.TaskID)))
 	ts.loadSQLTasks(context.Background())
 	require.Len(t, ts.sqlCrons.jobs, 1)
-	require.Equal(t, "0 */2 * * * *", ts.sqlCrons.jobs[sqlTask.TaskID].task.CronExpr)
+	refreshed := ts.sqlCrons.jobs[sqlTask.TaskID]
+	schedule := refreshed.cron.Entry(refreshed.entry).Schedule
+	require.Equal(t, time.July, schedule.Next(time.Now().UTC()).Month())
 
 	sqlTask.Enabled = false
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
