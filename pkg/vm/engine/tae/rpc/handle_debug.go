@@ -721,6 +721,21 @@ func (h *Handle) HandleDiskCleaner(
 		}
 	}()
 	switch op {
+	case cmd_util.RegisterBackupProtection, cmd_util.RenewBackupProtection, cmd_util.UnregisterBackupProtection:
+		owner, parseErr := types.ParseUuid(value)
+		if parseErr != nil || owner == (types.Uuid{}) {
+			return nil, moerr.NewInvalidArgNoCtx(op, value)
+		}
+		cleaner := h.db.DiskCleaner.GetCleaner()
+		switch op {
+		case cmd_util.RegisterBackupProtection:
+			return nil, cleaner.RegisterBackupLease(owner)
+		case cmd_util.RenewBackupProtection:
+			return nil, cleaner.RenewBackupLease(owner)
+		default:
+			cleaner.RemoveBackupLease(owner)
+			return nil, nil
+		}
 	case cmd_util.RemoveChecker:
 		if key == cmd_util.CheckerKeyBackup {
 			// Remove backup protection

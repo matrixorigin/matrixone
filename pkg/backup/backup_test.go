@@ -151,15 +151,15 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 			defer mpool.DeleteMPool(mp)
 			var calls []string
 			rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
-				switch sql {
-				case "select mo_ctl('dn','Backup','')":
+				switch {
+				case sql == "select mo_ctl('dn','Backup','')":
 					calls = append(calls, "checkpoint")
 					return executor.Result{}, queryErr
-				case buildRemoveBackupProtectionSQL():
+				case strings.Contains(sql, "unregister_backup_protection."):
 					calls = append(calls, "remove")
 					return protectionResponse(mp, protectionOK)
 				default:
-					require.Contains(t, sql, backupProtectionCmdPrefix)
+					require.Contains(t, sql, "'register_backup_protection.")
 					calls = append(calls, "register")
 					if tc.registerErr != nil {
 						return executor.Result{}, tc.registerErr
@@ -174,8 +174,9 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 			}
 			want := []string{"register"}
 			if tc.errorWant == queryErr {
-				want = append(want, "checkpoint", "remove")
+				want = append(want, "checkpoint")
 			}
+			want = append(want, "remove")
 			require.Equal(t, want, calls)
 			require.Zero(t, mp.CurrNB())
 		})
@@ -201,8 +202,9 @@ func TestBackupProtectionRenewal(t *testing.T) {
 		})
 		require.ErrorIs(t, err, lost)
 		require.Len(t, calls, 3)
-		require.Equal(t, calls[0], calls[1])
-		require.Equal(t, buildRemoveBackupProtectionSQL(), calls[2])
+		require.Contains(t, calls[0], "'register_backup_protection.")
+		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "renew_backup_protection.", 1), calls[1])
+		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "unregister_backup_protection.", 1), calls[2])
 		require.Zero(t, mp.CurrNB())
 	})
 }
@@ -1766,7 +1768,7 @@ func TestBackupProtectionCleanup(t *testing.T) {
 				stopped := make(chan struct{})
 				registered, removed := false, false
 				exec := &mockSQLExecutor{execFunc: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
-					if sql == buildRemoveBackupProtectionSQL() {
+					if strings.Contains(sql, "unregister_backup_protection.") {
 						require.NoError(t, ctx.Err())
 						_, bounded := ctx.Deadline()
 						require.True(t, bounded)
