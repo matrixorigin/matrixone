@@ -12,25 +12,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package topsites
+package spillutil
 
 import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
+	"github.com/matrixorigin/matrixone/pkg/sql/internal/ordersites"
+	"github.com/matrixorigin/matrixone/pkg/sql/internal/topsites"
 	"github.com/stretchr/testify/require"
 )
 
+// Spill sites share each operator's namespace. Check the boundaries here so
+// the operator catalogs need no dependency on the spill engine.
+func TestOrderAllocationSiteRangesDoNotOverlap(t *testing.T) {
+	checkSiteRanges(t,
+		siteRange{"merge-order", ordersites.MergeOrderRetainedData, ordersites.MergeOrderSpillWriteBuffer},
+		siteRange{"order", ordersites.OrderRetainedData, ordersites.OrderSortRadixRows},
+	)
+}
+
 func TestTopAllocationSiteRangesDoNotOverlap(t *testing.T) {
-	type siteRange struct {
-		name        string
-		first, last mpool.AllocationSite
-	}
-	ranges := []siteRange{
-		{"spill", spillutil.SpillAllocationSiteDecodedData, spillutil.SpillAllocationSiteReadBuffer},
-		{"top", TopRetainedData, TopSpillWriteBuffer},
-		{"merge-top", MergeTopRetainedData, MergeTopAppendCheckpoints},
+	checkSiteRanges(t,
+		siteRange{"top", topsites.TopRetainedData, topsites.TopSpillWriteBuffer},
+		siteRange{"merge-top", topsites.MergeTopRetainedData, topsites.MergeTopAppendCheckpoints},
+	)
+}
+
+type siteRange struct {
+	name        string
+	first, last mpool.AllocationSite
+}
+
+func checkSiteRanges(t *testing.T, first, second siteRange) {
+	t.Helper()
+	ranges := [...]siteRange{
+		{"spill", SpillAllocationSiteDecodedData, SpillAllocationSiteReadBuffer},
+		first, second,
 	}
 	for i, current := range ranges {
 		require.GreaterOrEqual(t, current.first, mpool.AllocationSiteMin, current.name)
