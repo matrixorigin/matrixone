@@ -14,45 +14,82 @@
 
 package tree
 
-// CheckTableOption represents the option for CHECK TABLE statement.
+// CheckTableOption represents an option for the CHECK TABLE statement.
 type CheckTableOption int
 
 const (
 	CheckTableOptionNone CheckTableOption = iota
 	CheckTableOptionExtended
 	CheckTableOptionForUpgrade
+	CheckTableOptionQuick
+	CheckTableOptionFast
+	CheckTableOptionMedium
+	CheckTableOptionChanged
 )
+
+func (opt CheckTableOption) String() string {
+	switch opt {
+	case CheckTableOptionForUpgrade:
+		return "for upgrade"
+	case CheckTableOptionQuick:
+		return "quick"
+	case CheckTableOptionFast:
+		return "fast"
+	case CheckTableOptionMedium:
+		return "medium"
+	case CheckTableOptionExtended:
+		return "extended"
+	case CheckTableOptionChanged:
+		return "changed"
+	default:
+		return ""
+	}
+}
 
 type CheckTableStmt struct {
 	statementImpl
-	Tables TableNames
-	Option CheckTableOption
+	Tables  TableNames
+	Option  CheckTableOption
+	Options []CheckTableOption
 }
 
-func NewCheckTableStmt(tables TableNames, opt CheckTableOption) *CheckTableStmt {
+func NewCheckTableStmt(tables TableNames, opts ...CheckTableOption) *CheckTableStmt {
+	var filtered []CheckTableOption
+	for _, opt := range opts {
+		if opt != CheckTableOptionNone {
+			filtered = append(filtered, opt)
+		}
+	}
+	first := CheckTableOptionNone
+	if len(filtered) > 0 {
+		first = filtered[0]
+	}
 	return &CheckTableStmt{
-		Tables: tables,
-		Option: opt,
+		Tables:  tables,
+		Option:  first,
+		Options: filtered,
 	}
 }
 
 func (node *CheckTableStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString("check table ")
-	for i, tbl := range node.Tables {
-		if i > 0 {
-			ctx.WriteString(", ")
+	formatTableNames(ctx, node.Tables)
+	if len(node.Options) > 0 {
+		for _, opt := range node.Options {
+			if s := opt.String(); s != "" {
+				ctx.WriteByte(' ')
+				ctx.WriteString(s)
+			}
 		}
-		tbl.Format(ctx)
+		return
 	}
-	switch node.Option {
-	case CheckTableOptionExtended:
-		ctx.WriteString(" extended")
-	case CheckTableOptionForUpgrade:
-		ctx.WriteString(" for upgrade")
+	if s := node.Option.String(); s != "" {
+		ctx.WriteByte(' ')
+		ctx.WriteString(s)
 	}
 }
 
-func (node *CheckTableStmt) StmtKind() StmtKind { return frontendStatusTyp }
+func (node *CheckTableStmt) StmtKind() StmtKind { return compositeResRowType }
 
 func (node *CheckTableStmt) GetStatementType() string { return "Check Table" }
 func (node *CheckTableStmt) GetQueryType() string     { return QueryTypeOth }

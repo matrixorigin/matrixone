@@ -153,8 +153,17 @@ func (interpreter *Interpreter) beginProcedureStatementClock() func() {
 func (interpreter *Interpreter) evaluateStoredProcedureExprMode(e tree.Expr, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	ctx := interpreter.storedProcedureContext()
 	interpreter.ctx = ctx
+	var warningSink plan2.JSONMergeWarningSink
 	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedure != nil {
 		ctx = context.WithValue(ctx, procedureSQLModeKey{}, back.backSes.procedure)
+		warningSink = back.backSes
+	} else if interpreter.procedure != nil && interpreter.procedure.diagnostics != nil {
+		warningSink = interpreter.procedure.diagnostics
+	}
+	if warningSink != nil {
+		ctx = plan2.WithJSONMergeWarningContext(ctx, warningSink, plan2.JSONMergeWarningUser)
+	} else {
+		ctx = plan2.WithJSONMergeWarningContext(ctx, nil, plan2.JSONMergeWarningInternalReprepare)
 	}
 	defer interpreter.beginProcedureStatementClock()()
 	return interpreter.evaluateExprInContextMode(ctx, e, targetType, allowUnresolvedString)
@@ -415,6 +424,13 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	curTypeScope := make(map[string]plan.Type)
 	interpreter.ensureVariableScopes()
 	argumentCtx := interpreter.ctx
+	if interpreter.procedure != nil && interpreter.procedure.diagnostics != nil {
+		argumentCtx = plan2.WithJSONMergeWarningContext(
+			argumentCtx, interpreter.procedure.diagnostics, plan2.JSONMergeWarningUser)
+	} else {
+		argumentCtx = plan2.WithJSONMergeWarningContext(
+			argumentCtx, nil, plan2.JSONMergeWarningInternalReprepare)
+	}
 	interpreter.bh.ClearExecResultSet()
 
 	// use current database as default

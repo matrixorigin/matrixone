@@ -107,21 +107,34 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 					require.NoError(t, err)
 					defer stmt.Close()
 
+					// DISTINCT collapses 'one' and 'ONE'. Either label converts
+					// to zero outside the scalar, so neither copy matches (1,2).
 					var left, right bool
-					require.NoError(t, stmt.QueryRowContext(ctx, 3).Scan(&left, &right))
-					require.True(t, left && right)
+					checkSingle := func() {
+						t.Helper()
+						require.NoError(t, stmt.QueryRowContext(ctx, 3).Scan(&left, &right))
+						require.False(t, left)
+						require.False(t, right)
+					}
+					checkSingle()
 					err = stmt.QueryRowContext(ctx, 4).Scan(&left, &right)
 					var mysqlErr *mysql.MySQLError
 					require.ErrorAs(t, err, &mysqlErr)
 					require.Equal(t, uint16(1242), mysqlErr.Number)
-					require.NoError(t, stmt.QueryRowContext(ctx, 3).Scan(&left, &right))
-					require.True(t, left && right)
+					checkSingle()
 				})
 			}
 
-			witness := "(select distinct e from union_inner i where i.k>=o.k and i.k<=2)"
-			var ordinal int
-			require.NoError(t, db.QueryRowContext(ctx, "select "+witness+"+0"+from, 2).Scan(&ordinal))
+			// Only the second member matches. Check its exact spelling and
+			// distinguish arithmetic on the scalar label from arithmetic on e.
+			match := " from union_inner i where i.k>=o.k and i.k<=2)"
+			witness := "(select distinct e" + match
+			query := "select " + witness + "," + witness + "+0,(select e+0" + match + from
+			var label string
+			var numeric, ordinal int
+			require.NoError(t, db.QueryRowContext(ctx, query, 2).Scan(&label, &numeric, &ordinal))
+			require.Equal(t, "ONE", label)
+			require.Zero(t, numeric)
 			require.Equal(t, 2, ordinal)
 		})
 		t.Run("scalar distinct values", func(t *testing.T) {
@@ -381,6 +394,33 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 				var mysqlErr *mysql.MySQLError
 				require.ErrorAs(t, err, &mysqlErr)
 				require.Equal(t, uint16(1690), mysqlErr.Number)
+
+				// The first two outer rows match three different inner keys with
+				// the same value. Only the next page demands the overflowing sum.
+				page := from + "a.k=3 order by o.k limit 2"
+				require.Equal(t, []int{1, 1}, intRows(t, "select "+scalar+page))
+				err = db.QueryRowContext(ctx, "select "+scalar+page+" offset 2").Scan(&value)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, uint16(1690), mysqlErr.Number)
+				err = db.QueryRowContext(ctx, "select ("+branch+" union all "+branch+")"+page).Scan(&value)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, uint16(1242), mysqlErr.Number)
+
+				// While binding WHERE the point restriction has not yet been
+				// applied to the probe. Its position must not affect the result.
+				predicate := "(" + singleSource + " union " + singleSource + ")=1"
+				for _, filter := range []string{
+					predicate + " and o.k=1 and a.k=3",
+					"o.k=1 and a.k=3 and " + predicate,
+				} {
+					require.Equal(t, []int{2}, intRows(t, "select count(*)"+from+filter))
+				}
+
+				// The bound applies to every probe row. The conversion, however,
+				// must run only for matching keys in the selected branch.
+				guarded := "select i.k from union_inner i where i.k=o.k+o.k and cast(if(i.k=2,'2','bad') as signed)>0"
+				query = "select if(a.k=3,(" + guarded + " union all " + guarded + " and i.k<0),99)" + from
+				require.Equal(t, []int{2, 2}, intRows(t, query+"1<=o.k and o.k<2 and a.k=3"))
 
 				branch = "select k from union_inner i where i.k<o.k+a.k"
 				scalar = "(" + branch + " union " + branch + ")"

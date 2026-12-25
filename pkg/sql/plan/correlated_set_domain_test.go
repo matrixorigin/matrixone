@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -26,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
+func TestCorrelatedSetPageInputs(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
 	for id, name := range []string{"page_outer", "page_inner"} {
@@ -36,16 +37,99 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 		ctx.tables[name] = table
 		ctx.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(table.TblId)}
 	}
-	stmts, err := mysql.Parse(ctx.GetContext(), `select o.k,
-		(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
-		from page_outer o order by o.k limit 1`, 1)
+	t.Run("sort sibling reuses scalar", func(t *testing.T) {
+		for _, suffix := range []string{"", " limit 1"} {
+			q := buildSetPageQuery(t, ctx, `select o.k,
+				(select cast(concat('1',i.v) as signed) from page_inner i where i.k=o.k
+				 union all select 0 from page_inner i where i.k=o.k and i.k<0) n
+				from page_outer o order by n+(select 1),o.k`+suffix, false)
+			require.Equal(t, 1, countReachableNodeType(q, plan.Node_UNION_ALL))
+		}
+	})
+	t.Run("scalar", func(t *testing.T) {
+		checkSetPageBranches(t, ctx, `select o.k,
+			(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
+			from page_outer o order by o.k limit 1`, false, 0)
+	})
+	const page = `exists (select i.v from page_inner i where i.k=o.k and (i.v=o.v or i.v=?)
+		union select 99 limit 1 offset 1) from page_outer o `
+	t.Run("filtered page with ties", func(t *testing.T) {
+		checkSetPageBranches(t, ctx, "select o.k, "+page+"where o.k >= ? order by o.v limit 1 offset 2", true, 2)
+	})
+	for _, tc := range []struct{ name, projection, order string }{
+		{"prepared exists", "o.k", "o.k"},
+		{"uncacheable projection", "o.k, now()", "o.k"},
+		{"computed alias", "o.k + 0 as x", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "select " + tc.projection + ", " + page + "order by " + tc.order + " limit 1 offset 2"
+			checkSetPageBranches(t, ctx, sql, true, 2)
+		})
+	}
+}
+
+func TestScalarDistinctOnJoinedPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, expr, predicate, page string
+		prepare                     bool
+	}{
+		{"integer equality", "i.id+1", "i.id=o.id", "order by o.id limit 1 offset 1", false},
+		{"prepared equality", "i.id+1", "i.id=o.id", "where o.id=? limit 1", true},
+		{"enum range", "i.e+0", "i.id>=o.id", "where o.id=2 limit 1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMySQLSpecialOrderMock()
+			table := mock.ctxt.tables["enum_order_t"]
+			table.TableType = catalog.SystemOrdinaryRel
+			table.Cols[0].Typ.Id = int32(types.T_int32)
+			query := "select (select distinct " + tc.expr + " from enum_order_t i where " + tc.predicate +
+				") from enum_order_t o join enum_order_t a on a.id=o.id " + tc.page
+			q := buildSetPageQuery(t, &mock.ctxt, query, tc.prepare)
+			// Evaluate the scalar against the selected rows without replaying the outer join.
+			require.Equal(t, 3, countReachableNodeType(q, plan.Node_TABLE_SCAN))
+		})
+	}
+}
+
+func TestScalarDistinctIntegerBounds(t *testing.T) {
+	ctx := t.Context()
+	enum := GetColExpr(plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"}, 1, 0)
+	cast := func(target types.T) *Expr {
+		t.Helper()
+		expr, err := makePlan2CastExpr(ctx, enum, plan.Type{Id: int32(target)})
+		require.NoError(t, err)
+		return expr
+	}
+	wide := cast(types.T_int64)
+	require.True(t, scalarDistinctIntegerSafe(wide))
+	require.False(t, scalarDistinctIntegerSafe(cast(types.T_int8)))
+	require.Nil(t, integerSourceColumn(wide, true))
+
+	// Even if a later subtraction would cancel it, the addition may overflow.
+	maxInt := makePlan2Int64ConstExprWithType(math.MaxInt64)
+	sum, err := BindFuncExprImplByPlanExpr(ctx, "+", []*Expr{wide, maxInt})
+	require.NoError(t, err)
+	diff, err := BindFuncExprImplByPlanExpr(ctx, "-", []*Expr{sum, maxInt})
+	require.NoError(t, err)
+	require.False(t, scalarDistinctIntegerSafe(diff))
+}
+
+func buildSetPageQuery(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool) *plan.Query {
+	t.Helper()
+	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	p, err := BuildPlan(ctx, stmts[0], false)
+	p, err := BuildPlan(ctx, stmts[0], prepare)
 	require.NoError(t, err)
 	q := p.GetQuery()
 	require.NotNil(t, q)
+	return q
+}
+
+func checkSetPageBranches(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool, wantOffset uint64) {
+	t.Helper()
+	q := buildSetPageQuery(t, ctx, sql, prepare)
 	var unions []*plan.Node
 	var findUnions func(int32)
 	findUnions = func(id int32) {
@@ -67,7 +151,8 @@ func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
 		n := q.Nodes[id]
 		if n.NodeType == plan.Node_SORT {
 			limit, ok := getLiteralUint64(n.Limit)
-			bounded = bounded || ok && limit == 1
+			offset, _ := getLiteralUint64(n.Offset)
+			bounded = bounded || ok && limit == 1 && offset == wantOffset
 		}
 		if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.Name == "page_outer" {
 			return bounded
@@ -109,10 +194,14 @@ func TestRepeatableCorrelatedSetPage(t *testing.T) {
 			p.OrderBy[0].Expr.GetCol().ColPos = 1
 			return 1
 		}, false},
-		{"multiple order keys", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
-			p.OrderBy = append(p.OrderBy, p.OrderBy[0])
+		{"primary key after non-unique column", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy = append([]*plan.OrderBySpec{{Expr: GetColExpr(p.OrderBy[0].Expr.Typ, 1, 1)}}, p.OrderBy...)
 			return 1
 		}, false},
+		{"primary key breaks every tie", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy = append(p.OrderBy, &plan.OrderBySpec{Expr: GetColExpr(p.OrderBy[0].Expr.Typ, 1, 1)})
+			return 1
+		}, true},
 		{"new page binding", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 { p.BindingTags = []int32{2}; return 1 }, false},
 		{"non-integer key", func(_ *QueryBuilder, s *plan.Node, p *plan.Node) int32 {
 			s.TableDef.Cols[0].Typ.Id = int32(types.T_varchar)
@@ -162,7 +251,7 @@ func TestRepeatableCorrelatedSetPage(t *testing.T) {
 			b.qry.Nodes = []*plan.Node{scan, page}
 			root := tc.edit(b, scan, page)
 			corr := &Expr{Typ: typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 1, ColPos: 0, Depth: 1}}}
-			require.Equal(t, tc.want, b.repeatableCorrelatedSetPage(root, scan, []*Expr{corr}) != nil)
+			require.Equal(t, tc.want, b.prepareCorrelatedSetPage(root, scan, b.paginationOuterIdentity(0), []*Expr{corr}, false) != nil)
 		})
 	}
 }
@@ -206,6 +295,23 @@ func TestCorrelatedSetScanDomainRequiresRowPreservingJoins(t *testing.T) {
 			require.Equal(t, test.wantIdentity, key != nil)
 		})
 	}
+}
+
+func TestCorrelatedSetGroupKeyMustSurviveScalarJoinRemoval(t *testing.T) {
+	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+	typ := plan.Type{Id: int32(types.T_int64)}
+	key := GetColExpr(typ, 1, 0)
+	table := &plan.TableDef{TableType: catalog.SystemOrdinaryRel, Cols: []*plan.ColDef{{Typ: typ}}}
+	b.qry.Nodes = []*plan.Node{
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1}, TableDef: table},
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{2}, TableDef: table},
+		{NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE, Children: []int32{0, 1}},
+		{NodeType: plan.Node_AGG, Children: []int32{2}, BindingTags: []int32{3, 4}, GroupBy: []*Expr{key}},
+	}
+	columns := []*Expr{{Typ: typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 3, Depth: 1}}}}
+	require.True(t, b.correlatedSetValueDomainInputSafe(3, columns, aggregateSetDomain, nil))
+	key.GetCol().RelPos = 2
+	require.False(t, b.correlatedSetValueDomainInputSafe(3, columns, aggregateSetDomain, nil))
 }
 
 func TestCorrelatedSetDomainSemiJoinRequiresOneInput(t *testing.T) {

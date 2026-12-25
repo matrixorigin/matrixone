@@ -294,23 +294,27 @@ func rejectWindowResultDependency(ctx context.Context, expr *plan.Expr, windowTa
 	return nil
 }
 
-func cloneTreeExprs(exprs tree.Exprs) tree.Exprs {
+func cloneTreeExprsWithContext(ctx context.Context, exprs tree.Exprs) tree.Exprs {
 	if len(exprs) == 0 {
 		return nil
 	}
 	cloned := make(tree.Exprs, len(exprs))
 	for i, expr := range exprs {
-		cloned[i] = cloneTreeExpr(expr)
+		cloned[i] = cloneTreeExprWithContext(ctx, expr)
 	}
 	return cloned
 }
 
 func cloneWindowSpec(spec *tree.WindowSpec) *tree.WindowSpec {
+	return cloneWindowSpecWithContext(context.TODO(), spec)
+}
+
+func cloneWindowSpecWithContext(ctx context.Context, spec *tree.WindowSpec) *tree.WindowSpec {
 	if spec == nil {
 		return nil
 	}
 	cloned := *spec
-	cloned.PartitionBy = cloneTreeExprs(spec.PartitionBy)
+	cloned.PartitionBy = cloneTreeExprsWithContext(ctx, spec.PartitionBy)
 	if len(spec.OrderBy) > 0 {
 		cloned.OrderBy = make(tree.OrderBy, len(spec.OrderBy))
 		for i, order := range spec.OrderBy {
@@ -318,7 +322,7 @@ func cloneWindowSpec(spec *tree.WindowSpec) *tree.WindowSpec {
 				continue
 			}
 			orderCopy := *order
-			orderCopy.Expr = cloneTreeExpr(order.Expr)
+			orderCopy.Expr = cloneTreeExprWithContext(ctx, order.Expr)
 			cloned.OrderBy[i] = &orderCopy
 		}
 	}
@@ -326,12 +330,12 @@ func cloneWindowSpec(spec *tree.WindowSpec) *tree.WindowSpec {
 		frameCopy := *spec.Frame
 		if spec.Frame.Start != nil {
 			startCopy := *spec.Frame.Start
-			startCopy.Expr = cloneTreeExpr(spec.Frame.Start.Expr)
+			startCopy.Expr = cloneTreeExprWithContext(ctx, spec.Frame.Start.Expr)
 			frameCopy.Start = &startCopy
 		}
 		if spec.Frame.End != nil {
 			endCopy := *spec.Frame.End
-			endCopy.Expr = cloneTreeExpr(spec.Frame.End.Expr)
+			endCopy.Expr = cloneTreeExprWithContext(ctx, spec.Frame.End.Expr)
 			frameCopy.End = &endCopy
 		}
 		cloned.Frame = &frameCopy
@@ -354,12 +358,12 @@ func inheritWindowSpec(
 		return nil, moerr.NewWindowNoRedefineOrderBy(ctx, childName, baseName)
 	}
 
-	merged := cloneWindowSpec(base)
+	merged := cloneWindowSpecWithContext(ctx, base)
 	if len(local.OrderBy) > 0 {
-		merged.OrderBy = cloneWindowSpec(local).OrderBy
+		merged.OrderBy = cloneWindowSpecWithContext(ctx, local).OrderBy
 	}
 	if local.HasFrame {
-		localCopy := cloneWindowSpec(local)
+		localCopy := cloneWindowSpecWithContext(ctx, local)
 		merged.HasFrame = true
 		merged.Frame = localCopy.Frame
 	} else {
@@ -402,7 +406,7 @@ func resolveNamedWindowDefinitions(ctx context.Context, definitions tree.WindowD
 			return nil, moerr.NewWindowCircularityInWindowGraph(ctx)
 		}
 		state[name] = 1
-		local := cloneWindowSpec(definition.Spec)
+		local := cloneWindowSpecWithContext(ctx, definition.Spec)
 		var spec *tree.WindowSpec
 		if local.RefName == nil {
 			spec = local
@@ -438,7 +442,7 @@ func resolveWindowSpecReference(
 	spec *tree.WindowSpec,
 	namedWindows map[string]*tree.WindowSpec,
 ) (*tree.WindowSpec, error) {
-	local := cloneWindowSpec(spec)
+	local := cloneWindowSpecWithContext(ctx, spec)
 	if local == nil || local.RefName == nil {
 		return local, nil
 	}
@@ -448,7 +452,7 @@ func resolveWindowSpecReference(
 		return nil, moerr.NewWindowNoSuchWindow(ctx, local.RefName.Origin())
 	}
 	if local.ReferencedOnly {
-		resolved := cloneWindowSpec(base)
+		resolved := cloneWindowSpecWithContext(ctx, base)
 		resolved.RefName = nil
 		resolved.ReferencedOnly = false
 		return resolved, nil
@@ -485,14 +489,14 @@ func expandNamedWindowReferences(
 		return nil, nil, err
 	}
 
-	clonedClause := cloneTreeValue(
-		reflect.ValueOf(clause), make(map[treeClonePointer]reflect.Value),
+	clonedClause := cloneTreeValueWithContext(
+		ctx, reflect.ValueOf(clause), make(map[treeClonePointer]reflect.Value),
 	).Interface().(*tree.SelectClause)
 	for _, definition := range clonedClause.Windows {
 		if definition == nil || definition.Name == nil {
 			continue
 		}
-		definition.Spec = cloneWindowSpec(namedWindows[definition.Name.Compare()])
+		definition.Spec = cloneWindowSpecWithContext(ctx, namedWindows[definition.Name.Compare()])
 	}
 	var clonedOrderBy tree.OrderBy
 	if orderBy != nil {
@@ -502,7 +506,7 @@ func expandNamedWindowReferences(
 				continue
 			}
 			orderCopy := *order
-			orderCopy.Expr = cloneTreeExpr(order.Expr)
+			orderCopy.Expr = cloneTreeExprWithContext(ctx, order.Expr)
 			clonedOrderBy[i] = &orderCopy
 		}
 	}
@@ -587,7 +591,7 @@ func cloneBindContextForWindowValidation(ctx *BindContext) *BindContext {
 	cloned.timeByAst = cloneWindowValidationMap(ctx.timeByAst)
 	cloned.projectColByAst = cloneWindowValidationMap(ctx.projectColByAst)
 	cloned.groupConcatByExpr = cloneWindowValidationMap(ctx.groupConcatByExpr)
-	cloned.enumOrdinalGroups = cloneWindowValidationMap(ctx.enumOrdinalGroups)
+	cloned.memberStorageGroups = cloneWindowValidationMap(ctx.memberStorageGroups)
 	cloned.mysqlSpecialRawProjectPositions = cloneWindowValidationMap(ctx.mysqlSpecialRawProjectPositions)
 	cloned.mysqlSpecialOrderTypes = cloneWindowValidationMap(ctx.mysqlSpecialOrderTypes)
 	cloned.groups = append([]*plan.Expr(nil), ctx.groups...)
@@ -760,7 +764,7 @@ func validateNamedWindowDefinitions(builder *QueryBuilder, ctx *BindContext, def
 		if definition == nil || definition.Spec == nil {
 			continue
 		}
-		windowSpec := cloneWindowSpec(definition.Spec)
+		windowSpec := cloneWindowSpecWithContext(builder.GetContext(), definition.Spec)
 		ensureDefaultWindowFrame(windowSpec)
 		validationExpr := &tree.FuncExpr{WindowSpec: windowSpec}
 		if err := validateWindowFuncNoNested(builder.GetContext(), validationExpr); err != nil {
@@ -1151,7 +1155,7 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	if err := validateCountArgs(b.GetContext(), funcName, astExpr); err != nil {
 		return nil, err
 	}
-	ws := cloneWindowSpec(astExpr.WindowSpec)
+	ws := cloneWindowSpecWithContext(b.GetContext(), astExpr.WindowSpec)
 	if ws == nil {
 		return nil, moerr.NewSyntaxErrorf(b.GetContext(), "Window function '%s' requires an OVER clause", funcName)
 	}

@@ -1406,10 +1406,46 @@ func TestDataBranchOutputWriteDeleteRowSQLFull(t *testing.T) {
 	require.Equal(t,
 		"delete from `db1`.`t1` where serial(`f32`) = serial(bit_cast(unhex('0100c07f') as float)) and "+
 			"serial(`f64`) = serial(bit_cast(unhex('010000000000f87f') as double)) and `nullable` is null and "+
-			"serial(`pos_inf`) = serial(cast('+Inf' as float)) and "+
-			"serial(`neg_inf`) = serial(cast('-Inf' as double)) limit 1;\n",
+			"serial(`pos_inf`) = serial(bit_cast(unhex('0000807f') as float)) and "+
+			"serial(`neg_inf`) = serial(bit_cast(unhex('000000000000f0ff') as double)) limit 1;\n",
 		buf.String(),
 	)
+}
+
+func TestDataBranchOutputFloatPredicates(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	baseRel := mock_frontend.NewMockRelation(ctrl)
+	baseRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{
+		DbName: "db1",
+		Name:   "t1",
+	}).AnyTimes()
+
+	for _, group := range dataBranchFloatLiterals {
+		tblStuff := tableStuff{baseRel: baseRel}
+		tblStuff.def.baseColNames = []string{"k", "note"}
+		tblStuff.def.colTypes = []types.Type{group.typ.ToType(), types.T_varchar.ToType()}
+		tblStuff.def.visibleIdxes = []int{0, 1}
+		tblStuff.def.pkColIdxes = []int{0}
+		tblStuff.def.writableIdxes = []int{0, 1}
+		for _, value := range group.values {
+			t.Run(group.sqlType+"/"+value.name, func(t *testing.T) {
+				ctx := context.Background()
+				row := []any{value.value, "updated"}
+				wantPredicate := "serial(`k`) = serial(" + value.bitLiteral(group.sqlType) + ")"
+
+				var buf bytes.Buffer
+				statements, err := exactFloatKeyUpdateSQL(ctx, nil, tblStuff, row, &buf, false)
+				require.NoError(t, err)
+				require.Equal(t, []string{
+					"update `db1`.`t1` set `note` = 'updated' where " + wantPredicate + " limit 1",
+				}, statements)
+
+				buf.Reset()
+				require.NoError(t, writeDeleteRowSQLFull(ctx, nil, tblStuff, row, &buf))
+				require.Equal(t, "delete from `db1`.`t1` where "+wantPredicate+" and `note` = 'updated' limit 1;\n", buf.String())
+			})
+		}
+	}
 }
 
 func TestDataBranchOutputExecSQLStatementsWithWriteFile(t *testing.T) {

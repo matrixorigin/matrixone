@@ -344,9 +344,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 				require.Equal(t, tc.want, prepared)
 			}
 		})
+		exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
+		exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
 		t.Run("special type numeric source", func(t *testing.T) {
-			exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
-			exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
 			exec(t, "update year_source set ye=e,ys=s where id=1")
 			var ye, ys string
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
@@ -379,7 +379,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 				{"group position", "select e from year_source group by 1", []string{"2002"}},
 				{"group set", "select s from year_source group by s", []string{"2002"}},
 				{"string expression", "select concat(e,'') from year_source", []string{"2003"}},
-				{"scalar subquery", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"scalar enum", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"scalar distinct set", "select (select distinct s from year_source)", []string{"2003"}},
+				{"scalar text", "select (select cast(e as char) from year_source)", []string{"2003"}},
 				{"union", "select e from (select e from year_source union all select e from year_source) q", []string{"2003", "2003"}},
 				{"mixed union", "select e from (select e from year_source union all select '3') q", []string{"2003", "2003"}},
 			} {
@@ -3247,24 +3249,6 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "insert into checkpoint_restored values(1,'alpha')")
 		require.Equal(t, []witness{{1, "Alpha", "416C706861", 1}}, read(t, "checkpoint_restored"))
 	})
-	t.Run("unsupported table defaults remain reproducible", func(t *testing.T) {
-		for _, tc := range []struct{ name, options, fragment, wantErr string }{
-			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM/SET collation utf8mb4_0900_ai_ci"},
-			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM/SET CHARACTER SET latin1"},
-		} {
-			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
-			var name, ddl string
-			require.NoError(t, conn.QueryRowContext(ctx, "show create table "+tc.name).Scan(&name, &ddl))
-			require.Contains(t, ddl, tc.fragment)
-			exec(t, strings.Replace(ddl, "CREATE TABLE `"+tc.name+"`", "CREATE TABLE `"+tc.name+"_replayed`", 1))
-			exec(t, "create table "+tc.name+"_copy like "+tc.name)
-			for _, table := range []string{tc.name, tc.name + "_replayed", tc.name + "_copy"} {
-				_, err := conn.ExecContext(ctx, "alter table "+table+" add e enum('a')")
-				require.ErrorContains(t, err, tc.wantErr, table+" must reject an unsupported inherited ENUM default")
-				exec(t, "alter table "+table+" add e enum('A','a') collate utf8mb4_bin")
-			}
-		}
-	})
 	t.Run("alter copy", func(t *testing.T) {
 		mk(t, "alter_dst", src)
 		exec(t, "insert into alter_dst select id,e from seed")
@@ -3298,6 +3282,31 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		}
 	})
 	t.Run("restart and catalog reopen", func(t *testing.T) {
+		mk(t, "before_restart", dst)
+		exec(t, "insert into before_restart select id,e from seed")
+		require.Equal(t, want, read(t, "before_restart"))
+		exec(t, "create table reopen_ci(id int primary key) collate=utf8mb4_general_ci")
+		exec(t, "alter table reopen_ci add column e enum('Alpha','Other')")
+
+		variants := func(name string) []string { return []string{name, name + "_replayed", name + "_copy"} }
+		unsupported := []struct{ name, options, fragment, wantErr string }{
+			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM/SET CHARACTER SET latin1"},
+		}
+		for _, tc := range unsupported {
+			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
+			var name, ddl string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table "+tc.name).Scan(&name, &ddl))
+			require.Contains(t, ddl, tc.fragment)
+			exec(t, strings.Replace(ddl, "CREATE TABLE `"+tc.name+"`", "CREATE TABLE `"+tc.name+"_replayed`", 1))
+			exec(t, "create table "+tc.name+"_copy like "+tc.name)
+			for _, table := range variants(tc.name) {
+				_, err := conn.ExecContext(ctx, "alter table "+table+" add e enum('a')")
+				require.ErrorContains(t, err, tc.wantErr, table+" must reject an unsupported inherited ENUM default")
+				exec(t, "alter table "+table+" add e enum('A','a') collate utf8mb4_bin")
+			}
+		}
+
 		closeConnect()
 		start := time.Now()
 		require.NoError(t, cluster.Close(), "close embedded cluster")
@@ -3307,26 +3316,23 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		t.Logf("restarted embedded cluster in %s", time.Since(start))
 		connect(t)
 		exec(t, "use enum_validation_32824")
-		for _, tc := range []struct{ table, wantErr string }{
-			{"unsupported_collation", "ENUM/SET collation utf8mb4_0900_ai_ci"},
-			{"unsupported_collation_replayed", "ENUM/SET collation utf8mb4_0900_ai_ci"},
-			{"unsupported_collation_copy", "ENUM/SET collation utf8mb4_0900_ai_ci"},
-			{"unsupported_charset", "ENUM/SET CHARACTER SET latin1"},
-		} {
-			_, err := conn.ExecContext(ctx, "alter table "+tc.table+" add another enum('a')")
-			require.ErrorContains(t, err, tc.wantErr, tc.table+" must retain its unsupported default after restart")
+		for _, tc := range unsupported {
+			for _, table := range variants(tc.name) {
+				_, err := conn.ExecContext(ctx, "alter table "+table+" add another enum('a')")
+				require.ErrorContains(t, err, tc.wantErr, table+" must retain its unsupported default after restart")
+			}
 		}
-		exec(t, "alter table inherited_ci add column after_restart enum('Alpha','Other')")
-		exec(t, "insert into inherited_ci(id,e,after_restart) values(2,'alpha','other')")
+		exec(t, "alter table reopen_ci add column after_restart enum('Alpha','Other')")
+		exec(t, "insert into reopen_ci(id,e,after_restart) values(2,'alpha','other')")
 		var ordinal int
-		require.NoError(t, conn.QueryRowContext(ctx, "select after_restart+0 from inherited_ci where id=2").Scan(&ordinal))
+		require.NoError(t, conn.QueryRowContext(ctx, "select after_restart+0 from reopen_ci where id=2").Scan(&ordinal))
 		require.Equal(t, 2, ordinal, "ALTER after reopen must use the stored table default")
 		assert.Equal(t, seeds, read(t, "seed"), "source label/type catalog reopens")
 		mk(t, "reopen_dst", dst)
 		exec(t, "insert into reopen_dst select id,e from seed")
 		assert.Equal(t, want, read(t, "reopen_dst"), "reopened source labels remap into a new binary destination")
 		// The preexisting destination's persisted metadata must also guide write lookup.
-		exec(t, "insert into select_dst values(3,'A'),(4,'a')")
-		assert.Equal(t, []witness{{1, "A", "41", 2}, {2, "a", "61", 1}, {3, "A", "41", 2}, {4, "a", "61", 1}}, read(t, "select_dst"))
+		exec(t, "insert into before_restart values(3,'A'),(4,'a')")
+		assert.Equal(t, []witness{{1, "A", "41", 2}, {2, "a", "61", 1}, {3, "A", "41", 2}, {4, "a", "61", 1}}, read(t, "before_restart"))
 	})
 }

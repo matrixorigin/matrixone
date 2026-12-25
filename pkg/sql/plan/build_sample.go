@@ -67,6 +67,7 @@ func (s *SampleFuncCtx) BindSampleColumn(ctx *BindContext, binder *ProjectionBin
 		}
 
 		if colPos, ok := ctx.sampleByAst[astStr]; ok {
+			appendJSONMergeWarningsInExpr(binder.GetContext(), se.Expr)
 			expr := &plan.Expr{
 				Typ: ctx.sampleFunc.columns[colPos].Typ,
 				Expr: &plan.Expr_Col{

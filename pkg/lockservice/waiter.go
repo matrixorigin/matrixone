@@ -92,6 +92,7 @@ type waiter struct {
 	txn            pb.WaitTxn
 	waitGeneration atomic.Uint64
 	waitFor        [][]byte
+	holderOrigin   string // only for an unambiguous row-exclusive dependency
 	conflictKey    *atomic.Pointer[[]byte]
 	lt             *atomic.Pointer[localLockTable]
 	status         *atomic.Int32
@@ -366,6 +367,7 @@ func (w *waiter) reset() {
 	w.prompt = promptCheck{}
 	w.event = event{}
 	w.waitFor = w.waitFor[:0]
+	w.holderOrigin = ""
 	w.conflictKey.Store(nil)
 	w.lt.Store(nil)
 	w.setStatus(ready)

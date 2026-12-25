@@ -315,6 +315,11 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     accountRole *tree.Role
     showType tree.ShowType
     checkTableOption tree.CheckTableOption
+    checkTableOptions []tree.CheckTableOption
+    binlogWriteOption tree.BinlogWriteOption
+    repairTableOption tree.RepairTableOption
+    repairTableOptions []tree.RepairTableOption
+    checksumTableOption tree.ChecksumTableOption
     analyzeTableEntries []*tree.AnalyzeTableEntry
     analyzeTableEntry *tree.AnalyzeTableEntry
     joinTableExpr *tree.JoinTableExpr
@@ -366,6 +371,10 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     snapshotObject tree.ObjectInfo
     allCDCOption   *tree.AllOrNotCDC
 
+    jsonTableColumn *tree.JSONTableColumn
+    jsonTableColumns []*tree.JSONTableColumn
+    jsonTableResponse *tree.JSONTableResponse
+    jsonTableCharset *string
 }
 
 %token LEX_ERROR
@@ -478,6 +487,14 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 // MO table option
 %token <str> PROPERTIES
+
+// JSON_TABLE
+%token <str> JSON_TABLE JSON_TABLE_PATH JSON_TABLE_NESTED JSON_TABLE_ORDINALITY JSON_TABLE_EMPTY JSON_TABLE_ERROR
+%type <jsonTableColumn> json_table_column json_table_policies
+%type <jsonTableColumns> json_table_columns
+%type <jsonTableResponse> json_table_response json_table_on_empty json_table_on_error
+%type <str> json_table_path_opt
+%type <jsonTableCharset> json_table_charset_opt
 
 // Secondary Index
 %token <str> PARSER VISIBLE INVISIBLE BTREE HASH RTREE BSI IVFFLAT MASTER HNSW CAGRA IVFPQ BM25
@@ -659,7 +676,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
 %type <statement> load_data_stmt load_table_stmt dump_table_stmt
-%type <statement> analyze_stmt check_table_stmt show_profile_stmt
+%type <statement> analyze_stmt check_table_stmt optimize_table_stmt repair_table_stmt checksum_table_stmt show_profile_stmt
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt
 %type <statement> replace_stmt
 %type <statement> do_stmt perform_stmt
@@ -740,7 +757,12 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <upgrade_target> target
 %type <analyzeTableEntries> analyze_table_list
 %type <analyzeTableEntry> analyze_table_entry
-%type <checkTableOption> check_table_option_opt
+%type <checkTableOption> check_table_option
+%type <checkTableOptions> check_table_options_opt check_table_option_list
+%type <binlogWriteOption> no_write_to_binlog_opt
+%type <repairTableOption> repair_table_option
+%type <repairTableOptions> repair_table_options_opt repair_table_option_list
+%type <checksumTableOption> checksum_table_option_opt
 %type <int64Val> for_query_opt
 
 %type <functionName> func_name
@@ -1136,6 +1158,9 @@ normal_stmt:
 |   alter_stmt
 |   analyze_stmt
 |   check_table_stmt
+|   optimize_table_stmt
+|   repair_table_stmt
+|   checksum_table_stmt
 |   show_profile_stmt
 |   update_stmt
 |   use_stmt
@@ -3471,13 +3496,7 @@ unlock_table_stmt:
 
 prepareable_stmt:
     create_stmt
-|   describe_columns_stmt
-|   EXPLAIN ANALYZE select_stmt
-    {
-        $$ = tree.MakeExplainStmt($3, []tree.OptionElem{
-            tree.MakeOptionElem(tree.AnalyzeOption, "NULL"),
-        })
-    }
+|   explain_stmt
 |   alter_stmt
 |   insert_stmt
 |   replace_stmt
@@ -3706,6 +3725,15 @@ explain_option_key:
 explain_format_value:
     JSON
 |   TEXT
+|   ID
+    {
+        if strings.EqualFold($1, "tree") || strings.EqualFold($1, "traditional") {
+            $$ = $1
+        } else {
+            yylex.Error("invalid explain format")
+            goto ret1
+        }
+    }
 
 prepare_sym:
     PREPARE
@@ -3735,7 +3763,11 @@ utility_option_list:
     }
 
 utility_option_elem:
-    utility_option_name utility_option_arg
+    utility_option_name
+    {
+        $$ = tree.MakeOptionElem($1, "NULL")
+    }
+|   utility_option_name utility_option_arg
     {
         $$ = tree.MakeOptionElem($1, $2)
     }
@@ -3779,23 +3811,149 @@ analyze_table_entry:
     }
 
 check_table_stmt:
-    CHECK TABLE table_name_list check_table_option_opt
+    CHECK TABLE table_name_list check_table_options_opt
     {
-        $$ = tree.NewCheckTableStmt($3, $4)
+        $$ = tree.NewCheckTableStmt($3, $4...)
     }
 
-check_table_option_opt:
+check_table_options_opt:
     /* empty */
     {
-        $$ = tree.CheckTableOptionNone
+        $$ = nil
+    }
+|   check_table_option_list
+    {
+        $$ = $1
+    }
+
+check_table_option_list:
+    check_table_option
+    {
+        $$ = []tree.CheckTableOption{$1}
+    }
+|   check_table_option_list check_table_option
+    {
+        $$ = append($1, $2)
+    }
+
+check_table_option:
+    FOR UPGRADE
+    {
+        $$ = tree.CheckTableOptionForUpgrade
+    }
+|   QUICK
+    {
+        $$ = tree.CheckTableOptionQuick
     }
 |   EXTENDED
     {
         $$ = tree.CheckTableOptionExtended
     }
-|   FOR UPGRADE
+|   ID
     {
-        $$ = tree.CheckTableOptionForUpgrade
+        switch {
+        case strings.EqualFold($1, "FAST"):
+            $$ = tree.CheckTableOptionFast
+        case strings.EqualFold($1, "MEDIUM"):
+            $$ = tree.CheckTableOptionMedium
+        case strings.EqualFold($1, "CHANGED"):
+            $$ = tree.CheckTableOptionChanged
+        default:
+            yylex.Error("invalid CHECK TABLE option")
+            goto ret1
+        }
+    }
+
+no_write_to_binlog_opt:
+    /* empty */
+    {
+        $$ = tree.BinlogWriteDefault
+    }
+|   LOCAL
+    {
+        $$ = tree.BinlogWriteLocal
+    }
+|   UNUSED
+    {
+        if !strings.EqualFold($1, "NO_WRITE_TO_BINLOG") {
+            yylex.Error("expected NO_WRITE_TO_BINLOG or LOCAL")
+            goto ret1
+        }
+        $$ = tree.BinlogWriteNoWriteToBinlog
+    }
+
+optimize_table_stmt:
+    OPTIMIZE no_write_to_binlog_opt TABLE table_name_list
+    {
+        $$ = tree.NewOptimizeTableStmt($2, $4)
+    }
+
+repair_table_stmt:
+    REPAIR no_write_to_binlog_opt TABLE table_name_list repair_table_options_opt
+    {
+        $$ = tree.NewRepairTableStmt($2, $4, $5...)
+    }
+
+repair_table_options_opt:
+    /* empty */
+    {
+        $$ = nil
+    }
+|   repair_table_option_list
+    {
+        $$ = $1
+    }
+
+repair_table_option_list:
+    repair_table_option
+    {
+        $$ = []tree.RepairTableOption{$1}
+    }
+|   repair_table_option_list repair_table_option
+    {
+        $$ = append($1, $2)
+    }
+
+repair_table_option:
+    QUICK
+    {
+        $$ = tree.RepairTableOptionQuick
+    }
+|   EXTENDED
+    {
+        $$ = tree.RepairTableOptionExtended
+    }
+|   ID
+    {
+        if !strings.EqualFold($1, "USE_FRM") {
+            yylex.Error("invalid REPAIR TABLE option")
+            goto ret1
+        }
+        $$ = tree.RepairTableOptionUseFrm
+    }
+
+checksum_table_stmt:
+    CHECKSUM table_or_tables table_name_list checksum_table_option_opt
+    {
+        $$ = tree.NewChecksumTableStmt($3, $4)
+    }
+
+table_or_tables:
+    TABLE
+|   TABLES
+
+checksum_table_option_opt:
+    /* empty */
+    {
+        $$ = tree.ChecksumTableOptionNone
+    }
+|   QUICK
+    {
+        $$ = tree.ChecksumTableOptionQuick
+    }
+|   EXTENDED
+    {
+        $$ = tree.ChecksumTableOptionExtended
     }
 
 show_profile_stmt:
@@ -7651,7 +7809,20 @@ table_subquery:
     }
 
 table_function:
-    ident '(' expression_list_opt ')'
+    JSON_TABLE '(' expression ',' STRING COLUMNS '(' json_table_columns ')' ')'
+    {
+        name := tree.NewUnresolvedName(tree.NewCStr("json_table", 1))
+        $$ = &tree.TableFunction{
+            Func: &tree.FuncExpr{
+                Func: tree.FuncName2ResolvableFunctionReference(name),
+                FuncName: tree.NewCStr("json_table", 1),
+                Exprs: tree.Exprs{$3},
+                Type: tree.FUNC_TYPE_TABLE,
+            },
+            JSONTable: &tree.JSONTable{Path: $5, Columns: $8},
+        }
+    }
+|   ident '(' expression_list_opt ')'
     {
         name := yylex.(*Lexer).tableFunctionName($1)
         $$ = &tree.TableFunction{
@@ -7662,6 +7833,103 @@ table_function:
         	        Type: tree.FUNC_TYPE_TABLE,
                 },
         }
+    }
+
+json_table_columns:
+    json_table_column
+    {
+        $$ = []*tree.JSONTableColumn{$1}
+    }
+|   json_table_columns ',' json_table_column
+    {
+        $$ = append($1, $3)
+    }
+
+json_table_column:
+    ident FOR JSON_TABLE_ORDINALITY
+    {
+        $$ = &tree.JSONTableColumn{Name: $1.Origin(), Kind: tree.JSONTableColumnOrdinality}
+    }
+|   ident column_type json_table_charset_opt JSON_TABLE_PATH STRING json_table_policies
+    {
+        $$ = $6
+        $$.Name = $1.Origin()
+        $$.Kind = tree.JSONTableColumnPath
+        $$.Type = $2
+        $$.Charset = $3
+        $$.Path = $5
+    }
+|   ident column_type json_table_charset_opt EXISTS JSON_TABLE_PATH STRING
+    {
+        $$ = &tree.JSONTableColumn{Name: $1.Origin(), Kind: tree.JSONTableColumnExists, Type: $2, Charset: $3, Path: $6}
+    }
+|   JSON_TABLE_NESTED json_table_path_opt STRING COLUMNS '(' json_table_columns ')'
+    {
+        $$ = &tree.JSONTableColumn{Kind: tree.JSONTableColumnNested, Path: $3, Children: $6}
+    }
+
+json_table_charset_opt:
+    {
+        $$ = nil
+    }
+|   charset_keyword charset_name
+    {
+        charset := $2
+        $$ = &charset
+    }
+
+json_table_path_opt:
+    {
+        $$ = ""
+    }
+|   JSON_TABLE_PATH
+    {
+        $$ = $1
+    }
+
+json_table_response:
+    NULL
+    {
+        $$ = &tree.JSONTableResponse{Action: tree.JSONTableResponseNull}
+    }
+|   JSON_TABLE_ERROR
+    {
+        $$ = &tree.JSONTableResponse{Action: tree.JSONTableResponseError}
+    }
+|   DEFAULT STRING
+    {
+        $$ = &tree.JSONTableResponse{Action: tree.JSONTableResponseDefault, Default: $2}
+    }
+
+json_table_policies:
+    {
+        $$ = &tree.JSONTableColumn{}
+    }
+|   json_table_response ON JSON_TABLE_EMPTY json_table_on_error
+    {
+        $$ = &tree.JSONTableColumn{OnEmpty: $1, OnError: $4}
+    }
+|   json_table_response ON JSON_TABLE_ERROR json_table_on_empty
+    {
+        $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}
+    }
+
+json_table_on_empty:
+    {
+        $$ = nil
+    }
+|   json_table_response ON JSON_TABLE_EMPTY
+    {
+        $$ = $1
+    }
+
+json_table_on_error:
+    {
+        $$ = nil
+    }
+|   json_table_response ON JSON_TABLE_ERROR
+    {
+        $$ = $1
     }
 
 aliased_table_name:
@@ -13835,6 +14103,7 @@ name_confict:
 |   HOUR
 |   IF
 |   FORMAT
+|   JSON_TABLE_EMPTY
 |   LEFT
 |   MICROSECOND
 |   MINUTE
@@ -15452,6 +15721,11 @@ equal_opt:
 
 non_reserved_keyword:
     ACCOUNT
+|   JSON_TABLE_PATH
+|   JSON_TABLE_NESTED
+|   JSON_TABLE_ORDINALITY
+|   JSON_TABLE_EMPTY
+|   JSON_TABLE_ERROR
 |   ACCOUNTS
 |   AGAINST
 |   ALWAYS

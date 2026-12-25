@@ -109,7 +109,10 @@ select id, tags from set_empty_member_order order by tags, id;
 1  ¦    𝄀
 3  ¦  a
 select id, tags from (select id, tags from set_empty_member_order) d order by tags, id;
-not supported: definition-order sorting of projected ENUM/SET values with non-unique display labels or ambiguous SET display values
+➤ id[4,32,0]  ¦  tags[12,-1,0]  𝄀
+2  ¦    𝄀
+1  ¦    𝄀
+3  ¦  a
 drop table set_empty_member_order;
 drop table if exists set_idx;
 create table set_idx (
