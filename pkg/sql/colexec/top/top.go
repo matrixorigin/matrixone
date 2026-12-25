@@ -444,6 +444,7 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 		ctr.boundedResident = !ctr.fixedResidentFits(bat, window)
 	}
 	ctr.setInputKeys(bat)
+	ctr.setComparatorStart(bat)
 
 	start, err := ctr.verifiedBatchSuffix(bat, proc)
 	if err != nil {
@@ -487,6 +488,41 @@ func keyPositions(n int) []int32 {
 		poses[i] = int32(i)
 	}
 	return poses
+}
+
+// setComparatorStart proves which leading ORDER BY comparisons are zero for
+// every row in bat and every retained row. A constant vector proves only this
+// batch; comparison with retained row zero extends the proof to the retained
+// rows covered by earlier passes. cmpsStart never grows after rows are retained,
+// and a later non-constant or different batch shortens it before any row
+// comparison. Keep the last comparator, including when every key is constant.
+// JSON and array equality need not be transitive, so row zero cannot represent
+// their retained rows.
+func (ctr *container) setComparatorStart(bat *batch.Batch) {
+	limit := max(0, len(ctr.cmps)-1)
+	retainedRows := 0
+	if ctr.bat != nil {
+		retainedRows = ctr.bat.RowCount()
+	}
+	if retainedRows > 0 {
+		limit = min(limit, ctr.cmpsStart)
+	}
+
+	start := 0
+	for start < limit {
+		vec := bat.Vecs[ctr.poses[start]]
+		oid := vec.GetType().Oid
+		if !vec.IsConst() || oid.IsArray() || oid == types.T_json {
+			break
+		}
+		if retainedRows > 0 && ctr.cmps[start](
+			ctr.inputKeys[start], 0, ctr.retainedKeys[start], 0,
+		) != 0 {
+			break
+		}
+		start++
+	}
+	ctr.cmpsStart = start
 }
 
 // verifiedBatchSuffix discards a prefix only after proving the whole batch is
