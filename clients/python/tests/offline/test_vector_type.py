@@ -172,3 +172,66 @@ class TestVectorType:
         repr_str = repr(decorator_no_dim)
         assert "VectorTypeDecorator" in repr_str
         assert "precision='f64'" in repr_str
+
+
+@pytest.mark.parametrize('query', [[1.0, 0.0], '[1.0,0.0]'])
+@pytest.mark.parametrize('api', ['column', 'function'])
+@pytest.mark.parametrize(
+    'metric,threshold,top_two,within',
+    [
+        ('l2', 1.0, [1, 6], [1]),
+        ('cosine', 1.0, [1, 5], [1, 2, 5, 6]),
+        ('inner_product', -1.0, [5, 2], [2, 5]),
+    ],
+)
+def test_vector_similarity_order_and_strict_threshold(query, api, metric, threshold, top_two, within):
+    import json
+    import math
+
+    from sqlalchemy import Column, Integer, MetaData, Table, create_engine, select
+
+    from matrixone.sqlalchemy_ext import create_vector_column, most_similar, within_distance
+
+    table = Table(
+        'similarity_examples',
+        MetaData(),
+        Column('id', Integer, primary_key=True),
+        create_vector_column(2, name='embedding'),
+    )
+    vectors = [[1, 0], [2, 1], [-3, 0], [0, 2], [10, 0], [1, 1]]
+
+    def distance(left, right, kind):
+        a, b = json.loads(left), json.loads(right)
+        dot = sum(x * y for x, y in zip(a, b))
+        if kind == 'l2':
+            return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+        if kind == 'cosine':
+            return 1 - dot / math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+        # MatrixOne's inner-product distance is the negative dot product.
+        return -dot
+
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as connection:
+            # The callbacks model the documented numeric distance functions;
+            # real SQLAlchemy binds, ORDER BY, LIMIT and WHERE execute in SQLite.
+            driver = connection.connection
+            driver.create_function('l2_distance', 2, lambda a, b: distance(a, b, 'l2'))
+            driver.create_function('cosine_distance', 2, lambda a, b: distance(a, b, 'cosine'))
+            driver.create_function('inner_product', 2, lambda a, b: distance(a, b, 'inner_product'))
+            table.create(connection)
+            connection.execute(table.insert(), [{'id': i, 'embedding': value} for i, value in enumerate(vectors, 1)])
+
+            embedding = table.c.embedding
+            if api == 'column':
+                order = embedding.most_similar(query, distance_type=metric)
+                predicate = embedding.within_distance(query, threshold, distance_type=metric)
+            else:
+                order = most_similar(embedding, query, distance_type=metric)
+                predicate = within_distance(embedding, query, threshold, distance_type=metric)
+
+            ranked = connection.execute(select(table.c.id).order_by(order, table.c.id).limit(2)).scalars().all()
+            accepted = connection.execute(select(table.c.id).where(predicate).order_by(table.c.id)).scalars().all()
+            assert (ranked, accepted) == (top_two, within)
+    finally:
+        engine.dispose()
