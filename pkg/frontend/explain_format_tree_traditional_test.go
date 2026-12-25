@@ -37,7 +37,7 @@ import (
 func TestGetExplainOptionTreeAndTraditional(t *testing.T) {
 	ctx := context.Background()
 
-	opt, err := getExplainOption(ctx, []tree.OptionElem{{Name: tree.FormatOption, Value: "'tree'"}})
+	opt, err := getExplainOption(ctx, []tree.OptionElem{{Name: tree.FormatOption, Value: "tree"}})
 	require.NoError(t, err)
 	require.Equal(t, explain.EXPLAIN_FORMAT_TREE, opt.Format)
 
@@ -49,9 +49,11 @@ func TestGetExplainOptionTreeAndTraditional(t *testing.T) {
 	require.True(t, opt.Analyze)
 	require.Equal(t, explain.EXPLAIN_FORMAT_TREE, opt.Format)
 
-	opt, err = getExplainOption(ctx, []tree.OptionElem{{Name: tree.FormatOption, Value: `"TRADITIONAL"`}})
+	opt, err = getExplainOption(ctx, []tree.OptionElem{{Name: tree.FormatOption, Value: "TRADITIONAL"}})
 	require.NoError(t, err)
 	require.Equal(t, explain.EXPLAIN_FORMAT_TRADITIONAL, opt.Format)
+	require.Equal(t, explain.EXPLAIN_FORMAT_TEXT, explainOptionFormatKind([]tree.OptionElem{{Name: tree.FormatOption, Value: `TREE"`}}))
+	require.Equal(t, explain.EXPLAIN_FORMAT_TEXT, explainOptionFormatKind([]tree.OptionElem{{Name: tree.FormatOption, Value: `"TREE"`}}))
 
 	for _, tc := range []struct {
 		name    string
@@ -154,6 +156,65 @@ func TestGetExplainOptionTreeAndTraditional(t *testing.T) {
 			},
 			code: moerr.ErrInvalidInput,
 			msg:  "invalid explain option 'check'",
+		},
+		{
+			name: "malformed trailing quote format rejected",
+			options: []tree.OptionElem{
+				{Name: tree.AnalyzeOption, Value: "NULL"},
+				{Name: tree.FormatOption, Value: `TREE"`},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'format'",
+		},
+		{
+			name: "malformed leading quote format rejected",
+			options: []tree.OptionElem{
+				{Name: tree.FormatOption, Value: `"TREE`},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'format'",
+		},
+		{
+			name: "malformed balanced embedded quote format rejected",
+			options: []tree.OptionElem{
+				{Name: tree.FormatOption, Value: `"TREE"`},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'format'",
+		},
+		{
+			name: "malformed repeated quote format rejected",
+			options: []tree.OptionElem{
+				{Name: tree.FormatOption, Value: `""TREE""`},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'format'",
+		},
+		{
+			name: "malformed trailing quote analyze true rejected",
+			options: []tree.OptionElem{
+				{Name: tree.AnalyzeOption, Value: `TRUE"`},
+				{Name: tree.FormatOption, Value: "TREE"},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'analyze'",
+		},
+		{
+			name: "malformed trailing quote analyze false rejected",
+			options: []tree.OptionElem{
+				{Name: tree.AnalyzeOption, Value: `FALSE"`},
+				{Name: tree.FormatOption, Value: "TREE"},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'analyze'",
+		},
+		{
+			name: "malformed trailing quote verbose true rejected",
+			options: []tree.OptionElem{
+				{Name: tree.VerboseOption, Value: `TRUE"`},
+			},
+			code: moerr.ErrInvalidInput,
+			msg:  "invalid explain option 'verbose'",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

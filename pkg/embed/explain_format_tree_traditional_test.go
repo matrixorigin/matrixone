@@ -448,8 +448,135 @@ func TestExplainFormatTreeAndTraditional(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM explain_guard WHERE id = 1").Scan(&cnt))
 			require.Equal(t, 1, cnt)
 
+			// CR 6508070769 regression: embedded/unbalanced quotes or whitespace inside SQL
+			// string option values must never be stripped into valid FORMAT/boolean options,
+			// and rejected statements must not execute or commit DML side effects.
+			for _, badSQL := range []string{
+				`EXPLAIN (ANALYZE, FORMAT 'TREE"') DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE, FORMAT '"TREE') DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE, FORMAT '"TREE"') DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE, FORMAT '''TREE''') DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE, FORMAT '""TREE""') DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE, FORMAT ' TREE ') DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE 'TRUE"', FORMAT TREE) DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE 'FALSE"', FORMAT TREE) DELETE FROM explain_guard WHERE id = 1`,
+				`EXPLAIN (ANALYZE, FORMAT TREE, VERBOSE 'TRUE"') DELETE FROM explain_guard WHERE id = 1`,
+			} {
+				checkErr(t, badSQL, "invalid explain option")
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM explain_guard WHERE id = 1").Scan(&cnt))
+				require.Equal(t, 1, cnt, "malformed quoted EXPLAIN option must not delete row: %s", badSQL)
+			}
+			checkErr(t, `EXPLAIN (VERBOSE 'TRUE"') SELECT 1`, "invalid explain option")
+
+			badQuotePrep, err := conn.PrepareContext(ctx, `EXPLAIN (ANALYZE, FORMAT 'TREE"') DELETE FROM explain_guard WHERE id = ?`)
+			if badQuotePrep != nil {
+				defer badQuotePrep.Close()
+			}
+			require.Error(t, err)
+			require.Contains(t, strings.ToLower(err.Error()), "invalid explain option")
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM explain_guard WHERE id = 1").Scan(&cnt))
+			require.Equal(t, 1, cnt)
+
+			// Positive controls: valid quoted SQL option literals continue to work cleanly.
+			col, rows := querySingleExplain(t, "EXPLAIN (ANALYZE, FORMAT 'TREE') SELECT name FROM t_users WHERE id = 1")
+			require.Equal(t, "EXPLAIN", col)
+			require.Len(t, rows, 1)
+			require.Contains(t, rows[0], "Analyze:")
+
+			col, rows = querySingleExplain(t, `EXPLAIN (ANALYZE true, FORMAT "TREE") SELECT name FROM t_users WHERE id = 1`)
+			require.Equal(t, "EXPLAIN", col)
+			require.Len(t, rows, 1)
+			require.Contains(t, rows[0], "Analyze:")
+
+			tradCtrl := queryTraditional(t, "EXPLAIN FORMAT=TRADITIONAL SELECT name FROM t_users WHERE id = 1")
+			require.Len(t, tradCtrl, 1)
+			require.Equal(t, "t_users", tradCtrl[0].table.String)
+
+			// R4-B1 regression: stored-procedure CALL formats parsed AST back to SQL before
+			// re-parsing in the background runner. Malformed EXPLAIN options inside a procedure
+			// body (direct or inline PREPARE) must survive formatting losslessly, fail with
+			// invalid explain option BEFORE inner DML runs, and leave committed row id=1 intact
+			// as observed from an independent connection.
+			obsConn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer obsConn.Close()
+			_, err = obsConn.ExecContext(ctx, "use explain_fmt_31359")
+			require.NoError(t, err)
+
+			assertGuardRowIntact := func(t *testing.T, label string) {
+				t.Helper()
+				var obsID int
+				require.NoError(t, obsConn.QueryRowContext(ctx, "SELECT id FROM explain_guard WHERE id = 1").Scan(&obsID), label)
+				require.Equal(t, 1, obsID, label)
+			}
+
+			for _, proc := range []struct {
+				name    string
+				ddl     string
+				wantErr string
+			}{
+				{
+					name:    "sp_bad_format_space",
+					ddl:     "CREATE PROCEDURE sp_bad_format_space() 'BEGIN EXPLAIN (ANALYZE, FORMAT '' TREE '') DELETE FROM explain_guard WHERE id = 1; END'",
+					wantErr: "invalid explain option",
+				},
+				{
+					name:    "sp_bad_format_bal_dq",
+					ddl:     `CREATE PROCEDURE sp_bad_format_bal_dq() 'BEGIN EXPLAIN (ANALYZE, FORMAT ''"TREE"'') DELETE FROM explain_guard WHERE id = 1; END'`,
+					wantErr: "invalid explain option",
+				},
+				{
+					name:    "sp_bad_format_bal_sq",
+					ddl:     `CREATE PROCEDURE sp_bad_format_bal_sq() 'BEGIN EXPLAIN (ANALYZE, FORMAT ''''''TREE'''''') DELETE FROM explain_guard WHERE id = 1; END'`,
+					wantErr: "invalid explain option",
+				},
+				{
+					name:    "sp_bad_format_trail_dq",
+					ddl:     `CREATE PROCEDURE sp_bad_format_trail_dq() 'BEGIN EXPLAIN (ANALYZE, FORMAT ''TREE"'') DELETE FROM explain_guard WHERE id = 1; END'`,
+					wantErr: "invalid explain option",
+				},
+				{
+					name:    "sp_bad_analyze_space",
+					ddl:     "CREATE PROCEDURE sp_bad_analyze_space() 'BEGIN EXPLAIN (ANALYZE '' TRUE '', FORMAT TREE) DELETE FROM explain_guard WHERE id = 1; END'",
+					wantErr: "backexec does not support",
+				},
+				{
+					name:    "sp_bad_analyze_bal_dq",
+					ddl:     `CREATE PROCEDURE sp_bad_analyze_bal_dq() 'BEGIN EXPLAIN (ANALYZE ''"TRUE"'', FORMAT TREE) DELETE FROM explain_guard WHERE id = 1; END'`,
+					wantErr: "backexec does not support",
+				},
+				{
+					name:    "sp_bad_verbose_space",
+					ddl:     "CREATE PROCEDURE sp_bad_verbose_space() 'BEGIN EXPLAIN (ANALYZE, FORMAT TREE, VERBOSE '' TRUE '') DELETE FROM explain_guard WHERE id = 1; END'",
+					wantErr: "invalid explain option",
+				},
+				{
+					name:    "sp_bad_inline_prepare",
+					ddl:     "CREATE PROCEDURE sp_bad_inline_prepare() 'BEGIN PREPARE sp_bad_exp FROM EXPLAIN (ANALYZE, FORMAT '' TREE '') DELETE FROM explain_guard WHERE id = 1; EXECUTE sp_bad_exp; DEALLOCATE PREPARE sp_bad_exp; END'",
+					wantErr: "invalid explain option",
+				},
+			} {
+				exec(t, "DROP PROCEDURE IF EXISTS "+proc.name)
+				exec(t, proc.ddl)
+				_, callErr := conn.ExecContext(ctx, "CALL "+proc.name+"()")
+				require.Error(t, callErr, proc.name)
+				require.Contains(t, strings.ToLower(callErr.Error()), proc.wantErr, proc.name)
+				assertGuardRowIntact(t, proc.name)
+				exec(t, "DROP PROCEDURE IF EXISTS "+proc.name)
+			}
+
+			// Positive stored-procedure CALL control: valid quoted FORMAT 'TREE' executes DML.
+			exec(t, "INSERT INTO explain_guard VALUES (2)")
+			exec(t, "DROP PROCEDURE IF EXISTS sp_good_explain_tree")
+			exec(t, "CREATE PROCEDURE sp_good_explain_tree() 'BEGIN EXPLAIN (ANALYZE, FORMAT ''TREE'') DELETE FROM explain_guard WHERE id = 2; END'")
+			exec(t, "CALL sp_good_explain_tree()")
+			exec(t, "DROP PROCEDURE IF EXISTS sp_good_explain_tree")
+			require.NoError(t, obsConn.QueryRowContext(ctx, "SELECT COUNT(*) FROM explain_guard WHERE id = 2").Scan(&cnt))
+			require.Zero(t, cnt, "valid CALL EXPLAIN (ANALYZE, FORMAT 'TREE') DELETE must delete id=2")
+			assertGuardRowIntact(t, "after valid CALL control")
+
 			// Valid ANALYZE FORMAT=TREE DELETE control.
-			col, rows := querySingleExplain(t, "EXPLAIN (ANALYZE, FORMAT TREE) DELETE FROM explain_guard WHERE id = 1")
+			col, rows = querySingleExplain(t, "EXPLAIN (ANALYZE, FORMAT TREE) DELETE FROM explain_guard WHERE id = 1")
 			require.Equal(t, "EXPLAIN", col)
 			require.Len(t, rows, 1)
 			require.Contains(t, rows[0], "Analyze:")

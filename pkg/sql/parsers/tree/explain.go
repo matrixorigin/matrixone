@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
 
 func init() {
@@ -71,18 +72,7 @@ type ExplainStmt struct {
 
 func (node *ExplainStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString("explain")
-	if len(node.Options) > 0 {
-		ctx.WriteString(" (")
-		var temp string
-		for _, v := range node.Options {
-			temp += v.Name
-			if v.Value != "NULL" {
-				temp += " " + v.Value
-			}
-			temp += ","
-		}
-		ctx.WriteString(temp[:len(temp)-1] + ")")
-	}
+	formatExplainOptions(ctx, node.Options)
 
 	stmt := node.explainImpl.Statement
 	switch st := stmt.(type) {
@@ -132,18 +122,7 @@ type ExplainAnalyze struct {
 
 func (node *ExplainAnalyze) Format(ctx *FmtCtx) {
 	ctx.WriteString("explain")
-	if len(node.Options) > 0 {
-		ctx.WriteString(" (")
-		var temp string
-		for _, v := range node.Options {
-			temp += v.Name
-			if v.Value != "NULL" {
-				temp += " " + v.Value
-			}
-			temp += ","
-		}
-		ctx.WriteString(temp[:len(temp)-1] + ")")
-	}
+	formatExplainOptions(ctx, node.Options)
 
 	stmt := node.explainImpl.Statement
 	switch st := stmt.(type) {
@@ -383,9 +362,12 @@ func ExplainOptionFormat(options []OptionElem) string {
 	return explainOptionFormat(options)
 }
 
+// normalizeExplainFormat matches EXPLAIN FORMAT values verbatim
+// (case-insensitively). The SQL lexer already removes SQL string delimiters
+// from STRING tokens, so any remaining quotes or surrounding whitespace are
+// literal malformed characters and must not be stripped.
 func normalizeExplainFormat(raw string) (string, bool, bool) {
-	value := strings.ToUpper(strings.Trim(strings.TrimSpace(raw), "'\""))
-	switch value {
+	switch strings.ToUpper(raw) {
 	case "TEXT":
 		return "text", true, true
 	case "JSON":
@@ -402,11 +384,10 @@ func normalizeExplainFormat(raw string) (string, bool, bool) {
 }
 
 func parseExplainBool(raw string) (bool, bool) {
-	value := strings.Trim(strings.TrimSpace(raw), "'\"")
-	if strings.EqualFold(value, "TRUE") || strings.EqualFold(value, "NULL") {
+	if strings.EqualFold(raw, "TRUE") || strings.EqualFold(raw, "NULL") {
 		return true, true
 	}
-	if strings.EqualFold(value, "FALSE") {
+	if strings.EqualFold(raw, "FALSE") {
 		return false, true
 	}
 	return false, false
@@ -417,14 +398,13 @@ func explainOptionFormat(options []OptionElem) string {
 		if !strings.EqualFold(elem.Name, FormatOption) {
 			continue
 		}
-		value := strings.Trim(strings.TrimSpace(elem.Value), "'\"")
-		if value == "" {
+		if elem.Value == "" {
 			break
 		}
-		if format, _, ok := normalizeExplainFormat(value); ok {
+		if format, _, ok := normalizeExplainFormat(elem.Value); ok {
 			return format
 		}
-		return strings.ToLower(value)
+		return strings.ToLower(elem.Value)
 	}
 	return "text"
 }
@@ -443,6 +423,54 @@ func explainOptionEnabled(options []OptionElem, option string) bool {
 	return false
 }
 
+func formatExplainOptions(ctx *FmtCtx, options []OptionElem) {
+	if len(options) == 0 {
+		return
+	}
+	ctx.WriteString(" (")
+	for i, v := range options {
+		if i > 0 {
+			ctx.WriteByte(',')
+		}
+		formatExplainOptionElem(ctx, v)
+	}
+	ctx.WriteByte(')')
+}
+
+// formatExplainOptionElem preserves decoded OptionElem payloads losslessly when
+// re-serializing EXPLAIN ASTs back to SQL (e.g., stored-procedure replay).
+// Canonical bare grammar tokens are emitted bare; all other decoded payloads
+// (including CHECK JSON, whitespace-padded values, or embedded quotes) are
+// emitted as single-quoted SQL string literals so reparsing yields the exact
+// original OptionElem.Value instead of coercing malformed literals into valid
+// options.
+func formatExplainOptionElem(ctx *FmtCtx, v OptionElem) {
+	ctx.WriteString(v.Name)
+	if v.Value == "NULL" {
+		return
+	}
+	ctx.WriteByte(' ')
+	if isBareExplainOptionValue(v.Name, v.Value) {
+		ctx.WriteString(v.Value)
+		return
+	}
+	_, _ = ctx.writeSQLStringLiteral(sqlquote.StringWithMode(v.Value, ctx.NoBackslashEscape()))
+}
+
+func isBareExplainOptionValue(name, value string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case FormatOption:
+		return strings.EqualFold(value, "text") ||
+			strings.EqualFold(value, "json") ||
+			strings.EqualFold(value, "tree") ||
+			strings.EqualFold(value, "traditional")
+	case AnalyzeOption, VerboseOption, PhyPlanOption:
+		return strings.EqualFold(value, "true") || strings.EqualFold(value, "false")
+	default:
+		return false
+	}
+}
+
 // --------------------------------------------------------------------------------------
 // EXPLAIN PhyPlan statement
 type ExplainPhyPlan struct {
@@ -451,18 +479,7 @@ type ExplainPhyPlan struct {
 
 func (node *ExplainPhyPlan) Format(ctx *FmtCtx) {
 	ctx.WriteString("explain")
-	if len(node.Options) > 0 {
-		ctx.WriteString(" (")
-		var temp string
-		for _, v := range node.Options {
-			temp += v.Name
-			if v.Value != "NULL" {
-				temp += " " + v.Value
-			}
-			temp += ","
-		}
-		ctx.WriteString(temp[:len(temp)-1] + ")")
-	}
+	formatExplainOptions(ctx, node.Options)
 
 	stmt := node.explainImpl.Statement
 	switch st := stmt.(type) {

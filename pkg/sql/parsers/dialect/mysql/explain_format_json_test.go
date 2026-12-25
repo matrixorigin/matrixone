@@ -114,7 +114,7 @@ func TestExplainFormatTreeAndTraditionalGrammarAndRoundTrip(t *testing.T) {
 	extractFormat := func(options []tree.OptionElem) string {
 		for _, opt := range options {
 			if strings.EqualFold(opt.Name, tree.FormatOption) {
-				return strings.ToLower(strings.Trim(strings.TrimSpace(opt.Value), "'\""))
+				return strings.ToLower(opt.Value)
 			}
 		}
 		return ""
@@ -203,4 +203,132 @@ func TestExplainTreeAndTraditionalNonReservedIdentifiers(t *testing.T) {
 			require.NotNil(t, stmt)
 		})
 	}
+}
+
+func TestExplainOptionLiteralQuotesPreservedAndRejectedByValidation(t *testing.T) {
+	ctx := context.Background()
+
+	// Valid quoted SQL strings have outer delimiters stripped by the lexer and pass validation.
+	for _, tc := range []struct {
+		sql        string
+		wantFormat string
+		wantAnz    bool
+	}{
+		{sql: "EXPLAIN (ANALYZE, FORMAT 'TREE') SELECT 1", wantFormat: "tree", wantAnz: true},
+		{sql: `EXPLAIN (ANALYZE true, FORMAT "TREE") SELECT 1`, wantFormat: "tree", wantAnz: true},
+		{sql: "EXPLAIN FORMAT=TRADITIONAL SELECT 1", wantFormat: "traditional", wantAnz: false},
+		{sql: "EXPLAIN FORMAT='traditional' SELECT 1", wantFormat: "traditional", wantAnz: false},
+	} {
+		t.Run("valid_"+tc.sql, func(t *testing.T) {
+			stmt, err := ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			var opts []tree.OptionElem
+			mode := ""
+			switch s := stmt.(type) {
+			case *tree.ExplainStmt:
+				opts = s.Options
+			case *tree.ExplainAnalyze:
+				opts = s.Options
+				mode = "ANALYZE"
+			default:
+				t.Fatalf("unexpected statement type %T", stmt)
+			}
+			parsed, err := tree.ParseExplainOptions(ctx, opts, mode)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantFormat, parsed.Format)
+			require.Equal(t, tc.wantAnz, parsed.Analyze)
+		})
+	}
+
+	// Malformed literal quotes or whitespace inside SQL string literals remain in
+	// OptionElem.Value after scanning, survive AST Format -> reparse losslessly
+	// across default/procedure/NO_BACKSLASH_ESCAPES formatting modes, and must be
+	// rejected by tree.ParseExplainOptions before and after reparsing.
+	extractExplainOpts := func(t *testing.T, stmt tree.Statement) ([]tree.OptionElem, string) {
+		t.Helper()
+		if prep, ok := stmt.(*tree.PrepareStmt); ok {
+			stmt = prep.Stmt
+		}
+		switch s := stmt.(type) {
+		case *tree.ExplainStmt:
+			return s.Options, ""
+		case *tree.ExplainAnalyze:
+			return s.Options, "ANALYZE"
+		case *tree.ExplainPhyPlan:
+			return s.Options, "PHYPLAN"
+		default:
+			t.Fatalf("unexpected statement type %T", stmt)
+			return nil, ""
+		}
+	}
+
+	for _, tc := range []struct {
+		sql     string
+		errText string
+	}{
+		{sql: `EXPLAIN (ANALYZE, FORMAT 'TREE"') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT '"TREE') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT '"TREE"') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT '''TREE''') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT '""TREE""') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT ' TREE ') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT '') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE, FORMAT 'a\\b') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `EXPLAIN (ANALYZE ' TRUE ', FORMAT TREE) DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'analyze'"},
+		{sql: `EXPLAIN (ANALYZE '"TRUE"', FORMAT TREE) DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'analyze'"},
+		{sql: `EXPLAIN (ANALYZE 'TRUE"', FORMAT TREE) DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'analyze'"},
+		{sql: `EXPLAIN (ANALYZE 'FALSE"', FORMAT TREE) DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'analyze'"},
+		{sql: `EXPLAIN (VERBOSE ' TRUE ') SELECT 1`, errText: "invalid explain option 'verbose'"},
+		{sql: `EXPLAIN (VERBOSE 'TRUE"') SELECT 1`, errText: "invalid explain option 'verbose'"},
+		{sql: `EXPLAIN (PHYPLAN ' TRUE ') SELECT 1`, errText: "invalid explain option 'phyplan'"},
+		{sql: `EXPLAIN (PHYPLAN 'TRUE"') SELECT 1`, errText: "invalid explain option 'phyplan'"},
+		{sql: `PREPARE p_bad FROM EXPLAIN (ANALYZE, FORMAT ' TREE ') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+		{sql: `PREPARE p_bad FROM EXPLAIN (ANALYZE, FORMAT '"TREE"') DELETE FROM t WHERE id = 1`, errText: "invalid explain option 'format'"},
+	} {
+		t.Run("reject_"+tc.sql, func(t *testing.T) {
+			stmt, err := ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			opts, mode := extractExplainOpts(t, stmt)
+			_, err = tree.ParseExplainOptions(ctx, opts, mode)
+			require.Error(t, err)
+			require.Contains(t, strings.ToLower(err.Error()), tc.errText)
+
+			// Verify AST Format -> reparse preserves exact OptionElem payloads across
+			// default formatting, stored-procedure formatting (WithQuoteString(true)),
+			// and NO_BACKSLASH_ESCAPES formatting.
+			for _, fm := range []struct {
+				name      string
+				fmtOpts   []tree.FmtCtxOption
+				parseMode string
+			}{
+				{name: "default", fmtOpts: nil, parseMode: ""},
+				{name: "procedure_quote_string", fmtOpts: []tree.FmtCtxOption{tree.WithQuoteString(true)}, parseMode: ""},
+				{name: "no_backslash_escapes", fmtOpts: []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()}, parseMode: "NO_BACKSLASH_ESCAPES"},
+			} {
+				formatted := tree.StringWithOpts(stmt, dialect.MYSQL, fm.fmtOpts...)
+				reparsed, err := ParseOneWithSQLMode(ctx, formatted, 1, fm.parseMode)
+				require.NoError(t, err, "mode=%s formatted=%s", fm.name, formatted)
+				rtOpts, rtMode := extractExplainOpts(t, reparsed)
+				require.Equal(t, opts, rtOpts, "mode=%s formatted=%s", fm.name, formatted)
+				require.Equal(t, mode, rtMode, "mode=%s formatted=%s", fm.name, formatted)
+				_, err = tree.ParseExplainOptions(ctx, rtOpts, rtMode)
+				require.Error(t, err, "mode=%s formatted=%s", fm.name, formatted)
+				require.Contains(t, strings.ToLower(err.Error()), tc.errText)
+			}
+		})
+	}
+
+	// CHECK JSON payload also round-trips losslessly through AST Format -> reparse.
+	checkStmt, err := ParseOne(ctx, `EXPLAIN (CHECK '["Project", "Table Scan"]') SELECT 1`, 1)
+	require.NoError(t, err)
+	checkOpts, checkMode := extractExplainOpts(t, checkStmt)
+	checkFormatted := tree.StringWithOpts(checkStmt, dialect.MYSQL, tree.WithQuoteString(true))
+	checkReparsed, err := ParseOne(ctx, checkFormatted, 1)
+	require.NoError(t, err, checkFormatted)
+	rtCheckOpts, rtCheckMode := extractExplainOpts(t, checkReparsed)
+	require.Equal(t, checkOpts, rtCheckOpts)
+	require.Equal(t, checkMode, rtCheckMode)
+	parsedCheck, err := tree.ParseExplainOptions(ctx, rtCheckOpts, rtCheckMode)
+	require.NoError(t, err)
+	require.Equal(t, []string{"Project", "Table Scan"}, parsedCheck.CheckExpr)
 }

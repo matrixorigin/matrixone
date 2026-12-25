@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -463,4 +464,56 @@ func TestAttachExplainIndexKeyColsDoesNotMutateSharedPropsBackingArray(t *testin
 	}
 	wg.Wait()
 	require.Nil(t, origProps[:2][1])
+}
+
+func TestBuildPlanRejectsMalformedQuotedExplainOptions(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	ctx := mock.CurrentContext()
+
+	for _, sql := range []string{
+		`EXPLAIN (ANALYZE, FORMAT 'TREE"') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE, FORMAT '"TREE') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE, FORMAT '"TREE"') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE, FORMAT '''TREE''') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE, FORMAT '""TREE""') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE, FORMAT ' TREE ') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE ' TRUE ', FORMAT TREE) SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE '"TRUE"', FORMAT TREE) SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE 'TRUE"', FORMAT TREE) SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE 'FALSE"', FORMAT TREE) SELECT n_nationkey FROM nation`,
+		`EXPLAIN (VERBOSE ' TRUE ') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (VERBOSE 'TRUE"') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (PHYPLAN 'TRUE"') SELECT n_nationkey FROM nation`,
+	} {
+		t.Run("reject_"+sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			built, err := BuildPlan(ctx, stmt, false)
+			require.Nil(t, built)
+			require.Truef(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "sql=%q got=%v", sql, err)
+
+			// Stored-procedure replay formats with WithQuoteString(true) and reparses;
+			// BuildPlan must still reject the reparsed AST with ErrInvalidInput.
+			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteString(true))
+			reparsed, err := mysql.ParseOne(ctx.GetContext(), formatted, 1)
+			require.NoError(t, err, formatted)
+			built, err = BuildPlan(ctx, reparsed, false)
+			require.Nil(t, built)
+			require.Truef(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "formatted=%q got=%v", formatted, err)
+		})
+	}
+
+	for _, sql := range []string{
+		`EXPLAIN (ANALYZE, FORMAT 'TREE') SELECT n_nationkey FROM nation`,
+		`EXPLAIN (ANALYZE true, FORMAT "TREE") SELECT n_nationkey FROM nation`,
+		`EXPLAIN FORMAT=TRADITIONAL SELECT n_nationkey FROM nation`,
+	} {
+		t.Run("valid_"+sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			built, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			require.NotNil(t, built.GetQuery())
+		})
+	}
 }
