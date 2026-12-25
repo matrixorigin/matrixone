@@ -1,0 +1,2351 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+func newCollationU0000Mock(t *testing.T) *MockOptimizer {
+	t.Helper()
+	mock := newMySQLSpecialOrderMock()
+	const ddl = "CREATE TABLE u0000_t (" +
+		"id INT PRIMARY KEY, " +
+		"c0900 VARCHAR(32) COLLATE utf8mb4_0900_ai_ci, " +
+		"cuni VARCHAR(32) COLLATE utf8mb4_unicode_ci, " +
+		"cgen VARCHAR(32) COLLATE utf8mb4_general_ci, " +
+		"cbin VARCHAR(32) COLLATE utf8mb4_bin, " +
+		"cdef VARCHAR(32)" +
+		")"
+	p, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	td := p.GetDdl().GetCreateTable().TableDef
+	td.Createsql = ddl
+	td.TblId = 9101
+	mock.ctxt.objects["u0000_t"] = &planpb.ObjectRef{Obj: 9101, SchemaName: "tpch", ObjName: "u0000_t"}
+	mock.ctxt.tables["u0000_t"] = td
+
+	td2 := DeepCopyTableDef(td, true)
+	td2.Name = "u0000_t2"
+	td2.TblId = 9102
+	mock.ctxt.objects["u0000_t2"] = &planpb.ObjectRef{Obj: 9102, SchemaName: "tpch", ObjName: "u0000_t2"}
+	mock.ctxt.tables["u0000_t2"] = td2
+	return mock
+}
+
+func exprHasFuncName(root *planpb.Expr, name string) bool {
+	found := false
+	_ = visitPlanExprTree(root, func(e *planpb.Expr) error {
+		if fn := e.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, name) {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
+func planHasFunc(p *planpb.Plan, name string) bool {
+	return len(groupedNumericFunctions(p, name)) > 0
+}
+
+func TestCollationU0000PlannerControls(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	for _, tc := range []struct {
+		sql      string
+		wantFunc string
+	}{
+		{"SELECT 'a' COLLATE utf8mb4_general_ci = 'A'", "_enum_general_ci_key"},
+		{"SELECT 'a' COLLATE utf8mb4_bin = 'A'", "_collation_utf8_bin_key"},
+		{"SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE'", "_unicode_ci_key"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			require.True(t, planHasFunc(p, tc.wantFunc), tc.sql)
+		})
+	}
+}
+
+func TestCollationU0000PlannerRewrites(t *testing.T) {
+	mock := newCollationU0000Mock(t)
+
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantFunc string
+	}{
+		{
+			name:     "convert 0900_ai_ci eq",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ''",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "convert unicode_ci eq",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_unicode_ci) = ''",
+			wantFunc: "_unicode_ci_key",
+		},
+		{
+			name:     "convert general_ci eq",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_general_ci) = ''",
+			wantFunc: "_enum_general_ci_key",
+		},
+		{
+			name:     "convert bin eq",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_bin) = ''",
+			wantFunc: "_collation_utf8_bin_key",
+		},
+		{
+			name:     "char using 0900_ai_ci eq",
+			sql:      "SELECT (CHAR(0 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ''",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "0900_ai_ci lt",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) < ' '",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "0900_ai_ci between",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) BETWEEN '' AND 'a'",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "0900_ai_ci not between",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) NOT BETWEEN '' AND 'a'",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "0900_ai_ci in",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) IN ('', 'a')",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "0900_ai_ci case when",
+			sql:      "SELECT CASE (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) WHEN '' THEN 1 ELSE 0 END",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "0900_ai_ci like",
+			sql:      "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) LIKE ''",
+			wantFunc: "_uca0900_ai_ci_like",
+		},
+		{
+			name:     "0900_ai_ci regexp",
+			sql:      "SELECT (CONVERT(0x61 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) REGEXP '^A$'",
+			wantFunc: "reg_match",
+		},
+		{
+			name:     "0900_ai_ci literal eq",
+			sql:      "SELECT 'a' COLLATE utf8mb4_0900_ai_ci = 'A'",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "non-string collate",
+			sql:      "SELECT (123 COLLATE utf8mb4_0900_ai_ci) = '123'",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "enum collate",
+			sql:      "SELECT (e COLLATE utf8mb4_0900_ai_ci) = 'low' FROM enum_order_t",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "null collate",
+			sql:      "SELECT (NULL COLLATE utf8mb4_0900_ai_ci) <=> ''",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "column 0900_ai_ci where eq",
+			sql:      "SELECT id FROM u0000_t WHERE c0900 = ''",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "column unicode_ci where eq",
+			sql:      "SELECT id FROM u0000_t WHERE cuni = ''",
+			wantFunc: "_unicode_ci_key",
+		},
+		{
+			name:     "column 0900_ai_ci between",
+			sql:      "SELECT id FROM u0000_t WHERE c0900 BETWEEN '' AND 'a'",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "column 0900_ai_ci not between",
+			sql:      "SELECT id FROM u0000_t WHERE c0900 NOT BETWEEN '' AND 'a'",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "column 0900_ai_ci order by",
+			sql:      "SELECT id, c0900 FROM u0000_t ORDER BY c0900",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "column unicode_ci order by",
+			sql:      "SELECT id, cuni FROM u0000_t ORDER BY cuni",
+			wantFunc: "_unicode_ci_order_key",
+		},
+		{
+			name:     "distinct 0900_ai_ci order by",
+			sql:      "SELECT DISTINCT c0900 FROM u0000_t ORDER BY c0900",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "distinct explicit collate order by",
+			sql:      "SELECT DISTINCT cdef FROM u0000_t ORDER BY cdef COLLATE utf8mb4_0900_ai_ci",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "distinct derived collate order by",
+			sql:      "SELECT DISTINCT cdef FROM u0000_t ORDER BY CONCAT(cdef, '') COLLATE utf8mb4_0900_ai_ci",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "distinct unicode_ci order by",
+			sql:      "SELECT DISTINCT cuni FROM u0000_t ORDER BY cuni",
+			wantFunc: "_unicode_ci_order_key",
+		},
+		{
+			name:     "group by 0900_ai_ci",
+			sql:      "SELECT c0900, COUNT(*) FROM u0000_t GROUP BY c0900",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "group by unicode_ci",
+			sql:      "SELECT cuni, COUNT(*) FROM u0000_t GROUP BY cuni",
+			wantFunc: "_unicode_ci_key",
+		},
+		{
+			name:     "count distinct 0900_ai_ci",
+			sql:      "SELECT COUNT(DISTINCT c0900) FROM u0000_t",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "join on 0900_ai_ci",
+			sql:      "SELECT a.id, b.id FROM u0000_t a JOIN u0000_t2 b ON a.c0900 = b.c0900",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "join using 0900_ai_ci",
+			sql:      "SELECT u0000_t.id, u0000_t2.id FROM u0000_t JOIN u0000_t2 USING (c0900)",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:     "join using unicode_ci",
+			sql:      "SELECT u0000_t.id, u0000_t2.id FROM u0000_t JOIN u0000_t2 USING (cuni)",
+			wantFunc: "_unicode_ci_key",
+		},
+		{
+			name:     "union order by 0900_ai_ci",
+			sql:      "SELECT c0900 FROM u0000_t UNION ALL SELECT c0900 FROM u0000_t2 ORDER BY c0900",
+			wantFunc: "_uca0900_ai_ci_key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err, tc.sql)
+			require.True(t, planHasFunc(p, tc.wantFunc), "expected %s in plan for %s", tc.wantFunc, tc.sql)
+		})
+	}
+
+	// Explicit collation conflicts raise MySQL 1267.
+	for _, sql := range []string{
+		"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ('' COLLATE utf8mb4_unicode_ci)",
+		"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ('' COLLATE utf8mb4_general_ci)",
+		"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = ('' COLLATE utf8mb4_bin)",
+		"SELECT c0900 COLLATE utf8mb4_0900_ai_ci = c0900 COLLATE utf8mb4_bin FROM u0000_t",
+	} {
+		t.Run("conflict/"+sql, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, sql)
+			require.ErrorContains(t, err, "Illegal mix of collations")
+			var mix *moerr.Error
+			require.ErrorAs(t, err, &mix)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+		})
+	}
+
+	// Unsupported collation preserves 4.2-dev fallback behavior (no crash/error),
+	// explicit binary collation stays on binary comparison, and unresolved inner
+	// expressions propagate binding errors cleanly.
+	t.Run("unsupported binary and error paths", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE latin1_swedish_ci) = ''")
+		require.NoError(t, err)
+		require.False(t, planHasFunc(p, "_uca0900_ai_ci_key"))
+
+		pBin, err := runOneStmt(mock, t, "SELECT (CONVERT(0x00 USING utf8mb4) COLLATE binary) = ''")
+		require.NoError(t, err)
+		require.False(t, planHasFunc(pBin, "_uca0900_ai_ci_key"))
+
+		_, err = runOneStmt(mock, t, "SELECT (no_such_col COLLATE utf8mb4_0900_ai_ci) FROM u0000_t")
+		require.Error(t, err)
+	})
+
+	// Window, ROLLUP, NAME_CONST, prepared param, generated column, and INSERT AST traversal.
+	t.Run("ast traversal sites", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT c0900, SUM(id) OVER (PARTITION BY c0900 COLLATE utf8mb4_0900_ai_ci ORDER BY id) FROM u0000_t",
+			"SELECT c0900, COUNT(*) FROM u0000_t GROUP BY c0900 WITH ROLLUP ORDER BY c0900 COLLATE utf8mb4_0900_ai_ci",
+			"SELECT NAME_CONST('k', 'v' COLLATE utf8mb4_0900_ai_ci)",
+			"INSERT INTO u0000_t (id, c0900) VALUES (1, CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)",
+			"SELECT id FROM u0000_t WHERE c0900 IN (SELECT c0900 FROM u0000_t2)",
+		} {
+			_, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+		}
+
+		// Prepared statement with ? COLLATE utf8mb4_0900_ai_ci and window frame param traversal.
+		for _, sql := range []string{
+			"SELECT (? COLLATE utf8mb4_0900_ai_ci) = ?",
+			"SELECT SUM(id) OVER (ORDER BY cdef COLLATE utf8mb4_0900_ai_ci ROWS BETWEEN ? PRECEDING AND CURRENT ROW) FROM u0000_t",
+			"SELECT SUM(CAST(cdef COLLATE utf8mb4_0900_ai_ci AS INT)) FROM (SELECT ? AS cdef) s",
+		} {
+			stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err, sql)
+			p, err := BuildPlan(mock.CurrentContext(), stmts[0], true)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p)
+		}
+
+		// User variable with COLLATE.
+		_, err := runOneStmt(mock, t, "SELECT (@x COLLATE utf8mb4_0900_ai_ci) = ''")
+		require.NoError(t, err)
+	})
+
+	// Generated column ALTER rewrite and keyword-literal recovery with CollateExpr.
+	t.Run("alter generated column collate", func(t *testing.T) {
+		ddl := "CREATE TABLE g_t (id INT PRIMARY KEY, `null` VARCHAR(16), g VARCHAR(16) AS (CONCAT(`null`, '') COLLATE utf8mb4_0900_ai_ci) STORED)"
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = 9103
+		mock.ctxt.objects["g_t"] = &planpb.ObjectRef{Obj: 9103, SchemaName: "tpch", ObjName: "g_t"}
+		mock.ctxt.tables["g_t"] = td
+
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE g_t ADD COLUMN x INT")
+		require.NoError(t, err)
+
+		// Exercise recoverGeneratedKeywordLiterals traversal through CollateExpr.
+		stmt, spec, err := parseGeneratedColumnOrigin(t.Context(), "CONCAT(null, '') COLLATE utf8mb4_0900_ai_ci", true)
+		require.NoError(t, err)
+		defer stmt.Free()
+		attr := extractGeneratedAttr(spec)
+		genCol := td.Cols[2]
+		recovered := recoverGeneratedKeywordLiterals(attr.Expr, genCol.GeneratedCol.Expr, td.Cols)
+		require.Contains(t, formatReplayableGeneratedColumnExpr(recovered), "`null`")
+	})
+
+	// Correlated set safety check recognizes _uca0900_ai_ci_key and _unicode_ci_key.
+	t.Run("correlated set key safety", func(t *testing.T) {
+		col := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 32},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
+		}
+		for _, fnName := range []string{"_uca0900_ai_ci_key", "_unicode_ci_key"} {
+			keyExpr, err := BindFuncExprImplByPlanExpr(t.Context(), fnName, []*planpb.Expr{col})
+			require.NoError(t, err)
+			require.True(t, correlatedSetExpressionSafeWithColumns(keyExpr, nil), fnName)
+		}
+	})
+}
+
+// assertNoPlannerOnlyCollationInPlan recursively walks the entire protobuf
+// graph via reflection so NO field (RowsetData, TableDef.Checks, DCL
+// SetVariables, Prepare.Plan, IndexReaderParam, OdkuActions, etc.) AND NO
+// serialized Expr_Vec / LiteralVec.Data payload can leak planner-only UCA
+// markers (224/255) outside the planner.
+func assertNoPlannerOnlyCollationInPlan(t *testing.T, root any) {
+	t.Helper()
+	planTypeTyp := reflect.TypeOf(planpb.Type{})
+	litVecTyp := reflect.TypeOf(planpb.LiteralVec{})
+	visited := make(map[uintptr]struct{})
+	var walk func(v reflect.Value, path string)
+	walk = func(v reflect.Value, path string) {
+		if !v.IsValid() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			ptr := v.Pointer()
+			if _, seen := visited[ptr]; seen {
+				return
+			}
+			visited[ptr] = struct{}{}
+			walk(v.Elem(), path)
+		case reflect.Interface:
+			if v.IsNil() {
+				return
+			}
+			walk(v.Elem(), path)
+		case reflect.Struct:
+			if v.Type() == planTypeTyp {
+				typ := v.Interface().(planpb.Type)
+				if types.T(typ.Id).IsMySQLString() {
+					require.LessOrEqual(t, typ.EnumEncoding, uint32(types.CharsetUTF8),
+						"planner-only charset %d escaped into %s", typ.EnumEncoding, path)
+				}
+				return
+			}
+			if v.Type() == litVecTyp {
+				lv := v.Interface().(planpb.LiteralVec)
+				if len(lv.Data) > 0 {
+					var vec vector.Vector
+					require.NoError(t, vec.UnmarshalBinary(lv.Data), "decode LiteralVec at %s", path)
+					vt := vec.GetType()
+					if vt.Oid.IsMySQLString() {
+						require.LessOrEqual(t, vt.Charset, uint8(types.CharsetUTF8),
+							"planner-only charset %d escaped inside LiteralVec.Data at %s", vt.Charset, path)
+					}
+					pbVec, err := vector.VectorToProtoVector(&vec)
+					require.NoError(t, err, "VectorToProtoVector at %s", path)
+					_, err = vector.ProtoVectorToVector(pbVec)
+					require.NoError(t, err, "ProtoVectorToVector at %s", path)
+				}
+				return
+			}
+			vt := v.Type()
+			for i := 0; i < v.NumField(); i++ {
+				f := vt.Field(i)
+				if !f.IsExported() {
+					continue
+				}
+				walk(v.Field(i), path+"."+f.Name)
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i), fmt.Sprintf("%s[%d]", path, i))
+			}
+		case reflect.Map:
+			iter := v.MapRange()
+			for iter.Next() {
+				walk(iter.Value(), fmt.Sprintf("%s[%v]", path, iter.Key().Interface()))
+			}
+		}
+	}
+	walk(reflect.ValueOf(root), "root")
+}
+
+func assertVectorProtoRoundTrip(t *testing.T, typ planpb.Type) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	native := vector.ProtoTypeToType(typ)
+	vec := vector.NewVec(native)
+	defer vec.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytes(vec, []byte{0x00}, false, proc.Mp()))
+	pbVec, err := vector.VectorToProtoVector(vec)
+	require.NoError(t, err)
+	restored, err := vector.ProtoVectorToVector(pbVec)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x00}, restored.GetBytesAt(0))
+}
+
+func TestCollationU0000R2Boundaries(t *testing.T) {
+	mock := newCollationU0000Mock(t)
+
+	// H1: planner-only UCA markers (224/255) MUST NOT escape into CTAS, views,
+	// query outputs, or vector wire codecs.
+	t.Run("H1_no_planner_charset_escape", func(t *testing.T) {
+		ctasPlan, err := buildSingleStmt(mock, t, "CREATE TABLE copied AS SELECT c0900, cuni FROM u0000_t")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, ctasPlan)
+		ctasCols := ctasPlan.GetDdl().GetCreateTable().TableDef.Cols
+		require.GreaterOrEqual(t, len(ctasCols), 2)
+		require.Equal(t, "c0900", ctasCols[0].Name)
+		require.Equal(t, "cuni", ctasCols[1].Name)
+		require.Equal(t, uint32(types.EnumCollationLegacy), ctasCols[0].Typ.EnumEncoding)
+		require.Equal(t, uint32(types.CharsetUTF8), ctasCols[1].Typ.EnumEncoding)
+		assertVectorProtoRoundTrip(t, ctasCols[0].Typ)
+		assertVectorProtoRoundTrip(t, ctasCols[1].Typ)
+
+		viewPlan, err := buildSingleStmt(mock, t, "CREATE VIEW v_u0000 AS SELECT c0900, cuni FROM u0000_t")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, viewPlan)
+		viewCols := viewPlan.GetDdl().GetCreateView().TableDef.Cols
+		require.Len(t, viewCols, 2)
+		require.Equal(t, uint32(types.EnumCollationLegacy), viewCols[0].Typ.EnumEncoding)
+		require.Equal(t, uint32(types.CharsetUTF8), viewCols[1].Typ.EnumEncoding)
+		assertVectorProtoRoundTrip(t, viewCols[0].Typ)
+		assertVectorProtoRoundTrip(t, viewCols[1].Typ)
+
+		for _, sql := range []string{
+			"SELECT c0900, cuni FROM u0000_t WHERE c0900 = '' ORDER BY c0900",
+			"SELECT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)",
+			"SELECT 0x00 = ('' COLLATE utf8mb4_0900_ai_ci)",
+			"CREATE TABLE t_gen_chk (id INT PRIMARY KEY, a VARCHAR(16), g BOOL AS ((a COLLATE utf8mb4_0900_ai_ci) = '') STORED, CHECK ((a COLLATE utf8mb4_0900_ai_ci) != 'x'))",
+			"CREATE TABLE t_def_col (id INT PRIMARY KEY, a VARCHAR(16) DEFAULT (CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci))",
+		} {
+			p, bErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, bErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+		}
+	})
+
+	// H2: commutative mixed-collation conflict rejection across operators,
+	// JOIN ON/USING, CONCAT, CASE, and UNION.
+	t.Run("H2_commutative_mixed_collation_conflicts", func(t *testing.T) {
+		// Create a table with mismatched column collation for JOIN USING test.
+		const ddlMix = "CREATE TABLE u0000_mix (id INT PRIMARY KEY, c0900 VARCHAR(32) COLLATE utf8mb4_unicode_ci)"
+		pMix, err := buildSingleStmt(mock, t, ddlMix)
+		require.NoError(t, err)
+		tdMix := pMix.GetDdl().GetCreateTable().TableDef
+		tdMix.Createsql = ddlMix
+		tdMix.TblId = 9104
+		mock.ctxt.objects["u0000_mix"] = &planpb.ObjectRef{Obj: 9104, SchemaName: "tpch", ObjName: "u0000_mix"}
+		mock.ctxt.tables["u0000_mix"] = tdMix
+
+		for _, sql := range []string{
+			"SELECT c0900 = cuni FROM u0000_t",
+			"SELECT cuni = c0900 FROM u0000_t",
+			"SELECT c0900 = cgen FROM u0000_t",
+			"SELECT cgen = c0900 FROM u0000_t",
+			"SELECT c0900 BETWEEN cuni AND 'z' FROM u0000_t",
+			"SELECT c0900 IN (cuni, 'z') FROM u0000_t",
+			"SELECT c0900 LIKE cuni FROM u0000_t",
+			"SELECT c0900 REGEXP cuni FROM u0000_t",
+			"SELECT a.id FROM u0000_t a JOIN u0000_t2 b ON a.c0900 = b.cuni",
+			"SELECT a.id FROM u0000_t a JOIN u0000_t2 b ON b.cuni = a.c0900",
+			"SELECT u0000_t.id FROM u0000_t JOIN u0000_mix USING (c0900)",
+			"SELECT CONCAT('a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci)",
+			"SELECT CONCAT(c0900, cuni) = ' ' FROM u0000_t",
+			"SELECT CASE WHEN id = 1 THEN 'a' COLLATE utf8mb4_0900_ai_ci ELSE 'b' COLLATE utf8mb4_unicode_ci END FROM u0000_t",
+			"SELECT CASE WHEN id = 1 THEN c0900 ELSE cuni END = ' ' FROM u0000_t",
+			"SELECT c0900 FROM u0000_t UNION SELECT cuni FROM u0000_t2",
+			"SELECT 'a' COLLATE utf8mb4_0900_ai_ci UNION ALL SELECT 'b' COLLATE utf8mb4_unicode_ci",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				_, qErr := runOneStmt(mock, t, sql)
+				require.ErrorContains(t, qErr, "Illegal mix of collations", sql)
+				var mix *moerr.Error
+				require.ErrorAs(t, qErr, &mix)
+				require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+			})
+		}
+
+		// Explicit COLLATE resolves implicit rank-1/rank-2 conflict; CONCAT(c0900, cuni) projection succeeds.
+		for _, sql := range []string{
+			"SELECT c0900 = (cuni COLLATE utf8mb4_0900_ai_ci) FROM u0000_t",
+			"SELECT (cuni COLLATE utf8mb4_0900_ai_ci) = c0900 FROM u0000_t",
+			"SELECT CONCAT(c0900, cuni) FROM u0000_t",
+			"SELECT (CONCAT(c0900, cuni) COLLATE utf8mb4_0900_ai_ci) = ' ' FROM u0000_t",
+		} {
+			_, qErr := runOneStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+		}
+	})
+
+	// H3: ROLLUP/CUBE window detection & rewrite, window frame param discovery,
+	// and explicit query-publication classification for *tree.CollateExpr.
+	t.Run("H3_rollup_window_frame_and_publication_ast", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT c0900, CAST(ROW_NUMBER() OVER (ORDER BY c0900) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS rn FROM u0000_t GROUP BY c0900 WITH ROLLUP",
+			"SELECT c0900, ROW_NUMBER() OVER (ORDER BY c0900) AS rn1, CAST(ROW_NUMBER() OVER (ORDER BY c0900) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS rn2 FROM u0000_t GROUP BY c0900 WITH ROLLUP",
+		} {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err, sql)
+			sel := stmt.(*tree.Select)
+			sc := sel.Select.(*tree.SelectClause)
+			// Verify rollupWindowExprContainsWindow detects window through CollateExpr.
+			foundWin := false
+			for _, se := range sc.Exprs {
+				if rollupWindowExprContainsWindow(se.Expr) {
+					foundWin = true
+				}
+			}
+			require.True(t, foundWin, sql)
+			// Verify rewriteRollupWindowSelect rewrites cleanly preserving CollateExpr.
+			sc.GroupBy.GroupByExprsList = []tree.Exprs{sc.GroupBy.GroupByExprsList[0], {}}
+			rewritten, hasWin := rewriteRollupWindowSelect(sc, sel.OrderBy, sel.Limit, sel.RankOption)
+			require.True(t, hasWin, sql)
+			require.NotNil(t, rewritten, sql)
+			require.Contains(t, strings.ToLower(tree.String(rewritten, dialect.MYSQL)), "collate utf8mb4_0900_ai_ci")
+			stmt.Free()
+
+			// Full plan build succeeds with WINDOW nodes placed above UNION ALL (never per-branch).
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			nodes := p.GetQuery().GetNodes()
+			var hasUnionDescendant func(int32) bool
+			hasUnionDescendant = func(id int32) bool {
+				n := nodes[id]
+				if n.NodeType == planpb.Node_UNION_ALL {
+					return true
+				}
+				for _, ch := range n.Children {
+					if hasUnionDescendant(ch) {
+						return true
+					}
+				}
+				return false
+			}
+			winNodes := 0
+			for _, n := range nodes {
+				if n.NodeType == planpb.Node_WINDOW {
+					winNodes++
+					require.True(t, hasUnionDescendant(n.NodeId), "window node must sit above ROLLUP UNION_ALL: %s", sql)
+				}
+			}
+			require.GreaterOrEqual(t, winNodes, 1, sql)
+		}
+
+		// Window frame param discovery through CollateExpr.
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT (? COLLATE utf8mb4_0900_ai_ci)", 1)
+		require.NoError(t, err)
+		expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+		require.True(t, hasWindowFrameParam(expr))
+		stmt.Free()
+
+		// Query publication explicitly classifies CollateExpr (fail-closed, not generic fallback).
+		pubStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT c0900 COLLATE utf8mb4_0900_ai_ci FROM u0000_t", 1)
+		require.NoError(t, err)
+		pubExpr := pubStmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+		require.Equal(t, "COLLATE expression", firstQueryPublicationExprIssue(pubExpr, false))
+		pubStmt.Free()
+	})
+
+	// H4: internal collation functions are rejected from direct AST-origin SQL & schema DDL.
+	t.Run("H4_reject_direct_sql_internal_collation_funcs", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT _uca0900_ai_ci_key('a')",
+			"SELECT _UCA0900_AI_CI_KEY('a')",
+			"SELECT _unicode_ci_order_key('a')",
+			"SELECT _uca0900_ai_ci_like('a', 'a', '!')",
+			"CREATE VIEW v_bad AS SELECT _uca0900_ai_ci_key('a')",
+			"CREATE TABLE t_bad_gen (a VARCHAR(10), g VARBINARY(64) AS (_uca0900_ai_ci_key(a)) STORED)",
+			"CREATE TABLE t_bad_chk (a VARCHAR(10), CHECK (_uca0900_ai_ci_key(a) = _uca0900_ai_ci_key('a')))",
+			"CREATE TABLE t_bad_def (a VARBINARY(64) DEFAULT (_uca0900_ai_ci_key('a')))",
+			"CREATE TABLE t_bad_ord (a VARCHAR(10), g VARBINARY(64) AS (_unicode_ci_order_key(a)) STORED)",
+			"CREATE TABLE t_bad_like (a VARCHAR(10), g BOOL AS (_uca0900_ai_ci_like(a, 'a', '!')) STORED)",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				_, err := buildSingleStmt(mock, t, sql)
+				require.Error(t, err, "direct SQL call must be rejected: %s", sql)
+			})
+		}
+
+		// PREPARE direct call also rejected.
+		stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, "SELECT _uca0900_ai_ci_key(?)", 1)
+		require.NoError(t, err)
+		_, err = BuildPlan(mock.CurrentContext(), stmts[0], true)
+		require.Error(t, err)
+	})
+}
+
+type mockUserVarCompilerCtx struct {
+	CompilerContext
+	vars map[string]struct {
+		kind     vector.PrepareParamKind
+		identity uint8
+	}
+}
+
+func (m *mockUserVarCompilerCtx) ResolveUserVariableType(name string) (vector.PrepareParamKind, uint8, bool, error) {
+	v, ok := m.vars[strings.ToLower(name)]
+	if !ok {
+		return vector.PrepareParamNone, 0, true, moerr.NewInvalidInputNoCtx("missing var")
+	}
+	return v.kind, v.identity, true, nil
+}
+
+func TestCollationU0000R3Residuals(t *testing.T) {
+	mock := newCollationU0000Mock(t)
+
+	// R2-H1a: Full-graph planner-exit sanitization across RowsetData, prepared
+	// VALUES ROW / SET, BindSetVariableResultType, TableDef.Checks, ALTER TABLE,
+	// ODKU actions, and every remaining Query/Node protobuf carrier.
+	t.Run("R2_H1a_complete_graph_rowset_dcl_and_scalar_exit", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT v FROM (VALUES ROW('a' COLLATE utf8mb4_0900_ai_ci)) AS d(v)",
+			"SELECT v FROM (VALUES ROW('a' COLLATE utf8mb4_unicode_ci)) AS d(v)",
+			"PREPARE pv FROM 'SELECT v FROM (VALUES ROW(? COLLATE utf8mb4_0900_ai_ci)) AS d(v)'",
+			"PREPARE pvu FROM 'SELECT v FROM (VALUES ROW(? COLLATE utf8mb4_unicode_ci)) AS d(v)'",
+			"PREPARE ps FROM 'SET @v = (''a'' COLLATE utf8mb4_0900_ai_ci)'",
+			"PREPARE psu FROM 'SET @v = (''a'' COLLATE utf8mb4_unicode_ci)'",
+			"SET @v = ('a' COLLATE utf8mb4_0900_ai_ci)",
+			"SET @v = ('a' COLLATE utf8mb4_unicode_ci)",
+			"SET @v = ((CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) = '')",
+			"CREATE TABLE t_chk_r3 (id INT PRIMARY KEY, a VARCHAR(16), CHECK ((a COLLATE utf8mb4_0900_ai_ci) != 'x'))",
+			"CREATE TABLE t_idx_r3 (id INT PRIMARY KEY, c VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, KEY idx_c (c))",
+			"ALTER TABLE u0000_t ADD COLUMN c_add VARCHAR(16) COLLATE utf8mb4_0900_ai_ci",
+			"ALTER TABLE u0000_t MODIFY COLUMN c0900 VARCHAR(64) COLLATE utf8mb4_0900_ai_ci",
+			"INSERT INTO u0000_t (id, c0900, cuni, cgen, cbin, cdef) VALUES (9, 'a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci, 'c', 'd', 'e')",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, sql)
+				require.NoError(t, err, sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+			})
+		}
+
+		// Direct scalar exit BindSetVariableResultType (both literal and NULL).
+		for _, sql := range []string{
+			"SELECT ('a' COLLATE utf8mb4_0900_ai_ci)",
+			"SELECT ('a' COLLATE utf8mb4_unicode_ci)",
+			"SELECT (NULL COLLATE utf8mb4_0900_ai_ci)",
+		} {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err, sql)
+			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			bound, err := BindSetVariableResultType(expr, mock.CurrentContext(), false)
+			stmt.Free()
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, bound)
+			if types.T(bound.Typ.Id).IsMySQLString() {
+				assertVectorProtoRoundTrip(t, bound.Typ)
+			}
+		}
+
+		// Exhaustive synthetic query graph covering every carrier in sanitizeQueryPlanCollations.
+		taggedType := func(enc uint32) planpb.Type {
+			return planpb.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: enc}
+		}
+		taggedExpr := func(enc uint32) *planpb.Expr {
+			return &planpb.Expr{
+				Typ:  taggedType(enc),
+				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "x"}}},
+			}
+		}
+		synthTD := &planpb.TableDef{
+			Cols: []*planpb.ColDef{{
+				Name:         "c",
+				Typ:          taggedType(uca0900AICollation),
+				Default:      &planpb.Default{Expr: taggedExpr(uca0900AICollation)},
+				OnUpdate:     &planpb.OnUpdate{Expr: taggedExpr(unicodeCILiteralCollation)},
+				GeneratedCol: &planpb.GeneratedCol{Expr: taggedExpr(uca0900AICollation)},
+				QueryPublicationMetadata: &planpb.QueryPublicationColumnMetadata{
+					DeclaredType: func() *planpb.Type { t := taggedType(uca0900AICollation); return &t }(),
+				},
+			}},
+			Checks:    []*planpb.CheckDef{{Check: taggedExpr(uca0900AICollation)}},
+			Pkey:      &planpb.PrimaryKeyDef{CompPkeyCol: &planpb.ColDef{Typ: taggedType(unicodeCILiteralCollation)}},
+			ClusterBy: &planpb.ClusterByDef{CompCbkeyCol: &planpb.ColDef{Typ: taggedType(uca0900AICollation)}},
+			Partition: &planpb.Partition{PartitionDefs: []*planpb.PartitionDef{{Def: taggedExpr(unicodeCILiteralCollation)}}},
+		}
+		rfType := taggedType(uca0900AICollation)
+		synthQry := &planpb.Query{
+			Params: []*planpb.Expr{taggedExpr(uca0900AICollation)},
+			BackgroundQueries: []*planpb.Query{{
+				Params: []*planpb.Expr{taggedExpr(unicodeCILiteralCollation)},
+			}},
+			QueryPublicationResultColumns: []*planpb.QueryPublicationResultColumn{{
+				Metadata: &planpb.QueryPublicationColumnMetadata{
+					DeclaredType: func() *planpb.Type { t := taggedType(uca0900AICollation); return &t }(),
+				},
+			}},
+			Nodes: []*planpb.Node{{
+				TableDef:              synthTD,
+				Limit:                 taggedExpr(uca0900AICollation),
+				Offset:                taggedExpr(unicodeCILiteralCollation),
+				Interval:              taggedExpr(uca0900AICollation),
+				Sliding:               taggedExpr(unicodeCILiteralCollation),
+				Timestamp:             taggedExpr(uca0900AICollation),
+				WEnd:                  taggedExpr(unicodeCILiteralCollation),
+				SingleJoinDistinctKey: taggedExpr(uca0900AICollation),
+				TimeWindowPartitionBy: []*planpb.Expr{taggedExpr(unicodeCILiteralCollation)},
+				RowsetData: &planpb.RowsetData{
+					Cols: []*planpb.ColData{{Data: []*planpb.RowsetExpr{{Expr: taggedExpr(uca0900AICollation)}}}},
+				},
+				IndexReaderParam: &planpb.IndexReaderParam{
+					Limit:   taggedExpr(uca0900AICollation),
+					OrderBy: []*planpb.OrderBySpec{{Expr: taggedExpr(unicodeCILiteralCollation)}},
+					DistRange: &planpb.DistRange{
+						LowerBound: taggedExpr(uca0900AICollation),
+						UpperBound: taggedExpr(unicodeCILiteralCollation),
+					},
+				},
+				PreInsertCtx: &planpb.PreInsertCtx{
+					CompPkeyExpr:  taggedExpr(uca0900AICollation),
+					ClusterByExpr: taggedExpr(unicodeCILiteralCollation),
+				},
+				PreInsertSkCtx: &planpb.PreInsertUkCtx{
+					PkType: taggedType(uca0900AICollation),
+				},
+				PreInsertUkCtx: &planpb.PreInsertUkCtx{
+					PkType: taggedType(uca0900AICollation),
+					UkType: taggedType(unicodeCILiteralCollation),
+					OdkuActions: &planpb.OdkuActionCtx{
+						SourceColumns:    []*planpb.Expr{taggedExpr(uca0900AICollation)},
+						OldColumns:       []*planpb.Expr{taggedExpr(unicodeCILiteralCollation)},
+						UpdateExprs:      []*planpb.Expr{taggedExpr(uca0900AICollation)},
+						InsertChecks:     []*planpb.Expr{taggedExpr(unicodeCILiteralCollation)},
+						UpdateChecks:     []*planpb.Expr{taggedExpr(uca0900AICollation)},
+						SourceOrdinal:    taggedExpr(unicodeCILiteralCollation),
+						ForeignKeyChecks: []*planpb.OdkuForeignKeyCheck{{Eligibility: taggedExpr(uca0900AICollation)}},
+						Constraints: []*planpb.OdkuConstraint{
+							nil,
+							{
+								Types:       []planpb.Type{taggedType(uca0900AICollation)},
+								InputKey:    taggedExpr(uca0900AICollation),
+								PriorTarget: taggedExpr(unicodeCILiteralCollation),
+								CurrentKey:  taggedExpr(uca0900AICollation),
+							},
+						},
+						PriorData: &planpb.OdkuPriorData{
+							TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Typ: taggedType(unicodeCILiteralCollation)}}},
+						},
+					},
+				},
+				Fuzzymessage: &planpb.OriginTableMessageForFuzzy{
+					ParentUniqueCols: []*planpb.ColDef{{Typ: taggedType(uca0900AICollation)}},
+				},
+				LockTargets:   []*planpb.LockTarget{{PrimaryColTyp: taggedType(uca0900AICollation), LockRows: taggedExpr(unicodeCILiteralCollation)}},
+				DedupColTypes: []planpb.Type{taggedType(uca0900AICollation)},
+				RuntimeFilterProbeList: []*planpb.RuntimeFilterSpec{{
+					Expr:                   taggedExpr(uca0900AICollation),
+					BuildExpr:              taggedExpr(unicodeCILiteralCollation),
+					ProbeType:              &rfType,
+					KeyComponentProbeTypes: []planpb.Type{taggedType(uca0900AICollation)},
+				}},
+			}},
+		}
+		sanitizeQueryPlanCollations(synthQry)
+		assertNoPlannerOnlyCollationInPlan(t, &planpb.Plan{Plan: &planpb.Plan_Query{Query: synthQry}})
+	})
+
+	// R2-H1b: Set operations (UNION, INTERSECT, EXCEPT, INTERSECT ALL, EXCEPT ALL)
+	// and DISTINCT over VALUES ROW materialize physical UCA equality keys BEFORE
+	// planner-only collation markers are dropped; UNION ALL keeps multiplicity.
+	t.Run("R2_H1b_set_operation_uca_equality_keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			sql      string
+			nodeType planpb.Node_NodeType
+			keyFn    string
+		}{
+			{"SELECT c0900 FROM u0000_t UNION SELECT c0900 FROM u0000_t2", planpb.Node_UNION, "_uca0900_ai_ci_key"},
+			{"SELECT c0900 FROM u0000_t INTERSECT SELECT c0900 FROM u0000_t2", planpb.Node_INTERSECT, "_uca0900_ai_ci_key"},
+			{"SELECT c0900 FROM u0000_t EXCEPT SELECT c0900 FROM u0000_t2", planpb.Node_MINUS, "_uca0900_ai_ci_key"},
+			{"SELECT c0900 FROM u0000_t INTERSECT ALL SELECT c0900 FROM u0000_t2", planpb.Node_INTERSECT_ALL, "_uca0900_ai_ci_key"},
+			{"SELECT c0900 FROM u0000_t EXCEPT ALL SELECT c0900 FROM u0000_t2", planpb.Node_MINUS_ALL, "_uca0900_ai_ci_key"},
+			{"SELECT cuni FROM u0000_t UNION SELECT cuni FROM u0000_t2", planpb.Node_UNION, "_unicode_ci_key"},
+			{"SELECT cuni FROM u0000_t INTERSECT SELECT cuni FROM u0000_t2", planpb.Node_INTERSECT, "_unicode_ci_key"},
+			{"SELECT cuni FROM u0000_t EXCEPT SELECT cuni FROM u0000_t2", planpb.Node_MINUS, "_unicode_ci_key"},
+		} {
+			t.Run(tc.sql, func(t *testing.T) {
+				p, err := runOneStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				foundSet := false
+				for _, n := range p.GetQuery().GetNodes() {
+					if n.NodeType != tc.nodeType {
+						continue
+					}
+					foundSet = true
+					require.Equal(t, []int32{1}, n.GroupByHashKey, tc.sql)
+					require.Len(t, n.GroupBy, 2, tc.sql)
+					require.True(t, exprHasFuncName(n.GroupBy[1], tc.keyFn), "expected %s in set node GroupBy: %s", tc.keyFn, tc.sql)
+				}
+				require.True(t, foundSet, "missing expected set node %v for %s", tc.nodeType, tc.sql)
+			})
+		}
+
+		// UNION ALL must NOT deduplicate or attach GroupBy keys.
+		pAll, err := runOneStmt(mock, t, "SELECT c0900 FROM u0000_t UNION ALL SELECT c0900 FROM u0000_t2")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pAll)
+		for _, n := range pAll.GetQuery().GetNodes() {
+			if n.NodeType == planpb.Node_UNION_ALL {
+				require.Empty(t, n.GroupBy)
+				require.Empty(t, n.GroupByHashKey)
+			}
+		}
+
+		// DISTINCT over VALUES ROW also materializes _uca0900_ai_ci_key.
+		pValDist, err := runOneStmt(mock, t,
+			"SELECT DISTINCT v FROM (VALUES ROW(CONVERT(0x00 USING utf8mb4) COLLATE utf8mb4_0900_ai_ci), ROW('' COLLATE utf8mb4_0900_ai_ci)) AS d(v)")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pValDist)
+		foundAggKey := false
+		for _, n := range pValDist.GetQuery().GetNodes() {
+			if n.NodeType == planpb.Node_AGG && len(n.GroupByHashKey) > 0 && len(n.GroupBy) > 1 {
+				if exprHasFuncName(n.GroupBy[n.GroupByHashKey[0]], "_uca0900_ai_ci_key") {
+					foundAggKey = true
+				}
+			}
+		}
+		require.True(t, foundAggKey, "DISTINCT over VALUES ROW must materialize _uca0900_ai_ci_key")
+
+		// UNION combining an ENUM column (pre-populated GroupByHashKey) and a UCA column.
+		const ddlEU = "CREATE TABLE u0000_eu1 (id INT PRIMARY KEY, e ENUM('a','b'), c VARCHAR(16) COLLATE utf8mb4_0900_ai_ci)"
+		pEU, err := buildSingleStmt(mock, t, ddlEU)
+		require.NoError(t, err)
+		tdEU1 := pEU.GetDdl().GetCreateTable().TableDef
+		tdEU1.Createsql = ddlEU
+		tdEU1.TblId = 9106
+		mock.ctxt.objects["u0000_eu1"] = &planpb.ObjectRef{Obj: 9106, SchemaName: "tpch", ObjName: "u0000_eu1"}
+		mock.ctxt.tables["u0000_eu1"] = tdEU1
+		tdEU2 := DeepCopyTableDef(tdEU1, true)
+		tdEU2.Name = "u0000_eu2"
+		tdEU2.TblId = 9107
+		mock.ctxt.objects["u0000_eu2"] = &planpb.ObjectRef{Obj: 9107, SchemaName: "tpch", ObjName: "u0000_eu2"}
+		mock.ctxt.tables["u0000_eu2"] = tdEU2
+		pEUUnion, err := runOneStmt(mock, t, "SELECT e, c FROM u0000_eu1 UNION SELECT NULL, c FROM u0000_eu2")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pEUUnion)
+		foundEUUnion := false
+		for _, n := range pEUUnion.GetQuery().GetNodes() {
+			if n.NodeType == planpb.Node_UNION {
+				foundEUUnion = true
+				require.True(t, len(n.GroupBy) > len(n.ProjectList))
+				hasUCA := false
+				for _, g := range n.GroupBy {
+					if exprHasFuncName(g, "_uca0900_ai_ci_key") {
+						hasUCA = true
+					}
+				}
+				require.True(t, hasUCA)
+			}
+		}
+		require.True(t, foundEUUnion)
+
+		// unionRawEqualityType must exclude UCA collations.
+		require.False(t, unionRawEqualityType(planpb.Type{Id: int32(types.T_varchar), EnumEncoding: uca0900AICollation}))
+		require.False(t, unionRawEqualityType(planpb.Type{Id: int32(types.T_varchar), EnumEncoding: unicodeCILiteralCollation}))
+	})
+
+	// R2-H2: Order-independent multi-operand collation accumulation across IN,
+	// BETWEEN, CONCAT, CASE, 3-way UNION, plus REGEXP/REGEXP_LIKE unicode_ci vs general_ci.
+	t.Run("R2_H2_associative_multi_operand_and_regexp_unicode_vs_general", func(t *testing.T) {
+		const ddlPerm = "CREATE TABLE u0000_m (" +
+			"id INT PRIMARY KEY, " +
+			"a VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, " +
+			"b VARCHAR(10) COLLATE utf8mb4_unicode_ci, " +
+			"g VARCHAR(10) COLLATE utf8mb4_general_ci, " +
+			"ubin VARCHAR(10) COLLATE utf8mb4_bin, " +
+			"k VARBINARY(10))"
+		pPerm, err := buildSingleStmt(mock, t, ddlPerm)
+		require.NoError(t, err)
+		tdPerm := pPerm.GetDdl().GetCreateTable().TableDef
+		tdPerm.Createsql = ddlPerm
+		tdPerm.TblId = 9105
+		mock.ctxt.objects["u0000_m"] = &planpb.ObjectRef{Obj: 9105, SchemaName: "tpch", ObjName: "u0000_m"}
+		mock.ctxt.tables["u0000_m"] = tdPerm
+
+		// All permutations with VARBINARY (rank 2 binary beats rank 2 CI) succeed cleanly.
+		for _, sql := range []string{
+			"SELECT a IN (b, k) FROM u0000_m",
+			"SELECT a IN (k, b) FROM u0000_m",
+			"SELECT k IN (a, b) FROM u0000_m",
+			"SELECT a IN (b, ubin) FROM u0000_m",
+			"SELECT a IN (ubin, b) FROM u0000_m",
+			"SELECT a BETWEEN b AND k FROM u0000_m",
+			"SELECT a BETWEEN k AND b FROM u0000_m",
+			"SELECT CONCAT(a, b, k) = '' FROM u0000_m",
+			"SELECT CONCAT(a, k, b) = '' FROM u0000_m",
+			"SELECT CONCAT(k, a, b) = '' FROM u0000_m",
+			"SELECT CASE WHEN id = 1 THEN a WHEN id = 2 THEN b ELSE k END = '' FROM u0000_m",
+			"SELECT CASE WHEN id = 1 THEN a WHEN id = 2 THEN k ELSE b END = '' FROM u0000_m",
+			"SELECT a FROM u0000_m UNION SELECT b FROM u0000_m UNION SELECT k FROM u0000_m",
+			"SELECT a FROM u0000_m UNION SELECT k FROM u0000_m UNION SELECT b FROM u0000_m",
+			"SELECT b REGEXP '^A$' FROM u0000_m",
+		} {
+			t.Run("ok/"+sql, func(t *testing.T) {
+				p, qErr := runOneStmt(mock, t, sql)
+				require.NoError(t, qErr, sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+			})
+		}
+
+		// Three-way CI conflicts and unicode_ci vs general_ci REGEXP/REGEXP_LIKE reject in ALL orders.
+		for _, sql := range []string{
+			"SELECT a IN (b, g) FROM u0000_m",
+			"SELECT a IN (g, b) FROM u0000_m",
+			"SELECT b IN (a, g) FROM u0000_m",
+			"SELECT b REGEXP g FROM u0000_m",
+			"SELECT g REGEXP b FROM u0000_m",
+			"SELECT b NOT REGEXP g FROM u0000_m",
+			"SELECT g NOT REGEXP b FROM u0000_m",
+			"SELECT REGEXP_LIKE(b, g) FROM u0000_m",
+			"SELECT REGEXP_LIKE(g, b) FROM u0000_m",
+			"SELECT CONCAT('a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci, 'c' COLLATE utf8mb4_general_ci)",
+			"SELECT CONCAT('c' COLLATE utf8mb4_general_ci, 'a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci)",
+		} {
+			t.Run("conflict/"+sql, func(t *testing.T) {
+				_, qErr := runOneStmt(mock, t, sql)
+				require.ErrorContains(t, qErr, "Illegal mix of collations", sql)
+				var mix *moerr.Error
+				require.ErrorAs(t, qErr, &mix)
+				require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+			})
+		}
+
+		// exactHashJoinEquality rejects conflicting rank-2 CI collations.
+		col0900 := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 10, EnumEncoding: uca0900AICollation, CollationCoercibility: 2, CollationCoercibilitySet: true},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
+		}
+		colUni := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 10, EnumEncoding: unicodeCILiteralCollation, CollationCoercibility: 2, CollationCoercibilitySet: true},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2}},
+		}
+		colBin := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varbinary), Width: 10, EnumEncoding: uint32(types.CharsetBinary), CollationCoercibility: 2, CollationCoercibilitySet: true},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 3}},
+		}
+		require.False(t, exactHashJoinEquality(col0900, colUni))
+
+		// expressionStringCollationForComparison is also order-independent on 3-arg CONCAT.
+		concatABK := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 30},
+			Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "concat"}, Args: []*planpb.Expr{col0900, colUni, colBin}}},
+		}
+		concatAKB := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 30},
+			Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "concat"}, Args: []*planpb.Expr{col0900, colBin, colUni}}},
+		}
+		c1, ok1 := expressionStringCollationForComparison(concatABK, nil, uint32(types.CharsetUTF8))
+		c2, ok2 := expressionStringCollationForComparison(concatAKB, nil, uint32(types.CharsetUTF8))
+		require.True(t, ok1 && ok2)
+		require.Equal(t, uint32(types.CharsetBinary), c1.identity)
+		require.Equal(t, c1, c2)
+
+		// bindEnumVariableTypes propagates re-derived collation errors rather than ignoring them.
+		uvCtx := &mockUserVarCompilerCtx{
+			CompilerContext: mock.CurrentContext(),
+			vars: map[string]struct {
+				kind     vector.PrepareParamKind
+				identity uint8
+			}{
+				"u": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+			},
+		}
+		stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, "SELECT CONCAT(@u, c0900) = c0900 FROM u0000_t", 1)
+		require.NoError(t, err)
+		defer stmts[0].Free()
+		_, err = BuildPlan(uvCtx, stmts[0], false)
+		require.ErrorContains(t, err, "Illegal mix of collations")
+
+		inStmts, err := parsers.Parse(t.Context(), dialect.MYSQL, "SELECT (c0900 COLLATE utf8mb4_0900_ai_ci) IN (@u, '') FROM u0000_t", 1)
+		require.NoError(t, err)
+		defer inStmts[0].Free()
+		pInUV, err := BuildPlan(uvCtx, inStmts[0], false)
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pInUV)
+	})
+}
+
+type sharedCatalogCompilerCtx struct {
+	CompilerContext
+	sharedName string
+	sharedObj  *planpb.ObjectRef
+	sharedTD   *planpb.TableDef
+}
+
+func (c *sharedCatalogCompilerCtx) Resolve(schemaName, tableName string, snapshot *Snapshot) (*planpb.ObjectRef, *planpb.TableDef, error) {
+	if strings.EqualFold(tableName, c.sharedName) {
+		// Mirror pkg/frontend/compiler_context.go:724-737: CloneTableDefForPlan
+		// copies only the TableDef shell + Cols slice, leaving ColDef, Checks,
+		// Default, GeneratedCol, and nested Expr objects shared & immutable.
+		return c.sharedObj, CloneTableDefForPlan(c.sharedTD, true), nil
+	}
+	return c.CompilerContext.Resolve(schemaName, tableName, snapshot)
+}
+
+func TestCollationU0000R4Residuals(t *testing.T) {
+	mock := newCollationU0000Mock(t)
+
+	// R3-H1a.1: Lowering planner-only UCA markers in borrowed catalog TableDef
+	// metadata MUST be strictly copy-on-write and race-free under concurrent
+	// planning and schema reads.
+	t.Run("R3_H1a1_cow_immutable_shared_catalog_tabledef", func(t *testing.T) {
+		// Build a release-era TableDef whose CHECK expression and column
+		// Default/GeneratedCol descendants carry catalog-owned 224/255 markers
+		// (e.g., created on pinned base 74f7babcaa via CHECK (a <> 'x' COLLATE utf8mb4_unicode_ci)).
+		checkLit := &planpb.Expr{
+			Typ: planpb.Type{
+				Id:                       int32(types.T_varchar),
+				Width:                    1,
+				EnumEncoding:             unicodeCILiteralCollation,
+				CollationCoercibility:    0,
+				CollationCoercibilitySet: true,
+			},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "x"}}},
+		}
+		defLit := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 1, EnumEncoding: uca0900AICollation},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "d"}}},
+		}
+		genLit := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 1, EnumEncoding: unicodeCILiteralCollation},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "g"}}},
+		}
+		sharedTD := &planpb.TableDef{
+			TblId:     9201,
+			Name:      "legacy_uca_check",
+			TableType: "r",
+			Createsql: "CREATE TABLE legacy_uca_check (id INT PRIMARY KEY, a VARCHAR(16), CHECK (a <> 'x' COLLATE utf8mb4_unicode_ci))",
+			Cols: []*planpb.ColDef{
+				{Name: "id", Typ: planpb.Type{Id: int32(types.T_int32), NotNullable: true}, Primary: true},
+				{
+					Name:         "a",
+					Typ:          planpb.Type{Id: int32(types.T_varchar), Width: 16},
+					Default:      &planpb.Default{Expr: defLit},
+					GeneratedCol: &planpb.GeneratedCol{Expr: genLit},
+				},
+			},
+			Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			Checks: []*planpb.CheckDef{{
+				Name:      "chk_legacy_uca",
+				Check:     checkLit,
+				OriginSql: "a <> 'x' COLLATE utf8mb4_unicode_ci",
+			}},
+			Name2ColIndex: map[string]int32{"id": 0, "a": 1},
+		}
+		sharedObj := &planpb.ObjectRef{Obj: 9201, SchemaName: "tpch", ObjName: "legacy_uca_check"}
+
+		// Sequential check: plan is sanitized, shared catalog original is untouched.
+		ctx := &sharedCatalogCompilerCtx{
+			CompilerContext: mock.CurrentContext(),
+			sharedName:      "legacy_uca_check",
+			sharedObj:       sharedObj,
+			sharedTD:        sharedTD,
+		}
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT id FROM legacy_uca_check", 1)
+		require.NoError(t, err)
+		p, err := BuildPlan(ctx, stmt, false)
+		stmt.Free()
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, p)
+		require.Equal(t, unicodeCILiteralCollation, sharedTD.Checks[0].Check.Typ.EnumEncoding,
+			"shared catalog CHECK expr must NOT be mutated in-place")
+		require.Equal(t, uca0900AICollation, sharedTD.Cols[1].Default.Expr.Typ.EnumEncoding,
+			"shared catalog Default expr must NOT be mutated in-place")
+		require.Equal(t, unicodeCILiteralCollation, sharedTD.Cols[1].GeneratedCol.Expr.Typ.EnumEncoding,
+			"shared catalog GeneratedCol expr must NOT be mutated in-place")
+
+		// Concurrent check under -race: parallel BuildPlan workers + concurrent catalog readers.
+		var wg sync.WaitGroup
+		for w := 0; w < 6; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				workerMock := newMySQLSpecialOrderMock()
+				workerCtx := &sharedCatalogCompilerCtx{
+					CompilerContext: workerMock.CurrentContext(),
+					sharedName:      "legacy_uca_check",
+					sharedObj:       sharedObj,
+					sharedTD:        sharedTD,
+				}
+				for iter := 0; iter < 10; iter++ {
+					s, pErr := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT id FROM legacy_uca_check", 1)
+					require.NoError(t, pErr)
+					pl, bErr := BuildPlan(workerCtx, s, false)
+					s.Free()
+					require.NoError(t, bErr)
+					assertNoPlannerOnlyCollationInPlan(t, pl)
+				}
+			}()
+		}
+		for r := 0; r < 2; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for iter := 0; iter < 200; iter++ {
+					require.Equal(t, unicodeCILiteralCollation, sharedTD.Checks[0].Check.Typ.EnumEncoding)
+					require.Equal(t, uca0900AICollation, sharedTD.Cols[1].Default.Expr.Typ.EnumEncoding)
+					require.Equal(t, unicodeCILiteralCollation, sharedTD.Cols[1].GeneratedCol.Expr.Typ.EnumEncoding)
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Clean TableDef (no planner markers) keeps exact same pointer (zero copy).
+		cleanTD := &planpb.TableDef{
+			Name: "clean_t",
+			Cols: []*planpb.ColDef{{Name: "c", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 16}}},
+		}
+		cleanQry := &planpb.Query{Nodes: []*planpb.Node{{TableDef: cleanTD}}}
+		sanitizeQueryPlanCollations(cleanQry)
+		require.Same(t, cleanTD, cleanQry.Nodes[0].TableDef)
+
+		// DDL carriers (CreateTable IndexTables, AlterTable, CreateView, AlterView, CreateIndex,
+		// DropTable, CloneTable, ShowVariables) all sanitize COW without mutating shared originals.
+		for _, tc := range []struct {
+			name string
+			ddl  *planpb.DataDefinition
+		}{
+			{"create_table", &planpb.DataDefinition{Definition: &planpb.DataDefinition_CreateTable{CreateTable: &planpb.CreateTable{TableDef: sharedTD, IndexTables: []*planpb.TableDef{sharedTD}}}}},
+			{"alter_table", &planpb.DataDefinition{Definition: &planpb.DataDefinition_AlterTable{AlterTable: &planpb.AlterTable{
+				TableDef: sharedTD, CopyTableDef: sharedTD,
+				ChangeTblColIdMap: map[uint64]*planpb.ColDef{1: sharedTD.Cols[1]},
+				Actions:           []*planpb.AlterTable_Action{{Action: &planpb.AlterTable_Action_AddColumn{AddColumn: &planpb.AlterAddColumn{Type: planpb.Type{Id: int32(types.T_varchar), EnumEncoding: uca0900AICollation}}}}},
+			}}}},
+			{"create_view", &planpb.DataDefinition{Definition: &planpb.DataDefinition_CreateView{CreateView: &planpb.CreateView{TableDef: sharedTD}}}},
+			{"alter_view", &planpb.DataDefinition{Definition: &planpb.DataDefinition_AlterView{AlterView: &planpb.AlterView{TableDef: sharedTD}}}},
+			{"create_index", &planpb.DataDefinition{Definition: &planpb.DataDefinition_CreateIndex{CreateIndex: &planpb.CreateIndex{TableDef: sharedTD}}}},
+			{"create_seq", &planpb.DataDefinition{Definition: &planpb.DataDefinition_CreateSequence{CreateSequence: &planpb.CreateSequence{TableDef: sharedTD}}}},
+			{"alter_seq", &planpb.DataDefinition{Definition: &planpb.DataDefinition_AlterSequence{AlterSequence: &planpb.AlterSequence{TableDef: sharedTD}}}},
+			{"drop_table", &planpb.DataDefinition{Definition: &planpb.DataDefinition_DropTable{DropTable: &planpb.DropTable{TableDef: sharedTD}}}},
+			{"clone_table", &planpb.DataDefinition{Definition: &planpb.DataDefinition_CloneTable{CloneTable: &planpb.CloneTable{SrcTableDef: sharedTD}}}},
+			{"show_vars", &planpb.DataDefinition{Definition: &planpb.DataDefinition_ShowVariables{ShowVariables: &planpb.ShowVariables{Where: []*planpb.Expr{DeepCopyExpr(defLit)}}}}},
+		} {
+			pl := &planpb.Plan{Plan: &planpb.Plan_Ddl{Ddl: tc.ddl}}
+			sanitizePlanCollations(pl)
+			assertNoPlannerOnlyCollationInPlan(t, pl)
+			require.Equal(t, unicodeCILiteralCollation, sharedTD.Checks[0].Check.Typ.EnumEncoding, tc.name)
+			require.Equal(t, uca0900AICollation, sharedTD.Cols[1].Default.Expr.Typ.EnumEncoding, tc.name)
+		}
+
+		// Secondary TableDef descendants (Pkey/ClusterBy/Partition + embedded Expr_Vec)
+		// also trigger COW without mutating shared originals.
+		proc := testutil.NewProcess(t)
+		dirtyVecTyp := types.T_varchar.ToType()
+		dirtyVecTyp.Charset = uint8(uca0900AICollation)
+		dirtyVec := vector.NewVec(dirtyVecTyp)
+		require.NoError(t, vector.AppendBytes(dirtyVec, []byte("v"), false, proc.Mp()))
+		dirtyVecBytes, mErr := dirtyVec.MarshalBinary()
+		dirtyVec.Free(proc.Mp())
+		require.NoError(t, mErr)
+
+		pkeySharedTD := &planpb.TableDef{
+			Name: "shared_pkey",
+			Pkey: &planpb.PrimaryKeyDef{CompPkeyCol: &planpb.ColDef{Name: "__mo_cpkey", Typ: planpb.Type{Id: int32(types.T_varchar), EnumEncoding: uca0900AICollation}}},
+		}
+		partSharedTD := &planpb.TableDef{
+			Name: "shared_part",
+			Partition: &planpb.Partition{PartitionDefs: []*planpb.PartitionDef{{
+				Def: &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 1, Data: dirtyVecBytes}}},
+			}}},
+		}
+		secQry := &planpb.Query{Nodes: []*planpb.Node{{TableDef: pkeySharedTD}, {TableDef: partSharedTD}}}
+		sanitizeQueryPlanCollations(secQry)
+		assertNoPlannerOnlyCollationInPlan(t, &planpb.Plan{Plan: &planpb.Plan_Query{Query: secQry}})
+		require.Equal(t, uca0900AICollation, pkeySharedTD.Pkey.CompPkeyCol.Typ.EnumEncoding)
+		var origPartVec vector.Vector
+		require.NoError(t, origPartVec.UnmarshalBinary(partSharedTD.Partition.PartitionDefs[0].Def.GetVec().Data))
+		require.Equal(t, uint8(uca0900AICollation), origPartVec.GetType().Charset)
+
+		// Query node InsertCtx/PreInsertCtx/DeleteCtx/UpdateCtxList also COW-protect sharedTD.
+		dmlQry := &planpb.Query{
+			Nodes: []*planpb.Node{{
+				InsertCtx:     &planpb.InsertCtx{TableDef: sharedTD},
+				PreInsertCtx:  &planpb.PreInsertCtx{TableDef: sharedTD},
+				DeleteCtx:     &planpb.DeleteCtx{TableDef: sharedTD},
+				UpdateCtxList: []*planpb.UpdateCtx{{TableDef: sharedTD}},
+			}},
+		}
+		sanitizeQueryPlanCollations(dmlQry)
+		assertNoPlannerOnlyCollationInPlan(t, &planpb.Plan{Plan: &planpb.Plan_Query{Query: dmlQry}})
+		require.Equal(t, unicodeCILiteralCollation, sharedTD.Checks[0].Check.Typ.EnumEncoding)
+	})
+
+	// R3-H1a.2: Constant-list folding into Expr_Vec / LiteralVec.Data MUST NOT
+	// serialize planner-only charset 224/255 into binary vector payloads.
+	t.Run("R3_H1a2_constant_list_vector_folding_no_marker_escape", func(t *testing.T) {
+		const ddlFold = "CREATE TABLE uca_fold (" +
+			"id INT PRIMARY KEY, " +
+			"a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+			"u VARCHAR(16) COLLATE utf8mb4_unicode_ci, " +
+			"k VARBINARY(16))"
+		pDDL, err := buildSingleStmt(mock, t, ddlFold)
+		require.NoError(t, err)
+		tdFold := pDDL.GetDdl().GetCreateTable().TableDef
+		tdFold.Createsql = ddlFold
+		tdFold.TblId = 9202
+		mock.ctxt.objects["uca_fold"] = &planpb.ObjectRef{Obj: 9202, SchemaName: "tpch", ObjName: "uca_fold"}
+		mock.ctxt.tables["uca_fold"] = tdFold
+
+		for _, sql := range []string{
+			"SELECT id FROM uca_fold WHERE a IN ('x', 'y', k)",
+			"SELECT id FROM uca_fold WHERE a NOT IN ('x', 'y', k)",
+			"SELECT id FROM uca_fold WHERE a IN (k, 'x', 'y')",
+			"SELECT id FROM uca_fold WHERE u IN ('x', 'y', k)",
+			"SELECT id FROM uca_fold WHERE u NOT IN ('x', 'y', k)",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				p, qErr := runOneStmt(mock, t, sql)
+				require.NoError(t, qErr, sql)
+				// Verify constant-list folding actually materialized an Expr_Vec.
+				foundVec := false
+				for _, n := range p.GetQuery().GetNodes() {
+					for _, list := range [][]*planpb.Expr{n.FilterList, n.BlockFilterList, n.ProjectList} {
+						for _, e := range list {
+							_ = visitPlanExprTree(e, func(cur *planpb.Expr) error {
+								if cur.GetVec() != nil && len(cur.GetVec().Data) > 0 {
+									foundVec = true
+								}
+								return nil
+							})
+						}
+					}
+				}
+				require.True(t, foundVec, "expected folded Expr_Vec in plan for %s", sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+			})
+		}
+
+		// Defensive Expr_Vec re-encoding in SanitizePlanExprCollations.
+		proc := testutil.NewProcess(t)
+		for _, enc := range []uint8{uint8(uca0900AICollation), uint8(unicodeCILiteralCollation)} {
+			typ := types.T_varchar.ToType()
+			typ.Charset = enc
+			vec := vector.NewVec(typ)
+			require.NoError(t, vector.AppendBytes(vec, []byte("x"), false, proc.Mp()))
+			rawData, mErr := vec.MarshalBinary()
+			vec.Free(proc.Mp())
+			require.NoError(t, mErr)
+			vecExpr := &planpb.Expr{
+				Typ:  planpb.Type{Id: int32(types.T_varchar), EnumEncoding: uint32(enc)},
+				Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 1, Data: rawData}},
+			}
+			SanitizePlanExprCollations(vecExpr)
+			assertNoPlannerOnlyCollationInPlan(t, vecExpr)
+		}
+
+		// Plan-side ConstantFold isVec path and EvalFoldExpr list path also sanitize
+		// native vectors before marshaling opaque binary payloads.
+		upperFn, fErr := function.GetFunctionByName(proc.Ctx, "upper", []types.Type{types.T_varchar.ToType()})
+		require.NoError(t, fErr)
+		lit255 := planpb.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: uca0900AICollation}
+		vecListExpr := &planpb.Expr{
+			Typ: lit255,
+			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
+				{Typ: lit255, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "a"}}}},
+				{Typ: lit255, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "b"}}}},
+			}}},
+		}
+		upperOverList := &planpb.Expr{
+			Typ: lit255,
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{Obj: upperFn.GetEncodedOverloadID(), ObjName: "upper"},
+				Args: []*planpb.Expr{DeepCopyExpr(vecListExpr)},
+			}},
+		}
+		foldedVecFn, cfErr := ConstantFold(batch.EmptyForConstFoldBatch, upperOverList, proc, false, true)
+		require.NoError(t, cfErr)
+		require.NotNil(t, foldedVecFn.GetVec())
+		assertNoPlannerOnlyCollationInPlan(t, foldedVecFn)
+
+		listExec, leErr := colexec.NewExpressionExecutor(proc, vecListExpr)
+		require.NoError(t, leErr)
+		defer listExec.Free()
+		execs := []colexec.ExpressionExecutor{listExec}
+		foldExpr := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 16},
+			Expr: &planpb.Expr_Fold{Fold: &planpb.FoldVal{Id: 0}},
+		}
+		require.NoError(t, EvalFoldExpr(proc, foldExpr, &execs))
+		var foldDecoded vector.Vector
+		require.NoError(t, foldDecoded.UnmarshalBinary(foldExpr.GetFold().Data))
+		require.LessOrEqual(t, foldDecoded.GetType().Charset, uint8(types.CharsetUTF8))
+		pbFoldVec, pErr := vector.VectorToProtoVector(&foldDecoded)
+		require.NoError(t, pErr)
+		_, pErr = vector.ProtoVectorToVector(pbFoldVec)
+		require.NoError(t, pErr)
+	})
+
+	// R3-H2: IN / NOT IN with runtime ? or @var MUST preserve known mixed-UCA
+	// conflicts rather than conflating rank-1 conflict (identity 0) with valid
+	// raw legacy identity 0, while keeping legal binary & explicit winners intact.
+	t.Run("R3_H2_in_not_in_runtime_param_preserves_mixed_uca_conflict", func(t *testing.T) {
+		const ddlParam = "CREATE TABLE uca_param (" +
+			"id INT PRIMARY KEY, " +
+			"a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+			"b VARCHAR(16) COLLATE utf8mb4_unicode_ci, " +
+			"g VARCHAR(16) COLLATE utf8mb4_general_ci, " +
+			"ubin VARCHAR(16) COLLATE utf8mb4_bin, " +
+			"k VARBINARY(16))"
+		pDDL, err := buildSingleStmt(mock, t, ddlParam)
+		require.NoError(t, err)
+		tdParam := pDDL.GetDdl().GetCreateTable().TableDef
+		tdParam.Createsql = ddlParam
+		tdParam.TblId = 9203
+		mock.ctxt.objects["uca_param"] = &planpb.ObjectRef{Obj: 9203, SchemaName: "tpch", ObjName: "uca_param"}
+		mock.ctxt.tables["uca_param"] = tdParam
+
+		for _, sql := range []string{
+			"PREPARE s1 FROM 'SELECT a IN (b, ?) FROM uca_param'",
+			"PREPARE s2 FROM 'SELECT a IN (?, b) FROM uca_param'",
+			"PREPARE s3 FROM 'SELECT b IN (a, ?) FROM uca_param'",
+			"PREPARE s4 FROM 'SELECT a NOT IN (b, ?) FROM uca_param'",
+			"PREPARE s5 FROM 'SELECT a NOT IN (?, b) FROM uca_param'",
+			"PREPARE s6 FROM 'SELECT a IN (g, ?) FROM uca_param'",
+			"SELECT a IN (b, @v) FROM uca_param",
+			"SELECT a IN (@v, b) FROM uca_param",
+			"SELECT a NOT IN (b, @v) FROM uca_param",
+		} {
+			t.Run("conflict/"+sql, func(t *testing.T) {
+				_, qErr := buildSingleStmt(mock, t, sql)
+				require.ErrorContains(t, qErr, "Illegal mix of collations", sql)
+				var mix *moerr.Error
+				require.ErrorAs(t, qErr, &mix)
+				require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+			})
+		}
+
+		for _, sql := range []string{
+			"PREPARE ok1 FROM 'SELECT a IN (b, k, ?) FROM uca_param'",
+			"PREPARE ok2 FROM 'SELECT a IN (k, b, ?) FROM uca_param'",
+			"PREPARE ok3 FROM 'SELECT a IN (b COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_param'",
+			"PREPARE ok4 FROM 'SELECT a IN (b, ''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_param'",
+			"PREPARE ok5 FROM 'SELECT a IN (b, ubin, ?) FROM uca_param'",
+			"SELECT a IN (b, k, @v) FROM uca_param",
+			"SELECT a IN (' ' COLLATE utf8mb4_unicode_ci, 'z') FROM uca_param",
+			"SELECT a IN (' ', 'z', b COLLATE utf8mb4_unicode_ci) FROM uca_param",
+			"SELECT a IN ('X', 'Y', ubin) FROM uca_param",
+		} {
+			t.Run("ok/"+sql, func(t *testing.T) {
+				p, qErr := buildSingleStmt(mock, t, sql)
+				require.NoError(t, qErr, sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+			})
+		}
+
+		// Direct bindFuncExprImplByPlanExpr conflict defense-in-depth on IN with mixed UCA columns.
+		col0900 := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: uca0900AICollation},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
+		}
+		colUni := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: unicodeCILiteralCollation},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2}},
+		}
+		paramExpr := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+		}
+		_, directErr := bindFuncExprImplByPlanExpr(t.Context(), "in", []*planpb.Expr{
+			col0900,
+			{Typ: planpb.Type{Id: int32(types.T_tuple)}, Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{colUni, paramExpr}}}},
+		}, nil)
+		require.ErrorContains(t, directErr, "Illegal mix of collations")
+	})
+}
+
+func TestCollationU0000R5Residuals(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	if proc := mock.CurrentContext().GetProcess(); proc != nil {
+		rt := moruntime.ServiceRuntime(proc.GetService())
+		origVer, hadOrig := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
+		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
+		t.Cleanup(func() {
+			if hadOrig {
+				rt.SetGlobalVariables(moruntime.MOProtocolVersion, origVer)
+			} else {
+				rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
+			}
+		})
+	}
+
+	// R4-H1a.1: Real DML BuildPlan (INSERT, INSERT IGNORE, ODKU, UPDATE, REPLACE)
+	// and SELECT on a release-era 224-tagged shared catalog CHECK TableDef MUST NOT
+	// mutate catalog-owned expression leaves (belt: DeepCopyExpr + substituteColRefsInExpr;
+	// suspenders: structural COW across all Plan/Query/Node/DCL/DDL/LockTables carriers
+	// with full TableDef/ColDef field fidelity).
+	t.Run("R4_H1a1_dml_check_and_cow_ownership_and_lock_tables", func(t *testing.T) {
+		const ddlLegacy = "CREATE TABLE legacy_uca_dml (" +
+			"id INT PRIMARY KEY, " +
+			"a VARCHAR(16), " +
+			"CHECK (a <> 'x' COLLATE utf8mb4_unicode_ci))"
+		pDDL, err := buildSingleStmt(mock, t, ddlLegacy)
+		require.NoError(t, err)
+		sharedTD := pDDL.GetDdl().GetCreateTable().TableDef
+		sharedTD.TblId = 9301
+		sharedTD.TableType = catalog.SystemOrdinaryRel
+		sharedTD.Createsql = ddlLegacy
+		sharedTD.OriginalName = "legacy_uca_dml"
+		sharedTD.IsDynamic = true
+		sharedTD.Cols[0].Header = "hdr_id"
+		sharedTD.Cols[1].Header = "hdr_a"
+		sharedTD.Cols[1].LowCard = true
+		if sharedTD.Name2ColIndex == nil {
+			sharedTD.Name2ColIndex = make(map[string]int32, len(sharedTD.Cols)+1)
+			for i, col := range sharedTD.Cols {
+				sharedTD.Name2ColIndex[col.Name] = int32(i)
+			}
+		}
+		if _, hasRowID := sharedTD.Name2ColIndex[catalog.Row_ID]; !hasRowID {
+			sharedTD.Cols = append(sharedTD.Cols, MakeRowIdColDef())
+			sharedTD.Name2ColIndex[catalog.Row_ID] = int32(len(sharedTD.Cols) - 1)
+		}
+		require.Len(t, sharedTD.Checks, 1)
+
+		// Re-inject the exact base-74f7babcaa catalog state: literal 'x' inside
+		// _unicode_ci_key('x') retains planner marker 224 on the shared CHECK expr.
+		var origLitPtr *planpb.Expr
+		_ = visitPlanExprTree(sharedTD.Checks[0].Check, func(cur *planpb.Expr) error {
+			if lit := cur.GetLit(); lit != nil && lit.GetSval() == "x" {
+				cur.Typ.EnumEncoding = unicodeCILiteralCollation
+				cur.Typ.CollationCoercibility = 0
+				cur.Typ.CollationCoercibilitySet = true
+				origLitPtr = cur
+			}
+			return nil
+		})
+		require.NotNil(t, origLitPtr, "expected 'x' literal inside compiled CHECK expression")
+
+		origCheckBytes, mErr := proto.Marshal(sharedTD.Checks[0].Check)
+		require.NoError(t, mErr)
+		sharedObj := &planpb.ObjectRef{Obj: 9301, SchemaName: "tpch", ObjName: "legacy_uca_dml"}
+
+		assertCatalogUnchanged := func(ctxMsg string) {
+			t.Helper()
+			require.Equal(t, unicodeCILiteralCollation, origLitPtr.Typ.EnumEncoding, ctxMsg)
+			curBytes, bErr := proto.Marshal(sharedTD.Checks[0].Check)
+			require.NoError(t, bErr, ctxMsg)
+			require.Equal(t, origCheckBytes, curBytes, ctxMsg)
+		}
+
+		dmlStmts := []string{
+			"SELECT id FROM legacy_uca_dml",
+			"INSERT INTO legacy_uca_dml VALUES (1, 'y')",
+			"INSERT IGNORE INTO legacy_uca_dml VALUES (2, 'y')",
+			"INSERT INTO legacy_uca_dml VALUES (1, 'z') ON DUPLICATE KEY UPDATE a = 'w'",
+			"UPDATE legacy_uca_dml SET a = 'z' WHERE id = 1",
+			"REPLACE INTO legacy_uca_dml VALUES (1, 'z')",
+		}
+
+		sharedCtx := &sharedCatalogCompilerCtx{
+			CompilerContext: mock.CurrentContext(),
+			sharedName:      "legacy_uca_dml",
+			sharedObj:       sharedObj,
+			sharedTD:        sharedTD,
+		}
+		for _, sql := range dmlStmts {
+			t.Run("seq/"+sql, func(t *testing.T) {
+				stmt, pErr := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+				require.NoError(t, pErr, sql)
+				pl, bErr := BuildPlan(sharedCtx, stmt, false)
+				stmt.Free()
+				require.NoError(t, bErr, sql)
+				assertNoPlannerOnlyCollationInPlan(t, pl)
+				assertCatalogUnchanged(sql)
+
+				// Copy-fidelity: COW-cloned TableDef preserves OriginalName/IsDynamic/Header/LowCard.
+				foundTD := false
+				for _, n := range pl.GetQuery().GetNodes() {
+					for _, td := range []*planpb.TableDef{n.TableDef, n.InsertCtx.GetTableDef(), n.PreInsertCtx.GetTableDef()} {
+						if td != nil && td.Name == "legacy_uca_dml" {
+							foundTD = true
+							require.Equal(t, "legacy_uca_dml", td.OriginalName, sql)
+							require.True(t, td.IsDynamic, sql)
+							for _, col := range td.Cols {
+								switch col.Name {
+								case "id":
+									require.Equal(t, "hdr_id", col.Header, sql)
+								case "a":
+									require.Equal(t, "hdr_a", col.Header, sql)
+									require.True(t, col.LowCard, sql)
+								}
+							}
+						}
+					}
+				}
+				require.True(t, foundTD, "expected target TableDef in plan for %s", sql)
+			})
+		}
+
+		// Concurrent -race BuildPlan across SELECT + all DML variants + catalog readers.
+		var wg sync.WaitGroup
+		for w := 0; w < 6; w++ {
+			workerIdx := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				workerMock := newMySQLSpecialOrderMock()
+				workerCtx := &sharedCatalogCompilerCtx{
+					CompilerContext: workerMock.CurrentContext(),
+					sharedName:      "legacy_uca_dml",
+					sharedObj:       sharedObj,
+					sharedTD:        sharedTD,
+				}
+				for iter := 0; iter < 6; iter++ {
+					sql := dmlStmts[(workerIdx+iter)%len(dmlStmts)]
+					s, pErr := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+					require.NoError(t, pErr, sql)
+					pl, bErr := BuildPlan(workerCtx, s, false)
+					s.Free()
+					require.NoError(t, bErr, sql)
+					assertNoPlannerOnlyCollationInPlan(t, pl)
+				}
+			}()
+		}
+		for r := 0; r < 2; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for iter := 0; iter < 100; iter++ {
+					require.Equal(t, unicodeCILiteralCollation, origLitPtr.Typ.EnumEncoding)
+					curBytes, bErr := proto.Marshal(sharedTD.Checks[0].Check)
+					require.NoError(t, bErr)
+					require.Equal(t, origCheckBytes, curBytes)
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Belt check: substituteColRefsInExpr must not alias borrowed non-column leaves.
+		borrowedLit := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 1, EnumEncoding: unicodeCILiteralCollation},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "k"}}},
+		}
+		borrowedCol := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 16},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 0}},
+		}
+		subbed := substituteColRefsInExpr(&planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_bool)},
+			Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: []*planpb.Expr{borrowedCol, borrowedLit}}},
+		}, nil, 0)
+		require.NotSame(t, borrowedCol, subbed.GetF().Args[0])
+		require.NotSame(t, borrowedLit, subbed.GetF().Args[1])
+
+		// DDL LockTables carrier COW + copy-fidelity.
+		lockPlan := &planpb.Plan{Plan: &planpb.Plan_Ddl{Ddl: &planpb.DataDefinition{
+			Definition: &planpb.DataDefinition_LockTables{LockTables: &planpb.LockTables{
+				TableLocks: []*planpb.TableLockInfo{{TableDef: sharedTD}},
+			}},
+		}}}
+		sanitizePlanCollations(lockPlan)
+		assertNoPlannerOnlyCollationInPlan(t, lockPlan)
+		assertCatalogUnchanged("LockTables")
+		lockedTD := lockPlan.GetDdl().GetLockTables().TableLocks[0].TableDef
+		require.NotSame(t, sharedTD, lockedTD)
+		require.Equal(t, "legacy_uca_dml", lockedTD.OriginalName)
+		require.True(t, lockedTD.IsDynamic)
+
+		// Suspenders check: COW sanitization across EVERY Expr variant (Expr_F, Expr_List,
+		// Expr_Lit.Src, Expr_Sub.Child, Expr_W with WindowFunc/PartitionBy/OrderBy/Frame,
+		// Expr_Vec) MUST leave shared borrowed leaves untouched even when embedded directly
+		// into query/node/ODKU/DCL expression lists.
+		proc := testutil.NewProcess(t)
+		dirtyLeaf := func(enc uint32) *planpb.Expr {
+			return &planpb.Expr{
+				Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 8, EnumEncoding: enc},
+				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "s"}}},
+			}
+		}
+		fLeaf := dirtyLeaf(uca0900AICollation)
+		listLeaf := dirtyLeaf(unicodeCILiteralCollation)
+		litSrcLeaf := dirtyLeaf(uca0900AICollation)
+		subChildLeaf := dirtyLeaf(unicodeCILiteralCollation)
+		winFuncLeaf := dirtyLeaf(uca0900AICollation)
+		winPartLeaf := dirtyLeaf(unicodeCILiteralCollation)
+		winOrdLeaf := dirtyLeaf(uca0900AICollation)
+		winStartLeaf := dirtyLeaf(unicodeCILiteralCollation)
+		winEndLeaf := dirtyLeaf(uca0900AICollation)
+		dirtyVecTyp := types.T_varchar.ToType()
+		dirtyVecTyp.Charset = uint8(uca0900AICollation)
+		dirtyVec := vector.NewVec(dirtyVecTyp)
+		require.NoError(t, vector.AppendBytes(dirtyVec, []byte("v"), false, proc.Mp()))
+		dirtyVecBytes, vmErr := dirtyVec.MarshalBinary()
+		dirtyVec.Free(proc.Mp())
+		require.NoError(t, vmErr)
+		vecLeaf := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 1, Data: dirtyVecBytes}},
+		}
+		origVecBytes := append([]byte(nil), dirtyVecBytes...)
+
+		sharedExprs := []*planpb.Expr{
+			{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "f"}, Args: []*planpb.Expr{fLeaf}}}},
+			{Typ: planpb.Type{Id: int32(types.T_tuple)}, Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{listLeaf}}}},
+			{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Src: litSrcLeaf, Value: &planpb.Literal_Sval{Sval: "x"}}}},
+			{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{Child: subChildLeaf}}},
+			{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_W{W: &planpb.WindowSpec{
+				WindowFunc:  winFuncLeaf,
+				PartitionBy: []*planpb.Expr{winPartLeaf},
+				OrderBy:     []*planpb.OrderBySpec{{Expr: winOrdLeaf}},
+				Frame: &planpb.FrameClause{
+					Start: &planpb.FrameBound{Val: winStartLeaf},
+					End:   &planpb.FrameBound{Val: winEndLeaf},
+				},
+			}}},
+			vecLeaf,
+		}
+		qryCOW := &planpb.Query{
+			Nodes: []*planpb.Node{{
+				FilterList: sharedExprs,
+			}},
+		}
+		sanitizeQueryPlanCollations(qryCOW)
+		assertNoPlannerOnlyCollationInPlan(t, &planpb.Plan{Plan: &planpb.Plan_Query{Query: qryCOW}})
+		for name, leaf := range map[string]*planpb.Expr{
+			"fLeaf": fLeaf, "listLeaf": listLeaf, "litSrcLeaf": litSrcLeaf,
+			"subChildLeaf": subChildLeaf, "winFuncLeaf": winFuncLeaf,
+			"winPartLeaf": winPartLeaf, "winOrdLeaf": winOrdLeaf,
+			"winStartLeaf": winStartLeaf, "winEndLeaf": winEndLeaf,
+		} {
+			require.True(t, leaf.Typ.EnumEncoding == uca0900AICollation || leaf.Typ.EnumEncoding == unicodeCILiteralCollation,
+				"borrowed leaf %s must remain untouched", name)
+		}
+		require.Equal(t, origVecBytes, vecLeaf.GetVec().Data)
+
+		// Clean wide expression tree (32 args > 16-slot stack) incurs 0 allocations.
+		wideArgs := make([]*planpb.Expr, 32)
+		for i := range wideArgs {
+			wideArgs[i] = &planpb.Expr{
+				Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 4},
+				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "ok"}}},
+			}
+		}
+		cleanWideExpr := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "concat"}, Args: wideArgs}},
+		}
+		cleanWideQry := &planpb.Query{Nodes: []*planpb.Node{{ProjectList: []*planpb.Expr{cleanWideExpr}}}}
+		allocs := testing.AllocsPerRun(50, func() {
+			sanitizeQueryPlanCollations(cleanWideQry)
+		})
+		require.Zero(t, allocs, "clean wide expression tree must incur 0 allocations")
+		require.Same(t, cleanWideExpr, cleanWideQry.Nodes[0].ProjectList[0])
+	})
+
+	// R4-H2: Explicit textual UCA winner in IN / NOT IN with binary LHS or binary
+	// RHS elements MUST emit a validating CharsetUTF8 (3) cast BEFORE whole-list
+	// collation retagging, across direct, no-param, PREPARE ?, and @var forms.
+	t.Run("R4_H2_binary_left_explicit_uca_in_preserves_utf8_cast", func(t *testing.T) {
+		const ddlBin = "CREATE TABLE uca_binary_left (" +
+			"id INT PRIMARY KEY, " +
+			"k VARBINARY(16), " +
+			"a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci)"
+		pDDL, err := buildSingleStmt(mock, t, ddlBin)
+		require.NoError(t, err)
+		tdBin := pDDL.GetDdl().GetCreateTable().TableDef
+		tdBin.Createsql = ddlBin
+		tdBin.TblId = 9302
+		mock.ctxt.objects["uca_binary_left"] = &planpb.ObjectRef{Obj: 9302, SchemaName: "tpch", ObjName: "uca_binary_left"}
+		mock.ctxt.tables["uca_binary_left"] = tdBin
+
+		hasValidatingUTF8Cast := func(pl *planpb.Plan) bool {
+			found := false
+			var walkPlan func(*planpb.Plan)
+			walkPlan = func(cur *planpb.Plan) {
+				if cur == nil || found {
+					return
+				}
+				if prep := cur.GetDcl().GetPrepare().GetPlan(); prep != nil {
+					walkPlan(prep)
+				}
+				for _, n := range cur.GetQuery().GetNodes() {
+					for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.BlockFilterList} {
+						for _, e := range list {
+							_ = visitPlanExprTree(e, func(node *planpb.Expr) error {
+								fn := node.GetF()
+								if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 {
+									return nil
+								}
+								src := fn.Args[0]
+								tgt := fn.Args[1]
+								srcOid := types.T(src.Typ.Id)
+								isBinSrc := srcOid == types.T_binary || srcOid == types.T_varbinary || srcOid == types.T_blob ||
+									(src.GetLit() != nil && src.GetLit().IsBin)
+								if isBinSrc && types.T(tgt.Typ.Id).IsMySQLString() && tgt.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+									found = true
+								}
+								return nil
+							})
+						}
+					}
+				}
+			}
+			walkPlan(pl)
+			return found
+		}
+
+		for _, sql := range []string{
+			"SELECT k = 'x' COLLATE utf8mb4_0900_ai_ci FROM uca_binary_left",
+			"SELECT k = 'x' COLLATE utf8mb4_unicode_ci FROM uca_binary_left",
+			"SELECT k IN ('x' COLLATE utf8mb4_0900_ai_ci, 'z') FROM uca_binary_left",
+			"SELECT k IN ('x' COLLATE utf8mb4_unicode_ci, 'z') FROM uca_binary_left",
+			"PREPARE p1 FROM 'SELECT k IN (''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'",
+			"PREPARE p2 FROM 'SELECT k IN (?, ''x'' COLLATE utf8mb4_0900_ai_ci) FROM uca_binary_left'",
+			"PREPARE p3 FROM 'SELECT k NOT IN (''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'",
+			"PREPARE p4 FROM 'SELECT k IN (''x'' COLLATE utf8mb4_unicode_ci, ?) FROM uca_binary_left'",
+			"PREPARE p5 FROM 'SELECT k NOT IN (?, ''x'' COLLATE utf8mb4_unicode_ci) FROM uca_binary_left'",
+			"PREPARE p6 FROM 'SELECT k IN (''x'' COLLATE utf8mb4_0900_ai_ci, ''z'', ?) FROM uca_binary_left'",
+			"SELECT k IN ('x' COLLATE utf8mb4_0900_ai_ci, @v) FROM uca_binary_left",
+			"SELECT k NOT IN (@v, 'x' COLLATE utf8mb4_unicode_ci) FROM uca_binary_left",
+			"PREPARE p7 FROM 'SELECT a IN (0xff, ''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'",
+			"PREPARE p8 FROM 'SELECT k IN (0xff, ''x'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_binary_left'",
+		} {
+			t.Run("must_validate/"+sql, func(t *testing.T) {
+				p, qErr := buildSingleStmt(mock, t, sql)
+				require.NoError(t, qErr, sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				require.True(t, hasValidatingUTF8Cast(p), "expected validating CharsetUTF8 cast on binary operand for %s", sql)
+			})
+		}
+
+		// Binary-winner controls MUST NOT coerce VARBINARY to UTF-8 text.
+		for _, sql := range []string{
+			"PREPARE pb1 FROM 'SELECT k IN (''x'', ?) FROM uca_binary_left'",
+			"PREPARE pb2 FROM 'SELECT k IN (''x'' COLLATE binary, ?) FROM uca_binary_left'",
+			"PREPARE pb3 FROM 'SELECT k IN (a, ?) FROM uca_binary_left'",
+		} {
+			t.Run("binary_winner/"+sql, func(t *testing.T) {
+				p, qErr := buildSingleStmt(mock, t, sql)
+				require.NoError(t, qErr, sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				require.False(t, hasValidatingUTF8Cast(p), "binary winner must not emit UTF-8 cast for %s", sql)
+			})
+		}
+	})
+}
+
+func TestCollationU0000R6NumericDomainIn(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	const ddlNum = "CREATE TABLE uca_num_in (" +
+		"id INT PRIMARY KEY, " +
+		"dec_col DECIMAL(10, 2), " +
+		"dt DATE, " +
+		"k VARBINARY(16), " +
+		"a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+		"b VARCHAR(16) COLLATE utf8mb4_unicode_ci)"
+	pDDL, err := buildSingleStmt(mock, t, ddlNum)
+	require.NoError(t, err)
+	tdNum := pDDL.GetDdl().GetCreateTable().TableDef
+	tdNum.Createsql = ddlNum
+	tdNum.TblId = 9303
+	mock.ctxt.objects["uca_num_in"] = &planpb.ObjectRef{Obj: 9303, SchemaName: "tpch", ObjName: "uca_num_in"}
+	mock.ctxt.tables["uca_num_in"] = tdNum
+
+	hasValidatingUTF8Cast := func(pl *planpb.Plan) bool {
+		found := false
+		var walkPlan func(*planpb.Plan)
+		walkPlan = func(cur *planpb.Plan) {
+			if cur == nil || found {
+				return
+			}
+			if prep := cur.GetDcl().GetPrepare().GetPlan(); prep != nil {
+				walkPlan(prep)
+			}
+			for _, n := range cur.GetQuery().GetNodes() {
+				for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.BlockFilterList} {
+					for _, e := range list {
+						_ = visitPlanExprTree(e, func(node *planpb.Expr) error {
+							fn := node.GetF()
+							if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 {
+								return nil
+							}
+							src := fn.Args[0]
+							tgt := fn.Args[1]
+							srcOid := types.T(src.Typ.Id)
+							isBinSrc := srcOid == types.T_binary || srcOid == types.T_varbinary || srcOid == types.T_blob ||
+								(src.GetLit() != nil && src.GetLit().IsBin)
+							if isBinSrc && types.T(tgt.Typ.Id).IsMySQLString() && tgt.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+								found = true
+							}
+							return nil
+						})
+					}
+				}
+			}
+		}
+		walkPlan(pl)
+		return found
+	}
+
+	// R5-H2: Numeric, decimal, and temporal IN / NOT IN MUST stay in the non-text
+	// domain — never emit binary-to-UTF8 casts or textual collation conflicts.
+	for _, sql := range []string{
+		"SELECT id, id IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"SELECT id, id NOT IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"SELECT id, id IN ('256' COLLATE utf8mb4_0900_ai_ci, 0xff) FROM uca_num_in",
+		"SELECT id, id IN (0xff, '256' COLLATE utf8mb4_unicode_ci) FROM uca_num_in",
+		"SELECT id, id NOT IN (0xff, '256' COLLATE utf8mb4_unicode_ci) FROM uca_num_in",
+		"PREPARE pn1 FROM 'SELECT id IN (0xff, ''256'' COLLATE utf8mb4_0900_ai_ci, ?) FROM uca_num_in'",
+		"PREPARE pn2 FROM 'SELECT id NOT IN (?, 0xff, ''256'' COLLATE utf8mb4_unicode_ci) FROM uca_num_in'",
+		"SELECT id IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci, @v) FROM uca_num_in",
+		"SELECT dec_col IN (0xff, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"SELECT dec_col NOT IN (0xff, '256' COLLATE utf8mb4_unicode_ci) FROM uca_num_in",
+		"SELECT dt IN (0xff, '2026-01-01' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"SELECT id IN (k, '256' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"SELECT id IN (a, b) FROM uca_num_in",
+		"PREPARE pn3 FROM 'SELECT id IN (a, b, ?) FROM uca_num_in'",
+	} {
+		t.Run("non_text_lhs/"+sql, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.False(t, hasValidatingUTF8Cast(p), "non-text LHS must not coerce binary RHS to UTF-8 for %s", sql)
+		})
+	}
+
+	// Heterogeneous right list under a textual LHS STILL validates losing binary elements.
+	for _, sql := range []string{
+		"SELECT a IN (0xff, 1, 'x' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"SELECT k IN (0xff, 1, 'x' COLLATE utf8mb4_0900_ai_ci) FROM uca_num_in",
+		"PREPARE pt1 FROM 'SELECT k IN (0xff, 1, ''x'' COLLATE utf8mb4_unicode_ci, ?) FROM uca_num_in'",
+	} {
+		t.Run("text_lhs_hetero/"+sql, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, hasValidatingUTF8Cast(p), "textual LHS must still validate losing binary operand for %s", sql)
+		})
+	}
+}
+
+func TestCollationU0000R7RegexpMatchType(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	const ddlReg = "CREATE TABLE r6_regexp_pattern (" +
+		"id INT PRIMARY KEY, " +
+		"p VARCHAR(16) COLLATE utf8mb4_unicode_ci, " +
+		"p0900 VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+		"g VARCHAR(16) COLLATE utf8mb4_general_ci, " +
+		"ubin VARCHAR(16) COLLATE utf8mb4_bin, " +
+		"vplain VARCHAR(16), " +
+		"k VARBINARY(16), " +
+		"c0900 CHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+		"tuni TEXT COLLATE utf8mb4_unicode_ci)"
+	pDDL, err := buildSingleStmt(mock, t, ddlReg)
+	require.NoError(t, err)
+	tdReg := pDDL.GetDdl().GetCreateTable().TableDef
+	tdReg.Createsql = ddlReg
+	tdReg.TblId = 9304
+	mock.ctxt.objects["r6_regexp_pattern"] = &planpb.ObjectRef{Obj: 9304, SchemaName: "tpch", ObjName: "r6_regexp_pattern"}
+	mock.ctxt.tables["r6_regexp_pattern"] = tdReg
+
+	findRegexpSubjectEncoding := func(pl *planpb.Plan, fnName string) (uint32, bool) {
+		var enc uint32
+		found := false
+		var walkPlan func(*planpb.Plan)
+		walkPlan = func(cur *planpb.Plan) {
+			if cur == nil || found {
+				return
+			}
+			if prep := cur.GetDcl().GetPrepare().GetPlan(); prep != nil {
+				walkPlan(prep)
+			}
+			for _, n := range cur.GetQuery().GetNodes() {
+				for _, e := range n.ProjectList {
+					_ = visitPlanExprTree(e, func(node *planpb.Expr) error {
+						fn := node.GetF()
+						if fn != nil && fn.Func != nil && fn.Func.ObjName == fnName && len(fn.Args) >= 2 && !found {
+							enc = fn.Args[0].Typ.EnumEncoding
+							found = true
+						}
+						return nil
+					})
+				}
+			}
+		}
+		walkPlan(pl)
+		return enc, found
+	}
+
+	planHasFunc := func(pl *planpb.Plan, fnName string) bool {
+		found := false
+		for _, n := range pl.GetQuery().GetNodes() {
+			for _, e := range n.ProjectList {
+				_ = visitPlanExprTree(e, func(node *planpb.Expr) error {
+					if fn := node.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == fnName {
+						found = true
+					}
+					return nil
+				})
+			}
+		}
+		return found
+	}
+
+	// 1. Implicit & explicit UCA (unicode_ci 224 and 0900_ai_ci 255) as subject or
+	// pattern across REGEXP_INSTR/6, REGEXP_SUBSTR/5, REGEXP_REPLACE/6 MUST deliver
+	// CharsetUTF8 (3) on args[0] so runtime regexpMatchTypeDefaultCI stays true.
+	for _, tc := range []struct {
+		fn      string
+		sql     string
+		wantEnc uint32
+	}{
+		{"regexp_instr", "SELECT REGEXP_INSTR('Abc abc', p, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_substr", "SELECT REGEXP_SUBSTR('Abc abc', p, 1, 1, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_replace", "SELECT REGEXP_REPLACE('Abc abc', p, 'X', 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR('Abc abc', p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_substr", "SELECT REGEXP_SUBSTR('Abc abc', p0900, 1, 1, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_replace", "SELECT REGEXP_REPLACE('Abc abc', p0900, 'X', 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(p0900, 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(p0900, vplain, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(vplain, p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern", types.EnumCollationLegacy},
+		{"regexp_instr", "SELECT REGEXP_INSTR(vplain COLLATE utf8mb4_0900_ai_ci, 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(vplain, 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(vplain COLLATE utf8mb4_0900_ai_ci, ubin, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(c0900, 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(tuni, 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "PREPARE pr1 FROM 'SELECT REGEXP_INSTR(?, p0900, 1, 1, 0, ''u'') FROM r6_regexp_pattern'", uint32(types.CharsetUTF8)},
+		{"regexp_instr", "PREPARE pr2 FROM 'SELECT REGEXP_INSTR(p0900, ?, 1, 1, 0, ''u'') FROM r6_regexp_pattern'", uint32(types.CharsetUTF8)},
+		// Binary / utf8mb4_bin precedence controls (must NOT be CharsetUTF8).
+		{"regexp_instr", "SELECT REGEXP_INSTR(p, k, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetBinary)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(p0900, k, 1, 1, 0, 'u') FROM r6_regexp_pattern", uint32(types.CharsetBinary)},
+		{"regexp_instr", "SELECT REGEXP_INSTR(p, ubin, 1, 1, 0, 'u') FROM r6_regexp_pattern", types.EnumCollationUTF8Bin},
+		{"regexp_instr", "SELECT REGEXP_INSTR(p0900, ubin, 1, 1, 0, 'u') FROM r6_regexp_pattern", types.EnumCollationUTF8Bin},
+		{"regexp_instr", "SELECT REGEXP_INSTR(ubin, p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern", types.EnumCollationUTF8Bin},
+		{"regexp_substr", "SELECT REGEXP_SUBSTR(k, 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') FROM r6_regexp_pattern", uint32(types.CharsetUTF8)},
+	} {
+		t.Run("subject_charset/"+tc.sql, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			enc, ok := findRegexpSubjectEncoding(p, tc.fn)
+			require.True(t, ok, "expected %s in plan for %s", tc.fn, tc.sql)
+			require.Equal(t, tc.wantEnc, enc, tc.sql)
+		})
+	}
+
+	// 2. Constant-folded explicit utf8mb4_0900_ai_ci literals MUST evaluate CI (pos 1, not 5).
+	for _, sql := range []string{
+		"SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc', 1, 1, 0, 'u')",
+		"SELECT REGEXP_INSTR('Abc abc', 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 0, 'u')",
+	} {
+		t.Run("const_fold/"+sql, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			proj := p.GetQuery().GetNodes()[len(p.GetQuery().GetNodes())-1].ProjectList[0]
+			if lit := proj.GetLit(); lit != nil {
+				require.Equal(t, int64(1), lit.GetI64Val(), sql)
+			} else {
+				enc, ok := findRegexpSubjectEncoding(p, "regexp_instr")
+				require.True(t, ok, sql)
+				require.Equal(t, uint32(types.CharsetUTF8), enc, sql)
+			}
+		})
+	}
+
+	// 3. Incompatible implicit/explicit UCA ties & rank-1 NONE MUST raise ER_CANT_AGGREGATE_2COLLATIONS.
+	for _, sql := range []string{
+		"SELECT REGEXP_INSTR(p, g, 1, 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_INSTR(g, p, 1, 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_SUBSTR(p, p0900, 1, 1, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_SUBSTR(p0900, p, 1, 1, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_REPLACE(p0900, g, 'X', 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_REPLACE(g, p0900, 'X', 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc' COLLATE utf8mb4_unicode_ci, 1, 1, 0, 'u')",
+		"SELECT REGEXP_INSTR(CONCAT(p, g), 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern",
+	} {
+		t.Run("conflict/"+sql, func(t *testing.T) {
+			_, qErr := buildSingleStmt(mock, t, sql)
+			require.ErrorContains(t, qErr, "Illegal mix of collations", sql)
+			var mix *moerr.Error
+			require.ErrorAs(t, qErr, &mix)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+		})
+	}
+
+	// 4. Value-returning REGEXP_SUBSTR/5 & REGEXP_REPLACE/6 preserve logical UCA
+	// identity (without phantom 3-vs-224/255 conflicts) for downstream consumers.
+	for _, tc := range []struct {
+		sql     string
+		wantKey string
+	}{
+		{"SELECT REGEXP_SUBSTR(vplain COLLATE utf8mb4_0900_ai_ci, '^a.*$', 1, 1, 'u') = 'ab' FROM r6_regexp_pattern", "_uca0900_ai_ci_key"},
+		{"SELECT REGEXP_SUBSTR(vplain COLLATE utf8mb4_0900_ai_ci, 'A' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') = 'a' FROM r6_regexp_pattern", "_uca0900_ai_ci_key"},
+		{"SELECT REGEXP_SUBSTR('Abc abc', p, 1, 1, 'u') = 'Abc' FROM r6_regexp_pattern", "_unicode_ci_key"},
+		{"SELECT REGEXP_REPLACE('Abc abc', p0900, 'X', 1, 0, 'u') = 'x x' FROM r6_regexp_pattern", "_uca0900_ai_ci_key"},
+		{"SELECT REGEXP_SUBSTR(k, 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') = 'abc' FROM r6_regexp_pattern", "_uca0900_ai_ci_key"},
+	} {
+		t.Run("downstream_uca/"+tc.sql, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, planHasFunc(p, tc.wantKey), "expected %s in plan for %s", tc.wantKey, tc.sql)
+		})
+	}
+}
+
+func TestCollationU0000R8RegexpUserVarResultDomain(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	const ddlReg = "CREATE TABLE r8_regexp_uv (" +
+		"id INT PRIMARY KEY, " +
+		"p VARCHAR(16) COLLATE utf8mb4_unicode_ci, " +
+		"p0900 VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+		"g VARCHAR(16) COLLATE utf8mb4_general_ci)"
+	pDDL, err := buildSingleStmt(mock, t, ddlReg)
+	require.NoError(t, err)
+	tdReg := pDDL.GetDdl().GetCreateTable().TableDef
+	tdReg.Createsql = ddlReg
+	tdReg.TblId = 9305
+	mock.ctxt.objects["r8_regexp_uv"] = &planpb.ObjectRef{Obj: 9305, SchemaName: "tpch", ObjName: "r8_regexp_uv"}
+	mock.ctxt.tables["r8_regexp_uv"] = tdReg
+
+	uvCtx := &mockUserVarCompilerCtx{
+		CompilerContext: mock.CurrentContext(),
+		vars: map[string]struct {
+			kind     vector.PrepareParamKind
+			identity uint8
+		}{
+			"r7_flag": {kind: vector.PrepareParamNone, identity: 0},
+			"r7_repl": {kind: vector.PrepareParamNone, identity: 0},
+			"r7_pat":  {kind: vector.PrepareParamNone, identity: 0},
+			"r7_subj": {kind: vector.PrepareParamNone, identity: 0},
+			"r7_gen":  {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+			"r7_bin":  {kind: vector.PrepareParamBinaryString, identity: uint8(types.CharsetBinary)},
+			"r7_pos":  {kind: vector.PrepareParamInteger, identity: 0},
+		},
+	}
+
+	buildUV := func(t *testing.T, sql string) (*planpb.Plan, error) {
+		t.Helper()
+		stmts, pErr := parsers.Parse(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, pErr, sql)
+		defer stmts[0].Free()
+		return BuildPlan(uvCtx, stmts[0], false)
+	}
+
+	planHasFunc := func(pl *planpb.Plan, fnName string) bool {
+		found := false
+		for _, n := range pl.GetQuery().GetNodes() {
+			for _, e := range n.ProjectList {
+				_ = visitPlanExprTree(e, func(node *planpb.Expr) error {
+					if fn := node.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == fnName {
+						found = true
+					}
+					return nil
+				})
+			}
+		}
+		return found
+	}
+
+	findRegexpSubjectEncoding := func(pl *planpb.Plan, fnName string) (uint32, bool) {
+		var enc uint32
+		found := false
+		for _, n := range pl.GetQuery().GetNodes() {
+			for _, e := range n.ProjectList {
+				_ = visitPlanExprTree(e, func(node *planpb.Expr) error {
+					fn := node.GetF()
+					if fn != nil && fn.Func != nil && fn.Func.ObjName == fnName && len(fn.Args) >= 2 && !found {
+						enc = fn.Args[0].Typ.EnumEncoding
+						found = true
+					}
+					return nil
+				})
+			}
+		}
+		return enc, found
+	}
+
+	// Enclosing expressions with user variables in match_type, replacement, pos,
+	// pattern, or subject MUST preserve both the logical UCA result domain
+	// (_uca0900_ai_ci_key / _unicode_ci_key) AND runtime CharsetUTF8 matching.
+	for _, tc := range []struct {
+		fn          string
+		sql         string
+		wantKey     string
+		wantSubjEnc uint32
+	}{
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) = 'Abc' COLLATE utf8mb4_0900_ai_ci",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) = 'Abc '",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_replace",
+			"SELECT REGEXP_REPLACE('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', @r7_repl, @r7_pos, 0, @r7_flag) = 'X' COLLATE utf8mb4_0900_ai_ci",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_replace",
+			"SELECT REGEXP_REPLACE('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', @r7_repl, 1, 0, @r7_flag) = 'X '",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, @r7_pat, 1, 1, 'u') = 'Abc' COLLATE utf8mb4_0900_ai_ci",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, @r7_gen, 1, 1, 'u') = 'Abc' COLLATE utf8mb4_0900_ai_ci",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, @r7_bin, 1, 1, 'u') = 'Abc '",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR(@r7_subj, 'abc' COLLATE utf8mb4_0900_ai_ci, 1, 1, 'u') = 'Abc' COLLATE utf8mb4_0900_ai_ci",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR(@r7_subj, p0900, 1, 1, @r7_flag) = 'Abc ' FROM r8_regexp_uv",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT REGEXP_SUBSTR('Abc abc', p, 1, 1, @r7_flag) = 'abc ' FROM r8_regexp_uv",
+			"_unicode_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT CONCAT(REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag), '!') = 'Abc! '",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+		{
+			"regexp_substr",
+			"SELECT CASE WHEN id = 1 THEN REGEXP_SUBSTR('Abc' COLLATE utf8mb4_0900_ai_ci, 'Abc', 1, 1, @r7_flag) ELSE 'z' END = 'Abc ' FROM r8_regexp_uv",
+			"_uca0900_ai_ci_key",
+			uint32(types.CharsetUTF8),
+		},
+	} {
+		t.Run("preserve_domain/"+tc.sql, func(t *testing.T) {
+			p, qErr := buildUV(t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, planHasFunc(p, tc.wantKey), "expected %s in plan for %s", tc.wantKey, tc.sql)
+			enc, ok := findRegexpSubjectEncoding(p, tc.fn)
+			require.True(t, ok, "expected %s in plan for %s", tc.fn, tc.sql)
+			require.Equal(t, tc.wantSubjEnc, enc, tc.sql)
+		})
+	}
+
+	// Genuine implicit conflict: p0900 vs @r7_gen (general_ci) MUST still reject.
+	t.Run("conflict/implicit_0900_vs_gen_var", func(t *testing.T) {
+		_, qErr := buildUV(t, "SELECT REGEXP_SUBSTR(p0900, @r7_gen, 1, 1, 'u') = 'abc' FROM r8_regexp_uv")
+		require.ErrorContains(t, qErr, "Illegal mix of collations")
+		var mix *moerr.Error
+		require.ErrorAs(t, qErr, &mix)
+		require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+	})
+}
+
+func TestCollationU0000R9OnlyFullGroupByCollationDomain(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
+
+	registerDDL := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		ct := pDDL.GetDdl().GetCreateTable()
+		td := ct.TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+		for idx, idxTbl := range ct.IndexTables {
+			idxID := tblID*10 + uint64(idx+1)
+			idxTbl.TblId = idxID
+			mock.ctxt.objects[idxTbl.Name] = &planpb.ObjectRef{Obj: int64(idxID), SchemaName: "tpch", ObjName: idxTbl.Name}
+			mock.ctxt.tables[idxTbl.Name] = idxTbl
+		}
+	}
+
+	registerDDL("r8_fd", "CREATE TABLE r8_fd (k VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, payload VARCHAR(20), UNIQUE KEY uk_bin(k))", 9310)
+	registerDDL("r8_fd_pk", "CREATE TABLE r8_fd_pk (k VARCHAR(16) COLLATE utf8mb4_bin PRIMARY KEY, v INT)", 9311)
+	registerDDL("r8_fd_cpk", "CREATE TABLE r8_fd_cpk (id INT, k VARCHAR(16) COLLATE utf8mb4_bin, v INT, PRIMARY KEY (id, k))", 9312)
+
+	// Valid exact raw-key controls and COUNT(*)/exact-grouped-expression folded groupings MUST bind cleanly.
+	for _, sql := range []string{
+		"SELECT COUNT(*) FROM r8_fd GROUP BY k",
+		"SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci",
+		"SELECT k COLLATE utf8mb4_unicode_ci, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci",
+		"SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_bin",
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k",
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci, k",
+		"SELECT payload, COUNT(*) FROM r8_fd WHERE k = 'a'",
+		"SELECT COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci",
+		"SELECT k COLLATE utf8mb4_0900_ai_ci, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci",
+		"SELECT v, COUNT(*) FROM r8_fd_pk GROUP BY k",
+		"SELECT v, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci, k",
+		"SELECT COUNT(*) FROM r8_fd_cpk GROUP BY id, k COLLATE utf8mb4_0900_ai_ci",
+		"SELECT v, COUNT(*) FROM r8_fd_cpk GROUP BY id, k",
+	} {
+		t.Run("allowed/"+sql, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+		})
+	}
+
+	// Collated WHERE equality without GROUP BY MUST reject ungrouped columns with
+	// ER_MIX_OF_GROUP_FUNC_AND_FIELDS (MySQL 1140) rather than proving single-value constancy.
+	for _, sql := range []string{
+		"SELECT payload, COUNT(*) FROM r8_fd WHERE k COLLATE utf8mb4_unicode_ci = 'a'",
+		"SELECT payload, COUNT(*) FROM r8_fd WHERE k COLLATE utf8mb4_0900_ai_ci = 'a'",
+		"SELECT k, COUNT(*) FROM r8_fd WHERE k COLLATE utf8mb4_unicode_ci = 'a'",
+	} {
+		t.Run("rejected_1140/"+sql, func(t *testing.T) {
+			_, qErr := buildSingleStmt(mock, t, sql)
+			require.Error(t, qErr, sql)
+			var mErr *moerr.Error
+			require.ErrorAs(t, qErr, &mErr, sql)
+			require.Equal(t, moerr.ER_MIX_OF_GROUP_FUNC_AND_FIELDS, mErr.MySQLCode(), sql)
+		})
+	}
+
+	// Explicit COLLATE changing grouping/equality equivalence MUST reject ungrouped
+	// columns with ER_WRONG_FIELD_WITH_GROUP (MySQL 1055) across UNIQUE KEY, PK,
+	// composite PK, alias/ordinal, ROLLUP, HAVING, ORDER BY, WHERE+GROUP BY, JOIN, and CTEs.
+	for _, sql := range []string{
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci",
+		"SELECT k, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci",
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_0900_ai_ci",
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_general_ci",
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_bin",
+		"SELECT payload, COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci, k WITH ROLLUP",
+		"SELECT k COLLATE utf8mb4_unicode_ci AS gk, payload, COUNT(*) FROM r8_fd GROUP BY gk",
+		"SELECT k COLLATE utf8mb4_unicode_ci AS gk, payload, COUNT(*) FROM r8_fd GROUP BY 1",
+		"SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci HAVING payload = 'p1'",
+		"SELECT COUNT(*) FROM r8_fd GROUP BY k COLLATE utf8mb4_unicode_ci ORDER BY payload",
+		"SELECT payload, COUNT(*) FROM r8_fd WHERE k COLLATE utf8mb4_unicode_ci = 'a' GROUP BY k COLLATE utf8mb4_unicode_ci",
+		"SELECT a.payload, b.payload, COUNT(*) FROM r8_fd a JOIN r8_fd b ON a.k COLLATE utf8mb4_unicode_ci = b.k COLLATE utf8mb4_unicode_ci GROUP BY a.k",
+		"WITH d AS (SELECT k COLLATE utf8mb4_unicode_ci AS gk, payload FROM r8_fd) SELECT payload, COUNT(*) FROM d GROUP BY gk",
+		"SELECT v, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci",
+		"SELECT v, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_unicode_ci",
+		"SELECT v, COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_bin",
+		"SELECT COUNT(*) FROM r8_fd_pk GROUP BY k COLLATE utf8mb4_0900_ai_ci HAVING v > 0",
+		"SELECT v, COUNT(*) FROM r8_fd_cpk GROUP BY id, k COLLATE utf8mb4_0900_ai_ci",
+		"SELECT v, COUNT(*) FROM r8_fd_cpk GROUP BY id, k COLLATE utf8mb4_unicode_ci",
+	} {
+		t.Run("rejected_1055/"+sql, func(t *testing.T) {
+			_, qErr := buildSingleStmt(mock, t, sql)
+			require.Error(t, qErr, sql)
+			var mErr *moerr.Error
+			require.ErrorAs(t, qErr, &mErr, sql)
+			require.Equal(t, moerr.ER_WRONG_FIELD_WITH_GROUP, mErr.MySQLCode(), sql)
+		})
+	}
+}

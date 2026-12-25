@@ -46,6 +46,7 @@ func BindSetVariableResultType(expr tree.Expr, compilerContext CompilerContext, 
 			break
 		}
 	}
+	SanitizePlanExprCollations(result)
 	return result, nil
 }
 

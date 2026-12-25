@@ -658,6 +658,15 @@ func selectTreeHasExportParam(value reflect.Value) bool {
 }
 
 func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*Plan, error) {
+	p, err := buildPlan(ctx, stmt, isPrepareStmt)
+	if err != nil {
+		return nil, err
+	}
+	sanitizePlanCollations(p)
+	return p, nil
+}
+
+func buildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*Plan, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildPlanHistogram.Observe(time.Since(start).Seconds())

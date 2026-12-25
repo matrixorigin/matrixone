@@ -467,6 +467,7 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
+	plan2.SanitizePlanExprCollations(planExpr)
 	if compile.ExprHasFunction(planExpr, sequenceMutator) && readOnlyTxn(feSes) {
 		return nil, moerr.NewCantExecuteInReadOnlyTransaction(ctx)
 	}

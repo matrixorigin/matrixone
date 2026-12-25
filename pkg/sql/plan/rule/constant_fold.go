@@ -128,6 +128,18 @@ func (r *ConstantFold) Apply(node *plan.Node, qry *plan.Query, proc *process.Pro
 
 }
 
+func sanitizeFoldVectorCollation(vec *vector.Vector) {
+	if vec == nil || !vec.GetType().Oid.IsMySQLString() {
+		return
+	}
+	switch typ := vec.GetType(); typ.Charset {
+	case 224:
+		typ.Charset = uint8(types.CharsetUTF8)
+	case 255:
+		typ.Charset = 0
+	}
+}
+
 func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *plan.Expr {
 	if expr == nil {
 		return expr
@@ -164,6 +176,7 @@ func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *pla
 				vec.InplaceSortAndCompact()
 			}
 
+			sanitizeFoldVectorCollation(vec)
 			data, err := vec.MarshalBinary()
 			if err != nil {
 				return expr
@@ -225,6 +238,7 @@ func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *pla
 	}
 
 	if isVec {
+		sanitizeFoldVectorCollation(vec)
 		data, err := vec.MarshalBinary()
 		if err != nil {
 			return expr

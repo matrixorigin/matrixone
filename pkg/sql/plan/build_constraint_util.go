@@ -2655,7 +2655,7 @@ func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableC
 				return nil, moerr.NewInternalError(builder.GetContext(), "invalid CHECK column reference")
 			}
 		}
-		checkExpr := substituteColRefsInExpr(check.Check, tableColProjList, 0)
+		checkExpr := substituteColRefsInExpr(DeepCopyExpr(check.Check), tableColProjList, 0)
 		passExpr, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
 			"coalesce",

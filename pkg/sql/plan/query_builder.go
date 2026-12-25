@@ -2825,6 +2825,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				},
 			}
 		}
+		groups, hashKeys, keyErr := MaterializeSetEqualityKeys(builder.GetContext(), node.GroupBy, nil)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		node.GroupBy = groups
+		node.GroupByHashKey = hashKeys
 
 		remapping = childRemapping
 
@@ -3587,7 +3593,60 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		// Contexts without a dependency owner cannot reuse session-bound plans.
 		builder.qry.Nodes[builder.qry.Steps[len(builder.qry.Steps)-1]].NotCacheable = true
 	}
+	if err := builder.materializeSetEqualityKeys(); err != nil {
+		return nil, err
+	}
+	sanitizeQueryPlanCollations(builder.qry)
 	return builder.qry, nil
+}
+
+// materializeSetEqualityKeys preserves UCA set-membership equality before
+// planner-only collation markers (224/255) are lowered at planner exit.
+func (builder *QueryBuilder) materializeSetEqualityKeys() error {
+	for _, node := range builder.qry.Nodes {
+		if node == nil || len(node.ProjectList) == 0 || len(node.GroupBy) > 0 {
+			continue
+		}
+		switch node.NodeType {
+		case plan.Node_UNION, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+		default:
+			continue
+		}
+		needsUCAKey := false
+		checkIdx := func(pos int) {
+			if pos < 0 || pos >= len(node.ProjectList) || node.ProjectList[pos] == nil {
+				return
+			}
+			enc := node.ProjectList[pos].Typ.EnumEncoding
+			if types.T(node.ProjectList[pos].Typ.Id).IsMySQLString() &&
+				(enc == unicodeCILiteralCollation || enc == uca0900AICollation) {
+				needsUCAKey = true
+			}
+		}
+		if len(node.GroupByHashKey) == 0 {
+			for i := range node.ProjectList {
+				checkIdx(i)
+			}
+		} else {
+			for _, pos := range node.GroupByHashKey {
+				checkIdx(int(pos))
+			}
+		}
+		if !needsUCAKey {
+			continue
+		}
+		visible := make([]*plan.Expr, len(node.ProjectList))
+		for i, expr := range node.ProjectList {
+			visible[i] = GetColExpr(expr.Typ, 0, int32(i))
+		}
+		groups, hashKeys, err := MaterializeSetEqualityKeys(builder.GetContext(), visible, node.GroupByHashKey)
+		if err != nil {
+			return err
+		}
+		node.GroupBy = groups
+		node.GroupByHashKey = hashKeys
+	}
+	return nil
 }
 
 func (builder *QueryBuilder) buildUnion(stmt *tree.UnionClause, astOrderBy tree.OrderBy, astLimit *tree.Limit, astRankOption *tree.RankOption, ctx *BindContext, isRoot bool) (int32, error) {
@@ -3841,6 +3900,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
 				if hasSetCollation {
+					if err := setCollation.conflictError(builder.GetContext(), "UNION"); err != nil {
+						return 0, err
+					}
 					setCollation.apply(&targetType)
 				}
 			}
@@ -3860,7 +3922,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					if argsType[idx].Oid == types.T_any || isNullLiteralExpr(node.ProjectList[columnIdx]) {
 						node.ProjectList[columnIdx].Typ = targetType
 					} else {
-						node.ProjectList[columnIdx], err = appendCastBeforeExpr(builder.GetContext(), node.ProjectList[columnIdx], targetType)
+						castTarget := targetType
+						sanitizePlannerCollationType(&castTarget, false)
+						node.ProjectList[columnIdx], err = appendCastBeforeExpr(builder.GetContext(), node.ProjectList[columnIdx], castTarget)
 						if err != nil {
 							return 0, err
 						}
@@ -5833,6 +5897,8 @@ func seedPreparedNumericAggregateExprColumnTargets(
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
 	case *tree.CastExpr:
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
+	case *tree.CollateExpr:
+		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
 	case *tree.BitCastExpr:
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, item.Expr)
 	case *tree.Tuple:
@@ -7005,6 +7071,14 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 		next := *e
 		next.Expr = child
 		return &next, true
+	case *tree.CollateExpr:
+		child, ok := rewriteRollupWindowExpr(e.Expr, state)
+		if !ok {
+			return nil, false
+		}
+		next := *e
+		next.Expr = child
+		return &next, true
 	case *tree.Tuple:
 		exprs, ok := rewriteRollupWindowExprs(e.Exprs, state)
 		if !ok {
@@ -7253,6 +7327,8 @@ func rollupWindowExprContainsWindow(expr tree.Expr) bool {
 	case *tree.ParenExpr:
 		return rollupWindowExprContainsWindow(e.Expr)
 	case *tree.CastExpr:
+		return rollupWindowExprContainsWindow(e.Expr)
+	case *tree.CollateExpr:
 		return rollupWindowExprContainsWindow(e.Expr)
 	case *tree.BitCastExpr:
 		return rollupWindowExprContainsWindow(e.Expr)
@@ -9489,6 +9565,20 @@ func (builder *QueryBuilder) bindOrderBy(
 	return
 }
 
+func collatedOrderKeyFuncName(expr *plan.Expr) string {
+	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return ""
+	}
+	switch expr.Typ.EnumEncoding {
+	case uca0900AICollation:
+		return "_uca0900_ai_ci_key"
+	case unicodeCILiteralCollation:
+		return "_unicode_ci_order_key"
+	default:
+		return ""
+	}
+}
+
 // rewriteMySQLSpecialOrderByExpr materializes a numeric ENUM/SET ordering key
 // as a hidden projection. In the originating query block the raw storage value
 // is still available. Across a CTE/derived/set-operation boundary only a pure
@@ -9497,11 +9587,17 @@ func (builder *QueryBuilder) bindOrderBy(
 func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, expr *plan.Expr) (*plan.Expr, error) {
 	col := expr.GetCol()
 	if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+		if ctx.isDistinct {
+			if keyFn := collatedOrderKeyFuncName(expr); keyFn != "" {
+				return BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{expr})
+			}
+		}
 		return expr, nil
 	}
 
 	projectExpr := ctx.projects[col.ColPos]
-	if ctx.isDistinct {
+	explicitCollate := expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0
+	if !explicitCollate && ctx.isDistinct {
 		pos, ok, err := distinctEnumRawProject(ctx, col.ColPos)
 		if err != nil {
 			return nil, err
@@ -9511,7 +9607,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 		}
 	}
 	var orderKeyExpr *plan.Expr
-	if isEnumOrSetDisplayValueExpr(projectExpr) {
+	if !explicitCollate && isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
 		if !validMySQLSpecialDisplayCall(fn) || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
 			return expr, nil
@@ -9520,14 +9616,25 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 			return nil, newNonReversibleMySQLSpecialOrderError(builder.GetContext())
 		}
 		orderKeyExpr = DeepCopyExpr(fn.Args[1])
-	} else if storageType := ctx.mysqlSpecialOrderTypeForProject(col.ColPos); storageType != nil {
+	} else if !explicitCollate && ctx.mysqlSpecialOrderTypeForProject(col.ColPos) != nil {
 		var err error
-		orderKeyExpr, err = makeMySQLSpecialOrderKey(builder.GetContext(), projectExpr, storageType)
+		orderKeyExpr, err = makeMySQLSpecialOrderKey(builder.GetContext(), projectExpr, ctx.mysqlSpecialOrderTypeForProject(col.ColPos))
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		return expr, nil
+		keyFn := collatedOrderKeyFuncName(expr)
+		if keyFn == "" {
+			return expr, nil
+		}
+		if ctx.isDistinct {
+			return BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{expr})
+		}
+		var err error
+		orderKeyExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{DeepCopyExpr(projectExpr)})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	colPos, err := appendOrderByProjectExpr(ctx, orderKeyExpr)
@@ -12017,7 +12124,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		}
 
 		if node.NodeType == plan.Node_TABLE_SCAN {
-			node.TableDef = bindRawTextKeys(node.TableDef)
+			node.TableDef = bindColumnCollations(builder.GetContext(), node.TableDef)
 		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)

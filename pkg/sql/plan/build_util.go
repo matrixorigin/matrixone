@@ -512,6 +512,7 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		return nil, err
 	}
 
+	sanitizePlanExprCollations(defaultExpr)
 	// try to calculate default value, return err if fails
 	newExpr, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(defaultExpr), proc, false, true)
 	if err != nil {
@@ -1233,6 +1234,7 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
+	sanitizePlanExprCollations(planExpr)
 	return makePlan2AssignmentCastExpr(ctx, planExpr, typ)
 }
 
@@ -1421,7 +1423,7 @@ func substituteColRefsInExpr(expr *plan.Expr, projList []*plan.Expr, offset int3
 				return DeepCopyExpr(projList[pos])
 			}
 		}
-		return expr
+		return DeepCopyExpr(expr)
 	case *plan.Expr_F:
 		newArgs := make([]*plan.Expr, len(e.F.Args))
 		for i, arg := range e.F.Args {
@@ -1431,7 +1433,7 @@ func substituteColRefsInExpr(expr *plan.Expr, projList []*plan.Expr, offset int3
 			Typ: expr.Typ,
 			Expr: &plan.Expr_F{
 				F: &plan.Function{
-					Func:               e.F.Func,
+					Func:               DeepCopyObjectRef(e.F.Func),
 					Args:               newArgs,
 					AggConfig:          bytes.Clone(e.F.AggConfig),
 					AggConfigType:      e.F.AggConfigType,
@@ -1451,7 +1453,7 @@ func substituteColRefsInExpr(expr *plan.Expr, projList []*plan.Expr, offset int3
 			},
 		}
 	default:
-		return expr
+		return DeepCopyExpr(expr)
 	}
 }
 

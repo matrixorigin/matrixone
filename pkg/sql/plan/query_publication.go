@@ -332,6 +332,8 @@ func firstQueryPublicationExprIssue(expr tree.Expr, truth bool) string {
 		return "subquery"
 	case *tree.CastExpr, *tree.BitCastExpr:
 		return "cast expression"
+	case *tree.CollateExpr:
+		return "COLLATE expression"
 	case *tree.RangeCond:
 		return "BETWEEN"
 	case *tree.Tuple:

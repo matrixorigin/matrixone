@@ -1622,7 +1622,7 @@ const yyEofCode = 1
 const yyErrCode = 2
 const yyInitialStackSize = 16
 
-//line mysql_sql.y:15967
+//line mysql_sql.y:15971
 
 // parenthesizedCollationLiteral finds the literal without dropping AST grouping.
 func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
@@ -10972,7 +10972,7 @@ var yyPgo = [...]int{
 	4551, 4550, 4549, 4547, 290, 267, 4546, 4545, 4542,
 }
 
-//line mysql_sql.y:15967
+//line mysql_sql.y:15971
 type yySymType struct {
 	union interface{}
 	id    int
@@ -30042,19 +30042,23 @@ yydefault:
 		var yyLOCAL tree.Expr
 //line mysql_sql.y:12351
 		{
-			yyLOCAL = yyDollar[1].exprUnion()
 			if lit := parenthesizedCollationLiteral(yyDollar[1].exprUnion()); lit != nil {
 				switch strings.ToLower(yyDollar[3].str) {
-				case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
+				case "utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin",
+					"utf8_unicode_ci", "utf8_general_ci", "utf8_bin",
+					"utf8mb3_unicode_ci", "utf8mb3_general_ci", "utf8mb3_bin":
 					lit.ExplicitCollation = yyDollar[3].str
 				}
+				yyLOCAL = yyDollar[1].exprUnion()
+			} else {
+				yyLOCAL = &tree.CollateExpr{Expr: yyDollar[1].exprUnion(), Collation: yyDollar[3].str}
 			}
 		}
 		yyVAL.union = yyLOCAL
 	case 1870:
 		yyDollar = yyS[yypt-9 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12361
+//line mysql_sql.y:12365
 		{
 			val, err := tree.NewFullTextMatchFuncExpression(yyDollar[3].keyPartsUnion(), yyDollar[7].exprUnion(), yyDollar[8].fullTextSearchTypeUnion())
 			if err != nil {
@@ -30067,7 +30071,7 @@ yydefault:
 	case 1871:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12371
+//line mysql_sql.y:12375
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[1].str, yyDollar[1].str, false, tree.P_char)
 		}
@@ -30075,7 +30079,7 @@ yydefault:
 	case 1872:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12375
+//line mysql_sql.y:12379
 		{
 			yyLOCAL = tree.NewParamExpr(yylex.(*Lexer).GetParamIndex())
 		}
@@ -30083,7 +30087,7 @@ yydefault:
 	case 1873:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12381
+//line mysql_sql.y:12385
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30096,7 +30100,7 @@ yydefault:
 	case 1874:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12390
+//line mysql_sql.y:12394
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30109,7 +30113,7 @@ yydefault:
 	case 1875:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12399
+//line mysql_sql.y:12403
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30122,7 +30126,7 @@ yydefault:
 	case 1876:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12408
+//line mysql_sql.y:12412
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30135,7 +30139,7 @@ yydefault:
 	case 1877:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12417
+//line mysql_sql.y:12421
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30149,7 +30153,7 @@ yydefault:
 	case 1878:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12427
+//line mysql_sql.y:12431
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30162,7 +30166,7 @@ yydefault:
 	case 1879:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12436
+//line mysql_sql.y:12440
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30176,7 +30180,7 @@ yydefault:
 	case 1880:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12446
+//line mysql_sql.y:12450
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30190,7 +30194,7 @@ yydefault:
 	case 1881:
 		yyDollar = yyS[yypt-9 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12456
+//line mysql_sql.y:12460
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30204,7 +30208,7 @@ yydefault:
 	case 1882:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12466
+//line mysql_sql.y:12470
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30218,7 +30222,7 @@ yydefault:
 	case 1883:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12476
+//line mysql_sql.y:12480
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30232,7 +30236,7 @@ yydefault:
 	case 1884:
 		yyDollar = yyS[yypt-9 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12486
+//line mysql_sql.y:12490
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30246,7 +30250,7 @@ yydefault:
 	case 1885:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12496
+//line mysql_sql.y:12500
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30260,7 +30264,7 @@ yydefault:
 	case 1886:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12506
+//line mysql_sql.y:12510
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30274,7 +30278,7 @@ yydefault:
 	case 1887:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:12516
+//line mysql_sql.y:12520
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30288,7 +30292,7 @@ yydefault:
 	case 1888:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12528
+//line mysql_sql.y:12532
 		{
 			v := int(yyDollar[5].item.(int64))
 			val, err := tree.NewSampleRowsFuncExpression(v, true, nil, "block")
@@ -30302,7 +30306,7 @@ yydefault:
 	case 1889:
 		yyDollar = yyS[yypt-9 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12538
+//line mysql_sql.y:12542
 		{
 			v := int(yyDollar[5].item.(int64))
 			val, err := tree.NewSampleRowsFuncExpression(v, true, nil, yyDollar[8].str)
@@ -30316,7 +30320,7 @@ yydefault:
 	case 1890:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12548
+//line mysql_sql.y:12552
 		{
 			val, err := tree.NewSamplePercentFuncExpression1(yyDollar[5].item.(int64), true, nil)
 			if err != nil {
@@ -30329,7 +30333,7 @@ yydefault:
 	case 1891:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12557
+//line mysql_sql.y:12561
 		{
 			val, err := tree.NewSamplePercentFuncExpression2(yyDollar[5].item.(float64), true, nil)
 			if err != nil {
@@ -30342,7 +30346,7 @@ yydefault:
 	case 1892:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12567
+//line mysql_sql.y:12571
 		{
 			v := int(yyDollar[5].item.(int64))
 			val, err := tree.NewSampleRowsFuncExpression(v, false, yyDollar[3].exprsUnion(), "block")
@@ -30356,7 +30360,7 @@ yydefault:
 	case 1893:
 		yyDollar = yyS[yypt-9 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12577
+//line mysql_sql.y:12581
 		{
 			v := int(yyDollar[5].item.(int64))
 			val, err := tree.NewSampleRowsFuncExpression(v, false, yyDollar[3].exprsUnion(), yyDollar[8].str)
@@ -30370,7 +30374,7 @@ yydefault:
 	case 1894:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12587
+//line mysql_sql.y:12591
 		{
 			val, err := tree.NewSamplePercentFuncExpression1(yyDollar[5].item.(int64), false, yyDollar[3].exprsUnion())
 			if err != nil {
@@ -30383,7 +30387,7 @@ yydefault:
 	case 1895:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12596
+//line mysql_sql.y:12600
 		{
 			val, err := tree.NewSamplePercentFuncExpression2(yyDollar[5].item.(float64), false, yyDollar[3].exprsUnion())
 			if err != nil {
@@ -30396,7 +30400,7 @@ yydefault:
 	case 1896:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12606
+//line mysql_sql.y:12610
 		{
 			yyLOCAL = nil
 		}
@@ -30404,7 +30408,7 @@ yydefault:
 	case 1897:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12610
+//line mysql_sql.y:12614
 		{
 			yyLOCAL = yyDollar[2].exprUnion()
 		}
@@ -30412,7 +30416,7 @@ yydefault:
 	case 1898:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12615
+//line mysql_sql.y:12619
 		{
 			yyLOCAL = nil
 		}
@@ -30420,7 +30424,7 @@ yydefault:
 	case 1899:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:12619
+//line mysql_sql.y:12623
 		{
 			yyLOCAL = yyDollar[1].exprUnion()
 		}
@@ -30428,7 +30432,7 @@ yydefault:
 	case 1900:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL []*tree.When
-//line mysql_sql.y:12625
+//line mysql_sql.y:12629
 		{
 			yyLOCAL = []*tree.When{yyDollar[1].whenClauseUnion()}
 		}
@@ -30436,7 +30440,7 @@ yydefault:
 	case 1901:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL []*tree.When
-//line mysql_sql.y:12629
+//line mysql_sql.y:12633
 		{
 			yyLOCAL = append(yyDollar[1].whenClauseListUnion(), yyDollar[2].whenClauseUnion())
 		}
@@ -30444,7 +30448,7 @@ yydefault:
 	case 1902:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.When
-//line mysql_sql.y:12635
+//line mysql_sql.y:12639
 		{
 			yyLOCAL = &tree.When{
 				Cond: yyDollar[2].exprUnion(),
@@ -30454,7 +30458,7 @@ yydefault:
 		yyVAL.union = yyLOCAL
 	case 1903:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line mysql_sql.y:12644
+//line mysql_sql.y:12648
 		{
 			t := yyVAL.columnTypeUnion()
 			str := strings.ToLower(t.InternalType.FamilyString)
@@ -30470,7 +30474,7 @@ yydefault:
 	case 1904:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12656
+//line mysql_sql.y:12660
 		{
 			name := yyDollar[1].str
 			if yyDollar[2].str != "" {
@@ -30491,7 +30495,7 @@ yydefault:
 	case 1905:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12673
+//line mysql_sql.y:12677
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30509,7 +30513,7 @@ yydefault:
 	case 1907:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12690
+//line mysql_sql.y:12694
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30525,7 +30529,7 @@ yydefault:
 	case 1908:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12702
+//line mysql_sql.y:12706
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30543,7 +30547,7 @@ yydefault:
 	case 1909:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12716
+//line mysql_sql.y:12720
 		{
 			locale := ""
 			oid := uint32(defines.MYSQL_TYPE_STRING)
@@ -30566,7 +30570,7 @@ yydefault:
 	case 1910:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12735
+//line mysql_sql.y:12739
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30582,7 +30586,7 @@ yydefault:
 	case 1911:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12747
+//line mysql_sql.y:12751
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30600,7 +30604,7 @@ yydefault:
 	case 1912:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12761
+//line mysql_sql.y:12765
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30619,7 +30623,7 @@ yydefault:
 	case 1913:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12776
+//line mysql_sql.y:12780
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30638,7 +30642,7 @@ yydefault:
 	case 1914:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12791
+//line mysql_sql.y:12795
 		{
 			name := yyDollar[1].str
 			if yyDollar[2].str != "" {
@@ -30659,7 +30663,7 @@ yydefault:
 	case 1915:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:12808
+//line mysql_sql.y:12812
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -30676,14 +30680,14 @@ yydefault:
 		yyVAL.union = yyLOCAL
 	case 1916:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line mysql_sql.y:12824
+//line mysql_sql.y:12828
 		{
 			yyVAL.str = ""
 		}
 	case 1920:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12833
+//line mysql_sql.y:12837
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Following, UnBounded: true}
 		}
@@ -30691,7 +30695,7 @@ yydefault:
 	case 1921:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12837
+//line mysql_sql.y:12841
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Following, Expr: yyDollar[1].exprUnion()}
 		}
@@ -30699,7 +30703,7 @@ yydefault:
 	case 1922:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12841
+//line mysql_sql.y:12845
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Following, Expr: tree.NewParamExpr(yylex.(*Lexer).GetParamIndex())}
 		}
@@ -30707,7 +30711,7 @@ yydefault:
 	case 1923:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12845
+//line mysql_sql.y:12849
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Following, Expr: yyDollar[1].exprUnion()}
 		}
@@ -30715,7 +30719,7 @@ yydefault:
 	case 1924:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12851
+//line mysql_sql.y:12855
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.CurrentRow}
 		}
@@ -30723,7 +30727,7 @@ yydefault:
 	case 1925:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12855
+//line mysql_sql.y:12859
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Preceding, UnBounded: true}
 		}
@@ -30731,7 +30735,7 @@ yydefault:
 	case 1926:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12859
+//line mysql_sql.y:12863
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Preceding, Expr: yyDollar[1].exprUnion()}
 		}
@@ -30739,7 +30743,7 @@ yydefault:
 	case 1927:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12863
+//line mysql_sql.y:12867
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Preceding, Expr: tree.NewParamExpr(yylex.(*Lexer).GetParamIndex())}
 		}
@@ -30747,7 +30751,7 @@ yydefault:
 	case 1928:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameBound
-//line mysql_sql.y:12867
+//line mysql_sql.y:12871
 		{
 			yyLOCAL = &tree.FrameBound{Type: tree.Preceding, Expr: yyDollar[1].exprUnion()}
 		}
@@ -30755,7 +30759,7 @@ yydefault:
 	case 1929:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.FrameType
-//line mysql_sql.y:12873
+//line mysql_sql.y:12877
 		{
 			yyLOCAL = tree.Rows
 		}
@@ -30763,7 +30767,7 @@ yydefault:
 	case 1930:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.FrameType
-//line mysql_sql.y:12877
+//line mysql_sql.y:12881
 		{
 			yyLOCAL = tree.Range
 		}
@@ -30771,7 +30775,7 @@ yydefault:
 	case 1931:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.FrameType
-//line mysql_sql.y:12881
+//line mysql_sql.y:12885
 		{
 			yyLOCAL = tree.Groups
 		}
@@ -30779,7 +30783,7 @@ yydefault:
 	case 1932:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FrameClause
-//line mysql_sql.y:12887
+//line mysql_sql.y:12891
 		{
 			yyLOCAL = &tree.FrameClause{
 				Type:  yyDollar[1].frameTypeUnion(),
@@ -30791,7 +30795,7 @@ yydefault:
 	case 1933:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FrameClause
-//line mysql_sql.y:12895
+//line mysql_sql.y:12899
 		{
 			yyLOCAL = &tree.FrameClause{
 				Type:   yyDollar[1].frameTypeUnion(),
@@ -30804,7 +30808,7 @@ yydefault:
 	case 1934:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL *tree.FrameClause
-//line mysql_sql.y:12905
+//line mysql_sql.y:12909
 		{
 			yyLOCAL = nil
 		}
@@ -30812,7 +30816,7 @@ yydefault:
 	case 1935:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.FrameClause
-//line mysql_sql.y:12909
+//line mysql_sql.y:12913
 		{
 			yyLOCAL = yyDollar[1].frameClauseUnion()
 		}
@@ -30820,7 +30824,7 @@ yydefault:
 	case 1936:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:12915
+//line mysql_sql.y:12919
 		{
 			yyLOCAL = yyDollar[3].exprsUnion()
 		}
@@ -30828,7 +30832,7 @@ yydefault:
 	case 1937:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:12920
+//line mysql_sql.y:12924
 		{
 			yyLOCAL = nil
 		}
@@ -30836,39 +30840,39 @@ yydefault:
 	case 1938:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:12924
+//line mysql_sql.y:12928
 		{
 			yyLOCAL = yyDollar[1].exprsUnion()
 		}
 		yyVAL.union = yyLOCAL
 	case 1939:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line mysql_sql.y:12929
+//line mysql_sql.y:12933
 		{
 			yyVAL.str = ","
 		}
 	case 1940:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line mysql_sql.y:12933
+//line mysql_sql.y:12937
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 1941:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line mysql_sql.y:12938
+//line mysql_sql.y:12942
 		{
 			yyVAL.str = "1,vector_l2_ops,random,false"
 		}
 	case 1942:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line mysql_sql.y:12942
+//line mysql_sql.y:12946
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 1943:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL *tree.WindowSpec
-//line mysql_sql.y:12947
+//line mysql_sql.y:12951
 		{
 			yyLOCAL = nil
 		}
@@ -30876,7 +30880,7 @@ yydefault:
 	case 1945:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.WindowSpec
-//line mysql_sql.y:12954
+//line mysql_sql.y:12958
 		{
 			yyLOCAL = makeWindowSpec(yyDollar[2].cstrUnion(), nil, nil, nil)
 			yyLOCAL.ReferencedOnly = true
@@ -30885,7 +30889,7 @@ yydefault:
 	case 1946:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.WindowSpec
-//line mysql_sql.y:12959
+//line mysql_sql.y:12963
 		{
 			yyLOCAL = yyDollar[3].windowSpecUnion()
 		}
@@ -30893,7 +30897,7 @@ yydefault:
 	case 1947:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.WindowSpec
-//line mysql_sql.y:12965
+//line mysql_sql.y:12969
 		{
 			yyLOCAL = makeWindowSpec(yyDollar[1].cstrUnion(), yyDollar[2].exprsUnion(), yyDollar[3].orderByUnion(), yyDollar[4].frameClauseUnion())
 		}
@@ -30901,7 +30905,7 @@ yydefault:
 	case 1948:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL *tree.CStr
-//line mysql_sql.y:12974
+//line mysql_sql.y:12978
 		{
 			yyLOCAL = nil
 		}
@@ -30909,7 +30913,7 @@ yydefault:
 	case 1949:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.CStr
-//line mysql_sql.y:12978
+//line mysql_sql.y:12982
 		{
 			yyLOCAL = yyDollar[1].cstrUnion()
 		}
@@ -30917,7 +30921,7 @@ yydefault:
 	case 1950:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.WindowDefinitions
-//line mysql_sql.y:12983
+//line mysql_sql.y:12987
 		{
 			yyLOCAL = nil
 		}
@@ -30925,7 +30929,7 @@ yydefault:
 	case 1951:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.WindowDefinitions
-//line mysql_sql.y:12987
+//line mysql_sql.y:12991
 		{
 			yyLOCAL = yyDollar[2].windowDefinitionsUnion()
 		}
@@ -30933,7 +30937,7 @@ yydefault:
 	case 1952:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.WindowDefinitions
-//line mysql_sql.y:12993
+//line mysql_sql.y:12997
 		{
 			yyLOCAL = tree.WindowDefinitions{yyDollar[1].windowDefinitionUnion()}
 		}
@@ -30941,7 +30945,7 @@ yydefault:
 	case 1953:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.WindowDefinitions
-//line mysql_sql.y:12997
+//line mysql_sql.y:13001
 		{
 			yyLOCAL = append(yyDollar[1].windowDefinitionsUnion(), yyDollar[3].windowDefinitionUnion())
 		}
@@ -30949,7 +30953,7 @@ yydefault:
 	case 1954:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.WindowDefinition
-//line mysql_sql.y:13003
+//line mysql_sql.y:13007
 		{
 			yyLOCAL = &tree.WindowDefinition{Name: yyDollar[1].cstrUnion(), Spec: yyDollar[4].windowSpecUnion()}
 		}
@@ -30957,7 +30961,7 @@ yydefault:
 	case 1955:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13009
+//line mysql_sql.y:13013
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30973,7 +30977,7 @@ yydefault:
 	case 1956:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13021
+//line mysql_sql.y:13025
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -30989,7 +30993,7 @@ yydefault:
 	case 1957:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13033
+//line mysql_sql.y:13037
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31004,7 +31008,7 @@ yydefault:
 	case 1958:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13044
+//line mysql_sql.y:13048
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31019,7 +31023,7 @@ yydefault:
 	case 1959:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13055
+//line mysql_sql.y:13059
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			es := tree.NewNumVal("*", "*", false, tree.P_star)
@@ -31034,7 +31038,7 @@ yydefault:
 	case 1960:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13066
+//line mysql_sql.y:13070
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31048,7 +31052,7 @@ yydefault:
 	case 1961:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13076
+//line mysql_sql.y:13080
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31062,7 +31066,7 @@ yydefault:
 	case 1962:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13086
+//line mysql_sql.y:13090
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31077,7 +31081,7 @@ yydefault:
 	case 1963:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13097
+//line mysql_sql.y:13101
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31092,7 +31096,7 @@ yydefault:
 	case 1964:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13108
+//line mysql_sql.y:13112
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31107,7 +31111,7 @@ yydefault:
 	case 1965:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13119
+//line mysql_sql.y:13123
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31122,7 +31126,7 @@ yydefault:
 	case 1966:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13130
+//line mysql_sql.y:13134
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			es := tree.NewNumVal("*", "*", false, tree.P_star)
@@ -31137,7 +31141,7 @@ yydefault:
 	case 1967:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13141
+//line mysql_sql.y:13145
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31152,7 +31156,7 @@ yydefault:
 	case 1968:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13152
+//line mysql_sql.y:13156
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31167,7 +31171,7 @@ yydefault:
 	case 1969:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13163
+//line mysql_sql.y:13167
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31182,7 +31186,7 @@ yydefault:
 	case 1970:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13174
+//line mysql_sql.y:13178
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31197,7 +31201,7 @@ yydefault:
 	case 1971:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13185
+//line mysql_sql.y:13189
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31212,7 +31216,7 @@ yydefault:
 	case 1972:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13196
+//line mysql_sql.y:13200
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31227,7 +31231,7 @@ yydefault:
 	case 1973:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13207
+//line mysql_sql.y:13211
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31242,7 +31246,7 @@ yydefault:
 	case 1974:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13218
+//line mysql_sql.y:13222
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31257,7 +31261,7 @@ yydefault:
 	case 1975:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13229
+//line mysql_sql.y:13233
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31272,7 +31276,7 @@ yydefault:
 	case 1976:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13240
+//line mysql_sql.y:13244
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31287,7 +31291,7 @@ yydefault:
 	case 1977:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13251
+//line mysql_sql.y:13255
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			var columnList tree.Exprs
@@ -31308,7 +31312,7 @@ yydefault:
 	case 1978:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13268
+//line mysql_sql.y:13272
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31323,7 +31327,7 @@ yydefault:
 	case 1979:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13279
+//line mysql_sql.y:13283
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31338,7 +31342,7 @@ yydefault:
 	case 1985:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13301
+//line mysql_sql.y:13305
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31351,7 +31355,7 @@ yydefault:
 	case 1986:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13310
+//line mysql_sql.y:13314
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31364,7 +31368,7 @@ yydefault:
 	case 1987:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13319
+//line mysql_sql.y:13323
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			exprs := tree.Exprs{yyDollar[3].exprUnion()}
@@ -31379,7 +31383,7 @@ yydefault:
 	case 1988:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13330
+//line mysql_sql.y:13334
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31392,7 +31396,7 @@ yydefault:
 	case 1989:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13339
+//line mysql_sql.y:13343
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31405,7 +31409,7 @@ yydefault:
 	case 1990:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13348
+//line mysql_sql.y:13352
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31418,7 +31422,7 @@ yydefault:
 	case 1991:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13357
+//line mysql_sql.y:13361
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			str := strings.ToLower(yyDollar[3].str)
@@ -31433,7 +31437,7 @@ yydefault:
 	case 1992:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13368
+//line mysql_sql.y:13372
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31446,7 +31450,7 @@ yydefault:
 	case 1993:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13377
+//line mysql_sql.y:13381
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31459,7 +31463,7 @@ yydefault:
 	case 1994:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13386
+//line mysql_sql.y:13390
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31474,7 +31478,7 @@ yydefault:
 	case 1995:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13397
+//line mysql_sql.y:13401
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31487,7 +31491,7 @@ yydefault:
 	case 1996:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13406
+//line mysql_sql.y:13410
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31500,7 +31504,7 @@ yydefault:
 	case 1997:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13415
+//line mysql_sql.y:13419
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31513,7 +31517,7 @@ yydefault:
 	case 1998:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13424
+//line mysql_sql.y:13428
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31526,7 +31530,7 @@ yydefault:
 	case 1999:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13433
+//line mysql_sql.y:13437
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			arg0 := tree.NewNumVal(int64(0), "0", false, tree.P_int64)
@@ -31542,7 +31546,7 @@ yydefault:
 	case 2000:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13445
+//line mysql_sql.y:13449
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			arg0 := tree.NewNumVal(int64(1), "1", false, tree.P_int64)
@@ -31557,7 +31561,7 @@ yydefault:
 	case 2001:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13456
+//line mysql_sql.y:13460
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			arg0 := tree.NewNumVal(int64(2), "2", false, tree.P_int64)
@@ -31574,7 +31578,7 @@ yydefault:
 	case 2002:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13469
+//line mysql_sql.y:13473
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			arg0 := tree.NewNumVal(int64(3), "3", false, tree.P_int64)
@@ -31590,7 +31594,7 @@ yydefault:
 	case 2003:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13481
+//line mysql_sql.y:13485
 		{
 			column := tree.NewUnresolvedColName(yyDollar[3].str)
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
@@ -31603,14 +31607,14 @@ yydefault:
 		yyVAL.union = yyLOCAL
 	case 2010:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line mysql_sql.y:13503
+//line mysql_sql.y:13507
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2043:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13545
+//line mysql_sql.y:13549
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			var es tree.Exprs = nil
@@ -31627,7 +31631,7 @@ yydefault:
 	case 2044:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13558
+//line mysql_sql.y:13562
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			var es tree.Exprs = nil
@@ -31644,7 +31648,7 @@ yydefault:
 	case 2045:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13571
+//line mysql_sql.y:13575
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			str := strings.ToLower(yyDollar[3].str)
@@ -31659,7 +31663,7 @@ yydefault:
 	case 2046:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13582
+//line mysql_sql.y:13586
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			str := strings.ToLower(yyDollar[3].str)
@@ -31674,7 +31678,7 @@ yydefault:
 	case 2047:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13593
+//line mysql_sql.y:13597
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			str := strings.ToUpper(yyDollar[3].str)
@@ -31689,7 +31693,7 @@ yydefault:
 	case 2048:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13605
+//line mysql_sql.y:13609
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31702,7 +31706,7 @@ yydefault:
 	case 2049:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13614
+//line mysql_sql.y:13618
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31714,7 +31718,7 @@ yydefault:
 	case 2050:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13622
+//line mysql_sql.y:13626
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31726,7 +31730,7 @@ yydefault:
 	case 2051:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13630
+//line mysql_sql.y:13634
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			var es tree.Exprs = nil
@@ -31743,7 +31747,7 @@ yydefault:
 	case 2052:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13643
+//line mysql_sql.y:13647
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31756,7 +31760,7 @@ yydefault:
 	case 2053:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13652
+//line mysql_sql.y:13656
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			exprs := make([]tree.Expr, 1)
@@ -31771,7 +31775,7 @@ yydefault:
 	case 2054:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13663
+//line mysql_sql.y:13667
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			exprs := make([]tree.Expr, 1)
@@ -31786,7 +31790,7 @@ yydefault:
 	case 2055:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13674
+//line mysql_sql.y:13678
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31799,7 +31803,7 @@ yydefault:
 	case 2056:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13683
+//line mysql_sql.y:13687
 		{
 			charExpr := &tree.FuncExpr{Exprs: yyDollar[3].exprsUnion(),
 				Func:     tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName(yyDollar[1].str)),
@@ -31815,7 +31819,7 @@ yydefault:
 	case 2057:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13695
+//line mysql_sql.y:13699
 		{
 			val := tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char)
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
@@ -31829,7 +31833,7 @@ yydefault:
 	case 2058:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13705
+//line mysql_sql.y:13709
 		{
 			val := tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char)
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
@@ -31843,7 +31847,7 @@ yydefault:
 	case 2059:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13715
+//line mysql_sql.y:13719
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31856,7 +31860,7 @@ yydefault:
 	case 2060:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13724
+//line mysql_sql.y:13728
 		{
 			es := tree.Exprs{yyDollar[3].exprUnion()}
 			es = append(es, yyDollar[5].exprUnion())
@@ -31871,7 +31875,7 @@ yydefault:
 	case 2061:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13735
+//line mysql_sql.y:13739
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31884,7 +31888,7 @@ yydefault:
 	case 2062:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13744
+//line mysql_sql.y:13748
 		{
 			val := tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char)
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
@@ -31898,7 +31902,7 @@ yydefault:
 	case 2063:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13754
+//line mysql_sql.y:13758
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31911,7 +31915,7 @@ yydefault:
 	case 2064:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13763
+//line mysql_sql.y:13767
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31924,7 +31928,7 @@ yydefault:
 	case 2065:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:13772
+//line mysql_sql.y:13776
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
@@ -31937,7 +31941,7 @@ yydefault:
 	case 2066:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13782
+//line mysql_sql.y:13786
 		{
 			yyLOCAL = nil
 		}
@@ -31945,7 +31949,7 @@ yydefault:
 	case 2067:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13786
+//line mysql_sql.y:13790
 		{
 			yyLOCAL = yyDollar[1].exprUnion()
 		}
@@ -31953,7 +31957,7 @@ yydefault:
 	case 2068:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13792
+//line mysql_sql.y:13796
 		{
 			yyLOCAL = nil
 		}
@@ -31961,7 +31965,7 @@ yydefault:
 	case 2069:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13796
+//line mysql_sql.y:13800
 		{
 			ival, errStr := util.GetInt64(yyDollar[2].item)
 			if errStr != "" {
@@ -31974,18 +31978,18 @@ yydefault:
 		yyVAL.union = yyLOCAL
 	case 2076:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line mysql_sql.y:13815
+//line mysql_sql.y:13819
 		{
 		}
 	case 2077:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line mysql_sql.y:13817
+//line mysql_sql.y:13821
 		{
 		}
 	case 2111:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13858
+//line mysql_sql.y:13862
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			str := strings.ToLower(yyDollar[3].str)
@@ -32000,7 +32004,7 @@ yydefault:
 	case 2112:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.FuncType
-//line mysql_sql.y:13870
+//line mysql_sql.y:13874
 		{
 			yyLOCAL = tree.FUNC_TYPE_DEFAULT
 		}
@@ -32008,7 +32012,7 @@ yydefault:
 	case 2113:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.FuncType
-//line mysql_sql.y:13874
+//line mysql_sql.y:13878
 		{
 			yyLOCAL = tree.FUNC_TYPE_DISTINCT
 		}
@@ -32016,7 +32020,7 @@ yydefault:
 	case 2114:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.FuncType
-//line mysql_sql.y:13878
+//line mysql_sql.y:13882
 		{
 			yyLOCAL = tree.FUNC_TYPE_ALL
 		}
@@ -32024,7 +32028,7 @@ yydefault:
 	case 2115:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.Tuple
-//line mysql_sql.y:13884
+//line mysql_sql.y:13888
 		{
 			yyLOCAL = tree.NewTuple(yyDollar[2].exprsUnion())
 		}
@@ -32032,7 +32036,7 @@ yydefault:
 	case 2116:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:13889
+//line mysql_sql.y:13893
 		{
 			yyLOCAL = nil
 		}
@@ -32040,7 +32044,7 @@ yydefault:
 	case 2117:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:13893
+//line mysql_sql.y:13897
 		{
 			yyLOCAL = yyDollar[1].exprsUnion()
 		}
@@ -32048,7 +32052,7 @@ yydefault:
 	case 2118:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:13899
+//line mysql_sql.y:13903
 		{
 			yyLOCAL = tree.Exprs{yyDollar[1].exprUnion()}
 		}
@@ -32056,7 +32060,7 @@ yydefault:
 	case 2119:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:13903
+//line mysql_sql.y:13907
 		{
 			yyLOCAL = append(yyDollar[1].exprsUnion(), yyDollar[3].exprUnion())
 		}
@@ -32064,7 +32068,7 @@ yydefault:
 	case 2120:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:13909
+//line mysql_sql.y:13913
 		{
 			yyLOCAL = tree.Exprs{yyDollar[1].exprUnion()}
 		}
@@ -32072,7 +32076,7 @@ yydefault:
 	case 2121:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Exprs
-//line mysql_sql.y:13913
+//line mysql_sql.y:13917
 		{
 			yyLOCAL = append(yyDollar[1].exprsUnion(), yyDollar[3].exprUnion())
 		}
@@ -32080,7 +32084,7 @@ yydefault:
 	case 2122:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13920
+//line mysql_sql.y:13924
 		{
 			yyLOCAL = tree.NewAndExpr(yyDollar[1].exprUnion(), yyDollar[3].exprUnion())
 		}
@@ -32088,7 +32092,7 @@ yydefault:
 	case 2123:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13924
+//line mysql_sql.y:13928
 		{
 			yyLOCAL = tree.NewOrExpr(yyDollar[1].exprUnion(), yyDollar[3].exprUnion())
 		}
@@ -32096,7 +32100,7 @@ yydefault:
 	case 2124:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13928
+//line mysql_sql.y:13932
 		{
 			yyLOCAL = tree.NewXorExpr(yyDollar[1].exprUnion(), yyDollar[3].exprUnion())
 		}
@@ -32104,7 +32108,7 @@ yydefault:
 	case 2125:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13932
+//line mysql_sql.y:13936
 		{
 			yyLOCAL = tree.NewNotExpr(yyDollar[2].exprUnion())
 		}
@@ -32112,7 +32116,7 @@ yydefault:
 	case 2126:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13936
+//line mysql_sql.y:13940
 		{
 			yyLOCAL = yyDollar[1].exprUnion()
 		}
@@ -32120,7 +32124,7 @@ yydefault:
 	case 2127:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13941
+//line mysql_sql.y:13945
 		{
 			yyLOCAL = yyDollar[1].exprUnion()
 		}
@@ -32128,7 +32132,7 @@ yydefault:
 	case 2128:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13945
+//line mysql_sql.y:13949
 		{
 			yyLOCAL = tree.NewMaxValue()
 		}
@@ -32136,7 +32140,7 @@ yydefault:
 	case 2129:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13951
+//line mysql_sql.y:13955
 		{
 			yyLOCAL = tree.NewIsNullExpr(yyDollar[1].exprUnion())
 		}
@@ -32144,7 +32148,7 @@ yydefault:
 	case 2130:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13955
+//line mysql_sql.y:13959
 		{
 			yyLOCAL = tree.NewIsNotNullExpr(yyDollar[1].exprUnion())
 		}
@@ -32152,7 +32156,7 @@ yydefault:
 	case 2131:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13959
+//line mysql_sql.y:13963
 		{
 			yyLOCAL = tree.NewIsUnknownExpr(yyDollar[1].exprUnion())
 		}
@@ -32160,7 +32164,7 @@ yydefault:
 	case 2132:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13963
+//line mysql_sql.y:13967
 		{
 			yyLOCAL = tree.NewIsNotUnknownExpr(yyDollar[1].exprUnion())
 		}
@@ -32168,7 +32172,7 @@ yydefault:
 	case 2133:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13967
+//line mysql_sql.y:13971
 		{
 			yyLOCAL = tree.NewIsTrueExpr(yyDollar[1].exprUnion())
 		}
@@ -32176,7 +32180,7 @@ yydefault:
 	case 2134:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13971
+//line mysql_sql.y:13975
 		{
 			yyLOCAL = tree.NewIsNotTrueExpr(yyDollar[1].exprUnion())
 		}
@@ -32184,7 +32188,7 @@ yydefault:
 	case 2135:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13975
+//line mysql_sql.y:13979
 		{
 			yyLOCAL = tree.NewIsFalseExpr(yyDollar[1].exprUnion())
 		}
@@ -32192,7 +32196,7 @@ yydefault:
 	case 2136:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13979
+//line mysql_sql.y:13983
 		{
 			yyLOCAL = tree.NewIsNotFalseExpr(yyDollar[1].exprUnion())
 		}
@@ -32200,7 +32204,7 @@ yydefault:
 	case 2137:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13983
+//line mysql_sql.y:13987
 		{
 			yyLOCAL = tree.NewComparisonExpr(yyDollar[2].comparisonOpUnion(), yyDollar[1].exprUnion(), yyDollar[3].exprUnion())
 		}
@@ -32208,7 +32212,7 @@ yydefault:
 	case 2138:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13987
+//line mysql_sql.y:13991
 		{
 			yyLOCAL = tree.NewSubqueryComparisonExpr(yyDollar[2].comparisonOpUnion(), yyDollar[3].comparisonOpUnion(), yyDollar[1].exprUnion(), yyDollar[4].subqueryUnion())
 			yyLOCAL = tree.NewSubqueryComparisonExpr(yyDollar[2].comparisonOpUnion(), yyDollar[3].comparisonOpUnion(), yyDollar[1].exprUnion(), yyDollar[4].subqueryUnion())
@@ -32217,7 +32221,7 @@ yydefault:
 	case 2140:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13995
+//line mysql_sql.y:13999
 		{
 			yyLOCAL = tree.NewComparisonExpr(tree.IN, yyDollar[1].exprUnion(), yyDollar[3].exprUnion())
 		}
@@ -32225,7 +32229,7 @@ yydefault:
 	case 2141:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:13999
+//line mysql_sql.y:14003
 		{
 			yyLOCAL = tree.NewComparisonExpr(tree.NOT_IN, yyDollar[1].exprUnion(), yyDollar[4].exprUnion())
 		}
@@ -32233,7 +32237,7 @@ yydefault:
 	case 2142:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14003
+//line mysql_sql.y:14007
 		{
 			yyLOCAL = tree.NewComparisonExpr(tree.MEMBER_OF, yyDollar[1].exprUnion(), yyDollar[5].exprUnion())
 		}
@@ -32241,7 +32245,7 @@ yydefault:
 	case 2143:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14007
+//line mysql_sql.y:14011
 		{
 			yyLOCAL = tree.NewComparisonExprWithEscape(tree.LIKE, yyDollar[1].exprUnion(), yyDollar[3].exprUnion(), yyDollar[4].exprUnion())
 		}
@@ -32249,7 +32253,7 @@ yydefault:
 	case 2144:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14011
+//line mysql_sql.y:14015
 		{
 			yyLOCAL = tree.NewComparisonExprWithEscape(tree.NOT_LIKE, yyDollar[1].exprUnion(), yyDollar[4].exprUnion(), yyDollar[5].exprUnion())
 		}
@@ -32257,7 +32261,7 @@ yydefault:
 	case 2145:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14015
+//line mysql_sql.y:14019
 		{
 			yyLOCAL = tree.NewComparisonExprWithEscape(tree.ILIKE, yyDollar[1].exprUnion(), yyDollar[3].exprUnion(), yyDollar[4].exprUnion())
 		}
@@ -32265,7 +32269,7 @@ yydefault:
 	case 2146:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14019
+//line mysql_sql.y:14023
 		{
 			yyLOCAL = tree.NewComparisonExprWithEscape(tree.NOT_ILIKE, yyDollar[1].exprUnion(), yyDollar[4].exprUnion(), yyDollar[5].exprUnion())
 		}
@@ -32273,7 +32277,7 @@ yydefault:
 	case 2147:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14023
+//line mysql_sql.y:14027
 		{
 			yyLOCAL = tree.NewComparisonExpr(tree.REG_MATCH, yyDollar[1].exprUnion(), yyDollar[3].exprUnion())
 		}
@@ -32281,7 +32285,7 @@ yydefault:
 	case 2148:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14027
+//line mysql_sql.y:14031
 		{
 			yyLOCAL = tree.NewComparisonExpr(tree.NOT_REG_MATCH, yyDollar[1].exprUnion(), yyDollar[4].exprUnion())
 		}
@@ -32289,7 +32293,7 @@ yydefault:
 	case 2149:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14031
+//line mysql_sql.y:14035
 		{
 			yyLOCAL = tree.NewRangeCond(false, yyDollar[1].exprUnion(), yyDollar[3].exprUnion(), yyDollar[5].exprUnion())
 		}
@@ -32297,7 +32301,7 @@ yydefault:
 	case 2150:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14035
+//line mysql_sql.y:14039
 		{
 			yyLOCAL = tree.NewRangeCond(true, yyDollar[1].exprUnion(), yyDollar[4].exprUnion(), yyDollar[6].exprUnion())
 		}
@@ -32305,7 +32309,7 @@ yydefault:
 	case 2152:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14041
+//line mysql_sql.y:14045
 		{
 			yyLOCAL = nil
 		}
@@ -32313,7 +32317,7 @@ yydefault:
 	case 2153:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14045
+//line mysql_sql.y:14049
 		{
 			yyLOCAL = yyDollar[2].exprUnion()
 		}
@@ -32321,7 +32325,7 @@ yydefault:
 	case 2156:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14055
+//line mysql_sql.y:14059
 		{
 			yyLOCAL = yyDollar[1].tupleUnion()
 		}
@@ -32329,7 +32333,7 @@ yydefault:
 	case 2157:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14059
+//line mysql_sql.y:14063
 		{
 			yyLOCAL = yyDollar[1].subqueryUnion()
 		}
@@ -32337,7 +32341,7 @@ yydefault:
 	case 2158:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14066
+//line mysql_sql.y:14070
 		{
 			yyLOCAL = tree.ALL
 		}
@@ -32345,7 +32349,7 @@ yydefault:
 	case 2159:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14070
+//line mysql_sql.y:14074
 		{
 			yyLOCAL = tree.ANY
 		}
@@ -32353,7 +32357,7 @@ yydefault:
 	case 2160:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14074
+//line mysql_sql.y:14078
 		{
 			yyLOCAL = tree.SOME
 		}
@@ -32361,7 +32365,7 @@ yydefault:
 	case 2161:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14080
+//line mysql_sql.y:14084
 		{
 			yyLOCAL = tree.EQUAL
 		}
@@ -32369,7 +32373,7 @@ yydefault:
 	case 2162:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14084
+//line mysql_sql.y:14088
 		{
 			yyLOCAL = tree.LESS_THAN
 		}
@@ -32377,7 +32381,7 @@ yydefault:
 	case 2163:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14088
+//line mysql_sql.y:14092
 		{
 			yyLOCAL = tree.GREAT_THAN
 		}
@@ -32385,7 +32389,7 @@ yydefault:
 	case 2164:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14092
+//line mysql_sql.y:14096
 		{
 			yyLOCAL = tree.LESS_THAN_EQUAL
 		}
@@ -32393,7 +32397,7 @@ yydefault:
 	case 2165:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14096
+//line mysql_sql.y:14100
 		{
 			yyLOCAL = tree.GREAT_THAN_EQUAL
 		}
@@ -32401,7 +32405,7 @@ yydefault:
 	case 2166:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14100
+//line mysql_sql.y:14104
 		{
 			yyLOCAL = tree.NOT_EQUAL
 		}
@@ -32409,7 +32413,7 @@ yydefault:
 	case 2167:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ComparisonOp
-//line mysql_sql.y:14104
+//line mysql_sql.y:14108
 		{
 			yyLOCAL = tree.NULL_SAFE_EQUAL
 		}
@@ -32417,7 +32421,7 @@ yydefault:
 	case 2168:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.ColumnAttribute
-//line mysql_sql.y:14110
+//line mysql_sql.y:14114
 		{
 			yyLOCAL = tree.NewAttributePrimaryKey()
 		}
@@ -32425,7 +32429,7 @@ yydefault:
 	case 2169:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.ColumnAttribute
-//line mysql_sql.y:14114
+//line mysql_sql.y:14118
 		{
 			yyLOCAL = tree.NewAttributeUniqueKey()
 		}
@@ -32433,7 +32437,7 @@ yydefault:
 	case 2170:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ColumnAttribute
-//line mysql_sql.y:14118
+//line mysql_sql.y:14122
 		{
 			yyLOCAL = tree.NewAttributeUnique()
 		}
@@ -32441,7 +32445,7 @@ yydefault:
 	case 2171:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ColumnAttribute
-//line mysql_sql.y:14122
+//line mysql_sql.y:14126
 		{
 			yyLOCAL = tree.NewAttributeKey()
 		}
@@ -32449,7 +32453,7 @@ yydefault:
 	case 2172:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14128
+//line mysql_sql.y:14132
 		{
 			str := fmt.Sprintf("%v", yyDollar[1].item)
 			switch v := yyDollar[1].item.(type) {
@@ -32466,7 +32470,7 @@ yydefault:
 	case 2173:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14141
+//line mysql_sql.y:14145
 		{
 			fval := yyDollar[1].item.(float64)
 			yyLOCAL = tree.NewNumVal(fval, yylex.(*Lexer).scanner.LastToken, false, tree.P_float64)
@@ -32475,7 +32479,7 @@ yydefault:
 	case 2174:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14146
+//line mysql_sql.y:14150
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[1].str, yyDollar[1].str, false, tree.P_decimal)
 		}
@@ -32483,7 +32487,7 @@ yydefault:
 	case 2175:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14152
+//line mysql_sql.y:14156
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[1].str, yyDollar[1].str, false, tree.P_char)
 		}
@@ -32491,7 +32495,7 @@ yydefault:
 	case 2176:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14156
+//line mysql_sql.y:14160
 		{
 			str := fmt.Sprintf("%v", yyDollar[1].item)
 			switch v := yyDollar[1].item.(type) {
@@ -32508,7 +32512,7 @@ yydefault:
 	case 2177:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14169
+//line mysql_sql.y:14173
 		{
 			fval := yyDollar[1].item.(float64)
 			yyLOCAL = tree.NewNumVal(fval, yylex.(*Lexer).scanner.LastToken, false, tree.P_float64)
@@ -32517,7 +32521,7 @@ yydefault:
 	case 2178:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14174
+//line mysql_sql.y:14178
 		{
 			yyLOCAL = tree.NewNumVal(true, "true", false, tree.P_bool)
 		}
@@ -32525,7 +32529,7 @@ yydefault:
 	case 2179:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14178
+//line mysql_sql.y:14182
 		{
 			yyLOCAL = tree.NewNumVal(false, "false", false, tree.P_bool)
 		}
@@ -32533,7 +32537,7 @@ yydefault:
 	case 2180:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14182
+//line mysql_sql.y:14186
 		{
 			yyLOCAL = tree.NewNumVal("null", "null", false, tree.P_null)
 		}
@@ -32541,7 +32545,7 @@ yydefault:
 	case 2181:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14186
+//line mysql_sql.y:14190
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[1].str, yyDollar[1].str, false, tree.P_hexnum)
 		}
@@ -32549,7 +32553,7 @@ yydefault:
 	case 2182:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14190
+//line mysql_sql.y:14194
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_ScoreBinaryHexnum)
 		}
@@ -32557,7 +32561,7 @@ yydefault:
 	case 2183:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14194
+//line mysql_sql.y:14198
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[1].str, yyDollar[1].str, false, tree.P_decimal)
 		}
@@ -32565,7 +32569,7 @@ yydefault:
 	case 2184:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14198
+//line mysql_sql.y:14202
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[1].str, yyDollar[1].str, false, tree.P_bit)
 		}
@@ -32573,7 +32577,7 @@ yydefault:
 	case 2185:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14202
+//line mysql_sql.y:14206
 		{
 			yyLOCAL = tree.NewParamExpr(yylex.(*Lexer).GetParamIndex())
 		}
@@ -32581,7 +32585,7 @@ yydefault:
 	case 2186:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14206
+//line mysql_sql.y:14210
 		{
 			yyLOCAL = tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_ScoreBinary)
 		}
@@ -32589,7 +32593,7 @@ yydefault:
 	case 2187:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14212
+//line mysql_sql.y:14216
 		{
 			yyLOCAL = yyDollar[1].columnTypeUnion()
 			yyLOCAL.InternalType.Unsigned = yyDollar[2].unsignedOptUnion()
@@ -32599,7 +32603,7 @@ yydefault:
 	case 2191:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14221
+//line mysql_sql.y:14225
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32616,7 +32620,7 @@ yydefault:
 	case 2192:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14236
+//line mysql_sql.y:14240
 		{
 			yyLOCAL = yyDollar[1].columnTypeUnion()
 			yyLOCAL.InternalType.DisplayWith = yyDollar[2].lengthOptUnion()
@@ -32625,7 +32629,7 @@ yydefault:
 	case 2193:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14241
+//line mysql_sql.y:14245
 		{
 			yyLOCAL = yyDollar[1].columnTypeUnion()
 		}
@@ -32633,7 +32637,7 @@ yydefault:
 	case 2194:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14247
+//line mysql_sql.y:14251
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32649,7 +32653,7 @@ yydefault:
 	case 2195:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14259
+//line mysql_sql.y:14263
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32665,7 +32669,7 @@ yydefault:
 	case 2196:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14271
+//line mysql_sql.y:14275
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32681,7 +32685,7 @@ yydefault:
 	case 2197:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14283
+//line mysql_sql.y:14287
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32698,7 +32702,7 @@ yydefault:
 	case 2198:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14296
+//line mysql_sql.y:14300
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32715,7 +32719,7 @@ yydefault:
 	case 2199:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14309
+//line mysql_sql.y:14313
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32732,7 +32736,7 @@ yydefault:
 	case 2200:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14322
+//line mysql_sql.y:14326
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32749,7 +32753,7 @@ yydefault:
 	case 2201:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14335
+//line mysql_sql.y:14339
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32766,7 +32770,7 @@ yydefault:
 	case 2202:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14348
+//line mysql_sql.y:14352
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32783,7 +32787,7 @@ yydefault:
 	case 2203:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14361
+//line mysql_sql.y:14365
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32800,7 +32804,7 @@ yydefault:
 	case 2204:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14374
+//line mysql_sql.y:14378
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32817,7 +32821,7 @@ yydefault:
 	case 2205:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14387
+//line mysql_sql.y:14391
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32834,7 +32838,7 @@ yydefault:
 	case 2206:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14400
+//line mysql_sql.y:14404
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32851,7 +32855,7 @@ yydefault:
 	case 2207:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14413
+//line mysql_sql.y:14417
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -32868,7 +32872,7 @@ yydefault:
 	case 2208:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14428
+//line mysql_sql.y:14432
 		{
 			locale := ""
 			if yyDollar[2].lengthScaleOptUnion().DisplayWith > 255 {
@@ -32899,7 +32903,7 @@ yydefault:
 	case 2209:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14455
+//line mysql_sql.y:14459
 		{
 			// DOUBLE PRECISION is the SQL-standard synonym for DOUBLE (float64).
 			locale := ""
@@ -32931,7 +32935,7 @@ yydefault:
 	case 2210:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14483
+//line mysql_sql.y:14487
 		{
 			locale := ""
 			if yyDollar[2].lengthScaleOptUnion().DisplayWith > 255 {
@@ -32976,7 +32980,7 @@ yydefault:
 	case 2211:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14525
+//line mysql_sql.y:14529
 		{
 			locale := ""
 			if yyDollar[2].lengthScaleOptUnion().Scale != tree.NotDefineDec && yyDollar[2].lengthScaleOptUnion().Scale > yyDollar[2].lengthScaleOptUnion().DisplayWith {
@@ -33028,7 +33032,7 @@ yydefault:
 	case 2212:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14573
+//line mysql_sql.y:14577
 		{
 			locale := ""
 			if yyDollar[2].lengthScaleOptUnion().Scale != tree.NotDefineDec && yyDollar[2].lengthScaleOptUnion().Scale > yyDollar[2].lengthScaleOptUnion().DisplayWith {
@@ -33080,7 +33084,7 @@ yydefault:
 	case 2213:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14621
+//line mysql_sql.y:14625
 		{
 			locale := ""
 			width := int32(64)
@@ -33105,7 +33109,7 @@ yydefault:
 	case 2214:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14644
+//line mysql_sql.y:14648
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33121,7 +33125,7 @@ yydefault:
 	case 2215:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14656
+//line mysql_sql.y:14660
 		{
 			locale := ""
 			if yyDollar[2].lengthOptUnion() < 0 || yyDollar[2].lengthOptUnion() > 6 {
@@ -33145,7 +33149,7 @@ yydefault:
 	case 2216:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14676
+//line mysql_sql.y:14680
 		{
 			locale := ""
 			if yyDollar[2].lengthOptUnion() < 0 || yyDollar[2].lengthOptUnion() > 6 {
@@ -33169,7 +33173,7 @@ yydefault:
 	case 2217:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14696
+//line mysql_sql.y:14700
 		{
 			locale := ""
 			if yyDollar[2].lengthOptUnion() < 0 || yyDollar[2].lengthOptUnion() > 6 {
@@ -33193,7 +33197,7 @@ yydefault:
 	case 2218:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14716
+//line mysql_sql.y:14720
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33211,7 +33215,7 @@ yydefault:
 	case 2219:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14732
+//line mysql_sql.y:14736
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33228,7 +33232,7 @@ yydefault:
 	case 2220:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14745
+//line mysql_sql.y:14749
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33245,7 +33249,7 @@ yydefault:
 	case 2221:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14758
+//line mysql_sql.y:14762
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33262,7 +33266,7 @@ yydefault:
 	case 2222:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14771
+//line mysql_sql.y:14775
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33279,7 +33283,7 @@ yydefault:
 	case 2223:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14784
+//line mysql_sql.y:14788
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33295,7 +33299,7 @@ yydefault:
 	case 2224:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14796
+//line mysql_sql.y:14800
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33311,7 +33315,7 @@ yydefault:
 	case 2225:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14808
+//line mysql_sql.y:14812
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33327,7 +33331,7 @@ yydefault:
 	case 2226:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14820
+//line mysql_sql.y:14824
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33343,7 +33347,7 @@ yydefault:
 	case 2227:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14832
+//line mysql_sql.y:14836
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33359,7 +33363,7 @@ yydefault:
 	case 2228:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14844
+//line mysql_sql.y:14848
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33375,7 +33379,7 @@ yydefault:
 	case 2229:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14856
+//line mysql_sql.y:14860
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33391,7 +33395,7 @@ yydefault:
 	case 2230:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14868
+//line mysql_sql.y:14872
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33407,7 +33411,7 @@ yydefault:
 	case 2231:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14880
+//line mysql_sql.y:14884
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33423,7 +33427,7 @@ yydefault:
 	case 2232:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14892
+//line mysql_sql.y:14896
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33439,7 +33443,7 @@ yydefault:
 	case 2233:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14904
+//line mysql_sql.y:14908
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33455,7 +33459,7 @@ yydefault:
 	case 2234:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14916
+//line mysql_sql.y:14920
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33471,7 +33475,7 @@ yydefault:
 	case 2235:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14928
+//line mysql_sql.y:14932
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33488,7 +33492,7 @@ yydefault:
 	case 2236:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14941
+//line mysql_sql.y:14945
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33505,7 +33509,7 @@ yydefault:
 	case 2237:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14954
+//line mysql_sql.y:14958
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33522,7 +33526,7 @@ yydefault:
 	case 2238:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14967
+//line mysql_sql.y:14971
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33539,7 +33543,7 @@ yydefault:
 	case 2239:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14980
+//line mysql_sql.y:14984
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33556,7 +33560,7 @@ yydefault:
 	case 2240:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:14993
+//line mysql_sql.y:14997
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33573,7 +33577,7 @@ yydefault:
 	case 2241:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:15006
+//line mysql_sql.y:15010
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33590,7 +33594,7 @@ yydefault:
 	case 2242:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:15019
+//line mysql_sql.y:15023
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33607,7 +33611,7 @@ yydefault:
 	case 2243:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:15032
+//line mysql_sql.y:15036
 		{
 			locale := ""
 			yyLOCAL = &tree.T{
@@ -33624,7 +33628,7 @@ yydefault:
 	case 2244:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:15047
+//line mysql_sql.y:15051
 		{
 			yyLOCAL = &tree.Do{Exprs: yyDollar[2].doExprsUnion()}
 		}
@@ -33632,7 +33636,7 @@ yydefault:
 	case 2245:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL []tree.DoExpr
-//line mysql_sql.y:15053
+//line mysql_sql.y:15057
 		{
 			yyLOCAL = []tree.DoExpr{yyDollar[1].doExprUnion()}
 		}
@@ -33640,7 +33644,7 @@ yydefault:
 	case 2246:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL []tree.DoExpr
-//line mysql_sql.y:15057
+//line mysql_sql.y:15061
 		{
 			yyLOCAL = append(yyDollar[1].doExprsUnion(), yyDollar[3].doExprUnion())
 		}
@@ -33648,7 +33652,7 @@ yydefault:
 	case 2247:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.DoExpr
-//line mysql_sql.y:15063
+//line mysql_sql.y:15067
 		{
 			yyLOCAL = tree.DoExpr{Expr: yyDollar[1].exprUnion()}
 		}
@@ -33656,7 +33660,7 @@ yydefault:
 	case 2248:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.DoExpr
-//line mysql_sql.y:15067
+//line mysql_sql.y:15071
 		{
 			yyLOCAL = tree.DoExpr{Target: yyDollar[1].varExprUnion(), Expr: yyDollar[3].exprUnion()}
 		}
@@ -33664,7 +33668,7 @@ yydefault:
 	case 2249:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:15073
+//line mysql_sql.y:15077
 		{
 			yyDollar[2].selectUnion().IsPerform = true
 			yyLOCAL = yyDollar[2].selectUnion()
@@ -33673,7 +33677,7 @@ yydefault:
 	case 2250:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:15080
+//line mysql_sql.y:15084
 		{
 			yyLOCAL = &tree.Select{Select: yyDollar[1].selectStatementUnion(), TimeWindow: yyDollar[2].timeWindowUnion(), OrderBy: yyDollar[3].orderByUnion(), Limit: yyDollar[4].limitUnion(), RankOption: yyDollar[5].rankOptionUnion(), Ep: yyDollar[6].exportParmUnion(), SelectLockInfo: yyDollar[7].selectLockInfoUnion()}
 		}
@@ -33681,7 +33685,7 @@ yydefault:
 	case 2251:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:15084
+//line mysql_sql.y:15088
 		{
 			yyLOCAL = &tree.Select{Select: yyDollar[2].selectStatementUnion(), TimeWindow: yyDollar[3].timeWindowUnion(), OrderBy: yyDollar[4].orderByUnion(), Limit: yyDollar[5].limitUnion(), RankOption: yyDollar[6].rankOptionUnion(), Ep: yyDollar[7].exportParmUnion(), SelectLockInfo: yyDollar[8].selectLockInfoUnion(), With: yylex.(*Lexer).closeWith(yyDollar[1].withClauseUnion())}
 		}
@@ -33689,7 +33693,7 @@ yydefault:
 	case 2252:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:15090
+//line mysql_sql.y:15094
 		{
 			yyLOCAL = &tree.Declare{
 				Variables:  yyDollar[2].strsUnion(),
@@ -33701,7 +33705,7 @@ yydefault:
 	case 2253:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:15099
+//line mysql_sql.y:15103
 		{
 			yyLOCAL = &tree.Declare{
 				Variables:  yyDollar[2].strsUnion(),
@@ -33713,7 +33717,7 @@ yydefault:
 	case 2254:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.T
-//line mysql_sql.y:15109
+//line mysql_sql.y:15113
 		{
 			yyLOCAL = tree.NewSpatialType(yyDollar[1].str)
 		}
@@ -33721,7 +33725,7 @@ yydefault:
 	case 2273:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL []string
-//line mysql_sql.y:15137
+//line mysql_sql.y:15141
 		{
 			yyLOCAL = make([]string, 0, 4)
 			yyLOCAL = append(yyLOCAL, yyDollar[1].str)
@@ -33730,7 +33734,7 @@ yydefault:
 	case 2274:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL []string
-//line mysql_sql.y:15142
+//line mysql_sql.y:15146
 		{
 			yyLOCAL = append(yyDollar[1].strsUnion(), yyDollar[3].str)
 		}
@@ -33738,7 +33742,7 @@ yydefault:
 	case 2275:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL int32
-//line mysql_sql.y:15148
+//line mysql_sql.y:15152
 		{
 			yyLOCAL = 0
 		}
@@ -33746,7 +33750,7 @@ yydefault:
 	case 2277:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL int32
-//line mysql_sql.y:15155
+//line mysql_sql.y:15159
 		{
 			yyLOCAL = 0
 		}
@@ -33754,7 +33758,7 @@ yydefault:
 	case 2278:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL int32
-//line mysql_sql.y:15159
+//line mysql_sql.y:15163
 		{
 			yyLOCAL = int32(yyDollar[2].item.(int64))
 		}
@@ -33762,7 +33766,7 @@ yydefault:
 	case 2279:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL int32
-//line mysql_sql.y:15164
+//line mysql_sql.y:15168
 		{
 			yyLOCAL = int32(-1)
 		}
@@ -33770,7 +33774,7 @@ yydefault:
 	case 2280:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL int32
-//line mysql_sql.y:15168
+//line mysql_sql.y:15172
 		{
 			yyLOCAL = int32(yyDollar[2].item.(int64))
 		}
@@ -33778,7 +33782,7 @@ yydefault:
 	case 2281:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL int32
-//line mysql_sql.y:15174
+//line mysql_sql.y:15178
 		{
 			yyLOCAL = tree.GetDisplayWith(int32(yyDollar[2].item.(int64)))
 		}
@@ -33786,7 +33790,7 @@ yydefault:
 	case 2282:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.LengthScaleOpt
-//line mysql_sql.y:15180
+//line mysql_sql.y:15184
 		{
 			yyLOCAL = tree.LengthScaleOpt{
 				DisplayWith: tree.NotDefineDisplayWidth,
@@ -33797,7 +33801,7 @@ yydefault:
 	case 2283:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.LengthScaleOpt
-//line mysql_sql.y:15187
+//line mysql_sql.y:15191
 		{
 			yyLOCAL = tree.LengthScaleOpt{
 				DisplayWith: tree.GetDisplayWith(int32(yyDollar[2].item.(int64))),
@@ -33808,7 +33812,7 @@ yydefault:
 	case 2284:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.LengthScaleOpt
-//line mysql_sql.y:15194
+//line mysql_sql.y:15198
 		{
 			yyLOCAL = tree.LengthScaleOpt{
 				DisplayWith: tree.GetDisplayWith(int32(yyDollar[2].item.(int64))),
@@ -33819,7 +33823,7 @@ yydefault:
 	case 2285:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL tree.LengthScaleOpt
-//line mysql_sql.y:15203
+//line mysql_sql.y:15207
 		{
 			yyLOCAL = tree.LengthScaleOpt{
 				DisplayWith: 38, // this is the default precision for decimal
@@ -33830,7 +33834,7 @@ yydefault:
 	case 2286:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.LengthScaleOpt
-//line mysql_sql.y:15210
+//line mysql_sql.y:15214
 		{
 			yyLOCAL = tree.LengthScaleOpt{
 				DisplayWith: tree.GetDisplayWith(int32(yyDollar[2].item.(int64))),
@@ -33841,7 +33845,7 @@ yydefault:
 	case 2287:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.LengthScaleOpt
-//line mysql_sql.y:15217
+//line mysql_sql.y:15221
 		{
 			yyLOCAL = tree.LengthScaleOpt{
 				DisplayWith: tree.GetDisplayWith(int32(yyDollar[2].item.(int64))),
@@ -33852,7 +33856,7 @@ yydefault:
 	case 2288:
 		yyDollar = yyS[yypt-0 : yypt+1]
 		var yyLOCAL bool
-//line mysql_sql.y:15226
+//line mysql_sql.y:15230
 		{
 			yyLOCAL = false
 		}
@@ -33860,7 +33864,7 @@ yydefault:
 	case 2289:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL bool
-//line mysql_sql.y:15230
+//line mysql_sql.y:15234
 		{
 			yyLOCAL = true
 		}
@@ -33868,33 +33872,33 @@ yydefault:
 	case 2290:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL bool
-//line mysql_sql.y:15234
+//line mysql_sql.y:15238
 		{
 			yyLOCAL = false
 		}
 		yyVAL.union = yyLOCAL
 	case 2291:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line mysql_sql.y:15240
+//line mysql_sql.y:15244
 		{
 		}
 	case 2292:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL bool
-//line mysql_sql.y:15242
+//line mysql_sql.y:15246
 		{
 			yyLOCAL = true
 		}
 		yyVAL.union = yyLOCAL
 	case 2296:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line mysql_sql.y:15252
+//line mysql_sql.y:15256
 		{
 			yyVAL.str = ""
 		}
 	case 2297:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line mysql_sql.y:15256
+//line mysql_sql.y:15260
 		{
 			yyVAL.str = string(yyDollar[1].str)
 		}

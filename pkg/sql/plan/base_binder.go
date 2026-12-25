@@ -116,6 +116,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.ParenExpr:
 		expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
 
+	case *tree.CollateExpr:
+		expr, err = b.bindCollateExpr(exprImpl, depth)
+
 	case *tree.OrExpr:
 		expr, err = b.bindFuncExprImplByAstExpr("or", []tree.Expr{exprImpl.Left, exprImpl.Right}, depth)
 
@@ -2727,6 +2730,8 @@ func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {
 		return b.mysqlSpecialTypeInAst(value.Left) || b.mysqlSpecialTypeInAst(value.Right)
 	case *tree.CastExpr:
 		return b.mysqlSpecialTypeInAst(value.Expr)
+	case *tree.CollateExpr:
+		return b.mysqlSpecialTypeInAst(value.Expr)
 	case *tree.FuncExpr:
 		return mysqlSpecialTypeInExprs(b, value.Exprs)
 	case *tree.Tuple:
@@ -2834,6 +2839,9 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if isInternalCollationFunction(funcName) {
+		return nil, moerr.NewNotSupportedf(b.GetContext(), "function %s", funcRef.ColNameOrigin())
+	}
 	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
 	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
 	// would turn it into text before overload selection.
@@ -3252,7 +3260,9 @@ func (b *baseBinder) bindFuncWithArgs(
 		typ := types.T_text.ToType()
 		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
 	}
-	b.bindEnumVariableTypes(args)
+	if err := b.bindEnumVariableTypes(args); err != nil {
+		return nil, err
+	}
 	var err error
 	args, err = b.useStoredNoFromSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
@@ -3268,6 +3278,15 @@ func (b *baseBinder) bindFuncWithArgs(
 	if err != nil {
 		return nil, err
 	}
+	var logicalRegexpResult Type
+	if isRegexpMatchTypeValueFunc(name, len(args)) &&
+		(name == "regexp_substr" || name == "regexp_replace") &&
+		enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+		logicalRegexpResult = Type{Id: int32(types.T_varchar)}
+		if err := stringResultCollation(b.GetContext(), name, args, &logicalRegexpResult); err != nil {
+			return nil, err
+		}
+	}
 	if name == "between" {
 		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx)
 	} else {
@@ -3280,6 +3299,11 @@ func (b *baseBinder) bindFuncWithArgs(
 		// Keep the Unicode predicate out of byte-prefix rewrites. The released
 		// two-argument _unicode_ci_like overload retains its original behavior.
 		name = "_unicode_ci_like"
+		if len(args) == 2 {
+			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
+		}
+	} else if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == uca0900AICollation {
+		name = "_uca0900_ai_ci_like"
 		if len(args) == 2 {
 			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
 		}
@@ -3334,12 +3358,22 @@ func (b *baseBinder) bindFuncWithArgs(
 		}
 	}
 
+	applyLogicalRegexpResult := func(expr *plan.Expr) {
+		if logicalRegexpResult.CollationCoercibilitySet &&
+			(logicalRegexpResult.EnumEncoding == uca0900AICollation || logicalRegexpResult.EnumEncoding == unicodeCILiteralCollation) &&
+			types.T(expr.Typ.Id).IsMySQLString() {
+			expr.Typ.EnumEncoding = logicalRegexpResult.EnumEncoding
+			expr.Typ.CollationCoercibility = logicalRegexpResult.CollationCoercibility
+			expr.Typ.CollationCoercibilitySet = true
+		}
+	}
 	if b.builder != nil {
 		e, err := b.bindFunction(name, args)
 		if err == nil {
 			if isIfNull {
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
+			applyLogicalRegexpResult(e)
 			builtinResult = true
 			return e, nil
 		}
@@ -3354,6 +3388,7 @@ func (b *baseBinder) bindFuncWithArgs(
 			if isIfNull {
 				builtinExpr.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
+			applyLogicalRegexpResult(builtinExpr)
 			builtinResult = true
 			return builtinExpr, nil
 		}
@@ -4141,7 +4176,7 @@ func validateApproxPercentileArgs(ctx context.Context, args []*Expr) error {
 // string left operand and a numeric IN-list value. It is deliberately limited
 // to IN/NOT IN fallback comparisons: applying it to every comparison would
 // lose precision for numeric columns compared with string constants.
-func bindMixedInListComparison(ctx context.Context, operator string, left, right *Expr, binaryText bool, builder *QueryBuilder) (*plan.Expr, error) {
+func bindMixedInListComparison(ctx context.Context, operator string, left, right *Expr, binaryText, skipTextRewrite bool, builder *QueryBuilder) (*plan.Expr, error) {
 	leftType := makeTypeByPlan2Expr(left)
 	rightType := makeTypeByPlan2Expr(right)
 	if raw, ok := storedMySQLSpecialTypeExpr(left); ok && isEnumPlanType(&raw.Typ) &&
@@ -4168,7 +4203,7 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 		}
 		return BindFuncExprImplByPlanExpr(ctx, operator, result)
 	}
-	if !binaryText {
+	if !binaryText && !skipTextRewrite {
 		var err error
 		args, err = rewriteEnumTextComparison(ctx, operator, args, nil, nil)
 		if err != nil {
@@ -4717,8 +4752,32 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 
 		//if all the expr in the in list can safely cast to left type, we call it safe
 		if rightList := args[1].GetList(); rightList != nil {
-			identity, enumSource := enumComparisonIdentity(args, nil)
-			binaryEnumIn := enumSource && identity == uint32(types.CharsetBinary)
+			textualLeft := enumTextOperand(args[0]) || isEnumPlanType(&args[0].Typ)
+			var selected stringCollation
+			var enumSource bool
+			if textualLeft {
+				selected, enumSource = stringComparisonCollation(args, nil)
+				if enumSource {
+					if err := selected.conflictError(ctx, name); err != nil {
+						return nil, err
+					}
+				}
+			}
+			binaryEnumIn := enumSource && !selected.hasConflict() && selected.identity == uint32(types.CharsetBinary)
+			rawLegacyIn := enumSource && !selected.hasConflict() && selected.identity == types.EnumCollationLegacy
+			applySelectedInCollation := enumSource && !selected.hasConflict() &&
+				isCollatedTextIdentity(selected.identity) && types.T(args[0].Typ.Id).IsMySQLString()
+			if applySelectedInCollation {
+				// Coerce weaker binary operands only in the textual comparison
+				// domain, before whole-list collation tagging, so original binary
+				// provenance triggers UTF-8 validation without affecting numeric
+				// or temporal IN/NOT IN comparisons.
+				args, err = coerceWeakerBinaryStrings(ctx, args, selected)
+				if err != nil {
+					return nil, err
+				}
+				rightList = args[1].GetList()
+			}
 			typLeft := makeTypeByPlan2Expr(args[0])
 			leftIsConstNull := typLeft.Oid == types.T_any && args[0].GetLit() != nil && args[0].GetLit().Isnull
 			var inExprList, orExprList []*plan.Expr
@@ -4736,7 +4795,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 					continue
 				}
 				if checkNoNeedCast(makeTypeByPlan2Expr(rightVal), typLeft, rightVal) || partitionIn {
-					inExpr, err := appendCastBeforeExpr(ctx, rightVal, args[0].Typ)
+					castTarget := args[0].Typ
+					if applySelectedInCollation {
+						selected.apply(&castTarget)
+					} else if binaryEnumIn || rawLegacyIn {
+						sanitizePlannerCollationType(&castTarget, false)
+					}
+					inExpr, err := appendCastBeforeExpr(ctx, rightVal, castTarget)
 					if err != nil {
 						return nil, err
 					}
@@ -4746,13 +4811,24 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 				}
 			}
 
+			inLeft := func() *Expr {
+				left := DeepCopyExpr(args[0])
+				if applySelectedInCollation {
+					selected.apply(&left.Typ)
+				}
+				return left
+			}
+
 			var newExpr *plan.Expr
 
 			if len(inExprList) > 1 || partitionIn {
 				rightList.List = inExprList
 				inArgs := args
-				if !binaryEnumIn {
-					inArgs, err = rewriteEnumTextComparison(ctx, name, args, nil, nil)
+				if applySelectedInCollation {
+					inArgs = []*Expr{inLeft(), args[1]}
+				}
+				if !binaryEnumIn && !rawLegacyIn {
+					inArgs, err = rewriteEnumTextComparison(ctx, name, inArgs, nil, nil)
 					if err != nil {
 						return nil, err
 					}
@@ -4790,7 +4866,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			}
 			if name == "in" {
 				for _, expr := range orExprList {
-					tmpExpr, err := bindMixedInListComparison(ctx, "=", DeepCopyExpr(args[0]), expr, binaryEnumIn, builder)
+					tmpExpr, err := bindMixedInListComparison(ctx, "=", inLeft(), expr, binaryEnumIn, rawLegacyIn, builder)
 					if err != nil {
 						return nil, err
 					}
@@ -4799,7 +4875,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 				return combinePlanExprsBalanced(ctx, "or", expanded)
 			} else {
 				for _, expr := range orExprList {
-					tmpExpr, err := bindMixedInListComparison(ctx, "!=", DeepCopyExpr(args[0]), expr, binaryEnumIn, builder)
+					tmpExpr, err := bindMixedInListComparison(ctx, "!=", inLeft(), expr, binaryEnumIn, rawLegacyIn, builder)
 					if err != nil {
 						return nil, err
 					}
@@ -4941,7 +5017,9 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
-	stringResultCollation(name, args, &resultStringType)
+	if err := stringResultCollation(ctx, name, args, &resultStringType); err != nil {
+		return nil, err
+	}
 
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
@@ -6307,11 +6385,9 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 	case tree.P_char:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
 		if name := astExpr.ExplicitCollation; name != "" {
-			id := uint32(types.TextCollationForName(name))
-			if strings.EqualFold(name, "utf8mb4_unicode_ci") {
-				id = unicodeCILiteralCollation
+			if id, ok := explicitCollationIdentity(name); ok {
+				(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
 			}
-			(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
 		}
 		return expr, nil
 	case tree.P_star:
@@ -6322,6 +6398,47 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		return expr, nil
 	default:
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "unsupport value '%s'", astExpr.String())
+	}
+}
+
+func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*Expr, error) {
+	expr, err := b.impl.BindExpr(astExpr.Expr, depth, false)
+	if err != nil {
+		return nil, err
+	}
+	id, ok := explicitCollationIdentity(astExpr.Collation)
+	if !ok {
+		return expr, nil
+	}
+	oid := types.T(expr.Typ.Id)
+	needsCast := expr.GetP() != nil || expr.GetV() != nil ||
+		(expr.GetLit() != nil && expr.GetLit().IsBin) ||
+		oid == types.T_binary || oid == types.T_varbinary || oid == types.T_blob ||
+		(!oid.IsMySQLString() && !isNullLiteralExpr(expr))
+	if needsCast {
+		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+		castID := id
+		if castID == unicodeCILiteralCollation || castID == uca0900AICollation {
+			castID = uint32(types.CharsetUTF8)
+		}
+		(stringCollation{identity: castID, rank: 0}).apply(&target)
+		expr, err = appendCastBeforeExpr(b.GetContext(), expr, target)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		expr = DeepCopyExpr(expr)
+	}
+	(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
+	return expr, nil
+}
+
+func isInternalCollationFunction(name string) bool {
+	switch strings.ToLower(name) {
+	case "_uca0900_ai_ci_key", "_unicode_ci_order_key", "_uca0900_ai_ci_like":
+		return true
+	default:
+		return false
 	}
 }
 

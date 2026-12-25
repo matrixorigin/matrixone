@@ -19,14 +19,20 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -196,4 +202,183 @@ func TestCompileSetMembershipOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompileSetOperationPreMaterializedUCAKeysAndValueScanVector(t *testing.T) {
+	// R2-H1b: compileUnion and compileMinusAndIntersect honor planner-materialized
+	// node.GroupBy + node.GroupByHashKey even after node.ProjectList is sanitized.
+	t.Run("pre_materialized_uca_set_keys", func(t *testing.T) {
+		pool := mpool.MustNew(t.Name())
+		t.Cleanup(func() { mpool.DeleteMPool(pool) })
+		c := &Compile{proc: testutil.NewProcessWithMPool(t, "", pool), ncpu: system.GoMaxProcs()}
+		t.Cleanup(c.proc.Free)
+		c.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
+		c.addr = "127.0.0.1:6001"
+		c.execType = plan2.ExecTypeAP_ONECN
+		c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 1}}
+
+		sanitizedTyp := plan.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: types.EnumCollationLegacy}
+		visible := plan2.GetColExpr(sanitizedTyp, 0, 0)
+		ucaKey, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "_uca0900_ai_ci_key", []*plan.Expr{visible})
+		require.NoError(t, err)
+
+		newInput := func() *Scope {
+			s := newScope(Normal)
+			s.NodeInfo = engine.Node{Addr: c.addr, Mcpu: 1}
+			s.Proc = c.proc.NewNoContextChildProc(0)
+			s.RootOp = value_scan.NewArgument()
+			return s
+		}
+
+		// UNION with pre-materialized _uca0900_ai_ci_key in node.GroupBy.
+		unionNode := &plan.Node{
+			NodeType:       plan.Node_UNION,
+			ProjectList:    []*plan.Expr{visible},
+			GroupBy:        []*plan.Expr{visible, ucaKey},
+			GroupByHashKey: []int32{1},
+			Stats:          &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
+		}
+		uScopes, err := c.compileUnion(unionNode, []*Scope{newInput()}, []*Scope{newInput()})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			for _, s := range uScopes {
+				s.FreeOperator(c)
+				s.release()
+			}
+		})
+		require.Len(t, uScopes, 1)
+		trim, ok := uScopes[0].RootOp.(*projection.Projection)
+		require.True(t, ok, "UNION with hidden UCA key must trim output back to visible projection")
+		require.Len(t, trim.ProjectList, 1)
+		grp, ok := trim.GetChildren(0).(*group.Group)
+		require.True(t, ok)
+		require.Equal(t, []int32{1}, grp.GroupByHashKey)
+		require.Len(t, grp.GroupBy, 2)
+		require.Equal(t, "_uca0900_ai_ci_key", grp.GroupBy[1].GetF().GetFunc().GetObjName())
+
+		// Ordinary non-UCA UNION (len(node.GroupBy) == 0) still derives general_ci key via setEqualityKeys.
+		genVisible := plan2.GetColExpr(plan.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: uint32(types.CharsetUTF8)}, 0, 0)
+		genUnion := &plan.Node{
+			NodeType:    plan.Node_UNION,
+			ProjectList: []*plan.Expr{genVisible},
+			Stats:       &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
+		}
+		gScopes, gErr := c.compileUnion(genUnion, []*Scope{newInput()}, []*Scope{newInput()})
+		require.NoError(t, gErr)
+		t.Cleanup(func() {
+			for _, s := range gScopes {
+				s.FreeOperator(c)
+				s.release()
+			}
+		})
+		require.Len(t, gScopes, 1)
+		gTrim, ok := gScopes[0].RootOp.(*projection.Projection)
+		require.True(t, ok)
+		gGrp, ok := gTrim.GetChildren(0).(*group.Group)
+		require.True(t, ok)
+		require.Equal(t, "_enum_general_ci_key", gGrp.GroupBy[1].GetF().GetFunc().GetObjName())
+
+		// Out-of-range GroupByHashKey errors cleanly in both compileUnion and compileMinusAndIntersect.
+		badNode := &plan.Node{
+			NodeType:       plan.Node_UNION,
+			ProjectList:    []*plan.Expr{visible},
+			GroupByHashKey: []int32{99},
+			Stats:          &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
+		}
+		badL, badR := []*Scope{newInput()}, []*Scope{newInput()}
+		_, err = c.compileUnion(badNode, badL, badR)
+		require.ErrorContains(t, err, "invalid set-operation equality key")
+		for _, s := range append(badL, badR...) {
+			s.FreeOperator(c)
+			s.release()
+		}
+		badML, badMR := []*Scope{newInput()}, []*Scope{newInput()}
+		_, err = c.compileMinusAndIntersect(badNode, badML, badMR, plan.Node_INTERSECT)
+		require.ErrorContains(t, err, "invalid set-operation equality key")
+		for _, s := range append(badML, badMR...) {
+			s.FreeOperator(c)
+			s.release()
+		}
+
+		// INTERSECT / MINUS with pre-materialized _uca0900_ai_ci_key in node.GroupBy.
+		for _, nt := range []plan.Node_NodeType{plan.Node_INTERSECT, plan.Node_MINUS, plan.Node_INTERSECT_ALL, plan.Node_MINUS_ALL} {
+			setNode := &plan.Node{
+				NodeType:       nt,
+				ProjectList:    []*plan.Expr{visible},
+				GroupBy:        []*plan.Expr{visible, ucaKey},
+				GroupByHashKey: []int32{1},
+				Stats:          &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
+			}
+			leftIn, rightIn := []*Scope{newInput()}, []*Scope{newInput()}
+			mScopes, mErr := c.compileMinusAndIntersect(setNode, leftIn, rightIn, nt)
+			require.NoError(t, mErr, nt)
+			t.Cleanup(func() {
+				for _, s := range mScopes {
+					s.FreeOperator(c)
+					s.release()
+				}
+			})
+			require.Len(t, mScopes, 1)
+			mTrim, ok := mScopes[0].RootOp.(*projection.Projection)
+			require.True(t, ok, "set membership %v with hidden UCA key must trim output", nt)
+			require.Len(t, mTrim.ProjectList, 1)
+		}
+	})
+
+	// R2-H1a: Actual execution vector + ProtoVectorToVector round-trip for
+	// VALUES ROW(expr COLLATE utf8mb4_0900_ai_ci) (both literal and prepared cast).
+	t.Run("values_row_collate_exec_vector_roundtrip", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		t.Cleanup(proc.Free)
+
+		for _, tc := range []struct {
+			name string
+			sql  string
+			prep bool
+		}{
+			{"literal_0900", "SELECT v FROM (VALUES ROW('a' COLLATE utf8mb4_0900_ai_ci)) AS d(v)", false},
+			{"prepared_0900", "SELECT v FROM (VALUES ROW(? COLLATE utf8mb4_0900_ai_ci)) AS d(v)", true},
+			{"prepared_unicode", "SELECT v FROM (VALUES ROW(? COLLATE utf8mb4_unicode_ci)) AS d(v)", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				p, err := plan2.BuildPlan(plan2.NewEmptyCompilerContext(), stmt, tc.prep)
+				require.NoError(t, err)
+
+				var rowExpr *plan.Expr
+				for _, n := range p.GetQuery().GetNodes() {
+					if n.NodeType == plan.Node_VALUE_SCAN && n.RowsetData != nil &&
+						len(n.RowsetData.Cols) > 0 && len(n.RowsetData.Cols[0].Data) > 0 {
+						rowExpr = n.RowsetData.Cols[0].Data[0].Expr
+						break
+					}
+				}
+				require.NotNil(t, rowExpr)
+				require.LessOrEqual(t, rowExpr.Typ.EnumEncoding, uint32(types.CharsetUTF8),
+					"RowsetData expr leaked planner-only charset %d", rowExpr.Typ.EnumEncoding)
+
+				if tc.prep {
+					// Substitute the ? parameter with a concrete runtime string literal and
+					// evaluate the non-constant CAST expression via colexec.NewExpressionExecutor.
+					fn := rowExpr.GetF()
+					require.NotNil(t, fn)
+					require.NotEmpty(t, fn.Args)
+					fn.Args[0] = plan2.MakePlan2StringConstExprWithType("a")
+				}
+				exec, err := colexec.NewExpressionExecutor(proc, rowExpr)
+				require.NoError(t, err)
+				defer exec.Free()
+				vec, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+				require.NoError(t, err)
+				require.LessOrEqual(t, vec.GetType().Charset, uint8(types.CharsetUTF8))
+				pbVec, err := vector.VectorToProtoVector(vec)
+				require.NoError(t, err)
+				restored, err := vector.ProtoVectorToVector(pbVec)
+				require.NoError(t, err)
+				require.Equal(t, "a", restored.GetStringAt(0))
+			})
+		}
+	})
 }

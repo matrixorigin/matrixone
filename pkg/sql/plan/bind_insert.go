@@ -3888,6 +3888,8 @@ func valuesExprIsFuncCall(e tree.Expr) bool {
 			e = v.Expr
 		case *tree.CastExpr:
 			e = v.Expr
+		case *tree.CollateExpr:
+			e = v.Expr
 		case *tree.SerialExtractExpr:
 			return true
 		case *tree.FuncExpr:

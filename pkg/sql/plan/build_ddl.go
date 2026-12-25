@@ -287,6 +287,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 			cols[idx].Typ = *typ
 			cols[idx].Typ.NotNullable = expr.Typ.NotNullable
 		}
+		sanitizePlannerCollationType(&cols[idx].Typ, true)
 	}
 	tableDef.Cols = cols
 
@@ -406,6 +407,7 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			Typ:     *typ,
 			Default: defaultVal,
 		}
+		sanitizePlannerCollationType(&cols[i].Typ, true)
 	}
 	// PREPARE must see every placeholder, including unused projections that
 	// optimization can prune. Keep its complete binding graph independently.
@@ -444,6 +446,7 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 		}
 	}
 	if prepareQuery != nil {
+		sanitizeQueryPlanCollations(prepareQuery)
 		query = prepareQuery
 	}
 	return cols, query, nil
@@ -2492,6 +2495,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 	if err != nil {
 		return nil, err
 	}
+	sanitizePlanExprCollations(checkExpr)
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		return makePlan2CastExpr(ctx, checkExpr, plan.Type{Id: int32(types.T_bool)})
 	}

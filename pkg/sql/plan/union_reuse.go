@@ -51,7 +51,7 @@ func (builder *QueryBuilder) unionDistinctHasMatchingEquality(leftID, rightID in
 func unionRawEqualityType(typ plan.Type) bool {
 	oid := types.T(typ.Id)
 	return oid.IsInteger() || ((oid == types.T_varchar || oid == types.T_char) &&
-		typ.EnumEncoding != types.EnumCollationGeneralCI && typ.EnumEncoding != types.EnumCollationUTF8Bin)
+		!isCollatedTextIdentity(typ.EnumEncoding))
 }
 
 // A DISTINCT input is repeatable only if its equality cannot select different
