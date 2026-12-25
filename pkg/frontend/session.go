@@ -897,7 +897,19 @@ func (ses *Session) sqlModeHasOnlyFullGroupBy() bool {
 	return ok && has
 }
 
-func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy bool, val interface{}) {
+func (ses *Session) sqlModeHasNoBackslashEscapes() bool {
+	if ses == nil {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("sql_mode")
+	if err != nil {
+		return false
+	}
+	mode, ok := value.(string)
+	return ok && mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
+}
+
+func (ses *Session) updateSqlModeCachesWithEscape(oldNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy, oldNoBackslashEscapes bool, val interface{}) {
 	ses.updateSqlModeNoAutoValueOnZero(val)
 	mode, ok := val.(string)
 	if !ok {
@@ -906,9 +918,11 @@ func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction, old
 	newNative := mysql.HasMatrixOneNativeSQLMode(mode)
 	newNoUnsignedSubtraction := mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
 	newOnlyFullGroupBy := mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
+	newNoBackslashEscapes := mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
 	if oldNative != newNative ||
 		oldNoUnsignedSubtraction != newNoUnsignedSubtraction ||
-		oldOnlyFullGroupBy != newOnlyFullGroupBy {
+		oldOnlyFullGroupBy != newOnlyFullGroupBy ||
+		oldNoBackslashEscapes != newNoBackslashEscapes {
 		ses.cleanCache()
 	}
 }

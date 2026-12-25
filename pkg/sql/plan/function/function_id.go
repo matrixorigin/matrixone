@@ -868,7 +868,9 @@ const (
 	CONSTRAINT_KEY = 664
 	// Byte-exact prefix extraction for BINARY/VARBINARY/BLOB index keys.
 	INDEX_BINARY_PREFIX = 665
-	FUNCTION_END_NUMBER = 666
+	// Slots 666..668 remain unassigned for pending 4.2-dev work.
+	JSON_SEARCH         = 669
+	FUNCTION_END_NUMBER = 670
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1186,6 +1188,7 @@ var functionIdRegister = map[string]int32{
 	"json_overlaps":                  JSON_OVERLAPS,
 	"member of":                      INTERNAL_JSON_MEMBER_OF,
 	"json_depth":                     JSON_DEPTH,
+	"json_search":                    JSON_SEARCH,
 	"onnx_run":                       ONNX_RUN,
 	"json_keys":                      JSON_KEYS,
 	"json_pretty":                    JSON_PRETTY,
