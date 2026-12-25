@@ -566,3 +566,26 @@ func TestSpillPayloadRemovalRetry(t *testing.T) {
 	require.Nil(t, payload.Files)
 	require.Equal(t, 1, releases)
 }
+
+func TestJoinMapLoanDelaysFree(t *testing.T) {
+	mp := mpool.MustNewZero()
+	jm := NewJoinMap(GroupSels{}, nil, nil, nil, nil, mp)
+	require.False(t, jm.TryLend(), "never published")
+	jm.IncRef(2)
+	require.True(t, jm.TryLend())
+	freed := make(chan struct{})
+	go func() {
+		jm.Free()
+		jm.Free()
+		close(freed)
+	}()
+	select {
+	case <-freed:
+		t.Fatal("freed while lent")
+	case <-time.After(20 * time.Millisecond):
+	}
+	require.True(t, jm.IsValid())
+	jm.Return()
+	<-freed
+	require.False(t, jm.TryLend())
+}

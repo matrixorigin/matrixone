@@ -1479,6 +1479,7 @@ type SpillEngineConfig struct {
 	HashOnPK                bool // hashmap build strategy
 	NeedAllocateSels        bool // build per-group row selections
 	NeedBatches             bool // retain build batches in the published JoinMap
+	RecordNullKeyRows       bool // the rebuilt bucket records its NULL-key rows (HashmapBuilder.RecordNullKeyRows)
 	MergeProbeBatches       bool // merge small adjacent probe records for dedup semantics
 	// Dedup metadata — passed through to HashmapBuilder during rebuild so that
 	// duplicate detection, IGNORE/UPDATE/REPLACE semantics are preserved.
@@ -1988,6 +1989,7 @@ func (e *SpillEngine) RebuildHashmap(proc *process.Process, analyzer process.Ana
 	builder.DedupColTypes = e.cfg.DedupColTypes
 	builder.DedupKeyExprs = e.cfg.DedupKeyExprs
 	builder.AuxiliaryRowIdColIdx = e.cfg.AuxiliaryRowIdColIdx
+	builder.RecordNullKeyRows = e.cfg.RecordNullKeyRows
 	if err := builder.Prepare(e.cfg.BuildKeyExprs, e.cfg.DelColIdx, e.cfg.DedupDeleteMarkerColIdx, e.cfg.DedupDeleteKeepColIdxList, proc); err != nil {
 		builder.Free(proc)
 		return nil, BucketSkip, err

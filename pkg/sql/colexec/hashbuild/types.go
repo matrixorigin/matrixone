@@ -105,6 +105,10 @@ const (
 
 const HashBuildAllocationSiteBatchRowEnds mpool.AllocationSite = 61
 
+// HashBuildAllocationSiteNullKeyRows is the bitmap of the build rows whose
+// key is NULL (HashmapBuilder.RecordNullKeyRows).
+const HashBuildAllocationSiteNullKeyRows mpool.AllocationSite = 62
+
 type container struct {
 	state           int
 	runtimeFilterIn bool
@@ -164,7 +168,9 @@ type container struct {
 	spillConditions []*plan.Expr
 
 	// domainSource is live from Prepare until this build completes it.
-	domainSource  *runtimefilter.LocalDomainSource
+	domainSource *runtimefilter.LocalDomainSource
+	// listHasRow: a batch.IsListHasRowMark arrived (another bucket's list has a row).
+	listHasRow    bool
 	domainRows    int64
 	domainElapsed time.Duration
 }
@@ -527,11 +533,15 @@ type HashBuild struct {
 	MembershipProbe bool
 	// MembershipGroup, when set, holds the membership keys its collectors gathered
 	// from the build pipelines; the hash build then does not collect them.
-	MembershipGroup               *membershipcollect.Group
-	HashOnPK                      bool
-	NeedBatches                   bool
-	NeedAllocateSels              bool
-	TrackNullKeys                 bool
+	MembershipGroup  *membershipcollect.Group
+	HashOnPK         bool
+	NeedBatches      bool
+	NeedAllocateSels bool
+	TrackNullKeys    bool
+	// NullAwareOuter: this build is the outer side of a null-aware RIGHT
+	// ANTI join (x NOT IN (list)): it records its NULL-key rows and publishes no
+	// join filter when one exists.
+	NullAwareOuter                bool
 	IsShuffle                     bool
 	Conditions                    []*plan.Expr
 	OwnsConstantFilterDiagnostics bool
@@ -869,6 +879,7 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 		hashBuild.ctr.retireSpillBundle()
 	}
 	hashBuild.ctr.spillFS = nil
+	hashBuild.ctr.listHasRow = false
 	hashBuild.ctr.state = BuildHashMap
 	hashBuild.ctr.runtimeFilterIn = false
 	if !hashBuild.ctr.runtimeFilterDone {
@@ -953,7 +964,7 @@ func (hashBuild *HashBuild) publishJoinMap(proc *process.Process, jm *message.Jo
 		return false
 	}
 	if !message.SendJoinMapResult(
-		message.NewJoinMapResult(jm),
+		message.NewJoinMapResult(jm).WithListHasRow(hashBuild.ctr.listHasRow),
 		hashBuild.JoinMapTag,
 		hashBuild.IsShuffle,
 		hashBuild.ShuffleIdx,

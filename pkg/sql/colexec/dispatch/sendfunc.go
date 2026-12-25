@@ -173,7 +173,7 @@ func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch
 
 		batIndex := uint32(ap.ctr.remoteToIdx[r.Uid])
 		if shuffleIndex == batIndex {
-			if bat != nil && !bat.IsEmpty() {
+			if bat != nil && (!bat.IsEmpty() || bat.IsListHasRowMark()) { // the mark has no rows and is sent
 				receiverID := fmt.Sprintf("%s(ShuffleIdx=%d)", r.Uid.String(), shuffleIndex)
 				encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
 				if errEncode != nil {
@@ -234,7 +234,7 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 
 		batIndex := uint32(ap.ctr.remoteToIdx[r.Uid])
 		if shuffleIndex%localRegsCnt == batIndex%localRegsCnt {
-			if bat != nil && !bat.IsEmpty() {
+			if bat != nil && (!bat.IsEmpty() || bat.IsListHasRowMark()) { // the mark has no rows and is sent
 				receiverID := fmt.Sprintf("%s(ShuffleIdx=%d)", r.Uid.String(), shuffleIndex)
 				encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
 				if errEncode != nil {
