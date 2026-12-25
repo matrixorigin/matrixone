@@ -84,8 +84,8 @@ func TestExecutionResourceRecorder(t *testing.T) {
 
 func TestRemoteODKUResultFromProcess(t *testing.T) {
 	require.Nil(t, remoteODKUResultFromProcess(process.ODKUResultSummary{}))
-	require.Equal(t, &remoteODKUResultSummary{UnknownSetNumber: 9},
-		remoteODKUResultFromProcess(process.ODKUResultSummary{UnknownSetNumber: 9}))
+	require.Equal(t, &remoteODKUResultSummary{UnknownSetNumber: 9, UnknownEnumNumber: 4},
+		remoteODKUResultFromProcess(process.ODKUResultSummary{UnknownSetNumber: 9, UnknownEnumNumber: 4}))
 
 	summary := process.ODKUResultSummary{
 		HasGenerated:          true,
@@ -1028,7 +1028,7 @@ func TestRemoteODKUTerminalFailureCancellationAndRetry(t *testing.T) {
 				odkuGeneration: proc.ODKUResultGeneration()}
 			data, err := json.Marshal(remoteTerminalEnvelope{ODKUResult: &remoteODKUResultSummary{
 				HasGenerated: true, FirstGeneratedOrdinal: 3, FirstGeneratedID: 17,
-				UnknownSetNumber: 9}})
+				UnknownSetNumber: 9, UnknownEnumNumber: 4}})
 			require.NoError(t, err)
 			message := &pipeline.Message{Analyse: data}
 			if outcome == "participant-error" {
@@ -1047,7 +1047,7 @@ func TestRemoteODKUTerminalFailureCancellationAndRetry(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, outcome == "success", proc.GetODKUResultSummary().HasGenerated)
-			require.Equal(t, outcome == "success", proc.GetODKUResultSummary().UnknownSetNumber == 9)
+			require.Equal(t, outcome == "success", proc.GetODKUResultSummary().UnknownSetNumber == 9 && proc.GetODKUResultSummary().UnknownEnumNumber == 4)
 			// The terminal owner consumes at most once, even after retry/reset.
 			proc.ResetODKUResult()
 			require.NoError(t, sender.dealRemoteTerminal(data))
