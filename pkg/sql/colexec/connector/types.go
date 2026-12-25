@@ -36,7 +36,12 @@ type Connector struct {
 	MergeSmallBatches bool
 
 	cleanupSpool      *pSpool.PipelineSpool
+	finalizeSpool     *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
+
+	// PreserveQueuedPrefixOnError keeps queued FIFO batches in the spool on
+	// producer cancellation/error when the query itself has not failed.
+	PreserveQueuedPrefixOnError bool
 	vm.OperatorBase
 }
 
@@ -154,7 +159,14 @@ func (connector *Connector) DrainAllocationAccount(account *mpool.AllocationAcco
 	}
 	if connector.cleanupSpool != nil {
 		connector.cleanupSpool.FinalizeAfterConsumersQuiesced()
+		if connector.finalizeSpool == connector.cleanupSpool {
+			connector.finalizeSpool = nil
+		}
 		connector.cleanupSpool = nil
+	}
+	if connector.finalizeSpool != nil {
+		connector.finalizeSpool.FinalizeAfterConsumersQuiesced()
+		connector.finalizeSpool = nil
 	}
 	return nil
 }
@@ -182,6 +194,12 @@ func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, er
 
 		if terminalSignal.EventType == process.EventEnd && published && effective.EventType == process.EventEnd {
 			connector.cleanupSpool = sp
+		} else if connector.PreserveQueuedPrefixOnError &&
+			terminalSignal.EventType == process.EventError &&
+			published &&
+			(proc == nil || proc.GetQueryContextError() == nil) {
+			connector.cleanupSpool = sp
+			connector.finalizeSpool = sp
 		} else {
 			abortErr := terminalErr
 			if !published && abortErr == nil {
@@ -238,6 +256,19 @@ func (connector *Connector) CleanupDeferredSpool() {
 		return
 	}
 	connector.cleanupSpool = nil
+}
+
+// FinalizeDeferredSpool releases any retained spool batches after all
+// pipeline goroutines have quiesced.
+func (connector *Connector) FinalizeDeferredSpool() {
+	if connector == nil || connector.finalizeSpool == nil {
+		return
+	}
+	connector.finalizeSpool.FinalizeAfterConsumersQuiesced()
+	if connector.cleanupSpool == connector.finalizeSpool {
+		connector.cleanupSpool = nil
+	}
+	connector.finalizeSpool = nil
 }
 
 func (connector *Connector) Free(proc *process.Process, pipelineFailed bool, err error) {

@@ -80,7 +80,12 @@ type Dispatch struct {
 	// runs, and is freed by Free or Release.
 	sendBuf           mpool.MessageBuffer
 	cleanupSpool      *pSpool.PipelineSpool
+	finalizeSpool     *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
+
+	// PreserveQueuedPrefixOnError keeps queued FIFO batches in the spool on
+	// producer cancellation/error when the query itself has not failed.
+	PreserveQueuedPrefixOnError bool
 
 	// MaterializedSource is used by a multi-reference CTE whose consumers can
 	// have execution dependencies on one another. It is local-only and bypasses
@@ -173,7 +178,14 @@ func (dispatch *Dispatch) DrainAllocationAccount(account *mpool.AllocationAccoun
 	}
 	if dispatch.cleanupSpool != nil {
 		dispatch.cleanupSpool.FinalizeAfterConsumersQuiesced()
+		if dispatch.finalizeSpool == dispatch.cleanupSpool {
+			dispatch.finalizeSpool = nil
+		}
 		dispatch.cleanupSpool = nil
+	}
+	if dispatch.finalizeSpool != nil {
+		dispatch.finalizeSpool.FinalizeAfterConsumersQuiesced()
+		dispatch.finalizeSpool = nil
 	}
 	return nil
 }
@@ -220,8 +232,9 @@ func (dispatch *Dispatch) AdoptCleanupState(from *Dispatch) {
 
 // Publish once per sender/receiver. Queue delivery is only an optimization;
 // the edge owns durable completion and the first fatal cause.
-func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*process.WaitRegister, signal process.PipelineSignal) bool {
-	allEnded := true
+func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*process.WaitRegister, signal process.PipelineSignal) (allEnded, allPublished bool) {
+	allEnded = true
+	allPublished = true
 	for i, reg := range localRegs {
 		effective, ok := reg.PublishTerminal(signal)
 		if ok {
@@ -231,6 +244,7 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 			continue
 		}
 		allEnded = false
+		allPublished = false
 		chLen, chCap := process.WaitRegisterChannelState(reg)
 		process.WarnPipelineCleanupf(
 			proc,
@@ -242,7 +256,7 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 			chCap,
 			signal.TerminalErr())
 	}
-	return allEnded
+	return allEnded, allPublished
 }
 
 func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err error) {
@@ -270,12 +284,18 @@ func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err 
 		}
 	}
 
-	allEnded := publishTerminalSignalsToLocalRegs(proc, dispatch.LocalRegs, terminalSignal)
+	allEnded, allPublished := publishTerminalSignalsToLocalRegs(proc, dispatch.LocalRegs, terminalSignal)
 	if dispatch.ctr != nil && dispatch.ctr.sp != nil {
 		sp := dispatch.ctr.sp
 
 		if terminalSignal.EventType == process.EventEnd && allEnded {
 			dispatch.cleanupSpool = sp
+		} else if dispatch.PreserveQueuedPrefixOnError &&
+			terminalSignal.EventType == process.EventError &&
+			allPublished &&
+			(proc == nil || proc.GetQueryContextError() == nil) {
+			dispatch.cleanupSpool = sp
+			dispatch.finalizeSpool = sp
 		} else {
 			abortErr := terminalErr
 			if !allEnded {
@@ -312,6 +332,19 @@ func (dispatch *Dispatch) CleanupDeferredSpool() {
 		return
 	}
 	dispatch.cleanupSpool = nil
+}
+
+// FinalizeDeferredSpool releases any retained spool batches after all
+// pipeline goroutines have quiesced.
+func (dispatch *Dispatch) FinalizeDeferredSpool() {
+	if dispatch == nil || dispatch.finalizeSpool == nil {
+		return
+	}
+	dispatch.finalizeSpool.FinalizeAfterConsumersQuiesced()
+	if dispatch.cleanupSpool == dispatch.finalizeSpool {
+		dispatch.cleanupSpool = nil
+	}
+	dispatch.finalizeSpool = nil
 }
 
 func (dispatch *Dispatch) Free(proc *process.Process, pipelineFailed bool, err error) {

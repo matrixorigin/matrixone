@@ -99,6 +99,17 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	if hashBuild.IsShuffle && hashBuild.RuntimeFilterSpec == nil {
 		return moerr.NewInternalError(proc.Ctx, "shuffle hash build must have runtime filter")
 	}
+	if hashBuild.ctr.markWitnessExec != nil {
+		hashBuild.ctr.markWitnessExec.Free()
+		hashBuild.ctr.markWitnessExec = nil
+	}
+	if hashBuild.MarkWitnessCond != nil {
+		exec, execErr := colexec.NewExpressionExecutor(proc, hashBuild.MarkWitnessCond)
+		if execErr != nil {
+			return execErr
+		}
+		hashBuild.ctr.markWitnessExec = exec
+	}
 	if !hashBuild.NeedHashMap {
 		return nil
 	}
@@ -229,6 +240,39 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 		hashBuild.ctr.hashmapBuilder.InputBatchRowCount += input.Batch.RowCount()
 		analyzer.Alloc(int64(input.Batch.Size()))
 	}
+}
+
+func evaluateMarkWitness(
+	proc *process.Process,
+	exec colexec.ExpressionExecutor,
+	bat *batch.Batch,
+) (bool, error) {
+	if exec == nil || bat == nil || bat.RowCount() == 0 {
+		return false, nil
+	}
+	vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+	if err != nil {
+		return false, err
+	}
+	if vec == nil || vec.GetType().Oid != types.T_bool {
+		return false, nil
+	}
+	if vec.IsConst() {
+		if vec.IsConstNull() {
+			return false, nil
+		}
+		vals := vector.MustFixedColNoTypeCheck[bool](vec)
+		return len(vals) > 0 && vals[0], nil
+	}
+	vals := vector.MustFixedColNoTypeCheck[bool](vec)
+	nsp := vec.GetNulls()
+	n := min(bat.RowCount(), len(vals))
+	for i := 0; i < n; i++ {
+		if !nsp.Contains(uint64(i)) && vals[i] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // sendJoinMap serializes terminal publication with Reset and Free. The defer
@@ -609,6 +653,21 @@ func (hashBuild *HashBuild) build(
 				if err := startSpill(); err != nil {
 					return err
 				}
+			}
+		}
+		if ctr.markWitnessExec != nil {
+			found, evalErr := evaluateMarkWitness(proc, ctr.markWitnessExec, result.Batch)
+			if evalErr != nil {
+				// Propagate cancellation; otherwise abandon early-stop witness
+				// evaluation and let LoopJoin evaluate authoritatively (e.g. when
+				// the probe side has 0 rows).
+				if proc != nil && proc.Ctx.Err() != nil {
+					return evalErr
+				}
+				ctr.markWitnessExec.Free()
+				ctr.markWitnessExec = nil
+			} else if found {
+				break
 			}
 		}
 	}

@@ -217,6 +217,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		op.TrackNullKeys = t.TrackNullKeys
 		op.LocalDomain, op.LocalDomainID, op.LocalDomainSources = t.LocalDomain, t.LocalDomainID, t.LocalDomainSources
+		op.MarkWitnessCond = t.MarkWitnessCond
 		op.SetInfo(&info)
 		return op
 
@@ -550,9 +551,11 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SetInfo(&info)
 		return op
 	case vm.Connector:
+		srcConn := sourceOp.(*connector.Connector)
 		op := connector.NewArgument()
-		op.Reg = sourceOp.(*connector.Connector).Reg
-		op.MergeSmallBatches = sourceOp.(*connector.Connector).MergeSmallBatches
+		op.Reg = srcConn.Reg
+		op.MergeSmallBatches = srcConn.MergeSmallBatches
+		op.PreserveQueuedPrefixOnError = srcConn.PreserveQueuedPrefixOnError
 		op.SetInfo(&info)
 		return op
 	case vm.Shuffle:
@@ -600,6 +603,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.FuncId = sourceArg.FuncId
 		op.MaterializedSource = sourceArg.MaterializedSource
 		op.KeyFilterSpecs = sourceArg.KeyFilterSpecs
+		op.PreserveQueuedPrefixOnError = sourceArg.PreserveQueuedPrefixOnError
 		op.LocalRegs = make([]*process.WaitRegister, len(sourceArg.LocalRegs))
 		op.RemoteRegs = make([]colexec.ReceiveInfo, len(sourceArg.RemoteRegs))
 		for j := range op.LocalRegs {

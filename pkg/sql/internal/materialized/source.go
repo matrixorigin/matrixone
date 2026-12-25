@@ -78,12 +78,14 @@ type Source struct {
 	// to its reader; there is at most one per worker.
 	// readerOut counts them per reader, readerFreed counts their releases, and
 	// readerFreedCh is closed at each release.
-	spilledOut       map[*batch.Batch]int
-	readerOut        []int
-	readerFreed      []uint64
-	readerFreedCh    []chan struct{}
-	readerReleased   []bool
-	producerReleased bool
+	spilledOut           map[*batch.Batch]int
+	readerOut            []int
+	readerFreed          []uint64
+	readerFreedCh        []chan struct{}
+	readerReleased       []bool
+	producerReleased     bool
+	onAllReadersReleased func()
+	allReadersNotified   bool
 }
 
 // MaxSourceRetainedBytes is the per-source in-memory retention bound before
@@ -253,6 +255,7 @@ func (s *Source) Begin(mp *mpool.MPool, spillConfig ...SpillConfig) error {
 	s.err = nil
 	s.active = true
 	s.producerReleased = false
+	s.allReadersNotified = false
 	s.resetReadersLocked()
 	clear(s.spillReadOffsets)
 	clear(s.spillReadPositions)
@@ -292,6 +295,11 @@ func (s *Source) AppendWithStats(bat *batch.Batch) (stats AppendStats, err error
 		stats.RetainedBytes = s.bytes
 		s.mu.Unlock()
 		return stats, moerr.NewInternalErrorNoCtx("materialized sink source is not accepting data")
+	}
+	if s.allReadersReleasedLocked() {
+		stats.RetainedBytes = s.bytes
+		s.mu.Unlock()
+		return stats, nil
 	}
 	if s.spillFile != nil || reserved < 0 || reserved > s.memoryLimit || s.bytes > s.memoryLimit-reserved ||
 		len(s.batches) >= s.memoryBatchLimit {
@@ -344,6 +352,12 @@ func (s *Source) AppendWithStats(bat *batch.Batch) (stats AppendStats, err error
 			return stats, s.err
 		}
 		return stats, moerr.NewInternalErrorNoCtx("materialized sink source stopped while copying data")
+	}
+	if s.allReadersReleasedLocked() {
+		s.bytes -= reserved
+		stats.RetainedBytes = s.bytes
+		cloned.Clean(clonedMP)
+		return stats, nil
 	}
 	if actual > reserved && (actual-reserved > s.memoryLimit || s.bytes > s.memoryLimit-(actual-reserved)) {
 		s.bytes -= reserved
@@ -1116,20 +1130,41 @@ func (s *Source) RewindReader(readerID int) error {
 	return nil
 }
 
-func (s *Source) ReleaseReader(readerID int) {
+// SetOnAllReadersReleased registers a callback invoked once per generation
+// after every reader has released. The callback runs outside s.mu.
+func (s *Source) SetOnAllReadersReleased(fn func()) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.onAllReadersReleased = fn
+}
+
+func (s *Source) ReleaseReader(readerID int) {
+	if s == nil {
+		return
+	}
+	var notifyFn func()
+	s.mu.Lock()
 	if readerID < 0 || readerID >= len(s.readerReleased) || s.readerReleased[readerID] {
+		s.mu.Unlock()
 		return
 	}
 	if s.readerWorkers[readerID]--; s.readerWorkers[readerID] > 0 {
+		s.mu.Unlock()
 		return
 	}
 	s.readerReleased[readerID] = true
+	if !s.allReadersNotified && s.allReadersReleasedLocked() {
+		s.allReadersNotified = true
+		notifyFn = s.onAllReadersReleased
+	}
 	s.tryCleanLocked()
+	s.mu.Unlock()
+	if notifyFn != nil {
+		notifyFn()
+	}
 }
 
 // Close releases a source after all pipeline goroutines have stopped. It is a
@@ -1179,8 +1214,8 @@ func (s *Source) failLocked(err error) {
 	s.wakeLocked()
 }
 
-func (s *Source) allReleasedLocked() bool {
-	if !s.producerReleased {
+func (s *Source) allReadersReleasedLocked() bool {
+	if len(s.readerReleased) == 0 {
 		return false
 	}
 	for _, released := range s.readerReleased {
@@ -1189,6 +1224,13 @@ func (s *Source) allReleasedLocked() bool {
 		}
 	}
 	return true
+}
+
+func (s *Source) allReleasedLocked() bool {
+	if !s.producerReleased {
+		return false
+	}
+	return s.allReadersReleasedLocked()
 }
 
 func (s *Source) tryCleanLocked() {

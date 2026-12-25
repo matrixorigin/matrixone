@@ -391,6 +391,9 @@ func (s *Scope) Run(c *Compile) (err error) {
 	if s.DataSource == nil {
 		s.ScopeAnalyzer.Stop()
 		p = pipeline.NewMerge(s.RootOp)
+		if isRecursiveProducerScope(c, s) {
+			p.SkipGlobalMarkFailed = true
+		}
 		_, err = p.Run(s.Proc)
 	} else {
 		id := uint64(0)
@@ -401,6 +404,9 @@ func (s *Scope) Run(c *Compile) (err error) {
 			id = uint64(s.DataSource.node.GetObjRef().GetObj())
 		}
 		p = pipeline.New(id, s.DataSource.Attributes, s.RootOp)
+		if isRecursiveProducerScope(c, s) {
+			p.SkipGlobalMarkFailed = true
+		}
 		if s.DataSource.isConst {
 			s.ScopeAnalyzer.Stop()
 			_, err = p.Run(s.Proc)
@@ -690,7 +696,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					buildFailed.Store(true)
 				}
 				if !probeErrs.hold(scope, err) {
-					s.cancelStepsOnError(c, readsSink, err)
+					s.handlePreScopeError(c, scope, readsSink, err)
 				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
@@ -699,7 +705,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		if submitPreScope != nil {
 			wg.Done() // this is necessary, because the submitPreScope may panic.
 			submitPreScope = cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
-			s.cancelStepsOnError(c, readsSink, submitPreScope)
+			s.handlePreScopeError(c, scope, readsSink, submitPreScope)
 			publishPreScopeResult(i, newScopeRunResult(submitPreScope, scope))
 		}
 		return submitPreScope
@@ -887,7 +893,25 @@ func (s *Scope) cancelMergeSiblingsOnError(err error) error {
 // query must not wait for a step, or report its later error instead. Such an err
 // always fails the query, because probeErrors holds none next to a running sink.
 // readsSink is readsLiveSink(s), read before s started.
+func (s *Scope) handlePreScopeError(c *Compile, child *Scope, readsSink bool, err error) {
+	if err != nil && child != nil && child.preserveParentPrefixOnError {
+		if !process.IsPipelineCancellationError(err) && c != nil && c.recursiveRetirement != nil {
+			c.recursiveRetirement.cancelProducerOnError(child, err)
+		}
+		return
+	}
+	s.cancelStepsOnError(c, readsSink, err)
+}
+
 func (s *Scope) cancelStepsOnError(c *Compile, readsSink bool, err error) error {
+	if err != nil && isRecursiveProducerScope(c, s) {
+		if !process.IsPipelineCancellationError(err) && c != nil && c.recursiveRetirement != nil {
+			c.recursiveRetirement.cancelProducerOnError(s, err)
+		} else if s.Proc != nil && s.Proc.Cancel != nil {
+			s.Proc.Cancel(err)
+		}
+		return err
+	}
 	if err != nil && !process.IsPipelineCancellationError(err) && readsSink {
 		for _, root := range c.scopes {
 			if root.Proc != nil && root.Proc.Cancel != nil {
@@ -975,6 +999,7 @@ func cleanUnstartedScopeTree(sp *Scope, fail error, isPrepare bool, readers *syn
 		sp.publishUnstartedOutputEnds()
 	}
 	p := pipeline.New(0, nil, sp.RootOp)
+	p.SkipGlobalMarkFailed = sp.isRecursiveProducer
 	if receives {
 		readers.Go(func() { p.Cleanup(sp.Proc, false, isPrepare, nil) })
 	} else {
@@ -1227,7 +1252,9 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 			if err == nil {
 				s.publishUnstartedOutputEnds()
 			}
-			pipeline.NewMerge(s.RootOp).Cleanup(s.Proc, err != nil, c.isPrepare, err)
+			p := pipeline.NewMerge(s.RootOp)
+			p.SkipGlobalMarkFailed = isRecursiveProducerScope(c, s)
+			p.Cleanup(s.Proc, err != nil, c.isPrepare, err)
 		}
 	}()
 
@@ -1690,6 +1717,14 @@ func newParallelScope(s *Scope) (*Scope, []*Scope) {
 	// fake scope is used to merge parallel scopes, and do nothing itself
 	rs := newScope(Normal)
 	rs.Proc = s.Proc.NewContextChildProc(0)
+	owner := s.recursiveProducerOwner
+	if owner == nil {
+		owner = s
+	}
+	rs.isRecursiveProducer = s.isRecursiveProducer
+	if s.isRecursiveProducer {
+		rs.recursiveProducerOwner = owner
+	}
 
 	parallelScopes := make([]*Scope, s.NodeInfo.Mcpu)
 	dupCtx := newOperatorDupContext()
@@ -1699,6 +1734,10 @@ func newParallelScope(s *Scope) (*Scope, []*Scope) {
 		parallelScopes[i].NodeInfo.Mcpu = 1
 		parallelScopes[i].Proc = rs.Proc.NewContextChildProc(0)
 		parallelScopes[i].TxnOffset = s.TxnOffset
+		parallelScopes[i].isRecursiveProducer = s.isRecursiveProducer
+		if s.isRecursiveProducer {
+			parallelScopes[i].recursiveProducerOwner = owner
+		}
 		parallelScopes[i].setRootOperator(dupOperatorRecursivelyWithContext(s.RootOp, i, s.NodeInfo.Mcpu, dupCtx))
 	}
 
@@ -1759,6 +1798,14 @@ func newOrderedTopParallelScope(s *Scope) (*Scope, []*Scope, bool) {
 	gather.NodeInfo.Mcpu = 1
 	gather.Proc = s.Proc.NewContextChildProc(workerCount)
 	gather.TxnOffset = s.TxnOffset
+	owner := s.recursiveProducerOwner
+	if owner == nil {
+		owner = s
+	}
+	gather.isRecursiveProducer = s.isRecursiveProducer
+	if s.isRecursiveProducer {
+		gather.recursiveProducerOwner = owner
+	}
 
 	workers := make([]*Scope, workerCount)
 	dupCtx := newOperatorDupContext()
@@ -1771,6 +1818,10 @@ func newOrderedTopParallelScope(s *Scope) (*Scope, []*Scope, bool) {
 		worker.NodeInfo.Mcpu = 1
 		worker.Proc = gather.Proc.NewContextChildProc(0)
 		worker.TxnOffset = s.TxnOffset
+		worker.isRecursiveProducer = s.isRecursiveProducer
+		if s.isRecursiveProducer {
+			worker.recursiveProducerOwner = owner
+		}
 		workerRoot := dupOperatorRecursivelyWithContext(
 			sourceRoot, i, workerCount, dupCtx)
 		conn := connector.NewArgument().WithReg(reg)
@@ -1786,6 +1837,7 @@ func newOrderedTopParallelScope(s *Scope) (*Scope, []*Scope, bool) {
 		gather.setRootOperator(gatherTop)
 	} else {
 		out := connector.NewArgument().WithReg(externalReg)
+		out.PreserveQueuedPrefixOnError = externalOp.PreserveQueuedPrefixOnError
 		out.SetAnalyzeControl(externalOp.GetIdx(), false)
 		out.AppendChild(gatherTop)
 		gather.setRootOperator(out)
