@@ -194,3 +194,46 @@ func waitContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
+
+// A build offers its published table to a domain that plans a bitmap, whose
+// probe then replaces its bloom filter from that table.
+func TestHashBuildOffersItsTable(t *testing.T) {
+	for _, needBatches := range []bool{true, false} {
+		q := newLocalDomainQuery(t)
+		domain, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 1, 1, 1e9)
+		t.Cleanup(domain.Close)
+		domain.PlanBitmap()
+		tc := localDomainBuild(t, q, domain, 0, 1)
+		tc.arg.NeedBatches = needBatches
+		require.NoError(t, tc.marg.Prepare(tc.proc))
+		require.NoError(t, tc.arg.Prepare(tc.proc))
+		sendKeys(t, tc, []int64{5, 6, 900}, nil)
+		tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(nil, nil, tc.proc.Mp())
+		_, err := vm.Exec(tc.arg, tc.proc)
+		require.NoError(t, err)
+		bloom, _, err := domain.Wait(waitContext(t))
+		require.NoError(t, err)
+		domain.AddProbeRows(1 << 28)
+		probe := domain.NewProbe(bloom)
+		keys := make([]int64, 8192)
+		copy(keys, []int64{4, 5, 6, 7, 900, 901})
+		for i := 6; i < len(keys); i++ {
+			keys[i] = 1000 + int64(i)
+		}
+		vec := testutil.MakeInt64Vector(keys, nil, tc.proc.Mp())
+		mask := make([]uint8, vec.Length())
+		for i := range int64(5) { // the counts of four batches decide before the fifth
+			require.Equal(t, runtimefilter.LocalDomainTested, probe.Test(waitContext(t), vec, mask, (i+1)*8192, nil))
+		}
+		vec.Free(tc.proc.Mp())
+		if needBatches {
+			require.Equal(t, []uint8{0, 1, 1, 0, 1, 0, 0, 0}, mask[:8])
+			require.EqualValues(t, 8192, probe.Stats().Rows)
+		} else {
+			require.Zero(t, probe.Stats().Rows)
+		}
+		tc.arg.Reset(tc.proc, false, nil)
+		tc.marg.Reset(tc.proc, false, nil)
+		tc.arg.Free(tc.proc, false, nil)
+	}
+}
