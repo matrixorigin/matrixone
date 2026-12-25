@@ -109,16 +109,7 @@ type checkpointCleaner struct {
 		extras map[string]func(item any) bool
 	}
 
-	// backup protection mechanism
-	backupProtection struct {
-		sync.RWMutex
-		// protectedTS is the timestamp that should be protected from GC
-		protectedTS types.TS
-		// lastUpdateTime is the last time the protection was updated
-		lastUpdateTime time.Time
-		// isActive indicates if backup protection is active
-		isActive bool
-	}
+	backupProtection backupLeases
 
 	// syncProtection is the sync protection manager for cross-cluster sync
 	syncProtection *SyncProtectionManager
@@ -130,17 +121,11 @@ type checkpointCleaner struct {
 			name      string
 			startTime time.Time
 		}
-		scanned      *GCWindow
-		metaFiles    map[string]ioutil.TSRangeFile
-		snapshotMeta *logtail.SnapshotMeta
-		replayDone   bool
-		// backupProtectionSnapshot is a snapshot of backup protection state at the start of GC
-		// This ensures GC consistency: once GC starts, it uses this snapshot and ignores
-		// any changes to backup protection during GC execution
-		backupProtectionSnapshot struct {
-			protectedTS types.TS
-			isActive    bool
-		}
+		scanned                  *GCWindow
+		metaFiles                map[string]ioutil.TSRangeFile
+		snapshotMeta             *logtail.SnapshotMeta
+		replayDone               bool
+		backupProtectionSnapshot backupSnapshot
 	}
 
 	// iscpTablesFunc is an optional function to provide the ISCP tables for testing.
@@ -285,7 +270,6 @@ func NewCheckpointCleaner(
 	cleaner.checker.extras = make(map[string]func(item any) bool)
 	cleaner.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 	cleaner.mutation.snapshotMeta = logtail.NewSnapshotMeta()
-	cleaner.backupProtection.isActive = false
 	cleaner.syncProtection = NewSyncProtectionManager()
 	return cleaner
 }
@@ -345,6 +329,7 @@ func (c *checkpointCleaner) StartMutationTask(name string) {
 	c.mutation.taskState.id++
 	c.mutation.taskState.name = fmt.Sprintf("%s-%d", name, c.mutation.taskState.id)
 	c.mutation.taskState.startTime = time.Now()
+	c.mutation.backupProtectionSnapshot = c.backupProtection.snapshot()
 }
 
 func (c *checkpointCleaner) StopMutationTask() {
@@ -550,14 +535,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			)
 			return
 		}
-		// Get backup protection TS from snapshot (taken at GC start)
-		var extraTS types.TS
-		protectedTS, isActive := c.getBackupProtectionSnapshot()
-		if isActive {
-			extraTS = protectedTS
-		}
-
-		snapshots, err = c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp, extraTS)
+		snapshots, err = c.GetSnapshotsLocked()
 		if err != nil {
 			logutil.Error(
 				"GC-REPLAY-GET-SNAPSHOT_ERROR",
@@ -1305,14 +1283,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		return
 	}
 
-	// Use snapshot taken at GC start to ensure consistency
-	var extraTS types.TS
-	protectedTS, isActive := c.getBackupProtectionSnapshot()
-	if isActive {
-		extraTS = protectedTS
-	}
-
-	snapshots, err = c.mutation.snapshotMeta.GetSnapshot(ctx, c.sid, c.fs, c.mp, extraTS)
+	snapshots, err = c.mutation.snapshotMeta.GetSnapshot(ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...)
 	if err != nil {
 		extraErrMsg = "GetSnapshot failed"
 		return
@@ -1797,24 +1768,7 @@ func (c *checkpointCleaner) Process(
 	// Cleanup expired sync protections (TTL exceeded, handles crashed sync jobs)
 	c.syncProtection.CleanupExpired()
 
-	// Check backup protection state and create a snapshot at the start of GC
-	// This snapshot will be used throughout the GC process to ensure consistency
-	c.backupProtection.Lock()
-	if c.backupProtection.isActive && time.Since(c.backupProtection.lastUpdateTime) > 20*time.Minute {
-		logutil.Warn(
-			"GC-Backup-Protection-Expired-Remove",
-			zap.Duration("time-since-update", time.Since(c.backupProtection.lastUpdateTime)),
-		)
-		c.backupProtection.isActive = false
-		c.backupProtection.protectedTS = types.TS{}
-	}
-	// Create snapshot of backup protection state
-	c.mutation.backupProtectionSnapshot.protectedTS = c.backupProtection.protectedTS
-	c.mutation.backupProtectionSnapshot.isActive = c.backupProtection.isActive
-	isBackupActive := c.backupProtection.isActive
-	protectedTS := c.backupProtection.protectedTS
-	c.backupProtection.Unlock()
-
+	protectedTS, isBackupActive := c.getBackupProtectionSnapshot()
 	// If backup protection is active, skip all GC operations
 	if isBackupActive {
 		logutil.Info(
@@ -2577,71 +2531,9 @@ func (c *checkpointCleaner) RemoveChecker(key string) error {
 	return nil
 }
 
-// SetBackupProtection serializes registration and renewal with Process, which
-// snapshots protection under mutation and keeps it through the last delete.
-// Reject a busy cleaner instead of installing protection after an RPC timeout.
-func (c *checkpointCleaner) SetBackupProtection(protectedTS types.TS) error {
-	if !c.mutation.TryLock() {
-		return moerr.NewInternalErrorNoCtx("checkpoint cleaner busy, retry backup")
-	}
-	defer c.mutation.Unlock()
-
-	c.backupProtection.Lock()
-	defer c.backupProtection.Unlock()
-	c.backupProtection.protectedTS = protectedTS
-	c.backupProtection.lastUpdateTime = time.Now()
-	c.backupProtection.isActive = true
-	logutil.Info(
-		"GC-Backup-Protection-Set",
-		zap.String("protected-ts", protectedTS.ToString()),
-		zap.Time("last-update-time", c.backupProtection.lastUpdateTime),
-	)
-	return nil
-}
-
-// UpdateBackupProtection updates the backup protection timestamp
-// This method only acquires the backupProtection lock, not the mutation lock.
-// GC consistency is ensured by Process() which creates a snapshot of protection
-// state at GC start, so ongoing GC won't be affected by protection changes.
-func (c *checkpointCleaner) UpdateBackupProtection(protectedTS types.TS) {
-	c.backupProtection.Lock()
-	defer c.backupProtection.Unlock()
-	if !c.backupProtection.isActive {
-		logutil.Warn("GC-Backup-Protection-Update-Not-Active")
-		return
-	}
-	c.backupProtection.protectedTS = protectedTS
-	c.backupProtection.lastUpdateTime = time.Now()
-	logutil.Info(
-		"GC-Backup-Protection-Updated",
-		zap.String("protected-ts", protectedTS.ToString()),
-		zap.Time("last-update-time", c.backupProtection.lastUpdateTime),
-	)
-}
-
-// RemoveBackupProtection removes the backup protection
-func (c *checkpointCleaner) RemoveBackupProtection() {
-	c.backupProtection.Lock()
-	defer c.backupProtection.Unlock()
-	c.backupProtection.isActive = false
-	c.backupProtection.protectedTS = types.TS{}
-	logutil.Info("GC-Backup-Protection-Removed")
-}
-
-// GetBackupProtection returns the backup protection info
-func (c *checkpointCleaner) GetBackupProtection() (protectedTS types.TS, lastUpdateTime time.Time, isActive bool) {
-	c.backupProtection.RLock()
-	defer c.backupProtection.RUnlock()
-	return c.backupProtection.protectedTS, c.backupProtection.lastUpdateTime, c.backupProtection.isActive
-}
-
-// getBackupProtectionSnapshot returns the backup protection snapshot taken at the start of GC
-// This ensures GC consistency: once GC starts, it uses this snapshot and ignores
-// any changes to backup protection during GC execution
-func (c *checkpointCleaner) getBackupProtectionSnapshot() (protectedTS types.TS, isActive bool) {
-	// Use snapshot from mutation (taken at GC start)
-	// No lock needed as mutation is already locked during GC execution
-	return c.mutation.backupProtectionSnapshot.protectedTS, c.mutation.backupProtectionSnapshot.isActive
+func (c *checkpointCleaner) getBackupProtectionSnapshot() (types.TS, bool) {
+	snap := &c.mutation.backupProtectionSnapshot
+	return snap.latest.ts, len(snap.points) > 0
 }
 
 // checkBackupProtection checks if the checkpoint should be protected from GC
@@ -3046,45 +2938,14 @@ func (c *checkpointCleaner) GetSnapshots() (*logtail.SnapshotInfo, error) {
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
 
-	// Use snapshot if GC is running, otherwise use current protection state
-	var extraTS types.TS
-	// Check if we're in a GC task (mutation task is active)
-	if c.mutation.taskState.name != "" {
-		// GC is running, use snapshot
-		protectedTS, isActive := c.getBackupProtectionSnapshot()
-		if isActive {
-			extraTS = protectedTS
-		}
-	} else {
-		// Not in GC, use current protection state
-		c.backupProtection.RLock()
-		if c.backupProtection.isActive && time.Since(c.backupProtection.lastUpdateTime) <= 20*time.Minute {
-			extraTS = c.backupProtection.protectedTS
-		}
-		c.backupProtection.RUnlock()
-	}
-
-	return c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp, extraTS)
+	snap := c.backupProtection.snapshot()
+	return c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp, snap.points...)
 }
 
 func (c *checkpointCleaner) GetSnapshotsLocked() (*logtail.SnapshotInfo, error) {
-	// Use snapshot taken at GC start to ensure consistency
-	var extraTS types.TS
-	protectedTS, isActive := c.getBackupProtectionSnapshot()
-	if isActive {
-		extraTS = protectedTS
-		logutil.Info(
-			"GC-Backup-Protection-Add-Fake-Snapshot",
-			zap.String("protected-ts", extraTS.ToString()),
-		)
-	}
-
-	// Pass the protected TS to GetSnapshot, which will add it to cluster snapshots
-	if !extraTS.IsEmpty() {
-		return c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp, extraTS)
-	}
-	return c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp)
+	return c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...)
 }
+
 func (c *checkpointCleaner) GetTablePK(tid uint64) string {
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
