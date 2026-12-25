@@ -1022,7 +1022,10 @@ Best Practices for IVF Index Monitoring
 Pinecone-Compatible Interface
 -----------------------------
 
-MatrixOne provides a Pinecone-compatible interface for easy migration from Pinecone:
+The Pinecone-compatible interface returns cosine similarity or the dot product
+for cosine and inner-product indexes. Higher scores are better for both. L2
+indexes return Euclidean distance, where lower scores are better. Results are
+ordered nearest first. The underlying vector manager still returns distances.
 
 .. code-block:: python
 
