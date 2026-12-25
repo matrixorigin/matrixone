@@ -24,7 +24,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/stretchr/testify/require"
 )
@@ -255,4 +258,90 @@ func BenchmarkDeletedObjectFilter(b *testing.B) {
 			runtime.KeepAlive(deleted)
 		})
 	}
+}
+
+func TestTransferTombstoneBlocks(t *testing.T) {
+	ctx := context.Background()
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	seg := objectio.NewSegmentid()
+	id := func(n uint16) *objectio.ObjectId {
+		return objectio.NewObjectidWithSegmentIDAndNum(seg, n)
+	}
+	deleted := func(nums ...uint16) []objectio.ObjectStats {
+		var stats []objectio.ObjectStats
+		for _, n := range nums {
+			stats = append(stats, *objectio.NewObjectStatsWithObjectID(id(n), false, true, false))
+		}
+		return stats
+	}
+	// Blocks 1 and 2 share an object. Block 1 also contains two different
+	// objects. Cross the 255/256 boundary to exercise numeric ObjectID ordering.
+	w, err := ioutil.NewBlockWriterNew(fs, objectio.MockObjectName(), 0, []uint16{0, 1}, true)
+	require.NoError(t, err)
+	w.SetPrimaryKey(0)
+	b := batch.NewWithSize(2)
+	b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	b.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	defer b.Clean(mp)
+	rows := make([]types.Rowid, objectio.BlockMaxRows)
+	keys := make([]int64, len(rows))
+	for block, pair := range [][2]uint16{{1, 1}, {255, 256}, {256, 256}, {300, 300}} {
+		b.CleanOnlyData()
+		for i := range rows {
+			file := pair[i/(len(rows)/2)]
+			rows[i] = types.NewRowIDWithObjectIDBlkNumAndRowID(*id(file), uint16(block), uint32(i))
+			keys[i] = int64(block*len(rows) + i)
+		}
+		require.NoError(t, vector.AppendFixedList(b.Vecs[0], rows, nil, mp))
+		require.NoError(t, vector.AppendFixedList(b.Vecs[1], keys, nil, mp))
+		b.SetRowCount(len(rows))
+		_, err = w.WriteBatch(b)
+		require.NoError(t, err)
+	}
+	_, _, err = w.Sync(ctx)
+	require.NoError(t, err)
+	stats := w.GetObjectStats()
+	require.EqualValues(t, 4, stats.BlkCnt())
+	for _, tc := range []struct {
+		name string
+		ids  []uint16
+		want []uint16
+	}{
+		{"outside object", []uint16{400}, nil},
+		{"gap inside object", []uint16{2}, nil},
+		{"lower endpoint", []uint16{255}, []uint16{1}},
+		{"spans blocks", []uint16{256}, []uint16{1, 2}},
+		{"shared block once", []uint16{256, 255}, []uint16{1, 2}},
+		{"sparse", []uint16{300, 1}, []uint16{0, 3}},
+		{"dense", []uint16{300, 256, 1, 255}, []uint16{0, 1, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks, n, err := transferTombstoneBlocks(ctx, fs, deleted(tc.ids...), []objectio.ObjectStats{stats})
+			require.NoError(t, err)
+			require.Equal(t, min(1, len(tc.want)), n)
+			require.Equal(t, len(tc.want), blocks.Len())
+			for i, j := range tc.want {
+				require.Equal(t, stats.ConstructBlockInfo(j), *blocks.Get(i))
+			}
+		})
+	}
+	// A missing object summary cannot prove that its blocks are disjoint.
+	unknown := stats
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&unknown, make(objectio.ZoneMap, len(stats.SortKeyZoneMap()))))
+	blocks, n, err := transferTombstoneBlocks(ctx, fs, deleted(1), []objectio.ObjectStats{unknown})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Equal(t, 1, blocks.Len())
+	require.Equal(t, stats.ConstructBlockInfo(0), *blocks.Get(0))
+
+	// Never return a partial plan if a later object cannot be read.
+	missing := stats
+	require.NoError(t, objectio.SetObjectStatsObjectName(&missing, objectio.MockObjectName()))
+	blocks, n, err = transferTombstoneBlocks(ctx, fs, deleted(1), []objectio.ObjectStats{stats, missing})
+	require.Error(t, err)
+	require.Zero(t, n)
+	require.Empty(t, blocks)
 }

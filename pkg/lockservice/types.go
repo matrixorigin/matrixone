@@ -16,6 +16,7 @@ package lockservice
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -329,6 +330,9 @@ type Lock struct {
 }
 
 type holders struct {
+	// Allocated on contention only. Detached on release so an old waiter
+	// never observes grants from a reused lock.
+	grants *atomic.Uint64
 	// all active transactions which hold this lock. Every waiter has a reference to the lock
 	// waiters.
 	txns map[string]pb.WaitTxn

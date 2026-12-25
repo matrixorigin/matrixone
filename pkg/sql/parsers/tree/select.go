@@ -453,10 +453,15 @@ type SelectClause struct {
 	Where    *Where
 	GroupBy  *GroupByClause
 	Having   *Where
+	Windows  WindowDefinitions
 	Option   uint64
 	// InternalIndexBackfillSourceID is set only on a generated index statement.
 	// It is not represented in SQL and applies only to this SELECT clause.
 	InternalIndexBackfillSourceID uint64
+	// SkipWindowCountCheck is planner-internal metadata marking synthetic
+	// SELECT blocks rewritten from an already-validated user query block
+	// (e.g. ROLLUP/CUBE expansion) so reused named windows are not recounted.
+	SkipWindowCountCheck bool
 }
 
 func (node *SelectClause) Format(ctx *FmtCtx) {
@@ -516,6 +521,10 @@ func (node *SelectClause) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 		node.Having.Format(ctx)
 	}
+	if len(node.Windows) > 0 {
+		ctx.WriteString(" window ")
+		node.Windows.Format(ctx)
+	}
 }
 
 func (node *SelectClause) GetStatementType() string { return "Select" }
@@ -560,6 +569,10 @@ type SelectExpr struct {
 	exprImpl
 	Expr Expr
 	As   *CStr
+	// DisplayExpr is planner-internal metadata retaining the user's original
+	// projection expression for implicit result column headings when lowering
+	// rewrites Expr (e.g. expanding named window references).
+	DisplayExpr Expr
 }
 
 func (node *SelectExpr) Format(ctx *FmtCtx) {

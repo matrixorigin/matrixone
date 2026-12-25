@@ -1156,10 +1156,18 @@ func (x Decimal256) div256Trunc(y Decimal256) (Decimal256, error) {
 // div256ByUint64 divides an unsigned Decimal256 by a non-zero uint64 divisor.
 func div256ByUint64(x Decimal256, d uint64) (Decimal256, uint64) {
 	var remainder uint64
-	x.B192_255, remainder = bits.Div64(0, x.B192_255, d)
-	x.B128_191, remainder = bits.Div64(remainder, x.B128_191, d)
-	x.B64_127, remainder = bits.Div64(remainder, x.B64_127, d)
-	x.B0_63, remainder = bits.Div64(remainder, x.B0_63, d)
+	if x.B192_255 != 0 {
+		x.B192_255, remainder = bits.Div64(0, x.B192_255, d)
+	}
+	if remainder != 0 || x.B128_191 != 0 {
+		x.B128_191, remainder = bits.Div64(remainder, x.B128_191, d)
+	}
+	if remainder != 0 || x.B64_127 != 0 {
+		x.B64_127, remainder = bits.Div64(remainder, x.B64_127, d)
+	}
+	if remainder != 0 || x.B0_63 != 0 {
+		x.B0_63, remainder = bits.Div64(remainder, x.B0_63, d)
+	}
 	return x, remainder
 }
 
@@ -1216,6 +1224,13 @@ func (x Decimal256) div256TruncQuoRem(y Decimal256) (Decimal256, Decimal256, err
 // which truncates toward zero instead of rounding half-up.
 func (x Decimal256) Div256Trunc(y Decimal256) (Decimal256, error) {
 	return x.div256Trunc(y)
+}
+
+// Div256TruncQuoRem divides unsigned Decimal256 magnitude x by non-zero
+// unsigned magnitude y in a single pass, returning both the truncated quotient
+// and remainder matching (Div256Trunc, Mod256).
+func (x Decimal256) Div256TruncQuoRem(y Decimal256) (Decimal256, Decimal256, error) {
+	return x.div256TruncQuoRem(y)
 }
 
 func (x Decimal64) Mod64(y Decimal64) (Decimal64, error) {

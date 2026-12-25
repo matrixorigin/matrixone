@@ -287,8 +287,9 @@ func (builder *QueryBuilder) draftPublishedView(ctx *BindContext, schema, name s
 		nextBindTag:    saved.nextBindTag, nextMsgTag: saved.nextMsgTag,
 		// The stored definition cannot have parameters. Use ordinary binding
 		// on its source columns, not PREPARE's AST probes through compCtx.Resolve.
-		mysqlCompatible: saved.mysqlCompatible,
-		skipStats:       saved.skipStats, isSkipResolveTableDef: saved.isSkipResolveTableDef,
+		mysqlCompatible:        saved.mysqlCompatible,
+		mysqlFullGroupByCompat: saved.mysqlFullGroupByCompat,
+		skipStats:              saved.skipStats, isSkipResolveTableDef: saved.isSkipResolveTableDef,
 		aggSpillMem: saved.aggSpillMem, joinSpillMem: saved.joinSpillMem, sortSpillMem: saved.sortSpillMem,
 		nameByColRef: make(map[[2]int32]string), tag2Table: make(map[int32]*TableDef),
 		tag2NodeID: make(map[int32]int32), preserveSinkProjection: make(map[int32]struct{}),
@@ -502,7 +503,7 @@ func (a publishedViewAdmission) walkSelect(stmt *tree.Select) bool {
 		// inner WITH replaces the current table, rather than pushing a layer.
 		return a.walkSelect(s.Select)
 	case *tree.SelectClause:
-		if s.GroupBy != nil || s.Having != nil || s.Option&^tree.QuerySpecOptionAll != 0 || s.InternalIndexBackfillSourceID != 0 {
+		if s.GroupBy != nil || s.Having != nil || len(s.Windows) > 0 || s.Option&^tree.QuerySpecOptionAll != 0 || s.InternalIndexBackfillSourceID != 0 {
 			return false
 		}
 		if s.From != nil {

@@ -219,6 +219,40 @@ func TestRewriteTableExpr_Subquery(t *testing.T) {
 	assert.Contains(t, result, "tae_scan('http://mo:6060/debug/tae/manifest?table=tpch.lineitem')")
 }
 
+func TestRewriteSelectStmtNamedWindowSubquery(t *testing.T) {
+	stmt, err := parsers.ParseOne(
+		context.Background(), dialect.MYSQL,
+		"select group_concat(n_name order by (select r_regionkey from tpch.region limit 1)) over (order by (select o_orderkey from tpch.orders limit 1)) "+
+			"from tpch.nation "+
+			"window w as (partition by (select l_orderkey from tpch.lineitem limit 1) order by (select p_partkey from tpch.part limit 1))",
+		1,
+	)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	selectStmt := stmt.(*tree.Select)
+	subStart, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select 1 from tpch.supplier limit 1", 1)
+	require.NoError(t, err)
+	defer subStart.Free()
+	subEnd, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select 1 from tpch.customer limit 1", 1)
+	require.NoError(t, err)
+	defer subEnd.Free()
+	clause := selectStmt.Select.(*tree.SelectClause)
+	clause.Windows[0].Spec.HasFrame = true
+	clause.Windows[0].Spec.Frame = &tree.FrameClause{
+		Type:   tree.Rows,
+		HasEnd: true,
+		Start:  &tree.FrameBound{Type: tree.Preceding, Expr: &tree.Subquery{Select: subStart.(*tree.Select).Select}},
+		End:    &tree.FrameBound{Type: tree.Following, Expr: &tree.Subquery{Select: subEnd.(*tree.Select).Select}},
+	}
+
+	rewriteSelectStmt(selectStmt.Select, "default_db", "http://mo:6060", nil)
+	result := tree.String(selectStmt, dialect.MYSQL)
+	for _, tbl := range []string{"nation", "region", "orders", "lineitem", "part", "supplier", "customer"} {
+		assert.Contains(t, result, "tae_scan('http://mo:6060/debug/tae/manifest?table=tpch."+tbl+"')")
+	}
+}
+
 func TestRewriteTableExpr_WithAlias(t *testing.T) {
 	ctx := context.Background()
 	sql := "SELECT l.l_orderkey FROM tpch.lineitem AS l WHERE l.l_shipdate >= '1994-01-01'"

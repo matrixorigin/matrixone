@@ -932,6 +932,16 @@ func (tc *txnOperator) GetWorkspace() Workspace {
 	return tc.reset.workspace
 }
 
+// RetainsResources reports whether this transaction holds workspace writes or
+// lock-table bindings. A missing workspace is treated as retaining resources.
+func (tc *txnOperator) RetainsResources() bool {
+	tc.mu.RLock()
+	locked := len(tc.mu.lockTables) > 0
+	tc.mu.RUnlock()
+	workspace := tc.reset.workspace
+	return locked || workspace == nil || !workspace.Readonly()
+}
+
 func (tc *txnOperator) adjust() {
 	if tc.sender == nil {
 		tc.logger.Fatal("missing txn sender")

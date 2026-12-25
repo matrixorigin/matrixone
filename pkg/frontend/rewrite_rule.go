@@ -1461,6 +1461,7 @@ func rewriteRuleSelectClauseIsMergeable(clause *tree.SelectClause) bool {
 		clause.Option == 0 &&
 		clause.GroupBy == nil &&
 		clause.Having == nil &&
+		len(clause.Windows) == 0 &&
 		rewriteRuleSelectExprsAreMergeable(clause.Exprs)
 }
 
