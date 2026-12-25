@@ -112,4 +112,10 @@ drop table path;
 select * from unnest('[1,2]') as u;
 select d.id, u.value from docs d cross apply unnest(d.doc, '$.items') u order by d.id, u.`index`;
 
+-- A typed JSON_TABLE key must conflict with the same value from a literal.
+create table jt_keys(id int primary key, k binary(4) unique);
+insert into jt_keys values (1,'A');
+insert ignore into jt_keys select 2,b from json_table('["A"]', '$[*]' columns(b binary(4) path '$')) as jt;
+select id from jt_keys order by id;
+
 drop database table_func_json_table;
