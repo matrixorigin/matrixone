@@ -46,7 +46,7 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		}
 		restore := func(what, policy string, at time.Time) error {
 			_, err := system.ExecContext(ctx, fmt.Sprintf("restore %s from pitr %s '%s'",
-				what, policy, at.UTC().Format("2006-01-02 15:04:05.999999")))
+				what, policy, system.timestamp(at)))
 			return err
 		}
 		assertID := func(table string, id int) {
@@ -202,7 +202,7 @@ func TestAlterPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		restore := func(at time.Time) error {
 			_, err := system.ExecContext(ctx, fmt.Sprintf(
 				"restore database recovery_window_34635 from pitr recovery_window_34635_db '%s'",
-				at.UTC().Format("2006-01-02 15:04:05.999999999")))
+				system.timestamp(at)))
 			return err
 		}
 		assertIDs := func(want string) {
@@ -242,7 +242,7 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 		}
 		restore := func(table, policy string, at time.Time) error {
 			_, err := db.ExecContext(ctx, fmt.Sprintf("restore database recovery_window_34635 table %s from pitr %s '%s'",
-				table, policy, at.UTC().Format("2006-01-02 15:04:05.999999")))
+				table, policy, db.timestamp(at)))
 			return err
 		}
 		const tablePolicy, dbPolicy, accountPolicy = "rw34635_table", "rw34635_db", "rw34635_account"
@@ -336,7 +336,7 @@ func TestRestoreTableAfterRenameBack(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, t.Context(), cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, mode := range []string{"pitr", "snapshot"} {
 			t.Run(mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -406,7 +406,7 @@ func TestPitrReplacementIdentity(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, t.Context(), cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, mode := range []string{"ordinary", "internal", "rename-truncate", "rename-copy", "legacy"} {
 			t.Run(mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -493,7 +493,7 @@ func TestPitrSequenceAndViewReplacement(t *testing.T) {
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, t.Context(), cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		exec := func(t *testing.T, q string) {
 			t.Helper()
 			_, err := db.ExecContext(ctx, q)
@@ -544,7 +544,7 @@ func TestSnapshotRestorePrePolicyIdentity(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, t.Context(), cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, level := range []string{"database", "table"} {
 			scenarios := []string{"expired", "recreated"}
 			if level == "table" {
@@ -652,7 +652,7 @@ func TestPitrBulkSequenceAndViewRestore(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, t.Context(), cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, mode := range []string{"pitr", "snapshot", "snapshot-before-policy"} {
 			t.Run(mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -746,7 +746,7 @@ func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		db := openRecoveryWindowSession(t, t.Context(), cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, tc := range []struct{ level, suffix string }{
 			{"table", ""}, {"database", ""}, {"table", " internal"}, {"database", " internal"},
 		} {
@@ -917,9 +917,9 @@ func readRecoveryWindowPolicies(t *testing.T, ctx context.Context, db *recoveryW
 		require.NoError(t, json.Unmarshal([]byte(strings.ReplaceAll(encoded, "'", "\"")), &values), query)
 		for _, value := range values {
 			assert.Equal(t, "pitr", value.Source, query)
-			start, err := time.ParseInLocation("2006-01-02 15:04:05.999999999", value.Start, time.UTC)
+			start, err := time.ParseInLocation(recoveryWindowLayout, value.Start, db.loc)
 			require.NoError(t, err)
-			end, err := time.ParseInLocation("2006-01-02 15:04:05.999999999", value.End, time.UTC)
+			end, err := time.ParseInLocation(recoveryWindowLayout, value.End, db.loc)
 			require.NoError(t, err)
 			assert.False(t, end.Before(start), query)
 			policies[value.Name] = append(policies[value.Name], observedRecoveryWindow{start, end})

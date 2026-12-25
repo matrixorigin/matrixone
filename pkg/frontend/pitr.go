@@ -965,10 +965,10 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	opts := &BackgroundExecOption{forcePessimisticRC: true}
-	if stmt.Level != tree.RESTORELEVELTABLE {
-		// Publication replay can acquire admission in this restore transaction.
-		opts.txnUnlockWait = publicationTxnUnlockWait
+	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	opts := &BackgroundExecOption{
+		forcePessimisticRC: true,
+		txnUnlockWait:      publicationTxnUnlockWait,
 	}
 	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)

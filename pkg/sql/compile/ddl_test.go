@@ -2081,7 +2081,7 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	require.Contains(t, sqls[0], "pitr_status = 0")
 	require.Contains(t, sqls[0], "obj_id in (101,77)")
 	require.Equal(t, "delete from mo_catalog.mo_role_privs where obj_id = 77;", sqls[1])
-	require.Equal(t, []uint64{101}, proc.GetSessionInfo().SeqDeleteKeys)
+	require.Equal(t, []uint64{77}, proc.GetSessionInfo().SeqDeleteKeys)
 	_, exists := db.rels["s"]
 	require.False(t, exists)
 }

@@ -3405,7 +3405,9 @@ func (s *Scope) CreateView(c *Compile) error {
 		if err = c.rebindReplacedPitr(dbName, viewName, oldRelationID, oldLogicalID); err != nil {
 			return err
 		}
-		return c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID)
+		if err = c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID); err != nil {
+			return err
+		}
 	}
 	return checkCreateViewSchemaEvolution(c, dbSource, dbName, viewName)
 }
@@ -4704,8 +4706,9 @@ func (s *Scope) DropSequence(c *Compile) error {
 	droppedObjectID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
 
 	id := rel.GetTableID(c.proc.Ctx)
-	// Delete the stored session value.
-	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, id)
+	// Delete the stored session value using the same stable identity as
+	// NEXTVAL/SETVAL publication and CURRVAL lookup.
+	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, function.SequenceSessionKey(c.proc.Ctx, rel))
 
 	if err = dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
