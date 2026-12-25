@@ -17,7 +17,6 @@ package lockservice
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -1092,7 +1091,7 @@ func (txn *activeTxn) incLockTableRef(m map[uint32]map[uint64]uint64, serviceID 
 
 // A key snapshot can outlive its transaction. Only reset retires a
 // generation. Closing, fencing and choosing a victim do not release locks.
-var errWaitSnapshotRetired = errors.New("wait graph snapshot retired")
+var errWaitSnapshotRetired = moerr.NewInternalErrorNoCtx("wait graph snapshot retired")
 
 func (txn *activeTxn) fetchWhoWaitingMe(
 	ctx context.Context,

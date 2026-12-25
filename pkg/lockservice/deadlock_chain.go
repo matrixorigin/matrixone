@@ -168,7 +168,7 @@ func (d *detector) checkWaitChain(parent context.Context, seed deadlockTxn) (*lo
 		// One origin, one possible owner, and one owner revalidation.
 		limit, p.remaining = 2, 3
 	}
-	ctx, cancel := context.WithDeadline(parent, until)
+	ctx, cancel := context.WithDeadlineCause(parent, until, context.DeadlineExceeded)
 	defer cancel()
 	var path [maxChainEdges]pb.WaitTxn
 	path[0] = seed.waitTxn
