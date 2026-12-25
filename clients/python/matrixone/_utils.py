@@ -255,6 +255,8 @@ def stage_file_uri(name, filename):
     from urllib.parse import quote
     from ._sql_literals import sql_identifier
 
+    if not isinstance(filename, str) or not filename:
+        raise ValueError('Stage filename must be a non-empty string')
     sql_identifier(name)  # Shared identifier bounds/NUL validation.
     root = 'stage://' + name if re.fullmatch(r'[A-Za-z0-9_.-]+', name) else 'stage:///' + quote(name, safe='')
     return root + '/' + filename

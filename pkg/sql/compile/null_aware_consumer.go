@@ -67,6 +67,12 @@ func (c *Compile) clearNullAwareWithoutFullConsumer(qry *plan.Query) func() {
 			switch node.NodeType {
 			case plan.Node_SORT, plan.Node_MULTI_UPDATE:
 				childFull = true
+			case plan.Node_LOCK_OP:
+				// LOCK_OP passes its input through. In write plans it sits
+				// between MULTI_UPDATE and the predicate, so losing the
+				// consumer state here lets a NOT IN predicate emit rows even
+				// though the write consumes its complete input.
+				childFull = full
 			case plan.Node_AGG:
 				childFull = node.Limit == nil
 			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_PRE_INSERT:

@@ -1,0 +1,95 @@
+drop database if exists plan_cache_max_dop;
+create database plan_cache_max_dop;
+use plan_cache_max_dop;
+set @saved_max_dop = @@max_dop;
+create table t (a bigint, b bigint);
+insert into t select result, result % 1000 from generate_series(1, 1000000) g;
+set max_dop = 2;
+prepare s1 from 'explain phyplan select sum(a), max(b) from t';
+execute s1;
+-- @regex("mcpu: 2,", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── merge group  𝄀
+                        └── merge  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Remote, mcpu: 2, Receiver: [])  𝄀
+      DataSource: plan_cache_max_dop.t[a b]  𝄀
+      Pipeline: └── connect to MergeReceiver [0]  𝄀
+                    └── group  𝄀
+                        └── tablescan  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: plan_cache_max_dop.t[a b]  𝄀
+              Pipeline: └── connect to MergeReceiver [0]  𝄀
+                            └── group  𝄀
+                                └── tablescan  𝄀
+            Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: plan_cache_max_dop.t[a b]  𝄀
+              Pipeline: └── connect to MergeReceiver [0]  𝄀
+                            └── group  𝄀
+                                └── tablescan  𝄀
+          }  𝄀
+      }  𝄀
+  }
+set max_dop = 1;
+execute s1;
+-- @regex("mcpu: 1,", true)
+-- @regex("mcpu: 2,", false)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Remote, mcpu: 1, Receiver: [])  𝄀
+  DataSource: plan_cache_max_dop.t[a b]  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── group  𝄀
+                        └── tablescan
+set max_dop = 2;
+execute s1;
+-- @regex("mcpu: 2,", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── merge group  𝄀
+                        └── merge  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Remote, mcpu: 2, Receiver: [])  𝄀
+      DataSource: plan_cache_max_dop.t[a b]  𝄀
+      Pipeline: └── connect to MergeReceiver [0]  𝄀
+                    └── group  𝄀
+                        └── tablescan  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: plan_cache_max_dop.t[a b]  𝄀
+              Pipeline: └── connect to MergeReceiver [0]  𝄀
+                            └── group  𝄀
+                                └── tablescan  𝄀
+            Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: plan_cache_max_dop.t[a b]  𝄀
+              Pipeline: └── connect to MergeReceiver [0]  𝄀
+                            └── group  𝄀
+                                └── tablescan  𝄀
+          }  𝄀
+      }  𝄀
+  }
+deallocate prepare s1;
+set max_dop = 1;
+select sum(a), max(b) from t;
+➤ sum(a)[3,38,0]  ¦  max(b)[-5,64,0]  𝄀
+500000500000  ¦  999
+set max_dop = 2;
+select sum(a), max(b) from t;
+➤ sum(a)[3,38,0]  ¦  max(b)[-5,64,0]  𝄀
+500000500000  ¦  999
+set max_dop = 1;
+select sum(a), max(b) from t;
+➤ sum(a)[3,38,0]  ¦  max(b)[-5,64,0]  𝄀
+500000500000  ¦  999
+set max_dop = @saved_max_dop;
+drop database plan_cache_max_dop;

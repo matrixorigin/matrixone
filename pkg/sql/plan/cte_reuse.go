@@ -49,7 +49,12 @@ func (builder *QueryBuilder) reuseMultiReferenceCTEs(rootID int32) int32 {
 
 	for _, cteRef := range builder.cteRefs {
 		producerRootID, hashBuildOccurrences, ok := builder.reusableCTEProducer(cteRef, rootID)
-		if !ok {
+		if ok {
+			// Admission reserved materialization for the unbounded producer;
+			// a hoisted TopN only shrinks it, so the reservation is safe but
+			// may deny reuse to a later CTE of the same statement.
+			producerRootID = builder.hoistCommonCTEConsumerTopN(cteRef, rootID, producerRootID)
+		} else {
 			cteRef, producerRootID, hashBuildOccurrences, ok = builder.reusableWindowCTEInput(cteRef, rootID)
 			if !ok {
 				continue

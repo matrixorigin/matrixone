@@ -483,8 +483,11 @@ func (s *service) handleSyncCommit(ctx context.Context, req *query.Request, resp
 }
 
 func (s *service) handleGetMinTimestamp(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
-	resp.MinTimestampResponse = new(query.MinTimestampResponse)
-	resp.MinTimestampResponse.MinTimestamp = s._txnClient.MinTimestamp()
+	resp.MinTimestampResponse = &query.MinTimestampResponse{
+		MinTimestamp: s._txnClient.MinTimestamp(),
+		CNID:         s.cfg.UUID,
+		CNGeneration: s.viewMetadataAdmissionGeneration,
+	}
 	return nil
 }
 

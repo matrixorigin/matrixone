@@ -7,6 +7,29 @@ SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and col 
 SELECT STATEMENT_DIGEST_TEXT('SELECT a FROM t WHERE b = 1') != STATEMENT_DIGEST_TEXT('SELECT a FROM t2 WHERE b = 1');
 ➤ STATEMENT_DIGEST_TEXT(SELECT a FROM t WHERE b = 1) != STATEMENT_DIGEST_TEXT(SELECT a FROM t2 WHERE b = 1)[-6,8,0]  𝄀
 1
+SELECT STATEMENT_DIGEST('SELECT 1') AS result1;
+➤ result1[12,64,0]  𝄀
+66cbb3a40d4bbd150b75825ad291a6545399f3098fc1079e4d8b5bb061a6a481
+SELECT STATEMENT_DIGEST('SELECT 1') = STATEMENT_DIGEST('select /* ordinary */ -42;') AS same_value_shape;
+➤ same_value_shape[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST('SELECT a FROM t WHERE id IN (1,2)') = STATEMENT_DIGEST('SELECT `a` FROM `t` WHERE id IN (3,4,5)') AS same_list_shape;
+➤ same_list_shape[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST('INSERT INTO t VALUES (1), (2)') = STATEMENT_DIGEST('INSERT INTO t VALUES (3), (4), (5)') AS same_row_shape;
+➤ same_row_shape[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST('SELECT a FROM t') <> STATEMENT_DIGEST('SELECT b FROM t') AS different_column,
+STATEMENT_DIGEST('SELECT 1') <> STATEMENT_DIGEST('SELECT 1, 2') AS different_arity;
+➤ different_column[-6,8,0]  ¦  different_arity[-6,8,0]  𝄀
+1  ¦  1
+SELECT STATEMENT_DIGEST(NULL) IS NULL AS null_digest;
+➤ null_digest[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST(CONCAT('SELECT ', REPEAT('col_name, ', 120), 'last_col FROM t')) =
+SHA2(STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT('col_name, ', 120), 'last_col FROM t')), 256) AS truncated_hash;
+➤ truncated_hash[-6,8,0]  𝄀
+1
 SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
 ➤ STATEMENT_DIGEST_TEXT(SELECT null, true, false, -1, +2.5, a - 1 FROM t)[-1,16383,0]  𝄀
 SELECT ? , TRUE , FALSE , ? , ? , `a` - ? FROM `t`
@@ -261,6 +284,14 @@ SELECT id, STATEMENT_DIGEST_TEXT(sql_text) FROM t_digest_text_cases ORDER BY id;
 2  ¦  SELECT `a` FROM `t` WHERE `id` = ?  𝄀
 3  ¦  null  𝄀
 4  ¦  INSERT INTO `t` VALUES ( ? , ? ) , ...
+SELECT id, STATEMENT_DIGEST(sql_text) AS digest,
+STATEMENT_DIGEST(sql_text) <=> SHA2(STATEMENT_DIGEST_TEXT(sql_text), 256) AS matches_text
+FROM t_digest_text_cases ORDER BY id;
+➤ id[4,32,0]  ¦  digest[12,64,0]  ¦  matches_text[-6,8,0]  𝄀
+1  ¦  d25d0c428ee01c4c0b9ea7a91e61511c17aee144f91c3173ed921852e1e1bdf3  ¦  1  𝄀
+2  ¦  d25d0c428ee01c4c0b9ea7a91e61511c17aee144f91c3173ed921852e1e1bdf3  ¦  1  𝄀
+3  ¦  null  ¦  1  𝄀
+4  ¦  61ad86382a79fb727a092f2e046a2dacbff5e8ac5988ea06a8e05021a9b35d4e  ¦  1
 DROP TABLE t_digest_text_cases;
 SET @saved_sql_mode = @@sql_mode;
 SET sql_mode = 'ANSI_QUOTES';
@@ -273,6 +304,9 @@ INSERT INTO t_digest_text_mode VALUES (1, 'SELECT "ColA" FROM "TblB"');
 SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_text_mode;
 ➤ STATEMENT_DIGEST_TEXT(s)[-1,16383,0]  𝄀
 SELECT `ColA` FROM `TblB`
+SELECT STATEMENT_DIGEST(s) = STATEMENT_DIGEST('SELECT `ColA` FROM `TblB`') AS quoted_identifiers FROM t_digest_text_mode;
+➤ quoted_identifiers[-6,8,0]  𝄀
+1
 DROP TABLE t_digest_text_mode;
 SET sql_mode = @saved_sql_mode;
 SELECT STATEMENT_DIGEST_TEXT('SELECT ''?''');
@@ -283,6 +317,9 @@ SELECT @@GLOBAL.max_digest_length;
 1024
 SELECT IF(FALSE, STATEMENT_DIGEST_TEXT('SELECT FROM'), 'ok');
 ➤ IF(false, STATEMENT_DIGEST_TEXT(SELECT FROM), ok)[-1,16383,0]  𝄀
+ok
+SELECT IF(FALSE, STATEMENT_DIGEST('SELECT FROM'), 'ok');
+➤ IF(false, STATEMENT_DIGEST(SELECT FROM), ok)[12,64,0]  𝄀
 ok
 SELECT STATEMENT_DIGEST_TEXT('');
 Could not parse argument to digest function: "SQL parser error: digest function requires a non-empty SQL statement".
@@ -301,9 +338,28 @@ CREATE TABLE t_digest_text_bad (id INT PRIMARY KEY, s VARCHAR(100));
 INSERT INTO t_digest_text_bad VALUES (1, 'SELECT FROM');
 SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_text_bad;
 Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST(s) FROM t_digest_text_bad;
+Could not parse argument to digest function.
 DROP TABLE t_digest_text_bad;
 SET @digest_sql = 'SELECT FROM';
 SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
 Could not parse argument to digest function.
 SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', 'FROM'));
 Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST(('SELECT FROM'));
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " FROM";".
+SELECT STATEMENT_DIGEST('SELECT ?');
+Could not parse argument to digest function: "SQL parser error: parameter markers are not supported in digest function".
+SELECT STATEMENT_DIGEST(@digest_sql);
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'));
+Could not parse argument to digest function.
+PREPARE p_digest_hash FROM 'SELECT STATEMENT_DIGEST(?) AS digest';
+EXECUTE p_digest_hash USING @digest_sql;
+Could not parse argument to digest function.
+SET @digest_sql = 'SELECT 42';
+EXECUTE p_digest_hash USING @digest_sql;
+➤ digest[12,64,0]  𝄀
+66cbb3a40d4bbd150b75825ad291a6545399f3098fc1079e4d8b5bb061a6a481
+DEALLOCATE PREPARE p_digest_hash;
+SET @digest_sql = NULL;
