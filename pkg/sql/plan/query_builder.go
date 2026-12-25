@@ -11772,6 +11772,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		}
 
 	case *tree.TableFunction:
+		if tbl.JSONTable != nil {
+			// Only a JSON_TABLE without an alias gets here.
+			return 0, jsonTableAliasError(builder)
+		}
 		if tbl.Id() == "result_scan" {
 			return builder.buildResultScan(tbl, ctx)
 		}
@@ -11804,6 +11808,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if subCtx.hasSingleRow {
 				ctx.hasSingleRow = true
 			}
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.JSONTable != nil {
+			// buildTable rejects a JSON_TABLE that has no alias, so build
+			// the aliased one here.
+			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else {
 			nodeID, err = builder.buildTable(tbl.Expr, ctx, tableInput)
 		}
@@ -12194,19 +12202,29 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		return 0, err
 	}
 
-	if _, ok := tbl.Right.(*tree.TableFunction); ok {
+	if tf, ok := tbl.Right.(*tree.TableFunction); ok {
+		if tf.JSONTable != nil {
+			return 0, jsonTableAliasError(builder)
+		}
 		return 0, moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
 	}
+	// A JSON_TABLE that reads the left side runs once per left row through
+	// APPLY, so it must not copy the left input as its own child.
+	rightJSONTable := jsonTableOfTableExpr(tbl.Right) != nil
 	rightChildID, err := builder.buildTable(tbl.Right, rightCtx, &tableFunctionInput{
 		nodeID:               leftChildID,
 		argCtx:               leftCtx,
-		attachExecutionChild: true,
+		attachExecutionChild: !rightJSONTable,
 	})
 	if err != nil {
 		return 0, err
 	}
 
-	if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
+	if rightJSONTable {
+		if builder.tableFunctionDependsOnInput(builder.qry.Nodes[rightChildID].TblFuncExprList, leftChildID) {
+			return builder.buildJSONTableApply(tbl, joinType, ctx, leftCtx, rightCtx, leftChildID, rightChildID)
+		}
+	} else if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
 		if joinType != plan.Node_INNER {
 			return 0, moerr.NewSyntaxError(builder.GetContext(), "table function can only be used in a inner join")
 		}
@@ -12427,6 +12445,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 
 		case "mo_current_roles":
 			nodeId, err = builder.buildCurrentRoles(tbl, ctx, exprs, nil)
+		case JSONTableFunctionName:
+			nodeId, err = builder.buildJSONTable(tbl, ctx, exprs)
 		case "unnest":
 			nodeId, err = builder.buildUnnest(tbl, ctx, exprs, nil)
 		case "generate_series":

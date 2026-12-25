@@ -134,6 +134,8 @@ const (
 	ErrInvalidJSONPathWildcard  uint16 = 20340
 	ErrInvalidJSONPath          uint16 = 20359
 	ErrInvalidJSONPathArrayCell uint16 = 20372
+	// ErrJSONTable carries the MySQL code of a JSON_TABLE error.
+	ErrJSONTable uint16 = 20390
 
 	ErrInvalidJSONCharset      uint16 = 20331
 	ErrInvalidJSONTextInParam  uint16 = 20366
@@ -543,6 +545,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrInvalidJSONTextInParam:   {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
 	ErrInvalidJSONPath:          {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
 	ErrInvalidJSONPathArrayCell: {ER_INVALID_JSON_PATH_ARRAY_CELL, []string{"42000"}, "A path expression is not a path to a cell in an array."},
+	ErrJSONTable:                {ER_INVALID_JSON_VALUE_FOR_CAST, []string{"22018"}, "%s"},
 	ErrInvalidJSONPathWildcard:  {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
 	ErrJSONDocumentNullKey:      {ER_JSON_DOCUMENT_NULL_KEY, []string{"22032"}, "JSON documents may not contain NULL member names."},
 	ErrJSONVacuousPath:          {ER_JSON_VACUOUS_PATH, []string{"42000"}, "The path expression '$' is not allowed in this context."},
@@ -1255,6 +1258,19 @@ func NewBadConfigf(ctx context.Context, format string, args ...any) *Error {
 
 func NewBadConfig(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrBadConfig, msg)
+}
+
+// NewJSONTableError reports a JSON_TABLE error with the MySQL error code and
+// SQLSTATE MySQL uses for it, such as 3156 (invalid value for the column
+// type), 3665 (missing value), 3666 (array or object in a scalar column),
+// 3669 (value out of range) or 3667 (missing alias).
+func NewJSONTableError(ctx context.Context, mysqlCode uint16, msg string) *Error {
+	err := newError(ctx, ErrJSONTable, msg)
+	if item, ok := MysqlErrorMsgRefer[mysqlCode]; ok && len(item.SqlStates) > 0 {
+		err.mysqlCode = mysqlCode
+		err.sqlState = item.SqlStates[0]
+	}
+	return err
 }
 
 // NewDropGeneratedDependency keeps the internal invalid-input classification
