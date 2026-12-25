@@ -96,6 +96,10 @@ func skipUniqueIdxDedup(old, new *TableDef, sourceColumns map[string]selectExpr,
 				oldidx.IndexAlgo == idx.IndexAlgo &&
 				oldidx.IndexAlgoParams == idx.IndexAlgoParams &&
 				alterCopyKeyPartsValueUnchanged(old, new, idx.Parts, sourceColumns, preservedGenerated) {
+				needsUpgrade, err := indexNeedsBinaryPrefixBytesV1Upgrade(old, oldidx)
+				if err != nil || needsUpgrade {
+					break
+				}
 				if skip == nil {
 					skip = make(map[string]bool)
 				}
@@ -298,7 +302,7 @@ func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index
 	for _, col := range target.Cols {
 		cols[col.Name] = col
 	}
-	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), ctx)
+	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), nil, ctx)
 }
 
 // validateAlterTableCopyOptions keeps COPY-only execution from reaching the

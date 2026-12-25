@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -72,6 +73,55 @@ func newDeletedObjectFilter(
 	}
 }
 
+// transferTombstoneBlocks selects each matching block once, in the original
+// reader order. A tombstone object can span many data objects, only some of
+// which were replaced during this transaction. Zone maps can admit false
+// positives; processOneBatch still checks every RowID against the exact set.
+func transferTombstoneBlocks(
+	ctx context.Context, fs fileservice.FileService,
+	deleted, tombstones []objectio.ObjectStats,
+) (objectio.BlockInfoSlice, int, error) {
+	ids := make([]types.Objectid, len(deleted))
+	for i := range deleted {
+		ids[i] = *deleted[i].ObjectName().ObjectId()
+	}
+	// Object file numbers are compared numerically, not as raw bytes.
+	sort.Slice(ids, func(i, j int) bool { return ids[i].LT(&ids[j]) })
+	overlaps := func(zm objectio.ZoneMap) bool {
+		if !zm.IsInited() || zm.GetType() != types.T_Rowid {
+			return true
+		}
+		// The first deleted ID >= the minimum is the only one we need to test.
+		i := sort.Search(len(ids), func(i int) bool { return !zm.RowidPrefixGT(ids[i][:]) })
+		return i < len(ids) && zm.RowidPrefixEq(ids[i][:])
+	}
+	var blocks objectio.BlockInfoSlice
+	objects := 0
+	for i := range tombstones {
+		obj := &tombstones[i]
+		if !overlaps(obj.SortKeyZoneMap()) {
+			continue
+		}
+		loc := obj.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		if err != nil {
+			return nil, 0, err
+		}
+		data := meta.MustDataMeta()
+		before := blocks.Len()
+		for j := uint32(0); j < uint32(data.BlockCount()); j++ {
+			if overlaps(data.GetBlockMeta(j).MustGetColumn(0).ZoneMap()) {
+				blk := obj.ConstructBlockInfo(uint16(j))
+				blocks.AppendBlockInfo(&blk)
+			}
+		}
+		if blocks.Len() != before {
+			objects++
+		}
+	}
+	return blocks, objects, nil
+}
+
 func ConstructCNTombstoneObjectsTransferFlow(
 	ctx context.Context,
 	start, end types.TS,
@@ -99,17 +149,6 @@ func ConstructCNTombstoneObjectsTransferFlow(
 		return nil, logs, nil
 	}
 
-	deletedObjectPos := 0
-	deletedObjectsIter := func() *types.Objectid {
-		if deletedObjectPos == len(deletedObjects) {
-			return nil
-		}
-
-		id := deletedObjects[deletedObjectPos].ObjectName().ObjectId()
-		deletedObjectPos++
-		return id
-	}
-
 	tombstoneObjects := make([]objectio.ObjectStats, 0)
 
 	for _, e := range txn.writes {
@@ -127,14 +166,11 @@ func ConstructCNTombstoneObjectsTransferFlow(
 
 	logs = append(logs, zap.Int("origin-tombstoneObjects", len(tombstoneObjects)))
 
-	if tombstoneObjects, err = ioutil.CoarseFilterTombstoneObject(
-		ctx, deletedObjectsIter, tombstoneObjects, fs); err != nil {
+	blocks, objects, err := transferTombstoneBlocks(ctx, fs, deletedObjects, tombstoneObjects)
+	if err != nil || blocks.Len() == 0 {
 		return nil, logs, err
-	} else if len(tombstoneObjects) == 0 {
-		return nil, logs, nil
 	}
-
-	logs = append(logs, zap.Int("coarse-tombstoneObjects", len(tombstoneObjects)))
+	logs = append(logs, zap.Int("coarse-tombstoneObjects", objects), zap.Int("transfer-tombstoneBlocks", blocks.Len()))
 
 	// Only tombstones that point at an object deleted in this exact transfer
 	// window need to move. Live appendable objects are intentionally absent
@@ -144,10 +180,11 @@ func ConstructCNTombstoneObjectsTransferFlow(
 
 	pkColIdx := table.tableDef.Name2ColIndex[table.tableDef.Pkey.PkeyColName]
 	pkCol := table.tableDef.Cols[pkColIdx]
-	r := readutil.SimpleMultiObjectsReader(
-		ctx, fs,
-		tombstoneObjects,
-		end.ToTimestamp(),
+	rel := readutil.NewBlockListRelationData(0)
+	rel.SetBlockList(blocks)
+	ts := end.ToTimestamp()
+	r := readutil.NewSimpleReader(
+		ctx, readutil.NewRemoteDataSource(ctx, fs, ts, rel), fs, ts,
 		readutil.WithColumns(
 			[]uint16{0, 1},
 			[]types.Type{types.T_Rowid.ToType(), plan2.ExprType2Type(&pkCol.Typ)},

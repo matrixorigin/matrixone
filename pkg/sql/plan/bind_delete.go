@@ -43,6 +43,7 @@ func canDeleteRewriteToTruncate(ctx CompilerContext, dmlCtx *DMLContext) (bool, 
 	for i, tableDef := range dmlCtx.tableDefs {
 		// Truncating a parent replaces its physical ID without updating its children.
 		if len(tableDef.RefChildTbls) > 0 ||
+			tableDef.IsTemporary ||
 			tableDef.ViewSql != nil ||
 			(dmlCtx.isClusterTable[i] && accountId != catalog.System_Account) ||
 			dmlCtx.objRefs[i].PubInfo != nil ||

@@ -2535,3 +2535,162 @@ func TestRemoteLockWaitTimeout_ReturnsLockTimeout(t *testing.T) {
 		},
 	)
 }
+
+func TestCrossCNDeadlockBeforeLazyCheck(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testPromptCrossCNDeadlock(t, false, nil) })
+	t.Run("requeued", func(t *testing.T) { testPromptCrossCNDeadlock(t, true, nil) })
+	t.Run("transient-fetch-error", func(t *testing.T) {
+		testPromptCrossCNDeadlock(t, false, func(d *detector) {
+			fetch := d.waitTxnsFetchFunc
+			var failed atomic.Bool
+			d.waitTxnsFetchFunc = func(ctx context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
+				if failed.CompareAndSwap(false, true) {
+					return false, context.DeadlineExceeded
+				}
+				return fetch(ctx, txn, w)
+			}
+		})
+	})
+}
+
+func testPromptCrossCNDeadlock(t *testing.T, requeue bool, configure func(*detector)) {
+	defer defaultLazyCheckDuration.Store(defaultLazyCheckDuration.Load())
+	ids := [][]byte{[]byte("t1"), []byte("t2")}
+	if requeue {
+		ids = append(ids, []byte("gate1"), []byte("gate2"))
+	}
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second,
+		func(_ *lockTableAllocator, s []*service) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if configure != nil {
+				for _, svc := range s {
+					configure(svc.deadlockDetector)
+				}
+			}
+			rows := [][]byte{{2}}
+			tables := []uint64{10, 20}
+			// Each transaction owns its first table locally and waits remotely on the other.
+			var wg sync.WaitGroup
+			released := -1
+			for i, id := range ids[:2] {
+				mustAddTestLock(t, ctx, s[i], tables[i], id, rows, pb.Granularity_Row)
+				defer func() {
+					if i != released {
+						s[i].Unlock(ctx, id, timestamp.Timestamp{})
+					}
+				}()
+			}
+			waitCtx, cancelWait := context.WithCancel(ctx)
+			defer wg.Wait()
+			defer cancelWait()
+			type result struct {
+				index int
+				err   error
+			}
+			done := make(chan result, 2)
+			var advance func()
+			if requeue {
+				// Block both requests on row 1 before they reach the cycle on row 2.
+				rows = [][]byte{{1}, {2}}
+				for i := range 2 {
+					mustAddTestLock(t, ctx, s[i], tables[i], ids[i+2], rows[:1], pb.Granularity_Row)
+				}
+				resume := make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				defer release()
+				var fetched, submitted [2]chan struct{}
+				for i, svc := range s {
+					fetched[i], submitted[i] = pauseFirstGraphRead(svc.deadlockDetector, ids[i], resume)
+				}
+				advance = func() {
+					// Keep both old traversals active until both new edges reach enqueue.
+					for _, ch := range fetched {
+						select {
+						case <-ch:
+						case <-ctx.Done():
+							t.Fatal("first graph read timed out")
+						}
+					}
+					for i := range 2 {
+						require.NoError(t, s[i].Unlock(ctx, ids[i+2], timestamp.Timestamp{}))
+					}
+					for _, ch := range submitted {
+						select {
+						case <-ch:
+						case <-ctx.Done():
+							t.Fatal("second wait was not submitted")
+						}
+					}
+					release()
+				}
+			}
+			start := time.Now()
+			for i, id := range ids[:2] {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_, err := s[i].Lock(waitCtx, tables[1-i], rows, id, newTestRowExclusiveOptions())
+					done <- result{i, err}
+				}()
+			}
+			if advance != nil {
+				advance()
+			}
+			select {
+			case victim := <-done:
+				t.Logf("victim after %v", time.Since(start))
+				require.Less(t, time.Since(start), 2*time.Second)
+				require.True(t, moerr.IsMoErrCode(victim.err, moerr.ErrDeadLockDetected), "got %v", victim.err)
+				require.NoError(t, s[victim.index].Unlock(ctx, ids[victim.index], timestamp.Timestamp{}))
+				released = victim.index
+			case <-time.After(2 * time.Second):
+				t.Fatal("cross-CN cycle did not resolve before lazy detection")
+			}
+			select {
+			case survivor := <-done:
+				require.NoError(t, survivor.err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}, func(cfg *Config) {
+			// The test harness otherwise shortens the production sweep to 50 ms.
+			defaultLazyCheckDuration.Store(5 * time.Second)
+			cfg.TxnIterFunc = func(fn func([]byte) bool) {
+				for _, id := range ids {
+					if !fn(id) {
+						return
+					}
+				}
+			}
+		})
+}
+
+// Hold the old graph snapshot until the new row's holder reaches enqueue.
+func pauseFirstGraphRead(d *detector, holderID []byte, resume <-chan struct{}) (chan struct{}, chan struct{}) {
+	fetched, submitted := make(chan struct{}), make(chan struct{})
+	fetch := d.waitTxnsFetchFunc
+	var first atomic.Bool
+	d.waitTxnsFetchFunc = func(c context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
+		ok, err := fetch(c, txn, w)
+		if first.CompareAndSwap(false, true) {
+			close(fetched)
+			select {
+			case <-resume:
+			case <-c.Done():
+			}
+		}
+		return ok, err
+	}
+	notify := sync.OnceFunc(func() { close(submitted) })
+	d.mu.Lock()
+	d.mu.preCheckFunc = func(holder []byte, _ pb.WaitTxn) error {
+		if bytes.Equal(holder, holderID) {
+			notify()
+		}
+		return nil
+	}
+	d.mu.Unlock()
+
+	return fetched, submitted
+}

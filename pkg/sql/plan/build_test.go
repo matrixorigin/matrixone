@@ -7221,3 +7221,139 @@ func TestLeftJoinOnCorrelatedScalarMax(t *testing.T) {
 		})
 	}
 }
+
+func TestInsertRowAliasSourceColumns(t *testing.T) {
+	ctx := context.Background()
+	def := &TableDef{
+		Name: "t",
+		Cols: []*ColDef{
+			{Name: "id"}, {Name: "g", GeneratedCol: &plan.GeneratedCol{}},
+			{Name: "v"}, {Name: "hidden", Hidden: true},
+		},
+		Name2ColIndex: map[string]int32{"id": 0, "g": 1, "v": 2, "hidden": 3},
+	}
+	stmt := &tree.Insert{RowAlias: &tree.AliasClause{Alias: "n"}}
+	alias, err := resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"id": "id", "g": "g", "v": "v"}, alias.columns)
+	b := NewOndupUpdateBinder(ctx, nil, &BindContext{insertAlias: alias}, 10, 20, def)
+	for table, tag := range map[string]int32{"t": 10, "n": 20} {
+		ref := tree.NewUnresolvedName(tree.NewCStr(table, 1), tree.NewCStr("v", 1))
+		expr, err := b.BindColRef(ref, 0, true)
+		require.NoError(t, err)
+		require.Equal(t, tag, expr.GetCol().RelPos)
+		require.Equal(t, int32(2), expr.GetCol().ColPos)
+	}
+
+	// The visible generated column occupies an alias slot but not a VALUES slot.
+	stmt.RowAlias.Cols = tree.IdentifierList{"i", "z", "x"}
+	alias, err = resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"i": "id", "z": "g", "x": "v"}, alias.columns)
+	stmt.Columns = tree.IdentifierList{"id", "v"}
+	stmt.RowAlias.Cols = tree.IdentifierList{"i", "x"}
+	alias, err = resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"i": "id", "x": "v"}, alias.columns)
+
+	scopes := []map[string]interface{}{{"x": 99}}
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	ctx = context.WithValue(ctx, defines.VarScopeKey{}, &scopes)
+	b = NewOndupUpdateBinder(ctx, nil, &BindContext{insertAlias: alias}, 10, 20, def)
+	qualified, err := b.BindExpr(tree.NewUnresolvedName(tree.NewCStr("n", 1), tree.NewCStr("x", 1)), 0, true)
+	require.NoError(t, err)
+	require.NotNil(t, qualified.GetCol())
+	require.Equal(t, int32(20), qualified.GetCol().RelPos)
+	require.Equal(t, int32(2), qualified.GetCol().ColPos)
+	bare, err := b.BindExpr(tree.NewUnresolvedColName("x"), 0, true)
+	require.NoError(t, err)
+	require.NotNil(t, bare.GetV())
+	require.Equal(t, "x", bare.GetV().Name)
+
+	// Ordinary projections qualify bare names before the binder sees them.
+	bc := &BindContext{binder: b, bindingByCol: map[string]*Binding{"x": {table: "t"}}}
+	for _, ref := range []*tree.UnresolvedName{
+		tree.NewUnresolvedColName("x"),
+		tree.NewUnresolvedName(tree.NewCStr("n", 1), tree.NewCStr("x", 1)),
+	} {
+		orig := ref.NumParts
+		_, err := bc.qualifyColumnNames(ref, AliasAfterColumn)
+		require.NoError(t, err)
+		require.Equal(t, orig, ref.NumParts)
+	}
+}
+
+func TestInsertRowAliasGeneratedDefaults(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	_, err := runOneStmt(opt, t, "insert into t_on_update_gen values () as n(i,x,ts,z) on duplicate key update val=n.x")
+	require.NoError(t, err)
+	_, err = runOneStmt(opt, t, "insert into t_on_update_gen values () as n(i,x,ts) on duplicate key update val=n.x")
+	require.ErrorContains(t, err, "insert column alias count does not match the target list")
+}
+
+func TestInsertRowAliasCatalogKeys(t *testing.T) {
+	// U+1C89 and U+1C8A are distinct under the catalog's Unicode 15 rules.
+	const upper, lower = "\u1c89", "\u1c8a"
+	ctx := context.Background()
+	def := &TableDef{
+		Name: "c", Cols: []*ColDef{{Name: "id"}, {Name: upper}, {Name: "v"}},
+		Name2ColIndex: map[string]int32{"id": 0, upper: 1, "v": 2},
+	}
+	stmt := &tree.Insert{RowAlias: &tree.AliasClause{Alias: "n"}}
+	alias, err := resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	b := NewOndupUpdateBinder(ctx, nil, &BindContext{insertAlias: alias}, 10, 20, def)
+	ref := tree.NewUnresolvedName(tree.NewCStr("N", 1), tree.NewCStr(upper, 1))
+	expr, err := b.BindColRef(ref, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, upper, expr.GetCol().Name)
+	require.Equal(t, int32(1), expr.GetCol().ColPos)
+	require.Equal(t, int32(20), expr.GetCol().RelPos)
+	stmt.Columns = tree.IdentifierList{"ID", "V"}
+	stmt.RowAlias.Cols = tree.IdentifierList{upper, lower}
+	alias, err = resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{upper: "id", lower: "v"}, alias.columns)
+}
+
+func TestInsertRowAliasValidation(t *testing.T) {
+	const implicit = "insert into nation values (1,'name',2,'comment') "
+	const explicit = "insert into nation (n_nationkey,n_name,n_regionkey,n_comment) values (1,'name',2,'comment') "
+	const partial = "insert into nation (n_nationkey,n_name) values (1,'name') as n on duplicate key update "
+	cases := []struct {
+		name, sql, want string
+	}{
+		{"table alias collision", implicit + "as nation on duplicate key update n_regionkey=nation.n_regionkey", "not unique table/alias: 'nation'"},
+		{"omitted incoming column", partial + "n_regionkey=n.n_regionkey+1", "unknown row alias column 'n_regionkey'"},
+		{"omitted existing column", partial + "n_regionkey=n_regionkey+1", ""},
+		{"explicit default", "insert into nation (n_nationkey,n_name,n_regionkey) values (1,'name',default) as n on duplicate key update n_regionkey=n.n_regionkey+1", ""},
+		{"SET omitted column", "insert into nation set n_nationkey=1,n_name='name' as n on duplicate key update n_regionkey=n.n_regionkey", "unknown row alias column 'n_regionkey'"},
+		{"SET reordered", "insert into nation set n_regionkey=3,n_nationkey=1,n_name='name' as n(x,y,z) on duplicate key update n_regionkey=n.x", ""},
+		{"ambiguous implicit alias", implicit + "as n on duplicate key update n_regionkey=n_regionkey+n.n_regionkey", "ambiguous column reference 'n_regionkey'"},
+		{"qualified old and new", explicit + "as n on duplicate key update nation.n_regionkey=nation.n_regionkey+n.n_regionkey", ""},
+		{"incoming target", implicit + "as n on duplicate key update n.n_regionkey=n.n_regionkey+1", "unknown table 'n'"},
+		{"other target", implicit + "as n(a,b,c,d) on duplicate key update other.n_regionkey=n.c", "unknown table 'other'"},
+		{"wrong database target", implicit + "as n on duplicate key update other.nation.n_regionkey=n.n_regionkey", "unknown table 'other.nation'"},
+		{"qualified database target", implicit + "as n on duplicate key update tpch.nation.n_regionkey=n.n_regionkey", ""},
+		{"no alias", implicit + "on duplicate key update n_regionkey=n_regionkey+values(n_regionkey)", ""},
+		{"implicit target order", implicit + "as incoming(a,b,c,d) on duplicate key update n_regionkey=incoming.c", ""},
+		{"alias count", implicit + "as incoming(a,b,c) on duplicate key update n_regionkey=incoming.c", "insert column alias count does not match the target list"},
+		{"duplicate column aliases", explicit + "as incoming(a,b,c,a) on duplicate key update n_regionkey=incoming.c", "Duplicate column name"},
+		{"unknown alias column", explicit + "as incoming(a,b,c,d) on duplicate key update n_regionkey=incoming.n_regionkey", "unknown row alias column 'n_regionkey'"},
+		{"ambiguous column", explicit + "as incoming(a,b,n_regionkey,d) on duplicate key update n_regionkey=n_regionkey", "ambiguous column reference 'n_regionkey'"},
+		{"unknown qualifier", explicit + "as incoming(a,b,c,d) on duplicate key update n_regionkey=other.n_regionkey", "unknown table 'other'"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(false)
+			// n_regionkey is materialized even when missing from the input list.
+			opt.ctxt.tables["nation"].Cols[2].Default.Expr = makePlan2Int32ConstExprWithType(7)
+			_, err := runOneStmt(opt, t, tc.sql)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}

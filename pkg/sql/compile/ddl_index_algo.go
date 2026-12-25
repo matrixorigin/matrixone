@@ -75,7 +75,11 @@ func buildCreateUniqueIndexDuplicateCheckSQL(dbName string, tableDef *plan.Table
 	if err != nil {
 		return "", err
 	}
-	partExprs := indexPartExpressions(indexDef.Parts, prefixLengths)
+	binaryBytesV1, err := catalog.HasBinaryPrefixBytesV1Encoding(indexDef.IndexAlgoParams)
+	if err != nil {
+		return "", err
+	}
+	partExprs := indexPartExpressions(tableDef, indexDef.Parts, prefixLengths, binaryBytesV1)
 	nullChecks := make([]string, len(partExprs))
 	for i, expr := range partExprs {
 		nullChecks[i] = expr + " IS NOT NULL"

@@ -597,8 +597,7 @@ func (builder *QueryBuilder) appendUpdateParentKeyLocks(
 			lockExpr := keyParts[0]
 			if !lockTable {
 				if matchedIndex != nil {
-					prefixLengths, prefixErr := catalog.IndexPrefixLengthsFromParamsWithError(
-						matchedIndex.IndexAlgoParams)
+					prefixLengths, prefixErr := indexPartTransforms(matchedIndex)
 					if prefixErr != nil {
 						return 0, 0, prefixErr
 					}

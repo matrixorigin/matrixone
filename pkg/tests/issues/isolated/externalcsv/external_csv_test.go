@@ -149,15 +149,53 @@ func TestExternalCSVSelect34397(t *testing.T) {
 
 			t.Run("write_admission", func(t *testing.T) {
 				// With no first row to sample, the planner uses its large estimate
-				// and selects the S3 writer. BEGIN makes admission fail without waiting.
+				// and selects the S3 writer. A transaction retaining an earlier
+				// write fails admission without waiting.
 				ctx, cancel := context.WithTimeout(t.Context(), timeout)
 				defer cancel()
 				tx, err := db.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer tx.Rollback()
+				_, err = tx.ExecContext(ctx, "insert into extscan_repro.dst values (9, 'nine')")
+				require.NoError(t, err)
 				_, err = tx.ExecContext(ctx, "insert into extscan_repro.dst "+sel+"_empty")
 				require.ErrorContains(t, err, "import minimum working layout needs")
 				require.ErrorContains(t, err, "available 0")
+			})
+			t.Run("write_admission_waits_without_retained_resources", func(t *testing.T) {
+				// The same import as the first write of BEGIN retains no
+				// workspace or locks, so it waits like autocommit instead of
+				// failing on a pressure snapshot. The sample never recovers here;
+				// KILL QUERY proves the statement was waiting and is cancellable.
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				conn, err := db.Conn(ctx)
+				require.NoError(t, err)
+				defer conn.Close()
+				_, err = conn.ExecContext(ctx, "begin")
+				require.NoError(t, err)
+				defer conn.ExecContext(context.Background(), "rollback")
+				var id uint64
+				require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&id))
+				done := make(chan error, 1)
+				go func() {
+					_, err := conn.ExecContext(ctx, "insert into extscan_repro.dst "+sel+"_empty")
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					t.Fatalf("import returned without waiting: %v", err)
+				case <-time.After(time.Second):
+				}
+				_, err = db.ExecContext(ctx, fmt.Sprintf("kill query %d", id))
+				require.NoError(t, err)
+				select {
+				case err = <-done:
+				case <-ctx.Done():
+					t.Fatal("killed import did not return")
+				}
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "import minimum working layout needs")
 			})
 		})
 	}

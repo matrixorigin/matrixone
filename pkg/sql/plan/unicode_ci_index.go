@@ -61,15 +61,53 @@ func unicodeCIIndex(idx *IndexDef) bool {
 	return err == nil && params["key_encoding"] == unicodeCIIndexVersion
 }
 
-// Positive values select a prefix. A negative value is local to the planner
-// binder and denotes a full-column weight key. Never persist it as a length.
-const unicodeCIWeightPart = -1
+// Positive values select a legacy prefix transform (substring).
+// unicodeCIWeightPart (-1) denotes a full-column Unicode CI weight key.
+// Values <= binaryPrefixBytesV1Base (-2) encode a bytes_v1 prefix transform
+// with length = -transform - 1. Negative encodings are local to the planner
+// binder and are never persisted.
+const (
+	unicodeCIWeightPart     = -1
+	binaryPrefixBytesV1Base = -2
+)
+
+func encodeBinaryPrefixBytesV1Transform(length int) int {
+	return -length - 1
+}
+
+func decodeIndexPrefixTransform(transform int) (length int, binaryBytesV1 bool) {
+	if transform > 0 {
+		return transform, false
+	}
+	if transform <= binaryPrefixBytesV1Base {
+		return -transform - 1, true
+	}
+	return 0, false
+}
 
 func indexPartTransforms(idx *IndexDef) (map[string]int, error) {
 	if unicodeCIIndex(idx) {
 		return map[string]int{idx.Parts[0]: unicodeCIWeightPart}, nil
 	}
-	return catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
+	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefixLengths) == 0 {
+		return prefixLengths, nil
+	}
+	bytesV1, err := catalog.HasBinaryPrefixBytesV1Encoding(idx.IndexAlgoParams)
+	if err != nil {
+		return nil, err
+	}
+	if !bytesV1 {
+		return prefixLengths, nil
+	}
+	encoded := make(map[string]int, len(prefixLengths))
+	for part, length := range prefixLengths {
+		encoded[part] = encodeBinaryPrefixBytesV1Transform(length)
+	}
+	return encoded, nil
 }
 func unicodeWeight(ctx context.Context, arg *Expr) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "_unicode_ci_key", []*Expr{arg})
