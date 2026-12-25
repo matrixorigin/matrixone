@@ -225,7 +225,8 @@ func regexpAdvancePosition(str string, offset int) int {
 
 // regexpVisitSubmatchesFrom streams non-overlapping matches starting at or
 // after startByte while preserving full-subject context for assertions and
-// following MySQL/ICU zero-width advancement semantics.
+// following MySQL/ICU zero-width advancement semantics. The index slice is
+// valid only until the next match.
 func regexpVisitSubmatchesFrom(
 	reg *regexp.Regexp,
 	str string,
@@ -235,12 +236,12 @@ func regexpVisitSubmatchesFrom(
 ) (int64, error) {
 	visited := int64(0)
 	nextStart := startByte
+	var indices []int
 	for nextStart <= len(str) {
-		matches := reg.FindAllStringSubmatchIndexFrom(str, nextStart, 1)
-		if len(matches) == 0 {
+		indices = reg.FindStringSubmatchIndexFrom(str, nextStart, indices)
+		if indices == nil {
 			break
 		}
-		indices := matches[0]
 		if err := visit(indices); err != nil {
 			return visited, err
 		}
@@ -265,7 +266,7 @@ func regexpNthSubmatchesFrom(
 ) ([]int, bool) {
 	var selected []int
 	visited, _ := regexpVisitSubmatchesFrom(reg, str, startByte, occurrence, func(indices []int) error {
-		selected = append(selected[:0], indices...)
+		selected = indices
 		return nil
 	})
 	return selected, visited >= occurrence

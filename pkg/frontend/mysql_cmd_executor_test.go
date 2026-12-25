@@ -3552,6 +3552,9 @@ func Test_statement_type(t *testing.T) {
 			{&tree.Use{}},
 			{&tree.AnalyzeStmt{}},
 			{&tree.CheckTableStmt{}},
+			{&tree.OptimizeTableStmt{}},
+			{&tree.RepairTableStmt{}},
+			{&tree.ChecksumTableStmt{}},
 			{&tree.ShowProfileStmt{}},
 		}
 		ctrl := gomock.NewController(t)
@@ -3704,11 +3707,7 @@ func TestUnsupportedFrontendParserStatements(t *testing.T) {
 		return err
 	}
 
-	err := run(&tree.CheckTableStmt{})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "CHECK TABLE is not supported in MatrixOne")
-
-	err = run(&tree.ShowProfileStmt{})
+	err := run(&tree.ShowProfileStmt{})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "SHOW PROFILE is not supported in MatrixOne")
 
@@ -6204,6 +6203,9 @@ func Test_StatementClassify(t *testing.T) {
 		{&tree.ShowBackendServers{}, true},
 		{&tree.AnalyzeStmt{}, true},
 		{&tree.CheckTableStmt{}, true},
+		{&tree.OptimizeTableStmt{}, true},
+		{&tree.RepairTableStmt{}, true},
+		{&tree.ChecksumTableStmt{}, true},
 		{&tree.ShowProfileStmt{}, true},
 	}
 	ses := &Session{
@@ -8145,6 +8147,18 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 	if !requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
 		t.Fatal("default TRUNCATE must commit")
 	}
+	for _, stmt := range []tree.Statement{
+		&tree.CheckTableStmt{},
+		&tree.OptimizeTableStmt{},
+		&tree.RepairTableStmt{},
+	} {
+		if !requiresClientDDLCommit(ses, stmt) {
+			t.Fatalf("default %T must implicitly commit", stmt)
+		}
+	}
+	if requiresClientDDLCommit(ses, &tree.ChecksumTableStmt{}) {
+		t.Fatal("CHECKSUM TABLE must not implicitly commit")
+	}
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("default CREATE must stay transactional")
 	}
@@ -8154,6 +8168,10 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 		want bool
 	}{
 		{&tree.TruncateTable{}, true},
+		{&tree.CheckTableStmt{}, true},
+		{&tree.OptimizeTableStmt{}, true},
+		{&tree.RepairTableStmt{}, true},
+		{&tree.ChecksumTableStmt{}, false},
 		{&tree.CreateTable{}, true},
 		{&tree.CreateTable{Temporary: true}, false},
 		{&tree.CreateTable{IsClusterTable: true}, false},
@@ -8171,6 +8189,16 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 	}
 	if requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
 		t.Fatal("native TRUNCATE must stay transactional even with mo_mysql_ddl_compat enabled")
+	}
+	for _, stmt := range []tree.Statement{
+		&tree.CheckTableStmt{},
+		&tree.OptimizeTableStmt{},
+		&tree.RepairTableStmt{},
+		&tree.ChecksumTableStmt{},
+	} {
+		if requiresClientDDLCommit(ses, stmt) {
+			t.Fatalf("native %T must stay transactional", stmt)
+		}
 	}
 }
 

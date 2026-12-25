@@ -601,7 +601,11 @@ func (resper *MysqlResp) respPrebuildResultRow(ses *Session,
 	if execCtx.inMigration {
 		return nil
 	}
-	mer := NewMysqlExecutionResult(0, 0, 0, 0, ses.GetMysqlResultSet())
+	warnings := uint16(0)
+	if !isDiagnosticsStatement(execCtx.stmt) {
+		warnings = ses.statementWarningCount()
+	}
+	mer := NewMysqlExecutionResult(0, 0, 0, warnings, ses.GetMysqlResultSet())
 	cmd := int(COM_QUERY)
 	if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
 		cmd = int(COM_STMT_EXECUTE)

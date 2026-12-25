@@ -254,6 +254,24 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err = handleCheckTableStmt(ses, execCtx, st); err != nil {
 			return
 		}
+	case *tree.OptimizeTableStmt:
+		ses.EnterFPrint(FPOptimizeTableStmt)
+		defer ses.ExitFPrint(FPOptimizeTableStmt)
+		if err = handleOptimizeTableStmt(ses, execCtx, st); err != nil {
+			return
+		}
+	case *tree.RepairTableStmt:
+		ses.EnterFPrint(FPRepairTableStmt)
+		defer ses.ExitFPrint(FPRepairTableStmt)
+		if err = handleRepairTableStmt(ses, execCtx, st); err != nil {
+			return
+		}
+	case *tree.ChecksumTableStmt:
+		ses.EnterFPrint(FPChecksumTableStmt)
+		defer ses.ExitFPrint(FPChecksumTableStmt)
+		if err = handleChecksumTableStmt(ses, execCtx, st); err != nil {
+			return
+		}
 	case *tree.ShowProfileStmt:
 		ses.EnterFPrint(FPShowProfileStmt)
 		defer ses.ExitFPrint(FPShowProfileStmt)
