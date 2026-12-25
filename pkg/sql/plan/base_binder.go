@@ -1109,7 +1109,8 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 	// in the text and prepared statement protocols.
 	dividend, dividendNegative, lok := integerLiteralMagnitude(astExpr.Left)
 	divisor, divisorNegative, rok := integerLiteralMagnitude(astExpr.Right)
-	if lok && rok && b.builder != nil && b.builder.compCtx != nil {
+	// Leave zero divisors to normal binding so skipped branches retain their original coercion rules.
+	if lok && rok && divisor.B0_63 != 0 && b.builder != nil && b.builder.compCtx != nil {
 		b.builder.hasUntrackedSessionDependency = true
 		scale := int32(4)
 		if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
@@ -1122,72 +1123,52 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		// truncate at the last available group and let CAST pad zeros.
 		displayScale := scale
 		available := (scale + 8) / 9 * 9
-		if castType != nil && divisor.B0_63 != 0 {
+		if castType != nil {
 			scale = min(castType.Scale, available)
-		} else if (b.division.consume || b.division.project) && divisor.B0_63 != 0 {
+		} else if b.division.consume || b.division.project {
 			scale = available
 		}
 		resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
-		if divisor.B0_63 != 0 {
-			// A scaled uint64 may need 50 digits even when its quotient
-			// fits DECIMAL(38, scale).
-			scaled, err := dividend.Scale(scale)
-			if err != nil {
-				return nil, err
-			}
-			// MySQL computes fractional digits in groups of nine. At a
-			// group boundary no guard digit remains for display rounding.
-			var wide types.Decimal256
-			if scale == available {
-				wide, err = scaled.Div256Trunc(divisor)
-			} else {
-				wide, err = scaled.Div256(divisor)
-			}
-			if err != nil {
-				return nil, err
-			}
-			if scale > 18 {
-				limit, err := (types.Decimal256{B0_63: 1}).Scale(38)
-				if err != nil {
-					return nil, err
-				}
-				if wide.Compare(limit) >= 0 {
-					return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
-				}
-			}
-			quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
-			if dividendNegative != divisorNegative {
-				quotient = quotient.Minus()
-			}
-			result := MakePlan2Decimal128ExprWithType(quotient, &resultType)
-			if b.division.project && castType == nil && scale != displayScale {
-				if b.division.display == nil {
-					b.division.display = make(map[*Expr]Type)
-				}
-				display := resultType
-				display.Scale, display.Width = displayScale, min(38, 20+displayScale)
-				b.division.display[result] = display
-			}
-			return result, nil
-		}
-		// Keep division by zero on the existing path so that evaluation
-		// still observes SQL mode and short-circuit selection.
-		args := make([]*Expr, 2)
-		for i, node := range []tree.Expr{astExpr.Left, astExpr.Right} {
-			e, err := b.impl.BindExpr(node, depth, false)
-			if err != nil {
-				return nil, err
-			}
-			args[i], err = appendCastBeforeExpr(b.GetContext(), e, Type{Id: int32(types.T_decimal128), Width: 20})
-			if err != nil {
-				return nil, err
-			}
-		}
-		quotient, err := BindFuncExprImplByPlanExpr(b.GetContext(), "/", args)
+		// A scaled uint64 may need 50 digits even when its quotient
+		// fits DECIMAL(38, scale).
+		scaled, err := dividend.Scale(scale)
 		if err != nil {
 			return nil, err
 		}
-		return appendCastBeforeExpr(b.GetContext(), quotient, resultType)
+		// MySQL computes fractional digits in groups of nine. At a
+		// group boundary no guard digit remains for display rounding.
+		var wide types.Decimal256
+		if scale == available {
+			wide, err = scaled.Div256Trunc(divisor)
+		} else {
+			wide, err = scaled.Div256(divisor)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if scale > 18 {
+			limit, err := (types.Decimal256{B0_63: 1}).Scale(38)
+			if err != nil {
+				return nil, err
+			}
+			if wide.Compare(limit) >= 0 {
+				return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+			}
+		}
+		quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
+		if dividendNegative != divisorNegative {
+			quotient = quotient.Minus()
+		}
+		result := MakePlan2Decimal128ExprWithType(quotient, &resultType)
+		if b.division.project && castType == nil && scale != displayScale {
+			if b.division.display == nil {
+				b.division.display = make(map[*Expr]Type)
+			}
+			display := resultType
+			display.Scale, display.Width = displayScale, min(38, 20+displayScale)
+			b.division.display[result] = display
+		}
+		return result, nil
 	}
 	return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 }
