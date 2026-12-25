@@ -76,14 +76,24 @@ func TestSessionSQLModeHasNoUnsignedSubtractionUsesRegisteredDefault(t *testing.
 	require.False(t, (&Session{}).sqlModeHasNoUnsignedSubtraction())
 }
 
+func TestSessionSQLModeHasNoBackslashEscapes(t *testing.T) {
+	var nilSession *Session
+	require.False(t, nilSession.sqlModeHasNoBackslashEscapes())
+	require.False(t, (&Session{}).sqlModeHasNoBackslashEscapes())
+	require.False(t, sessionWithSQLMode("STRICT_TRANS_TABLES").sqlModeHasNoBackslashEscapes())
+	require.True(t, sessionWithSQLMode("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES").sqlModeHasNoBackslashEscapes())
+	require.False(t, sessionWithSQLMode(int64(1)).sqlModeHasNoBackslashEscapes())
+}
+
 func TestSessionUpdateSqlModeCachesCleansPlanCacheOnlyWhenBindingModeChanges(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		oldNative          bool
-		oldNoUnsigned      bool
-		oldOnlyFullGroupBy bool
-		val                any
-		wantCleaned        bool
+		name                  string
+		oldNative             bool
+		oldNoUnsigned         bool
+		oldOnlyFullGroupBy    bool
+		oldNoBackslashEscapes bool
+		val                   any
+		wantCleaned           bool
 	}{
 		{name: "non-string value keeps cache", oldNative: false, oldNoUnsigned: true, val: int64(1), wantCleaned: false},
 		{name: "enable NO_UNSIGNED_SUBTRACTION", oldNoUnsigned: false, val: "STRICT_TRANS_TABLES,NO_UNSIGNED_SUBTRACTION", wantCleaned: true},
@@ -92,6 +102,9 @@ func TestSessionUpdateSqlModeCachesCleansPlanCacheOnlyWhenBindingModeChanges(t *
 		{name: "enable ONLY_FULL_GROUP_BY", oldOnlyFullGroupBy: false, val: "STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY", wantCleaned: true},
 		{name: "disable ONLY_FULL_GROUP_BY", oldOnlyFullGroupBy: true, val: "STRICT_TRANS_TABLES", wantCleaned: true},
 		{name: "ONLY_FULL_GROUP_BY kept", oldOnlyFullGroupBy: true, val: "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES", wantCleaned: false},
+		{name: "enable NO_BACKSLASH_ESCAPES", oldNoBackslashEscapes: false, val: "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES", wantCleaned: true},
+		{name: "disable NO_BACKSLASH_ESCAPES", oldNoBackslashEscapes: true, val: "STRICT_TRANS_TABLES", wantCleaned: true},
+		{name: "NO_BACKSLASH_ESCAPES kept", oldNoBackslashEscapes: true, val: "NO_BACKSLASH_ESCAPES,STRICT_TRANS_TABLES", wantCleaned: false},
 		{name: "neither mode set", val: "STRICT_TRANS_TABLES", wantCleaned: false},
 		{name: "enable MATRIXONE_NATIVE", oldNative: false, val: "MATRIXONE_NATIVE", wantCleaned: true},
 		{name: "disable MATRIXONE_NATIVE", oldNative: true, val: "STRICT_TRANS_TABLES", wantCleaned: true},
@@ -102,7 +115,7 @@ func TestSessionUpdateSqlModeCachesCleansPlanCacheOnlyWhenBindingModeChanges(t *
 			ses.planCache.cache(&cachedPlan{sql: "cached-sql"})
 			require.True(t, ses.planCache.isCached("cached-sql"))
 
-			ses.updateSqlModeCaches(tc.oldNative, tc.oldNoUnsigned, tc.oldOnlyFullGroupBy, tc.val)
+			ses.updateSqlModeCachesWithEscape(tc.oldNative, tc.oldNoUnsigned, tc.oldOnlyFullGroupBy, tc.oldNoBackslashEscapes, tc.val)
 			require.Equal(t, !tc.wantCleaned, ses.planCache.isCached("cached-sql"))
 		})
 	}

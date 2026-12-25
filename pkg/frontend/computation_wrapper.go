@@ -711,6 +711,14 @@ func rebuildPreparePlan(
 	var newPlan *plan2.Plan
 	compilerCtx := executionSes.GetTxnCompileCtx()
 	err = withPreparedPlanningContext(execCtx, compilerCtx, prepareStmt, func() (err error) {
+		currentContext := compilerCtx.GetContext()
+		warningContext := currentContext
+		if warningContext == nil {
+			warningContext = execCtx.reqCtx
+		}
+		compilerCtx.SetContext(plan2.WithJSONMergeWarningOrigin(
+			warningContext, plan2.JSONMergeWarningInternalReprepare))
+		defer compilerCtx.SetContext(currentContext)
 		newPlan, err = buildFn(execCtx.reqCtx, executionSes, compilerCtx, originPrepareStmt)
 		return err
 	})
@@ -881,6 +889,7 @@ func initExecuteStmtParamWithResolverInSession(
 	preparePlan := prepareStmt.PreparePlan.GetDcl().GetPrepare()
 	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(sqlMode)
 	currentOnlyFullGroupBy := mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY")
+	currentNoBackslashEscapes := mysql.HasSQLMode(sqlMode, "NO_BACKSLASH_ESCAPES")
 	currentOptimizerHintsValue, err := owner.GetSessionSysVar("optimizer_hints")
 	if err != nil {
 		return nil, nil, nil, "", false, err
@@ -969,7 +978,8 @@ func initExecuteStmtParamWithResolverInSession(
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
 		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
-		prepareStmt.onlyFullGroupBySet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy
+		prepareStmt.onlyFullGroupBySet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy ||
+		prepareStmt.noBackslashEscapesSet && prepareStmt.NoBackslashEscapes != currentNoBackslashEscapes
 	currentTimeZone := executionSes.GetTimeZone()
 	timeZoneChanged := prepareStmt.timeZone != nil && prepareStmt.timeZone != currentTimeZone
 	protocolVersion := currentProtocolVersion(cwft.proc)
@@ -1052,6 +1062,8 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
 		prepareStmt.OnlyFullGroupBy = currentOnlyFullGroupBy
 		prepareStmt.onlyFullGroupBySet = true
+		prepareStmt.NoBackslashEscapes = currentNoBackslashEscapes
+		prepareStmt.noBackslashEscapesSet = true
 		prepareStmt.timeZone = currentTimeZone
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
@@ -1596,6 +1608,16 @@ func buildPlanForCompileRetry(
 	prepared *PrepareStmt,
 ) (*plan2.Plan, error) {
 	ctx = withSessionNoUnsignedSubtraction(ctx, ses)
+	if prepared != nil {
+		currentContext := compilerContext.GetContext()
+		warningContext := currentContext
+		if warningContext == nil {
+			warningContext = ctx
+		}
+		compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(
+			warningContext, plan2.JSONMergeWarningInternalReprepare))
+		defer compilerContext.SetContext(currentContext)
+	}
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)

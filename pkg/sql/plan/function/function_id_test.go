@@ -764,7 +764,8 @@ var predefinedFunids = map[int]int{
 	MO_VIEW_SQL:                 662,
 	CONSTRAINT_KEY:              664,
 	INDEX_BINARY_PREFIX:         665,
-	FUNCTION_END_NUMBER:         666,
+	JSON_SEARCH:                 669,
+	FUNCTION_END_NUMBER:         670,
 }
 
 func Test_funids(t *testing.T) {

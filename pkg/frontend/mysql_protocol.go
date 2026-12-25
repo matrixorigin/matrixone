@@ -783,7 +783,11 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	// filter [00]
 	data = append(data, 0)
 	// warning count
-	data = append(data, 0, 0) // TODO support warning count
+	var warningCount uint16
+	if ses := mp.GetSession(); ses != nil {
+		warningCount = ses.statementWarningCount()
+	}
+	data = mp.io.AppendUint16(data, warningCount)
 	if err := mp.appendPacket(data); err != nil {
 		return err
 	}

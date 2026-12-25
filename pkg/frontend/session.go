@@ -897,7 +897,19 @@ func (ses *Session) sqlModeHasOnlyFullGroupBy() bool {
 	return ok && has
 }
 
-func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy bool, val interface{}) {
+func (ses *Session) sqlModeHasNoBackslashEscapes() bool {
+	if ses == nil {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("sql_mode")
+	if err != nil {
+		return false
+	}
+	mode, ok := value.(string)
+	return ok && mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
+}
+
+func (ses *Session) updateSqlModeCachesWithEscape(oldNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy, oldNoBackslashEscapes bool, val interface{}) {
 	ses.updateSqlModeNoAutoValueOnZero(val)
 	mode, ok := val.(string)
 	if !ok {
@@ -906,9 +918,11 @@ func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction, old
 	newNative := mysql.HasMatrixOneNativeSQLMode(mode)
 	newNoUnsignedSubtraction := mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
 	newOnlyFullGroupBy := mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
+	newNoBackslashEscapes := mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
 	if oldNative != newNative ||
 		oldNoUnsignedSubtraction != newNoUnsignedSubtraction ||
-		oldOnlyFullGroupBy != newOnlyFullGroupBy {
+		oldOnlyFullGroupBy != newOnlyFullGroupBy ||
+		oldNoBackslashEscapes != newNoBackslashEscapes {
 		ses.cleanCache()
 	}
 }
@@ -1274,6 +1288,17 @@ func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 		return nil
 	}
 	return cached
+}
+
+func (ses *Session) removeCachedPlan(sql string) {
+	if len(sql) == 0 {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.planCache != nil {
+		ses.planCache.remove(sql)
+	}
 }
 
 func (ses *Session) cleanCache() {
@@ -1642,6 +1667,17 @@ func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnost
 			budget.Release(recordCharge)
 		}
 	}
+}
+
+// AppendWarningDiagnostic appends a single bind-time or statement-level warning
+// through the session's budgeted warning diagnostic batch.
+func (ses *Session) AppendWarningDiagnostic(code uint16, msg string) {
+	warnings := ses.NewWarningDiagnosticBatch()
+	if warnings == nil {
+		return
+	}
+	warnings.AddWarning(code, func() string { return msg })
+	ses.PublishWarningDiagnosticBatch(warnings)
 }
 
 // A CALL returns at most the number of conditions retained for its final
