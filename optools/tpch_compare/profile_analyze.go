@@ -394,9 +394,9 @@ func metricMeanings() map[string]NativeMetricMeaning {
 		"mo.WaitTimeConsumed":              {"nanoseconds", "observed operator waits", "overlapping worker intervals", "coverage-dependent"},
 		"mo.MemorySize":                    {"bytes", "producer-specific allocation/max accounting", "mixed producer semantics; not whole-app peak", "partial"},
 		"mo.DiskIO":                        {"unknown", "inspected AddDiskIO has no implementation", "not available", "unavailable; zero is not zero I/O"},
-		"duckdb.CPU_TIME":                  {"seconds", "cumulative operator elapsed timings", "sum of operator/child timings; excludes planning", "not OS CPU"},
-		"duckdb.OPERATOR_TIMING":           {"seconds", "native operator timing", "parallel timings can overlap", "native definition"},
-		"duckdb.SYSTEM_PEAK_BUFFER_MEMORY": {"bytes", "buffer manager", "query peak", "not total native memory"},
+		"duckdb.query.cpu_time":            {"seconds", "cumulative operator elapsed timings", "sum of operator/child timings; excludes planning", "not OS CPU"},
+		"duckdb.operator.timing":           {"seconds", "native operator timing", "parallel timings can overlap", "native definition"},
+		"duckdb.system.peak_buffer_memory": {"bytes", "buffer manager", "query peak", "not total native memory"},
 		"application.cpu.stat":             {"microseconds", "all application processes/threads", "window delta", "OS CPU accounting"},
 		"application.memory.peak":          {"bytes", "all memory charged to application cgroup", "simultaneous peak; reset FD where supported", "see peak_quality"},
 	}

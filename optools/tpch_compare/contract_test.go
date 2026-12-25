@@ -71,8 +71,8 @@ func TestCanonicalKeysAndSpaces(t *testing.T) {
 		t.Fatal("incorrect primary keys")
 	}
 	for _, table := range tables {
-		if strings.Contains(table.ddl(), "lineitem_id") {
-			t.Fatal("synthetic key")
+		if strings.Contains(table.ddl("mo"), "lineitem_id") || !strings.Contains(table.ddl("mo"), "PRIMARY KEY") || strings.Contains(table.ddl("duckdb"), "PRIMARY KEY") {
+			t.Fatal("unexpected key: " + table.Name)
 		}
 	}
 	v, err := normalize(" x ", Column{Kind: "text"})
@@ -314,7 +314,7 @@ func TestTableVerificationWindows(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	table := canonicalTables()[4]
-	if _, err := conn.ExecContext(ctx, table.ddl()); err != nil {
+	if _, err := conn.ExecContext(ctx, table.ddl("duckdb")); err != nil {
 		t.Fatal(err)
 	}
 	const input = "1|9|1|2.00|nine|\n1|2|2|3.00|two|\n3|8|3|4.00|eight|\n7|4|4|5.00|four|\n"
