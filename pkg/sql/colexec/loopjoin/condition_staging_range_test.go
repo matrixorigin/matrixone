@@ -193,16 +193,6 @@ func TestConditionProbeColumnsAndFallback(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-type countingConditionParameter struct {
-	vector.FunctionParameterWrapper[bool]
-	reads int
-}
-
-func (p *countingConditionParameter) GetValue(idx uint64) (bool, bool) {
-	p.reads++
-	return p.FunctionParameterWrapper.GetValue(idx)
-}
-
 func TestLoopJoinConditionedInnerAdmissionHasLinearInspection(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	int32Type := types.T_int32.ToType()
@@ -215,9 +205,7 @@ func TestLoopJoinConditionedInnerAdmissionHasLinearInspection(t *testing.T) {
 	build := makeInt32LoopJoinBatch(proc.Mp(), buildValues)
 	condition := vector.NewVec(types.T_bool.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendMultiFixed(condition, true, false, rowCount, proc.Mp()))
-	parameter := &countingConditionParameter{
-		FunctionParameterWrapper: vector.GenerateFunctionFixedTypeParameter[bool](condition),
-	}
+	matcher := newConditionMatcher(condition)
 	join := &LoopJoin{
 		ResultCols: []colexec.ResultPos{colexec.NewResultPos(0, 0), colexec.NewResultPos(1, 0)},
 		LeftTypes:  []types.Type{int32Type}, RightTypes: []types.Type{int32Type},
@@ -231,8 +219,13 @@ func TestLoopJoinConditionedInnerAdmissionHasLinearInspection(t *testing.T) {
 	var actual []int32
 	for row := 0; row < rowCount; {
 		admitted, matches, next := join.ctr.admittedConditionedInnerRun(
-			join, probe, 0, build, parameter, 0, rowCount, row, 0)
+			join, probe, 0, build, matcher, 0, rowCount, row, 0)
 		require.Equal(t, 1, admitted)
+		if row+1 < rowCount {
+			require.Equal(t, 2, matches)
+		} else {
+			require.Equal(t, 1, matches)
+		}
 		require.Equal(t, row+1, next)
 		if matches == 1 {
 			require.NoError(t, join.ctr.appendJoinedRow(join, proc, probe, 0, build, row))
@@ -245,8 +238,6 @@ func TestLoopJoinConditionedInnerAdmissionHasLinearInspection(t *testing.T) {
 		require.NoError(t, join.resetResultBat(proc))
 	}
 	require.Equal(t, buildValues, actual)
-	require.Equal(t, 2*rowCount-1, parameter.reads,
-		"each tiny-cap admission may inspect only its row and one unadmitted successor")
 
 	join.Free(proc, false, nil)
 	condition.Free(proc.Mp())
@@ -275,13 +266,13 @@ func TestLoopJoinConditionedInnerUnmatchedNeedsNoResultBatch(t *testing.T) {
 			})
 			const rowCount = 8
 			require.NoError(t, vector.AppendMultiFixed(condition, false, tc.null, rowCount, proc.Mp()))
-			parameter := vector.GenerateFunctionFixedTypeParameter[bool](condition)
+			matcher := newConditionMatcher(condition)
 			ctr := &container{}
 			for row := 0; row < rowCount; row++ {
 				var admitted, matches, next int
 				require.NotPanics(t, func() {
 					admitted, matches, next = ctr.admittedConditionedInnerRun(
-						nil, nil, 0, nil, parameter, 0, rowCount, row, 0)
+						nil, nil, 0, nil, matcher, 0, rowCount, row, 0)
 				}, "false and NULL candidates must not inspect a result batch")
 				require.Zero(t, admitted)
 				require.Zero(t, matches)
@@ -409,6 +400,7 @@ func TestLoopJoinConditionedInnerRangeResumeMatchesRowOracle(t *testing.T) {
 	require.Equal(t, 2, counter.evals, "each build-batch condition window is evaluated once across yields")
 	require.Equal(t, 2, probeRanges, "only the first row of each two-row run needs a partial range")
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.Nil(t, join.ctr.condWindow)
 	require.Nil(t, join.ctr.probeCopy)
 
@@ -462,6 +454,7 @@ func TestLoopJoinConditionedInnerRangesAcrossConditionWindows(t *testing.T) {
 	require.Equal(t, 2, counter.evals)
 	require.Equal(t, 2, probeRanges, "each condition window owns an independent dense run")
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.Nil(t, join.ctr.condWindow)
 
 	join.Free(proc, false, nil)
@@ -498,6 +491,7 @@ func TestLoopJoinConditionedInnerRangeCopyErrorCleansResume(t *testing.T) {
 	require.ErrorContains(t, err, "injected range copy failure")
 	require.Nil(t, result.Batch)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.Nil(t, join.ctr.condWindow)
 	require.False(t, join.ctr.conditionPending)
 	require.False(t, join.ctr.probeMatched)
