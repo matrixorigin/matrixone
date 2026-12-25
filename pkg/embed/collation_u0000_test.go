@@ -1283,6 +1283,125 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 				require.Equal(t, 1, queryInt(
 					"SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(c, IF(SLEEP(0) = 0, '', '')) COLLATE utf8mb4_unicode_ci AS k FROM r11_space) AS d"))
 			})
+
+			// R12-H1: SELECT DISTINCT with bare SELECT alias in HAVING inserts a
+			// Node_FILTER between Node_PROJECT and Node_DISTINCT; early DISTINCT
+			// lowering must traverse that filter so derived-table pruning cannot
+			// drop volatile UCA keys or raw ENUM ordinals while preserving exact
+			// post-projection HAVING filtering and single volatile evaluation.
+			t.Run("R12_H1_distinct_having_alias_tuple_and_enum", func(t *testing.T) {
+				queryStringList := func(q string) []string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(t, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryEnumRows := func(q string) [][3]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][3]string
+					for rows.Next() {
+						var a, b, c string
+						require.NoError(t, rows.Scan(&a, &b, &c), q)
+						out = append(out, [3]string{a, b, c})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+				queryStringIntPairs := func(q string) [][2]string {
+					t.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(t, qErr, q)
+					defer rows.Close()
+					var out [][2]string
+					for rows.Next() {
+						var a, b string
+						require.NoError(t, rows.Scan(&a, &b), q)
+						out = append(out, [2]string{a, b})
+					}
+					require.NoError(t, rows.Err(), q)
+					return out
+				}
+
+				// Exact R11-H1a fixture: derived DISTINCT + HAVING bare alias omitting volatile UCA key.
+				t.Run("H1a_having_alias_volatile_tuple", func(t *testing.T) {
+					exec("CREATE TABLE r12_having_prune (id INT)")
+					exec("INSERT INTO r12_having_prune VALUES (7), (7)")
+
+					exec("CREATE SEQUENCE r12_having_seq_0900 START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq_0900') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_seq_0900')"))
+
+					exec("CREATE SEQUENCE r12_having_seq_uni START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq_uni') COLLATE utf8mb4_unicode_ci AS k FROM r12_having_prune HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_seq_uni')"))
+
+					// CTE, COUNT(*), ORDER BY k, and HAVING referencing volatile alias k itself.
+					exec("CREATE SEQUENCE r12_having_cte_seq START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"WITH d AS (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_cte_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) SELECT visible_id FROM d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_cte_seq')"))
+
+					exec("CREATE SEQUENCE r12_having_cnt_seq START WITH 9")
+					require.Equal(t, 2, queryInt(
+						"SELECT COUNT(*) FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_cnt_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_cnt_seq')"))
+
+					exec("CREATE SEQUENCE r12_having_ord_seq START WITH 9")
+					require.Equal(t, []string{"10", "9"}, queryStringList(
+						"SELECT k FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_ord_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id ORDER BY k) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_ord_seq')"))
+
+					exec("CREATE SEQUENCE r12_having_k_seq START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_k_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING k) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_k_seq')"))
+
+					// HAVING filtering out falsy rows: post-projection filter drops id=0 while
+					// preserving exact surviving distinct tuple and single per-row NEXTVAL draw.
+					exec("CREATE TABLE r12_having_filter (id INT)")
+					exec("INSERT INTO r12_having_filter VALUES (0), (7), (7)")
+					exec("CREATE SEQUENCE r12_having_filter_seq START WITH 9")
+					require.Equal(t, []int{7, 7}, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_filter_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_filter HAVING visible_id) AS d"))
+					require.Equal(t, 11, queryInt("SELECT CURRVAL('r12_having_filter_seq')"))
+
+					exec("CREATE TABLE r12_having_zero (id INT)")
+					exec("INSERT INTO r12_having_zero VALUES (0), (0)")
+					exec("CREATE SEQUENCE r12_having_zero_seq START WITH 9")
+					require.Empty(t, queryIntList(
+						"SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_zero_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_zero HAVING visible_id) AS d"))
+					require.Equal(t, 10, queryInt("SELECT CURRVAL('r12_having_zero_seq')"))
+				})
+
+				// Exact R11-H1b fixture: mixed ENUM (ordinal 0 vs empty member ordinal 2) +
+				// volatile UCA + HAVING bare alias, plus filtered falsy row (0, 0).
+				t.Run("H1b_having_alias_enum_provenance", func(t *testing.T) {
+					exec("CREATE TABLE r12_having_enum (e ENUM('x',''), id INT)")
+					exec("INSERT IGNORE INTO r12_having_enum VALUES (0, 1), (2, 1), (0, 0)")
+
+					require.Equal(t, [][3]string{{"", "0", "1"}, {"", "0", "1"}}, queryEnumRows(
+						"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row"))
+					require.Equal(t, [][3]string{{"", "0", "1"}, {"", "0", "1"}}, queryEnumRows(
+						"SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_unicode_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row"))
+					require.Equal(t, []string{"", ""}, queryStringList(
+						"SELECT e FROM (SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row) AS d"))
+					require.Equal(t, [][2]string{{"", "1"}, {"", "1"}}, queryStringIntPairs(
+						"SELECT DISTINCT e, id AS keep_row FROM r12_having_enum HAVING keep_row"))
+				})
+			})
 		})
 	})
 }

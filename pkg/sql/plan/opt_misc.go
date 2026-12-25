@@ -1042,8 +1042,23 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 	if node.NodeType != plan.Node_DISTINCT {
 		return nil
 	}
-	project := builder.qry.Nodes[node.Children[0]]
-	if project.NodeType != plan.Node_PROJECT {
+	var filters []*plan.Node
+	curID := node.Children[0]
+	for {
+		cur := builder.qry.Nodes[curID]
+		if cur.NodeType != plan.Node_FILTER {
+			break
+		}
+		if len(cur.Children) != 1 || len(cur.BindingTags) != 0 || len(cur.ProjectList) != 0 ||
+			cur.Limit != nil || cur.Offset != nil {
+			return nil
+		}
+		filters = append(filters, cur)
+		curID = cur.Children[0]
+	}
+	project := builder.qry.Nodes[curID]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		(len(filters) > 0 && (len(project.BindingTags) != 1 || project.Limit != nil || project.Offset != nil)) {
 		return nil
 	}
 	if builder.qry.Nodes[project.Children[0]].NodeType == plan.Node_VALUE_SCAN {
@@ -1052,9 +1067,18 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 
 	origProjects := project.ProjectList
 	origTags := slices.Clone(project.BindingTags)
-	groups, hashKeys, childID, err := builder.distinctGroupKeysWithMaterialization(project)
+	groups, hashKeys, childID, err := builder.distinctGroupKeysWithMaterialization(project, len(filters) > 0)
 	if err != nil {
 		return err
+	}
+	if len(filters) > 0 {
+		matTag := project.BindingTags[0]
+		for _, filter := range filters {
+			for _, expr := range filter.FilterList {
+				replaceColRefTag(expr, origTags[0], matTag)
+			}
+		}
+		childID = filters[0].NodeId
 	}
 	node.NodeType = plan.Node_AGG
 	node.GroupBy = groups
@@ -1076,11 +1100,13 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 
 // distinctGroupKeysWithMaterialization constructs the complete DISTINCT
 // aggregation tuple before optimization and column pruning. When any expression
-// that needs a separate physical equality key may change across evaluations, it
-// materializes the full logical tuple (and any non-volatile physical equality
-// keys such as raw ENUM ordinals) once in the child PROJECT so the tagged AGG
-// preserves both single evaluation and complete tuple identity.
-func (builder *QueryBuilder) distinctGroupKeysWithMaterialization(project *plan.Node) ([]*Expr, []int32, int32, error) {
+// that needs a separate physical equality key may change across evaluations, or
+// when an intervening filter sits between PROJECT and DISTINCT (e.g. HAVING on
+// a bare SELECT alias), it materializes the full logical tuple (and any
+// non-volatile physical equality keys such as raw ENUM ordinals) once in the
+// child PROJECT so the tagged AGG preserves single evaluation, post-projection
+// filtering, and complete tuple identity.
+func (builder *QueryBuilder) distinctGroupKeysWithMaterialization(project *plan.Node, materialize bool) ([]*Expr, []int32, int32, error) {
 	var physical []*plan.Expr
 	var volatileMask []bool
 	hasVolatilePhysical := false
@@ -1103,7 +1129,7 @@ func (builder *QueryBuilder) distinctGroupKeysWithMaterialization(project *plan.
 			}
 		}
 	}
-	if !hasVolatilePhysical {
+	if !hasVolatilePhysical && !materialize {
 		groups, hashKeys, err := builder.finalizeDistinctGroupKeys(project, project.ProjectList, physical)
 		return groups, hashKeys, project.Children[0], err
 	}
@@ -1111,35 +1137,40 @@ func (builder *QueryBuilder) distinctGroupKeysWithMaterialization(project *plan.
 	matTag := builder.genNewBindTag()
 	matProjects := slices.Clone(project.ProjectList)
 	aggGroups := make([]*plan.Expr, len(project.ProjectList))
-	aggPhysical := make([]*plan.Expr, len(project.ProjectList))
+	var aggPhysical []*plan.Expr
+	if physical != nil {
+		aggPhysical = make([]*plan.Expr, len(project.ProjectList))
+	}
 	for i, expr := range project.ProjectList {
 		aggGroups[i] = GetColExpr(expr.Typ, matTag, int32(i))
 	}
-	for i, expr := range project.ProjectList {
-		if volatileMask[i] {
-			key, _, err := PhysicalEqualityKey(builder.GetContext(), aggGroups[i])
-			if err != nil {
-				return nil, nil, 0, err
+	if physical != nil {
+		for i, expr := range project.ProjectList {
+			if volatileMask != nil && volatileMask[i] {
+				key, _, err := PhysicalEqualityKey(builder.GetContext(), aggGroups[i])
+				if err != nil {
+					return nil, nil, 0, err
+				}
+				aggPhysical[i] = key
+				continue
 			}
-			aggPhysical[i] = key
-			continue
-		}
-		if physical[i] == expr {
-			aggPhysical[i] = aggGroups[i]
-			continue
-		}
-		keySlot := int32(-1)
-		for j, existing := range matProjects {
-			if proto.Equal(existing, physical[i]) {
-				keySlot = int32(j)
-				break
+			if physical[i] == expr {
+				aggPhysical[i] = aggGroups[i]
+				continue
 			}
+			keySlot := int32(-1)
+			for j, existing := range matProjects {
+				if proto.Equal(existing, physical[i]) {
+					keySlot = int32(j)
+					break
+				}
+			}
+			if keySlot < 0 {
+				keySlot = int32(len(matProjects))
+				matProjects = append(matProjects, DeepCopyExpr(physical[i]))
+			}
+			aggPhysical[i] = GetColExpr(physical[i].Typ, matTag, keySlot)
 		}
-		if keySlot < 0 {
-			keySlot = int32(len(matProjects))
-			matProjects = append(matProjects, DeepCopyExpr(physical[i]))
-		}
-		aggPhysical[i] = GetColExpr(physical[i].Typ, matTag, keySlot)
 	}
 
 	groups, hashKeys, err := builder.finalizeDistinctGroupKeys(project, aggGroups, aggPhysical)
@@ -1148,7 +1179,9 @@ func (builder *QueryBuilder) distinctGroupKeysWithMaterialization(project *plan.
 	}
 	project.ProjectList = matProjects
 	project.BindingTags = []int32{matTag}
-	project.NotCacheable = true
+	if hasVolatilePhysical {
+		project.NotCacheable = true
+	}
 	builder.tag2NodeID[matTag] = project.NodeId
 	return groups, hashKeys, project.NodeId, nil
 }

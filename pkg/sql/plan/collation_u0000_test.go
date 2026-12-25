@@ -2672,3 +2672,179 @@ func TestCollationU0000R11DistinctTupleRetentionAndEnumProvenance(t *testing.T) 
 		})
 	}
 }
+
+func TestCollationU0000R12DistinctWithHavingAlias(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	register := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := pDDL.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+	register("r12_having_prune", "CREATE TABLE r12_having_prune (id INT)", 9430)
+	register("r12_having_enum", "CREATE TABLE r12_having_enum (e ENUM('x',''), id INT)", 9431)
+	register("r12_having_str", "CREATE TABLE r12_having_str (id INT, c VARCHAR(16))", 9432)
+
+	findDistinctAgg := func(t *testing.T, p *planpb.Plan, sql string, needHashKey bool) *planpb.Node {
+		t.Helper()
+		var aggs []*planpb.Node
+		for _, n := range p.GetQuery().GetNodes() {
+			if n == nil || n.NodeType != planpb.Node_AGG || len(n.AggList) != 0 {
+				continue
+			}
+			if needHashKey && len(n.GroupByHashKey) == 0 {
+				continue
+			}
+			aggs = append(aggs, n)
+		}
+		require.Len(t, aggs, 1, "expected 1 DISTINCT AGG node for %s", sql)
+		return aggs[0]
+	}
+
+	// R11-H1a: DISTINCT with HAVING <bare_select_alias> inserts a Node_FILTER
+	// between Node_PROJECT and Node_DISTINCT; rewriteDistinctToAGG must still
+	// lower DISTINCT early while keeping FILTER between materialized PROJECT
+	// and AGG so volatile evaluation happens once and no DISTINCT tuple key is pruned.
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantKey string
+	}{
+		{
+			name:    "having_alias_derived_0900",
+			sql:     "SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) AS d",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+		{
+			name:    "having_alias_derived_unicode_ci",
+			sql:     "SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq') COLLATE utf8mb4_unicode_ci AS k FROM r12_having_prune HAVING visible_id) AS d",
+			wantKey: "_unicode_ci_key",
+		},
+		{
+			name:    "having_alias_cte_0900",
+			sql:     "WITH d AS (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) SELECT visible_id FROM d",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+		{
+			name:    "having_alias_count_star_0900",
+			sql:     "SELECT COUNT(*) FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id) AS d",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+		{
+			name:    "having_alias_order_by_uca_0900",
+			sql:     "SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING visible_id ORDER BY k) AS d",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+		{
+			name:    "having_volatile_alias_itself_0900",
+			sql:     "SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, NEXTVAL('r12_having_seq') COLLATE utf8mb4_0900_ai_ci AS k FROM r12_having_prune HAVING k) AS d",
+			wantKey: "_uca0900_ai_ci_key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, 1, countPlanFuncOccurrences(p, "nextval"), tc.sql)
+			agg := findDistinctAgg(t, p, tc.sql, true)
+			require.Len(t, agg.GroupByHashKey, 2, tc.sql)
+
+			// Verify FILTER stays between materialized PROJECT and AGG.
+			nodes := p.GetQuery().GetNodes()
+			require.Len(t, agg.Children, 1, tc.sql)
+			filterNode := nodes[agg.Children[0]]
+			require.Equal(t, planpb.Node_FILTER, filterNode.NodeType,
+				"HAVING alias filter must remain between materialized PROJECT and DISTINCT AGG for %s", tc.sql)
+			require.Len(t, filterNode.Children, 1, tc.sql)
+			require.Equal(t, planpb.Node_PROJECT, nodes[filterNode.Children[0]].NodeType,
+				"materialized PROJECT must feed HAVING alias FILTER for %s", tc.sql)
+
+			hasKeyOnColRef := false
+			for _, pos := range agg.GroupByHashKey {
+				fn := agg.GroupBy[pos].GetF()
+				if fn != nil && fn.Func != nil && fn.Func.ObjName == tc.wantKey && len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+					hasKeyOnColRef = true
+				}
+			}
+			require.True(t, hasKeyOnColRef, "expected %s(ColRef) in DISTINCT AGG GroupByHashKey for %s", tc.wantKey, tc.sql)
+		})
+	}
+
+	// R11-H1b: mixed ENUM + volatile UCA + HAVING bare alias (and non-volatile
+	// ENUM + HAVING bare alias) must preserve stored T_enum ordinal equality.
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		wantSleep int
+		wantKey   string
+		wantKeys  int
+	}{
+		{
+			name:      "having_alias_root_enum_volatile_0900",
+			sql:       "SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row",
+			wantSleep: 1,
+			wantKey:   "_uca0900_ai_ci_key",
+			wantKeys:  3,
+		},
+		{
+			name:      "having_alias_root_enum_volatile_unicode_ci",
+			sql:       "SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_unicode_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row",
+			wantSleep: 1,
+			wantKey:   "_unicode_ci_key",
+			wantKeys:  3,
+		},
+		{
+			name:      "having_alias_derived_enum_omitted_volatile_0900",
+			sql:       "SELECT e FROM (SELECT DISTINCT e, CAST(SLEEP(0) AS CHAR) COLLATE utf8mb4_0900_ai_ci AS k, id AS keep_row FROM r12_having_enum HAVING keep_row) AS d",
+			wantSleep: 1,
+			wantKey:   "_uca0900_ai_ci_key",
+			wantKeys:  3,
+		},
+		{
+			name:      "having_alias_non_volatile_enum_control",
+			sql:       "SELECT DISTINCT e, id AS keep_row FROM r12_having_enum HAVING keep_row",
+			wantSleep: 0,
+			wantKey:   "",
+			wantKeys:  2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, qErr := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, qErr, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, tc.wantSleep, countPlanFuncOccurrences(p, "sleep"), tc.sql)
+			agg := findDistinctAgg(t, p, tc.sql, true)
+			require.Len(t, agg.GroupByHashKey, tc.wantKeys, tc.sql)
+			hasEnumOrdinal := false
+			hasUCAKeyOnColRef := tc.wantKey == ""
+			for _, pos := range agg.GroupByHashKey {
+				keyExpr := agg.GroupBy[pos]
+				if keyExpr.Typ.Id == int32(types.T_enum) {
+					hasEnumOrdinal = true
+				}
+				if tc.wantKey != "" {
+					if fn := keyExpr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == tc.wantKey && len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+						hasUCAKeyOnColRef = true
+					}
+				}
+			}
+			require.True(t, hasEnumOrdinal, "DISTINCT with HAVING alias must preserve raw T_enum ordinal key for %s", tc.sql)
+			require.True(t, hasUCAKeyOnColRef, "DISTINCT with HAVING alias must hash %s(ColRef) for %s", tc.wantKey, tc.sql)
+		})
+	}
+
+	// Non-physical-key HAVING alias control: DISTINCT lowers to tagged AGG cleanly.
+	t.Run("having_alias_plain_distinct_control", func(t *testing.T) {
+		sql := "SELECT visible_id FROM (SELECT DISTINCT id AS visible_id, c FROM r12_having_str HAVING visible_id) AS d"
+		p, qErr := buildSingleStmt(mock, t, sql)
+		require.NoError(t, qErr, sql)
+		assertNoPlannerOnlyCollationInPlan(t, p)
+		agg := findDistinctAgg(t, p, sql, false)
+		require.Len(t, agg.GroupBy, 2, sql)
+		require.Empty(t, agg.GroupByHashKey, sql)
+	})
+}
