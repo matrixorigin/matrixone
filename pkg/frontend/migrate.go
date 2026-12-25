@@ -382,6 +382,11 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		return nil
 	}
 	principal := currentAuthorizationPrincipal(ses)
+	// The destination replays session settings before it prepares statements,
+	// so a PREPARE-time UPDATE counting mode that differs from the replayed
+	// session value must fail the proof. Omitted when false or not an UPDATE so
+	// other statements keep their previous digest.
+	_, isUpdate := stmt.PrepareStmt.(*tree.Update)
 	proof, err := json.Marshal(struct {
 		Account, User, Role uint32
 		Secondary, Native   bool
@@ -391,12 +396,14 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		ParameterCount      int
 		LowerCaseTableNames int64
 		OptimizerHints      string
+		CountChangedRows    bool `json:",omitempty"`
 	}{
 		Account: principal.account, User: principal.user, Role: principal.role,
 		Secondary: principal.secondary, Native: stmt.NativeMode,
 		Name: stmt.Name, SQL: stmt.Sql, DB: stmt.defaultDatabase, Mode: stmt.schedulingSQLMode,
 		ParamTypes: stmt.ParamTypes, Columns: stmt.ColDefData, ParameterCount: len(control.ParamTypes),
 		LowerCaseTableNames: parserLowerCaseTableNames(ses), OptimizerHints: stmt.optimizerHints,
+		CountChangedRows: isUpdate && stmt.countChangedRows,
 	})
 	if err != nil {
 		return nil

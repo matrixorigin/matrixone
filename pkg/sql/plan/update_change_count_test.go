@@ -361,3 +361,30 @@ func TestUpdateChangeCountFloatSignedZero(t *testing.T) {
 	t.Run("FLOAT", evalFloat32)
 	t.Run("DOUBLE", evalFloat64)
 }
+
+// Counting changed rows compares the old value of each assigned column, so
+// the scan must read it. Without counting, an assigned column is pruned.
+func TestUpdateChangeCountReadsAssignedColumn(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	scanReads := func(c CompilerContext, col string) bool {
+		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+			"update nation set n_comment='X' where n_nationkey=1", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(c, stmt, false)
+		require.NoError(t, err)
+		for _, node := range p.GetQuery().Nodes {
+			if node.NodeType != planpb.Node_TABLE_SCAN || node.TableDef.Name != "nation" {
+				continue
+			}
+			for _, def := range node.TableDef.Cols {
+				if def.Name == col {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	require.False(t, scanReads(ctx, "n_comment"))
+	require.True(t, scanReads(clientUpdateContext{ctx}, "n_comment"))
+}

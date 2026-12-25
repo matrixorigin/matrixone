@@ -53,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
@@ -177,6 +178,9 @@ type Session struct {
 	// resolution changes. Prepared statements use it to invalidate plans that
 	// were built against an older temporary-table mapping.
 	tempTableVersion uint64
+	// ALTER RENAME publishes aliases immediately to the owning transaction.
+	// Rollback undoes those publications in reverse order.
+	tempTableRenames map[string][]tempTableRename
 	// ddlVersion changes after every successful session DDL. It covers
 	// transaction-local catalog writes that are not visible in CatalogCache.
 	ddlVersion      atomic.Uint64
@@ -510,18 +514,21 @@ func (ses *Session) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
 func (ses *Session) AddTempTable(dbName, alias, realName string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	key := tempTableEntry{db: dbName, name: alias}
+	ses.addTempTableLocked(tempTableEntry{db: dbName, name: alias}, realName)
+}
+
+func (ses *Session) addTempTableLocked(key tempTableEntry, realName string) {
 	if oldRealName, ok := ses.tempTables[key]; ok {
 		if oldRealName == realName {
 			return
 		}
-		reverseKey := tempTableEntry{db: dbName, name: oldRealName}
+		reverseKey := tempTableEntry{db: key.db, name: oldRealName}
 		if ses.tempTablesRev[reverseKey] == key {
 			delete(ses.tempTablesRev, reverseKey)
 		}
 	}
 	ses.tempTables[key] = realName
-	ses.tempTablesRev[tempTableEntry{db: dbName, name: realName}] = key
+	ses.tempTablesRev[tempTableEntry{db: key.db, name: realName}] = key
 	ses.tempTableVersion++
 }
 
@@ -547,6 +554,62 @@ func (ses *Session) getDDLVersion() uint64 {
 
 func (ses *Session) advanceDDLVersion() {
 	ses.ddlVersion.Add(1)
+}
+
+type tempTableRename struct {
+	oldKey, newKey   tempTableEntry
+	oldReal, newReal string
+}
+
+// RenameTempTable updates both registry directions and records the inverse
+// operation until the catalog transaction finishes. Several renames in one
+// transaction must be undone in reverse order.
+func (ses *Session) RenameTempTable(ctx context.Context, op TxnOperator, db, oldAlias, newAlias, newReal string) error {
+	txnID := string(op.Txn().ID)
+	oldKey := tempTableEntry{db: db, name: oldAlias}
+	newKey := tempTableEntry{db: db, name: newAlias}
+	ses.mu.Lock()
+	oldReal, exists := ses.tempTables[oldKey]
+	if !exists {
+		ses.mu.Unlock()
+		return moerr.NewNoSuchTable(ctx, db, oldAlias)
+	}
+	if _, exists := ses.tempTables[newKey]; exists {
+		ses.mu.Unlock()
+		return moerr.NewTableAlreadyExists(ctx, newAlias)
+	}
+	if ses.tempTableRenames == nil {
+		ses.tempTableRenames = make(map[string][]tempTableRename)
+	}
+	_, registered := ses.tempTableRenames[txnID]
+	ses.tempTableRenames[txnID] = append(ses.tempTableRenames[txnID], tempTableRename{
+		oldKey: oldKey, newKey: newKey, oldReal: oldReal, newReal: newReal,
+	})
+	ses.removeTempTableLocked(oldKey, oldReal)
+	ses.addTempTableLocked(newKey, newReal)
+	ses.mu.Unlock()
+	if !registered {
+		op.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(func(_ context.Context, _ client.TxnOperator, event client.TxnEvent, _ any) error {
+			ses.finishTempTableRenames(txnID, event.Aborted())
+			return nil
+		}))
+	}
+	return nil
+}
+
+func (ses *Session) finishTempTableRenames(txnID string, aborted bool) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	renames := ses.tempTableRenames[txnID]
+	delete(ses.tempTableRenames, txnID)
+	if !aborted || ses.tempTables == nil {
+		return
+	}
+	for i := len(renames) - 1; i >= 0; i-- {
+		rename := renames[i]
+		ses.removeTempTableLocked(rename.newKey, rename.newReal)
+		ses.addTempTableLocked(rename.oldKey, rename.oldReal)
+	}
 }
 
 // RemoveTempTable removes the temporary table alias
@@ -1098,6 +1161,7 @@ func (ses *Session) Close() {
 	ses.feSessionImpl.Clear()
 	ses.tempTables = nil
 	ses.tempTablesRev = nil
+	ses.tempTableRenames = nil
 	ses.respr = nil
 	ses.mrs = nil
 	ses.data = nil

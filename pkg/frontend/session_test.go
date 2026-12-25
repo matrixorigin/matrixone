@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -1537,4 +1538,54 @@ func TestSelectIntoCaptureRetainsExpressionTypes(t *testing.T) {
 	require.Equal(t, []any{[]byte("A"), "1.25"}, exec.intoResult.row)
 	require.Equal(t, textType, exec.intoResult.types[0])
 	require.Equal(t, decType, exec.intoResult.types[1])
+}
+
+func TestTempTableRenameTransactions(t *testing.T) {
+	for _, aborted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("aborted=%v", aborted), func(t *testing.T) {
+			ctx := t.Context()
+			ses := &Session{
+				tempTables:    make(map[tempTableEntry]string),
+				tempTablesRev: make(map[tempTableEntry]tempTableEntry),
+			}
+			op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+			meta := txn.TxnMeta{ID: []byte("rename")}
+			op.EXPECT().Txn().Return(meta).AnyTimes()
+			var callback client.TxnEventCallback
+			op.EXPECT().AppendEventCallback(client.ClosedEvent, gomock.Any()).DoAndReturn(
+				func(_ client.EventType, cb client.TxnEventCallback) { callback = cb },
+			).Times(1)
+
+			ses.AddTempTable("db", "a", "physical_a")
+			ses.AddTempTable("db", "occupied", "physical_occupied")
+			require.True(t, moerr.IsMoErrCode(ses.RenameTempTable(ctx, op, "db", "missing", "b", "physical_b"), moerr.ErrNoSuchTable))
+			require.True(t, moerr.IsMoErrCode(ses.RenameTempTable(ctx, op, "db", "a", "occupied", "physical_occupied"), moerr.ErrTableAlreadyExists))
+			require.NoError(t, ses.RenameTempTable(ctx, op, "db", "a", "b", "physical_b"))
+			back := &backSession{}
+			back.upstream = ses
+			require.NoError(t, back.RenameTempTable(ctx, op, "db", "b", "c", "physical_c"))
+			require.Error(t, (*backSession)(nil).RenameTempTable(ctx, op, "db", "b", "c", "physical_c"))
+			require.Equal(t, map[tempTableEntry]string{
+				{db: "db", name: "c"}: "physical_c", {db: "db", name: "occupied"}: "physical_occupied",
+			}, ses.tempTables)
+			require.NotNil(t, callback.Func)
+			if aborted {
+				meta.Status = txn.TxnStatus_Aborted
+			} else {
+				meta.Status = txn.TxnStatus_Committed
+			}
+			require.NoError(t, callback.Func(ctx, op, client.TxnEvent{Txn: meta}, callback.Value))
+			require.Empty(t, ses.tempTableRenames)
+			finalAlias, finalPhysical := "c", "physical_c"
+			if aborted {
+				finalAlias, finalPhysical = "a", "physical_a"
+			}
+			require.Equal(t, map[tempTableEntry]string{
+				{db: "db", name: finalAlias}: finalPhysical, {db: "db", name: "occupied"}: "physical_occupied",
+			}, ses.tempTables)
+			ses.RemoveTempTableByRealName("db", finalPhysical)
+			require.Len(t, ses.tempTables, 1)
+			require.Len(t, ses.tempTablesRev, 1)
+		})
+	}
 }

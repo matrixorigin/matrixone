@@ -1048,8 +1048,8 @@ func TestLockMeta_doLock(t *testing.T) {
 	lm := &LockMeta{
 		database_table_id: 11230,
 		table_table_id:    123123,
-		metaTables: map[string]struct{}{
-			"test1": {},
+		metaTables: map[metaTableKey]struct{}{
+			{table: "test1"}: {},
 		},
 		lockDbExe:    nil,
 		lockTableExe: nil,
