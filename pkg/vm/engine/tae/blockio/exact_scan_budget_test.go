@@ -46,6 +46,15 @@ type budgetBlock struct {
 
 const budgetRows = 8192
 
+// budgetFilter is how a scan's filter reaches the reader.
+type budgetFilter int
+
+const (
+	ordinaryFilter budgetFilter = iota // the callback only
+	oneBetween                         // the exact program, for whole blocks
+	moreConditions                     // the exact program, for every block
+)
+
 // TestExactWholeBlocksFitTheOrdinaryBudget: a scan reuses its output from
 // block to block. Whatever the blocks' strings and kept rows, the exact read
 // of whole blocks runs with the memory the ordinary read of them needs, and
@@ -84,10 +93,29 @@ func TestExactWholeBlocksFitTheOrdinaryBudget(t *testing.T) {
 		}
 		for _, publish := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, publish %t", tc.name, publish), func(t *testing.T) {
-				peak := readBudgetBlocks(t, fs, infos, tc.blocks, publish, false, 64<<20)
-				readBudgetBlocks(t, fs, infos, tc.blocks, publish, true, peak)
+				peak := readBudgetBlocks(t, fs, infos, tc.blocks, publish, ordinaryFilter, 64<<20)
+				readBudgetBlocks(t, fs, infos, tc.blocks, publish, oneBetween, peak)
 			})
 		}
+	}
+}
+
+// TestExactFilterWithMoreConditionsReadsStrings: what the exact read leaves to
+// the ordinary one for a single BETWEEN, blocks with a deleted row and strings
+// of a scan that publishes, it still reads for any other filter.
+func TestExactFilterWithMoreConditionsReadsStrings(t *testing.T) {
+	ctx := context.Background()
+	fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+
+	blocks := []budgetBlock{{sizes: []int{64, 40}, keep: 4096}, {sizes: []int{80, 60}, keep: 5000, deleted: []uint64{3}}, {sizes: []int{80, 60}, keep: 8}}
+	infos := make([]objectio.BlockInfo, len(blocks))
+	for i, block := range blocks {
+		infos[i] = writeBudgetBlock(t, fs, i, block)
+	}
+	for _, publish := range []bool{false, true} {
+		readBudgetBlocks(t, fs, infos, blocks, publish, moreConditions, 64<<20)
 	}
 }
 
@@ -143,7 +171,7 @@ func writeBudgetBlock(t *testing.T, fs fileservice.FileService, at int, block bu
 // readBudgetBlocks reads the blocks one after the other into one output batch
 // that may use limit bytes, checks the rows, and returns the peak.
 func readBudgetBlocks(t *testing.T, fs fileservice.FileService, infos []objectio.BlockInfo, blocks []budgetBlock,
-	publish, exact bool, limit uint64) uint64 {
+	publish bool, filter budgetFilter, limit uint64) uint64 {
 	colTypes := budgetTypes(blocks[0])
 	seqnums, positions := budgetSchedule(colTypes)
 	queryMP := mpool.MustNewZero()
@@ -175,7 +203,7 @@ func readBudgetBlocks(t *testing.T, fs fileservice.FileService, infos []objectio
 			OutputAllocation: budget,
 			ColumnUses:       uses,
 			PublishSelection: publish,
-			ExactWholeBlocks: true,
+			ExactWholeBlocks: filter == oneBetween,
 			Apply: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
 				t.Fatal("a selecting read must not call Apply")
 				return engine.ReaderFilterResult{}, nil
@@ -194,7 +222,7 @@ func readBudgetBlocks(t *testing.T, fs fileservice.FileService, infos []objectio
 				return res, nil
 			},
 		}
-		if exact {
+		if filter != ordinaryFilter {
 			request.Exact = state
 		}
 		output.CleanOnlyData()
@@ -202,7 +230,8 @@ func readBudgetBlocks(t *testing.T, fs fileservice.FileService, infos []objectio
 			seqnums, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil,
 			fileservice.Policy(0), "exact-budget", output, cacheBat, queryMP, fs, positions, request)
 		require.NoError(t, err, "block %d", i)
-		require.Equal(t, !exact || publish || blocks[i].deleted != nil, selected, "only the ordinary read runs the callback")
+		ordinary := filter == ordinaryFilter || filter == oneBetween && (publish || blocks[i].deleted != nil)
+		require.Equal(t, ordinary, selected, "block %d: only the ordinary read runs the callback", i)
 		checkBudgetRows(t, output, i, blocks[i])
 		output.CleanOnlyData()
 		request.ReleasePins()
