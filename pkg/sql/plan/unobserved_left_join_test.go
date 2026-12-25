@@ -70,6 +70,19 @@ func insertAboveJoin(builder *QueryBuilder, node *planpb.Node) {
 	builder.qry.Nodes[3].Children[0] = node.NodeId
 }
 
+// unobservedLeftJoinNestRight replaces the right input of the LEFT JOIN (2)
+// by a joinType join of r (1) and a new scan s (tag 5).
+func unobservedLeftJoinNestRight(t *testing.T, builder *QueryBuilder, joinType planpb.Node_JoinType) {
+	scan := int32(len(builder.qry.Nodes))
+	builder.qry.Nodes = append(builder.qry.Nodes,
+		&planpb.Node{NodeId: scan, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{5}},
+		&planpb.Node{
+			NodeId: scan + 1, NodeType: planpb.Node_JOIN, JoinType: joinType, Children: []int32{1, scan},
+			OnList: []*planpb.Expr{unobservedLeftJoinBind(t, "=", unobservedLeftJoinCol(2), unobservedLeftJoinCol(5))},
+		})
+	builder.qry.Nodes[2].Children[1] = scan + 1
+}
+
 func unobservedLeftJoinMod(t *testing.T, dividend, divisor *planpb.Expr) *planpb.Expr {
 	return unobservedLeftJoinBind(t, "=", unobservedLeftJoinCol(1), unobservedLeftJoinBind(t, "%", dividend, divisor))
 }
@@ -215,6 +228,12 @@ func TestUnobservedLeftJoinRemoval(t *testing.T) {
 		{name: "right subtree total filter", mutate: func(t *testing.T, b *QueryBuilder) {
 			b.qry.Nodes[1].FilterList = []*planpb.Expr{
 				unobservedLeftJoinBind(t, ">", unobservedLeftJoinCol(2), makePlan2Int64ConstExprWithType(0))}
+		}},
+		{name: "right subtree single join", keep: true, mutate: func(t *testing.T, b *QueryBuilder) {
+			unobservedLeftJoinNestRight(t, b, planpb.Node_SINGLE)
+		}},
+		{name: "right subtree inner join", mutate: func(t *testing.T, b *QueryBuilder) {
+			unobservedLeftJoinNestRight(t, b, planpb.Node_INNER)
 		}},
 		{name: "join filter", keep: true, mutate: func(t *testing.T, b *QueryBuilder) {
 			b.qry.Nodes[2].FilterList = []*planpb.Expr{
@@ -467,8 +486,8 @@ func TestUnobservedLeftJoinStepRoots(t *testing.T) {
 
 func TestUnobservedLeftJoinSQL(t *testing.T) {
 	for _, tc := range []struct {
-		name, sql, hint string
-		keepJoin        bool
+		name, sql, hint         string
+		keepJoin, singleInRight bool
 	}{
 		{name: "distinct", sql: "select distinct c_nationkey from customer left join orders on o_custkey = c_custkey"},
 		{name: "distinct mod", sql: "select distinct c_nationkey from customer left join orders on o_orderkey % 257 = c_custkey"},
@@ -494,6 +513,15 @@ func TestUnobservedLeftJoinSQL(t *testing.T) {
 			sql: "select distinct c_nationkey from customer left join orders on o_custkey = c_custkey limit 3"},
 		{name: "removal hint", keepJoin: true, hint: "removeEffectLessLeftJoins=1",
 			sql: "select distinct c_nationkey from customer left join orders on o_custkey = c_custkey"},
+		// The correlated scalar subquery becomes a SINGLE join, which fails
+		// when an outer row has more than one match. Removing the right input
+		// would suppress that error.
+		{name: "scalar subquery in right input", keepJoin: true, singleInRight: true,
+			sql: "select distinct c_custkey from customer left join (select (select o_orderkey from orders " +
+				"where o_custkey = n_nationkey) x from nation) d on d.x = c_custkey"},
+		{name: "inner join right input",
+			sql: "select distinct c_custkey from customer left join (select o_orderkey x from nation " +
+				"join orders on o_custkey = n_nationkey) d on d.x = c_custkey"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
@@ -503,6 +531,14 @@ func TestUnobservedLeftJoinSQL(t *testing.T) {
 			p, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 			require.Equal(t, tc.keepJoin, reachablePlanHasNodeType(p.GetQuery(), planpb.Node_JOIN))
+			if tc.singleInRight {
+				query := p.GetQuery()
+				join := firstReachableNode(query, planpb.Node_JOIN)
+				require.Equal(t, planpb.Node_LEFT, join.JoinType)
+				right := &planpb.Query{Nodes: query.Nodes, Steps: []int32{join.Children[1]}}
+				require.True(t, reachablePlanHasJoinType(right, planpb.Node_SINGLE),
+					"the right input must hold the SINGLE join this case pins")
+			}
 		})
 	}
 }

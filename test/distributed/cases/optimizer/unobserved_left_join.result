@@ -194,4 +194,31 @@ null  ¦  7  𝄀
 7  ¦  2  𝄀
 8  ¦  1  𝄀
 9  ¦  1
+create table sj_l(k int);
+create table sj_r(k int);
+create table sj_s(k int, v int);
+insert into sj_l values (1);
+insert into sj_r values (1);
+insert into sj_s values (1,1),(1,2);
+explain select distinct sj_l.k from sj_l left join (select (select sj_s.v from sj_s where sj_s.k = sj_r.k) as x from sj_r) d on d.x = sj_l.k;
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: sj_l.k  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT  𝄀
+              Join Cond: (sj_l.k = sj_s.v)  𝄀
+              ->  Table Scan on unobserved_left_join.sj_l  𝄀
+              ->  Join  𝄀
+                    Join Type: RIGHT SINGLE  𝄀
+                    Join Cond: (sj_s.k = sj_r.k)  𝄀
+                    ->  Table Scan on unobserved_left_join.sj_s  𝄀
+                    ->  Table Scan on unobserved_left_join.sj_r
+select distinct sj_l.k from sj_l left join (select (select sj_s.v from sj_s where sj_s.k = sj_r.k) as x from sj_r) d on d.x = sj_l.k;
+Subquery returns more than 1 row
+delete from sj_s where v = 2;
+select distinct sj_l.k from sj_l left join (select (select sj_s.v from sj_s where sj_s.k = sj_r.k) as x from sj_r) d on d.x = sj_l.k;
+➤ k[4,32,0]  𝄀
+1
 drop database unobserved_left_join;

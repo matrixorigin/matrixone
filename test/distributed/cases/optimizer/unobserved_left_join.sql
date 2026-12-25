@@ -65,4 +65,16 @@ select count(*), min(d), max(d) from (select distinct t.d from e_edge t left joi
 select min(t.d), max(t.d) from e_edge t left join r_edge r on r.k%3=t.k;
 select count(*), min(d), max(d) from (select distinct t.d from t_edge t left join e_edge r on r.k%3=t.k) q;
 select t.d, count(*) from t_edge t left join r_edge r on r.k%3=t.k group by t.d order by t.d;
+-- a scalar subquery in the nullable side keeps its more-than-one-row error
+create table sj_l(k int);
+create table sj_r(k int);
+create table sj_s(k int, v int);
+insert into sj_l values (1);
+insert into sj_r values (1);
+insert into sj_s values (1,1),(1,2);
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+explain select distinct sj_l.k from sj_l left join (select (select sj_s.v from sj_s where sj_s.k = sj_r.k) as x from sj_r) d on d.x = sj_l.k;
+select distinct sj_l.k from sj_l left join (select (select sj_s.v from sj_s where sj_s.k = sj_r.k) as x from sj_r) d on d.x = sj_l.k;
+delete from sj_s where v = 2;
+select distinct sj_l.k from sj_l left join (select (select sj_s.v from sj_s where sj_s.k = sj_r.k) as x from sj_r) d on d.x = sj_l.k;
 drop database unobserved_left_join;
