@@ -4007,3 +4007,43 @@ func TestMinTimestampSkipsUnassignedReaders(t *testing.T) {
 	}
 	require.True(t, c.MinTimestamp().IsEmpty())
 }
+
+func TestMinTimestampDuringSnapshotUpdate(t *testing.T) {
+	waiter := &selectedSuccessTimestampWaiter{
+		entered: make(chan struct{}), notify: make(chan struct{}),
+		selected: make(chan struct{}), release: make(chan struct{}),
+	}
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		initial := timestamp.Timestamp{PhysicalTime: 20, LogicalTime: 7}
+		op, err := c.New(ctx, timestamp.Timestamp{}, WithSkipPushClientReady(), WithSnapshotTS(initial))
+		require.NoError(t, err)
+		release := sync.OnceFunc(func() { close(waiter.release) })
+		defer release()
+		next := initial.Next()
+		updated := make(chan error, 1)
+		go func() { updated <- op.UpdateSnapshot(ctx, next) }()
+		waiter.NotifyLatestCommitTS(next)
+		select {
+		case <-waiter.selected:
+		case <-ctx.Done():
+			t.Fatal("snapshot update did not reach the waiter")
+		}
+		// The waiter holds the operator lock. Polling must return the old
+		// snapshot until UpdateSnapshot installs the new one.
+		minimum := make(chan timestamp.Timestamp, 1)
+		go func() { minimum <- c.MinTimestamp() }()
+		select {
+		case ts := <-minimum:
+			require.Equal(t, initial, ts)
+		case <-ctx.Done():
+			t.Fatal("GC waited for logtail application")
+		}
+		release()
+		require.NoError(t, <-updated)
+		require.Equal(t, next, c.MinTimestamp())
+		require.NoError(t, op.Rollback(ctx))
+		require.True(t, c.MinTimestamp().IsEmpty())
+	}, WithTimestampWaiter(waiter))
+}

@@ -1316,6 +1316,14 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 			return sm.Result{}
 		}
 	}
+	if hb.RegisterGCReader && generation != 0 &&
+		generation <= s.state.RetiredGCReaderGenerations[hb.UUID] {
+		// Retirements can arrive out of order. A still-registered reader
+		// remains live even when a newer generation has already drained.
+		if reader, ok := s.state.GCReaders[generation]; !ok || reader.UUID != hb.UUID {
+			return sm.Result{}
+		}
+	}
 	deliveryReady := s.state.CommandDeliveryCNReady[hb.UUID]
 	admissionReady := s.state.ViewMetadataAdmissionCNReady[hb.UUID]
 	defer func() {
@@ -1736,8 +1744,21 @@ func (s *stateMachine) handleTaskTableUserCmd(cmd []byte) sm.Result {
 }
 
 func (s *stateMachine) retireGCReader(uuid string, generation uint64) {
-	if reader, ok := s.state.GCReaders[generation]; ok && reader.UUID == uuid {
+	if generation == 0 || uuid == "" {
+		return
+	}
+	if reader, ok := s.state.GCReaders[generation]; ok {
+		if reader.UUID != uuid {
+			return
+		}
 		delete(s.state.GCReaders, generation)
+	}
+	// A final withdrawal can overtake even the first regular heartbeat.
+	if s.state.RetiredGCReaderGenerations == nil {
+		s.state.RetiredGCReaderGenerations = make(map[string]uint64)
+	}
+	if generation > s.state.RetiredGCReaderGenerations[uuid] {
+		s.state.RetiredGCReaderGenerations[uuid] = generation
 	}
 }
 
@@ -2066,8 +2087,11 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 	case pb.RemoveCNStore:
 		request := parseDeleteCNStoreCmd(cmd)
 		if generation := request.FencedGCGeneration; generation != 0 {
-			// Explicit external fencing is generation-specific and cannot
-			// withdraw a current member. Scheduled expiry never enters here.
+			// External fencing applies only to an existing retained reader.
+			// An unknown generation must not advance the retirement floor.
+			if reader, ok := s.state.GCReaders[generation]; !ok || reader.UUID != request.StoreID {
+				return sm.Result{}, nil
+			}
 			if current, ok := s.state.CNState.Stores[request.StoreID]; !ok || current.ViewMetadataAdmissionGeneration != generation {
 				s.retireGCReader(request.StoreID, generation)
 			}

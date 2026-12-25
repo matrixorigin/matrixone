@@ -2974,6 +2974,10 @@ func TestHAKeeperGCReaderRetirement(t *testing.T) {
 	require.Equal(t, "one", details.RetainedGCReaders[0].QueryAddress)
 	fence("other", 1)
 	require.Len(t, s.state.GCReaders, 2)
+	require.NotContains(t, s.state.RetiredGCReaderGenerations, "other")
+	// A typo in the generation must not fence current or future processes.
+	fence("cn", math.MaxUint64)
+	require.NotContains(t, s.state.RetiredGCReaderGenerations, "cn")
 	fence("cn", 1)
 	fence("cn", 1)
 	require.Empty(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders)
@@ -2984,10 +2988,51 @@ func TestHAKeeperGCReaderRetirement(t *testing.T) {
 	require.Len(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders, 1)
 	send(hb)
 	require.Empty(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders)
+	staleHeartbeat := hb
 	hb.RegisterGCReader = false
 	hb.GCReadersDrained = true
 	send(hb)
 	apply(GetDeleteCNStoreCmd(pb.DeleteCNStore{StoreID: "cn"}))
 	require.Empty(t, s.state.GCReaders)
 	require.Empty(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders)
+	// A heartbeat already in flight before drain may be applied afterward.
+	// The retirement floor must survive expiry and snapshot restoration.
+	send(staleHeartbeat)
+	require.Empty(t, s.state.GCReaders)
+	var snapshot bytes.Buffer
+	require.NoError(t, s.SaveSnapshot(&snapshot, nil, nil))
+	s = NewStateMachine(DefaultHAKeeperShardID, 2).(*stateMachine)
+	require.NoError(t, s.RecoverFromSnapshot(&snapshot, nil, nil))
+	send(staleHeartbeat)
+	details = s.handleClusterDetailsQuery(Config{})
+	require.Empty(t, details.CNStores)
+	require.Empty(t, details.RetainedGCReaders)
+	require.Equal(t, uint64(2), s.state.RetiredGCReaderGenerations["cn"])
+	// A newly allocated process generation is allowed to rejoin.
+	hb.ViewMetadataAdmissionGeneration = 3
+	hb.QueryAddress = "new"
+	hb.RegisterGCReader = true
+	hb.GCReadersDrained = false
+	send(hb)
+	require.Equal(t, "new", s.state.CNState.Stores["cn"].QueryAddress)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+	send(staleHeartbeat)
+	require.Equal(t, "new", s.state.CNState.Stores["cn"].QueryAddress)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+	require.NotContains(t, s.state.GCReaders, uint64(2))
+	// A newer process can drain first. An unresolved older reader is still
+	// registered and can report its liveness after routing expiry.
+	next := hb
+	next.ViewMetadataAdmissionGeneration = 4
+	send(next)
+	next.GCReadersDrained = true
+	next.RegisterGCReader = false
+	send(next)
+	apply(GetDeleteCNStoreCmd(pb.DeleteCNStore{StoreID: "cn"}))
+	send(hb)
+	require.Equal(t, uint64(3), s.state.CNState.Stores["cn"].ViewMetadataAdmissionGeneration)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+	require.NotContains(t, s.state.GCReaders, uint64(4))
+	fence("cn", 3)
+	require.Contains(t, s.state.GCReaders, uint64(3))
 }

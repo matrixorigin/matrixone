@@ -939,17 +939,18 @@ func (client *txnClient) withCloseContext(ctx context.Context) (context.Context,
 }
 
 func (client *txnClient) MinTimestamp() timestamp.Timestamp {
-	ops := client.collectActiveTxns()
-
-	min := timestamp.Timestamp{}
-	for _, op := range ops {
+	var min timestamp.Timestamp
+	// Pin each generation during its read. A collected pointer could already
+	// be undergoing RestartTxn by the time we read its snapshot.
+	client.forEachActiveTxn(func(op *txnOperator) bool {
 		// openTxn publishes the operator before snapshot admission. An
 		// unassigned snapshot must not erase another reader's minimum.
-		ts := op.SnapshotTS()
+		ts := op.snapshotTSForGC()
 		if !ts.IsEmpty() && (min.IsEmpty() || ts.Less(min)) {
 			min = ts
 		}
-	}
+		return true
+	})
 	return min
 }
 

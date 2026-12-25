@@ -21,6 +21,10 @@ and checkpoint cleanup across the cluster.
   moves back into the ordinary member list.
 - A graceful CN shutdown reports the drain after ingress and active work
   stop. Its route may remain visible until normal membership expiry.
+  HAKeeper persists the highest retired generation per CN UUID so a late
+  heartbeat cannot bring back a retired reader. Older readers still
+  registered under that UUID keep their protection until individually
+  drained or fenced.
 - A crash or a lost final heartbeat may leave an unreachable process in
   `RetainedGCReaders`. Follow the recovery procedure below only after
   verifying that this exact process can no longer read shared storage.
@@ -45,6 +49,7 @@ and checkpoint cleanup across the cluster.
    Here `pb` is `pkg/pb/logservice`. Never omit the generation. A zero
    generation invokes ordinary route deletion.
 3. Check the error and read back the membership. Confirm the retained pair
-   has disappeared and any replacement is still listed. A repeated request
-   for the same pair is harmless. The next eligible GC pass checks all
+   has disappeared and any replacement is still listed. Current members,
+   unknown pairs and repeated requests do not change the retirement state.
+   The next eligible GC pass checks all
    remaining readers before deleting files.

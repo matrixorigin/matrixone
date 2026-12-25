@@ -1069,6 +1069,9 @@ message HAKeeperRSMState {
   // Reader lifetime is independent of routing membership and deleted-store TTL.
   // Keyed by the cluster-wide CN process generation.
   map<uint64, GCReader> GCReaders = 49 [(gogoproto.nullable) = false];
+  // Highest retired GC reader generation for each CN UUID. A lower or equal
+  // generation cannot be resurrected by a delayed heartbeat.
+  map<string, uint64> RetiredGCReaderGenerations = 50;
 }
 
 message GCReader {
