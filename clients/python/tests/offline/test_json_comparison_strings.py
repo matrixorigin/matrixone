@@ -75,6 +75,7 @@ def test_json_boolean_comparison_avoids_json_to_bool_cast(compare, value):
 @pytest.mark.parametrize('compare', [operator.eq, operator.ne], ids=['eq', 'ne'])
 def test_json_keyword_comparison_keeps_scalar_domains_separate(value, matching, compare):
     """Exercise the public expression with real SQL execution and distinct JSON scalar types."""
+
     # SQLite's built-in json_extract returns a SQL integer for JSON booleans.
     # Supply MatrixOne-style serialized JSON and string extraction functions
     # for this single member so SQLite can evaluate the SDK's actual predicate.
