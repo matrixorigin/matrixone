@@ -117,7 +117,8 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 	}
 
 	th := ses.GetTxnHandler()
-	var chain, inheritedReadOnly bool
+	var chain bool
+	var inherited txnCharacteristics
 	if execErr == nil {
 		switch stmt := execCtx.stmt.(type) {
 		case *tree.CommitTransaction:
@@ -126,7 +127,7 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 			chain = execCtx.txnOpt.byRollback && stmt.Type == tree.COMPLETION_TYPE_CHAIN
 		}
 		if chain {
-			chain, inheritedReadOnly = th.readOnlyMode()
+			inherited, chain = th.activeCharacteristics()
 		}
 	}
 	if execCtx.txnOpt.byCommit {
@@ -163,7 +164,7 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		}
 		execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: auto}
 		err, _ = ExecuteFuncWithRecover(func() error {
-			return th.create(execCtx, execCtx.stmt, &inheritedReadOnly)
+			return th.create(execCtx, execCtx.stmt, &inherited)
 		})
 		if err != nil {
 			// Engine.New can fail after the successor acquires a txn operator.
@@ -192,7 +193,8 @@ type FeTxnOption struct {
 	//or error types that need to roll back the whole txn.
 	byRollback bool
 	// Published after the temporary evaluation workspace succeeds.
-	nextAccessMode tree.AccessModeType
+	nextAccessMode   tree.AccessModeType
+	nextTxnIsolation tree.IsolationLevelType
 }
 
 func (opt *FeTxnOption) Close() {
@@ -203,6 +205,7 @@ func (opt *FeTxnOption) Close() {
 	opt.byCommit = false
 	opt.byRollback = false
 	opt.nextAccessMode = tree.ACCESS_MODE_NONE
+	opt.nextTxnIsolation = tree.ISOLATION_LEVEL_NONE
 }
 
 const (
@@ -222,6 +225,7 @@ type TxnHandler struct {
 	txnReadOnly         bool
 	txnSessionWorkspace bool
 	nextAccessMode      tree.AccessModeType
+	nextTxnIsolation    tree.IsolationLevelType
 
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
@@ -274,7 +278,7 @@ func (th *TxnHandler) Close() {
 	th.storage = nil
 
 	th.invalidateTxnUnsafe()
-	th.nextAccessMode = tree.ACCESS_MODE_NONE
+	th.clearPendingCharacteristicsUnsafe()
 	th.connCtx = nil
 	if th.txnCtxCancel != nil {
 		th.txnCtxCancel()
@@ -326,30 +330,66 @@ func (th *TxnHandler) inActiveTxnUnsafe() bool {
 	return th.txnOp != nil && th.txnCtx != nil
 }
 
+type txnSnapshotMode struct {
+	isolation         pbtxn.TxnIsolation
+	explicitIsolation bool
+	repeatableReads   bool
+}
+
+type txnCharacteristics struct {
+	readOnly bool
+	snapshot txnSnapshotMode
+}
+
+func (th *TxnHandler) activeCharacteristics() (txnCharacteristics, bool) {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if !th.inActiveTxnUnsafe() {
+		return txnCharacteristics{}, false
+	}
+	rr, ok := th.txnOp.(interface{ RepeatableReads() bool })
+	return txnCharacteristics{
+		readOnly: th.txnReadOnly,
+		snapshot: txnSnapshotMode{
+			isolation:         th.txnOp.Txn().Isolation,
+			explicitIsolation: true,
+			repeatableReads:   ok && rr.RepeatableReads(),
+		},
+	}, true
+}
+
 // Create starts a new txn.
 // option bits decide the actual behaviour
 func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 	return th.create(execCtx, execCtx.stmt, nil)
 }
 
-func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inheritedReadOnly *bool) error {
+func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inherited *txnCharacteristics) error {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
 	execCtx.txnOpt.startsTxn = execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe()
 	if execCtx.txnOpt.startsTxn {
 		//commit existed txn anyway
-		readOnly, sessionWorkspace := th.startingAccessMode(execCtx, stmt)
-		if inheritedReadOnly != nil {
-			readOnly = *inheritedReadOnly
+		readOnly, sessionWorkspace, isolation := th.startingCharacteristics(execCtx, stmt)
+		var snapshot *txnSnapshotMode
+		switch {
+		case inherited != nil:
+			readOnly, snapshot = inherited.readOnly, &inherited.snapshot
+		case isolation == tree.ISOLATION_LEVEL_READ_COMMITTED:
+			snapshot = &txnSnapshotMode{isolation: pbtxn.TxnIsolation_RC, explicitIsolation: true}
+		case isolation == tree.ISOLATION_LEVEL_REPEATABLE_READ:
+			// Match the session default: retain RC current-read retries on an
+			// RC cluster and preserve SI on an SI cluster.
+			snapshot = &txnSnapshotMode{repeatableReads: true}
 		}
-		if err := th.createUnsafe(execCtx); err != nil {
+		if err := th.createUnsafe(execCtx, snapshot); err != nil {
 			return err
 		}
 		th.txnReadOnly = readOnly
 		th.txnSessionWorkspace = sessionWorkspace
 		if !sessionWorkspace && !execCtx.inMigration {
-			th.nextAccessMode = tree.ACCESS_MODE_NONE
+			th.clearPendingCharacteristicsUnsafe()
 		}
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)
@@ -376,7 +416,7 @@ func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inheritedRea
 
 // starts a new txn.
 // if there is a txn existed, commit it before creating a new one.
-func (th *TxnHandler) createUnsafe(execCtx *ExecCtx) error {
+func (th *TxnHandler) createUnsafe(execCtx *ExecCtx, snapshot *txnSnapshotMode) error {
 	var err error
 	defer th.inActiveTxnUnsafe()
 	if th.shareTxn {
@@ -409,7 +449,7 @@ func (th *TxnHandler) createUnsafe(execCtx *ExecCtx) error {
 			incTransactionErrorsCounter(tenant, tenantId, metric.SQLTypeBegin)
 		}
 	}()
-	err = th.createTxnOpUnsafe(execCtx)
+	err = th.createTxnOpUnsafe(execCtx, snapshot)
 	if err != nil {
 		return err
 	}
@@ -437,7 +477,7 @@ func (th *TxnHandler) createUnsafe(execCtx *ExecCtx) error {
 }
 
 // createTxnOpUnsafe creates a new txn operator using TxnClient. Should not be called outside txn
-func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
+func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx, snapshot *txnSnapshotMode) error {
 	var err, err2 error
 	var hasRecovered bool
 	pu := getPu(execCtx.ses.GetService())
@@ -510,6 +550,13 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		}
 		if fixed {
 			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+		} else if snapshot != nil {
+			if snapshot.explicitIsolation {
+				opts = append(opts, txnclient.WithTxnIsolation(snapshot.isolation))
+			}
+			if snapshot.repeatableReads {
+				opts = append(opts, txnclient.WithRepeatableReads())
+			}
 		} else if ses.isolationExplicit.Load() && !ses.GetIsInternal() {
 			level, err := ses.GetSessionSysVar("transaction_isolation")
 			if err != nil {

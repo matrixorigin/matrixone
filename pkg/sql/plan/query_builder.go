@@ -10825,6 +10825,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
 	// flag and expect the released left-then-right non-common expansion order.
 	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	builder.legacyIntegerCast = !viewData.IntegerCastDiagnostics
 	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
 	// filters and joins whose results cannot be recovered by a projection cast.
 	builder.legacyEpoch = !viewData.FreshEpochSemantics

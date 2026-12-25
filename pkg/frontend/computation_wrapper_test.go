@@ -353,6 +353,33 @@ func TestInitExecuteStmtParamPreservesNumericProtocolProvenance(t *testing.T) {
 	}
 }
 
+func TestInitExecuteStmtJSONArrayInsertParameterKinds(t *testing.T) {
+	const query = "select json_array_insert('[0]', ?, ?, ?, ?)"
+	ses, stmt, cw, execCtx := newPreparedExecuteEnvForSQL(t, 105, query)
+	defer func() {
+		cw.proc.SetPrepareParams(nil)
+		stmt.Close()
+	}()
+
+	stmt.params = vector.NewVec(types.T_text.ToType())
+	for _, value := range []string{"$[0]", "0.1", "$[last]", "9"} {
+		require.NoError(t, vector.AppendBytes(stmt.params, []byte(value), false, cw.proc.Mp()))
+	}
+	stmt.ParamTypes = []byte{
+		byte(defines.MYSQL_TYPE_VAR_STRING), 0,
+		byte(defines.MYSQL_TYPE_FLOAT), 0,
+		byte(defines.MYSQL_TYPE_VAR_STRING), 0,
+		byte(defines.MYSQL_TYPE_LONGLONG), 0,
+	}
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, stmt.Name)
+	require.NoError(t, err)
+	for i, want := range []vector.PrepareParamKind{
+		vector.PrepareParamNone, vector.PrepareParamFloat32, vector.PrepareParamNone, vector.PrepareParamInteger,
+	} {
+		require.Equal(t, want, cw.proc.GetPrepareParamKind(i), "parameter %d", i)
+	}
+}
+
 func TestBinaryProtocolPrepareParamKind(t *testing.T) {
 	for _, test := range []struct {
 		mysqlType defines.MysqlType
@@ -612,6 +639,12 @@ func TestPreparedDDLNeedsCatalogRefresh(t *testing.T) {
 		{sql: "create database sub from pub publication p", expected: true},
 		{sql: "drop database db", expected: true},
 		{sql: "create table dst clone src", expected: true},
+		{sql: "alter table t add column c int", expected: false},
+		{sql: "alter table t rename to u", expected: false},
+		{sql: "alter table a.t rename to u", expected: false},
+		{sql: "alter table t rename to db2.u", expected: true},
+		{sql: "alter table a.t rename to b.u", expected: true},
+		{sql: "alter table a.t add column c int, rename to b.u", expected: true},
 		{sql: "truncate table t", expected: false},
 	}
 	for _, testCase := range testCases {

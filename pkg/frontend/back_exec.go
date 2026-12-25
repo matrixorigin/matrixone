@@ -1520,7 +1520,7 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 			return backSes.procedure.sqlMode, nil
 		}
 		return "", nil
-	case "warning_count":
+	case "warning_count", "error_count":
 		if backSes.procedure != nil && backSes.procedure.diagnostics != nil {
 			return backSes.procedure.diagnostics.GetSessionSysVar(name)
 		}
@@ -1789,6 +1789,13 @@ func (backSes *backSession) RemoveTempTableByRealName(dbName, realName string) {
 		return
 	}
 	backSes.upstream.RemoveTempTableByRealName(dbName, realName)
+}
+
+func (backSes *backSession) RenameTempTable(ctx context.Context, op TxnOperator, db, oldAlias, newAlias, newReal string) error {
+	if backSes == nil || backSes.upstream == nil {
+		return moerr.NewInternalError(ctx, "temporary table rename requires a session owner")
+	}
+	return backSes.upstream.RenameTempTable(ctx, op, db, oldAlias, newAlias, newReal)
 }
 
 func (backSes *backSession) RemoveTempTable(dbName, alias string) {

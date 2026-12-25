@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -141,7 +142,10 @@ func updateRenameColumnInTableDef(
 	indexFmt := "update `mo_catalog`.`mo_indexes` set column_name = '%s' " +
 		"where table_id = %d and column_name = '%s' ; "
 
-	if indexAffected {
+	// Primary-key rows in mo_indexes use the visible column name even
+	// when no secondary index carries that column as an implicit locator.
+	primaryKeyDef := tableDef.Pkey
+	if indexAffected || (primaryKeyDef != nil && slices.Contains(primaryKeyDef.Names, oldColName)) {
 		sqls = append(sqls, fmt.Sprintf(
 			indexFmt,
 			sqlquote.EscapeString(newColNameOrigin),
@@ -167,7 +171,6 @@ func updateRenameColumnInTableDef(
 	}
 
 	// update primary key
-	primaryKeyDef := tableDef.Pkey
 	primaryKeyAffected := false
 	if primaryKeyDef != nil {
 		for j, partCol := range primaryKeyDef.Names {
