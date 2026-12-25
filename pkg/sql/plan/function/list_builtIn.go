@@ -17704,6 +17704,63 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	{
+		functionId: STATEMENT_DIGEST,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonStringConsumerUnaryFixedTypeMatch,
+		Overloads: []overload{
+			{
+				overloadId:      0,
+				args:            []types.T{types.T_varchar},
+				volatile:        true,
+				executionStable: true,
+				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+				newOp:           func() executeLogicOfOverload { return StatementDigest },
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_text},
+				volatile:        true,
+				executionStable: true,
+				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+				newOp:           func() executeLogicOfOverload { return StatementDigest },
+			},
+			{
+				overloadId:      2,
+				args:            []types.T{types.T_blob},
+				volatile:        true,
+				executionStable: true,
+				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+				newOp:           func() executeLogicOfOverload { return StatementDigest },
+			},
+			{
+				overloadId:      3,
+				args:            []types.T{types.T_varchar},
+				volatile:        true,
+				executionStable: true,
+				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+				newOp:           func() executeLogicOfOverload { return StatementDigestUndisclosed },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_text},
+				volatile:        true,
+				executionStable: true,
+				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+				newOp:           func() executeLogicOfOverload { return StatementDigestUndisclosed },
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_blob},
+				volatile:        true,
+				executionStable: true,
+				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+				newOp:           func() executeLogicOfOverload { return StatementDigestUndisclosed },
+			},
+		},
+	},
+
+	{
 		functionId: MO_ASSERT_SNAPSHOT_AFTER,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,

@@ -475,7 +475,7 @@ class MatrixOneSQLBuilder:
         else:  # SELECT
             return self._build_select()
 
-    def _build_select(self) -> Tuple[str, List[Any]]:
+    def _build_select(self, native_with: str = "") -> Tuple[str, List[Any]]:
         """Build SELECT query"""
         sql_parts = []
         all_params = []
@@ -486,8 +486,17 @@ class MatrixOneSQLBuilder:
             for cte in self._ctes:
                 with_parts.append(f"{sql_identifier(cte['name'])} AS ({cte['sql']})")
                 all_params.extend(cte["params"])
-            prefix = "WITH RECURSIVE " if any(cte.get("recursive", False) for cte in self._ctes) else "WITH "
+            recursive = any(cte.get("recursive", False) for cte in self._ctes)
+            if native_with:
+                # SDK definitions precede native references in the same WITH.
+                is_recursive = native_with.startswith("WITH RECURSIVE ")
+                prefix = "WITH RECURSIVE " if is_recursive else "WITH "
+                with_parts.append(native_with[len(prefix) :])
+                recursive |= is_recursive
+            prefix = "WITH RECURSIVE " if recursive else "WITH "
             sql_parts.append(prefix + ", ".join(with_parts))
+        elif native_with:
+            sql_parts.append(native_with)
 
         # Build SELECT clause
         if self._select_columns:

@@ -1,4 +1,4 @@
--- In strict mode ON DUPLICATE KEY UPDATE checks the numbers that it stores in SET columns (#35794).
+-- ON DUPLICATE KEY UPDATE checks the numbers that it stores in SET columns (#35794).
 drop database if exists odku_set_range;
 create database odku_set_range;
 use odku_set_range;
@@ -104,19 +104,22 @@ set session group_concat_max_len = 4;
 insert into plain(id,n) select 1, length(group_concat(n)) from (select 12345678 as n) as many on duplicate key update s = 9;
 set session group_concat_max_len = default;
 
--- with IGNORE and without strict mode everything is as before: such a number is stored
+-- without strict mode it is an error too
 create table loose (id int primary key, s set('a','b'), n int);
 insert into loose values (1,'a',1),(2,'a',1),(3,'a',1);
-insert ignore into loose(id) values (1) on duplicate key update s = 9;
 prepare p from 'insert into loose(id) values (2) on duplicate key update s = ?';
 prepare q from 'insert into loose(id, s) values (4, ?)';
 set @old_sql_mode = @@sql_mode;
 set session sql_mode = '';
 insert into loose(id) values (3) on duplicate key update s = 10, n = s;
+insert into loose(id) values (3) on duplicate key update s = 10, s = 2;
 execute p using @nine;
 execute q using @nine;
 select id, s + 0, n from loose order by id;
--- the SQL mode counts that the session has when a prepared statement runs, as for INSERT
+-- with IGNORE everything is as before: such a number is stored
+insert ignore into loose(id) values (1),(2) on duplicate key update s = 9;
+insert ignore into loose(id) values (3) on duplicate key update s = 10, n = s;
+select id, s + 0, n from loose order by id;
 set session sql_mode = 'STRICT_TRANS_TABLES';
 delete from loose where id = 4;
 execute q using @nine;
@@ -140,7 +143,7 @@ deallocate prepare p;
 deallocate prepare q;
 set session sql_mode = @old_sql_mode;
 
--- IGNORE and the SQL mode count in the same way in a procedure, for EXPLAIN ANALYZE and for a prepared statement
+-- IGNORE counts in the same way in a procedure, for EXPLAIN ANALYZE and for a prepared statement, and the SQL mode does not
 create table paths (id int primary key, s set('a','b'), n int);
 insert into paths values (1,'a',1);
 create procedure odku_set_plain() "begin insert into paths(id) values (1) on duplicate key update s = 9; end";
@@ -175,7 +178,6 @@ select id, s + 0, n from paths;
 update paths set s = 1;
 call odku_set_repair();
 select * from paths;
--- @regex("Multi Update", true)
 explain analyze insert into paths(id) values (1) on duplicate key update s = 9;
 select id, s + 0, n from paths;
 execute p;

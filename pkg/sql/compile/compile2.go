@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	gotrace "runtime/trace"
@@ -943,8 +942,8 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseBase = 0
 	}
 	promotionErr := c.strictWriteGroupConcatCutError(warnings, promoteGroupConcatCut)
-	if number := runC.proc.GetODKUResultSummary().UnknownSetNumber; promotionErr == nil && number != 0 {
-		promotionErr = moerr.NewEnumSetValueTruncated(c.proc.Ctx, fmt.Sprintf("Data truncated for SET value: '%d'", number))
+	if promotionErr == nil {
+		promotionErr = runC.unknownLabelError(c.proc.Ctx)
 	}
 	if promotionErr != nil {
 		err = joinAllocationLifecycleErrors(promotionErr, finishAllocationAttempt())

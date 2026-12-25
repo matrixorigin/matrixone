@@ -6611,6 +6611,21 @@ func (builder *QueryBuilder) bindRecursiveCte(
 			return 0, nil, err
 		}
 	}
+	if offsetExpr != nil {
+		// The emission cover copies LIMIT three times and OFFSET once, while the
+		// result consumer owns OFFSET. Give each volatile expression a distinct
+		// immutable memo identity so every copy reuses one evaluation per execution.
+		for _, paginationExpr := range []*Expr{limitExpr, offsetExpr} {
+			if paginationExpr == nil || !containsVolatileFunction(paginationExpr) || paginationExpr.AuxId < 0 {
+				continue
+			}
+			memoID, memoErr := NewLimitBinder(builder, initCtx, true).allocateVolatileExprMemoID()
+			if memoErr != nil {
+				return 0, nil, memoErr
+			}
+			paginationExpr.AuxId = memoID
+		}
+	}
 
 	//4. add CTE Scan Node
 	recursiveNotNullable := builder.deriveRecursiveCTENullability(

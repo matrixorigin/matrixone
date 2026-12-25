@@ -1174,6 +1174,7 @@ func TestHandleDumpTableRejectsUnsupportedSchemas(t *testing.T) {
 		{name: "transient", def: &plan.TableDef{Name: "orders", TableType: catalog.SystemTransientRel}},
 		{name: "view-sql", def: &plan.TableDef{Name: "orders", ViewSql: &plan.ViewDef{}}},
 		{name: "table-function", def: &plan.TableDef{Name: "orders", TblFunc: &plan.TableFunction{}}},
+		{name: "schema-evolved", def: &plan.TableDef{Name: "orders", FeatureFlag: features.SchemaEvolved}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -1195,6 +1196,60 @@ func TestHandleDumpTableRejectsUnsupportedSchemas(t *testing.T) {
 			require.ErrorContains(t, err, "DUMP TABLE and LOAD TABLE with")
 		})
 	}
+}
+
+func TestHandleDumpAndLoadTableRejectsSchemaEvolvedBeforeSideEffects(t *testing.T) {
+	evolvedDef := &plan.TableDef{Name: "evolved_orders", FeatureFlag: features.SchemaEvolved}
+
+	for _, metadataOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dump_metadata_only=%v", metadataOnly), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			ses.proc.Base.SessionInfo.Account = sysAccountName
+			ses.proc.Base.SessionInfo.Role = moAdminRoleName
+			defer ses.Close()
+			ses.SetDatabaseName("tpch")
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			ses.txnHandler.storage = eng
+			eng.EXPECT().Database(gomock.Any(), "tpch", gomock.Any()).Return(db, nil)
+			db.EXPECT().Relation(gomock.Any(), "evolved_orders", nil).Return(rel, nil)
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(evolvedDef).Times(2)
+
+			dumpDir := filepath.Join(t.TempDir(), "must_not_be_created")
+			err := handleDumpTable(context.Background(), ses, &tree.DumpTable{
+				Table:        tree.NewTableName("evolved_orders", tree.ObjectNamePrefix{}, nil),
+				Path:         dumpDir,
+				MetadataOnly: metadataOnly,
+			})
+			require.ErrorContains(t, err, "schema-evolved")
+			require.ErrorContains(t, err, "ALGORITHM=COPY")
+			_, statErr := os.Stat(dumpDir)
+			require.True(t, os.IsNotExist(statErr), "rejected DUMP TABLE must not create output directory")
+		})
+	}
+
+	t.Run("load_into_existing_evolved_table", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+		ses.SetDatabaseName("tpch")
+		eng := mock_frontend.NewMockEngine(ctrl)
+		db := mock_frontend.NewMockDatabase(ctrl)
+		rel := mock_frontend.NewMockRelation(ctrl)
+		ses.txnHandler.storage = eng
+		eng.EXPECT().Database(gomock.Any(), "tpch", gomock.Any()).Return(db, nil)
+		db.EXPECT().Relation(gomock.Any(), "evolved_orders", nil).Return(rel, nil)
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(evolvedDef).Times(2)
+
+		err := handleLoadTable(context.Background(), ses, &tree.LoadTable{
+			Table: tree.NewTableName("evolved_orders", tree.ObjectNamePrefix{}, nil),
+			Path:  filepath.Join(t.TempDir(), "nonexistent_fixture"),
+		})
+		require.ErrorContains(t, err, "schema-evolved")
+		require.ErrorContains(t, err, "ALGORITHM=COPY")
+	})
 }
 
 func TestHandleLoadTableRejectsNonObjectBackedRelations(t *testing.T) {

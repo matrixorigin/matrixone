@@ -472,6 +472,9 @@ type Compile struct {
 	// Protect both the registry and its mutable executors for the whole operation.
 	filterExprMu   sync.Mutex
 	filterExprExes []colexec.ExpressionExecutor
+	// recursivePaginationShare is execution-local memo state for a recursive
+	// CTE's volatile OFFSET and its non-feedback result consumer.
+	recursivePaginationShare *colexec.PaginationExpressionShare
 
 	// compiledLocalRuntimeFilterNodes records SINGLE nodes with current-CN
 	// runtime-filter producers which were actually visited by compilePlanScope.

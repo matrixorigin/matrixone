@@ -1,0 +1,308 @@
+drop database if exists odku_enum_range;
+create database odku_enum_range;
+use odku_enum_range;
+create table t (id int primary key, e enum('a','b','c'), other enum('w','x','y','b','a'), s set('p','q','r'), n int, u bigint unsigned, k bit(8), key (e));
+insert into t values (1,'b','a','p,q,r',4,4,4),(2,'a','x','q',1,2,3);
+insert into t(id) values (1) on duplicate key update e = 4;
+Data truncated for ENUM value: '4'
+insert into t(id) values (1) on duplicate key update e = 65535;
+Data truncated for ENUM value: '65535'
+insert into t(id) values (1) on duplicate key update e = n + 0;
+Data truncated for ENUM value: '4'
+insert into t(id) values (1) on duplicate key update e = u;
+Data truncated for ENUM value: '4'
+insert into t(id) values (1) on duplicate key update e = k;
+Data truncated for ENUM value: '4'
+insert into t(id) values (1) on duplicate key update e = other;
+Data truncated for ENUM value: '5'
+insert into t(id) values (1) on duplicate key update e = s;
+Data truncated for ENUM value: '7'
+insert into t(id) values (1) on duplicate key update e = (select 4);
+Data truncated for ENUM value: '4'
+insert into t(id) values (1) on duplicate key update e = 1, e = 5;
+Data truncated for ENUM value: '5'
+insert into t(id) values (1) on duplicate key update n = 1, e = if(n = 1, 8, 1);
+Data truncated for ENUM value: '8'
+select * from t order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  other[1,1,0]  ¦  s[1,5,0]  ¦  n[4,32,0]  ¦  u[-5,64,0]  ¦  k[-7,8,0]  𝄀
+1  ¦  b  ¦  a  ¦  p,q,r  ¦  4  ¦  4  ¦  4  𝄀
+2  ¦  a  ¦  x  ¦  q  ¦  1  ¦  2  ¦  3
+insert into t(id) values (1) on duplicate key update e = 3;
+select e, e + 0 from t where id = 1;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+c  ¦  3
+insert into t(id) values (1) on duplicate key update e = 4, e = 1;
+select e, e + 0 from t where id = 1;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+a  ¦  1
+insert into t(id) values (2) on duplicate key update e = u;
+select e, e + 0 from t where id = 2;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+b  ¦  2
+insert into t(id,e) values (1,'c') on duplicate key update e = values(e);
+select id from t where e = 'c';
+➤ id[4,32,0]  𝄀
+1
+insert into t(id,e) values (1,null) on duplicate key update e = values(e);
+select e, e + 0 from t where id = 1;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+null  ¦  null
+insert into t(id) values (1) on duplicate key update e = 0;
+Data truncation: data out of range: data type enum, value 0
+insert into t(id) values (1) on duplicate key update e = -1;
+Data truncation: data out of range: data type enum, value -1
+insert into t(id) values (1) on duplicate key update e = 65537;
+Data truncation: data out of range: data type enum, value 65537
+insert into t(id) values (1) on duplicate key update e = 'z';
+invalid argument operator cast, bad value [VARCHAR ENUM]
+create table many (id int primary key, e enum('a','b'), n bigint);
+insert into many values (1,'a',1),(2,'a',1);
+insert into many(id,n) values (1,2),(2,3),(3,1) on duplicate key update e = values(n), n = 7;
+Data truncated for ENUM value: '3'
+insert into many(id,n) values (2,3),(1,2),(3,1) on duplicate key update e = values(n), n = 7;
+Data truncated for ENUM value: '3'
+insert into many(id,n) select result, if(result = 1, 3, 1) from generate_series(1, 20000) g on duplicate key update e = values(n);
+Data truncated for ENUM value: '3'
+select * from many order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦  a  ¦  1
+insert into many(id,n) values (1,3),(1,2),(4,3),(4,3),(4,1) on duplicate key update e = values(n);
+insert into many(id,n) values (1,2),(1,3) on duplicate key update e = values(n);
+Data truncated for ENUM value: '3'
+select * from many order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  b  ¦  1  𝄀
+2  ¦  a  ¦  1  𝄀
+4  ¦  a  ¦  3
+begin;
+insert into many values (5,'a',5);
+insert into many(id,n) values (1,1),(2,3) on duplicate key update e = values(n), n = 8;
+Data truncated for ENUM value: '3'
+insert into many(id,n) values (2,2) on duplicate key update e = values(n);
+commit;
+select * from many order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  b  ¦  1  𝄀
+2  ¦  b  ¦  1  𝄀
+4  ¦  a  ¦  3  𝄀
+5  ¦  a  ¦  5
+create table strict_cols (id int primary key, e enum('a','b') not null, s set('a','b') not null, n bigint);
+insert into strict_cols values (1,'a','a',1),(2,'a','a',1),(3,'a','a',1);
+insert into strict_cols(id,e,s,n) values (1,1,1,3),(1,1,1,2),(3,1,1,1) on duplicate key update e = values(n);
+insert into strict_cols(id,e,s,n) values (1,1,1,2),(3,1,1,2),(3,1,1,3) on duplicate key update e = values(n);
+Data truncated for ENUM value: '3'
+insert into strict_cols(id,e,s,n) values (2,1,1,4),(2,1,1,3) on duplicate key update s = values(n);
+insert into strict_cols(id,e,s,n) values (2,1,1,3),(2,1,1,4) on duplicate key update s = values(n);
+Data truncated for SET value: '4'
+select * from strict_cols order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  s[1,3,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  b  ¦  a  ¦  1  𝄀
+2  ¦  a  ¦  a,b  ¦  1  𝄀
+3  ¦  a  ¦  a  ¦  1
+insert into strict_cols(id,e,s,n) select if(result <= 20000, 1, 2), 1, 1, if(result = 20000, 1, 3) from generate_series(1, 20001) g order by result on duplicate key update e = if(values(id) = 2, 2, values(n));
+insert into strict_cols(id,e,s,n) select if(result <= 20000, 1, 2), 1, 1, if(result = 20000, 3, 1) from generate_series(1, 20001) g order by result on duplicate key update e = if(values(id) = 2, 2, values(n));
+Data truncated for ENUM value: '3'
+insert into strict_cols(id,e,s,n) select if(result = 1, 1, 2), 1, 1, if(result = 20001, 3, 1) from generate_series(1, 20001) g order by result on duplicate key update e = values(n);
+Data truncated for ENUM value: '3'
+select * from strict_cols order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  s[1,3,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  a  ¦  a  ¦  1  𝄀
+2  ¦  b  ¦  a,b  ¦  1  𝄀
+3  ¦  a  ¦  a  ¦  1
+insert ignore into strict_cols(id,e,s) values (2,1,1) on duplicate key update e = 3;
+insert into strict_cols(id,e,s,n) values (1,1,1,2),(2,1,1,1),(2,1,1,3),(3,1,1,2) on duplicate key update e = values(n), n = 9;
+insert into strict_cols(id,e,s,n) values (1,1,1,1),(2,1,1,4),(3,1,1,1) on duplicate key update e = values(n), n = 10;
+Data truncated for ENUM value: '4'
+select id, e + 0, s, n from strict_cols order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  s[1,3,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  ¦  a  ¦  9  𝄀
+2  ¦  3  ¦  a,b  ¦  9  𝄀
+3  ¦  2  ¦  a  ¦  9
+create table big (id int primary key, e enum('a','b'), s set('a','b'), n bigint);
+insert into big select result, 'a', 'a', 1 from generate_series(1, 20000) g;
+insert into big(id,n) select id, if(id = 15000, 3, 2) from big on duplicate key update e = values(n);
+Data truncated for ENUM value: '3'
+insert into big(id,n) select id, if(id = 15000, 4, 2) from big on duplicate key update s = values(n);
+Data truncated for SET value: '4'
+select e, s, count(*) from big group by e, s;
+➤ e[1,1,0]  ¦  s[1,3,0]  ¦  count(*)[-5,64,0]  𝄀
+a  ¦  a  ¦  20000
+insert into big(id,n) select id, 2 from big on duplicate key update e = values(n), s = values(n);
+select e, s, count(*) from big group by e, s;
+➤ e[1,1,0]  ¦  s[1,3,0]  ¦  count(*)[-5,64,0]  𝄀
+b  ¦  b  ¦  20000
+insert ignore into big(id) values (15000) on duplicate key update e = 3, s = 4;
+insert into big(id) select id from big on duplicate key update e = e, s = s, n = 5;
+insert into big(id) select id from big on duplicate key update e = if(id = 15000, 3, 1), s = if(id = 15000, 4, 1);
+insert into big(id) select id from big on duplicate key update e = if(id = 15001, 3, 1);
+Data truncated for ENUM value: '3'
+insert into big(id) select id from big on duplicate key update s = if(id = 15001, 4, 1);
+Data truncated for SET value: '4'
+select e + 0, s + 0, n, count(*) from big group by e + 0, s + 0, n order by 1;
+➤ e + 0[-5,64,0]  ¦  s + 0[-5,21,0]  ¦  n[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  1  ¦  5  ¦  19999  𝄀
+3  ¦  4  ¦  5  ¦  1
+create table checked (id int primary key, e enum('a','b'), n int not null, check (n > 0));
+insert into checked values (1,'a',1),(2,'a',1);
+insert into checked values (1,'a',1) on duplicate key update e = 3, n = -1;
+constraint violation: Check constraint 'checked_chk_1' is violated
+insert into checked values (1,'a',1) on duplicate key update e = 3, n = null;
+Column 'n' cannot be null
+create table parent (id int primary key);
+create table child (id int primary key, pid int, e enum('a','b'), foreign key (pid) references parent(id));
+insert into parent values (1);
+insert into child values (1,1,'a');
+insert into child(id) values (1) on duplicate key update e = 3, pid = 99;
+Cannot add or update a child row: a foreign key constraint fails
+insert into child(id) values (1) on duplicate key update e = 3;
+Data truncated for ENUM value: '3'
+set @old_sql_mode = @@sql_mode;
+set session sql_mode = '';
+insert into checked values (1,'a',1) on duplicate key update e = 3, n = 5;
+Data truncated for ENUM value: '3'
+insert ignore into checked values (1,'a',1),(2,'a',1) on duplicate key update e = 3, n = if(id = 1, -1, 5);
+select id, e + 0, n from checked order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  3  ¦  5
+set session sql_mode = @old_sql_mode;
+insert into checked values (2,'a',1) on duplicate key update n = 6;
+insert into checked values (2,'a',1) on duplicate key update e = e, n = 7;
+insert into checked values (2,'a',1) on duplicate key update e = 1, e = 3, n = 8;
+insert into checked values (2,'a',1) on duplicate key update e = 4, n = 9;
+Data truncated for ENUM value: '4'
+select id, e + 0, n from checked order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  3  ¦  8
+insert into checked values (2,'a',1) on duplicate key update e = 2;
+select id, e, n from checked order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  n[4,32,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦  b  ¦  8
+create table gen (id int primary key, e enum('a','b'), g varchar(20) generated always as (concat(e,'!')) stored);
+insert into gen(id,e) values (1,'a');
+insert into gen(id) values (1) on duplicate key update e = 3;
+internal error: parse MySQL enum failed: index 3 overflow enum boundary [1, 2]
+insert into gen(id) values (1) on duplicate key update e = 2;
+select * from gen;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  g[12,20,0]  𝄀
+1  ¦  b  ¦  b!
+create table paths (id int primary key, e enum('a','b'), n int);
+insert into paths values (1,'a',1);
+create procedure odku_enum_plain() "begin insert into paths(id) values (1) on duplicate key update e = 5; end";
+create procedure odku_enum_ignore() "begin insert ignore into paths(id) values (1) on duplicate key update e = 5; end";
+create procedure odku_enum_repair() "begin insert ignore into paths(id) values (1) on duplicate key update e = 5; insert into paths(id) values (1) on duplicate key update e = 2, n = 2; end";
+prepare p from 'insert into paths(id) values (1) on duplicate key update e = 6';
+prepare q from 'insert ignore into paths(id) values (1) on duplicate key update e = 6';
+call odku_enum_plain();
+Data truncated for ENUM value: '5'
+explain analyze insert into paths(id) values (1) on duplicate key update e = 5;
+Data truncated for ENUM value: '5'
+explain analyze force execute p;
+Data truncated for ENUM value: '6'
+execute p;
+Data truncated for ENUM value: '6'
+select id, e + 0, n from paths;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  ¦  1
+call odku_enum_ignore();
+select id, e + 0, n from paths;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  5  ¦  1
+call odku_enum_repair();
+select * from paths;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  n[4,32,0]  𝄀
+1  ¦  b  ¦  2
+explain analyze insert ignore into paths(id) values (1) on duplicate key update e = 5;
+-- @regex("Multi Update", true)
+➤ tp query plan[12,-1,0]  𝄀
+Multi Update  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=43 bytes OutputSize=43 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+  ->  Join  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=1 (min=1, max=1) InputSize=53 bytes OutputSize=43 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.18 KiB (min=16.06 KiB, max=16.12 KiB)  𝄀
+        Join Type: DEDUP (UPDATE)  𝄀
+        Join Cond: (paths.id = #[1,0])  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on odku_enum_range.paths [ForceOneCN]  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=34 bytes OutputSize=34 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=68 bytes (min=68 bytes, max=68 bytes)  𝄀
+              Runtime Filter Probe: paths.id  𝄀
+        ->  Lock  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=19 bytes OutputSize=19 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=19 bytes (min=19 bytes, max=19 bytes)  𝄀
+              ->  Project  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=19 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=19 bytes (min=19 bytes, max=19 bytes)  𝄀
+                    ->  Values Scan "*VALUES*"   𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+select id, e + 0, n from paths;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  5  ¦  2
+update paths set e = 1;
+explain analyze force execute q;
+-- @regex("Multi Update", true)
+➤ tp query plan[12,-1,0]  𝄀
+Multi Update  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=43 bytes OutputSize=43 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+  ->  Join  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=1 (min=1, max=1) InputSize=53 bytes OutputSize=43 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.18 KiB (min=16.06 KiB, max=16.12 KiB)  𝄀
+        Join Type: DEDUP (UPDATE)  𝄀
+        Join Cond: (paths.id = #[1,0])  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on odku_enum_range.paths [ForceOneCN]  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=34 bytes OutputSize=34 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=68 bytes (min=68 bytes, max=68 bytes)  𝄀
+              Runtime Filter Probe: paths.id  𝄀
+        ->  Lock  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=19 bytes OutputSize=19 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=19 bytes (min=19 bytes, max=19 bytes)  𝄀
+              ->  Project  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=19 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=19 bytes (min=19 bytes, max=19 bytes)  𝄀
+                    ->  Values Scan "*VALUES*"   𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=4 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+select id, e + 0, n from paths;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  6  ¦  2
+update paths set e = 1;
+execute q;
+select id, e + 0, n from paths;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  n[4,32,0]  𝄀
+1  ¦  6  ¦  2
+deallocate prepare p;
+deallocate prepare q;
+drop procedure odku_enum_plain;
+drop procedure odku_enum_ignore;
+drop procedure odku_enum_repair;
+create table altered (id int primary key, e enum('a','b'), n bigint);
+insert into altered values (1,'a',1);
+prepare p from 'insert into altered(id,n) values (1,3) on duplicate key update e = values(n)';
+prepare q from 'insert into altered(id) values (1) on duplicate key update e = 3, n = (select 1)';
+execute p;
+Data truncated for ENUM value: '3'
+execute q;
+Data truncated for ENUM value: '3'
+alter table altered modify e enum('a','b','c');
+execute p;
+select e, e + 0 from altered;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+c  ¦  3
+insert into altered(id) values (1) on duplicate key update e = 1;
+execute q;
+select e, e + 0 from altered;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+c  ¦  3
+insert into altered(id) values (1) on duplicate key update e = 1;
+alter table altered modify e set('a','b');
+execute p;
+select e, e + 0 from altered;
+➤ e[1,3,0]  ¦  e + 0[-5,21,0]  𝄀
+a,b  ¦  3
+insert into altered(id) values (1) on duplicate key update e = 1;
+alter table altered modify e enum('a');
+execute p;
+Data truncated for ENUM value: '3'
+execute q;
+Data truncated for ENUM value: '3'
+select e, e + 0 from altered;
+➤ e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+a  ¦  1
+deallocate prepare p;
+deallocate prepare q;
+drop database odku_enum_range;

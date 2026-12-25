@@ -1045,7 +1045,7 @@ message DedupJoinCtx {
   repeated Expr update_row_checks = 18;
   // A primary-key group with no stored target admits its first FK-valid input.
   bool check_insert_fk = 19;
-  // A number without a label in a SET column is an error. Not set with IGNORE.
+  // A number without a label in an ENUM or SET column is an error. Not set with IGNORE.
   bool check_labels = 20;
 }
 

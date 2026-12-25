@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -132,4 +133,44 @@ func TestRecursiveCTEConsumerOffset(t *testing.T) {
 	window, ok := scopes[0].RootOp.(*offset.Offset)
 	require.True(t, ok, "SINK_SCAN must implement the result-only offset")
 	require.Equal(t, uint64(1), window.OffsetExpr.GetLit().GetU64Val())
+	require.Nil(t, window.PaginationShare)
+}
+
+func TestRecursiveCTEVolatileOffsetSharesExecutionMemo(t *testing.T) {
+	c := NewMockCompile(t)
+	t.Cleanup(c.proc.Free)
+	c.nodeRegs = make(map[[2]int32]*process.WaitRegister)
+	c.stepRegs = make(map[int32][][2]int32)
+	offsetExpr := volatilePaginationTestExpr()
+	offsetExpr.AuxId = -41
+	recursiveQuery := &plan.Query{Nodes: []*plan.Node{
+		{NodeType: plan.Node_RECURSIVE_CTE, SourceStep: []int32{0, 1}, Limit: plan2.DeepCopyExpr(offsetExpr)},
+		{NodeType: plan.Node_SINK},
+		{NodeType: plan.Node_SINK, RecursiveCte: true},
+	}, Steps: []int32{1, 2}}
+	c.anal = &AnalyzeModule{qry: recursiveQuery}
+	require.NoError(t, c.compileSinkScan(recursiveQuery, 0))
+	recursiveScopes, err := c.compilePlanScope(2, 0, recursiveQuery.Nodes)
+	require.NoError(t, err)
+	t.Cleanup(func() { ReleaseScopes(recursiveScopes) })
+	require.Len(t, recursiveScopes, 1)
+	prefixLimit, ok := recursiveScopes[0].RootOp.(*limit.Limit)
+	require.True(t, ok)
+	require.NotNil(t, prefixLimit.PaginationShare)
+
+	c.nodeRegs = make(map[[2]int32]*process.WaitRegister)
+	c.stepRegs = make(map[int32][][2]int32)
+	consumerQuery := &plan.Query{Nodes: []*plan.Node{
+		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, Offset: offsetExpr},
+		{NodeType: plan.Node_SINK, RecursiveSink: true},
+	}, Steps: []int32{1}}
+	c.anal = &AnalyzeModule{qry: consumerQuery}
+	require.NoError(t, c.compileSinkScan(consumerQuery, 0))
+	consumerScopes, err := c.compilePlanScope(1, 0, consumerQuery.Nodes)
+	require.NoError(t, err)
+	t.Cleanup(func() { ReleaseScopes(consumerScopes) })
+	require.Len(t, consumerScopes, 1)
+	consumerOffset, ok := consumerScopes[0].RootOp.(*offset.Offset)
+	require.True(t, ok)
+	require.Same(t, prefixLimit.PaginationShare, consumerOffset.PaginationShare)
 }

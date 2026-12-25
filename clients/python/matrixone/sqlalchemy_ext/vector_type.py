@@ -22,6 +22,17 @@ from sqlalchemy import Column, Text, TypeDecorator, func
 from sqlalchemy.dialects import mysql
 from sqlalchemy.types import UserDefinedType
 
+from .._sql_literals import integer_or_none
+
+
+def _vector_dimension(value):
+    if value is None:
+        return None
+    dimension = integer_or_none(value)
+    if dimension is None or dimension <= 0:
+        raise ValueError('Vector dimension must be a positive integer')
+    return dimension
+
 
 def _vector_literal(value):
     """One wire representation for lists, tuples and numeric NumPy vectors."""
@@ -121,7 +132,7 @@ class VectorType(UserDefinedType):
             dimension: Vector dimension (optional)
             precision: Vector precision - VectorPrecision.F32 for vecf32, VectorPrecision.F64 for vecf64
         """
-        self.dimension = dimension
+        self.dimension = _vector_dimension(dimension)
         self.precision = precision
 
     def get_col_spec(self, **kw: Any) -> str:
@@ -160,7 +171,7 @@ class Vectorf32(TypeDecorator):
     cache_ok = True
 
     def __init__(self, dimension: Optional[int] = None):
-        self.dimension = dimension
+        self.dimension = _vector_dimension(dimension)
         self.precision = VectorPrecision.F32
         super().__init__()
 
@@ -216,7 +227,7 @@ class Vectorf64(TypeDecorator):
     cache_ok = True
 
     def __init__(self, dimension: Optional[int] = None):
-        self.dimension = dimension
+        self.dimension = _vector_dimension(dimension)
         self.precision = VectorPrecision.F64
         super().__init__()
 
@@ -286,7 +297,7 @@ class VectorTypeDecorator(TypeDecorator):
             precision: Vector precision
             **kwargs: Additional arguments passed to TypeDecorator
         """
-        self.dimension = dimension
+        self.dimension = _vector_dimension(dimension)
         self.precision = precision
         super().__init__(**kwargs)
 

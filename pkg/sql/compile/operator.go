@@ -1782,31 +1782,50 @@ func constructBroadcastHashMarkJoin(
 	return arg
 }
 
-// labelAssignments gives each assignment to a SET column the labels of the
-// column, by which the dedup join checks the number. The type of the expression
-// itself can lack them, or can have those of the column that it reads. Without
-// check they get no labels, so that nothing is checked, also on another CN.
+// labelAssignments gives each assignment to an ENUM or SET column the labels of
+// the column, by which the dedup join checks the number. The type of the
+// expression itself can lack them, or can have those of the column that it reads.
+// Without check they get no labels, so that nothing is checked, also on another CN.
 func labelAssignments(exprs []*plan.Expr, cols []int32, targets []*plan.Expr, check bool) []*plan.Expr {
 	labeled := exprs
 	for i, col := range cols {
 		if i >= len(exprs) || int(col) >= len(targets) {
 			break // reported by DedupJoin.Prepare
 		}
-		labels := targets[col].Typ.Enumvalues
+		target := targets[col].Typ
 		if !check {
-			labels = ""
+			target.Enumvalues = ""
 		}
-		if types.T(targets[col].Typ.Id) != types.T_uint64 || exprs[i].Typ.Enumvalues == labels {
+		oid := types.T(target.Id)
+		if oid != types.T_uint64 && oid != types.T_enum ||
+			exprs[i].Typ.Enumvalues == target.Enumvalues && exprs[i].Typ.GetEnumEncoding() == target.GetEnumEncoding() {
 			continue
 		}
 		if &labeled[0] == &exprs[0] {
 			labeled = slices.Clone(exprs)
 		}
 		expr := *exprs[i]
-		expr.Typ.Enumvalues = labels
+		expr.Typ.Enumvalues = target.Enumvalues
+		if oid == types.T_enum {
+			expr.Typ.Charset = target.Charset // the encoding of the labels
+		}
 		labeled[i] = &expr
 	}
 	return labeled
+}
+
+// unknownLabelError is the error of a statement whose ON DUPLICATE KEY UPDATE
+// clause left a number without a label in an ENUM or SET column. Keep the summary
+// out of Run: with it on the stack there, half of the processes ran some upserts slower.
+func (c *Compile) unknownLabelError(ctx context.Context) error {
+	summary := c.proc.GetODKUResultSummary()
+	if summary.UnknownEnumNumber != 0 {
+		return moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for ENUM value: '%d'", summary.UnknownEnumNumber))
+	}
+	if summary.UnknownSetNumber != 0 {
+		return moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for SET value: '%d'", summary.UnknownSetNumber))
+	}
+	return nil
 }
 
 func constructDedupJoin(node, left *plan.Node, leftTypes, rightTypes []types.Type, proc *process.Process) *dedupjoin.DedupJoin {

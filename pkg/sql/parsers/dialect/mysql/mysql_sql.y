@@ -93,6 +93,53 @@ func makeCharsetCastCharType(width int32, charsetName string) *tree.T {
 	}}
 }
 
+func parseIndexTypeString(raw string) (tree.IndexType, bool) {
+	switch strings.ToLower(raw) {
+	case "":
+		return tree.INDEX_TYPE_INVALID, true
+	case "btree":
+		return tree.INDEX_TYPE_BTREE, true
+	case "ivfflat":
+		return tree.INDEX_TYPE_IVFFLAT, true
+	case "master":
+		return tree.INDEX_TYPE_MASTER, true
+	case "hash":
+		return tree.INDEX_TYPE_HASH, true
+	case "rtree":
+		return tree.INDEX_TYPE_RTREE, true
+	case "zonemap":
+		return tree.INDEX_TYPE_ZONEMAP, true
+	case "bsi":
+		return tree.INDEX_TYPE_BSI, true
+	case "hnsw":
+		return tree.INDEX_TYPE_HNSW, true
+	case "cagra":
+		return tree.INDEX_TYPE_CAGRA, true
+	case "ivfpq":
+		return tree.INDEX_TYPE_IVFPQ, true
+	case "bm25":
+		return tree.INDEX_TYPE_FULLTEXT2, true
+	default:
+		return tree.INDEX_TYPE_INVALID, false
+	}
+}
+
+func mergeParsedIndexType(cur tree.IndexType, raw string) (tree.IndexType, bool) {
+	typ, ok := parseIndexTypeString(raw)
+	if !ok {
+		return cur, false
+	}
+	if typ == tree.INDEX_TYPE_INVALID {
+		return cur, true
+	}
+	// If an earlier clause already recorded a non-BTREE algorithm (e.g.
+	// prefix TYPE MASTER + suffix USING BTREE), do not let BTREE mask it.
+	if cur == tree.INDEX_TYPE_INVALID || cur == tree.INDEX_TYPE_BTREE || typ != tree.INDEX_TYPE_BTREE {
+		return typ, true
+	}
+	return cur, true
+}
+
 func mergeIndexOption(left, right *tree.IndexOption) *tree.IndexOption {
     if left == nil {
         return right
@@ -13744,13 +13791,20 @@ index_def:
         var Name = $3[0]
         var KeyType = keyTyp
         var IndexOption = $9
-        $$ = tree.NewIndex(
+        trailingKeyTyp, ok := parseIndexTypeString($8)
+        if !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        idx := tree.NewIndex(
             IfNotExists,
             KeyParts,
             Name,
             KeyType,
             IndexOption,
         )
+        idx.TrailingKeyType = trailingKeyTyp
+        $$ = idx
     }
 constaint_def:
     constraint_keyword constraint_elem
@@ -13806,12 +13860,19 @@ constraint_elem:
         var Name = $3[0]
         var Empty = $3[1] == ""
         var IndexOption = $7
-        $$ = tree.NewUniqueIndex(
+        keyTyp, ok := mergeParsedIndexType(tree.INDEX_TYPE_INVALID, $3[1])
+        if !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        ui := tree.NewUniqueIndex(
             KeyParts,
             Name,
             Empty,
             IndexOption,
         )
+        ui.KeyType = keyTyp
+        $$ = ui
     }
 |   UNIQUE key_or_index_opt index_name_and_type_opt '(' index_column_list ')' USING index_type index_option_list
     {
@@ -13819,12 +13880,23 @@ constraint_elem:
         var Name = $3[0]
         var Empty = $3[1] == ""
         var IndexOption = $9
-        $$ = tree.NewUniqueIndex(
+        keyTyp, ok := mergeParsedIndexType(tree.INDEX_TYPE_INVALID, $3[1])
+        if !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        if keyTyp, ok = mergeParsedIndexType(keyTyp, $8); !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        ui := tree.NewUniqueIndex(
             KeyParts,
             Name,
             Empty,
             IndexOption,
         )
+        ui.KeyType = keyTyp
+        $$ = ui
     }
 |   FOREIGN KEY not_exists_opt index_name '(' index_column_list ')' references_def
     {
