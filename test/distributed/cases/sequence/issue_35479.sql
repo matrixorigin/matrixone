@@ -57,4 +57,28 @@ call p_bounded();
 select currval('bounded_s') as curr_s, lastval() as last_val;
 select last_seq_num,is_called from bounded_s;
 
+-- Direct procedure expressions refresh before reads and publish only on success.
+create sequence set_s as bigint start with 1 no cycle;
+create procedure p_select_then_set() 'begin declare last_seen bigint; declare current_seen bigint; select nextval(''set_s''); set last_seen = lastval(); set current_seen = currval(''set_s''); set @captured = last_seen; set @curr_captured = current_seen; end';
+create procedure p_set_then_select() 'begin declare before_seen bigint; declare after_seen bigint; set before_seen = lastval(); select nextval(''set_s''); set after_seen = lastval(); set @before_select = before_seen; set @after_select = after_seen; set @after_curr = currval(''set_s''); end';
+create sequence error_set_s as bigint minvalue 0 start with 1 maxvalue 2 no cycle;
+create procedure p_error_direct() 'begin set @direct_error = 0 + nextval(''error_set_s'') + nextval(''error_set_s''); end';
+create sequence nested_set_s as bigint start with 1 no cycle;
+create procedure p_inner_set() 'begin declare captured bigint; select nextval(''nested_set_s''); set captured = lastval(); set @inner_captured = captured; end';
+create procedure p_outer_set() 'begin call p_inner_set(); set @outer_last = lastval(); end';
+select nextval('set_s') as n;
+call p_select_then_set();
+select @captured as captured, @curr_captured as curr_captured, currval('set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from set_s;
+call p_set_then_select();
+select @before_select as before_select, @after_select as after_select, @after_curr as after_curr, currval('set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from set_s;
+select nextval('error_set_s') as n;
+call p_error_direct();
+select currval('error_set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from error_set_s;
+call p_outer_set();
+select @inner_captured as inner_captured, @outer_last as outer_last, currval('nested_set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from nested_set_s;
+start transaction;
+call p_set_then_select();
+rollback;
+select @before_select as before_select, @after_select as after_select, @after_curr as after_curr, currval('set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from set_s;
+
 drop database issue35479;

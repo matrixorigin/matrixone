@@ -95,4 +95,49 @@ select currval('bounded_s') as curr_s, lastval() as last_val;
 select last_seq_num,is_called from bounded_s;
 ➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
 1  ¦  1
+create sequence set_s as bigint start with 1 no cycle;
+create procedure p_select_then_set() 'begin declare last_seen bigint; declare current_seen bigint; select nextval(''set_s''); set last_seen = lastval(); set current_seen = currval(''set_s''); set @captured = last_seen; set @curr_captured = current_seen; end';
+create procedure p_set_then_select() 'begin declare before_seen bigint; declare after_seen bigint; set before_seen = lastval(); select nextval(''set_s''); set after_seen = lastval(); set @before_select = before_seen; set @after_select = after_seen; set @after_curr = currval(''set_s''); end';
+create sequence error_set_s as bigint minvalue 0 start with 1 maxvalue 2 no cycle;
+create procedure p_error_direct() 'begin set @direct_error = 0 + nextval(''error_set_s'') + nextval(''error_set_s''); end';
+create sequence nested_set_s as bigint start with 1 no cycle;
+create procedure p_inner_set() 'begin declare captured bigint; select nextval(''nested_set_s''); set captured = lastval(); set @inner_captured = captured; end';
+create procedure p_outer_set() 'begin call p_inner_set(); set @outer_last = lastval(); end';
+select nextval('set_s') as n;
+➤ n[12,65535,0]  𝄀
+1
+call p_select_then_set();
+➤ nextval(set_s)[12,65535,0]  𝄀
+2
+select @captured as captured, @curr_captured as curr_captured, currval('set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from set_s;
+➤ captured[12,65535,0]  ¦  curr_captured[12,65535,0]  ¦  curr_s[12,65535,0]  ¦  last_val[12,65535,0]  ¦  last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  2  ¦  2  ¦  2  ¦  2  ¦  1
+call p_set_then_select();
+➤ nextval(set_s)[12,65535,0]  𝄀
+3
+select @before_select as before_select, @after_select as after_select, @after_curr as after_curr, currval('set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from set_s;
+➤ before_select[12,65535,0]  ¦  after_select[12,65535,0]  ¦  after_curr[12,65535,0]  ¦  curr_s[12,65535,0]  ¦  last_val[12,65535,0]  ¦  last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  3  ¦  3  ¦  3  ¦  3  ¦  3  ¦  1
+select nextval('error_set_s') as n;
+➤ n[12,65535,0]  𝄀
+1
+call p_error_direct();
+invalid input: function nextval is not allowed in the set expression
+select currval('error_set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from error_set_s;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  ¦  last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1  ¦  1  ¦  1
+call p_outer_set();
+➤ nextval(nested_set_s)[12,65535,0]  𝄀
+1
+select @inner_captured as inner_captured, @outer_last as outer_last, currval('nested_set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from nested_set_s;
+➤ inner_captured[12,65535,0]  ¦  outer_last[12,65535,0]  ¦  curr_s[12,65535,0]  ¦  last_val[12,65535,0]  ¦  last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1
+start transaction;
+call p_set_then_select();
+➤ nextval(set_s)[12,65535,0]  𝄀
+4
+rollback;
+select @before_select as before_select, @after_select as after_select, @after_curr as after_curr, currval('set_s') as curr_s, lastval() as last_val, last_seq_num, is_called from set_s;
+➤ before_select[12,65535,0]  ¦  after_select[12,65535,0]  ¦  after_curr[12,65535,0]  ¦  curr_s[12,65535,0]  ¦  last_val[12,65535,0]  ¦  last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  4  ¦  4  ¦  4  ¦  4  ¦  4  ¦  1
 drop database issue35479;

@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -147,4 +148,58 @@ func TestCallerSequenceStateRefreshAfterCall(t *testing.T) {
 	// The process receives a snapshot, not ownership of the session map.
 	info.SeqCurValues[7] = "6"
 	require.Equal(t, "5", owner.seqCurValues[7])
+}
+
+func TestProcedureExpressionSequenceState(t *testing.T) {
+	newInput := func() (*Session, *backSession, *process.Process) {
+		owner := newProcedureSequenceTestOwner("2", map[uint64]string{7: "2"})
+		backSes := &backSession{feSessionImpl: feSessionImpl{upstream: owner}}
+		proc := &process.Process{Base: &process.BaseProcess{}}
+		proc.InitSeq()
+		info := proc.GetSessionInfo()
+		info.SeqCurValues[7] = "1"
+		info.SeqAddValues[7] = "1"
+		info.SeqLastValue[0] = "1"
+		return owner, backSes, proc
+	}
+
+	t.Run("success reads fresh state and publishes mutations", func(t *testing.T) {
+		owner, backSes, proc := newInput()
+		value, err := withProcedureExpressionSequenceState(backSes, proc, func() (interface{}, error) {
+			info := proc.GetSessionInfo()
+			require.Equal(t, "2", info.SeqCurValues[7])
+			require.Empty(t, info.SeqAddValues)
+			require.Equal(t, "2", info.SeqLastValue[0])
+			info.SeqAddValues[7] = "3"
+			info.SeqLastValue[0] = "3"
+			return "captured", nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "captured", value)
+		require.Equal(t, map[uint64]string{7: "3"}, owner.seqCurValues)
+		require.Equal(t, "3", owner.GetSeqLastValue())
+	})
+
+	t.Run("evaluation error does not publish and next evaluation refreshes", func(t *testing.T) {
+		owner, backSes, proc := newInput()
+		sentinel := errors.New("evaluation failed")
+		_, err := withProcedureExpressionSequenceState(backSes, proc, func() (interface{}, error) {
+			info := proc.GetSessionInfo()
+			info.SeqAddValues[7] = "3"
+			info.SeqLastValue[0] = "3"
+			return nil, sentinel
+		})
+		require.ErrorIs(t, err, sentinel)
+		require.Equal(t, map[uint64]string{7: "2"}, owner.seqCurValues)
+		require.Equal(t, "2", owner.GetSeqLastValue())
+
+		value, err := withProcedureExpressionSequenceState(backSes, proc, func() (interface{}, error) {
+			require.Equal(t, "2", proc.GetSessionInfo().SeqLastValue[0])
+			require.Empty(t, proc.GetSessionInfo().SeqAddValues)
+			return proc.GetSessionInfo().SeqLastValue[0], nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "2", value)
+		require.Equal(t, "2", owner.GetSeqLastValue())
+	})
 }

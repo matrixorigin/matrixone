@@ -56,6 +56,13 @@ func TestProcedureSequenceMultiStatementRequest(t *testing.T) {
 		exec("use issue35638_multistmt")
 		exec("create sequence s as bigint start with 1 no cycle")
 		exec("create procedure p_next() 'begin select NEXTVAL(''s''); end'")
+		exec("create procedure p_select_then_set() 'begin declare last_seen bigint; declare current_seen bigint; select NEXTVAL(''s''); set last_seen = LASTVAL(); set current_seen = CURRVAL(''s''); set @captured = last_seen; set @curr_captured = current_seen; end'")
+		exec("create procedure p_set_then_select() 'begin declare before_seen bigint; declare after_seen bigint; set before_seen = LASTVAL(); select NEXTVAL(''s''); set after_seen = LASTVAL(); set @before_select = before_seen; set @after_select = after_seen; select CURRVAL(''s''); end'")
+		exec("create sequence error_s as bigint minvalue 0 start with 1 maxvalue 2 no cycle")
+		exec("create procedure p_error_direct() 'begin set @direct_error = 0 + NEXTVAL(''error_s'') + NEXTVAL(''error_s''); end'")
+		exec("create sequence nested_set_s as bigint start with 1 no cycle")
+		exec("create procedure p_inner_set() 'begin declare captured bigint; select NEXTVAL(''nested_set_s''); set captured = LASTVAL(); set @inner_captured = captured; end'")
+		exec("create procedure p_outer_set() 'begin call p_inner_set(); set @outer_last = LASTVAL(); end'")
 
 		type resultSet struct {
 			columnCount int
@@ -138,5 +145,52 @@ func TestProcedureSequenceMultiStatementRequest(t *testing.T) {
 		require.Equal(t, sets[1].rows[0][0], sets[2].rows[0][0])
 		require.Equal(t, sets[1].rows[0][0], sets[2].rows[0][1])
 		state("5", "5", "5", "1")
+
+		// A background SELECT publishes before a following direct SET reads.
+		// Declared locals and caller variables must observe that same value.
+		sets = queryAll("CALL p_select_then_set(); SELECT @captured, @curr_captured, CURRVAL('s'), LASTVAL(), last_seq_num, is_called FROM s;")
+		require.Len(t, sets, 2)
+		requireRow(sets, 0, "6")
+		requireRow(sets, 1, "6", "6", "6", "6", "6", "1")
+		state("6", "6", "6", "1")
+
+		// Direct SET reads before and after a background NEXTVAL must use the
+		// current owner snapshot and must not republish stale state.
+		sets = queryAll("CALL p_set_then_select(); SELECT @before_select, @after_select, CURRVAL('s'), LASTVAL(), last_seq_num, is_called FROM s;")
+		require.Len(t, sets, 3)
+		requireRow(sets, 0, "7")
+		requireRow(sets, 1, "7")
+		requireRow(sets, 2, "6", "7", "7", "7", "7", "1")
+		state("7", "7", "7", "1")
+
+		// Existing SET-function restrictions remain unchanged: a rejected direct
+		// mutation neither allocates nor publishes sequence state.
+		sets = queryAll("SELECT NEXTVAL('error_s')")
+		require.Len(t, sets, 1)
+		requireRow(sets, 0, "1")
+		_, err = conn.ExecContext(ctx, "CALL p_error_direct()")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "not allowed in the set expression")
+		sets = queryAll("SELECT CURRVAL('error_s'), LASTVAL(), last_seq_num, is_called FROM error_s")
+		require.Len(t, sets, 1)
+		requireRow(sets, 0, "1", "1", "1", "1")
+
+		// Nested CALL owns its body process; direct expressions in the outer
+		// procedure refresh from the values published by the inner procedure.
+		sets = queryAll("CALL p_outer_set(); SELECT @inner_captured, @outer_last, CURRVAL('nested_set_s'), LASTVAL(), last_seq_num, is_called FROM nested_set_s;")
+		require.Len(t, sets, 2)
+		requireRow(sets, 0, "1")
+		requireRow(sets, 1, "1", "1", "1", "1", "1", "1")
+
+		// Sequence allocation and publication survive an explicit caller rollback.
+		exec("START TRANSACTION")
+		sets = queryAll("CALL p_set_then_select()")
+		require.Len(t, sets, 2)
+		requireRow(sets, 0, "8")
+		requireRow(sets, 1, "8")
+		exec("ROLLBACK")
+		sets = queryAll("SELECT @before_select, @after_select, CURRVAL('s'), LASTVAL(), last_seq_num, is_called FROM s")
+		require.Len(t, sets, 1)
+		requireRow(sets, 0, "1", "8", "8", "8", "8", "1")
 	})
 }

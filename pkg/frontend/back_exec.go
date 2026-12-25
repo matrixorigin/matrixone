@@ -671,8 +671,11 @@ func publishProcedureSequenceState(ctx context.Context, backSes *backSession, st
 	if _, ok := stmt.(*tree.CallStmt); ok {
 		return
 	}
-	owner := upstreamUserSession(backSes)
-	if owner == nil {
+	publishSequenceStateToSession(upstreamUserSession(backSes), proc)
+}
+
+func publishSequenceStateToSession(owner *Session, proc *process.Process) {
+	if owner == nil || proc == nil {
 		return
 	}
 	info := proc.GetSessionInfo()
