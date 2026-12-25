@@ -2070,6 +2070,13 @@ func (it IndexType) ToString() string {
 	}
 }
 
+func (it IndexType) sqlKeyword() string {
+	if it == INDEX_TYPE_FULLTEXT2 {
+		return "bm25"
+	}
+	return it.ToString()
+}
+
 const (
 	INDEX_TYPE_INVALID IndexType = iota
 	INDEX_TYPE_BTREE
@@ -2420,11 +2427,12 @@ func NewPrimaryKeyIndex(k []*KeyPart, n string, e bool, io *IndexOption) *Primar
 
 type Index struct {
 	tableDefImpl
-	IfNotExists bool
-	KeyParts    []*KeyPart
-	Name        string
-	KeyType     IndexType
-	IndexOption *IndexOption
+	IfNotExists     bool
+	KeyParts        []*KeyPart
+	Name            string
+	KeyType         IndexType
+	TrailingKeyType IndexType
+	IndexOption     *IndexOption
 }
 
 func (node *Index) Format(ctx *FmtCtx) {
@@ -2448,6 +2456,10 @@ func (node *Index) Format(ctx *FmtCtx) {
 			prefix = ", "
 		}
 		ctx.WriteByte(')')
+	}
+	if ctx.preserveIndexType && node.TrailingKeyType != INDEX_TYPE_INVALID {
+		ctx.WriteString(" using ")
+		ctx.WriteString(node.TrailingKeyType.sqlKeyword())
 	}
 	if node.IndexOption != nil {
 		ctx.WriteByte(' ')
@@ -2489,6 +2501,7 @@ type UniqueIndex struct {
 	Name             string
 	ConstraintSymbol string
 	Empty            bool
+	KeyType          IndexType
 	IndexOption      *IndexOption
 }
 
@@ -2501,7 +2514,7 @@ func (node *UniqueIndex) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 		ctx.WriteIdentifier(Identifier(node.Name))
 	}
-	if !node.Empty {
+	if !node.Empty && (!ctx.preserveIndexType || node.KeyType == INDEX_TYPE_INVALID) {
 		ctx.WriteString(" using none")
 	}
 	if node.KeyParts != nil {
@@ -2512,6 +2525,10 @@ func (node *UniqueIndex) Format(ctx *FmtCtx) {
 			prefix = ", "
 		}
 		ctx.WriteByte(')')
+	}
+	if ctx.preserveIndexType && node.KeyType != INDEX_TYPE_INVALID {
+		ctx.WriteString(" using ")
+		ctx.WriteString(node.KeyType.sqlKeyword())
 	}
 	if node.IndexOption != nil {
 		ctx.WriteByte(' ')
