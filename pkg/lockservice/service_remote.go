@@ -100,6 +100,7 @@ var methodVersions = map[pb.Method]int64{
 	pb.Method_GetTxnLock:             defines.MORPCVersion1,
 	pb.Method_GetLockHolder:          defines.MORPCVersion2,
 	pb.Method_GetWaitingList:         defines.MORPCVersion1,
+	pb.Method_GetWaitEdge:            defines.MORPCVersion2,
 	pb.Method_KeepRemoteLock:         defines.MORPCVersion1,
 	pb.Method_GetBind:                defines.MORPCVersion1,
 	pb.Method_KeepLockTableBind:      defines.MORPCVersion1,
@@ -312,6 +313,7 @@ func (s *service) initRemoteHandler() {
 		s.handleRemoteGetLock)
 	s.remote.server.RegisterMethodHandler(pb.Method_GetLockHolder,
 		s.handleRemoteGetLockHolder)
+	s.remote.server.RegisterMethodHandler(pb.Method_GetWaitEdge, s.handleGetWaitEdge)
 	s.remote.server.RegisterMethodHandler(pb.Method_GetWaitingList,
 		s.handleRemoteGetWaitingList)
 	s.remote.server.RegisterMethodHandler(pb.Method_KeepRemoteLock,
@@ -946,8 +948,13 @@ func (s *service) handleAbortRemoteDeadlockTxn(
 	req *pb.Request,
 	resp *pb.Response,
 	cs morpc.ClientSession) {
-	s.abortDeadlockTxn(req.GetAbortRemoteDeadlockTxn().Txn, ErrDeadLockDetected)
-	resp.AbortRemoteDeadlockTxn.OK = true
+	// Routing uses the CN UUID, but wait generations belong to the exact
+	// service instance. Never forward an abort back to a restarted owner.
+	wait := req.GetAbortRemoteDeadlockTxn().Txn
+	resp.AbortRemoteDeadlockTxn.OK = wait.WaiterAddress == s.serviceID
+	if resp.AbortRemoteDeadlockTxn.OK {
+		s.abortDeadlockTxn(wait, ErrDeadLockDetected)
+	}
 	writeResponse(s.logger, cancel, resp, nil, cs)
 }
 
@@ -1322,6 +1329,10 @@ func (s *service) handleFetchWhoWaitingMe(ctx context.Context) {
 				})
 			stopServiceCancel()
 			fetchCancel()
+			if fetchErr == errWaitSnapshotRetired {
+				w.resp.GetWaitingList.WaitingList = nil
+				fetchErr = nil
+			}
 			writeResponse(s.logger, w.cancel, w.resp, fetchErr, w.cs)
 		}
 	}

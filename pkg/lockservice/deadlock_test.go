@@ -29,7 +29,7 @@ import (
 
 // check injects a synthetic graph edge without a local wait queue.
 func (d *detector) check(holder []byte, txn pb.WaitTxn) error {
-	return d.enqueue(holder, txn, nil, nil)
+	return d.enqueue(holder, txn, nil, "", nil)
 }
 
 func TestCheckWithDeadlock(t *testing.T) {

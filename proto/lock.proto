@@ -137,6 +137,8 @@ enum Method {
   CheckActiveTxn     = 19;
   // ResolveForwardBind resolves a mirror's cold binding without admitting a lock.
   ResolveForwardBind = 20;
+  // GetWaitEdge reads one lock dependency without fetching held keys.
+  GetWaitEdge        = 21;
 }
 
 enum Status {
@@ -172,6 +174,7 @@ message Request {
   GetLockHolderRequest       GetLockHolder       = 19 [(gogoproto.nullable) = false];
   AbortRemoteDeadlockTxnRequest    AbortRemoteDeadlockTxn      = 20 [(gogoproto.nullable) = false];
   CheckActiveTxnRequest      CheckActiveTxn      = 21 [(gogoproto.nullable) = false];
+  GetWaitEdgeRequest         GetWaitEdge         = 22;
 }
 
 
@@ -203,6 +206,7 @@ message Response {
     AbortRemoteDeadlockTxnResponse    AbortRemoteDeadlockTxn      = 20 [(gogoproto.nullable) = false];
     GetLockHolderResponse      GetLockHolder       = 21 [(gogoproto.nullable) = false];
     CheckActiveTxnResponse     CheckActiveTxn      = 22 [(gogoproto.nullable) = false];
+    GetWaitEdgeResponse        GetWaitEdge        = 23;
 }
 
 // LockRequest lock request
@@ -482,4 +486,26 @@ message CheckActiveTxnRequest {
 message CheckActiveTxnResponse {
   bool Valid  = 1;
   bool Active = 2;
+}
+
+// A lookup starts at the transaction origin. Only the caller may follow
+// one redirect to the service processing its outstanding Lock request.
+message GetWaitEdgeRequest {
+  string ServiceID = 1;
+  WaitTxn Txn = 2 [(gogoproto.nullable) = false];
+  bool OwnerOnly = 3;
+}
+
+enum WaitEdgeState {
+  Unknown  = 0;
+  Terminal = 1;
+  Owner    = 2;
+  Edge     = 3;
+}
+
+message GetWaitEdgeResponse {
+  WaitEdgeState State = 1;
+  string Owner = 2;
+  WaitTxn Waiter = 3 [(gogoproto.nullable) = false];
+  WaitTxn Holder = 4 [(gogoproto.nullable) = false];
 }

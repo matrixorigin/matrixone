@@ -380,8 +380,15 @@ func (c *client) asyncSend(
 					address = s.LockServiceAddress
 					return false
 				})
-		case pb.Method_GetWaitingList:
-			sid = getUUIDFromServiceIdentifier(request.GetWaitingList.Txn.CreatedOn)
+		case pb.Method_GetWaitingList, pb.Method_GetWaitEdge:
+			target := request.GetWaitingList.Txn.CreatedOn
+			if method == pb.Method_GetWaitEdge {
+				if request.GetWaitEdge == nil || request.GetWaitEdge.ServiceID == "" {
+					return returnError(moerr.NewInternalErrorNoCtx("missing wait edge target"))
+				}
+				target = request.GetWaitEdge.ServiceID
+			}
+			sid = getUUIDFromServiceIdentifier(target)
 			lookupErr = lookupCN(
 				clusterservice.NewServiceIDSelector(sid),
 				func(s metadata.CNService) bool {
@@ -471,17 +478,30 @@ func (c *client) asyncSend(
 		transport = c.activeTxnTransport()
 	}
 	outbound := request
-	if !useKeeperTransport && (method == pb.Method_GetBind || method == pb.Method_ResolveForwardBind) {
-		// The binding lookup may return on cancellation while the writer
-		// still has its request queued. Give it an independent pooled copy.
-		outbound = acquireRequest()
-		outbound.Method = method
-		outbound.GetBind = request.GetBind
-		outbound.GetBind.XXX_unrecognized = bytes.Clone(request.GetBind.XXX_unrecognized)
-		if method == pb.Method_ResolveForwardBind {
-			outbound.Lock.Options.ForwardTo = request.Lock.Options.ForwardTo
-			outbound.Lock.TxnID = bytes.Clone(request.Lock.TxnID)
+	// A canceled lookup may return while the writer is still blocked. Give
+	// the writer its own request, including any caller-owned byte slices.
+	if !useKeeperTransport {
+		switch method {
+		case pb.Method_GetBind, pb.Method_ResolveForwardBind:
+			outbound = acquireRequest()
+			outbound.Method = method
+			outbound.GetBind = request.GetBind
+			outbound.GetBind.XXX_unrecognized = bytes.Clone(request.GetBind.XXX_unrecognized)
+			if method == pb.Method_ResolveForwardBind {
+				outbound.Lock.Options.ForwardTo = request.Lock.Options.ForwardTo
+				outbound.Lock.TxnID = bytes.Clone(request.Lock.TxnID)
+			}
+		case pb.Method_GetWaitEdge:
+			outbound = acquireRequest()
+			outbound.Method = method
+			q := *request.GetWaitEdge
+			q.Txn.TxnID = bytes.Clone(q.Txn.TxnID)
+			q.Txn.XXX_unrecognized = bytes.Clone(q.Txn.XXX_unrecognized)
+			q.XXX_unrecognized = bytes.Clone(q.XXX_unrecognized)
+			outbound.GetWaitEdge = &q
 		}
+	}
+	if outbound != request {
 		ctx = morpc.WithRequestRelease(ctx, releaseLockRequest)
 	}
 	f, err := transport.Send(ctx, address, outbound)
