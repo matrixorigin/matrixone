@@ -46,6 +46,50 @@ type Campaign struct {
 	PortBase       int               `json:"port_base"`
 	Seed           uint64            `json:"seed"`
 	ExclusiveHost  bool              `json:"exclusive_host"`
+	// MOCacheBytes is MO's in-memory file cache at the full MemoryBytes budget;
+	// trials with a smaller budget get a proportional share. Zero keeps the
+	// launch template's setting.
+	MOCacheBytes int64 `json:"mo_cache_bytes,omitempty"`
+	// HugeFreeBytes, when positive, makes the controller prepare the host before
+	// every query arm until this much memory is free in blocks of a huge page or more.
+	HugeFreeBytes int64 `json:"huge_free_bytes,omitempty"`
+	// DiscardResults leaves scored results unread by the worker.
+	DiscardResults bool `json:"discard_results,omitempty"`
+	// MOHugePages turns on MO's enable_huge_pages session variable.
+	MOHugePages bool `json:"mo_huge_pages,omitempty"`
+	// MOAutoSpill keeps MO's automatic aggregation spill decision instead of the
+	// fixed 2 GiB threshold, which can write to storage while memory is free.
+	MOAutoSpill bool `json:"mo_auto_spill,omitempty"`
+	// RefreshMOStatistics repeats ANALYZE TABLE in warm trials after MO starts,
+	// because MO keeps those results in memory only. DuckDB persists its own.
+	RefreshMOStatistics bool `json:"refresh_mo_statistics,omitempty"`
+	// WarmPairs is the number of paired starts of the warm experiment, and
+	// WarmRepetitions the number of scored passes in each. Zero means 10 and 1.
+	WarmPairs       int `json:"warm_pairs,omitempty"`
+	WarmRepetitions int `json:"warm_repetitions,omitempty"`
+	// WarmupPasses is the number of complete unscored passes before a warm window;
+	// zero means one.
+	WarmupPasses int `json:"warmup_passes,omitempty"`
+	// ConsecutiveRuns runs each query WarmRepetitions+1 times in a row in place of
+	// complete passes: the first run is reported alone, and no warm-up precedes it.
+	ConsecutiveRuns bool `json:"consecutive_runs,omitempty"`
+	// RequireNoReads rejects a warm window that read anything from storage.
+	RequireNoReads bool `json:"require_no_reads,omitempty"`
+	// IdleHostPercent, when positive, delays every query arm until the whole host
+	// used at most this share of its CPU time for 30 seconds.
+	IdleHostPercent float64 `json:"idle_host_percent,omitempty"`
+	// SettleBackground waits for background work to end after loading and before
+	// every scored window, and pauses MO's automatic merges in query arms.
+	SettleBackground bool `json:"settle_background,omitempty"`
+	// MergeWaitMinutes is the longest time that MO keeps running after loading to
+	// finish its timer-driven merges once, before any measurement.
+	MergeWaitMinutes int `json:"merge_wait_minutes,omitempty"`
+	// ReuseData names, per engine, the root of an earlier campaign whose loaded
+	// data this one measures in place instead of loading again.
+	ReuseData map[string]string `json:"reuse_data,omitempty"`
+	// DeliveredQueries are repeated on MO after the scored window as plain
+	// queries, whose results are encoded and sent, to bound what PERFORM leaves out.
+	DeliveredQueries []int `json:"delivered_queries,omitempty"`
 	// AllowMultipleL3 admits application CPUs that do not share one L3 cache.
 	AllowMultipleL3 bool `json:"allow_multiple_l3,omitempty"`
 }
@@ -54,6 +98,30 @@ const (
 	minMemoryBytes = 4 << 30
 	maxCPUs        = 1024
 )
+
+// moCacheBytes scales the configured cache with the trial's memory budget.
+func (c Campaign) moCacheBytes(t Trial) int64 {
+	return (t.MemoryBytes >> 20) * (c.MOCacheBytes >> 20) / (c.MemoryBytes >> 20) << 20
+}
+
+// scales lists the scale factors in order. The warm mode runs those with a
+// dataset; the other modes have a fixed set.
+func (c Campaign) scales() []string {
+	switch c.Mode {
+	case "sf1-smoke":
+		return []string{"1"}
+	case "warm":
+		return slices.DeleteFunc([]string{"1", "10", "100"}, func(sf string) bool { return c.Datasets[sf] == "" })
+	default:
+		return []string{"1", "10", "100"}
+	}
+}
+
+// forbidsReads selects the trials whose data must stay in memory. Trials with a
+// reduced budget may spill, and the process trials start without warmed data.
+func (c Campaign) forbidsReads(t Trial) bool {
+	return c.RequireNoReads && t.MemoryBytes == c.MemoryBytes && slices.Contains([]string{"smoke", "warm", "cpu", "concurrency"}, t.Experiment)
+}
 
 func (c Campaign) validate() error {
 	if c.Version != formatVersion || !filepath.IsAbs(c.Root) || !filepath.IsAbs(c.MOSource) || !filepath.IsAbs(c.MOBinary) || c.MORevision == "" || c.MOBuild == "" {
@@ -64,6 +132,37 @@ func (c Campaign) validate() error {
 	}
 	if len(c.CPUs) == 0 || len(c.CPUs) > maxCPUs || len(c.ControllerCPUs) == 0 || c.MemoryBytes < minMemoryBytes || c.MemoryBytes%(1<<30) != 0 || c.DiskBytes <= 0 || c.ReserveBytes < 8<<30 || c.ProfileBytes <= 0 || c.PortBase < 10000 || c.PortBase > 64000 {
 		return errors.New("invalid frozen resource envelope")
+	}
+	if c.MOCacheBytes < 0 || c.MOCacheBytes%(1<<20) != 0 || c.MOCacheBytes > c.MemoryBytes/4*3 {
+		return errors.New("MO cache must be whole MiB and leave a quarter of the memory budget for execution")
+	}
+	if c.WarmPairs < 0 || c.WarmPairs > 100 || c.WarmRepetitions < 0 || c.WarmRepetitions > 100 {
+		return errors.New("warm pairs and repetitions must be between 0 and 100")
+	}
+	if c.WarmupPasses < 0 || c.WarmupPasses > 5 {
+		return errors.New("warm-up passes must be between 0 and 5")
+	}
+	if c.IdleHostPercent < 0 || c.IdleHostPercent > 100 {
+		return errors.New("idle host threshold must be a percentage")
+	}
+	if c.HugeFreeBytes < 0 || c.HugeFreeBytes > c.MemoryBytes {
+		return errors.New("prepared free memory must be within the memory budget")
+	}
+	if c.ConsecutiveRuns && (c.Mode != "warm" || c.WarmRepetitions < 1 || c.WarmupPasses != 0) {
+		return errors.New("consecutive runs need warm mode, warm repetitions and no warm-up passes")
+	}
+	if c.MergeWaitMinutes < 0 || c.MergeWaitMinutes > 180 {
+		return errors.New("merge wait must be between 0 and 180 minutes")
+	}
+	for engine, root := range c.ReuseData {
+		if c.Mode != "warm" || (engine != "mo" && engine != "duckdb") || !filepath.IsAbs(root) || root == c.Root {
+			return errors.New("reused data needs warm mode, a known engine and the absolute root of another campaign")
+		}
+	}
+	for _, q := range c.DeliveredQueries {
+		if !c.DiscardResults || q < 1 || q > 22 {
+			return errors.New("delivered queries must be TPC-H queries of a campaign that discards results")
+		}
 	}
 	seen := map[int]bool{}
 	for _, list := range [][]int{c.CPUs, c.ControllerCPUs} {
@@ -77,11 +176,8 @@ func (c Campaign) validate() error {
 	if !c.ExclusiveHost {
 		return errors.New("an exclusive benchmark window must be declared before admission")
 	}
-	needed := []string{"1"}
-	if c.Mode != "sf1-smoke" {
-		needed = []string{"1", "10", "100"}
-	}
-	if len(c.Datasets) != len(needed) {
+	needed := c.scales()
+	if len(needed) == 0 || len(c.Datasets) != len(needed) {
 		return errors.New("dataset selection differs from declared campaign mode")
 	}
 	for _, sf := range needed {
@@ -103,6 +199,8 @@ type Trial struct {
 	Block       int      `json:"block"`
 	Queries     []int    `json:"queries"`
 	Arms        []string `json:"arms"`
+	// Repetitions counts scored passes in one start; zero means one.
+	Repetitions int `json:"repetitions,omitempty"`
 }
 
 func allQueries() []int {
@@ -131,15 +229,22 @@ func schedule(c Campaign) []Trial {
 			if len(queries) == 1 {
 				id += fmt.Sprintf("-q%02d", queries[0])
 			}
-			out = append(out, Trial{id, experiment, sf, cores, memory, clients, block, append([]int(nil), queries...), arms})
+			out = append(out, Trial{ID: id, Experiment: experiment, Scale: sf, Cores: cores, MemoryBytes: memory, Clients: clients, Block: block, Queries: append([]int(nil), queries...), Arms: arms})
 		}
 	}
 	if c.Mode == "sf1-smoke" {
 		add("smoke", "1", len(c.CPUs), c.MemoryBytes, 1, 1, allQueries())
 		return out
 	}
-	for _, sf := range []string{"1", "10", "100"} {
-		add("warm", sf, len(c.CPUs), c.MemoryBytes, 1, 10, allQueries())
+	pairs := c.WarmPairs
+	if pairs == 0 {
+		pairs = 10
+	}
+	for _, sf := range c.scales() {
+		add("warm", sf, len(c.CPUs), c.MemoryBytes, 1, pairs, allQueries())
+	}
+	for i := range out {
+		out[i].Repetitions = c.WarmRepetitions
 	}
 	if c.Mode == "warm" {
 		return out
@@ -248,7 +353,7 @@ func preflight(ctx context.Context, path string) (p Preflight, retErr error) {
 	if raw, err := commandOutput(ctx, c.MOSource, nil, "git", "rev-parse", "HEAD"); err == nil {
 		p.Hardware["mo_checkout_head"] = strings.TrimSpace(string(raw))
 	}
-	for _, file := range []string{"/proc/cpuinfo", "/proc/meminfo", "/proc/sys/kernel/perf_event_paranoid", "/proc/version"} {
+	for _, file := range []string{"/proc/cpuinfo", "/proc/meminfo", "/proc/sys/kernel/perf_event_paranoid", "/proc/version", thpModeFile} {
 		if b, err := os.ReadFile(file); err == nil {
 			p.Hardware[file] = string(b)
 		}
@@ -279,8 +384,8 @@ func preflight(ctx context.Context, path string) (p Preflight, retErr error) {
 		return p, err
 	}
 	p.FreeBytes = free
-	if free < 2*c.DiskBytes+c.ReserveBytes+c.ProfileBytes {
-		p.Errors = append(p.Errors, "insufficient space for two engine allowances, profile quota and reserve")
+	if loads := int64(2 - len(c.ReuseData)); free < loads*c.DiskBytes+c.ReserveBytes+c.ProfileBytes {
+		p.Errors = append(p.Errors, "insufficient space for the engines to load, the profile quota and the reserve")
 	}
 	if err := checkPersistentFS(c.Root); err != nil {
 		p.Errors = append(p.Errors, err.Error())

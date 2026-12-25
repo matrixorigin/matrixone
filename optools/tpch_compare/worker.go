@@ -49,7 +49,33 @@ type WorkerRequest struct {
 	Profile         *ProfileSpec  `json:"profile,omitempty"`
 	WarmupSelected  bool          `json:"warmup_selected_only,omitempty"`
 	MaxWindowNS     int64         `json:"max_window_ns,omitempty"`
+	DiscardResults  bool          `json:"discard_results,omitempty"`
+	// PauseMerges stops MO from starting background merges until it restarts.
+	PauseMerges bool `json:"pause_merges,omitempty"`
+	// ConsecutiveRuns repeats each query in a row, after one run that is reported
+	// alone. With RequireNoReads, warm runs that read storage are replaced.
+	ConsecutiveRuns bool `json:"consecutive_runs,omitempty"`
+	RequireNoReads  bool `json:"require_no_reads,omitempty"`
+	// MergeWaitMinutes is the longest wait for MO's merges after loading.
+	MergeWaitMinutes int `json:"merge_wait_minutes,omitempty"`
+	// CheckKeyOverlap refuses to measure MO data that its merges left badly clustered.
+	CheckKeyOverlap bool `json:"check_key_overlap,omitempty"`
+	// WarmupPasses repeats the warm-up; zero means one pass.
+	WarmupPasses int `json:"warmup_passes,omitempty"`
+	// DeliveredQueries run on MO as plain queries after the scored window.
+	DeliveredQueries []int `json:"delivered_queries,omitempty"`
+	// RefreshStatistics repeats MO's ANALYZE TABLE before the warm-up pass.
+	RefreshStatistics bool `json:"refresh_statistics,omitempty"`
 }
+
+// discardFor names the engine whose results are left out, or is empty.
+func (r WorkerRequest) discardFor() string {
+	if r.DiscardResults {
+		return r.Engine.Name
+	}
+	return ""
+}
+
 type QueryReceipt struct {
 	Query      int     `json:"query"`
 	Repetition int     `json:"repetition"`
@@ -57,28 +83,40 @@ type QueryReceipt struct {
 	Error      string  `json:"error,omitempty"`
 	Reference  string  `json:"reference,omitempty"`
 	Stream     int     `json:"stream,omitempty"`
+	// ReadBytes and WriteBytes are the storage I/O of all application processes
+	// during a consecutive run.
+	ReadBytes  uint64 `json:"read_bytes,omitempty"`
+	WriteBytes uint64 `json:"write_bytes,omitempty"`
 }
 type WorkerReceipt struct {
-	Version       int                      `json:"version"`
-	Engine        string                   `json:"engine"`
-	EngineVersion string                   `json:"engine_version"`
-	GoVersion     string                   `json:"go_version"`
-	Build         string                   `json:"build"`
-	Dataset       FileID                   `json:"dataset"`
-	Binary        FileID                   `json:"binary"`
-	Settings      map[string]string        `json:"effective_settings"`
-	Variant       string                   `json:"variant"`
-	Started       time.Time                `json:"started"`
-	Finished      time.Time                `json:"finished"`
-	Queries       []QueryReceipt           `json:"queries,omitempty"`
-	Load          *LoadReceipt             `json:"load,omitempty"`
-	Error         string                   `json:"error,omitempty"`
-	Cleanup       string                   `json:"cleanup"`
-	WaveNS        int64                    `json:"wave_ns,omitempty"`
-	Controlled    bool                     `json:"controlled,omitempty"`
-	Clients       int                      `json:"clients,omitempty"`
-	RuntimeBefore map[string]RuntimeMetric `json:"runtime_before,omitempty"`
-	RuntimeAfter  map[string]RuntimeMetric `json:"runtime_after,omitempty"`
+	Version       int                   `json:"version"`
+	Engine        string                `json:"engine"`
+	EngineVersion string                `json:"engine_version"`
+	GoVersion     string                `json:"go_version"`
+	Build         string                `json:"build"`
+	Dataset       FileID                `json:"dataset"`
+	Binary        FileID                `json:"binary"`
+	Settings      map[string]string     `json:"effective_settings"`
+	Variant       string                `json:"variant"`
+	Started       time.Time             `json:"started"`
+	Finished      time.Time             `json:"finished"`
+	Queries       []QueryReceipt        `json:"queries,omitempty"`
+	First         []QueryReceipt        `json:"first_runs,omitempty"`
+	Replaced      []QueryReceipt        `json:"replaced_runs,omitempty"`
+	Load          *LoadReceipt          `json:"load,omitempty"`
+	Delivered     []QueryReceipt        `json:"delivered,omitempty"`
+	Objects       map[string]int64      `json:"mo_objects,omitempty"`
+	Merges        map[string]MergeState `json:"mo_merges,omitempty"`
+	KeyOverlap    map[string]float64    `json:"mo_key_overlap,omitempty"`
+	// RepairedOverlap holds the shares that made the tool merge a table again.
+	RepairedOverlap map[string]float64       `json:"mo_repaired_overlap,omitempty"`
+	Error           string                   `json:"error,omitempty"`
+	Cleanup         string                   `json:"cleanup"`
+	WaveNS          int64                    `json:"wave_ns,omitempty"`
+	Controlled      bool                     `json:"controlled,omitempty"`
+	Clients         int                      `json:"clients,omitempty"`
+	RuntimeBefore   map[string]RuntimeMetric `json:"runtime_before,omitempty"`
+	RuntimeAfter    map[string]RuntimeMetric `json:"runtime_after,omitempty"`
 }
 
 var identifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
@@ -140,6 +178,9 @@ func runWorker(ctx context.Context, r WorkerRequest, control *workerControl) (ou
 	if r.MaxWindowNS < 0 || r.MaxWindowNS > int64(60*time.Second) {
 		return out, errors.New("invalid diagnostic window cap")
 	}
+	if r.DiscardResults && (r.Operation != "queries" || r.Reference || r.Unlimited || r.Profile != nil) {
+		return out, errors.New("discarded results cannot be checked or profiled")
+	}
 	if err := os.Mkdir(r.OutputRoot, 0750); err != nil {
 		return out, fmt.Errorf("worker output must be a new directory: %w", err)
 	}
@@ -191,7 +232,7 @@ func runWorker(ctx context.Context, r WorkerRequest, control *workerControl) (ou
 	if err := conn.QueryRowContext(ctx, "SELECT version()").Scan(&out.EngineVersion); err != nil {
 		return out, err
 	}
-	out.Settings, err = effectiveSettings(ctx, conn, r.Engine.Name)
+	out.Settings, err = effectiveSettings(ctx, conn, r.Engine)
 	if err != nil {
 		return out, err
 	}
@@ -201,6 +242,18 @@ func runWorker(ctx context.Context, r WorkerRequest, control *workerControl) (ou
 	case "load":
 		receipt, err := bulkLoad(ctx, conn, r.Engine, r.DatasetRoot, d)
 		out.Load = &receipt
+		if err == nil && r.MergeWaitMinutes > 0 && r.Engine.Name == "mo" {
+			start := time.Now()
+			limit := time.Duration(r.MergeWaitMinutes) * time.Minute
+			receipt.MergesFinished, err = awaitMerges(ctx, conn, r.Engine.Database, d.Tables, limit)
+			if err == nil {
+				out.KeyOverlap, out.RepairedOverlap, err = repairKeyOverlap(ctx, conn, r.Engine.Database, d.Tables, limit)
+			}
+			receipt.MergeWaitNS = time.Since(start).Nanoseconds()
+		}
+		return out, err
+	case "merges":
+		out.KeyOverlap, out.RepairedOverlap, err = repairKeyOverlap(ctx, conn, r.Engine.Database, d.Tables, time.Duration(r.MergeWaitMinutes)*time.Minute)
 		return out, err
 	case "verify":
 		for _, t := range d.Tables {
@@ -216,13 +269,49 @@ func runWorker(ctx context.Context, r WorkerRequest, control *workerControl) (ou
 		if r.Repetitions < 1 || len(r.Queries) < 1 || len(r.Queries) > 22 {
 			return out, errors.New("nonempty bounded query selection required")
 		}
+		if r.Engine.Name == "mo" {
+			if out.Merges, err = mergeStates(ctx, conn, r.Engine.Database, d.Tables); err != nil {
+				return out, err
+			}
+			if out.KeyOverlap, err = keyOverlaps(ctx, conn, r.Engine.Database, d.Tables); err != nil {
+				return out, err
+			}
+			if r.CheckKeyOverlap {
+				if err := checkKeyOverlap(out.KeyOverlap); err != nil {
+					return out, err
+				}
+			}
+		}
+		if r.PauseMerges && r.Engine.Name == "mo" {
+			if err := pauseMerges(ctx, conn); err != nil {
+				return out, err
+			}
+			out.Settings["automatic_merge"] = "paused"
+		}
+		if r.Engine.Name == "mo" {
+			if out.Objects, err = countObjects(ctx, conn, r.Engine.Database, d.Tables); err != nil {
+				return out, err
+			}
+		}
+		if r.RefreshStatistics && r.Engine.Name == "mo" {
+			if err := analyzeTables(ctx, conn, r.Engine.Name, d.Tables); err != nil {
+				return out, err
+			}
+		}
 		var evidence *runtimeEvidence
 		if r.Profile != nil || r.MaxWindowNS > 0 {
 			evidence = &runtimeEvidence{}
 		}
-		out.Queries, out.WaveNS, err = runQueryStreams(ctx, db, conn, r, d, control, evidence)
+		if r.ConsecutiveRuns {
+			err = runConsecutive(ctx, conn, r, d, control, applicationIO, &out)
+		} else {
+			out.Queries, out.WaveNS, err = runQueryStreams(ctx, db, conn, r, d, control, evidence)
+		}
 		if evidence != nil {
 			out.RuntimeBefore, out.RuntimeAfter = evidence.before, evidence.after
+		}
+		if err == nil && r.Engine.Name == "mo" {
+			out.Delivered, err = runDelivered(ctx, conn, r, d)
 		}
 		return out, err
 	default:

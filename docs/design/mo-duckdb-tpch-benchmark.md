@@ -88,6 +88,29 @@ generated substitution-parameter sets, prepared statements, global tuning,
 shared Parquet scans, refresh functions, and multi-node MO scaling. They do not
 replace the native-storage baseline.
 
+### 2.1 Warm campaigns
+
+The sections below describe the original full campaign on the 7950X3D. A campaign
+in mode `warm` compares execution time alone. Where they differ, it follows these
+rules instead:
+
+- Data is loaded once. MO is asked to merge level 0 and keeps running until it finds
+  nothing more to merge, for at most `merge_wait_minutes`, and later campaigns reuse
+  the data. If the merges left `lineitem` with overlapping objects, which slows Q18,
+  the tool merges those again and reports it, or stops with an error if that fails.
+  Merges are paused in query arms. Receipts record the object count of every MO table.
+- Each engine starts once. With `consecutive_runs` every query runs several times in
+  a row; the first run is reported alone and the others are averaged. Otherwise
+  complete warm-up passes precede complete scored passes. There is no pilot. With
+  one start, the results say nothing about the variation between starts.
+- Before each start the controller waits for an idle host and prepares free
+  memory in blocks of at least one huge page.
+- With `discard_results` the clock covers parsing, planning and execution on an
+  open connection. MO runs `PERFORM`; DuckDB still materializes its result in
+  memory, a step that MO skips. Plain runs of chosen queries bound the difference.
+- A warm run that read from storage is repeated, and the report lists it. With complete
+  passes, the whole arm is repeated.
+
 ## 3. Dataset, schema, and query contract
 
 Use the pinned TPC-H tools/specification 3.0.1 as the starting point for DBGEN,
@@ -213,8 +236,9 @@ as the authoritative total cap. Include page-cache charges, background workers,
 temporary files and client allocations. An OOM is a capacity outcome, not a slow
 query to discard.
 
-Pin session `agg_spill_mem = 2147483648` on every MO benchmark connection and
-record the effective value. This is a per-aggregation-worker threshold; the
+Pin session `agg_spill_mem = 2147483648` on every MO benchmark connection, unless
+the campaign sets `mo_auto_spill`, and record the effective value. This is a
+per-aggregation-worker threshold; the
 application cgroup retains its original total memory allowance. The explicit
 positive value bypasses auto mode's adaptive spill decision, while execution
 allocation accounting and hard resource limits remain active. Runs using this
@@ -278,7 +302,9 @@ time-to-first-row, time-to-final-row, and cleanup time separately. For an empty
 result, first-row latency is N/A. Do not time only obtaining a result handle or
 returning the first batch.
 
-Client decoding and bounded result capture are included in the primary latency.
+Client decoding and bounded result capture are included in the primary latency,
+unless the campaign sets `discard_results`; its report then states that results
+were left unread.
 Both arms use the same consumer. Sorting, full comparison and report formatting
 occur after the clock. Record capture bytes and spill so client work can be
 interpreted. Keep a separate simple-query/driver control; do not subtract its

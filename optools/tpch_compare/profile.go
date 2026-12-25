@@ -374,6 +374,7 @@ func profilePilotTiming(c Campaign, p Preflight, f Frozen, scale, engine string,
 		return PreparedEngine{}, 0, err
 	}
 	expected := runRequest(trial, true)
+	expected.PauseMerges = c.SettleBackground
 	expected.Engine = prepared.Deployment.Engine
 	expected.DatasetRoot, expected.OutputRoot = c.Datasets[scale], request.OutputRoot
 	if !reflect.DeepEqual(request, expected) {

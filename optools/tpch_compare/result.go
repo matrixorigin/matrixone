@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"math/big"
@@ -271,38 +272,55 @@ func drain(ctx context.Context, conn interface {
 }
 
 func executeUnit(ctx context.Context, conn *sql.Conn, q Query, path string, limit int64) (cap Capture, retErr error) {
-	return executeUnitClock(ctx, conn, q, path, limit, nil, nil)
+	return executeUnitClock(ctx, conn, q, path, limit, "", nil, nil)
 }
 
-func executeUnitClock(ctx context.Context, conn *sql.Conn, q Query, path string, limit int64, clock *waveClock, native *nativeProfile) (cap Capture, retErr error) {
-	cap.Version = formatVersion
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return cap, err
+// discard executes a statement to completion without delivering its rows to the
+// worker. MO's PERFORM runs the query but neither encodes nor sends its rows. The
+// DuckDB driver returns once the engine has materialized the result in memory.
+func discard(ctx context.Context, conn *sql.Conn, engine, s string) error {
+	if engine == "mo" {
+		_, err := conn.ExecContext(ctx, "PERFORM "+s)
+		return err
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			retErr = errors.Join(retErr, f.Close())
+	rows, err := conn.QueryContext(ctx, s)
+	if err != nil {
+		return err
+	}
+	return errors.Join(rows.Close(), rows.Err())
+}
+
+// executeUnitClock times one query unit. With discardFor, the name of the
+// engine, the result is not captured: the receipt then has no file and a row count
+// of -1, which no comparison accepts.
+func executeUnitClock(ctx context.Context, conn *sql.Conn, q Query, path string, limit int64, discardFor string, clock *waveClock, native *nativeProfile) (cap Capture, retErr error) {
+	cap.Version = formatVersion
+	capture := &rowCapture{}
+	if discardFor == "" {
+		var err error
+		if capture, err = newRowCapture(path, limit); err != nil {
+			return cap, err
 		}
-	}()
-	h := sha256.New()
-	lw := &limitedWriter{io.MultiWriter(f, h), limit}
-	buffer := bufio.NewWriterSize(lw, 64<<10)
-	encoder := json.NewEncoder(buffer)
+		defer func() { retErr = errors.Join(retErr, capture.close()) }()
+	}
 	start := time.Now()
 	if clock != nil {
 		clock.start(start)
 	}
 	var first, last *time.Time
+	var err error
 	for i, s := range q.Statements {
 		if err = native.statement(ctx, conn, i); err != nil {
 			break
 		}
-		if i == q.ResultStatement {
-			cap.Columns, cap.Rows, first, last, err = drain(ctx, conn, s, q.Columns, func(row Row) error { return encoder.Encode(row) })
-		} else {
+		switch {
+		case i != q.ResultStatement:
 			_, err = conn.ExecContext(ctx, s)
+		case discardFor != "":
+			cap.Rows = -1
+			err = discard(ctx, conn, discardFor, s)
+		default:
+			cap.Columns, cap.Rows, first, last, err = drain(ctx, conn, s, q.Columns, func(row Row) error { return capture.encoder.Encode(row) })
 		}
 		if err == nil {
 			err = native.finish(i)
@@ -318,9 +336,7 @@ func executeUnitClock(ctx context.Context, conn *sql.Conn, q Query, path string,
 		cancel()
 		err = errors.Join(err, cleanErr)
 	}
-	err = errors.Join(err, buffer.Flush())
-	err = errors.Join(err, f.Close())
-	closed = true
+	err = errors.Join(err, capture.close())
 	end := time.Now()
 	if clock != nil {
 		clock.finish(end)
@@ -335,8 +351,45 @@ func executeUnitClock(ctx context.Context, conn *sql.Conn, q Query, path string,
 		v := last.Sub(start).Nanoseconds()
 		cap.LastRowNS = &v
 	}
-	cap.File = FileID{Path: filepath.Base(path), SHA256: hex.EncodeToString(h.Sum(nil)), Bytes: limit - lw.Remaining}
+	if discardFor == "" {
+		cap.File = capture.id()
+	}
 	return cap, err
+}
+
+// rowCapture streams typed rows to a bounded, hashed file. The zero value
+// captures nothing.
+type rowCapture struct {
+	f       *os.File
+	hash    hash.Hash
+	limited *limitedWriter
+	limit   int64
+	buffer  *bufio.Writer
+	encoder *json.Encoder
+	closed  bool
+}
+
+func newRowCapture(path string, limit int64) (*rowCapture, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	lw := &limitedWriter{io.MultiWriter(f, h), limit}
+	buffer := bufio.NewWriterSize(lw, 64<<10)
+	return &rowCapture{f: f, hash: h, limited: lw, limit: limit, buffer: buffer, encoder: json.NewEncoder(buffer)}, nil
+}
+
+func (r *rowCapture) close() error {
+	if r.f == nil || r.closed {
+		return nil
+	}
+	r.closed = true
+	return errors.Join(r.buffer.Flush(), r.f.Close())
+}
+
+func (r *rowCapture) id() FileID {
+	return FileID{Path: filepath.Base(r.f.Name()), SHA256: hex.EncodeToString(r.hash.Sum(nil)), Bytes: r.limit - r.limited.Remaining}
 }
 
 type rowReader struct {

@@ -39,6 +39,8 @@ type Engine struct {
 	DSNEnv      string `json:"dsn_env,omitempty"`
 	Threads     int    `json:"threads"`
 	MemoryBytes int64  `json:"memory_bytes"`
+	HugePages   bool   `json:"huge_pages,omitempty"`
+	AutoSpill   bool   `json:"auto_spill,omitempty"`
 }
 
 func quoteSQL(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
@@ -90,7 +92,19 @@ func configureConn(ctx context.Context, db *sql.DB, e Engine) (*sql.Conn, error)
 	if err != nil {
 		return nil, err
 	}
-	settings := []string{"SET time_zone = '+00:00'", "SET sql_mode = 'ANSI,ONLY_FULL_GROUP_BY'", "SET div_precision_increment = 6", "SET save_query_result = off", "SET SESSION agg_spill_mem = 2147483648"}
+	settings := []string{"SET time_zone = '+00:00'", "SET sql_mode = 'ANSI,ONLY_FULL_GROUP_BY'", "SET div_precision_increment = 6", "SET save_query_result = off"}
+	if e.AutoSpill {
+		settings = append(settings, "SET SESSION agg_spill_mem = 0")
+	} else {
+		settings = append(settings, "SET SESSION agg_spill_mem = 2147483648")
+	}
+	if e.HugePages {
+		if e.Name != "mo" {
+			_ = conn.Close()
+			return nil, errors.New("huge pages are an MO session setting")
+		}
+		settings = append(settings, "SET SESSION enable_huge_pages = 1")
+	}
 	if e.Name == "duckdb" {
 		settings = []string{"SET TimeZone = 'UTC'", fmt.Sprintf("SET threads = %d", e.Threads), fmt.Sprintf("SET memory_limit = '%dB'", e.MemoryBytes*4/5), "SET enable_progress_bar = false", "SET default_null_order = 'NULLS_FIRST_ON_ASC_LAST_ON_DESC'"}
 	}
@@ -103,10 +117,14 @@ func configureConn(ctx context.Context, db *sql.DB, e Engine) (*sql.Conn, error)
 	return conn, nil
 }
 
-func effectiveSettings(ctx context.Context, conn *sql.Conn, engine string) (map[string]string, error) {
+func effectiveSettings(ctx context.Context, conn *sql.Conn, e Engine) (map[string]string, error) {
 	out := map[string]string{}
-	if engine == "mo" {
-		for _, name := range []string{"sql_mode", "time_zone", "div_precision_increment", "save_query_result", "agg_spill_mem"} {
+	if e.Name == "mo" {
+		names := []string{"sql_mode", "time_zone", "div_precision_increment", "save_query_result", "agg_spill_mem"}
+		if e.HugePages {
+			names = append(names, "enable_huge_pages")
+		}
+		for _, name := range names {
 			var v string
 			if err := conn.QueryRowContext(ctx, "SELECT @@session."+name).Scan(&v); err != nil {
 				return nil, err
@@ -139,6 +157,49 @@ type LoadReceipt struct {
 	LoadNS       int64 `json:"load_ns"`
 	StatisticsNS int64 `json:"statistics_ns"`
 	CheckpointNS int64 `json:"checkpoint_ns"`
+	// MergesFinished tells whether MO had no merges left when the wait of
+	// MergeWaitNS ended.
+	MergeWaitNS    int64 `json:"merge_wait_ns,omitempty"`
+	MergesFinished bool  `json:"merges_finished,omitempty"`
+}
+
+func pauseMerges(ctx context.Context, conn *sql.Conn) error {
+	var reply string
+	if err := conn.QueryRowContext(ctx, "SELECT mo_ctl('dn', 'inspect', 'merge switch off')").Scan(&reply); err != nil {
+		return fmt.Errorf("pause MO merges: %w", err)
+	}
+	if !strings.Contains(reply, "auto merge is disabled") {
+		return fmt.Errorf("pause MO merges: unexpected reply %q", reply)
+	}
+	return nil
+}
+
+// countObjects reports how many storage objects hold each MO table, which shows
+// whether background merges changed the data between runs.
+func countObjects(ctx context.Context, conn *sql.Conn, database string, tables []Table) (map[string]int64, error) {
+	out := map[string]int64{}
+	for _, t := range tables {
+		var n int64
+		query := fmt.Sprintf("SELECT COUNT(DISTINCT object_name) FROM metadata_scan('%s.%s', '%s') g", database, t.Name, t.Columns[0].Name)
+		if err := conn.QueryRowContext(ctx, query).Scan(&n); err != nil {
+			return nil, fmt.Errorf("count objects of %s: %w", t.Name, err)
+		}
+		out[t.Name] = n
+	}
+	return out, nil
+}
+
+func analyzeTables(ctx context.Context, conn *sql.Conn, engine string, tables []Table) error {
+	for _, t := range tables {
+		s := "ANALYZE " + t.Name
+		if engine == "mo" {
+			s = "ANALYZE TABLE " + t.Name
+		}
+		if _, err := conn.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("statistics %s: %w", t.Name, err)
+		}
+	}
+	return nil
 }
 
 func bulkLoad(ctx context.Context, conn *sql.Conn, e Engine, root string, d Dataset) (receipt LoadReceipt, retErr error) {
@@ -191,14 +252,8 @@ func bulkLoad(ctx context.Context, conn *sql.Conn, e Engine, root string, d Data
 	}
 	receipt.LoadNS = time.Since(start).Nanoseconds()
 	start = time.Now()
-	for _, t := range d.Tables {
-		s := "ANALYZE " + t.Name
-		if e.Name == "mo" {
-			s = "ANALYZE TABLE " + t.Name
-		}
-		if _, err := conn.ExecContext(ctx, s); err != nil {
-			return receipt, fmt.Errorf("statistics %s: %w", t.Name, err)
-		}
+	if err := analyzeTables(ctx, conn, e.Name, d.Tables); err != nil {
+		return receipt, err
 	}
 	receipt.StatisticsNS = time.Since(start).Nanoseconds()
 	start = time.Now()

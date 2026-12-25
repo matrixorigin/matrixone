@@ -309,7 +309,8 @@ func analyzePerfWithCommand(ctx context.Context, root string, command profileCom
 		defer cancel()
 		path := filepath.Join(root, "perf-script.txt")
 		fullCtx, fullCancel := context.WithTimeoutCause(bounded, 30*time.Second, errors.New("full callgraph conversion deadline"))
-		args := []string{"perf", "script", "-i", filepath.Join(root, "perf.record"), "-F", "pid,tid,time,period,event,ip,sym,dso"}
+		// Expanding inlined calls took over 18 s for a sample of one second.
+		args := []string{"perf", "script", "--no-inline", "-i", filepath.Join(root, "perf.record"), "-F", "pid,tid,time,period,event,ip,sym,dso"}
 		fullErr := command(fullCtx, path, 1<<30, args...)
 		fullCancel()
 		if fullErr != nil {

@@ -19,6 +19,8 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -79,8 +81,11 @@ type reportCell struct {
 	Queries  map[int][][]pairedTimes
 	Suites   []pairedTimes
 	Failures []string
+	Repeated []string
 	Arms     []ArmRecord
+	Workers  []WorkerReceipt
 	Expected int
+	Blocks   int // valid paired starts; each may hold several passes
 }
 
 func cellKey(t Trial) string {
@@ -144,6 +149,7 @@ func readCampaignEvidence(c Campaign, root string) (campaignEvidence, error) {
 		return campaignEvidence{}, err
 	}
 	seen := map[string]bool{}
+	versions := map[string]string{}
 	cells := map[string]*reportCell{}
 	for _, t := range f.Trials {
 		key := cellKey(t)
@@ -171,6 +177,9 @@ func readCampaignEvidence(c Campaign, root string) (campaignEvidence, error) {
 		}
 		key := cellKey(pair.Trial)
 		cell := cells[key]
+		for _, repeated := range pair.Repeated {
+			cell.Repeated = append(cell.Repeated, pair.Trial.ID+"/"+repeated)
+		}
 		if pair.Status != "pass" || pair.Error != "" {
 			cell.Failures = append(cell.Failures, pair.Trial.ID+": "+pair.Error)
 			continue
@@ -216,10 +225,40 @@ func readCampaignEvidence(c Campaign, root string) (campaignEvidence, error) {
 			if err := verifyTrialQueries(pair.Trial, f, request, receipt); err != nil {
 				return campaignEvidence{}, err
 			}
+			if engine == "mo" && len(receipt.Delivered) != len(request.DeliveredQueries)*request.Repetitions {
+				return campaignEvidence{}, errors.New("plain query timings are incomplete")
+			}
+			if value, ok := receipt.Settings["enable_huge_pages"]; engine == "mo" && ok && c.MOHugePages != (value == "1") {
+				return campaignEvidence{}, fmt.Errorf("%s: MO ran with enable_huge_pages=%s", pair.Trial.ID, value)
+			}
+			if c.preparesHost(pair.Trial, request.Operation) && (record.HostPrepared == nil || record.HostPrepared.HugeFreeBytes < uint64(c.HugeFreeBytes)) {
+				return campaignEvidence{}, fmt.Errorf("%s %s: host memory preparation receipt is missing or insufficient", pair.Trial.ID, engine)
+			}
+			if engine == "mo" && record.MOCacheBytes != c.moCacheBytes(pair.Trial) {
+				return campaignEvidence{}, fmt.Errorf("%s: MO cache size differs from campaign", pair.Trial.ID)
+			}
+			if err := c.checkWindowReads(record); err != nil {
+				return campaignEvidence{}, fmt.Errorf("%s %s: %w", pair.Trial.ID, engine, err)
+			}
 			if err := verifyScoredResources(c, record); err != nil {
 				return campaignEvidence{}, fmt.Errorf("%s %s: %w", pair.Trial.ID, engine, err)
 			}
+			if version, ok := versions[engine]; ok && version != receipt.EngineVersion {
+				return campaignEvidence{}, fmt.Errorf("%s version differs between arms", engine)
+			}
+			versions[engine] = receipt.EngineVersion
+			if c.ConsecutiveRuns {
+				if len(receipt.First) != len(pair.Trial.Queries) {
+					return campaignEvidence{}, errors.New("first runs are incomplete")
+				}
+				for _, q := range receipt.Queries {
+					if c.RequireNoReads && q.ReadBytes != 0 {
+						return campaignEvidence{}, fmt.Errorf("%s: a warm run of Q%d read storage", engine, q.Query)
+					}
+				}
+			}
 			receipts[engine] = receipt
+			cell.Workers = append(cell.Workers, receipt)
 			cell.Arms = append(cell.Arms, record)
 		}
 		a, b := receipts["mo"], receipts["duckdb"]
@@ -237,7 +276,12 @@ func readCampaignEvidence(c Campaign, root string) (campaignEvidence, error) {
 		for q, values := range blockTimes {
 			cell.Queries[q] = append(cell.Queries[q], values)
 		}
-		cell.Suites = append(cell.Suites, pairedTimes{float64(a.WaveNS) / 1e9, float64(b.WaveNS) / 1e9})
+		cell.Blocks++
+		if pair.Trial.Repetitions > 1 {
+			cell.Suites = append(cell.Suites, passTimes(a, b, pair.Trial.Repetitions)...)
+		} else {
+			cell.Suites = append(cell.Suites, pairedTimes{float64(a.WaveNS) / 1e9, float64(b.WaveNS) / 1e9})
+		}
 	}
 	return campaignEvidence{run: run, frozen: f, preflight: p, loads: loads, cells: cells, seen: seen}, nil
 }
@@ -269,7 +313,7 @@ func reportCampaign(config, root, output string) (retErr error) {
 	defer func() { retErr = errors.Join(retErr, table.Close()) }()
 	writer := csv.NewWriter(table)
 	defer writer.Flush()
-	if err := writer.Write([]string{"cell", "query", "samples", "mo_median_s", "duckdb_median_s", "duckdb_over_mo", "ratio_ci95_low", "ratio_ci95_high", "cell_status"}); err != nil {
+	if err := writer.Write([]string{"cell", "query", "samples", "mo_median_s", "duckdb_median_s", "duckdb_over_mo", "ratio_ci95_low", "ratio_ci95_high", "cell_status", "mo_mean_s", "duckdb_mean_s"}); err != nil {
 		return err
 	}
 	status := "complete"
@@ -277,14 +321,41 @@ func reportCampaign(config, root, output string) (retErr error) {
 		status = "incomplete"
 	}
 	for _, cell := range cells {
-		if len(cell.Failures) > 0 || len(cell.Suites) != cell.Expected {
+		if len(cell.Failures) > 0 || cell.Blocks != cell.Expected {
 			status = "incomplete"
 		}
 	}
-	_, _ = fmt.Fprintf(md, "# MatrixOne versus DuckDB TPC-H\n\nMode: %s. Run status: **%s**. Completed paired blocks: %d/%d.\n\nSpeedup is DuckDB / MO; values above 1 favor MO. Scales, cache conditions and budgets are separate.\n", c.Mode, status, len(run.Pairs), len(f.Trials))
+	_, _ = fmt.Fprintf(md, "# MatrixOne versus DuckDB TPC-H\n\nMode: %s. Run status: **%s**. Completed paired blocks: %d/%d.\n", c.Mode, status, len(run.Pairs), len(f.Trials))
+	if !c.ConsecutiveRuns {
+		_, _ = fmt.Fprintln(md, "\nSpeedup is DuckDB / MO; values above 1 favor MO. Scales, cache conditions and budgets are separate.")
+	}
 	_, _ = fmt.Fprintln(md, "\nThis benchmark does not perform correctness verification. Completion describes execution and collection of timing samples.")
 	_, _ = fmt.Fprintf(md, "\nMO source: `%s`. MO binary SHA-256: `%s`. Worker SHA-256: `%s`.\n\nApplication CPUs: `%s`; controller CPUs: `%s`; primary memory: %d bytes; disk allowance: %d bytes/engine.\n\nMO build: `%s`.\n", c.MORevision, p.MO.SHA256, p.Worker.SHA256, cpuSet(c.CPUs), cpuSet(c.ControllerCPUs), c.MemoryBytes, c.DiskBytes, c.MOBuild)
-	_, _ = fmt.Fprintf(md, "\nCPU binding and storage I/O accounting: %s. Application CPUs may span several L3 caches: %t.\n", isolation(cells), c.AllowMultipleL3)
+	cache := "launch template default"
+	if c.MOCacheBytes > 0 {
+		cache = fmt.Sprintf("%d bytes at the primary budget, proportional below it", c.MOCacheBytes)
+	}
+	results := "read, converted and captured inside the query clock"
+	if c.DiscardResults {
+		results = "not delivered to the worker (MO runs PERFORM); the clock covers complete execution on an open connection"
+	}
+	_, _ = fmt.Fprintf(md, "\nMO memory cache: %s. Results: %s.\n", cache, results)
+	_, _ = fmt.Fprintf(md, "\nMO enable_huge_pages set: %t. MO automatic aggregation spill: %t. Background work settled, MO merges paused: %t. MO statistics refreshed after each warm start: %t. Host memory prepared before each query arm: %d bytes in blocks of a huge page or more. Application CPUs may span several L3 caches: %t.\n", c.MOHugePages, c.MOAutoSpill, c.SettleBackground, c.RefreshMOStatistics, c.HugeFreeBytes, c.AllowMultipleL3)
+	_, _ = fmt.Fprintf(md, "\nTransparent huge pages on this host: %s. In madvise mode only MO asks for them.\n", strings.TrimSpace(p.Hardware[thpModeFile]))
+	for _, engine := range slices.Sorted(maps.Keys(c.ReuseData)) {
+		_, _ = fmt.Fprintf(md, "\nThe %s data was loaded earlier, by the campaign in `%s`.\n", engine, c.ReuseData[engine])
+	}
+	for _, load := range loads {
+		if load.engine == "mo" && load.timing.MergeWaitNS > 0 {
+			_, _ = fmt.Fprintf(md, "\nSF%s: after loading, MO ran %.0f minutes for its merges; all finished: %t.\n", load.scale, float64(load.timing.MergeWaitNS)/6e10, load.timing.MergesFinished)
+		}
+		for _, table := range slices.Sorted(maps.Keys(load.repaired)) {
+			if share := load.repaired[table]; clusteredTables[table] != "" && share > maxKeyOverlap {
+				_, _ = fmt.Fprintf(md, "\nSF%s: MO's merges had left %.1f%% of the key range of %s in more than one object, which slows %s. The tool merged those objects again before measuring.\n", load.scale, 100*share, table, clusteredTables[table])
+			}
+		}
+	}
+	_, _ = fmt.Fprintf(md, "\nCPU binding and storage I/O accounting: %s.\n", isolation(cells))
 	keys := make([]string, 0, len(cells))
 	for key := range cells {
 		keys = append(keys, key)
@@ -293,12 +364,24 @@ func reportCampaign(config, root, output string) (retErr error) {
 	for _, key := range keys {
 		cell := cells[key]
 		cellStatus := "complete"
-		if len(cell.Failures) > 0 || len(cell.Suites) != cell.Expected {
+		if len(cell.Failures) > 0 || cell.Blocks != cell.Expected {
 			cellStatus = "incomplete"
 		}
-		_, _ = fmt.Fprintf(md, "\n## %s\n\nStatus: %s. Valid paired blocks: %d.\n\n| Query | MO median s | DuckDB median s | DuckDB / MO | 95%% paired CI | Samples |\n|---|---:|---:|---:|---:|---:|\n", key, cellStatus, len(cell.Suites))
+		_, _ = fmt.Fprintf(md, "\n## %s\n\nStatus: %s. Valid paired blocks: %d.\n", key, cellStatus, cell.Blocks)
+		// Consecutive runs have their own table; queries.csv keeps these columns.
+		rows := io.Writer(md)
+		if c.ConsecutiveRuns {
+			rows = io.Discard
+			if cellStatus == "complete" {
+				if err := writeWarm(md, output, cell); err != nil {
+					return err
+				}
+			}
+		}
+		_, _ = fmt.Fprint(rows, "\n| Query | MO mean s | DuckDB mean s | MO median s | DuckDB median s | DuckDB / MO (medians) | 95% paired CI | Samples |\n|---|---:|---:|---:|---:|---:|---:|---:|\n")
 		var moMedians, duckMedians []float64
 		var logs []float64
+		meanMO, meanDuck := 0.0, 0.0
 		for _, q := range cell.Trial.Queries {
 			blocks := cell.Queries[q]
 			var values []pairedTimes
@@ -306,8 +389,8 @@ func reportCampaign(config, root, output string) (retErr error) {
 				values = append(values, block...)
 			}
 			if len(values) == 0 || cellStatus != "complete" {
-				_, _ = fmt.Fprintf(md, "| Q%d | N/A | N/A | N/A | N/A | 0 |\n", q)
-				if err := writer.Write([]string{key, strconv.Itoa(q), strconv.Itoa(len(values)), "N/A", "N/A", "N/A", "N/A", "N/A", cellStatus}); err != nil {
+				_, _ = fmt.Fprintf(rows, "| Q%d | N/A | N/A | N/A | N/A | N/A | N/A | 0 |\n", q)
+				if err := writer.Write([]string{key, strconv.Itoa(q), strconv.Itoa(len(values)), "N/A", "N/A", "N/A", "N/A", "N/A", cellStatus, "N/A", "N/A"}); err != nil {
 					return err
 				}
 				continue
@@ -318,11 +401,12 @@ func reportCampaign(config, root, output string) (retErr error) {
 			}
 			mm, dm := median(mo), median(duck)
 			ratio, low, high := pairedRatio(blocks, c.Seed)
+			meanMO, meanDuck = meanMO+mean(mo), meanDuck+mean(duck)
 			moMedians = append(moMedians, mm)
 			duckMedians = append(duckMedians, dm)
 			logs = append(logs, math.Log(ratio))
-			_, _ = fmt.Fprintf(md, "| Q%d | %.6f | %.6f | %.3f | %s–%s | %d |\n", q, mm, dm, ratio, fmtNumber(low), fmtNumber(high), len(values))
-			if err := writer.Write([]string{key, strconv.Itoa(q), strconv.Itoa(len(values)), fmtNumber(mm), fmtNumber(dm), fmtNumber(ratio), fmtNumber(low), fmtNumber(high), cellStatus}); err != nil {
+			_, _ = fmt.Fprintf(rows, "| Q%d | %.6f | %.6f | %.6f | %.6f | %.3f | %s–%s | %d |\n", q, mean(mo), mean(duck), mm, dm, ratio, fmtNumber(low), fmtNumber(high), len(values))
+			if err := writer.Write([]string{key, strconv.Itoa(q), strconv.Itoa(len(values)), fmtNumber(mm), fmtNumber(dm), fmtNumber(ratio), fmtNumber(low), fmtNumber(high), cellStatus, fmtNumber(mean(mo)), fmtNumber(mean(duck))}); err != nil {
 				return err
 			}
 		}
@@ -341,7 +425,18 @@ func reportCampaign(config, root, output string) (retErr error) {
 			for _, v := range logs {
 				logSum += v
 			}
-			_, _ = fmt.Fprintf(md, "\nMedian complete suite/wave: MO %.6f s; DuckDB %.6f s. Sum of query medians: MO %.6f s; DuckDB %.6f s. Query speedup geometric mean: %.3f.\n", median(mo), median(duck), sumMO, sumDuck, math.Exp(logSum/float64(len(logs))))
+			_, _ = fmt.Fprintf(rows, "\nMedian complete suite/wave: MO %.6f s; DuckDB %.6f s. Sum of query medians: MO %.6f s; DuckDB %.6f s. Query speedup geometric mean: %.3f.\n", median(mo), median(duck), sumMO, sumDuck, math.Exp(logSum/float64(len(logs))))
+			_, _ = fmt.Fprintf(rows, "\nSum of query means: MO %.6f s; DuckDB %.6f s; DuckDB / MO %.3f.\n\nComplete passes, MO: %s s. DuckDB: %s s.\n", meanMO, meanDuck, meanDuck/meanMO, listSeconds(mo), listSeconds(duck))
+			if cell.Blocks == 1 {
+				_, _ = fmt.Fprintln(md, "\nEach engine was started once, so the variation between starts is not covered.")
+			}
+		}
+		writeWorkers(md, cell)
+		if len(cell.Arms) > 0 {
+			_, _ = fmt.Fprintf(md, "\nLargest storage read in one scored window: MO %d bytes; DuckDB %d bytes. Largest storage write: MO %d bytes; DuckDB %d bytes.\n", maxWindowRead(cell.Arms, "mo"), maxWindowRead(cell.Arms, "duckdb"), maxWindowWrite(cell.Arms, "mo"), maxWindowWrite(cell.Arms, "duckdb"))
+			for _, repeated := range cell.Repeated {
+				_, _ = fmt.Fprintf(md, "\n- Replaced arm: %s\n", strings.ReplaceAll(repeated, "\n", " "))
+			}
 		}
 		for _, a := range cell.Arms {
 			if a.Trailing.Affinity == nil {
@@ -365,6 +460,115 @@ func reportCampaign(config, root, output string) (retErr error) {
 	return errors.Join(writer.Error(), writeWindows(output, cells), writeLoads(md, loads))
 }
 
+func mean(values []float64) float64 {
+	sum := 0.0
+	for _, v := range values {
+		sum += v
+	}
+	return sum / float64(len(values))
+}
+
+func listSeconds(values []float64) string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = fmt.Sprintf("%.3f", v)
+	}
+	return strings.Join(out, ", ")
+}
+
+// writeWarm writes the main result of consecutive runs, to the report and warm.md.
+func writeWarm(report io.Writer, output string, cell *reportCell) (retErr error) {
+	f, err := os.OpenFile(filepath.Join(output, "warm.md"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+	first, warm := map[string]map[int][]float64{}, map[string]map[int][]float64{}
+	var replaced []string
+	for _, r := range cell.Workers {
+		if first[r.Engine] == nil {
+			first[r.Engine], warm[r.Engine] = map[int][]float64{}, map[int][]float64{}
+		}
+		for _, q := range r.First {
+			first[r.Engine][q.Query] = append(first[r.Engine][q.Query], float64(q.Capture.ElapsedNS)/1e6)
+		}
+		for _, q := range r.Queries {
+			warm[r.Engine][q.Query] = append(warm[r.Engine][q.Query], float64(q.Capture.ElapsedNS)/1e6)
+		}
+		for _, q := range r.Replaced {
+			replaced = append(replaced, fmt.Sprintf("%s Q%d (%.1f ms, %d bytes)", r.Engine, q.Query, float64(q.Capture.ElapsedNS)/1e6, q.ReadBytes))
+		}
+	}
+	w := io.MultiWriter(report, f)
+	_, _ = fmt.Fprintf(w, "\nSF%s, %d CPUs, %d GiB. Each query ran %d times in a row: the first run is listed alone, and warm is the average of the others. The difference is MO / DuckDB - 1, so a negative value means that MO is faster. Before its first runs MO collects statistics, which loads part of the data, so the first runs of the engines are not comparable.\n\n| Query | MO warm ms | DuckDB warm ms | Difference | MO first ms | DuckDB first ms |\n|---|---:|---:|---:|---:|---:|\n", cell.Trial.Scale, cell.Trial.Cores, cell.Trial.MemoryBytes>>30, cell.Trial.Repetitions+1)
+	var total [4]float64
+	line := func(name string, v [4]float64) {
+		_, _ = fmt.Fprintf(w, "| %s | %.1f | %.1f | %+.1f%% | %.1f | %.1f |\n", name, v[0], v[1], (v[0]/v[1]-1)*100, v[2], v[3])
+	}
+	for _, q := range cell.Trial.Queries {
+		v := [4]float64{mean(warm["mo"][q]), mean(warm["duckdb"][q]), mean(first["mo"][q]), mean(first["duckdb"][q])}
+		for i := range total {
+			total[i] += v[i]
+		}
+		line(fmt.Sprintf("Q%d", q), v)
+	}
+	line("**Total**", total)
+	if len(replaced) > 0 {
+		_, _ = fmt.Fprintf(w, "\nWarm runs that read storage and were run again: %s.\n", strings.Join(replaced, "; "))
+	}
+	return nil
+}
+
+// writeWorkers prints what the engines reported about themselves, once per
+// distinct content, and MO's times of plain queries.
+func writeWorkers(w io.Writer, cell *reportCell) {
+	printed := map[string]bool{}
+	delivered := map[int][]float64{}
+	for _, r := range cell.Workers {
+		line := fmt.Sprintf("- %s `%s`, effective settings: %s", r.Engine, r.EngineVersion, listMap(r.Settings))
+		if r.Objects != nil {
+			line += "; objects per table: " + listMap(r.Objects)
+		}
+		if r.Merges != nil {
+			var open []string
+			for _, table := range slices.Sorted(maps.Keys(r.Merges)) {
+				if m := r.Merges[table]; m.Queued > 0 || m.LevelZero > 1 {
+					open = append(open, fmt.Sprintf("%s (%d queued, %d objects in level 0)", table, m.Queued, m.LevelZero))
+				}
+			}
+			line += "; tables with possible merges when measured: "
+			if len(open) == 0 {
+				line += "none"
+			}
+			line += strings.Join(open, ", ")
+		}
+		if r.KeyOverlap != nil {
+			line += "; key range in more than one object:"
+			for _, table := range slices.Sorted(maps.Keys(r.KeyOverlap)) {
+				line += fmt.Sprintf(" %s %.1f%%", table, 100*r.KeyOverlap[table])
+			}
+		}
+		if !printed[line] {
+			printed[line] = true
+			_, _ = fmt.Fprintf(w, "\n%s\n", line)
+		}
+		for _, q := range r.Delivered {
+			delivered[q.Query] = append(delivered[q.Query], float64(q.Capture.ElapsedNS)/1e9)
+		}
+	}
+	for _, q := range slices.Sorted(maps.Keys(delivered)) {
+		_, _ = fmt.Fprintf(w, "\n- MO Q%d as a plain query, with its result encoded and sent: mean %.6f s of %d.\n", q, mean(delivered[q]), len(delivered[q]))
+	}
+}
+
+func listMap[V any](m map[string]V) string {
+	var out []string
+	for _, key := range slices.Sorted(maps.Keys(m)) {
+		out = append(out, fmt.Sprintf("%s=%v", key, m[key]))
+	}
+	return strings.Join(out, ", ")
+}
+
 // isolation names the mechanism that held the scored arms on their CPUs.
 func isolation(cells map[string]*reportCell) string {
 	affinity, cgroup := false, false
@@ -386,6 +590,52 @@ func isolation(cells map[string]*reportCell) string {
 	}
 }
 
+// maxWindowRead is zero only if no scored window of the engine read from storage.
+func maxWindowRead(arms []ArmRecord, engine string) (most uint64) {
+	for _, a := range arms {
+		if a.Engine == engine {
+			most = max(most, a.After.ReadBytes-a.Before.ReadBytes)
+		}
+	}
+	return most
+}
+
+func maxWindowWrite(arms []ArmRecord, engine string) (most uint64) {
+	for _, a := range arms {
+		if a.Engine == engine {
+			most = max(most, a.After.WriteBytes-a.Before.WriteBytes)
+		}
+	}
+	return most
+}
+
+// hostWindow lists free memory in huge-page blocks before the window and the
+// host's huge page, compaction and swap events during it.
+func hostWindow(a ArmRecord) []string {
+	keys := []string{"thp_fault_alloc", "thp_fault_fallback", "compact_stall", "pswpin", "pswpout"}
+	out := make([]string, 2+len(keys))
+	for i := range out {
+		out[i] = "N/A"
+	}
+	if a.HostBefore == nil || a.HostAfter == nil {
+		return out
+	}
+	out[0] = strconv.FormatUint(a.HostBefore.HugeFreeBytes, 10)
+	for i, key := range keys {
+		before, ok := a.HostBefore.Counters[key]
+		after, ok2 := a.HostAfter.Counters[key]
+		if ok && ok2 && after >= before {
+			out[i+1] = strconv.FormatUint(after-before, 10)
+		}
+	}
+	// CPU time of the host outside the application includes the controller.
+	if host := a.HostBefore.CPU; host.TotalUsec > 0 && a.HostAfter.CPU.BusyUsec >= host.BusyUsec {
+		other := float64(a.HostAfter.CPU.BusyUsec-host.BusyUsec) - float64(a.After.CPUUsec-a.Before.CPUUsec)
+		out[len(out)-1] = fmtNumber(max(other, 0) / 1e6)
+	}
+	return out
+}
+
 func writeWindows(output string, cells map[string]*reportCell) (retErr error) {
 	f, err := os.OpenFile(filepath.Join(output, "windows.csv"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -394,7 +644,7 @@ func writeWindows(output string, cells map[string]*reportCell) (retErr error) {
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 	w := csv.NewWriter(f)
 	defer w.Flush()
-	if err := w.Write([]string{"trial", "engine", "cpu_seconds", "memory_peak_bytes", "peak_scope", "read_bytes", "write_bytes", "disk_after_cleanup_bytes", "startup_seconds", "startup_to_result_seconds"}); err != nil {
+	if err := w.Write([]string{"trial", "engine", "cpu_seconds", "memory_peak_bytes", "peak_scope", "read_bytes", "write_bytes", "disk_after_cleanup_bytes", "startup_seconds", "startup_to_result_seconds", "host_huge_free_before_bytes", "host_thp_fault_alloc", "host_thp_fault_fallback", "host_compact_stall", "host_swap_in_pages", "host_swap_out_pages", "other_cpu_seconds"}); err != nil {
 		return err
 	}
 	keys := make([]string, 0, len(cells))
@@ -408,7 +658,7 @@ func writeWindows(output string, cells map[string]*reportCell) (retErr error) {
 			if a.After.PeakQuality == "window" {
 				peak = strconv.FormatUint(a.After.PeakBytes, 10)
 			}
-			if err := w.Write([]string{a.Trial.ID, a.Engine, fmtNumber(float64(a.After.CPUUsec-a.Before.CPUUsec) / 1e6), peak, a.After.PeakQuality, strconv.FormatUint(a.After.ReadBytes-a.Before.ReadBytes, 10), strconv.FormatUint(a.After.WriteBytes-a.Before.WriteBytes, 10), strconv.FormatInt(a.DiskBytes, 10), fmtNumber(float64(a.StartupNS) / 1e9), fmtNumber(float64(a.StartupToResultNS) / 1e9)}); err != nil {
+			if err := w.Write(append([]string{a.Trial.ID, a.Engine, fmtNumber(float64(a.After.CPUUsec-a.Before.CPUUsec) / 1e6), peak, a.After.PeakQuality, strconv.FormatUint(a.After.ReadBytes-a.Before.ReadBytes, 10), strconv.FormatUint(a.After.WriteBytes-a.Before.WriteBytes, 10), strconv.FormatInt(a.DiskBytes, 10), fmtNumber(float64(a.StartupNS) / 1e9), fmtNumber(float64(a.StartupToResultNS) / 1e9)}, hostWindow(a)...)); err != nil {
 				return err
 			}
 		}
@@ -469,6 +719,7 @@ type loadTiming struct {
 	replicate     int
 	timing        LoadReceipt
 	diskBytes     int64
+	repaired      map[string]float64 // key range overlap before a repair
 }
 
 // Resolve every required load receipt before report publication. Database images,
@@ -497,15 +748,41 @@ func readLoads(c Campaign, f Frozen, p Preflight) ([]loadTiming, error) {
 				return nil, errors.New("load replicate count differs from campaign")
 			}
 			for i, pin := range prepared.Loads {
-				load, err := readLoad(c, p, sf, engine, i+1, pin)
+				source, sourcePreflight := c, p
+				if c.ReuseData[engine] != "" {
+					var err error
+					if source, sourcePreflight, err = reusedCampaign(c, p, engine); err != nil {
+						return nil, fmt.Errorf("SF%s %s reused data: %w", sf, engine, err)
+					}
+				}
+				load, err := readLoad(source, sourcePreflight, sf, engine, i+1, pin)
 				if err != nil {
 					return nil, fmt.Errorf("SF%s %s load %d: %w", sf, engine, i+1, err)
+				}
+				if prepared.Merges.Path != "" {
+					if load.repaired, err = readRepair(c.Root, prepared.Merges); err != nil {
+						return nil, fmt.Errorf("SF%s merge check: %w", sf, err)
+					}
 				}
 				loads = append(loads, load)
 			}
 		}
 	}
 	return loads, nil
+}
+
+// readRepair returns the overlap that the merge check of reused data repaired, if any.
+func readRepair(root string, pin FileID) (map[string]float64, error) {
+	if err := pin.verify(root); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(root, pin.Path)
+	record, err := readJSON[ArmRecord](path)
+	if err != nil {
+		return nil, err
+	}
+	receipt, _, err := readArm(filepath.Dir(path), record)
+	return receipt.RepairedOverlap, err
 }
 
 func readLoad(c Campaign, p Preflight, scale, engine string, rep int, pin FileID) (loadTiming, error) {
@@ -559,7 +836,7 @@ func readLoad(c Campaign, p Preflight, scale, engine string, rep int, pin FileID
 	if a.DiskBytes < 0 || a.DiskBytes > c.DiskBytes {
 		return loadTiming{}, errors.New("load disk footprint differs from campaign allowance")
 	}
-	return loadTiming{scale: scale, engine: engine, replicate: rep, timing: *receipt.Load, diskBytes: a.DiskBytes}, nil
+	return loadTiming{scale: scale, engine: engine, replicate: rep, timing: *receipt.Load, diskBytes: a.DiskBytes, repaired: receipt.RepairedOverlap}, nil
 }
 
 func writeLoads(w *bufio.Writer, loads []loadTiming) error {
@@ -571,8 +848,18 @@ func writeLoads(w *bufio.Writer, loads []loadTiming) error {
 	return w.Flush()
 }
 
+// passTimes adds up the query times of each scored pass in one start.
+func passTimes(mo, duck WorkerReceipt, repetitions int) []pairedTimes {
+	out := make([]pairedTimes, repetitions)
+	for i, q := range mo.Queries {
+		out[q.Repetition].MO += float64(q.Capture.ElapsedNS) / 1e9
+		out[duck.Queries[i].Repetition].DuckDB += float64(duck.Queries[i].Capture.ElapsedNS) / 1e9
+	}
+	return out
+}
+
 func verifyTrialQueries(t Trial, f Frozen, request WorkerRequest, receipt WorkerReceipt) error {
-	repetitions := 1
+	repetitions := max(t.Repetitions, 1)
 	if t.Experiment == "concurrency" {
 		repetitions = f.WaveRepetitions[t.Clients]
 	}

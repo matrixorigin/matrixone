@@ -60,6 +60,7 @@ func TestBalancedFiniteSchedule(t *testing.T) {
 		}
 	}
 	c.Mode = "warm"
+	c.Datasets = map[string]string{"1": "/data/1", "10": "/data/10", "100": "/data/100"}
 	if warm := schedule(c); len(warm) != 30 || !reflect.DeepEqual(warm, trials[:30]) {
 		t.Fatal("warm campaign must retain the balanced primary cells")
 	}
@@ -105,6 +106,10 @@ func affinityArm(cpus string, escaped, narrowed []string) func(*ArmRecord) {
 	}
 }
 
+func warmMemory(c *Campaign) {
+	c.MOCacheBytes, c.HugeFreeBytes, c.DiscardResults, c.SettleBackground = 16<<30, 20<<30, true, true
+}
+
 func TestReportUsesExecutionStatusWithoutReadingResults(t *testing.T) {
 	type reportCase struct {
 		name         string
@@ -117,15 +122,46 @@ func TestReportUsesExecutionStatusWithoutReadingResults(t *testing.T) {
 		armEngine    string
 		cpus         []int
 		changeConfig bool
+		campaign     func(*Campaign)
 		wantError    string
 	}
 	cases := make([]reportCase, 0, 85)
 	cases = append(cases, []reportCase{
 		{name: "different results are not verified"},
 		{name: "CPU membership ignores campaign order", cpus: []int{30, 16, 28, 18, 26, 20, 24, 22}},
+		{name: "prepared memory, cache and discarded results", campaign: warmMemory, mutateArm: func(arm *ArmRecord) {
+			arm.HostPrepared = &HostMemory{HugeFreeBytes: 21 << 30}
+			if arm.Engine == "mo" {
+				arm.MOCacheBytes = 16 << 30
+			}
+		}},
+		{name: "prepared memory receipt is missing", campaign: warmMemory, mutateArm: func(arm *ArmRecord) {
+			if arm.Engine == "mo" {
+				arm.MOCacheBytes = 16 << 30
+			}
+		}, wantError: "host memory preparation receipt"},
+		{name: "warm window read storage", campaign: func(c *Campaign) { c.RequireNoReads = true }, wantError: "warm window read from storage"},
+		{name: "warm window read nothing", campaign: func(c *Campaign) { c.RequireNoReads = true }, mutateArm: func(arm *ArmRecord) {
+			arm.After.ReadBytes = arm.Before.ReadBytes
+		}},
+		{name: "several passes in one start", campaign: func(c *Campaign) { c.WarmRepetitions = 3 }, mode: "warm", mutate: func(request *WorkerRequest, receipt *WorkerReceipt) {
+			request.Repetitions = 3
+			for repetition := 1; repetition < 3; repetition++ {
+				for _, q := range receipt.Queries[:len(allQueries())] {
+					q.Repetition = repetition
+					receipt.Queries = append(receipt.Queries, q)
+				}
+			}
+		}},
 		{name: "CPU affinity held", mutateArm: affinityArm("0-7", nil, []string{"pinned (thread 7): 3"})},
 		{name: "CPU affinity was left", mutateArm: affinityArm("0-7", []string{"moved (thread 7): 0-15"}, nil), wantError: "did not hold"},
 		{name: "CPU affinity covers other CPUs", mutateArm: affinityArm("8-15", nil, nil), wantError: "CPU cap receipt"},
+		{name: "MO cache differs", campaign: warmMemory, mutateArm: func(arm *ArmRecord) {
+			arm.HostPrepared = &HostMemory{HugeFreeBytes: 21 << 30}
+		}, wantError: "MO cache size differs"},
+		{name: "results were captured, not discarded", campaign: warmMemory, mutate: func(request *WorkerRequest, _ *WorkerReceipt) {
+			request.DiscardResults = false
+		}, wantError: "worker request differs"},
 		{name: "equivalent CPU ranges are accepted", mutateArm: func(arm *ArmRecord) {
 			arm.After.Raw["cpuset.cpus.effective"] = "0-3,4-7\n"
 		}},
@@ -406,6 +442,9 @@ func TestReportUsesExecutionStatusWithoutReadingResults(t *testing.T) {
 			if tc.cpus != nil {
 				c.CPUs = tc.cpus
 			}
+			if tc.campaign != nil {
+				tc.campaign(&c)
+			}
 			config := write("campaign.json", c)
 			configPath := filepath.Join(root, config.Path)
 			config.Path = configPath
@@ -470,6 +509,9 @@ func TestReportUsesExecutionStatusWithoutReadingResults(t *testing.T) {
 				request.Engine = f.Prepared["1"][engine].Deployment.Engine
 				request.Engine.Threads, request.Engine.MemoryBytes = pair.Trial.Cores, pair.Trial.MemoryBytes
 				request.DatasetRoot, request.OutputRoot = c.Datasets["1"], filepath.Join(root, prefix, "output")
+				request.DiscardResults = c.DiscardResults
+				request.PauseMerges = c.SettleBackground
+				request.RefreshStatistics = c.RefreshMOStatistics && request.Warmup
 				if tc.mutate != nil {
 					tc.mutate(&request, &r)
 				}

@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -168,6 +169,55 @@ func TestCampaignCleanupAdmission(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestArmsThatReadStorageAreReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		experiment string
+		memory     int64
+		reads      []uint64
+		calls      int
+		status     string
+	}{
+		{"clean", "warm", 32 << 30, []uint64{0}, 1, "pass"},
+		{"second attempt clean", "warm", 32 << 30, []uint64{4096, 0}, 2, "pass"},
+		{"never clean", "warm", 32 << 30, []uint64{4096, 4096, 4096, 0}, 3, "failed"},
+		{"smaller budget may read", "memory", 8 << 30, []uint64{4096}, 1, "pass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			c := Campaign{Root: root, Mode: "warm", MemoryBytes: 32 << 30, RequireNoReads: true}
+			frozen := Frozen{Version: formatVersion, Prepared: map[string]map[string]PreparedEngine{"1": {"mo": {Deployment: deployment{Engine: Engine{Name: "mo"}}}}},
+				Trials: []Trial{{ID: "only", Experiment: tc.experiment, Scale: "1", Cores: 8, MemoryBytes: tc.memory, Clients: 1, Queries: []int{1}, Arms: []string{"mo"}}}}
+			if err := publishJSON(filepath.Join(root, "frozen.json"), frozen); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			run := func(_ context.Context, c Campaign, _ Preflight, _ *cgroupManager, _ deployment, trial Trial, path string, _ WorkerRequest) (ArmRecord, error) {
+				record := ArmRecord{Version: formatVersion, Trial: trial, Engine: "mo", Status: "pass", Cleanup: "complete", After: Usage{ReadBytes: tc.reads[calls]}}
+				calls++
+				if err := os.Mkdir(path, 0750); err != nil {
+					t.Fatal(err)
+				}
+				return record, c.checkWindowReads(record)
+			}
+			manifest, err := executeCampaign(t.Context(), c, Preflight{}, frozen, nil, "reads", run)
+			if err != nil || calls != tc.calls || len(manifest.Pairs) != 1 {
+				t.Fatal(calls, manifest, err)
+			}
+			base := filepath.Join(root, "runs", "reads")
+			pair, err := readJSON[PairRecord](filepath.Join(base, manifest.Pairs[0].Path))
+			if err != nil || pair.Status != tc.status || len(pair.Repeated) != tc.calls-1 {
+				t.Fatalf("%+v %v", pair, err)
+			}
+			for n := 1; n < tc.calls; n++ {
+				if _, err := os.Stat(filepath.Join(base, "only", fmt.Sprintf("mo-read-%d", n))); err != nil {
+					t.Fatal("replaced arm was not kept", err)
+				}
+			}
+		})
 	}
 }
 

@@ -113,7 +113,7 @@ func TestActualDuckDBOperatorProfile(t *testing.T) {
 				t.Fatal(err)
 			}
 			native := &nativeProfile{engine: "duckdb", root: output, prefix: "native-q" + strconv.Itoa(q.Number)}
-			cap, err := executeUnitClock(ctx, conn, q, filepath.Join(output, "q.rows"), captureDisk, nil, native)
+			cap, err := executeUnitClock(ctx, conn, q, filepath.Join(output, "q.rows"), captureDisk, "", nil, native)
 			if err != nil {
 				t.Fatal(err)
 			}

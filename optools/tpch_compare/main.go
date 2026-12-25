@@ -37,11 +37,30 @@ func main() {
 
 func cli(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tpch-compare prepare|worker|compare [options]")
+		return errors.New("usage: tpch-compare auto|prepare|preflight|run|report|profile|worker|compare [options]")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	f.SetOutput(errOut)
 	switch args[0] {
+	case "auto":
+		var o AutoOptions
+		f.StringVar(&o.Work, "work-dir", "", "directory for input, databases and reports, on local storage")
+		f.StringVar(&o.Tools, "tools-dir", "", "directory containing dbgen, qgen, queries and answers")
+		f.StringVar(&o.ToolsRevision, "generator-revision", "", "generator source commit")
+		f.StringVar(&o.ToolsVersion, "generator-version", "", "actual DBGEN/QGEN version")
+		f.StringVar(&o.Scale, "scale", "100", "TPC-H scale factor: 1, 10 or 100")
+		f.StringVar(&o.MOSource, "mo-source", "", "MO checkout")
+		f.StringVar(&o.MOBinary, "mo-binary", "", "mo-service built from it")
+		f.StringVar(&o.MOBuild, "mo-build", "user-supplied binary", "how the binary was built, for the report")
+		f.StringVar(&o.CPUs, "cpus", "", "engine CPUs, such as 0-7; default: the fast cores")
+		f.IntVar(&o.PortBase, "port-base", 34000, "first of the 303 local ports for MO")
+		f.IntVar(&o.Passes, "warm-runs", 5, "warm runs of each query after its first run")
+		f.IntVar(&o.MergeWait, "merge-wait-minutes", 100, "longest wait for MO's merges after loading")
+		f.BoolVar(&o.PlanOnly, "plan", false, "print the derived settings and stop")
+		if err := f.Parse(args[1:]); err != nil {
+			return err
+		}
+		return auto(ctx, o, out)
 	case "profile":
 		config := f.String("config", "", "campaign configuration JSON")
 		id := f.String("id", "profiles", "new profiling identifier")

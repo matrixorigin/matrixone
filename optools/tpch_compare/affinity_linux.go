@@ -232,3 +232,32 @@ func processIO(pid int) (read, write uint64, err error) {
 	}
 	return read, write, nil
 }
+
+// applicationIO adds up the storage I/O of the processes in the caller's cgroup,
+// which are the worker and its server.
+func applicationIO() (read, write uint64, err error) {
+	raw, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return 0, 0, err
+	}
+	path, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "0::")
+	if !ok {
+		return 0, 0, errors.New("cgroup v2 is required")
+	}
+	procs, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", path, "cgroup.procs"))
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, field := range strings.Fields(string(procs)) {
+		pid, err := strconv.Atoi(field)
+		if err != nil {
+			return 0, 0, err
+		}
+		r, w, err := processIO(pid)
+		if err != nil {
+			return 0, 0, err
+		}
+		read, write = read+r, write+w
+	}
+	return read, write, nil
+}

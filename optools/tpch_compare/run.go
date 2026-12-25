@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,6 +30,8 @@ type PreparedEngine struct {
 	Deployment deployment `json:"deployment"`
 	Loads      []FileID   `json:"loads"`
 	Pilot      FileID     `json:"pilot"`
+	// Merges is the arm that checked reused MO data and merged it again if needed.
+	Merges FileID `json:"merges,omitzero"`
 }
 type Frozen struct {
 	Version         int                                  `json:"version"`
@@ -53,7 +56,7 @@ func loadTrial(c Campaign, scale, engine string, rep int) Trial {
 
 func loadRequest(c Campaign, scale string, d deployment) WorkerRequest {
 	return WorkerRequest{Version: formatVersion, Operation: "load", Engine: d.Engine,
-		DatasetRoot: c.Datasets[scale], QueryDeadlineNS: int64(30 * time.Minute)}
+		DatasetRoot: c.Datasets[scale], QueryDeadlineNS: int64(30 * time.Minute), MergeWaitMinutes: c.MergeWaitMinutes}
 }
 
 func runRequest(t Trial, warm bool) WorkerRequest {
@@ -68,8 +71,22 @@ func pilotTrial(c Campaign, scale, engine string) Trial {
 // runArm fills the deployment, resource limits and artifact paths.
 func scoredRequest(c Campaign, f Frozen, t Trial) WorkerRequest {
 	request := runRequest(t, t.Experiment != "process-warm-os" && t.Experiment != "process-cold-os")
-	request.DeadlinesNS = f.DeadlinesNS[t.Scale]
+	if deadlines := f.DeadlinesNS[t.Scale]; len(deadlines) > 0 { // JSON drops an empty map
+		request.DeadlinesNS = deadlines
+	}
 	request.Seed = c.Seed
+	request.PauseMerges = c.SettleBackground
+	request.CheckKeyOverlap = c.MergeWaitMinutes > 0
+	request.Repetitions = max(t.Repetitions, 1)
+	request.DiscardResults = c.DiscardResults
+	request.DeliveredQueries = c.DeliveredQueries
+	request.RefreshStatistics = c.RefreshMOStatistics && request.Warmup
+	if c.ConsecutiveRuns {
+		request.Warmup, request.ConsecutiveRuns, request.RequireNoReads = false, true, c.RequireNoReads
+	}
+	if request.Warmup {
+		request.WarmupPasses = c.WarmupPasses
+	}
 	if t.Experiment == "concurrency" {
 		request.Repetitions = f.WaveRepetitions[t.Clients]
 	}
@@ -107,14 +124,32 @@ func prepareCampaign(ctx context.Context, c Campaign, p Preflight, manager *cgro
 	if err != nil {
 		return f, err
 	}
-	scales := []string{"1"}
-	if c.Mode != "sf1-smoke" {
-		scales = []string{"1", "10", "100"}
-	}
-	for _, sf := range scales {
+	for _, sf := range c.scales() {
 		f.Prepared[sf] = map[string]PreparedEngine{}
 		f.DeadlinesNS[sf] = map[int]int64{}
 		for _, engine := range []string{"mo", "duckdb"} {
+			if c.ReuseData[engine] != "" {
+				kept, err := reuseEngine(c, p, sf, engine)
+				if err != nil {
+					return f, fmt.Errorf("reuse SF%s %s data: %w", sf, engine, err)
+				}
+				if engine == "mo" && c.MergeWaitMinutes > 0 {
+					// A separate start, so that a repair leaves no traces in the measured one.
+					t := loadTrial(c, sf, engine, 1)
+					t.ID, t.Experiment = "merges-sf"+sf+"-mo", "merges"
+					request := loadRequest(c, sf, kept.Deployment)
+					request.Operation = "merges"
+					root := filepath.Join(c.Root, "preparation", t.ID)
+					if _, err := runArm(ctx, c, p, manager, kept.Deployment, t, root, request); err != nil {
+						return f, fmt.Errorf("%s: %w", t.ID, err)
+					}
+					if kept.Merges, err = artifact(c.Root, filepath.Join(root, "arm.json")); err != nil {
+						return f, err
+					}
+				}
+				f.Prepared[sf][engine] = kept
+				continue
+			}
 			var kept PreparedEngine
 			for rep := 1; rep <= c.loadReplicates(); rep++ {
 				d, err := prepareDeployment(c, sf, engine, rep)
@@ -142,10 +177,16 @@ func prepareCampaign(ctx context.Context, c Campaign, p Preflight, manager *cgro
 				}
 				_ = record
 			}
+			if c.Mode == "warm" {
+				// One start per engine: no pilot, and the general query deadline.
+				f.Prepared[sf][engine] = kept
+				continue
+			}
 			// This pilot sizes deadlines; correctness testing is a separate task.
 			t := pilotTrial(c, sf, engine)
 			root := filepath.Join(c.Root, "preparation", t.ID)
 			request := runRequest(t, true)
+			request.PauseMerges = c.SettleBackground
 			record, err := runArm(ctx, c, p, manager, kept.Deployment, t, root, request)
 			if err != nil {
 				return f, err
@@ -172,6 +213,7 @@ func prepareCampaign(ctx context.Context, c Campaign, p Preflight, manager *cgro
 				t := Trial{ID: fmt.Sprintf("wave-pilot-n%d-%s", clients, engine), Experiment: "wave-pilot", Scale: "10", Cores: len(c.CPUs), MemoryBytes: c.MemoryBytes, Clients: clients, Queries: allQueries()}
 				request := runRequest(t, true)
 				request.Seed = c.Seed
+				request.PauseMerges = c.SettleBackground
 				root := filepath.Join(c.Root, "preparation", t.ID)
 				record, err := runArm(ctx, c, p, manager, f.Prepared["10"][engine].Deployment, t, root, request)
 				if err != nil {
@@ -198,11 +240,89 @@ func prepareCampaign(ctx context.Context, c Campaign, p Preflight, manager *cgro
 			factor = int64(f.WaveRepetitions[t.Clients])
 		}
 		for _, q := range t.Queries {
-			f.WorstCaseNS += 2 * factor * f.DeadlinesNS[t.Scale][q]
+			f.WorstCaseNS += 2 * factor * int64(max(t.Repetitions, 1)) * deadlineOr(f.DeadlinesNS[t.Scale][q])
 		}
 		f.WorstCaseNS += int64(20 * time.Minute)
 	}
 	return f, publishJSON(filepath.Join(c.Root, "frozen.json"), f)
+}
+
+// deadlineOr replaces a deadline that no pilot sized with the general one.
+func deadlineOr(deadline int64) int64 {
+	if deadline > 0 {
+		return deadline
+	}
+	return int64(30 * time.Minute)
+}
+
+// reusedCampaign opens the campaign that loaded an engine's reused data.
+func reusedCampaign(c Campaign, p Preflight, engine string) (Campaign, Preflight, error) {
+	root := c.ReuseData[engine]
+	source, err := readJSON[Preflight](filepath.Join(root, "preflight.json"))
+	if err != nil {
+		return Campaign{}, source, err
+	}
+	loaded, err := readJSON[Campaign](source.Config.Path)
+	if err != nil {
+		return loaded, source, err
+	}
+	if err := verifyCampaignConfig(loaded, source); err != nil {
+		return loaded, source, err
+	}
+	if loaded.Root != root || loaded.ReuseData[engine] != "" || loaded.loadReplicates() != 1 {
+		return loaded, source, errors.New("campaign did not load this data itself")
+	}
+	if engine == "mo" && (loaded.PortBase != c.PortBase || source.MO.SHA256 != p.MO.SHA256) {
+		return loaded, source, errors.New("data was loaded by another MO binary or port range")
+	}
+	for sf, id := range p.DatasetIDs {
+		if source.DatasetIDs[sf].SHA256 != id.SHA256 {
+			return loaded, source, fmt.Errorf("SF%s input differs", sf)
+		}
+	}
+	return loaded, source, nil
+}
+
+// mergesFinished reports whether the campaign's load waited until MO had no
+// merges left.
+func mergesFinished(root, scale string, c Campaign) bool {
+	receipt, err := readJSON[WorkerReceipt](filepath.Join(root, "preparation", loadTrial(c, scale, "mo", 1).ID, "output", "receipt.json"))
+	return err == nil && receipt.Load != nil && receipt.Load.MergesFinished
+}
+
+func reuseEngine(c Campaign, p Preflight, scale, engine string) (PreparedEngine, error) {
+	source, sourcePreflight, err := reusedCampaign(c, p, engine)
+	if err != nil {
+		return PreparedEngine{}, err
+	}
+	id, err := artifact(source.Root, filepath.Join(source.Root, "preparation", loadTrial(source, scale, engine, 1).ID, "arm.json"))
+	if err != nil {
+		return PreparedEngine{}, err
+	}
+	if _, err := readLoad(source, sourcePreflight, scale, engine, 1, id); err != nil {
+		return PreparedEngine{}, err
+	}
+	return PreparedEngine{Deployment: loadDeployment(c, scale, engine, 1), Loads: []FileID{id}}, nil
+}
+
+// onlyWindowReads reports whether storage reads are the sole reason of a failure,
+// so that a repetition cannot hide another one.
+func onlyWindowReads(err error) bool {
+	switch x := err.(type) {
+	case nil:
+		return false
+	case interface{ Unwrap() []error }:
+		for _, e := range x.Unwrap() {
+			if !onlyWindowReads(e) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return onlyWindowReads(x.Unwrap())
+	default:
+		return err == errWindowRead
+	}
 }
 
 func discardDeployment(c Campaign, d deployment) error {
@@ -223,6 +343,8 @@ type PairRecord struct {
 	Arms    map[string]ArmRecord `json:"arms"`
 	Status  string               `json:"status"`
 	Error   string               `json:"error,omitempty"`
+	// Repeated lists arms that were replaced because their window read storage.
+	Repeated []string `json:"repeated,omitempty"`
 }
 type RunManifest struct {
 	Version  int       `json:"version"`
@@ -233,6 +355,9 @@ type RunManifest struct {
 	Finished time.Time `json:"finished"`
 	Error    string    `json:"error,omitempty"`
 }
+
+// maxWarmAttempts bounds the replacement of warm arms that read storage.
+const maxWarmAttempts = 3
 
 type armRunner func(context.Context, Campaign, Preflight, *cgroupManager, deployment, Trial, string, WorkerRequest) (ArmRecord, error)
 
@@ -273,6 +398,15 @@ func executeCampaign(ctx context.Context, c Campaign, p Preflight, f Frozen, man
 		unsafeCleanup := false
 		attempt := func(d deployment, trial Trial, path string, request WorkerRequest) ArmRecord {
 			record, err := run(ctx, c, p, manager, d, trial, path, request)
+			for n := 1; n < maxWarmAttempts && onlyWindowReads(err) && record.Cleanup == "complete"; n++ {
+				kept := fmt.Sprintf("%s-read-%d", path, n)
+				if renameErr := os.Rename(path, kept); renameErr != nil {
+					err = errors.Join(err, renameErr)
+					break
+				}
+				pair.Repeated = append(pair.Repeated, fmt.Sprintf("%s: %v", filepath.Base(kept), err))
+				record, err = run(ctx, c, p, manager, d, trial, path, request)
+			}
 			if record.Cleanup != "complete" {
 				unsafeCleanup = true
 				err = errors.Join(err, fmt.Errorf("cleanup %q did not establish application quiescence", record.Cleanup))
@@ -291,6 +425,7 @@ func executeCampaign(ctx context.Context, c Campaign, p Preflight, f Frozen, man
 				request := runRequest(prime, false)
 				request.DeadlinesNS = f.DeadlinesNS[t.Scale]
 				request.Seed = c.Seed
+				request.PauseMerges = c.SettleBackground
 				path := filepath.Join(pairRoot, "prime-"+engine)
 				attempt(d, prime, path, request)
 				if unsafeCleanup {
@@ -346,6 +481,13 @@ func campaignRun(ctx context.Context, config, phase, id string) error {
 		return err
 	}
 	defer lease.Close()
+	for _, root := range slices.Compact(slices.Sorted(maps.Values(c.ReuseData))) {
+		shared, err := campaignLease(root)
+		if err != nil {
+			return err
+		}
+		defer shared.Close()
+	}
 	manager, err := setupCgroups(c)
 	if err != nil {
 		return err
