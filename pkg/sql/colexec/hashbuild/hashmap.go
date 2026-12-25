@@ -588,14 +588,7 @@ func (hb *HashmapBuilder) buildHashmap(
 	}
 
 	if needAllocateSels {
-		err = hb.Sels.InitWithAllocation(
-			hb.InputBatchRowCount,
-			proc.Mp(),
-			hb.mapAllocationAccount,
-			HashBuildAllocationOwner,
-			HashBuildAllocationSiteGroupSels,
-		)
-		if err != nil {
+		if err = hb.initGroupSels(proc); err != nil {
 			return err
 		}
 	}
@@ -751,6 +744,27 @@ buildUnits:
 		vals, zvals, err := itr.Insert(vecIdx2, n, hb.curVecs)
 		if err != nil {
 			return err
+		}
+		// A group ID can address a build row only while each input has
+		// created one group. A duplicate or a skipped NULL breaks that
+		// identity. Earlier units were dense, so reconstruct their mapping
+		// without re-evaluating keys or replaying the child.
+		if hashOnPK && !hb.IsDedup && hb.GetGroupCount() != uint64(i+n) {
+			if !needAllocateSels {
+				if err := hb.initGroupSels(proc); err != nil {
+					return err
+				}
+			}
+			for row := 0; row < i; row++ {
+				if row%(hashmap.UnitLimit*32) == 0 {
+					if err := checkHashBuildCanceled(proc); err != nil {
+						return err
+					}
+				}
+				hb.Sels.Insert(int32(row), int32(row))
+			}
+			hashOnPK, needAllocateSels = false, true
+			vOld = uint64(i)
 		}
 		if ignoreSurvivorRows != nil {
 			// Iterator result buffers are reused by Find, so preserve the group
@@ -1063,6 +1077,11 @@ buildUnits:
 		return err
 	}
 	return nil
+}
+
+func (hb *HashmapBuilder) initGroupSels(proc *process.Process) error {
+	return hb.Sels.InitWithAllocation(hb.InputBatchRowCount, proc.Mp(),
+		hb.mapAllocationAccount, HashBuildAllocationOwner, HashBuildAllocationSiteGroupSels)
 }
 
 func (hb *HashmapBuilder) resetHashStateForRebuild(proc *process.Process) {

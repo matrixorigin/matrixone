@@ -117,6 +117,30 @@ func execInFrontendInBack(backSes *backSession,
 			return moerr.NewInternalError(execCtx.reqCtx, "deallocate in background exec requires an upstream session")
 		}
 		err = doDeallocateInSession(backSes.upstream, backSes, execCtx, st)
+	case *tree.CheckTableStmt:
+		backSes.EnterFPrint(FPCheckTableStmt)
+		defer backSes.ExitFPrint(FPCheckTableStmt)
+		if err = handleCheckTableStmt(backSes, execCtx, st); err != nil {
+			return
+		}
+	case *tree.OptimizeTableStmt:
+		backSes.EnterFPrint(FPOptimizeTableStmt)
+		defer backSes.ExitFPrint(FPOptimizeTableStmt)
+		if err = handleOptimizeTableStmt(backSes, execCtx, st); err != nil {
+			return
+		}
+	case *tree.RepairTableStmt:
+		backSes.EnterFPrint(FPRepairTableStmt)
+		defer backSes.ExitFPrint(FPRepairTableStmt)
+		if err = handleRepairTableStmt(backSes, execCtx, st); err != nil {
+			return
+		}
+	case *tree.ChecksumTableStmt:
+		backSes.EnterFPrint(FPChecksumTableStmt)
+		defer backSes.ExitFPrint(FPChecksumTableStmt)
+		if err = handleChecksumTableStmt(backSes, execCtx, st); err != nil {
+			return
+		}
 	default:
 		return moerr.NewInternalErrorf(execCtx.reqCtx, "backExec does not support %s", execCtx.sqlOfStmt)
 	}
