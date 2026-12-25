@@ -51,7 +51,10 @@ func newDeclinedRangeFS(t *testing.T) (*S3FS, *blockingReadObjectStorage, func()
 	}
 	unblock := sync.OnceFunc(func() { close(storage.releaseRead) })
 	t.Cleanup(unblock)
-	return &S3FS{name: "s3", storage: storage, diskCache: disk, memCache: memory, ioMerger: NewIOMerger()}, storage, unblock
+	return &S3FS{
+		name: "s3", storage: storage, diskCache: disk, memCache: memory, ioMerger: NewIOMerger(),
+		sparseReads: newSparseReadBudget(objectStorageMinio, 100, 1024),
+	}, storage, unblock
 }
 
 func startDeclinedRead(ctx context.Context, fs *S3FS, v *IOVector) chan error {
@@ -62,12 +65,14 @@ func startDeclinedRead(ctx context.Context, fs *S3FS, v *IOVector) chan error {
 
 func TestS3FSFallbackCoalescesRanges(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		offsets []int64
+		name     string
+		offsets  []int64
+		wantGETs int64
 	}{
-		{"single", []int64{32}},
-		{"columns", []int64{32, 48}},
-		{"whole object wait", []int64{32, 48}},
+		{"single", []int64{32}, 1},
+		{"columns", []int64{32, 48}, 1},
+		{"sparse columns", []int64{32, 3 << 20, 6 << 20, 9 << 20, 12 << 20}, 5},
+		{"whole object wait", []int64{32, 48}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, storage, unblock := newDeclinedRangeFS(t)
@@ -109,7 +114,7 @@ func TestS3FSFallbackCoalescesRanges(t *testing.T) {
 			defer follower.Release()
 			require.Equal(t, declined, leader.downloadDeclined)
 			require.Equal(t, declined, follower.downloadDeclined)
-			require.Equal(t, int64(1), storage.readCount.Load())
+			require.Equal(t, tc.wantGETs, storage.readCount.Load())
 			for i := range follower.Entries {
 				require.Same(t, fs.memCache, follower.Entries[i].fromCache)
 				require.Equal(t, []byte{0, 0, 0}, follower.Entries[i].CachedData.Bytes())

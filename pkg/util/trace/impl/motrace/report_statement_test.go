@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -36,6 +37,27 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
+
+func TestStatementExportProtocolSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, user, statementType, sql string
+		want                           bool
+	}{
+		{"begin", db_holder.MOLoggerUser, "Start Transaction", "START TRANSACTION", true},
+		{"fence", db_holder.MOLoggerUser, "Select", "SELECT mo_ctl('cn','STATEMENTEXPORTLOCK','1:write')", true},
+		{"visibility", db_holder.MOLoggerUser, "Select", "SELECT EXISTS(SELECT 1 FROM `system`.statement_info WHERE statement_id = ?)", true},
+		{"commit", db_holder.MOLoggerUser, "Commit", "COMMIT", true},
+		{"rollback", db_holder.MOLoggerUser, "Rollback", "ROLLBACK", true},
+		{"load", db_holder.MOLoggerUser, "Load", "LOAD DATA INLINE", false},
+		{"other select", db_holder.MOLoggerUser, "Select", "SELECT 1", false},
+		{"user fence", "moadmin", "Select", "SELECT mo_ctl('cn','STATEMENTEXPORTLOCK','1:write')", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &StatementInfo{Account: "sys", User: tc.user, StatementType: tc.statementType, Statement: []byte(tc.sql)}
+			require.Equal(t, tc.want, s.isStatementExportProtocol())
+		})
+	}
+}
 
 func TestStatementInfo_Report_EndStatement(t *testing.T) {
 	type fields struct {
