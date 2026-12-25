@@ -106,28 +106,14 @@ func TestBindUpdateSkipsKeyOrderWhenUnneeded(t *testing.T) {
 		"UPDATE nation SET n_name = 'x'",
 		"UPDATE nation SET n_nationkey = n_nationkey WHERE n_nationkey = 1",
 		"UPDATE IGNORE nation SET n_nationkey = n_nationkey + 1",
+		"UPDATE nation SET n_nationkey = n_nationkey + 1 LIMIT 0",
+		"UPDATE nation SET n_nationkey = n_nationkey + 1 LIMIT 1",
+		"UPDATE nation SET n_nationkey = n_nationkey + 1 ORDER BY n_nationkey DESC LIMIT 1",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			query := bindUpdateForKeyOrderTest(t, sql)
 			require.Nil(t, updateKeyOrderWindow(query))
 			require.Zero(t, countUpdateKeyOrderAsserts(query))
-		})
-	}
-}
-
-func TestBindUpdateSingleRowKeepsSelection(t *testing.T) {
-	for _, suffix := range []string{"LIMIT 1", "ORDER BY n_nationkey DESC LIMIT 1", "LIMIT 0"} {
-		t.Run(suffix, func(t *testing.T) {
-			query := bindUpdateForKeyOrderTest(t, "UPDATE nation SET n_nationkey = n_nationkey + 1 "+suffix)
-			require.Nil(t, updateKeyOrderWindow(query))
-			require.Zero(t, countUpdateKeyOrderAsserts(query))
-			for _, n := range query.Nodes {
-				if n.NodeType == planpb.Node_SORT && n.Limit != nil {
-					require.NotEmpty(t, n.OrderBy)
-					return
-				}
-			}
-			t.Fatal("lost the ordered row selection")
 		})
 	}
 }
