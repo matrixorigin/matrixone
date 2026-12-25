@@ -302,6 +302,9 @@ select if(o.id=0,(select cast(s as signed) from fallible where k=1 and k<o.id),4
 select if(o.id=3,(select cast(s as signed) from fallible where k=1 and k<o.id),42) as n from scalar_o o where o.id=3;
 select case when o.id=0 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
 select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
+-- A copied grouping must not aggregate rows belonging to a different outer key.
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=2;
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=3;
 update fallible set s='1' where k=1;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=2;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=3;
@@ -330,6 +333,17 @@ select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as sig
 select o.id,if((select v from scalar_i where k=o.id)>0,7,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=2 order by n+o.id limit 1;
 select coalesce((select v from scalar_i where k=o.id and v<0),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o where o.id=2;
 select coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=4;
+-- The filter and the selected value share an operand. Skipped keys include bad input.
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>0 union all select 0 from fallible where k=o.id and cast(s as signed)<0)) as n from scalar_o o order by o.id;
+-- The same conversion must fail when this branch is needed.
+select coalesce((select v from scalar_i where k=o.id and v<0),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
+-- Check cardinality after filtering, and deduplicate only on the visible value.
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id=4;
+select o.id,coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>10 union select 0 from fallible where k=o.id and cast(s as signed)>20)) as n from scalar_o o where o.id=4;
+-- A filter below grouping cannot be moved across it to the match.
+select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
+select coalesce((select v from scalar_i where k=o.id),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
 -- The alias decides if the second scalar is needed. Hoisting it would raise 1242.
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n>0,0,(select v from scalar_i)) limit 1;
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n<0,0,(select v from scalar_i)) limit 1;

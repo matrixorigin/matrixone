@@ -699,6 +699,11 @@ select case when o.id=0 then (select sum(v) from fallible where k<o.id) else 42 
 42
 select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
 invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=2;
+➤ n[3,38,0]  𝄀
+99999999999999999999999999999999999999
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=3;
+invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
 update fallible set s='1' where k=1;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=2;
 ➤ n[-5,64,0]  𝄀
@@ -756,6 +761,29 @@ select coalesce((select v from scalar_i where k=o.id and v<0),(select cast(s as 
 invalid argument cast to int, bad value bad
 select coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=4;
 Subquery returns more than 1 row
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>0 union all select 0 from fallible where k=o.id and cast(s as signed)<0)) as n from scalar_o o order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  null  𝄀
+0  ¦  null  𝄀
+2  ¦  7  𝄀
+3  ¦  8  𝄀
+4  ¦  50
+select coalesce((select v from scalar_i where k=o.id and v<0),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
+invalid argument cast to int, bad value bad
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select o.id,coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+2  ¦  7  𝄀
+4  ¦  4
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>10 union select 0 from fallible where k=o.id and cast(s as signed)>20)) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+select coalesce((select v from scalar_i where k=o.id),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
+correlated set without a safe evaluation boundary is not yet implemented
 select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n>0,0,(select v from scalar_i)) limit 1;
 ➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
 3  ¦  10

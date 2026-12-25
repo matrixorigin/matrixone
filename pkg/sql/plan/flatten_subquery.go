@@ -1078,6 +1078,7 @@ func (builder *QueryBuilder) flattenSubquery(
 			builder.pushdownScalarAggregateKeys(subID, joinPreds, ctx)
 		}
 	}
+	keyCount := len(joinPreds)
 	// An ungrouped aggregate already produces at most one row per key.
 	// Its input is guarded above and the original expression selects its
 	// value. Rechecking the condition per join match would be redundant.
@@ -1196,26 +1197,25 @@ func (builder *QueryBuilder) flattenSubquery(
 			return nodeID, nil, err
 		}
 
-		// Predicate pull-up restricts matches, not the rows used to build
-		// SINGLE. Check the actual fallback even if the domain proof stopped
-		// before reaching a fallible projection.
-		if builder.hasCorrelatedSet && subCtx.isCorrelated && !partitionedSet && !commonSetInput &&
-			!finalizeProjection && scalarMatch == nil && !rootLimitIsZero && len(joinPreds) > 0 {
-			postJoinProjection, err = builder.scalarUnionPostJoinValue(subID, subCtx)
-			if err != nil {
-				return nodeID, nil, err
-			}
-			finalizeProjection = postJoinProjection != nil
-		}
-
-		nodeID = builder.appendNode(&plan.Node{
+		join := &plan.Node{
 			NodeType:              plan.Node_JOIN,
 			Children:              []int32{nodeID, subID},
 			JoinType:              joinType,
 			OnList:                joinPreds,
 			SingleJoinDistinctKey: singleDistinctKey,
 			SpillMem:              builder.joinSpillMem,
-		}, ctx)
+		}
+		// The domain proof can stop before inspecting every arm. Validate
+		// the final lookup, including filters left behind by pull-up.
+		if builder.hasCorrelatedSet && subCtx.isCorrelated && !partitionedSet && !commonSetInput &&
+			!finalizeProjection && scalarMatch == nil && !rootLimitIsZero && keyCount > 0 {
+			postJoinProjection, err = builder.prepareScalarUnionLookup(join, subCtx, keyCount)
+			if err != nil {
+				return nodeID, nil, err
+			}
+			finalizeProjection = postJoinProjection != nil
+		}
+		nodeID = builder.appendNode(join, ctx)
 
 		if len(filterPreds) > 0 {
 			nodeID = builder.appendNode(&plan.Node{
@@ -1617,12 +1617,14 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 // an inner function below the join could raise an error for a row that was not
 // selected by the correlated subquery.
 func (builder *QueryBuilder) liftCorrelatedScalarProjection(ctx *BindContext, node *plan.Node, expr *plan.Expr) *plan.Expr {
-	return liftScalarLeaves(expr, func(col *Expr) *Expr {
+	lift := scalarLeafLifter(func(col *Expr) *Expr {
 		return builder.pullupThroughProj(ctx, node, ctx.projectTag, col)
 	})
+	return lift(expr)
 }
 
-func liftScalarLeaves(expr *Expr, export func(*Expr) *Expr) *Expr {
+// Reuse the same exported column across expressions in one arm.
+func scalarLeafLifter(export func(*Expr) *Expr) func(*Expr) *Expr {
 	var originals, projected []*plan.Expr
 	var lift func(*plan.Expr) *plan.Expr
 	lift = func(value *plan.Expr) *plan.Expr {
@@ -1646,7 +1648,7 @@ func liftScalarLeaves(expr *Expr, export func(*Expr) *Expr) *Expr {
 		}
 		return value
 	}
-	return lift(DeepCopyExpr(expr))
+	return func(expr *Expr) *Expr { return lift(DeepCopyExpr(expr)) }
 }
 
 // An ENUM display with its own literal domain reads the same outer row as

@@ -878,27 +878,14 @@ func coversUniqueKey(table *plan.TableDef, fixed func(int32) bool) bool {
 }
 
 func containsAllPKs(cols []int32, tableDef *plan.TableDef) bool {
-	pkNames := tableDef.Pkey.Names
-	pks := make([]int32, len(pkNames))
-	for i := range pkNames {
-		pks[i] = tableDef.Name2ColIndex[pkNames[i]]
-	}
-	if len(pks) == 0 {
-		return false
-	}
-	for _, pk := range pks {
-		found := false
-		for _, col := range cols {
-			if col == pk {
-				found = true
-				break
-			}
-		}
-		if !found {
+	names := tableDef.GetPkey().GetNames()
+	for _, name := range names {
+		pos, ok := tableDef.Name2ColIndex[name]
+		if !ok || !slices.Contains(cols, pos) {
 			return false
 		}
 	}
-	return true
+	return len(names) != 0
 }
 
 func (builder *QueryBuilder) enumerateTags(nodeID int32) []int32 {

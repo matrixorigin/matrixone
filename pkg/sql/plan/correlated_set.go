@@ -1375,11 +1375,74 @@ func (builder *QueryBuilder) isExistentialSetPage(id int32, kind plan.SubqueryRe
 	return literal && limit > 0 && (child.NodeType == plan.Node_UNION || child.NodeType == plan.Node_UNION_ALL || child.NodeType == plan.Node_DISTINCT)
 }
 
-// At this point pullupThroughUnion has aligned and validated the hidden
-// keys. A scalar UNION ALL needs only those keys and the row multiplicity
-// below SINGLE. An unused arm must not evaluate a fallible projection.
-// UNION DISTINCT, on the other hand, needs the actual values to deduplicate.
-func (builder *QueryBuilder) scalarUnionPostJoinValue(root int32, ctx *BindContext) (*Expr, error) {
+// A common key constrains matches, not the rows scanned to build SINGLE.
+// Only the direct WHERE can move to the match test. Crossing a grouping,
+// page or DISTINCT boundary would change the rows counted by SINGLE.
+type scalarUnionArm struct {
+	project       *plan.Node
+	filter, value *Expr
+}
+
+func (builder *QueryBuilder) extractScalarUnionArm(project *plan.Node) (scalarUnionArm, error) {
+	arm := scalarUnionArm{project: project}
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 || len(project.ProjectList) == 0 {
+		return arm, nil
+	}
+	value := project.ProjectList[0]
+	if !scalarUnionExprSafe(value) {
+		arm.value = value
+		project.ProjectList[0] = makeTypedNull(value.Typ)
+	}
+	input := builder.qry.Nodes[project.Children[0]]
+	if input.NodeType != plan.Node_FILTER || len(input.Children) != 1 || input.IsEnd || input.RollupFilter ||
+		input.Limit != nil || input.Offset != nil || len(input.FilterList) == 0 {
+		return arm, nil
+	}
+	var delayed, local []*Expr
+	for _, pred := range splitPlanConjunctions(input.FilterList) {
+		if scalarUnionExprSafe(pred) {
+			local = append(local, pred)
+		} else {
+			delayed = append(delayed, pred)
+		}
+	}
+	if len(delayed) == 0 {
+		return arm, nil
+	}
+	var err error
+	arm.filter, err = combinePlanExprsBalanced(builder.GetContext(), "and", delayed)
+	if len(local) == 0 {
+		project.Children[0] = input.Children[0]
+	} else {
+		input.FilterList = local
+	}
+	return arm, err
+}
+
+// Validate what will actually run before the match, including hidden keys,
+// nested projections, ON and aggregate arguments. The domain proof may
+// have stopped at the first unsupported node, leaving later arms unchecked.
+func unsafeScalarUnionInput(node *plan.Node) bool {
+	if !paginationNodeExpressionsSafe(node, false, scalarUnionExprSafe) {
+		return true
+	}
+	for _, agg := range node.AggList {
+		if !existsAggregatePullupTotal(agg) {
+			return true
+		}
+	}
+	return false
+}
+
+func scalarUnionExprSafe(e *Expr) bool {
+	return correlatedSetExpressionSafe(e) || scalarPredicateSafe(e, false)
+}
+
+// Keep a fallible predicate inside the match, before checking cardinality,
+// and a fallible value above it. Both use the same arm tag and raw operands.
+// pullupThroughUnion has already aligned the correlation keys.
+func (builder *QueryBuilder) prepareScalarUnionLookup(join *plan.Node, ctx *BindContext, keyCount int) (*Expr, error) {
+	root := join.Children[1]
 	out := builder.qry.Nodes[root]
 	if out.NodeType != plan.Node_PROJECT || len(out.Children) != 1 || len(out.ProjectList) == 0 {
 		return nil, nil
@@ -1391,52 +1454,97 @@ func (builder *QueryBuilder) scalarUnionPostJoinValue(root int32, ctx *BindConte
 	unsupported := func() (*Expr, error) {
 		return nil, moerr.NewNYI(builder.GetContext(), "correlated set without a safe evaluation boundary")
 	}
-	width := len(out.ProjectList)
-	var arms, sets, delayed []*plan.Node
-	var collect func(*plan.Node)
-	collect = func(n *plan.Node) {
-		if n.NodeType == plan.Node_UNION_ALL || n.NodeType == plan.Node_UNION {
-			sets = append(sets, n)
-			for _, child := range n.Children {
-				collect(builder.qry.Nodes[child])
-			}
-			return
-		}
-		arms = append(arms, n)
-		if n.NodeType == plan.Node_PROJECT && len(n.ProjectList) > 0 {
-			value := n.ProjectList[0]
-			if mysqlSpecialDisplayColumn(value) == nil && !argumentComparisonSafe(value) {
-				delayed = append(delayed, n)
-			}
+	for _, key := range join.OnList[:keyCount] {
+		if !scalarUnionExprSafe(key) {
+			return unsupported()
 		}
 	}
-	collect(union)
-	if len(delayed) == 0 {
+	width := len(out.ProjectList)
+	sets := []*plan.Node{union}
+	var arms []scalarUnionArm
+	var hasFilter, hasValue bool
+	for i := 0; i < len(sets); i++ {
+		for _, child := range sets[i].Children {
+			n := builder.qry.Nodes[child]
+			if n.NodeType == plan.Node_UNION_ALL || n.NodeType == plan.Node_UNION {
+				sets = append(sets, n)
+				continue
+			}
+			arm, err := builder.extractScalarUnionArm(n)
+			if err != nil {
+				return nil, err
+			}
+			hasFilter = hasFilter || arm.filter != nil
+			hasValue = hasValue || arm.value != nil
+			arms = append(arms, arm)
+		}
+	}
+	if builder.subtreeContains(root, unsafeScalarUnionInput) {
+		return unsupported()
+	}
+	if !hasFilter && !hasValue {
 		return nil, nil
 	}
 	ref := out.ProjectList[0].GetCol()
-	if len(out.BindingTags) != 1 || out.BindingTags[0] != ctx.projectTag || ref == nil ||
+	if len(out.BindingTags) != 1 || out.BindingTags[0] != ctx.projectTag || ref == nil || len(union.BindingTags) != 1 ||
 		ref.ColPos != 0 || ref.RelPos != union.BindingTags[0] || out.Limit != nil || out.Offset != nil {
 		return unsupported()
 	}
-	for _, set := range sets {
-		if set.NodeType != plan.Node_UNION_ALL || len(set.ProjectList) != width {
+	// An outer UNION can deduplicate after filtering on the existing
+	// SINGLE probe key. Never count the extra operands as DISTINCT columns.
+	if union.NodeType == plan.Node_UNION {
+		typ := out.ProjectList[0].Typ
+		if hasValue || !unionRawEqualityType(typ) || join.JoinType != plan.Node_SINGLE || join.SingleJoinDistinctKey != nil {
 			return unsupported()
 		}
+		join.SingleJoinDistinctKey = GetColExpr(typ, ctx.projectTag, 0)
 	}
-	for _, arm := range arms {
+	for _, set := range sets {
+		if len(set.ProjectList) != width || set.NodeType == plan.Node_UNION && join.SingleJoinDistinctKey == nil {
+			return unsupported()
+		}
+		set.NodeType = plan.Node_UNION_ALL
+	}
+	for _, input := range arms {
+		arm := input.project
 		if arm.NodeType != plan.Node_PROJECT || len(arm.ProjectList) != width || arm.Limit != nil || arm.Offset != nil {
 			return unsupported()
 		}
-	}
-	for _, arm := range delayed {
-		if value := arm.ProjectList[0]; !exprHasColRef(value) || !scalarProjectionLiftable(value) {
-			return unsupported()
+		for _, expr := range []*Expr{input.filter, input.value} {
+			if expr != nil && (!exprHasColRef(expr) || !scalarProjectionLiftable(expr)) {
+				return unsupported()
+			}
 		}
 	}
+	filters, values, err := builder.exportScalarUnionOperands(out, ctx, sets, arms)
+	if err != nil {
+		return nil, err
+	}
+	if len(filters) != 0 {
+		if err := builder.applyScalarUnionFilters(join, keyCount, filters); err != nil {
+			return nil, err
+		}
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	typ := out.ProjectList[0].Typ
+	typ.NotNullable = false
+	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", append(values, GetColExpr(typ, ctx.projectTag, 0)))
+	if err != nil {
+		return nil, err
+	}
+	if !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(out.ProjectList[0])) {
+		return unsupported()
+	}
+	result.Typ = typ
+	return result, nil
+}
 
-	// Share a discriminator and typed input slots across arms. In particular,
-	// N casts of the same type need one input column, not N padded columns.
+// Export raw column leaves once per arm. Both CASE expressions read the
+// same discriminator and compatible arms share typed input positions.
+func (builder *QueryBuilder) exportScalarUnionOperands(out *plan.Node, ctx *BindContext, sets []*plan.Node, arms []scalarUnionArm) (filters, values []*Expr, err error) {
+	width := len(out.ProjectList)
 	addSlot := func(typ plan.Type) {
 		pos := int32(len(out.ProjectList))
 		typ.NotNullable = false
@@ -1444,22 +1552,24 @@ func (builder *QueryBuilder) scalarUnionPostJoinValue(root int32, ctx *BindConte
 			left := builder.qry.Nodes[set.Children[0]]
 			set.ProjectList = append(set.ProjectList, GetColExpr(typ, left.BindingTags[0], pos))
 		}
-		out.ProjectList = append(out.ProjectList, GetColExpr(typ, union.BindingTags[0], pos))
+		out.ProjectList = append(out.ProjectList, GetColExpr(typ, sets[0].BindingTags[0], pos))
 	}
 	addSlot(makePlan2Int64ConstExprWithType(0).Typ)
-	var args []*Expr
-	for index, arm := range delayed {
+
+	for index, input := range arms {
+		arm := input.project
+		if input.filter == nil && input.value == nil {
+			continue
+		}
 		marker := makePlan2Int64ConstExprWithType(int64(index + 1))
 		arm.ProjectList = append(arm.ProjectList, marker)
 		match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
 			GetColExpr(out.ProjectList[width].Typ, ctx.projectTag, int32(width)), DeepCopyExpr(marker),
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		value := arm.ProjectList[0]
-		arm.ProjectList[0] = makeTypedNull(value.Typ)
-		lifted := liftScalarLeaves(value, func(col *Expr) *Expr {
+		lift := scalarLeafLifter(func(col *Expr) *Expr {
 			typ := col.Typ
 			typ.NotNullable = false
 			for len(arm.ProjectList) < len(out.ProjectList) {
@@ -1474,24 +1584,66 @@ func (builder *QueryBuilder) scalarUnionPostJoinValue(root int32, ctx *BindConte
 			}
 			return builder.pullupThroughProj(ctx, arm, ctx.projectTag, col)
 		})
-		args = append(args, match, lifted)
+		if filter := input.filter; filter != nil {
+			filters = append(filters, match, lift(filter))
+		}
+		if value := input.value; value != nil {
+			values = append(values, DeepCopyExpr(match), lift(value))
+		}
 	}
-	for _, arm := range arms {
+	for _, input := range arms {
+		arm := input.project
 		for _, slot := range out.ProjectList[len(arm.ProjectList):] {
 			arm.ProjectList = append(arm.ProjectList, makeTypedNull(slot.Typ))
 		}
 	}
-	typ := out.ProjectList[0].Typ
-	typ.NotNullable = false
-	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", append(args, GetColExpr(typ, ctx.projectTag, 0)))
+
+	return filters, values, nil
+}
+
+// The normalized equality has the outer argument first. Nulling its key
+// for skipped rows keeps them out of the hash match entirely. A fallible
+// guard must stay at its original evaluation point.
+func (builder *QueryBuilder) applyScalarUnionFilters(join *plan.Node, keyCount int, filters []*Expr) error {
+	ctx := builder.GetContext()
+	keys := join.OnList[:keyCount]
+	if len(join.OnList) == keyCount+1 && scalarUnionExprSafe(join.OnList[keyCount]) {
+		eq := keys[0].GetF()
+		if eq.GetFunc().GetObjName() == "=" && len(eq.Args) == 2 && eq.Args[0].GetCol() != nil {
+			outer := eq.Args[0]
+			key, err := BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{join.OnList[keyCount], outer, makeTypedNull(outer.Typ)})
+			if err != nil {
+				return err
+			}
+			if makeTypeByPlan2Expr(key).Eq(makeTypeByPlan2Expr(outer)) {
+				keys[0], err = BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{key, eq.Args[1]})
+				if err != nil {
+					return err
+				}
+				join.OnList = keys
+			}
+		}
+	}
+	test, err := BindFuncExprImplByPlanExpr(ctx, "case", append(filters, DeepCopyExpr(constTrue)))
+	if err != nil {
+		return err
+	}
+	residual, err := builder.guardSetFilter(join.OnList, test)
+	if err != nil {
+		return err
+	}
+	join.OnList = append(keys, residual)
+	return nil
+}
+
+// Keep both inputs inside CASE. A standalone arm predicate could be
+// pushed to the scan, or run before the branch guard.
+func (builder *QueryBuilder) guardSetFilter(keys []*Expr, test *Expr) (*Expr, error) {
+	guard, err := combinePlanExprsBalanced(builder.GetContext(), "and", DeepCopyExprList(keys))
 	if err != nil {
 		return nil, err
 	}
-	if !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(out.ProjectList[0])) {
-		return unsupported()
-	}
-	result.Typ = typ
-	return result, nil
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*Expr{guard, test, DeepCopyExpr(constFalse)})
 }
 
 // A non-equality predicate can select several inner keys for one outer row.
@@ -1516,6 +1668,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 	unsafeSetValues := false
 	var scans []int32
 	var constrainedFilters []*Expr
+	var guardedFilters []*plan.Node
 	filtersByScan := make(map[int32][]*Expr)
 	setPage := builder.isExistentialSetPage(subID, kind)
 	collectColumns := func(e *Expr) bool {
@@ -1533,8 +1686,8 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 		})
 		return compatible
 	}
-	var check func(int32, bool) bool
-	check = func(id int32, inSet bool) bool {
+	var check func(int32, bool, bool) bool
+	check = func(id int32, inSet, beforeReduction bool) bool {
 		node := builder.qry.Nodes[id]
 		if (node.Limit != nil || node.Offset != nil) && (id != subID || !setPage) {
 			return false
@@ -1605,8 +1758,16 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 			}
 			ungrouped := len(node.GroupBy) == 0
 			for _, agg := range node.AggList {
-				if !paginationAggregateSafe(agg) || hasCorrCol(agg) {
+				if hasCorrCol(agg) {
 					return false
+				}
+				// The accumulator itself can fail (for example, decimal SUM).
+				// Group only matching rows in the existing exact domain.
+				if !paginationAggregateSafe(agg) {
+					if kind != plan.SubqueryRef_SCALAR || !inSet || !aggregateDomainSafe(agg) {
+						return false
+					}
+					requiresExactDomain = true
 				}
 				if ungrouped && aggexec.GetEmptyResultKind(agg.GetF().Func.Obj&function.DistinctMask) == aggexec.EmptyResultUnsupported {
 					return false
@@ -1648,9 +1809,13 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 				requiresExactDomain = true
 			}
 		}
+		guardLocal := false
 		for _, filter := range node.FilterList {
 			correlated := hasCorrCol(filter)
 			if !correlatedSetExpressionSafe(filter) {
+				if !correlated && kind == plan.SubqueryRef_SCALAR && scalarPredicateSafe(filter, false) {
+					continue
+				}
 				if setPage && !selective && builder.isPrepareStatement && containsDynamicParam(filter) &&
 					correlatedScalarDomainPredicateSafe(filter) {
 					// A local comparison binds in its own arm. A mixed
@@ -1662,6 +1827,11 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 					requiresExactDomain = true
 				} else if correlated {
 					constrainedFilters = append(constrainedFilters, filter)
+				} else if beforeReduction && inSet && kind == plan.SubqueryRef_SCALAR && node.NodeType == plan.Node_FILTER &&
+					exprHasColRef(filter) && scalarProjectionLiftable(filter) {
+					// Below grouping or DISTINCT, filtering at SINGLE would
+					// change multiplicity. Keep it on the exact domain join.
+					guardLocal, requiresExactDomain = true, true
 				} else {
 					return false
 				}
@@ -1682,14 +1852,21 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 			correlationNeedsDomain = correlationNeedsDomain || !correlatedSetEquality(filter)
 			needsPartitioning = needsPartitioning || correlationNeedsDomain
 		}
+		if guardLocal {
+			if len(filtersByScan[node.Children[0]]) == 0 {
+				return false
+			}
+			guardedFilters = append(guardedFilters, node)
+		}
 		for _, child := range node.Children {
-			if !check(child, inSet || set || distinct || node.NodeType == plan.Node_WINDOW) {
+			if !check(child, inSet || set || distinct || node.NodeType == plan.Node_WINDOW,
+				beforeReduction || distinct || node.NodeType == plan.Node_AGG) {
 				return false
 			}
 		}
 		return true
 	}
-	if !check(subID, false) || !(foundSet || foundWindow) || len(columns) == 0 {
+	if !check(subID, false, false) || !(foundSet || foundWindow) || len(columns) == 0 {
 		return subID, nil, false, false, nil
 	}
 	if requiresExactDomain {
@@ -1942,6 +2119,20 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 			if !correlatedSetExpressionSafeWithColumns(filter, ranges) {
 				return subID, nil, false, false, nil
 			}
+		}
+	}
+	// Mutate only after the domain proof succeeds. The normal column
+	// remap below binds both the guard and the original predicate.
+	for _, n := range guardedFilters {
+		for i, f := range n.FilterList {
+			if hasCorrCol(f) || scalarUnionExprSafe(f) {
+				continue
+			}
+			masked, err := builder.guardSetFilter(filtersByScan[n.Children[0]], f)
+			if err != nil {
+				return subID, nil, false, false, err
+			}
+			n.FilterList[i] = masked
 		}
 	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {
