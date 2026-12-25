@@ -1672,6 +1672,9 @@ func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
 		op := ov.newCallableOp()
 		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil
 	}
+	if labels := newLabelReader(f); labels != nil {
+		return Execution{Eval: labels}, nil
+	}
 	var e Execution
 	var err error
 	e.Eval, e.Reset, e.Free, e.Retained, err = ov.GetPlanExecuteMethod(f)
