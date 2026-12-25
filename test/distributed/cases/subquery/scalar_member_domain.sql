@@ -39,4 +39,18 @@ select o.id, (select i.s from members i where i.id=o.id) as flags
 from members o where o.id in (1,2) order by 2;
 select (select e from members where id=99)+0 as missing, (select distinct s from members where id=4) as null_label;
 select (select e from members where id<3)+0 as too_many;
+-- Empty members make the display mapping non-invertible. ORDER BY, GROUP BY
+-- and DISTINCT must carry the original value even for a non-empty label.
+create table ambiguous(id int primary key, e enum('20','10',''), s set('3','1',''));
+insert into ambiguous values (1,1,1),(2,2,2);
+select (select e from ambiguous order by id limit 1 offset 1)+0 as pos,
+       (select distinct s from ambiguous where id=1)+0 as mask_value,
+       (select s from ambiguous where id=1 group by s)+0 as grouped_mask,
+       (select cast(e as char) from ambiguous order by id limit 1)+0 as label_num;
+begin;
+update picked set mark=1 where id=(select e from ambiguous order by id limit 1);
+select * from picked order by id;
+delete from picked where id=(select s from ambiguous order by id limit 1);
+select * from picked order by id;
+rollback;
 drop database scalar_member_domain;

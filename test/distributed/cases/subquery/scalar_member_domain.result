@@ -71,4 +71,25 @@ select (select e from members where id=99)+0 as missing, (select distinct s from
 null  ¦  null
 select (select e from members where id<3)+0 as too_many;
 Subquery returns more than 1 row
+create table ambiguous(id int primary key, e enum('20','10',''), s set('3','1',''));
+insert into ambiguous values (1,1,1),(2,2,2);
+select (select e from ambiguous order by id limit 1 offset 1)+0 as pos,
+(select distinct s from ambiguous where id=1)+0 as mask_value,
+(select s from ambiguous where id=1 group by s)+0 as grouped_mask,
+(select cast(e as char) from ambiguous order by id limit 1)+0 as label_num;
+➤ pos[-5,64,0]  ¦  mask_value[-5,64,0]  ¦  grouped_mask[-5,64,0]  ¦  label_num[-5,64,0]  𝄀
+2  ¦  1  ¦  1  ¦  20
+begin;
+update picked set mark=1 where id=(select e from ambiguous order by id limit 1);
+select * from picked order by id;
+➤ id[4,32,0]  ¦  mark[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+20  ¦  0
+delete from picked where id=(select s from ambiguous order by id limit 1);
+select * from picked order by id;
+➤ id[4,32,0]  ¦  mark[4,32,0]  𝄀
+2  ¦  0  𝄀
+20  ¦  0
+rollback;
 drop database scalar_member_domain;
