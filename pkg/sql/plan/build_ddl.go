@@ -213,23 +213,33 @@ func catalogCreateForeignKeyColumns(ctx context.Context, def *TableDef, names []
 	return renderDef, nil
 }
 
+func rejectViewTemporaryTables(ctx context.Context, nodes []*plan.Node) error {
+	for _, node := range nodes {
+		if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
+			continue
+		}
+		if !node.TableDef.IsTemporary && node.TableDef.TableType != catalog.SystemTemporaryTable {
+			continue
+		}
+
+		tableName := node.TableDef.OriginalName
+		if tableName == "" {
+			tableName = node.TableDef.Name
+		}
+		return moerr.NewViewSelectTmpTable(ctx, tableName)
+	}
+	return nil
+}
+
 func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
 	var tableDef plan.TableDef
 	var domainTypes map[int]*plan.Type
-	validate := func(query *Query, bindCtx *BindContext) error {
-		for _, node := range query.Nodes {
-			if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
-				continue
-			}
-			if !node.TableDef.IsTemporary && node.TableDef.TableType != catalog.SystemTemporaryTable {
-				continue
-			}
-
-			tableName := node.TableDef.OriginalName
-			if tableName == "" {
-				tableName = node.TableDef.Name
-			}
-			return moerr.NewViewSelectTmpTable(ctx.GetContext(), tableName)
+	validate := func(builder *QueryBuilder, bindCtx *BindContext) error {
+		if err := rejectViewTemporaryTables(ctx.GetContext(), builder.qry.Nodes); err != nil {
+			return err
+		}
+		if err := rejectViewTemporaryTables(ctx.GetContext(), builder.windowValidationScans); err != nil {
+			return err
 		}
 		// ENUM/SET are projected as display strings. Preserve their exact
 		// logical provenance before optimization remaps those projections;
