@@ -1127,6 +1127,15 @@ func getUserProfile(account *TenantInfo) (string, string, string) {
 }
 
 // RewriteError rewrites the error info
+func isPositionedParseError(err error) bool {
+	var posVal mysql.PositionedErr
+	if errors.As(err, &posVal) {
+		return true
+	}
+	var posPtr *mysql.PositionedErr
+	return errors.As(err, &posPtr) && posPtr != nil
+}
+
 func RewriteError(err error, username string) (uint16, string, string) {
 	if err == nil {
 		return moerr.ER_INTERNAL_ERROR, "", ""
@@ -1134,6 +1143,14 @@ func RewriteError(err error, username string) (uint16, string, string) {
 	var errorCode uint16
 	var sqlState string
 	var msg string
+
+	if isPositionedParseError(err) {
+		return moerr.ER_PARSE_ERROR, "42000", err.Error()
+	}
+	var parseMoErr *moerr.Error
+	if errors.As(err, &parseMoErr) && parseMoErr.ErrorCode() == moerr.ErrParseError {
+		return parseMoErr.MySQLCode(), parseMoErr.SqlState(), err.Error()
+	}
 
 	errMsg := strings.ToLower(err.Error())
 	if needConvertedToAccessDeniedError(errMsg) {

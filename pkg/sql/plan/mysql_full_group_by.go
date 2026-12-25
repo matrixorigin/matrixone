@@ -31,10 +31,13 @@ import (
 // the query-block functional dependency closure proves it is determined.
 // It returns the first column that does not satisfy any exception.
 func (builder *QueryBuilder) mysqlFullGroupByRejectedColumn(ctx *BindContext, columns []boundColumn) (string, bool) {
+	// Key coverage depends on the binding and current grouping set. Keep it
+	// local to this list so a different grouping mask starts a new proof.
+	groupedKeys := make(map[*Binding]bool)
 	for _, column := range columns {
 		binding := ctx.bindingByTag[column.relation]
 		if binding != nil && column.columnPos >= 0 && int(column.columnPos) < len(binding.cols) &&
-			builder.mysqlFullGroupByAllowsColumn(ctx, binding, column.columnPos) {
+			builder.mysqlFullGroupByAllowsColumn(ctx, binding, column.columnPos, groupedKeys) {
 			continue
 		}
 		return column.name, true
@@ -53,11 +56,11 @@ func (builder *QueryBuilder) mysqlFullGroupByAllowsColRef(ctx *BindContext, expr
 func (builder *QueryBuilder) mysqlFullGroupByAllowsExprColumns(ctx *BindContext, expr *Expr) (allowed, found bool) {
 	if col := expr.GetCol(); col != nil {
 		binding := ctx.bindingByTag[col.RelPos]
-		return binding != nil && builder.mysqlFullGroupByAllowsColumn(ctx, binding, col.ColPos), true
+		return binding != nil && builder.mysqlFullGroupByAllowsColumn(ctx, binding, col.ColPos, nil), true
 	}
 	if corr := expr.GetCorr(); corr != nil {
 		binding := ctx.bindingByTag[corr.RelPos]
-		return binding != nil && builder.mysqlFullGroupByAllowsColumn(ctx, binding, corr.ColPos), true
+		return binding != nil && builder.mysqlFullGroupByAllowsColumn(ctx, binding, corr.ColPos, nil), true
 	}
 
 	fn := expr.GetF()
@@ -76,11 +79,18 @@ func (builder *QueryBuilder) mysqlFullGroupByAllowsExprColumns(ctx *BindContext,
 	return true, found
 }
 
-func (builder *QueryBuilder) mysqlFullGroupByAllowsColumn(ctx *BindContext, binding *Binding, columnPos int32) bool {
-	return filterListHasSingleValueEqualityOnCol(ctx.whereFilters, binding.tag, columnPos, fullGroupByBindingColumnType(binding, columnPos)) ||
-		builder.groupByIncludesPrimaryKey(ctx, binding) ||
-		builder.groupByIncludesNotNullUniqueKey(ctx, binding) ||
-		builder.fullGroupByDependencyAllows(ctx, binding.tag, columnPos)
+func (builder *QueryBuilder) mysqlFullGroupByAllowsColumn(ctx *BindContext, binding *Binding, columnPos int32, groupedKeys map[*Binding]bool) bool {
+	if filterListHasSingleValueEqualityOnCol(ctx.whereFilters, binding.tag, columnPos, fullGroupByBindingColumnType(binding, columnPos)) {
+		return true
+	}
+	grouped, ok := groupedKeys[binding]
+	if !ok {
+		grouped = builder.groupByIncludesPrimaryKey(ctx, binding) || builder.groupByIncludesNotNullUniqueKey(ctx, binding)
+		if groupedKeys != nil {
+			groupedKeys[binding] = grouped
+		}
+	}
+	return grouped || builder.fullGroupByDependencyAllows(ctx, binding.tag, columnPos)
 }
 
 func fullGroupByBindingColumnType(binding *Binding, columnPos int32) *pbplan.Type {

@@ -315,6 +315,11 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     accountRole *tree.Role
     showType tree.ShowType
     checkTableOption tree.CheckTableOption
+    checkTableOptions []tree.CheckTableOption
+    binlogWriteOption tree.BinlogWriteOption
+    repairTableOption tree.RepairTableOption
+    repairTableOptions []tree.RepairTableOption
+    checksumTableOption tree.ChecksumTableOption
     analyzeTableEntries []*tree.AnalyzeTableEntry
     analyzeTableEntry *tree.AnalyzeTableEntry
     joinTableExpr *tree.JoinTableExpr
@@ -671,7 +676,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
 %type <statement> load_data_stmt load_table_stmt dump_table_stmt
-%type <statement> analyze_stmt check_table_stmt show_profile_stmt
+%type <statement> analyze_stmt check_table_stmt optimize_table_stmt repair_table_stmt checksum_table_stmt show_profile_stmt
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt
 %type <statement> replace_stmt
 %type <statement> do_stmt perform_stmt
@@ -752,7 +757,12 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <upgrade_target> target
 %type <analyzeTableEntries> analyze_table_list
 %type <analyzeTableEntry> analyze_table_entry
-%type <checkTableOption> check_table_option_opt
+%type <checkTableOption> check_table_option
+%type <checkTableOptions> check_table_options_opt check_table_option_list
+%type <binlogWriteOption> no_write_to_binlog_opt
+%type <repairTableOption> repair_table_option
+%type <repairTableOptions> repair_table_options_opt repair_table_option_list
+%type <checksumTableOption> checksum_table_option_opt
 %type <int64Val> for_query_opt
 
 %type <functionName> func_name
@@ -1148,6 +1158,9 @@ normal_stmt:
 |   alter_stmt
 |   analyze_stmt
 |   check_table_stmt
+|   optimize_table_stmt
+|   repair_table_stmt
+|   checksum_table_stmt
 |   show_profile_stmt
 |   update_stmt
 |   use_stmt
@@ -3791,23 +3804,149 @@ analyze_table_entry:
     }
 
 check_table_stmt:
-    CHECK TABLE table_name_list check_table_option_opt
+    CHECK TABLE table_name_list check_table_options_opt
     {
-        $$ = tree.NewCheckTableStmt($3, $4)
+        $$ = tree.NewCheckTableStmt($3, $4...)
     }
 
-check_table_option_opt:
+check_table_options_opt:
     /* empty */
     {
-        $$ = tree.CheckTableOptionNone
+        $$ = nil
+    }
+|   check_table_option_list
+    {
+        $$ = $1
+    }
+
+check_table_option_list:
+    check_table_option
+    {
+        $$ = []tree.CheckTableOption{$1}
+    }
+|   check_table_option_list check_table_option
+    {
+        $$ = append($1, $2)
+    }
+
+check_table_option:
+    FOR UPGRADE
+    {
+        $$ = tree.CheckTableOptionForUpgrade
+    }
+|   QUICK
+    {
+        $$ = tree.CheckTableOptionQuick
     }
 |   EXTENDED
     {
         $$ = tree.CheckTableOptionExtended
     }
-|   FOR UPGRADE
+|   ID
     {
-        $$ = tree.CheckTableOptionForUpgrade
+        switch {
+        case strings.EqualFold($1, "FAST"):
+            $$ = tree.CheckTableOptionFast
+        case strings.EqualFold($1, "MEDIUM"):
+            $$ = tree.CheckTableOptionMedium
+        case strings.EqualFold($1, "CHANGED"):
+            $$ = tree.CheckTableOptionChanged
+        default:
+            yylex.Error("invalid CHECK TABLE option")
+            goto ret1
+        }
+    }
+
+no_write_to_binlog_opt:
+    /* empty */
+    {
+        $$ = tree.BinlogWriteDefault
+    }
+|   LOCAL
+    {
+        $$ = tree.BinlogWriteLocal
+    }
+|   UNUSED
+    {
+        if !strings.EqualFold($1, "NO_WRITE_TO_BINLOG") {
+            yylex.Error("expected NO_WRITE_TO_BINLOG or LOCAL")
+            goto ret1
+        }
+        $$ = tree.BinlogWriteNoWriteToBinlog
+    }
+
+optimize_table_stmt:
+    OPTIMIZE no_write_to_binlog_opt TABLE table_name_list
+    {
+        $$ = tree.NewOptimizeTableStmt($2, $4)
+    }
+
+repair_table_stmt:
+    REPAIR no_write_to_binlog_opt TABLE table_name_list repair_table_options_opt
+    {
+        $$ = tree.NewRepairTableStmt($2, $4, $5...)
+    }
+
+repair_table_options_opt:
+    /* empty */
+    {
+        $$ = nil
+    }
+|   repair_table_option_list
+    {
+        $$ = $1
+    }
+
+repair_table_option_list:
+    repair_table_option
+    {
+        $$ = []tree.RepairTableOption{$1}
+    }
+|   repair_table_option_list repair_table_option
+    {
+        $$ = append($1, $2)
+    }
+
+repair_table_option:
+    QUICK
+    {
+        $$ = tree.RepairTableOptionQuick
+    }
+|   EXTENDED
+    {
+        $$ = tree.RepairTableOptionExtended
+    }
+|   ID
+    {
+        if !strings.EqualFold($1, "USE_FRM") {
+            yylex.Error("invalid REPAIR TABLE option")
+            goto ret1
+        }
+        $$ = tree.RepairTableOptionUseFrm
+    }
+
+checksum_table_stmt:
+    CHECKSUM table_or_tables table_name_list checksum_table_option_opt
+    {
+        $$ = tree.NewChecksumTableStmt($3, $4)
+    }
+
+table_or_tables:
+    TABLE
+|   TABLES
+
+checksum_table_option_opt:
+    /* empty */
+    {
+        $$ = tree.ChecksumTableOptionNone
+    }
+|   QUICK
+    {
+        $$ = tree.ChecksumTableOptionQuick
+    }
+|   EXTENDED
+    {
+        $$ = tree.ChecksumTableOptionExtended
     }
 
 show_profile_stmt:

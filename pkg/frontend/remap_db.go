@@ -102,6 +102,22 @@ func remapDbInStmt(stmt tree.Statement, remap map[string]string) {
 				remapTableName(entry.Table, remap)
 			}
 		}
+	case *tree.CheckTableStmt:
+		for _, n := range s.Tables {
+			remapTableName(n, remap)
+		}
+	case *tree.OptimizeTableStmt:
+		for _, n := range s.Tables {
+			remapTableName(n, remap)
+		}
+	case *tree.RepairTableStmt:
+		for _, n := range s.Tables {
+			remapTableName(n, remap)
+		}
+	case *tree.ChecksumTableStmt:
+		for _, n := range s.Tables {
+			remapTableName(n, remap)
+		}
 	case *tree.PrepareStmt:
 		remapDbInStmt(s.Stmt, remap)
 

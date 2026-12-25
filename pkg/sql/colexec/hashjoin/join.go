@@ -456,7 +456,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	}
 	ctr.rightBats = ctr.mp.GetBatches()
 	ctr.rightRowCnt = ctr.mp.GetRowCount()
-	ctr.probeHashOnPK = hashJoin.HashOnPK || ctr.mp.HashOnUnique()
+	ctr.probeHashOnPK = ctr.mp.HashOnUnique()
 
 	if hashJoin.EmitUnmatchedBuild() {
 		if ctr.rightRowCnt > 0 {
@@ -517,7 +517,7 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 						ctr.mp = jm
 						ctr.rightBats = jm.GetBatches()
 						ctr.rightRowCnt = jm.GetRowCount()
-						ctr.probeHashOnPK = hashJoin.HashOnPK || ctr.mp.HashOnUnique()
+						ctr.probeHashOnPK = ctr.mp.HashOnUnique()
 						if hashJoin.EmitUnmatchedBuild() && ctr.rightRowCnt > 0 {
 							ctr.rightRowsMatched, allocationErr =
 								colexec.NewAccountedBitmap(
