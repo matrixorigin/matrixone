@@ -67,8 +67,10 @@ func TestBooleanFilterSelection(t *testing.T) {
 					result, err := scan.evalFilter(proc, input, loaded)
 					require.NoError(t, err)
 					require.Equal(t, len(want), input.RowCount())
-					got := vector.MustFixedColNoTypeCheck[int32](input.Vecs[1])[:input.RowCount()]
-					require.Len(t, got, len(want))
+					// The reader checks each loaded column against the row count.
+					require.Equal(t, len(want), input.Vecs[0].Length())
+					require.Equal(t, len(want), input.Vecs[1].Length())
+					got := vector.MustFixedColNoTypeCheck[int32](input.Vecs[1])
 					if len(want) > 0 {
 						require.Equal(t, want, got)
 					}
