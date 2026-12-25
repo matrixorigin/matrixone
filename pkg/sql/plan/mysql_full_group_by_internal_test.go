@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -100,6 +101,10 @@ func TestOnlyFullGroupByUsesStructuredBoundColumns(t *testing.T) {
 	require.True(t, found)
 	require.Equal(t, "u.unsafe", rejected)
 
+	payload := []boundColumn{{name: "t.unsafe", relation: binding.tag, columnPos: 1}}
+	_, found = builder.mysqlFullGroupByRejectedColumn(ctx, payload)
+	require.False(t, found)
+
 	convertedColumn := &pbplan.Expr{Expr: &pbplan.Expr_F{F: &pbplan.Function{Args: []*pbplan.Expr{
 		{Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{}}},
 		{Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: binding.tag, ColPos: 0}}},
@@ -107,6 +112,41 @@ func TestOnlyFullGroupByUsesStructuredBoundColumns(t *testing.T) {
 	require.True(t, builder.mysqlFullGroupByAllowsColRef(ctx, convertedColumn))
 	ctx.groupingFlag[0] = false
 	require.False(t, builder.mysqlFullGroupByAllowsColRef(ctx, convertedColumn))
+	_, found = builder.mysqlFullGroupByRejectedColumn(ctx, payload)
+	require.True(t, found, "a previous grouping set must not authorize the projection")
+}
+
+func BenchmarkGroupByUniqueKeys(b *testing.B) {
+	for _, width := range []int{16, 256, 1024} {
+		b.Run(strconv.Itoa(width), func(b *testing.B) {
+			table := &pbplan.TableDef{}
+			names := make([]string, width)
+			columns := make([]boundColumn, width)
+			for i := range names {
+				names[i] = "c" + strconv.Itoa(i)
+				table.Cols = append(table.Cols, &pbplan.ColDef{
+					Name: names[i], Typ: pbplan.Type{Id: int32(types.T_int64)}, Default: &pbplan.Default{},
+				})
+				columns[i] = boundColumn{name: names[i], relation: 1, columnPos: int32(i)}
+			}
+			for _, name := range names[:12] {
+				table.Indexes = append(table.Indexes, &pbplan.IndexDef{
+					Unique: true, TableExist: true, IndexTableName: "idx_" + name, Parts: []string{name},
+				})
+			}
+			builder := &QueryBuilder{qry: &pbplan.Query{Nodes: []*pbplan.Node{{NodeType: pbplan.Node_TABLE_SCAN, TableDef: table}}}}
+			ctx := &BindContext{
+				bindingByTag: map[int32]*Binding{1: NewBinding(1, 0, "", "t", 0, names, nil, nil, false, nil)},
+				groups:       []*Expr{{Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: 1, ColPos: 11}}}},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if name, rejected := builder.mysqlFullGroupByRejectedColumn(ctx, columns); rejected {
+					b.Fatal(name)
+				}
+			}
+		})
+	}
 }
 
 func TestGroupByDependencyGroupingMaskIsolation(t *testing.T) {

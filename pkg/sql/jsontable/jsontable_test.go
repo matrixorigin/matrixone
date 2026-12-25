@@ -76,6 +76,29 @@ func TestConvertScalarIntegers(t *testing.T) {
 	require.True(t, value.Null)
 }
 
+func TestConvertScalarBinaryWidth(t *testing.T) {
+	fixed := types.New(types.T_binary, 4, 0)
+	varying := types.New(types.T_varbinary, 4, 0)
+	for _, tc := range []struct {
+		json string
+		typ  types.Type
+		want string
+	}{
+		{`""`, fixed, "\x00\x00\x00\x00"},
+		{`"中"`, fixed, "中\x00"},
+		{`"abcd"`, fixed, "abcd"},
+		{`"中"`, varying, "中"},
+	} {
+		got, failure := ConvertScalar(parseJSON(t, tc.json), tc.typ, nil)
+		require.Equal(t, NoFailure, failure, tc.json)
+		require.Equal(t, []byte(tc.want), got.V, tc.json)
+	}
+	for _, typ := range []types.Type{fixed, varying} {
+		_, failure := ConvertScalar(parseJSON(t, `"中文"`), typ, nil)
+		require.Equal(t, OutOfRange, failure)
+	}
+}
+
 func TestConvertScalarOtherTypes(t *testing.T) {
 	varchar3 := types.New(types.T_varchar, 3, 0)
 	value, failure := ConvertScalar(parseJSON(t, `"héé"`), varchar3, nil)
