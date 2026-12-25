@@ -850,6 +850,17 @@ func (bj ByteJson) query(cur []ByteJson, path *Path) []ByteJson {
 	return cur
 }
 
+// QueryAll returns every value path selects, in document order, without
+// merging them into an array. JSON_TABLE uses it to expand row paths.
+func (bj ByteJson) QueryAll(path *Path) []ByteJson {
+	return bj.query(nil, path)
+}
+
+// MergeToArray builds a JSON array whose elements are values.
+func MergeToArray(values []ByteJson) ByteJson {
+	return mergeToArray(values)
+}
+
 func (bj ByteJson) Query(paths []*Path) ByteJson {
 	result, _ := bj.QueryWithExists(paths)
 	return result
