@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -600,7 +601,7 @@ func exprOnlyReferencesRightCols(expr *plan.Expr) bool {
 	case *plan.Expr_Col:
 		return t.Col != nil && t.Col.RelPos == 1
 	case *plan.Expr_F:
-		if t.F == nil {
+		if !function.IsEffectFreeCall(t.F) {
 			return false
 		}
 		for _, arg := range t.F.Args {

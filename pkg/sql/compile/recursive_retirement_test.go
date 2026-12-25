@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -902,5 +903,304 @@ FROM (SELECT 1 AS k WHERE rand() < 0) t`
 		require.False(t, exprOnlyReferencesRightCols(&plan.Expr{
 			Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{}},
 		}))
+	})
+
+	t.Run("effectful or unproven functions like llm_chat and RoutineCall are rejected by MarkWitnessCond", func(t *testing.T) {
+		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+		rightColStr := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
+		}
+		emptyStr := plan2.MakePlan2StringConstExprWithType("")
+		llmCall, err := plan2.BindFuncExprImplByPlanExpr(ctx, "llm_chat", []*plan.Expr{
+			plan2.MakePlan2StringConstExprWithType("echo"),
+			emptyStr,
+			emptyStr,
+			emptyStr,
+			rightColStr,
+		})
+		require.NoError(t, err)
+		eqLLM, err := plan2.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{
+			plan2.MakePlan2StringConstExprWithType("ok"),
+			llmCall,
+		})
+		require.NoError(t, err)
+
+		// Negative-only checks (ContainsVolatileFunction / ContainsSequenceFunction)
+		// do not catch llm_chat; positive purity proof (IsEffectFreeCall) must reject it.
+		require.False(t, plan2.ContainsVolatileFunction(eqLLM))
+		require.False(t, plan2.ContainsSequenceFunction(eqLLM))
+		require.False(t, exprOnlyReferencesRightCols(eqLLM))
+
+		// RoutineCall and unproven/invalid function IDs must also be rejected.
+		routineExpr := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_bool)},
+			Expr: &plan.Expr_F{
+				F: &plan.Function{
+					Func:        &plan.ObjectRef{ObjName: "user_proc"},
+					RoutineCall: &plan.RoutineCall{},
+				},
+			},
+		}
+		require.False(t, exprOnlyReferencesRightCols(routineExpr))
+		unprovenExpr := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_bool)},
+			Expr: &plan.Expr_F{
+				F: &plan.Function{
+					Func: &plan.ObjectRef{Obj: -1, ObjName: "unproven_fn"},
+				},
+			},
+		}
+		require.False(t, exprOnlyReferencesRightCols(unprovenExpr))
+
+		// End-to-end compile check: MARK join with llm_chat must NOT install MarkWitnessCond.
+		const sql = `
+WITH RECURSIVE r(n) AS (
+	SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5
+)
+SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compilerCtx.SetContext(ctx)
+		stmts, err := mysql.Parse(ctx, sql, 1)
+		require.NoError(t, err)
+		defer stmts[0].Free()
+		query, err := plan2.NewBaseOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
+		require.NoError(t, err)
+		c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+		defer c.Release()
+		require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, func(*batch.Batch, *perfcounter.CounterSet) error { return nil }))
+
+		foundMarkWithLLMChatInOnList := false
+		var exprHasFunc func(*plan.Expr, string) bool
+		exprHasFunc = func(e *plan.Expr, name string) bool {
+			if e == nil {
+				return false
+			}
+			switch t := e.Expr.(type) {
+			case *plan.Expr_F:
+				if t.F != nil {
+					if t.F.Func != nil && t.F.Func.ObjName == name {
+						return true
+					}
+					for _, arg := range t.F.Args {
+						if exprHasFunc(arg, name) {
+							return true
+						}
+					}
+				}
+			case *plan.Expr_List:
+				if t.List != nil {
+					for _, item := range t.List.List {
+						if exprHasFunc(item, name) {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		for _, n := range query.Nodes {
+			if n != nil && n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK {
+				for _, onExpr := range n.OnList {
+					if exprHasFunc(onExpr, "llm_chat") {
+						foundMarkWithLLMChatInOnList = true
+					}
+				}
+			}
+		}
+		require.True(t, foundMarkWithLLMChatInOnList, "expected llm_chat to be inlined into Node_MARK.OnList")
+
+		foundMarkWitness := false
+		foundPlainMarkHashBuild := false
+		for _, sc := range c.scopes {
+			var visit func(*Scope)
+			visit = func(s *Scope) {
+				if s == nil {
+					return
+				}
+				if s.RootOp != nil {
+					_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+						if hb, ok := op.(*hashbuild.HashBuild); ok {
+							if hb.MarkWitnessCond != nil {
+								foundMarkWitness = true
+							}
+							if hb.NeedBatches && !hb.NeedHashMap && hb.MarkWitnessCond == nil {
+								foundPlainMarkHashBuild = true
+							}
+						}
+						return nil
+					})
+				}
+				for _, pre := range s.PreScopes {
+					visit(pre)
+				}
+			}
+			visit(sc)
+		}
+		require.False(t, foundMarkWitness, "MarkWitnessCond must not be installed when llm_chat is present")
+		require.True(t, foundPlainMarkHashBuild, "expected plain HashBuild without MarkWitnessCond for MARK join")
+
+		// Invalid oIndex on CAST must be rejected by exprOnlyReferencesRightCols.
+		invalidCastExpr := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_F{
+				F: &plan.Function{
+					Func: &plan.ObjectRef{
+						Obj:     int64(function.CAST)<<32 | 0x7fffffff,
+						ObjName: "cast",
+					},
+					Args: []*plan.Expr{
+						rightColStr,
+						{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+					},
+				},
+			},
+		}
+		require.False(t, exprOnlyReferencesRightCols(invalidCastExpr))
+
+		// Direct tryInstallRecursiveJoinEarlyStop check with eqLLM in OnList.
+		buildScope := newScope(Normal)
+		buildScope.Proc = c.proc.NewNoContextChildProc(0)
+		hb := hashbuild.NewArgument()
+		hb.NeedBatches = true
+		hb.NeedHashMap = false
+		defer hb.Release()
+		rs := newScope(Normal)
+		markNode := &plan.Node{
+			NodeType: plan.Node_JOIN,
+			JoinType: plan.Node_MARK,
+			OnList:   []*plan.Expr{eqLLM},
+			Children: []int32{0, 0},
+		}
+		// Attach a SINK_SCAN child pointing to a retirable step.
+		var retirableStep int32 = -1
+		for step := range c.recursiveRetirement.retirableSteps {
+			retirableStep = step
+			break
+		}
+		require.GreaterOrEqual(t, retirableStep, int32(0))
+		sinkScanNode := &plan.Node{
+			NodeType:   plan.Node_SINK_SCAN,
+			SourceStep: []int32{retirableStep},
+		}
+		origNodes := query.Nodes
+		query.Nodes = append(origNodes, sinkScanNode)
+		markNode.Children = []int32{0, int32(len(query.Nodes) - 1)}
+		buildScopes := []*Scope{buildScope}
+		installed := c.tryInstallRecursiveJoinEarlyStop(markNode, []*Scope{rs}, &buildScopes, hb)
+		require.False(t, installed)
+		require.Nil(t, hb.MarkWitnessCond)
+
+		// Positive control on the same fixture with a pure CAST expression.
+		rightColInt := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
+		}
+		castRight, err := plan2.BindFuncExprImplByPlanExpr(ctx, "cast", []*plan.Expr{
+			rightColInt,
+			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		})
+		require.NoError(t, err)
+		eqPure, err := plan2.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{
+			plan2.MakePlan2StringConstExprWithType("ok"),
+			castRight,
+		})
+		require.NoError(t, err)
+		markNode.OnList = []*plan.Expr{eqPure}
+		installed = c.tryInstallRecursiveJoinEarlyStop(markNode, []*Scope{rs}, &buildScopes, hb)
+		query.Nodes = origNodes
+		require.True(t, installed)
+		require.NotNil(t, hb.MarkWitnessCond)
+		ReleaseScopes([]*Scope{buildScope, rs})
+	})
+
+	t.Run("end-to-end MARK join NULL three-valued logic with MarkWitnessCond", func(t *testing.T) {
+		hasMarkWitness := func(scopes []*Scope) bool {
+			found := false
+			for _, sc := range scopes {
+				var visit func(*Scope)
+				visit = func(s *Scope) {
+					if s == nil {
+						return
+					}
+					if s.RootOp != nil {
+						_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+							if hb, ok := op.(*hashbuild.HashBuild); ok && hb.MarkWitnessCond != nil {
+								found = true
+							}
+							return nil
+						})
+					}
+					for _, pre := range s.PreScopes {
+						visit(pre)
+					}
+				}
+				visit(sc)
+			}
+			return found
+		}
+
+		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+		for _, tc := range []struct {
+			name     string
+			sql      string
+			maxDepth int64
+			want     []string
+		}{
+			{
+				name:     "NOT IN with NULL returns NULL and installs MarkWitnessCond",
+				sql:      "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT 99 NOT IN (SELECT CASE WHEN n = 2 THEN NULL ELSE n + 1 END FROM r)",
+				maxDepth: 10,
+				want:     []string{"NULL"},
+			},
+			{
+				name:     "IN with TRUE and NULL early-stops infinite recursion and returns true",
+				sql:      "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10000) SELECT 3 IN (SELECT CASE WHEN n = 1 THEN NULL ELSE n END FROM r)",
+				maxDepth: 2,
+				want:     []string{"true"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+					if name == "cte_max_recursion_depth" {
+						return tc.maxDepth, nil
+					}
+					return nil, nil
+				})
+				compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+				compilerCtx.SetContext(ctx)
+				stmts, err := mysql.Parse(ctx, tc.sql, 1)
+				require.NoError(t, err)
+				defer stmts[0].Free()
+				query, err := plan2.NewBaseOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
+				require.NoError(t, err)
+				proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(
+					gomock.NewController(t), txn.TxnIsolation_RC,
+				)
+				proc.Ctx = ctx
+				proc.ReplaceTopCtx(ctx)
+
+				var rows []string
+				c := NewCompile("test", "test", tc.sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+				defer c.Release()
+				require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+					if bat != nil {
+						for row := range bat.RowCount() {
+							rows = append(rows, formatTestCell(bat.Vecs[0], row))
+						}
+					}
+					return nil
+				}))
+				require.True(t, hasMarkWitness(c.scopes), "expected MarkWitnessCond to be installed")
+
+				_, err = c.Run(0)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, rows)
+			})
+		}
 	})
 }
