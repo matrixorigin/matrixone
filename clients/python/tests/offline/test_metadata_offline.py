@@ -857,18 +857,46 @@ def test_wildcard_object_stats_keep_sources_separate(asynchronous, view):
             else:
                 assert result == {
                     'items': [
-                        dict(object_name='obj1', create_ts='1', delete_ts='0', row_cnt=10, null_cnt=3,
-                             original_size='2 KB', compress_size='1 KB'),
-                        dict(object_name='obj2', create_ts='2', delete_ts='0', row_cnt=4, null_cnt=1,
-                             original_size='4 KB', compress_size='2 KB'),
+                        dict(
+                            object_name='obj1',
+                            create_ts='1',
+                            delete_ts='0',
+                            row_cnt=10,
+                            null_cnt=3,
+                            original_size='2 KB',
+                            compress_size='1 KB',
+                        ),
+                        dict(
+                            object_name='obj2',
+                            create_ts='2',
+                            delete_ts='0',
+                            row_cnt=4,
+                            null_cnt=1,
+                            original_size='4 KB',
+                            compress_size='2 KB',
+                        ),
                     ],
                     'tombstone': [
-                        dict(object_name='obj1', create_ts='3', delete_ts='4', row_cnt=3, null_cnt=1,
-                             original_size='1 KB', compress_size='512 B'),
+                        dict(
+                            object_name='obj1',
+                            create_ts='3',
+                            delete_ts='4',
+                            row_cnt=3,
+                            null_cnt=1,
+                            original_size='1 KB',
+                            compress_size='512 B',
+                        ),
                     ],
                     'idx_items': [
-                        dict(object_name='obj1', create_ts='5', delete_ts='0', row_cnt=7, null_cnt=3,
-                             original_size='8 KB', compress_size='4 KB'),
+                        dict(
+                            object_name='obj1',
+                            create_ts='5',
+                            delete_ts='0',
+                            row_cnt=7,
+                            null_cnt=3,
+                            original_size='8 KB',
+                            compress_size='4 KB',
+                        ),
                     ],
                 }
     finally:
