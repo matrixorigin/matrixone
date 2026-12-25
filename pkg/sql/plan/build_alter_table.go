@@ -233,6 +233,13 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
 	}
+	if tableDef.IsTemporary {
+		tableDef = DeepCopyTableDef(tableDef, true)
+		tableDef.Name = tableName
+		if err := checkTempTableAlter(cctx, stmt, schemaName); err != nil {
+			return nil, err
+		}
+	}
 
 	isClusterTable := util.TableIsClusterTable(tableDef.GetTableType())
 	accountId, err := cctx.GetAccountId()
@@ -327,7 +334,7 @@ func validateAlterTableCopyOptions(
 				if err != nil {
 					return err
 				}
-				if existing != nil {
+				if existing != nil && (!tableDef.IsTemporary || existing.IsTemporary) {
 					return moerr.NewTableAlreadyExists(ctx, newName)
 				}
 			}
@@ -932,6 +939,10 @@ func buildCopyTableDef(ctx context.Context, tableDef *TableDef) (*TableDef, erro
 		return nil, moerr.NewInternalError(ctx, "new uuid failed")
 	}
 	replicaTableDef.Name = replicaTableDef.Name + "_copy_" + id.String()
+	if tableDef.IsTemporary {
+		// A logical alias can already be at the SQL identifier length limit.
+		replicaTableDef.Name = "__mo_alter_copy_" + id.String()
+	}
 	return replicaTableDef, nil
 }
 
@@ -982,10 +993,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if tableDef.IsTemporary {
-		// Only allow a safe subset of alter operations on temporary tables.
-		// For now: add index / drop index.
-		if !allowTempTableAlterForIndex(stmt) {
-			return nil, moerr.NewNYI(ctx.GetContext(), "alter table for temporary table")
+		// Foreign-key, partition, and cross-database rename operations remain unsupported.
+		if err := checkTempTableAlter(ctx, stmt, schemaName); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1101,36 +1111,87 @@ func checkAlterColumnCheckDependencies(ctx CompilerContext, table *TableDef, opt
 	return nil
 }
 
-// allowTempTableAlterForIndex returns true if the alter table statement
-// is limited to add/drop index operations, which we support for temp tables.
-func allowTempTableAlterForIndex(stmt *tree.AlterTable) bool {
+// allowTempTableAlter limits temporary ALTER to supported schema changes.
+func allowTempTableAlter(stmt *tree.AlterTable) bool {
 	// partition alter is not allowed for temp table
 	if stmt.PartitionOption != nil {
 		return false
 	}
+	rename := false
 	for _, opt := range stmt.Options {
 		switch o := opt.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			// hints only; validated later by ResolveAlterTableAlgorithm / resolveAndValidateLock
 		case *tree.AlterOptionAdd:
 			switch o.Def.(type) {
-			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
+			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex, *tree.PrimaryKeyIndex:
 				// supported add index variants
 			default:
 				return false
 			}
 		case *tree.AlterOptionDrop:
 			switch o.Typ {
-			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
-				// supported drop index/key
+			case tree.AlterTableDropIndex, tree.AlterTableDropKey, tree.AlterTableDropColumn, tree.AlterTableDropPrimaryKey:
+				// supported drop index/key/column
 			default:
 				return false
 			}
+		case *tree.AlterOptionTableName:
+			if rename {
+				return false
+			}
+			rename = true
+		case *tree.AlterAddCol, *tree.AlterTableModifyColumnClause,
+			*tree.AlterTableChangeColumnClause, *tree.AlterTableRenameColumnClause,
+			*tree.TableOptionAutoIncrement,
+			*tree.AlterOptionAlterCheck:
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+func checkTempTableAlter(cctx CompilerContext, stmt *tree.AlterTable, schemaName string) error {
+	if !allowTempTableAlter(stmt) {
+		return moerr.NewNYI(cctx.GetContext(), "alter table for temporary table")
+	}
+	for _, opt := range stmt.Options {
+		rename, ok := opt.(*tree.AlterOptionTableName)
+		if !ok {
+			continue
+		}
+		same, err := sameTemporaryTableSchema(cctx, rename.Name.GetDBName(), schemaName)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return moerr.NewNYI(cctx.GetContext(), "alter table for temporary table")
+		}
+	}
+	return nil
+}
+
+func sameTemporaryTableSchema(cctx CompilerContext, dstSchema, sourceSchema string) (bool, error) {
+	if dstSchema == "" || dstSchema == sourceSchema {
+		return true, nil
+	}
+	lower := cctx.GetLowerCaseTableNames()
+	if tree.NewCStr(dstSchema, lower).Compare() != tree.NewCStr(sourceSchema, lower).Compare() {
+		return false, nil
+	}
+	dstDBID, err := cctx.GetDatabaseId(dstSchema, nil)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			return true, nil
+		}
+		return false, err
+	}
+	srcDBID, err := cctx.GetDatabaseId(sourceSchema, nil)
+	if err != nil {
+		return false, err
+	}
+	return dstDBID == srcDBID, nil
 }
 
 func ResolveAlterTableAlgorithm(

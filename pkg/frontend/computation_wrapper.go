@@ -671,10 +671,14 @@ func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerConte
 	return execCtx.withRootSQL(prepared.Sql, prepared.schedulingSQLMode, func() error {
 		previousDB := compilerCtx.GetDatabase()
 		previousVariables := execCtx.boundUserVariableTypes
+		// Replanning must retain the UPDATE count mode selected at PREPARE.
+		previousCounts := execCtx.preparedCountChangedRows
+		execCtx.preparedCountChangedRows = &prepared.countChangedRows
 		execCtx.boundUserVariableTypes = prepared.userVariableTypes
 		compilerCtx.SetDatabase(prepared.defaultDatabase)
 		defer func() {
 			execCtx.boundUserVariableTypes = previousVariables
+			execCtx.preparedCountChangedRows = previousCounts
 			compilerCtx.SetDatabase(previousDB)
 		}()
 		return fn()
@@ -942,10 +946,11 @@ func initExecuteStmtParamWithResolverInSession(
 	}
 
 	// These DDL plans cache catalog state that is not represented by a table
-	// schema version. CREATE PITR stores account/database/table IDs, while DROP
-	// DATABASE validates publication rows. Refresh them on every EXECUTE so a
-	// catalog change between PREPARE and EXECUTE cannot bypass validation or
-	// persist a stale object ID.
+	// schema version. CREATE PITR stores account/database/table IDs, DROP
+	// DATABASE validates publication rows, and qualified ALTER TABLE RENAME
+	// validates whether the explicit destination schema identifies a distinct
+	// database. Refresh them on every EXECUTE so a catalog change between
+	// PREPARE and EXECUTE cannot bypass validation or persist a stale object ID.
 	if preparedDDLNeedsCatalogRefresh(prepareStmt.PrepareStmt) {
 		change = true
 	}
@@ -1263,11 +1268,18 @@ func preparedSubscriptionSchemaChanged(resolve preparedSchemaResolver, expected 
 }
 
 func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
-	switch ddl := stmt.(type) {
+	switch ddl := authorizationStatement(stmt).(type) {
 	case *tree.CreateDatabase:
 		return ddl.SubscriptionOption != nil
 	case *tree.CreatePitr, *tree.DropDatabase, *tree.CloneTable:
 		return true
+	case *tree.AlterTable:
+		for _, opt := range ddl.Options {
+			if rename, ok := opt.(*tree.AlterOptionTableName); ok && rename.Name != nil && rename.Name.GetDBName() != "" {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}

@@ -551,6 +551,12 @@ func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
 	const oldLimit = 4096
 	protocol.tcpConn.allowedPacketSize.Store(oldLimit)
 	require.NoError(t, old.SetSessionSysVar(t.Context(), "max_allowed_packet", int64(oldLimit)))
+	eng := &protectedPolicyTargetEngine{}
+	eng.frontier.PhysicalTime = 120
+	pu := getPu(old.GetService())
+	previous := pu.StorageEngine
+	pu.StorageEngine = eng
+	t.Cleanup(func() { pu.StorageEngine = previous })
 	// The empty catalog result supplies the current server defaults on reset.
 	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
 	t.Cleanup(stubs.Reset)
@@ -562,6 +568,7 @@ func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
 	require.Equal(t, int64(oldLimit), protocol.tcpConn.allowedPacketSize.Load())
 
 	require.NoError(t, rt.resetClientSession(t.Context(), old))
+	require.Equal(t, eng.frontier, eng.waited)
 	current := rt.getSession()
 	require.NotSame(t, old, current)
 	require.Same(t, current, protocol.GetSession())

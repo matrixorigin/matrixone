@@ -127,7 +127,29 @@ func newLazyFlag(r1, r2 rune) lazyFlag {
 	return lazyFlag(uint64(r1)<<32 | uint64(uint32(r2)))
 }
 
-func (f lazyFlag) match(op syntax.EmptyOp) bool {
+// crlfBetween reports whether the position described by the flag sits between
+// CR and LF, the interior of one atomic line terminator. A line-anchored
+// search never starts there in the wide line modes.
+func crlfBetween(f lazyFlag) bool {
+	return rune(f>>32) == '\r' && rune(f) == '\n'
+}
+
+func (f lazyFlag) match(op syntax.EmptyOp, mode LineMode) bool {
+	if mode != UnixLines && op&(syntax.EmptyBeginLine|syntax.EmptyEndLine) != 0 {
+		r1, r2 := rune(f>>32), rune(f)
+		if op&syntax.EmptyBeginLine != 0 {
+			if !(r1 < 0 || r1 == '\n' || r2 >= 0 && mode.isWideTerminator(r1)) {
+				return false
+			}
+			op &^= syntax.EmptyBeginLine
+		}
+		if op&syntax.EmptyEndLine != 0 {
+			if !(r2 < 0 || mode.isWideTerminator(r2) || r2 == '\n' && r1 != '\r') {
+				return false
+			}
+			op &^= syntax.EmptyEndLine
+		}
+	}
 	if op == 0 {
 		return true
 	}
@@ -218,10 +240,14 @@ func (m *machine) match(i input, pos int) bool {
 			}
 		}
 		if !m.matched {
-			if len(m.matchcap) > 0 {
-				m.matchcap[0] = pos
+			// A masked line-anchored search never starts at a CRLF interior.
+			// flag can be stale after a prefix jump, so test a fresh context.
+			if !m.re.lineMask || !crlfBetween(i.context(pos)) {
+				if len(m.matchcap) > 0 {
+					m.matchcap[0] = pos
+				}
+				m.add(runq, uint32(m.p.Start), pos, m.matchcap, &flag, nil)
 			}
-			m.add(runq, uint32(m.p.Start), pos, m.matchcap, &flag, nil)
 		}
 		flag = newLazyFlag(r, r1)
 		m.step(runq, nextq, pos, pos+width, r, &flag)
@@ -343,7 +369,7 @@ Again:
 		pc = i.Arg
 		goto Again
 	case syntax.InstEmptyWidth:
-		if cond.match(syntax.EmptyOp(i.Arg)) {
+		if cond.match(syntax.EmptyOp(i.Arg), m.re.lineMode) {
 			pc = i.Out
 			goto Again
 		}
@@ -431,7 +457,7 @@ func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap in
 	pc := re.onepass.Start
 	inst := &re.onepass.Inst[pc]
 	// If there is a simple literal prefix, skip over it.
-	if pos == 0 && flag.match(syntax.EmptyOp(inst.Arg)) &&
+	if pos == 0 && flag.match(syntax.EmptyOp(inst.Arg), re.lineMode) &&
 		len(re.prefix) > 0 && i.canCheckPrefix() {
 		// Match requires literal prefix; fast search for it.
 		if !i.hasPrefix(re) {
@@ -479,7 +505,7 @@ func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap in
 		case syntax.InstNop:
 			continue
 		case syntax.InstEmptyWidth:
-			if !flag.match(syntax.EmptyOp(inst.Arg)) {
+			if !flag.match(syntax.EmptyOp(inst.Arg), re.lineMode) {
 				goto Return
 			}
 			continue
