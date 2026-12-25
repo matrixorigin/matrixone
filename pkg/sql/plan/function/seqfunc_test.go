@@ -94,7 +94,8 @@ func TestCurrvalResolvesDatabaseOncePerBatch(t *testing.T) {
 
 	eng.EXPECT().Database(gomock.Any(), "session_db", txn).Return(db, nil).Times(1)
 	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil).Times(4)
-	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).Times(4)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 1}).Times(4)
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
 
 	input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("seq"), 4, proc.Mp())
 	require.NoError(t, err)
@@ -107,6 +108,39 @@ func TestCurrvalResolvesDatabaseOncePerBatch(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		require.Equal(t, []byte("42"), result.GetResultVector().GetBytesAt(i))
 	}
+}
+
+func TestCurrvalUsesLogicalSequenceIdentity(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.InitSeq()
+	proc.Base.TxnOperator = txn
+	proc.Base.SessionInfo.Database = "session_db"
+	// NEXTVAL recorded the value under the stable sequence identity. ALTER
+	// replaces physical table 101 while preserving logical sequence 77.
+	proc.Base.SessionInfo.SeqCurValues[77] = "42"
+	proc.Ctx = context.WithValue(proc.Ctx, defines.EngineKey{}, eng)
+
+	eng.EXPECT().Database(gomock.Any(), "session_db", txn).Return(db, nil)
+	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 101, LogicalId: 77}).AnyTimes()
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(101)).AnyTimes()
+
+	input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("seq"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer input.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(1))
+
+	require.NoError(t, Currval([]*vector.Vector{input}, result, proc, 1))
+	require.Equal(t, []byte("42"), result.GetResultVector().GetBytesAt(0))
 }
 
 // CURRVAL resolves through the same session policy boundary: the vector
@@ -133,7 +167,8 @@ func TestCurrvalAppliesSessionCasePolicy(t *testing.T) {
 
 			eng.EXPECT().Database(gomock.Any(), "session_db", txn).Return(db, nil)
 			db.EXPECT().Relation(gomock.Any(), lookup, nil).Return(rel, nil)
-			rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(314))
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 314})
+			rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(314)).AnyTimes()
 
 			input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(arg), 1, proc.Mp())
 			require.NoError(t, err)
@@ -497,6 +532,7 @@ func TestNextvalChildProcessesSerializeMetadataAndSessionPublication(t *testing.
 	// Identity threading (design §4 D): the caller resolution also supplies
 	// the generation identity the route probes against.
 	db.EXPECT().GetDatabaseId(gomock.Any()).Return("d7").Times(2)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 7}).AnyTimes()
 	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).Times(2)
 	// After the caller-transaction resolution above, each NEXTVAL allocates in
 	// a fresh autonomous transaction that resolves the sequence again through
@@ -512,6 +548,7 @@ func TestNextvalChildProcessesSerializeMetadataAndSessionPublication(t *testing.
 	autRel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
 		sequenceProperties(engine.Property{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}),
 	}, nil).Times(2)
+	autRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 7}).Times(2)
 	autRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).Times(2)
 	parent.Ctx = context.WithValue(parent.Ctx, defines.EngineKey{}, eng)
 
@@ -769,6 +806,7 @@ func TestMixedSequenceOperationsSerializeStatePublication(t *testing.T) {
 	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
 		sequenceProperties(engine.Property{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}),
 	}, nil).AnyTimes()
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 7}).AnyTimes()
 	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).AnyTimes()
 	db.EXPECT().GetDatabaseId(gomock.Any()).Return("d7").AnyTimes()
 	// SETVAL resolves through the caller transaction and then again inside its
@@ -783,6 +821,7 @@ func TestMixedSequenceOperationsSerializeStatePublication(t *testing.T) {
 	autRel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
 		sequenceProperties(engine.Property{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}),
 	}, nil).AnyTimes()
+	autRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 7}).AnyTimes()
 	autRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).AnyTimes()
 	parent.Ctx = context.WithValue(parent.Ctx, defines.EngineKey{}, eng)
 
