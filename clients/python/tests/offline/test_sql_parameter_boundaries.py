@@ -41,6 +41,12 @@ def test_values_are_not_rescanned():
     assert substitute_parameters('SELECT ?, ?', ('?:id%s', 'other')) == "SELECT '?:id%s', 'other'"
 
 
+@pytest.mark.parametrize('sql', ['SELECT $$open', 'SELECT /*!123 bad */ 1', 'SELECT ?', 'SELECT %s'])
+def test_empty_parameters_still_validate_sql(sql):
+    with pytest.raises(ValueError):
+        substitute_parameters(sql, ())
+
+
 @pytest.mark.parametrize(
     'sql,params',
     [
@@ -172,6 +178,7 @@ def test_analytics_identifier_contract():
         ('SELECT 1e2$tag$, ?', (7,), 'SELECT 1e2$tag$, 7'),
         ('SELECT /*!50000$$?$$*/, ?', (7,), 'SELECT /*!50000$$?$$*/, 7'),
         ("SELECT '//', ?", (7,), "SELECT '//', 7"),
+        ("SELECT ?, %s, '??', /* ? */ ?", (1, 2, 3), "SELECT 1, 2, '??', /* ? */ 3"),
         ('SELECT /*!50000 $$?$$, ? */', (7,), 'SELECT /*!50000 $$?$$, 7 */'),
     ],
 )

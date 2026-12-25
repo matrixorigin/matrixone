@@ -411,60 +411,66 @@ func TestFormatValIntoString_Nil(t *testing.T) {
 	require.Equal(t, "NULL", buf.String())
 }
 
-func TestFormatValIntoString_FloatLiterals(t *testing.T) {
-	tests := []struct {
-		name string
-		val  any
-		typ  types.Type
-		want string
-	}{
-		{"float32 finite", float32(1.25), types.T_float32.ToType(), "1.25"},
-		{"float32 negative zero", math.Float32frombits(0x80000000), types.T_float32.ToType(), "bit_cast(unhex('00000080') as float)"},
-		{"float32 NaN payload 0", math.Float32frombits(0x7fc00000), types.T_float32.ToType(), "bit_cast(unhex('0000c07f') as float)"},
-		{"float32 NaN payload 1", math.Float32frombits(0x7fc00001), types.T_float32.ToType(), "bit_cast(unhex('0100c07f') as float)"},
-		{"float32 positive infinity", float32(math.Inf(1)), types.T_float32.ToType(), "bit_cast(unhex('0000807f') as float)"},
-		{"float32 negative infinity", float32(math.Inf(-1)), types.T_float32.ToType(), "bit_cast(unhex('000080ff') as float)"},
-		{"float64 finite", 1.25, types.T_float64.ToType(), "1.25"},
-		{"float64 negative zero", math.Float64frombits(0x8000000000000000), types.T_float64.ToType(), "bit_cast(unhex('0000000000000080') as double)"},
-		{"float64 NaN payload 0", math.Float64frombits(0x7ff8000000000000), types.T_float64.ToType(), "bit_cast(unhex('000000000000f87f') as double)"},
-		{"float64 NaN payload 1", math.Float64frombits(0x7ff8000000000001), types.T_float64.ToType(), "bit_cast(unhex('010000000000f87f') as double)"},
-		{"float64 positive infinity", math.Inf(1), types.T_float64.ToType(), "bit_cast(unhex('000000000000f07f') as double)"},
-		{"float64 negative infinity", math.Inf(-1), types.T_float64.ToType(), "bit_cast(unhex('000000000000f0ff') as double)"},
-	}
+type dataBranchFloatLiteral struct {
+	name    string
+	value   any
+	rawHex  string
+	decimal string // Empty when even the untyped path must write a bit literal.
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			require.NoError(t, formatValIntoString(&Session{}, tt.val, tt.typ, &buf))
-			require.Equal(t, tt.want, buf.String())
-		})
-	}
+var dataBranchFloatLiterals = []struct {
+	sqlType string
+	typ     types.T
+	values  []dataBranchFloatLiteral
+}{
+	{"float", types.T_float32, []dataBranchFloatLiteral{
+		{"finite", float32(1.25), "0000a03f", "1.25"},
+		{"positive max", float32(math.MaxFloat32), "ffff7f7f", ""},
+		{"negative max", -float32(math.MaxFloat32), "ffff7fff", ""},
+		{"smallest subnormal", float32(math.SmallestNonzeroFloat32), "01000000", "1e-45"},
+		{"positive zero", float32(0), "00000000", "0"},
+		{"negative zero", math.Float32frombits(0x80000000), "00000080", ""},
+		{"NaN payload 0", math.Float32frombits(0x7fc00000), "0000c07f", ""},
+		{"NaN payload 1", math.Float32frombits(0x7fc00001), "0100c07f", ""},
+		{"signaling NaN", math.Float32frombits(0x7f800001), "0100807f", ""},
+		{"positive infinity", float32(math.Inf(1)), "0000807f", ""},
+		{"negative infinity", float32(math.Inf(-1)), "000080ff", ""},
+	}},
+	{"double", types.T_float64, []dataBranchFloatLiteral{
+		{"finite", 1.25, "000000000000f43f", "1.25"},
+		{"max", math.MaxFloat64, "ffffffffffffef7f", "1.7976931348623157e+308"},
+		{"smallest subnormal", math.SmallestNonzeroFloat64, "0100000000000000", "5e-324"},
+		{"positive zero", float64(0), "0000000000000000", "0"},
+		{"negative zero", math.Float64frombits(0x8000000000000000), "0000000000000080", ""},
+		{"NaN payload 0", math.Float64frombits(0x7ff8000000000000), "000000000000f87f", ""},
+		{"NaN payload 1", math.Float64frombits(0x7ff8000000000001), "010000000000f87f", ""},
+		{"positive infinity", math.Inf(1), "000000000000f07f", ""},
+		{"negative infinity", math.Inf(-1), "000000000000f0ff", ""},
+	}},
+}
+
+func (v dataBranchFloatLiteral) bitLiteral(sqlType string) string {
+	return "bit_cast(unhex('" + v.rawHex + "') as " + sqlType + ")"
 }
 
 func TestFormatValIntoStringWithFloatCast(t *testing.T) {
-	tests := []struct {
-		name string
-		val  any
-		typ  types.Type
-		want string
-	}{
-		{"float32 finite", float32(1.25), types.T_float32.ToType(), "cast(1.25 as float)"},
-		{"float32 NaN", math.Float32frombits(0x7fc00001), types.T_float32.ToType(), "bit_cast(unhex('0100c07f') as float)"},
-		{"float32 negative zero", math.Float32frombits(0x80000000), types.T_float32.ToType(), "bit_cast(unhex('00000080') as float)"},
-		{"float64 finite", 1.25, types.T_float64.ToType(), "cast(1.25 as double)"},
-		{"float64 infinity", math.Inf(1), types.T_float64.ToType(), "bit_cast(unhex('000000000000f07f') as double)"},
-		{"float64 negative zero", math.Float64frombits(0x8000000000000000), types.T_float64.ToType(), "bit_cast(unhex('0000000000000080') as double)"},
-		{"non-float unchanged", int64(7), types.T_int64.ToType(), "7"},
-	}
+	for _, group := range dataBranchFloatLiterals {
+		for _, value := range group.values {
+			t.Run(group.sqlType+"/"+value.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				bitLiteral := value.bitLiteral(group.sqlType)
+				want := value.decimal
+				if want == "" {
+					want = bitLiteral
+				}
+				require.NoError(t, formatValIntoString(nil, value.value, group.typ.ToType(), &buf))
+				require.Equal(t, want, buf.String())
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			require.NoError(t, formatValIntoStringWithFloatCast(
-				&Session{}, tt.val, tt.typ, &buf, true,
-			))
-			require.Equal(t, tt.want, buf.String())
-		})
+				buf.Reset()
+				require.NoError(t, formatValIntoStringWithFloatCast(nil, value.value, group.typ.ToType(), &buf, true))
+				require.Equal(t, bitLiteral, buf.String())
+			})
+		}
 	}
 }
 

@@ -21,10 +21,7 @@ shared SQL generation logic to eliminate code duplication.
 
 from __future__ import annotations
 
-import operator
 from typing import TYPE_CHECKING, Any, Dict, List, Union
-
-import numpy as np
 
 if TYPE_CHECKING:
     from .sqlalchemy_ext import VectorOpType
@@ -32,7 +29,7 @@ if TYPE_CHECKING:
 
 from ._utils import get_table_name as _extract_table_name
 from .exceptions import QueryError
-from ._sql_literals import identifier_parts, sql_identifier, sql_literal, sql_string_token
+from ._sql_literals import identifier_parts, integer_or_none, sql_identifier, sql_literal, sql_string_token
 
 
 class _VectorManagerBase:
@@ -178,12 +175,7 @@ class _VectorManagerBase:
     ) -> str:
         """Build SQL for similarity search."""
         columns = ", ".join(select_columns) if select_columns else "*"
-        try:
-            # Before Python 3.10 index() can retain an int subclass and
-            # its custom display format. Use the underlying integer.
-            limit = None if isinstance(limit, (bool, np.bool_)) else int.__int__(operator.index(limit))
-        except TypeError:
-            limit = None
+        limit = integer_or_none(limit)
         if limit is None or limit < 0:
             raise ValueError('limit must be a non-negative integer')
         distance = _VectorManagerBase._distance_sql(vector_column, query_vector, distance_type)

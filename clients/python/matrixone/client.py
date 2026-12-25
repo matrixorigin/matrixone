@@ -596,6 +596,7 @@ class Client(BaseMatrixOneClient):
 
         except BaseException as e:
             engine, self._engine = self._engine, None
+            self._login_info = None
             if engine is not None:
                 try:
                     engine.dispose()
@@ -860,6 +861,7 @@ class Client(BaseMatrixOneClient):
 
         assert_not_in_hook(self)
         self._reset_compatibility()
+        self._login_info = None
         if self._engine:
             try:
                 engine, self._engine = self._engine, None
@@ -2158,7 +2160,7 @@ class Client(BaseMatrixOneClient):
 
         Returns::
 
-            True if backend is development version (999.x.x), False otherwise
+            True if backend is development version (999.x.x or a two-component branch), False otherwise
         """
         return self._version_manager.is_development_version()
 

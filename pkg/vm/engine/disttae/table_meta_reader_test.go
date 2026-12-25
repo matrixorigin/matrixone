@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -767,4 +768,16 @@ func cloneObjectStatsBatchForTest(
 	}
 	bat.SetRowCount(len(statsList))
 	return bat
+}
+
+func TestVerifyRestoreObject(t *testing.T) {
+	fs := testutil.NewSharedFS()
+	stats := objectio.NewObjectStats()
+	require.NoError(t, objectio.SetObjectStatsObjectName(stats, objectio.MockObjectName()))
+	ctx := context.Background()
+	require.NoError(t, verifyRestoreObject(ctx, fs, stats))
+	for _, level := range []tree.CloneLevelType{tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase, tree.RestoreCloneLevelAccount, tree.RestoreCloneLevelCluster} {
+		err := verifyRestoreObject(context.WithValue(ctx, tree.CloneLevelCtxKey{}, level), fs, stats)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), err)
+	}
 }
