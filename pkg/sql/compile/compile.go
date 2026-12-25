@@ -1480,6 +1480,9 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 // }
 
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
+	// Each physical generation gets fresh memo state. Cached plans retain only
+	// immutable AuxIds; prepared EXECUTE and retry generations never share values.
+	c.recursivePaginationShare = nil
 	if qry.Correlation != nil {
 		return c.compileDependentQuery(qry)
 	}
@@ -8673,13 +8676,35 @@ func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
 	return []*Scope{rs}
 }
 
+func (c *Compile) paginationShareFor(node *plan.Node) *colexec.PaginationExpressionShare {
+	if node == nil {
+		return nil
+	}
+	var expr *plan.Expr
+	switch node.NodeType {
+	case plan.Node_RECURSIVE_CTE:
+		expr = node.Limit
+	case plan.Node_SINK_SCAN:
+		expr = node.Offset
+	default:
+		return nil
+	}
+	if expr == nil || !plan2.ContainsVolatileFunction(expr) {
+		return nil
+	}
+	if c.recursivePaginationShare == nil {
+		c.recursivePaginationShare = colexec.NewPaginationExpressionShare()
+	}
+	return c.recursivePaginationShare
+}
+
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 	if c.ownsFoundRows(node) {
 		// OFFSET owns the pre-offset count for SQL_CALC_FOUND_ROWS, so it must
 		// run on the coordinator as well. This keeps remote workers stateless and
 		// lets the following coordinator Limit preserve this complete count.
 		rs := c.newMergeScope(ss)
-		arg := constructOffset(node)
+		arg := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 		arg.WithFoundRows(true)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 		rs.setRootOperator(arg)
@@ -8689,7 +8714,7 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		op := constructOffset(node)
+		op := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		c.anal.isFirst = false
@@ -8699,7 +8724,7 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructOffset(node)
+	arg := constructOffset(node).WithPaginationShare(c.paginationShareFor(node))
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -8721,7 +8746,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 		// evaluate the expression again. Merge first for one deterministic path.
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
-		arg := constructLimit(node)
+		arg := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		if c.ownsFoundRows(node) {
 			arg.WithFoundRows(true)
 		} else if drainOnly {
@@ -8735,7 +8760,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		op := constructLimit(node)
+		op := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		c.anal.isFirst = false
@@ -8745,7 +8770,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
 		//c.anal.isFirst = currentFirstFlag
-		op := constructLimit(node)
+		op := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(op)
 	}
@@ -8755,7 +8780,7 @@ func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, d
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag = c.anal.isFirst
-	arg := constructLimit(node)
+	arg := constructLimit(node).WithPaginationShare(c.paginationShareFor(node))
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false

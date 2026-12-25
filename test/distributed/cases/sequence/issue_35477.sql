@@ -60,6 +60,27 @@ select last_seq_num,is_called from sm0;
 select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
 select last_seq_num,is_called from sm0;
 
+create sequence sr as bigint start with 1 no cycle;
+prepare stmt_recursive from 'with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset cast(nextval(''sr'') as signed)) select n from c order by n';
+select last_seq_num,is_called from sr;
+execute stmt_recursive;
+select last_seq_num,is_called from sr;
+execute stmt_recursive;
+select last_seq_num,is_called from sr;
+deallocate prepare stmt_recursive;
+create sequence srl as bigint start with 2 no cycle;
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit cast(nextval('srl') as signed) offset 1) select n from c order by n;
+select last_seq_num,is_called from srl;
+create sequence srll as bigint start with 2 no cycle;
+create sequence sro as bigint start with 1 no cycle;
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit cast(nextval('srll') as signed) offset cast(nextval('sro') as signed)) select n from c order by n;
+select last_seq_num,is_called from srll;
+select last_seq_num,is_called from sro;
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset 1) select n from c order by n;
+-- @regex("no such table", true)
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset cast(nextval('missing_recursive_seq') as signed)) select n from c order by n;
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 limit 2 offset 1) select n from c order by n;
+
 -- @regex("no such table", true)
 select v from t order by v limit cast(nextval('missing_seq') as signed);
 select v from t order by v limit 1;
