@@ -46,7 +46,12 @@ Approved decisions:
 The selected machine is the Ryzen 9 7950X3D workstation with 64 GB RAM and local
 NVMe. Use CPUs 0-7 on the 96 MiB L3 CCD; keep SMT siblings 16-23 idle. Reserve
 the other CCD for the controller and OS. The primary application allowance is
-32 GiB. Set its cgroup v2 memory.swap.max to zero; do not change host-wide swap.
+32 GiB on this machine. Set its cgroup v2 memory.swap.max to zero; do not change
+host-wide swap. A campaign may set other CPUs and another budget on another host.
+The CPU and memory steps below then run up to those values. Without delegated cpuset
+and io controllers, CPU affinity holds the processes on their CPUs. Every thread is
+checked once a second and at both ends of the window, so a shorter change can be
+missed. Reads and writes then come from the processes' I/O counters.
 Require an exclusive run window and a disk-capacity preflight. Record the CPU
 topology, memory limit, and equal disk allowances in the frozen manifest.
 Use GiB/bytes explicitly throughout the manifest.

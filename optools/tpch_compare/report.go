@@ -284,6 +284,7 @@ func reportCampaign(config, root, output string) (retErr error) {
 	_, _ = fmt.Fprintf(md, "# MatrixOne versus DuckDB TPC-H\n\nMode: %s. Run status: **%s**. Completed paired blocks: %d/%d.\n\nSpeedup is DuckDB / MO; values above 1 favor MO. Scales, cache conditions and budgets are separate.\n", c.Mode, status, len(run.Pairs), len(f.Trials))
 	_, _ = fmt.Fprintln(md, "\nThis benchmark does not perform correctness verification. Completion describes execution and collection of timing samples.")
 	_, _ = fmt.Fprintf(md, "\nMO source: `%s`. MO binary SHA-256: `%s`. Worker SHA-256: `%s`.\n\nApplication CPUs: `%s`; controller CPUs: `%s`; primary memory: %d bytes; disk allowance: %d bytes/engine.\n\nMO build: `%s`.\n", c.MORevision, p.MO.SHA256, p.Worker.SHA256, cpuSet(c.CPUs), cpuSet(c.ControllerCPUs), c.MemoryBytes, c.DiskBytes, c.MOBuild)
+	_, _ = fmt.Fprintf(md, "\nCPU binding and storage I/O accounting: %s. Application CPUs may span several L3 caches: %t.\n", isolation(cells), c.AllowMultipleL3)
 	keys := make([]string, 0, len(cells))
 	for key := range cells {
 		keys = append(keys, key)
@@ -342,6 +343,14 @@ func reportCampaign(config, root, output string) (retErr error) {
 			}
 			_, _ = fmt.Fprintf(md, "\nMedian complete suite/wave: MO %.6f s; DuckDB %.6f s. Sum of query medians: MO %.6f s; DuckDB %.6f s. Query speedup geometric mean: %.3f.\n", median(mo), median(duck), sumMO, sumDuck, math.Exp(logSum/float64(len(logs))))
 		}
+		for _, a := range cell.Arms {
+			if a.Trailing.Affinity == nil {
+				continue
+			}
+			for _, change := range a.Trailing.Affinity.Narrowed {
+				_, _ = fmt.Fprintf(md, "\n- %s %s: a thread restricted itself to a part of the application CPUs: %s\n", a.Trial.ID, a.Engine, strings.ReplaceAll(change, "\n", " "))
+			}
+		}
 		for _, failure := range cell.Failures {
 			_, _ = fmt.Fprintf(md, "\n- Failed block: %s\n", strings.ReplaceAll(failure, "\n", " "))
 		}
@@ -354,6 +363,27 @@ func reportCampaign(config, root, output string) (retErr error) {
 	_, _ = fmt.Fprintln(md, "\nCPU and peak memory belong to whole measured windows. Per-query resource attribution requires the dedicated profiling replays; operator timings are not OS CPU time. Tail percentiles require larger per-query samples.")
 	writer.Flush()
 	return errors.Join(writer.Error(), writeWindows(output, cells), writeLoads(md, loads))
+}
+
+// isolation names the mechanism that held the scored arms on their CPUs.
+func isolation(cells map[string]*reportCell) string {
+	affinity, cgroup := false, false
+	for _, cell := range cells {
+		for _, a := range cell.Arms {
+			affinity = affinity || a.After.Affinity != nil
+			cgroup = cgroup || a.After.Affinity == nil
+		}
+	}
+	switch {
+	case affinity && cgroup:
+		return "differs between arms; see their receipts"
+	case affinity:
+		return "process CPU affinity, checked on every thread each second, and process I/O counters, because the cpuset and io cgroup controllers were not delegated"
+	case cgroup:
+		return "cgroup cpuset and io controllers"
+	default:
+		return "no scored arms"
+	}
 }
 
 func writeWindows(output string, cells map[string]*reportCell) (retErr error) {
@@ -419,7 +449,14 @@ func verifyResourceCaps(c Campaign, trial Trial, u Usage) error {
 	}
 	expected := slices.Clone(c.CPUs[:trial.Cores])
 	slices.Sort(expected)
-	cpus, err := parseCPUSet(u.Raw["cpuset.cpus.effective"])
+	raw := u.Raw["cpuset.cpus.effective"]
+	if u.Affinity != nil {
+		if u.Affinity.Threads < 1 || len(u.Affinity.Escaped) > 0 {
+			return errors.New("CPU affinity was not checked or did not hold")
+		}
+		raw = u.Affinity.CPUs
+	}
+	cpus, err := parseCPUSet(raw)
 	slices.Sort(cpus)
 	if err != nil || !slices.Equal(cpus, expected) {
 		return errors.New("CPU cap receipt is missing or differs")

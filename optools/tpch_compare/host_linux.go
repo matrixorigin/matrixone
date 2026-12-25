@@ -82,7 +82,7 @@ func checkPersistentFS(path string) error {
 	return nil
 }
 
-func validateTopology(app, controller []int) error {
+func validateTopology(app, controller []int, multipleL3 bool) error {
 	cores := map[string]bool{}
 	cache := ""
 	for _, cpu := range app {
@@ -101,11 +101,14 @@ func validateTopology(app, controller []int) error {
 		}
 		cores[id] = true
 		shared, err := os.ReadFile(filepath.Join(base, "cache", "index3", "shared_cpu_list"))
+		if errors.Is(err, os.ErrNotExist) {
+			shared, err = nil, nil // Some machines do not describe an L3 cache.
+		}
 		if err != nil {
 			return err
 		}
-		if cache != "" && cache != string(shared) {
-			return errors.New("application CPUs must share one CCD/L3")
+		if !multipleL3 && cache != "" && cache != string(shared) {
+			return errors.New("application CPUs must share one CCD/L3 unless allow_multiple_l3 is set")
 		}
 		cache = string(shared)
 		siblings, err := os.ReadFile(filepath.Join(base, "topology", "thread_siblings_list"))
@@ -125,11 +128,16 @@ func validateTopology(app, controller []int) error {
 	return nil
 }
 
-type cgroupManager struct{ root, application string }
+type cgroupManager struct {
+	root, application string
+	// affinity is set where cpuset and io are not delegated.
+	affinity bool
+}
 type appGroup struct {
 	path       string
 	peak       *os.File
 	windowPeak bool
+	affinity   *affinityWatch
 }
 
 func setupCgroups(c Campaign) (*cgroupManager, error) {
@@ -152,22 +160,61 @@ func setupCgroups(c Campaign) (*cgroupManager, error) {
 	if err := os.WriteFile(filepath.Join(controller, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("+cpu +memory +cpuset +io"), 0600); err != nil {
+	available, err := os.ReadFile(filepath.Join(root, "cgroup.controllers"))
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(controller, "cpuset.cpus"), []byte(cpuSet(c.ControllerCPUs)), 0600); err != nil {
+	affinity, err := needsAffinity(string(available))
+	if err != nil {
+		return nil, err
+	}
+	controllers := "+cpu +memory +cpuset +io"
+	if affinity {
+		controllers = "+memory"
+		if slices.Contains(strings.Fields(string(available)), "cpu") {
+			controllers += " +cpu" // Adds pressure data; usage is always counted.
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte(controllers), 0600); err != nil {
+		return nil, err
+	}
+	if affinity {
+		err = bindController(c.ControllerCPUs)
+	} else {
+		err = os.WriteFile(filepath.Join(controller, "cpuset.cpus"), []byte(cpuSet(c.ControllerCPUs)), 0600)
+	}
+	if err != nil {
 		return nil, err
 	}
 	app := filepath.Join(root, "application")
 	if err := os.Mkdir(app, 0750); err != nil {
 		return nil, err
 	}
-	for key, value := range map[string]string{"cpuset.cpus": cpuSet(c.CPUs), "memory.max": strconv.FormatInt(c.MemoryBytes, 10), "memory.swap.max": "0", "cgroup.subtree_control": "+cpu +memory +cpuset +io"} {
+	settings := map[string]string{"cpuset.cpus": cpuSet(c.CPUs), "memory.max": strconv.FormatInt(c.MemoryBytes, 10), "memory.swap.max": "0", "cgroup.subtree_control": controllers}
+	if affinity {
+		delete(settings, "cpuset.cpus")
+	}
+	for key, value := range settings {
 		if err := os.WriteFile(filepath.Join(app, key), []byte(value), 0600); err != nil {
 			return nil, err
 		}
 	}
-	return &cgroupManager{root, app}, nil
+	return &cgroupManager{root, app, affinity}, nil
+}
+
+// needsAffinity reports whether CPU binding and I/O accounting must do without
+// their cgroup controllers. The memory cap has no substitute.
+func needsAffinity(available string) (bool, error) {
+	controllers := strings.Fields(available)
+	if !slices.Contains(controllers, "memory") {
+		return false, errors.New("the memory cgroup controller is not delegated")
+	}
+	for _, name := range []string{"cpu", "cpuset", "io"} {
+		if !slices.Contains(controllers, name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *cgroupManager) group(t Trial, engine string, cpus []int) (*appGroup, error) {
@@ -183,13 +230,19 @@ func (m *cgroupManager) group(t Trial, engine string, cpus []int) (*appGroup, er
 	if strings.TrimSpace(string(procs)) != "" {
 		return nil, errors.New("previous application generation has not joined")
 	}
-	for key, value := range map[string]string{"cpuset.cpus": cpuSet(cpus[:t.Cores]), "memory.max": strconv.FormatInt(t.MemoryBytes, 10), "memory.swap.max": "0", "memory.oom.group": "1"} {
+	settings := map[string]string{"cpuset.cpus": cpuSet(cpus[:t.Cores]), "memory.max": strconv.FormatInt(t.MemoryBytes, 10), "memory.swap.max": "0", "memory.oom.group": "1"}
+	var watch *affinityWatch
+	if m.affinity {
+		delete(settings, "cpuset.cpus")
+		watch = newAffinityWatch(cpus[:t.Cores])
+	}
+	for key, value := range settings {
 		if err := os.WriteFile(filepath.Join(path, key), []byte(value), 0600); err != nil {
 			return nil, err
 		}
 	}
 	peak, _ := os.OpenFile(filepath.Join(path, "memory.peak"), os.O_RDWR, 0)
-	return &appGroup{path: path, peak: peak}, nil
+	return &appGroup{path: path, peak: peak, affinity: watch}, nil
 }
 func (g *appGroup) close() error {
 	if g.peak != nil {
@@ -234,6 +287,7 @@ type Usage struct {
 	ReadBytes   uint64            `json:"read_bytes"`
 	WriteBytes  uint64            `json:"write_bytes"`
 	OOMKills    uint64            `json:"oom_kills"`
+	Affinity    *AffinityReceipt  `json:"affinity,omitempty"`
 	Raw         map[string]string `json:"raw"`
 }
 
@@ -252,7 +306,16 @@ func numericFields(raw string) map[string]uint64 {
 }
 func (g *appGroup) snapshot(reset bool) (Usage, error) {
 	u := Usage{Raw: map[string]string{}, PeakQuality: "lifetime"}
-	for _, key := range []string{"cpu.stat", "memory.current", "memory.events", "io.stat", "memory.stat", "cpu.pressure", "memory.pressure", "io.pressure", "cpuset.cpus.effective", "memory.max", "memory.swap.max"} {
+	keys := []string{"cpu.stat", "memory.current", "memory.events", "memory.stat", "cpu.pressure", "memory.pressure", "io.pressure", "memory.max", "memory.swap.max"}
+	if g.affinity == nil {
+		keys = append(keys, "io.stat", "cpuset.cpus.effective")
+	} else {
+		if err := g.affinity.observe(g.path); err != nil {
+			return u, err
+		}
+		u.Affinity, u.ReadBytes, u.WriteBytes = g.affinity.receipt()
+	}
+	for _, key := range keys {
 		raw, err := os.ReadFile(filepath.Join(g.path, key))
 		if err != nil {
 			return u, err
@@ -354,7 +417,16 @@ func startManaged(ctx context.Context, argv []string, dir string, env []string, 
 		_ = f.Close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	start := cmd.Start
+	if group != nil && group.affinity != nil {
+		start = func() error { return withAffinity(group.affinity.cpus, cmd.Start) }
+	}
+	if err := start(); err != nil {
+		if cmd.Process != nil {
+			// The process started, but this thread could not return to its CPUs.
+			err = errors.Join(err, cmd.Process.Kill())
+			_ = cmd.Wait()
+		}
 		_ = f.Close()
 		return nil, err
 	}

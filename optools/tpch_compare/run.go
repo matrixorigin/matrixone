@@ -48,7 +48,7 @@ func (c Campaign) loadReplicates() int {
 }
 
 func loadTrial(c Campaign, scale, engine string, rep int) Trial {
-	return Trial{ID: fmt.Sprintf("load-sf%s-%s-%d", scale, engine, rep), Experiment: "load", Scale: scale, Cores: 8, MemoryBytes: c.MemoryBytes, Clients: 1, Block: rep - 1}
+	return Trial{ID: fmt.Sprintf("load-sf%s-%s-%d", scale, engine, rep), Experiment: "load", Scale: scale, Cores: len(c.CPUs), MemoryBytes: c.MemoryBytes, Clients: 1, Block: rep - 1}
 }
 
 func loadRequest(c Campaign, scale string, d deployment) WorkerRequest {
@@ -61,7 +61,7 @@ func runRequest(t Trial, warm bool) WorkerRequest {
 }
 
 func pilotTrial(c Campaign, scale, engine string) Trial {
-	return Trial{ID: "pilot-sf" + scale + "-" + engine, Experiment: "pilot", Scale: scale, Cores: 8, MemoryBytes: c.MemoryBytes, Clients: 1, Queries: allQueries()}
+	return Trial{ID: "pilot-sf" + scale + "-" + engine, Experiment: "pilot", Scale: scale, Cores: len(c.CPUs), MemoryBytes: c.MemoryBytes, Clients: 1, Queries: allQueries()}
 }
 
 // scoredRequest describes the frozen workload for both execution and reporting.
@@ -169,7 +169,7 @@ func prepareCampaign(ctx context.Context, c Campaign, p Preflight, manager *cgro
 		for _, clients := range []int{1, 2, 4, 8} {
 			fast := int64(0)
 			for _, engine := range []string{"mo", "duckdb"} {
-				t := Trial{ID: fmt.Sprintf("wave-pilot-n%d-%s", clients, engine), Experiment: "wave-pilot", Scale: "10", Cores: 8, MemoryBytes: c.MemoryBytes, Clients: clients, Queries: allQueries()}
+				t := Trial{ID: fmt.Sprintf("wave-pilot-n%d-%s", clients, engine), Experiment: "wave-pilot", Scale: "10", Cores: len(c.CPUs), MemoryBytes: c.MemoryBytes, Clients: clients, Queries: allQueries()}
 				request := runRequest(t, true)
 				request.Seed = c.Seed
 				root := filepath.Join(c.Root, "preparation", t.ID)

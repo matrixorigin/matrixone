@@ -32,7 +32,7 @@ import (
 )
 
 func TestBalancedFiniteSchedule(t *testing.T) {
-	c := Campaign{Mode: "full", Seed: 7, MemoryBytes: 32 << 30}
+	c := Campaign{Mode: "full", Seed: 7, MemoryBytes: 32 << 30, CPUs: []int{0, 1, 2, 3, 4, 5, 6, 7}}
 	trials := schedule(c)
 	if len(trials) != 295 {
 		t.Fatal(len(trials))
@@ -96,6 +96,15 @@ func campaignFixture(root string) Campaign {
 	}
 }
 
+func affinityArm(cpus string, escaped, narrowed []string) func(*ArmRecord) {
+	return func(arm *ArmRecord) {
+		for _, u := range []*Usage{&arm.Before, &arm.After, &arm.Trailing} {
+			delete(u.Raw, "cpuset.cpus.effective")
+			u.Affinity = &AffinityReceipt{CPUs: cpus, Threads: 9, Escaped: escaped, Narrowed: narrowed}
+		}
+	}
+}
+
 func TestReportUsesExecutionStatusWithoutReadingResults(t *testing.T) {
 	type reportCase struct {
 		name         string
@@ -114,6 +123,9 @@ func TestReportUsesExecutionStatusWithoutReadingResults(t *testing.T) {
 	cases = append(cases, []reportCase{
 		{name: "different results are not verified"},
 		{name: "CPU membership ignores campaign order", cpus: []int{30, 16, 28, 18, 26, 20, 24, 22}},
+		{name: "CPU affinity held", mutateArm: affinityArm("0-7", nil, []string{"pinned (thread 7): 3"})},
+		{name: "CPU affinity was left", mutateArm: affinityArm("0-7", []string{"moved (thread 7): 0-15"}, nil), wantError: "did not hold"},
+		{name: "CPU affinity covers other CPUs", mutateArm: affinityArm("8-15", nil, nil), wantError: "CPU cap receipt"},
 		{name: "equivalent CPU ranges are accepted", mutateArm: func(arm *ArmRecord) {
 			arm.After.Raw["cpuset.cpus.effective"] = "0-3,4-7\n"
 		}},

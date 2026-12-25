@@ -186,7 +186,7 @@ type deployment struct {
 
 func loadDeployment(c Campaign, scale, engine string, rep int) deployment {
 	root := filepath.Join(c.Root, "engines", "sf"+scale, engine, fmt.Sprintf("load-%d", rep))
-	e := Engine{Name: engine, Threads: 8, MemoryBytes: c.MemoryBytes}
+	e := Engine{Name: engine, Threads: len(c.CPUs), MemoryBytes: c.MemoryBytes}
 	d := deployment{Engine: e, Root: root}
 	if engine == "duckdb" {
 		d.Engine.Database = filepath.Join(root, "duckdb.db")
@@ -343,6 +343,9 @@ func runArm(ctx context.Context, c Campaign, p Preflight, manager *cgroupManager
 	defer func() {
 		record.Trailing, err = group.snapshot(false)
 		retErr = errors.Join(retErr, err)
+		if a := record.Trailing.Affinity; a != nil && len(a.Escaped) > 0 {
+			retErr = errors.Join(retErr, fmt.Errorf("threads left the application CPUs %s: %s", a.CPUs, strings.Join(a.Escaped, "; ")))
+		}
 		cleanupErr := group.quiescent(server, worker)
 		if record.Profile != nil && record.Profile.Cleanup != "complete" {
 			cleanupErr = errors.Join(cleanupErr, errors.New("profiling collector cleanup is incomplete"))
@@ -372,6 +375,14 @@ func runArm(ctx context.Context, c Campaign, p Preflight, manager *cgroupManager
 			case <-watchCtx.Done():
 				return
 			case <-tick.C:
+				if group.affinity != nil {
+					if err := group.affinity.observe(group.path); err != nil {
+						stopWatch(fmt.Errorf("CPU affinity check: %w", err))
+						cancel()
+						_ = group.kill()
+						return
+					}
+				}
 				used, e := diskUsage(d.Root)
 				if e == nil {
 					var outBytes int64

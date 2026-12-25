@@ -149,7 +149,7 @@ func executeProfileSchedule(ctx context.Context, c Campaign, p Preflight, f Froz
 			return err
 		}
 		if cores == 1 {
-			timeNS *= 8
+			timeNS *= int64(len(c.CPUs))
 		}
 		target := int64(20 * time.Second)
 		maxReps := 2000
@@ -215,7 +215,9 @@ func executeProfileSchedule(ctx context.Context, c Campaign, p Preflight, f Froz
 		}
 		return nil
 	}
-	run := func(sf string, q int, engine, kind string, rep int) error { return runAt(sf, q, engine, kind, rep, 8) }
+	run := func(sf string, q int, engine, kind string, rep int) error {
+		return runAt(sf, q, engine, kind, rep, len(c.CPUs))
+	}
 	scales := []string{"1", "10", "100"}
 	queries := allQueries()
 	if pilot {

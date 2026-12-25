@@ -134,7 +134,7 @@ func runWorker(ctx context.Context, r WorkerRequest, control *workerControl) (ou
 			out.Error = retErr.Error()
 		}
 	}()
-	if r.Version != formatVersion || r.Engine.Threads < 1 || r.Engine.Threads > 64 || r.Engine.MemoryBytes < 128<<20 || r.Repetitions < 0 || r.Repetitions > 2000 || r.QueryDeadlineNS <= 0 || r.Clients < 1 || r.Clients > 8 || r.Repetitions*r.Clients*len(r.Queries) > 4000 {
+	if r.Version != formatVersion || r.Engine.Threads < 1 || r.Engine.Threads > maxCPUs || r.Engine.MemoryBytes < 128<<20 || r.Repetitions < 0 || r.Repetitions > 2000 || r.QueryDeadlineNS <= 0 || r.Clients < 1 || r.Clients > 8 || r.Repetitions*r.Clients*len(r.Queries) > 4000 {
 		return out, errors.New("invalid bounded worker request")
 	}
 	if r.MaxWindowNS < 0 || r.MaxWindowNS > int64(60*time.Second) {

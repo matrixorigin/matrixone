@@ -51,6 +51,25 @@ type perfCapture struct {
 	path         string
 }
 
+// startRecord samples call stacks from saved stack memory where the CPU allows
+// it, and from frame pointers elsewhere, such as on some ARM CPUs. It returns the
+// method, because frame pointers miss callers in code built without them.
+func startRecord(ctx context.Context, tmp, root string, pids []int) (*perfCapture, string, error) {
+	var failed error
+	for _, method := range []string{"dwarf,16384", "fp"} {
+		capture, err := startPerf(ctx, "record", method, tmp, root, pids)
+		if err == nil {
+			return capture, method, nil
+		}
+		failed = errors.Join(failed, err)
+		if err := os.Remove(filepath.Join(tmp, "record")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, "", errors.Join(failed, err)
+		}
+	}
+	return nil, "", failed
+}
+
+// startPerf starts perf stat for events, or perf record with a call graph method.
 func startPerf(ctx context.Context, kind, events, tmp, root string, pids []int) (*perfCapture, error) {
 	ctlRead, ctlWrite, err := os.Pipe()
 	if err != nil {
@@ -70,11 +89,15 @@ func startPerf(ctx context.Context, kind, events, tmp, root string, pids []int) 
 	path := filepath.Join(tmp, kind)
 	args := []string{"perf", kind, "-p", strings.Join(ids, ","), "--control", "fd:3,4", "-D", "-1", "-o", path}
 	if kind == "record" {
-		args = append(args, "-e", "cpu-clock:u", "-F", "99", "--user-callchains", "--call-graph", "dwarf,16384", "--switch-events", "--clockid", "mono")
+		args = append(args, "-e", "cpu-clock:u", "-F", "99", "--user-callchains", "--call-graph", events, "--switch-events", "--clockid", "mono")
 	} else {
 		args = append(args, "-x", ",", "-e", events)
 	}
-	p, err := startManaged(ctx, args, "", nil, nil, filepath.Join(root, "perf-"+kind+".log"), []*os.File{ctlRead, ackWrite})
+	logPath := filepath.Join(root, "perf-"+kind+".log")
+	if events == "fp" {
+		logPath = filepath.Join(root, "perf-record-fp.log")
+	}
+	p, err := startManaged(ctx, args, "", nil, nil, logPath, []*os.File{ctlRead, ackWrite})
 	_ = ctlRead.Close()
 	_ = ackWrite.Close()
 	if err != nil {
@@ -85,7 +108,7 @@ func startPerf(ctx context.Context, kind, events, tmp, root string, pids []int) 
 	if err := c.command("enable"); err != nil {
 		_ = p.stop(nil, 0)
 		closeAll()
-		detail, _ := os.ReadFile(filepath.Join(root, "perf-"+kind+".log"))
+		detail, _ := os.ReadFile(logPath)
 		if len(detail) > 4096 {
 			detail = detail[:4096]
 		}
@@ -110,9 +133,14 @@ func (c *perfCapture) command(s string) error {
 	return nil
 }
 func (c *perfCapture) stop() error {
-	err := c.command("disable")
-	_ = c.control.Close()
-	_ = c.ack.Close()
+	var err error
+	if filepath.Base(c.path) != "record" {
+		err = c.command("disable")
+	}
+	// perf 7.0 record aborts and leaves a truncated file when it gets that command
+	// or when the control pipe closes first, so the interrupt alone ends sampling.
+	defer c.control.Close()
+	defer c.ack.Close()
 	_ = c.process.cmd.Process.Signal(syscall.SIGINT)
 	ctx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Second, errors.New("perf flush deadline"))
 	defer cancel()
@@ -187,12 +215,13 @@ func startParentProfile(ctx context.Context, spec ProfileSpec, root string, pids
 			}
 		}
 		if spec.Kind == "cpu" || spec.Kind == "wait" {
-			capture, err := startPerf(ctx, "record", "", tmp, root, pids)
+			capture, method, err := startRecord(ctx, tmp, root, pids)
 			if err != nil {
 				fail(err)
 			} else {
 				p.captures = append(p.captures, capture)
 				p.record.Collectors = append(p.record.Collectors, capture.process.cmd.Process.Pid)
+				p.record.Events = append(p.record.Events, "cpu-clock:u, call graph "+method)
 			}
 		}
 	}

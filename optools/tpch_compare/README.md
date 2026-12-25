@@ -129,6 +129,28 @@ systemd-run --user --scope --unit=tpch-compare-measure -p Delegate=yes \
   --run-dir /nvme/tpch/comparison/runs/baseline --output /nvme/tpch/report
 ```
 
+`application_cpus` can list any number of CPUs, and `memory_bytes`, the budget of each
+engine, can be any whole number of GiB from 4 up. Preflight requires 8 GiB of host
+memory beyond it. The primary experiments use all CPUs and the whole budget; the CPU
+and memory steps run below them. The CPUs must share one L3 cache unless
+`allow_multiple_l3` is true, and the report states that setting.
+
+systemd delegates only the `cpu`, `memory` and `pids` controllers to users by
+default. The memory cap is always a cgroup limit. Without `cpuset` and `io`, the
+runner binds each process with CPU affinity before it executes and reads storage
+I/O from `/proc/PID/io`. A process could change its own affinity, so the runner
+checks every thread each second and around the measured window. A thread allowed
+outside the application CPUs fails the arm; one that restricts itself to a part of
+them is listed in the report. The report states which mechanism was used. To use
+the cgroup controllers, an administrator can delegate them until the next reboot:
+
+```sh
+sudo mkdir -p /run/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' |
+  sudo tee /run/systemd/system/user@.service.d/delegate.conf
+sudo systemctl daemon-reload
+```
+
 The runner manages private MO ports and deployment directories. One delegated
 application cgroup contains every service and query worker. Its total memory and
 CPU set are enforced before exec, including child threads. Swap is disabled for

@@ -46,7 +46,14 @@ type Campaign struct {
 	PortBase       int               `json:"port_base"`
 	Seed           uint64            `json:"seed"`
 	ExclusiveHost  bool              `json:"exclusive_host"`
+	// AllowMultipleL3 admits application CPUs that do not share one L3 cache.
+	AllowMultipleL3 bool `json:"allow_multiple_l3,omitempty"`
 }
+
+const (
+	minMemoryBytes = 4 << 30
+	maxCPUs        = 1024
+)
 
 func (c Campaign) validate() error {
 	if c.Version != formatVersion || !filepath.IsAbs(c.Root) || !filepath.IsAbs(c.MOSource) || !filepath.IsAbs(c.MOBinary) || c.MORevision == "" || c.MOBuild == "" {
@@ -55,7 +62,7 @@ func (c Campaign) validate() error {
 	if c.Mode != "full" && c.Mode != "warm" && c.Mode != "sf1-smoke" {
 		return errors.New("mode must be full, warm, or sf1-smoke")
 	}
-	if len(c.CPUs) != 8 || len(c.ControllerCPUs) == 0 || c.MemoryBytes != 32<<30 || c.DiskBytes <= 0 || c.ReserveBytes < 8<<30 || c.ProfileBytes <= 0 || c.PortBase < 10000 || c.PortBase > 64000 {
+	if len(c.CPUs) == 0 || len(c.CPUs) > maxCPUs || len(c.ControllerCPUs) == 0 || c.MemoryBytes < minMemoryBytes || c.MemoryBytes%(1<<30) != 0 || c.DiskBytes <= 0 || c.ReserveBytes < 8<<30 || c.ProfileBytes <= 0 || c.PortBase < 10000 || c.PortBase > 64000 {
 		return errors.New("invalid frozen resource envelope")
 	}
 	seen := map[int]bool{}
@@ -128,27 +135,36 @@ func schedule(c Campaign) []Trial {
 		}
 	}
 	if c.Mode == "sf1-smoke" {
-		add("smoke", "1", 8, c.MemoryBytes, 1, 1, allQueries())
+		add("smoke", "1", len(c.CPUs), c.MemoryBytes, 1, 1, allQueries())
 		return out
 	}
 	for _, sf := range []string{"1", "10", "100"} {
-		add("warm", sf, 8, c.MemoryBytes, 1, 10, allQueries())
+		add("warm", sf, len(c.CPUs), c.MemoryBytes, 1, 10, allQueries())
 	}
 	if c.Mode == "warm" {
 		return out
 	}
 	for _, cores := range []int{1, 2, 4} {
+		if cores >= len(c.CPUs) {
+			break // The warm experiment already covers the full CPU set.
+		}
 		add("cpu", "10", cores, c.MemoryBytes, 1, 5, allQueries())
 	}
-	for _, memory := range []int64{8 << 30, 16 << 30} {
-		add("memory", "100", 8, memory, 1, 5, allQueries())
+	var pressure []int64
+	for _, memory := range []int64{8 << 30, 16 << 30, 32 << 30} {
+		if memory < c.MemoryBytes {
+			pressure = append(pressure, memory)
+		}
+	}
+	for _, memory := range pressure {
+		add("memory", "100", len(c.CPUs), memory, 1, 5, allQueries())
 	}
 	for _, clients := range []int{1, 2, 4, 8} {
-		add("concurrency", "10", 8, c.MemoryBytes, clients, 5, allQueries())
+		add("concurrency", "10", len(c.CPUs), c.MemoryBytes, clients, 5, allQueries())
 	}
 	for _, cache := range []string{"process-warm-os", "process-cold-os"} {
 		for q := 1; q <= 22; q++ {
-			add(cache, "10", 8, c.MemoryBytes, 1, 5, []int{q})
+			add(cache, "10", len(c.CPUs), c.MemoryBytes, 1, 5, []int{q})
 		}
 	}
 	return out
@@ -248,8 +264,15 @@ func preflight(ctx context.Context, path string) (p Preflight, retErr error) {
 	if b, err := commandOutput(ctx, "", nil, "perf", "version"); err == nil {
 		p.Hardware["perf_version"] = string(b)
 	}
-	if err := validateTopology(c.CPUs, c.ControllerCPUs); err != nil {
+	if err := validateTopology(c.CPUs, c.ControllerCPUs, c.AllowMultipleL3); err != nil {
 		p.Errors = append(p.Errors, err.Error())
+	}
+	total, err := hostMeminfo("MemTotal")
+	if err != nil {
+		return p, err
+	}
+	if total < uint64(c.MemoryBytes)+hostFloorBytes {
+		p.Errors = append(p.Errors, "host memory cannot hold the application budget and the controller reserve")
 	}
 	free, err := availableDisk(c.Root)
 	if err != nil {
