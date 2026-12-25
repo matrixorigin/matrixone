@@ -274,7 +274,7 @@ func (lp *localLockTableProxy) lock(
 	// may need every follower's mutex. Pin this generation while waiting.
 	if w != nil {
 		txn.proxyWaits = append(txn.proxyWaits, v)
-		txn.remoteInFlight++
+		txn.startRemoteLock(nil)
 		txn.Unlock()
 		// The RPC uses the leader's budget. Only a blocked follower needs
 		// its own deadline. A notification that won the race still owns the result.

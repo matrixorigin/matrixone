@@ -161,7 +161,11 @@ func (l *remoteLockTable) lock(
 		cutoff = min(cutoff, deadline)
 	}
 	req.Lock.AdmissionDeadline = cutoff
-	txn.remoteInFlight++
+	owner := l
+	if req.Lock.ProxyShared {
+		owner = nil
+	}
+	txn.startRemoteLock(owner)
 	defer txn.finishRemoteLock()
 
 	// Lock and its callback keep the transaction generation alive while the

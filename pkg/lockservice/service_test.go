@@ -1256,6 +1256,7 @@ func TestDeadLockWith2Txn(t *testing.T) {
 
 					// Make both detector workers finish traversing the same cycle
 					// before either one can choose and abort a victim.
+					s.deadlockDetector.edgeService = unknownWaitEdges{s.deadlockDetector.edgeService}
 					originalFetch := s.deadlockDetector.waitTxnsFetchFunc
 					cycleFound := make(chan struct{}, 2)
 					release := make(chan struct{})
@@ -8518,6 +8519,7 @@ func TestDeadlockLateAbortAfterWake(t *testing.T) {
 func TestDeadlockDiscardsCanceledSeed(t *testing.T) {
 	runDeadlockWaitRace(t, func(ctx context.Context, s *service, lt *localLockTable, a, b []byte) {
 		d := s.deadlockDetector
+		d.edgeService = unknownWaitEdges{d.edgeService}
 		fetch := d.waitTxnsFetchFunc
 		started, resume := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(resume) })
@@ -8646,6 +8648,7 @@ func TestDeadlockExpiredIntermediateWait(t *testing.T) {
 			return nil
 		}
 		d.mu.Unlock()
+		d.edgeService = unknownWaitEdges{d.edgeService}
 		fetch := d.waitTxnsFetchFunc
 		seen, resume := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(resume) })
@@ -8727,6 +8730,7 @@ func TestDeadlockSameHolderReplacementWait(t *testing.T) {
 		}
 		d.mu.Unlock()
 
+		d.edgeService = unknownWaitEdges{d.edgeService}
 		fetch := d.waitTxnsFetchFunc
 		seedSeen, resumeSeed := make(chan struct{}), make(chan struct{})
 		edgeSeen, resumeEdge := make(chan struct{}), make(chan struct{})

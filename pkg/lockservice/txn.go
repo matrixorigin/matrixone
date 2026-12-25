@@ -17,9 +17,11 @@ package lockservice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -77,12 +79,18 @@ type activeTxn struct {
 	deadlockFound  bool
 	bindFence      atomic.Pointer[txnBindFence]
 	closing        atomic.Bool
-	generation     uint64
+	generation     atomic.Uint64
+	// Wait generations are monotonic within a lock service instance.
+	// Keep the lower bound through wakeups, until the transaction releases.
+	firstWaitGeneration uint64
 
 	// A follower sends no RPC, but a grant can make it the next remote
 	// holder. Pin the original proxy until lockAdded takes over under txn.Lock.
 	proxyWaits     []*sharedOps
 	remoteInFlight int
+	// Only a solitary, non-proxy Lock may identify a remote waiter.
+	waitOwner      *remoteLockTable
+	slowGrantUntil time.Duration
 	remoteIdle     chan struct{}
 	// Passive promotion waits pin the generation without changing its grants.
 	handoffWaiters int
@@ -875,7 +883,17 @@ func (txn *activeTxn) retainRemoteCleanup(remote *remoteLockTable, cutoff int64)
 	txn.remoteCutoffs[remote] = max(txn.remoteCutoffs[remote], cutoff)
 }
 
+func (txn *activeTxn) startRemoteLock(owner *remoteLockTable) {
+	txn.remoteInFlight++
+	if txn.remoteInFlight != 1 {
+		// Never infer which request remains after concurrent calls finish.
+		owner = nil
+	}
+	txn.waitOwner = owner
+}
+
 func (txn *activeTxn) finishRemoteLock() {
+	txn.waitOwner = nil
 	txn.remoteInFlight--
 	if txn.remoteInFlight == 0 && txn.remoteIdle != nil {
 		close(txn.remoteIdle)
@@ -899,7 +917,10 @@ func (txn *activeTxn) reset() {
 		delete(txn.lockHolders, g)
 	}
 
-	txn.generation++
+	txn.generation.Add(1)
+	txn.firstWaitGeneration = 0
+	txn.slowGrantUntil = 0
+	txn.waitOwner = nil
 	txn.txnID = nil
 	txn.txnKey = ""
 	txn.blockedWaiters = txn.blockedWaiters[:0]
@@ -920,15 +941,17 @@ func (txn *activeTxn) abort(
 	txn.Lock()
 	defer txn.Unlock()
 
-	logAbortDeadLock(d.logger, waitTxn, txn)
-
-	// txn already closed
-	if !bytes.Equal(txn.txnID, waitTxn.TxnID) {
+	// A confirmed abort can arrive after the wait has been removed. Do
+	// not require a live waiter, but reject messages from a previous use
+	// of the same ID before claiming suppression for the new transaction.
+	if gen := waitTxn.WaitGeneration; gen != 0 && (txn.firstWaitGeneration == 0 || gen < txn.firstWaitGeneration) {
 		return
 	}
-
+	if !bytes.Equal(txn.txnID, waitTxn.TxnID) || !d.claimAbort(txn.txnID) {
+		return
+	}
+	logAbortDeadLock(d.logger, waitTxn, txn)
 	txn.markDeadlockLocked()
-	d.txnAborted(txn.txnID)
 	if len(txn.blockedWaiters) == 0 {
 		return
 	}
@@ -1038,6 +1061,9 @@ func (txn *activeTxn) setBlocked(
 	if !w.casStatus(ready, blocking, logger) {
 		panic(fmt.Sprintf("invalid waiter status %d, %s", w.getStatus(), w))
 	}
+	if txn.firstWaitGeneration == 0 {
+		txn.firstWaitGeneration = w.waitGeneration.Load()
+	}
 	w.ref("activeTxn setBlocked", logger)
 	txn.blockedWaiters = append(txn.blockedWaiters, w)
 }
@@ -1063,6 +1089,10 @@ func (txn *activeTxn) incLockTableRef(m map[uint32]map[uint64]uint64, serviceID 
 // the above methods are called in the Lock and Unlock processes, where txn holds the mutex at the beginning of the process.
 // The following methods are called concurrently in processes that are concurrent with the Lock and Unlock processes.
 // ============================================================================================================================
+
+// A key snapshot can outlive its transaction. Only reset retires a
+// generation. Closing, fencing and choosing a victim do not release locks.
+var errWaitSnapshotRetired = errors.New("wait graph snapshot retired")
 
 func (txn *activeTxn) fetchWhoWaitingMe(
 	ctx context.Context,
@@ -1107,6 +1137,7 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 	}
 
 	wt := txn.toWaitTxn(serviceID, true)
+	generation := txn.generation.Load()
 	txn.RUnlock()
 
 	defer func() {
@@ -1118,6 +1149,9 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 	for idx, table := range tables {
 		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if txn.generation.Load() != generation {
+			return false, errWaitSnapshotRetired
 		}
 		l, err := lockTableFunc(ctx, groups[idx], table)
 		if err != nil {
@@ -1139,6 +1173,12 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 		locks.iter(func(lockKey []byte) bool {
 			if err := ctx.Err(); err != nil {
 				fetchErr = err
+				return false
+			}
+			// Never take the transaction lock across a lookup. Recheck before
+			// dispatch so even a remote scan stops after its in-flight key.
+			if txn.generation.Load() != generation {
+				fetchErr = errWaitSnapshotRetired
 				return false
 			}
 			if _, ok := uncertainLockKeys[idx][util.UnsafeBytesToString(lockKey)]; ok {
@@ -1173,6 +1213,9 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 
 		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if txn.generation.Load() != generation {
+			return false, errWaitSnapshotRetired
 		}
 		if hasDeadLock {
 			return false, nil
