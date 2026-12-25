@@ -923,7 +923,7 @@ func shouldInvalidateTimestampSnapshotBindings(
 
 func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, at int64, verifiedPolicy string) error {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	verify := func(sql string) ([]string, error) {
+	verify := func(sql string) (map[string]bool, error) {
 		rows, err := historicalLineageQuery(sysCtx, bh, sql)
 		if err != nil || !execResultArrayHasData(rows) {
 			return nil, err
@@ -952,11 +952,9 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 		if err := collectPitrVersions(sysCtx, ses, bh, at, end, versions); err != nil {
 			return nil, err
 		}
-		var verified []string
+		verified := make(map[string]bool, len(sources))
 		for policy, ids := range sources {
-			if versions[policy][ids[0]] || (ids[1] != 0 && versions[policy][ids[1]]) {
-				verified = append(verified, policy)
-			}
+			verified[policy] = versions[policy][ids[0]] || (ids[1] != 0 && versions[policy][ids[1]])
 		}
 		return verified, nil
 	}

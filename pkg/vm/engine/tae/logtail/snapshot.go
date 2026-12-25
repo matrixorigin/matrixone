@@ -194,12 +194,13 @@ type tableInfo struct {
 }
 
 var (
+	pitrCatalogKey           = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_PITR}.ErrString(nil)
 	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
 	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
 )
 
-func (table *tableInfo) isBranchHistoryCatalog() bool {
-	return table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+func (table *tableInfo) needsAllTenantSnapshots() bool {
+	return table.pk == pitrCatalogKey || table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
 }
 
 func (table *tableInfo) isDatabaseRestoreCatalog() bool {
@@ -2307,7 +2308,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	for tid, info := range sm.tableIDIndex {
 		// Restores and historical branch creation read these system-owned
 		// catalogs at tenant snapshot timestamps, just like mo_tables.
-		if info.isBranchHistoryCatalog() {
+		if info.needsAllTenantSnapshots() {
 			tableSnapshots[tid] = flattenSnapshots
 			tablePitrs[tid] = &sysPitr
 			continue
@@ -2431,8 +2432,8 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
-	var branchSnapshots []types.TS
-	branchHistoryLoaded := false
+	var tenantSnapshots []types.TS
+	tenantSnapshotsLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
 			if table.deleteAt.IsEmpty() {
@@ -2479,14 +2480,14 @@ func (sm *SnapshotMeta) MergeTableInfo(
 			}
 
 			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
-			if table.isBranchHistoryCatalog() {
+			if table.needsAllTenantSnapshots() {
 				// A replaced catalog generation can still be read by a
 				// tenant snapshot. Retain its index until that reference ends.
-				if !branchHistoryLoaded {
-					branchSnapshots = sortAndDedupTS(snapshots.ToTsList())
-					branchHistoryLoaded = true
+				if !tenantSnapshotsLoaded {
+					tenantSnapshots = sortAndDedupTS(snapshots.ToTsList())
+					tenantSnapshotsLoaded = true
 				}
-				applicableSnapshots, ts = branchSnapshots, &catalogPITR
+				applicableSnapshots, ts = tenantSnapshots, &catalogPITR
 			} else if routineCatalog {
 				// Match the object-retention bound when retaining an old
 				// generation of a catalog read by database PITR.

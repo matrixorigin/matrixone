@@ -4317,10 +4317,10 @@ func TestPitrRestoreOnlyRebindsDroppedObjects(t *testing.T) {
 	}
 	require.True(t, deferPitrDrop(ctx, 4, pitrDrop{id: 21, db: "other"}))
 	var statements []string
-	verify := func(sql string) ([]string, error) {
+	verify := func(sql string) (map[string]bool, error) {
 		require.Contains(t, sql, "h.obj_id is null")
 		require.Contains(t, sql, "p.obj_id not in")
-		return []string{"verified"}, nil
+		return map[string]bool{"verified": true}, nil
 	}
 	require.NoError(t, RebindRestoredPitrs(ctx, "", 77, 123, 2, verify, func(sql string) error {
 		require.Contains(t, sql, "t.account_id = p.account_id")

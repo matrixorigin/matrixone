@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -93,7 +94,7 @@ func PitrRestoreSource(database bool, at int64) (joins, id, logical string) {
 }
 
 // RebindRestoredPitrs checks source and target. verifiedPolicy covers the CREATE commit gap.
-func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int64, batchSize int, verify func(string) ([]string, error), exec func(string) error) error {
+func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int64, batchSize int, verify func(string) (map[string]bool, error), exec func(string) error) error {
 	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]pitrDrop)
 	for scope, drops := range pending {
 		level, catalog, on, id := "table", "mo_tables", "t.reldatabase = p.database_name and t.relname = p.table_name", "t.rel_id"
@@ -119,12 +120,18 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 			candidates := fmt.Sprintf("select p.pitr_id, %s, ifnull(%s,0) from mo_catalog.mo_pitr p %s%s "+
 				"and h.obj_id is null and %s is not null and p.obj_id not in (%s,ifnull(%s,0))",
 				sourceID, logical, source, filter, sourceID, sourceID, logical)
-			verified, err := verify(candidates)
+			bindings, err := verify(candidates)
 			if err != nil {
 				return err
 			}
-			if verifiedPolicy != "" {
-				verified = append(verified, verifiedPolicy)
+			// Missing history may be the result of GC. Abort the restore
+			// transaction instead of silently retiring a live policy.
+			verified := make([]string, 0, len(bindings))
+			for policy, matched := range bindings {
+				if !matched && policy != verifiedPolicy {
+					return moerr.NewInternalErrorf(ctx, "cannot verify PITR policy %s for this restore; review and explicitly drop the affected PITR policy before retrying, or use a newer restore point", policy)
+				}
+				verified = append(verified, policy)
 			}
 			match := fmt.Sprintf("ifnull(h.obj_id,p.obj_id) in (%s,%s)", sourceID, logical)
 			if len(verified) > 0 {

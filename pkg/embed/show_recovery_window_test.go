@@ -540,6 +540,76 @@ func TestPitrSequenceAndViewReplacement(t *testing.T) {
 	})
 }
 
+func TestSnapshotRestoreMissingPitrBindingRollsBack(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		for _, level := range []string{"database", "table"} {
+			for _, scenario := range []string{"expired", "recreated"} {
+				t.Run(level+"/"+scenario, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					defer cancel()
+					exec := func(q string) {
+						t.Helper()
+						_, err := db.ExecContext(ctx, q)
+						require.NoError(t, err, q)
+					}
+					cleanup := func() {
+						exec("drop snapshot if exists old31918")
+						exec("drop pitr if exists active31918")
+						exec("drop database if exists restore31918")
+					}
+					cleanup()
+					defer cleanup()
+					create := func() {
+						exec("create database restore31918")
+						exec("create table restore31918.t(id int primary key)")
+					}
+					create()
+					exec("create snapshot old31918 for database restore31918")
+					policy := "create pitr active31918 for " + level + " restore31918"
+					if level == "table" {
+						policy += " t"
+					}
+					policy += " range 1 'h'"
+					const restore = "restore database sys.restore31918{snapshot='old31918'}"
+					if scenario == "expired" {
+						exec(policy)
+						exec(restore)
+						// Model a compacted history containing only the current
+						// binding by giving it a UUID with no earlier versions.
+						internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+						result, err := internal.Exec(defines.AttachAccountId(ctx, 0),
+							"update mo_catalog.mo_pitr set pitr_id=uuid() where pitr_name='active31918'",
+							executor.Options{}.WithAccountID(0).WithWaitCommittedLogApplied())
+						require.NoError(t, err)
+						result.Close()
+					} else {
+						exec("drop database restore31918")
+						create()
+						exec(policy)
+					}
+					exec("insert into restore31918.t values (31918)")
+					binding := func() string {
+						t.Helper()
+						var id string
+						require.NoError(t, db.QueryRowContext(ctx, "select cast(p.pitr_id as varchar(36)) from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase where t.relname='t' and p.pitr_name='active31918' and p.pitr_status=1 and p.obj_id=if(p.level='table',t.rel_id,t.reldatabase_id)").Scan(&id))
+						return id
+					}
+					before := binding()
+					_, err := db.ExecContext(ctx, restore)
+					require.ErrorContains(t, err, "cannot verify PITR policy")
+					require.Equal(t, before, binding())
+					var marker int
+					require.NoError(t, db.QueryRowContext(ctx, "select id from restore31918.t").Scan(&marker))
+					require.Equal(t, 31918, marker)
+				})
+			}
+		}
+	})
+}
+
 func TestPitrBulkSequenceAndViewRestore(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
