@@ -57,6 +57,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2272,4 +2273,46 @@ func TestNullAwareStaysPlainOnReuse(t *testing.T) {
 	require.True(t, node.NullAwareOuter && node.NullAwareList)
 	node.IsRightJoin = false
 	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
+}
+
+// The dedup join checks an assignment by the labels of its target, an ENUM or SET.
+func TestLabelAssignments(t *testing.T) {
+	number := plan.Type{Id: int32(types.T_uint64)}
+	set, other := number, number
+	set.Enumvalues, other.Enumvalues = "a,b", "x"
+	column := func(typ plan.Type) *plan.Expr {
+		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	}
+	enum := plan.Type{Id: int32(types.T_enum), Enumvalues: "1#1:e", Charset: types.EnumEncodingFramed}
+	oldEnum := plan.Type{Id: int32(types.T_enum), Enumvalues: "1#1:e"} // one label with the same text
+	targets := []*plan.Expr{column(number), column(set), column(enum)}
+
+	exprs := []*plan.Expr{column(set), column(number), column(other), column(set), column(enum), column(plan.Type{Id: enum.Id}), column(oldEnum)}
+	labeled := labelAssignments(exprs, []int32{0, 1, 1, 1, 2, 2, 2}, targets, true)
+	require.Len(t, labeled, len(exprs))
+	for i, typ := range []plan.Type{number, set, set, set, enum, enum, enum} {
+		require.Equal(t, typ, labeled[i].Typ, i)
+	}
+	require.Equal(t, "a,b", exprs[0].Typ.Enumvalues, "the plan must stay as it is")
+	require.Empty(t, exprs[1].Typ.Enumvalues)
+
+	unchanged := []*plan.Expr{column(number), column(set)}
+	require.Same(t, &unchanged[0], &labelAssignments(unchanged, []int32{0, 1}, targets, true)[0])
+	require.Empty(t, labelAssignments(nil, nil, targets, true))
+
+	for i, expr := range labelAssignments(exprs, []int32{0, 1, 1, 1, 2, 2, 2}, targets, false) {
+		require.Empty(t, expr.Typ.Enumvalues, "%d without check", i)
+	}
+}
+
+func TestUnknownLabelError(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	c := &Compile{proc: proc}
+	proc.MergeODKUResultSummary(process.ODKUResultSummary{HasAction: true})
+	require.NoError(t, c.unknownLabelError(t.Context()))
+	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownSetNumber: 9})
+	require.ErrorContains(t, c.unknownLabelError(t.Context()), "SET value: '9'")
+	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownEnumNumber: 4})
+	require.ErrorContains(t, c.unknownLabelError(t.Context()), "ENUM value: '4'")
 }

@@ -290,7 +290,12 @@ func TestODKUResultSummaryOrderingAndSessionSplit(t *testing.T) {
 		HasSuccessfulAction:   true,
 		LastSuccessfulOrdinal: 3,
 		LastSuccessfulID:      66,
+		UnknownSetNumber:      9,
+		UnknownEnumNumber:     4,
 	})
+	proc.MergeODKUResultSummary(ODKUResultSummary{UnknownSetNumber: 8, UnknownEnumNumber: 5})
+	require.Equal(t, uint64(9), proc.GetODKUResultSummary().UnknownSetNumber)
+	require.Equal(t, uint64(4), proc.GetODKUResultSummary().UnknownEnumNumber)
 	id, generated = proc.GetODKUProtocolID()
 	require.False(t, generated)
 	require.Equal(t, uint64(88), id)

@@ -938,8 +938,11 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseStart = time.Time{}
 		coordinatorPhaseBase = 0
 	}
-	if promotionErr := c.strictWriteGroupConcatCutError(
-		warnings, promoteGroupConcatCut); promotionErr != nil {
+	promotionErr := c.strictWriteGroupConcatCutError(warnings, promoteGroupConcatCut)
+	if promotionErr == nil {
+		promotionErr = runC.unknownLabelError(c.proc.Ctx)
+	}
+	if promotionErr != nil {
 		err = joinAllocationLifecycleErrors(promotionErr, finishAllocationAttempt())
 		err = abortSinkAttempt(err)
 		finishCurrentAttempt(false)

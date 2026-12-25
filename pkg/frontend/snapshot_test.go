@@ -395,10 +395,11 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 		createSQL  = "create sequence `db1`.`seq1` as BIGINT increment by 3 minvalue 1 maxvalue 100 start with 7 no cycle"
 	)
 	sequence := &tableInfo{
-		dbName:    "db1",
-		tblName:   "seq1",
-		relKind:   catalog.SystemSequenceRel,
-		createSql: createSQL,
+		dbName:        "db1",
+		tblName:       "seq1",
+		relKind:       catalog.SystemSequenceRel,
+		createSql:     createSQL,
+		sourceAccount: 10,
 	}
 	accountCtx := defines.AttachAccountId(context.Background(), uint32(10))
 
@@ -468,6 +469,61 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 		require.Error(t, err)
 		require.Empty(t, bh.executedSQLs)
 	})
+}
+
+type sequenceRestoreExec struct {
+	*backgroundExecTest
+	from, to uint32
+}
+
+func (e *sequenceRestoreExec) ExecRestore(ctx context.Context, sql string, from, to uint32) error {
+	e.from, e.to = from, to
+	return e.backgroundExecTest.ExecRestore(ctx, sql, from, to)
+}
+
+func TestRecreateTableSequenceUsesHistoricalSourceAccount(t *testing.T) {
+	const (
+		snapshotTS = int64(12345)
+		createSQL  = "create sequence `db1`.`seq1` as BIGINT increment by 3 minvalue 1 maxvalue 100 start with 7 no cycle"
+	)
+
+	for _, tc := range []struct {
+		name    string
+		invoker uint32
+		source  uint32
+		target  uint32
+	}{
+		{name: "sys invoked same account restore", invoker: 0, source: 10, target: 10},
+		{name: "sys invoked cross account restore", invoker: 0, source: 10, target: 20},
+		{name: "owner invoked same account restore", invoker: 10, source: 10, target: 10},
+		{name: "system source control", invoker: 0, source: 0, target: 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := &sequenceRestoreExec{backgroundExecTest: &backgroundExecTest{}}
+			bh.init()
+			currentObjectSQL := setCurrentRestoreObject(
+				bh.backgroundExecTest, "db1", "seq1", tc.target, catalog.SystemSequenceRel)
+			info := &tableInfo{
+				dbName:        "db1",
+				tblName:       "seq1",
+				relKind:       catalog.SystemSequenceRel,
+				createSql:     createSQL,
+				sourceAccount: tc.source,
+			}
+			ctx := defines.AttachAccountId(context.Background(), tc.invoker)
+
+			require.NoError(t, recreateTable(ctx, "", bh, "snapshot1", info, tc.target, snapshotTS, false))
+			require.Equal(t, tc.source, bh.from)
+			require.Equal(t, tc.target, bh.to)
+			require.Equal(t, []string{
+				currentObjectSQL,
+				"drop sequence if exists `db1`.`seq1`",
+				createSQL,
+				"delete from `db1`.`seq1` where true",
+				"insert into `db1`.`seq1` select * from `db1`.`seq1` {MO_TS = 12345}",
+			}, bh.executedSQLs)
+		})
+	}
 }
 
 func TestMongoDBMappingsFollowExternalTableRestoreSkipPolicy(t *testing.T) {
