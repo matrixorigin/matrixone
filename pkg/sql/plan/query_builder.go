@@ -16894,8 +16894,20 @@ func recordSelectHeadings(exprs tree.SelectExprs) {
 		if exprs[i].As != nil && !exprs[i].As.Empty() {
 			continue
 		}
-		switch exprs[i].Expr.(type) {
-		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal, *tree.SampleExpr:
+		switch expr := exprs[i].Expr.(type) {
+		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal:
+			continue
+		case *tree.SampleExpr:
+			columns, isStar := expr.GetColumns()
+			if isStar {
+				continue
+			}
+			recorded := recordedSampleHeadings(&exprs[i], len(columns))
+			for j, column := range columns {
+				item := []tree.SelectExpr{{Expr: column, ImplicitOutput: recorded[j]}}
+				recordSelectHeadings(item)
+				recorded[j] = item[0].ImplicitOutput
+			}
 			continue
 		}
 		stableSelectHeading(&exprs[i], exprs[i].Expr)

@@ -42,6 +42,10 @@ func TestIssue35901RebindKeepsColumnNames(t *testing.T) {
 		"select sample((n_name), n_regionkey + 1, abs(n_nationkey), 50 percent) from nation",
 		"select n_name, sample(n_regionkey + 1, 1 rows) from nation group by n_name",
 		"select * from (select sample(n_regionkey + 1, 1 rows) from nation) d",
+		"select n_name, sample(n_regionkey + 1, 1 rows) from nation group by n_name with rollup",
+		"select n_name, sample(n_regionkey + 1, 1 rows) from nation group by grouping sets ((n_name), ())",
+		"select n_name, sample((n_regionkey), abs(n_nationkey), 50 percent) from nation group by cube(n_name)",
+		"select n_name, sample(n_regionkey + 1, 1 rows) from nation group by n_name with rollup order by n_name",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmts, err := mysql.Parse(t.Context(), sql, 1)
