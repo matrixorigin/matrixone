@@ -21,9 +21,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 )
 
 type testProxy struct {
@@ -518,4 +521,74 @@ func TestWaitClusterCondition(t *testing.T) {
 	if client.closed {
 		t.Fatal("client unexpectedly closed after wait error")
 	}
+}
+
+func TestLocalServiceDrainOrder(t *testing.T) {
+	for _, withTN := range []bool{false, true} {
+		t.Run(fmt.Sprintf("localTN=%t", withTN), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := stopper.NewStopper("launch")
+				var tasks serviceTasks
+				register := func(role metadata.ServiceType, hold <-chan struct{}) *bool {
+					closing := false
+					require.NoError(t, tasks.run(st, role, func(context.Context) func() error {
+						return func() error {
+							closing = true
+							if hold != nil {
+								<-hold
+							}
+							return nil
+						}
+					}))
+					return &closing
+				}
+				// One fast peer must not release the next role while the other
+				// one is still closing. Trace must outlive even the last log.
+				holdCN, holdTN, holdLog := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				log := register(metadata.ServiceType_LOG, holdLog)
+				var tn1, tn2 *bool
+				if withTN {
+					tn1 = register(metadata.ServiceType_TN, nil)
+					tn2 = register(metadata.ServiceType_TN, holdTN)
+				}
+				cn1 := register(metadata.ServiceType_CN, nil)
+				cn2 := register(metadata.ServiceType_CN, holdCN)
+				drained := false
+				go func() { tasks.wait(); drained = true }()
+				stopped := make(chan struct{})
+				go func() { st.Stop(); close(stopped) }()
+
+				synctest.Wait()
+				assert.True(t, *cn1 && *cn2)
+				assert.False(t, *log)
+				if withTN {
+					assert.False(t, *tn1 || *tn2)
+				}
+				close(holdCN)
+				if withTN {
+					synctest.Wait()
+					assert.True(t, *tn1 && *tn2)
+					assert.False(t, *log)
+					close(holdTN)
+				}
+				synctest.Wait()
+				assert.True(t, *log)
+				assert.False(t, drained)
+				close(holdLog)
+				<-stopped
+				synctest.Wait()
+				require.True(t, drained)
+			})
+		})
+	}
+}
+
+func TestRejectedServiceDoesNotBlockDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := stopper.NewStopper("closed")
+		st.Stop()
+		var tasks serviceTasks
+		require.ErrorIs(t, tasks.run(st, metadata.ServiceType_CN, nil), stopper.ErrUnavailable)
+		tasks.wait()
+	})
 }
