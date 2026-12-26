@@ -1,0 +1,169 @@
+# One physical write for converging REPLACE and DELETE actions
+
+Revision 3 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+The ownership change and two execution-plan fields require design review together.
+[#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
+[#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
+[#36246](https://github.com/matrixorigin/matrixone/issues/36246) tracks cost.
+
+## Contract
+
+Two unique constraints can select the same stored row. Two foreign keys can reach
+the same child. Per-key deduplication can discard a claim needed to delete an old
+row, and one writer per edge can insert the same child twice or resurrect a victim.
+Changing the creation order of sibling tables has even turned a failed statement
+into a committed orphan. A committed orphan survives restart.
+
+For one statement, each stored (table, row ID) has at most one final action.
+Deletion wins over rewriting. A surviving child receives all compatible assignments
+once. Distinct heap rows with equal values retain distinct identities. New rows are
+decided in input stream order before snapshot joins can multiply or reorder them.
+An unordered SELECT supplies no additional order guarantee. The observable model
+is delete on unique conflict followed by insertion, with the existing MatrixOne
+constraint checks and affected-row accounting.
+
+## Ownership and lifetime
+
+1. The planner supplies the primary and active unique keys. A singleton or a
+   single key needs no new winner replay. Otherwise one coordinator owns the
+   stream in delivery order (batch arrival, then row offset). Preserve the
+   order supplied by VALUES. Each constraint has its own ledger keyed by the
+   writer's typed key after assignment casts, index-part projection and composite
+   encoding. Reuse constraintKey's signed-zero normalization only for admission.
+   Stored lookups retain their original bytes. No additional collation, truncation
+   or prefix rules apply. A NULL component exempts a composite UNIQUE claim.
+   Each participating key displaces its previous owner, permanently
+   clearing that row's winner bit. For example, (1,a), (1,b), (2,b) leaves
+   only (2,b). All three inputs still participate in stored-row discovery.
+2. In UpdateUniqueCtx, field 6 (keep_last) requests this ordered replay. Field 7
+   (match_start) separately identifies the first old-image slot of an outer
+   join. Zero values preserve the existing admission modes. The modes exclude
+   each other. For match_start, a single row-ID key in the suffix records each
+   non-NULL victim once across batches. A repeated match loses its old-image
+   suffix, preserving its input. An unmatched row claims nothing. A planner
+   projection chooses which images feed insert, delete and index writers.
+3. The compiler merges inputs at one coordinator unless it already has a single
+   eligible local stream. State lives in UpdateUnique for this execution only.
+   With N inputs and K active keys, winner selection takes expected O(NK) work.
+   Decisions use O(N) space and ledgers use O(distinct key bytes + distinct
+   claims). Match tracking uses O(distinct victims). These are charged to
+   statement memory and cannot spill. Only the replay input can spill through
+   the existing materialized source, spill budget and anonymous temporary
+   files. Retain at most 64 MiB or 4,096 batches in the source, whichever comes
+   first. Append overflow to one anonymous file in arrival order. Reserve memory
+   through the CTE budget and disk and file descriptors through the hash-build
+   budget. Release reader 0 after collection and replay in order through reader 1.
+   The effective cap on ledgers and decisions is the statement allocation
+   account. Propagate reservation failures. There is no separate row limit,
+   queue, retry or background worker.
+4. Winner replay starts only after successful end of input, including a final
+   cancellation check. Matching can stream. A child, allocation, replay, lock or
+   validation error aborts the statement, including writes already staged by
+   other consumers. Release readers, reservations, vectors and ledgers on error
+   or teardown before reusing the operator. Closing the source releases the
+   anonymous file, descriptor and spill reservations. Reset and Free share
+   cleanup. The process context controls child calls, lock waits, append and
+   replay. Check cancellation at batch boundaries and every 256 keys when
+   grouping. Cancellation is cooperative, with no wall-clock bound on an
+   in-flight I/O or allocation. Observed cancellation before completion fails
+   the statement. A timeout racing commit requires normal transaction outcome
+   resolution. An absent client reply does not prove rollback. A retry
+   rebuilds state from its own input and snapshot. Transaction commit is the
+   durability boundary. No ledger survives a restart.
+
+## Foreign keys
+
+A single DELETE target materializes the locked victims selected by the statement,
+including join multiplicity, ordering and limits. REPLACE contributes its old
+images. The planner collects actions by table. Form the deletion sets first,
+exclude those physical rows from updates, then propagate changes in dependency
+order. Sharing this input avoids independently rerunning selection for each edge.
+MULTI_UPDATE owns the root. The planner combines permanent victim streams per
+table by physical row identity. Each affected table has one action target for
+rewrites. After its dependencies have produced their sources, scan each child
+once for the combined assignments and anti-join against the completed victims by
+row ID. For each survivor, group assignments by column. Project one value per
+column, checking each active proposal against it with NULL-safe equality. Equal
+proposals share the slot. Reject conflicts before the write. Publish one update
+source step per table and reuse it for dependents. This plan-level ownership
+avoids a second execution ledger. Remapping must preserve every sink dependency.
+
+Match the complete old key. SET NULL clears the referencing tuple. UPDATE CASCADE
+copies changed components. Reject incompatible assignments or lossy conversions.
+Recompute generated columns before locking the new key and validating other
+parents. For y = x + 1, moving x from 1 to 9 requires (9,10) alone. Check
+RESTRICT against surviving references. Respect foreign_key_checks on plan reuse.
+
+Invalidate cached DELETE plans on a foreign_key_checks change for both legacy
+DELETE targets and MULTI_UPDATE deletion targets with referencing children,
+including plans originally built with checks disabled.
+
+Use the completed action graph to decide whether a current parent lookup is
+valid. The explicit root, a deleted parent, and a change to any referenced
+component (including generated ones) can invalidate snapshot membership. Updating
+an unrelated parent column cannot. When the graph is unavailable, retain the
+conservative ancestor check. For a possibly changing key, accept only an
+unchanged reference or a NULL-exempt final row. Check assignments against their
+sources while the match columns are live. Defer other references until generated
+columns are available. For example, a second parent losing only pid leaves its
+(u,v) intact. A final (9,NULL) passes, (9,10) requires that actual pair.
+
+Keep the shared parent lock barrier ahead of validation in pessimistic mode.
+A table can carry both a serialized row key and a prefix requiring a table lock.
+Apply granularity, exact-row policy and FOR SHARE to the corresponding target
+slot in local and remote reconstruction. A table-ID lookup can assign the policy
+to the wrong vector and panic ([#36272](https://github.com/matrixorigin/matrixone/issues/36272)).
+MatrixOne applies MATCH SIMPLE. Any NULL child component exempts the row.
+A parent containing NULL cannot witness a non-NULL reference. This change adds
+no MATCH FULL support. A non-unique prefix needs one witness however many rows
+match. Keep the existing MARK for this case, for order-sensitive admission and
+for comparisons with casts or without exact hash equality.
+
+Only the final, unordered cascade row set can use an outer join against a stable
+parent on an entire declared primary or unique key. Require direct typed column
+equalities with exact hash semantics. Under the enforced unique constraint each
+child matches at most once. A non-NULL parent component proves a match after
+outer null extension. Preserve every unmatched child for the row assertion.
+For tagged plans the optimizer chooses the build side of a child-preserving LEFT
+join. After join ordering, build on the changed rows using a physical RIGHT join
+with unmatched-build output enabled. No new join mode or ordinary IN rewrite.
+
+Remove the quadratic comparison in #36186. Omitting the check can commit orphans.
+Hash join needs expected O(parents + children) work at fixed key width and space
+proportional to its build side, subject to existing join spill limits. Reject
+unconditional parent hashing. In trials it slowed a one-row INSERT with 65,536
+parents by 5.7x. Keep the ordinary INSERT plan unchanged. Require the 2,048-row
+eligible cases to take less than half the prior correct validation time and
+one-row and small-batch cascades to avoid a repeatable doubling. Measure residual
+cost against the base that skipped validation and keep #36246 open for that gap.
+
+## Boundaries and verification
+
+During planning, reject a DELETE targeting both a parent and a distinct child
+or a second legacy delete stream for the same table when either stream is a
+rewrite. This is table-level even for disjoint predicates. Reject a back edge to
+an in-progress update source. All three return 20105 before DML execution.
+For DELETE, a filtered self-cascade uses RESTRICT. Only an unrestricted scan
+without row policies or cluster-table filtering can assume it covers descendants.
+REPLACE retains recursive self-cascade expansion. Existing transaction, tenant,
+privilege and index ownership apply. There is no new persistent user format.
+
+Use a stopped upgrade. Drain writers and stop all nodes. Back up and check for
+duplicate physical rows, orphaned non-NULL references and inconsistent hidden
+indexes offline. Reconcile with authoritative data and rebuild affected indexes
+before cutover. Verify the backup can be restored. Keep writes stopped through
+smoke checks. Restart all nodes on the same build, discard old sessions and
+reprepare statements. New plans must not execute on older binaries. If validation
+fails, stop and restore the verified backup with its original binaries. After
+reopening writes, that restore would discard all later commits. Prefer a forward
+fix. Any recovery to the old snapshot requires a separately verified record and
+replay of those commits before admitting writes. No live downgrade or automatic
+data repair.
+
+Verify displacement chains, duplicate row IDs across batches, cancellation at EOF,
+spill and allocation cleanup in operator tests. Use SQL with both sibling orders,
+mixed deletes and rewrites, missing final keys, partial NULL parents and duplicate
+witnesses. Check exact row multiplicity and indexes after success, failure and
+restart. Block the intermediate and final keys separately to verify lock scope.
+Compare swapped server roles at one and 2,048 rows, check results before rollback,
+and inspect the physical join. Test remote execution separately from one-CN runs.
