@@ -1601,16 +1601,28 @@ func namedDefault(ctx context.Context, col *plan.ColDef) (*Expr, error) {
 	if col.GeneratedCol != nil {
 		return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' has no default value", col.Name)
 	}
-	if col.Default == nil || col.Default.GetDefaultDropped() {
+	if col.Default == nil || col.Default.GetDefaultDropped() ||
+		(!col.Default.NullAbility && col.Default.Expr == nil && !col.Typ.AutoIncr) {
 		return nil, moerr.NewNoDefaultForField(ctx, col.Name)
 	}
-	return getDefaultExpr(ctx, col)
+	v, err := getDefaultExpr(ctx, col)
+	if err != nil {
+		return nil, err
+	}
+	return makeEnumOrSetDisplayValue(ctx, v)
+}
+
+// ENUM has an implicit assignment value even after DROP DEFAULT. The
+// existing default resolver supplies NULL or the first member as appropriate.
+// A named DEFAULT(col) lookup still requires a declared default.
+func missingWriteDefault(col *plan.ColDef) bool {
+	return col.Default.GetDefaultDropped() && !col.Typ.AutoIncr && !isEnumPlanType(&col.Typ)
 }
 
 // INSERT and REPLACE leave a nullable column NULL in non-strict mode.
 func assignmentDefault(ctx context.Context, col *plan.ColDef, ignore bool) (*Expr, error) {
 	v, err := getDefaultExpr(ctx, col)
-	if err != nil || ignore || !col.Default.GetDefaultDropped() || col.Typ.AutoIncr {
+	if err != nil || ignore || !missingWriteDefault(col) {
 		return v, err
 	}
 	return checkedDefault(col, v), nil
@@ -1619,7 +1631,7 @@ func assignmentDefault(ctx context.Context, col *plan.ColDef, ignore bool) (*Exp
 // UPDATE (including ON DUPLICATE KEY UPDATE) resets a field without a
 // default to its type's zero value when the error is downgraded.
 func updateDefault(ctx context.Context, col *plan.ColDef, ignore bool) (*Expr, error) {
-	if !col.Default.GetDefaultDropped() || col.Typ.AutoIncr {
+	if !missingWriteDefault(col) {
 		return getDefaultExpr(ctx, col)
 	}
 	var v *Expr
@@ -1631,6 +1643,9 @@ func updateDefault(ctx context.Context, col *plan.ColDef, ignore bool) (*Expr, e
 		v = makePlan2DateTimeConstExprWithType(int64(types.ZeroDatetime))
 	case oid == types.T_timestamp:
 		v = makePlan2TimestampConstExprWithType(int64(types.ZeroTimestamp))
+	case oid == types.T_json:
+		// Reset a JSON field to the JSON literal null.
+		v = makePlan2StringConstExprWithType("null")
 	case oid.IsMySQLString():
 		v = makePlan2StringConstExprWithType("")
 	case oid.ToType().IsNumeric() || oid == types.T_bool || oid == types.T_time || oid == types.T_year:
