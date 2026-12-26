@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -51,6 +52,15 @@ type explicitTableLocks struct {
 	bindings []lock.LockTable
 	ids      []uint64
 	modes    []lock.LockMode
+}
+
+// An ordinary INSERT into a table with a generated primary key can omit
+// the data-table lock. Never acknowledge a session lock it can bypass.
+func checkExplicitTableKey(ctx context.Context, keys []*engine.Attribute) error {
+	if len(keys) != 1 || keys[0] == nil || catalog.IsFakePkName(keys[0].Name) {
+		return moerr.NewNotSupported(ctx, "LOCK TABLES requires an explicit primary key")
+	}
+	return nil
 }
 
 func acquireExplicitTableLocks(ses *Session, execCtx *ExecCtx, stmt *tree.LockTableStmt) (_ *explicitTableLocks, err error) {
@@ -86,8 +96,8 @@ func acquireExplicitTableLocks(ses *Session, execCtx *ExecCtx, stmt *tree.LockTa
 		if err != nil {
 			return nil, err
 		}
-		if len(pk) != 1 {
-			return nil, moerr.NewNotSupported(ctx, "LOCK TABLES without a storage key")
+		if err = checkExplicitTableKey(ctx, pk); err != nil {
+			return nil, err
 		}
 		id := rel.GetTableID(ctx)
 		held.tables[[2]string{db, name}] = write
@@ -239,8 +249,8 @@ func (ses *Session) LockTableReplacement(ctx context.Context, proc *process.Proc
 		if err != nil {
 			return false, err
 		}
-		if len(pk) != 1 {
-			return false, moerr.NewNotSupported(ctx, "LOCK TABLES without a storage key")
+		if err = checkExplicitTableKey(ctx, pk); err != nil {
+			return false, err
 		}
 		if err = held.acquire(ctx, proc, ses.GetTxnHandler().GetStorage(), []tableLockTarget{{id, pk[0].Type, lock.LockMode_Exclusive}}); err != nil {
 			return false, err

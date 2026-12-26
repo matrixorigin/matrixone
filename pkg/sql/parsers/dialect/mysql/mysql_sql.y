@@ -12623,8 +12623,7 @@ simple_expr:
     }
 |   simple_expr COLLATE collate_name
     {
-        $$ = $1
-        setExplicitCollation($1, $3)
+        $$ = setExplicitCollation($1, $3)
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {
@@ -16242,8 +16241,10 @@ not_keyword:
 
 %%
 
-// Preserve the operand's grouping while attaching COLLATE to its leaf.
-func setExplicitCollation(expr tree.Expr, name string) {
+// Keep COLLATE on the entire operand, never on a computed input such as
+// one argument of CONCAT. Reuse existing parentheses on a format/parse cycle.
+func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
+    expr := operandExpr
     for {
         paren, ok := expr.(*tree.ParenExpr)
         if !ok {
@@ -16259,13 +16260,23 @@ func setExplicitCollation(expr tree.Expr, name string) {
             operand.ExplicitCollation = normalized
         case *tree.ParamExpr:
             operand.ExplicitCollation = normalized
+        case *tree.NumVal:
+            // String literals are handled below.
+        default:
+            group, ok := operandExpr.(*tree.ParenExpr)
+            if !ok {
+                group = tree.NewParentExpr(operandExpr)
+            }
+            group.ExplicitCollation = normalized
+            return group
         }
     case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
         // These collations have a separate path for character literals.
     default:
-        return
+        return operandExpr
     }
     if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
         lit.ExplicitCollation = name
     }
+    return operandExpr
 }

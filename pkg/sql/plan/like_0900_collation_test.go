@@ -46,6 +46,21 @@ func TestLike0900ExplicitOperandCollation(t *testing.T) {
 			want: "utf8mb4_0900_as_cs",
 		},
 		{
+			name: "computed pattern",
+			sql:  "select v like (concat(p,p) collate utf8mb4_0900_as_cs)",
+			want: "utf8mb4_0900_as_cs",
+		},
+		{
+			name: "computed subject",
+			sql:  "select ((concat(p,p)) collate utf8mb4_0900_as_cs) like v",
+			want: "utf8mb4_0900_as_cs",
+		},
+		{
+			name:    "computed pattern conflicts with explicit subject",
+			sql:     "select (v collate utf8mb4_0900_ai_ci) like (concat(p,p) collate utf8mb4_0900_as_cs)",
+			wantErr: "Illegal mix of collations",
+		},
+		{
 			name: "pattern literal overrides subject",
 			sql:  "select v like ('a' collate utf8mb4_0900_as_cs)",
 			want: "utf8mb4_0900_as_cs",

@@ -892,13 +892,18 @@ func (n *ExprList) Accept(v Visitor) (Expr, bool) {
 // the parenthesized expression.
 type ParenExpr struct {
 	exprImpl
-	Expr Expr
+	Expr              Expr
+	ExplicitCollation string
 }
 
 func (node *ParenExpr) Format(ctx *FmtCtx) {
 	ctx.WriteByte('(')
 	node.Expr.Format(ctx)
 	ctx.WriteByte(')')
+	if node.ExplicitCollation != "" {
+		ctx.WriteString(" collate ")
+		ctx.WriteString(node.ExplicitCollation)
+	}
 }
 
 func (node *ParenExpr) Accept(v Visitor) (Expr, bool) {

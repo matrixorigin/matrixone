@@ -171,7 +171,17 @@ func effectiveColumnCollation(declared map[string]string, tableDefault enumDDLDe
 }
 
 func explicitLikeCollation(ast tree.Expr) string {
-	switch v := unwrapParenExpr(ast).(type) {
+	for {
+		paren, ok := ast.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		if paren.ExplicitCollation != "" {
+			return paren.ExplicitCollation
+		}
+		ast = paren.Expr
+	}
+	switch v := ast.(type) {
 	case *tree.NumVal:
 		return strings.ToLower(v.ExplicitCollation)
 	case *tree.UnresolvedName:

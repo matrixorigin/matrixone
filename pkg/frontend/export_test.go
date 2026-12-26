@@ -1329,6 +1329,7 @@ func TestOptionalOutfileResultSet(t *testing.T) {
 		want              string
 	}{
 		{"empty enclosure", ":", "\n", 0, "a\\:b:12\\:34\\:56:-7:\\N\n"},
+		{"empty field separator", "", "\n", '"', "\"a:b\"\"12:34:56\"\"-7\"\\N\n"},
 		{"protected separator", ":", "\n", '"', "\"a:b\":\"12:34:56\":-7:\\N\n"},
 		{"line inside quotes", ",", ":", '"', "\"a\\:b\",\"12\\:34\\:56\",-7,\\N:"},
 		{"empty line terminator", ":", "", 0, "a\\:b:12\\:34\\:56:-7:\\N:"},

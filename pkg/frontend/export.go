@@ -203,6 +203,13 @@ func initExportFileParam(ep *ExportConfig, mrs *MysqlResultSet) {
 		columnsSet[mrs.Columns[i].Name()] = i
 	}
 	ep.ColumnFlag = make([]bool, len(mrs.Columns))
+	// With no field separator, even adjacent numbers need enclosures.
+	// ColumnFlag is shared by the vector and result-set writers.
+	if fields.Optionally && fields.Terminated.Value == "" && fields.EnclosedBy != nil && fields.EnclosedBy.Value != 0 {
+		for i := range ep.ColumnFlag {
+			ep.ColumnFlag[i] = true
+		}
+	}
 	for i := 0; i < len(ep.userConfig.ForceQuote); i++ {
 		col, ok := columnsSet[ep.userConfig.ForceQuote[i]]
 		if ok {
@@ -527,7 +534,7 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 		}
 		for j, vec := range bat.Vecs {
 			if vec.GetNulls().Contains(uint64(i)) {
-				formatOutputString(ep, []byte("\\N"), symbol[j], closeby, flag[j], buffer)
+				formatOutputString(ep, []byte("\\N"), symbol[j], closeby, flag[j] && !ep.userConfig.Fields.Optionally, buffer)
 				continue
 			}
 			switch vec.GetType().Oid { //get col

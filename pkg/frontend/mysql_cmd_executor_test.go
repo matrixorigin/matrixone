@@ -8159,3 +8159,10 @@ func TestDirectTableGrantEquivalentRevokeLevels(t *testing.T) {
 		require.Equal(t, want, strings.Join(strings.Fields(sql), " "))
 	}
 }
+
+func TestLockTablesRequireExplicitKey(t *testing.T) {
+	require.Error(t, checkExplicitTableKey(t.Context(), nil))
+	require.ErrorContains(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: catalog.FakePrimaryKeyColName}}), "explicit primary key")
+	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: "id"}}))
+	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: catalog.CPrimaryKeyColName}}))
+}
