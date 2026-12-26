@@ -6142,3 +6142,10 @@ func TestExplicitPrivilegeTargets(t *testing.T) {
 	require.Nil(t, r.Roles[0].UserHost)
 	require.Equal(t, "localhost", *r.Roles[1].UserHost)
 }
+
+func TestPreparedTruncateTable(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "prepare st from truncate table d.t", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.IsType(t, &tree.TruncateTable{}, stmt.(*tree.PrepareStmt).Stmt)
+}

@@ -3541,6 +3541,7 @@ prepareable_stmt:
 |   replace_stmt
 |   delete_stmt
 |   drop_stmt
+|   truncate_table_stmt
 |   show_stmt
 |   update_stmt
 |   do_stmt
