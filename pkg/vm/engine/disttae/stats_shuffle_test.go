@@ -79,13 +79,15 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	legacy := []float64{1, 2}
 	gs := &GlobalStats{}
 	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
-	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{
-		key: {NdvMap: map[string]float64{"replace": 100}, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+	gs.mu.statsInfoMap.set(key, &statsinfo.StatsInfo{
+		NdvMap: map[string]float64{"replace": 100},
+		ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
 			"replace": {IsStrType: true, StringResult: exact},
 			"clear":   {IsStrType: true, StringResult: exact},
 			"keep":    {IsStrType: true, Result: legacy, StringResult: exact},
-		}},
-	}
+		},
+	})
 	ctx := context.Background()
 	retained := gs.Get(ctx, key, false)
 	require.NotNil(t, retained)
