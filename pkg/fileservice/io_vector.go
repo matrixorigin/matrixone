@@ -147,6 +147,7 @@ func (i *IOVector) Release() {
 		entry := &entries[idx]
 		data, releaseCachedData, releaseData, lease := entry.CachedData, entry.releaseCachedData, entry.releaseData, entry.decodeLease
 		entry.dataBorrow = noDataBorrow
+		entry.resolvedReadToEnd = false
 		if data != nil {
 			data.Release()
 		}
@@ -180,6 +181,10 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.Data = []byte{}
 		}
 		entry.dataBorrow = noDataBorrow
+		if entry.resolvedReadToEnd {
+			entry.Size = -1
+			entry.resolvedReadToEnd = false
+		}
 		if entry.done && entry.releaseData != nil {
 			entry.releaseData()
 			entry.releaseData = nil

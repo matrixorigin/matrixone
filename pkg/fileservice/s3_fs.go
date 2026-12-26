@@ -2119,7 +2119,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		if int64(len(entry.Data)) < entry.Size || entry.Size < 0 {
 			entry.borrowData(data)
 			if entry.Size < 0 {
-				entry.Size = int64(len(data))
+				entry.resolveReadToEnd(len(data))
 			}
 		} else {
 			copy(entry.Data, data)
@@ -2538,7 +2538,7 @@ func (r *fullObjectDiskCacheReader) fillVector(
 			if len(data) == 0 {
 				return moerr.NewEmptyRangeNoCtx(file)
 			}
-			entry.Size = int64(len(data))
+			entry.resolveReadToEnd(len(data))
 		}
 
 		usingCapturedData := int64(len(entry.Data)) < entry.Size

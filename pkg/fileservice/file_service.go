@@ -186,6 +186,8 @@ type IOEntry struct {
 	readAtMost bool
 	// A raw slice borrowed from storage can keep a whole response alive.
 	dataBorrow dataBorrow
+	// Size holds the result of a read-to-end request until error cleanup.
+	resolvedReadToEnd bool
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
 	// number of bytes to be read is specified by Size field

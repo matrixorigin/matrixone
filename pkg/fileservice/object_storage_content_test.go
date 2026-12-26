@@ -296,3 +296,34 @@ func TestS3ReadReusesEntryAfterRelease(t *testing.T) {
 	require.Equal(t, dst, v.Entries[0].Data)
 	require.Same(t, &dst[0], &v.Entries[0].Data[0])
 }
+
+func TestS3ReadToEndRetryAfterShortBatch(t *testing.T) {
+	body := []byte("abcd")
+	storage := &readTestObjectStorage{open: func(_ context.Context, _ string, start, end *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+		limit := int64(len(body))
+		if end != nil {
+			limit = min(limit, *end)
+		}
+		return io.NopCloser(bytes.NewReader(body[*start:limit])), nil
+	}}
+	g := newObjectStorageServer(storage, 2)
+	defer g.close()
+	fs := &S3FS{name: "test", server: g, rawStorage: storage, ioMerger: NewIOMerger()}
+	v := IOVector{FilePath: "file", Policy: SkipAllCache, Entries: []IOEntry{
+		{Offset: 1, Size: -1},
+		{Offset: 2, Size: 4},
+	}}
+	err := fs.Read(t.Context(), &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	require.Equal(t, []byte("bcd"), v.Entries[0].Data)
+	v.ReleaseReadResultOnError()
+	require.EqualValues(t, -1, v.Entries[0].Size)
+	require.EqualValues(t, 4, v.Entries[1].Size)
+
+	body = []byte("abcdefgh")
+	require.NoError(t, fs.Read(t.Context(), &v))
+	defer v.Release()
+	require.Equal(t, body[1:], v.Entries[0].Data)
+	require.EqualValues(t, len(body)-1, v.Entries[0].Size)
+	require.Equal(t, body[2:6], v.Entries[1].Data)
+}

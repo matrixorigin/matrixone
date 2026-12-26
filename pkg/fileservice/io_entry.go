@@ -148,6 +148,13 @@ func (i *IOEntry) borrowData(data []byte) {
 	i.Data = data[:len(data):len(data)]
 }
 
+// A subsequent entry may fail. Keep enough information to restore the
+// request so that a retry does not silently stop at the first response's EOF.
+func (i *IOEntry) resolveReadToEnd(n int) {
+	i.Size = int64(n)
+	i.resolvedReadToEnd = true
+}
+
 // Detach the extent on Close without resetting a reader still being used
 // by Read or io.Copy. Keep bytes.Reader's WriterTo fast path.
 type bytesReadCloser struct {
@@ -190,7 +197,7 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 		}
 	}
 	if i.Size < 0 {
-		i.Size = int64(len(data))
+		i.resolveReadToEnd(len(data))
 	}
 	return nil
 }

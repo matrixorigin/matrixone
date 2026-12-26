@@ -776,7 +776,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 					return err
 				}
 				entry.Data = data
-				entry.Size = int64(len(data))
+				entry.resolveReadToEnd(len(data))
 
 			} else {
 				if cap(entry.Data) < int(entry.Size) {
