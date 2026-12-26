@@ -47,7 +47,7 @@ func (node *IdentifierList) Format(ctx *FmtCtx) {
 }
 
 func (ctx *FmtCtx) WriteIdentifier(identifier Identifier) {
-	quote := ctx.quoteIdentifier
+	quote := ctx.quoteIdentifier || strings.EqualFold(string(identifier), "lateral")
 	if !quote && ctx.quoteSpecialIdentifiers {
 		if ctx.identifierNeedsQuotes != nil {
 			quote = ctx.identifierNeedsQuotes(string(identifier))

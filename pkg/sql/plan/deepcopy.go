@@ -253,6 +253,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		JoinType:                node.JoinType,
 		IsRightJoin:             node.IsRightJoin,
 		BindingTags:             slices.Clone(node.BindingTags),
+		WindowIdx:               node.WindowIdx,
 		Limit:                   DeepCopyExpr(node.Limit),
 		Offset:                  DeepCopyExpr(node.Offset),
 		ProjectList:             DeepCopyExprList(node.ProjectList),

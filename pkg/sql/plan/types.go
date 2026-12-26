@@ -351,6 +351,8 @@ type QueryBuilder struct {
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
+	// Unique output of a derived parameter relation, indexed by node ID.
+	derivedDomainKeys map[int32]*Expr
 
 	nextBindTag                 int32
 	nextMsgTag                  int32
@@ -586,6 +588,8 @@ type BindContext struct {
 	isDistinct                   bool
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
+	lateralPrefix                *BindContext // preceding operands outside this join subtree
+	derivedDomain                bool         // a FROM subquery needs the enclosing query's parameter tuples
 	unpagedQuantifiedSingleton   bool
 	memberConsumer               memberConsumer
 	existenceOnly                bool

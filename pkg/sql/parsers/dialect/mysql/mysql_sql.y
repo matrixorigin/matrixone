@@ -488,6 +488,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // MO table option
 %token <str> PROPERTIES
 
+%token <str> LATERAL
 // JSON_TABLE
 %token <str> JSON_TABLE JSON_TABLE_PATH JSON_TABLE_NESTED JSON_TABLE_ORDINALITY JSON_TABLE_EMPTY JSON_TABLE_ERROR
 %type <jsonTableColumn> json_table_column json_table_policies
@@ -7781,6 +7782,17 @@ table_factor:
             As: tree.AliasClause{
                 Alias: tree.Identifier($2),
                 Cols: $3,
+            },
+        }
+    }
+|   LATERAL table_subquery as_opt_id column_list_opt
+    {
+        $$ = &tree.AliasedTableExpr{
+            Expr: $2,
+            Lateral: true,
+            As: tree.AliasClause{
+                Alias: tree.Identifier($3),
+                Cols: $4,
             },
         }
     }

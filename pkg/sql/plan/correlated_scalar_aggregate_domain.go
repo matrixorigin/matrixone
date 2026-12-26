@@ -140,7 +140,7 @@ func domainGroupingSafe(root, node *plan.Node, columns, filters []*Expr) bool {
 			return false
 		}
 	}
-	if root == node && domainNeedsOnlyGroupKeys(node, filters) {
+	if root == node && domainNeedsOnlyGroupKeys(node, filters, columns) {
 		return true
 	}
 	// Only HAVING and the conditional guard can consume aggregate
@@ -169,10 +169,14 @@ func domainGroupingSafe(root, node *plan.Node, columns, filters []*Expr) bool {
 	return true
 }
 
-func domainNeedsOnlyGroupKeys(node *plan.Node, filters []*Expr) bool {
-	return node.NodeType == plan.Node_AGG && len(node.BindingTags) == 2 && !slices.ContainsFunc(filters, func(filter *Expr) bool {
-		return containsTag(filter, node.BindingTags[1])
-	})
+func domainNeedsOnlyGroupKeys(node *plan.Node, filters, columns []*Expr) bool {
+	// An implicit group also exists on empty input. An explicit group can
+	// only be elided when no domain expression reads an aggregate output.
+	if node.NodeType != plan.Node_AGG || len(node.BindingTags) != 2 || len(node.GroupBy) == 0 {
+		return false
+	}
+	usesAggregate := func(expr *Expr) bool { return containsTag(expr, node.BindingTags[1]) }
+	return !slices.ContainsFunc(filters, usesAggregate) && !slices.ContainsFunc(columns, usesAggregate)
 }
 
 // Grouped rows expose only group and aggregate outputs. WHERE has already

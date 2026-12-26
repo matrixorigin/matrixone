@@ -651,7 +651,7 @@ func TestTransparentCorrelatedDerivedTableChain(t *testing.T) {
 	}
 }
 
-func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
+func TestDerivedTableCorrelationAcrossOperators(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		sql     string
@@ -665,6 +665,48 @@ func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
 			         JOIN (SELECT n2.N_NATIONKEY
 			                 FROM NATION n2
 			                WHERE n1.N_REGIONKEY = n2.N_REGIONKEY) d ON TRUE`,
+		},
+		{
+			name: "a paged input cannot be independently reread",
+			sql: `select x.k from (select n_regionkey from nation limit 1) n
+                join lateral (select n.n_regionkey) x(k) on true`,
+			wantErr: "LATERAL requires a repeatable left input",
+		},
+		{
+			name: "volatile expressions cannot be shared per tuple",
+			sql: `select x.k from nation n join lateral
+                (select n.n_regionkey+rand()) x(k) on true`,
+			wantErr: "unsupported dependent derived table input",
+		},
+		{
+			name: "ordinary derived table cannot see a lateral prefix",
+			sql: `select x.k from nation n, region r join
+                (select n.n_regionkey) x(k) on true`,
+			wantErr: "missing FROM-clause entry for table 'n'",
+		},
+		{
+			name: "preceding comma and explicit join operands",
+			sql: `select x.k from nation n, region r join lateral
+                (select n.n_nationkey+r.r_regionkey) x(k) on true`,
+		},
+		{
+			name: "leading lateral inside comma operand",
+			sql: `select x.k from nation n, lateral (select n.n_regionkey) x(k)
+                join region r on r.r_regionkey=x.k`,
+		},
+		{
+			name: "nested EXISTS captures local and outer keys",
+			sql: `select o.n_nationkey, (select count(*) from
+                (select a.n_nationkey from nation a where exists
+                    (select 1 from region r where r.r_regionkey=o.n_regionkey and r.r_regionkey=a.n_regionkey)
+                    order by 1 limit 3) d) from nation o`,
+		},
+		{
+			name: "nested IN captures outer group key",
+			sql: `select o.n_nationkey, (select count(*) from
+                (select a.n_nationkey from nation a where a.n_nationkey in
+                    (select r.n_nationkey from nation r where r.n_nationkey=o.n_nationkey)) d)
+                from nation o group by o.n_nationkey`,
 		},
 		{
 			name: "join inside derived table",
@@ -777,16 +819,18 @@ func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true), t, tt.sql)
-			if tt.wantErr == "" {
-				tt.wantErr = "correlated subquery in FROM clause is not yet implemented"
+			p, err := runOneStmt(NewMockOptimizer(true), t, tt.sql)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
 			}
-			require.ErrorContains(t, err, tt.wantErr)
+			require.NoError(t, err)
+			assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 		})
 	}
 }
 
-func TestTransparentCorrelatedDerivedTableRejectsDeepAncestor(t *testing.T) {
+func TestTransparentCorrelatedDerivedTableDeepAncestor(t *testing.T) {
 	immediateParent := `SELECT n1.N_NATIONKEY
 		FROM NATION n1
 		WHERE EXISTS (
@@ -887,8 +931,9 @@ func TestTransparentCorrelatedDerivedTableRejectsDeepAncestor(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true), t, tt.sql)
-			require.ErrorContains(t, err, "correlated subquery in FROM clause is not yet implemented")
+			p, err := runOneStmt(NewMockOptimizer(true), t, tt.sql)
+			require.NoError(t, err)
+			assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 		})
 	}
 }

@@ -308,6 +308,22 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		}
 	}
 
+	// Stored 4.2 views can use lateral as an identifier, including after
+	// a qualifier or before an alias column list. Reserve it only when
+	// introducing a derived query.
+	if typ == LATERAL {
+		typ = ID
+		if l.lastToken != '.' {
+			ahead := *l.scanner
+			if open, _ := ahead.Scan(); open == '(' {
+				switch next, _ := ahead.Scan(); next {
+				case SELECT, WITH, VALUES, '(':
+					typ = LATERAL
+				}
+			}
+		}
+	}
+
 	// NOWAIT and LOCKED remain valid identifiers outside contextual locking-clause suffixes.
 	if l.lastToken == FOR && (typ == UPDATE || typ == SHARE) {
 		l.pendingSelectLockMod = selectLockModNone

@@ -317,7 +317,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				}
 			}
 		}
-		if id == root && domainNeedsOnlyGroupKeys(node, filters) {
+		if id == root && domainNeedsOnlyGroupKeys(node, filters, columns) {
 			// Match the key-only projection in copyCorrelatedDomainInput.
 			// A scalar used by an aggregate can be skipped only if every
 			// grouping expression still binds to the remaining input.
@@ -357,7 +357,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 	return visit(root)
 }
 
-// copyCorrelatedSetInput is called only after correlatedSetValueDomainInputSafe.
+// Callers validate repeatability and supported node types before cloning.
 // Every copied binding has a fresh tag; no expression or snapshot is shared
 // with the original outer input.
 func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, tags map[int32]int32) int32 {
@@ -371,31 +371,40 @@ func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, 
 	for i, child := range node.Children {
 		copy.Children[i] = builder.copyCorrelatedSetInput(child, ctx, tags)
 	}
-	for _, list := range [][]*Expr{copy.OnList, copy.FilterList, copy.BlockFilterList, copy.ProjectList, copy.GroupBy, copy.AggList} {
-		for _, expr := range list {
-			remapCorrelatedSetDomainExpr(expr, tags)
-		}
-	}
-	for _, order := range copy.OrderBy {
-		remapCorrelatedSetDomainExpr(order.Expr, tags)
-	}
+	visitDerivedExprs(copy, func(expr *Expr) {
+		remapCorrelatedSetColumn(expr, tags)
+	})
 	for i, old := range node.BindingTags {
-		copy.BindingTags[i] = builder.genNewBindTag()
-		tags[old] = copy.BindingTags[i]
+		// PARTITION and every WINDOW in a stack publish one logical tag.
+		// A window's WindowIdx selects its slot within that shared binding.
+		if _, exists := tags[old]; !exists {
+			tags[old] = builder.genNewBindTag()
+		}
+		copy.BindingTags[i] = tags[old]
 	}
 	if boundary, exists := builder.queryPublicationBoundary(node); exists {
 		builder.queryPublicationBoundaries[copy.BindingTags[0]] = boundary
 	}
-	return builder.appendNode(copy, ctx)
+	copied := builder.appendNode(copy, ctx)
+	if key := builder.derivedDomainKeys[id]; key != nil {
+		next := DeepCopyExpr(key)
+		remapCorrelatedSetDomainExpr(next, tags)
+		builder.derivedDomainKeys[copied] = next
+	}
+	return copied
+}
+
+func remapCorrelatedSetColumn(expr *Expr, tags map[int32]int32) {
+	if col := expr.GetCol(); col != nil {
+		if tag, ok := tags[col.RelPos]; ok {
+			col.RelPos = tag
+		}
+	}
 }
 
 func remapCorrelatedSetDomainExpr(expr *Expr, tags map[int32]int32) {
 	_ = visitPlanExprTree(expr, func(expr *Expr) error {
-		if col := expr.GetCol(); col != nil {
-			if tag, ok := tags[col.RelPos]; ok {
-				col.RelPos = tag
-			}
-		}
+		remapCorrelatedSetColumn(expr, tags)
 		return nil
 	})
 }
@@ -480,7 +489,7 @@ func (builder *QueryBuilder) copyCorrelatedDomainInput(root int32, ctx *BindCont
 	}
 	// Both the semi join and DISTINCT ignore duplicates. When only
 	// group keys are needed, project them without repeating aggregation.
-	if node := builder.qry.Nodes[input]; domainNeedsOnlyGroupKeys(node, filters) {
+	if node := builder.qry.Nodes[input]; domainNeedsOnlyGroupKeys(node, filters, columns) {
 		child := builder.copyCorrelatedSetInput(builder.correlatedSetRowInput(node.Children[0]), ctx, tags)
 		keys := DeepCopyExprList(node.GroupBy)
 		for _, key := range keys {

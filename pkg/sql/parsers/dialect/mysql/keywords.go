@@ -364,6 +364,7 @@ func init() {
 		"mode":                       MODE,
 		"memory":                     MEMORY,
 		"member":                     MEMBER,
+		"lateral":                    LATERAL,
 		"json_table":                 JSON_TABLE,
 		"path":                       JSON_TABLE_PATH,
 		"nested":                     JSON_TABLE_NESTED,

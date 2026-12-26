@@ -789,12 +789,16 @@ func (node *AliasClause) Format(ctx *FmtCtx) {
 // the table expression coupled with an optional alias.
 type AliasedTableExpr struct {
 	TableExpr
+	Lateral    bool
 	Expr       TableExpr
 	As         AliasClause
 	IndexHints []*IndexHint
 }
 
 func (node *AliasedTableExpr) Format(ctx *FmtCtx) {
+	if node.Lateral {
+		ctx.WriteString("lateral ")
+	}
 	node.Expr.Format(ctx)
 	if node.As.Alias != "" {
 		ctx.WriteString(" as ")

@@ -11177,8 +11177,8 @@ type tableFunctionInput struct {
 // CorrColRef.Depth, so ownership, rather than depth alone, distinguishes that
 // case from a reference to an ancestor outside the derived chain.
 //
-// Analysis is completed before any CorrColRef is changed so unsupported shapes
-// cannot leave a partially normalized plan behind.
+// Analysis is completed before any CorrColRef is changed. Non-transparent
+// shapes retain their original tags and are handled at the enclosing input.
 func (builder *QueryBuilder) normalizeTransparentCorrelatedDerivedTable(
 	nodeID int32,
 	ctx *BindContext,
@@ -11186,7 +11186,7 @@ func (builder *QueryBuilder) normalizeTransparentCorrelatedDerivedTable(
 	corrRefs := make(map[*plan.CorrColRef]struct{})
 	var setBoundaries []int32
 	if !builder.analyzeTransparentCorrelatedDerivedTable(nodeID, ctx, corrRefs, &setBoundaries) || len(corrRefs) == 0 {
-		return moerr.NewNYI(builder.GetContext(), "correlated subquery in FROM clause")
+		return builder.deferDerivedCorrelation(nodeID, ctx)
 	}
 
 	for corr := range corrRefs {
@@ -11966,18 +11966,32 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
 		targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(string(tbl.As.Alias))]
-		if derivedSelect != nil && len(targets) > 0 {
+		lateral := tbl.Lateral && ctx.lateralPrefix != nil
+		if derivedSelect != nil && (len(targets) > 0 || lateral) {
+			// Expose only the completed left operand. Keep the derived table's
+			// own bindings separate for alias checks and star expansion.
+			if lateral {
+				ctx.binder = NewTableBinder(builder, ctx.lateralPrefix)
+			}
 			subCtx := NewBindContext(builder, ctx)
 			subCtx.memberConsumer = derivedMember
 			subCtx.numericProjectionTypes = targets
 			savedIsForUpdate := builder.isForUpdate
 			builder.isForUpdate = false
 			nodeID, err = builder.bindSelect(derivedSelect, subCtx, false)
+			if lateral {
+				ctx.binder = nil
+			}
 			builder.isForUpdate = savedIsForUpdate
 			if err != nil {
 				return 0, err
 			}
-			if subCtx.isCorrelated {
+			if lateral && subCtx.isCorrelated {
+				// Carry the dependency through single-operand parentheses.
+				// Only the join that owns a capture can consume it.
+				ctx.derivedDomain, ctx.isCorrelated = true, true
+			}
+			if !lateral && subCtx.isCorrelated {
 				if err = builder.normalizeTransparentCorrelatedDerivedTable(nodeID, ctx); err != nil {
 					return 0, err
 				}
@@ -12369,6 +12383,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	leftCtx := NewBindContext(builder, ctx)
 	rightCtx := NewBindContext(builder, ctx)
+	leftCtx.lateralPrefix = ctx.lateralPrefix
 	leftCtx.numericTableProjectionTypes = ctx.numericTableProjectionTypes
 	rightCtx.numericTableProjectionTypes = ctx.numericTableProjectionTypes
 	leftCtx.numericTableProjectionAmbiguous = ctx.numericTableProjectionAmbiguous
@@ -12384,6 +12399,24 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 			return 0, jsonTableAliasError(builder)
 		}
 		return 0, moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
+	}
+	rightAlias, _ := tbl.Right.(*tree.AliasedTableExpr)
+	_, nested := tbl.Right.(*tree.JoinTableExpr)
+	_, parens := tbl.Right.(*tree.ParenTableExpr)
+	if nested || parens || rightAlias != nil && rightAlias.Lateral {
+		rightCtx.lateralPrefix = leftCtx
+		if ctx.lateralPrefix != nil {
+			// Comma has lower precedence than JOIN. Make the earlier
+			// operands visible only to LATERAL, never to the local ON.
+			prefix := NewBindContext(builder, ctx)
+			scope := func(c *BindContext) *BindContext {
+				return &BindContext{bindings: c.bindings, bindingByCol: c.bindingByCol, outerUsingCols: c.outerUsingCols}
+			}
+			if err := prefix.mergeContexts(builder.GetContext(), scope(ctx.lateralPrefix), scope(leftCtx)); err != nil {
+				return 0, err
+			}
+			rightCtx.lateralPrefix = prefix
+		}
 	}
 	// A JSON_TABLE that reads the left side runs once per left row through
 	// APPLY, so it must not copy the left input as its own child.
@@ -12407,6 +12440,18 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	}
 
+	var lookup *Expr
+	if rightCtx.derivedDomain {
+		rightChildID, lookup, err = builder.decorrelateDerived(leftChildID, rightChildID, leftCtx, ctx, joinType, nil)
+		if err != nil {
+			return 0, err
+		}
+	}
+	// A transparent derived input may still refer to an enclosing query.
+	// Flatten both the original input and any parameter copies at that owner.
+	if leftCtx.isCorrelated || rightCtx.isCorrelated && !rightCtx.derivedDomain {
+		ctx.derivedDomain, ctx.isCorrelated = true, true
+	}
 	err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx)
 	if err != nil {
 		return 0, err
@@ -12430,6 +12475,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate && !builder.inLockingSelect
 	nodeID := int32(-1)
 	if !leftScalarOn {
+		if lookup != nil {
+			node.OnList = append(node.OnList, lookup)
+		}
 		nodeID = builder.appendNode(node, ctx)
 	}
 
@@ -12446,6 +12494,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 			if err != nil {
 				return 0, err
 			}
+			if lookup != nil {
+				node.OnList = append(node.OnList, lookup)
+			}
 			return builder.appendNode(node, ctx), nil
 		}
 
@@ -12454,33 +12505,27 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 			return 0, err
 		}
 
-		// For INNER JOIN, subquery conditions are semantically equivalent to
-		// WHERE. Separate them from join conditions, flatten via
-		// flattenSubqueries (same as bindWhere), and wrap in a FILTER above
-		// the join.
-		if joinType == plan.Node_INNER {
-			var onConds, filterConds []*plan.Expr
-			for _, cond := range joinConds {
-				if hasSubquery(cond) {
-					nodeID, cond, err = builder.flattenFilterSubqueries(nodeID, cond, ctx)
-					if err != nil {
-						return 0, err
-					}
-					filterConds = append(filterConds, cond)
-				} else {
-					onConds = append(onConds, cond)
-				}
-			}
-			joinConds = onConds
-			if len(filterConds) > 0 {
-				nodeID = builder.appendNode(&plan.Node{
-					NodeType:   plan.Node_FILTER,
-					Children:   []int32{nodeID},
-					FilterList: filterConds,
-				}, ctx)
+		// A subquery may copy this join as its own domain. Publish the
+		// parameter lookup and all ordinary conjuncts before flattening it.
+		var filters []*Expr
+		for _, cond := range joinConds {
+			if joinType == plan.Node_INNER && hasSubquery(cond) {
+				filters = append(filters, cond)
+			} else {
+				node.OnList = append(node.OnList, cond)
 			}
 		}
-		node.OnList = joinConds
+		for i, cond := range filters {
+			nodeID, filters[i], err = builder.flattenFilterSubqueries(nodeID, cond, ctx)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if len(filters) != 0 {
+			nodeID = builder.appendNode(&plan.Node{
+				NodeType: plan.Node_FILTER, Children: []int32{nodeID}, FilterList: filters,
+			}, ctx)
+		}
 
 	case *tree.UsingJoinCond:
 		if tbl.JoinType == tree.JOIN_TYPE_CENTROIDX {

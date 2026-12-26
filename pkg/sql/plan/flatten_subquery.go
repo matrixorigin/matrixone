@@ -726,6 +726,9 @@ func (builder *QueryBuilder) flattenSubquery(
 
 	subID := subquery.NodeId
 	subCtx := builder.ctxByNode[subID]
+	if subCtx.derivedDomain || (subCtx.isCorrelated && builder.forwardDerivedCapture(subID, ctx)) {
+		return builder.flattenDerivedDomain(nodeID, subquery, ctx, subCtx, selective, canEvaluateAllRows, demand)
+	}
 	var scalarMatch *plan.Expr
 	var scalarOuterResult *plan.Expr
 	var scalarExistential bool
@@ -2210,6 +2213,9 @@ func (builder *QueryBuilder) havingRejectsEmptyGroup(agg *plan.Node, filters []*
 }
 
 func makeAggregateEmptyResultExpr(kind aggexec.EmptyResultKind, aggregateType plan.Type) (*plan.Expr, error) {
+	if kind == aggexec.EmptyResultUnsupported {
+		return nil, moerr.NewNotSupportedNoCtx("cannot synthesize this aggregate's empty result")
+	}
 	if kind == aggexec.EmptyResultNull {
 		expr := makePlan2NullConstExprWithType()
 		expr.Typ = aggregateType
