@@ -99,6 +99,14 @@ select count(*),sum(a),sum(b),sum(c) from forward_keys;
 replace into reverse_keys select a,b,c from src order by seq;
 select count(*),sum(a),sum(b),sum(c) from reverse_keys;
 
+-- PRE_INSERT must see (b,seq,a), even though the scan delivers (seq,a,b).
+-- The NULL in a is valid and must not be checked as part of the composite PK.
+create table reordered (b int,seq int,a int,primary key(b,seq));
+replace into reordered select b,seq,a from src where seq in (1,4);
+select * from reordered order by seq;
+insert into reordered select b,seq,a from src where seq in (1,4) on duplicate key update a=coalesce(values(a),-1);
+select * from reordered order by seq;
+
 -- A delete-only action must use the stored partition, even when no partition accepts NULL.
 create table routed (g int,i int,u int,primary key(g,i),unique(g,u)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
 insert into routed values (1,9,10),(4,9,10);

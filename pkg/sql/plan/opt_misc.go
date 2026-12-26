@@ -211,8 +211,9 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	default:
 		childParentType := node.NodeType
-		if isSetOperation(parentType) && isSetOperationInputWrapper(node) {
-			// Keep the operand's positional schema boundary through identity wrappers.
+		if needsPositionalProject(parentType) && isSchemaPreservingWrapper(node) {
+			// Remapping an ASSERT's expressions cannot restore the column order
+			// that PRE_INSERT uses for constraints and composite keys.
 			childParentType = parentType
 		}
 		childMatchAbove := node.NodeType == plan.Node_SORT && parentType == plan.Node_PROJECT && matchAbove
@@ -274,6 +275,11 @@ func increaseRefCntForColRefList(cols []plan.ColRef, inc int, colRefCnt map[[2]i
 	}
 }
 
+// These consumers depend on input ordinals even across untagged wrappers.
+func needsPositionalProject(parentType plan.Node_NodeType) bool {
+	return parentType == plan.Node_PRE_INSERT || isSetOperation(parentType)
+}
+
 // FIXME: We should remove PROJECT node for more cases, but keep them now to avoid intricate issues.
 func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, node *plan.Node, matchAbove bool) bool {
 	if builder.isFullTextBooleanScoreProject(node) {
@@ -297,13 +303,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DISTINCT || parentType == plan.Node_UNKNOWN {
 		return false
 	}
-	if parentType == plan.Node_UNION || parentType == plan.Node_UNION_ALL || parentType == plan.Node_VECTOR_QUERY_TOP {
-		return false
-	}
-	if parentType == plan.Node_MINUS || parentType == plan.Node_MINUS_ALL {
-		return false
-	}
-	if parentType == plan.Node_INTERSECT || parentType == plan.Node_INTERSECT_ALL {
+	if needsPositionalProject(parentType) || parentType == plan.Node_VECTOR_QUERY_TOP {
 		return false
 	}
 	if parentType == plan.Node_FUNCTION_SCAN || parentType == plan.Node_EXTERNAL_FUNCTION {
@@ -312,7 +312,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DELETE {
 		return false
 	}
-	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK {
+	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK {
 		return false
 	}
 	for _, expr := range node.ProjectList {

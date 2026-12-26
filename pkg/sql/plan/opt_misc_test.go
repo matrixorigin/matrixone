@@ -690,6 +690,43 @@ func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
 	}
 }
 
+func TestRemoveSimpleProjectionsThroughInputWrappers(t *testing.T) {
+	for _, tc := range []struct {
+		parent plan.Node_NodeType
+		keep   bool
+	}{
+		{plan.Node_PRE_INSERT, true},
+		{plan.Node_UNION_ALL, true},
+		{plan.Node_PROJECT, false},
+	} {
+		t.Run(tc.parent.String(), func(t *testing.T) {
+			typ := plan.Type{Id: int32(types.T_int64)}
+			// The source order is (payload, key), the target order is (key, payload).
+			project := &plan.Node{
+				NodeId: 1, NodeType: plan.Node_PROJECT, BindingTags: []int32{11}, Children: []int32{0},
+				ProjectList: []*plan.Expr{GetColExpr(typ, 7, 1), GetColExpr(typ, 7, 0)},
+			}
+			filter := &plan.Node{NodeId: 2, NodeType: plan.Node_FILTER, Children: []int32{1}}
+			check := &plan.Node{NodeId: 3, NodeType: plan.Node_ASSERT, Children: []int32{2},
+				FilterList: []*plan.Expr{GetColExpr(typ, 11, 0)}}
+			builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{
+				{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{7}}, project, filter, check,
+			}}}
+			refs := make(map[[2]int32]int)
+			builder.countColRefs(check.NodeId, refs)
+			builder.removeSimpleProjections(check.NodeId, tc.parent, false, refs)
+			if tc.keep {
+				require.Equal(t, project.NodeId, filter.Children[0])
+				require.Equal(t, int32(11), check.FilterList[0].GetCol().RelPos)
+			} else {
+				require.Equal(t, int32(0), filter.Children[0])
+				require.Equal(t, int32(7), check.FilterList[0].GetCol().RelPos)
+				require.Equal(t, int32(1), check.FilterList[0].GetCol().ColPos)
+			}
+		})
+	}
+}
+
 // Both physical UNIQUE consumers retain logical expressions for diagnostics.
 // Those expressions must follow a source projection when it is inlined, and
 // must keep a join alive when they are its only output consumer.

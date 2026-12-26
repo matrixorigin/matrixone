@@ -26,6 +26,11 @@ acquire no additional ordering guarantee. Validate all inputs, including
 ones that will be displaced. In particular a losing row must not escape
 NOT NULL, CHECK or child foreign key validation.
 
+PRE_INSERT checks constraints and builds keys by target column position.
+The optimizer must retain the projection that puts the input in target order,
+even when an input assertion sits between the projection and PRE_INSERT.
+Rebinding the assertion alone would leave PRE_INSERT reading source order.
+
 * A new row survives if it is the last input on every key in which it
   participates. The first later equal key either removes it or finds that
   it is already gone. A removed row can never come back. A row with no
@@ -119,6 +124,9 @@ the existing query and transaction cleanup paths.
 Affected rows count physical main-table writes plus distinct stored
 deletes. The third example reports three, even though two inputs matched
 the same old row. Intermediate input displacements do not count.
+For example, two inputs replacing the same stored PK contribute one delete
+and one insert. If the displaced input also matches a different stored row
+through a UNIQUE key, that row contributes a second delete.
 
 For N inputs and K active keys the owner branches emit at most K × N
 positions. Hash state depends on distinct key bytes, the input width and

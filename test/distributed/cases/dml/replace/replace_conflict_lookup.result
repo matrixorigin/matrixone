@@ -118,6 +118,17 @@ replace into reverse_keys select a,b,c from src order by seq;
 select count(*),sum(a),sum(b),sum(c) from reverse_keys;
 count(*)    sum(a)    sum(b)    sum(c)
 3    2    60    1
+create table reordered (b int,seq int,a int,primary key(b,seq));
+replace into reordered select b,seq,a from src where seq in (1,4);
+select * from reordered order by seq;
+b    seq    a
+10    1    1
+20    4    null
+insert into reordered select b,seq,a from src where seq in (1,4) on duplicate key update a=coalesce(values(a),-1);
+select * from reordered order by seq;
+b    seq    a
+10    1    1
+20    4    -1
 create table routed (g int,i int,u int,primary key(g,i),unique(g,u)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
 insert into routed values (1,9,10),(4,9,10);
 replace into routed values (4,1,10),(4,2,10),(4,2,20);
