@@ -15119,6 +15119,17 @@ var supportedOthersBuiltIns = []FuncNew{
 								if errType == "bad_null" {
 									return moerr.NewBadNullError(proc.Ctx, errMsg)
 								}
+								if errType == "fk_ignore_no_referenced_row" || errType == "fk_ignore_row_is_referenced" {
+									code := moerr.ER_NO_REFERENCED_ROW_2
+									if errType == "fk_ignore_row_is_referenced" {
+										code = moerr.ER_ROW_IS_REFERENCED_2
+									}
+									if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+										warnings.AddWarning(code, func() string { return errMsg })
+									}
+									res.AppendMustValue(false)
+									continue
+								}
 								if errType == "fk_no_referenced_row" {
 									return moerr.NewErrFKNoReferencedRow2(proc.Ctx)
 								}
