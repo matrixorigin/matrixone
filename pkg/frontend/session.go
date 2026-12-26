@@ -270,7 +270,8 @@ type Session struct {
 
 	// sentRows used to record rows it sent to client for motrace.StatementInfo.
 	// If there is NO exec_plan, sentRows will be 0.
-	sentRows atomic.Int64
+	cursorBytes atomic.Int64
+	sentRows    atomic.Int64
 	// writeBytes count of bytes send back to client.
 	writeBytes int
 	// packetCounter count the tcp packet send to client.
