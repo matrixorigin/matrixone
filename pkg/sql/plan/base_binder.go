@@ -742,6 +742,13 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
 			}
 		}
+		// A column-side binary or general_ci override takes precedence over
+		// the declared Unicode comparison. Keep ordinary column types intact.
+		if name := astExpr.ExplicitCollation; name != "" && b.ctx.unicodeCIColumn(expr) {
+			if id := types.TextCollationForName(name); id != 0 {
+				(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
+			}
+		}
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
@@ -999,7 +1006,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasExplicitRangeCollation(args) {
+	if hasBoundRangeCollation(args, b.ctx) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err

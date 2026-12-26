@@ -12618,11 +12618,11 @@ simple_expr:
 |   simple_expr COLLATE collate_name
     {
         $$ = $1
-        if lit := parenthesizedCollationLiteral($1); lit != nil {
-            switch strings.ToLower($3) {
-            case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
-                lit.ExplicitCollation = $3
-            }
+        // Keep column overrides as well as literals. Dropping a binary
+        // override can select every row sharing the Unicode weight.
+        switch strings.ToLower($3) {
+        case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
+            setExplicitCollation($1, $3)
         }
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
@@ -16241,8 +16241,8 @@ not_keyword:
 
 %%
 
-// parenthesizedCollationLiteral finds the literal without dropping AST grouping.
-func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
+// Keep the original grouping and the explicit collation of the operand.
+func setExplicitCollation(expr tree.Expr, name string) {
     for {
         paren, ok := expr.(*tree.ParenExpr)
         if !ok {
@@ -16250,8 +16250,12 @@ func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
         }
         expr = paren.Expr
     }
-    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
-        return lit
+    switch operand := expr.(type) {
+    case *tree.NumVal:
+        if operand.ValType == tree.P_char {
+            operand.ExplicitCollation = name
+        }
+    case *tree.UnresolvedName:
+        operand.ExplicitCollation = name
     }
-    return nil
 }

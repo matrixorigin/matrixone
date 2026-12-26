@@ -204,3 +204,28 @@ func TestBindRawTextKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestUnicodeCIComparisonBinding(t *testing.T) {
+	const ddl = "create table t (weighted varchar(32), legacy varchar(32) collate utf8mb4_unicode_ci, " +
+		"peer varchar(32) collate utf8mb4_unicode_ci, other varchar(32) collate utf8mb4_general_ci)"
+	names := []string{"weighted", "legacy", "peer", "other"}
+	table := &TableDef{Createsql: ddl, Indexes: []*IndexDef{
+		{Unique: true, Parts: []string{"weighted"}, IndexAlgoParams: `{"key_encoding":"` + unicodeCIIndexVersion + `"}`},
+		{Unique: true, Parts: []string{"legacy"}},
+	}}
+	for _, name := range names {
+		table.Cols = append(table.Cols, &ColDef{Name: name, Typ: Type{Id: int32(types.T_varchar), EnumEncoding: types.EnumCollationGeneralCI}})
+	}
+	scan := bindRawTextKeys(table)
+	binding := &Binding{cols: names}
+	binding.bindUnicodeCIColumns(t.Context(), scan)
+	require.Equal(t, []bool{true, false, true, false}, binding.unicodeCI)
+	for i := range table.Cols {
+		require.Equal(t, types.EnumCollationGeneralCI, table.Cols[i].Typ.EnumEncoding)
+		want := types.EnumCollationGeneralCI
+		if names[i] == "legacy" {
+			want = types.EnumCollationLegacy
+		}
+		require.Equal(t, want, scan.Cols[i].Typ.EnumEncoding)
+	}
+}

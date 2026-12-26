@@ -927,6 +927,8 @@ type Binding struct {
 	tableID uint64
 	// Index backfill expressions consume the physical values of this binding.
 	indexBackfillRaw bool
+	// Planner-only Unicode comparison flags, aligned with cols when present.
+	unicodeCI []bool
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)

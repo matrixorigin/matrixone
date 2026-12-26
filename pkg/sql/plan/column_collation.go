@@ -46,6 +46,69 @@ func bindRawTextKeys(table *TableDef) *TableDef {
 	return bound
 }
 
+// The catalog uses the same text selector for general_ci and unicode_ci.
+// Keep this distinction on the binding only. Collation 224 is a comparison
+// identity, not a supported vector encoding (including CREATE AS SELECT).
+// bindRawTextKeys has already excluded unmarked, bytewise keys.
+func (b *Binding) bindUnicodeCIColumns(ctx context.Context, table *TableDef) {
+	var declared map[string]string
+	checked := false
+	for i, col := range table.Cols {
+		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) {
+			continue
+		}
+		// The marker is authoritative even when the original DDL is missing.
+		// A peer in a join may have the same declaration without an index.
+		if !hasUnicodeCIIndex(table, col.Name) {
+			if !checked {
+				checked = true
+				if strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_unicode_ci") {
+					declared, _ = declaredColumnCollations(ctx, table)
+				}
+			}
+			if declared[col.Name] != "utf8mb4_unicode_ci" {
+				continue
+			}
+		}
+		b.markUnicodeCIColumn(i)
+	}
+}
+
+func (b *Binding) markUnicodeCIColumn(pos int) {
+	if b.unicodeCI == nil {
+		b.unicodeCI = make([]bool, len(b.cols))
+	}
+	b.unicodeCI[pos] = true
+}
+
+func (bc *BindContext) unicodeCIColumn(expr *Expr) bool {
+	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI ||
+		(expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0) {
+		return false
+	}
+	var rel, pos int32
+	if col := expr.GetCol(); col != nil {
+		rel, pos = col.RelPos, col.ColPos
+	} else if corr := expr.GetCorr(); corr != nil {
+		rel, pos = corr.RelPos, corr.ColPos
+	} else {
+		return false
+	}
+	// A quantified comparison is bound in the inner scope. Its left operand
+	// may still refer to the outer table, and its right to a projected column.
+	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
+		if rel == scope.rootTag() && int(pos) < len(scope.projects) {
+			if col := scope.projects[pos].GetCol(); col != nil {
+				rel, pos = col.RelPos, col.ColPos
+			}
+		}
+		if b := scope.bindingByTag[rel]; b != nil {
+			return pos >= 0 && int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+		}
+	}
+	return false
+}
+
 func hasRawTextKey(table *TableDef, name string) bool {
 	pk := table.Pkey
 	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))

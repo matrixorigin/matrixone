@@ -242,6 +242,9 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 
 func expressionStringCollationForComparison(expr *Expr, bindCtx *BindContext, connection uint32) (stringCollation, bool) {
 	candidate, ok := expressionStringCollation(expr)
+	if ok && candidate.identity == types.EnumCollationGeneralCI && bindCtx.unicodeCIColumn(expr) {
+		candidate.identity = unicodeCILiteralCollation
+	}
 	if !ok || connection == 0 || candidate.identity != types.EnumCollationLegacy {
 		return candidate, ok
 	}
@@ -608,20 +611,23 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 	return nil
 }
 
-func hasExplicitRangeCollation(args []*Expr) bool {
-	explicit := false
+func hasBoundRangeCollation(args []*Expr, bindCtx *BindContext) bool {
+	collated := false
 	for _, arg := range args {
 		if !enumTextOperand(arg) || arg.GetList() != nil {
 			return false
 		}
-		explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
+		// Bound Unicode columns need the same three-operand UCA comparison
+		// as a literal with an explicit unicode_ci collation.
+		collated = collated || bindCtx.unicodeCIColumn(arg) ||
+			(arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
 	}
-	return explicit
+	return collated
 }
 
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasExplicitRangeCollation(args) {
+	if len(args) != 3 || !hasBoundRangeCollation(args, bindCtx) {
 		return "between", args, nil
 	}
 	if err := checkExplicitCollations(ctx, name, args); err != nil {

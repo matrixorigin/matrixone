@@ -12364,6 +12364,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding = NewBinding(tag, nodeID, db, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
 		binding.originCols = originCols
+		if node.NodeType == plan.Node_TABLE_SCAN {
+			binding.bindUnicodeCIColumns(builder.GetContext(), node.TableDef)
+		}
 	} else {
 		// Subquery
 		subCtx := builder.ctxByNode[nodeID]
@@ -12422,6 +12425,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 		if subCtx.division.working {
 			binding.quotients = subCtx.quotients
+		}
+		for i := range headings {
+			if subCtx.unicodeCIColumn(projects[i]) {
+				binding.markUnicodeCIColumn(i)
+			}
 		}
 	}
 

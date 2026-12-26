@@ -88,6 +88,8 @@ type UnresolvedName struct {
 	// StoredValue is set only on engine-generated column references that must
 	// preserve the physical ENUM/SET value for index maintenance.
 	StoredValue bool
+	// ExplicitCollation records a COLLATE clause on a column reference.
+	ExplicitCollation string
 	//the number of name parts specified, including the star. Always 1 or greater.
 	NumParts int
 
@@ -155,6 +157,10 @@ func (node *UnresolvedName) Format(ctx *FmtCtx) {
 		ctx.WriteString(".*")
 	} else if node.Star {
 		ctx.WriteByte('*')
+	}
+	if node.ExplicitCollation != "" {
+		ctx.WriteString(" collate ")
+		ctx.WriteString(node.ExplicitCollation)
 	}
 }
 

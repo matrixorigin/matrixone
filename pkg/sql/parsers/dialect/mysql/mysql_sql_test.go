@@ -6142,3 +6142,13 @@ func TestNamedWindowR2FormatReparseQuotedNames(t *testing.T) {
 		roundTrip(t, "select row_number() over ("+q+" order by a) from t window "+q+" as ()")
 	}
 }
+
+func TestColumnCollateRoundTrip(t *testing.T) {
+	for _, sql := range []string{"select t.k collate utf8mb4_bin", "select (t.k) collate utf8mb4_bin"} {
+		stmt, err := ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		formatted := tree.String(stmt, dialect.MYSQL)
+		stmt.Free()
+		require.Contains(t, formatted, "t.k collate utf8mb4_bin")
+	}
+}

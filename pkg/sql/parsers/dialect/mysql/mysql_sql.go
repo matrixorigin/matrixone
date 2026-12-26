@@ -1636,8 +1636,8 @@ const yyInitialStackSize = 16
 
 //line mysql_sql.y:16241
 
-// parenthesizedCollationLiteral finds the literal without dropping AST grouping.
-func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
+// Keep the original grouping and the explicit collation of the operand.
+func setExplicitCollation(expr tree.Expr, name string) {
 	for {
 		paren, ok := expr.(*tree.ParenExpr)
 		if !ok {
@@ -1645,10 +1645,14 @@ func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
 		}
 		expr = paren.Expr
 	}
-	if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
-		return lit
+	switch operand := expr.(type) {
+	case *tree.NumVal:
+		if operand.ValType == tree.P_char {
+			operand.ExplicitCollation = name
+		}
+	case *tree.UnresolvedName:
+		operand.ExplicitCollation = name
 	}
-	return nil
 }
 
 //line yacctab:1
@@ -30662,11 +30666,11 @@ yydefault:
 //line mysql_sql.y:12619
 		{
 			yyLOCAL = yyDollar[1].exprUnion()
-			if lit := parenthesizedCollationLiteral(yyDollar[1].exprUnion()); lit != nil {
-				switch strings.ToLower(yyDollar[3].str) {
-				case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
-					lit.ExplicitCollation = yyDollar[3].str
-				}
+			// Keep column overrides as well as literals. Dropping a binary
+			// override can select every row sharing the Unicode weight.
+			switch strings.ToLower(yyDollar[3].str) {
+			case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
+				setExplicitCollation(yyDollar[1].exprUnion(), yyDollar[3].str)
 			}
 		}
 		yyVAL.union = yyLOCAL
