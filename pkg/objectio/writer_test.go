@@ -275,6 +275,147 @@ func TestObjectWriterPropagatesMarshalError(t *testing.T) {
 	}
 }
 
+func TestObjectWriterRollsBackRejectedBlock(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	fs, err := fileservice.NewMemoryFS(
+		defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil,
+	)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+
+	for _, mode := range []string{"Write", "WriteWithoutSeqnum", "WriteSubBlock"} {
+		t.Run(mode, func(t *testing.T) {
+			// Exercise both direct compression into the arena and a fallback
+			// scratch allocation when the first column does not fit.
+			capacity := 1
+			if mode == "Write" {
+				capacity = 8 << 10
+			}
+			arena := NewArena(capacity)
+			defer arena.FreeBuffers()
+			id := NewObjectid()
+			name := BuildObjectNameWithObjectID(&id)
+			writer, err := NewObjectWriter(name, fs, 0, []uint16{0, 1}, arena)
+			require.NoError(t, err)
+
+			bat := batch.NewWithSize(2)
+			defer bat.Clean(mp)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(7), false, mp))
+			invalid := vector.NewVec(types.T_text.ToType(), mp)
+			invalid.SetLength(1) // Deliberately omit the required varlena descriptor.
+			bat.Vecs[1] = invalid
+			bat.SetRowCount(1)
+
+			write := func() (BlockObject, error) {
+				switch mode {
+				case "Write":
+					return writer.Write(bat)
+				case "WriteWithoutSeqnum":
+					return writer.WriteWithoutSeqnum(bat)
+				default:
+					block, _, err := writer.WriteSubBlock(bat, CkpMetaStart)
+					return block, err
+				}
+			}
+
+			beforeSlots := len(writer.blocks)
+			block, err := write()
+			require.ErrorContains(t, err, "vector data is shorter than its marshal length")
+			require.Nil(t, block)
+			require.Zero(t, writer.originSize)
+			require.Zero(t, writer.lastId)
+			require.Zero(t, arena.usedOffset)
+			require.Zero(t, arena.totalRequested)
+			require.Zero(t, arena.serialPeak)
+			require.Zero(t, arena.serialBuf.Cap())
+			require.Empty(t, arena.compressBuf)
+			require.Equal(t, beforeSlots, len(writer.blocks), "a failed sub-block must not publish schema slots")
+			require.Empty(t, writer.blocks[SchemaData])
+
+			bat.Vecs[1].Free(mp)
+			bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+			require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(8), false, mp))
+			block, err = write()
+			require.NoError(t, err)
+			require.NotNil(t, block)
+			require.EqualValues(t, 1, writer.lastId)
+			require.NotZero(t, writer.originSize)
+			if mode == "WriteSubBlock" {
+				require.Greater(t, len(writer.blocks), beforeSlots)
+				require.Len(t, writer.blocks[CkpMetaStart], 1)
+			} else {
+				require.Len(t, writer.blocks[SchemaData], 1)
+			}
+
+			origin := writer.originSize
+			used, requested, peak := arena.usedOffset, arena.totalRequested, arena.serialPeak
+			bat.Vecs[1].Free(mp)
+			bat.Vecs[1] = vector.NewVec(types.T_text.ToType(), mp)
+			bat.Vecs[1].SetLength(1)
+			block, err = write()
+			require.ErrorContains(t, err, "vector data is shorter than its marshal length")
+			require.Nil(t, block)
+			require.Equal(t, origin, writer.originSize, "a later rejection must preserve committed blocks")
+			require.EqualValues(t, 1, writer.lastId)
+			require.Equal(t, used, arena.usedOffset)
+			require.Equal(t, requested, arena.totalRequested)
+			require.Equal(t, peak, arena.serialPeak)
+			if mode != "WriteSubBlock" {
+				blocks, err := writer.WriteEnd(t.Context())
+				require.NoError(t, err)
+				require.Len(t, blocks, 1)
+				reader, err := NewObjectReaderWithStr(name.String(), fs)
+				require.NoError(t, err)
+				meta, err := reader.ReadAllMeta(t.Context(), mp)
+				require.NoError(t, err)
+				data, ok := meta.DataMeta()
+				require.True(t, ok)
+				require.EqualValues(t, 1, data.BlockCount())
+			}
+		})
+	}
+
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestObjectWriterFailedFirstWriteDoesNotFixSchema(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	fs, err := fileservice.NewMemoryFS(
+		defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil,
+	)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+	arena := NewArena(1)
+	defer arena.FreeBuffers()
+	id := NewObjectid()
+	writer, err := NewObjectWriter(BuildObjectNameWithObjectID(&id), fs, 0, nil, arena)
+	require.NoError(t, err)
+
+	bat := batch.NewWithSize(1)
+	defer bat.Clean(mp)
+	invalid := vector.NewVec(types.T_text.ToType(), mp)
+	invalid.SetLength(1)
+	bat.Vecs[0] = invalid
+	bat.SetRowCount(1)
+	_, err = writer.Write(bat)
+	require.ErrorContains(t, err, "vector data is shorter than its marshal length")
+	require.Empty(t, writer.GetSeqnums(), "failed first write must not fix an inferred schema")
+
+	retry := batch.NewWithSize(2)
+	defer retry.Clean(mp)
+	for i := range retry.Vecs {
+		retry.Vecs[i] = vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(retry.Vecs[i], int64(i), false, mp))
+	}
+	retry.SetRowCount(1)
+	_, err = writer.Write(retry)
+	require.NoError(t, err)
+	require.Equal(t, []uint16{0, 1}, writer.GetSeqnums())
+}
+
 func getObjectMeta(ctx context.Context, t *testing.B) ObjectDataMeta {
 	dir := InitTestEnv(ModuleName, t.Name())
 	dir = path.Join(dir, "/local")
