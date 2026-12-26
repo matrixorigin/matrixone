@@ -462,6 +462,39 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from quotients where i=0 and f<0 and s='0.0313'").Scan(&count))
 			require.Equal(t, 2, count)
 		})
+		t.Run("addition and subtraction align division operands", func(t *testing.T) {
+			for _, scale := range []int{27, 30} {
+				exec(t, fmt.Sprintf("set session div_precision_increment=%d", scale))
+				var sum, reverseSum, diff, reverseDiff, small string
+				row := conn.QueryRowContext(ctx, "select 200 + 1/2, 1/2 + 200, 200 - 1/2, 1/2 - 200, 20 + 1/2")
+				require.NoError(t, row.Scan(&sum, &reverseSum, &diff, &reverseDiff, &small))
+				suffix := ".5" + strings.Repeat("0", scale-1)
+				require.Equal(t, "200"+suffix, sum)
+				require.Equal(t, sum, reverseSum)
+				require.Equal(t, "199"+suffix, diff)
+				require.Equal(t, "-"+diff, reverseDiff)
+				require.Equal(t, "20"+suffix, small)
+				var wide string
+				row = conn.QueryRowContext(ctx, "select 1000000000000 + 1/2 from src")
+				require.NoError(t, row.Scan(&wide))
+				require.Equal(t, "1000000000000"+suffix, wide)
+			}
+			var rounded, explicit, large string
+			row := conn.QueryRowContext(ctx, `select 200 + 1/3 + 1/3,
+ 200 + cast(1/2 as decimal(38,30)), 100000000 + 1/2 from src`)
+			require.NoError(t, row.Scan(&rounded, &explicit, &large))
+			require.Equal(t, "200.666666666666666666666666666667", rounded)
+			require.Equal(t, "200.500000000000000000000000000000", explicit)
+			require.Equal(t, "100000000.500000000000000000000000000000", large)
+
+			stmt, err := conn.PrepareContext(ctx, "select id * 100 + 1/2, 1/2 - id * 100 from src")
+			require.NoError(t, err)
+			defer stmt.Close()
+			var positive, negative string
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&positive, &negative))
+			require.Equal(t, "700.500000000000000000000000000000", positive)
+			require.Equal(t, "-699.500000000000000000000000000000", negative)
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// 100.5 fits at scale 30 but not at the full working scale of 36.

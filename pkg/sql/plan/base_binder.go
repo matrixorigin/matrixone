@@ -1210,7 +1210,9 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 			quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
 			result = MakePlan2Decimal128ExprWithType(quotient, &resultType)
 		}
-		if b.division.working && castType == nil && scale != displayScale {
+		// Even a complete nine-digit group (e.g. scale 27) can overflow
+		// DECIMAL128 when a 20-digit integer is aligned with this quotient.
+		if b.division.working && castType == nil && (scale != displayScale || scale+20 > 38) {
 			b.division.remember(result, quotientType(displayScale))
 		}
 		return result, nil
@@ -3381,6 +3383,24 @@ func (b *baseBinder) visibleDivision(expr *Expr, text bool) (*Expr, error) {
 	return b.bindFunction(name, args)
 }
 
+// Addition and subtraction align coefficients at the larger scale. The
+// aligned operands and a possible carry must fit, even when the quotient
+// itself fits in DECIMAL128. Keep each input at its own scale until then.
+func divisionSumNeedsWide(left, right types.Type) bool {
+	var integral, scale int32
+	for _, t := range [...]types.Type{left, right} {
+		if t.Oid.IsDecimal() {
+			scale = max(scale, t.Scale)
+			integral = max(integral, t.Width-t.Scale)
+		} else if digits, ok := function.IntegerDecimalDigits(t); ok {
+			integral = max(integral, digits)
+		} else {
+			return false
+		}
+	}
+	return integral+scale+1 > types.T_decimal128.ToType().Width
+}
+
 // Resolve the ordinary overload only when a quotient has hidden digits.
 // Numeric inputs use the working value. A conversion to text must see the
 // declared scale, even inside a comparison or another numeric expression.
@@ -3425,6 +3445,26 @@ func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error
 		}
 	}
 	ret := resolved.GetReturnType()
+	if (name == "+" || name == "-") && len(args) == 2 && ret.Oid.IsDecimal() {
+		// The working and declared scales can require different widths.
+		// Widen one decimal input to select the wide arithmetic overload.
+		left, right := makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])
+		if left.Oid != types.T_decimal256 && right.Oid != types.T_decimal256 && divisionSumNeedsWide(left, right) {
+			i := 0
+			if !left.Oid.IsDecimal() {
+				i = 1
+			}
+			target := args[i].Typ
+			target.Id = int32(types.T_decimal256)
+			args[i], err = appendCastBeforeExpr(b.GetContext(), args[i], target)
+			if err != nil {
+				return Type{}, err
+			}
+		}
+		if divisionSumNeedsWide(visible[0], visible[1]) {
+			ret = types.New(types.T_decimal256, 65, ret.Scale)
+		}
+	}
 	return makePlan2Type(&ret), nil
 }
 
