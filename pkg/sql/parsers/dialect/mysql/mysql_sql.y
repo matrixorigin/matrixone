@@ -14093,6 +14093,7 @@ name_braces:
 
 name_confict:
     ASCII
+|   DEFAULT
 |   CHARSET
 |   COALESCE
 |   COLLATION

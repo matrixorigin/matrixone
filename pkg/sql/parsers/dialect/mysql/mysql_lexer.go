@@ -312,13 +312,6 @@ func (l *Lexer) Lex(lval *yySymType) int {
 			return l.Lex(lval)
 		}
 	}
-	if typ == DEFAULT && (l.lastToken == SELECT || l.lastToken == ',' || l.lastToken == '(') {
-		ahead := *l.scanner
-		if next, _ := ahead.Scan(); next == '(' {
-			typ = ID
-			str = "default"
-		}
-	}
 
 	// Otherwise the parser shifts an implicit alias (SELECT x member FROM t)
 	// as the start of the MEMBER [OF] (...) predicate.

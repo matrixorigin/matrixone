@@ -1417,6 +1417,10 @@ func NewUnsupportedPS(ctx context.Context) *Error {
 	return newError(ctx, ErrUnsupportedPS)
 }
 
+func NewNoDefaultForField(ctx context.Context, column string) error {
+	return WithMySQLDiagnostic(NewInvalidInputf(ctx, "Field '%s' doesn't have a default value", column), ER_NO_DEFAULT_FOR_FIELD, "HY000")
+}
+
 func NewBadNullError(ctx context.Context, column string) *Error {
 	return newError(ctx, ErrBadNullError, column)
 }

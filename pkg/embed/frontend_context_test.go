@@ -501,7 +501,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 					{"360 * (1/2)", "180." + zeros},
 					{"(1/2) * -360", "-180." + zeros},
 					{"(1/2) * 1000000000000", "500000000000." + zeros},
-					{"(90/1) / (1/2)", "180." + zeros},
+					{"(90/1) / (1/2)", "180." + strings.Repeat("0", 30)},
 					{"(9007199254740992/1) * (1/2)", "4503599627370496." + zeros},
 					{"(1/2) * 340", "170." + zeros},
 					{"(1/2) * 341", "170" + suffix},
@@ -565,27 +565,229 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from amounts").Scan(&changed))
 			require.Equal(t, 180, changed)
 		})
-		t.Run("quotient predicate is independent of other rows", func(t *testing.T) {
+		t.Run("nested division preserves predicate and write sets", func(t *testing.T) {
+			exec(t, "create table quotient_batch (id int primary key, n bigint, d decimal(28,0), hits int default 0)")
+			exec(t, "insert into quotient_batch(id,n,d) values (1,0,1000000000000)")
+			exec(t, "set session div_precision_increment=4")
+			// The display is zero, but the exact result 2.5e-13 is positive.
+			var value string
+			var positive, negative, rounded int
+			require.NoError(t, conn.QueryRowContext(ctx, `select (n+1/4)/d, (n+1/4)/d>0,
+ (n-1/4)/d<0, cast((n+1/4)/d as decimal(12,8))=0 from quotient_batch`).
+				Scan(&value, &positive, &negative, &rounded))
+			require.Equal(t, "0.00000000", value)
+			require.Equal(t, []int{1, 1, 1}, []int{positive, negative, rounded})
+			exec(t, "update quotient_batch set hits=hits+1 where (n+1/4)/d>0")
+			exec(t, "delete from quotient_batch where (n+1/4)/d=0")
+			var hits int
+			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
+			require.Equal(t, 1, hits)
+
+			// Comparing the two quotients only to each other can mask an
+			// early rounding to zero. Check each against an independent bound.
+			var inline, alias, product, scalar, converted int
+			require.NoError(t, conn.QueryRowContext(ctx, `select 10000.0/d>0, v>0,
+ (10000.0/d)*0.000001>0, (select 10000.0/d)>0, cast(v as decimal(12,4))>0
+ from (select d,10000.0/d v from quotient_batch) s`).
+				Scan(&inline, &alias, &product, &scalar, &converted))
+			require.Equal(t, []int{1, 1, 1, 1, 0}, []int{inline, alias, product, scalar, converted})
+			exec(t, "delete from quotient_batch where 10000.0/d in (0,1)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select id from quotient_batch").Scan(&hits))
+			require.Equal(t, 1, hits)
+
+			// At a group boundary the first division's working and visible
+			// scales coincide. A second division still adds precision.
 			exec(t, "set session div_precision_increment=27")
-			exec(t, "create table quotient_batch (id int, n bigint, d decimal(28,0), hits int default 0)")
-			exec(t, "insert into quotient_batch(id,n,d) values (1, 0, '1000000000000000000000000000')")
+			exec(t, "update quotient_batch set d='1000000000000000000000000000'")
 			check := func() {
 				t.Helper()
-				var id, positive int
-				var value string
+				var id int
 				require.NoError(t, conn.QueryRowContext(ctx,
-					"select id, (n+3/4)/d, (n+3/4)/d > 0 from quotient_batch order by id").Scan(&id, &value, &positive))
+					"select id, (n+3/4)/d, (n+1/4)/d > 0 from quotient_batch order by id").Scan(&id, &value, &positive))
 				require.Equal(t, 1, id)
-				require.Equal(t, "0."+strings.Repeat("0", 26)+"1", value)
+				require.Equal(t, "0."+strings.Repeat("0", 27)+"750", value)
 				require.Equal(t, 1, positive)
 				exec(t, "update quotient_batch set hits=hits+1 where (n+3/4)/d > 0")
 			}
 			check()
 			exec(t, "insert into quotient_batch(id,n,d) values (2, 1000000000000, '1000000000000000000000000000')")
 			check()
-			var hits int
 			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
-			require.Equal(t, 2, hits)
+			require.Equal(t, 3, hits)
+
+			exec(t, "set session div_precision_increment=30")
+			exec(t, "create table wide_divisor(n bigint, d decimal(65,0))")
+			exec(t, "insert into wide_divisor values (0,'1"+strings.Repeat("0", 64)+"')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select (n+1/4)/d>0 from wide_divisor").Scan(&positive))
+			require.Equal(t, 1, positive)
+			exec(t, "insert into wide_divisor values (0,'"+strings.Repeat("9", 65)+"')")
+			_, err := conn.ExecContext(ctx, "delete from wide_divisor where (n+1/4)/d=0")
+			var rangeErr *mysql.MySQLError
+			require.ErrorAs(t, err, &rangeErr)
+			require.Equal(t, uint16(1690), rangeErr.Number)
+			var remaining int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from wide_divisor").Scan(&remaining))
+			require.Equal(t, 2, remaining)
+		})
+		t.Run("division uses the selected arm before coercion", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			exec(t, "create table denominators(id int primary key, n int, d int)")
+			exec(t, "insert into denominators values (1,1,3),(2,1,3),(3,0,3),(4,0,-3)")
+			const different = "(n+1/4)/d <> (n+1/4)/(case when id=2 then 1/2 else d end)"
+			stmt, err := conn.PrepareContext(ctx, "select "+different+" from denominators where id=?")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for id, want := range []int{0, 1, 0, 0} {
+				var got int
+				require.NoError(t, stmt.QueryRowContext(ctx, id+1).Scan(&got))
+				require.Equal(t, want, got)
+			}
+			// The arms can have identical display scales and different
+			// working scales. Both forms must select only the second row.
+			var changed int
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from denominators where
+ (n+1/4)/cast(d as decimal(20,4)) <> (n+1/4)/if(id=2,1/2,cast(d as decimal(20,4)))`).Scan(&changed))
+			require.Equal(t, 1, changed)
+			// Read the affected keys inside the transaction. Counts alone
+			// cannot tell whether the condition selected the right row.
+			exec(t, "begin")
+			exec(t, "delete from denominators where (n+1/4)/abs(d) <> (n+1/4)/(select if(false,1/2,3))")
+			var ids string
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
+			require.Equal(t, "1,2,3,4", ids)
+			for _, divisor := range []string{
+				"abs(if(id=2,1/2,d)+0)",
+				"(select if(id=2,1/2,abs(d)))",
+				"(select if(x.id=2,1/2,abs(x.d)) from denominators x where x.id=t.id)",
+				"(select max(if(x.id=2,1/2,abs(x.d))) from denominators x where x.id=t.id)",
+			} {
+				exec(t, "update denominators t set n=n+10 where (n+1/4)/abs(d) <> (n+1/4)/"+divisor)
+			}
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(n order by id) from denominators").Scan(&ids))
+			require.Equal(t, "1,41,0,0", ids)
+			exec(t, "rollback")
+			// A derived filter must not delete equal integer arms because
+			// another arm adds fractional digits to the storage type.
+			const arm = "select id,n,d,if(id=2,0.250000,d) as v from denominators"
+			for _, source := range []string{
+				"select distinct id,n,d,if(id=2,0.250000,d) as v from denominators",
+				arm + " where id<3 union all " + arm + " where id>=3",
+				arm + " where id<3 union all select id,n,d,cast(d as decimal(12,4)) from denominators where id>=3",
+			} {
+				exec(t, "begin")
+				exec(t, "delete from denominators where id in (select id from ("+source+") q where (n+1/4)/d <> (n+1/4)/v)")
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
+				require.Equal(t, "1,3,4", ids, source)
+				exec(t, "rollback")
+			}
+			// A predicate using both inputs cannot run inside just one of
+			// them. It observes the declared scale of the stored value.
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from
+ (select distinct id,n,d,if(id=2,0.250000,d) v from denominators) q
+ where exists (select 1 from denominators x where x.id=q.id
+ and (q.n+1/4)/x.d<>(q.n+1/4)/q.v)`).Scan(&changed))
+			require.Equal(t, 4, changed)
+			// Equal visible results collapse even when their selected scales differ.
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from
+ (select distinct if(id=1,3.000000,d) as v from denominators) q`).Scan(&changed))
+			require.Equal(t, 2, changed)
+
+			// An alias must behave like its inline operand both with and
+			// without a surrounding exact division. A CAST still rounds.
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from
+ (select d,1.0/d as v,cast(1.0/d as decimal(10,4)) as r from denominators) q
+ where v<>1.0/d or abs(1.0/d)<>abs(v) or 1/v<>1/(1.0/d) or (1+1/4)/v<>(1+1/4)/(1.0/d)
+ or (1+1/4)/r=(1+1/4)/(1.0/d)`).Scan(&changed))
+			require.Zero(t, changed)
+
+			// LIMIT materializes 1/3 as 0.3333. Only that row differs from
+			// the inline value. The other rows are already exact.
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id) from
+ (select id,if(id=1,1/3,0.3333) v from denominators order by id limit 4) q
+ where 1/v<>1/if(id=1,1/3,0.3333)`).Scan(&ids))
+			require.Equal(t, "1", ids)
+
+			// MIN and MAX take the scale of the winning row. SUM also
+			// includes the fractional row, which wins neither extremum.
+			var lo, hi, total int
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ (1+1/4)/min(if(id=2,1/2,d)) = (1+1/4)/(-3),
+ (1+1/4)/max(if(id=2,1/2,d)) = (1+1/4)/3,
+ (1+1/4)/sum(if(id=2,1/2,d)) = (1+1/4)/(7/2) from denominators`).Scan(&lo, &hi, &total))
+			require.Equal(t, []int{1, 1, 1}, []int{lo, hi, total})
+
+			// The physical selector is not a fifth CTE column.
+			const projected = `with q(label,n,d,v) as
+ (select id+100,n,d,if(id=2,1/2,d) from denominators order by id)
+ select group_concat(label order by label) from q where `
+			for _, filter := range []string{
+				"(n+1/4)/d <> (n+1/4)/(v*1)",
+				"exists(select 1 from denominators x where x.id+100=q.label and (q.n+1/4)/q.d <> (q.n+1/4)/q.v)",
+			} {
+				require.NoError(t, conn.QueryRowContext(ctx, projected+filter).Scan(&ids), filter)
+				require.Equal(t, "102", ids, filter)
+			}
+			err = conn.QueryRowContext(ctx, "with q(i,n,d,v,extra) as ("+arm+") select count(*) from q").Scan(&changed)
+			require.ErrorContains(t, err, "4 columns available but 5 columns specified")
+			// Membership compares one value from each arm, even when
+			// the first arm computes its quotient at a row-dependent scale.
+			require.NoError(t, conn.QueryRowContext(ctx, `select 0 in (
+ select distinct (1+1/4)/if(id=2,0.250000,d) from denominators where id<3
+ union all select 0 from denominators where id>=3)`).Scan(&changed))
+			require.Equal(t, 1, changed)
+			// Hidden precision cannot change a scalar's arity, NULL on
+			// empty input, or the error on more than one row.
+			var empty sql.NullString
+			require.NoError(t, conn.QueryRowContext(ctx, "select (1+1/4)/(select if(id=2,1/2,d) from denominators where id=0)").Scan(&empty))
+			require.False(t, empty.Valid)
+			err = conn.QueryRowContext(ctx, "select (1+1/4)/(select if(id=2,1/2,d) from denominators)").Scan(&empty)
+			var multi *mysql.MySQLError
+			require.ErrorAs(t, err, &multi)
+			require.Equal(t, uint16(1242), multi.Number)
+
+			// The fractional scales add in the product. At 9+6 the
+			// selected quotient needs a fourth group, not three.
+			var product string
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ cast((n+1/4)/(if(id=1,7/2,d)*1.000000) as decimal(48,30))
+ from denominators where id=1`).Scan(&product))
+			require.Equal(t, "0.357142857142857142857142857143", product)
+			// The storage width of an arithmetic wrapper must not change
+			// precision when the quotient reaches the coefficient limit.
+			exec(t, "set session div_precision_increment=30")
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id)
+ from denominators where (n+1/4)/d <> (n+1/4)/((if(id=2,1/2,d)+0)*1)`).Scan(&ids))
+			require.Equal(t, "2", ids)
+			exec(t, "set session div_precision_increment=4")
+			_, err = conn.ExecContext(ctx, "delete from denominators where (n+1/4)/if(rand()>0.5,1/2,d)>0")
+			require.ErrorContains(t, err, "volatile condition")
+			// The same selector is safe when only the numeric value is used.
+			const volatileMax = "(select max(if(rand()>=0,1/2,d)) from denominators)"
+			require.NoError(t, conn.QueryRowContext(ctx, "select 1+"+volatileMax+">0").Scan(&changed))
+			require.Equal(t, 1, changed)
+			err = conn.QueryRowContext(ctx, "select (1+1/4)/"+volatileMax).Scan(&empty)
+			require.ErrorContains(t, err, "volatile condition")
+			exec(t, "delete from denominators where "+different)
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
+			require.Equal(t, "1,3,4", ids)
+
+			// At increment 1 a DECIMAL sub-division contributes a full group
+			// of nine digits, even when selected inside another expression.
+			exec(t, "set session div_precision_increment=1")
+			exec(t, "alter table denominators modify d decimal(20,0)")
+			exec(t, "update denominators set d='1000000000000000000' where id=3")
+			var direct, mixed, uniform int
+			require.NoError(t, conn.QueryRowContext(ctx, `select (n+1/4)/(d/2)>0,
+ (n+1/4)/if(id=1,1/2,d/2)>0, (n+1/4)/if(id=1,d/3,d/2)>0
+ from denominators where id=3`).Scan(&direct, &mixed, &uniform))
+			require.Equal(t, []int{1, 1, 1}, []int{direct, mixed, uniform})
+			// Equal scales still require the unrounded working value.
+			require.NoError(t, conn.QueryRowContext(ctx, `select id from
+ (select id,n,if(id=1,d/3,d/2) v from denominators) q where id=3 and (n+1/4)/v>0`).Scan(&direct))
+			require.Equal(t, 3, direct)
+			require.NoError(t, conn.QueryRowContext(ctx, `select (0+1/4)/max(if(id=1,d/3,d/2))>0
+ from denominators where id=3`).Scan(&direct))
+			require.Equal(t, 1, direct)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
@@ -617,21 +819,90 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, -7.0/3, ordinary)
 			require.False(t, zeroDivisor.Valid)
 		})
-		t.Run("strict mode", func(t *testing.T) {
-			exec(t, "create table dst(id int, v int default 7)")
+		t.Run("dropped and explicit NULL defaults", func(t *testing.T) {
+			noDefault := func(err error) {
+				t.Helper()
+				var mysqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, uint16(1364), mysqlErr.Number)
+				require.Equal(t, "HY000", string(mysqlErr.SQLState[:]))
+			}
+			exec(t, "create table dst(id int primary key, v int default 7)")
+			exec(t, "insert into dst(id) values (1)")
+			stmt, err := conn.PrepareContext(ctx, "select default(v) from dst where id=?")
+			require.NoError(t, err)
+			defer stmt.Close()
+			var v sql.NullInt64
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
+			require.Equal(t, sql.NullInt64{Int64: 7, Valid: true}, v)
 			exec(t, "alter table dst alter column v drop default")
-			const insert = "insert into dst(id) select id from src"
 			exec(t, "set session sql_mode=''")
+			noDefault(stmt.QueryRowContext(ctx, 1).Scan(&v))
+			const insert = "insert into dst(id) select id from src"
 			exec(t, insert)
+			exec(t, "delete from dst where id=7 and v is null")
+			update, err := conn.PrepareContext(ctx, "update dst set v=default where id=?")
+			require.NoError(t, err)
+			defer update.Close()
+			_, err = update.ExecContext(ctx, 1)
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
+			require.Equal(t, sql.NullInt64{Valid: true}, v)
+			exec(t, "update dst set v=7 where id=1")
 			exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
-			_, err := conn.ExecContext(ctx, insert)
-			var mysqlErr *mysql.MySQLError
-			require.ErrorAs(t, err, &mysqlErr)
-			require.Equal(t, uint16(1364), mysqlErr.Number)
-			var count, nonNull int
-			require.NoError(t, conn.QueryRowContext(ctx, "select count(*), count(v) from dst").Scan(&count, &nonNull))
-			require.Equal(t, 1, count)
-			require.Zero(t, nonNull)
+			_, err = update.ExecContext(ctx, 1)
+			noDefault(err)
+			for _, query := range []string{insert, "insert into dst select 2, default(v) from dst where id=1",
+				"update dst set v=default(v) where id=1", "update dst set v=default order by id limit 1",
+				"replace into dst(id) values (1)"} {
+				_, err = conn.ExecContext(ctx, query)
+				noDefault(err)
+			}
+			exec(t, "update dst set v=default where id=-1")
+			exec(t, "insert into dst(id) select id from src where id=-1")
+			exec(t, "set session sql_mode='TRADITIONAL'")
+			_, err = conn.ExecContext(ctx, "insert into dst values(2,default)")
+			noDefault(err)
+			exec(t, "insert into dst values(2,NULL)")
+			exec(t, "insert ignore into dst(id) values (3)")
+			var count, sum int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(v) from dst").Scan(&count, &sum))
+			require.Equal(t, 3, count)
+			require.Equal(t, 7, sum)
+			exec(t, "update ignore dst set v=default order by id limit 1")
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
+			require.Equal(t, sql.NullInt64{Valid: true}, v)
+			exec(t, "alter table dst alter column v set default NULL")
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
+			require.False(t, v.Valid)
+			exec(t, "alter table dst alter column v set default 74")
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
+			require.Equal(t, sql.NullInt64{Int64: 74, Valid: true}, v)
+			exec(t, "insert into dst values (1,-1),(4,default(dst.v)) on duplicate key update v=default(dst.v)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst where v=74").Scan(&count))
+			require.Equal(t, 2, count)
+			_, err = conn.ExecContext(ctx, "insert into dst values (5,default(other.v))")
+			require.ErrorContains(t, err, "unknown table 'other'")
+
+			// Named lookup returns labels. After DROP, ENUM still supports
+			// implicit assignment while a named lookup requires a default.
+			exec(t, "create table choices(id int primary key, e enum('a','b') default 'b', s set('x','y') default 'x,y', j json default null)")
+			exec(t, "insert into choices(id,j) values(1,'{}')")
+			var label, members string
+			require.NoError(t, conn.QueryRowContext(ctx, "select default(e),default(s) from choices").Scan(&label, &members))
+			require.Equal(t, "b", label)
+			require.Equal(t, "x,y", members)
+			exec(t, "alter table choices alter e drop default")
+			noDefault(conn.QueryRowContext(ctx, "select default(e) from choices").Scan(&label))
+			exec(t, "update choices set e=default")
+			exec(t, "insert into choices(id) values(2)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from choices where e is null").Scan(&count))
+			require.Equal(t, 2, count)
+			exec(t, "alter table choices alter j drop default")
+			exec(t, "update ignore choices set j=default where id=1")
+			var jsonValue string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(j as char) from choices where id=1").Scan(&jsonValue))
+			require.Equal(t, "null", jsonValue)
 		})
 	})
 }

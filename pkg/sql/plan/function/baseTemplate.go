@@ -1625,8 +1625,9 @@ func hasEvaluableRows(rsNull *nulls.Nulls, length int) bool {
 }
 
 func specialTemplateForDivFunction[
-	T constraints.Float, T2 constraints.Float | int64](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
+	T constraints.Float | types.Decimal128 | types.Decimal256, T2 constraints.Float | int64 | types.Decimal128 | types.Decimal256](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
 	divFn func(v1, v2 T) (T2, error), selectList *FunctionSelectList) error {
+	var zero T
 	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[T2](result)
 	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
@@ -1659,7 +1660,7 @@ func specialTemplateForDivFunction[
 		if ifNull {
 			nulls.AddRange(rsNull, 0, uint64(length))
 		} else {
-			if v2 == 0 {
+			if v2 == zero {
 				if checkDivisionByZeroBehavior(proc, selectList) {
 					return moerr.NewDivByZeroNoCtx()
 				}
@@ -1692,7 +1693,7 @@ func specialTemplateForDivFunction[
 						continue
 					}
 					v2, _ := p2.GetValue(i)
-					if v2 == 0 {
+					if v2 == zero {
 						if checkDivisionByZeroBehavior(proc, selectList) {
 							return moerr.NewDivByZeroNoCtx()
 						}
@@ -1710,7 +1711,7 @@ func specialTemplateForDivFunction[
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
 					v2, _ := p2.GetValue(i)
-					if v2 == 0 {
+					if v2 == zero {
 						if checkDivisionByZeroBehavior(proc, selectList) {
 							return moerr.NewDivByZeroNoCtx()
 						}
@@ -1740,7 +1741,7 @@ func specialTemplateForDivFunction[
 			if !hasEvaluableRows(rsNull, length) {
 				return nil
 			}
-			if v2 == 0 {
+			if v2 == zero {
 				if checkDivisionByZeroBehavior(proc, selectList) {
 					return moerr.NewDivByZeroNoCtx()
 				}
@@ -1787,7 +1788,7 @@ func specialTemplateForDivFunction[
 			}
 			v1, _ := p1.GetValue(i)
 			v2, _ := p2.GetValue(i)
-			if v2 == 0 {
+			if v2 == zero {
 				if checkDivisionByZeroBehavior(proc, selectList) {
 					return moerr.NewDivByZeroNoCtx()
 				}
@@ -1809,7 +1810,7 @@ func specialTemplateForDivFunction[
 	for i := uint64(0); i < rowCount; i++ {
 		v1, _ := p1.GetValue(i)
 		v2, _ := p2.GetValue(i)
-		if v2 == 0 {
+		if v2 == zero {
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}

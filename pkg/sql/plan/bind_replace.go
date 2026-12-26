@@ -1304,7 +1304,7 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 			projList1 = append(projList1, nil)
 			projList2 = append(projList2, nil)
 		} else {
-			defExpr, err := getDefaultExpr(builder.GetContext(), col)
+			defExpr, err := assignmentDefault(builder.GetContext(), col, false)
 			if err != nil {
 				return 0, nil, nil, err
 			}

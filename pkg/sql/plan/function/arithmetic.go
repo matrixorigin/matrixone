@@ -438,11 +438,11 @@ func multiFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return mulFloat64WithOverflowCheck(proc.Ctx, v1, v2)
 		}, selectList)
 	case types.T_decimal64:
-		return decimalBatchArith[types.Decimal64, types.Decimal128](parameters, result, proc, length, d64Mul, selectList)
+		return decimalProductBatch(parameters, result, proc, length, d64Mul, d64MulAtScale, selectList)
 	case types.T_decimal128:
-		return decimalBatchArith[types.Decimal128, types.Decimal128](parameters, result, proc, length, d128Mul, selectList)
+		return decimalProductBatch(parameters, result, proc, length, d128Mul, d128MulAtScale, selectList)
 	case types.T_decimal256:
-		return decimalBatchArith[types.Decimal256, types.Decimal256](parameters, result, proc, length, d256Mul, selectList)
+		return decimalProductBatch(parameters, result, proc, length, d256Mul, d256MulAtScale, selectList)
 
 	case types.T_array_float32:
 		return opBinaryBytesBytesToBytesWithErrorCheck(parameters, result, proc, length, multiFnArray[float32], selectList)
@@ -456,6 +456,21 @@ func multiFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	panic("unreached code")
 }
 
+// A product consumed by exact division can require all fractional digits.
+// Keep standalone multiplication on the ordinary scale and the same kernels.
+func decimalProductBatch[T templateDec, R templateDecOut](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
+	multiply func([]T, []T, []R, int32, int32, *nulls.Nulls) error,
+	atScale func([]T, []T, []R, int32, int32, int32, *nulls.Nulls) error, rows *FunctionSelectList) error {
+	scale := result.GetResultVector().GetType().Scale
+	l, r := parameters[0].GetType().Scale, parameters[1].GetType().Scale
+	if scale == l+r && scale > decimalMulScale(l, r) {
+		multiply = func(l, r []T, dst []R, ls, rs int32, ns *nulls.Nulls) error {
+			return atScale(l, r, dst, ls, rs, scale, ns)
+		}
+	}
+	return decimalBatchArith(parameters, result, proc, length, multiply, rows)
+}
+
 func divFnVectorScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	vectorIdx, scalarIdx := 0, 1
 	vectorAndScalarParams := []*vector.Vector{parameters[vectorIdx], parameters[scalarIdx]}
@@ -463,6 +478,90 @@ func divFnVectorScalar(parameters []*vector.Vector, result vector.FunctionResult
 		return vectorScalarOp[float32](vectorAndScalarParams, result, proc, length, "/", selectList)
 	} else {
 		return vectorScalarOp[float64](vectorAndScalarParams, result, proc, length, "/", selectList)
+	}
+}
+
+// WorkingDivideOverload consumes an exact quotient. It truncates at the
+// last working digit. Only a later conversion to the display scale rounds.
+const WorkingDivideOverload = 3
+
+// MaxWorkingScale is the precision limit used for exact SQL division.
+const MaxWorkingScale = 65
+
+func workingDivide(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *FunctionSelectList) error {
+	left, right := parameters[0].GetType(), parameters[1].GetType()
+	out := result.GetResultVector().GetType()
+	shift := out.Scale - left.Scale + right.Scale
+	if out.Oid == types.T_decimal128 {
+		err := specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal128) (z types.Decimal128, err error) {
+			err = d128IntDivOne(x, y, &z, shift, nil, 0, true, left.Scale, right.Scale)
+			return
+		}, rows)
+		if err == nil && len(parameters) == 3 {
+			truncateWorkingDigits[types.Decimal128](result.GetResultVector(), parameters[2])
+		}
+		return err
+	}
+	err := specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal256) (types.Decimal256, error) {
+		a, b := x, y
+		negative := d256Abs(&a) ^ d256Abs(&b)
+		var q types.Decimal256
+		if d256MulPow10(&a, shift) {
+			var err error
+			q, err = a.Div256Trunc(b)
+			if err != nil {
+				return q, err
+			}
+			d256Negate(&q, negative)
+		} else if !d256MulQuo(x, y, shift, decimalTruncQuotient, &q) {
+			return q, moerr.NewOutOfRange(proc.Ctx, "DECIMAL", "division")
+		}
+		// At the DECIMAL width limit the last nine-digit group is
+		// incomplete. Never turn an unrepresentable quotient into a
+		// zero that can match a write predicate.
+		if out.Scale == MaxWorkingScale && d256IsZero(q) && !d256IsZero(x) {
+			return q, moerr.NewOutOfRange(proc.Ctx, "DECIMAL", "division")
+		}
+		return q, nil
+	}, rows)
+	if err == nil && len(parameters) == 3 {
+		truncateWorkingDigits[types.Decimal256](result.GetResultVector(), parameters[2])
+	}
+	return err
+}
+
+// The vector has one scale. Clear only the extra digits contributed by
+// unselected branches and keep the vector's scale for the next operation.
+func truncateWorkingDigits[T interface {
+	types.Decimal128 | types.Decimal256
+}](out, scales *vector.Vector) {
+	scale := out.GetType().Scale
+	digits := vector.GenerateFunctionFixedTypeParameter[int64](scales)
+	values := vector.MustFixedColNoTypeCheck[T](out)
+	for i := range values {
+		n, null := digits.GetValue(uint64(i))
+		if null || n >= int64(scale) || out.IsNull(uint64(i)) {
+			continue
+		}
+		drop := scale - int32(n)
+		// Work on the magnitude and restore its sign after truncation.
+		// Rescaling toward zero cannot increase the original coefficient.
+		switch x := any(&values[i]).(type) {
+		case *types.Decimal128:
+			sign := d128Abs(x)
+			for n := drop; n > 0; n -= 19 {
+				d128QuoRem(x, types.Pow10[min(19, n)])
+			}
+			d128MulPow10(x, drop)
+			d128Negate(x, sign)
+		case *types.Decimal256:
+			sign := d256Abs(x)
+			for n := drop; n > 0; n -= 19 {
+				d256QuoRem(x, types.Pow10[min(19, n)])
+			}
+			d256MulPow10(x, drop)
+			d256Negate(x, sign)
+		}
 	}
 }
 
