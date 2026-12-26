@@ -300,6 +300,12 @@ func evalScalarExpression(
 		compiler := ses.GetTxnCompileCtx()
 		defer compiler.SetDatabase(compiler.GetDatabase())
 		compiler.SetDatabase(execCtx.prepareStmt.defaultDatabase)
+		// Both the read-only check and doComQuery bind the compiler to
+		// tempExecCtx through result type inference. Keep the parent
+		// statement's marker ordinals when evaluating one assignment.
+		if domains := execCtx.prepareStmt.setParamDomains; len(domains) != 0 {
+			tempExecCtx.reqCtx = plan2.WithSetParameterDomains(tempExecCtx.reqCtx, domains)
+		}
 		tempExecCtx.remapDb = execCtx.prepareStmt.remapDb
 		tempExecCtx.boundUserVariableTypes = execCtx.prepareStmt.userVariableTypes
 		if types, changed := preparedVariableTypes(ses, tempExecCtx.boundUserVariableTypes); changed {
@@ -318,11 +324,11 @@ func evalScalarExpression(
 		tempExecCtx.input = &UserInput{isSetExpression: true, isPreparedExpression: preparedExpression}
 		compiler := ses.GetTxnCompileCtx()
 		compiler.SetExecCtx(&tempExecCtx)
-		p, err := buildPlanWithPrepareMode(execCtx.reqCtx, ses, compiler, compositedSelect, preparedExpression)
+		p, err := buildPlanWithPrepareMode(tempExecCtx.reqCtx, ses, compiler, compositedSelect, preparedExpression)
 		if err != nil {
 			return nil, err
 		}
-		return nil, checkTransactionPlan(execCtx.reqCtx, ses, nil, compositedSelect, p)
+		return nil, checkTransactionPlan(tempExecCtx.reqCtx, ses, nil, compositedSelect, p)
 	}
 
 	output := discardExpressionResult

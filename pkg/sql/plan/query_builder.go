@@ -5655,18 +5655,18 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			return
 		}
 	}
-	// ORDER BY, HAVING and DISTINCT must see the same labels as the
-	// original SELECT. Save any required bitmap outside the equality key
-	// until the final result projection has selected the rows for INTO.
+	// Keep labels visible to GROUP BY, DISTINCT, ORDER BY and HAVING.
+	// The final projection supplies the bitmap to the INTO target.
 	targets, _ := builder.GetContext().Value(ProcedureIntoKey{Select: stmt}).([]Type)
 	if len(targets) != resultLen {
 		targets = nil // The procedure reports the target count mismatch.
 	}
+	intoMaterialize := ctx.isDistinct || len(ctx.groups) > 0
 	for i, target := range targets {
 		if !needsSetBitmapForInto(ctx.projects[i], target) {
 			continue
 		}
-		if ctx.isDistinct || len(boundOrderBys) != 0 || rowFilter != nil {
+		if intoMaterialize || len(boundOrderBys) != 0 || rowFilter != nil {
 			if _, _, err = retainMemberProject(ctx, int32(i)); err != nil {
 				return
 			}
@@ -10617,10 +10617,14 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 	// table, but never for a write's input projection. In particular, an
 	// ordered DELETE needs the original bitmap to remove its index entry.
 	// GROUPING SETS branches carry internal sort keys to the enclosing UNION.
+	grouped := ctx.isDistinct || len(ctx.groups) > 0
 	materialize := restoreMember && !ctx.isGroupingSet &&
 		(ctx.memberConsumer == derivedMember || ctx.memberConsumer == projectedMember || ctx.memberConsumer == unionAllMember) &&
-		(ctx.isDistinct || len(ctx.groups) > 0 || (ctx.memberConsumer == derivedMember && node.Limit != nil))
-	if node.NodeType == plan.Node_PROJECT && (!materialize || !slices.ContainsFunc(ctx.projects[:resultLen], ambiguousSetDisplay)) {
+		(grouped || (ctx.memberConsumer == derivedMember && node.Limit != nil))
+	// A plain GROUP BY can end at PROJECT with hidden INTO bitmaps.
+	intoMaterialize := grouped && len(intoTargets) != 0 && len(ctx.mysqlSpecialRawProjectPositions) != 0
+	if node.NodeType == plan.Node_PROJECT && !intoMaterialize &&
+		(!materialize || !slices.ContainsFunc(ctx.projects[:resultLen], ambiguousSetDisplay)) {
 		ctx.results = ctx.projects
 		return nodeID, nil
 	}
@@ -10634,9 +10638,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		pos := int32(i)
 		into := i < len(intoTargets) && needsSetBitmapForInto(expr, intoTargets[i])
 		var ref *Expr
-		if (materialize || into && ctx.isDistinct) && ambiguousSetDisplay(expr) {
-			// Equal labels can have different source bitmaps. DISTINCT
-			// exposes the canonical member set of the resulting label.
+		if (materialize || into && grouped) && ambiguousSetDisplay(expr) {
+			// Equal labels can have different source bitmaps. Recover the
+			// canonical member set from the label of the group.
 			var err error
 			ref, err = builder.materializedSetBitmap(GetColExpr(expr.Typ, sourceTag, pos), expr.GetF().Args[1].Typ)
 			if err != nil {

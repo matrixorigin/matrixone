@@ -542,7 +542,10 @@ const ProcedureUserVariablePrefix = "\x00@"
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	name := astExpr.Name
-	if !astExpr.System && b.sysCtx != nil && b.sysCtx.Value(defines.InSp{}) == true {
+	// A prepared plan can enter a procedure after a session-side rebind.
+	// Keep explicit @ references distinct from bare locals in either scope.
+	prepared := b.builder != nil && b.builder.isPrepareStatement
+	if !astExpr.System && (prepared || b.sysCtx != nil && b.sysCtx.Value(defines.InSp{}) == true) {
 		name = ProcedureUserVariablePrefix + name
 	}
 	typ := types.T_text.ToType()
@@ -568,7 +571,7 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 			if resolveErr == nil && types.T(resolved.Id) != types.T_any {
 				typ = makeTypeByPlan2Type(resolved)
 				members, memberCollation = resolved.Enumvalues, resolved.EnumCollation
-				boundKind, frozen = kind, isFrozen || b.builder.isPrepareStatement
+				boundKind, frozen = kind, isFrozen || prepared
 				if kind.IsString() && (b.builder.bindingSetExpression || collation == types.CharsetBinary) {
 					typ.Charset = collation
 				} else if kind.IsString() {

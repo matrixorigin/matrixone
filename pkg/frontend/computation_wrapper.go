@@ -900,6 +900,30 @@ func bindExecutePreparedParams(reqCtx context.Context, cwft *TxnComputationWrapp
 		if err != nil {
 			return err
 		}
+		// Account DDL reads string arguments directly through strParamBinder,
+		// bypassing the expression binder that renders SET labels.
+		switch prepareStmt.PrepareStmt.(type) {
+		case *tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount:
+			for i, arg := range execPlan.Args {
+				if !types.IsSetType(types.T(arg.Typ.Id), arg.Typ.Enumvalues, arg.Typ.EnumCollation) || params.IsNull(uint64(i)) {
+					continue
+				}
+				bits, ok := paramVals[i].(plan2.ParamValue).Value.(uint64)
+				if !ok {
+					params.Free(cwft.proc.Mp())
+					return moerr.NewInvalidInput(reqCtx, "invalid SET bitmap")
+				}
+				label, err := types.ParseSetIndex(arg.Typ.Enumvalues, bits, arg.Typ.EnumCollation)
+				if err == nil {
+					err = vector.SetStringAt(params, i, label, cwft.proc.Mp())
+				}
+				if err != nil {
+					params.Free(cwft.proc.Mp())
+					return err
+				}
+				paramVals[i], paramKinds[i] = plan2.ParamValue{Value: label}, vector.PrepareParamNone
+			}
+		}
 		cwft.proc.SetOwnedPrepareParamsWithMeta(params, paramIsBin, paramKinds)
 		cwft.paramVals = paramVals
 	} else {
@@ -1633,7 +1657,20 @@ func createCompile(
 		})
 	}
 
-	err = retCompile.Compile(execCtx.reqCtx, plan, compileOutputCallback(stmt, fill))
+	compileCtx := execCtx.reqCtx
+	if ps := execCtx.prepareStmt; ps != nil && len(ps.setParamDomains) != 0 && plan.GetDdl().GetCreateTable().GetCreateAsSelectSql() != "" {
+		// CTAS reparses its source in a standalone INSERT ... SELECT,
+		// where marker numbers start at one again.
+		domains := ps.setParamDomains
+		if r := ps.parameters; r != nil && r.First != 1 {
+			domains = make(map[int]plan2.SetParameterDomain, len(ps.setParamDomains))
+			for pos, domain := range ps.setParamDomains {
+				domains[pos-r.First+1] = domain
+			}
+		}
+		compileCtx = plan2.WithSetParameterDomains(compileCtx, domains)
+	}
+	err = retCompile.Compile(compileCtx, plan, compileOutputCallback(stmt, fill))
 	if err != nil {
 		return
 	}
@@ -1696,12 +1733,15 @@ func buildPlanForCompileRetry(
 	ctx = withSessionNoUnsignedSubtraction(ctx, ses)
 	if prepared != nil {
 		currentContext := compilerContext.GetContext()
-		warningContext := currentContext
-		if warningContext == nil {
-			warningContext = ctx
+		retryContext := currentContext
+		if retryContext == nil {
+			retryContext = ctx
+		}
+		if len(prepared.setParamDomains) != 0 {
+			retryContext = plan2.WithSetParameterDomains(retryContext, prepared.setParamDomains)
 		}
 		compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(
-			warningContext, plan2.JSONMergeWarningInternalReprepare))
+			retryContext, plan2.JSONMergeWarningInternalReprepare))
 		defer compilerContext.SetContext(currentContext)
 	}
 	// No permission verification is required when retry execute buildPlan.

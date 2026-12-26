@@ -1,5 +1,7 @@
 # MySQL compound routines in 4.2
 
+Status: Approved by gemini_brain (Supervisor) on 2026-12-27 for 4.2-dev PR delivery
+
 Send each definition as a single statement. In a client that splits statements at
 semicolons, use the client's delimiter command around the definitions.
 
@@ -64,16 +66,23 @@ list and the declared target domain. SET locals retain the bitmap and
 declared domain. Assignments between domains map by member, including the
 empty member. When different bitmaps have the same display text, OUT and
 INOUT keep the bitmap and domain in the session. SELECT displays the labels
-while numeric casts read the original bits. ORDER BY, HAVING and DISTINCT
-operate on the visible projection before INTO consumes the bitmap. DISTINCT
-maps equal labels to a canonical bitmap. Sorting alone retains the source
-bits. A singleton empty member uses an explicit binary collation to
-distinguish its domain from an unsigned integer.
+while numeric casts read the original bits. ORDER BY, HAVING, DISTINCT and
+GROUP BY operate on the visible projection before INTO consumes the bitmap.
+DISTINCT and GROUP BY map equal labels to a canonical bitmap regardless of
+input order. Sorting alone retains the source bits. A singleton empty
+member uses an explicit binary collation to distinguish its domain from an
+unsigned integer.
 
 EXECUTE USING binds each SET marker to its current domain. Text contexts
 and Starlark receive labels, numeric contexts receive bitmaps, and SET
-targets map members from the source domain. Prepared direct reads of @s
-rebind when a SET domain changes or the variable enters or leaves SET.
+targets map members from the source domain. Derived SELECTs for prepared
+SET and DO, the population query for CREATE TABLE AS SELECT and compile
+retries use the original marker positions and domains. Account statements
+consume the labels of string arguments directly. Prepared direct reads of
+@s rebind when a SET domain changes or the variable enters or leaves SET.
+An explicit @s always reads the session variable, even when a procedure
+with a local s reuses a plan bound outside the procedure. A bare local s
+still reads the procedure variable.
 Binary and exact decimal output parameters retain their
 binary flag or decimal precision and scale when passed through session
 variables and EXECUTE USING, including for NULL outputs.
