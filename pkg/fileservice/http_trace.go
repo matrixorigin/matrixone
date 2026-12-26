@@ -219,6 +219,9 @@ func (t *traceInfo) ConnectDone(network, addr string, err error) {
 }
 
 func (t *traceInfo) TLSHandshakeStart() {
+	if t.lease.pool != nil {
+		t.lease.startSetup()
+	}
 	metric.FSHTTPTraceCounter.WithLabelValues("TLSHandshakeStart").Inc()
 	t.mu.Lock()
 	t.times.TLS.start()
@@ -226,6 +229,9 @@ func (t *traceInfo) TLSHandshakeStart() {
 }
 
 func (t *traceInfo) TLSHandshakeDone(cs tls.ConnectionState, err error) {
+	if t.lease.pool != nil {
+		t.lease.finishSetup()
+	}
 	if err != nil {
 		// Log TLS handshake failure for debugging
 		logutil.Debug("S3 TLS handshake failed",

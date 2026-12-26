@@ -47,7 +47,9 @@ func newHTTPTransport(t *http.Transport) *profilerRoundTripper[*http.Transport] 
 	pool := &httpConnPool{Transport: t, busy: make(map[httpOrigin]int)}
 	pool.plain.New = func() any {
 		h := &plainHTTPTrace{httpConnLease: httpConnLease{pool: pool}}
-		h.trace.GotConn = h.gotConn
+		h.trace.GotConn = h.acquired
+		h.trace.TLSHandshakeStart = h.startSetup
+		h.trace.TLSHandshakeDone = h.tlsDone
 		h.trace.PutIdleConn = h.returned
 		h.hooks = httptrace.WithClientTrace(context.Background(), &h.trace)
 		return h
@@ -129,7 +131,58 @@ type httpConnLease struct {
 	origin httpOrigin
 	conn   *profilerConn
 	active bool
+
+	// Setup callbacks may outlive the request or overlap a retry.
+	setups       int
+	pendingSetup bool
+	detached     []httpOrigin
 }
+
+func (p *httpConnPool) removeLocked(key httpOrigin) {
+	p.busy[key]--
+	if p.busy[key] == 0 {
+		delete(p.busy, key)
+	}
+}
+
+// An outstanding dial normally uses the waiting request's reservation.
+// It needs its own slot only after cancellation or an idle handoff.
+func (l *httpConnLease) startSetup() {
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	l.setups++
+	if l.active && l.conn == nil {
+		l.pendingSetup = true
+	} else {
+		l.detachLocked()
+	}
+}
+
+func (l *httpConnLease) detachLocked() {
+	l.pool.busy[l.origin]++
+	l.detached = append(l.detached, l.origin)
+}
+
+func (l *httpConnLease) finishSetup() {
+	p := l.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l.setups == 0 {
+		return
+	}
+	l.setups--
+	// TLS callbacks carry no dial ID. If a retry overlaps setup, keep
+	// each detached slot on its original route until setup quiesces.
+	if l.setups == 0 {
+		l.pendingSetup = false
+		for _, origin := range l.detached {
+			p.removeLocked(origin)
+		}
+		l.detached = nil
+	}
+}
+
+func (l *httpConnLease) tlsDone(tls.ConnectionState, error) { l.finishSetup() }
 
 func (l *httpConnLease) acquire(origin httpOrigin) {
 	p := l.pool
@@ -168,6 +221,10 @@ func (l *httpConnLease) gotConn(info httptrace.GotConnInfo) {
 	if c.owner != nil {
 		c.owner.releaseLocked()
 	}
+	if l.pendingSetup && info.Reused {
+		l.detachLocked()
+	}
+	l.pendingSetup = false
 	c.owner = l
 	l.conn = c
 }
@@ -189,17 +246,16 @@ func (l *httpConnLease) releaseLocked() {
 	if !l.active {
 		return
 	}
+	if l.pendingSetup {
+		l.detachLocked()
+		l.pendingSetup = false
+	}
+	l.pool.removeLocked(l.origin)
 	if l.conn != nil {
 		l.conn.owner = nil
 		l.conn = nil
 	}
-	p := l.pool
-	p.busy[l.origin]--
-	if p.busy[l.origin] == 0 {
-		delete(p.busy, l.origin)
-	}
 	l.active = false
-	l.origin = httpOrigin{}
 }
 
 func (l *httpConnLease) full() bool {
@@ -210,13 +266,61 @@ func (l *httpConnLease) full() bool {
 }
 
 // A response with no body can return its connection before RoundTrip
-// returns. Reuse the two private hooks only after both operations succeed.
+// returns. Reuse the private hooks only after both operations succeed.
 // Errors, early close and multiplexed requests need no special cleanup.
 type plainHTTPTrace struct {
 	httpConnLease
 	trace    httptrace.ClientTrace
 	hooks    context.Context
 	finished atomic.Bool
+	handoff  bool
+}
+
+// Only the private hooks can be pooled. Keep the caller's trace and
+// any composed callbacks local to this request, including late DNS events.
+func (h *plainHTTPTrace) hooksFor(parent *httptrace.ClientTrace) context.Context {
+	if parent == nil {
+		return h.hooks
+	}
+	trace := *parent
+	trace.GotConn = h.trace.GotConn
+	trace.PutIdleConn = h.trace.PutIdleConn
+	trace.TLSHandshakeStart = h.trace.TLSHandshakeStart
+	trace.TLSHandshakeDone = h.trace.TLSHandshakeDone
+	if got := parent.GotConn; got != nil {
+		trace.GotConn = func(info httptrace.GotConnInfo) {
+			h.acquired(info)
+			got(info)
+		}
+	}
+	if put := parent.PutIdleConn; put != nil {
+		trace.PutIdleConn = func(err error) {
+			h.returned(err)
+			put(err)
+		}
+	}
+	if start := parent.TLSHandshakeStart; start != nil {
+		trace.TLSHandshakeStart = func() {
+			h.startSetup()
+			start()
+		}
+	}
+	if done := parent.TLSHandshakeDone; done != nil {
+		trace.TLSHandshakeDone = func(cs tls.ConnectionState, err error) {
+			h.finishSetup()
+			done(cs, err)
+		}
+	}
+	return httptrace.WithClientTrace(context.Background(), &trace)
+}
+
+func (h *plainHTTPTrace) acquired(info httptrace.GotConnInfo) {
+	// A socket handed directly to a waiter may have beaten a concurrent
+	// dial. Its hooks can still fire after the response returns to idle.
+	if info.Reused && !info.WasIdle {
+		h.handoff = true
+	}
+	h.gotConn(info)
 }
 
 func (h *plainHTTPTrace) returned(err error) {
@@ -227,7 +331,8 @@ func (h *plainHTTPTrace) returned(err error) {
 }
 
 func (h *plainHTTPTrace) done() {
-	if h.finished.Swap(true) {
+	if h.finished.Swap(true) && !h.handoff {
+		h.origin = httpOrigin{}
 		h.finished.Store(false)
 		h.pool.plain.Put(h)
 	}

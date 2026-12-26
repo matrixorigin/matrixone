@@ -21,6 +21,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -34,6 +35,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,6 +218,42 @@ func TestHTTPConnectionHandoff(t *testing.T) {
 	require.Zero(t, b.sample.Alive.Load())
 }
 
+// A transparent retry may select another proxy while the old dial is
+// still running. A late callback must never free the new proxy's socket.
+func TestHTTPConnectionSetupRetry(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		t.Run("change-proxy-"+strconv.FormatBool(change), func(t *testing.T) {
+			p := &httpConnPool{Transport: &http.Transport{MaxConnsPerHost: 2}, busy: make(map[httpOrigin]int)}
+			a := httpOrigin{scheme: "https", host: "example.org", proxy: "http://first"}
+			b := a
+			if change {
+				b.proxy = "http://second"
+			}
+			l := &httpConnLease{pool: p}
+			l.acquire(a)
+			l.startSetup()
+			require.Equal(t, 1, p.busy[a])
+			l.release()
+			require.Equal(t, 1, p.busy[a])
+			l.acquire(b)
+			l.startSetup()
+			if change {
+				require.Equal(t, map[httpOrigin]int{a: 1, b: 1}, p.busy)
+			} else {
+				require.Equal(t, map[httpOrigin]int{a: 2}, p.busy)
+			}
+			l.finishSetup()
+			conn := &profilerConn{pool: p}
+			l.gotConn(httptrace.GotConnInfo{Conn: conn})
+			require.Equal(t, !change, l.full())
+			l.finishSetup()
+			require.Equal(t, map[httpOrigin]int{b: 1}, p.busy)
+			l.putIdle(nil)
+			require.Empty(t, p.busy)
+		})
+	}
+}
+
 // A blocked dial already occupies one MaxConnsPerHost slot. Its failure
 // must restore capacity even though GotConn and PutIdleConn never run.
 func TestHTTPConnectionPendingDial(t *testing.T) {
@@ -282,6 +320,112 @@ func TestHTTPConnectionPendingDial(t *testing.T) {
 	require.NoError(t, err)
 	_, err = io.Copy(io.Discard, open(false))
 	require.NoError(t, err)
+}
+
+// Transport can continue dialing after a request is cancelled or when an
+// existing connection becomes available first. Hold the ClientHello until
+// we observe the next request's pressure, without relying on a timeout.
+func TestHTTPConnectionDetachedHandshake(t *testing.T) {
+	for _, mode := range []string{"cancel", "handoff", "handoff-with-trace"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			entered, resume := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "response")
+			}))
+			var pause atomic.Bool
+			srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				if pause.CompareAndSwap(true, false) {
+					close(entered)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return nil, nil
+			}}
+			srv.StartTLS()
+			defer srv.Close()
+			tr := newHTTPTransport(&http.Transport{
+				MaxConnsPerHost: 2,
+				TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone(),
+			})
+			defer tr.upstream.CloseIdleConnections()
+			defer unblock()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+			require.NoError(t, err)
+			drain := func(body io.ReadCloser) error {
+				defer body.Close()
+				_, err := io.Copy(io.Discard, body)
+				return err
+			}
+			var seed *http.Response
+			if mode != "cancel" {
+				seed, err = tr.RoundTrip(req)
+				require.NoError(t, err)
+				defer seed.Body.Close()
+			}
+			var starts, finishes atomic.Int32
+			peer, stop := context.WithCancel(ctx)
+			defer stop()
+			if mode == "handoff-with-trace" {
+				peer = httptrace.WithClientTrace(peer, &httptrace.ClientTrace{
+					TLSHandshakeStart: func() { starts.Add(1) },
+					TLSHandshakeDone:  func(tls.ConnectionState, error) { finishes.Add(1) },
+				})
+			}
+			pause.Store(true)
+			result := make(chan error, 1)
+			go func() {
+				resp, err := tr.RoundTrip(req.WithContext(peer))
+				if err == nil {
+					err = drain(resp.Body)
+				}
+				result <- err
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if seed == nil {
+				stop()
+			} else {
+				require.NoError(t, drain(seed.Body))
+			}
+			select {
+			case err := <-result:
+				if seed == nil {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			check := func(full bool) {
+				t.Helper()
+				stats := new(s3ReadStats)
+				resp, err := tr.RoundTrip(req.WithContext(context.WithValue(ctx, httpTraceKey{}, stats)))
+				require.NoError(t, err)
+				require.NoError(t, drain(resp.Body))
+				require.Equal(t, full, stats.httpFull.Load())
+			}
+			check(true)
+			unblock()
+			require.Eventually(t, func() bool {
+				tr.pool.mu.Lock()
+				defer tr.pool.mu.Unlock()
+				return len(tr.pool.busy) == 0 && (mode != "handoff-with-trace" || finishes.Load() == 1)
+			}, 5*time.Second, time.Millisecond)
+			require.Equal(t, starts.Load(), finishes.Load())
+			check(false)
+		})
+	}
 }
 
 func TestHTTPConnectionUpgradeTransfersOwnership(t *testing.T) {

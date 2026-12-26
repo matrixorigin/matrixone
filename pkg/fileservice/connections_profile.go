@@ -79,6 +79,10 @@ type dialContextFunc = func(ctx context.Context, network, addr string) (net.Conn
 
 func wrapDialContext(upstream dialContextFunc, pool *httpConnPool) dialContextFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if lease, _ := ctx.Value(ctxKeyHTTPLease{}).(*httpConnLease); lease != nil {
+			lease.startSetup()
+			defer lease.finishSetup()
+		}
 		conn, err := upstream(ctx, network, addr)
 		if err != nil {
 			return conn, err
@@ -136,8 +140,8 @@ var CtxKeyConnsProfileSample ctxKeyConnsProfileSample
 
 type ctxKeyHTTPLease struct{}
 
-// Keep the caller's cancellation, deadlines and values. Only plain HTTP
-// requests share reusable callback contexts, which contain no caller data.
+// Keep the caller's cancellation, deadlines and values. The shared hook
+// context only contains private callbacks.
 type httpRequestContext struct {
 	context.Context
 	sample *connectionsProfileSample
@@ -160,31 +164,6 @@ func (c *httpRequestContext) Value(k any) any {
 	return c.Context.Value(k)
 }
 
-// Clone a caller's trace and chain only our two hooks. Attaching a second
-// trace to the parent would compose those callbacks using reflection.
-// The clone belongs to this request, including any late callbacks.
-func (c *httpRequestContext) withCallerTrace(parent *httptrace.ClientTrace) {
-	h := &struct {
-		httpConnLease
-		httptrace.ClientTrace
-	}{ClientTrace: *parent}
-	gotConn, putIdle := parent.GotConn, parent.PutIdleConn
-	h.GotConn = func(info httptrace.GotConnInfo) {
-		h.gotConn(info)
-		if gotConn != nil {
-			gotConn(info)
-		}
-	}
-	h.PutIdleConn = func(err error) {
-		h.putIdle(err)
-		if putIdle != nil {
-			putIdle(err)
-		}
-	}
-	c.lease = &h.httpConnLease
-	c.hooks = httptrace.WithClientTrace(context.Background(), &h.ClientTrace)
-}
-
 func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := &httpRequestContext{Context: req.Context(), sample: connectionsProfiler.Sample(1, 1)}
 	marker := req.Context().Value(httpTraceKey{})
@@ -195,13 +174,9 @@ func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, 
 		ctx.lease.pool = p.pool
 		ctx.Context = httptrace.WithClientTrace(ctx.Context, info.trace)
 	} else if p.pool != nil {
-		if caller := httptrace.ContextClientTrace(ctx.Context); caller != nil {
-			ctx.withCallerTrace(caller)
-			ctx.lease.pool = p.pool
-		} else {
-			plain = p.pool.plain.Get().(*plainHTTPTrace)
-			ctx.lease, ctx.hooks = &plain.httpConnLease, plain.hooks
-		}
+		plain = p.pool.plain.Get().(*plainHTTPTrace)
+		ctx.lease = &plain.httpConnLease
+		ctx.hooks = plain.hooksFor(httptrace.ContextClientTrace(ctx.Context))
 	}
 
 	resp, err := p.upstream.RoundTrip(req.WithContext(ctx))
@@ -209,7 +184,7 @@ func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, err
 	}
 	if err != nil {
-		// A failed dial or handshake has no idle or close callback.
+		// A cancelled request can leave a dial running in the transport.
 		ctx.lease.release()
 		return resp, err
 	}
