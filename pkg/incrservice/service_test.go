@@ -5764,7 +5764,7 @@ func TestPrivateMemStoreCanceledWriteRollback(t *testing.T) {
 			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
 				defer cancel()
-				store := NewMemStore()
+				store := &blockingAllocateStore{IncrValueStore: NewMemStore()}
 				s := NewIncrService("", store, Config{}).(*service)
 				defer s.Close()
 				op, err := tc.New(ctx, timestamp.Timestamp{})
@@ -5776,8 +5776,7 @@ func TestPrivateMemStoreCanceledWriteRollback(t *testing.T) {
 				op.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(
 					func(context.Context, client.TxnOperator, client.TxnEvent, any) error { resume(); return nil }))
 				require.NoError(t, s.Create(ctx, 1, []AutoColumn{{TableID: 1, ColName: "id", Step: 1, onDemand: true}}, wrapped))
-				// Keep table 2 committed but cold. Its wide column must
-				// preallocate on the worker paused in table 1's Txn().
+				// A cold read of the committed table needs a public allocation.
 				require.NoError(t, store.Create(ctx, 2, []AutoColumn{{TableID: 2, ColName: "id", Step: 1}}, nil))
 				mp := mpool.MustNewZero()
 				defer mpool.DeleteMPool(mp)
@@ -5801,27 +5800,40 @@ func TestPrivateMemStoreCanceledWriteRollback(t *testing.T) {
 					t.Fatal(ctx.Err())
 				}
 				stop()
-				require.ErrorIs(t, <-done, context.Canceled)
-				readCtx, cancelRead := context.WithCancel(ctx)
-				defer cancelRead()
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-ctx.Done():
+					t.Fatal("canceled insert waited for the private allocation")
+				}
+
+				// The private writer and public worker run independently. Hold
+				// the public allocation across rollback so they always overlap.
+				started, release := store.blockNext()
+				defer release()
 				readDone := make(chan error, 1)
 				var value uint64
 				go func() {
 					var err error
-					value, err = s.CurrentValueByIndex(readCtx, 2, 0)
+					value, err = s.CurrentValueByIndex(ctx, 2, 0)
 					readDone <- err
 				}()
-				require.Eventually(t, func() bool {
-					return s.allocator.tableBusy(2)
-				}, time.Second, time.Millisecond)
+				select {
+				case <-started:
+				case err := <-readDone:
+					t.Fatalf("cold read returned before public allocation: %v", err)
+				case <-ctx.Done():
+					t.Fatal("public allocation blocked behind private writer")
+				}
 				rolledBack := make(chan error, 1)
 				go func() { rolledBack <- op.Rollback(ctx) }()
 				select {
 				case err := <-rolledBack:
 					require.NoError(t, err)
 				case <-ctx.Done():
-					t.Fatal("rollback blocked on private allocator")
+					t.Fatal("rollback blocked while public allocation was in flight")
 				}
+				release()
 				select {
 				case err := <-readDone:
 					require.NoError(t, err)
@@ -5837,6 +5849,7 @@ func TestPrivateMemStoreCanceledWriteRollback(t *testing.T) {
 					t.Fatal("Close blocked after rollback and cold read")
 				}
 				require.False(t, s.allocator.tableBusy(1))
+				require.False(t, s.allocator.tableBusy(2))
 				cols, err := store.GetColumns(ctx, 1, nil)
 				require.NoError(t, err)
 				require.Empty(t, cols)

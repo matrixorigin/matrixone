@@ -159,11 +159,12 @@ func (c *MockCleaner) ISCPTables() (map[uint64]types.TS, error) {
 	return nil, nil
 }
 
+func (c *MockCleaner) RegisterBackupLease(types.Uuid) error { return nil }
+func (c *MockCleaner) RenewBackupLease(types.Uuid) error    { return nil }
+func (c *MockCleaner) RemoveBackupLease(types.Uuid)         {}
+
 func (c *MockCleaner) SetBackupProtection(protectedTS types.TS) error {
 	return nil
-}
-
-func (c *MockCleaner) UpdateBackupProtection(protectedTS types.TS) {
 }
 
 func (c *MockCleaner) RemoveBackupProtection() {

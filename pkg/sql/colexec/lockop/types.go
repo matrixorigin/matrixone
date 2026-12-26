@@ -53,6 +53,7 @@ type LockOptions struct {
 	forShare                 bool
 	catalogNameLock          bool
 	skipLocked               bool
+	noWait                   bool
 	requireExactRows         bool
 	maxCountPerLock          int
 	lockWaitDeadline         int64
@@ -73,6 +74,7 @@ type LockOptions struct {
 // LockOp lock op argument.
 type LockOp struct {
 	SkipLocked bool
+	NoWait     bool
 	vm.OperatorBase
 
 	logger  *log.MOLogger
@@ -152,4 +154,8 @@ type state struct {
 	relations            []engine.Relation
 	hasNewVersionInRange hasNewVersionInRangeFunc
 	lockCount            int64
+	noWaitCollected      bool
+	noWaitBatches        []*batch.Batch
+	noWaitNextIdx        int
+	noWaitOutput         *batch.Batch
 }

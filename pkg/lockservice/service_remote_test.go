@@ -2541,6 +2541,7 @@ func TestCrossCNDeadlockBeforeLazyCheck(t *testing.T) {
 	t.Run("requeued", func(t *testing.T) { testPromptCrossCNDeadlock(t, true, nil) })
 	t.Run("transient-fetch-error", func(t *testing.T) {
 		testPromptCrossCNDeadlock(t, false, func(d *detector) {
+			d.edgeService = unknownWaitEdges{d.edgeService}
 			fetch := d.waitTxnsFetchFunc
 			var failed atomic.Bool
 			d.waitTxnsFetchFunc = func(ctx context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
@@ -2669,6 +2670,7 @@ func testPromptCrossCNDeadlock(t *testing.T, requeue bool, configure func(*detec
 // Hold the old graph snapshot until the new row's holder reaches enqueue.
 func pauseFirstGraphRead(d *detector, holderID []byte, resume <-chan struct{}) (chan struct{}, chan struct{}) {
 	fetched, submitted := make(chan struct{}), make(chan struct{})
+	d.edgeService = unknownWaitEdges{d.edgeService}
 	fetch := d.waitTxnsFetchFunc
 	var first atomic.Bool
 	d.waitTxnsFetchFunc = func(c context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {

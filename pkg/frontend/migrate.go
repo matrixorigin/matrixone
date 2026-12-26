@@ -413,7 +413,8 @@ func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 		stmt.defaultDatabase != ses.GetDatabaseName() ||
 		stmt.schedulingSQLMode != sessionSQLModeForParser(ses) ||
 		stmt.NativeMode != ses.sqlModeHasMatrixOneNative() ||
-		stmt.onlyFullGroupBySet && stmt.OnlyFullGroupBy != ses.sqlModeHasOnlyFullGroupBy() {
+		stmt.onlyFullGroupBySet && stmt.OnlyFullGroupBy != ses.sqlModeHasOnlyFullGroupBy() ||
+		stmt.noBackslashEscapesSet && stmt.NoBackslashEscapes != ses.sqlModeHasNoBackslashEscapes() {
 		return nil
 	}
 	if !canReplayMigrationStatement(stmt.PrepareStmt) {

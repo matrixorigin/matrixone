@@ -420,7 +420,8 @@ func guardReadOnlyCommand(ctx context.Context, ses FeSession, stmt tree.Statemen
 		if !isIcebergBuiltinProcedure(st) {
 			return nil
 		}
-	case *tree.LoadTable, *tree.LockTableStmt, *tree.SetLogserviceSettings, *tree.SetDefaultRole, *tree.SetPassword:
+	case *tree.LoadTable, *tree.LockTableStmt, *tree.SetLogserviceSettings, *tree.SetDefaultRole, *tree.SetPassword,
+		*tree.OptimizeTableStmt, *tree.RepairTableStmt:
 	case *tree.Select:
 		if st.Ep == nil {
 			return nil

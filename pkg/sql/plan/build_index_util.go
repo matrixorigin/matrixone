@@ -149,12 +149,10 @@ func indexTableKeyTypeForSinglePartWithEncoding(col *ColDef, keyPart *tree.KeyPa
 	if col == nil {
 		return Type{}
 	}
-	if keyPart != nil && keyPart.Length > 0 {
-		if binaryBytesV1 {
-			if prefixType, ok := indexTableKeyTypeForPrefix(col.Typ); ok {
-				return prefixType
-			}
-		} else if prefixType, ok := legacyIndexTableKeyTypeForPrefix(col.Typ); ok {
+	// Physical clones keep the source key type. Before bytes_v1 only
+	// fixed BINARY differed, storing BINARY rather than VARBINARY.
+	if keyPart != nil && keyPart.Length > 0 && (binaryBytesV1 || col.Typ.Id != int32(types.T_binary)) {
+		if prefixType, ok := indexTableKeyTypeForPrefix(col.Typ); ok {
 			return prefixType
 		}
 	}
@@ -184,23 +182,6 @@ func indexTableKeyTypeForPrefix(colType Type) (Type, bool) {
 			Width: types.MaxVarcharLen,
 		}, true
 	case int32(types.T_binary), int32(types.T_blob):
-		return Type{
-			Id:    int32(types.T_varbinary),
-			Width: types.MaxVarBinaryLen,
-		}, true
-	default:
-		return Type{}, false
-	}
-}
-
-func legacyIndexTableKeyTypeForPrefix(colType Type) (Type, bool) {
-	switch colType.Id {
-	case int32(types.T_text):
-		return Type{
-			Id:    int32(types.T_varchar),
-			Width: types.MaxVarcharLen,
-		}, true
-	case int32(types.T_blob):
 		return Type{
 			Id:    int32(types.T_varbinary),
 			Width: types.MaxVarBinaryLen,
@@ -240,7 +221,12 @@ func indexNeedsBinaryPrefixBytesV1Upgrade(table *TableDef, idx *IndexDef) (bool,
 }
 
 func bindIndexPrefixExpr(ctx context.Context, expr *Expr, length int, binaryBytesV1 bool) (*Expr, error) {
-	if binaryBytesV1 && isBinaryIndexPrefixType(expr.Typ.Id) {
+	if isBinaryIndexPrefixType(expr.Typ.Id) {
+		// A substring key and a byte prefix need not identify the same
+		// rows. Only an offline rebuild can establish the new key space.
+		if !binaryBytesV1 {
+			return nil, moerr.NewNotSupported(ctx, "binary prefix index requires an offline rebuild before use")
+		}
 		return BindFuncExprImplByPlanExpr(ctx, indexBinaryPrefixFuncName, []*Expr{
 			expr,
 			makePlan2Int64ConstExprWithType(int64(length)),
@@ -254,7 +240,7 @@ func bindIndexPrefixExpr(ctx context.Context, expr *Expr, length int, binaryByte
 	if err != nil {
 		return nil, err
 	}
-	if prefixType, ok := legacyIndexTableKeyTypeForPrefix(expr.Typ); ok {
+	if prefixType, ok := indexTableKeyTypeForPrefix(expr.Typ); ok {
 		return appendCastBeforeExpr(ctx, prefixExpr, prefixType)
 	}
 	return prefixExpr, nil

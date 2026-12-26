@@ -5797,6 +5797,74 @@ func TestForUpdateSkipLocked(t *testing.T) {
 	}
 }
 
+func TestForUpdateAndShareNoWait(t *testing.T) {
+	sql := "select * from t for update nowait; select * from t for update; " +
+		"select * from t for share nowait; select * from t for share; " +
+		"select * from t for update /* comment */ NoWait; " +
+		"select * from t for share\nNOWAIT"
+	stmts, err := Parse(context.Background(), sql, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 6)
+	for _, stmt := range stmts {
+		defer stmt.Free()
+	}
+	want := []tree.SelectLockType{
+		tree.SelectLockForUpdateNoWait,
+		tree.SelectLockForUpdate,
+		tree.SelectLockForShareNoWait,
+		tree.SelectLockForShare,
+		tree.SelectLockForUpdateNoWait,
+		tree.SelectLockForShareNoWait,
+	}
+	for i, w := range want {
+		sel := stmts[i].(*tree.Select)
+		require.NotNil(t, sel.SelectLockInfo, "stmt %d", i)
+		require.Equal(t, w, sel.SelectLockInfo.LockType, "stmt %d", i)
+		formatted := tree.String(sel, dialect.MYSQL)
+		reparsed, err := ParseOne(context.Background(), formatted, 1)
+		require.NoError(t, err, "reparse %q", formatted)
+		require.Equal(t, w, reparsed.(*tree.Select).SelectLockInfo.LockType, "reparsed %q", formatted)
+		reparsed.Free()
+	}
+
+	// Unquoted nowait must remain a valid identifier everywhere outside FOR UPDATE/SHARE.
+	for _, validSQL := range []string{
+		"select nowait, nowait as nowait from nowait where nowait = 1 order by nowait",
+		"select * from t as nowait for update nowait",
+		"select * from t nowait for share nowait",
+		"with c as (select id from t) select id from c for update nowait",
+		"select id from t where id = (select id from t2 for share nowait) for update nowait",
+		"create view v as select id from t for update nowait",
+		"prepare p from 'select id from t where id = ? for update nowait'",
+		"select * from t order by id limit 1 for update nowait",
+	} {
+		stmt, err := ParseOne(context.Background(), validSQL, 1)
+		require.NoError(t, err, validSQL)
+		stmt.Free()
+	}
+
+	// Nested subquery FOR SHARE NOWAIT must not leak modifier to outer FOR UPDATE.
+	nested, err := ParseOne(context.Background(), "select id from t where id in (select id from t2 for share nowait) for update", 1)
+	require.NoError(t, err)
+	require.Equal(t, tree.SelectLockForUpdate, nested.(*tree.Select).SelectLockInfo.LockType)
+	nested.Free()
+
+	// Quoted modifiers, extra trailing tokens, OF tbl_name, LOCK IN SHARE MODE NOWAIT, and FOR SHARE SKIP LOCKED fail closed.
+	for _, invalidSQL := range []string{
+		"select * from t for update `nowait`",
+		"select * from t for share `nowait`",
+		"select * from t for update nowait extra",
+		"select * from t for share nowait extra",
+		"select * from t for update of t nowait",
+		"select * from t for share of t nowait",
+		"select * from t lock in share mode nowait",
+		"select * from t for share skip locked",
+	} {
+		_, err := ParseOne(context.Background(), invalidSQL, 1)
+		require.Error(t, err, invalidSQL)
+	}
+}
+
 func TestDescribeColumnFilter(t *testing.T) {
 	for sql, pattern := range map[string]string{
 		"describe m id": "id",

@@ -49,10 +49,10 @@ func (r integerExpressionRange) within(domain integerExpressionRange) bool {
 // its bound execution type, so moving it across a relational boundary cannot
 // introduce an overflow error.
 func integerExpressionBounds(expr *plan.Expr) (integerExpressionRange, bool) {
-	return integerExpressionBoundsWithColumns(expr, nil)
+	return integerExpressionBoundsWithColumns(expr, nil, false)
 }
 
-func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRanges) (integerExpressionRange, bool) {
+func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRanges, allowEnumOrdinal bool) (integerExpressionRange, bool) {
 	if expr == nil {
 		return integerExpressionRange{}, false
 	}
@@ -101,14 +101,20 @@ func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRa
 			if item.F.Func.ObjName != "cast" || len(args) != 2 || args[1] == nil || args[1].GetT() == nil || args[1].Typ.Id != expr.Typ.Id {
 				return integerExpressionRange{}, false
 			}
-			rangeValue, ok := integerExpressionBoundsWithColumns(args[0], columns)
+			// A direct ENUM column stores a uint16 ordinal, including zero.
+			// This proof does not extend to conversions of display labels.
+			if allowEnumOrdinal && args[0].GetCol() != nil && types.T(args[0].Typ.Id) == types.T_enum {
+				ordinal, _ := integerTypeRange(types.T_uint16)
+				return ordinal, ordinal.within(domain)
+			}
+			rangeValue, ok := integerExpressionBoundsWithColumns(args[0], columns, allowEnumOrdinal)
 			return rangeValue, ok && rangeValue.within(domain)
 		}
 		if len(args) != 2 {
 			return integerExpressionRange{}, false
 		}
-		left, leftOK := integerExpressionBoundsWithColumns(args[0], columns)
-		right, rightOK := integerExpressionBoundsWithColumns(args[1], columns)
+		left, leftOK := integerExpressionBoundsWithColumns(args[0], columns, allowEnumOrdinal)
+		right, rightOK := integerExpressionBoundsWithColumns(args[1], columns, allowEnumOrdinal)
 		if !leftOK || !rightOK {
 			return integerExpressionRange{}, false
 		}
@@ -205,7 +211,7 @@ func correlatedSetExpressionSafeWithColumns(expr *plan.Expr, columns integerColu
 	if mysqlSpecialDisplayColumn(expr) != nil {
 		return true
 	}
-	if _, ok := integerExpressionBoundsWithColumns(expr, columns); ok {
+	if _, ok := integerExpressionBoundsWithColumns(expr, columns, false); ok {
 		return true
 	}
 	if !paginationBooleanOperator(expr.GetF().Func.ObjName) {
@@ -230,9 +236,9 @@ func integerRangesFromFilters(filters []*plan.Expr) integerColumnRanges {
 		fn := filter.GetF()
 		op := fn.Func.ObjName
 		right := fn.Args[1]
-		column := integerRangeColumn(fn.Args[0])
+		column := integerSourceColumn(fn.Args[0], false)
 		if column == nil {
-			column = integerRangeColumn(right)
+			column = integerSourceColumn(right, false)
 			right = fn.Args[0]
 			switch op {
 			case "<":
@@ -296,20 +302,29 @@ func integerRangesFromFilters(filters []*plan.Expr) integerColumnRanges {
 	return ranges
 }
 
-// A lossless integer cast preserves the ordering of its input column.
-func integerRangeColumn(expr *plan.Expr) *plan.Expr {
+// Lossless casts preserve both value and order. A constant shift preserves
+// order only, so it cannot supply the column for a filter bound. Prove that
+// every intermediate result fits before looking through either operation.
+func integerSourceColumn(expr *plan.Expr, orderOnly bool) *plan.Expr {
 	if _, ok := integerExpressionBounds(expr); !ok {
 		return nil
 	}
-	for expr != nil {
-		if col := expr.GetCol(); col != nil {
-			return expr
-		}
+	for expr.GetCol() == nil {
 		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 {
+		if fn == nil || len(fn.Args) != 2 {
 			return nil
 		}
-		expr = fn.Args[0]
+		name := fn.Func.ObjName
+		switch {
+		case name == "cast":
+			expr = fn.Args[0]
+		case orderOnly && (name == "+" || name == "-") && stripConstLiteralCasts(fn.Args[1]).GetLit() != nil:
+			expr = fn.Args[0]
+		case orderOnly && name == "+" && stripConstLiteralCasts(fn.Args[0]).GetLit() != nil:
+			expr = fn.Args[1]
+		default:
+			return nil
+		}
 	}
-	return nil
+	return expr
 }

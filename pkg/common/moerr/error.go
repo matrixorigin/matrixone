@@ -134,6 +134,8 @@ const (
 	ErrInvalidJSONPathWildcard  uint16 = 20340
 	ErrInvalidJSONPath          uint16 = 20359
 	ErrInvalidJSONPathArrayCell uint16 = 20372
+	// ErrJSONTable carries the MySQL code of a JSON_TABLE error.
+	ErrJSONTable uint16 = 20390
 
 	ErrInvalidJSONCharset      uint16 = 20331
 	ErrInvalidJSONTextInParam  uint16 = 20366
@@ -356,6 +358,8 @@ const (
 	ErrForwardBindBusy uint16 = 20712
 	// ErrLockTableBindLookupTimeout means a binding RPC exhausted its own deadline.
 	ErrLockTableBindLookupTimeout uint16 = 20713
+	// ErrLockNowait indicates a NOWAIT locking read hit an immediate lock conflict.
+	ErrLockNowait uint16 = 20714
 
 	// Group 8: partition
 	ErrPartitionFunctionIsNotAllowed       uint16 = 20801
@@ -541,6 +545,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrInvalidJSONTextInParam:   {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
 	ErrInvalidJSONPath:          {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
 	ErrInvalidJSONPathArrayCell: {ER_INVALID_JSON_PATH_ARRAY_CELL, []string{"42000"}, "A path expression is not a path to a cell in an array."},
+	ErrJSONTable:                {ER_INVALID_JSON_VALUE_FOR_CAST, []string{"22018"}, "%s"},
 	ErrInvalidJSONPathWildcard:  {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
 	ErrJSONDocumentNullKey:      {ER_JSON_DOCUMENT_NULL_KEY, []string{"22032"}, "JSON documents may not contain NULL member names."},
 	ErrJSONVacuousPath:          {ER_JSON_VACUOUS_PATH, []string{"42000"}, "The path expression '$' is not allowed in this context."},
@@ -708,6 +713,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrLockWaitTimeout:            {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
 	ErrForwardBindBusy:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "coordinator is busy resolving forwarded lock bindings"},
 	ErrLockTableBindLookupTimeout: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table binding lookup timed out"},
+	ErrLockNowait:                 {ER_LOCK_NOWAIT, []string{"HY000"}, "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."},
 
 	// Group 8: partition
 	ErrPartitionFunctionIsNotAllowed:       {ER_PARTITION_FUNCTION_IS_NOT_ALLOWED, []string{MySQLDefaultSqlState}, "This partition function is not allowed"},
@@ -1254,6 +1260,19 @@ func NewBadConfig(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrBadConfig, msg)
 }
 
+// NewJSONTableError reports a JSON_TABLE error with the MySQL error code and
+// SQLSTATE MySQL uses for it, such as 3156 (invalid value for the column
+// type), 3665 (missing value), 3666 (array or object in a scalar column),
+// 3669 (value out of range) or 3667 (missing alias).
+func NewJSONTableError(ctx context.Context, mysqlCode uint16, msg string) *Error {
+	err := newError(ctx, ErrJSONTable, msg)
+	if item, ok := MysqlErrorMsgRefer[mysqlCode]; ok && len(item.SqlStates) > 0 {
+		err.mysqlCode = mysqlCode
+		err.sqlState = item.SqlStates[0]
+	}
+	return err
+}
+
 // NewDropGeneratedDependency keeps the internal invalid-input classification
 // while returning the MySQL diagnostic for DROP COLUMN.
 func NewDropGeneratedDependency(ctx context.Context, column, dependent string) *Error {
@@ -1369,6 +1388,20 @@ func NewParseErrorf(ctx context.Context, format string, args ...any) *Error {
 }
 func NewParseError(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrParseError, msg)
+}
+
+// NewRawParseError constructs a direct *Error with ErrParseError (20303 -> 1064/42000)
+// and synchronous error reporting without prepending "SQL parser error: " to msg.
+func NewRawParseError(ctx context.Context, msg string) *Error {
+	item := errorMsgRefer[ErrParseError]
+	err := &Error{
+		code:      ErrParseError,
+		mysqlCode: item.mysqlCode,
+		message:   msg,
+		sqlState:  item.sqlStates[0],
+	}
+	_ = errutil.WithContextWithDepth(ctx, err, 1)
+	return err
 }
 
 func NewConstraintViolationf(ctx context.Context, format string, args ...any) *Error {
@@ -1961,6 +1994,10 @@ func NewForwardBindBusy(ctx context.Context) *Error {
 
 func NewLockWaitTimeout(ctx context.Context) *Error {
 	return newError(ctx, ErrLockWaitTimeout)
+}
+
+func NewLockNowait(ctx context.Context) *Error {
+	return newError(ctx, ErrLockNowait)
 }
 
 func NewPartitionFunctionIsNotAllowed(ctx context.Context) *Error {

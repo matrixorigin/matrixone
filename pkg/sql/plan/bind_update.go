@@ -499,6 +499,23 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 	}
 
+	// Rows of a strict single-table UPDATE claim keys in statement order.
+	// Number them before later stages copy the assignment projection.
+	orderPos := int32(-1)
+	if updateHasOrderedKeyAdmission(stmt, dmlCtx) && !builder.singleUpdateCandidate(lastNodeID) {
+		tableDef, alias := dmlCtx.tableDefs[0], dmlCtx.aliases[0]
+		keyChanged, keyErr := singleTableUpdateMayChangeUniqueKey(tableDef, alias, newColName2Idx)
+		if keyErr != nil {
+			return 0, keyErr
+		}
+		if oldPK, ok := oldColName2Idx[alias+"."+tableDef.Pkey.PkeyColName]; ok && keyChanged {
+			orderPos, err = builder.appendUpdateKeyOrder(bindCtx, selectNode, oldPK)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+
 	if (stmt.From != nil && len(stmt.From.Tables) > 0) || len(dmlCtx.tableDefs) > 1 {
 		lastNodeID, selectNode, selectNodeTag, err = builder.appendUpdateFromDedupNode(
 			bindCtx, lastNodeID, selectNode, selectNodeTag, dmlCtx, oldColName2Idx, newColName2Idx)
@@ -756,6 +773,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			BindingTags: []int32{newProjTag},
 		}
 		lastNodeID = builder.appendNode(newProjNode, bindCtx)
+		dedupInputID := lastNodeID
+		var orderedChecks []updateKeyOrderCheck
 
 		makeUpdateIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
 			partName = catalog.ResolveAlias(partName)
@@ -807,11 +826,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 				pkName := tableDef.Pkey.PkeyColName
 				pkTyp := tableDef.Cols[tableDef.Name2ColIndex[pkName]].Typ
+				newPK := GetColExpr(pkTyp, newProjTag, newColName2Idx[alias+"."+pkName])
 				lastNodeID, err = builder.appendUpdatedPrimaryKeyDedup(bindCtx, tableDef, dmlCtx.objRefs[i], lastNodeID,
 					updateOldKeys(tableDef, tableDef.Pkey.Names, &newProjNode.ProjectList, newProjTag, oldColName2Idx[alias+"."+pkName]),
-					GetColExpr(pkTyp, newProjTag, newColName2Idx[alias+"."+pkName]), onDuplicateAction)
+					newPK, onDuplicateAction)
 				if err != nil {
 					return 0, err
+				}
+				if orderPos >= 0 {
+					orderedChecks = append(orderedChecks, updateKeyOrderCheck{
+						dedup: builder.qry.Nodes[lastNodeID], displayKey: newPK,
+					})
 				}
 			}
 
@@ -972,6 +997,18 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				}
 
 				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
+				if orderPos >= 0 {
+					orderedChecks = append(orderedChecks, updateKeyOrderCheck{
+						dedup:      dedupJoinNode,
+						displayKey: GetColExpr(pkTyp, newProjTag, newColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName]),
+					})
+				}
+			}
+		}
+
+		if len(orderedChecks) > 0 {
+			if err = builder.addUpdateKeyOrderChecks(bindCtx, dedupInputID, orderPos, orderedChecks); err != nil {
+				return 0, err
 			}
 		}
 

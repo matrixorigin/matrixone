@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"syscall"
 	_ "time/tzdata"
@@ -265,8 +266,55 @@ func startService(
 	}
 }
 
-// serviceWG control motrace/mometric quit as last one.
-var serviceWG sync.WaitGroup
+// The launcher registers all local services before it starts handling stop
+// signals. Services in one role can drain concurrently, including on -launch.
+var services serviceTasks
+
+type serviceTasks struct {
+	cn, tn, other sync.WaitGroup
+}
+
+func (s *serviceTasks) wait() {
+	s.cn.Wait()
+	s.tn.Wait()
+	s.other.Wait()
+}
+
+func (s *serviceTasks) run(
+	st *stopper.Stopper, role metadata.ServiceType, start func(context.Context) func() error,
+) error {
+	group := &s.other
+	switch role {
+	case metadata.ServiceType_CN:
+		group = &s.cn
+	case metadata.ServiceType_TN:
+		group = &s.tn
+	}
+
+	name := strings.ReplaceAll(strings.ToLower(role.String()), "_", "-") + "-service"
+	group.Add(1)
+	err := st.RunNamedTask(name, func(ctx context.Context) {
+		defer group.Done()
+		closeService := start(ctx)
+		<-ctx.Done()
+		// CN cleanup can still issue transactions and subscribe to logtail.
+		// TN must finish flushing WAL before its LogService closes. A
+		// launcher may also have CNs using a remote TN and local HAKeeper.
+		if role == metadata.ServiceType_TN || role == metadata.ServiceType_LOG {
+			s.cn.Wait()
+		}
+		if role == metadata.ServiceType_LOG {
+			s.tn.Wait()
+		}
+		if err := closeService(); err != nil {
+			logutil.GetGlobalLogger().Error("failed to close "+name, zap.Error(err))
+		}
+	})
+	if err != nil {
+		group.Done()
+	}
+	return err
+}
 
 func startCNService(
 	cfg *Config,
@@ -280,9 +328,7 @@ func startCNService(
 	if err := waitClusterCondition(cfg.mustGetServiceUUID(), cfg.HAKeeperClient, waitAnyShardReady); err != nil {
 		return err
 	}
-	serviceWG.Add(1)
-	return stopper.RunNamedTask("cn-service", func(ctx context.Context) {
-		defer serviceWG.Done()
+	return services.run(stopper, metadata.ServiceType_CN, func(ctx context.Context) func() error {
 		cfg.initMetaCache()
 		c := cfg.getCNServiceConfig()
 		commonConfigKVMap, _ := dumpCommonConfig(*cfg)
@@ -302,16 +348,13 @@ func startCNService(
 		if err := s.Start(); err != nil {
 			panic(err)
 		}
-
-		<-ctx.Done()
-		// Close the cache client which is used in file service.
-		for _, fs := range cfg.FileServices {
-			if fs.Cache.QueryClient != nil {
-				_ = fs.Cache.QueryClient.Close()
+		return func() error {
+			for _, fs := range cfg.FileServices {
+				if fs.Cache.QueryClient != nil {
+					_ = fs.Cache.QueryClient.Close()
+				}
 			}
-		}
-		if err := s.Close(); err != nil {
-			logutil.GetGlobalLogger().Error("failed to close cn service", zap.Error(err))
+			return s.Close()
 		}
 	})
 }
@@ -324,9 +367,7 @@ func startTNService(
 	if err := waitClusterCondition(cfg.mustGetServiceUUID(), cfg.HAKeeperClient, waitHAKeeperRunning); err != nil {
 		return err
 	}
-	serviceWG.Add(1)
-	return stopper.RunNamedTask("tn-service", func(ctx context.Context) {
-		defer serviceWG.Done()
+	return services.run(stopper, metadata.ServiceType_TN, func(ctx context.Context) func() error {
 		cfg.initMetaCache()
 		c := cfg.getTNServiceConfig()
 		//notify the tn service it is in the standalone cluster
@@ -343,11 +384,7 @@ func startTNService(
 		if err := s.Start(); err != nil {
 			panic(err)
 		}
-
-		<-ctx.Done()
-		if err := s.Close(); err != nil {
-			logutil.GetGlobalLogger().Error("failed to close tn service", zap.Error(err))
-		}
+		return s.Close
 	})
 }
 
@@ -388,20 +425,14 @@ func startLogService(
 	if err := s.Start(); err != nil {
 		panic(err)
 	}
-	serviceWG.Add(1)
-	return stopper.RunNamedTask("log-service", func(ctx context.Context) {
-		defer serviceWG.Done()
+	return services.run(stopper, metadata.ServiceType_LOG, func(ctx context.Context) func() error {
 		if cfg.LogService.BootstrapConfig.BootstrapCluster {
 			logutil.Infof("bootstrapping hakeeper...")
 			if err := s.BootstrapHAKeeper(ctx, cfg.LogService); err != nil {
 				panic(err)
 			}
 		}
-
-		<-ctx.Done()
-		if err := s.Close(); err != nil {
-			logutil.GetGlobalLogger().Error("failed to close log service", zap.Error(err))
-		}
+		return s.Close
 	})
 }
 
@@ -410,9 +441,7 @@ func startProxyService(cfg *Config, stopper *stopper.Stopper) error {
 	if err := waitClusterCondition(cfg.mustGetServiceUUID(), cfg.HAKeeperClient, waitHAKeeperRunning); err != nil {
 		return err
 	}
-	serviceWG.Add(1)
-	return stopper.RunNamedTask("proxy-service", func(ctx context.Context) {
-		defer serviceWG.Done()
+	return services.run(stopper, metadata.ServiceType_PROXY, func(ctx context.Context) func() error {
 		s, err := proxy.NewServer(
 			ctx,
 			cfg.getProxyConfig(),
@@ -424,10 +453,7 @@ func startProxyService(cfg *Config, stopper *stopper.Stopper) error {
 		if err := s.Start(); err != nil {
 			panic(err)
 		}
-		<-ctx.Done()
-		if err := s.Close(); err != nil {
-			logutil.GetGlobalLogger().Error("failed to close proxy service", zap.Error(err))
-		}
+		return s.Close
 	})
 }
 
@@ -436,9 +462,7 @@ func startPythonUdfService(cfg *Config, stopper *stopper.Stopper) error {
 	if err := waitClusterCondition(cfg.mustGetServiceUUID(), cfg.HAKeeperClient, waitHAKeeperRunning); err != nil {
 		return err
 	}
-	serviceWG.Add(1)
-	return stopper.RunNamedTask("python-udf-service", func(ctx context.Context) {
-		defer serviceWG.Done()
+	return services.run(stopper, metadata.ServiceType_PYTHON_UDF, func(ctx context.Context) func() error {
 		s, err := pythonservice.NewService(cfg.PythonUdfServerConfig)
 		if err != nil {
 			panic(err)
@@ -446,10 +470,7 @@ func startPythonUdfService(cfg *Config, stopper *stopper.Stopper) error {
 		if err := s.Start(); err != nil {
 			panic(err)
 		}
-		<-ctx.Done()
-		if err := s.Close(); err != nil {
-			logutil.GetGlobalLogger().Error("failed to close python udf service", zap.Error(err))
-		}
+		return s.Close
 	})
 }
 
@@ -492,7 +513,7 @@ func initTraceMetric(ctx context.Context, st metadata.ServiceType, cfg *Config, 
 			}
 			<-ctx.Done()
 			logutil.Info("motrace receive shutdown signal, wait other services shutdown complete.")
-			serviceWG.Wait()
+			services.wait()
 			// flush trace/log/error framework
 			if err = motrace.Shutdown(ctx); err != nil {
 				logutil.Warn("Shutdown trace", logutil.ErrorField(err), logutil.NoReportFiled())

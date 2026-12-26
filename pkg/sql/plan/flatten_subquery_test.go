@@ -2240,7 +2240,7 @@ func TestDirectCorrelatedScalarProjectionCasePreservesType(t *testing.T) {
 		want bool
 	}{
 		{name: "integer", typ: plan.Type{Id: int32(types.T_int32), Width: 32, Scale: -1}, want: true},
-		{name: "enum coerces to ordinal", typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "small,large"}},
+		{name: "enum", typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "small,large"}, want: true},
 		{name: "rowid unsupported", typ: plan.Type{Id: int32(types.T_Rowid)}},
 		{name: "vector unsupported", typ: plan.Type{Id: int32(types.T_array_float32), Width: 3}},
 		{name: "bit width changes", typ: plan.Type{Id: int32(types.T_bit), Width: 8}},

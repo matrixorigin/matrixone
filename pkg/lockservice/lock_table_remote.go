@@ -161,7 +161,11 @@ func (l *remoteLockTable) lock(
 		cutoff = min(cutoff, deadline)
 	}
 	req.Lock.AdmissionDeadline = cutoff
-	txn.remoteInFlight++
+	owner := l
+	if req.Lock.ProxyShared {
+		owner = nil
+	}
+	txn.startRemoteLock(owner)
 	defer txn.finishRemoteLock()
 
 	// Lock and its callback keep the transaction generation alive while the
@@ -269,7 +273,9 @@ func (l *remoteLockTable) lock(
 			cutoff = 0
 		}
 		txn.retainRemoteCleanup(l, cutoff)
-		_ = txn.recordRemoteLocks(l.bind, rows, l.logger, false, opts.ExactRows)
+		if !(opts.ExactRows && (moerr.IsMoErrCode(err, moerr.ErrLockConflict) || moerr.IsMoErrCode(err, moerr.ErrNotSupported))) {
+			_ = txn.recordRemoteLocks(l.bind, rows, l.logger, false, opts.ExactRows)
+		}
 	}
 
 	if txn.isFenced() || txn.closing.Load() {
@@ -346,7 +352,9 @@ func (l *remoteLockTable) lock(
 	}
 
 	logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
-	if moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout) {
+	if moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout) ||
+		moerr.IsMoErrCode(err, moerr.ErrLockConflict) ||
+		(opts.ExactRows && moerr.IsMoErrCode(err, moerr.ErrNotSupported)) {
 		cb(pb.Result{}, err)
 		return
 	}
@@ -391,6 +399,7 @@ func remoteLockResponseCompleted(err error) bool {
 		moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) ||
 		moerr.IsMoErrCode(err, moerr.ErrDeadLockDetected) ||
 		moerr.IsMoErrCode(err, moerr.ErrLockConflict) ||
+		moerr.IsMoErrCode(err, moerr.ErrNotSupported) ||
 		moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout) ||
 		moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout)
 }

@@ -140,6 +140,9 @@ func TestQueryType(t *testing.T) {
 					&ShowCcprSubscriptions{}:         QueryTypeOth,
 					&ShowBackendServers{}:            QueryTypeOth,
 					&CheckTableStmt{}:                QueryTypeOth,
+					&OptimizeTableStmt{}:             QueryTypeOth,
+					&RepairTableStmt{}:               QueryTypeOth,
+					&ChecksumTableStmt{}:             QueryTypeOth,
 					&ShowProfileStmt{}:               QueryTypeOth,
 				},
 			},
@@ -167,6 +170,64 @@ func Test_DropCDC_StmtKind_InternalFlag(t *testing.T) {
 	require.Equal(t, defaultStatusTyp, d1.StmtKind())
 	d2 := &DropCDC{Internal: false}
 	require.Equal(t, frontendStatusTyp, d2.StmtKind())
+}
+
+func Test_TableMaintenance_StmtKind(t *testing.T) {
+	for _, stmt := range []Statement{
+		&CheckTableStmt{},
+		&OptimizeTableStmt{},
+		&RepairTableStmt{},
+		&ChecksumTableStmt{},
+	} {
+		require.Equal(t, compositeResRowType, stmt.StmtKind(), stmt.GetStatementType())
+		require.Equal(t, OUTPUT_RESULT_ROW, stmt.StmtKind().OutputType(), stmt.GetStatementType())
+		require.Equal(t, RESP_PREBUILD_RESULT_ROW, stmt.StmtKind().RespType(), stmt.GetStatementType())
+		require.Equal(t, EXEC_IN_FRONTEND, stmt.StmtKind().ExecLocation(), stmt.GetStatementType())
+	}
+
+	require.Equal(t, "", CheckTableOptionNone.String())
+	require.Equal(t, "for upgrade", CheckTableOptionForUpgrade.String())
+	require.Equal(t, "quick", CheckTableOptionQuick.String())
+	require.Equal(t, "fast", CheckTableOptionFast.String())
+	require.Equal(t, "medium", CheckTableOptionMedium.String())
+	require.Equal(t, "extended", CheckTableOptionExtended.String())
+	require.Equal(t, "changed", CheckTableOptionChanged.String())
+
+	require.Equal(t, "", BinlogWriteDefault.String())
+	require.Equal(t, "no_write_to_binlog", BinlogWriteNoWriteToBinlog.String())
+	require.Equal(t, "local", BinlogWriteLocal.String())
+
+	require.Equal(t, "", RepairTableOptionNone.String())
+	require.Equal(t, "quick", RepairTableOptionQuick.String())
+	require.Equal(t, "extended", RepairTableOptionExtended.String())
+	require.Equal(t, "use_frm", RepairTableOptionUseFrm.String())
+
+	require.Equal(t, "", ChecksumTableOptionNone.String())
+	require.Equal(t, "quick", ChecksumTableOptionQuick.String())
+	require.Equal(t, "extended", ChecksumTableOptionExtended.String())
+
+	legacyCheck := &CheckTableStmt{
+		Tables: TableNames{NewTableName("t1", ObjectNamePrefix{}, nil)},
+		Option: CheckTableOptionExtended,
+	}
+	require.Equal(t, "check table t1 extended", String(legacyCheck, 0))
+
+	fullTbl := NewTableName(
+		"t`name",
+		ObjectNamePrefix{
+			CatalogName:     "cat name",
+			SchemaName:      "select",
+			ExplicitCatalog: true,
+			ExplicitSchema:  true,
+		},
+		&AtTimeStamp{
+			Type: ATTIMESTAMPSNAPSHOT,
+			Expr: NewNumVal("sp1", "sp1", false, P_char),
+		},
+	)
+	fullTbl.IcebergRef = NewIcebergNamedRef("main")
+	fullCheck := NewCheckTableStmt(TableNames{fullTbl})
+	require.Equal(t, "check table `cat name`.`select`.`t``name`{snapshot = sp1} for iceberg ref main", String(fullCheck, dialect.MYSQL))
 }
 
 func TestDoStmtKind(t *testing.T) {

@@ -28,17 +28,14 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Offset 11 refreshes constraint metadata. Offset 12 installs the
-	// collation and column statistics metadata for existing accounts.
-	// Offset 13 refreshes COLUMNS DATA_TYPE metadata.
-	// Offset 14 refreshes VIEWS and PARTITIONS for existing accounts.
-	// Offset 15 refreshes TABLES and replaces the empty KEY_COLUMN_USAGE placeholder.
+	// 4.2.9 shipped offset 5. All 4.2.10 migrations share offset 6.
+	// Add entries to the cluster or tenant list without bumping this target.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     15,
+		VersionOffset:     6,
 	}}
 }
 

@@ -834,17 +834,30 @@ func TestProjectedSetNumericCastRespectsResultType(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	mock.ctxt.tables["nation"].Cols[1].Typ = plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
 
+	// A transparent derived table exposes the typed column itself. Check the
+	// input bitmap and the SQL result separately, independent of whether the
+	// optimizer needs an extra plain uint64 projection between them.
+	t.Run("derived table", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "select cast(name as unsigned) from (select n_name as name from nation) src")
+		require.NoError(t, err)
+		require.False(t, planHasVarcharToIntegerCast(p))
+		require.Empty(t, groupedNumericFunctions(p, moSetCastValueToIndexFun))
+		require.True(t, planHasExpr(p, func(e *plan.Expr) bool {
+			return e.GetCol() != nil && isSetPlanType(&e.Typ) && e.Typ.Enumvalues == ",a"
+		}))
+		cols := GetResultColumnsFromPlan(p)
+		require.Len(t, cols, 1)
+		require.Equal(t, int32(types.T_uint64), cols[0].Typ.Id)
+		require.Empty(t, cols[0].Typ.Enumvalues)
+		require.Zero(t, cols[0].Typ.EnumCollation)
+	})
+
 	for _, tc := range []struct {
 		name            string
 		sql             string
 		wantStringCast  bool
 		wantBitmapCarry bool
 	}{
-		{
-			name:            "derived table",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation) src",
-			wantBitmapCarry: true,
-		},
 		// Multiple SET inputs resolve to a string; SET and untyped NULL retain the domain.
 		{
 			name:           "pure set union all",
@@ -5814,6 +5827,97 @@ func TestDeepCopyPreservesSharedLockMode(t *testing.T) {
 	require.Len(t, queryCopy.Nodes[0].LockTargets, 1)
 	assertScalarFields(t, queryCopy.Nodes[0].LockTargets[0])
 	require.NotSame(t, target, queryCopy.Nodes[0].LockTargets[0])
+}
+
+func TestSelectForUpdateAndShareNoWaitPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantMode lockpb.LockMode
+		forShare bool
+	}{
+		{
+			name:     "for-update-nowait",
+			sql:      "select n_nationkey from nation where n_nationkey = 1 for update nowait",
+			wantMode: lockpb.LockMode_Exclusive,
+			forShare: false,
+		},
+		{
+			name:     "for-share-nowait",
+			sql:      "select n_nationkey from nation where n_nationkey = 1 for share nowait",
+			wantMode: lockpb.LockMode_Shared,
+			forShare: true,
+		},
+		{
+			name:     "for-update-nowait-order-limit",
+			sql:      "select n_nationkey from nation order by n_nationkey limit 1 for update nowait",
+			wantMode: lockpb.LockMode_Exclusive,
+			forShare: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			proc := mock.CurrentContext().GetProcess()
+			ctrl := gomock.NewController(t)
+			locks := mock_lock.NewMockLockService(ctrl)
+			locks.EXPECT().GetConfig().Return(lockservice.Config{MaxLockRowCount: 2}).AnyTimes()
+			proc.Base.LockService = locks
+
+			logicalPlan, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			var lockNode *plan.Node
+			for _, node := range logicalPlan.GetQuery().Nodes {
+				if node.NodeType == plan.Node_LOCK_OP {
+					lockNode = node
+					break
+				}
+			}
+			require.NotNil(t, lockNode)
+			require.Equal(t, LockNoWait, lockNode.ExtraOptions)
+			require.NotEmpty(t, lockNode.LockTargets)
+			for _, target := range lockNode.LockTargets {
+				require.Equal(t, tc.wantMode, target.Mode)
+				require.Equal(t, tc.forShare, target.ForShare)
+				require.True(t, target.RequireExactRows)
+				require.False(t, target.LockTable)
+				require.False(t, target.LockTableAtTheEnd)
+			}
+
+			// Inflated row estimates must never upgrade NOWAIT targets to coarse table locks.
+			lockNode.Stats = &plan.Stats{Outcnt: 1000}
+			(&QueryBuilder{compCtx: mock.CurrentContext()}).upgradeEstimatedRowLocks(lockNode, 2)
+			for _, target := range lockNode.LockTargets {
+				require.False(t, target.LockTable)
+				require.True(t, target.RequireExactRows)
+			}
+
+			copied := DeepCopyNode(lockNode)
+			require.Equal(t, LockNoWait, copied.ExtraOptions)
+			require.Len(t, copied.LockTargets, len(lockNode.LockTargets))
+			require.True(t, copied.LockTargets[0].RequireExactRows)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "reject-multi-table-join-nowait",
+			sql:  "select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey for update nowait",
+		},
+		{
+			name: "reject-self-join-nowait",
+			sql:  "select a.n_nationkey from nation a join nation b on a.n_nationkey = b.n_nationkey for share nowait",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			_, err := runOneStmt(mock, t, tc.sql)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got: %v", err)
+		})
+	}
 }
 
 func TestReplaceODKU(t *testing.T) {

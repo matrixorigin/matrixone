@@ -124,15 +124,14 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			b.ctx.groupByParamAst[key] = int32(len(b.ctx.groups))
 		}
 		if _, bare := unwrapParenExpr(astExpr).(*tree.UnresolvedName); bare {
-			raw := enumDisplayColumn(expr)
-			if raw.GetCol() != nil && (enumHasEmptyMember(&raw.Typ) ||
-				(raw.Typ.EnumCollation != types.EnumCollationLegacy && !mysqlSpecialOrderTypeReversible(&raw.Typ))) {
-				// Preserve an actual ordinal when display labels cannot uniquely
-				// identify one. The aggregate chooses its physical equality key.
-				if b.ctx.enumOrdinalGroups == nil {
-					b.ctx.enumOrdinalGroups = make(map[int32]bool)
+			raw := mysqlSpecialDisplayColumn(expr)
+			if raw.GetCol() != nil && !mysqlSpecialOrderTypeReversible(&raw.Typ) {
+				// Preserve an actual ordinal or bitmap when a label cannot identify
+				// one. The aggregate separately chooses its physical equality key.
+				if b.ctx.memberStorageGroups == nil {
+					b.ctx.memberStorageGroups = make(map[int32]bool)
 				}
-				b.ctx.enumOrdinalGroups[int32(len(b.ctx.groups))] = true
+				b.ctx.memberStorageGroups[int32(len(b.ctx.groups))] = true
 				expr = raw
 			}
 		}
@@ -161,7 +160,7 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 // an outer aggregate referenced by a correlated subquery.
 func (b *baseBinder) groupedColumnRef(pos, depth int32) (*plan.Expr, error) {
 	typ := b.ctx.groups[pos].Typ
-	display := b.ctx.enumOrdinalGroups[pos]
+	display := b.ctx.memberStorageGroups[pos]
 	tag := b.ctx.groupTag
 	var ref *plan.Expr
 	if depth == 0 {

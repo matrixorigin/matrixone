@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -72,8 +73,11 @@ func createTestCheckpointCleaner(t *testing.T) *checkpointCleaner {
 	cleaner.checker.extras = make(map[string]func(item any) bool)
 	cleaner.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 	cleaner.mutation.snapshotMeta = logtail.NewSnapshotMeta()
-	cleaner.backupProtection.isActive = false
 
+	t.Cleanup(func() {
+		fs.Close(ctx)
+		mpool.DeleteMPool(cleaner.mp)
+	})
 	return cleaner
 }
 
@@ -81,253 +85,126 @@ func createTestCheckpointCleaner(t *testing.T) *checkpointCleaner {
 func TestBackupProtectionBasicOperations(t *testing.T) {
 	cleaner := createTestCheckpointCleaner(t)
 
-	// Test SetBackupProtection
-	protectedTS := types.BuildTS(100, 0)
-	cleaner.SetBackupProtection(protectedTS)
-
-	ts, lastUpdate, isActive := cleaner.GetBackupProtection()
-	require.True(t, isActive)
-	require.True(t, ts.Equal(&protectedTS))
-	require.True(t, time.Since(lastUpdate) < time.Second)
-
-	// Test UpdateBackupProtection
-	newProtectedTS := types.BuildTS(200, 0)
-	time.Sleep(10 * time.Millisecond) // Ensure different update time
-	cleaner.UpdateBackupProtection(newProtectedTS)
-
-	ts, lastUpdate2, isActive := cleaner.GetBackupProtection()
-	require.True(t, isActive)
-	require.True(t, ts.Equal(&newProtectedTS))
-	require.True(t, lastUpdate2.After(lastUpdate))
-
-	// Test RemoveBackupProtection
+	for _, marker := range []types.TS{types.BuildTS(100, 0), types.BuildTS(200, 0)} {
+		require.NoError(t, cleaner.SetBackupProtection(marker))
+		ts, lastUpdate, active := cleaner.GetBackupProtection()
+		require.True(t, active)
+		require.True(t, ts.Equal(&marker))
+		require.False(t, lastUpdate.IsZero())
+	}
 	cleaner.RemoveBackupProtection()
-
-	ts, _, isActive = cleaner.GetBackupProtection()
+	ts, _, isActive := cleaner.GetBackupProtection()
 	require.False(t, isActive)
 	require.True(t, ts.IsEmpty())
 }
 
-// TestBackupProtectionCheckpointFiltering tests checkpoint filtering with backup protection
-func TestBackupProtectionCheckpointFiltering(t *testing.T) {
-	cleaner := createTestCheckpointCleaner(t)
-
-	// Create test checkpoints
-	ckp1 := createMockCheckpointEntry(0, 50)    // Should be protected
-	ckp2 := createMockCheckpointEntry(50, 100)  // Should be protected (end == protectedTS)
-	ckp3 := createMockCheckpointEntry(100, 150) // Should NOT be protected (end > protectedTS)
-	ckp4 := createMockCheckpointEntry(150, 200) // Should NOT be protected
-
-	protectedTS := types.BuildTS(100, 0)
-	cleaner.SetBackupProtection(protectedTS)
-
-	// Start GC to create snapshot
-	cleaner.StartMutationTask("gc-process")
-	defer cleaner.StopMutationTask()
-
-	// Update snapshot (simulating what Process does)
-	cleaner.backupProtection.Lock()
-	cleaner.mutation.backupProtectionSnapshot.protectedTS = cleaner.backupProtection.protectedTS
-	cleaner.mutation.backupProtectionSnapshot.isActive = cleaner.backupProtection.isActive
-	cleaner.backupProtection.Unlock()
-
-	// Test checkBackupProtection
-	// ckp1: end(50) <= protectedTS(100) -> should be protected (return false)
-	require.False(t, cleaner.checkBackupProtection(ckp1))
-
-	// ckp2: end(100) <= protectedTS(100) -> should be protected (return false)
-	require.False(t, cleaner.checkBackupProtection(ckp2))
-
-	// ckp3: end(150) > protectedTS(100) -> should NOT be protected (return true)
-	require.True(t, cleaner.checkBackupProtection(ckp3))
-
-	// ckp4: end(200) > protectedTS(100) -> should NOT be protected (return true)
-	require.True(t, cleaner.checkBackupProtection(ckp4))
-}
-
-// TestBackupProtectionFilterCheckpoints tests filterCheckpoints with backup protection
-func TestBackupProtectionFilterCheckpoints(t *testing.T) {
-	cleaner := createTestCheckpointCleaner(t)
-
-	// Create test checkpoints
-	checkpoints := []*checkpoint.CheckpointEntry{
-		createMockCheckpointEntry(0, 50),    // Should be protected
-		createMockCheckpointEntry(50, 100),  // Should be protected
-		createMockCheckpointEntry(100, 150), // Should NOT be protected
-		createMockCheckpointEntry(150, 200), // Should NOT be protected
+// The high-water filter cuts the sorted checkpoint list at an inclusive
+// boundary. The backup lease predicate is checked separately by the cleaner.
+func TestFilterCheckpointsHighWater(t *testing.T) {
+	c := new(checkpointCleaner)
+	entries := []*checkpoint.CheckpointEntry{
+		createMockCheckpointEntry(0, 50),
+		createMockCheckpointEntry(50, 100),
+		createMockCheckpointEntry(100, 150),
 	}
-
-	protectedTS := types.BuildTS(100, 0)
-	cleaner.SetBackupProtection(protectedTS)
-
-	// Start GC to create snapshot
-	cleaner.StartMutationTask("gc-process")
-	defer cleaner.StopMutationTask()
-
-	// Update snapshot
-	cleaner.backupProtection.Lock()
-	cleaner.mutation.backupProtectionSnapshot.protectedTS = cleaner.backupProtection.protectedTS
-	cleaner.mutation.backupProtectionSnapshot.isActive = cleaner.backupProtection.isActive
-	cleaner.backupProtection.Unlock()
-
-	// Test filterCheckpoints in mergeCheckpointFilesLocked context
-	// This simulates the filtering logic in mergeCheckpointFilesLocked
-	highWater := types.BuildTS(200, 0)
-	filtered, err := cleaner.filterCheckpoints(&highWater, checkpoints)
-	require.NoError(t, err)
-	require.Equal(t, 4, len(filtered)) // All checkpoints pass highWater filter
-
-	// Now filter by backup protection (simulating mergeCheckpointFilesLocked logic)
-	protectedTS2, isActive := cleaner.getBackupProtectionSnapshot()
-	require.True(t, isActive)
-
-	finalFiltered := make([]*checkpoint.CheckpointEntry, 0, len(filtered))
-	for _, ckp := range filtered {
-		endTS := ckp.GetEnd()
-		// Protect checkpoints whose end timestamp is <= protected timestamp
-		if endTS.LE(&protectedTS2) {
-			continue // Skip protected checkpoints
-		}
-		finalFiltered = append(finalFiltered, ckp)
+	for _, tc := range []struct {
+		end   int64
+		count int
+	}{{49, 0}, {99, 1}, {100, 2}, {150, 3}} {
+		watermark := types.BuildTS(tc.end, 0)
+		got, err := c.filterCheckpoints(&watermark, entries)
+		require.NoError(t, err)
+		require.Equal(t, entries[:tc.count], got)
 	}
-
-	// Only ckp3 and ckp4 should remain (end > protectedTS)
-	require.Equal(t, 2, len(finalFiltered))
-	end1 := finalFiltered[0].GetEnd()
-	end2 := finalFiltered[1].GetEnd()
-	ts1 := types.BuildTS(150, 0)
-	ts2 := types.BuildTS(200, 0)
-	require.True(t, end1.EQ(&ts1))
-	require.True(t, end2.EQ(&ts2))
 }
 
 // TestBackupProtectionExpiration tests backup protection expiration
 func TestBackupProtectionExpiration(t *testing.T) {
-	cleaner := createTestCheckpointCleaner(t)
-
-	protectedTS := types.BuildTS(100, 0)
-	cleaner.SetBackupProtection(protectedTS)
-
-	// Manually set lastUpdateTime to 21 minutes ago
-	cleaner.backupProtection.Lock()
-	cleaner.backupProtection.lastUpdateTime = time.Now().Add(-21 * time.Minute)
-	cleaner.backupProtection.Unlock()
-
-	// Start GC process (which should detect and remove expired protection)
-	cleaner.StartMutationTask("gc-process")
-	defer cleaner.StopMutationTask()
-
-	// Simulate Process logic: check expiration and remove if expired
-	cleaner.backupProtection.Lock()
-	if cleaner.backupProtection.isActive && time.Since(cleaner.backupProtection.lastUpdateTime) > 20*time.Minute {
-		cleaner.backupProtection.isActive = false
-		cleaner.backupProtection.protectedTS = types.TS{}
-	}
-	cleaner.mutation.backupProtectionSnapshot.protectedTS = cleaner.backupProtection.protectedTS
-	cleaner.mutation.backupProtectionSnapshot.isActive = cleaner.backupProtection.isActive
-	cleaner.backupProtection.Unlock()
-
-	// Verify protection was removed
-	ts, _, isActive := cleaner.GetBackupProtection()
-	require.False(t, isActive)
-	require.True(t, ts.IsEmpty())
-
-	// Verify snapshot also reflects inactive state
-	protectedTS2, isActive2 := cleaner.getBackupProtectionSnapshot()
-	require.False(t, isActive2)
-	require.True(t, protectedTS2.IsEmpty())
+	synctest.Test(t, func(t *testing.T) {
+		c := new(checkpointCleaner)
+		a, b := types.Uuid{1}, types.Uuid{2}
+		require.NoError(t, c.RegisterBackupLease(a))
+		// Both leases can have exactly the same marker.
+		require.NoError(t, c.RegisterBackupLease(b))
+		marker, _, _ := c.GetBackupProtection()
+		time.Sleep(15 * time.Minute)
+		require.NoError(t, c.RenewBackupLease(b))
+		time.Sleep(6 * time.Minute)
+		require.Error(t, c.RenewBackupLease(a))
+		snap := c.backupProtection.snapshot()
+		require.Equal(t, []types.TS{marker}, snap.points)
+		require.Error(t, c.RenewBackupLease(a))
+		require.NoError(t, c.RenewBackupLease(b))
+		c.RemoveBackupLease(a)
+		time.Sleep(backupLeaseTTL + time.Second)
+		_, _, active := c.GetBackupProtection()
+		require.False(t, active)
+		require.Empty(t, c.backupProtection.byOwner)
+	})
 }
 
-// TestBackupProtectionGCConsistency tests GC consistency with backup protection
-func TestBackupProtectionGCConsistency(t *testing.T) {
-	cleaner := createTestCheckpointCleaner(t)
-
-	// Set initial protection
-	protectedTS1 := types.BuildTS(100, 0)
-	cleaner.SetBackupProtection(protectedTS1)
-
-	// Start GC process
-	cleaner.StartMutationTask("gc-process")
-
-	// Create snapshot at GC start
-	cleaner.backupProtection.Lock()
-	cleaner.mutation.backupProtectionSnapshot.protectedTS = cleaner.backupProtection.protectedTS
-	cleaner.mutation.backupProtectionSnapshot.isActive = cleaner.backupProtection.isActive
-	cleaner.backupProtection.Unlock()
-
-	// Verify snapshot captured initial protection
-	snapshotTS, snapshotActive := cleaner.getBackupProtectionSnapshot()
-	require.True(t, snapshotActive)
-	require.True(t, snapshotTS.Equal(&protectedTS1))
-
-	// Now update protection while GC is running (should not affect GC)
-	protectedTS2 := types.BuildTS(200, 0)
-	cleaner.UpdateBackupProtection(protectedTS2)
-
-	// Verify current protection was updated
-	currentTS, _, currentActive := cleaner.GetBackupProtection()
-	require.True(t, currentActive)
-	require.True(t, currentTS.Equal(&protectedTS2))
-
-	// But snapshot should still have old value (GC consistency)
-	snapshotTS2, snapshotActive2 := cleaner.getBackupProtectionSnapshot()
-	require.True(t, snapshotActive2)
-	require.True(t, snapshotTS2.Equal(&protectedTS1)) // Still old value
-
-	// Test checkpoint filtering uses snapshot
-	ckp := createMockCheckpointEntry(50, 100)
-	// With snapshot TS=100, ckp end=100 should be protected
-	require.False(t, cleaner.checkBackupProtection(ckp))
-
-	cleaner.StopMutationTask()
-
-	// After GC stops, GetBackupProtection should return current value
-	ts, _, isActive := cleaner.GetBackupProtection()
-	require.True(t, isActive)
-	require.True(t, ts.Equal(&protectedTS2))
+func TestBackupProtectionLeaseSnapshot(t *testing.T) {
+	c := createTestCheckpointCleaner(t)
+	a, b := types.Uuid{1}, types.Uuid{2}
+	first, second := types.BuildTS(100, 0), types.BuildTS(200, 0)
+	require.NoError(t, c.setBackupProtection(a, first))
+	require.NoError(t, c.setBackupProtection(b, second))
+	require.NoError(t, c.RegisterBackupLease(a))
+	require.NoError(t, c.RenewBackupLease(a))
+	// Legacy commands and repeated removal must leave named leases untouched.
+	require.NoError(t, c.SetBackupProtection(types.BuildTS(1, 0)))
+	require.NoError(t, c.SetBackupProtection(types.BuildTS(2, 0)))
+	c.RemoveBackupProtection()
+	c.RemoveBackupProtection()
+	live, err := c.GetSnapshots()
+	require.NoError(t, err)
+	require.ElementsMatch(t, []types.TS{first, second}, live.ToTsList())
+	func() {
+		c.StartMutationTask("gc-process")
+		defer c.StopMutationTask()
+		require.True(t, moerr.IsMoErrCode(c.RegisterBackupLease(types.Uuid{3}), moerr.ErrGCIsRunning))
+		c.RemoveBackupLease(b)
+		c.RemoveBackupLease(b)
+		require.Error(t, c.RenewBackupLease(b))
+		frozen, err := c.GetSnapshotsLocked()
+		require.NoError(t, err)
+		require.ElementsMatch(t, []types.TS{first, second}, frozen.ToTsList())
+		require.False(t, c.checkBackupProtection(createMockCheckpointEntry(0, second.Physical())))
+	}()
+	live, err = c.GetSnapshots()
+	require.NoError(t, err)
+	require.Equal(t, []types.TS{first}, live.ToTsList())
+	c.RemoveBackupLease(a)
+	require.Error(t, c.RenewBackupLease(a))
+	_, _, active := c.GetBackupProtection()
+	require.False(t, active)
 }
 
-// TestBackupProtectionConcurrentAccess tests concurrent access to backup protection
 func TestBackupProtectionConcurrentAccess(t *testing.T) {
-	cleaner := createTestCheckpointCleaner(t)
-
-	var wg sync.WaitGroup
-	numGoroutines := 10
-
-	// Concurrent Set/Update operations
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			ts := types.BuildTS(int64(100+idx*10), 0)
-			if idx == 0 {
-				cleaner.SetBackupProtection(ts)
-			} else {
-				cleaner.UpdateBackupProtection(ts)
-			}
-		}(i)
+	c := new(checkpointCleaner)
+	owners := []types.Uuid{{1}, {2}, {3}, {4}}
+	for _, owner := range owners {
+		require.NoError(t, c.RegisterBackupLease(owner))
 	}
-
+	var wg sync.WaitGroup
+	for i, owner := range owners {
+		wg.Go(func() {
+			if i%2 == 0 {
+				c.RemoveBackupLease(owner)
+			} else if err := c.RenewBackupLease(owner); err != nil {
+				t.Errorf("renew %v: %v", owner, err)
+			}
+		})
+	}
 	wg.Wait()
-
-	// Verify final state is consistent
-	ts, _, isActive := cleaner.GetBackupProtection()
-	require.True(t, isActive)
-	require.True(t, !ts.IsEmpty())
-}
-
-// TestBackupProtectionUpdateWithoutSet tests UpdateBackupProtection when not active
-func TestBackupProtectionUpdateWithoutSet(t *testing.T) {
-	cleaner := createTestCheckpointCleaner(t)
-
-	// Try to update without setting first
-	protectedTS := types.BuildTS(100, 0)
-	cleaner.UpdateBackupProtection(protectedTS)
-
-	// Should not be active
-	ts, _, isActive := cleaner.GetBackupProtection()
-	require.False(t, isActive)
-	require.True(t, ts.IsEmpty())
+	for i, owner := range owners {
+		err := c.RenewBackupLease(owner)
+		if i%2 == 0 {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+	}
 }
 
 // TestBackupProtectionCheckpointEdgeCases tests edge cases for checkpoint protection
@@ -335,15 +212,10 @@ func TestBackupProtectionCheckpointEdgeCases(t *testing.T) {
 	cleaner := createTestCheckpointCleaner(t)
 
 	protectedTS := types.BuildTS(100, 0)
-	cleaner.SetBackupProtection(protectedTS)
+	require.NoError(t, cleaner.SetBackupProtection(protectedTS))
 
 	cleaner.StartMutationTask("gc-process")
 	defer cleaner.StopMutationTask()
-
-	cleaner.backupProtection.Lock()
-	cleaner.mutation.backupProtectionSnapshot.protectedTS = cleaner.backupProtection.protectedTS
-	cleaner.mutation.backupProtectionSnapshot.isActive = cleaner.backupProtection.isActive
-	cleaner.backupProtection.Unlock()
 
 	// Test with empty checkpoint (should not panic)
 	emptyCkp := &checkpoint.CheckpointEntry{}
@@ -374,12 +246,6 @@ func TestBackupProtectionNoProtectionActive(t *testing.T) {
 	cleaner.StartMutationTask("gc-process")
 	defer cleaner.StopMutationTask()
 
-	// Update snapshot (no protection)
-	cleaner.backupProtection.Lock()
-	cleaner.mutation.backupProtectionSnapshot.protectedTS = cleaner.backupProtection.protectedTS
-	cleaner.mutation.backupProtectionSnapshot.isActive = cleaner.backupProtection.isActive
-	cleaner.backupProtection.Unlock()
-
 	// All checkpoints should be allowed to GC
 	ckp1 := createMockCheckpointEntry(0, 50)
 	ckp2 := createMockCheckpointEntry(50, 100)
@@ -403,8 +269,6 @@ func (fs *pausedBackupDeleteFS) Delete(ctx context.Context, paths ...string) err
 
 func TestBackupProtectionMutationBarrier(t *testing.T) {
 	c := createTestCheckpointCleaner(t)
-	defer c.fs.Close(context.Background())
-	defer mpool.DeleteMPool(c.mp)
 	c.syncProtection = NewSyncProtectionManager()
 	c.options.gcEnabled.Store(true)
 	ts := types.BuildTS(100, 0)

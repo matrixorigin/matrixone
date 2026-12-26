@@ -91,15 +91,22 @@ AFTER_SNAPSHOT_ANALYZE
 drop snapshot analyze_schema_snapshot;
 drop table snapshot_cols;
 check table t_analyze_01;
-not supported: CHECK TABLE is not supported in MatrixOne
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	check	status	OK
 check table t_analyze_01 extended;
-not supported: CHECK TABLE ... EXTENDED is not supported in MatrixOne
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	check	status	OK
 check table t_analyze_01 for upgrade;
-not supported: CHECK TABLE ... FOR UPGRADE is not supported in MatrixOne
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	check	status	OK
 check table t_analyze_01, t_analyze_02;
-not supported: CHECK TABLE is not supported in MatrixOne
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	check	status	OK
+db_analyze_stmt.t_analyze_02	check	status	OK
 check table t_analyze_01, t_analyze_02 extended;
-not supported: CHECK TABLE ... EXTENDED is not supported in MatrixOne
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	check	status	OK
+db_analyze_stmt.t_analyze_02	check	status	OK
 show profile;
 not supported: SHOW PROFILE is not supported in MatrixOne
 show profile for query 2;
@@ -131,7 +138,8 @@ AFTER_TXN_MULTI
 rollback;
 begin;
 check table t_analyze_01;
-not supported: CHECK TABLE is not supported in MatrixOne
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	check	status	OK
 rollback;
 begin;
 show profile;
