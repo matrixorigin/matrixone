@@ -79,24 +79,34 @@ const (
 	schemataCommentReplacement = " $1 "
 	schemataNamePattern        = "^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
 		"(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(`([^`]|``)*`|[^[:space:]/]+)"
-	// The greedy prefix makes the match end at the last declaration.
-	schemataLastCollatePattern = "(?s)^.*(^|[^a-z0-9_$])collate[[:space:]]*=?[[:space:]]*[`'\"]?[a-z0-9_]+"
-	schemataLastCharsetPattern = "(?s)^.*(^|[^a-z0-9_$])(charset|character[[:space:]]+set)" +
-		"[[:space:]]*=?[[:space:]]*[`'\"]?[a-z0-9_]+"
-	schemataTrailingNamePattern = "[a-z0-9_]+$"
+
+	// Consume quoted tokens as a unit so option-like text inside a value
+	// cannot become a declaration. The greedy prefix selects the last option.
+	schemataOptionPrefix = "^(?:" + schemataQuotedPattern + "|[^`'\"])*[[:space:]]"
+	// SHOW ignores blank declarations. Keep every other value in full, even
+	// when an unsupported suffix follows a known charset or collation.
+	schemataValuePattern = "(?:'[[:space:]]*(?:[^'[:space:]]|'')(?:[^']|'')*'|" +
+		"\"[[:space:]]*(?:[^\"[:space:]]|\"\")(?:[^\"]|\"\")*\"|" +
+		"`[[:space:]]*(?:[^`[:space:]]|``)(?:[^`]|``)*`|[^`'\";[:space:]=]+)"
+	schemataOptionValue         = "(?:[[:space:]]*=[[:space:]]*|[[:space:]]+)" + schemataValuePattern
+	schemataLastCollatePattern  = schemataOptionPrefix + "collate" + schemataOptionValue
+	schemataLastCharsetPattern  = schemataOptionPrefix + "(charset|character[[:space:]]+set)" + schemataOptionValue
+	schemataTrailingNamePattern = schemataValuePattern + "$"
+	schemataUnquotePattern      = "^[`'\"][[:space:]]*|[[:space:]]*[`'\"]$"
 )
 
 var (
 	schemataOptionsSQL = "regexp_replace(regexp_replace(concat(lower(dat_createsql), ' '), " +
 		sqlquote.String(schemataCommentPattern) + ", " + sqlquote.String(schemataCommentReplacement) + "), " +
 		sqlquote.String(schemataNamePattern) + ", ' ')"
-	schemataCollateSQL = "regexp_replace(regexp_substr(regexp_substr(opts, " +
-		sqlquote.String(schemataLastCollatePattern) + "), " + sqlquote.String(schemataTrailingNamePattern) +
-		"), '^utf8mb3_', 'utf8_')"
-	schemataCharsetSQL = "regexp_replace(regexp_substr(regexp_substr(opts, " +
-		sqlquote.String(schemataLastCharsetPattern) + "), " + sqlquote.String(schemataTrailingNamePattern) +
-		"), '^utf8mb3$', 'utf8')"
+	schemataCollateSQL = "regexp_replace(" + schemataOptionSQL(schemataLastCollatePattern) + ", '^utf8mb3_', 'utf8_')"
+	schemataCharsetSQL = "regexp_replace(" + schemataOptionSQL(schemataLastCharsetPattern) + ", '^utf8mb3$', 'utf8')"
 )
+
+func schemataOptionSQL(pattern string) string {
+	return "regexp_replace(regexp_substr(regexp_substr(opts, " + sqlquote.String(pattern) +
+		"), " + sqlquote.String(schemataTrailingNamePattern) + "), " + sqlquote.String(schemataUnquotePattern) + ", '')"
+}
 
 // schemataDefaultsSQL follows extractDeclaredDatabaseCharsetCollation in
 // SHOW CREATE DATABASE. A supported collation wins when the declared charset

@@ -75,7 +75,8 @@ func schemataViewDefaults(t *testing.T, createSQL string) (string, string) {
 		if prefix == nil {
 			return "", false
 		}
-		return compile(schemataTrailingNamePattern).FindString(opts[:prefix[1]]), true
+		value := compile(schemataTrailingNamePattern).FindString(opts[:prefix[1]])
+		return compile(schemataUnquotePattern).ReplaceAllString(value, ""), true
 	}
 	coll, hasColl := last(schemataLastCollatePattern)
 	cs, hasCS := last(schemataLastCharsetPattern)
@@ -103,6 +104,15 @@ func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
 		{"create database d collate utf8mb3_bin", "utf8", "utf8_bin"},
 		{"create database d charset utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci"},
 		{"create database `collate` charset utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate 'utf8mb4_bin-extra'", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate ' utf8mb4_bin '", "utf8mb4", "utf8mb4_bin"},
+		{"create database d charset ' utf8 '", "utf8", "utf8_general_ci"},
+		{"create database d charset binary charset 'utf8-extra'", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate utf8mb4_bin collate 'utf8_bin-extra'", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate utf8mb4_bin collate '  '", "utf8mb4", "utf8mb4_bin"},
+		{"create database d charset `utf8$extra`", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d charset utf8$extra", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate 'x collate utf8_bin'", "utf8mb4", "utf8mb4_0900_ai_ci"},
 		// Executable comments are SQL text.
 		{"create database d /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */", "utf8mb4", "utf8mb4_unicode_ci"},
 		{"CREATE DATABASE /*!32312 IF NOT EXISTS*/ `d` /*!40100 DEFAULT CHARACTER SET utf8 */", "utf8", "utf8_general_ci"},

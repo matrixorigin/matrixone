@@ -12,6 +12,8 @@ drop database if exists schemata_coll_dump_hash;
 drop database if exists schemata_coll_binary;
 drop database if exists schemata_coll_utf8;
 drop database if exists schemata_coll_mismatch;
+drop database if exists schemata_coll_pad;
+drop database if exists schemata_coll_suffix;
 drop database if exists schemata_coll_unsupported;
 drop database if exists `collate`;
 create database schemata_coll_default;
@@ -29,12 +31,14 @@ create database schemata_coll_dump_hash /*!40100 # COLLATE utf8mb4_bin
 create database schemata_coll_binary character set binary;
 create database schemata_coll_utf8 collate utf8mb3_bin;
 create database schemata_coll_mismatch charset utf8 collate utf8mb4_bin;
+create database schemata_coll_pad collate ' utf8mb4_bin ';
+create database schemata_coll_suffix collate 'utf8mb4_bin-extra';
 create database schemata_coll_unsupported charset latin1;
 create database `collate` charset utf8mb4;
 select schema_name, default_character_set_name, default_collation_name
 from information_schema.schemata
 where schema_name in ('schemata_coll_default', 'schemata_coll_ci', 'schemata_coll_bin', 'schemata_coll_charset',
-'schemata_coll_dump', 'schemata_coll_comment', 'schemata_coll_comment_only', 'schemata_coll_slash', 'schemata_coll_dump_hash', 'schemata_coll_dump_nested', 'schemata_coll_binary', 'schemata_coll_utf8', 'schemata_coll_mismatch',
+'schemata_coll_dump', 'schemata_coll_comment', 'schemata_coll_comment_only', 'schemata_coll_slash', 'schemata_coll_dump_hash', 'schemata_coll_dump_nested', 'schemata_coll_binary', 'schemata_coll_utf8', 'schemata_coll_mismatch', 'schemata_coll_pad', 'schemata_coll_suffix',
 'schemata_coll_unsupported', 'collate')
 order by schema_name;
 select default_collation_name from information_schema.schemata where schema_name = 'mo_catalog';
@@ -54,5 +58,7 @@ drop database schemata_coll_dump_hash;
 drop database schemata_coll_binary;
 drop database schemata_coll_utf8;
 drop database schemata_coll_mismatch;
+drop database schemata_coll_pad;
+drop database schemata_coll_suffix;
 drop database schemata_coll_unsupported;
 drop database `collate`;
