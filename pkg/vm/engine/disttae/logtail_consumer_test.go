@@ -3568,35 +3568,56 @@ func TestToSubIfUnsubscribedCanceledWaitCanRetry(t *testing.T) {
 	require.Equal(t, uint64(1), c.subscribed.m[100].incarnation)
 }
 
-func TestExplicitUnsubscribeCanRetryAfterQueueFailure(t *testing.T) {
-	c := &PushClient{subscriber: newLogTailSubscriber()}
-	c.subscribed.m = make(map[uint64]*subEntry)
-	c.SetSubscribeState(10, 100, Subscribed)
-	c.receivedLogTailTime.ready.Store(true)
-	peer := &service.LogtailClient{}
-	c.subscriber.swapClient(peer)
-	c.subscriber.setReady()
-	fail := true
-	c.subscriber.sendUnSubscribeForClient = func(_ context.Context, client *service.LogtailClient, id api.TableID) error {
-		require.Same(t, peer, client)
-		require.Equal(t, api.TableID{DbId: 10, TbId: 100}, id)
-		require.True(t, c.subscribed.rw.TryRLock(), "unsubscribe must release the table lock before sending")
-		state := c.subscribed.m[100].state
-		c.subscribed.rw.RUnlock()
-		require.Equal(t, Unsubscribing, state)
-		if fail {
-			return io.ErrClosedPipe
+func TestUnsubscribeTableSharesEnqueueResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &PushClient{subscriber: newLogTailSubscriber()}
+		c.subscribed.m = make(map[uint64]*subEntry)
+		c.SetSubscribeState(10, 100, Subscribed)
+		c.receivedLogTailTime.ready.Store(true)
+		peer := &service.LogtailClient{}
+		c.subscriber.swapClient(peer)
+		c.subscriber.setReady()
+		sends := 0
+		c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, client *service.LogtailClient, id api.TableID) error {
+			assert.Same(t, peer, client)
+			assert.Equal(t, api.TableID{DbId: 10, TbId: 100}, id)
+			sends++
+			if sends == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
 		}
-		return nil
-	}
-	require.ErrorIs(t, c.UnsubscribeTable(t.Context(), 0, 10, 100), io.ErrClosedPipe)
-	entry := c.subscribed.m[100]
-	require.Equal(t, Subscribed, entry.state)
-	require.Nil(t, entry.unsubscribeClient)
-	fail = false
-	require.NoError(t, c.UnsubscribeTable(t.Context(), 0, 10, 100))
-	require.Equal(t, Unsubscribing, entry.state)
-	require.Same(t, peer, entry.unsubscribeClient)
+		unsubscribe := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() { done <- c.UnsubscribeTable(ctx, 0, 10, 100) }()
+			synctest.Wait()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		owner := unsubscribe(ctx)
+		follower := unsubscribe(t.Context())
+		require.Empty(t, follower, "no request has entered the queue")
+		require.True(t, c.IsSubscribed(100), "the sender must release the table lock")
+
+		other, stop := context.WithCancel(t.Context())
+		waiter := unsubscribe(other)
+		stop()
+		require.ErrorIs(t, <-waiter, context.Canceled)
+		require.Empty(t, owner)
+		cancel()
+		require.ErrorIs(t, <-owner, context.Canceled)
+		require.ErrorIs(t, <-follower, context.Canceled)
+		require.Equal(t, Subscribed, c.subscribed.m[100].state)
+
+		// A successful retry completes admission for subsequent callers
+		// even though no ACK has arrived yet.
+		require.NoError(t, c.UnsubscribeTable(t.Context(), 0, 10, 100))
+		require.NoError(t, c.UnsubscribeTable(t.Context(), 0, 10, 100))
+		require.Equal(t, Unsubscribing, c.subscribed.m[100].state)
+		require.Equal(t, 2, sends)
+	})
 }
 
 func TestSubscribeQueueDoesNotBlockOtherTables(t *testing.T) {
@@ -4178,7 +4199,7 @@ func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	require.Same(t, oldClient, <-entered)
 	require.Empty(t, c.checkpointReplay, "retry must not retain the replay gate during network admission")
 	c.subscriber.swapClient(newClient)
-	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribeClient: newClient}
+	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribe: &unsubscribeRequest{client: newClient}}
 	c.subscribed.rw.Lock()
 	c.subscribed.m[tableID] = replacement
 	c.subscribed.rw.Unlock()
@@ -4228,7 +4249,7 @@ func TestGCUnsubscribeStaysOnOriginalClient(t *testing.T) {
 		t.Fatal("GC did not send unsubscribe")
 	}
 	c.subscriber.swapClient(newClient)
-	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribeClient: newClient}
+	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribe: &unsubscribeRequest{client: newClient}}
 	c.subscribed.rw.Lock()
 	c.subscribed.m[tableID] = replacement
 	c.subscribed.rw.Unlock()

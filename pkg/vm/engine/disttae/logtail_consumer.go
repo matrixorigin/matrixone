@@ -1346,6 +1346,18 @@ func (c *PushClient) UnsubscribeTable(ctx context.Context, accId, dbID, tbID uin
 	}
 	c.subscribed.rw.Lock()
 	ent := c.subscribed.m[tbID]
+	if ent != nil && ent.unsubscribe != nil {
+		// The owner may still be waiting for queue capacity. Its result is
+		// shared, but canceling this caller must not cancel the owner.
+		req := ent.unsubscribe
+		c.subscribed.rw.Unlock()
+		select {
+		case <-req.done:
+			return req.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if ent == nil || ent.state != Subscribed {
 		c.subscribed.rw.Unlock()
 		return nil
@@ -1355,39 +1367,52 @@ func (c *PushClient) UnsubscribeTable(ctx context.Context, accId, dbID, tbID uin
 	return c.sendUnsubscribe(ctx, job, false)
 }
 
+// An unsubscribe belongs to one stream until its ACK. done publishes only
+// the enqueue result, so callers do not need to wait for the ACK.
+type unsubscribeRequest struct {
+	client *service.LogtailClient
+	done   chan struct{}
+	err    error
+}
+
 type unsubJob struct {
 	tableID uint64
 	state   SubscribeState
 	entry   *subEntry
-	client  *service.LogtailClient
+	request *unsubscribeRequest
 }
 
 // The prior state and the owning stream must be captured together. The
 // receiver may acknowledge this request before the sender returns.
 func (c *PushClient) beginUnsubscribeLocked(tableID uint64, ent *subEntry) unsubJob {
-	job := unsubJob{tableID: tableID, state: ent.state, entry: ent, client: c.subscriber.client()}
+	req := &unsubscribeRequest{client: c.subscriber.client(), done: make(chan struct{})}
+	job := unsubJob{tableID: tableID, state: ent.state, entry: ent, request: req}
 	ent.state = Unsubscribing
-	ent.unsubscribeClient = job.client
+	ent.unsubscribe = req
 	return job
 }
 
 func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff bool) error {
 	id := api.TableID{DbId: job.entry.dbID, TbId: job.tableID}
-	err := c.subscriber.sendUnSubscribeOnClient(ctx, job.client, id)
+	req := job.request
+	err := c.subscriber.sendUnSubscribeOnClient(ctx, req.client, id)
+	req.err = err
 	if err == nil {
+		close(req.done)
 		logutil.Infof("%s sent unsubscribe for table %d-%d", logTag, id.DbId, id.TbId)
 		return nil
 	}
 	c.subscribed.rw.Lock()
-	if ent := c.subscribed.m[job.tableID]; ent == job.entry && ent.state == Unsubscribing {
+	if ent := c.subscribed.m[job.tableID]; ent == job.entry && ent.unsubscribe == req {
 		ent.state = job.state
-		ent.unsubscribeClient = nil
+		ent.unsubscribe = nil
 		if backoff {
 			// Make the entry eligible on the next GC tick.
 			ent.lastTs.Store(time.Now().Add(-unsubscribeTimer + unsubscribeProcessTicker).UnixNano())
 		}
 	}
 	c.subscribed.rw.Unlock()
+	close(req.done)
 	logutil.Errorf("%s cannot unsubscribe table %d-%d, err: %v", logTag, id.DbId, id.TbId, err)
 	return err
 }
@@ -1416,7 +1441,7 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	}
 
 	// Phase 2: write phase, re-check and mark
-	jobs := make([]unsubJob, 0, len(toClean))
+	jobs := toClean[:0]
 	c.subscribed.rw.Lock()
 	for _, job := range toClean {
 		ent, ok := c.subscribed.m[job.tableID]
@@ -1540,14 +1565,14 @@ type subscribedTable struct {
 type subEntry struct {
 	indexPrefixes *analyzedIndexPrefixes // protected by subscribedTable.rw
 
-	incarnation       uint64
-	partition         *logtailreplay.Partition
-	dbID              uint64
-	state             SubscribeState
-	retrySubscribe    bool                   // protected by subscribedTable.rw
-	unsubscribeClient *service.LogtailClient // client that owns a deferred unsubscribe
-	lastTs            atomic.Int64           // UnixNano, for GC to check if table is still in use
-	pendingTo         atomic.Pointer[timestamp.Timestamp]
+	incarnation    uint64
+	partition      *logtailreplay.Partition
+	dbID           uint64
+	state          SubscribeState
+	retrySubscribe bool                // protected by subscribedTable.rw
+	unsubscribe    *unsubscribeRequest // protected by subscribedTable.rw
+	lastTs         atomic.Int64        // UnixNano, for GC to check if table is still in use
+	pendingTo      atomic.Pointer[timestamp.Timestamp]
 }
 
 func (s *subscribedTable) markRetrySubscribeEntry(dbID, tableID uint64, expected *subEntry) {
@@ -2104,7 +2129,7 @@ func (s *subscribedTable) setTableUnsubscribeFromClient(dbId, tblId uint64, clie
 	defer s.rw.Unlock()
 	ent := s.m[tblId]
 	if ent == nil || ent.dbID != dbId || ent.state != Unsubscribing ||
-		(ent.unsubscribeClient != nil && ent.unsubscribeClient != client) {
+		(ent.unsubscribe != nil && ent.unsubscribe.client != client) {
 		return
 	}
 	s.eng.cleanMemoryTableWithTable(dbId, tblId)
