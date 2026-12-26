@@ -1885,14 +1885,13 @@ func TestSQLPreparedBooleanDirectResultIsIndependentOfNumericSibling(t *testing.
 			require.Equal(t, int32(test.directIndex), prepareStmt.directResultParamPositions[0])
 
 			type execution struct {
-				value    any
-				wantText string
-				wantNum  int64
+				value   bool
+				wantNum int64
 			}
 			for index, execution := range []execution{
-				{value: true, wantText: "true", wantNum: 1},
-				{value: false, wantText: "false"},
-				{value: true, wantText: "true", wantNum: 1},
+				{value: true, wantNum: 1},
+				{value: false},
+				{value: true, wantNum: 1},
 			} {
 				t.Run(fmt.Sprintf("execution-%d", index), func(t *testing.T) {
 					for i := range execPlan.Args {
@@ -1939,10 +1938,11 @@ func TestSQLPreparedBooleanDirectResultIsIndependentOfNumericSibling(t *testing.
 						directExecutor.Free()
 						directInput.Clean(cw.proc.Mp())
 					})
-					require.Equal(t, types.T_text, direct.GetType().Oid,
-						"SQL EXECUTE presents a bare marker as TEXT")
+					require.Equal(t, types.T_bool, direct.GetType().Oid,
+						"SQL EXECUTE must preserve the bare marker's BOOL domain")
 					require.False(t, direct.GetNulls().Contains(0))
-					require.Equal(t, execution.wantText, direct.GetStringAt(0))
+					require.Equal(t, execution.value, vector.GetFixedAtNoTypeCheck[bool](direct, 0),
+						"the SQL layer presents BOOL as numeric 1/0, not TEXT true/false")
 					for _, numericIndex := range test.numeric {
 						numeric, numericExecutor, numericInput := evaluate(root.ProjectList[numericIndex])
 						t.Cleanup(func() {
