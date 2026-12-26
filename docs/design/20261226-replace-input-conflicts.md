@@ -55,7 +55,8 @@ side effects after each intermediate input.
 
 [The planner](../../pkg/sql/plan/bind_replace_conflict.go) counts a user PK
 and each active UNIQUE index once. A generated heap PK and ordinary indexes
-contribute no claims. With no active key all inputs are inserts. With
+contribute no claims. With no active key all inputs are inserts. Maintain
+ordinary indexes without looking up old entries or issuing deletes. With
 one active key, inputs that conflict with each other can only match the
 same stored row. The last input carries that row through validation. This
 also applies when static NULLs exclude every other UNIQUE key. A proven
@@ -125,12 +126,24 @@ exclude lossy comparisons and incomplete metadata. Each routing column
 then belongs to the non-null PK and a pair has identical routes. Use the
 new value if present and the stored value for a delete-only action.
 
-When a PK may move between partitions, concatenate deletes and inserts
-with UNION ALL and route each by its own image. Heaps and single inputs
-also use separate actions. Missing images have typed NULLs, including
+With multiple active keys, use UNION ALL to concatenate deletes and
+inserts when a PK may move between partitions. Route each by its own
+image. Heaps and single inputs also use separate actions. Missing images have typed NULLs, including
 serialized index slots. Compute old index expressions before adding those
 NULLs. Bind routing slots explicitly in the main update context, including
 the layout used by colocated indexes.
+
+With one active key, keep the direct lookup. If a matched row can move,
+pass the stored and final routing columns to the existing two-phase
+partition writer. Both phases route the entire batch. For an unmatched
+insert, the delete phase uses the new route and the NULL RowID suppresses
+the delete. Test the RowID for this choice because a stored routing column
+may be NULL. If the PK fixes the route, prune once using the insert columns.
+
+The PK validation scan can capture raw stored columns directly. Prefixes,
+collation weights and serialized keys have their own projection slots.
+Use the stored-row lookup to compute those keys even when incoming NULLs
+exclude the corresponding UNIQUE constraint from conflict detection.
 
 Each partition reader can probe the same exact IN list. For validation
 scans on multi-key REPLACE batches divide the existing key limit by the

@@ -85,20 +85,27 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes, cascade)
 }
 
-// appendReplaceOldColumns keeps every old index expression bound to the real
-// snapshot row. A writer-only action gets a typed NULL in each of these slots.
-func (builder *QueryBuilder) appendReplaceOldColumns(
-	projection []*plan.Expr, fullProjTag, oldScanTag int32, tableDef *TableDef,
-	oldColName2Idx map[string][2]int32,
-) ([]*plan.Expr, error) {
-	// A parent action may need any old column. Otherwise the writer needs
-	// only physical identities and index keys, never the old payload.
+// The lookup and merged PK scan must expose the same stored columns.
+// A serialized index key cannot substitute for a raw routing value.
+func replaceRequiredOldColumns(tableDef *TableDef, oldRouting []int32) map[string]bool {
 	needed := map[string]bool{catalog.Row_ID: true, tableDef.Pkey.PkeyColName: true}
 	for _, idx := range tableDef.Indexes {
 		if !indexTableStoresSerializedKey(idx) {
 			needed[indexPrimaryPartName(idx)] = true
 		}
 	}
+	for _, pos := range oldRouting {
+		needed[tableDef.Cols[pos].Name] = true
+	}
+	return needed
+}
+
+// appendReplaceOldColumns keeps every old index expression bound to the real
+// snapshot row. A writer-only action gets a typed NULL in each of these slots.
+func (builder *QueryBuilder) appendReplaceOldColumns(
+	projection []*plan.Expr, fullProjTag, oldScanTag int32, tableDef *TableDef,
+	oldColName2Idx map[string][2]int32, needed map[string]bool,
+) ([]*plan.Expr, error) {
 	for i, col := range tableDef.Cols {
 		if len(tableDef.RefChildTbls) == 0 && !needed[col.Name] {
 			continue
@@ -224,9 +231,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		return 0, err
 	}
 	multiKey := len(keys) > 1
-	var routing []int32
-	if multiKey {
-		routing = PartitionRoutingColumns(tableDef)
+	routing := PartitionRoutingColumns(tableDef)
+	// A single-key lookup pairs the survivor with its stored match. They
+	// can belong to different partitions even when the key is unchanged.
+	var oldRouting []int32
+	if len(keys) == 1 && (isFakePK || !replacePKDeterminesRoute(tableDef, routing)) {
+		oldRouting = routing
 	}
 	inputWidth := len(selectNode.ProjectList)
 	// Number the evaluated input before any FK join can reorder it. Only a
@@ -295,13 +305,21 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 	oldColName2Idx := make(map[string][2]int32, len(tableDef.Cols)+len(tableDef.Indexes)*2)
 
-	// A heap without any active unique key has no stored victims.
-	hasUniqueIdx := multiKey || (isFakePK && len(keys) > 0)
-	needsOldIndexMaintenance := len(keys) > 0
+	// Only a real PK can capture the stored row during validation, and
+	// only when every index lookup uses a raw column. Input projection
+	// assigns a separate slot to encoded keys, including single prefixes.
+	hasConflictKey := len(keys) > 0
+	useMergedMainScan := len(keys) == 1 && keys[0].index < 0
+	rawIndexKey := func(idx *plan.IndexDef) bool {
+		key, ok := colName2Idx[idx.IndexTableName+"."+catalog.IndexTableIndexColName]
+		part, found := colName2Idx[tableDef.Name+"."+indexPrimaryPartName(idx)]
+		return ok && found && key == part
+	}
 	for i, idxDef := range tableDef.Indexes {
-		if skipUniqueIdx[i] && !needsOldIndexMaintenance {
+		if skipUniqueIdx[i] && !hasConflictKey {
 			continue
 		}
+		useMergedMainScan = useMergedMainScan && rawIndexKey(idxDef)
 		idxObjRefs[i], idxTableDefs[i], err = builder.compCtx.ResolveIndexTableByRef(
 			objRef, idxDef.IndexTableName, bindCtx.snapshot, nil)
 		if err != nil {
@@ -310,72 +328,22 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		ensureName2ColIndexForReplace(idxTableDefs[i])
 	}
 
-	// A PK-only conflict can capture old columns during final validation.
-	// Multi-part indexes need a separate projection of the old encoded key.
-	hasMultiPartIdx := false
-	if !isFakePK {
-		for _, idxDef := range tableDef.Indexes {
-			if len(idxDef.Parts) > 1 {
-				hasMultiPartIdx = true
-				break
-			}
-		}
+	var requiredOldCols map[string]bool
+	if hasConflictKey {
+		requiredOldCols = replaceRequiredOldColumns(tableDef, oldRouting)
 	}
-	// A secondary UNIQUE can select a different old row from the PK.
-	// Find these victims independently of the surviving inputs.
-	useMergedMainScan := !isFakePK && !hasMultiPartIdx && !hasUniqueIdx
-	if isFakePK && !hasUniqueIdx {
-		// No PK/UK: use NULL expressions for old columns so MULTI_UPDATE only inserts
+	if !hasConflictKey || useMergedMainScan {
+		// On an insert-only heap these slots stay NULL. Otherwise DEDUP
+		// fills the slots used by the writer from its PK probe.
 		for _, col := range tableDef.Cols {
 			oldColName2Idx[tableDef.Name+"."+col.Name] = [2]int32{fullProjTag, int32(len(fullProjList))}
-			fullProjList = append(fullProjList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Isnull: true},
-				},
-			})
+			fullProjList = append(fullProjList, typedNullExpr(col.Typ))
 		}
-
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_PROJECT,
-			ProjectList: fullProjList,
-			Children:    []int32{lastNodeID},
-			BindingTags: []int32{fullProjTag},
-		}, bindCtx)
-	} else if useMergedMainScan {
-		// Real-PK path: fill fullProjList old-col slots with NULL literals.
-		// The PK DEDUP JOIN below will capture the real values from its own
-		// main-table scan via OldColCaptureList. Only tables with exclusively
-		// single-part indexes reach here (see hasMultiPartIdx guard above), so
-		// no serial() slots are needed.
-		for _, col := range tableDef.Cols {
-			oldColName2Idx[tableDef.Name+"."+col.Name] = [2]int32{fullProjTag, int32(len(fullProjList))}
-			fullProjList = append(fullProjList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Isnull: true},
-				},
-			})
-		}
-
-		for i, idxDef := range tableDef.Indexes {
-			if skipUniqueIdx[i] && !needsOldIndexMaintenance {
-				continue
+		if useMergedMainScan {
+			for _, idx := range tableDef.Indexes {
+				oldColName2Idx[idx.IndexTableName+"."+catalog.IndexTablePrimaryColName] = oldColName2Idx[tableDef.Name+"."+pkName]
+				oldColName2Idx[idx.IndexTableName+"."+catalog.IndexTableIndexColName] = oldColName2Idx[tableDef.Name+"."+indexPrimaryPartName(idx)]
 			}
-
-			// Spatial indexes look up the old index-table row via the primary
-			// column (indexLookupColumnName returns IndexTablePrimaryColName).
-			// Map it to the main-table PK so capture resolves to the correct
-			// column.
-			oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTablePrimaryColName] = oldColName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
-
-			if !indexTableStoresSerializedKey(idxDef) {
-				// Single-part (non-serialized): alias the idx-col lookup to
-				// the raw captured column. Use indexPrimaryPartName to
-				// resolve aliases consistently with the legacy path.
-				oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] = oldColName2Idx[tableDef.Name+"."+indexPrimaryPartName(idxDef)]
-			}
-			// Multi-part non-spatial indexes are excluded by hasMultiPartIdx guard above.
 		}
 
 		lastNodeID = builder.appendNode(&plan.Node{
@@ -387,7 +355,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	} else {
 		lastNodeID, fullProjList, err = builder.appendReplaceConflictLookup(
 			bindCtx, lastNodeID, selectTag, fullProjTag, fullProjList, keys, ordered,
-			objRef, tableDef, idxObjRefs, idxTableDefs, oldColName2Idx, routing)
+			objRef, tableDef, idxObjRefs, idxTableDefs, oldColName2Idx, requiredOldCols, routing)
 		if err != nil {
 			return 0, err
 		}
@@ -479,27 +447,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			DedupBuildKeepLast: !multiKey,
 		}
 		if useMergedMainScan {
-			// Merged-scan mode: only capture the old columns that downstream
-			// actually needs (RowID, PK, and index-key columns), not every
-			// main-table column. The remaining NULL placeholders in fullProjList
-			// stay as-is — they are never read by MULTI_UPDATE.
-			requiredOldCols := make(map[string]struct{}, 2+len(tableDef.Indexes))
-			requiredOldCols[catalog.Row_ID] = struct{}{}
-			requiredOldCols[tableDef.Pkey.PkeyColName] = struct{}{}
-			for i, idxDef := range tableDef.Indexes {
-				if skipUniqueIdx[i] && !needsOldIndexMaintenance {
-					continue
-				}
-				if !indexTableStoresSerializedKey(idxDef) {
-					requiredOldCols[indexPrimaryPartName(idxDef)] = struct{}{}
-				}
-			}
 			captureList := make([]plan.OldColCapture, 0, len(requiredOldCols))
 			for i, col := range tableDef.Cols {
-				if buildParentFKActions {
-					requiredOldCols[col.Name] = struct{}{}
-				}
-				if _, needed := requiredOldCols[col.Name]; !needed {
+				if !buildParentFKActions && !requiredOldCols[col.Name] {
 					continue
 				}
 				placeholderPos := oldColName2Idx[tableDef.Name+"."+col.Name]
@@ -621,63 +571,65 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}, bindCtx)
 	}
 
-	// get old RowID for index tables
-	for i, idxDef := range tableDef.Indexes {
-		if skipUniqueIdx[i] && !needsOldIndexMaintenance {
-			continue
-		}
-		idxTag := builder.genNewBindTag()
-		builder.addNameByColRef(idxTag, idxTableDefs[i])
+	// With no active key there are no stored rows or index entries to delete.
+	if hasConflictKey {
+		for i, idxDef := range tableDef.Indexes {
+			idxTag := builder.genNewBindTag()
+			builder.addNameByColRef(idxTag, idxTableDefs[i])
 
-		idxScanNode := &plan.Node{
-			NodeType:     plan.Node_TABLE_SCAN,
-			TableDef:     idxTableDefs[i],
-			ObjRef:       idxObjRefs[i],
-			BindingTags:  []int32{idxTag},
-			ScanSnapshot: bindCtx.snapshot,
-		}
-		idxTableNodeID := builder.appendNode(idxScanNode, bindCtx)
+			idxScanNode := &plan.Node{
+				NodeType:     plan.Node_TABLE_SCAN,
+				TableDef:     idxTableDefs[i],
+				ObjRef:       idxObjRefs[i],
+				BindingTags:  []int32{idxTag},
+				ScanSnapshot: bindCtx.snapshot,
+			}
+			idxTableNodeID := builder.appendNode(idxScanNode, bindCtx)
 
-		oldColName2Idx[idxTableDefs[i].Name+"."+catalog.Row_ID] = [2]int32{idxTag, idxTableDefs[i].Name2ColIndex[catalog.Row_ID]}
+			oldColName2Idx[idxTableDefs[i].Name+"."+catalog.Row_ID] = [2]int32{idxTag, idxTableDefs[i].Name2ColIndex[catalog.Row_ID]}
 
-		lookupColName := indexLookupColumnName(idxDef)
-		idxPkPos := idxTableDefs[i].Name2ColIndex[lookupColName]
-		pkTyp := idxTableDefs[i].Cols[idxPkPos].Typ
+			lookupColName := indexLookupColumnName(idxDef)
+			idxPkPos := idxTableDefs[i].Name2ColIndex[lookupColName]
+			pkTyp := idxTableDefs[i].Cols[idxPkPos].Typ
 
-		leftExpr := &plan.Expr{
-			Typ: pkTyp,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: idxTag,
-					ColPos: idxPkPos,
+			leftExpr := &plan.Expr{
+				Typ: pkTyp,
+				Expr: &plan.Expr_Col{
+					Col: &plan.ColRef{
+						RelPos: idxTag,
+						ColPos: idxPkPos,
+					},
 				},
-			},
-		}
+			}
 
-		oldPkPos := oldColName2Idx[idxTableDefs[i].Name+"."+lookupColName]
-		oldColName2Idx[idxTableDefs[i].Name+"."+lookupColName] = [2]int32{idxTag, idxTableDefs[i].Name2ColIndex[lookupColName]}
+			oldPkPos, ok := oldColName2Idx[idxTableDefs[i].Name+"."+lookupColName]
+			if !ok {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "missing stored REPLACE key for index %s", idxDef.IndexName)
+			}
+			oldColName2Idx[idxTableDefs[i].Name+"."+lookupColName] = [2]int32{idxTag, idxTableDefs[i].Name2ColIndex[lookupColName]}
 
-		rightExpr := &plan.Expr{
-			Typ: pkTyp,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: oldPkPos[0],
-					ColPos: oldPkPos[1],
+			rightExpr := &plan.Expr{
+				Typ: pkTyp,
+				Expr: &plan.Expr_Col{
+					Col: &plan.ColRef{
+						RelPos: oldPkPos[0],
+						ColPos: oldPkPos[1],
+					},
 				},
-			},
+			}
+
+			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
+				leftExpr,
+				rightExpr,
+			})
+
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType: plan.Node_JOIN,
+				Children: []int32{lastNodeID, idxTableNodeID},
+				JoinType: plan.Node_LEFT,
+				OnList:   []*plan.Expr{joinCond},
+			}, bindCtx)
 		}
-
-		joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			leftExpr,
-			rightExpr,
-		})
-
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{lastNodeID, idxTableNodeID},
-			JoinType: plan.Node_LEFT,
-			OnList:   []*plan.Expr{joinCond},
-		}, bindCtx)
 	}
 
 	lockTargets := make([]*plan.LockTarget, 0)
@@ -811,30 +763,30 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	})
 	for _, i := range orderedIndexPos {
 		idxDef := tableDef.Indexes[i]
-		if skipUniqueIdx[i] && !needsOldIndexMaintenance {
+		if skipUniqueIdx[i] && !hasConflictKey {
 			continue
 		}
-		insertCols := make([]plan.ColRef, 2)
-		deleteCols := make([]plan.ColRef, 2)
-
-		newIdxPos := colName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName]
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
-		if err != nil {
-			return 0, err
+		newIdxPos, ok := colName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName]
+		if !ok {
+			return 0, moerr.NewInternalErrorf(builder.GetContext(), "missing new REPLACE key for index %s", idxDef.IndexName)
 		}
-		rawPart := indexPrimaryRawPart(idxDef)
-		if idxDef.KeyFormat == collation.KeyFormatV1 || indexTableStoresSerializedKey(idxDef) || indexPartPrefixLength(rawPart, prefixLengths) > 0 {
-			idxExpr := &plan.Expr{
-				Typ: fullProjList[newIdxPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: fullProjTag,
-						ColPos: newIdxPos,
-					},
-				},
-			}
+		rawKey := rawIndexKey(idxDef)
+		if !rawKey {
+			key := GetColExpr(fullProjList[newIdxPos].Typ, fullProjTag, newIdxPos)
 			newIdxPos = int32(len(finalProjList))
-			finalProjList = append(finalProjList, idxExpr)
+			finalProjList = append(finalProjList, key)
+		}
+		idxCtx := &plan.UpdateCtx{
+			ObjRef:   idxObjRefs[i],
+			TableDef: idxTableDefs[i],
+			InsertCols: []plan.ColRef{
+				{RelPos: finalProjTag, ColPos: newIdxPos},
+				{RelPos: finalProjTag, ColPos: newPkIdx},
+			},
+		}
+		updateCtxList = append(updateCtxList, idxCtx)
+		if !hasConflictKey {
+			continue
 		}
 
 		oldRowIdPos := int32(len(finalProjList))
@@ -844,16 +796,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			return 0, moerr.NewInternalErrorf(builder.GetContext(),
 				"bind replace err, can not find old index rowid colName = %s", oldRowIDKey)
 		}
-		rowIdExpr := &plan.Expr{
-			Typ: idxTableDefs[i].Cols[idxTableDefs[i].Name2ColIndex[catalog.Row_ID]].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: oldColRef[0],
-					ColPos: oldColRef[1],
-				},
-			},
-		}
-		finalProjList = append(finalProjList, rowIdExpr)
+		rowIDTyp := idxTableDefs[i].Cols[idxTableDefs[i].Name2ColIndex[catalog.Row_ID]].Typ
+		finalProjList = append(finalProjList, GetColExpr(rowIDTyp, oldColRef[0], oldColRef[1]))
 
 		oldIdxPos := int32(len(finalProjList))
 		lookupColName := indexLookupColumnName(idxDef)
@@ -864,37 +808,14 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			return 0, moerr.NewInternalErrorf(builder.GetContext(),
 				"bind replace err, can not find old index lookup colName = %s", oldLookupKey)
 		}
-		idxExpr := &plan.Expr{
-			Typ: idxTableDefs[i].Cols[lookupColIdx].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: oldColRef[0],
-					ColPos: oldColRef[1],
-				},
-			},
+		finalProjList = append(finalProjList, GetColExpr(idxTableDefs[i].Cols[lookupColIdx].Typ, oldColRef[0], oldColRef[1]))
+		if rawKey {
+			oldParentColFinalPos[indexPrimaryPartName(idxDef)] = oldIdxPos
 		}
-		finalProjList = append(finalProjList, idxExpr)
-		if len(idxDef.Parts) == 1 && idxDef.KeyFormat != collation.KeyFormatV1 &&
-			!indexTableStoresSerializedKey(idxDef) && indexPartPrefixLength(rawPart, prefixLengths) == 0 {
-			oldParentColFinalPos[catalog.ResolveAlias(idxDef.Parts[0])] = oldIdxPos
+		idxCtx.DeleteCols = []plan.ColRef{
+			{RelPos: finalProjTag, ColPos: oldRowIdPos},
+			{RelPos: finalProjTag, ColPos: oldIdxPos},
 		}
-
-		insertCols[0].RelPos = finalProjTag
-		insertCols[0].ColPos = int32(newIdxPos)
-		insertCols[1].RelPos = finalProjTag
-		insertCols[1].ColPos = newPkIdx
-
-		deleteCols[0].RelPos = finalProjTag
-		deleteCols[0].ColPos = oldRowIdPos
-		deleteCols[1].RelPos = finalProjTag
-		deleteCols[1].ColPos = int32(oldIdxPos)
-
-		updateCtxList = append(updateCtxList, &plan.UpdateCtx{
-			ObjRef:     idxObjRefs[i],
-			TableDef:   idxTableDefs[i],
-			InsertCols: insertCols,
-			DeleteCols: deleteCols,
-		})
 
 		if idxDef.Unique {
 			if !skipUniqueIdx[i] {
@@ -917,16 +838,41 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	}
 
 	if len(routing) > 0 {
-		// The trailing slots route each action by its actual image. A paired
-		// insert and delete always have the same routing values.
 		main := updateCtxList[0]
-		for i := len(fullProjList) - len(routing); i < len(fullProjList); i++ {
-			main.PartitionCols = append(main.PartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: int32(len(finalProjList))})
-			finalProjList = append(finalProjList, GetColExpr(fullProjList[i].Typ, fullProjTag, int32(i)))
+		for i, pos := range routing {
+			ref := main.InsertCols[pos]
+			var route *Expr
+			switch {
+			case multiKey:
+				// Each action already carries its own routing image.
+				slot := len(fullProjList) - len(routing) + i
+				route = GetColExpr(fullProjList[slot].Typ, fullProjTag, int32(slot))
+			case len(oldRouting) > 0:
+				old, ok := oldColName2Idx[tableDef.Name+"."+tableDef.Cols[pos].Name]
+				if !ok {
+					return 0, moerr.NewInternalErrorf(builder.GetContext(), "missing stored REPLACE routing column %s", tableDef.Cols[pos].Name)
+				}
+				route, err = builder.replaceDeleteRoute(
+					finalProjList[main.DeleteCols[0].ColPos],
+					GetColExpr(tableDef.Cols[pos].Typ, old[0], old[1]),
+					finalProjList[ref.ColPos],
+				)
+				if err != nil {
+					return 0, err
+				}
+			}
+			if route != nil {
+				ref = plan.ColRef{RelPos: finalProjTag, ColPos: int32(len(finalProjList))}
+				finalProjList = append(finalProjList, route)
+			}
+			main.PartitionCols = append(main.PartitionCols, ref)
 		}
-		// Composite routing uses old and new layouts. Identical layouts
-		// tell PartitionMultiUpdate to prune just once.
-		if len(routing) > 1 {
+		if len(oldRouting) > 0 {
+			for _, pos := range routing {
+				main.PartitionCols = append(main.PartitionCols, main.InsertCols[pos])
+			}
+		} else if len(routing) > 1 {
+			// Identical composite layouts prune just once.
 			main.PartitionCols = append(main.PartitionCols, main.PartitionCols...)
 		}
 	}

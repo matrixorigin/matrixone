@@ -139,7 +139,7 @@ func (builder *QueryBuilder) shareReplaceInput(
 func (builder *QueryBuilder) appendReplaceConflictLookup(
 	ctx *BindContext, input, inputTag, outputTag int32, newCols []*Expr, keys []replaceConflictKey, ordered bool,
 	ref *ObjectRef, table *TableDef, indexRefs []*ObjectRef, indexes []*TableDef,
-	oldPos map[string][2]int32, routing []int32,
+	oldPos map[string][2]int32, requiredOldCols map[string]bool, routing []int32,
 ) (int32, []*Expr, error) {
 	multi := len(keys) > 1
 	var source replaceInput
@@ -207,7 +207,7 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 	if err != nil {
 		return 0, nil, err
 	}
-	cols, err := builder.appendReplaceOldColumns(newCols, outputTag, oldTag, table, oldPos)
+	cols, err := builder.appendReplaceOldColumns(newCols, outputTag, oldTag, table, oldPos, requiredOldCols)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -261,6 +261,18 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 	result := builder.appendDMLUnionAll(ctx, []int32{del, ins})
 	builder.qry.Nodes[result].BindingTags[0] = outputTag
 	return result, builder.qry.Nodes[result].ProjectList, nil
+}
+
+// Both phases of a partition move prune the full batch. For an insert
+// without a stored match, use its valid new route even in the delete phase.
+// Check the RowID because a real stored partition key can itself be NULL.
+func (builder *QueryBuilder) replaceDeleteRoute(rowID, old, next *Expr) (*Expr, error) {
+	ctx := builder.GetContext()
+	matched, err := BindFuncExprImplByPlanExpr(ctx, "isnotnull", []*Expr{DeepCopyExpr(rowID)})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{matched, old, DeepCopyExpr(next)})
 }
 
 // A real PK can stay unchanged across a partition move. Only combine

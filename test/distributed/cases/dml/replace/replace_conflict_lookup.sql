@@ -112,6 +112,20 @@ replace into one_active values (cast(null as signed),1,100),(cast(null as signed
 select row_count();
 select * from one_active;
 
+-- When all unique keys are inactive, ordinary indexes have inserts only.
+create table no_active (a int unique, b int, v int, key ix(b,v));
+replace into no_active(b,v) values (1,10),(1,10),(1,20);
+select row_count();
+select v,count(*) from no_active force index(ix) where b=1 group by v order by v;
+
+-- The incoming NULL releases the stored prefix, even on the PK-only path.
+create table old_prefix (i int primary key,a varchar(20),unique key uk(a(2)));
+insert into old_prefix values (1,'ABC');
+replace into old_prefix values (1,null),(1,null);
+select row_count();
+insert into old_prefix values (2,'ABZ');
+select * from old_prefix order by i;
+
 -- PRE_INSERT must see (b,seq,a), even though the scan delivers (seq,a,b).
 -- The NULL in a is valid and must not be checked as part of the composite PK.
 create table reordered (b int,seq int,a int,primary key(b,seq));
@@ -139,5 +153,18 @@ insert into moving values (1,1,10),(2,2,20);
 replace into moving values (3,1,20),(4,3,30);
 select row_count();
 select * from moving order by i;
+
+-- With UNIQUE(u) inactive the PK scan must still capture the old partition.
+-- The unmatched insert has no stored route and neither partition accepts NULL.
+replace into moving values (1,1,null),(2,1,null),(4,4,null);
+select row_count();
+select * from moving order by i;
+
+-- A heap look-up needs the stored g even when ix stores only its encoded key.
+create table routed_heap (id int unique,g int,v int,key ix(g,v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed_heap values (7,1,10);
+replace into routed_heap values (7,2,20),(7,3,30),(8,4,40);
+select row_count();
+select * from routed_heap order by id;
 
 drop database replace_conflict_lookup_27141;

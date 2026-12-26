@@ -137,6 +137,26 @@ row_count()
 select * from one_active;
 a    b    payload
 null    1    200
+create table no_active (a int unique, b int, v int, key ix(b,v));
+replace into no_active(b,v) values (1,10),(1,10),(1,20);
+select row_count();
+row_count()
+3
+select v,count(*) from no_active force index(ix) where b=1 group by v order by v;
+v    count(*)
+10    2
+20    1
+create table old_prefix (i int primary key,a varchar(20),unique key uk(a(2)));
+insert into old_prefix values (1,'ABC');
+replace into old_prefix values (1,null),(1,null);
+select row_count();
+row_count()
+2
+insert into old_prefix values (2,'ABZ');
+select * from old_prefix order by i;
+i    a
+1    null
+2    ABZ
 create table reordered (b int,seq int,a int,primary key(b,seq));
 replace into reordered select b,seq,a from src where seq in (1,4);
 select * from reordered order by seq;
@@ -180,4 +200,23 @@ select * from moving order by i;
 g    i    u
 3    1    20
 4    3    30
+replace into moving values (1,1,null),(2,1,null),(4,4,null);
+select row_count();
+row_count()
+3
+select * from moving order by i;
+g    i    u
+2    1    null
+4    3    30
+4    4    null
+create table routed_heap (id int unique,g int,v int,key ix(g,v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed_heap values (7,1,10);
+replace into routed_heap values (7,2,20),(7,3,30),(8,4,40);
+select row_count();
+row_count()
+3
+select * from routed_heap order by id;
+id    g    v
+7    3    30
+8    4    40
 drop database replace_conflict_lookup_27141;
