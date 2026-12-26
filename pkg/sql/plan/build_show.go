@@ -82,7 +82,7 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 	createSql := "CREATE DATABASE " + sqlquote.Ident(name)
 	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
 		if rawCreateSQL, err := getter.GetDatabaseCreateSql(name, snapshot); err == nil && rawCreateSQL != "" {
-			if charset, collation, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
+			if charset, collation, ok := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
 				createSql = fmt.Sprintf("%s /*!40100 DEFAULT CHARACTER SET %s COLLATE %s */", createSql, charset, collation)
 			}
 		}
@@ -95,83 +95,6 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 
 type databaseCreateSQLGetter interface {
 	GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error)
-}
-
-var supportedDatabaseCollationCharsets = map[string]string{
-	"utf8mb4_0900_ai_ci":       "utf8mb4",
-	"utf8mb4_general_ci":       "utf8mb4",
-	"utf8mb4_unicode_ci":       "utf8mb4",
-	"utf8mb4_bin":              "utf8mb4",
-	"utf8mb4_0900_bin":         "utf8mb4",
-	"utf8mb4_de_pb_0900_ai_ci": "utf8mb4",
-	"utf8mb4_is_0900_ai_ci":    "utf8mb4",
-	"utf8mb4_lv_0900_ai_ci":    "utf8mb4",
-	"utf8_general_ci":          "utf8",
-	"utf8_unicode_ci":          "utf8",
-	"utf8_bin":                 "utf8",
-	"binary":                   "binary",
-}
-
-var supportedDatabaseCharsetDefaultCollation = map[string]string{
-	"utf8mb4": "utf8mb4_0900_ai_ci",
-	"utf8":    "utf8_general_ci",
-	"binary":  "binary",
-}
-
-func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
-	if strings.TrimSpace(createSQL) == "" {
-		return "", "", false
-	}
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
-	if err != nil {
-		return "", "", false
-	}
-	defer stmt.Free()
-	cd, ok := stmt.(*tree.CreateDatabase)
-	if !ok || len(cd.CreateOptions) == 0 {
-		return "", "", false
-	}
-
-	var rawCharset, rawCollation string
-	for _, opt := range cd.CreateOptions {
-		switch o := opt.(type) {
-		case *tree.CreateOptionCharset:
-			if v := strings.ToLower(strings.TrimSpace(o.Charset)); v != "" {
-				rawCharset = v
-			}
-		case *tree.CreateOptionCollate:
-			if v := strings.ToLower(strings.TrimSpace(o.Collate)); v != "" {
-				rawCollation = v
-			}
-		}
-	}
-	if rawCharset == "" && rawCollation == "" {
-		return "", "", false
-	}
-
-	if rawCharset == "utf8mb3" {
-		rawCharset = "utf8"
-	}
-	if strings.HasPrefix(rawCollation, "utf8mb3_") {
-		rawCollation = "utf8_" + strings.TrimPrefix(rawCollation, "utf8mb3_")
-	}
-
-	if rawCollation != "" {
-		collCharset, valid := supportedDatabaseCollationCharsets[rawCollation]
-		if !valid {
-			return "", "", false
-		}
-		if rawCharset != "" && rawCharset != collCharset {
-			return "", "", false
-		}
-		return collCharset, rawCollation, true
-	}
-
-	defaultCollation, valid := supportedDatabaseCharsetDefaultCollation[rawCharset]
-	if !valid {
-		return "", "", false
-	}
-	return rawCharset, defaultCollation, true
 }
 
 type restoreTableMetadataKey struct{}
@@ -1335,7 +1258,6 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 	return returnByRewriteSQL(ctx, showIndexSql, ddlType)
 }
 
-// TODO: Improve SQL. Currently, Lack of the mata of grants
 func buildShowGrants(stmt *tree.ShowGrants, ctx CompilerContext) (*Plan, error) {
 	// The user-grants rewrite expands every granted role. Reject USING until
 	// we can validate membership and restrict the expansion to the requested roles.
@@ -1343,23 +1265,33 @@ func buildShowGrants(stmt *tree.ShowGrants, ctx CompilerContext) (*Plan, error) 
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW GRANTS ... USING")
 	}
 
-	ddlType := plan.DataDefinition_SHOW_TARGET
+	const grant = "select concat('GRANT ', p.privilege_name, ' ON ', p.obj_type, ' ', " +
+		"case p.obj_type when 'account' then '' else p.privilege_level end, "
 	if stmt.ShowGrantType == tree.GrantForRole {
-		role_name := stmt.Roles[0].UserName
-		sql := "select concat(\"GRANT \", p.privilege_name, ' ON ', p.obj_type, ' ', case p.obj_type when 'account' then '' else p.privilege_level end,   \" `%s`\")  as `Grants for %s` from  %s.mo_role_privs as p where p.role_name = '%s';"
-		sql = fmt.Sprintf(sql, role_name, role_name, MO_CATALOG_DB_NAME, role_name)
-		return returnByRewriteSQL(ctx, sql, ddlType)
-	} else {
-		if stmt.Hostname == "" {
-			stmt.Hostname = MO_DEFUALT_HOSTNAME
-		}
-		if stmt.Username == "" {
-			stmt.Username = ctx.GetUserName()
-		}
-		sql := "select concat(\"GRANT \", p.privilege_name, ' ON ', p.obj_type, ' ', case p.obj_type when 'account' then '' else p.privilege_level end,   \" `%s`\", \"@\", \"`%s`\")  as `Grants for %s@localhost` from mo_catalog.mo_user as u, mo_catalog.mo_role_privs as p, mo_catalog.mo_user_grant as g where g.role_id = p.role_id and g.user_id = u.user_id and u.user_name = '%s' and u.user_host = '%s';"
-		sql = fmt.Sprintf(sql, stmt.Username, stmt.Hostname, stmt.Username, stmt.Username, stmt.Hostname)
-		return returnByRewriteSQL(ctx, sql, ddlType)
+		name := stmt.Roles[0].UserName
+		sql := grant + sqlquote.String(" "+sqlquote.Ident(name)) + ") as " + sqlquote.Ident("Grants for "+name) +
+			" from mo_catalog.mo_role_privs as p where p.role_id >= 0 and p.role_name = " + sqlquote.String(name)
+		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_TARGET)
 	}
+
+	username, host := stmt.Username, stmt.Hostname
+	if username == "" {
+		username = ctx.GetUserName()
+	}
+	if host == "" || host == "%" {
+		host = MO_DEFUALT_HOSTNAME
+	}
+	// Direct grants have no mo_user_grant membership. Project the signed
+	// principal key used by frontend.userPrivilegeID alongside each granted
+	// role. UNION ALL preserves distinct records with the same display text.
+	target := " " + sqlquote.Ident(username) + "@" + sqlquote.Ident(host)
+	sql := grant + sqlquote.String(target) + ") as " + sqlquote.Ident("Grants for "+username+"@"+host) +
+		" from mo_catalog.mo_user as u join (" +
+		"select user_id, role_id from mo_catalog.mo_user_grant " +
+		"union all select user_id, -1 - cast(user_id as bigint) as role_id from mo_catalog.mo_user" +
+		") as g on g.user_id = u.user_id join mo_catalog.mo_role_privs as p on g.role_id = p.role_id" +
+		" where u.user_name = " + sqlquote.String(username) + " and u.user_host = " + sqlquote.String(host)
+	return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_TARGET)
 }
 
 func buildShowRoles(stmt *tree.ShowRolesStmt, ctx CompilerContext) (*Plan, error) {

@@ -37,7 +37,10 @@ show create table mmysql_ddl_test_t29;
 Table    Create Table
 mmysql_ddl_test_t29    CREATE TABLE `mmysql_ddl_test_t29` (\n  `id` int NOT NULL,\n  `name` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table mmysql_ddl_test_t210 (id int);
-LOCK TABLES t10 WRITE;
+LOCK TABLES missing_lock_target WRITE;
+no such table mysql_ddl_test_db.missing_lock_target
+LOCK TABLES mmysql_ddl_test_t210 WRITE;
+not supported: LOCK TABLES requires an explicit primary key
 alter table mmysql_ddl_test_t210 add column class varchar(50);
 UNLOCK TABLES;
 show create table mmysql_ddl_test_t210;

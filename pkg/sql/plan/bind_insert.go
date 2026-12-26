@@ -2344,10 +2344,14 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	idxObjRefs := make([]*plan.ObjectRef, len(tableDef.Indexes))
 	idxTableDefs := make([]*plan.TableDef, len(tableDef.Indexes))
 
-	//lock main table
+	// The session may already hold an exclusive lock on the private
+	// replacement. Keep all unique-index locks and deduplication checks.
+	copyOpts := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	copyLocked := copyOpts.IsCopyTarget(tableDef.DbName, tableDef.Name) &&
+		copyOpts.LockedCopyTarget != 0 && copyOpts.LockedCopyTarget == tableDef.TblId
 	lockTargets := make([]*plan.LockTarget, 0, len(tableDef.Indexes)+1)
 	for _, col := range tableDef.Cols {
-		if col.Name == pkName && (pkName != catalog.FakePrimaryKeyColName || useTargetPk) {
+		if !copyLocked && col.Name == pkName && (pkName != catalog.FakePrimaryKeyColName || useTargetPk) {
 			lockPkPos := colName2Idx[tableDef.Name+"."+col.Name]
 			lockPkTyp := col.Typ
 			claim := constraintKey(tableDef, tableDef.Pkey.Names, selectNode.ProjectList[lockPkPos])

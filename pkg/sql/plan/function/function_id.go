@@ -869,14 +869,16 @@ const (
 	// Byte-exact prefix extraction for BINARY/VARBINARY/BLOB index keys.
 	INDEX_BINARY_PREFIX = 665
 	// Slots 666..668 remain unassigned for pending 4.2-dev work.
-	JSON_SEARCH         = 669
-	FUNCTION_END_NUMBER = 670
+	JSON_SEARCH           = 669
+	MO_DATABASE_COLLATION = 670
+	FUNCTION_END_NUMBER   = 671
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_index_binary_prefix":         INDEX_BINARY_PREFIX,
 	"_unicode_ci_key":              UNICODE_CI_KEY,
+	"_mo_database_collation":       MO_DATABASE_COLLATION,
 	"_mo_view_sql":                 MO_VIEW_SQL,
 	"_unicode_ci_like":             UNICODE_CI_LIKE,
 	"_enum_general_ci_key":         ENUM_GENERAL_CI_KEY,

@@ -3050,6 +3050,35 @@ func TestRefreshStatementDatabase(t *testing.T) {
 	}
 }
 
+func TestDirectTableGrantNamespace(t *testing.T) {
+	require.Equal(t, int64(-1), userPrivilegeID(0))
+	require.Equal(t, int64(math.MinInt32), userPrivilegeID(math.MaxInt32))
+	require.Contains(t, getSqlForDeleteUser(42), fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, userPrivilegeID(42)))
+}
+
+func TestDirectTableGrantEquivalentRevokeLevels(t *testing.T) {
+	user := &verifiedRole{typ: userType, id: userPrivilegeID(7)}
+	role := &verifiedRole{typ: roleType, id: 7}
+	for _, tc := range []struct {
+		target *verifiedRole
+		level  privilegeLevelType
+		want   string
+	}{
+		{user, privilegeLevelTable, `"t","d.t"`},
+		{user, privilegeLevelDatabaseTable, `"d.t","t"`},
+		{user, privilegeLevelStar, `"*","d.*"`},
+		{user, privilegeLevelDatabaseStar, `"d.*","*"`},
+		{user, privilegeLevelStarStar, `"*.*"`},
+		{role, privilegeLevelTable, `"t"`},
+		{role, privilegeLevelDatabaseStar, `"d.*"`},
+	} {
+		sql := getSqlForDeleteRolePrivs(tc.target, objectTypeTable, 91, PrivilegeTypeSelect, tc.level)
+		want := fmt.Sprintf(`delete from mo_catalog.mo_role_privs where role_id = %d and obj_type = "table" and obj_id = 91 and privilege_id = %d and privilege_level in (%s);`,
+			tc.target.id, PrivilegeTypeSelect, tc.want)
+		require.Equal(t, want, strings.Join(strings.Fields(sql), " "))
+	}
+}
+
 func TestRefreshStatementRoleIdentity(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
@@ -3580,33 +3609,26 @@ func Test_statement_type(t *testing.T) {
 
 func TestLockTablesSessionState(t *testing.T) {
 	ses := &Session{}
+	ses.txnHandler = &TxnHandler{}
+	held := &explicitTableLocks{tables: map[[2]string]bool{{"db", "t"}: true, {"db", "r"}: false}}
+	ses.tableLocks.Store(held)
+	// Ending a data transaction must leave the connection's lock owner intact.
+	ses.txnHandler.invalidateTxnUnsafe()
+	require.Same(t, held, ses.tableLocks.Load())
+	require.NoError(t, held.check("db", "t", true))
+	require.NoError(t, held.check("db", "r", false))
+	require.ErrorContains(t, held.check("db", "r", true), "READ lock")
+	require.ErrorContains(t, held.check("other", "t", false), "was not locked")
 
-	lockCtx := &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   &tree.LockTableStmt{},
-	}
-	_, err := execInFrontend(ses, lockCtx)
+	unlock := &ExecCtx{reqCtx: t.Context(), stmt: &tree.UnLockTableStmt{}}
+	_, err := execInFrontend(ses, unlock)
 	require.NoError(t, err)
-	require.True(t, ses.hasLockedTables.Load())
-	require.False(t, lockCtx.txnOpt.byCommit)
-
-	unlockCtx := &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   &tree.UnLockTableStmt{},
-	}
-	_, err = execInFrontend(ses, unlockCtx)
+	require.True(t, unlock.txnOpt.byCommit)
+	require.Same(t, held, ses.tableLocks.Load(), "release must wait for commit")
+	ses.tableLocks.Store(nil)
+	_, err = execInFrontend(ses, unlock)
 	require.NoError(t, err)
-	require.True(t, unlockCtx.txnOpt.byCommit)
-	require.False(t, ses.hasLockedTables.Load())
-
-	unlockAgainCtx := &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   &tree.UnLockTableStmt{},
-	}
-	_, err = execInFrontend(ses, unlockAgainCtx)
-	require.NoError(t, err)
-	require.False(t, unlockAgainCtx.txnOpt.byCommit)
-	require.False(t, ses.hasLockedTables.Load())
+	require.False(t, unlock.txnOpt.byCommit)
 }
 
 func TestCanExecuteDataBranchMergePickInUncommittedTransaction(t *testing.T) {
@@ -8136,4 +8158,11 @@ func TestClientUpdateCountsRequestScope(t *testing.T) {
 	ses.isInternal = true
 	ses.mu.Unlock()
 	require.False(t, compiler.ClientUpdateCounts(), "internal updates must count matched rows even when the session opts in")
+}
+
+func TestLockTablesRequireExplicitKey(t *testing.T) {
+	require.Error(t, checkExplicitTableKey(t.Context(), nil))
+	require.ErrorContains(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: catalog.FakePrimaryKeyColName}}), "explicit primary key")
+	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: "id"}}))
+	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: catalog.CPrimaryKeyColName}}))
 }

@@ -694,6 +694,12 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 	switch exprImpl := astExpr.(type) {
 	case *tree.ParenExpr:
 		astExpr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
+		// Plain parentheses can be discarded. COLLATE belongs to the whole
+		// expression and must survive qualification until comparison binding.
+		if err == nil && exprImpl.ExplicitCollation != "" {
+			exprImpl.Expr = astExpr
+			astExpr = exprImpl
+		}
 
 	case *tree.OrExpr:
 		exprImpl.Left, err = bc.qualifyColumnNames(exprImpl.Left, expandAlias)

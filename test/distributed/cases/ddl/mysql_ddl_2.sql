@@ -39,7 +39,8 @@ create table if not exists mmysql_ddl_test_t29(id int, name varchar(255),primary
 show create table mmysql_ddl_test_t29;
 
 create table mmysql_ddl_test_t210 (id int);
-LOCK TABLES t10 WRITE;
+LOCK TABLES missing_lock_target WRITE;
+LOCK TABLES mmysql_ddl_test_t210 WRITE;
 alter table mmysql_ddl_test_t210 add column class varchar(50);
 UNLOCK TABLES;
 show create table mmysql_ddl_test_t210;

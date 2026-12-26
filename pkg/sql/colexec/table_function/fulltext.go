@@ -399,6 +399,9 @@ func runWordStats(
 ) (result executor.Result, err error) {
 
 	var sql string
+	if u.param.Like0900 {
+		fulltext.SetLike0900(s.Pattern)
+	}
 	if sql, err = fulltext.PatternToSql(
 		s.Pattern, s.Mode, s.TblName, u.param.Parser, s.ScoreAlgo,
 	); err != nil {

@@ -1152,3 +1152,99 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestShowGrantsIncludesDirectAndRolePrivileges(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec("create database grant_inventory")
+		defer exec("drop database grant_inventory")
+		exec("create table grant_inventory.t (id int primary key)")
+		exec("create role inventory_role")
+		defer exec("drop role inventory_role")
+		exec("create user inventory_user identified by 'InventoryPass123!'")
+		defer exec("drop user inventory_user")
+		exec("grant inventory_role to inventory_user")
+		exec("grant insert on table grant_inventory.t to inventory_role")
+
+		grants := func() []string {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, "show grants for 'inventory_user'@'%'")
+			require.NoError(t, err)
+			defer rows.Close()
+			var result []string
+			for rows.Next() {
+				var row string
+				require.NoError(t, rows.Scan(&row))
+				result = append(result, row)
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+		const target = " `inventory_user`@`localhost`"
+		inherited := grants()
+		require.Contains(t, inherited, "GRANT insert ON table d.t"+target)
+		exec("grant select on table grant_inventory.t to 'inventory_user'@'%'")
+		exec("grant update on table grant_inventory.* to inventory_user")
+		tableGrant := "GRANT select ON table d.t" + target
+		databaseGrant := "GRANT update ON table d.*" + target
+		require.ElementsMatch(t, append(inherited, tableGrant, databaseGrant), grants())
+		exec("revoke select on table grant_inventory.t from inventory_user")
+		require.ElementsMatch(t, append(inherited, databaseGrant), grants())
+		exec("revoke update on table grant_inventory.* from 'inventory_user'@'%'")
+		require.ElementsMatch(t, inherited, grants())
+	})
+}
+
+func TestSchemataMatchesShowCreateDatabase(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		for _, tc := range []struct {
+			name, options, charset, collation string
+			declared                          bool
+		}{
+			{"sc_bare", "charset $utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci", false},
+			{"sc_opaque", "collate $$x collate utf8mb4_bin $$", "utf8mb4", "utf8mb4_0900_ai_ci", false},
+			{"sc_decoded", `charset utf8 collate _utf8mb4'utf8_bin\t'`, "utf8", "utf8_bin", true},
+			{"sc_quoted", "collate $tag$utf8mb4_bin$tag$", "utf8mb4", "utf8mb4_bin", true},
+			{"sc_binary", "character set binary", "binary", "binary", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := db.ExecContext(ctx, "create database "+tc.name+" "+tc.options)
+				require.NoError(t, err)
+				defer func() {
+					_, err := db.ExecContext(ctx, "drop database "+tc.name)
+					require.NoError(t, err)
+				}()
+				var name, ddl, charset, collation string
+				require.NoError(t, db.QueryRowContext(ctx, "show create database "+tc.name).Scan(&name, &ddl))
+				require.NoError(t, db.QueryRowContext(ctx, "select default_character_set_name, default_collation_name "+
+					"from information_schema.schemata where schema_name = ?", tc.name).Scan(&charset, &collation))
+				require.Equal(t, tc.charset, charset)
+				require.Equal(t, tc.collation, collation)
+				if tc.declared {
+					require.Contains(t, ddl, "CHARACTER SET "+charset+" COLLATE "+collation)
+				} else {
+					require.NotContains(t, ddl, " COLLATE ")
+				}
+			})
+		}
+	})
+}
