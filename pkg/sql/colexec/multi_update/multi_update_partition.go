@@ -50,7 +50,7 @@ type partitionUpdateTarget struct {
 	routes           []partitionRoute
 	main             engine.Relation
 	partitionIndexes map[partitionIndexKey]engine.Relation
-	writerIDs        map[uint64]uint64
+	writerIDs        map[partitionWriterKey]uint64
 }
 
 type partitionRoute struct {
@@ -60,6 +60,13 @@ type partitionRoute struct {
 
 type partitionIndexKey struct {
 	partitionID, logicalIndexID uint64
+}
+
+// A writer retains its column layout and buffers through flush. The same
+// partition can receive both phases of a partition-key update.
+type partitionWriterKey struct {
+	tableID uint64
+	action  actionType
 }
 
 func NewPartitionMultiUpdate(
@@ -202,7 +209,7 @@ func buildPartitionUpdateTargets(contexts []*MultiUpdateCtx) []*partitionUpdateT
 		target := &partitionUpdateTarget{
 			contexts:  []*MultiUpdateCtx{cloneTargetContext(ctx)},
 			tableID:   ctx.TableDef.TblId,
-			writerIDs: make(map[uint64]uint64),
+			writerIDs: make(map[partitionWriterKey]uint64),
 		}
 		targetsByMain[i] = target
 		targets = append(targets, target)
@@ -412,11 +419,18 @@ func (op *PartitionMultiUpdate) writePartitionKeyUpdate(
 	target *partitionUpdateTarget,
 	input *batch.Batch,
 ) error {
-	deleteContexts := clonePartitionPhaseContexts(target.contexts, true)
-	if err := op.writePartitionPhase(
-		proc, target, deleteContexts, target.routes[0], input,
-	); err != nil {
-		return err
+	// An insert-only batch needs no second prune or delete writers. Check
+	// every target's RowIDs, including those of colocated indexes.
+	hasDeletes := slices.ContainsFunc(target.contexts, func(ctx *MultiUpdateCtx) bool {
+		return len(ctx.DeleteCols) > 0 && !input.Vecs[ctx.DeleteCols[0]].AllNull()
+	})
+	if hasDeletes {
+		deleteContexts := clonePartitionPhaseContexts(target.contexts, true)
+		if err := op.writePartitionPhase(
+			proc, target, deleteContexts, target.routes[0], input,
+		); err != nil {
+			return err
+		}
 	}
 	insertContexts := clonePartitionPhaseContexts(target.contexts, false)
 	return op.writePartitionPhase(
@@ -511,7 +525,7 @@ func (op *PartitionMultiUpdate) callRawTarget(
 	}
 	op.raw.mainTable = mainTable
 	if op.raw.Action == UpdateWriteS3 {
-		op.raw.mainTable = op.writerID(target, mainTable)
+		op.raw.mainTable = op.writerID(target, mainTable, contexts)
 	}
 	op.raw.input = vm.CallResult{Batch: input}
 	_, err := op.raw.Call(proc)
@@ -533,12 +547,13 @@ func (update *MultiUpdate) cleanTargetBuffers(proc *process.Process) {
 	update.ctr.deleteBuf = make([]*batch.Batch, len(update.MultiUpdateCtx))
 }
 
-func (op *PartitionMultiUpdate) writerID(target *partitionUpdateTarget, physicalTableID uint64) uint64 {
-	if id, ok := target.writerIDs[physicalTableID]; ok {
+func (op *PartitionMultiUpdate) writerID(target *partitionUpdateTarget, physicalTableID uint64, contexts []*MultiUpdateCtx) uint64 {
+	key := partitionWriterKey{tableID: physicalTableID, action: s3WriterAction(contexts)}
+	if id, ok := target.writerIDs[key]; ok {
 		return id
 	}
 	op.nextWriterID++
-	target.writerIDs[physicalTableID] = op.nextWriterID
+	target.writerIDs[key] = op.nextWriterID
 	return op.nextWriterID
 }
 
