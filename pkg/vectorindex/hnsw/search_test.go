@@ -528,18 +528,24 @@ func TestHnswSearchIsStaleQueryError(t *testing.T) {
 	require.True(t, stale)
 }
 
-// TestHnswGenerationSql pins the freshness-generation query: the per-model checksum column over the
-// metadata table (the multiset of MD5 model-file checksums is the content fingerprint).
+// The content fingerprint must include the interpretation of native key 0.
 func TestHnswGenerationSql(t *testing.T) {
 	sql := hnswGenerationSql(vectorindex.IndexTableConfig{DbName: "db", MetadataTable: "__meta"})
 	require.Contains(t, sql, "checksum")
+	require.Contains(t, sql, "index_id")
 	require.Contains(t, sql, "`db`.`__meta`")
 }
 
 func genChecksumResult(t *testing.T, mp *mpool.MPool, sums ...string) executor.Result {
-	bat := batch.NewWithSize(1)
+	return genModelResult(t, mp, "model:0", sums...)
+}
+
+func genModelResult(t *testing.T, mp *mpool.MPool, id string, sums ...string) executor.Result {
+	bat := batch.NewWithSize(2)
+	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
 	for _, s := range sums {
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(id), false, mp))
 		require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(s), false, mp))
 	}
 	bat.SetRowCount(len(sums))
@@ -552,6 +558,9 @@ func TestGenChecksumsFingerprint(t *testing.T) {
 	mp := mpool.MustNewZero()
 	fpAB, n := genChecksums(genChecksumResult(t, mp, "A", "B"))
 	require.Equal(t, int64(2), n)
+	singleton, _ := genChecksums(genModelResult(t, mp, "build"+minusOneSuffix, "A"))
+	ordinary, _ := genChecksums(genChecksumResult(t, mp, "A"))
+	require.NotEqual(t, ordinary, singleton, "identical native files for 0 and -1 are not interchangeable")
 	fpBA, _ := genChecksums(genChecksumResult(t, mp, "B", "A"))
 	require.Equal(t, fpAB, fpBA, "fingerprint is a multiset digest (order-independent)")
 	fpAC, _ := genChecksums(genChecksumResult(t, mp, "A", "C"))

@@ -49,7 +49,7 @@ type HnswSearch[T types.ArrayElement] struct {
 	ThreadsSearch int64
 
 	// Generation captured at Load for the cross-CN cache freshness check (IsStale): a CONTENT
-	// fingerprint over the per-model file checksums (MD5s) plus the model-row count — see
+	// fingerprint over the per-model file checksums and key encodings plus the model-row count — see
 	// hnswGenerationSql. loadedFp moves on ANY content change (CDC append/delete rewrites a model
 	// file, REBUILD/MERGE, or a model emptied) and is clock-independent, so it survives an
 	// intermediate empty state that a timestamp-based generation could not. cnUUID/accountID re-query
@@ -258,7 +258,7 @@ func (s *HnswSearch[T]) Contains(key int64) (bool, error) {
 	defer s.unlock()
 
 	for _, idx := range s.Indexes {
-		found, err := idx.Index.Contains(uint64(key))
+		found, err := idx.Contains(key)
 		if err != nil {
 			return false, err
 		}

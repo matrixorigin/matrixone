@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -465,6 +466,23 @@ func (idx *HnswModel[T]) EnsureRoom(n uint) error {
 	return idx.Index.Reserve(want)
 }
 
+// USearch reserves uint64(-1) for deleted slots. There is no spare BIGINT
+// value, so keep -1 alone in a one-row model, under native key 0. Ordinary
+// model IDs end in a numeric sequence; the suffix survives reloads through
+// the existing index_id column and distinguishes this model from a real 0.
+const minusOneSuffix = ":pk-1"
+
+func (idx *HnswModel[T]) minusOneModel() bool {
+	return strings.HasSuffix(idx.Id, minusOneSuffix)
+}
+
+func (idx *HnswModel[T]) nativeKey(key int64) (uint64, bool) {
+	if idx.minusOneModel() {
+		return 0, key == -1
+	}
+	return uint64(key), key != -1
+}
+
 // add vector to the index
 func (idx *HnswModel[T]) Add(key int64, vec []T) error {
 	if idx.View {
@@ -473,6 +491,10 @@ func (idx *HnswModel[T]) Add(key int64, vec []T) error {
 
 	if idx.Index == nil {
 		return moerr.NewInternalErrorNoCtx("usearch index is nil")
+	}
+	native, ok := idx.nativeKey(key)
+	if !ok {
+		return moerr.NewInternalErrorNoCtx("hnsw key does not belong to model")
 	}
 	idx.Dirty.Store(true)
 	idx.Len.Add(1)
@@ -495,7 +517,7 @@ func (idx *HnswModel[T]) Add(key int64, vec []T) error {
 		return err
 	}
 	defer runtime.KeepAlive(stored)
-	return idx.Index.AddUnsafe(uint64(key), ptr)
+	return idx.Index.AddUnsafe(native, ptr)
 }
 
 // add vector without increment the counter.  concurrency add will increment the counter before Add
@@ -506,6 +528,10 @@ func (idx *HnswModel[T]) AddWithoutIncr(key int64, vec []T) error {
 
 	if idx.Index == nil {
 		return moerr.NewInternalErrorNoCtx("usearch index is nil")
+	}
+	native, ok := idx.nativeKey(key)
+	if !ok {
+		return moerr.NewInternalErrorNoCtx("hnsw key does not belong to model")
 	}
 	idx.Dirty.Store(true)
 	//idx.Len.Add(1)
@@ -528,7 +554,7 @@ func (idx *HnswModel[T]) AddWithoutIncr(key int64, vec []T) error {
 		return err
 	}
 	defer runtime.KeepAlive(stored)
-	return idx.Index.AddUnsafe(uint64(key), ptr)
+	return idx.Index.AddUnsafe(native, ptr)
 }
 
 // remove key
@@ -540,9 +566,13 @@ func (idx *HnswModel[T]) Remove(key int64) error {
 	if idx.Index == nil {
 		return moerr.NewInternalErrorNoCtx("usearch index is nil")
 	}
+	native, ok := idx.nativeKey(key)
+	if !ok {
+		return moerr.NewInternalErrorNoCtx("hnsw key does not belong to model")
+	}
 	idx.Dirty.Store(true)
 	idx.Len.Add(-1)
-	return idx.Index.Remove(uint64(key))
+	return idx.Index.Remove(native)
 }
 
 // contains key
@@ -550,7 +580,11 @@ func (idx *HnswModel[T]) Contains(key int64) (found bool, err error) {
 	if idx.Index == nil {
 		return false, moerr.NewInternalErrorNoCtx("usearch index is nil")
 	}
-	return idx.Index.Contains(uint64(key))
+	native, ok := idx.nativeKey(key)
+	if !ok {
+		return false, nil
+	}
+	return idx.Index.Contains(native)
 }
 
 // hnswSpillDir returns where a model's local file belongs: the LOCAL fileservice volume, not
@@ -1032,7 +1066,11 @@ func (idx *HnswModel[T]) LoadIndex(
 		if size, err = usearchidx.Len(); err != nil {
 			return err
 		}
-		err = usearchidx.Reserve(max(size, min(uint(idxcfg.IndexCapacity), size+idx.Headroom)))
+		idx.MaxCapacity = uint(idxcfg.IndexCapacity)
+		if idx.minusOneModel() {
+			idx.MaxCapacity = 1
+		}
+		err = usearchidx.Reserve(max(size, min(idx.MaxCapacity, size+idx.Headroom)))
 		if err != nil {
 			return err
 		}
@@ -1048,13 +1086,11 @@ func (idx *HnswModel[T]) LoadIndex(
 
 	logutil.Debugf("HnswModel.LoadIndex idx %s, len = %d\n", idx.Id, idxLen)
 
-	idx.MaxCapacity, err = idx.Index.Capacity()
-	if err != nil {
-		return err
-	}
-
-	if !view {
-		idx.MaxCapacity = uint(idxcfg.IndexCapacity)
+	if view {
+		idx.MaxCapacity, err = idx.Index.Capacity()
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1127,6 +1163,18 @@ func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership 
 		return nil, nil, err
 	}
 	defer runtime.KeepAlive(stored)
+	// A native filter would test 0, including in the exact by-keys path.
+	// Test the singleton's logical key once before measuring its distance.
+	singleton := idx.minusOneModel()
+	if singleton && membership != nil {
+		if _, err := docfilter.CMembershipOf(membership); err != nil {
+			return nil, nil, err
+		}
+		if !membership.Test(types.EncodeFixed(int64(-1))) {
+			return nil, nil, nil
+		}
+		membership = nil
+	}
 	var serr error
 	if membership == nil {
 		keys, distances, serr = idx.Index.SearchUnsafe(ptr, limit)
@@ -1135,6 +1183,12 @@ func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership 
 	}
 	if serr != nil {
 		return nil, nil, serr
+	}
+	if singleton && len(keys) > 0 {
+		if len(keys) != 1 || keys[0] != 0 {
+			return nil, nil, moerr.NewInternalErrorNoCtx("invalid hnsw singleton model")
+		}
+		keys[0] = ^usearch.Key(0)
 	}
 	RescaleDistances(distances, kind, idx.Bounds)
 	if err := metric.CheckFiniteDists(distances, "vector index search"); err != nil {

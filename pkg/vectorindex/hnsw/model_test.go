@@ -1192,3 +1192,96 @@ func TestCorruptedIndexFile(t *testing.T) {
 	require.Error(t, err, "Load() should fail on empty file (view=false)")
 	require.Nil(t, idx2.Index)
 }
+
+// A native free slot has the same bit pattern as BIGINT -1. Exercise the
+// persisted model, including a real zero key and both membership search paths.
+func TestHnswSignedKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mp))
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2), IndexCapacity: 2}
+	cfg.Usearch.Metric = usearch.L2sq
+	for _, threads := range []int64{1, 3} {
+		t.Run(fmt.Sprint(threads), func(t *testing.T) {
+			tbl := vectorindex.IndexTableConfig{ThreadsBuild: threads, ThreadsSearch: 1}
+			build, err := NewHnswBuild[float32](proc, "build:1:0", 1, cfg, tbl)
+			require.NoError(t, err)
+			defer build.Destroy()
+			want := []int64{-1, 0, -2, 1, math.MinInt64, math.MaxInt64}
+			build.SetRowCount(int64(len(want)))
+			for i, key := range want {
+				require.NoError(t, build.Add(key, []float32{float32(i), 0}))
+			}
+			_, err = build.PreparePersistence(1, 1, true)
+			require.NoError(t, err)
+			search := NewHnswSearch[float32](cfg, tbl)
+			defer search.Destroy()
+			for _, m := range build.GetIndexes() {
+				idx := &HnswModel[float32]{Id: m.Id, Path: m.Path, Checksum: m.Checksum, FileSize: m.FileSize}
+				require.NoError(t, idx.LoadIndex(proc, cfg, tbl, 1, false))
+				idx.Path = "" // The build owns the file.
+				search.Indexes = append(search.Indexes, idx)
+			}
+			query := []float32{0, 0}
+			keys, _, err := search.Search(proc, query, vectorindex.RuntimeConfig{Limit: 6})
+			require.NoError(t, err)
+			require.Equal(t, want, keys)
+			for _, key := range []int64{-1, 0} {
+				found, err := search.Contains(key)
+				require.NoError(t, err)
+				require.True(t, found)
+				v := vector.NewVec(types.T_int64.ToType(), mp)
+				defer v.Free(mp)
+				require.NoError(t, vector.AppendFixed(v, key, false, mp))
+				f, err := docfilter.NewForC(v, nil)
+				require.NoError(t, err)
+				defer f.Free()
+				for _, threshold := range []uint64{0, 10} {
+					keys, _, err := search.Search(proc, query, vectorindex.RuntimeConfig{
+						Limit: 6, Membership: f, MembershipCount: 1, ExactThreshold: threshold,
+					})
+					require.NoError(t, err)
+					require.Equal(t, []int64{key}, keys)
+				}
+			}
+		})
+	}
+}
+
+func TestHnswSignedKeySync(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero()))
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2), IndexCapacity: 8}
+	cfg.Usearch.Metric = usearch.L2sq
+	tbl := vectorindex.IndexTableConfig{ThreadsBuild: 2, ThreadsSearch: 1}
+	s := &HnswSync[float32]{idxcfg: cfg, tblcfg: tbl, tmpDir: t.TempDir(), uid: "cdc:1:0"}
+	defer s.Destroy()
+	type entry = vectorindex.VectorIndexCdcEntry[float32]
+	update := func(rows ...entry) {
+		t.Helper()
+		require.NoError(t, s.Update(proc, &vectorindex.VectorIndexCdc[float32]{Data: rows}))
+	}
+	check := func(want ...int64) {
+		t.Helper()
+		search := NewHnswSearch[float32](cfg, tbl)
+		for _, m := range s.indexes {
+			require.NoError(t, m.PreparePersistence())
+			if m.FileSize != 0 {
+				require.NoError(t, m.LoadIndex(proc, cfg, tbl, 1, false))
+				search.Indexes = append(search.Indexes, m)
+			}
+		}
+		keys, _, err := search.Search(proc, []float32{0, 0}, vectorindex.RuntimeConfig{Limit: 8})
+		require.NoError(t, err)
+		require.Equal(t, want, keys)
+	}
+	minusOne := entry{Type: vectorindex.CDC_INSERT, PKey: -1, Vec: []float32{1, 0}}
+	update(minusOne, entry{Type: vectorindex.CDC_INSERT, PKey: 0, Vec: []float32{2, 0}})
+	check(-1, 0)
+	update(entry{Type: vectorindex.CDC_UPSERT, PKey: -1, Vec: []float32{3, 0}},
+		entry{Type: vectorindex.CDC_INSERT, PKey: 1, Vec: []float32{4, 0}})
+	check(0, -1, 1)
+	update(entry{Type: vectorindex.CDC_DELETE, PKey: -1})
+	check(0, 1)
+	update(minusOne, entry{Type: vectorindex.CDC_DELETE, PKey: 0})
+	check(-1, 1)
+	require.Error(t, s.Update(proc, &vectorindex.VectorIndexCdc[float32]{Data: []entry{minusOne}}))
+}
