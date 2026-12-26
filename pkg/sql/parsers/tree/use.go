@@ -14,7 +14,11 @@
 
 package tree
 
-import "github.com/matrixorigin/matrixone/pkg/common/reuse"
+import (
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+)
 
 func init() {
 	reuse.CreatePool[Use](
@@ -35,6 +39,7 @@ const (
 type Use struct {
 	statementImpl
 	Name              *CStr
+	Account           string
 	SecondaryRole     bool
 	SecondaryRoleType SecondaryRoleType
 	Role              *Role
@@ -51,6 +56,12 @@ func NewUse(name *CStr, secondaryRole bool, secondaryRoleType SecondaryRoleType,
 
 func (node *Use) Format(ctx *FmtCtx) {
 	ctx.WriteString("use")
+	if node.Account != "" {
+		ctx.WriteString(" account `")
+		ctx.WriteString(strings.ReplaceAll(node.Account, "`", "``"))
+		ctx.WriteByte('`')
+		return
+	}
 	if !node.SecondaryRole {
 		if node.Role != nil {
 			ctx.WriteString(" role ")
