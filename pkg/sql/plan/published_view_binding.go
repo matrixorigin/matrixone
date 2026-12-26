@@ -289,6 +289,7 @@ func (builder *QueryBuilder) draftPublishedView(ctx *BindContext, schema, name s
 		// on its source columns, not PREPARE's AST probes through compCtx.Resolve.
 		mysqlCompatible:        saved.mysqlCompatible,
 		mysqlFullGroupByCompat: saved.mysqlFullGroupByCompat,
+		noBackslashEscapes:     saved.noBackslashEscapes,
 		skipStats:              saved.skipStats, isSkipResolveTableDef: saved.isSkipResolveTableDef,
 		aggSpillMem: saved.aggSpillMem, joinSpillMem: saved.joinSpillMem, sortSpillMem: saved.sortSpillMem,
 		nameByColRef: make(map[[2]int32]string), tag2Table: make(map[int32]*TableDef),

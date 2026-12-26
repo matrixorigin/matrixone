@@ -95,6 +95,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 	var mysqlCompatible bool
 	var mysqlFullGroupByCompat bool
 	var noUnsignedSubtraction bool
+	var noBackslashEscapes bool
 
 	mode, err := ctx.ResolveVariable("sql_mode", true, false)
 	if err == nil {
@@ -103,6 +104,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 			mysqlCompatible = !onlyFullGroupBy
 			mysqlFullGroupByCompat = onlyFullGroupBy && !mysql.HasMatrixOneNativeSQLMode(modeStr)
 			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
+			noBackslashEscapes = mysql.HasSQLMode(modeStr, "NO_BACKSLASH_ESCAPES")
 		}
 	}
 
@@ -158,6 +160,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		mysqlCompatible:                  mysqlCompatible,
 		mysqlFullGroupByCompat:           mysqlFullGroupByCompat,
 		noUnsignedSubtraction:            noUnsignedSubtraction,
+		noBackslashEscapes:               noBackslashEscapes,
 		aggSpillMem:                      aggSpillMem,
 		joinSpillMem:                     joinSpillMem,
 		sortSpillMem:                     sortSpillMem,
@@ -4192,6 +4195,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 						"visible grouping order expression did not resolve to a visible projection",
 					)
 				}
+				appendJSONMergeWarningsInExpr(builder.GetContext(), order.Expr)
 				expr = GetColExpr(
 					ctx.projects[branchCol.ColPos].Typ,
 					ctx.projectTag,
@@ -4216,6 +4220,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if usesGroupConcat && !bound {
 					for _, field := range branchCtx.projectByAst {
 						if field.pos >= 0 && int(field.pos) < resultLen && orderExprEqual(qualifiedOrderExpr, field.ast) {
+							appendJSONMergeWarningsInExpr(builder.GetContext(), qualifiedOrderExpr)
 							expr = GetColExpr(ctx.projects[field.pos].Typ, ctx.projectTag, field.pos)
 							break
 						}
@@ -4368,7 +4373,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 
 	resultSourceTag := ctx.projectTag
 	if distinct && len(orderBys) > 0 {
-		lastNodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, lastNodeID, orderBys)
+		lastNodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, lastNodeID, orderBys)
 		if err != nil {
 			return 0, err
 		}
@@ -5161,7 +5166,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			}
 			selectClause.GroupBy.GroupByExprsList = groupByExprsList
 			if len(groupByExprsList) > 1 && !selectClause.GroupBy.Apart {
-				if rewrittenSelect, hasWindow := rewriteRollupWindowSelect(selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
+				if rewrittenSelect, hasWindow := rewriteRollupWindowSelectWithContext(builder.GetContext(), selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
 					if rewrittenSelect == nil {
 						return 0, moerr.NewNotSupported(builder.GetContext(), "window functions with ROLLUP or CUBE for this expression")
 					}
@@ -5396,10 +5401,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	// Flatten aggregate argument subqueries before building the AGG node.
 	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
+	limit, literal := getLiteralUint64(boundCountExpr)
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
 		// A positive LIMIT applies to completed groups. Aggregate arguments
 		// still consume the filtered input, subject to their CASE guards.
-		limit, literal := getLiteralUint64(boundCountExpr)
 		aggregateDemand := allowDemand || rankOption == nil && literal && limit > 0
 		for i, agg := range ctx.aggregates {
 			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, aggregateDemand); err != nil {
@@ -5515,13 +5520,26 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 	}
 	resultSourceTag := ctx.projectTag
-	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
-		ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, notCacheable, boundOrderBys,
-		boundCountExpr, boundOffsetExpr, rankOption,
-	)
-	if deferScalarProjection {
+	// LIMIT 0 keeps the original bindings but never demands a projected row.
+	allowDemand = allowDemand || literal && limit == 0
+	var sortKeys []bool
+	var preProjectionOrderBys []*plan.OrderBySpec
+	var deferSetProjection bool
+	if !allowDemand && slices.ContainsFunc(ctx.projects, builder.hasDeferredSetSubquery) {
+		// DISTINCT consumes every slot. Otherwise only bound sort keys
+		// must be evaluated on rows that pagination may discard.
+		if ctx.isDistinct {
+			allowDemand = true
+		} else {
+			sortKeys = builder.requiredSortProjects(ctx, boundOrderBys)
+			preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
+				ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, sortKeys, rankOption,
+			)
+		}
+	}
+	if deferSetProjection {
 		// ORDER BY is proven to use only the current input. Select the output
-		// rows first, then evaluate scalar-set projections for those rows.
+		// rows first, then evaluate correlated set projections for those rows.
 		// Keep pagination on its own node even without ORDER BY. The domain
 		// builder may need the complete input below this boundary.
 		nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)
@@ -5530,18 +5548,17 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			node.Limit = boundCountExpr
 			node.Offset = boundOffsetExpr
 		}
-		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true)
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true, nil)
 		if err == nil && len(boundOrderBys) > 0 {
 			// Flattening the scalar creates joins that may reorder the selected
 			// rows. Restore the user-visible order after those joins.
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 	} else {
-		// append PROJECT node
 		if ctx.normalizeGroupingSetDistinct {
 			nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
 		} else {
-			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand, sortKeys)
 		}
 		if err != nil {
 			return
@@ -5570,15 +5587,15 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// append DISTINCT node
 		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
-			if len(boundOrderBys) > 0 {
-				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+		}
+
+		if len(boundOrderBys) > 0 && !singleton {
+			if ctx.isDistinct || builder.hasCorrelatedSet {
+				nodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, nodeID, boundOrderBys)
+				if err != nil {
 					return
 				}
 			}
-		}
-
-		// append SORT node (include limit, offset)
-		if len(boundOrderBys) > 0 && !singleton {
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 
@@ -6585,6 +6602,16 @@ func rewriteRollupWindowSelect(
 	astLimit *tree.Limit,
 	astRankOption *tree.RankOption,
 ) (*tree.Select, bool) {
+	return rewriteRollupWindowSelectWithContext(context.TODO(), selectClause, astOrderBy, astLimit, astRankOption)
+}
+
+func rewriteRollupWindowSelectWithContext(
+	ctx context.Context,
+	selectClause *tree.SelectClause,
+	astOrderBy tree.OrderBy,
+	astLimit *tree.Limit,
+	astRankOption *tree.RankOption,
+) (*tree.Select, bool) {
 	if selectClause == nil {
 		return nil, false
 	}
@@ -6610,6 +6637,7 @@ func rewriteRollupWindowSelect(
 	}
 
 	rewriteState := newRollupWindowRewriteState(selectClause.Exprs)
+	rewriteState.ctx = ctx
 	outerExprs, ok := buildRollupWindowSelectExprs(selectClause.Exprs, rewriteState)
 	if !ok {
 		return nil, true
@@ -6690,6 +6718,7 @@ func rewriteRollupWindowSelect(
 const rollupWindowInternalAliasPrefix = "__mo_rollup_window_col_"
 
 type rollupWindowRewriteState struct {
+	ctx               context.Context
 	innerExprs        tree.SelectExprs
 	exprAliases       map[tree.Expr]string
 	outputAliases     map[string]string
@@ -6912,6 +6941,7 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 			}
 			next.WindowSpec = windowSpec
 		}
+		recordJSONMergeClone(state.ctx, e, &next)
 		return &next, true
 	case *tree.BinaryExpr:
 		left, ok := rewriteRollupWindowExpr(e.Left, state)
@@ -8550,7 +8580,7 @@ func prepareGroupingSetOrderByProjects(
 
 	for i, order := range astOrderBy {
 		orderCopy := *order
-		orderCopy.Expr = cloneTreeExpr(order.Expr)
+		orderCopy.Expr = cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 		unionOrderBy[i] = &orderCopy
 
 		if _, isOrdinal := order.Expr.(*tree.NumVal); isOrdinal {
@@ -8568,7 +8598,7 @@ func prepareGroupingSetOrderByProjects(
 					// Let the branch detect ambiguity among explicit aliases and
 					// visible source columns for a bare ORDER BY name.
 					resolve.bindVisible[i] = true
-					resolve.visibleExpr[i] = cloneTreeExpr(order.Expr)
+					resolve.visibleExpr[i] = cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 					break
 				}
 			}
@@ -8587,13 +8617,13 @@ func prepareGroupingSetOrderByProjects(
 					// The ORDER BY syntax itself names the selected expression.
 					// Rebind the SELECT spelling so identifier-case differences
 					// cannot miss the branch projection's AST key.
-					resolve.visibleExpr[i] = cloneTreeExpr(matchedSelectExpr)
+					resolve.visibleExpr[i] = cloneTreeExprWithContext(builder.GetContext(), matchedSelectExpr)
 				} else {
 					// The match was produced by AliasBeforeColumn rewriting.
 					// Preserve the ORDER BY alias so the branch binder resolves
 					// it to the visible projection rather than recomputing the
 					// selected expression against source columns.
-					resolve.visibleExpr[i] = cloneTreeExpr(order.Expr)
+					resolve.visibleExpr[i] = cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 				}
 				continue
 			}
@@ -8829,7 +8859,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		if operandBinder == nil {
 			operandBinder = newMaterializedOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)), !distinct)
 		}
-		expr := cloneTreeExpr(order.Expr)
+		expr := cloneTreeExprWithContext(builder.GetContext(), order.Expr)
 		type operand struct {
 			name     *tree.UnresolvedName
 			original tree.UnresolvedName
@@ -8915,8 +8945,9 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		if !available || (len(referenced) == 0 && !reuseMaterialized) {
 			continue
 		}
+		probeCtx := WithJSONMergeWarningOrigin(builder.GetContext(), JSONMergeWarningInternalReprepare)
 		probe := &groupingSetStorageProbe{
-			GeneratedColBinder: NewGeneratedColBinder(builder.GetContext(), probeNames, probeTypes),
+			GeneratedColBinder: NewGeneratedColBinder(probeCtx, probeNames, probeTypes),
 			calls:              calls,
 		}
 		probe.impl = probe
@@ -9102,7 +9133,7 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 				ctx.groupByAst[ast] = rawPos
 			}
 		}
-		orderExpr := cloneTreeExpr(orders[order.index].Expr)
+		orderExpr := cloneTreeExprWithContext(builder.GetContext(), orders[order.index].Expr)
 		protectedNames := protectGroupingFunctionArguments(orderExpr)
 		qualified, err := ctx.qualifyColumnNames(orderExpr, AliasBeforeColumn)
 		restoreProtectedGroupingFunctionArguments(protectedNames)
@@ -9174,7 +9205,7 @@ func qualifyGroupingOrderExpr(
 	astExpr tree.Expr,
 	useAlias bool,
 ) (tree.Expr, error) {
-	qualified := cloneTreeExpr(astExpr)
+	qualified := cloneTreeExprWithContext(builder.GetContext(), astExpr)
 	if !useAlias {
 		return qualified, nil
 	}
@@ -9208,7 +9239,11 @@ func qualifyGroupingOrderExpr(
 // expressions, so they bind with NoAlias and retain concrete relation identity;
 // the surrounding ORDER BY expression then binds with AliasBeforeColumn.
 func qualifyBoundGroupingOrderExpr(ctx *BindContext, astExpr tree.Expr) (tree.Expr, error) {
-	qualified := cloneTreeExpr(astExpr)
+	var cloneCtx context.Context
+	if ctx != nil && ctx.binder != nil {
+		cloneCtx = ctx.binder.GetContext()
+	}
+	qualified := cloneTreeExprWithContext(cloneCtx, astExpr)
 	var bindErr error
 	walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
 		funcExpr, ok := expr.(*tree.FuncExpr)
@@ -9251,14 +9286,22 @@ func qualifyBoundGroupingOrderExpr(ctx *BindContext, astExpr tree.Expr) (tree.Ex
 }
 
 func cloneTreeExpr(astExpr tree.Expr) tree.Expr {
+	return cloneTreeExprWithContext(context.TODO(), astExpr)
+}
+
+func cloneTreeExprWithContext(ctx context.Context, astExpr tree.Expr) tree.Expr {
 	if astExpr == nil {
 		return nil
 	}
-	return cloneTreeNode(astExpr)
+	return cloneTreeNodeWithContext(ctx, astExpr)
 }
 
 func cloneTreeNode[T tree.NodeFormatter](node T) T {
-	cloned := cloneTreeValue(reflect.ValueOf(node), make(map[treeClonePointer]reflect.Value))
+	return cloneTreeNodeWithContext(context.TODO(), node)
+}
+
+func cloneTreeNodeWithContext[T tree.NodeFormatter](ctx context.Context, node T) T {
+	cloned := cloneTreeValueWithContext(ctx, reflect.ValueOf(node), make(map[treeClonePointer]reflect.Value))
 	return cloned.Interface().(T)
 }
 
@@ -9267,7 +9310,7 @@ type treeClonePointer struct {
 	ptr uintptr
 }
 
-func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Value) reflect.Value {
+func cloneTreeValueWithContext(ctx context.Context, value reflect.Value, visited map[treeClonePointer]reflect.Value) reflect.Value {
 	if !value.IsValid() {
 		return value
 	}
@@ -9277,7 +9320,7 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
 		}
-		cloned := cloneTreeValue(value.Elem(), visited)
+		cloned := cloneTreeValueWithContext(ctx, value.Elem(), visited)
 		result := reflect.New(value.Type()).Elem()
 		result.Set(cloned)
 		return result
@@ -9293,15 +9336,22 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		visited[key] = result
 		if value.Elem().Kind() == reflect.Struct {
 			result.Elem().Set(value.Elem())
-			cloneTreeStructFields(result.Elem(), value.Elem(), visited)
+			cloneTreeStructFieldsWithContext(ctx, result.Elem(), value.Elem(), visited)
 		} else {
-			result.Elem().Set(cloneTreeValue(value.Elem(), visited))
+			result.Elem().Set(cloneTreeValueWithContext(ctx, value.Elem(), visited))
+		}
+		if ctx != nil && value.CanInterface() {
+			if srcFn, ok := value.Interface().(*tree.FuncExpr); ok {
+				if dstFn, ok := result.Interface().(*tree.FuncExpr); ok {
+					recordJSONMergeClone(ctx, srcFn, dstFn)
+				}
+			}
 		}
 		return result
 	case reflect.Struct:
 		result := reflect.New(value.Type()).Elem()
 		result.Set(value)
-		cloneTreeStructFields(result, value, visited)
+		cloneTreeStructFieldsWithContext(ctx, result, value, visited)
 		return result
 	case reflect.Map:
 		if value.IsNil() {
@@ -9314,7 +9364,7 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		result := reflect.MakeMapWithSize(value.Type(), value.Len())
 		visited[key] = result
 		for entry := value.MapRange(); entry.Next(); {
-			result.SetMapIndex(entry.Key(), cloneTreeValue(entry.Value(), visited))
+			result.SetMapIndex(entry.Key(), cloneTreeValueWithContext(ctx, entry.Value(), visited))
 		}
 		return result
 	case reflect.Slice:
@@ -9323,13 +9373,13 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		}
 		result := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValue(value.Index(i), visited))
+			result.Index(i).Set(cloneTreeValueWithContext(ctx, value.Index(i), visited))
 		}
 		return result
 	case reflect.Array:
 		result := reflect.New(value.Type()).Elem()
 		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValue(value.Index(i), visited))
+			result.Index(i).Set(cloneTreeValueWithContext(ctx, value.Index(i), visited))
 		}
 		return result
 	default:
@@ -9337,12 +9387,12 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 	}
 }
 
-func cloneTreeStructFields(dst, src reflect.Value, visited map[treeClonePointer]reflect.Value) {
+func cloneTreeStructFieldsWithContext(ctx context.Context, dst, src reflect.Value, visited map[treeClonePointer]reflect.Value) {
 	for i := 0; i < src.NumField(); i++ {
 		if src.Type().Field(i).PkgPath != "" {
 			continue
 		}
-		dst.Field(i).Set(cloneTreeValue(src.Field(i), visited))
+		dst.Field(i).Set(cloneTreeValueWithContext(ctx, src.Field(i), visited))
 	}
 }
 
@@ -10062,9 +10112,11 @@ func (builder *QueryBuilder) appendProjectionNode(
 	nodeID int32,
 	notCacheable bool,
 	allowDemand bool,
+	sortKeys []bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, allowDemand); err != nil {
+		required := allowDemand || sortKeys != nil && sortKeys[i]
+		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, required); err != nil {
 			return
 		}
 		ctx.projects[i] = proj
@@ -10148,11 +10200,9 @@ func (builder *QueryBuilder) appendSortNode(ctx *BindContext, nodeID int32, boun
 	}, ctx)
 }
 
-// appendDistinctOrderProjectionNode materializes derived DISTINCT ordering
-// expressions after duplicate elimination. This keeps the DISTINCT tuple
-// unchanged and preserves the column-only sort-key shape used by optimizer and
-// spill paths.
-func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
+// appendOrderProjectionNode computes derived keys from projected values,
+// after any DISTINCT. SORT and spill paths still receive column references.
+func (builder *QueryBuilder) appendOrderProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
 	boundOrderBys []*plan.OrderBySpec,
@@ -10176,7 +10226,6 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 	}
 
 	derivedByExpr := make(map[string]int32, len(boundOrderBys))
-	projectTags := map[int32]bool{ctx.projectTag: true}
 	notCacheable := false
 	for _, orderBy := range boundOrderBys {
 		orderExpr := orderBy.Expr
@@ -10185,8 +10234,18 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 			continue
 		}
 
-		if !containsOnlyTags(orderExpr, projectTags) {
-			return 0, 0, moerr.NewInternalError(builder.GetContext(), "DISTINCT ORDER BY expression escaped projection scope")
+		// Check source references, including the left operand of IN, before
+		// flattening adds its own tags above the SELECT projection.
+		var hasSub bool
+		err = visitExecutablePlanExprTree(orderExpr, func(e *Expr) error {
+			hasSub = hasSub || e.GetSub() != nil
+			if col := e.GetCol(); e.GetCorr() != nil || col != nil && col.RelPos != ctx.projectTag {
+				return moerr.NewInternalError(builder.GetContext(), "ORDER BY expression escaped projection scope")
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, 0, err
 		}
 		key, keyErr := projectExprKey(orderExpr)
 		if keyErr != nil {
@@ -10194,6 +10253,12 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 		}
 		pos, exists := derivedByExpr[key]
 		if !exists {
+			if hasSub {
+				nodeID, orderExpr, err = builder.flattenSubqueriesWithDemand(nodeID, orderExpr, ctx, true)
+				if err != nil {
+					return 0, 0, err
+				}
+			}
 			pos = int32(len(projects))
 			derivedByExpr[key] = pos
 			projects = append(projects, orderExpr)
@@ -10923,6 +10988,10 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		builder.isForUpdate = savedIsForUpdate
 		builder.viewBindingMode = savedMode
 	}()
+	previousWarningContext := builder.compCtx.GetContext()
+	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
+		previousWarningContext, JSONMergeWarningStoredView))
+	defer builder.compCtx.SetContext(previousWarningContext)
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
 	if err != nil {

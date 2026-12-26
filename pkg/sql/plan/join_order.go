@@ -304,12 +304,14 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 	return true
 }
 
-// BatchPairFilterColumns returns the inputs needed for a single generator.
-// NEXTVAL handles consecutive runs of identical names in input order.
-// Multiple calls would change evaluation order. A fallible wrapper could
-// also hide the first pair's error behind a later sequence exhaustion.
-func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
+// BatchPairFilterColumns checks the input columns and evaluation contract.
+// Outer joins allow one generator in pair order. A SINGLE join can stop at
+// the second match, so only batch deterministic guarded predicates there.
+func BatchPairFilterColumns(expr *plan.Expr, single bool) ([2][]int32, bool) {
 	var cols [2][]int32
+	if single && expr.GetF().GetFunc().GetObjName() != "case" {
+		return cols, false
+	}
 	generator := false
 	var visit func(*plan.Expr) bool
 	visit = func(e *plan.Expr) bool {
@@ -333,7 +335,7 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 		id, overload := function.DecodeOverloadID(f.Func.Obj)
 		switch id {
 		case function.NEXTVAL, function.RANDOM, function.UUID:
-			if generator {
+			if generator || single {
 				return false
 			}
 			generator = true
@@ -352,14 +354,20 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 			// Assignment conversions may reject truncation.
 			stringCast := (overload == 0 || overload == 1) && source.IsMySQLString() &&
 				target == types.T_varchar && f.Args[0].GetCol() != nil
-			safe := sequenceCast || stringCast || integerDomainContains(target, source) || paginationIntegerLiteralCastSafe(e)
+			guardedCast := single && (overload == 0 || overload == 1) && source.IsMySQLString() &&
+				target.IsInteger() && f.Args[0].GetCol() != nil
+			safe := guardedCast || sequenceCast || stringCast || integerDomainContains(target, source) || paginationIntegerLiteralCastSafe(e)
 			return safe && visit(f.Args[0])
 		case function.MOD:
 			if len(f.Args) != 2 || !types.T(e.Typ.Id).IsInteger() ||
 				f.Args[1].GetLit() == nil || !isPositiveIntegerLiteral(f.Args[1].GetLit()) {
 				return false
 			}
-		case function.IFF, function.CASE, function.COALESCE, function.AND, function.OR:
+		case function.CASE:
+			if !single {
+				return false
+			}
+		case function.IFF, function.COALESCE, function.AND, function.OR:
 			return false
 		default:
 			if !paginationBooleanOperator(f.Func.ObjName) || function.EvaluationCountMatters(f.Func.Obj) {
@@ -373,10 +381,10 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 		}
 		return true
 	}
-	if !visit(expr) || !generator {
+	if !visit(expr) || !single && !generator {
 		return [2][]int32{}, false
 	}
-	return cols, true
+	return cols, !single || len(cols[0]) > 0 && len(cols[1]) > 0
 }
 
 // CanBatchProbeFilter accepts only probe-local, repeatable predicates.
@@ -878,27 +886,14 @@ func coversUniqueKey(table *plan.TableDef, fixed func(int32) bool) bool {
 }
 
 func containsAllPKs(cols []int32, tableDef *plan.TableDef) bool {
-	pkNames := tableDef.Pkey.Names
-	pks := make([]int32, len(pkNames))
-	for i := range pkNames {
-		pks[i] = tableDef.Name2ColIndex[pkNames[i]]
-	}
-	if len(pks) == 0 {
-		return false
-	}
-	for _, pk := range pks {
-		found := false
-		for _, col := range cols {
-			if col == pk {
-				found = true
-				break
-			}
-		}
-		if !found {
+	names := tableDef.GetPkey().GetNames()
+	for _, name := range names {
+		pos, ok := tableDef.Name2ColIndex[name]
+		if !ok || !slices.Contains(cols, pos) {
 			return false
 		}
 	}
-	return true
+	return len(names) != 0
 }
 
 func (builder *QueryBuilder) enumerateTags(nodeID int32) []int32 {

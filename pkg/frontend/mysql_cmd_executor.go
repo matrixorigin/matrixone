@@ -1659,8 +1659,15 @@ func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput)
 }
 
 func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) {
-	if isTopLevelClientStatement(ses, execCtx, input) && !isDiagnosticsStatement(stmt) {
-		ses.resetDiagnostics()
+	if isTopLevelClientStatement(ses, execCtx, input) {
+		if !isDiagnosticsStatement(stmt) {
+			ses.resetDiagnostics()
+			beginJSONMergeWarningStatement(ses, execCtx, input, stmt)
+		}
+		return
+	}
+	if ses != nil && !ses.IsDerivedStmt() {
+		suppressJSONMergeWarningStatement(ses, execCtx)
 	}
 }
 
@@ -2193,7 +2200,9 @@ func writeExplainResult(
 	if err != nil {
 		return err
 	}
-	if es.Format != explain.EXPLAIN_FORMAT_JSON && explainSchedulingEnabled(ses) {
+	if es.Format != explain.EXPLAIN_FORMAT_JSON &&
+		es.Format != explain.EXPLAIN_FORMAT_TRADITIONAL &&
+		explainSchedulingEnabled(ses) {
 		if rawSQL == "" {
 			rawSQL = ses.GetSql()
 		}
@@ -2209,25 +2218,46 @@ func writeExplainResult(
 		schedulingPreview := previewQuerySchedulingWithSQLMode(
 			reqCtx, ses, exPlan.GetQuery(), txnHaveDDL, rawSQL, sqlMode)
 		appendSchedulingExplain(buffer, schedulingPreview)
+		if es.Format == explain.EXPLAIN_FORMAT_TREE && len(buffer.Lines) > 1 {
+			buffer.Lines = []string{strings.Join(buffer.Lines, "\n")}
+		}
 	}
 	if err = reqCtx.Err(); err != nil {
 		return err
 	}
 
+	mrs := ses.GetMysqlResultSet()
+	if es.Format == explain.EXPLAIN_FORMAT_TRADITIONAL {
+		for _, colDef := range explainTraditionalColDefs() {
+			col, colErr := colDef2MysqlColumn(reqCtx, colDef)
+			if colErr != nil {
+				return colErr
+			}
+			mrs.AddColumn(col)
+		}
+		for _, row := range buffer.TraditionalRows {
+			mrs.AddRow(row.ToValues())
+		}
+		return trySaveQueryResult(reqCtx, ses, mrs)
+	}
+
 	//2. fill the result set
 	//column
 	explainColName := plan2.GetPlanTitle(explainQuery.QueryPlan, txnHaveDDL)
-	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+	if es.Format == explain.EXPLAIN_FORMAT_JSON || es.Format == explain.EXPLAIN_FORMAT_TREE {
 		explainColName = "EXPLAIN"
 	}
 	col1 := new(MysqlColumn)
 	col1.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
 	col1.SetName(explainColName)
-	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+	if es.Format == explain.EXPLAIN_FORMAT_JSON || es.Format == explain.EXPLAIN_FORMAT_TREE {
 		col1.SetLength(math.MaxUint32)
 	}
+	if es.Format == explain.EXPLAIN_FORMAT_TREE {
+		col1.SetOrgName(explainColName)
+		setCharacter(col1)
+	}
 
-	mrs := ses.GetMysqlResultSet()
 	mrs.AddColumn(col1)
 
 	for _, line := range buffer.Lines {
@@ -2710,6 +2740,8 @@ func createPrepareStmtInSession(
 		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
 		OnlyFullGroupBy:       mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
 		onlyFullGroupBySet:    true,
+		NoBackslashEscapes:    mysql.HasSQLMode(sqlMode, "NO_BACKSLASH_ESCAPES"),
+		noBackslashEscapesSet: true,
 		timeZone:              executionSes.GetTimeZone(),
 		remapDb:               maps.Clone(execCtx.remapDb),
 		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
@@ -2737,7 +2769,7 @@ func createPrepareStmtInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparePlan.GetDcl().GetPrepare().GetPlan().GetQuery()); err != nil {
+		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, preparePlan)); err != nil {
 			logutil.Errorf("Error make column def data for prepare statement: %v", err)
 		}
 	}
@@ -3566,86 +3598,33 @@ func handleEmptyStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.EmptyStmt) erro
 }
 
 func getExplainOption(reqCtx context.Context, options []tree.OptionElem) (*explain.ExplainOptions, error) {
-	es := explain.NewExplainDefaultOptions()
-	if options == nil {
-		return es, nil
-	}
-
-	seen := make(map[string]struct{}, len(options))
-	phyplan := false
-	check := false
-	for _, v := range options {
-		name := strings.ToLower(strings.TrimSpace(v.Name))
-		if _, ok := seen[name]; ok {
-			return nil, moerr.NewInvalidInputf(reqCtx, "duplicate explain option '%s'", v.Name)
-		}
-		seen[name] = struct{}{}
-
-		switch name {
-		case tree.VerboseOption:
-			value, ok := parseExplainBool(v.Value)
-			if !ok {
-				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-			}
-			es.Verbose = value
-		case tree.AnalyzeOption:
-			value, ok := parseExplainBool(v.Value)
-			if !ok {
-				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-			}
-			es.Analyze = value
-		case tree.PhyPlanOption:
-			value, ok := parseExplainBool(v.Value)
-			if !ok {
-				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-			}
-			phyplan = value
-		case tree.FormatOption:
-			value := strings.Trim(strings.TrimSpace(v.Value), "'")
-			value = strings.Trim(value, string('"'))
-			value = strings.ToUpper(value)
-			switch value {
-			case "TEXT":
-				es.Format = explain.EXPLAIN_FORMAT_TEXT
-			case "JSON":
-				es.Format = explain.EXPLAIN_FORMAT_JSON
-			case "DOT":
-				return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
-			default:
-				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-			}
-		case tree.CheckOption:
-			check = true
-			if err := json.Unmarshal([]byte(v.Value), &es.CheckExpr); err != nil {
-				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s': %s", v.Name, v.Value, err.Error())
-			}
-		default:
-			return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-		}
-	}
-	if es.Format == explain.EXPLAIN_FORMAT_JSON {
-		if es.Analyze {
-			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN ANALYZE FORMAT=JSON is not supported")
-		}
-		if phyplan {
-			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN PHYPLAN FORMAT=JSON is not supported")
-		}
-		if check {
-			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN FORMAT=JSON does not support CHECK")
-		}
-	}
-	return es, nil
+	return getExplainOptionWithMode(reqCtx, options, "")
 }
 
-func parseExplainBool(raw string) (bool, bool) {
-	value := strings.Trim(strings.TrimSpace(raw), "'\"")
-	if strings.EqualFold(value, "TRUE") || strings.EqualFold(value, "NULL") {
-		return true, true
+func getExplainOptionWithMode(reqCtx context.Context, options []tree.OptionElem, mode string) (*explain.ExplainOptions, error) {
+	parsed, err := tree.ParseExplainOptions(reqCtx, options, mode)
+	if err != nil {
+		return nil, err
 	}
-	if strings.EqualFold(value, "FALSE") {
-		return false, true
+	return explainOptionsFromParsed(parsed), nil
+}
+
+func explainOptionsFromParsed(parsed tree.ParsedExplainOptions) *explain.ExplainOptions {
+	es := explain.NewExplainDefaultOptions()
+	es.Verbose = parsed.Verbose
+	es.Analyze = parsed.Analyze
+	es.CheckExpr = parsed.CheckExpr
+	switch parsed.Format {
+	case "json":
+		es.Format = explain.EXPLAIN_FORMAT_JSON
+	case "tree":
+		es.Format = explain.EXPLAIN_FORMAT_TREE
+	case "traditional":
+		es.Format = explain.EXPLAIN_FORMAT_TRADITIONAL
+	default:
+		es.Format = explain.EXPLAIN_FORMAT_TEXT
 	}
-	return false, false
+	return es
 }
 
 func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explain.ExplainDataBuffer, session *Session, fill outputCallBackFunc) error {
@@ -3879,11 +3858,23 @@ func beginStatementPlanBuild(ctx plan2.CompilerContext, ses FeSession) func(erro
 
 	// The planner uses the context on CompilerContext, not the request context.
 	baseContext := ctx.GetContext()
-	stats := statistic.StatsInfoFromContext(baseContext)
+	if baseContext == nil {
+		baseContext = context.Background()
+	}
+	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(baseContext)
+	if !ok {
+		warningOrigin = plan2.JSONMergeWarningUser
+	}
+	var warningSink plan2.JSONMergeWarningSink
+	if ses != nil && warningOrigin == plan2.JSONMergeWarningUser {
+		warningSink, _ = ses.(plan2.JSONMergeWarningSink)
+	}
+	planContext := plan2.AttachJSONMergeWarningContext(baseContext, warningSink, warningOrigin)
+	stats := statistic.StatsInfoFromContext(planContext)
 	stats.PlanStart()
 
 	crs := new(perfcounter.CounterSet)
-	planContext := perfcounter.AttachBuildPlanMarkKey(baseContext, crs)
+	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
 	return func(err error) {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
@@ -3993,6 +3984,13 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
 	if !input.canUsePlanCache() {
+		return nil
+	}
+	if containsJSONMergeCallWithSQLMode(input.getSql(), sqlModeForJSONMergeScan(ses, input)) {
+		// A pre-existing entry may have been created before this compatibility
+		// guard was reached. Remove it so a later request cannot bypass binding
+		// and silently lose warning 1287.
+		ses.removeCachedPlan(input.getHash())
 		return nil
 	}
 	return ses.getCachedPlan(input.getHash())
@@ -5877,7 +5875,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.p = nil
 	}()
 
-	canCache := !stagedSQLMode && input.canUsePlanCache()
+	canCache := !stagedSQLMode && input.canUsePlanCache() &&
+		!containsJSONMergeCallWithSQLMode(input.getSql(), sqlModeForJSONMergeScan(ses, input))
 	var sqlRecord []string
 	if !stagedSQLMode && !input.isBinaryProtExecute {
 		sqlRecord, err = sqlForRecordByStatementWithSQLMode(execCtx.reqCtx, input.getSql(), sessionSQLModeForParser(ses))

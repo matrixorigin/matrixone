@@ -373,6 +373,7 @@ type QueryBuilder struct {
 	mysqlCompatible        bool
 	mysqlFullGroupByCompat bool
 	noUnsignedSubtraction  bool
+	noBackslashEscapes     bool
 	isForUpdate            bool // if it's a query plan for update
 	inLockingSelect        bool // includes enclosing SELECTs while binding nested queries
 	isRestore              bool
@@ -836,7 +837,7 @@ type ProjectionBinder struct {
 type OrderBinder struct {
 	*ProjectionBinder
 	selectList      tree.SelectExprs
-	distinctBinder  *distinctOrderBinder
+	materialized    *distinctOrderBinder
 	visibleProjects int
 }
 

@@ -39,6 +39,51 @@ prepare p from 'select o.id from page_outer o where o.id=? and exists (select x.
 execute p using @first_key;
 execute p using @second_key;
 deallocate prepare p;
+-- The same scan key can yield different DISTINCT pages as the outer value and bound parameter change.
+insert into page_outer values (4,1,1),(5,1,2),(6,1,null),(7,9,1);
+prepare p from 'select o.id from page_outer o where o.a=? and exists (select case when x.v=o.b then 1 else 2 end from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 1 from inner_t y where y.k=o.a limit 1 offset 1) order by o.id';
+execute p using @first_key,@first_key;
+-- Rows excluded by the outer parameter must not trigger an inner conversion. Retry after a real error.
+set @missing_key=9;
+set @invalid_key='bad';
+execute p using @missing_key,@invalid_key;
+execute p using @first_key,@invalid_key;
+execute p using @first_key,@second_key;
+deallocate prepare p;
+-- A projected subquery must not evaluate the six rows skipped by the outer OFFSET.
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by o.id limit 1 offset 6';
+execute p using @invalid_key;
+deallocate prepare p;
+-- Preserve the computed value while using the primary key to select the same page.
+prepare p from 'select o.id+1 as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+execute p using @invalid_key;
+deallocate prepare p;
+-- A sort expression must reuse the bound parameter once and recover after an execution error.
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by (miss)+0,o.id limit 1';
+execute p using @invalid_key;
+execute p using @second_key;
+deallocate prepare p;
+-- An unproven sort key must not fall back to evaluating the entire input.
+prepare unsafe_page from 'select abs(o.id) as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+-- The primary key decides the page even with a secondary key. The selected row has no match.
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.id desc,o.b limit 1;
+-- Preserve the leading sort key even when a later key breaks every tie.
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.a desc,o.id limit 1;
+-- Filter before OFFSET. A selected conversion must fail without poisoning the next execution.
+prepare p from 'select o.id,(select cast(concat(''bad'',i.v) as signed) from inner_t i where i.k=o.a union all select 88 from inner_t i where i.k=o.id and i.k=3) as n from page_outer o where o.id>=? order by o.id limit 1 offset 1';
+execute p using @first_key;
+execute p using @second_key;
+execute p using @missing_key;
+deallocate prepare p;
+-- A skipped branch must not change the selected page.
+select o.id,if(o.id<=3,11,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100)) as n from page_outer o where o.id>=2 order by o.id limit 1;
+-- Sort by both a nested alias and an unselected column without rebinding the subquery.
+select o.id,(select length(concat('abc',i.v)) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 order by coalesce(n,0)+greatest(o.b,1) desc limit 1 offset 1;
+-- Only groups that survive HAVING supply rows to the window and the correlated projection.
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=1 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=2 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+-- The aggregate reads the alias before grouping and the sort reads it after grouping.
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id=1 group by o.a order by n+max(n) desc limit 1;
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;
@@ -257,6 +302,9 @@ select if(o.id=0,(select cast(s as signed) from fallible where k=1 and k<o.id),4
 select if(o.id=3,(select cast(s as signed) from fallible where k=1 and k<o.id),42) as n from scalar_o o where o.id=3;
 select case when o.id=0 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
 select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
+-- A copied grouping must not aggregate rows belonging to a different outer key.
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=2;
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=3;
 update fallible set s='1' where k=1;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=2;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=3;
@@ -272,6 +320,59 @@ execute p using @fallible_id;
 set @fallible_id=2;
 execute p using @fallible_id;
 deallocate prepare p;
+insert into fallible(k,s) values (3,'10'),(4,'50');
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n desc limit 1;
+-- Ordering by an alias must consume the original subquery, including inside a sort expression.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by ((n)) limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by coalesce(n+0,0) desc limit 1;
+-- A separate scalar in the sort key must not rebind n.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n+(select max(v) from scalar_i) desc limit 1;
+-- The first scalar selects the fallback per row. The bad value for k=2 is never demanded.
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o order by o.id;
+-- Neither conversion nor the SINGLE cardinality check may fire in the skipped branch.
+select o.id,if((select v from scalar_i where k=o.id)>0,7,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=2 order by n+o.id limit 1;
+select coalesce((select v from scalar_i where k=o.id and v<0),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o where o.id=2;
+select coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=4;
+-- The filter and the selected value share an operand. Skipped keys include bad input.
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>0 union all select 0 from fallible where k=o.id and cast(s as signed)<0)) as n from scalar_o o order by o.id;
+-- The same conversion must fail when this branch is needed.
+select coalesce((select v from scalar_i where k=o.id and v<0),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
+-- Check cardinality after filtering, and deduplicate only on the visible value.
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id=4;
+select o.id,coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>10 union select 0 from fallible where k=o.id and cast(s as signed)>20)) as n from scalar_o o where o.id=4;
+-- The two arms expose the same typed key from different tables.
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<>3 union all select v from scalar_i where k=o.id and k=3)) as n from scalar_o o where o.id>=2 order by o.id;
+-- Filter by the first scalar before duplicate elimination reads the value.
+select o.id,coalesce((select v from scalar_i where k=o.id union all select 0 from scalar_i where k=o.id and k<0),(select cast(s as signed) from fallible where k=o.id union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id in (2,4) order by o.id;
+-- Apply the branch and filter before converting the value for UNION. Only k=4 contributes two equal values.
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>10 union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id>=2 order by o.id;
+-- Only the first two arms deduplicate. OFFSET skips bad text, and the last arm adds a second 50 at k=4.
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id>=2 order by o.id limit 1 offset 1;
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+-- A demanded filter still evaluates even when the other arm returns nothing.
+select (select 50 from fallible where k=o.id and cast(s as signed)>0 union select cast(s as signed) from fallible where k=o.id and k>=3) as n from scalar_o o where o.id=2;
+-- DECIMAL uses the set grouping key. The surviving NULL and zero are distinct.
+select (select v from fallible where k=o.id and cast(s as signed)>0 union select 0 from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+-- A filter below grouping cannot be moved across it to the match.
+select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
+-- The first scalar shields bad text at key 2. The page also needs the fallback at 4.
+select o.id,coalesce((select v from scalar_i where k=o.id),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+select o.id,coalesce((select v from scalar_i where k=o.id),(select avg(k) from fallible where k=o.id and cast(s as signed)>0 group by k union select 4 from fallible where k=o.id and k>=4)) as n from scalar_o o where o.id>=2 order by o.id limit 2 offset 1;
+select o.id,coalesce((select v from scalar_i where k=o.id and k<>2),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+-- The alias decides if the second scalar is needed. Hoisting it would raise 1242.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n>0,0,(select v from scalar_i)) limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n<0,0,(select v from scalar_i)) limit 1;
+-- Only the chosen operand may run. The extra filter makes the copied domain unavailable.
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<=3 and abs(k)>0 union all select cast(s as signed)+k from fallible where k=o.id and k>3)) n from scalar_o o where o.id>=2 order by o.id;
+-- The hidden correlation key feeds the sort subquery only for n=50. Its NULL sorts first.
+select (select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n=10,0,(select v from scalar_i where k=o.id)),o.id limit 1;
+-- A no-FROM scalar can disappear when the key folds to NULL.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=2 order by n+(select null),o.id limit 1;
+-- A skipped conditional arm does not require n on all rows.
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by if(o.id=2,0,n) desc limit 1;
+select distinct o.id,(select cast(s as signed) from fallible where k=o.id union select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by 1 limit 1;
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n+0 desc limit 1;
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 select (select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v from scalar_o o where o.id=4;
 select a.id,coalesce((select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id),-1) as v from scalar_aux a left join scalar_o o on a.id=o.id order by a.id;
