@@ -87,11 +87,12 @@ type ExportConfig struct {
 }
 
 type writeParam struct {
-	First      bool
-	Index      atomic.Int32
-	WriteIndex atomic.Int32
-	ByteChan   chan *BatchByte
-	BatchMap   map[int32][]byte
+	First        bool
+	Index        atomic.Int32
+	exportedRows atomic.Uint64
+	WriteIndex   atomic.Int32
+	ByteChan     chan *BatchByte
+	BatchMap     map[int32][]byte
 }
 
 type BatchByte struct {
@@ -1023,6 +1024,7 @@ func (ec *ExportConfig) init() {
 	ec.ctx, ec.cancel = context.WithCancel(ctx)
 	ec.ByteChan = make(chan *BatchByte, 10)
 	ec.BatchMap = make(map[int32][]byte)
+	ec.exportedRows.Store(0)
 	ec.Index.Store(0)
 	ec.WriteIndex.Store(0)
 }
@@ -1039,6 +1041,7 @@ func (ec *ExportConfig) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat
 		return err
 	}
 
+	ec.exportedRows.Add(uint64(copied.RowCount()))
 	idx := ec.Index.Add(1)
 	// Parquet is synchronous; CSV/JSON copies belong to joined conversion workers.
 	convert := func(fn func(context.Context, FeSession, *batch.Batch, int32, chan *BatchByte, *ExportConfig)) {
