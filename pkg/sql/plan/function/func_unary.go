@@ -6990,6 +6990,26 @@ func ICULIBVersion(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 	})
 }
 
+func SetLastInsertID(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	arg := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[0])
+	rs := vector.MustFunctionResult[uint64](result)
+	for i := 0; i < length; i++ {
+		v, null := arg.GetValue(uint64(i))
+		if selectList != nil && selectList.Contains(uint64(i)) {
+			null = true
+		} else {
+			if null {
+				v = 0
+			}
+			proc.SetExplicitInsertID(v)
+		}
+		if err := rs.Append(v, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func LastInsertID(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opNoneParamToFixed[uint64](result, proc, length, func() uint64 {
 		return proc.GetLastInsertID()

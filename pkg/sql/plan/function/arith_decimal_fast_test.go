@@ -2548,6 +2548,41 @@ func d256MulRef(x, y types.Decimal256, scale1, scale2 int32) (types.Decimal256, 
 
 // ---- D64 ----
 
+func TestDecimal256RescaledArithmetic(t *testing.T) {
+	// The scaled product and dividend can exceed 256 bits even though
+	// the final coefficient fits. Exercise both paths in one batch.
+	dec := func(n int64) types.Decimal256 {
+		v, err := types.Decimal256FromInt64(n).Scale(36)
+		require.NoError(t, err)
+		return v
+	}
+	half, err := types.Decimal256FromInt64(5).Scale(35)
+	require.NoError(t, err)
+	const large = 1 << 53
+	values := []types.Decimal256{dec(2), dec(-large), dec(large), dec(90)}
+	result := make([]types.Decimal256, len(values))
+	nuls := nulls.NewWithSize(len(values))
+	nuls.Add(2)
+	require.NoError(t, d256Mul(values, []types.Decimal256{half}, result, 36, 36, nuls))
+	require.Equal(t, []types.Decimal256{dec(1), dec(-large / 2), {}, dec(45)}, result)
+	require.NoError(t, d256Div(values, []types.Decimal256{half}, result, 36, 36, nuls, true))
+	require.Equal(t, []types.Decimal256{dec(4), dec(-large * 2), {}, dec(180)}, result)
+	// Both inputs fit in signed 128 bits. The quotient needs the wide path.
+	require.NoError(t, d256Div(values[3:], []types.Decimal256{half}, result[:1], 36, 36, nuls, true))
+	require.Equal(t, dec(180), result[0])
+	// Even after rescaling, the product cannot fit.
+	require.Error(t, d256Mul(values[1:2], values[1:2], result[:1], 18, 18, nuls))
+
+	// Removing 20 decimal places takes two limb divisions. Only the
+	// last one may round, including for negative values.
+	near, err := types.Decimal256FromInt64(-49).Scale(18)
+	require.NoError(t, err)
+	tie, err := types.Decimal256FromInt64(-50).Scale(18)
+	require.NoError(t, err)
+	require.NoError(t, d256Mul([]types.Decimal256{near, tie}, []types.Decimal256{types.Decimal256FromInt64(1)}, result[:2], 20, 20, nuls))
+	require.Equal(t, []types.Decimal256{{}, types.Decimal256FromInt64(-1)}, result[:2])
+}
+
 func TestD256Mul(t *testing.T) {
 	t.Run("VecVec", func(t *testing.T) {
 		rng := rand.New(rand.NewSource(8))
@@ -2627,7 +2662,41 @@ func TestD256Mul_HighScale(t *testing.T) {
 	}
 }
 
-// TestD256Mod_LargeValues tests D256 Mod with values outside D128 range (generic slow path).
+func TestD256DivBatchIndependence(t *testing.T) {
+	// At scale 27, 0.75 / 10^27 rounds to one unit in the last place.
+	// A companion outside the signed 128-bit range forces the wide kernel.
+	d, err := types.Decimal256FromInt64(1).Scale(27)
+	require.NoError(t, err)
+	one := types.Decimal256FromInt64(1)
+	for _, tc := range []struct{ n, want int64 }{
+		{49, 0}, {50, 1}, {75, 1}, {-75, -1}, {150, 2},
+	} {
+		x, err := types.Decimal256FromInt64(tc.n).Scale(25)
+		require.NoError(t, err)
+		for _, xs := range [][]types.Decimal256{{x}, {x, {B128_191: 1}}} {
+			out := make([]types.Decimal256, len(xs))
+			require.NoError(t, d256Div(xs, []types.Decimal256{d}, out, 27, 0, nulls.NewWithSize(len(xs)), true))
+			require.Equal(t, types.Decimal256FromInt64(tc.want), out[0], "n=%d rows=%d", tc.n, len(xs))
+		}
+	}
+	// The low limb of -2^64 is zero. Its magnitude cannot be passed
+	// to the inline uint64 division kernel.
+	y := (types.Decimal256{B64_127: 1}).Minus()
+	x := types.Decimal256{B64_127: 1, B0_63: 1}
+	ys := []types.Decimal256{y, y}
+	for _, xs := range [][]types.Decimal256{{x}, {x, x}} {
+		out := make([]types.Decimal256, 2)
+		nuls := nulls.NewWithSize(2)
+		require.NoError(t, d256Div(xs, ys, out, 27, 0, nuls, true))
+		require.Equal(t, []types.Decimal256{one.Minus(), one.Minus()}, out)
+		require.NoError(t, d256Mod(xs, ys, out, 0, 0, nuls, true))
+		require.Equal(t, []types.Decimal256{one, one}, out)
+		ints := make([]int64, 2)
+		require.NoError(t, d256IntDiv(xs, ys, ints, 0, 0, nuls, true))
+		require.Equal(t, []int64{-1, -1}, ints)
+	}
+}
+
 func TestD256Div(t *testing.T) {
 	t.Run("VecVec", func(t *testing.T) {
 		rng := rand.New(rand.NewSource(9))
@@ -4568,10 +4637,11 @@ func TestD128DivPow10_Coverage(t *testing.T) {
 	})
 
 	t.Run("LargeN_TwoStep", func(t *testing.T) {
-		// n > 19 triggers two-step division
-		x := types.Decimal128{B0_63: 0, B64_127: 1} // 2^64
+		// Rounding the first 19 digits would turn 0.49 into a tie.
+		x, err := types.Decimal128FromInt64(49).Scale(18)
+		require.NoError(t, err)
 		d128DivPow10(&x, 20)
-		// Should not panic
+		require.Zero(t, x)
 	})
 }
 

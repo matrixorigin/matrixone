@@ -57,9 +57,11 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 				reusesProjection = true
 				colPos, _ := numVal.Int64()
 				if colPos < 1 || int(colPos) > len(b.selectList) {
-					return nil, moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos)
+					return nil, moerr.WithMySQLDiagnostic(moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos), moerr.ER_BAD_FIELD_ERROR, "42S22")
 				}
 
+				b.groupByOrdinal = true
+				defer func() { b.groupByOrdinal = false }()
 				astExpr = b.selectList[colPos-1].Expr
 				if int(colPos) <= len(b.ctx.numericProjectionTypes) {
 					target := b.ctx.numericProjectionTypes[colPos-1]
@@ -221,7 +223,11 @@ func (b *GroupBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRo
 }
 
 func (b *GroupBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
-	return nil, moerr.NewInvalidInput(b.GetContext(), "GROUP BY clause cannot contain aggregate functions")
+	err := moerr.NewInvalidInput(b.GetContext(), "GROUP BY clause cannot contain aggregate functions")
+	if b.groupByOrdinal {
+		return nil, moerr.WithMySQLDiagnostic(err, moerr.ER_WRONG_GROUP_FIELD, "42000")
+	}
+	return nil, err
 }
 
 func (b *GroupBinder) BindWinFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {

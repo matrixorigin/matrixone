@@ -24,6 +24,7 @@ import (
 func TestCopyDefaultInto(t *testing.T) {
 	require.Nil(t, CopyDefaultInto(&Default{}, nil))
 	for _, src := range []*Default{
+		{NullAbility: true, DefaultDropped: true},
 		{},
 		{OriginString: "x", NullAbility: true, XXX_unrecognized: []byte{0x98, 0x06, 0x01}},
 		{Expr: &Expr{Typ: Type{Width: 42}}, XXX_unrecognized: []byte{}},

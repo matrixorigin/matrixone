@@ -28,6 +28,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInsertSelectDroppedDefaultPlanCache(t *testing.T) {
+	for _, dropped := range []bool{false, true} {
+		mock := NewMockOptimizer(true)
+		mock.ctxt.SetSqlModeOverride("")
+		dept := mock.ctxt.tables["dept"]
+		dept.Indexes = nil
+		dept.Cols[2].Default = &plan.Default{NullAbility: true, DefaultDropped: dropped}
+		p, err := runOneStmt(mock, t, "insert into dept(deptno, dname) select deptno, dname from dept")
+		require.NoError(t, err)
+		q := p.GetQuery()
+		require.NotEmpty(t, q.Steps)
+		require.Equal(t, dropped, q.Nodes[q.Steps[len(q.Steps)-1]].NotCacheable, "default dropped: %v", dropped)
+	}
+}
+
 func TestInsertMainPrimaryKeyLockIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
