@@ -71,12 +71,12 @@ func (c *readOnlyCursor) release() {
 
 // Keep batches local until both the opening terminator and query completion
 // succeed. ExecRequest converts query failures to responses with a nil error.
-func (stmt *PrepareStmt) executeWithCursor(ses *Session, ec *ExecCtx, execute func() error) error {
+func (prepareStmt *PrepareStmt) executeWithCursor(ses *Session, ec *ExecCtx, execute func() error) error {
 	cursor := &readOnlyCursor{ses: ses}
 	ec.cursor = cursor
 	defer func() {
 		ec.cursor = nil
-		if stmt.cursor != cursor {
+		if prepareStmt.cursor != cursor {
 			cursor.release()
 		}
 	}()
@@ -84,7 +84,7 @@ func (stmt *PrepareStmt) executeWithCursor(ses *Session, ec *ExecCtx, execute fu
 		return err
 	}
 	if cursor.open {
-		stmt.cursor = cursor
+		prepareStmt.cursor = cursor
 	}
 	return nil
 }
