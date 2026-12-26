@@ -198,3 +198,30 @@ func TestIOEntryString(t *testing.T) {
 		t.Fatalf("got %v", str)
 	}
 }
+
+func TestReadFromBytesReaderCloseReleasesExtent(t *testing.T) {
+	var reader io.ReadCloser
+	entry := IOEntry{Size: 4, ReadCloserForRead: &reader}
+	backing := bytes.Repeat([]byte("x"), 4<<20)
+	require.NoError(t, entry.readFromBytes(t.Context(), backing[:4], DefaultCacheDataAllocator()))
+	closeReader, ok := reader.(*bytesReadCloser)
+	require.True(t, ok)
+	source := closeReader.reader.Load()
+	require.NotNil(t, source)
+	require.Equal(t, int64(4), source.Size())
+	_, ok = reader.(io.WriterTo)
+	require.True(t, ok, "the bytes.Reader WriteTo fast path must be preserved")
+	var got bytes.Buffer
+	n, err := io.Copy(&got, reader)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), n)
+	require.Equal(t, "xxxx", got.String())
+	require.NoError(t, reader.Close())
+	require.Nil(t, closeReader.reader.Load(), "Close must release the backing slice")
+	require.NoError(t, reader.Close())
+	got.Reset()
+	n, err = io.Copy(&got, reader)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Empty(t, got.String())
+}

@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
@@ -89,6 +90,44 @@ func (i *IOEntry) decode(ctx context.Context, r io.Reader, data []byte, allocato
 	return nil
 }
 
+// bytesReadCloser clears the borrowed extent when the caller closes the
+// reader. A small range may otherwise keep a much larger merged S3 response
+// alive for as long as the ReadCloser is retained. Preserve bytes.Reader's
+// WriterTo fast path for io.Copy callers.
+type bytesReadCloser struct {
+	reader atomic.Pointer[bytes.Reader]
+}
+
+var _ io.ReadCloser = (*bytesReadCloser)(nil)
+var _ io.WriterTo = (*bytesReadCloser)(nil)
+
+func (r *bytesReadCloser) Read(data []byte) (int, error) {
+	reader := r.reader.Load()
+	if reader == nil {
+		return 0, io.EOF
+	}
+	return reader.Read(data)
+}
+
+func (r *bytesReadCloser) WriteTo(w io.Writer) (int64, error) {
+	reader := r.reader.Load()
+	if reader == nil {
+		return 0, nil
+	}
+	return reader.WriteTo(w)
+}
+
+func (r *bytesReadCloser) Close() error {
+	r.reader.Store(nil)
+	return nil
+}
+
+func newBytesReadCloser(data []byte) *bytesReadCloser {
+	reader := &bytesReadCloser{}
+	reader.reader.Store(bytes.NewReader(data))
+	return reader
+}
+
 // Decode before touching the caller's destination. A bad cached representation
 // can then fall back to storage without writing the same prefix twice.
 func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
@@ -113,7 +152,7 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 		}
 	}
 	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
+		*i.ReadCloserForRead = newBytesReadCloser(data)
 	}
 	return nil
 }

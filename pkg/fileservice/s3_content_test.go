@@ -242,6 +242,40 @@ func TestS3ReadRetryAfterShortBatch(t *testing.T) {
 	}
 }
 
+func TestS3ReadFailedBatchReaderCloseReleasesRange(t *testing.T) {
+	const size = 16 << 20
+	storage := &partialRangeStorage{body: bytes.Repeat([]byte("r"), size/4)}
+	fs := &S3FS{name: "test", storage: storage}
+	var reader io.ReadCloser
+	v := IOVector{
+		FilePath: "file",
+		Policy:   SkipAllCache,
+		Entries: []IOEntry{
+			{Size: 4096},
+			{Offset: 4096, Size: 4096, ReadCloserForRead: &reader},
+			{Offset: 8192, Size: size - 8192},
+		},
+	}
+	err := fs.Read(t.Context(), &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	require.NotNil(t, reader)
+	borrowedReader, ok := reader.(*bytesReadCloser)
+	require.True(t, ok)
+	source := borrowedReader.reader.Load()
+	require.NotNil(t, source)
+	require.Equal(t, int64(4096), source.Size())
+
+	read := make([]byte, 1)
+	n, err := reader.Read(read)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.NoError(t, reader.Close())
+	require.Nil(t, borrowedReader.reader.Load(), "Close must clear the backing byte slice")
+	v.ReleaseReadResultOnError()
+	_, err = reader.Read(read)
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestS3ReadReusesEntryAfterRelease(t *testing.T) {
 	ctx := t.Context()
 	storage := &partialRangeStorage{body: []byte("first")}
