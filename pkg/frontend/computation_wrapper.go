@@ -1044,7 +1044,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, newPreparePlan.GetPlan().GetQuery())
+		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, newPlan))
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
