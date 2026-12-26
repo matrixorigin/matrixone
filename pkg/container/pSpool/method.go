@@ -26,7 +26,16 @@ import (
 // The spool copies sent batches through mp; pass an accounted MPool view to
 // charge those copies to an allocation account.
 func InitMyPipelineSpool(mp *mpool.MPool, receiverCnt uint32) *PipelineSpool {
-	bl := getBufferLength(receiverCnt)
+	return newPipelineSpool(mp, receiverCnt, getBufferLength(receiverCnt))
+}
+
+// NewSingleSlotSpool keeps one batch outstanding until its receiver releases
+// it. The sender can use WaitForCapacity before pulling more upstream input.
+func NewSingleSlotSpool(mp *mpool.MPool) *PipelineSpool {
+	return newPipelineSpool(mp, 1, 1)
+}
+
+func newPipelineSpool(mp *mpool.MPool, receiverCnt, bl uint32) *PipelineSpool {
 
 	ps2 := &PipelineSpool{
 		shardPool:    make([]pipelineSpoolMessage, bl),

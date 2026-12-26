@@ -1354,6 +1354,9 @@ func (c *Compile) InitPipelineContextToExecuteQuery() {
 
 	// build pipeline context.
 	currentContext := c.proc.BuildPipelineContext(queryContext)
+	if c.recursiveRetirement != nil {
+		c.recursiveRetirement.resetForRun()
+	}
 	for _, pipeline := range c.scopes {
 		if pipeline.Proc == nil {
 			continue
@@ -1373,6 +1376,9 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 
 	// build pipeline context.
 	currentContext := c.proc.BuildPipelineContext(queryContext)
+	if c.recursiveRetirement != nil {
+		c.recursiveRetirement.resetForRun()
+	}
 	for _, pipeline := range c.scopes {
 		if pipeline.Proc == nil {
 			continue
