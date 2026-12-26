@@ -165,9 +165,8 @@ select (select a.e) in (2,'x') from ambiguous_labels a group by a.e;
 select (select a.e) in ('1','x') from ambiguous_labels a where id=1 group by a.e;
 select (select a.e='1' from grouped_values i where i.id=a.id)
 from ambiguous_labels a where a.id=1 group by a.id,a.e;
--- @regex("numeric correlated value with non-reversible ENUM/SET display",true)
-select (select cast(a.s as unsigned) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.s;
+select a.id, (select cast(a.s as unsigned) from grouped_values i where i.id=a.id) as bitmap
+from ambiguous_labels a group by a.id,a.s order by a.id;
 select a.id, (select concat(a.e,'') from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.e order by a.id;
 

@@ -120,16 +120,13 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("or", []tree.Expr{exprImpl.Left, exprImpl.Right}, depth)
 
 	case *tree.NotExpr:
-		if subqueryAst, ok := exprImpl.Expr.(*tree.Subquery); ok {
+		if subqueryAst, ok := exprImpl.Expr.(*tree.Subquery); ok && subqueryAst.Exists {
 			expr, err = b.impl.BindSubquery(subqueryAst, isRoot)
 			if err != nil {
 				return
 			}
 
-			subquery := expr.GetSub()
-			if subquery.Typ == plan.SubqueryRef_EXISTS {
-				subquery.Typ = plan.SubqueryRef_NOT_EXISTS
-			}
+			expr.GetSub().Typ = plan.SubqueryRef_NOT_EXISTS
 		} else {
 			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
 			if err != nil {
@@ -222,7 +219,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
 		if makeTypeByPlan2Type(typ).IsNumeric() {
-			if exposed := b.noFromSpecialScalarProjection(exprImpl.Expr, expr); exposed != nil {
+			if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, exprImpl.Expr, expr); exposed != nil {
 				expr = exposed
 				if _, raw := storedMySQLSpecialTypeExpr(expr); !raw {
 					if special := b.ctx.mysqlSpecialNumericTypeForExpr(expr); special != nil {
@@ -325,6 +322,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.Subquery:
 		expr, err = b.impl.BindSubquery(exprImpl, isRoot)
+		if err == nil {
+			b.useVisibleScalarResult(expr)
+		}
 
 	case *tree.DefaultVal:
 		return &Expr{
@@ -762,6 +762,10 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
 	subCtx.existenceOnly = astExpr.Exists
+	subCtx.memberConsumer = scalarMember
+	if b.quantifiedRight == astExpr {
+		subCtx.memberConsumer = quantifiedMember
+	}
 	zeroScalarSourceSafe := !astExpr.Exists && zeroLimitScalarSourceSafe(astExpr.Select, subCtx)
 	udfResolutionCount := uint64(0)
 	udfExpansionDepth := uint32(0)
@@ -2451,7 +2455,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				return nil, err
 			}
 
-			rightArg, err := b.impl.BindExpr(astExpr.Right, depth, false)
+			rightArg, err := b.bindQuantifiedRight(astExpr.Right, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -2489,7 +2493,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				return nil, err
 			}
 
-			rightArg, err := b.impl.BindExpr(astExpr.Right, depth, false)
+			rightArg, err := b.bindQuantifiedRight(astExpr.Right, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -2526,7 +2530,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 	}
 
 	if astExpr.SubOp >= tree.ANY {
-		expr, err := b.impl.BindExpr(astExpr.Right, depth, false)
+		expr, err := b.bindQuantifiedRight(astExpr.Right, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -2570,6 +2574,18 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		})
 	}
 	return b.bindFuncExprImplByAstExprWithRepeatedOperands(op, args, depth, repeatedLeft, repeatedRight)
+}
+
+// IN, ANY and ALL consume a relation. Their comparison binder chooses the
+// representation of each output together with the corresponding left operand.
+func (b *baseBinder) bindQuantifiedRight(ast tree.Expr, depth int32) (*Expr, error) {
+	if sub, ok := scalarSubqueryExpr(ast); ok {
+		previous := b.quantifiedRight
+		b.quantifiedRight = sub
+		defer func() { b.quantifiedRight = previous }()
+		return b.impl.BindSubquery(sub, false)
+	}
+	return b.impl.BindExpr(ast, depth, false)
 }
 
 func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
@@ -3258,7 +3274,7 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 	b.bindEnumVariableTypes(args)
 	var err error
-	args, err = b.useStoredNoFromSpecialScalarArgs(name, astArgs, args)
+	args, err = b.bindSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
 		return nil, err
 	}
@@ -6511,14 +6527,18 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 	if (len(fn.Args) != 2 && len(fn.Args) != 3) || fn.Args[1] == nil {
 		return expr, false
 	}
-	bitmap := DeepCopyExpr(fn.Args[1])
+	return setStorageBitmap(fn.Args[1]), true
+}
+
+func setStorageBitmap(raw *Expr) *Expr {
+	bitmap := DeepCopyExpr(raw)
 	// The hidden projection is the physical uint64 representation, not a SQL
 	// SET value. Clear the member metadata so downstream assignment treats it
 	// as an ordinary bitmap and does not convert it back through SET semantics.
 	bitmap.Typ.Enumvalues = ""
 	bitmap.Typ.EnumEncoding = 0
 	bitmap.Typ.EnumCollation = 0
-	return bitmap, true
+	return bitmap
 }
 
 // storedMySQLSpecialTypeExpr removes the presentation wrapper that column

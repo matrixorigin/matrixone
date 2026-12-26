@@ -974,7 +974,7 @@ func paginationExpressionSafeWithLiteralCasts(expr *plan.Expr, allowLiteralCasts
 				}
 			}
 			return true
-		case moEnumCastIndexToValueFun:
+		case moEnumCastIndexToValueFun, moSetCastIndexToValueFun:
 			return directScalarProjectionCorr(expr) != nil
 		case "cast":
 			return (paginationCastConversionSafe(expr) || allowLiteralCasts && paginationIntegerLiteralCastSafe(expr)) && paginationExpressionSafeWithLiteralCasts(item.F.Args[0], allowLiteralCasts)
@@ -1377,22 +1377,11 @@ func (builder *QueryBuilder) scalarSubqueryMarker(nodeID int32, ctx *BindContext
 func (builder *QueryBuilder) nullExtendScalarValue(marker, value *plan.Expr) (*plan.Expr, error) {
 	marker = DeepCopyExpr(marker)
 	marker.Typ.NotNullable = false
-	isNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{marker})
+	matched, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{marker})
 	if err != nil {
 		return nil, err
 	}
-	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
-		isNull, makePlan2NullConstExprWithType(), value,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(value)) {
-		return nil, moerr.NewNYI(builder.GetContext(), "correlated pagination result type")
-	}
-	result.Typ = value.Typ
-	result.Typ.NotNullable = false
-	return result, nil
+	return builder.guardScalarValue(matched, value)
 }
 
 // Apply all correlated predicates before ranking the matching rows for each

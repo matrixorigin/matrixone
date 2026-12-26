@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
@@ -1126,75 +1127,63 @@ func TestStartRejectedAttemptCancelsContext(t *testing.T) {
 }
 
 func TestRestartSerializesGenerationAndTimeoutPersistence(t *testing.T) {
-	catalog := &captureExecContextIE{}
-	timeoutCatalog := newSerializedBlockingCDCExecutor()
-	t.Cleanup(timeoutCatalog.unblock)
-	firstStartEntered := make(chan struct{})
-	var startCalls atomic.Int32
-	var catalogCalls atomic.Int32
-	exec := &CDCTaskExecutor{
-		activeRoutine: cdc.NewCdcActiveRoutine(),
-		spec: &task.CreateCdcDetails{
-			TaskId:   "concurrent-restart-timeout-persistence",
-			TaskName: "concurrent-restart-timeout-persistence",
-			Accounts: []*task.Account{{Id: 1}},
-		},
-		ie:                    catalog,
-		stateMachine:          NewExecutorStateMachine(),
-		holdCh:                make(chan int, 1),
-		restartStartupTimeout: 50 * time.Millisecond,
-		taskService: &ownedCatalogTestService{factory: func() ie.InternalExecutor {
-			if catalogCalls.Add(1) == 1 {
-				return timeoutCatalog
-			}
-			return catalog
-		}},
-		startFunc: func(ctx context.Context) error {
-			if startCalls.Add(1) == 1 {
-				close(firstStartEntered)
-				<-ctx.Done()
-				return ctx.Err()
-			}
-			return nil
-		},
-	}
-	require.NoError(t, exec.stateMachine.Transition(TransitionStart))
-	require.NoError(t, exec.stateMachine.Transition(TransitionStartSuccess))
+	synctest.Test(t, func(t *testing.T) {
+		catalog := &captureExecContextIE{}
+		timeoutCatalog := newSerializedBlockingCDCExecutor()
+		t.Cleanup(timeoutCatalog.unblock)
+		var startCalls atomic.Int32
+		var catalogCalls atomic.Int32
+		exec := &CDCTaskExecutor{
+			lifecycleCtx:  t.Context(),
+			activeRoutine: cdc.NewCdcActiveRoutine(),
+			spec: &task.CreateCdcDetails{
+				TaskId:   "concurrent-restart-timeout-persistence",
+				TaskName: "concurrent-restart-timeout-persistence",
+				Accounts: []*task.Account{{Id: 1}},
+			},
+			ie:           catalog,
+			stateMachine: NewExecutorStateMachine(),
+			holdCh:       make(chan int, 1),
+			taskService: &ownedCatalogTestService{factory: func() ie.InternalExecutor {
+				if catalogCalls.Add(1) == 1 {
+					return timeoutCatalog
+				}
+				return catalog
+			}},
+			startFunc: func(ctx context.Context) error {
+				if startCalls.Add(1) == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			},
+		}
+		require.NoError(t, exec.stateMachine.Transition(TransitionStart))
+		require.NoError(t, exec.stateMachine.Transition(TransitionStartSuccess))
 
-	firstDone := make(chan error, 1)
-	go func() { firstDone <- exec.Restart() }()
-	select {
-	case <-firstStartEntered:
-	case <-time.After(time.Second):
-		t.Fatal("first restart did not enter Start")
-	}
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- exec.Restart() }()
+		synctest.Wait()
+		require.Equal(t, int32(1), startCalls.Load())
+		require.ErrorContains(t, exec.Restart(), "CDC restart is already in progress")
 
-	require.ErrorContains(t, exec.Restart(), "CDC restart is already in progress")
-	require.ErrorContains(t, <-firstDone, "CDC restart startup timed out")
-	select {
-	case <-timeoutCatalog.started:
-	case <-time.After(time.Second):
-		t.Fatal("timeout persistence did not start")
-	}
+		// Waiting for the first result advances the virtual clock to the restart deadline.
+		require.ErrorContains(t, <-firstDone, "CDC restart startup timed out")
+		<-timeoutCatalog.started
 
-	secondDone := make(chan error, 1)
-	go func() { secondDone <- exec.Restart() }()
-	select {
-	case err := <-secondDone:
-		t.Fatalf("retry passed the previous timeout persistence fence: %v", err)
-	case <-time.After(10 * time.Millisecond):
-	}
-	require.Equal(t, int32(1), startCalls.Load())
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- exec.Restart() }()
+		// Let the retry run until blocked, without consuming its deadline.
+		synctest.Wait()
+		require.Empty(t, secondDone, "retry returned before timeout persistence completed")
+		require.Equal(t, int32(1), catalogCalls.Load(), "retry reopened the catalog too early")
+		require.Equal(t, int32(1), startCalls.Load())
 
-	timeoutCatalog.unblock()
-	select {
-	case err := <-secondDone:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("retry did not resume after timeout persistence completed")
-	}
-	require.Equal(t, int32(2), startCalls.Load())
-	require.True(t, catalog.containsExecutedSQL("SET state = 'restarting'"))
+		timeoutCatalog.unblock()
+		require.NoError(t, <-secondDone)
+		require.Equal(t, int32(2), startCalls.Load())
+		require.True(t, catalog.containsExecutedSQL("SET state = 'restarting'"))
+	})
 }
 
 func TestRestartTimeoutDoesNotReuseActiveStartAttempt(t *testing.T) {
