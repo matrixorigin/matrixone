@@ -18,7 +18,6 @@ import (
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -34,7 +33,7 @@ func alterCopySourceColumn(old, target *TableDef, ctx *AlterTableContext, name s
 		return nil
 	}
 	mapped := ctx.changColDefMap[src.ColId]
-	if mapped == nil || !sqlcompat.EqualFold(mapped.Name, dst.Name) {
+	if mapped == nil || !sameColumnName(mapped.Name, dst.Name) {
 		return nil
 	}
 	for _, col := range old.Cols {
@@ -65,7 +64,7 @@ func alterCopyPrimaryKeyUnchanged(old, target *TableDef, ctx *AlterTableContext,
 	}
 	for i, name := range newParts {
 		src := alterCopySourceColumn(old, target, ctx, name, preserved)
-		if src == nil || !sqlcompat.EqualFold(src.Name, oldParts[i]) {
+		if src == nil || !sameColumnName(src.Name, oldParts[i]) {
 			return false
 		}
 	}
@@ -134,7 +133,7 @@ func alterCopyCloneIndexes(old, target *TableDef, ctx *AlterTableContext, preser
 					continue
 				}
 				src := alterCopySourceColumn(old, target, ctx, name, preserved)
-				if src == nil || !sqlcompat.EqualFold(src.Name, name) {
+				if src == nil || !sameColumnName(src.Name, name) {
 					valid = false
 					break
 				}

@@ -783,7 +783,7 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if e.Col != nil && e.Col.RelPos == 0 && e.Col.ColPos >= 0 && int(e.Col.ColPos) < len(cols) {
-			return sqlcompat.EqualFold(cols[e.Col.ColPos].Name, colName)
+			return sameColumnName(cols[e.Col.ColPos].Name, colName)
 		}
 	case *plan.Expr_F:
 		for _, arg := range e.F.Args {

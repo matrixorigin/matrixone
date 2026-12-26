@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -117,29 +116,31 @@ func updateRenameColumnInTableDef(
 		return nil, nil
 	}
 
-	// The private expression of a LOWER key has a single bound input.
-	// Keep its replay SQL in sync without relaxing user-generated dependencies.
-	for _, col := range tableDef.Cols {
-		if col.GeneratedCol == nil || !exprReferencesColumn(col.GeneratedCol.Expr, oldColName, tableDef.Cols) {
-			continue
-		}
-		fn := lowerIndexFunction(col)
-		if fn == nil {
-			return nil, moerr.NewInvalidInputf(ctx.GetContext(), "Cannot modify column '%s': generated column '%s' depends on it", oldColName, col.Name)
-		}
-		fn.Args[0].GetCol().Name = newColName
-		col.GeneratedCol.OriginString = "lower(" + sqlquote.Ident(newColNameOrigin) + ")"
-	}
-
 	// Check if the new column name is valid and conflicts with internal hidden columns
 	if err := checkColumnNameValid(ctx.GetContext(), newColName); err != nil {
 		return nil, err
 	}
 
 	// check new name duplicate
-	if FindColumn(tableDef.Cols, newColName) != nil &&
-		!sqlcompat.EqualFold(newColName, oldColName) {
+	if target := FindColumn(tableDef.Cols, newColName); target != nil && target != oldCol {
 		return nil, moerr.NewErrDupFieldName(ctx.GetContext(), newColNameOrigin)
+	}
+
+	// LOWER is bound by relation and slot. Rewrite only the expression
+	// that refers to this column in the current working definition.
+	for _, col := range tableDef.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if fn := lowerIndexFunction(col); fn != nil {
+			ref := fn.Args[0].GetCol()
+			if ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(tableDef.Cols) && tableDef.Cols[ref.ColPos] == oldCol {
+				ref.Name = newColName
+				col.GeneratedCol.OriginString = "lower(" + sqlquote.Ident(newColNameOrigin) + ")"
+			}
+		} else if exprReferencesColumn(col.GeneratedCol.Expr, oldColName, tableDef.Cols) {
+			return nil, moerr.NewInvalidInputf(ctx.GetContext(), "Cannot modify column '%s': generated column '%s' depends on it", oldColName, col.Name)
+		}
 	}
 
 	// update index key
@@ -206,7 +207,7 @@ func updateRenameColumnInTableDef(
 
 	// update column name itself
 	for i, col := range tableDef.Cols {
-		if sqlcompat.EqualFold(col.Name, oldColName) {
+		if col == oldCol {
 			colDef := DeepCopyColDef(col)
 			colDef.Name = newColName
 			colDef.OriginName = newColNameOrigin
@@ -277,7 +278,7 @@ func alterColumn(
 	}
 
 	for i, col := range tableDef.Cols {
-		if sqlcompat.EqualFold(col.Name, originalCol.Name) {
+		if col == originalCol {
 			colDef := DeepCopyColDef(col)
 			if spec.OptionType == tree.AlterColumnOptionSetDefault {
 				if !colDef.Default.NullAbility && isNullAstExpr(unwrapParenExpr(spec.DefaultExpr.Expr)) {

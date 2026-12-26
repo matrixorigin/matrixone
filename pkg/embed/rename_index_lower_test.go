@@ -41,6 +41,7 @@ func TestRenameIndexLowerWire(t *testing.T) {
 		s.exec(t, "create database rename_lower")
 		defer s.exec(t, "drop database rename_lower")
 		s.exec(t, "use rename_lower")
+		t.Run("column identity", s.lowerColumnIdentity)
 		const schema = "(id int primary key, label varchar(24), k int, key s ((lower(label))))"
 		t.Run("chain", func(t *testing.T) {
 			s.exec(t, "create table chain_keys"+schema)
@@ -112,4 +113,38 @@ func TestRenameIndexLowerWire(t *testing.T) {
 			})
 		}
 	})
+}
+
+func (s renameIndexSession) lowerColumnIdentity(t *testing.T) {
+	for _, mode := range []string{"inplace", "copy"} {
+		for i, cols := range []string{"s varchar(24),`ſ` varchar(24)", "`ſ` varchar(24),s varchar(24)"} {
+			for _, tc := range []struct{ old, ascii, long string }{
+				{"ſ", "s", "title"}, {"s", "other_col", "ſ"},
+			} {
+				table := fmt.Sprintf("src_%s_%d_%s", mode, i, tc.ascii)
+				t.Run(table, func(t *testing.T) {
+					s.exec(t, "create table "+table+"(id int primary key,"+cols+",key ix ((lower(`ſ`))))")
+					s.exec(t, "insert into "+table+"(id,s,`ſ`) values(1,'ALICE','BOB'),(2,'BOB','ALICE')")
+					newName := tc.long
+					if tc.old == "s" {
+						newName = tc.ascii
+					}
+					s.exec(t, "alter table "+table+" rename index ix to iy, rename column `"+tc.old+"` to "+newName+", algorithm="+mode)
+					var name, ddl string
+					require.NoError(t, s.conn.QueryRowContext(s.ctx, "show create table "+table).Scan(&name, &ddl))
+					require.Contains(t, strings.ReplaceAll(strings.ToLower(ddl), "`", ""), "lower("+tc.long+")")
+					replay := table + "_replay"
+					s.exec(t, strings.Replace(ddl, "`"+table+"`", "`"+replay+"`", 1))
+					s.exec(t, "insert into "+replay+" select * from "+table)
+					for _, target := range []string{table, replay} {
+						require.Equal(t, [][]string{{"ALICE", "BOB"}, {"BOB", "ALICE"}}, queryAllRowsStrings(t, s.ctx, s.conn, "select `"+tc.ascii+"`,`"+tc.long+"` from "+target+" order by id"))
+						for _, hint := range []string{"force", "ignore"} {
+							q := "select id from " + target + " " + hint + " index (iy) where lower(`" + tc.long + "`)='bob'"
+							require.Equal(t, []int{1}, queryIntList(t, s.ctx, s.conn, q), q)
+						}
+					}
+				})
+			}
+		}
+	}
 }

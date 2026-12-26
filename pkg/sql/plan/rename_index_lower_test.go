@@ -69,3 +69,63 @@ func TestRenameIndexLower(t *testing.T) {
 	})
 	require.True(t, hasLowerIndex(table, "S"))
 }
+
+// U+017F and ASCII s are distinct identifiers even though Unicode simple
+// folding equates them. Give the columns non-positional sequence numbers.
+func TestRenameIndexLowerColumnIdentity(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	p, err := buildSingleStmt(mock, t, "create table lower_src(id int primary key,s varchar(24),`ſ` varchar(24),key ix ((lower(`ſ`))),key plain(s(3)))")
+	require.NoError(t, err)
+	src := p.GetDdl().GetCreateTable().GetTableDef()
+	for i, col := range src.Cols {
+		col.Seqnum = uint32(10 + i)
+	}
+	mock.ctxt.tables[src.Name] = src
+	mock.ctxt.objects[src.Name] = &ObjectRef{ObjName: src.Name, SchemaName: mock.ctxt.DefaultDatabase()}
+	const prefix = "alter table lower_src rename index ix to iy, rename column "
+	for _, tc := range []struct {
+		clause      string
+		pos         int
+		ascii, long string
+	}{
+		{"`ſ` to title", 2, "s", "title"},
+		{"S to other_col", 1, "other_col", "ſ"},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, prefix+tc.clause+", algorithm=inplace")
+			require.NoError(t, err)
+			a := p.GetDdl().GetAlterTable()
+			var rename *plan.AlterRenameColumn
+			for _, act := range a.Actions {
+				if r := act.GetAlterRenameColumn(); r != nil {
+					rename = r
+				}
+			}
+			require.NotNil(t, rename)
+			require.Equal(t, src.Cols[tc.pos].OriginName, rename.GetOldName())
+			require.Equal(t, int32(src.Cols[tc.pos].Seqnum), rename.GetSequenceNum())
+			dst := a.CopyTableDef
+			require.Equal(t, tc.ascii, dst.Cols[1].Name)
+			require.Equal(t, tc.long, dst.Cols[2].Name)
+			_, hidden := findLowerIndex(dst, "ix")
+			require.NotNil(t, hidden)
+			input := lowerIndexFunction(hidden).Args[0].GetCol()
+			require.Equal(t, int32(0), input.RelPos)
+			require.Equal(t, int32(2), input.ColPos)
+			if tc.pos == 2 {
+				require.Equal(t, tc.long, input.Name)
+			} else {
+				_, original := findLowerIndex(src, "ix")
+				require.Equal(t, original.GeneratedCol, hidden.GeneratedCol)
+			}
+			require.Contains(t, hidden.GeneratedCol.OriginString, tc.long)
+			require.Contains(t, dst.Createsql, hidden.GeneratedCol.OriginString)
+			require.Contains(t, dst.Createsql, "`iy`")
+			require.Equal(t, tc.ascii, dst.Indexes[1].Parts[0])
+		})
+	}
+	t.Run("duplicate", func(t *testing.T) {
+		_, err := buildSingleStmt(mock, t, prefix+"s to `ſ`")
+		require.ErrorContains(t, err, "Duplicate column name")
+	})
+}

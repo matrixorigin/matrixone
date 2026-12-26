@@ -126,7 +126,7 @@ func alterCopyKeyPartsValueUnchanged(
 		// (or generated) value instead of reading the old column. Dedup can only be
 		// skipped when the planner's source mapping proves this exact target key is
 		// copied from the corresponding old key column.
-		if !ok || source.sexprType != exprColumnName || !sqlcompat.EqualFold(source.sexprStr, name) {
+		if !ok || source.sexprType != exprColumnName || !sameColumnName(source.sexprStr, name) {
 			return false
 		}
 		oldCol := FindColumn(old.Cols, name)
