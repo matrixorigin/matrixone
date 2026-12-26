@@ -89,16 +89,18 @@ func TestCollectChangesCtxForJobs(t *testing.T) {
 	seededNonIndex := &JobSpec{ConsumerInfo: ConsumerInfo{
 		ConsumerType: int8(ConsumerType_CNConsumer), InitSQL: "U0VMRUNUIDE=",
 	}}
+	mv := &JobSpec{ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_MaterializedView)}}
 	seedWatermark := types.BuildTS(5, 0)
 	selected := types.BuildTS(10, 0)
 	rangeEnd := types.BuildTS(30, 0)
 
 	cases := []struct {
-		name       string
-		jobSpecs   []*JobSpec
-		prevStatus []*JobStatus
-		committed  []types.TS
-		want       bool
+		name        string
+		jobSpecs    []*JobSpec
+		prevStatus  []*JobStatus
+		committed   []types.TS
+		want        bool
+		allVersions bool
 	}{
 		{
 			// DATA BRANCH of a copied index: InitSQL armed, no range persisted yet.
@@ -230,6 +232,21 @@ func TestCollectChangesCtxForJobs(t *testing.T) {
 			want:       true,
 		},
 		{
+			name:        "materialized view keeps every version in one interval",
+			jobSpecs:    []*JobSpec{mv},
+			prevStatus:  []*JobStatus{{Stage: JobStage_Running}},
+			committed:   []types.TS{selected},
+			allVersions: true,
+		},
+		{
+			name:        "shared index and materialized view keeps both policies",
+			jobSpecs:    []*JobSpec{built, mv},
+			prevStatus:  []*JobStatus{{Stage: JobStage_Running}, {Stage: JobStage_Running}},
+			committed:   []types.TS{selected, selected},
+			want:        true,
+			allVersions: true,
+		},
+		{
 			name:       "no jobs",
 			jobSpecs:   nil,
 			prevStatus: nil,
@@ -250,6 +267,7 @@ func TestCollectChangesCtxForJobs(t *testing.T) {
 			ctx := collectChangesCtxForJobs(
 				context.Background(), tc.jobSpecs, tc.prevStatus, tc.committed)
 			require.Equal(t, tc.want, engine.CollectChangesKeepTrailingDeletesFromContext(ctx))
+			require.Equal(t, tc.allVersions, engine.CollectChangesPreserveAllVersionsFromContext(ctx))
 		})
 	}
 }

@@ -498,6 +498,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	warningsSucceeded := false
 	defer func() { warnings.finish(warningsSucceeded, warningDestination) }()
 
+	if err = c.validateMaterializedViewReads(); err != nil {
+		return nil, err
+	}
 	var txnOperator = c.proc.GetTxnOperator()
 
 	// Keep one statement-scoped cancellable parent across RC auto-retries and

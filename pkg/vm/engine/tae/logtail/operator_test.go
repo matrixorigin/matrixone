@@ -19,11 +19,40 @@ import (
 	"testing"
 	"time"
 
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCatalogOnlyLogtailRelationPreservesMaterializedViews(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		kind        string
+		view        string
+		physicalKey bool
+		catalogOnly bool
+	}{
+		{name: "ordinary table", kind: pkgcatalog.SystemOrdinaryRel},
+		{name: "ordinary view", kind: pkgcatalog.SystemViewRel, view: `{"Stmt":"create view v as select 1"}`, catalogOnly: true},
+		{name: "view with named fake key", kind: pkgcatalog.SystemViewRel, view: `{"Stmt":"create view v as select 1"}`, physicalKey: true, catalogOnly: true},
+		{name: "malformed view definition", kind: pkgcatalog.SystemViewRel, view: `{`, physicalKey: true, catalogOnly: true},
+		{name: "materialized view", kind: pkgcatalog.SystemViewRel, view: `{"Stmt":"create materialized view mv as select 1"}`, physicalKey: true},
+		{name: "materialized view without storage key", kind: pkgcatalog.SystemViewRel, view: `{"Stmt":"create materialized view mv as select 1"}`, catalogOnly: true},
+		{name: "property graph", kind: pkgcatalog.SystemGraphRel, view: `{"Stmt":"create materialized view mv as select 1"}`, physicalKey: true, catalogOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := catalog.NewEmptySchema(tc.name)
+			schema.Relkind = tc.kind
+			schema.View = tc.view
+			if tc.physicalKey {
+				schema.NameMap[pkgcatalog.FakePrimaryKeyColName] = 0
+			}
+			require.Equal(t, tc.catalogOnly, isCatalogOnlyLogtailRelation(schema))
+		})
+	}
+}
 
 func TestLogtailVisitsOlderAppendableWithLateCommit(t *testing.T) {
 	for _, tombstone := range []bool{false, true} {

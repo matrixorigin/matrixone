@@ -29,6 +29,7 @@ import (
 	"github.com/tidwall/btree"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1280,7 +1281,7 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 
 	// IsTemporary is session state, not a projection of the durable marker.
 	// The compiler sets it only after resolving a session's temporary alias.
-	return &plan.TableDef{
+	result := &plan.TableDef{
 		TblId:                  tblItem.Id,
 		Name:                   tblItem.Name,
 		DbName:                 tblItem.DatabaseName,
@@ -1309,6 +1310,8 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 		Checks:                 checks,
 		LogicalId:              tblItem.LogicalId,
 	}
+	mvdefinition.PlannerKind(result)
+	return result
 }
 
 // ReadPlanTableDef returns the read-only planner definition of a resolved

@@ -26,10 +26,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/util/resource"
-
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -54,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -255,7 +255,7 @@ func (tbl *txnTable) PrefetchAllMeta(ctx context.Context) bool {
 
 func (tbl *txnTable) Stats(ctx context.Context, sync bool) (*pb.StatsInfo, error) {
 	published, err := tbl.getPublishedStats(ctx, sync)
-	if err != nil || catalog.IsCatalogOnlyRelation(tbl.relKind) {
+	if err != nil || tbl.isLogicalView(ctx) || strings.EqualFold(tbl.relKind, catalog.SystemGraphRel) {
 		return published, err
 	}
 	if published != nil && (len(published.ByteRangeMap) > 0 || published.JoinDistribution != nil) && (tbl.db.op.IsSnapOp() || !tbl.getTxn().Readonly()) {
@@ -302,6 +302,15 @@ func (tbl *txnTable) Stats(ctx context.Context, sync bool) (*pb.StatsInfo, error
 		return published, nil
 	}
 	return transientTableStats(published, rows), nil
+}
+
+func (tbl *txnTable) isLogicalView(ctx context.Context) bool {
+	if !strings.EqualFold(tbl.relKind, "V") {
+		return false
+	}
+	def := tbl.GetTableDef(ctx)
+	return mvdefinition.PropertyValue(def, mvdefinition.Property) == "" &&
+		mvdefinition.PropertyValue(def, mvdefinition.OwnerProperty) == ""
 }
 
 // transientTableStats borrows immutable published maps without modifying their
@@ -1985,6 +1994,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.KeyFormat = tbl.extraInfo.KeyFormat
 		}
 	}
+	mvdefinition.PlannerKind(tbl.tableDef)
 	return tbl.tableDef
 }
 
@@ -3288,7 +3298,7 @@ func (tbl *txnTable) getLatestPartitionState(ctx context.Context) (*logtailrepla
 	if err != nil {
 		return nil, false, err
 	}
-	if createdInTxn || catalog.IsCatalogOnlyRelation(tbl.relKind) {
+	if createdInTxn || tbl.isLogicalView(ctx) || strings.EqualFold(tbl.relKind, catalog.SystemGraphRel) {
 		ps := tbl.getTxn().engine.GetOrCreateLatestPart(ctx, uint64(tbl.accountId), tbl.db.databaseId, tbl.tableId).Snapshot()
 		return ps, true, nil
 	}

@@ -150,9 +150,10 @@ func runIterationConsumersWithStatusesForTest(
 			ctx,
 			nil,
 			iterCtx,
-			changes,
+			[]iterationSourceChanges{{tableID: iterCtx.tableID, changes: changes}},
 			consumers,
 			statuses,
+			nil,
 			typ,
 			packer,
 			mp,
@@ -160,9 +161,39 @@ func runIterationConsumersWithStatusesForTest(
 			0,
 			1,
 			0,
+			false,
+			nil,
 		)
 	}()
 	return done, statuses
+}
+
+func TestIterationConsumersStopWaitingOnCancellation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	changes := &iterationChangesHandle{next: func(readCtx context.Context, _ *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+		close(entered)
+		<-readCtx.Done()
+		return nil, nil, engine.ChangesHandle_Tail_done, readCtx.Err()
+	}}
+	done, statuses := runIterationConsumersWithStatusesForTest(ctx, testIterationContext(), changes,
+		[]Consumer{drainingIterationConsumer{}}, ISCPDataType_Tail, mp)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tail read did not begin")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tail read outlived cancellation")
+	}
+	require.Contains(t, statuses[0].ErrorMsg, context.Canceled.Error())
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestRunInitSQLWithRuntimeCancelInFlightInitSQL(t *testing.T) {
@@ -540,9 +571,10 @@ func TestFencedConsumerFailureReleasesSharedReader(t *testing.T) {
 		defer close(done)
 		packer := types.NewPacker()
 		defer packer.Close()
-		runISCPTaskIterationConsumers(ctx, exec, iter, changes,
+		runISCPTaskIterationConsumers(ctx, exec, iter,
+			[]iterationSourceChanges{{tableID: iter.tableID, changes: changes}},
 			[]Consumer{fencedFailingIterationConsumer{runtime: exec, key: key}, healthy},
-			statuses, ISCPDataType_Tail, packer, mp, 1, 0, 1, 0)
+			statuses, nil, ISCPDataType_Tail, packer, mp, 1, 0, 1, 0, false, nil)
 	}()
 
 	select {

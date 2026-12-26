@@ -15,11 +15,13 @@
 package disttae
 
 import (
+	"context"
 	"slices"
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
 type tombstoneObjectRange struct {
@@ -33,28 +35,53 @@ type tombstoneObjectRange struct {
 // indexing initialized Rowid zone maps by their covered block-id interval.
 // Objects without an indexable zone map remain unconditional candidates.
 type tombstoneObjectIndex struct {
+	// Normal scans own visible stats. Historical reads instead retain the
+	// immutable state and resolve only matching ordinals at each snapshot.
 	objects   []objectio.ObjectStats
+	history   *logtailreplay.PartitionState
 	ranges    []tombstoneObjectRange
 	unindexed []int
 }
 
-func newTombstoneObjectIndex(objects []objectio.ObjectStats) tombstoneObjectIndex {
-	idx := tombstoneObjectIndex{
-		objects: objects,
-		ranges:  make([]tombstoneObjectRange, 0, len(objects)),
+func newTombstoneObjectIndex(objects []objectio.ObjectStats) *tombstoneObjectIndex {
+	idx := &tombstoneObjectIndex{objects: objects, ranges: make([]tombstoneObjectRange, 0, len(objects))}
+	for i := range objects {
+		idx.add(i, &objects[i])
 	}
-	for ordinal := range objects {
-		minBlock, maxBlock, ok := tombstoneObjectBlockRange(&objects[ordinal])
-		if !ok {
-			idx.unindexed = append(idx.unindexed, ordinal)
-			continue
+	idx.finish()
+	return idx
+}
+
+func newHistoricalTombstoneIndex(ctx context.Context, state *logtailreplay.PartitionState, snapshot types.TS) (*tombstoneObjectIndex, error) {
+	// Index all lifetimes. The first lookup may predate creation or follow
+	// retirement of an object that is visible to a later lookup.
+	iter, err := state.NewObjectsIter(snapshot, false, true)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	idx := &tombstoneObjectIndex{history: state, ranges: make([]tombstoneObjectRange, 0, state.ApproxTombstoneObjectsNum())}
+	for i := 0; iter.Next(); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		idx.ranges = append(idx.ranges, tombstoneObjectRange{
-			min:     minBlock,
-			max:     maxBlock,
-			ordinal: ordinal,
-		})
+		entry := iter.Entry()
+		idx.add(i, &entry.ObjectStats)
 	}
+	idx.finish()
+	return idx, nil
+}
+
+func (idx *tombstoneObjectIndex) add(ordinal int, stats *objectio.ObjectStats) {
+	minBlock, maxBlock, ok := tombstoneObjectBlockRange(stats)
+	if !ok {
+		idx.unindexed = append(idx.unindexed, ordinal)
+		return
+	}
+	idx.ranges = append(idx.ranges, tombstoneObjectRange{min: minBlock, max: maxBlock, ordinal: ordinal})
+}
+
+func (idx *tombstoneObjectIndex) finish() {
 	slices.SortFunc(idx.ranges, func(a, b tombstoneObjectRange) int {
 		if cmp := a.min.Compare(&b.min); cmp != 0 {
 			return cmp
@@ -68,7 +95,6 @@ func newTombstoneObjectIndex(objects []objectio.ObjectStats) tombstoneObjectInde
 		}
 		idx.ranges[pos].maxSeen = maxSeen
 	}
-	return idx
 }
 
 func tombstoneObjectBlockRange(
@@ -108,15 +134,27 @@ func (idx *tombstoneObjectIndex) selectCandidates(
 
 type indexedObjectStatsIter struct {
 	index      *tombstoneObjectIndex
+	snapshot   types.TS
+	current    objectio.ObjectStats
 	candidates []int
 	pos        int
 }
 
 func (i *indexedObjectStatsIter) next() (*objectio.ObjectStats, error) {
-	if i.pos >= len(i.candidates) {
-		return nil, nil
+	for i.pos < len(i.candidates) {
+		ordinal := i.candidates[i.pos]
+		i.pos++
+		if i.index.history == nil {
+			return &i.index.objects[ordinal], nil
+		}
+		entry, err := i.index.history.TombstoneObjectAt(ordinal)
+		if err != nil {
+			return nil, err
+		}
+		if entry.Visible(i.snapshot) {
+			i.current = entry.ObjectStats
+			return &i.current, nil
+		}
 	}
-	ordinal := i.candidates[i.pos]
-	i.pos++
-	return &i.index.objects[ordinal], nil
+	return nil, nil
 }
