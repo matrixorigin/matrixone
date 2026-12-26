@@ -2466,3 +2466,269 @@ func TestUpdatableViewR8Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdatableViewR9IncomingSubqueryODKUOrder(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	registerTable("r9_t", 991001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, false), rowIDCol})
+	registerTable("r9_allowed", 991002, []*plan.ColDef{intCol("x", true, false), rowIDCol})
+	registerTable("r9_allowed2", 991003, []*plan.ColDef{intCol("x", true, false), rowIDCol})
+	registerTable("r9_src", 991004, []*plan.ColDef{intCol("seq", true, false), intCol("id", false, false), intCol("x", false, false), rowIDCol})
+
+	registerMockUpdatableView(t, baseCtx, db, "r9_v_in",
+		"create view r9_v_in as select id, x from r9_t where x in (select x from r9_allowed) with check option",
+		991101, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r9_v_exists",
+		"create view r9_v_exists as select id, x from r9_t where exists (select 1 from r9_allowed a where a.x = r9_t.x) with check option",
+		991102, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r9_v_scalar",
+		"create view r9_v_scalar as select id, x from r9_t where x <= (select max(x) from r9_allowed) with check option",
+		991103, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r9_v_chain1",
+		"create view r9_v_chain1 as select id, x from r9_t where x in (select x from r9_allowed)",
+		991104, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r9_v_chain2",
+		"create view r9_v_chain2 as select id, x from r9_v_chain1 where x in (select x from r9_allowed2) with cascaded check option",
+		991105, []string{"id", "x"})
+
+	hasDescendant := func(q *plan.Query, rootID, targetID int32) bool {
+		seen := make(map[int32]bool)
+		var walk func(int32) bool
+		walk = func(id int32) bool {
+			if id == targetID {
+				return true
+			}
+			if id < 0 || int(id) >= len(q.Nodes) || seen[id] {
+				return false
+			}
+			seen[id] = true
+			n := q.Nodes[id]
+			if n == nil {
+				return false
+			}
+			for _, ch := range n.Children {
+				if walk(ch) {
+					return true
+				}
+			}
+			return false
+		}
+		return walk(rootID)
+	}
+
+	filterHasViewCheckAssert := func(n *plan.Node) bool {
+		if n == nil || n.NodeType != plan.Node_FILTER {
+			return false
+		}
+		found := false
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func.GetObjName() == "assert" && len(fn.Args) == 3 {
+					if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == "view_check_failed" {
+						found = true
+						return
+					}
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+		}
+		for _, f := range n.FilterList {
+			walk(f)
+		}
+		return found
+	}
+
+	t.Run("R8-F1 source ordinal WINDOW precedes every incoming subquery check JOIN and feeds restoration SORT", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			sql             string
+			wantCheckAssert int
+		}{
+			{
+				name:            "multi-row VALUES IN subquery",
+				sql:             "insert into r9_v_in values (1, 10), (1, 20) on duplicate key update x = values(x)",
+				wantCheckAssert: 2,
+			},
+			{
+				name:            "ordered INSERT SELECT IN subquery",
+				sql:             "insert into r9_v_in (id, x) select id, x from r9_src order by seq on duplicate key update x = values(x)",
+				wantCheckAssert: 2,
+			},
+			{
+				name:            "multi-row VALUES row alias IN subquery",
+				sql:             "insert into r9_v_in values (1, 10), (1, 20) as nr on duplicate key update x = nr.x",
+				wantCheckAssert: 2,
+			},
+			{
+				name:            "multi-row VALUES correlated EXISTS subquery",
+				sql:             "insert into r9_v_exists values (1, 10), (1, 20) on duplicate key update x = values(x)",
+				wantCheckAssert: 2,
+			},
+			{
+				name:            "multi-row VALUES scalar subquery",
+				sql:             "insert into r9_v_scalar values (1, 10), (1, 20) on duplicate key update x = values(x)",
+				wantCheckAssert: 2,
+			},
+			{
+				name:            "chained CASCADED two-subquery views",
+				sql:             "insert into r9_v_chain2 values (1, 10), (1, 20) on duplicate key update x = values(x)",
+				wantCheckAssert: 4,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
+				require.NoError(t, err, tc.sql)
+				q := p.GetQuery()
+				require.Equal(t, tc.wantCheckAssert, countViewCheckAssertsByType(q, "view_check_failed"), tc.sql)
+
+				var actionNode *plan.Node
+				var windowIDs []int32
+				for _, n := range q.Nodes {
+					if n == nil {
+						continue
+					}
+					if n.NodeType == plan.Node_WINDOW {
+						windowIDs = append(windowIDs, n.NodeId)
+					}
+					if n.GetPreInsertUkCtx().GetOdkuActions() != nil {
+						actionNode = n
+					}
+				}
+				require.NotNil(t, actionNode, "missing ODKU action node for %s", tc.sql)
+				require.Len(t, windowIDs, 1, "expected exactly 1 source-ordinal WINDOW (no duplicate numbering) for %s", tc.sql)
+				windowID := windowIDs[0]
+
+				// Validate action node's LOCK_OP child and materialized T_int64 SourceOrdinal.
+				actions := actionNode.PreInsertUkCtx.OdkuActions
+				lockNode := q.Nodes[actionNode.Children[0]]
+				require.Equal(t, plan.Node_LOCK_OP, lockNode.NodeType)
+				require.NotNil(t, actions.SourceOrdinal.GetCol())
+				require.Equal(t, int32(0), actions.SourceOrdinal.GetCol().RelPos)
+				ordPos := actions.SourceOrdinal.GetCol().ColPos
+				require.GreaterOrEqual(t, ordPos, int32(0))
+				require.Less(t, int(ordPos), len(lockNode.ProjectList))
+				require.Equal(t, int32(types.T_int64), lockNode.ProjectList[ordPos].Typ.Id)
+
+				// Every incoming view-check FILTER below actionNode must have its check JOIN above windowID,
+				// and there must be a restoration SORT above every incoming view-check FILTER and below actionNode.
+				var incomingCheckFilters []int32
+				var restorationSorts []int32
+				for _, n := range q.Nodes {
+					if n == nil || !hasDescendant(q, actionNode.NodeId, n.NodeId) {
+						continue
+					}
+					if filterHasViewCheckAssert(n) {
+						incomingCheckFilters = append(incomingCheckFilters, n.NodeId)
+					}
+					if n.NodeType == plan.Node_SORT && hasDescendant(q, n.NodeId, windowID) {
+						restorationSorts = append(restorationSorts, n.NodeId)
+					}
+				}
+				require.NotEmpty(t, incomingCheckFilters, "expected incoming subquery view-check filter(s) below ODKU action owner for %s", tc.sql)
+				require.NotEmpty(t, restorationSorts, "expected restoration SORT above source-ordinal WINDOW and below ODKU action owner for %s", tc.sql)
+
+				for _, filterID := range incomingCheckFilters {
+					// Locate the incoming view-check JOIN below filterID.
+					foundCheckJoin := false
+					for _, n := range q.Nodes {
+						if n == nil || n.NodeType != plan.Node_JOIN {
+							continue
+						}
+						if hasDescendant(q, filterID, n.NodeId) && hasDescendant(q, n.NodeId, windowID) {
+							foundCheckJoin = true
+							break
+						}
+					}
+					require.True(t, foundCheckJoin,
+						"source-ordinal WINDOW (node %d) must precede incoming subquery check JOIN feeding filter (node %d) in %s",
+						windowID, filterID, tc.sql)
+
+					// Ensure restoration SORT sits above this incoming check filter (and below actionNode).
+					sortedAfterCheck := false
+					for _, sortID := range restorationSorts {
+						if hasDescendant(q, sortID, filterID) {
+							sortedAfterCheck = true
+							break
+						}
+					}
+					require.True(t, sortedAfterCheck,
+						"restoration SORT must sit above incoming subquery check filter (node %d) in %s",
+						filterID, tc.sql)
+				}
+			})
+		}
+	})
+
+	t.Run("R8-F1 proven singleton incoming subquery ODKU avoids unnecessary WINDOW and SORT", func(t *testing.T) {
+		p, err := buildMockPlanForSQL(t, ctx, "insert into r9_v_in values (1, 10) on duplicate key update x = values(x)", false)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		require.Equal(t, 2, countViewCheckAssertsByType(q, "view_check_failed"))
+		windows, sorts := 0, 0
+		for _, n := range q.Nodes {
+			if n == nil {
+				continue
+			}
+			if n.NodeType == plan.Node_WINDOW {
+				windows++
+			}
+			if n.NodeType == plan.Node_SORT {
+				sorts++
+			}
+		}
+		require.Equal(t, 0, windows, "proven singleton ODKU should not allocate a WINDOW")
+		require.Equal(t, 0, sorts, "proven singleton ODKU should not allocate a restoration SORT")
+	})
+}

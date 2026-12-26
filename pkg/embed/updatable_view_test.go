@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1377,6 +1378,109 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			// 12. Public SQL cannot spoof view_check_failed_ignore.
 			require.Error(t, execErr("select assert(false, concat('uv_db1', char(0), 'r8_cr2_v'), 'view_check_failed_ignore')"))
 			require.Error(t, execErr("select assert(true, 'ok', 'view_check_failed_ignore')"))
+		})
+
+		t.Run("r9_odku_subquery_check_option_source_order_real_wire", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			readExplain := func(t *testing.T, q string) []string {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "explain "+q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var lines []string
+				for rows.Next() {
+					var s string
+					require.NoError(t, rows.Scan(&s))
+					lines = append(lines, s)
+				}
+				require.NoError(t, rows.Err())
+				return lines
+			}
+
+			exec(t, "create table r9_t (id int primary key, x int not null)")
+			exec(t, "create table r9_allowed (x int primary key)")
+			exec(t, "create table r9_allowed2 (x int primary key)")
+			exec(t, "create table r9_src (seq int primary key, id int not null, x int not null)")
+			exec(t, "create view r9_v_in as select id, x from r9_t where x in (select x from r9_allowed) with check option")
+			exec(t, "create view r9_v_exists as select id, x from r9_t where exists (select 1 from r9_allowed a where a.x = r9_t.x) with check option")
+			exec(t, "create view r9_v_scalar as select id, x from r9_t where x <= (select max(x) from r9_allowed) with check option")
+			exec(t, "create view r9_v_chain1 as select id, x from r9_t where x in (select x from r9_allowed)")
+			exec(t, "create view r9_v_chain2 as select id, x from r9_v_chain1 where x in (select x from r9_allowed2) with cascaded check option")
+
+			// Seed 1024 allowed values (1..1024) and 1024 ordered source rows where widely separated
+			// seq rows (seq=1, 256, 512, 768, 1024) all target PK id=0.
+			exec(t, `insert into r9_allowed
+				with recursive d(n) as (select 0 union all select n + 1 from d where n < 31)
+				select a.n * 32 + b.n + 1 from d a join d b`)
+			exec(t, "insert into r9_allowed2 select x from r9_allowed")
+			exec(t, `insert into r9_src
+				with recursive d(n) as (select 0 union all select n + 1 from d where n < 31),
+				nums(n) as (select a.n * 32 + b.n + 1 from d a join d b)
+				select n, case when n in (1, 256, 512, 768, 1024) then 0 else n end, n from nums`)
+
+			// 1. Live EXPLAIN check: source-ordinal Window MUST appear below the incoming MARK check join
+			// (greater line index in top-down EXPLAIN) and restoration Sort MUST appear above it.
+			explainSQL := "insert into r9_v_in (id, x) select id, x from r9_src order by seq on duplicate key update x = values(x)"
+			lines := readExplain(t, explainSQL)
+			preInsertUKIdx, sortIdx, incomingMarkIdx, windowIdx := -1, -1, -1, -1
+			for idx, line := range lines {
+				if preInsertUKIdx < 0 && strings.Contains(line, "PreInsert UniqueKey") {
+					preInsertUKIdx = idx
+				}
+				if preInsertUKIdx >= 0 && sortIdx < 0 && strings.Contains(line, "->  Sort") {
+					sortIdx = idx
+				}
+				if sortIdx >= 0 && incomingMarkIdx < 0 && strings.Contains(line, "Join Type: MARK") {
+					incomingMarkIdx = idx
+				}
+				if preInsertUKIdx >= 0 && windowIdx < 0 && strings.Contains(line, "->  Window") {
+					windowIdx = idx
+				}
+			}
+			require.GreaterOrEqual(t, preInsertUKIdx, 0, "EXPLAIN missing PreInsertUnique:\n%s", strings.Join(lines, "\n"))
+			require.Greater(t, sortIdx, preInsertUKIdx, "EXPLAIN missing restoration Sort below PreInsertUnique:\n%s", strings.Join(lines, "\n"))
+			require.Greater(t, incomingMarkIdx, sortIdx, "EXPLAIN missing incoming MARK join below restoration Sort:\n%s", strings.Join(lines, "\n"))
+			require.Greater(t, windowIdx, incomingMarkIdx,
+				"EXPLAIN source-ordinal Window (line %d) must sit BELOW incoming MARK join (line %d):\n%s",
+				windowIdx, incomingMarkIdx, strings.Join(lines, "\n"))
+
+			// 2. Ordered multi-row INSERT ... SELECT ... ORDER BY ... ODKU on IN subquery view:
+			// deterministic last offered row (seq=1024 -> x=1024) must win for id=0.
+			exec(t, "insert into r9_t values (0, 1)")
+			exec(t, explainSQL)
+			require.Equal(t, 1024, queryInt(t, "select x from r9_t where id = 0"))
+			require.Equal(t, 1020, queryInt(t, "select count(*) from r9_t"))
+
+			// 3. Multi-row VALUES + row-alias + correlated EXISTS + scalar subquery + chained CASCADED views.
+			exec(t, "delete from r9_t")
+			exec(t, "insert into r9_v_in values (1, 10), (1, 20), (1, 30) on duplicate key update x = values(x)")
+			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+
+			exec(t, "insert into r9_v_in values (1, 40), (1, 50) as nr on duplicate key update x = nr.x")
+			require.Equal(t, [][2]int{{1, 50}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+
+			exec(t, "insert into r9_v_exists values (2, 10), (2, 25), (2, 45) on duplicate key update x = values(x)")
+			require.Equal(t, [][2]int{{1, 50}, {2, 45}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+
+			exec(t, "insert into r9_v_scalar values (3, 15), (3, 35) on duplicate key update x = values(x)")
+			require.Equal(t, [][2]int{{1, 50}, {2, 45}, {3, 35}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+
+			exec(t, "insert into r9_v_chain2 values (4, 12), (4, 24), (4, 36) on duplicate key update x = values(x)")
+			require.Equal(t, [][2]int{{1, 50}, {2, 45}, {3, 35}, {4, 36}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+
+			// 4. Invalid incoming offered row in multi-row ODKU rejects with 1369 atomically,
+			// and valid incoming + invalid ODKU updated image also rejects with 1369 atomically.
+			requireMySQLErr(t, execErr("insert into r9_v_in values (1, 60), (1, 999999) on duplicate key update x = 70"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r9_v_in values (1, 60), (1, 70) on duplicate key update x = 999999"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 50}, {2, 45}, {3, 35}, {4, 36}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+
+			// 5. Secondary unique key + PK intra-statement multi-row ODKU on subquery CHECK OPTION view.
+			exec(t, "create table r9_uk_t (id int primary key, u int unique, x int not null)")
+			exec(t, "create view r9_uk_v as select id, u, x from r9_uk_t where x in (select x from r9_allowed) with check option")
+			exec(t, "insert into r9_uk_v values (1, 100, 10), (2, 100, 20), (3, 100, 30) on duplicate key update x = values(x)")
+			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r9_uk_t order by id"))
+			requireMySQLErr(t, execErr("insert into r9_uk_v values (4, 100, 999999) on duplicate key update x = 40"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r9_uk_t order by id"))
 		})
 	})
 }
