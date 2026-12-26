@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // S3FS is a FileService implementation backed by S3
@@ -1160,18 +1161,48 @@ const (
 )
 const errFullObjectFillSkipped = errorStr("full-object fill did not supply requested entries")
 
-// Cap the upfront allocation per buffered read. A range can exceed the
-// available data, and many reads can be in flight at once.
-const maxReadBufferPrealloc = int64(16 << 20)
+const (
+	maxReadBufferPrealloc = int64(16 << 20)
+	// Up to one ordinary I/O buffer, avoid a separate prefix copy.
+	smallReadBuffer = 32 << 10
+)
 
-func readS3Content(src io.Reader, expected int64) ([]byte, error) {
+// Limit in-flight preallocation across clients. Completed buffers belong
+// to the caller, and ordinary incremental reads do not need a reservation.
+var s3ReadPreallocBudget = semaphore.NewWeighted(64 << 20)
+
+func readS3Content(src io.Reader, expected int64, budget *semaphore.Weighted) ([]byte, error) {
 	if expected < bytes.MinRead || expected > maxReadBufferPrealloc {
 		return io.ReadAll(src)
 	}
-	// ReadFrom asks for one more MinRead-sized chunk to observe EOF. Leave that
-	// small tail available so an exact-length response does not trigger a second
-	// allocation solely for the EOF probe.
-	buf := bytes.NewBuffer(make([]byte, 0, int(expected)+bytes.MinRead))
+	// Leave space for ReadFrom's EOF probe. Never wait for memory while
+	// holding a storage connection or stage a prefix on the fallback path.
+	size := expected + bytes.MinRead
+	if !budget.TryAcquire(size) {
+		return io.ReadAll(src)
+	}
+	defer budget.Release(size)
+
+	var prefix []byte
+	if expected > smallReadBuffer {
+		// Grow with the response until the hint is within 8x of observed
+		// progress. Remember a real EOF accompanying the last prefix byte:
+		// ReadAll also returns nil for the EOF synthesized by LimitReader.
+		var eof bool
+		r := readerFunc(func(p []byte) (int, error) {
+			n, err := src.Read(p)
+			eof = err == io.EOF
+			return n, err
+		})
+		var err error
+		prefix, err = io.ReadAll(io.LimitReader(r, expected/8))
+		if err != nil || eof {
+			return prefix, err
+		}
+	}
+
+	buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+	buf.Write(prefix)
 	_, err := buf.ReadFrom(src)
 	return buf.Bytes(), err
 }
@@ -1330,7 +1361,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			if start != nil && fetchEnd != nil && *start >= 0 && *fetchEnd > *start {
 				expected = *fetchEnd - *start
 			}
-			*content, err = readS3Content(src, expected)
+			*content, err = readS3Content(src, expected, s3ReadPreallocBudget)
 			bytesRead = int64(len(*content))
 		}
 		LogEvent(readCtx, str_io_readall_end, bytesRead)

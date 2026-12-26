@@ -16,10 +16,14 @@ package fileservice
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 type contentReadError struct {
@@ -40,12 +44,12 @@ func TestReadS3Content(t *testing.T) {
 	data := bytes.Repeat([]byte("content"), 64<<10)
 	n := int64(len(data))
 	for _, expected := range []int64{0, 1, n - 1, n, n + 1, maxReadBufferPrealloc + 1} {
-		got, err := readS3Content(bytes.NewReader(data), expected)
+		got, err := readS3Content(bytes.NewReader(data), expected, s3ReadPreallocBudget)
 		require.NoError(t, err)
 		require.Equal(t, data, got, "hint %d must not truncate or pad the response", expected)
 	}
 	// Even an in-range request may reach EOF almost immediately.
-	got, err := readS3Content(bytes.NewReader(data[:3]), maxReadBufferPrealloc)
+	got, err := readS3Content(bytes.NewReader(data[:3]), maxReadBufferPrealloc, s3ReadPreallocBudget)
 	require.NoError(t, err)
 	require.Equal(t, data[:3], got)
 }
@@ -54,9 +58,90 @@ func TestReadS3ContentPreservesReadError(t *testing.T) {
 	wantErr := errors.New("storage read failed")
 	data := []byte("partial")
 	for _, expected := range []int64{0, 4096} {
-		got, err := readS3Content(&contentReadError{data: data, err: wantErr}, expected)
+		got, err := readS3Content(&contentReadError{data: data, err: wantErr}, expected, s3ReadPreallocBudget)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, data, got)
+	}
+}
+
+func TestReadS3ContentShortBody(t *testing.T) {
+	// A large request can stall or fail after only a few packets.
+	body := bytes.Repeat([]byte("x"), 4096)
+	r := bytes.NewReader(body)
+	src := readerFunc(func(p []byte) (int, error) {
+		require.LessOrEqual(t, len(p), smallReadBuffer)
+		return r.Read(p)
+	})
+	got, err := readS3Content(src, maxReadBufferPrealloc, s3ReadPreallocBudget)
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.LessOrEqual(t, cap(got), smallReadBuffer)
+}
+
+func TestReadS3ContentPrefixBoundary(t *testing.T) {
+	const expected = 1 << 20
+	// The last prefix byte can arrive together with EOF or a storage error.
+	// A second read would lose the first terminal result.
+	body := bytes.Repeat([]byte("x"), expected/8)
+	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		input := bytes.NewReader(body)
+		src := readerFunc(func(p []byte) (int, error) {
+			require.Positive(t, input.Len(), "read after terminal result")
+			n, err := input.Read(p)
+			if input.Len() == 0 {
+				return n, terminal
+			}
+			return n, err
+		})
+		got, err := readS3Content(src, expected, s3ReadPreallocBudget)
+		if terminal == io.EOF {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, terminal)
+		}
+		require.Equal(t, body, got)
+	}
+}
+
+func TestReadS3ContentBudget(t *testing.T) {
+	const expected = 128 << 10
+	const capacity = expected + bytes.MinRead
+	budget := semaphore.NewWeighted(capacity)
+	body := bytes.Repeat([]byte("abc"), expected/3+7)
+	// With no capacity, preserve the complete response, even
+	// if the underlying reader exceeds the estimate or fails after the body.
+	require.True(t, budget.TryAcquire(capacity))
+	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		input := io.MultiReader(bytes.NewReader(body), iotest.ErrReader(terminal))
+		got, err := readS3Content(input, expected, budget)
+		if terminal == io.EOF {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, terminal)
+		}
+		require.Equal(t, body, got)
+	}
+	budget.Release(capacity)
+	// The reservation must still be held during the body read and released
+	// on both normal completion and cancellation.
+	for _, terminal := range []error{io.EOF, context.Canceled} {
+		input := bytes.NewReader(body[:expected])
+		src := readerFunc(func(p []byte) (int, error) {
+			if input.Len() == 0 {
+				require.False(t, budget.TryAcquire(capacity))
+				return 0, terminal
+			}
+			return input.Read(p)
+		})
+		got, err := readS3Content(src, expected, budget)
+		if terminal == io.EOF {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, terminal)
+		}
+		require.Equal(t, body[:expected], got)
+		require.True(t, budget.TryAcquire(capacity))
+		budget.Release(capacity)
 	}
 }
 
@@ -73,7 +158,7 @@ func BenchmarkReadS3Content(b *testing.B) {
 			b.SetBytes(int64(len(data)))
 			b.ReportAllocs()
 			for b.Loop() {
-				got, err := readS3Content(bytes.NewReader(data), tc.expected)
+				got, err := readS3Content(bytes.NewReader(data), tc.expected, s3ReadPreallocBudget)
 				if err != nil || len(got) != len(data) {
 					b.Fatalf("got %d bytes, error %v", len(got), err)
 				}
