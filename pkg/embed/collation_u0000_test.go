@@ -2120,6 +2120,121 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 								require.Contains(t, err.Error(), "Illegal mix of collations", badAliasSQL)
 							}
 						})
+
+						// R22 dual-review wire closures: Astra R22-H1/H2/H3/M1 + Neon R22-H2 + AS_CS coverage.
+						t.Run("R22_dual_review_wire_closures", func(t *testing.T) {
+							queryStringIntRows := func(subT *testing.T, q string) []string {
+								subT.Helper()
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(subT, qErr, q)
+								defer rows.Close()
+								var out []string
+								for rows.Next() {
+									var k string
+									var n int
+									require.NoError(subT, rows.Scan(&k, &n), q)
+									out = append(out, k)
+								}
+								require.NoError(subT, rows.Err(), q)
+								return out
+							}
+							queryStringPairRows := func(subT *testing.T, q string) [][2]string {
+								subT.Helper()
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(subT, qErr, q)
+								defer rows.Close()
+								var out [][2]string
+								for rows.Next() {
+									var a, b sql.NullString
+									require.NoError(subT, rows.Scan(&a, &b), q)
+									va, vb := "<NULL>", "<NULL>"
+									if a.Valid {
+										va = a.String
+									}
+									if b.Valid {
+										vb = b.String
+									}
+									out = append(out, [2]string{va, vb})
+								}
+								require.NoError(subT, rows.Err(), q)
+								return out
+							}
+
+							// Astra R22-H1: unaliased computed AS_CS projections keep distinct case-sensitive classes.
+							exec("CREATE TABLE r22_proj (id INT PRIMARY KEY, v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(12) COLLATE utf8mb4_unicode_ci)")
+							exec("INSERT INTO r22_proj VALUES (1, 'A', 'A'), (2, 'a', 'a')")
+
+							gotUnaliased := queryStringList(t, "SELECT DISTINCT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj ORDER BY 1")
+							require.Len(t, gotUnaliased, 2)
+							require.ElementsMatch(t, []string{"A", "a"}, gotUnaliased)
+
+							gotAliased := queryStringList(t, "SELECT DISTINCT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs AS s FROM r22_proj ORDER BY s")
+							require.Equal(t, []string{"a", "A"}, gotAliased)
+
+							gotExtraParen := queryStringList(t, "SELECT DISTINCT ((CONCAT(v, '') COLLATE utf8mb4_0900_as_cs)) FROM r22_proj")
+							require.ElementsMatch(t, []string{"A", "a"}, gotExtraParen)
+
+							gotUni224 := queryStringList(t, "SELECT DISTINCT CONCAT(u, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj")
+							require.ElementsMatch(t, []string{"A", "a"}, gotUni224)
+
+							gotUnion := queryStringList(t, "(SELECT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj) UNION (SELECT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj)")
+							require.ElementsMatch(t, []string{"A", "a"}, gotUnion)
+
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM (SELECT id, CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj) d(id, s) WHERE s = 'a' ORDER BY id"))
+
+							// Neon R22-H2: unaliased collated column projection does not hijack bare ORDER BY k or cause false ambiguity.
+							exec("CREATE TABLE r22_order (id INT PRIMARY KEY, k VARCHAR(12) COLLATE utf8mb4_bin, v VARCHAR(12) COLLATE utf8mb4_bin)")
+							exec("INSERT INTO r22_order VALUES (1, 'A', 'z'), (2, 'a', 'A')")
+							require.Equal(t, []string{"A", "a"}, queryStringIntRows(t,
+								"SELECT k COLLATE utf8mb4_0900_as_cs, id FROM r22_order ORDER BY k"))
+							require.Equal(t, [][2]string{{"a", "A"}, {"A", "z"}}, queryStringPairRows(t,
+								"SELECT k COLLATE utf8mb4_0900_as_cs, v AS k FROM r22_order ORDER BY k"))
+							require.Equal(t, [][2]string{{"A", "A"}, {"a", "a"}}, queryStringPairRows(t,
+								"SELECT k, k COLLATE utf8mb4_0900_as_cs FROM r22_order ORDER BY k"))
+
+							// Astra R22-H2: table-default inherited 0900 pattern preserves AI match while explicit utf8mb4_bin stays binary.
+							exec("CREATE TABLE r22_inherit (" +
+								"id INT PRIMARY KEY, " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"p VARCHAR(12), " +
+								"b VARCHAR(12) COLLATE utf8mb4_bin" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r22_inherit VALUES (1, 'A', 'a', 'a'), (2, 'a', 'a', 'a'), (3, 'A', 'A', 'a')")
+							require.Equal(t, []int{1, 2, 3}, queryIntList("SELECT id FROM r22_inherit WHERE v LIKE p ORDER BY id"))
+							require.Equal(t, []int{1, 2, 3}, queryIntList("SELECT id FROM r22_inherit WHERE p LIKE v ORDER BY id"))
+							require.Empty(t, queryIntList("SELECT id FROM r22_inherit WHERE v NOT LIKE p ESCAPE '!' ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList("SELECT id FROM r22_inherit WHERE v LIKE b ORDER BY id"))
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r22_inherit WHERE p LIKE b ORDER BY id"))
+
+							// Astra R22-H3: session variable provenance preserves explicit consumer rank-0 collation.
+							exec("CREATE TABLE r22_uv (id INT PRIMARY KEY, p VARCHAR(12) COLLATE utf8mb4_0900_as_cs)")
+							exec("INSERT INTO r22_uv VALUES (1, 'a'), (2, 'A')")
+							exec("SET @r22_g = 'A' COLLATE utf8mb4_general_ci")
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT t.id FROM r22_uv t CROSS JOIN (SELECT @r22_g AS s) d WHERE (d.s COLLATE utf8mb4_0900_as_cs) LIKE t.p ORDER BY t.id"))
+							require.Equal(t, 0, queryInt("SELECT ((SELECT @r22_g) COLLATE utf8mb4_0900_as_cs) = 'a'"))
+							require.Equal(t, 0, queryInt("SELECT (UPPER(d.s) COLLATE utf8mb4_0900_as_cs) = 'a' FROM (SELECT @r22_g AS s) d"))
+							conflictErr := queryExpectErr(t, "SELECT ((SELECT @r22_g) COLLATE utf8mb4_0900_as_cs) = ('a' COLLATE utf8mb4_0900_ai_ci)")
+							require.Contains(t, conflictErr.Error(), "Illegal mix of collations")
+							impErr := queryExpectErr(t, "SELECT t.id FROM r22_uv t CROSS JOIN (SELECT @r22_g AS s) d WHERE d.s LIKE t.p")
+							require.Contains(t, impErr.Error(), "Illegal mix of collations")
+
+							// Astra R22-M1 + declared AS_CS REGEXP & set operations.
+							exec("SET @r22_n = (SELECT (NULL) AS n) COLLATE utf8mb4_0900_as_cs")
+							require.Equal(t, 1, queryInt("SELECT @r22_n IS NULL"))
+							require.Equal(t, []int{1}, queryIntList("SELECT id FROM r22_uv WHERE p REGEXP 'a' ORDER BY id"))
+							require.Equal(t, []int{1}, queryIntList("SELECT id FROM r22_uv WHERE REGEXP_LIKE(p, 'a') ORDER BY id"))
+							require.Equal(t, "a", queryString("SELECT REGEXP_SUBSTR(p, 'a', 1, 1, 'u') FROM r22_uv WHERE id = 1"))
+							require.Equal(t, 0, queryInt("SELECT REGEXP_SUBSTR(p, 'a', 1, 1, 'u') IS NOT NULL FROM r22_uv WHERE id = 2"))
+							exec("CREATE TABLE r22_set_a (c VARCHAR(12) COLLATE utf8mb4_0900_as_cs)")
+							exec("CREATE TABLE r22_set_b (c VARCHAR(12) COLLATE utf8mb4_0900_as_cs)")
+							exec("INSERT INTO r22_set_a VALUES ('A'), ('a'), (CONCAT('a', CONVERT(0x00 USING utf8mb4)))")
+							exec("INSERT INTO r22_set_b VALUES ('a')")
+							require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT c FROM r22_set_a UNION SELECT c FROM r22_set_b) t"))
+							require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM r22_set_a INTERSECT SELECT c FROM r22_set_b) t"))
+							require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM r22_set_a EXCEPT SELECT c FROM r22_set_b) t"))
+						})
 					})
 				})
 			})

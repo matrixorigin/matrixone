@@ -109,7 +109,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	// Numeric consumers read direct ENUM/SET storage values. Nested string
 	// expressions establish their own contracts and still receive labels.
 	if b.bindRawMySQLSpecialType {
-		if _, direct := unwrapParenExpr(astExpr).(*tree.UnresolvedName); !direct {
+		if _, direct := bareUnresolvedName(astExpr); !direct {
 			b.bindRawMySQLSpecialType = false
 			defer func() { b.bindRawMySQLSpecialType = true }()
 		}
@@ -475,11 +475,19 @@ func useExplicitCastOverload(ctx context.Context, typ tree.ResolvableTypeReferen
 func unwrapParenExpr(astExpr tree.Expr) tree.Expr {
 	for {
 		paren, ok := astExpr.(*tree.ParenExpr)
-		if !ok {
+		if !ok || paren.ExplicitCollation != "" {
 			return astExpr
 		}
 		astExpr = paren.Expr
 	}
+}
+
+func bareUnresolvedName(astExpr tree.Expr) (*tree.UnresolvedName, bool) {
+	name, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
+	if !ok || name.ExplicitCollation != "" {
+		return nil, false
+	}
+	return name, true
 }
 
 func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
@@ -2916,6 +2924,9 @@ func (b *baseBinder) mysqlSpecialTypeNumericContext(expr tree.Expr) bool {
 	case *tree.NumVal:
 		return mysqlSpecialTypeNumericLiteral(value)
 	case *tree.UnresolvedName:
+		if value.ExplicitCollation != "" {
+			return false
+		}
 		typ, ok := b.mysqlSpecialOperandColumnType(value)
 		return ok && !isEnumOrSetPlanType(&typ) && makeTypeByPlan2Type(typ).IsNumeric()
 	case *tree.UnaryExpr:
@@ -7044,7 +7055,9 @@ func applyExplicitCollation(ctx context.Context, expr *Expr, collation string) (
 	} else {
 		expr = DeepCopyExpr(expr)
 	}
-	(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
+	if types.T(expr.Typ.Id).IsMySQLString() || isNullLiteralExpr(expr) {
+		(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
+	}
 	return expr, nil
 }
 

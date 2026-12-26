@@ -82,6 +82,7 @@ type queryPublicationBinding struct {
 	divPrecision        int32
 	tables              map[string]*pubsub.QueryPublicationSource
 	scans               map[int32]*pb.Node
+	rawDefs             map[int32]*TableDef
 	selectList          tree.SelectExprs
 	nullExtended        map[int32]bool
 	integerArithmetic   map[*Expr]queryPublicationIntegerDomain
@@ -250,10 +251,15 @@ func firstQueryPublicationExprIssue(expr tree.Expr, truth bool) string {
 			return "wildcard"
 		case n.NumParts > 3:
 			return "column name with too many parts"
+		case n.ExplicitCollation != "":
+			return "COLLATE expression"
 		}
 	case *tree.NumVal:
 		if n.ValType == tree.P_star {
 			return "wildcard"
+		}
+		if n.ExplicitCollation != "" {
+			return "COLLATE expression"
 		}
 		// The MySQL binder can fold a bare BIT/HEX literal to BOOL before the
 		// bound-plan admission check sees its session-dependent conversion.
@@ -266,6 +272,9 @@ func firstQueryPublicationExprIssue(expr tree.Expr, truth bool) string {
 	case *tree.StrVal:
 		return ""
 	case *tree.ParenExpr:
+		if n.ExplicitCollation != "" {
+			return "COLLATE expression"
+		}
 		return firstQueryPublicationExprIssue(n.Expr, truth)
 	case *tree.AndExpr:
 		return firstQueryPublicationOperandIssue(n.Left, n.Right, true)
@@ -408,6 +417,7 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 		meta: meta, snapshot: snapshot, ref: ref, newDefinition: newDefinition, lowerCaseTableNames: lower, sqlMode: mode, divPrecision: divPrecision,
 		tables:       make(map[string]*pubsub.QueryPublicationSource),
 		scans:        make(map[int32]*pb.Node),
+		rawDefs:      make(map[int32]*TableDef),
 		nullExtended: make(map[int32]bool),
 	}
 	previousBinding, previousForUpdate := builder.queryPublication, builder.isForUpdate
@@ -465,6 +475,19 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 		typ := ctx.results[i].Typ
 		typ.Table = ""
 		typ.AutoIncr = false
+		if colRef := ctx.projects[i].GetCol(); colRef != nil && hasPlannerOnlyCollationType(&typ) {
+			if rawDef := binding.rawDefs[colRef.RelPos]; rawDef != nil && colRef.ColPos >= 0 && int(colRef.ColPos) < len(rawDef.Cols) {
+				rawTyp := rawDef.Cols[colRef.ColPos].Typ
+				if types.T(typ.Id).IsMySQLString() && types.T(rawTyp.Id).IsMySQLString() {
+					typ.EnumEncoding = rawTyp.EnumEncoding
+					typ.CollationCoercibility = 0
+					typ.CollationCoercibilitySet = false
+				}
+			}
+		}
+		if hasPlannerOnlyCollationType(&typ) {
+			sanitizePlannerCollationType(&typ, true)
+		}
 		charset := pubsub.QueryPublicationCharset(typ, ctx.projects[i].GetCol() == nil)
 		if lit := ctx.projects[i].GetLit(); lit != nil && lit.IsBin {
 			charset = 1
@@ -1050,6 +1073,7 @@ func (builder *QueryBuilder) bindQueryPublicationSource(ctx *BindContext, schema
 		ScanSnapshot: binding.snapshot, QueryPublicationRef: binding.ref,
 	}
 	binding.scans[tag] = scan
+	binding.rawDefs[tag] = def
 	return builder.appendNode(scan, ctx), nil
 }
 
@@ -1062,6 +1086,9 @@ func (b *queryPublicationBinding) recordColumn(tag, position int32, ctx Compiler
 		return moerr.NewInternalError(ctx.GetContext(), "invalid query publication column binding")
 	}
 	col := scan.TableDef.Cols[position]
+	if rawDef := b.rawDefs[tag]; rawDef != nil && int(position) < len(rawDef.Cols) {
+		col = rawDef.Cols[position]
+	}
 	if col.Hidden || col.GeneratedCol != nil && !col.GeneratedCol.IsStored {
 		return moerr.NewNotSupported(ctx.GetContext(), "hidden or generated column in query publication")
 	}
@@ -1071,6 +1098,9 @@ func (b *queryPublicationBinding) recordColumn(tag, position int32, ctx Compiler
 	}
 	typ := col.Typ
 	typ.Table = ""
+	if hasPlannerOnlyCollationType(&typ) {
+		sanitizePlannerCollationType(&typ, true)
+	}
 	source.Columns = append(source.Columns, pubsub.QueryPublicationColumn{Name: col.Name, Sequence: col.Seqnum, Type: typ, Charset: pubsub.QueryPublicationCharset(typ, false)})
 	return nil
 }

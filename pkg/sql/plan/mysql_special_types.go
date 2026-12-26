@@ -1193,7 +1193,7 @@ func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext,
 		len(clause.Exprs) != 1 || clause.From == nil || len(clause.From.Tables) != 1 {
 		return nil
 	}
-	if _, ok := unwrapParenExpr(clause.Exprs[0].Expr).(*tree.UnresolvedName); !ok {
+	if _, ok := bareUnresolvedName(clause.Exprs[0].Expr); !ok {
 		return nil
 	}
 	project := builder.singletonMemberProjection(expr.GetSub().NodeId)

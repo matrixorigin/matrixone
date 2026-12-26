@@ -86,7 +86,7 @@ func newMaterializedOrderBinder(projectionBinder *ProjectionBinder, aliasFirst b
 // Resolve a source column with the same qualified-table and enclosing-scope
 // rules as baseBinder.resolveColRef.
 func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bool) {
-	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	name, ok := bareUnresolvedName(expr)
 	if !ok || name.Star || name.NumParts < 1 || name.NumParts > 3 {
 		return [2]int32{}, false
 	}
@@ -135,7 +135,7 @@ func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string,
 	if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "coalesce") {
 		return "", false
 	}
-	first, ok := unwrapParenExpr(fn.Exprs[0]).(*tree.UnresolvedName)
+	first, ok := bareUnresolvedName(fn.Exprs[0])
 	if !ok {
 		return "", false
 	}
@@ -552,7 +552,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				if selectField.aliasName != "" {
 					continue
 				}
-				if projectField, ok1 := selectField.ast.(*tree.UnresolvedName); ok1 && projectField.ColName() == colRef.ColName() {
+				if projectField, ok1 := bareUnresolvedName(selectField.ast); ok1 && projectField.ColName() == colRef.ColName() {
 					return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
 				}
 			}
@@ -571,7 +571,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				// alias has already been matched earlier, no further processing is needed
 				if selectField.aliasName != "" {
 					continue
-				} else if projectField, ok1 := selectField.ast.(*tree.UnresolvedName); ok1 && projectField.ColName() == colRef.ColName() {
+				} else if projectField, ok1 := bareUnresolvedName(selectField.ast); ok1 && projectField.ColName() == colRef.ColName() {
 					// Record the selectField index that matches
 					field := tree.String(selectField.ast, dialect.MYSQL)
 					matchedFields[field] += 1

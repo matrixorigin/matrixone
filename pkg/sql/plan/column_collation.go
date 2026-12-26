@@ -278,3 +278,38 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
 	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
 }
+
+func effectiveLikeTableColumnCollation(ctx context.Context, expr *Expr, bindCtx *BindContext, builder *QueryBuilder) (uint32, bool) {
+	if expr == nil || expr.Typ.EnumEncoding != types.EnumCollationLegacy ||
+		expr.Typ.CollationCoercibilitySet || hasExplicitUTF8MB4Bin(&expr.Typ) ||
+		!supportsColumnCharset(&expr.Typ) {
+		return 0, false
+	}
+	col := expr.GetCol()
+	if col == nil || bindCtx == nil || builder == nil || builder.qry == nil {
+		return 0, false
+	}
+	binding := bindCtx.bindingByTag[col.RelPos]
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
+		return 0, false
+	}
+	table := builder.qry.Nodes[binding.nodeId].TableDef
+	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) {
+		return 0, false
+	}
+	colName := table.Cols[col.ColPos].Name
+	declared, tableDefault := declaredColumnCollations(ctx, table)
+	switch effectiveColumnCollation(declared, tableDefault, colName) {
+	case "utf8mb4_0900_ai_ci":
+		return uca0900AICollation, true
+	case "utf8mb4_0900_as_cs":
+		return uca0900ASCSCollation, true
+	case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
+		if hasRawTextKey(table, colName) {
+			return 0, false
+		}
+		return unicodeCILiteralCollation, true
+	default:
+		return 0, false
+	}
+}

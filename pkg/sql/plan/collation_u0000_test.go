@@ -24,6 +24,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -415,9 +417,13 @@ func assertNoPlannerOnlyCollationInPlan(t *testing.T, root any) {
 		case reflect.Struct:
 			if v.Type() == planTypeTyp {
 				typ := v.Interface().(planpb.Type)
-				if types.T(typ.Id).IsMySQLString() {
+				oid := types.T(typ.Id)
+				if oid.IsMySQLString() {
 					require.LessOrEqual(t, typ.EnumEncoding, uint32(types.CharsetUTF8),
 						"planner-only charset %d escaped into %s", typ.EnumEncoding, path)
+				} else if oid != types.T_enum && !types.IsSetType(oid, typ.Enumvalues, typ.EnumCollation) {
+					require.Zero(t, typ.EnumEncoding,
+						"unexpected non-string EnumEncoding %d (oid=%v) escaped into %s", typ.EnumEncoding, oid, path)
 				}
 				return
 			}
@@ -4136,6 +4142,455 @@ func TestR21Explicit0900ASCSAndLikeUTF8Aliases(t *testing.T) {
 			var mix *moerr.Error
 			require.ErrorAs(t, err, &mix, badSQL)
 			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode(), badSQL)
+		}
+	})
+}
+
+func TestR22DualReviewClosures(t *testing.T) {
+	registerDDL := func(t *testing.T, mock *MockOptimizer, tableName, ddl string, tblID uint64) *planpb.TableDef {
+		t.Helper()
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		td.DbId = 70
+		td.TableType = catalog.SystemOrdinaryRel
+		td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+		for i, col := range td.Cols {
+			if col.Primary {
+				col.Typ.NotNullable = true
+			}
+			td.Name2ColIndex[col.Name] = int32(i)
+		}
+		mock.ctxt.objects[tableName] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: tableName}
+		mock.ctxt.tables[tableName] = td
+		return td
+	}
+
+	planContainsASCSKey := func(p *planpb.Plan) bool {
+		found := false
+		var walk func(*planpb.Expr)
+		walk = func(e *planpb.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func != nil && fn.Func.ObjName == "_uca0900_ai_ci_key" && len(fn.Args) == 2 {
+					if lit := fn.Args[1].GetLit(); lit != nil && lit.GetBval() {
+						found = true
+						return
+					}
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+			if list := e.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		if q := p.GetQuery(); q != nil {
+			for _, node := range q.Nodes {
+				for _, list := range [][]*planpb.Expr{node.ProjectList, node.FilterList, node.GroupBy, node.AggList, node.OnList} {
+					for _, e := range list {
+						walk(e)
+					}
+				}
+				for _, ob := range node.OrderBy {
+					walk(ob.GetExpr())
+				}
+			}
+		}
+		return found
+	}
+
+	planContainsNamedFunc := func(p *planpb.Plan, name string, exactArgs int) bool {
+		found := false
+		var walk func(*planpb.Expr)
+		walk = func(e *planpb.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func != nil && fn.Func.ObjName == name && (exactArgs <= 0 || len(fn.Args) == exactArgs) {
+					found = true
+					return
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+		}
+		if q := p.GetQuery(); q != nil {
+			for _, node := range q.Nodes {
+				for _, list := range [][]*planpb.Expr{node.ProjectList, node.FilterList, node.GroupBy, node.AggList, node.OnList} {
+					for _, e := range list {
+						walk(e)
+					}
+				}
+				for _, ob := range node.OrderBy {
+					walk(ob.GetExpr())
+				}
+			}
+		}
+		return found
+	}
+
+	// Neon R22-H1: Query Publication rejects ExplicitCollation AST nodes and
+	// never leaks planner-only UCA markers (224/255/278) into catalog definitions.
+	t.Run("Neon_R22_H1_query_publication_collation_hygiene", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT v COLLATE utf8mb4_0900_as_cs FROM r22_pub",
+			"SELECT 'a' COLLATE utf8mb4_0900_as_cs FROM r22_pub",
+			"SELECT (v) COLLATE utf8mb4_0900_as_cs FROM r22_pub",
+			"SELECT (CONCAT(v, '')) COLLATE utf8mb4_0900_as_cs FROM r22_pub",
+			"SELECT v COLLATE utf8mb4_0900_ai_ci FROM r22_pub",
+		} {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err, sql)
+			sel := stmt.(*tree.Select).Select.(*tree.SelectClause)
+			require.Equal(t, "COLLATE expression", firstQueryPublicationExprIssue(sel.Exprs[0].Expr, false), sql)
+			stmt.Free()
+		}
+
+		mock := NewMockOptimizer(false)
+		mock.ctxt.ctx = t.Context()
+		mock.ctxt.dbs["tpch"] = true
+		const ddlPub = "CREATE TABLE r22_pub (" +
+			"id INT PRIMARY KEY, " +
+			"c_ai VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, " +
+			"c_as VARCHAR(16) COLLATE utf8mb4_0900_as_cs, " +
+			"c_uni VARCHAR(16) COLLATE utf8mb4_unicode_ci)"
+		td := registerDDL(t, mock, "r22_pub", ddlPub, 9221)
+		qCtx := queryPublicationTestContext{MockCompilerContext: &mock.ctxt}
+		meta := &SubscriptionMeta{DbName: "tpch", SubName: "sub", Name: "r22_export", QueryDatabaseId: td.DbId}
+
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT id, c_ai, c_as, c_uni FROM r22_pub", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		def, err := BuildQueryPublicationDefinition(qCtx, stmt.(*tree.Select), meta, 1, "", 4)
+		require.NoError(t, err)
+		raw, err := pubsub.EncodeNewQueryPublication(def)
+		require.NoError(t, err)
+		decoded, err := pubsub.DecodeQueryPublication(string(raw))
+		require.NoError(t, err)
+
+		require.Len(t, decoded.Columns, 4)
+		for _, col := range decoded.Columns {
+			require.LessOrEqual(t, col.Charset, uint32(types.CharsetUTF8), "output col %s leaked charset %d", col.Name, col.Charset)
+			require.LessOrEqual(t, col.Type.EnumEncoding, uint32(types.CharsetUTF8), "output col %s leaked EnumEncoding %d", col.Name, col.Type.EnumEncoding)
+		}
+		require.Len(t, decoded.Sources, 1)
+		colByName := make(map[string]*planpb.ColDef, len(td.Cols))
+		for _, c := range td.Cols {
+			colByName[c.Name] = c
+		}
+		for _, sc := range decoded.Sources[0].Columns {
+			require.LessOrEqual(t, sc.Charset, uint32(types.CharsetUTF8), "source col %s leaked charset %d", sc.Name, sc.Charset)
+			require.LessOrEqual(t, sc.Type.EnumEncoding, uint32(types.CharsetUTF8), "source col %s leaked EnumEncoding %d", sc.Name, sc.Type.EnumEncoding)
+			require.True(t, sc.MatchesSourceColumn(colByName[sc.Name]), "source col %s failed MatchesSourceColumn", sc.Name)
+		}
+	})
+
+	// Astra R22-H1: Unaliased computed SELECT projections preserve ParenExpr.ExplicitCollation.
+	t.Run("Astra_R22_H1_unaliased_computed_as_cs_projection", func(t *testing.T) {
+		mock := NewMockOptimizer(false)
+		registerDDL(t, mock, "r22_proj",
+			"CREATE TABLE r22_proj (id INT PRIMARY KEY, v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(12) COLLATE utf8mb4_unicode_ci)",
+			9222)
+		for _, sql := range []string{
+			"SELECT DISTINCT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj",
+			"SELECT DISTINCT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs AS s FROM r22_proj",
+			"SELECT DISTINCT ((CONCAT(v, '') COLLATE utf8mb4_0900_as_cs)) FROM r22_proj",
+			"SELECT DISTINCT CONCAT(u, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj",
+			"(SELECT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj) UNION (SELECT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj)",
+			"SELECT s FROM (SELECT CONCAT(v, '') COLLATE utf8mb4_0900_as_cs FROM r22_proj) d(s) WHERE s = 'a'",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, planContainsASCSKey(p), "expected _uca0900_ai_ci_key(x, true) in %s", sql)
+		}
+	})
+
+	// Neon R22-H2: Bare-name matching and ParenExpr preservation respect ExplicitCollation.
+	t.Run("Neon_R22_H2_bare_name_and_paren_collation_preservation", func(t *testing.T) {
+		mock := newMySQLSpecialOrderMock()
+		registerDDL(t, mock, "r22_order",
+			"CREATE TABLE r22_order (id INT PRIMARY KEY, k VARCHAR(12) COLLATE utf8mb4_bin, v VARCHAR(12) COLLATE utf8mb4_bin, s SET('a', 'A', 'b'))",
+			9223)
+
+		// SELECT k COLLATE utf8mb4_0900_as_cs, id ORDER BY k must sort by base bin column k, not slot 0's AS_CS key.
+		pOrd, err := buildSingleStmt(mock, t, "SELECT k COLLATE utf8mb4_0900_as_cs, id FROM r22_order ORDER BY k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pOrd)
+		require.False(t, planContainsASCSKey(pOrd), "ORDER BY bare k must not inherit slot 0 AS_CS key")
+
+		// No false ambiguity when unaliased projection has explicit COLLATE alongside an alias or bare column k.
+		sortSourceColName := func(p *planpb.Plan) string {
+			qry := p.GetQuery()
+			require.NotNil(t, qry)
+			for _, n := range qry.Nodes {
+				if n.NodeType != planpb.Node_SORT || len(n.OrderBy) == 0 {
+					continue
+				}
+				expr := n.OrderBy[0].Expr
+				for range 8 {
+					col := expr.GetCol()
+					require.NotNil(t, col, "expected SORT key ColRef, got %v", expr)
+					if col.Name != "" {
+						return strings.ToLower(col.Name)
+					}
+					var next *planpb.Expr
+					for _, src := range qry.Nodes {
+						if len(src.BindingTags) > 0 && src.BindingTags[0] == col.RelPos {
+							if src.NodeType == planpb.Node_TABLE_SCAN && src.TableDef != nil && int(col.ColPos) < len(src.TableDef.Cols) {
+								return strings.ToLower(src.TableDef.Cols[col.ColPos].Name)
+							}
+							if int(col.ColPos) < len(src.ProjectList) {
+								next = src.ProjectList[col.ColPos]
+							}
+							break
+						}
+					}
+					require.NotNil(t, next, "unable to resolve SORT ColRef %v", col)
+					expr = next
+				}
+			}
+			t.Fatalf("no Node_SORT found in plan")
+			return ""
+		}
+
+		pNoAmb1, err := buildSingleStmt(mock, t, "SELECT k COLLATE utf8mb4_0900_as_cs, v AS k FROM r22_order ORDER BY k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pNoAmb1)
+		require.True(t, strings.HasSuffix(sortSourceColName(pNoAmb1), "v"), "expected ORDER BY k to resolve alias v, got %s", sortSourceColName(pNoAmb1))
+
+		pNoAmb2, err := buildSingleStmt(mock, t, "SELECT k, k COLLATE utf8mb4_0900_as_cs FROM r22_order ORDER BY k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pNoAmb2)
+		require.True(t, strings.HasSuffix(sortSourceColName(pNoAmb2), "k"), "expected ORDER BY k to resolve bare k, got %s", sortSourceColName(pNoAmb2))
+
+		// GROUP BY s COLLATE utf8mb4_0900_as_cs on SET must keep AS_CS physical key rather than raw bitmap.
+		pSetGrp, err := buildSingleStmt(mock, t, "SELECT COUNT(*) FROM r22_order GROUP BY s COLLATE utf8mb4_0900_as_cs")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pSetGrp)
+		require.True(t, planContainsASCSKey(pSetGrp), "GROUP BY SET COLLATE utf8mb4_0900_as_cs must use AS_CS key")
+
+		// ROLLUP with explicit AS_CS column projection + ORDER BY builds cleanly with AS_CS sort key.
+		pRollup, err := buildSingleStmt(mock, t,
+			"SELECT k COLLATE utf8mb4_0900_as_cs, id FROM r22_order GROUP BY k COLLATE utf8mb4_0900_as_cs, id WITH ROLLUP ORDER BY k COLLATE utf8mb4_0900_as_cs")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pRollup)
+		require.True(t, planContainsASCSKey(pRollup))
+
+		// pkg/sql/util ConvertAccountToAccountIdWithTableCheck preserves ParenExpr.ExplicitCollation.
+		inner := &tree.ParenExpr{
+			Expr:              tree.NewComparisonExpr(tree.EQUAL, tree.NewUnresolvedColName("account"), tree.NewNumVal("sys", "sys", false, tree.P_char)),
+			ExplicitCollation: "utf8mb4_0900_as_cs",
+		}
+		rewritten, changed := sqlutil.ConvertAccountToAccountIdWithTableCheck(inner, true, "sys", 0, map[string]bool{"statement_info": true}, nil)
+		require.True(t, changed)
+		paren, ok := rewritten.(*tree.ParenExpr)
+		require.True(t, ok)
+		require.Equal(t, "utf8mb4_0900_as_cs", paren.ExplicitCollation)
+	})
+
+	// Astra R22-H2: Table-default inherited 0900 pattern column matches declared 0900 subject while true utf8mb4_bin stays binary.
+	t.Run("Astra_R22_H2_inherited_table_default_like", func(t *testing.T) {
+		mock := NewMockOptimizer(false)
+		registerDDL(t, mock, "r22_inherit",
+			"CREATE TABLE r22_inherit ("+
+				"id INT PRIMARY KEY, "+
+				"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, "+
+				"p VARCHAR(12), "+
+				"b VARCHAR(12) COLLATE utf8mb4_bin"+
+				") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+			9224)
+		for _, sql := range []string{
+			"SELECT id FROM r22_inherit WHERE v LIKE p ORDER BY id",
+			"SELECT id FROM r22_inherit WHERE p LIKE v ORDER BY id",
+			"SELECT id FROM r22_inherit WHERE v NOT LIKE p ESCAPE '!' ORDER BY id",
+			"SELECT id FROM r22_inherit WHERE p LIKE 'a' ORDER BY id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, planContainsNamedFunc(p, "_uca0900_ai_ci_like", 3), "expected _uca0900_ai_ci_like in %s", sql)
+		}
+		for _, sql := range []string{
+			"SELECT id FROM r22_inherit WHERE v LIKE b ORDER BY id",
+			"SELECT id FROM r22_inherit WHERE p LIKE b ORDER BY id",
+			"SELECT id FROM r22_inherit WHERE b LIKE p ORDER BY id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.False(t, planContainsNamedFunc(p, "_uca0900_ai_ci_like", 0), "binary column must override 0900 in %s", sql)
+		}
+
+		registerDDL(t, mock, "r22_inherit_as",
+			"CREATE TABLE r22_inherit_as ("+
+				"id INT PRIMARY KEY, "+
+				"v VARCHAR(12) COLLATE utf8mb4_0900_as_cs, "+
+				"p VARCHAR(12), "+
+				"b VARCHAR(12) COLLATE utf8mb4_bin"+
+				") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs",
+			9225)
+		for _, sql := range []string{
+			"SELECT id FROM r22_inherit_as WHERE v LIKE p ORDER BY id",
+			"SELECT id FROM r22_inherit_as WHERE p LIKE v ORDER BY id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, planContainsNamedFunc(p, "_unicode_ci_like", 4), "expected 4-arg _unicode_ci_like in %s", sql)
+		}
+		for _, sql := range []string{
+			"SELECT id FROM r22_inherit_as WHERE v LIKE b ORDER BY id",
+			"SELECT id FROM r22_inherit_as WHERE p LIKE b ORDER BY id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.False(t, planContainsNamedFunc(p, "_unicode_ci_like", 0), "binary column must override 0900_as_cs in %s", sql)
+		}
+	})
+
+	// Astra R22-H3: Session-variable provenance preserves explicit rank-0 consumer collation.
+	t.Run("Astra_R22_H3_session_var_preserves_explicit_collation", func(t *testing.T) {
+		mock := newMySQLSpecialOrderMock()
+		registerDDL(t, mock, "r22_uv",
+			"CREATE TABLE r22_uv (id INT PRIMARY KEY, p VARCHAR(12) COLLATE utf8mb4_0900_as_cs)",
+			9226)
+		uvCtx := &mockUserVarCompilerCtx{
+			CompilerContext: mock.CurrentContext(),
+			vars: map[string]struct {
+				kind     vector.PrepareParamKind
+				identity uint8
+			}{
+				"r22_gen": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+				"r22_leg": {kind: vector.PrepareParamNone, identity: 0},
+			},
+		}
+		buildUV := func(sql string) (*planpb.Plan, error) {
+			stmts, pErr := parsers.Parse(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, pErr, sql)
+			defer stmts[0].Free()
+			return BuildPlan(uvCtx, stmts[0], false)
+		}
+
+		for _, varName := range []string{"@r22_gen", "@r22_leg"} {
+			pLike, err := buildUV("SELECT t.id FROM r22_uv t CROSS JOIN (SELECT " + varName + " AS s) d WHERE (d.s COLLATE utf8mb4_0900_as_cs) LIKE t.p ORDER BY t.id")
+			require.NoError(t, err, varName)
+			assertNoPlannerOnlyCollationInPlan(t, pLike)
+			require.True(t, planContainsNamedFunc(pLike, "_unicode_ci_like", 4), varName)
+
+			pEq, err := buildUV("SELECT ((SELECT " + varName + ") COLLATE utf8mb4_0900_as_cs) = 'a'")
+			require.NoError(t, err, varName)
+			assertNoPlannerOnlyCollationInPlan(t, pEq)
+			require.True(t, planContainsASCSKey(pEq), varName)
+			require.False(t, planContainsNamedFunc(pEq, "_enum_general_ci_key", 0), varName)
+
+			pFn, err := buildUV("SELECT (UPPER(d.s) COLLATE utf8mb4_0900_as_cs) = 'a' FROM (SELECT " + varName + " AS s) d")
+			require.NoError(t, err, varName)
+			assertNoPlannerOnlyCollationInPlan(t, pFn)
+			require.True(t, planContainsASCSKey(pFn), varName)
+
+			_, conflictErr := buildUV("SELECT ((SELECT " + varName + ") COLLATE utf8mb4_0900_as_cs) = ('a' COLLATE utf8mb4_0900_ai_ci)")
+			require.ErrorContains(t, conflictErr, "Illegal mix of collations", varName)
+			var mix *moerr.Error
+			require.ErrorAs(t, conflictErr, &mix, varName)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode(), varName)
+		}
+
+		// Genuine implicit conflict control: general_ci (3) variable vs declared as_cs (278) column without override.
+		_, impErr := buildUV("SELECT t.id FROM r22_uv t CROSS JOIN (SELECT @r22_gen AS s) d WHERE d.s LIKE t.p")
+		require.ErrorContains(t, impErr, "Illegal mix of collations")
+		var mix *moerr.Error
+		require.ErrorAs(t, impErr, &mix)
+		require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+	})
+
+	// Astra R22-M1: Non-text T_any NULL expressions never leave BuildPlan or protobuf carrying 224/255/278.
+	t.Run("Astra_R22_M1_non_text_null_no_planner_collation_escape", func(t *testing.T) {
+		mock := NewMockOptimizer(false)
+		for _, sql := range []string{
+			"SET @r22_n = (SELECT (NULL) AS n) COLLATE utf8mb4_0900_as_cs",
+			"SET @r22_n = (SELECT NULL AS n) COLLATE utf8mb4_0900_as_cs",
+			"SET @r22_n = NULL COLLATE utf8mb4_0900_as_cs",
+			"SET @r22_n = NULL COLLATE utf8mb4_unicode_ci",
+			"SET @r22_s = 'a' COLLATE utf8mb4_0900_as_cs",
+			"PREPARE r22_set_ps FROM 'SET @r22_n = (SELECT (NULL) AS n) COLLATE utf8mb4_0900_as_cs'",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+
+			var checkDCL func(*planpb.Plan)
+			checkDCL = func(pl *planpb.Plan) {
+				dcl := pl.GetDcl()
+				require.NotNil(t, dcl, sql)
+				if sv := dcl.GetSetVariables(); sv != nil {
+					require.Len(t, sv.Items, 1, sql)
+					require.Equal(t, uint32(0), sv.Items[0].Value.Typ.EnumEncoding, sql)
+				}
+				if prep := dcl.GetPrepare(); prep != nil {
+					checkDCL(prep.GetPlan())
+				}
+			}
+			checkDCL(p)
+
+			raw, err := proto.Marshal(p)
+			require.NoError(t, err, sql)
+			var roundTrip planpb.Plan
+			require.NoError(t, proto.Unmarshal(raw, &roundTrip), sql)
+			assertNoPlannerOnlyCollationInPlan(t, &roundTrip)
+		}
+
+		// Preserve BindSetVariableResultType NULL inference (T_any, EnumEncoding=0).
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SET @r22_n = (SELECT (NULL) AS n) COLLATE utf8mb4_0900_as_cs", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		sv := stmt.(*tree.SetVar)
+		res, err := BindSetVariableResultType(sv.Assignments[0].Value, mock.CurrentContext(), false)
+		require.NoError(t, err)
+		require.Equal(t, int32(types.T_any), res.Typ.Id)
+		require.Equal(t, uint32(0), res.Typ.EnumEncoding)
+	})
+
+	// C10 coverage gaps: declared AS_CS column, REGEXP family, HAVING/ORDER ParenExpr, UNION/INTERSECT/EXCEPT, correlated-set pagination.
+	t.Run("C10_coverage_gaps_as_cs_declared_regexp_set_having_pagination", func(t *testing.T) {
+		mock := newMySQLSpecialOrderMock()
+		registerDDL(t, mock, "r22_ascs",
+			"CREATE TABLE r22_ascs (id INT PRIMARY KEY, c VARCHAR(16) COLLATE utf8mb4_0900_as_cs, b VARBINARY(16))",
+			9227)
+		registerDDL(t, mock, "r22_ascs_i",
+			"CREATE TABLE r22_ascs_i (id INT PRIMARY KEY, v BIGINT)",
+			9228)
+
+		for _, sql := range []string{
+			"SELECT id FROM r22_ascs WHERE c = 'a'",
+			"SELECT id FROM r22_ascs WHERE c = b",
+			"SELECT id FROM r22_ascs WHERE c REGEXP 'a'",
+			"SELECT id FROM r22_ascs WHERE REGEXP_LIKE(c, 'a')",
+			"SELECT REGEXP_SUBSTR(c, 'a', 1, 1, 'u') FROM r22_ascs",
+			"SELECT REGEXP_REPLACE(c, 'a', 'X', 1, 0, 'u') FROM r22_ascs",
+			"SELECT REGEXP_INSTR(c, 'a', 1, 1, 0, 'u') FROM r22_ascs",
+			"SELECT c FROM r22_ascs UNION SELECT c FROM r22_ascs",
+			"SELECT c FROM r22_ascs INTERSECT SELECT c FROM r22_ascs",
+			"SELECT c FROM r22_ascs EXCEPT SELECT c FROM r22_ascs",
+			"SELECT CONCAT(c, '') AS k FROM r22_ascs HAVING (k COLLATE utf8mb4_0900_as_cs)",
+			"SELECT id FROM r22_ascs ORDER BY (CONCAT(c, '') COLLATE utf8mb4_0900_as_cs)",
+			"SELECT o.id AS pk, o.c AS k, (SELECT i.v+i.v FROM r22_ascs_i i WHERE i.id=o.id UNION SELECT i.v+i.v FROM r22_ascs_i i WHERE i.id=o.id) AS s FROM r22_ascs o ORDER BY pk, k COLLATE utf8mb4_0900_as_cs LIMIT 1",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
 		}
 	})
 }

@@ -1037,7 +1037,7 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	// the input column gains the utf8mb4_bin selector. Restore the released
 	// input type before assignment so the binder can reproduce the bare column.
 	ref := gen.Expr.GetCol()
-	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct ||
+	if _, direct := bareUnresolvedName(ast); !direct ||
 		ref == nil || ref.ColPos < 0 || int(ref.ColPos) >= pos {
 		return false
 	}
@@ -1218,7 +1218,7 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 	if err := checkSchemaExprFunctions(ctx, planExpr); err != nil {
 		return nil, err
 	}
-	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); direct {
+	if _, direct := bareUnresolvedName(ast); direct {
 		if raw := mysqlSpecialDisplayColumn(planExpr); raw != nil {
 			if makeTypeByPlan2Type(typ).IsNumeric() {
 				planExpr, _ = storedMySQLSpecialTypeExpr(planExpr)

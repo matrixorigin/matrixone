@@ -52,7 +52,7 @@ func lowerIndexColumns(stmt *tree.CreateTable) (*tree.CreateTable, map[string]bo
 		if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "lower") {
 			continue
 		}
-		input, ok := unwrapParenExpr(fn.Exprs[0]).(*tree.UnresolvedName)
+		input, ok := bareUnresolvedName(fn.Exprs[0])
 		if !ok || input.NumParts != 1 {
 			continue
 		}

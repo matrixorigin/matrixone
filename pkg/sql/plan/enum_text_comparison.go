@@ -74,6 +74,9 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 			} else if direct := expr.GetV(); direct != nil {
 				direct.ValueKind, direct.ValueKindBound = uint32(kind), true
 			}
+			if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 {
+				return false, nil
+			}
 			domain := userVariableStringCollation(identity)
 			if !kind.IsString() {
 				domain = stringCollation{identity: uint32(b.connectionStringCollation()), rank: 5}
@@ -125,6 +128,9 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 						changedValueArgs = append(changedValueArgs, arg)
 					}
 				}
+			}
+			if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 {
+				return false, nil
 			}
 			if valueChanged && fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() && len(valueIndexes) != 0 {
 				if isRegexpMatchTypeValueFunc(fnName, len(fn.Args)) &&
@@ -262,7 +268,21 @@ func persistedTextCollation(id uint32) uint32 {
 }
 
 func sanitizePlannerCollationType(typ *plan.Type, clearCoercibility bool) {
-	if typ == nil || !types.T(typ.Id).IsMySQLString() {
+	if typ == nil {
+		return
+	}
+	oid := types.T(typ.Id)
+	if oid == types.T_any {
+		if typ.EnumEncoding != 0 {
+			typ.EnumEncoding = 0
+		}
+		if clearCoercibility {
+			typ.CollationCoercibility = 0
+			typ.CollationCoercibilitySet = false
+		}
+		return
+	}
+	if !oid.IsMySQLString() {
 		return
 	}
 	if persisted := persistedTextCollation(typ.EnumEncoding); persisted != typ.EnumEncoding {
@@ -275,7 +295,14 @@ func sanitizePlannerCollationType(typ *plan.Type, clearCoercibility bool) {
 }
 
 func hasPlannerOnlyCollationType(typ *plan.Type) bool {
-	return typ != nil && types.T(typ.Id).IsMySQLString() &&
+	if typ == nil {
+		return false
+	}
+	oid := types.T(typ.Id)
+	if oid == types.T_any {
+		return typ.EnumEncoding != 0
+	}
+	return oid.IsMySQLString() &&
 		persistedTextCollation(typ.EnumEncoding) != typ.EnumEncoding
 }
 
@@ -1538,6 +1565,20 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		if len(args) == 3 && args[2].Typ.CollationCoercibilitySet && args[2].Typ.CollationCoercibility == 0 {
 			operands = args[:2]
 		}
+		var enriched []*Expr
+		for i, op := range operands {
+			if id, ok := effectiveLikeTableColumnCollation(ctx, op, bindCtx, builder); ok {
+				if enriched == nil {
+					enriched = append([]*Expr(nil), operands...)
+				}
+				copied := *op
+				copied.Typ.EnumEncoding = id
+				enriched[i] = &copied
+			}
+		}
+		if enriched != nil {
+			operands = enriched
+		}
 		selected, found := enumComparisonCollation(operands, bindCtx)
 		if found {
 			if err := selected.conflictError(ctx, name); err != nil {
@@ -1551,7 +1592,8 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			}
 			return enumLikeWithCharset(ctx, converted, selected.identity)
 		}
-		if found && selected.identity == types.EnumCollationLegacy && isUCAPlannerCollation(args[0].Typ.EnumEncoding) {
+		if found && selected.identity == types.EnumCollationLegacy &&
+			(isUCAPlannerCollation(args[0].Typ.EnumEncoding) || isUCAPlannerCollation(operands[0].Typ.EnumEncoding)) {
 			result := append([]*Expr(nil), args...)
 			subject := DeepCopyExpr(args[0])
 			selected.apply(&subject.Typ)

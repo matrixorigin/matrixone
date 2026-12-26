@@ -7550,7 +7550,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	// Preprocess aliases
 	for i := range selectList {
-		_, columnLike := unwrapParenExpr(selectList[i].Expr).(*tree.UnresolvedName)
+		_, columnLike := bareUnresolvedName(selectList[i].Expr)
 		if selectList[i].Expr, err = ctx.qualifyColumnNames(selectList[i].Expr, NoAlias); err != nil {
 			return
 		}
@@ -8836,7 +8836,7 @@ func groupingSetOrderMatchesSelectExpr(
 	if len(aliasCalls) > 0 {
 		if _, bound := orderGroupConcatUsage(qualifiedOrder, aliasCalls); bound {
 			// A bare alias can bind directly to its visible UNION column.
-			if name, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName); ok && name.NumParts == 1 {
+			if name, ok := bareUnresolvedName(astExpr); ok && name.NumParts == 1 {
 				for _, selectExpr := range selectList {
 					if selectExpr.As == nil || selectExpr.As.Empty() ||
 						!strings.EqualFold(selectExpr.As.Compare(), name.ColName()) {
@@ -8924,7 +8924,7 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 			availableNames[selectExpr.As.Compare()] = struct{}{}
 			continue
 		}
-		name, ok := unwrapParenExpr(selectExpr.Expr).(*tree.UnresolvedName)
+		name, ok := bareUnresolvedName(selectExpr.Expr)
 		if ok && !name.Star {
 			availableNames[name.ColName()] = struct{}{}
 		}
@@ -9022,9 +9022,15 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 	var operandBinder *distinctOrderBinder
 	var result []groupingSetStorageOrder
 	for i, order := range orders {
-		switch unwrapParenExpr(order.Expr).(type) {
-		case *tree.NumVal, *tree.UnresolvedName:
-			continue
+		switch unwrapped := unwrapParenExpr(order.Expr).(type) {
+		case *tree.NumVal:
+			if unwrapped.ExplicitCollation == "" {
+				continue
+			}
+		case *tree.UnresolvedName:
+			if unwrapped.ExplicitCollation == "" {
+				continue
+			}
 		}
 		if resolve.bindVisible[i] {
 			continue
@@ -9086,14 +9092,20 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 					available = false
 				}
 			case *tree.UnresolvedName:
-				pos, err := operandBinder.projectColPosition(node, false)
+				lookup := node
+				if node.ExplicitCollation != "" {
+					plain := *node
+					plain.ExplicitCollation = ""
+					lookup = &plain
+				}
+				pos, err := operandBinder.projectColPosition(lookup, false)
 				if err != nil || pos < 0 || int(pos) >= visible {
 					available = false
 					break
 				}
 				if !distinct && node.NumParts == 1 {
 					if alias := ctx.aliasMap[node.ColName()]; alias != nil && alias.idx == pos {
-						if _, direct := unwrapParenExpr(alias.astExpr).(*tree.UnresolvedName); !direct &&
+						if _, direct := bareUnresolvedName(alias.astExpr); !direct &&
 							(ctx.projects[pos].GetLit() == nil || scalarResultMayChangeWhenRepeated(ctx.projects[pos])) {
 							materialized = true
 						}
@@ -9109,7 +9121,9 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 				operands = append(operands, operand{node, *node, pos})
 				probeNames = append(probeNames, probeName)
 				probeTypes = append(probeTypes, columnTypes[pos])
+				collation := node.ExplicitCollation
 				*node = *tree.NewUnresolvedColName(probeName)
+				node.ExplicitCollation = collation
 			}
 			return available
 		})
@@ -10873,14 +10887,7 @@ func appendSelectList(
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
 				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
 			} else {
-				for {
-					if parenExpr, ok := expr.(*tree.ParenExpr); ok {
-						expr = parenExpr.Expr
-					} else {
-						break
-					}
-				}
-				headingExpr := expr
+				headingExpr := unwrapParenExpr(expr)
 				if selectExpr.DisplayExpr != nil {
 					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
 				}
@@ -10905,8 +10912,9 @@ func appendSelectList(
 			// Qualification of a bare merged USING column and unqualified
 			// star expansion emit COALESCE directly. Record these origins
 			// before preprocessing loses the distinction from a user function.
-			switch unwrapParenExpr(selectExpr.Expr).(type) {
-			case tree.UnqualifiedStar, *tree.UnresolvedName:
+			_, isStar := unwrapParenExpr(selectExpr.Expr).(tree.UnqualifiedStar)
+			_, isBare := bareUnresolvedName(selectExpr.Expr)
+			if isStar || isBare {
 				for i := start; i < len(selectList); i++ {
 					if _, merged := selectList[i].Expr.(*tree.FuncExpr); merged {
 						key := windowExprAstKey(selectList[i].Expr)
