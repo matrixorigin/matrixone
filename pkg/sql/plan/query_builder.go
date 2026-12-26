@@ -10545,6 +10545,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 			selectClause.GroupBy.GroupByExprsList = groupByExprsList
 			if len(groupByExprsList) > 1 && !selectClause.GroupBy.Apart && !useSortRollup {
+				recordSelectHeadings(selectClause.Exprs)
 				if rewrittenSelect, hasWindow, rewriteErr := rewriteRollupWindowSelectWithHeadingProvenance(ctx, selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
 					if rewriteErr != nil {
 						return 0, rewriteErr
@@ -12675,6 +12676,9 @@ func rollupWindowOutputAliasWithProvenance(selectExpr tree.SelectExpr) (*tree.CS
 	}
 	if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
 		return tree.NewCStr(colName, 1), headingProvenance{}
+	}
+	if output, ok := selectExpr.ImplicitOutput.(*selectOutputHeading); ok {
+		return tree.NewCStr(output.heading, 1), output.provenance
 	}
 	expr := selectExpr.Expr
 	for {
@@ -16895,10 +16899,13 @@ func appendSelectListWithGroupingOrder(
 					return nil, err
 				}
 			} else {
-				for _, column := range columns {
-					if selectList, err = appendSelectListWithGroupingOrder(builder, ctx, selectList, 0, tree.SelectExpr{Expr: column}); err != nil {
+				recorded := recordedSampleHeadings(&exprs[exprIdx], len(columns))
+				for i, column := range columns {
+					item := []tree.SelectExpr{{Expr: column, ImplicitOutput: recorded[i]}}
+					if selectList, err = appendSelectListWithGroupingOrder(builder, ctx, selectList, 0, item...); err != nil {
 						return nil, err
 					}
+					recorded[i] = item[0].ImplicitOutput
 				}
 			}
 
@@ -16968,7 +16975,7 @@ func appendSelectListWithGroupingOrder(
 				provenance := ctx.generatedHeadingProvenance[int32(exprIdx)]
 				ctx.appendHeading(selectExpr.As.Origin(), provenance)
 			} else {
-				heading, provenance := implicitSelectHeading(expr)
+				heading, provenance := stableSelectHeading(&exprs[exprIdx], expr)
 				ctx.appendHeading(heading, provenance)
 				for {
 					paren, ok := expr.(*tree.ParenExpr)
@@ -17121,6 +17128,64 @@ func SelectOutputColumnName(expr tree.SelectExpr) string {
 	}
 	heading, _ := implicitSelectHeading(expr.Expr)
 	return strings.ToLower(heading)
+}
+
+type selectOutputHeading struct {
+	heading    string
+	provenance headingProvenance
+}
+
+func (o *selectOutputHeading) ImplicitHeading() string { return o.heading }
+
+type sampleOutputHeadings struct {
+	columns []tree.ImplicitSelectOutput
+}
+
+func (o *sampleOutputHeadings) ImplicitHeading() string { return "" }
+
+func recordedSampleHeadings(item *tree.SelectExpr, count int) []tree.ImplicitSelectOutput {
+	if recorded, ok := item.ImplicitOutput.(*sampleOutputHeadings); ok && len(recorded.columns) == count {
+		return recorded.columns
+	}
+	recorded := &sampleOutputHeadings{columns: make([]tree.ImplicitSelectOutput, count)}
+	item.ImplicitOutput = recorded
+	return recorded.columns
+}
+
+func stableSelectHeading(item *tree.SelectExpr, expr tree.Expr) (string, headingProvenance) {
+	if recorded, ok := item.ImplicitOutput.(*selectOutputHeading); ok {
+		return recorded.heading, recorded.provenance
+	}
+	heading, provenance := implicitSelectHeading(expr)
+	if item.ImplicitOutput == nil {
+		item.ImplicitOutput = &selectOutputHeading{heading: heading, provenance: provenance}
+	}
+	return heading, provenance
+}
+
+func recordSelectHeadings(exprs tree.SelectExprs) {
+	for i := range exprs {
+		if exprs[i].As != nil && !exprs[i].As.Empty() {
+			continue
+		}
+		switch expr := exprs[i].Expr.(type) {
+		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal:
+			continue
+		case *tree.SampleExpr:
+			columns, isStar := expr.GetColumns()
+			if isStar {
+				continue
+			}
+			recorded := recordedSampleHeadings(&exprs[i], len(columns))
+			for j, column := range columns {
+				item := []tree.SelectExpr{{Expr: column, ImplicitOutput: recorded[j]}}
+				recordSelectHeadings(item)
+				recorded[j] = item[0].ImplicitOutput
+			}
+			continue
+		}
+		stableSelectHeading(&exprs[i], exprs[i].Expr)
+	}
 }
 
 func implicitSelectHeading(expr tree.Expr) (string, headingProvenance) {
