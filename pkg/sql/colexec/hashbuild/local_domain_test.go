@@ -142,6 +142,30 @@ func TestHashBuildCopiesAreLocalDomainSourcesByParallelism(t *testing.T) {
 	}
 }
 
+// The first of two sources drains its hashes without sizing the filter.
+// Its share of the domain's build time is exactly that drain.
+func TestHashBuildReportsBufferedFlush(t *testing.T) {
+	domain, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 1, 1e6)
+	require.NotNil(t, domain)
+	tc := localDomainBuild(t, newLocalDomainQuery(t), domain, 0, 2)
+	t.Cleanup(domain.Close)
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	t.Cleanup(func() { tc.arg.Free(tc.proc, false, nil) })
+	bat := batch.NewWithSize(1)
+	t.Cleanup(func() { bat.Clean(tc.proc.Mp()) })
+	bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, tc.proc.Mp())
+	bat.SetRowCount(2)
+	require.NoError(t, tc.arg.addLocalDomainKeys(tc.proc, bat))
+	add := tc.arg.ctr.domainElapsed
+	_, before, _ := domain.Stats()
+	tc.arg.completeLocalDomain(false)
+	tc.arg.completeLocalDomain(true)
+	_, after, _ := domain.Stats()
+	stats := tc.arg.OpAnalyzer.GetOpStats().ExtraStats
+	require.Equal(t, int64(2), stats["RuntimeDomainBuildRows"])
+	require.Equal(t, int64(add+after-before), stats["RuntimeDomainBuildElapsedNs"])
+}
+
 // A build that stops before its input ends cannot vouch for the keys it did
 // not see: it releases the probe scans with PASS.
 func TestHashBuildStoppedEarlyPassesItsLocalDomain(t *testing.T) {
