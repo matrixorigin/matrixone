@@ -412,9 +412,11 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 	}
 	up := getDmlPlanCtx()
 	defer putDmlPlanCtx(up)
+	up.tableDef = child
+	up.updateColPosMap = updates
 	if checkReferences {
 		var err error
-		node, up.fkRechecks, err = builder.checkCascadeAssignments(bindCtx, child, node, columns, project, updates)
+		node, err = builder.checkCascadeAssignments(bindCtx, up, node, columns, project)
 		if err != nil {
 			return err
 		}
@@ -424,10 +426,8 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 	sink := appendSinkNodeWithTag(builder, bindCtx, node, tag)
 	builder.keepSinkColumns(sink)
 	up.objRef = target.ref
-	up.tableDef = child
 	up.updatePkCol = primaryKeyUpdated(child, updates)
 	up.updateColLength = len(updates)
-	up.updateColPosMap = updates
 	up.rowIdPos = target.rowID
 	up.sourceStep = builder.appendStep(sink)
 	up.isFkRecursionCall = true
@@ -461,21 +461,39 @@ func carriesDeleteValue(writes []deleteAssignment) bool {
 	return slices.ContainsFunc(writes, func(w deleteAssignment) bool { return w.value != nil })
 }
 
+// A guarded generated column keeps its original slot and cannot defer a check.
+func (up *dmlPlanCtx) recomputesFK(builder *QueryBuilder, fk *plan.ForeignKeyDef) bool {
+	table := up.tableDef
+	return slices.ContainsFunc(up.fkGenerated, func(i int) bool {
+		col := table.Cols[i]
+		return slices.Contains(fk.Cols, col.ColId) &&
+			unsupportedGeneratedKeyChange(builder, table, col, slices.Contains(table.Pkey.GetNames(), col.Name)) == ""
+	})
+}
+
 // A cascade proves one reference, not every FK sharing the column.
 // Check competing assignments while their match markers are available.
 // Other references need the complete child key, including generated values.
 func (builder *QueryBuilder) checkCascadeAssignments(
-	bindCtx *BindContext, table *TableDef, node int32,
-	columns map[uint64][]deleteAssignment, project []*Expr, updates map[string]int,
-) (int32, []*plan.ForeignKeyDef, error) {
+	bindCtx *BindContext, up *dmlPlanCtx, node int32,
+	columns map[uint64][]deleteAssignment, project []*Expr,
+) (int32, error) {
 	ctx := builder.GetContext()
-	var rechecks []*plan.ForeignKeyDef
+	table, updates := up.tableDef, up.updateColPosMap
 	var checks []*Expr
 	var positions []int
 	for i, col := range table.Cols {
 		writes := columns[col.ColId]
 		if !carriesDeleteValue(writes) {
 			continue
+		}
+		if len(writes) > 1 && positions == nil {
+			positions = updateRowPositions(table, updates)
+			if slices.ContainsFunc(table.Cols, func(c *ColDef) bool { return c.GeneratedCol != nil }) {
+				if err := up.prepareFKGeneratedColumns(); err != nil {
+					return 0, err
+				}
+			}
 		}
 		value := project[updates[col.Name]]
 		for _, fk := range table.Fkeys {
@@ -486,8 +504,8 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 				return w.fk.ForeignTbl == fk.ForeignTbl && w.fk.Name == fk.Name
 			})
 			if k < 0 {
-				if !slices.Contains(rechecks, fk) {
-					rechecks = append(rechecks, fk)
+				if !slices.Contains(up.fkRechecks, fk) {
+					up.fkRechecks = append(up.fkRechecks, fk)
 				}
 				continue
 			}
@@ -501,16 +519,18 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 			reason := "lossy foreign key cascade on column '" + col.Name + "'"
 			if len(writes) > 1 {
 				reason = "conflicting foreign key actions on column '" + col.Name + "'"
-				if positions == nil {
-					positions = updateRowPositions(table, updates)
-				}
-				unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(project[i])})
-				if err != nil {
-					return 0, nil, err
-				}
-				allowed, err = nullableOrUnchangedFK(ctx, table, fk, project, positions, unchanged)
-				if err != nil {
-					return 0, nil, err
+				// A possible writer can miss this row. Only test unchanged/NULL
+				// here for keys that won't be recomputed and checked later.
+				// Matched proposals must still agree with the assignment below.
+				if !up.recomputesFK(builder, fk) {
+					unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(project[i])})
+					if err != nil {
+						return 0, err
+					}
+					allowed, err = nullableOrUnchangedFK(ctx, table, fk, project, positions, unchanged)
+					if err != nil {
+						return 0, err
+					}
 				}
 			}
 			want := w.value
@@ -519,15 +539,15 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 			}
 			equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(want)})
 			if err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			allowed, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{DeepCopyExpr(w.match), equal, allowed})
 			if err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			check, err := bindForeignKeyUpdateAssertion(ctx, allowed, reason)
 			if err != nil {
-				return 0, nil, err
+				return 0, err
 			}
 			checks = append(checks, check)
 		}
@@ -535,7 +555,7 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 	if len(checks) > 0 {
 		node = builder.appendRowBoundFilter(bindCtx, node, checks, nil)
 	}
-	return node, rechecks, nil
+	return node, nil
 }
 
 // Each input row is a surviving reference to a key that is going away.

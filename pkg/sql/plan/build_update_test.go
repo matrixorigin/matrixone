@@ -74,6 +74,36 @@ func TestRestrictedFKChecksUseSQLEquality(t *testing.T) {
 	require.Equal(t, []bool{true, false, true, true}, vector.MustFixedColNoTypeCheck[bool](allowed))
 }
 
+func TestCascadeRecomputedKeyUsesMaterializedColumns(t *testing.T) {
+	typ := Type{Id: int32(types.T_int32)}
+	derived := func(pos int32) *plan.GeneratedCol {
+		return &plan.GeneratedCol{IsStored: true, Expr: GetColExpr(typ, 0, pos)}
+	}
+	table := &TableDef{
+		Cols: []*ColDef{
+			{Name: "x", ColId: 10},
+			{Name: "other", ColId: 11},
+			{Name: "g", ColId: 12, GeneratedCol: derived(0)},
+			{Name: "y", ColId: 13, GeneratedCol: derived(2)},
+			{Name: "z", ColId: 14, GeneratedCol: derived(1)},
+		},
+		Name2ColIndex: map[string]int32{"x": 0, "other": 1, "g": 2, "y": 3, "z": 4},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"y"}},
+	}
+	up := &dmlPlanCtx{tableDef: table, updateColPosMap: map[string]int{"x": 5}}
+	require.NoError(t, up.prepareFKGeneratedColumns())
+	fk := &plan.ForeignKeyDef{Cols: []uint64{10, 13}}
+	b := NewQueryBuilder(plan.Query_DELETE, NewMockCompilerContext(true), false, false)
+	require.True(t, up.recomputesFK(b, fk), "a transitive dependency is recomputed")
+	require.False(t, up.recomputesFK(b, &plan.ForeignKeyDef{Cols: []uint64{10, 14}}), "an unrelated generated column keeps its old slot")
+
+	// REPLACE guards changes to a generated primary key instead of assigning it.
+	b.qry.StmtType = plan.Query_INSERT
+	require.False(t, up.recomputesFK(b, fk))
+	table.Pkey = nil
+	require.True(t, up.recomputesFK(b, fk), "a missing primary-key descriptor cannot guard y")
+}
+
 func TestFKParentWithoutActionGraph(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	ctx.id2name = map[uint64]string{2: "outside", 3: "child", 4: "descendant", 5: "cycle_a", 6: "cycle_b"}

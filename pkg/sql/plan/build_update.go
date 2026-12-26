@@ -544,6 +544,23 @@ func updateRowPositions(table *TableDef, updates map[string]int) []int {
 	return rowPositions
 }
 
+// Both assignment validation and projection use the same dependency closure.
+// An empty, non-nil slice records that no generated column is affected.
+func (up *dmlPlanCtx) prepareFKGeneratedColumns() error {
+	if up.fkGenerated != nil {
+		return nil
+	}
+	generated, err := affectedGeneratedColumns(up.tableDef, slices.Collect(maps.Keys(up.updateColPosMap)))
+	if err != nil {
+		return err
+	}
+	if generated == nil {
+		generated = []int{}
+	}
+	up.fkGenerated = generated
+	return nil
+}
+
 // A cascade and a generated expression can change different parts of one
 // key. Check that key once, after materializing the complete new row.
 func appendForeignKeyUpdate(
@@ -562,21 +579,20 @@ func appendForeignKeyUpdate(
 			return last, rowTag, err
 		}
 	}
-	var generated []int
-	var err error
 	if hasGenerated {
-		generated, err = affectedGeneratedColumns(table, slices.Collect(maps.Keys(update.updateColPosMap)))
-		if err != nil {
+		if err := update.prepareFKGeneratedColumns(); err != nil {
 			return -1, rowTag, err
 		}
 	}
+	var err error
+	generated := update.fkGenerated
 	if len(generated) == 0 && len(update.fkRechecks) == 0 {
 		return last, rowTag, nil
 	}
 	rowPositions := updateRowPositions(table, update.updateColPosMap)
 	for _, i := range generated {
 		col := table.Cols[i]
-		changesPK := table.Pkey != nil && slices.Contains(table.Pkey.Names, col.Name)
+		changesPK := slices.Contains(table.Pkey.GetNames(), col.Name)
 		if reason := unsupportedGeneratedKeyChange(builder, table, col, changesPK); reason != "" {
 			// After this assertion, later columns and the writer can use the
 			// existing value. Keep the key out of the index update assignments.

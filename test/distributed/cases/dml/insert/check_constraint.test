@@ -589,4 +589,23 @@ delete from fk_origin where id in (17, 18);
 select id, x, y from fk_linked_leaf order by id;
 select u, v, pid from fk_linked order by u;
 
+-- Both cascades can assign x, but an unchanged parent key makes no proposal.
+-- A final NULL exempts that reference, never a real disagreement on x.
+create table fk_overlap(
+    id int, x int,
+    y int generated always as (if(x >= 40, null, x + 1)) stored,
+    foreign key(x) references fk_single(g) on update cascade,
+    foreign key(x, y) references fk_compound(g, tenant) on update cascade
+);
+insert into fk_origin values (31), (32);
+insert into fk_single(pid, fallback) values (31, 41), (32, 42);
+insert into fk_compound(tenant, pid, fallback) values (32, 31, 31), (33, 32, 43);
+insert into fk_overlap(id, x) values (310, 31), (320, 32);
+delete from fk_origin where id in (31, 32);
+select id from fk_origin where id in (31, 32) order by id;
+select id, x, y from fk_overlap order by id;
+delete from fk_origin where id = 31;
+select pid, g, tenant from fk_compound where tenant in (32, 33) order by tenant;
+select id, x, y from fk_overlap order by id;
+
 drop database check_constraint_test;
