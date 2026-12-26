@@ -9582,6 +9582,7 @@ func rebindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
+	ctx = function.WithBoundTrimBinding(ctx, original.GetFunc().GetObj())
 	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
 	if err == nil && plan.IsGuardedLiteralCase(original) {
