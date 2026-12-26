@@ -53,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -190,9 +191,6 @@ func NewService(
 	srv.stopper = stopper.NewStopper("cn-service", stopper.WithLogger(srv.logger))
 
 	srv.registerServices()
-	srv.gcReader.CNID = cfg.UUID
-	srv.gcReader.Generation = uuid.NewString()
-	srv.gcReader.QueryAddress = srv.queryServiceServiceAddr()
 
 	pu := config.NewParameterUnit(
 		&cfg.Frontend,
@@ -266,20 +264,27 @@ func NewService(
 	srv._txnClient = pu.TxnClient
 	srv.pu.CNMemoryThrottler = srv.CNMemoryThrottler
 
-	// The engine may start internal transactions before the SQL listener opens.
-	if err = srv.registerGCReader(ctx); err != nil {
+	// Failed startup has the same drain obligation as an ordinary exit.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, srv.closeService())
+		}
+	}()
+	// Publish only a committed generation. The engine can start internal
+	// transactions before either RPC or SQL ingress is open.
+	if err = srv.registerGCReader(ctx, logservicepb.GCReader{
+		CNID:         cfg.UUID,
+		Generation:   uuid.NewString(),
+		QueryAddress: srv.queryServiceServiceAddr(),
+	}); err != nil {
+		return nil, err
+	}
+	if err = srv.startCNStoreHeartbeat(); err != nil {
 		return nil, err
 	}
 	if err = srv.initMOServer(ctx, pu, srv.aicm); err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			_ = srv.mo.Stop()
-			srv.cancelEngine()
-			err = srv.cleanupFailedEngineInit(err)
-		}
-	}()
 
 	server, err := morpc.NewRPCServer(
 		"pipeline-server",
@@ -473,7 +478,12 @@ func (s *service) closeService() error {
 			s.closeTaskHolder,
 			s.closeMongoDBRuntime,
 			s.closePipelineAdmission,
-			s.server.Close,
+			func() error {
+				if s.server != nil {
+					return s.server.Close()
+				}
+				return nil
+			},
 			s.waitPipelineHandlers,
 			s.stopEngineStats,
 			func() error {
@@ -528,14 +538,6 @@ func (s *service) closeService() error {
 		}
 	})
 	return s.closeErr
-}
-
-func (s *service) cleanupFailedEngineInit(cause error) error {
-	s.stopEngineStats()
-	if err := s.closeEngineGCPool(); err != nil {
-		return errors.Join(cause, err)
-	}
-	return cause
 }
 
 func (s *service) closeEngineGCPool() error {
@@ -711,6 +713,9 @@ func (s *service) GetFinalVersion() string {
 }
 
 func (s *service) stopFrontend() error {
+	if s.mo == nil {
+		return nil
+	}
 	defer logutil.LogClose(s.logger, "cnservice/frontend")()
 	return s.mo.Stop()
 }
@@ -851,7 +856,7 @@ func (s *service) initMOServer(ctx context.Context, pu *config.ParameterUnit, ai
 	}
 	if err != nil {
 		cancelEngine()
-		return s.cleanupFailedEngineInit(err)
+		return err
 	}
 	s.cancelEngine = cancelEngine
 
@@ -916,10 +921,6 @@ func (s *service) getHAKeeperClient() (client logservice.CNHAKeeperClient, err e
 		ss, ok := runtime.ServiceRuntime(s.cfg.UUID).GetGlobalVariables(runtime.StatusServer)
 		if ok {
 			ss.(*status.Server).SetHAKeeperClient(client)
-		}
-
-		if err = s.startCNStoreHeartbeat(); err != nil {
-			return
 		}
 	})
 	client = s._hakeeperClient

@@ -25,7 +25,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 )
 
-func (s *service) registerGCReader(parent context.Context) error {
+func (s *service) registerGCReader(parent context.Context, reader pb.GCReader) error {
 	ctx, cancel := context.WithTimeout(parent, s.cfg.HAKeeper.DiscoveryTimeout.Duration)
 	defer cancel()
 	for {
@@ -41,7 +41,7 @@ func (s *service) registerGCReader(parent context.Context) error {
 		}
 		err = s._hakeeperClient.UpdateGCReader(ctx, pb.GCReaderUpdate{
 			Action:       pb.RegisterGCReader,
-			Reader:       s.gcReader,
+			Reader:       reader,
 			Revision:     details.GCReaders.Revision,
 			RemoteCutoff: details.GCReaders.RemoteCutoff,
 		})
@@ -51,6 +51,7 @@ func (s *service) registerGCReader(parent context.Context) error {
 		if err != nil {
 			return err
 		}
+		s.gcReader = reader
 		s.initialRemoteCutoff = details.GCReaders.RemoteCutoff
 		s.logger.Info("registered GC reader", zap.String("cn", s.gcReader.CNID), zap.String("generation", s.gcReader.Generation))
 		return nil
@@ -61,7 +62,8 @@ func (s *service) registerGCReader(parent context.Context) error {
 // and transaction client have shut down successfully. Never infer a drain
 // from a lost heartbeat or an empty routing table.
 func (s *service) retireGCReader() error {
-	if s._txnClient == nil || !s._txnClient.MinTimestamp().IsEmpty() {
+	// A startup failure before client construction has never admitted work.
+	if (s._txnClient == nil && s.storeEngine != nil) || (s._txnClient != nil && !s._txnClient.MinTimestamp().IsEmpty()) {
 		return moerr.NewInternalErrorNoCtxf("cannot confirm GC reader drain for CN %s generation %s", s.gcReader.CNID, s.gcReader.Generation)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.HAKeeper.HeatbeatTimeout.Duration)

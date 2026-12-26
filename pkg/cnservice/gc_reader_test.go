@@ -37,6 +37,8 @@ type gcReaderKeeper struct {
 	err      error
 }
 
+func (k *gcReaderKeeper) Close() error { return nil }
+
 func (k *gcReaderKeeper) GetClusterDetails(context.Context) (pb.ClusterDetails, error) {
 	return pb.ClusterDetails{GCReaders: k.registry}, nil
 }
@@ -57,6 +59,8 @@ type gcReaderTxns struct {
 	cutoff timestamp.Timestamp
 }
 
+func (*gcReaderTxns) Close() error { return nil }
+
 func (c *gcReaderTxns) MinTimestamp() timestamp.Timestamp { return c.min }
 
 func (c *gcReaderTxns) FenceRemoteSnapshots(ts timestamp.Timestamp) timestamp.Timestamp {
@@ -68,17 +72,18 @@ func TestGCReaderAdmissionAndDrain(t *testing.T) {
 	hk := &gcReaderKeeper{}
 	txns := &gcReaderTxns{}
 	r := pb.GCReader{CNID: "cn", Generation: uuid.NewString(), QueryAddress: "query"}
-	s := &service{cfg: &Config{}, logger: zap.NewNop(), gcReader: r, _hakeeperClient: hk, _txnClient: txns}
+	s := &service{cfg: &Config{}, logger: zap.NewNop(), _hakeeperClient: hk, _txnClient: txns}
 	s.cfg.HAKeeper.DiscoveryTimeout.Duration = time.Second
 	s.cfg.HAKeeper.HeatbeatTimeout.Duration = time.Second
-	require.Error(t, s.registerGCReader(t.Context()))
+	require.Error(t, s.registerGCReader(t.Context(), r))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, s.registerGCReader(ctx), context.Canceled)
+	require.ErrorIs(t, s.registerGCReader(ctx, r), context.Canceled)
 	require.Empty(t, hk.updates)
+	require.Empty(t, s.gcReader.Generation)
 	hk.registry = &pb.GCReaderRegistry{}
 	hk.err = logservice.ErrGCReaderRegistryChanged
-	require.NoError(t, s.registerGCReader(t.Context()))
+	require.NoError(t, s.registerGCReader(t.Context(), r))
 	require.Equal(t, []pb.GCReaderUpdate{
 		{Action: pb.RegisterGCReader, Reader: r},
 		{Action: pb.RegisterGCReader, Reader: r, Revision: 1},

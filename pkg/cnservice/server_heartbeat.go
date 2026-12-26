@@ -29,11 +29,6 @@ import (
 )
 
 func (s *service) startCNStoreHeartbeat() error {
-	if s._hakeeperClient == nil {
-		if _, err := s.getHAKeeperClient(); err != nil {
-			return err
-		}
-	}
 	return s.stopper.RunNamedTask("cnservice-heartbeat", s.heartbeatTask)
 }
 
