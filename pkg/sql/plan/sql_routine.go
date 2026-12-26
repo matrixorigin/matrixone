@@ -203,6 +203,9 @@ func (scope routineScope) consume(expr tree.Expr) {
 		case *tree.FuncExpr:
 			name := bareFunctionName(n)
 			switch name {
+			case "in_range":
+				// Reversed bounds fold to false without evaluating the value.
+				return false
 			case "if", "iff", "ifnull", "coalesce", "nullif":
 				if len(n.Exprs) > 0 {
 					scope.consume(n.Exprs[0])

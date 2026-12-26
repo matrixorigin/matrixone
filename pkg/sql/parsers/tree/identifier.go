@@ -142,23 +142,22 @@ func (node *UnresolvedName) ColNameOrigin() string {
 }
 
 func (node *UnresolvedName) Format(ctx *FmtCtx) {
-	if ctx.formatName != nil && ctx.formatName(ctx, node) {
-		return
-	}
-	for i := node.NumParts - 1; i >= 0; i-- {
-		name := node.CStrParts[i].Origin()
-		if ctx.normalizeExprNames {
-			name = node.CStrParts[i].Compare()
+	if ctx.formatName == nil || !ctx.formatName(ctx, node) {
+		for i := node.NumParts - 1; i >= 0; i-- {
+			name := node.CStrParts[i].Origin()
+			if ctx.normalizeExprNames {
+				name = node.CStrParts[i].Compare()
+			}
+			ctx.WriteIdentifier(Identifier(name))
+			if i > 0 {
+				ctx.WriteByte('.')
+			}
 		}
-		ctx.WriteIdentifier(Identifier(name))
-		if i > 0 {
-			ctx.WriteByte('.')
+		if node.Star && node.NumParts > 0 {
+			ctx.WriteString(".*")
+		} else if node.Star {
+			ctx.WriteByte('*')
 		}
-	}
-	if node.Star && node.NumParts > 0 {
-		ctx.WriteString(".*")
-	} else if node.Star {
-		ctx.WriteByte('*')
 	}
 	if node.ExplicitCollation != "" {
 		ctx.WriteString(" collate ")

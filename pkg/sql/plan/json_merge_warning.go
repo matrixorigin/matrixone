@@ -179,10 +179,7 @@ func jsonMergeFuncAstName(fn *tree.FuncExpr) string {
 	if fn == nil {
 		return ""
 	}
-	if ref, ok := fn.Func.FunctionReference.(*tree.UnresolvedName); ok {
-		return ref.ColName()
-	}
-	return ""
+	return bareFunctionName(fn)
 }
 
 // appendJSONMergeWarningsInExpr records warnings for syntactic JSON_MERGE call

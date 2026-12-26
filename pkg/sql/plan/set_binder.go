@@ -77,8 +77,7 @@ func (s *SetBinder) BindExpr(expr tree.Expr, i int32, b bool) (*plan.Expr, error
 		if !ok {
 			return nil, moerr.NewNYIf(s.GetContext(), "invalid function expr '%v'", exprImpl)
 		}
-		funcName := funcRef.ColName()
-		if _, ok := funcNeedsTxn[funcName]; ok {
+		if _, ok := funcNeedsTxn[bareFunctionName(exprImpl)]; ok {
 			return nil, moerr.NewInvalidInputf(s.GetContext(), "function %s is not allowed in the set expression", funcRef.ColNameOrigin())
 		}
 	}

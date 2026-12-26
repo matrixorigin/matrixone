@@ -428,11 +428,7 @@ func makeTimeWindowProjectionExpr(ctx context.Context, bindCtx *BindContext, ast
 
 func isCountFuncExpr(astExpr tree.Expr) bool {
 	funcExpr, ok := astExpr.(*tree.FuncExpr)
-	if !ok {
-		return false
-	}
-	funcRef, ok := funcExpr.Func.FunctionReference.(*tree.UnresolvedName)
-	return ok && strings.EqualFold(funcRef.ColName(), "count")
+	return ok && bareFunctionName(funcExpr) == "count"
 }
 
 const groupConcatOrderConfigVersion = byte(2)
