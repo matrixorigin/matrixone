@@ -235,7 +235,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	// A single-key lookup pairs the survivor with its stored match. They
 	// can belong to different partitions even when the key is unchanged.
 	var oldRouting []int32
-	if len(keys) == 1 && (isFakePK || !replacePKDeterminesRoute(tableDef, routing)) {
+	if len(keys) == 1 && !keys[0].determinesRoute(tableDef, routing) {
 		oldRouting = routing
 	}
 	inputWidth := len(selectNode.ProjectList)

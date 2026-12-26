@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/stretchr/testify/require"
 )
@@ -180,20 +181,90 @@ func TestReplacePayloadStaysOutOfKeyReplay(t *testing.T) {
 	require.Equal(t, 1, actionJoins)
 }
 
+func TestReplacePartitionRouting(t *testing.T) {
+	for _, tc := range []struct {
+		table, sql string
+		columns    []int32
+		move       bool
+	}{
+		{"dept", "replace into dept values (1,null,'A'),(1,null,'B')", []int32{2}, true},
+		{"dept", "replace into dept values (1,null,'A')", []int32{0}, false},
+		{"fake_pk_t", "replace into fake_pk_t values (1,'A'),(1,'B')", []int32{1}, true},
+		{"fake_pk_comp", "replace into fake_pk_comp values (1,2,'A')", []int32{0, 1}, false},
+		{"fake_pk_t", "replace into fake_pk_t values (7,'A')", []int32{0}, false},
+		{"fake_pk_t", "replace into fake_pk_t values (null,'A')", []int32{1}, false},
+		{"dept_composite_uk", "replace into dept_composite_uk values (1,null,'A')", []int32{0, 2}, true},
+		{"dept", "replace into dept values (1,'x','A'),(1,'y','B')", []int32{2}, false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			table := mock.ctxt.tables[tc.table]
+			table.FeatureFlag |= features.Partitioned
+			table.Partition = &planpb.Partition{}
+			for _, pos := range tc.columns {
+				table.Partition.PartitionDefs = append(table.Partition.PartitionDefs, &planpb.PartitionDef{
+					Def: GetColExpr(table.Cols[pos].Typ, 0, pos),
+				})
+			}
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			var main *planpb.UpdateCtx
+			for _, n := range p.GetQuery().Nodes {
+				if n.NodeType == planpb.Node_MULTI_UPDATE && len(n.UpdateCtxList) > 0 && n.UpdateCtxList[0].TableDef.Name == tc.table {
+					main = n.UpdateCtxList[0]
+				}
+			}
+			require.NotNil(t, main)
+			width := len(tc.columns)
+			route := main.PartitionCols
+			if tc.move || width > 1 {
+				require.Len(t, route, 2*width)
+				if tc.move {
+					require.NotEqual(t, route[:width], route[width:])
+					for i, pos := range tc.columns {
+						require.Equal(t, main.InsertCols[pos], route[width+i])
+					}
+				} else {
+					require.Equal(t, route[:width], route[width:])
+					for i, pos := range tc.columns {
+						require.Equal(t, main.InsertCols[pos], route[i])
+					}
+				}
+			} else {
+				require.Len(t, route, 1)
+			}
+		})
+	}
+}
+
 func TestReplacePKDeterminesRoute(t *testing.T) {
+	pk := replaceConflictKey{index: -1}
 	integer := planpb.Type{Id: int32(types.T_int32)}
 	table := &TableDef{
 		Cols: []*ColDef{{Name: "g", Typ: integer}, {Name: "p", Typ: integer}, {Name: "i", Typ: integer}},
 		Pkey: &planpb.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: []string{"i", "g"}},
 	}
-	require.True(t, replacePKDeterminesRoute(table, nil))
-	require.True(t, replacePKDeterminesRoute(table, []int32{0}))
-	require.True(t, replacePKDeterminesRoute(table, []int32{0, 2}))
-	require.False(t, replacePKDeterminesRoute(table, []int32{0, 1}))
+	require.True(t, pk.determinesRoute(table, nil))
+	require.True(t, pk.determinesRoute(table, []int32{0}))
+	require.True(t, pk.determinesRoute(table, []int32{0, 2}))
+	require.False(t, pk.determinesRoute(table, []int32{0, 1}))
 	table.Cols[0].Typ.Id = int32(types.T_float64)
-	require.False(t, replacePKDeterminesRoute(table, []int32{0}), "SQL equality can collapse signed zeros")
+	require.False(t, pk.determinesRoute(table, []int32{0}), "SQL equality can collapse signed zeros")
 	table.Pkey.Names = nil
-	require.False(t, replacePKDeterminesRoute(table, []int32{2}), "missing composite key metadata")
+	require.False(t, pk.determinesRoute(table, []int32{2}), "missing composite key metadata")
+}
+
+func TestReplaceUniqueKeyDeterminesRoute(t *testing.T) {
+	key := replaceConflictKey{index: 0}
+	col := &ColDef{Name: "code", Typ: planpb.Type{Id: int32(types.T_varchar)}, Default: &planpb.Default{NullAbility: true}}
+	idx := &planpb.IndexDef{Unique: true, TableExist: true, IndexTableName: "uk_code", Parts: []string{"code"}}
+	table := &TableDef{Cols: []*ColDef{col}, Indexes: []*planpb.IndexDef{idx}}
+	require.True(t, key.determinesRoute(table, []int32{0}), "a NULL unique key cannot match a victim")
+	idx.IndexAlgoParams = `{"prefix_lengths":"code:2"}`
+	require.False(t, key.determinesRoute(table, []int32{0}), "matching prefixes do not determine the full route")
+	idx.IndexAlgoParams = ""
+	idx.TableExist = false
+	require.False(t, key.determinesRoute(table, []int32{0}), "incomplete index metadata")
 }
 
 func expressionContainsFunction(expr *planpb.Expr, name string) bool {

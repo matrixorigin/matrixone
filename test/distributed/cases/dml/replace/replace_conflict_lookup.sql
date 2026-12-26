@@ -180,4 +180,13 @@ replace into routed_heap values (7,2,20),(7,3,30),(8,4,40);
 select row_count();
 select * from routed_heap order by id;
 
+-- A matching full UNIQUE key fixes the partition. NULL keys still
+-- insert independently and share the batch with actual replacements.
+create table keyed_heap (g int,u int,v int,unique(g,u),key ix(v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into keyed_heap values (1,1,10),(4,2,40);
+replace into keyed_heap values (1,1,11),(1,1,12),(1,null,13),(1,null,14),(4,2,42);
+select row_count();
+select * from keyed_heap where g=1 order by v;
+select g,v from keyed_heap force index(ix) where v>0 order by v;
+
 drop database replace_conflict_lookup_27141;

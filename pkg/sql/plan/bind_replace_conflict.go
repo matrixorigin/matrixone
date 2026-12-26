@@ -235,7 +235,7 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 	for _, pos := range routing {
 		cols = append(cols, GetColExpr(table.Cols[pos].Typ, oldTag, pos))
 	}
-	if ordered && keys[0].index < 0 && replacePKDeterminesRoute(table, routing) {
+	if ordered && keys[0].index < 0 && keys[0].determinesRoute(table, routing) {
 		oldPK := oldPos[table.Name+"."+table.Pkey.PkeyColName][1]
 		return builder.packReplaceByPK(ctx, writers, writerTag, victims, outputTag, cols, source.ordinal, keys[0].pos, oldPK, routing)
 	}
@@ -275,18 +275,24 @@ func (builder *QueryBuilder) replaceDeleteRoute(rowID, old, next *Expr) (*Expr, 
 	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{matched, old, DeepCopyExpr(next)})
 }
 
-// A real PK can stay unchanged across a partition move. Only combine
-// images when PK equality proves equality of every routing input.
-func replacePKDeterminesRoute(table *TableDef, routing []int32) bool {
+// A conflict fixes the route only when equality on the complete key
+// implies equality on every routing column. NULL unique keys never match.
+func (key replaceConflictKey) determinesRoute(table *TableDef, routing []int32) bool {
 	if len(routing) == 0 {
 		return true
 	}
-	pk, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(table)
+	var positions []int32
+	var ok bool
+	if key.index < 0 {
+		positions, ok = sqlEqualityCompatiblePrimaryKeyColumnPositions(table)
+	} else {
+		positions, ok = sqlEqualityCompatibleUniqueIndexColumnPositions(table, table.Indexes[key.index])
+	}
 	if !ok {
 		return false
 	}
 	for _, pos := range routing {
-		if !slices.Contains(pk, pos) {
+		if !slices.Contains(positions, pos) {
 			return false
 		}
 	}

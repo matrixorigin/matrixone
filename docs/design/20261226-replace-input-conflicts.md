@@ -138,7 +138,13 @@ pass the stored and final routing columns to the existing two-phase
 partition writer. Both phases route the entire batch. For an unmatched
 insert, the delete phase uses the new route and the NULL RowID suppresses
 the delete. Test the RowID for this choice because a stored routing column
-may be NULL. If the PK fixes the route, prune once using the insert columns.
+may be NULL.
+
+Prune once using the insert columns when equality on the sole active PK
+or UNIQUE key fixes every routing input. A nullable UNIQUE key is safe
+here because a NULL key cannot select a stored row. A prefix match or a
+lossy comparison cannot prove that the routing values are identical.
+Keep both phases in those cases.
 
 The PK validation scan can capture raw stored columns directly. Prefixes,
 collation weights and serialized keys have their own projection slots.
