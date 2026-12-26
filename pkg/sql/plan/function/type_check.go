@@ -382,6 +382,11 @@ func fixedTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
 
 		return true, t1, t2
 	}
+	// JSON is read as DOUBLE, so a FLOAT next to it must be widened as well.
+	// FLOAT with a declared DOUBLE has no rule here yet (#31900).
+	if hasJSON && s1.Oid != s2.Oid && s1.Oid.IsFloat() && s2.Oid.IsFloat() {
+		return true, types.T_float64.ToType(), types.T_float64.ToType()
+	}
 	return hasJSON, s1, s2
 }
 

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -1038,4 +1039,35 @@ func TestPipelineSpoolSwappedColumnSizesFitAllocationAccount(t *testing.T) {
 	account.Seal()
 	_, err = registry.Finalize(account)
 	require.NoError(t, err)
+}
+
+func TestSingleSlotSpoolWaitsForRelease(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	src := newSpoolTestBatch(t, mp, 1)
+	defer src.Clean(mp)
+	synctest.Test(t, func(t *testing.T) {
+		sp := NewSingleSlotSpool(mp)
+		defer sp.FinalizeAfterConsumersQuiesced()
+		for i := range 2 {
+			done, err := sp.SendBatch(t.Context(), 0, src, nil)
+			require.NoError(t, err)
+			require.False(t, done)
+			ctx, cancel := context.WithCancel(t.Context())
+			ready := make(chan bool, 1)
+			go func() { ready <- sp.WaitForCapacity(ctx) }()
+			_, err = sp.ReceiveBatch(0)
+			require.NoError(t, err)
+			synctest.Wait()
+			require.Empty(t, ready, "receiving a batch does not release it")
+			if i == 1 {
+				cancel()
+			}
+			sp.ReleaseCurrent(0)
+			require.Equal(t, i == 0, <-ready)
+			cancel()
+		}
+		sp.Abort(nil)
+		require.False(t, sp.WaitForCapacity(t.Context()))
+	})
 }

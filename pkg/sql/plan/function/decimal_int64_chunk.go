@@ -36,15 +36,15 @@ func DecimalInt64Chunk(op int32, x, y, dst []int64, xm, ym int) uint64 {
 	// bounds checks and an AND in the loop, a third of its cost.
 	switch {
 	case xm != 0 && ym != 0:
-		return int64ChunkVV(op, x[:len(dst)], y[:len(dst)], dst)
+		return int64ChunkVV(op, x, y, dst)
 	case ym == 0 && xm != 0:
-		return int64ChunkVC(op, x[:len(dst)], y[0], dst)
+		return int64ChunkVC(op, x, y[0], dst)
 	case xm == 0 && ym != 0:
 		if op == MINUS {
-			return int64ChunkCV(x[0], y[:len(dst)], dst)
+			return int64ChunkCV(x[0], y, dst)
 		}
 		// PLUS and MULTI commute.
-		return int64ChunkVC(op, y[:len(dst)], x[0], dst)
+		return int64ChunkVC(op, y, x[0], dst)
 	default: // two constants
 		if len(dst) == 0 {
 			return 0
@@ -69,6 +69,9 @@ func mulFits(a, b int64) (int64, uint64) {
 }
 
 func int64ChunkVV(op int32, x, y, dst []int64) uint64 {
+	// Size the operands here so the compiler can prove the loop indexes
+	// are in bounds even when this function is not inlined.
+	x, y = x[:len(dst)], y[:len(dst)]
 	var bad uint64
 	switch op {
 	case PLUS:
@@ -88,7 +91,18 @@ func int64ChunkVV(op int32, x, y, dst []int64) uint64 {
 		}
 		return bad >> 63
 	case MULTI:
-		for i := range dst {
+		// Combine four overflow flags per iteration. Keep the stores in
+		// row order, including when dst aliases an operand.
+		i := 0
+		for ; i <= len(dst)-4; i += 4 {
+			var b0, b1, b2, b3 uint64
+			dst[i], b0 = mulFits(x[i], y[i])
+			dst[i+1], b1 = mulFits(x[i+1], y[i+1])
+			dst[i+2], b2 = mulFits(x[i+2], y[i+2])
+			dst[i+3], b3 = mulFits(x[i+3], y[i+3])
+			bad |= b0 | b1 | b2 | b3
+		}
+		for ; i < len(dst); i++ {
 			t, b := mulFits(x[i], y[i])
 			bad |= b
 			dst[i] = t
@@ -99,6 +113,7 @@ func int64ChunkVV(op int32, x, y, dst []int64) uint64 {
 }
 
 func int64ChunkVC(op int32, x []int64, b int64, dst []int64) uint64 {
+	x = x[:len(dst)]
 	var bad uint64
 	switch op {
 	case PLUS:
@@ -130,6 +145,7 @@ func int64ChunkVC(op int32, x []int64, b int64, dst []int64) uint64 {
 
 // int64ChunkCV is a - y[i], the one shape that does not commute.
 func int64ChunkCV(a int64, y, dst []int64) uint64 {
+	y = y[:len(dst)]
 	var bad uint64
 	for i := range dst {
 		b := y[i]

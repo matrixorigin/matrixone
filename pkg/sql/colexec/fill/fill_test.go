@@ -16,6 +16,7 @@ package fill
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"math/rand"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -445,8 +447,8 @@ func BenchmarkSetLinearInterpolatedValueDecimal256(b *testing.B) {
 }
 
 func resetChildren(arg *Fill, m *mpool.MPool) *colexec.MockOperator {
-	bat1 := colexec.MakeMockBatchsWithNullVec1(m)
-	bat := colexec.MakeMockBatchsWithNullVec(m)
+	bat1 := testbatch.WithNulls(m, 1)
+	bat := testbatch.WithNulls(m, 0, 1)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat, bat})
 	arg.Children = nil
 	arg.AppendChild(op)
@@ -1215,6 +1217,201 @@ func TestResetColRefRecursesIntoFunctionArgs(t *testing.T) {
 	innerCol := expr.GetF().Args[1].GetF().Args[0].GetCol()
 	require.Equal(t, int32(-1), innerCol.RelPos)
 	require.Equal(t, int32(1), innerCol.ColPos)
+}
+
+func TestProcessValueNoNullPassesThroughInput(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+
+	input := batch.NewWithSize(2)
+	input.SetVector(0, testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp()))
+	input.SetVector(1, testutil.MakeInt64Vector([]int64{3, 4}, nil, proc.Mp()))
+	input.SetRowCount(2)
+	defer input.Clean(proc.Mp())
+
+	fillValue := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixed(fillValue, int64(9), false, proc.Mp()))
+	defer fillValue.Free(proc.Mp())
+
+	arg := &Fill{ColLen: 1}
+	arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+	arg.ctr.valVecs = []*vector.Vector{fillValue}
+	defer arg.Free(proc, false, nil)
+
+	result, err := processValue(&arg.ctr, arg, proc, process.NewAnalyzer(0, false, false, "fill"))
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecNext, result.Status)
+	require.Same(t, input, result.Batch)
+	require.Nil(t, arg.ctr.buf)
+}
+
+func TestProcessValueNoNullConstantVector(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+
+	constVec, err := vector.NewConstFixed(types.T_int64.ToType(), int64(7), 3, proc.Mp())
+	require.NoError(t, err)
+	input := batch.NewWithSize(1)
+	input.SetVector(0, constVec)
+	input.SetRowCount(3)
+	defer input.Clean(proc.Mp())
+
+	fillValue := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixed(fillValue, int64(9), false, proc.Mp()))
+	defer fillValue.Free(proc.Mp())
+
+	arg := &Fill{ColLen: 1}
+	arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+	arg.ctr.valVecs = []*vector.Vector{fillValue}
+	defer arg.Free(proc, false, nil)
+
+	result, err := processValue(&arg.ctr, arg, proc, process.NewAnalyzer(0, false, false, "fill"))
+	require.NoError(t, err)
+	require.Same(t, input, result.Batch)
+	require.Nil(t, arg.ctr.buf)
+	require.True(t, result.Batch.Vecs[0].IsConst())
+	require.Equal(t, 3, result.Batch.RowCount())
+	require.False(t, result.Batch.Vecs[0].HasNull())
+}
+
+func TestProcessValueBatchTransitionsPreserveOwnership(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+
+	newBatch := func(values []int64, nulls []uint64) *batch.Batch {
+		input := batch.NewWithSize(2)
+		input.SetVector(0, testutil.MakeInt64Vector(values, nulls, proc.Mp()))
+		input.SetVector(1, testutil.MakeInt64Vector([]int64{10, 20}, nil, proc.Mp()))
+		input.SetRowCount(2)
+		return input
+	}
+	inputs := []*batch.Batch{
+		newBatch([]int64{1, 2}, nil),
+		newBatch([]int64{0, 4}, []uint64{0}),
+		newBatch([]int64{5, 6}, nil),
+		newBatch([]int64{7, 0}, []uint64{1}),
+		newBatch([]int64{8, 9}, nil),
+	}
+	expected := [][]int64{{1, 2}, {9, 4}, {5, 6}, {7, 9}, {8, 9}}
+	nullRows := []int{-1, 0, -1, 1, -1}
+	child := colexec.NewMockOperator().WithBatchs(inputs)
+	defer child.Free(proc, false, nil)
+
+	fillValue := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixed(fillValue, int64(9), false, proc.Mp()))
+	defer fillValue.Free(proc.Mp())
+
+	arg := &Fill{ColLen: 1}
+	arg.AppendChild(child)
+	arg.ctr.valVecs = []*vector.Vector{fillValue}
+	defer arg.Free(proc, false, nil)
+
+	var retainedBuf *batch.Batch
+	for i, input := range inputs {
+		result, err := processValue(&arg.ctr, arg, proc, process.NewAnalyzer(0, false, false, "fill"))
+		require.NoError(t, err)
+		require.Equal(t, vm.ExecNext, result.Status)
+		require.Equal(t, expected[i], vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+		require.Equal(t, []int64{10, 20}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[1]))
+		if nullRows[i] < 0 {
+			require.Same(t, input, result.Batch)
+			continue
+		}
+
+		require.NotSame(t, input, result.Batch)
+		require.True(t, input.Vecs[0].IsNull(uint64(nullRows[i])))
+		require.Same(t, arg.ctr.buf, result.Batch)
+		if retainedBuf == nil {
+			retainedBuf = result.Batch
+		} else {
+			require.Same(t, retainedBuf, result.Batch)
+		}
+	}
+}
+
+func TestProcessValueNoNullResetAndReuse(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+
+	fillValue := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixed(fillValue, int64(9), false, proc.Mp()))
+	defer fillValue.Free(proc.Mp())
+
+	arg := &Fill{ColLen: 1}
+	arg.ctr.valVecs = []*vector.Vector{fillValue}
+	defer arg.Free(proc, false, nil)
+
+	for iteration := 0; iteration < 2; iteration++ {
+		func() {
+			input := batch.NewWithSize(1)
+			input.SetVector(0, testutil.MakeInt64Vector([]int64{int64(iteration + 1), 3}, nil, proc.Mp()))
+			input.SetRowCount(2)
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+			defer child.Free(proc, false, nil)
+			arg.Children = nil
+			arg.AppendChild(child)
+
+			result, err := processValue(&arg.ctr, arg, proc, process.NewAnalyzer(0, false, false, "fill"))
+			require.NoError(t, err)
+			require.Same(t, input, result.Batch)
+			require.Nil(t, arg.ctr.buf)
+			arg.Reset(proc, false, nil)
+			require.Equal(t, []int64{int64(iteration + 1), 3}, vector.MustFixedColWithTypeCheck[int64](input.Vecs[0]))
+			require.Nil(t, arg.ctr.buf)
+		}()
+	}
+}
+
+type fillCallResultChild struct {
+	colexec.MockOperator
+	result vm.CallResult
+	err    error
+}
+
+func (c *fillCallResultChild) Call(*process.Process) (vm.CallResult, error) {
+	return c.result, c.err
+}
+
+func TestProcessValueYieldAndChildErrorDoNotCopy(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		status    vm.ExecStatus
+		withError bool
+	}{
+		{name: "yield", status: vm.ExecYield},
+		{name: "error", status: vm.ExecNext, withError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			defer proc.Free()
+
+			input := batch.NewWithSize(1)
+			input.SetVector(0, testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp()))
+			input.SetRowCount(2)
+			defer input.Clean(proc.Mp())
+
+			child := &fillCallResultChild{
+				MockOperator: *colexec.NewMockOperator(),
+				result:       vm.CallResult{Status: test.status, Batch: input},
+			}
+			if test.withError {
+				child.err = errors.New(test.name)
+			}
+			arg := &Fill{ColLen: 1}
+			arg.AppendChild(child)
+			defer arg.Free(proc, false, nil)
+
+			result, err := processValue(&arg.ctr, arg, proc, process.NewAnalyzer(0, false, false, "fill"))
+			if test.withError {
+				require.ErrorIs(t, err, child.err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, test.status, result.Status)
+			require.Same(t, input, result.Batch)
+			require.Nil(t, arg.ctr.buf)
+		})
+	}
 }
 
 func TestProcessValueFillsNullsWithConstantVector(t *testing.T) {

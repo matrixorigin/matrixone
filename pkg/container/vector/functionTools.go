@@ -920,6 +920,17 @@ func (fr *FunctionResult[T]) AppendByteJsonEncoded(enc bytejson.ByteJsonDataEnco
 	return SetConstByteJsonEncoded(fr.vec, enc, fr.vec.Length(), fr.mp)
 }
 
+// MustNextValues returns the values of the next n rows of a fixed-width result.
+// The caller sets them and appends rows with MustAppendNextValues.
+func (fr *FunctionResult[T]) MustNextValues(n int) []T {
+	return fr.cols[fr.length : fr.length+uint64(n)]
+}
+
+// MustAppendNextValues appends n rows whose values are already set.
+func (fr *FunctionResult[T]) MustAppendNextValues(n int) {
+	fr.length += uint64(n)
+}
+
 func (fr *FunctionResult[T]) AppendMustValue(val T) {
 	fr.cols[fr.length] = val
 	fr.length++

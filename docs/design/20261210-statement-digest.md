@@ -1,8 +1,10 @@
-# `STATEMENT_DIGEST_TEXT` Design and Compatibility Contract
+# `STATEMENT_DIGEST_TEXT` and `STATEMENT_DIGEST` Design and Compatibility Contract
 
 ## 1. Overview
 
 `STATEMENT_DIGEST_TEXT(statement)` validates a single SQL statement under the current session `sql_mode`, normalizes MatrixOne's own token stream in MySQL digest style, and enforces `max_digest_length` and MySQL-compatible parse-error disclosure (`3676` vs `3677`).
+
+[`STATEMENT_DIGEST(statement)`](https://github.com/matrixorigin/matrixone/issues/31319) returns the SHA-256 of the UTF-8 bytes produced by `STATEMENT_DIGEST_TEXT(statement)`, encoded as 64 lowercase hexadecimal characters (`VARCHAR(64)`). Both functions share input validation, session settings, NULL handling and error disclosure.
 
 Digest validation and `ParseWithSQLMode` use the same parser, SQL mode and parse limits. Only digest validation enables a per-parse map keyed by the source byte offset at the end of each token. The grammar records identifiers and aliases, literal `NULL`, signs on numeric literals, complete literal lists and statement hint positions as it builds the AST. It also tracks typed temporal literals and signed numbers by expression identity during parsing. The grammar already records top-level delimiters, so a block can contain internal semicolons and the input can have one trailing delimiter.
 
@@ -35,15 +37,21 @@ MatrixOne's grammar and keyword set differ from MySQL's (and MySQL's own digest 
    - **3676 (`ER_PARSE_ERROR_IN_DIGEST_FN`)**: Disclosed parse error when the AST argument is a plain string/numeric literal (including parenthesized literals).
    - **3677 (`ER_UNDISCLOSED_PARSE_ERROR_IN_DIGEST_FN`)**: Undisclosed parse error when the argument originates from a user variable (`@v`), prepared parameter (`?`), column, or non-literal expression (even if constant-folded or materialized as a const vector at execution time).
 
+### Hash compatibility
+
+For a valid statement `s`, MatrixOne defines `STATEMENT_DIGEST(s) = SHA2(STATEMENT_DIGEST_TEXT(s), 256)` when the result is non-NULL. This includes the trailing `...` when truncation occurs. Statements with the same visible prefix and truncation marker therefore share a hash. A zero length limit still validates the input and returns NULL for valid SQL.
+
+For example, `SELECT 1` and `select 42;` both normalize to `SELECT ?`. The hash follows MatrixOne's normalization rules. As agreed in the [normalization review](https://github.com/matrixorigin/matrixone/pull/35118#pullrequestreview-6417126366), consumers should compare hashes under matching normalization rules and settings. MySQL and other MatrixOne versions may produce different hashes for the same SQL.
+
 ---
 
 ## 3. Provenance Mechanism for 3676 vs 3677
 
 To prevent constant folding, parameter substitution (`PREPARE`/`EXECUTE`), or synthetic plan rebinding from upgrading a non-literal argument into a disclosed 3676 error:
 
-- `pkg/sql/plan/function/func_digest.go` provides planner-internal `Undisclosed` overloads (`StatementDigestTextUndisclosed`) and a context provenance marker `WithStatementDigestLiteralArg(ctx, isLiteral)` / `IsStatementDigestLiteralArg(ctx)`.
+- `pkg/sql/plan/function/func_digest.go` provides planner-internal `Undisclosed` overloads (`StatementDigestTextUndisclosed` and `StatementDigestUndisclosed`) and a context provenance marker `WithStatementDigestLiteralArg(ctx, isLiteral)` / `IsStatementDigestLiteralArg(ctx)`.
 - Only the AST function binding entry (`bindFuncExprImplByAstExprInner` in `pkg/sql/plan/base_binder.go`) sets `WithStatementDigestLiteralArg` based on whether the original AST argument is a plain literal (`*tree.NumVal` / `*tree.StrVal`, unwrapping parentheses).
 - In `bindFuncExprImplByPlanExpr` (and `rebindFuncExprImplByPlanExpr` / `BindFuncExprImplByPlanExpr`):
   1. If `originalBoundExpr` already uses an `Undisclosed` overload, it stays `Undisclosed`.
-  2. If `originalBoundExpr` uses a public overload, it stays public only if `args[0].GetLit() != nil`, otherwise it downgrades to `Undisclosed`.
+  2. If `originalBoundExpr` uses a public overload, it stays public only if the original function ID matches the target function ID and `args[0].GetLit() != nil`, otherwise it downgrades to `Undisclosed`.
   3. If `originalBoundExpr == nil`, the public overload is selected **only** when `function.IsStatementDigestLiteralArg(ctx)` is `true` and `args[0].GetLit() != nil`; all synthetic or optimizer rebind calls conservatively select `Undisclosed`.

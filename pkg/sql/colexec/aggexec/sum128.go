@@ -308,9 +308,36 @@ func sumRunsAny[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint
 	sumRuns(sums, groups, vals)
 }
 
+// Seven groups plus the unmatched slot keep four lanes in 256 bytes.
+const smallSumMask = 7
+
+// For a few interleaved groups, testing for a run every four rows costs
+// more than just updating four independent sums. Prefer the run loop if
+// both of the first two blocks of four are uniform. Either loop handles
+// any group order, including changes after the sample.
+func useSmallSums(n int, groups []uint64) bool {
+	if n > smallSumMask || len(groups) < 8 {
+		return false
+	}
+	a, b := groups[0], groups[4]
+	return (a^groups[1])|(a^groups[2])|(a^groups[3])|(b^groups[5])|(b^groups[6])|(b^groups[7]) != 0
+}
+
+// Slot zero absorbs unmatched rows. Each lane holds at most sumRuns64Rows
+// values within the sumRuns64Bits bound, as does the sum of all four.
+type smallSums [4][smallSumMask + 1]int64
+
+func (part *smallSums) fold(sums []types.Decimal128) {
+	for g := range sums {
+		sum := part[0][g+1] + part[1][g+1] + part[2][g+1] + part[3][g+1]
+		sums[g] = sums[g].Add128Unchecked(widen128(sum))
+	}
+}
+
 // sumLocal64 is sumRuns for at most sumLocalGroups groups and sumRuns64Rows
-// rows, in int64: a run in a register, as in sumRuns, and the other rows in
-// arrays of the call's sums per group, where slot 0 takes GroupNotMatched
+// rows, in int64. For interleaved groups sumSmall64 skips run detection.
+// Otherwise, accumulate runs in a register, as in sumRuns, and other rows
+// in arrays of per-group sums, where slot 0 takes GroupNotMatched
 // rows and is dropped, so the row loop needs no test for them. Each of the
 // four rows of a step adds to its own array: rows of a few interleaved
 // groups then do not wait on each other's add to the same slot. The sums go to
@@ -319,13 +346,16 @@ func sumRunsAny[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint
 // 2^sumRuns64Bits moves that range onto [0, 2^(sumRuns64Bits+1)), so a value
 // outside it sets a higher bit of out.
 func sumLocal64[A int32 | int64](sums []types.Decimal128, groups []uint64, vals []A) bool {
+	if useSmallSums(len(sums), groups) {
+		return sumSmall64(sums, groups, vals)
+	}
 	const off = 1 << sumRuns64Bits
 	var part [4][sumLocalMask + 1]int64
 	var out uint64
 	var runGroup uint64
 	var run int64
 	i := 0
-	for ; i+4 <= len(groups); i += 4 {
+	for ; i <= len(groups)-4; i += 4 {
 		g := groups[i : i+4 : i+4]
 		x := vals[i : i+4 : i+4]
 		a, b, c, d := g[0], g[1], g[2], g[3]
@@ -357,6 +387,35 @@ func sumLocal64[A int32 | int64](sums []types.Decimal128, groups []uint64, vals 
 		sum := part[0][g+1] + part[1][g+1] + part[2][g+1] + part[3][g+1]
 		sums[g] = sums[g].Add128Unchecked(widen128(sum))
 	}
+	return true
+}
+
+// sumSmall64 uses the same range check as sumLocal64 before publishing any sums.
+func sumSmall64[A int32 | int64](sums []types.Decimal128, groups []uint64, vals []A) bool {
+	const off = 1 << sumRuns64Bits
+	var part smallSums
+	var out uint64
+	i := 0
+	for ; i <= len(groups)-4; i += 4 {
+		g := groups[i : i+4 : i+4]
+		x := vals[i : i+4 : i+4]
+		a, b, c, d := g[0], g[1], g[2], g[3]
+		v0, v1, v2, v3 := int64(x[0]), int64(x[1]), int64(x[2]), int64(x[3])
+		out |= (uint64(v0) + off) | (uint64(v1) + off) | (uint64(v2) + off) | (uint64(v3) + off)
+		part[0][a&smallSumMask] += v0
+		part[1][b&smallSumMask] += v1
+		part[2][c&smallSumMask] += v2
+		part[3][d&smallSumMask] += v3
+	}
+	for ; i < len(groups); i++ {
+		v := int64(vals[i])
+		out |= uint64(v) + off
+		part[0][groups[i]&smallSumMask] += v
+	}
+	if out>>(sumRuns64Bits+1) != 0 {
+		return false
+	}
+	part.fold(sums)
 	return true
 }
 
@@ -421,12 +480,16 @@ func sumDictRange[A int32 | int64 | uint64](entries []A, codes []uint8) types.De
 // sumLocalDict is sumLocal64 for values entries[codes[i]]: every entry is
 // within sumLocal64's bound, so no row needs the check.
 func sumLocalDict[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64, codes []uint8, entries []A) {
+	if useSmallSums(len(sums), groups) {
+		sumSmallDict(sums, groups, codes, entries)
+		return
+	}
 	var part [4][sumLocalMask + 1]int64
 	var runGroup uint64
 	var run int64
 	codes = codes[:len(groups)]
 	i := 0
-	for ; i+4 <= len(groups); i += 4 {
+	for ; i <= len(groups)-4; i += 4 {
 		g := groups[i : i+4 : i+4]
 		c := codes[i : i+4 : i+4]
 		a, b, cc, d := g[0], g[1], g[2], g[3]
@@ -452,6 +515,27 @@ func sumLocalDict[A int32 | int64 | uint64](sums []types.Decimal128, groups []ui
 		sum := part[0][g+1] + part[1][g+1] + part[2][g+1] + part[3][g+1]
 		sums[g] = sums[g].Add128Unchecked(widen128(sum))
 	}
+}
+
+// sumSmallDict reads values already checked by dictSumEntries.
+func sumSmallDict[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64, codes []uint8, entries []A) {
+	var part smallSums
+	codes = codes[:len(groups)]
+	i := 0
+	for ; i <= len(groups)-4; i += 4 {
+		g := groups[i : i+4 : i+4]
+		c := codes[i : i+4 : i+4]
+		a, b, cc, d := g[0], g[1], g[2], g[3]
+		v0, v1, v2, v3 := int64(entries[c[0]]), int64(entries[c[1]]), int64(entries[c[2]]), int64(entries[c[3]])
+		part[0][a&smallSumMask] += v0
+		part[1][b&smallSumMask] += v1
+		part[2][cc&smallSumMask] += v2
+		part[3][d&smallSumMask] += v3
+	}
+	for ; i < len(groups); i++ {
+		part[0][groups[i]&smallSumMask] += int64(entries[codes[i]])
+	}
+	part.fold(sums)
 }
 
 // sumEach is sumRuns for a column with NULLs or a constant, whose one value

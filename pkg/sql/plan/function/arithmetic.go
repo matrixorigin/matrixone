@@ -303,6 +303,20 @@ func integerDivExactTypes(left, right types.Type) (types.Type, types.Type, bool)
 	}
 }
 
+// integerDivStringTypes divides two strings, or a string and NULL, as DOUBLE,
+// the domain DIV already uses for a string next to a number. The cast table
+// that DIV shares with / has no rule for these pairs.
+func integerDivStringTypes(left, right types.Type) (types.Type, types.Type, bool) {
+	stringOrNull := func(t types.Type) bool {
+		return t.Oid.IsMySQLString() || t.Oid == types.T_any
+	}
+	if !stringOrNull(left) || !stringOrNull(right) ||
+		(left.Oid == types.T_any && right.Oid == types.T_any) {
+		return types.Type{}, types.Type{}, false
+	}
+	return types.T_float64.ToType(), types.T_float64.ToType(), true
+}
+
 func integerDivUnsignedMixedResolvedTypes(left, right types.Type) bool {
 	return left.Oid == types.T_uint64 &&
 		(right.Oid == types.T_int64 || right.Oid == types.T_decimal256)

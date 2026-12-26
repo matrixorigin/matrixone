@@ -114,11 +114,58 @@ existing engine-three cap.
 
 ## Package and runnable-root selection
 
-The runner resolves the existing complete Go package scope and exclusions.
-Embedded owners are derived from transitive race-test dependencies on `pkg/embed`,
-not a directory allowlist. Group precedence and the shard-stage map must form a
+The runner uses `go list -find` for the package inventory and file lookups.
+One race graph supplies both embedded owners and PR impact. Go reports
+internal and external test imports on the original packages. A second
+`go list -deps` resolves any missing imports together without adding test
+targets or following their tests. This avoids constructing a synthetic
+test main and recompiled variants for every package during discovery.
+Failure to resolve this required graph stops the run. Group precedence and
+the shard-stage map must form a
 complete, disjoint partition, including special HNSW, engine and plan owners.
 HNSW finishes its native-worker work before another race wave is admitted.
+
+### Incremental pull requests
+
+By default (`UT_INCREMENTAL=auto`), an unsharded PR targeting `main` runs
+only affected packages. The runner verifies the checked-out PR head and
+reuses the touched-test merge base. The [selector](../../optools/ut_impact.py)
+maps the committed diff to active Go files under the runner's build tags.
+
+- For test-only changes, query the changed directories first. All selected
+  whole packages are touched, so no package bucket calculation is needed.
+  If they use an embedded cluster, load the full inventory for root rotation.
+  Production changes select transitive importers in both normal
+  and race builds. Internal and external test imports select their owner
+  and stop there. Its production consumers do not depend on its tests.
+- The runner intersects the complete stage partition with this set and
+  validates the result before warming or compiling selected tests. The log
+  records discovery checkpoints and counts. `ut-report/ut-packages.txt` lists the
+  selected packages, including compile-only packages.
+- Missing history, dirty Go inputs, deleted files, build constraint changes,
+  unknown inputs, unavailable plain graphs and empty selections keep the full
+  suite. A broken partition cannot expand a partial cluster inventory into
+  a full run. It fails before execution. Nightly full runs exercise runtime-only
+  relationships outside the static import graph.
+
+Use `UT_INCREMENTAL=0 make ut` to force the original suite. For a local
+committed change use `UT_INCREMENTAL=1 UT_RACE_TOUCHED_BASE=origin/main make ut`.
+Explicit shards, full race, nightly runs and standalone touched-test patches
+keep their original scopes. Coverage runs independently.
+
+Go reuses its build and module caches. Direct test commands use `-count=1`
+and prebuilt binaries execute afresh. No test result or impact plan is
+shared across runs. When the entire light wave fits in the link budget,
+the runner avoids wrapping compiler invocations with the link gate.
+
+A standalone PR invocation defers native preparation to the runner. On CPU,
+an accepted incremental plan builds native dependencies for nonstandard Cgo
+or purego consumers. It runs the independent wrapper smoke test when its
+target (`pkg/vectorindex/usearchex`) is affected. Full runs retain both checks,
+including changes to native inputs, the wrapper and build scripts. Multi-goal
+Make invocations keep the shared CGo prerequisite. The runner only prepares
+Python UDF dependencies for an incremental set containing the adapter or
+upgrade tests. CI setup outside the runner is separate.
 
 For batching, the compiled binary supplies the runnable inventory. Each selected
 Test/Fuzz/Example root appears once; its subtests, fuzz seeds and internal stress
@@ -157,18 +204,25 @@ packages use four. Execution scopes the two-core Go budget and cluster-admission
 pool to its children; preparation and the caller retain their own budgets.
 
 For the Linux eight-task, four-process profile, the ordinary embedded wave can
-also prebuild its packages and share the existing dispatcher between four
-upgrade batches and the other ordinary packages. It is used only when both
-upgrade and multi-CN packages are selected and every package is classified as
-ordinary. Unsupported flags, unknown packages or preparation failures keep the
-complete ordinary execution path before tests start.
+also prebuild its packages and share the existing dispatcher. An incremental
+pool needs neither upgrade nor multi-CN. An audited batched owner can supply
+the first inventory, and a pool of ordinary packages uses the existing
+prebuilt dispatcher. Before linking, the incremental pool selects race roots
+once from the complete inventory. An ordinary owner without selected race
+roots only needs its plain binary. Batched owners retain their race binary
+for test discovery. Invalid selection runs the pool entirely under race.
+Unclassified owners run serially after the pool and keep whole-package
+rotation. When neither a light
+wave nor concurrent engine work is present, two concurrent builds each get
+two compiler slots to warm both caches. Unsupported flags or preparation
+failures fall back before tests start.
 
 ### Race detector scope: rotation
 
-Every test is treated alike. Whether a test's own code starts goroutines says
-nothing about whether the code it drives can race, so no test runs under
-`-race` on every PR. A PR runs a rotating, cost-balanced 1/16 of the race
-work; the nightly run puts everything under `-race`.
+Race rotation uses the full source inventory before impact filtering.
+Selected packages keep all their tests, with touched tests and the rotating
+bucket under `-race`. Pruning packages does not rebalance buckets or add
+unrelated binaries. Nightly runs put the entire suite under `-race`.
 
 **Buckets.** [racyroots](../../optools/racyroots/main.go) splits a stage's
 units into `UT_RACE_ROTATION` (default 16) fixed buckets. Profiled units
@@ -202,8 +256,8 @@ passes the diff to `racyroots -touched`:
 - a package run by `go test` (light, HNSW, resource-heavy) is touched when
   any of its test files changed, and races whole.
 
-Helpers in other packages (shared test utilities) and production code are
-not followed. Editing a test can only add race coverage, so this cannot be
+Only impact selection follows production imports across packages. The
+touched-test rule itself stays within the test package. Editing a test can only add race coverage, so this cannot be
 used to dodge the bucket. Outside a PR, `UT_RACE_TOUCHED_BASE` (a local ref
 such as `upstream/main`) or `UT_RACE_TOUCHED_DIFF` (a ready unified diff)
 supplies the change; without one, or when the merge base cannot be found,
@@ -213,7 +267,7 @@ only the bucket races.
 
 | Stage | Unit | Without `-race` |
 | --- | --- | --- |
-| light, HNSW, resource-heavy (`go test` over packages) | package | a second `go test` over the other packages (`go_test_race_rotated`) |
+| light, HNSW, resource-heavy, serial cluster owners | package | a second `go test` over the other packages (`go_test_race_rotated`) |
 | engine, plan (prebuilt binary, sharded) | root | shards run a binary built without `-race` and skip the bucket; one more job/shard runs the bucket from the race binary |
 | embedded-cluster pool, issues included | root | every pooled job runs the binary built without `-race` and skips the bucket; one more job per package runs it |
 

@@ -963,7 +963,7 @@ run_ut_command embedded batched run_race_test_batches example/package "$PREBUILT
 [[ "$status" == "$FALLBACK_STATUS" && "$CURRENT_UT_DRAIN_FAILED" == 0 ]] || exit 90
 [[ "$(<"$CASE_DIR/fallback-runs")" == run ]] || exit 91
 args=$(<"$CASE_DIR/fallback-args")
-[[ "$args" == 'test -mod=readonly -vet=off -race -gcflags=all=-dwarf=false -short -v -json -tags matrixone_test -p 1 -timeout '* ]] || exit 92
+[[ "$args" == 'test -mod=readonly -vet=off -race -gcflags=all=-dwarf=false -count=1 -short -v -json -tags matrixone_test -p 1 -timeout '* ]] || exit 92
 [[ "$args" == *'s example/package' ]] || exit 93
 [[ "$(grep -c 'fallback event' "$UT_REPORT")" == 1 ]] || exit 94
 grep -q 'fallback diagnostic' "$UT_STDERR" || exit 95

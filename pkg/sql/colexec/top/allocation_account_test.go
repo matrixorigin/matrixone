@@ -29,8 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/topsites"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -99,7 +99,7 @@ func finalizeTopTestAllocation(
 
 func newAccountedTop(limit uint64) *Top {
 	return &Top{
-		Limit: plan2.MakePlan2Uint64ConstExprWithType(limit),
+		Limit: testexpr.Uint64(limit),
 		Fs: []*plan.OrderBySpec{{
 			Expr: newExpression(0),
 		}},
