@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -538,4 +539,72 @@ func mockMOLogger() *log.MOLogger {
 		metadata.ServiceType_TN,
 		"uuid",
 	)
+}
+
+type pausedUpdatePool struct {
+	LogtailResponsePool
+	selected chan struct{}
+	resume   chan struct{}
+}
+
+func (p *pausedUpdatePool) Acquire() *LogtailResponse {
+	select {
+	case <-p.selected:
+	default:
+		close(p.selected)
+		<-p.resume
+	}
+	return p.LogtailResponsePool.Acquire()
+}
+
+func TestPublishOrdersSelectedUpdatesBeforeUnsubscribe(t *testing.T) {
+	ctx := t.Context()
+	a, b := mockTable(1, 1, 1), mockTable(1, 2, 1)
+	id := MarshalTableID(&a)
+	pool := &pausedUpdatePool{NewLogtailResponsePool(), make(chan struct{}), make(chan struct{})}
+	ss := &Session{
+		sessionCtx: ctx, logger: mockMOLogger(), responses: pool,
+		sendTimeout: time.Second, poisonTime: time.Second, sendChan: make(chan message, 3),
+		progressTimer: time.NewTimer(time.Hour), progressInterval: time.Hour,
+		active: 2, tables: map[TableID]tableSubscription{id: {state: TableSubscribed}, MarshalTableID(&b): {state: TableSubscribed}},
+	}
+	defer ss.progressTimer.Stop()
+	first, second := timestamp.Timestamp{PhysicalTime: 1}, timestamp.Timestamp{PhysicalTime: 2}
+	published := make(chan error, 1)
+	go func() { published <- ss.Publish(ctx, timestamp.Timestamp{}, first, nil, mockWrapLogtail(a)) }()
+	select {
+	case <-pool.selected:
+	case err := <-published:
+		t.Fatalf("publish returned before selecting the update: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("publish did not reach response admission")
+	}
+	// Let the unsubscribe race with the selected update. Resume as soon as
+	// the writer is waiting for selection to finish or the ACK has overtaken it.
+	acked := make(chan error, 1)
+	go func() { acked <- ss.CompleteUnsubscription(ctx, a, ss.Unregister(id)) }()
+	ready := assert.Eventually(t, func() bool {
+		if !ss.mu.TryRLock() {
+			return true
+		}
+		ss.mu.RUnlock()
+		return len(acked) > 0
+	}, 5*time.Second, time.Millisecond)
+	close(pool.resume)
+	require.True(t, ready)
+	require.NoError(t, <-published)
+	require.NoError(t, <-acked)
+	require.NoError(t, ss.Publish(ctx, first, second, nil, mockWrapLogtail(a), mockWrapLogtail(b)))
+	require.Len(t, ss.sendChan, 3)
+	update, ack, next := (<-ss.sendChan).response, (<-ss.sendChan).response, (<-ss.sendChan).response
+	defer pool.Release(update)
+	defer pool.Release(ack)
+	defer pool.Release(next)
+	require.NotNil(t, update.GetUpdateResponse(), "an unsubscribe ACK overtook a selected update")
+	require.NotNil(t, ack.GetUnsubscribeResponse())
+	got := next.GetUpdateResponse()
+	require.NotNil(t, got)
+	require.Equal(t, first, *got.From)
+	require.Len(t, got.LogtailList, 1)
+	require.Equal(t, b, *got.LogtailList[0].Table)
 }

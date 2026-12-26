@@ -645,7 +645,10 @@ func (ss *Session) ListSubscribedTable() []TableID {
 func (ss *Session) FilterLogtail(tails ...wrapLogtail) []logtail.TableLogtail {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
+	return ss.filterLogtailLocked(tails...)
+}
 
+func (ss *Session) filterLogtailLocked(tails ...wrapLogtail) []logtail.TableLogtail {
 	qualified := make([]logtail.TableLogtail, 0, 4)
 	for _, t := range tails {
 		if entry, ok := ss.tables[t.id]; ok && entry.state == TableSubscribed {
@@ -680,13 +683,17 @@ func (ss *Session) Publish(
 	exactFrom := ss.exactFrom
 	ss.publishMu.Unlock()
 
-	qualified := ss.FilterLogtail(wraps...)
+	// Order selection and non-blocking admission with Unregister. Once it
+	// returns, no update for the retired table can follow its ACK.
+	ss.mu.RLock()
+	qualified := ss.filterLogtailLocked(wraps...)
 	// if there's no incremental logtail, heartbeat by interval
 	if len(qualified) == 0 {
 		select {
 		case <-ss.progressTimer.C:
 			break
 		default:
+			ss.mu.RUnlock()
 			if closeCB != nil {
 				closeCB()
 			}
@@ -698,13 +705,18 @@ func (ss *Session) Publish(
 	defer cancel()
 
 	beforeSend := time.Now()
-	err := ss.TrySendUpdateResponse(sendCtx, exactFrom, to, closeCB, qualified...)
+	resp := ss.responses.Acquire()
+	resp.closeCB = closeCB
+	resp.Response = newUpdateResponse(exactFrom, to, qualified...)
+	err := ss.enqueueResponse(sendCtx, resp, false)
+	ss.mu.RUnlock()
 	if err == nil {
 		ss.progressTimer.Reset(ss.progressInterval)
 		ss.publishMu.Lock()
 		ss.exactFrom = to
 		ss.publishMu.Unlock()
 	} else {
+		ss.rejectResponse(resp, err)
 		err = moerr.AttachCause(sendCtx, err)
 		ss.logger.Error("send update response failed",
 			zap.String("send timeout value", ss.sendTimeout.String()),
@@ -823,18 +835,6 @@ func (ss *Session) SendUpdateResponse(
 	return ss.SendResponse(sendCtx, resp)
 }
 
-// TrySendUpdateResponse never waits for a congested session. Incremental
-// publication is global progress: a slow consumer must reconnect and take a
-// snapshot rather than delaying healthy consumers.
-func (ss *Session) TrySendUpdateResponse(
-	sendCtx context.Context, from, to timestamp.Timestamp, closeCB func(), tails ...logtail.TableLogtail,
-) error {
-	resp := ss.responses.Acquire()
-	resp.closeCB = closeCB
-	resp.Response = newUpdateResponse(from, to, tails...)
-	return ss.sendResponse(sendCtx, resp, false)
-}
-
 // TrySendProgressResponse makes to observable through the ordinary CN apply
 // pipeline even when every preceding logtail was filtered out for this
 // session. Responses are admitted by the global logtail sender, so holding
@@ -892,6 +892,27 @@ func (ss *Session) SendResponse(
 func (ss *Session) sendResponse(
 	sendCtx context.Context, response *LogtailResponse, wait bool,
 ) error {
+	err := ss.enqueueResponse(sendCtx, response, wait)
+	if err != nil {
+		ss.rejectResponse(response, err)
+	}
+	return err
+}
+
+// Release callbacks and transport shutdown must run outside the admission gate.
+func (ss *Session) rejectResponse(response *LogtailResponse, err error) {
+	ss.responses.Release(response)
+	if moerr.IsMoErrCode(err, moerr.ErrStreamClosed) {
+		if err := ss.stream.Close(); err != nil {
+			ss.logger.Error("fail to close congested morpc client session", zap.Error(err))
+		}
+	}
+}
+
+// enqueueResponse transfers ownership to the sender only on success.
+func (ss *Session) enqueueResponse(
+	sendCtx context.Context, response *LogtailResponse, wait bool,
+) error {
 	ss.enqueueMu.RLock()
 	defer ss.enqueueMu.RUnlock()
 	if ss.enqueueClosed {
@@ -903,17 +924,14 @@ func (ss *Session) sendResponse(
 			err = context.Canceled
 		}
 		ss.logger.Error("session response admission closed", zap.Error(err))
-		ss.responses.Release(response)
 		return err
 	}
 	select {
 	case <-ss.sessionCtx.Done():
 		ss.logger.Error("session context done", zap.Error(ss.sessionCtx.Err()))
-		ss.responses.Release(response)
 		return ss.sessionCtx.Err()
 	case <-sendCtx.Done():
 		ss.logger.Error("send context done", zap.Error(sendCtx.Err()))
-		ss.responses.Release(response)
 		return sendCtx.Err()
 	default:
 	}
@@ -921,19 +939,13 @@ func (ss *Session) sendResponse(
 		select {
 		case <-ss.sessionCtx.Done():
 			ss.logger.Error("session context done", zap.Error(ss.sessionCtx.Err()))
-			ss.responses.Release(response)
 			return ss.sessionCtx.Err()
 		case <-sendCtx.Done():
 			ss.logger.Error("send context done", zap.Error(sendCtx.Err()))
-			ss.responses.Release(response)
 			return sendCtx.Err()
 		case ss.sendChan <- message{timeout: ContextTimeout(sendCtx, ss.sendTimeout), response: response, createAt: time.Now()}:
 			return nil
 		default:
-			ss.responses.Release(response)
-			if err := ss.stream.Close(); err != nil {
-				ss.logger.Error("fail to close congested morpc client session", zap.Error(err))
-			}
 			return moerr.NewStreamClosedNoCtx()
 		}
 	}
@@ -941,17 +953,12 @@ func (ss *Session) sendResponse(
 	select {
 	case <-ss.sessionCtx.Done():
 		ss.logger.Error("session context done", zap.Error(ss.sessionCtx.Err()))
-		ss.responses.Release(response)
 		return ss.sessionCtx.Err()
 	case <-time.After(ss.poisonTime):
 		ss.logger.Error("poison morpc client session detected, close it",
 			zap.Int("buffer-capacity", cap(ss.sendChan)),
 			zap.Int("buffer-length", len(ss.sendChan)),
 		)
-		ss.responses.Release(response)
-		if err := ss.stream.Close(); err != nil {
-			ss.logger.Error("fail to close poision morpc client session", zap.Error(err))
-		}
 		return moerr.NewStreamClosedNoCtx()
 	case ss.sendChan <- message{timeout: ContextTimeout(sendCtx, ss.sendTimeout), response: response, createAt: time.Now()}:
 		return nil
