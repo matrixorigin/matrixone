@@ -432,7 +432,7 @@ func runISCPTaskIterationConsumers(
 			typ,
 		)
 		if consumer, ok := consumers[i].(*IndexConsumer); ok {
-			retriever.atomicOutput = consumer.ownsSnapshotPublication()
+			retriever.publishSnapshot = consumer.ownsSnapshotPublication()
 		}
 		dataRetrievers[i] = retriever
 		defer retriever.Close()
@@ -717,32 +717,22 @@ func FlushStatus(
 	tenantID uint32, tableID uint64, jobName string, jobID uint64,
 	jobStatus *JobStatus, watermark types.TS, state int8, prevLSN uint64,
 ) error {
-	return updateJobStatus(ctx, cnUUID, txn, tenantID, tableID, jobName, jobID, jobStatus, watermark, state, prevLSN, true)
-}
-
-func updateJobStatus(
-	ctx context.Context, cnUUID string, txn client.TxnOperator,
-	tenantID uint32, tableID uint64, jobName string, jobID uint64,
-	jobStatus *JobStatus, watermark types.TS, state int8, prevLSN uint64, strict bool,
-) error {
 	statusJSON, err := MarshalJobStatus(jobStatus)
 	if err != nil {
 		return err
 	}
 	sql := cdc.CDCSQLBuilder.ISCPLogUpdateResultSQL(tenantID, tableID, jobName, jobID, watermark, statusJSON, state, prevLSN)
-	if strict {
-		expectedState := ISCPJobState_Completed
-		if jobStatus.LSN == prevLSN {
-			expectedState = ISCPJobState_Running
-		}
-		sql += fmt.Sprintf(" AND job_state = %d", expectedState)
+	expectedState := ISCPJobState_Completed
+	if jobStatus.LSN == prevLSN {
+		expectedState = ISCPJobState_Running
 	}
+	sql += fmt.Sprintf(" AND job_state = %d", expectedState)
 	result, err := ExecWithResult(ctx, sql, cnUUID, txn)
 	if err != nil {
 		return err
 	}
 	defer result.Close()
-	if strict && result.AffectedRows != 1 {
+	if result.AffectedRows != 1 {
 		return moerr.NewInternalErrorNoCtxf("iscp flush status: update affected %d rows for job %s (id=%d), expected 1",
 			result.AffectedRows, jobName, jobID)
 	}

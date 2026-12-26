@@ -24,6 +24,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -94,6 +95,25 @@ func (c *IndexConsumer) RunTxn(
 		func(sqlproc *sqlexec.SqlProcess, _ any) error {
 			return cb(sqlproc)
 		})
+}
+
+// runOutputTxn pins a tail writer's snapshot through commit. It must see the
+// local Running commit even when logtail lags, and must conflict with any
+// subsequent retirement or replacement of that generation.
+func (c *IndexConsumer) runOutputTxn(
+	ctx context.Context, r DataRetriever, timeout time.Duration,
+	write func(*sqlexec.SqlProcess) error,
+) error {
+	if r.GetDataType() == ISCPDataType_Snapshot {
+		return c.RunTxn(ctx, r, timeout, write)
+	}
+	accountID := r.GetAccountID()
+	writeCtx, cancel := context.WithTimeout(defines.AttachAccountId(ctx, accountID), timeout)
+	defer cancel()
+	return runIterationTxn(writeCtx, c.cnEngine, c.cnTxnClient, "iscp index tail", func(op client.TxnOperator) error {
+		sqlCtx := sqlexec.NewSqlContext(writeCtx, c.cnUUID, op, accountID, nil)
+		return write(sqlexec.NewSqlProcessWithContext(sqlCtx))
+	})
 }
 
 func NewIndexConsumer(cnUUID string,
@@ -219,9 +239,10 @@ func runIndex(c *IndexConsumer, ctx context.Context, errch chan error, r DataRet
 	} else {
 
 		// all updates under same transaction and transaction can last very long so set timeout to 24 hours
-		err := runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), 24*time.Hour, nil, nil,
-			func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
+		err := c.runOutputTxn(ctx, r, 24*time.Hour,
+			func(sqlproc *sqlexec.SqlProcess) (err error) {
 				sqlctx := sqlproc.SqlCtx
+				ctx := sqlproc.GetContext()
 
 				// TAIL
 				for {
@@ -240,7 +261,7 @@ func runIndex(c *IndexConsumer, ctx context.Context, errch chan error, r DataRet
 							if objectio.ISCPIndexWatermarkErrInjected() {
 								return injectedISCPIndexErr("watermark")
 							}
-							return r.UpdateWatermark(sqlproc.GetContext(), sqlctx.GetService(), sqlctx.Txn())
+							return r.UpdateWatermark(ctx, sqlctx.GetService(), sqlctx.Txn())
 						}
 
 						// update SQL
@@ -251,7 +272,7 @@ func runIndex(c *IndexConsumer, ctx context.Context, errch chan error, r DataRet
 						if objectio.ISCPIndexExecErrorInjected() {
 							return injectedISCPIndexErr("exec")
 						}
-						res, err = ExecWithResult(sqlproc.GetContext(), string(sql), sqlctx.GetService(), sqlctx.Txn())
+						res, err = ExecWithResult(ctx, string(sql), sqlctx.GetService(), sqlctx.Txn())
 						if err != nil {
 							return err
 						}
@@ -339,8 +360,8 @@ func runHnsw[T types.RealNumbers](c *IndexConsumer, ctx context.Context, errch c
 				// channel closed
 
 				// we need a transaction here to save model files and update watermark
-				err = runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
-					func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
+				err = c.runOutputTxn(ctx, r, time.Hour,
+					func(sqlproc *sqlexec.SqlProcess) (err error) {
 						sqlctx := sqlproc.SqlCtx
 
 						// save model to db

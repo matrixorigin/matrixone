@@ -11,8 +11,8 @@
 -- CDC consumer could never apply the delta.
 --
 -- Each index is built and maintained entirely by the CDC consumer (first iteration runs
--- the InitSQL build, later inserts/updates ride the delta path). Shared sleep(30) windows
--- let the 10s-tick consumer settle for all four indexes at once.
+-- the InitSQL build, later inserts/updates ride the delta path). Each phase checks the
+-- grouped ISCP job status and waits for the existing top-k result to become visible.
 --
 -- Two well-separated clusters [1..5]/[50..54] and cluster-center query points keep every
 -- top-k distance distinct (no ties) so the result is deterministic for every narrow type;
@@ -38,7 +38,13 @@ insert into nu8 values (1,'[1,1,1,1]'),(2,'[3,3,3,3]'),(3,'[5,5,5,5]'),(4,'[50,5
 create index xu8 using ivfflat on nu8(v) lists=2 op_type 'vector_l2_ops' ASYNC;
 
 -- 1) initial async build (CDC reindex InitSQL). Low cluster -> 1,2,3 ; high -> 6,5,4.
-select sleep(30);
+-- Require a successful snapshot before writing the first delta.
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nbf order by l2_distance(v,'[54,54,54,54]') limit 3;
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
@@ -55,15 +61,24 @@ insert into nbf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into nhf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into ni8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into nu8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
-select sleep(30);
+-- @wait_expect(2, 120)
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nbf order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @wait_expect(2, 120)
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nhf order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @wait_expect(2, 120)
 select a from ni8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from ni8 order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @wait_expect(2, 120)
 select a from nu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nu8 order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
 
 -- 3) update row 1 across to the other cluster ([1,1,1,1] -> [55,55,55,55]); the delta path
 --    must re-extract + re-bucket the narrow vector. Query the LOW cluster center [1,1,1,1]:
@@ -73,7 +88,6 @@ update nbf set v = '[55,55,55,55]' where a = 1;
 update nhf set v = '[55,55,55,55]' where a = 1;
 update ni8 set v = '[55,55,55,55]' where a = 1;
 update nu8 set v = '[55,55,55,55]' where a = 1;
-select sleep(30);
 -- @wait_expect(2, 120)
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 -- @wait_expect(2, 120)
@@ -82,6 +96,12 @@ select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from ni8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 -- @wait_expect(2, 120)
 select a from nu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
 
 drop table nbf;
 drop table nhf;

@@ -6,8 +6,8 @@
 --   * bf16 / float16 — lossless narrowing cast on the entry projection.
 -- Every async index is built and maintained entirely by the CDC consumer (the
 -- first iteration runs ALTER ... REINDEX ... FORCE_SYNC, later inserts/updates
--- ride the delta path). Three shared sleep(30) windows let the 10s-tick consumer
--- settle for all indexes at once.
+-- ride the delta path). Each phase checks the grouped ISCP job status and waits
+-- for the existing top-k result to become visible.
 --
 -- The queries are `ORDER BY l2_distance(v, q) LIMIT k` with NO secondary sort key,
 -- so the ivfflat index pushdown fires (the ivf_search table function), actually
@@ -33,7 +33,13 @@ insert into qf values (1,'[1,1,1,1]'),(2,'[3,3,3,3]'),(3,'[5,5,5,5]'),(4,'[50,50
 create index xf using ivfflat on qf(v) lists=2 op_type 'vector_l2_ops' quantization 'float16' ASYNC;
 
 -- 1) initial async build (CDC reindex InitSQL). Low cluster -> 1,2,3 ; high -> 6,5,4.
-select sleep(30);
+-- Require a successful snapshot before writing the first delta.
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('qi8', 'index_xi8'), ('qu8', 'index_xu8'), ('qbf', 'index_xbf'), ('qf', 'index_xf')) order by t.relname;
 select a from qi8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qi8 order by l2_distance(v,'[54,54,54,54]') limit 3;
 select a from qu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
@@ -50,15 +56,24 @@ insert into qi8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into qu8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into qbf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into qf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
-select sleep(30);
+-- @wait_expect(2, 120)
 select a from qi8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qi8 order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @wait_expect(2, 120)
 select a from qu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qu8 order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @wait_expect(2, 120)
 select a from qbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qbf order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @wait_expect(2, 120)
 select a from qf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qf order by l2_distance(v,'[54,54,54,54]') limit 3;
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('qi8', 'index_xi8'), ('qu8', 'index_xu8'), ('qbf', 'index_xbf'), ('qf', 'index_xf')) order by t.relname;
 
 -- 3) update row 1 across to the other cluster ([1,1,1,1] -> [55,55,55,55]); the
 --    delta path must re-quantize + re-bucket it. Query the LOW cluster center
@@ -69,7 +84,6 @@ update qi8 set v = '[55,55,55,55]' where a = 1;
 update qu8 set v = '[55,55,55,55]' where a = 1;
 update qbf set v = '[55,55,55,55]' where a = 1;
 update qf set v = '[55,55,55,55]' where a = 1;
-select sleep(30);
 -- @wait_expect(2, 120)
 select a from qi8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 -- @wait_expect(2, 120)
@@ -78,6 +92,12 @@ select a from qu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 -- @wait_expect(2, 120)
 select a from qf order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('qi8', 'index_xi8'), ('qu8', 'index_xu8'), ('qbf', 'index_xbf'), ('qf', 'index_xf')) order by t.relname;
 
 drop table qi8;
 drop table qu8;
