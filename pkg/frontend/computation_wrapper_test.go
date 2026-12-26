@@ -3319,6 +3319,70 @@ func TestPreparedBitCountPreservesRepreparedNumericProtocolType(t *testing.T) {
 	expandedDecimalParams.Free(cw.proc.Mp())
 }
 
+func TestPreparedBitCountHistoryRebuildFailure(t *testing.T) {
+	ses, prepared, cw, ec := newPreparedExecuteEnvForSQL(t, 36300, "select bit_count(?)")
+	prepared.proc = cw.proc
+	defer ses.Close()
+	defer cw.proc.SetPrepareParams(nil)
+	prepared.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())
+	prepared.paramsMP = cw.proc.Mp()
+	require.NoError(t, vector.AppendBytes(prepared.params, []byte("64"), false, cw.proc.Mp()))
+	bind := func(typ defines.MysqlType) (*plan.Plan, error) {
+		cw.discardRuntimeCacheCandidate()
+		prepared.ParamTypes = []byte{byte(typ), 0}
+		_, p, stmt, _, owned, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)
+		if owned && stmt != nil {
+			stmt.Free()
+		}
+		return p, err
+	}
+	check := func(typ defines.MysqlType, want uint64) {
+		t.Helper()
+		p, err := bind(typ)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		value, free, err := colexec.GetReadonlyResultFromExpression(cw.proc, q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0], []*batch.Batch{batch.EmptyForConstFoldBatch})
+		require.NoError(t, err)
+		defer free()
+		require.Equal(t, want, vector.GetFixedAtNoTypeCheck[uint64](value, 0))
+	}
+	check(defines.MYSQL_TYPE_VAR_STRING, 7)
+	// Let the new template install, then reject the numeric specialization.
+	// Its type must not leak into the following text execution.
+	writer := ec.resper.MysqlRrWr().(*testMysqlWriter)
+	prior := prepared.PreparePlan
+	prepared.needsRebuild = true
+	writer.makeColumnDefDataFunc = func(context.Context, []*plan.ColDef) ([][]byte, error) {
+		if prepared.PreparePlan != prior {
+			return nil, errors.New("specialization metadata rejected")
+		}
+		return nil, nil
+	}
+	_, err := bind(defines.MYSQL_TYPE_TINY)
+	writer.makeColumnDefDataFunc = nil
+	require.ErrorContains(t, err, "specialization metadata rejected")
+	require.True(t, prepared.needsRebuild)
+	check(defines.MYSQL_TYPE_VAR_STRING, 7)
+	check(defines.MYSQL_TYPE_TINY, 1)
+	ses.advanceDDLVersion()
+	check(defines.MYSQL_TYPE_BLOB, 1)
+	prepared.NativeMode = !prepared.NativeMode
+	check(defines.MYSQL_TYPE_BLOB, 7)
+}
+
+func TestPreparedBitCountMarkerReplacement(t *testing.T) {
+	integer, decimal := types.T_int64.ToType(), types.T_decimal256.ToType()
+	prepared := &PrepareStmt{
+		bitCountOverloadParamPositions: []int32{0, 2},
+		bitCountNumericParamTypes:      []types.Type{integer, {}, decimal},
+	}
+	prepared.refreshBitCountMarkers([]int32{1, 2}, false)
+	prepared.refreshBitCountMarkers([]int32{0, 2}, false)
+	require.Equal(t, []types.Type{{}, {}, decimal}, prepared.bitCountNumericParamTypes)
+	prepared.refreshBitCountMarkers([]int32{0, 2}, true)
+	require.Empty(t, prepared.bitCountNumericParamTypes)
+}
+
 func TestPreparedBitCountNumericRuntimeTypesArePerPosition(t *testing.T) {
 	prepareStmt := &PrepareStmt{bitCountOverloadParamPositions: []int32{0, 1}}
 	decimalType := types.New(types.T_decimal128, 5, 1)
@@ -7399,7 +7463,7 @@ func TestPreparedStatsPublicationAtSameCardinality(t *testing.T) {
 		binary    bool
 	}{
 		{"sql", "select n_name from nation", false},
-		{"binary_specialization", "select n_name from nation where n_nationkey > ?", true},
+		{"binary_specialization", "select n_name, bit_count(?) from nation where n_nationkey > ?", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses, existing, cw, ec := newPreparedExecuteEnvForSQL(t, 231, "select 1")
@@ -7431,8 +7495,11 @@ func TestPreparedStatsPublicationAtSameCardinality(t *testing.T) {
 			if tc.binary {
 				prepared.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())
 				prepared.paramsMP = cw.proc.Mp()
+				// A numeric bind makes later "64" mean the number 64 (one set
+				// bit), not the two bytes 0x36 0x34 (seven set bits).
+				require.NoError(t, vector.AppendBytes(prepared.params, []byte("64"), false, cw.proc.Mp()))
 				require.NoError(t, vector.AppendBytes(prepared.params, []byte("1"), false, cw.proc.Mp()))
-				prepared.ParamTypes = []byte{byte(defines.MYSQL_TYPE_LONG), 0}
+				prepared.ParamTypes = []byte{byte(defines.MYSQL_TYPE_TINY), 0, byte(defines.MYSQL_TYPE_LONG), 0}
 			} else {
 				execute = &plan.Execute{Name: prepared.Name}
 			}
@@ -7445,6 +7512,15 @@ func TestPreparedStatsPublicationAtSameCardinality(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Equal(t, reuse, cw.planGenerationReused)
+				if tc.binary {
+					q := p.GetQuery()
+					expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[1]
+					value, free, err := colexec.GetReadonlyResultFromExpression(cw.proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})
+					require.NoError(t, err)
+					defer free()
+					require.Equal(t, uint64(1), vector.GetFixedAtNoTypeCheck[uint64](value, 0),
+						"reoptimization must preserve BIT_COUNT's numeric binding")
+				}
 				if tc.binary && ret == nil {
 					c := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
 					if !cw.installRuntimeCacheCandidate(c) {
@@ -7453,6 +7529,11 @@ func TestPreparedStatsPublicationAtSameCardinality(t *testing.T) {
 					}
 				}
 				return p
+			}
+			if tc.binary {
+				defer cw.releaseRuntimeCacheRetiredCompiles()
+				run(true)
+				prepared.ParamTypes[0] = byte(defines.MYSQL_TYPE_VAR_STRING)
 			}
 			first := run(true)
 			key := ses.optimizerStatsKey(table.TblId)

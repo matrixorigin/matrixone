@@ -287,8 +287,10 @@ A parameter specialization inherits the original dependencies and adds its
 own reads. Its versions are installed with the plan only after compilation
 succeeds. On EXECUTE, a newer publication triggers the existing rebuild path
 even when the row count is unchanged. The replacement captures its own
-versions, so later executions can reuse it. Ordinary DML still uses the
-existing cardinality drift policy.
+versions, so later executions can reuse it. Replacing an optimization decision
+preserves the handle's parameter history, including the numeric category of
+unchanged `BIT_COUNT(?)` markers. Ordinary DML still uses the existing
+cardinality drift policy.
 
 A MIN/MAX preaggregation chosen using exact join-key coverage also records
 the database ID, table ID and analyzed timestamp for each side. Both ordinary

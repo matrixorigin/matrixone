@@ -414,9 +414,8 @@ type PrepareStmt struct {
 	// that marker's canonical numeric parameter category, matching MySQL's
 	// one-way parameter-type evolution without retaining source-width limits.
 	bitCountOverloadParamPositions []int32
-	// bitCountNumericParamTypes is bounded by the statement parameter count and
-	// belongs to the current prepared-plan generation. A zero entry means that
-	// the corresponding BIT_COUNT marker has not observed a numeric value.
+	// bitCountNumericParamTypes follows the marker's binding across optimizer
+	// rebuilds. It has one slot per parameter. A zero slot has no numeric history.
 	bitCountNumericParamTypes []types.Type
 	// conversionParamPositions identifies BIN/CONV value markers once per
 	// prepared-plan generation. SQL EXECUTE uses it to restore the variable's
@@ -943,6 +942,8 @@ func (prepareStmt *PrepareStmt) Close() {
 		prepareStmt.PrepareStmt.Free()
 	}
 	prepareStmt.integerArithmeticBindings = nil
+	prepareStmt.bitCountNumericParamTypes = nil
+	prepareStmt.bitCountOverloadParamPositions = nil
 	if prepareStmt.ParamTypes != nil {
 		prepareStmt.ParamTypes = nil
 	}

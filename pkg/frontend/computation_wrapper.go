@@ -1579,12 +1579,13 @@ func initExecuteStmtParamWithResolverInSession(
 	// represent. FK-sensitive plans observe the current foreign_key_checks
 	// value, while subscription metadata plans expand the current visible
 	// subscription set. Rebuild both classes on every EXECUTE.
-	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
-		prepareStmt.sqlModeFlagsSet && (prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy ||
-			prepareStmt.BoolSumAvg != currentBoolSumAvg ||
-			prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction) ||
-		prepareStmt.divPrecisionIncrementSet &&
-			prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
+	nativeModeMismatch := prepareStmt.NativeMode != currentNativeMode
+	boolModeMismatch := prepareStmt.sqlModeFlagsSet && prepareStmt.BoolSumAvg != currentBoolSumAvg
+	numericModeMismatch := boolModeMismatch ||
+		prepareStmt.sqlModeFlagsSet && prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
+		prepareStmt.divPrecisionIncrementSet && prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
+	modeMismatch := nativeModeMismatch || numericModeMismatch ||
+		prepareStmt.sqlModeFlagsSet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
@@ -1613,29 +1614,8 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}
 	cwft.planGenerationReused = !needRebuild
-	fieldTypes := prepareStmt.fieldTypes
-	temporalTypes := prepareStmt.temporalTypes
-	// Session DDL and temporary-table revisions conservatively invalidate plans,
-	// not SQL type history. Reset for changed captured table/routine dependencies or
-	// type-affecting mode/protocol changes. Rebinding may discover a different
-	// dependency (e.g. a temporary table shadow), checked before publication.
-	boolModeMismatch := prepareStmt.sqlModeFlagsSet && prepareStmt.BoolSumAvg != currentBoolSumAvg
-	numericModeMismatch := boolModeMismatch ||
-		prepareStmt.sqlModeFlagsSet && prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
-		prepareStmt.divPrecisionIncrementSet && prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
-	resetTemporalTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.temporalTypesResetPending
-	if resetTemporalTypes {
-		temporalTypes = nil
-	}
-	resetFieldTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.fieldTypesResetPending
-	if resetFieldTypes {
-		fieldTypes = nil
-	}
-	var previousNumericContext context.Context
-	if numericModeMismatch && fieldTypes != nil {
-		previousNumericContext = function.WithNoUnsignedSubtraction(reqCtx, prepareStmt.NoUnsignedSubtraction)
-		previousNumericContext = function.WithDivPrecisionIncrement(previousNumericContext, int32(prepareStmt.divPrecisionIncrement))
-	}
+	resetTemporalTypes := prepareStmt.temporalTypesResetPending
+	resetFieldTypes := prepareStmt.fieldTypesResetPending
 	var pendingGroupConcatColDefData [][]byte
 	pendingGroupConcatColDefDataSet := false
 	rebuildCommitted := false
@@ -1673,11 +1653,14 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 		prepareTs := currentTxnSnapshotTSForProcess(cwft.proc)
 		newPreparePlan := newPlan.GetDcl().GetPrepare()
-		if preparedFieldDependenciesChanged(preparePlan.GetSchemas(), newPreparePlan.GetSchemas()) {
-			resetFieldTypes = true
-			fieldTypes = nil
-			resetTemporalTypes = true
-			temporalTypes = nil
+		// Optimizer invalidation (including ANALYZE and join-key changes)
+		// replaces a plan without changing its parameter declarations. Check
+		// both the old binding and what re-resolution actually found, e.g.
+		// a temporary table shadowing the original.
+		bindingChanged := schemaChanged || routineChanged || nativeModeMismatch ||
+			protocolMismatch || preparedFieldDependenciesChanged(preparePlan.GetSchemas(), newPreparePlan.GetSchemas())
+		if bindingChanged {
+			resetFieldTypes, resetTemporalTypes = true, true
 		}
 		var txnHaveDDL bool
 		switch prepareStmt.PrepareStmt.(type) {
@@ -1708,17 +1691,12 @@ func initExecuteStmtParamWithResolverInSession(
 			plan2.PreparedJSONMemberOfParamPositions(executionPlan)
 		prepareStmt.numericOverloadParamPositions = plan2.PreparedPlanNumericFallbackParamPositions(
 			newPreparePlan.Plan)
-		prepareStmt.bitCountOverloadParamPositions = plan2.PreparedPlanBitCountFallbackParamPositions(
-			newPreparePlan.Plan)
+		prepareStmt.refreshBitCountMarkers(plan2.PreparedPlanBitCountFallbackParamPositions(executionPlan), bindingChanged)
 		prepareStmt.refreshGenerateSeriesParamMetadata(newPreparePlan.Plan)
 		prepareStmt.conversionParamPositions = plan2.PreparedPlanConversionParamPositions(
 			newPreparePlan.Plan)
 		prepareStmt.inetNtoaParamPositions = plan2.PreparedPlanInetNtoaParamPositions(
 			newPreparePlan.Plan)
-		// Parameter type evolution belongs to one prepared-plan generation. The
-		// rebuilt plan has resolved against fresh metadata and must not inherit a
-		// numeric BIT_COUNT category selected by the preceding generation.
-		prepareStmt.bitCountNumericParamTypes = nil
 		prepareStmt.refreshFixedIntegerParamPositions(newPreparePlan.Plan)
 		if hasPreparedGroupConcat {
 			pendingGroupConcatColDefData = newColDefData
@@ -1910,15 +1888,23 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 		}
 	}
+	fieldTypes, temporalTypes := prepareStmt.fieldTypes, prepareStmt.temporalTypes
+	if resetFieldTypes {
+		fieldTypes = nil
+	}
+	if resetTemporalTypes {
+		temporalTypes = nil
+	}
+	bitCountChanged := false
 	runtimePlanApplied := false
 	var cachedRuntimeCompile *compile.Compile
 	var runtimeColDefData [][]byte
 	if sourceBindingQuery {
-		prepareStmt.rememberBitCountSourceTypes(cwft.paramVals)
 		cwft.paramBindings, err = preparedExecutionBindingsInto(reqCtx, &prepareStmt.bindings, cwft.paramVals, prepareStmt.ParamTypes, prepareStmt.bitCountNumericParamTypes)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
+		bitCountChanged = prepareStmt.bindBitCountSourceTypes(cwft.paramVals, cwft.paramBindings)
 		if err = installTypedPrepareParams(cwft.proc, cwft.paramBindings, &prepareStmt.typedParams); err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
@@ -1970,7 +1956,9 @@ func initExecuteStmtParamWithResolverInSession(
 					ctx = plan2.WithPreparedTemporalTypes(ctx, temporalTypes)
 					return buildPreparedBoundQuery(ctx, executionSes, planningContext, prepareStmt.PrepareStmt, cwft.paramBindings, cwft.paramVals)
 				}
-				if previousNumericContext != nil && fieldTypes != nil {
+				if numericModeMismatch && fieldTypes != nil {
+					previousNumericContext := function.WithNoUnsignedSubtraction(reqCtx, prepareStmt.NoUnsignedSubtraction)
+					previousNumericContext = function.WithDivPrecisionIncrement(previousNumericContext, int32(prepareStmt.divPrecisionIncrement))
 					// A history-free candidate cannot impose stale numeric casts.
 					// Reuse it if contracts change; otherwise bind with old facts.
 					candidate, candidateErr := build(nil)
@@ -2106,6 +2094,9 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.compileNeedsRebuild = false
 		// Publish only after binding, diagnostics, metadata, and AST cloning
 		// succeed. A rejected execution leaves the previous snapshot intact.
+		if bitCountChanged {
+			prepareStmt.commitBitCountSourceTypes(cwft.paramBindings)
+		}
 		prepareStmt.fieldTypes = fieldTypes
 		prepareStmt.fieldTypesResetPending = false
 		prepareStmt.temporalTypes = temporalTypes
@@ -2625,6 +2616,24 @@ func preparedConversionRuntimeType(value any) (types.Type, bool) {
 		return types.T_text.ToType(), true
 	default:
 		return types.Type{}, false
+	}
+}
+
+// Numeric history belongs to the handle and the individual BIT_COUNT marker.
+// Replanning can change which markers need fallback. Drop a removed marker's
+// history so a later reappearance starts with the binary-string default.
+func (prepareStmt *PrepareStmt) refreshBitCountMarkers(positions []int32, bindingChanged bool) {
+	previous := prepareStmt.bitCountOverloadParamPositions
+	prepareStmt.bitCountOverloadParamPositions = positions
+	history := prepareStmt.bitCountNumericParamTypes
+	if bindingChanged || len(positions) == 0 {
+		prepareStmt.bitCountNumericParamTypes = nil
+	} else if len(history) > 0 && !slices.Equal(previous, positions) {
+		for pos := range history {
+			if _, kept := slices.BinarySearch(positions, int32(pos)); !kept {
+				history[pos] = types.Type{}
+			}
+		}
 	}
 }
 

@@ -152,18 +152,25 @@ func preparedTemporalBindingKey(key string, state *plan2.PreparedTemporalTypes) 
 	return key + "temporal:" + strconv.FormatUint(state.Revision(), 10)
 }
 
-func (prepareStmt *PrepareStmt) rememberBitCountSourceTypes(values []any) {
-	if len(prepareStmt.bitCountOverloadParamPositions) == 0 {
-		prepareStmt.bitCountNumericParamTypes = nil
-		return
+// Stage numeric evolution in this execution's bindings. The specialization
+// key must include it, but rejected bindings must leave the handle unchanged.
+func (prepareStmt *PrepareStmt) bindBitCountSourceTypes(values []any, bindings []plan2.PreparedSourceBinding) bool {
+	changed := false
+	for _, pos := range prepareStmt.bitCountOverloadParamPositions {
+		if typ, ok := plan2.PreparedParamValueNumericReprepareType(values[pos]); ok && typ != bindings[pos].BitCountType {
+			bindings[pos].BitCountType = typ
+			changed = true
+		}
 	}
-	if len(prepareStmt.bitCountNumericParamTypes) != len(values) {
-		prepareStmt.bitCountNumericParamTypes = make([]types.Type, len(values))
+	return changed
+}
+
+func (prepareStmt *PrepareStmt) commitBitCountSourceTypes(bindings []plan2.PreparedSourceBinding) {
+	if len(prepareStmt.bitCountNumericParamTypes) != len(bindings) {
+		prepareStmt.bitCountNumericParamTypes = make([]types.Type, len(bindings))
 	}
 	for _, pos := range prepareStmt.bitCountOverloadParamPositions {
-		if typ, ok := plan2.PreparedParamValueNumericReprepareType(values[pos]); ok {
-			prepareStmt.bitCountNumericParamTypes[pos] = typ
-		}
+		prepareStmt.bitCountNumericParamTypes[pos] = bindings[pos].BitCountType
 	}
 }
 
