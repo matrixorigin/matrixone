@@ -392,8 +392,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			return 0, err
 		}
 	}
-	oldMainRowIDPos := oldColName2Idx[tableDef.Name+"."+catalog.Row_ID]
-	oldMainPKPos := oldColName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
 	buildParentFKActions := len(tableDef.RefChildTbls) > 0
 	if buildParentFKActions {
 		enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
@@ -402,41 +400,13 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 		buildParentFKActions = enabled
 	}
-	replaceDedupOldColList := func(first [2]int32) []plan.ColRef {
-		oldCols := make([]plan.ColRef, 0, 3+len(tableDef.Indexes))
-		seen := make(map[[2]int32]struct{}, 3+len(tableDef.Indexes))
-		appendOldCol := func(pos [2]int32) {
-			if _, ok := seen[pos]; ok {
-				return
-			}
-			seen[pos] = struct{}{}
-			oldCols = append(oldCols, plan.ColRef{
-				RelPos: pos[0],
-				ColPos: pos[1],
-			})
-		}
-		appendOldCol(first)
-		appendOldCol(oldMainRowIDPos)
-		appendOldCol(oldMainPKPos)
-		if buildParentFKActions {
-			// Parent-side FK actions consume the actual old row selected by the
-			// REPLACE conflict joins. Preserve every base column so FKs that
-			// reference any UNIQUE key can reuse the delete action planner.
-			for _, col := range tableDef.Cols {
-				if pos, ok := oldColName2Idx[tableDef.Name+"."+col.Name]; ok {
-					appendOldCol(pos)
-				}
-			}
-		}
-		for i, idxDef := range tableDef.Indexes {
-			if idxTableDefs[i] == nil {
-				continue
-			}
-			if pos, ok := oldColName2Idx[idxTableDefs[i].Name+"."+indexLookupColumnName(idxDef)]; ok {
-				appendOldCol(pos)
-			}
-		}
-		return oldCols
+
+	// DEDUP needs the old key to allow its replacement. A second OldColList
+	// entry would keep a delete for each discarded input. With one active
+	// key the winner already carries the same victim. With multiple keys
+	// the conflict lookup has already selected each victim exactly once.
+	releaseKey := func(key [2]int32) []plan.ColRef {
+		return []plan.ColRef{{RelPos: key[0], ColPos: key[1]}}
 	}
 
 	markValidationScan := func(id int32) {
@@ -546,9 +516,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			}
 			dedupJoinCtx.OldColCaptureList = captureList
 		} else {
-			// Legacy DelRows path: used when merged-scan is disabled (e.g.
-			// tables with multi-part indexes).
-			dedupJoinCtx.OldColList = replaceDedupOldColList(oldPkPos)
+			dedupJoinCtx.OldColList = releaseKey(oldPkPos)
 		}
 
 		markValidationScan(scanNodeID)
@@ -635,7 +603,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			dedupColTypes[j] = tableDef.Cols[tableDef.Name2ColIndex[catalog.ResolveAlias(part)]].Typ
 		}
 
-		oldPkPos := oldColName2Idx[idxTableDefs[i].Name+"."+catalog.IndexTableIndexColName]
+		oldKeyPos := oldColName2Idx[idxTableDefs[i].Name+"."+catalog.IndexTableIndexColName]
 
 		markValidationScan(idxTableNodeID)
 		lastNodeID = builder.appendNode(&plan.Node{
@@ -648,7 +616,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			DedupColTypes:     dedupColTypes,
 			DedupJoinCtx: &plan.DedupJoinCtx{
 				DedupBuildKeepLast: !multiKey,
-				OldColList:         replaceDedupOldColList(oldPkPos),
+				OldColList:         releaseKey(oldKeyPos),
 			},
 		}, bindCtx)
 	}

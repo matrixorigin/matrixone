@@ -41,6 +41,16 @@ func TestReplaceConflictLookupUsesEquiJoins(t *testing.T) {
 			wantUnion: true,
 		},
 		{
+			name:      "single unique key on heap",
+			sql:       "REPLACE INTO fake_pk_t VALUES (1, 'first'), (1, 'last')",
+			wantUnion: false,
+		},
+		{
+			name:      "primary key with inactive composite unique key",
+			sql:       "REPLACE INTO dept_composite_uk VALUES (1, 'first', NULL), (1, 'last', NULL)",
+			wantUnion: false,
+		},
+		{
 			name:      "primary key only",
 			sql:       "REPLACE INTO self_ref VALUES (1, NULL, 'root')",
 			wantUnion: false,
@@ -74,9 +84,10 @@ func requireReplaceConflictLookupPlan(t *testing.T, query *planpb.Query, wantBra
 			require.Equal(t, "=", node.OnList[0].GetF().GetFunc().GetObjName())
 		case planpb.Node_DEDUP:
 			validation++
-			require.Equal(t, !wantBranchMerge, node.GetDedupJoinCtx().GetDedupBuildKeepLast())
-			if wantBranchMerge {
-				require.NotEmpty(t, node.GetDedupJoinCtx().GetOldColList(), "validation needs all releases")
+			ctx := node.GetDedupJoinCtx()
+			require.Equal(t, !wantBranchMerge, ctx.GetDedupBuildKeepLast())
+			if len(ctx.GetOldColCaptureList()) == 0 {
+				require.Len(t, ctx.GetOldColList(), 1, "release the old key without retaining a delete for discarded inputs")
 			}
 		case planpb.Node_MARK:
 			t.Fatal("a victim lookup must not turn into a correlated MARK join")

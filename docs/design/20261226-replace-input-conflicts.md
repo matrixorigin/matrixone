@@ -55,9 +55,12 @@ side effects after each intermediate input.
 
 [The planner](../../pkg/sql/plan/bind_replace_conflict.go) counts a user PK
 and each active UNIQUE index once. A generated heap PK and ordinary indexes
-contribute no claims. Zero or one active key keeps the existing conflict
-path. A proven singleton VALUES needs only stored lookups. Estimates never
-justify this shortcut.
+contribute no claims. With no active key all inputs are inserts. With
+one active key, inputs that conflict with each other can only match the
+same stored row. The last input carries that row through validation. This
+also applies when static NULLs exclude every other UNIQUE key. A proven
+singleton VALUES needs only stored lookups. Estimates never justify this
+shortcut.
 
 Use the actual assigned PK and index slots, including prefix expressions,
 compound encoding, decimal conversions and collation weights. Ignore NULL keys
@@ -136,7 +139,8 @@ bounds repeated probes. When the distinct key count exceeds the limit,
 the filter lets the scan through and DEDUP still checks the rows. This
 can trade extra scan work for fewer lookups on sparse, large targets.
 
-The final DEDUP checks retain their old-key release lists. A remaining
+Each final DEDUP check uses only its own old key to recognize releases.
+The writer receives old rows through the normal action columns. A remaining
 conflict fails the statement. Keep the existing lock targets on new and
 released keys. Identify inserts by the new physical PK and deletions by
 the old RowID. Synchronous index maintenance and parent actions read the

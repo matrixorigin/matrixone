@@ -99,6 +99,19 @@ select count(*),sum(a),sum(b),sum(c) from forward_keys;
 replace into reverse_keys select a,b,c from src order by seq;
 select count(*),sum(a),sum(b),sum(c) from reverse_keys;
 
+-- Repeated matches on b delete one stored row, whether or not a is known to be NULL at plan time.
+create table one_active (a int unique, b int unique, payload int);
+insert into one_active values (99,1,5);
+begin;
+replace into one_active values (null,1,100),(null,1,200);
+select row_count();
+select * from one_active;
+insert into one_active values (99,2,300);
+rollback;
+replace into one_active values (cast(null as signed),1,100),(cast(null as signed),1,200);
+select row_count();
+select * from one_active;
+
 -- PRE_INSERT must see (b,seq,a), even though the scan delivers (seq,a,b).
 -- The NULL in a is valid and must not be checked as part of the composite PK.
 create table reordered (b int,seq int,a int,primary key(b,seq));
