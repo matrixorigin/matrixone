@@ -1855,6 +1855,20 @@ type tombstoneBlockIterator struct {
 	isInMemory   bool   // True if this is an in-memory tombstone iterator
 	inMemIter    btree.IterG[*PrimaryIndexEntry]
 	inMemEntry   *PrimaryIndexEntry
+	// The iterator's partition and snapshot are fixed. Consecutive row IDs
+	// usually refer to the same object, even across tombstone block boundaries.
+	lastObject types.Objectid
+	haveObject bool
+	visible    bool
+}
+
+func (it *tombstoneBlockIterator) objectVisible(id *types.Objectid) bool {
+	if !it.haveObject || it.lastObject != *id {
+		it.lastObject = *id // do not retain a pointer into a released block
+		it.visible = it.p.IsDataObjectVisible(id, it.snapshot)
+		it.haveObject = true
+	}
+	return it.visible
 }
 
 func (it *tombstoneBlockIterator) loadNextBlock() bool {
@@ -1907,7 +1921,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			}
 
 			objId := it.inMemEntry.RowID.BorrowObjectID()
-			if !it.p.IsDataObjectVisible(objId, it.snapshot) {
+			if !it.objectVisible(objId) {
 				continue
 			}
 
@@ -1929,7 +1943,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			}
 
 			objId := it.rowIds[it.rowIdx].BorrowObjectID()
-			if !it.p.IsDataObjectVisible(objId, it.snapshot) {
+			if !it.objectVisible(objId) {
 				it.rowIdx++
 				continue
 			}
@@ -2070,7 +2084,7 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 	var lastRowIdSet bool
 
 	for h.Len() > 0 {
-		item := heap.Pop(&h).(heapItem)
+		item := h[0]
 		rowId := item.rowId
 
 		if !lastRowIdSet || !rowId.EQ(&lastRowId) {
@@ -2081,13 +2095,15 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 
 		item.iter.advance()
 		if item.iter.next() {
-			heap.Push(&h, heapItem{rowId: item.iter.current(), iter: item.iter})
-		}
-	}
-
-	for _, it := range iterators {
-		if it.err != nil {
-			return stats, it.err
+			// Replace the minimum in place. Avoid boxing two heap items and
+			// rebalancing twice for every visible row in a large DELETE.
+			h[0].rowId = item.iter.current()
+			heap.Fix(&h, 0)
+		} else {
+			heap.Pop(&h)
+			if item.iter.err != nil {
+				return stats, item.iter.err
+			}
 		}
 	}
 

@@ -1490,6 +1490,53 @@ func TestCountTombstoneRowsCNCreatedWithAppendable(t *testing.T) {
 	assert.Equal(t, uint64(5), countNoCheck)
 }
 
+func TestMergeIteratorObjectTransitions(t *testing.T) {
+	state := NewPartitionState("", false, 42, false)
+	snapshot := types.BuildTS(10, 0)
+	var rows []types.Rowid
+	for i := byte(1); i <= 4; i++ {
+		id := types.Objectid{i}
+		blk := objectio.NewBlockidWithObjectID(&id, 0)
+		if i%2 == 0 {
+			state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: snapshot})
+		}
+		for j := uint32(0); j < 3; j++ {
+			rows = append(rows, types.NewRowid(&blk, j))
+		}
+	}
+	it := tombstoneBlockIterator{p: state, snapshot: snapshot, rowIds: rows}
+	var got []types.Rowid
+	for it.next() {
+		got = append(got, it.current())
+		it.advance()
+	}
+	require.NoError(t, it.err)
+	require.Equal(t, []types.Rowid{rows[3], rows[4], rows[5], rows[9], rows[10], rows[11]}, got)
+}
+
+func BenchmarkMergeTombstoneVisibility(b *testing.B) {
+	state := NewPartitionState("", false, 42, false)
+	id := types.Objectid{1}
+	blk := objectio.NewBlockidWithObjectID(&id, 0)
+	snapshot := types.BuildTS(10, 0)
+	state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: snapshot})
+	rows := make([]types.Rowid, 8192)
+	for i := range rows {
+		rows[i] = types.NewRowid(&blk, uint32(i))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		it := tombstoneBlockIterator{p: state, snapshot: snapshot, rowIds: rows}
+		for it.next() {
+			it.advance()
+		}
+		if it.rowIdx != len(rows) || it.err != nil {
+			b.Fatal("incomplete scan")
+		}
+	}
+}
+
 func TestCollectTombstoneStats_MergeVsMapConsistency(t *testing.T) {
 	// Test that both merge and map paths produce identical results
 	ctx := context.Background()
