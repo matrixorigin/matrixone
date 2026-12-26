@@ -17,17 +17,94 @@ package issues
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
+
+// Drop the fixture before returning the shared cluster. The body may have
+// exhausted its own context, so teardown has a separate bounded lifetime.
+func createRepeatedUpdateDatabase(t *testing.T, ctx context.Context, db *sql.DB, timeout time.Duration) (string, func()) {
+	t.Helper()
+	name := strings.ToLower(testutils.GetDatabaseName(t))
+	_, err := db.ExecContext(ctx, "create database `"+name+"`")
+	require.NoError(t, err)
+	return name, func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if err := dropRepeatedUpdateDatabase(t, cleanup, db, name); err != nil {
+			t.Errorf("drop test database %s: %v", name, err)
+		}
+	}
+}
+
+func dropRepeatedUpdateDatabase(t *testing.T, ctx context.Context, db *sql.DB, name string) error {
+	t.Helper()
+	_, err := db.ExecContext(ctx, "drop database if exists `"+name+"`")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+
+	// TN may have committed before the client lost the reply. Check once
+	// through the pool with a fresh deadline, without issuing another DROP.
+	t.Logf("drop test database %s: %v, checking catalog", name, err)
+	check, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var remaining int
+	if checkErr := db.QueryRowContext(check,
+		"select count(*) from mo_catalog.mo_database where account_id = current_account_id() and datname = ?", name,
+	).Scan(&remaining); checkErr != nil {
+		return errors.Join(err, fmt.Errorf("verify database cleanup: %w", checkErr))
+	}
+	if remaining != 0 {
+		return fmt.Errorf("database still present after DROP: %w", err)
+	}
+	return nil
+}
+
+func TestIssue31824FixtureDrop(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	// Only an ambiguous timeout may be resolved by observing absence.
+	failure := errors.New("catalog unavailable")
+	for _, tc := range []struct {
+		name      string
+		dropErr   error
+		remaining int
+		checkErr  error
+		want      error
+	}{
+		{name: "committed", dropErr: context.DeadlineExceeded},
+		{name: "still present", dropErr: context.DeadlineExceeded, remaining: 1, want: context.DeadlineExceeded},
+		{name: "cannot verify", dropErr: context.DeadlineExceeded, checkErr: failure, want: failure},
+		{name: "ordinary error", dropErr: failure, want: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock.ExpectExec("drop database if exists `fixture`").WillReturnError(tc.dropErr)
+			if tc.dropErr == context.DeadlineExceeded {
+				check := mock.ExpectQuery("select count.*from mo_catalog.mo_database").WithArgs("fixture")
+				if tc.checkErr != nil {
+					check.WillReturnError(tc.checkErr)
+				} else {
+					check.WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(tc.remaining))
+				}
+			}
+			require.ErrorIs(t, dropRepeatedUpdateDatabase(t, t.Context(), db, "fixture"), tc.want)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
 
 func TestIssue31824RepeatedUpdate(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
@@ -38,16 +115,8 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
-		name := strings.ToLower(testutils.GetDatabaseName(t))
-		_, err = db.ExecContext(ctx, "create database `"+name+"`")
-		require.NoError(t, err)
-		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
-			defer stop()
-			if _, e := db.ExecContext(cleanup, "drop database if exists `"+name+"`"); e != nil {
-				t.Errorf("cleanup: %v", e)
-			}
-		}()
+		name, cleanup := createRepeatedUpdateDatabase(t, ctx, db, 30*time.Second)
+		defer cleanup()
 
 		// Return the session to the pool before DROP DATABASE needs a connection.
 		conn, err := db.Conn(ctx)
