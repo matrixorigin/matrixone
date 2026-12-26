@@ -160,6 +160,19 @@ replace into moving values (1,1,null),(2,1,null),(4,4,null);
 select row_count();
 select * from moving order by i;
 
+-- A full scan can see a row written to the wrong partition. Check pruned reads
+-- and reuse the released unique key after both forms of NULL.
+create table pruned (g int,i int primary key,u int unique,v int) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into pruned values (1,1,1,9);
+replace into pruned values (3,1,null,11),(4,1,null,12);
+select row_count();
+select * from pruned where g=4;
+insert into pruned values (1,2,1,9);
+replace into pruned values (3,2,cast(null as signed),11),(4,2,cast(null as signed),12);
+select row_count();
+select * from pruned where g=4 order by i;
+insert into pruned values (1,3,1,9);
+
 -- A heap look-up needs the stored g even when ix stores only its encoded key.
 create table routed_heap (id int unique,g int,v int,key ix(g,v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
 insert into routed_heap values (7,1,10);
