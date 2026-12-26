@@ -874,14 +874,22 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 			sbuf = &w.buf
 		}
 		sbuf.Reset()
-		// Pre-size buffer to avoid repeated growSlice during MarshalBinaryWithBuffer.
-		// vec.Size() ≈ data + area; add overhead for header, lengths, nsp, sorted flag.
-		if needed := vec.Size() + 64; needed > sbuf.Cap() {
+		// Logical size omits the null bitmap and overcounts constants.
+		// Use the same wire lengths for reserving and encoding.
+		plan, sizeErr := vec.PrepareMarshalBinary()
+		if sizeErr != nil {
+			return 0, sizeErr
+		}
+		if plan.Size() > math.MaxInt-IOEntryHeaderSize {
+			return 0, moerr.NewInvalidInputNoCtx("object column wire size overflows buffer size")
+		}
+		needed := plan.Size() + IOEntryHeaderSize
+		if needed > sbuf.Cap() {
 			sbuf.Grow(needed)
 		}
 		h := IOEntryHeader{IOET_ColData, IOET_ColumnData_CurrVer}
 		sbuf.Write(EncodeIOEntryHeader(&h))
-		if err := vec.MarshalBinaryWithBuffer(sbuf); err != nil {
+		if err := plan.MarshalTo(sbuf); err != nil {
 			return 0, err
 		}
 		if w.arena != nil && sbuf.Len() > w.arena.serialPeak {
