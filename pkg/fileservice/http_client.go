@@ -149,7 +149,6 @@ func cleanupStaleConnections() {
 }
 
 var httpTransport = &http.Transport{
-	DialContext:           wrapDialContext(httpDialer.DialContext),
 	MaxIdleConns:          maxIdleConns,
 	IdleConnTimeout:       idleConnTimeout,
 	MaxIdleConnsPerHost:   maxIdleConnsPerHost,
@@ -176,7 +175,7 @@ func init() {
 	}()
 }
 
-var httpRoundTripper = newHTTPTransport(httpTransport)
+var httpRoundTripper http.RoundTripper = newHTTPTransport(httpTransport)
 
 var caPool = func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()
@@ -212,7 +211,6 @@ func newHTTPClient(args ObjectStorageArguments) *http.Client {
 	if args.MaxConnsPerHost > 0 {
 		// create a custom transport with configured MaxConnsPerHost
 		customTransport := &http.Transport{
-			DialContext:           wrapDialContext(httpDialer.DialContext),
 			MaxIdleConns:          maxIdleConns,
 			IdleConnTimeout:       idleConnTimeout,
 			MaxIdleConnsPerHost:   maxIdleConnsPerHost,

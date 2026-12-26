@@ -77,7 +77,7 @@ func (c *connectionsProfileSample) Values() []int64 {
 
 type dialContextFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
 
-func wrapDialContext(upstream dialContextFunc) dialContextFunc {
+func wrapDialContext(upstream dialContextFunc, pool *httpConnPool) dialContextFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := upstream(ctx, network, addr)
 		if err != nil {
@@ -93,6 +93,7 @@ func wrapDialContext(upstream dialContextFunc) dialContextFunc {
 		return &profilerConn{
 			Conn:   conn,
 			sample: sample,
+			pool:   pool,
 		}, nil
 	}
 }
@@ -100,14 +101,26 @@ func wrapDialContext(upstream dialContextFunc) dialContextFunc {
 type profilerConn struct {
 	net.Conn
 	sample *connectionsProfileSample
+	pool   *httpConnPool
+	owner  *httpConnLease // protected by pool.mu
+	origin httpOrigin
+	closed bool
 }
 
 func (p *profilerConn) Close() error {
-	p.sample.Alive.Add(-1)
+	p.pool.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		if p.owner != nil {
+			p.owner.releaseLocked()
+		}
+		p.sample.Alive.Add(-1)
+	}
+	p.pool.mu.Unlock()
 	return p.Conn.Close()
 }
 
-func wrapRoundTripper[T http.RoundTripper](upstream T) http.RoundTripper {
+func wrapRoundTripper[T http.RoundTripper](upstream T) *profilerRoundTripper[T] {
 	return &profilerRoundTripper[T]{
 		upstream: upstream,
 	}
@@ -115,19 +128,75 @@ func wrapRoundTripper[T http.RoundTripper](upstream T) http.RoundTripper {
 
 type profilerRoundTripper[T http.RoundTripper] struct {
 	upstream T
+	pool     *httpConnPool
 }
 
 type ctxKeyConnsProfileSample struct{}
 
 var CtxKeyConnsProfileSample ctxKeyConnsProfileSample
 
+type ctxKeyHTTPLease struct{}
+
+// Keep the caller's cancellation, deadlines and values. Only plain HTTP
+// requests share reusable callback contexts, which contain no caller data.
+type httpRequestContext struct {
+	context.Context
+	sample *connectionsProfileSample
+	lease  *httpConnLease
+	hooks  context.Context
+}
+
+func (c *httpRequestContext) Value(k any) any {
+	if k == CtxKeyConnsProfileSample {
+		return c.sample
+	}
+	if k == (ctxKeyHTTPLease{}) {
+		return c.lease
+	}
+	if c.hooks != nil {
+		if v := c.hooks.Value(k); v != nil {
+			return v
+		}
+	}
+	return c.Context.Value(k)
+}
+
 func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	if ctx.Value(httpTraceKey{}) != nil {
-		// Hooks may run concurrently and after RoundTrip returns. Each actual
-		// request owns its trace; callback/context references keep it alive.
-		ctx = httptrace.WithClientTrace(ctx, newTraceInfo().trace)
+	marker := ctx.Value(httpTraceKey{})
+	sample := connectionsProfiler.Sample(1, 1)
+	if marker == nil && p.pool != nil && httptrace.ContextClientTrace(ctx) == nil {
+		h := p.pool.plain.Get().(*plainHTTPTrace)
+		ctx = &httpRequestContext{Context: ctx, sample: sample, lease: &h.httpConnLease, hooks: h.hooks}
+		resp, err := p.upstream.RoundTrip(req.WithContext(ctx))
+		if err == nil {
+			// Leave private transport hooks out of the caller's request.
+			resp.Request = req
+			h.done()
+		}
+		return resp, err
 	}
-	ctx = context.WithValue(ctx, CtxKeyConnsProfileSample, connectionsProfiler.Sample(1, 1))
-	return p.upstream.RoundTrip(req.WithContext(ctx))
+
+	var lease *httpConnLease
+	if marker != nil {
+		// A caller's trace may outlive RoundTrip. Keep it request-local.
+		info := newTraceInfo()
+		lease = &info.lease
+		ctx = httptrace.WithClientTrace(ctx, info.trace)
+	} else if p.pool != nil {
+		lease = new(httpConnLease)
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: lease.gotConn, PutIdleConn: lease.putIdle})
+	}
+	if p.pool != nil {
+		lease.pool = p.pool
+	}
+	ctx = &httpRequestContext{Context: ctx, sample: sample, lease: lease}
+	resp, err := p.upstream.RoundTrip(req.WithContext(ctx))
+	if p.pool != nil && err == nil {
+		resp.Request = req
+		if stats, ok := marker.(*s3ReadStats); ok {
+			stats.httpFull.Store(lease.full())
+		}
+	}
+	return resp, err
 }

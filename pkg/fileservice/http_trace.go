@@ -26,6 +26,7 @@ import (
 )
 
 type traceInfo struct {
+	lease httpConnLease
 	mu    sync.Mutex
 	times traceTimes
 	trace *httptrace.ClientTrace
@@ -95,6 +96,9 @@ func (t *traceInfo) GetConn(hostPort string) {
 }
 
 func (t *traceInfo) GotConn(info httptrace.GotConnInfo) {
+	if t.lease.pool != nil {
+		t.lease.gotConn(info)
+	}
 	t.mu.Lock()
 	start := t.times.GetConn.finish()
 	if !start.IsZero() {
@@ -127,19 +131,14 @@ func (t *traceInfo) GotConn(info httptrace.GotConnInfo) {
 }
 
 func (t *traceInfo) PutIdleConn(err error) {
+	if t.lease.pool != nil {
+		t.lease.putIdle(err)
+	}
 	if err != nil {
 		logutil.Info("PutIdleConn error",
 			zap.Error(err),
 		)
-		// If there's an error, the connection might be closed
-		return
 	}
-	// Connection is being put back to idle pool
-	// Note: httptrace.PutIdleConn doesn't provide the connection object,
-	// so we track connections by their remote address in GotConn callback.
-	// When PutIdleConn is called, we know a connection was returned to the pool,
-	// but we can't identify which one. We'll use a heuristic approach:
-	// track active connections and estimate idle based on pool configuration.
 }
 
 func (t *traceInfo) GotFirstResponseByte() {
