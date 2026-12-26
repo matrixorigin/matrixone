@@ -2434,18 +2434,10 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 			// Build on the incoming row even when the stored key has stale empty-table statistics.
 			node.IsRightJoin = true
 		}
-		if node.IsRightJoin && rightChild.NodeType == plan.Node_SINK_SCAN &&
-			(len(leftChild.Children) != 0 || len(leftChild.SourceStep) != 0) {
-			// Probing waits for the build. If that build consumes the same
-			// stream, a full probe queue can prevent the producer from ever
-			// delivering the build's end of input.
-			deps := builder.dependencyNodes(node.Children[0])
-			for _, step := range rightChild.SourceStep {
-				if _, shared := deps[builder.qry.Steps[step]]; shared {
-					node.IsRightJoin = false
-					break
-				}
-			}
+		// A probe cannot feed its own build. Its queue could fill before
+		// the shared producer delivers the build's end of input.
+		if node.IsRightJoin && builder.dependsOnSink(node.Children[0], rightChild) {
+			node.IsRightJoin = false
 		}
 
 	case plan.Node_DEDUP:

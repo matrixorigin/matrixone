@@ -4518,23 +4518,60 @@ func TestDeleteForeignKeyPrunesUnusedParentColumns(t *testing.T) {
 }
 
 func TestDeleteRestrictExcludesOnlyCascadeVictims(t *testing.T) {
-	mock := NewMockOptimizer(true)
-	child := mock.ctxt.tables["replace_fk_c"]
-	// pid restricts deletion. A second FK on id can remove that same child.
-	for _, cascade := range []bool{false, true} {
-		if cascade {
-			child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
-				Name: "cascade_id", Cols: []uint64{child.Cols[0].ColId},
-				ForeignTbl: child.Fkeys[0].ForeignTbl, ForeignCols: child.Fkeys[0].ForeignCols,
-				OnDelete: plan.ForeignKeyDef_CASCADE,
-			})
-		}
-		p, err := runOneStmt(mock, t, "delete from replace_fk_p where id = 1")
-		require.NoError(t, err)
-		q := p.GetQuery()
-		requireQueryStepDependenciesAcyclic(t, q)
-		require.True(t, updateFkPlanContainsTypedAssert(q, foreignKeyRowIsReferencedAssert))
-		require.Equal(t, cascade, hasJoinType(q, plan.Node_ANTI))
+	for _, tc := range []struct {
+		name      string
+		cascade   bool
+		pidNDV    float64
+		wantProbe bool
+	}{
+		{"restrict only", false, 65536, true},
+		{"selective restriction", true, 65536, true},
+		{"repeated key", true, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			cleanupMockProcess(t, mock.ctxt.GetProcess())
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: &mock.ctxt, statsCache: NewStatsCache()}
+			child := mock.ctxt.tables["replace_fk_c"]
+			parent := mock.ctxt.tables["replace_fk_p"]
+			for _, table := range []*TableDef{parent, child} {
+				stats := NewStatsInfo()
+				stats.TableName, stats.TableCnt, stats.BlockNumber = table.Name, 65536, 8
+				stats.NdvMap["id"] = stats.TableCnt
+				if table == child {
+					stats.NdvMap["pid"] = tc.pidNDV
+				}
+				ctx.statsCache.Set(table.TblId, stats)
+			}
+			// pid restricts deletion. A second FK on id can remove that same child.
+			if tc.cascade {
+				child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
+					Name: "cascade_id", Cols: []uint64{child.Cols[0].ColId},
+					ForeignTbl: parent.TblId, ForeignCols: child.Fkeys[0].ForeignCols,
+					OnDelete: plan.ForeignKeyDef_CASCADE,
+				})
+			}
+			stmt, err := mysql.ParseOne(t.Context(), "delete from replace_fk_p where id = 1", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			requireQueryStepDependenciesAcyclic(t, q)
+			require.True(t, updateFkPlanContainsTypedAssert(q, foreignKeyRowIsReferencedAssert))
+			require.Equal(t, tc.cascade, hasJoinType(q, plan.Node_ANTI))
+			var probed bool
+			for id := range cteReachablePlanNodes(q) {
+				n := q.Nodes[id]
+				if n.NodeType != plan.Node_TABLE_SCAN || n.TableDef.TblId != child.TblId {
+					continue
+				}
+				for _, rf := range n.RuntimeFilterProbeList {
+					probed = probed || rf.Expr.GetCol().GetName() == "pid"
+				}
+			}
+			require.Equal(t, tc.wantProbe, probed)
+		})
 	}
 }
 
