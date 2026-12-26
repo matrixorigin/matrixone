@@ -172,6 +172,15 @@ select id from left_c order by id;
 select id from right_c order by id;
 select id from tail_c order by id;
 rollback;
+-- Filter protected roots once before feeding their descendants.
+create table protected_c(pid int, foreign key(pid) references entry_p(id) on delete restrict);
+begin;
+insert into protected_c values(1),(1),(null);
+delete ignore from entry_p order by id limit 2;
+show warnings;
+select id from entry_p;
+select id from tail_c;
+rollback;
 replace into entry_p values(2);
 select id from left_c order by id;
 select id from right_c order by id;

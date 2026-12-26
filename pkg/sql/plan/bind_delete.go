@@ -307,11 +307,21 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		return 0, err
 	}
 
-	selectNode := builder.qry.Nodes[lastNodeID]
-	selectNodeTag := selectNode.BindingTags[0]
 	if err = builder.normalizeDeleteOldValueProjection(lastNodeID, dmlCtx.tableDefs, colName2Idx); err != nil {
 		return 0, err
 	}
+	if stmt.Ignore && parentActions {
+		// Filter after ORDER BY/LIMIT and before sharing rows with any writer.
+		// Protected rows can narrow even a DELETE without a WHERE clause.
+		filtered, err := builder.filterReferencedDeletes(selectCtx, lastNodeID, dmlCtx.tableDefs[0], colName2Idx[0])
+		if err != nil {
+			return 0, err
+		}
+		unrestricted = unrestricted && filtered == lastNodeID
+		lastNodeID = filtered
+	}
+	selectNode := builder.qry.Nodes[lastNodeID]
+	selectNodeTag := selectNode.BindingTags[0]
 
 	// When DELETE has joins, duplicate target rows may be produced if the
 	// right side has multiple matches. A DISTINCT node above the select

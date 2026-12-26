@@ -224,6 +224,20 @@ select id from tail_c order by id;
 id
 51
 rollback;
+create table protected_c(pid int, foreign key(pid) references entry_p(id) on delete restrict);
+begin;
+insert into protected_c values(1),(1),(null);
+delete ignore from entry_p order by id limit 2;
+show warnings;
+Level    Code    Message
+Warning    1451    Cannot delete or update a parent row: a foreign key constraint fails
+select id from entry_p;
+id
+1
+select id from tail_c;
+id
+50
+rollback;
 replace into entry_p values(2);
 select id from left_c order by id;
 id

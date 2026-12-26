@@ -88,6 +88,12 @@ proposals share the slot. Reject conflicts before the write. Publish one update
 source step per table and reuse it for dependents. This plan-level ownership
 avoids a second execution ledger. Remapping must preserve every sink dependency.
 
+DELETE IGNORE uses the same direct RESTRICT and NO ACTION filter as the
+legacy planner. Run it after selection and LIMIT and before sharing any
+rows with writers. A filtered source no longer guarantees full-table
+coverage. The downstream checks remain in place for concurrent changes
+and references from later actions.
+
 With p cascading to both a and b and two reciprocal FKs, a live path
 p → b → a used to fail with 20105 or succeed depending on which table
 was created first. Sorting tables only swaps the failure to the mirror

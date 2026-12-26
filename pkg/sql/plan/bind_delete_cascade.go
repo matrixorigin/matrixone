@@ -25,10 +25,6 @@ import (
 // Discover incoming cascades before binding any writer. A later sibling
 // can contribute victims to a table reached by an earlier branch.
 func (b *QueryBuilder) bindCascadeSources(ctx *BindContext, root *dmlPlanCtx) error {
-	enabled, err := IsForeignKeyChecksEnabled(b.compCtx)
-	if err != nil || !enabled {
-		return err
-	}
 	var finished []*deleteActionTarget
 	var visit func(*ObjectRef, *TableDef, bool) error
 	visit = func(ref *ObjectRef, parent *TableDef, explicit bool) error {
