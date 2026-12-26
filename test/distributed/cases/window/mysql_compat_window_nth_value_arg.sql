@@ -43,6 +43,31 @@ select nth_value(id, bit_count('3x')) over (order by id) from t;
 select bit_count('3x') as bits;
 show count(*) warnings;
 
+-- Positive integer user variables are dynamic but valid offsets (#32505).
+set @nth_offset = 2;
+select id, nth_value(id, @nth_offset) over (
+  partition by grp order by id
+  rows between unbounded preceding and unbounded following
+) nth_id from t order by grp, id;
+set @nth_offset = 1;
+select id, nth_value(id, @nth_offset) over (
+  partition by grp order by id
+  rows between unbounded preceding and unbounded following
+) nth_id from t order by grp, id;
+set @nth_offset = 0;
+select id, nth_value(id, @nth_offset) over (order by id) from t;
+set @nth_offset = -1;
+select id, nth_value(id, @nth_offset) over (order by id) from t;
+set @nth_offset = 2.5;
+select id, nth_value(id, @nth_offset) over (order by id) from t;
+set @nth_offset = '2';
+select id, nth_value(id, @nth_offset) over (order by id) from t;
+set @nth_offset = 2;
+select id, nth_value(id, @nth_offset) over (
+  partition by grp order by id
+  rows between unbounded preceding and unbounded following
+) nth_id from t order by grp, id;
+
 -- A positional parameter marker is valid and is evaluated as an integer.
 prepare nth_param from 'select id, nth_value(id, ?) over (
   partition by grp order by id
@@ -64,5 +89,25 @@ execute nth_param using @nth_offset;
 set @nth_offset = 1;
 execute nth_param using @nth_offset;
 deallocate prepare nth_param;
+
+-- Reuse both handles through type changes, NULL and retry.
+set @nth_offset = '2';
+set @pad = 0;
+prepare nth_plain from 'select nth_value(id, @nth_offset) over (order by id rows between unbounded preceding and unbounded following) as nth_id from t limit 1';
+prepare nth_marked from 'select nth_value(id, @nth_offset) over (order by id rows between unbounded preceding and unbounded following) as nth_id from t where id > ? limit 1';
+set @nth_offset = 2;
+execute nth_plain;
+execute nth_marked using @pad;
+set @nth_offset = '2';
+execute nth_plain;
+execute nth_marked using @pad;
+set @nth_offset = null;
+execute nth_plain;
+execute nth_marked using @pad;
+set @nth_offset = 1;
+execute nth_plain;
+execute nth_marked using @pad;
+deallocate prepare nth_plain;
+deallocate prepare nth_marked;
 
 drop database mysql_compat_window_nth_value_arg;

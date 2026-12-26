@@ -3440,6 +3440,30 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 				needResetFunction = true
 				compareArgTypes = true
 				rule.specialized = true
+			} else if functionName == "nth_value" && i == 1 && hasParamPos &&
+				paramPos >= 0 && paramPos < len(rule.paramValues) {
+				if offset, ok := preparedNativeNthValueOffset(rule.paramValues[paramPos]); ok {
+					// COM_STMT integer text is an integer source for NTH_VALUE. Limit
+					// the conversion to this argument so another use of the marker
+					// keeps its ordinary string domain.
+					rewrittenArg = makePlan2Int64ConstExprWithType(offset)
+					needResetFunction = true
+					compareArgTypes = true
+					rule.specialized = true
+				} else {
+					rewrittenArg, err = rule.ApplyExpr(arg)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if preparedWindowParamIsNull(rule.paramValues[paramPos]) && rewrittenArg.GetLit() != nil {
+					// Distinguish a dynamic NULL from literal NULL when the prepared
+					// function is rebound after parameter materialization.
+					rewrittenArg.GetLit().Src = &plan.Expr{
+						Typ:  originalArgs[i].Typ,
+						Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: int32(paramPos)}},
+					}
+				}
 			} else {
 				var applyErr error
 				disablePrefix := sharedControlParam && paramPos >= 0 &&
