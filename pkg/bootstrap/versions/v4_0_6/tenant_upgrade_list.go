@@ -46,6 +46,7 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	upgradeKeyColumnUsage(),
 	constraintView("views", sysview.InformationSchemaViewsDDL),
 	constraintView("partitions", sysview.InformationSchemaPartitionsDDL),
+	constraintView("schemata", sysview.InformationSchemaSchemataDDL),
 }
 
 // Previous versions installed KEY_COLUMN_USAGE as an empty catalog table.

@@ -96,3 +96,22 @@ func TestUnicodeCIKeyWeights(t *testing.T) {
 		check([]byte(s))
 	}
 }
+
+func TestLike0900Weights(t *testing.T) {
+	for _, tc := range []struct {
+		subject, pattern string
+		ai, as           bool
+	}{
+		{"malaga 100%_🐬", "%Málaga 100\\%\\_🐬%", true, false},
+		{"Málaga 100%_🐟", "%Málaga 100\\%\\_🐬%", false, false},
+		{"Málaga 100%_🐬", "%Málaga 100\\%\\_🐬%", true, true},
+		{"🐬", "_", true, true},
+	} {
+		ai, err := matchUnicodeWeights(t.Context(), []byte(tc.subject), []byte(tc.pattern), '\\', true, ai0900)
+		require.NoError(t, err)
+		require.Equal(t, tc.ai, ai)
+		sensitive, err := matchUnicodeWeights(t.Context(), []byte(tc.subject), []byte(tc.pattern), '\\', true, as0900)
+		require.NoError(t, err)
+		require.Equal(t, tc.as, sensitive)
+	}
+}

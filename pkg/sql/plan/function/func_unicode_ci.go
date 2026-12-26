@@ -27,15 +27,24 @@ import (
 // MySQL collation 224 is utf8mb4_unicode_ci (UCA 4.0, PAD SPACE).
 // LIKE matches the original value including terminal spaces.
 var unicodeCI = colldata.Lookup(224)
+var ai0900 = colldata.Lookup(255)
+var as0900 = colldata.Lookup(278)
 
 func unicodeCICharacterLike(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
 	escape, enabled, err := likeEscape(args[2], proc, false)
 	if err != nil {
 		return err
 	}
+	weights := unicodeCI
+	if len(args) == 4 {
+		weights = ai0900
+		if vector.GetFixedAtNoTypeCheck[bool](args[3], 0) {
+			weights = as0900
+		}
+	}
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](args[:2], result, proc, rows,
 		func(value, pattern []byte) (bool, error) {
-			return matchUnicodeCI(proc.Ctx, value, pattern, escape, enabled)
+			return matchUnicodeWeights(proc.Ctx, value, pattern, escape, enabled, weights)
 		}, selected)
 }
 
@@ -43,6 +52,10 @@ func unicodeCICharacterLike(args []*vector.Vector, result vector.FunctionResultW
 // complete weights one character at a time. Only the last % needs a retry
 // position: it can absorb everything that earlier wildcards could consume.
 func matchUnicodeCI(ctx context.Context, value, pattern []byte, escape rune, enabled bool) (bool, error) {
+	return matchUnicodeWeights(ctx, value, pattern, escape, enabled, unicodeCI)
+}
+
+func matchUnicodeWeights(ctx context.Context, value, pattern []byte, escape rune, enabled bool, weights colldata.Collation) (bool, error) {
 	var retryValue, retryPattern []byte
 	for steps := 0; ; steps++ {
 		if steps&4095 == 0 && ctx.Err() != nil {
@@ -68,7 +81,7 @@ func matchUnicodeCI(ctx context.Context, value, pattern []byte, escape rune, ena
 			}
 			if len(value) > 0 {
 				v, width := utf8.DecodeRune(value)
-				if (!escaped && p == '_') || v == p || unicodeCI.Collate(value[:width], pattern[:size], false) == 0 {
+				if (!escaped && p == '_') || v == p || weights.Collate(value[:width], pattern[:size], false) == 0 {
 					value, pattern = value[width:], pattern[size:]
 					continue
 				}

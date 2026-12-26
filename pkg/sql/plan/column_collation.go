@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -160,7 +161,7 @@ func textColumnCollationScale(name string) (int32, bool) {
 		return types.UTF8MB4BinColumnScale, true
 	case "utf8_bin", "utf8_general_ci", "utf8_unicode_ci",
 		"utf8mb3_bin", "utf8mb3_general_ci", "utf8mb3_unicode_ci",
-		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci":
+		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
 		// The declaration lives in rel_createsql. The released COLUMNS view
 		// only reads text selectors 0 and 1.
 		return 0, true
@@ -245,4 +246,73 @@ func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDD
 		}
 	}
 	return declared, tableDefault
+}
+
+// A declared column collation takes precedence over the table default.
+func effectiveColumnCollation(declared map[string]string, tableDefault enumDDLDefault, name string) string {
+	if value := declared[name]; value != "" {
+		return strings.ToLower(value)
+	}
+	return tableDefault.collation
+}
+
+func explicitLikeCollation(ast tree.Expr) string {
+	for {
+		paren, ok := ast.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		if paren.ExplicitCollation != "" {
+			return paren.ExplicitCollation
+		}
+		ast = paren.Expr
+	}
+	switch v := ast.(type) {
+	case *tree.NumVal:
+		return strings.ToLower(v.ExplicitCollation)
+	case *tree.UnresolvedName:
+		return v.ExplicitCollation
+	case *tree.ParamExpr:
+		return v.ExplicitCollation
+	}
+	return ""
+}
+
+// Resolve the comparison collation before falling back to a declared column
+// or table default. COLLATE has coercibility zero in MySQL, so either explicit
+// operand wins over an implicit declaration. Two different explicit names are
+// an illegal mix even when both are otherwise accepted by the parser.
+func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject *Expr) (string, error) {
+	subjectExplicit := explicitLikeCollation(subjectAst)
+	patternExplicit := explicitLikeCollation(patternAst)
+	if subjectExplicit != "" && patternExplicit != "" && subjectExplicit != patternExplicit {
+		return "", moerr.NewIllegalMixOfCollations(
+			b.GetContext(), subjectExplicit, "EXPLICIT", patternExplicit, "EXPLICIT", "like")
+	}
+	if subjectExplicit != "" {
+		return subjectExplicit, nil
+	}
+	if patternExplicit != "" {
+		return patternExplicit, nil
+	}
+
+	// For existing 4.2 tables the column declaration is retained in the
+	// CREATE SQL, not the storage selector.
+	if subject == nil {
+		return "", nil
+	}
+	col := subject.GetCol()
+	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
+		return "", nil
+	}
+	binding := b.ctx.bindingByTag[col.RelPos]
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+		return "", nil
+	}
+	table := b.builder.qry.Nodes[binding.nodeId].TableDef
+	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
+		return "", nil
+	}
+	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
+	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
 }

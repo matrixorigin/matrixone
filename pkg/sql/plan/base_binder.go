@@ -145,6 +145,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindNumVal(numVal, b.defaultValueBindType())
 	case *tree.ParenExpr:
 		expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
+		if err == nil {
+			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
+		}
 
 	case *tree.OrExpr:
 		expr, err = b.bindFuncExprImplByAstExpr("or", []tree.Expr{exprImpl.Left, exprImpl.Right}, depth)
@@ -189,9 +192,6 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
-		if err == nil {
-			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
-		}
 
 	case *tree.UnresolvedName:
 		if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
@@ -361,9 +361,6 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.CaseExpr:
 		expr, err = b.bindCaseExpr(exprImpl, depth, isRoot)
-		if err == nil {
-			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
-		}
 
 	case *tree.IntervalExpr:
 		err = moerr.NewNYIf(b.GetContext(), "expr interval'%v'", exprImpl)
@@ -3768,6 +3765,20 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 	if err != nil {
 		return nil, err
+	}
+	if name == "like" && len(astArgs) >= 2 && (len(args) == 2 || len(args) == 3) && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) {
+		collation, err := b.like0900Collation(astArgs[0], astArgs[1], args[0])
+		if err != nil {
+			return nil, err
+		}
+		switch collation {
+		case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
+			name = "_unicode_ci_like"
+			if len(args) == 2 {
+				args = append(args, makePlan2StringConstExprWithType("\\"))
+			}
+			args = append(args, makePlan2BoolConstExprWithType(collation == "utf8mb4_0900_as_cs"))
+		}
 	}
 	if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == unicodeCILiteralCollation {
 		// Keep the Unicode predicate out of byte-prefix rewrites. The released

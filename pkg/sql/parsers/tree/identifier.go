@@ -84,12 +84,11 @@ type ColumnItem struct {
 
 // the unresolved qualified name like column name.
 type UnresolvedName struct {
+	ExplicitCollation string // Explicit COLLATE on a LIKE operand
 	exprImpl
 	// StoredValue is set only on engine-generated column references that must
 	// preserve the physical ENUM/SET value for index maintenance.
 	StoredValue bool
-	// ExplicitCollation records a COLLATE clause on a column reference.
-	ExplicitCollation string
 	//the number of name parts specified, including the star. Always 1 or greater.
 	NumParts int
 
@@ -162,6 +161,7 @@ func (node *UnresolvedName) Format(ctx *FmtCtx) {
 		ctx.WriteString(" collate ")
 		ctx.WriteString(node.ExplicitCollation)
 	}
+
 }
 
 // Accept implements NodeChecker Accept interface.

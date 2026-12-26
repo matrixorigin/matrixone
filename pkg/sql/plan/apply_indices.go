@@ -515,6 +515,7 @@ func (builder *QueryBuilder) applyIndicesForFilters(nodeID int32, node *plan.Nod
 		return nodeID
 	}
 
+	useLowerIndexKeys(node, colRefCnt)
 	// 1. Master Index Check
 	{
 		masterIndexes := make([]*plan.IndexDef, 0)
