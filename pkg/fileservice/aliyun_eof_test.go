@@ -128,6 +128,23 @@ func TestAliyunEOFWriteConfirmation(t *testing.T) {
 	}
 }
 
+func TestAliyunEOFProbeDeadline(t *testing.T) {
+	// The probe owns its deadline, even when the writer has none.
+	ctx := context.Background()
+	sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+		return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			assert.True(t, ok)
+			assert.LessOrEqual(t, time.Until(deadline), aliyunEOFProbeTimeout)
+			return next.RoundTrip(r)
+		})
+	}, aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}})
+	_, _, err := sdk.probeObjectMeta(ctx, aliyunEOFKey, true)
+	require.NoError(t, err)
+}
+
 func TestAliyunEOFConfirmationReasons(t *testing.T) {
 	payload := []byte("oss upload fixture")
 	const writeID = "fixture-write-id"
