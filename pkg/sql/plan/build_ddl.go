@@ -4463,7 +4463,7 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 		alter := &tree.AlterTable{
 			Table: stmt.TableName,
 			Options: tree.AlterTableOptions{
-				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: stmt.Name},
+				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: tree.Identifier(dropIndex.IndexName)},
 			},
 		}
 		return buildAlterTable(alter, ctx)
@@ -5280,7 +5280,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				alterTable.CopyTableDef.Cols,
 				opt.OldColumnName.ColName(),
 			)
-			if col == nil {
+			if col == nil || col.Hidden {
 				return nil, moerr.NewBadFieldError(
 					ctx.GetContext(),
 					opt.OldColumnName.ColNameOrigin(),

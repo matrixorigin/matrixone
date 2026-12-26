@@ -380,7 +380,7 @@ func validateAlterTableCopyOptions(
 ) error {
 	ctx := cctx.GetContext()
 	currentName := tableDef.Name
-	for _, spec := range stmt.Options {
+	for i, spec := range stmt.Options {
 		supported := true
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock,
@@ -420,7 +420,7 @@ func validateAlterTableCopyOptions(
 			supported = option.Typ == tree.AlterTableDropColumn ||
 				option.Typ == tree.AlterTableDropPrimaryKey ||
 				((option.Typ == tree.AlterTableDropIndex || option.Typ == tree.AlterTableDropKey) &&
-					hasLowerIndex(tableDef, string(option.Name)))
+					dropsLowerIndex(tableDef, stmt.Options[:i], string(option.Name)))
 		default:
 			supported = false
 		}
@@ -1318,7 +1318,7 @@ func ResolveAlterTableAlgorithm(
 		return ok
 	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
-	for _, spec := range validAlterSpecs {
+	for i, spec := range validAlterSpecs {
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
@@ -1343,7 +1343,7 @@ func ResolveAlterTableAlgorithm(
 				// LOWER indexes own a private stored generated column. Dropping
 				// only the constraint would leave that column in the schema and
 				// make a later DROP COLUMN fail, so rebuild the table atomically.
-				if hasLowerIndex(tableDef, string(option.Name)) {
+				if dropsLowerIndex(tableDef, validAlterSpecs[:i], string(option.Name)) {
 					requiresCopy = true
 				}
 			case tree.AlterTableDropPrimaryKey:

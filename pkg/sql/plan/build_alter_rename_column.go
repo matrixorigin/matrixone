@@ -117,9 +117,18 @@ func updateRenameColumnInTableDef(
 		return nil, nil
 	}
 
-	// Renaming a referenced column would leave dependent generated expressions stale.
-	if err := checkColumnWithGeneratedDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
-		return nil, err
+	// The private expression of a LOWER key has a single bound input.
+	// Keep its replay SQL in sync without relaxing user-generated dependencies.
+	for _, col := range tableDef.Cols {
+		if col.GeneratedCol == nil || !exprReferencesColumn(col.GeneratedCol.Expr, oldColName, tableDef.Cols) {
+			continue
+		}
+		fn := lowerIndexFunction(col)
+		if fn == nil {
+			return nil, moerr.NewInvalidInputf(ctx.GetContext(), "Cannot modify column '%s': generated column '%s' depends on it", oldColName, col.Name)
+		}
+		fn.Args[0].GetCol().Name = newColName
+		col.GeneratedCol.OriginString = "lower(" + sqlquote.Ident(newColNameOrigin) + ")"
 	}
 
 	// Check if the new column name is valid and conflicts with internal hidden columns
