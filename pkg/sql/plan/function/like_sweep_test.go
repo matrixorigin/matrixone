@@ -270,6 +270,32 @@ func TestLikeSweepEndsWhenItDoesNotPay(t *testing.T) {
 	}
 }
 
+// skipClean stops no later than the first candidate or non-ASCII byte, wherever
+// it is, and only for one in the 16 starts it returns or at the end.
+func TestLikeSweepSkipClean(t *testing.T) {
+	for _, needle := range []string{"S", "AB", "SPECIAL", strings.Repeat("LONG", 10)} {
+		s, ok := newASCIISegment([]byte(needle), true)
+		require.True(t, ok)
+		for size := range 120 {
+			area := []byte(strings.Repeat("x", size))
+			for from := range size {
+				i := skipClean(area, from, &s)
+				require.True(t, i == from || (i-from)%16 == 0 && i <= size, "size %d from %d: %d", size, from, i)
+			}
+			for at := range size {
+				for _, put := range []string{strings.ToLower(needle), "\x80", "\xff"} {
+					if at+len(put) > size {
+						continue
+					}
+					marked := slices.Clone(area)
+					copy(marked[at:], put)
+					require.LessOrEqual(t, skipClean(marked, 0, &s), at, "size %d, %q at %d", size, put, at)
+				}
+			}
+		}
+	}
+}
+
 func TestLikeSweepCanceled(t *testing.T) {
 	w := sweepForTest(t, slices.Repeat([]string{"carefully final deposits detect slyly"}, 300), "SPECIAL")
 	ctx, cancel := context.WithCancel(context.Background())
