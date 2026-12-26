@@ -1160,6 +1160,22 @@ const (
 )
 const errFullObjectFillSkipped = errorStr("full-object fill did not supply requested entries")
 
+// Cap the upfront allocation per buffered read. A range can exceed the
+// available data, and many reads can be in flight at once.
+const maxReadBufferPrealloc = int64(16 << 20)
+
+func readS3Content(src io.Reader, expected int64) ([]byte, error) {
+	if expected < bytes.MinRead || expected > maxReadBufferPrealloc {
+		return io.ReadAll(src)
+	}
+	// ReadFrom asks for one more MinRead-sized chunk to observe EOF. Leave that
+	// small tail available so an exact-length response does not trigger a second
+	// allocation solely for the EOF probe.
+	buf := bytes.NewBuffer(make([]byte, 0, int(expected)+bytes.MinRead))
+	_, err := buf.ReadFrom(src)
+	return buf.Bytes(), err
+}
+
 func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, source *cacheRead) (err error) {
 	if vector.allDone() {
 		// all cache hit
@@ -1310,7 +1326,11 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			if cachePrefix != nil {
 				src = io.LimitReader(src, *fetchEnd)
 			}
-			*content, err = io.ReadAll(src)
+			var expected int64
+			if start != nil && fetchEnd != nil && *start >= 0 && *fetchEnd > *start {
+				expected = *fetchEnd - *start
+			}
+			*content, err = readS3Content(src, expected)
 			bytesRead = int64(len(*content))
 		}
 		LogEvent(readCtx, str_io_readall_end, bytesRead)
