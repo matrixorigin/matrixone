@@ -961,77 +961,29 @@ func (x Decimal64) Div64(y Decimal64) (Decimal64, error) {
 }
 
 func (x *Decimal128) Div128InPlace(y *Decimal128) error {
-	if y.B0_63 == 0 && y.B64_127 == 0 {
-		return moerr.NewInvalidInputNoCtxf("Decimal128 Div by Zero: %s/%s", x.Format(0), y.Format(0))
+	q, err := x.Div128(*y)
+	if err == nil {
+		*x = q
 	}
-	if y.B64_127 == 0 {
-		x.B64_127, y.B64_127 = bits.Div64(0, x.B64_127, y.B0_63)
-		x.B0_63, y.B64_127 = bits.Div64(y.B64_127, x.B0_63, y.B0_63)
-		if y.B64_127*2 >= y.B0_63 || y.B64_127>>63 != 0 {
-			x.B0_63++
-			if x.B0_63 == 0 {
-				x.B64_127++
-			}
-		}
-	} else {
-		if x.Less(*y) {
-			x.B64_127 = 0
-			x.B0_63 = 0
-		} else {
-			n := bits.LeadingZeros64(y.B64_127)
-			v, _ := bits.Div64(x.B64_127, x.B0_63, y.Right(64-n).B0_63)
-			v >>= 63 - n
-			if v&1 == 0 {
-				x.B0_63 = v >> 1
-			} else {
-				z, _ := y.Mul128(Decimal128{v, 0})
-				if x.Left(1).Less(z) {
-					x.B0_63 = v >> 1
-				} else {
-					x.B0_63 = (v >> 1) + 1
-				}
-			}
-			x.B64_127 = 0
-		}
-	}
-	return nil
+	return err
 }
 
+// Div128 divides magnitudes, rounding half up. Compare the remainder with
+// the distance to the next multiple. This also handles a zero quotient
+// without doubling a coefficient that may already occupy all 128 bits.
 func (x Decimal128) Div128(y Decimal128) (Decimal128, error) {
-	if y.B0_63 == 0 && y.B64_127 == 0 {
-		return x, moerr.NewInvalidInputNoCtxf("Decimal128 Div by Zero: %s/%s", x.Format(0), y.Format(0))
+	q, r, err := x.div128TruncQuoRem(y)
+	if err != nil || r == (Decimal128{}) {
+		return q, err
 	}
-	if y.B64_127 == 0 {
-		x.B64_127, y.B64_127 = bits.Div64(0, x.B64_127, y.B0_63)
-		x.B0_63, y.B64_127 = bits.Div64(y.B64_127, x.B0_63, y.B0_63)
-		if y.B64_127*2 >= y.B0_63 || y.B64_127>>63 != 0 {
-			x.B0_63++
-			if x.B0_63 == 0 {
-				x.B64_127++
-			}
-		}
-	} else {
-		if x.Less(y) {
-			x.B64_127 = 0
-			x.B0_63 = 0
-		} else {
-			n := bits.LeadingZeros64(y.B64_127)
-			v, _ := bits.Div64(x.B64_127, x.B0_63, y.Right(64-n).B0_63)
-			v >>= 63 - n
-			if v&1 == 0 {
-				x.B0_63 = v >> 1
-			} else {
-				z, _ := y.Mul128(Decimal128{v, 0})
-				if x.Left(1).Less(z) {
-					x.B0_63 = v >> 1
-				} else {
-					x.B0_63 = (v >> 1) + 1
-				}
-			}
-			x.B64_127 = 0
-		}
+	lo, borrow := bits.Sub64(y.B0_63, r.B0_63, 0)
+	hi, _ := bits.Sub64(y.B64_127, r.B64_127, borrow)
+	if r.B64_127 > hi || (r.B64_127 == hi && r.B0_63 >= lo) {
+		var carry uint64
+		q.B0_63, carry = bits.Add64(q.B0_63, 1, 0)
+		q.B64_127, _ = bits.Add64(q.B64_127, 0, carry)
 	}
-	return x, nil
+	return q, nil
 }
 
 func (x Decimal128) div128Trunc(y Decimal128) (Decimal128, error) {

@@ -565,6 +565,24 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from amounts").Scan(&changed))
 			require.Equal(t, 180, changed)
 		})
+		t.Run("quotient predicate is independent of other rows", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=27")
+			exec(t, "create table quotient_batch (id int, n bigint, d decimal(28,0))")
+			exec(t, "insert into quotient_batch values (1, 0, '1000000000000000000000000000')")
+			check := func() {
+				t.Helper()
+				var id, positive int
+				var value string
+				require.NoError(t, conn.QueryRowContext(ctx,
+					"select id, (n+3/4)/d, (n+3/4)/d > 0 from quotient_batch order by id").Scan(&id, &value, &positive))
+				require.Equal(t, 1, id)
+				require.Equal(t, "0."+strings.Repeat("0", 26)+"1", value)
+				require.Equal(t, 1, positive)
+			}
+			check()
+			exec(t, "insert into quotient_batch values (2, 1000000000000, '1000000000000000000000000000')")
+			check()
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// 100.5 fits at scale 30 but not at the full working scale of 36.
