@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"cmp"
 	"container/heap"
 	"context"
@@ -868,7 +869,7 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 	case rr.file != nil:
 		n, err = readIntoFile(body, rr)
 	default:
-		data, err = io.ReadAll(body)
+		data, err = readRangeContent(ctx, body, rr)
 		n = int64(len(data))
 	}
 	if n == 0 && emptyObject(rr, err) {
@@ -881,6 +882,79 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		rangeReadCosts.observe(n, time.Since(t0))
 	}
 	return data, n, err
+}
+
+const (
+	maxRangePrealloc          = int64(16 << 20)
+	rangePreallocProcessLimit = int64(64 << 20)
+	maxRangeReadAheadFactor   = 4
+)
+
+// Like upload part buffers, speculative range buffers share a process cap
+// in addition to each server's foreground and background memory limits.
+var rangePreallocBytes atomic.Int64
+
+// takeRangeMemory never waits for memory while holding a request slot.
+// Keep the class at admission so a retry promotion cannot change the refund.
+func (r *requestRoom) takeRangeMemory(size int64) (requestClass, bool) {
+	if rangePreallocBytes.Add(size) > rangePreallocProcessLimit {
+		rangePreallocBytes.Add(-size)
+		return 0, false
+	}
+	r.mu.Lock()
+	class := r.class
+	r.mu.Unlock()
+	if !r.g.takeMemory(size, class) {
+		rangePreallocBytes.Add(-size)
+		return 0, false
+	}
+	return class, true
+}
+
+func readRangeContent(ctx context.Context, body io.Reader, rr rangeRead) ([]byte, error) {
+	if rr.start < 0 || rr.end <= rr.start || rr.firstPart || rr.rest {
+		return io.ReadAll(body)
+	}
+	expected := rr.end - rr.start
+	if expected <= bytes.MinRead || expected > maxRangePrealloc {
+		return io.ReadAll(body)
+	}
+	room, _ := ctx.Value(requestKey{}).(*requestRoom)
+	if room == nil {
+		return io.ReadAll(body)
+	}
+
+	// Let ReadAll grow with the response. Try once, after receiving at
+	// least a quarter of the hint. A stalled prefix holds no reservation and a
+	// denied request continues in the same ReadAll without replaying bytes.
+	size := expected + bytes.MinRead // ReadFrom needs room to probe EOF.
+	remaining := (expected + maxRangeReadAheadFactor - 1) / maxRangeReadAheadFactor
+	var class requestClass
+	var reserved bool
+	prefix, err := io.ReadAll(readerFunc(func(p []byte) (int, error) {
+		n, err := body.Read(p)
+		if err != nil || remaining <= 0 {
+			return n, err
+		}
+		remaining -= int64(n)
+		if remaining <= 0 && ctx.Err() == nil {
+			class, reserved = room.takeRangeMemory(size)
+			if reserved {
+				// Stop ReadAll at this chunk boundary and resume on body below.
+				return n, io.EOF
+			}
+		}
+		return n, nil
+	}))
+	if !reserved {
+		return prefix, err
+	}
+	defer rangePreallocBytes.Add(-size)
+	defer room.g.freeMemory(size, class)
+	buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+	buf.Write(prefix)
+	_, err = buf.ReadFrom(body)
+	return buf.Bytes(), err
 }
 
 // emptyObject reports whether err answers rr as a read of no bytes past its start: "range
