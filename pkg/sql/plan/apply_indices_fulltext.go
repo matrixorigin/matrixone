@@ -18,10 +18,12 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
@@ -513,6 +515,35 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 				return -1, nil, nil, nil, err
 			}
 		} else {
+			// Classic indexes persist original word bytes. Apply accent folding at
+			// lookup for both constant and prepared patterns, only when every indexed
+			// column declares the same 0900 accent-insensitive collation.
+			if len(idxdef.Parts) > 0 && strings.Contains(strings.ToLower(scanNode.TableDef.Createsql), "utf8mb4_0900_ai_ci") {
+				decl, tableDefault := declaredColumnCollations(builder.GetContext(), scanNode.TableDef)
+				use0900 := true
+				for _, name := range idxdef.Parts {
+					if effectiveColumnCollation(decl, tableDefault, name) != "utf8mb4_0900_ai_ci" {
+						use0900 = false
+						break
+					}
+				}
+				if use0900 {
+					var config fulltext.FullTextParserParam
+					if params != "" {
+						if err := json.Unmarshal([]byte(params), &config); err != nil {
+							return -1, nil, nil, nil, err
+						}
+					}
+					if config.Parser == "" || config.Parser == "default" {
+						config.Like0900 = true
+						encoded, err := json.Marshal(config)
+						if err != nil {
+							return -1, nil, nil, nil, err
+						}
+						params = string(encoded)
+					}
+				}
+			}
 			// A literal pattern is pre-compiled to the index-scan SQL now; a runtime
 			// pattern expression (prepared '?') leaves sql empty and compiles at exec.
 			sql := ""

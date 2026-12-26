@@ -27,94 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
-	RunBaseClusterTests(t, func(c Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
-		defer db.Close()
-		db.SetMaxOpenConns(1)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
-		exec := func(q string) { _, err := db.ExecContext(ctx, q); require.NoError(t, err, q) }
-		exec("create database prefix_headers")
-		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
-			defer stop()
-			_, err := db.ExecContext(cleanup, "drop database if exists prefix_headers")
-			require.NoError(t, err)
-		}()
-		exec("use prefix_headers")
-		exec("create table demo_index_log(i int) partition by hash(i) partitions 2")
-		exec("create table demo_index_plain(i int, key idx(i))")
-		for name, want := range map[string]int{"demo_index_log": 2, "demo_index_plain": 1, "__mo_index_": 0} {
-			var count int
-			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from information_schema.partitions where table_schema='prefix_headers' and left(table_name,?)=?", len(name), name).Scan(&count))
-			require.Equal(t, want, count, name)
-		}
-		for i, sep := range []string{"", " "} {
-			name := fmt.Sprintf("view%d", i)
-			exec("CREATE VIEW `" + name + "`" + sep + "AS SELECT i AS k FROM demo_index_plain WITH LOCAL CHECK OPTION")
-			var def string
-			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
-			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
-		}
-		for i, tc := range []struct{ suffix, want string }{
-			{" -- WITH LOCAL CHECK OPTION\n;", "NONE"},
-			{" WITH /*policy*/ LOCAL CHECK OPTION", "LOCAL"},
-			{" # WITH CHECK OPTION\n;", "NONE"},
-		} {
-			name := fmt.Sprintf("comment%d", i)
-			body := "SELECT i FROM demo_index_plain WHERE '/*text*/'='/*text*/'"
-			exec("CREATE VIEW " + name + " AS " + body + tc.suffix)
-			var def, option string
-			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
-			require.Equal(t, tc.want, option)
-			require.Equal(t, body, def)
-		}
-		exec("create table string_filter(i int, code varchar(20))")
-		// The reader's mode differs from the creator's. A backslash is the
-		// final character of the string, not an escape for the closing quote.
-		body := `SELECT i FROM string_filter WHERE code='a\'`
-		exec("set sql_mode='NO_BACKSLASH_ESCAPES'")
-		exec("CREATE VIEW real_option AS " + body + " WITH /*policy*/ LOCAL CHECK OPTION")
-		exec("CREATE VIEW fake_option AS " + body + " -- WITH LOCAL CHECK OPTION\n;")
-		exec("CREATE VIEW slash_option AS " + body + " // WITH CHECK OPTION\n;")
-		exec("set sql_mode=''")
-		for _, tc := range []struct{ name, want string }{
-			{"real_option", "LOCAL"}, {"fake_option", "NONE"}, {"slash_option", "NONE"},
-		} {
-			var def, option string
-			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", tc.name).Scan(&def, &option))
-			require.Equal(t, tc.want, option, tc.name)
-			require.Equal(t, body, def, tc.name)
-		}
-		for j, gap := range []string{"", " "} {
-			name := fmt.Sprintf("literal%d", j)
-			body := "SELECT i FROM string_filter WHERE code='active'"
-			exec("CREATE VIEW " + name + " AS " + body + gap + "WITH LOCAL CHECK OPTION")
-			var def, option string
-			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
-			require.Equal(t, "LOCAL", option, name)
-			require.Equal(t, body, def, name)
-		}
-
-		exec("set sql_mode='ANSI_QUOTES'")
-		for i, quote := range []string{"\x60", `"`} {
-			for j, gap := range []string{"", " "} {
-				name := fmt.Sprintf("quoted%d%d", i, j)
-				body := "SELECT i AS k FROM " + quote + "demo_index_plain" + quote
-				exec("CREATE VIEW " + quote + name + quote + gap + "AS " + body + gap + "WITH LOCAL CHECK OPTION")
-				var def, option string
-				require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
-				require.Equal(t, "LOCAL", option, name)
-				require.Equal(t, body, def, name)
-			}
-		}
-	})
-}
-
 func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
@@ -176,6 +88,551 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 				require.Equal(t, len(tc.want), resultSet)
 			})
 		}
+	})
+}
+
+func TestSessionDependentPlansAcrossRequests(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(t *testing.T, statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		exec(t, "create database session_bound_plans")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists session_bound_plans")
+			require.NoError(t, err)
+		}()
+		exec(t, "use session_bound_plans")
+		exec(t, "create table src(id int)")
+		exec(t, "insert into src values (7)")
+
+		// Separate text requests with identical SQL exercise the plan cache.
+		// A tableless SELECT or INSERT VALUES would bypass it via VALUE_SCAN.
+		t.Run("precision", func(t *testing.T) {
+			for _, tc := range []struct {
+				scale int
+				want  string
+			}{
+				{2, "0.33"},
+				{8, "0.33333333"},
+				{19, "0.3333333333333333333"},
+				{30, "0.333333333333333333333333333333"},
+			} {
+				exec(t, fmt.Sprintf("set session div_precision_increment=%d", tc.scale))
+				var id int
+				var quotient string
+				require.NoError(t, conn.QueryRowContext(ctx, "select id, 1/3 from src").Scan(&id, &quotient))
+				require.Equal(t, 7, id)
+				require.Equal(t, tc.want, quotient)
+				var negative string
+				require.NoError(t, conn.QueryRowContext(ctx, "select -1/3 from src").Scan(&negative))
+				require.Equal(t, "-"+tc.want, negative)
+			}
+		})
+		t.Run("signed division", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var positive, negative, divisor, outer string
+			var canceled, equivalent int
+			row := conn.QueryRowContext(ctx, "select +2/3, -2/3, 2/(-3), -(2/3), 2/3 + (-2)/3 = 0, 2/3 + (-(2/3)) = 0")
+			require.NoError(t, row.Scan(&positive, &negative, &divisor, &outer, &canceled, &equivalent))
+			require.Equal(t, "0.6667", positive)
+			require.Equal(t, "-0.6667", negative)
+			require.Equal(t, negative, divisor)
+			require.Equal(t, negative, outer)
+			require.Equal(t, 1, canceled)
+			require.Equal(t, 1, equivalent)
+		})
+		t.Run("decimal cast precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var standalone, rounded, exact, padded string
+			row := conn.QueryRowContext(ctx, "select -1/32, cast(-1/32 as decimal(24,6)), cast(-1/16 as decimal(24,6)), cast(2/3 as decimal(24,12))")
+			require.NoError(t, row.Scan(&standalone, &rounded, &exact, &padded))
+			require.Equal(t, "-0.0313", standalone)
+			require.Equal(t, "-0.031250", rounded)
+			require.Equal(t, "-0.062500", exact)
+			var neg, pos, twice string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(-(1/32) as decimal(24,6)), cast(+(1/32) as decimal(24,6)), cast(-(-(1/32)) as decimal(24,6))").Scan(&neg, &pos, &twice))
+			require.Equal(t, rounded, neg)
+			require.Equal(t, "0.031250", pos)
+			require.Equal(t, pos, twice)
+			require.Equal(t, "0.666666666000", padded)
+		})
+		t.Run("division comparison precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var equal, control, rounded int
+			var absolute, display string
+			row := conn.QueryRowContext(ctx, "select 1/32=cast(1/32 as decimal(24,6)), 1/16=cast(1/16 as decimal(24,6)), 1/3=cast(1/3 as decimal(24,6)), cast(abs(-1/32) as decimal(24,6)), 1/32")
+			require.NoError(t, row.Scan(&equal, &control, &rounded, &absolute, &display))
+			require.Equal(t, 1, equal)
+			require.Equal(t, 1, control)
+			require.Equal(t, 0, rounded)
+			require.Equal(t, "0.031250", absolute)
+			require.Equal(t, "0.0313", display)
+			var inside, outside, bound int
+			row = conn.QueryRowContext(ctx, "select 1/32 between 0.031250 and 0.031250, 1/32 not between 0.031250 and 0.031250, 0.031250 between 1/32 and 1/16")
+			require.NoError(t, row.Scan(&inside, &outside, &bound))
+			require.Equal(t, 1, inside)
+			require.Equal(t, 0, outside)
+			require.Equal(t, 1, bound)
+			var sum, difference, product, nested string
+			var same, upper, upperControl int
+			row = conn.QueryRowContext(ctx, "select 1/32 + 1/32, 1/32 + 1/32 = 1/16, 1/32 not between 0 and cast(1/32 as decimal(24,6)), 1/16 not between 0 and cast(1/16 as decimal(24,6)), 1/16 - 1/32, 2 * (1/32), cast((1/32 + 1/32) * 2 as decimal(24,6))")
+			require.NoError(t, row.Scan(&sum, &same, &upper, &upperControl, &difference, &product, &nested))
+			require.Equal(t, "0.0625", sum)
+			require.Equal(t, 1, same)
+			require.Equal(t, 0, upper)
+			require.Equal(t, 0, upperControl)
+			require.Equal(t, "0.0313", difference)
+			require.Equal(t, "0.0625", product)
+			require.Equal(t, "0.125000", nested)
+			// An explicit conversion rounds at the cast, not at the outer sum.
+			// The next projection must not inherit the previous one's scale.
+			var converted, chained, standalone string
+			row = conn.QueryRowContext(ctx, "select 2 * cast(1/32 as decimal(10,4)), (1/3 + 1/3) + 1/3, 1/32")
+			require.NoError(t, row.Scan(&converted, &chained, &standalone))
+			require.Equal(t, "0.0626", converted)
+			require.Equal(t, "1.0000", chained)
+			require.Equal(t, "0.0313", standalone)
+		})
+		t.Run("conditional comparison precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var signed, exact, fallback, selected, branch, text int
+			row := conn.QueryRowContext(ctx, `select coalesce(-1/32,-1/32)=-1/32,
+ coalesce(-1/16,-1/16)=-1/16, ifnull(null,-1/32)=-1/32,
+ if(true,-1/32,0)=-1/32, (case when true then -1/32 else 0 end)=-1/32,
+ coalesce(length(concat('',1/3)),0)=6`)
+			require.NoError(t, row.Scan(&signed, &exact, &fallback, &selected, &branch, &text))
+			require.Equal(t, []int{1, 1, 1, 1, 1, 1}, []int{signed, exact, fallback, selected, branch, text})
+		})
+		t.Run("text scale in predicates", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var text string
+			var size, same, explicit, equal, inRange, sum int
+			row := conn.QueryRowContext(ctx, `select concat('',1/3), length(concat('',1/3)),
+ length(concat('',1/3))=6, length(concat('',cast(1/3 as decimal(24,4))))=6,
+ 1/3=0.3333, 1/3 between 0.3333 and 0.3333, length(concat('',1/3+1/3))=6`)
+			require.NoError(t, row.Scan(&text, &size, &same, &explicit, &equal, &inRange, &sum))
+			require.Equal(t, "0.3333", text)
+			require.Equal(t, []int{6, 1, 1, 0, 0, 1}, []int{size, same, explicit, equal, inRange, sum})
+		})
+		t.Run("rounding consumes working precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var floor, same, control, ceil, converted int
+			row := conn.QueryRowContext(ctx, "select floor(32767/32768), floor(32767/32768)=0, floor(32766/32768), ceil(-32767/32768), floor(cast(32767/32768 as decimal(24,4)))")
+			require.NoError(t, row.Scan(&floor, &same, &control, &ceil, &converted))
+			require.Equal(t, []int{0, 1, 0, 0, 1}, []int{floor, same, control, ceil, converted})
+			var rounded, truncated, wideRound, wideTruncate string
+			row = conn.QueryRowContext(ctx, "select round(16383/32768), truncate(32767/32768,0), round(1/3,6), truncate(1/3,6)")
+			require.NoError(t, row.Scan(&rounded, &truncated, &wideRound, &wideTruncate))
+			require.Equal(t, []string{"0", "0", "0.3333", "0.3333"}, []string{rounded, truncated, wideRound, wideTruncate})
+			// Conditional results keep the working quotient for rounding and
+			// arithmetic consumers and still display at the session scale.
+			var viaCoalesce, coalesceControl, viaIfNull, viaIf int
+			var conditionalSum string
+			row = conn.QueryRowContext(ctx, "select floor(coalesce(32767/32768,32767/32768)), floor(coalesce(32766/32768,32766/32768)), floor(ifnull(32767/32768,0)), floor(if(1,32767/32768,0)), coalesce(1/3,1/3)+0")
+			require.NoError(t, row.Scan(&viaCoalesce, &coalesceControl, &viaIfNull, &viaIf, &conditionalSum))
+			require.Equal(t, []int{0, 0, 0, 0}, []int{viaCoalesce, coalesceControl, viaIfNull, viaIf})
+			require.Equal(t, "0.3333", conditionalSum)
+			var signDirect, signConditional, signNegative, signControl, signEqual int
+			row = conn.QueryRowContext(ctx, "select sign(1/32768), sign(coalesce(1/32768,2/32768)), sign(-1/32768), sign(2/32768), sign(1/32768)=1")
+			require.NoError(t, row.Scan(&signDirect, &signConditional, &signNegative, &signControl, &signEqual))
+			require.Equal(t, []int{1, 1, -1, 1, 1}, []int{signDirect, signConditional, signNegative, signControl, signEqual})
+		})
+		t.Run("decimal truth operands", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var selected, compared, control, zero, negated, branch int
+			var unknown sql.NullBool
+			row := conn.QueryRowContext(ctx, `select if(1/32768,10,20), if(1/32768,10,20)=10,
+ if(2/32768,10,20), if(0/32768,10,20), not (1/32768),
+ case when -1/32768 then 1 else 0 end, not cast(null as decimal(10,4))
+ from src where 1/32768 and coalesce(1/32768,0) is true`)
+			require.NoError(t, row.Scan(&selected, &compared, &control, &zero, &negated, &branch, &unknown))
+			require.Equal(t, []int{10, 1, 10, 20, 0, 1}, []int{selected, compared, control, zero, negated, branch})
+			require.False(t, unknown.Valid)
+
+			// A scalar subquery already exposes its result type before flattening.
+			var isZero bool
+			row = conn.QueryRowContext(ctx, `select not (select cast(0 as decimal(10,4)))
+ from src where (select cast(0.01 as decimal(10,4)))`)
+			require.NoError(t, row.Scan(&isZero))
+			require.True(t, isZero)
+		})
+		t.Run("floating inputs preserve working precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var id, negative, positive int
+			var displayed string
+			var sameCell bool
+			// ST_GeoHash has two floating-point inputs and an integer length.
+			row := conn.QueryRowContext(ctx, `select id, sign(sin(-1/32768)), sign(atan2(1/32768,1)), 1/32768,
+ st_geohash(-1/32768,0,11)=st_geohash(-0.000030517,0,11)
+ from src where sin(1/32768)>0`)
+			require.NoError(t, row.Scan(&id, &negative, &positive, &displayed, &sameCell))
+			require.True(t, sameCell)
+			require.Equal(t, []int{7, -1, 1}, []int{id, negative, positive})
+			require.Equal(t, "0.0000", displayed)
+		})
+		t.Run("integer consumers round only at the destination", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			// The displayed operands are 0.5000 and 1.0000. Using either
+			// displayed value in the filter would incorrectly lose this row.
+			row := conn.QueryRowContext(ctx, `select id, cast(-16383/32768 as signed),
+ cast(16383/32768 as unsigned), cast(16385/32768 as signed),
+ cast(cast(16383/32768 as decimal(12,4)) as signed), 1 div (32769/32768),
+ (1/32768) div (1/32768), cast(16383/32768 as char)
+ from src where cast(16383/32768 as signed)=0 and (32767/32768) div (32768/32768)=0`)
+			var id, neg, unsigned, above, explicit, denominator, tiny int
+			var text string
+			require.NoError(t, row.Scan(&id, &neg, &unsigned, &above, &explicit, &denominator, &tiny, &text))
+			require.Equal(t, []int{7, 0, 0, 1, 1, 0, 1}, []int{id, neg, unsigned, above, explicit, denominator, tiny})
+			require.Equal(t, "0.5000", text)
+		})
+		t.Run("division across query boundaries", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			// The same aggregate is both displayed and consumed at working
+			// precision. The registered aggregate itself must remain callable.
+			var display string
+			var converted, scalar, empty int
+			row := conn.QueryRowContext(ctx, `select min(16383/32768),
+ cast(min(16383/32768) as signed), (select 32767/32768) div 1,
+ cast((select 1/32768 from src where id=0) as signed) is null
+ from src having min(16383/32768)<0.5`)
+			require.NoError(t, row.Scan(&display, &converted, &scalar, &empty))
+			require.Equal(t, "0.5000", display)
+			require.Equal(t, []int{0, 0, 1}, []int{converted, scalar, empty})
+			// A window over a table scan reads a materialized input, unlike
+			// a scalar aggregate or a window without a FROM clause.
+			for _, tc := range []struct {
+				from string
+				want int
+			}{{" from src", 1}, {"", 0}} {
+				row = conn.QueryRowContext(ctx, "select cast(max(16383/32768) over () as signed), max(16383/32768) over ()"+tc.from)
+				require.NoError(t, row.Scan(&converted, &display))
+				require.Equal(t, tc.want, converted)
+				require.Equal(t, "0.5000", display)
+			}
+		})
+		exec(t, "set session div_precision_increment=4")
+		exec(t, "create table members(id int primary key, v int)")
+		exec(t, "insert into members values (1,1),(2,0),(3,null)")
+		t.Run("conditional decimal text and ordering", func(t *testing.T) {
+			// The first arm displays as 0.5000 but sorts below 0.499980.
+			stmt, err := conn.PrepareContext(ctx, `select id, if(id=1,16383/32768,0.499980) p,
+ cast(case when id=1 then 16383/32768 else 0.499980 end as char),
+ cast(if(id=1,16383/32768,0.499980) as signed)
+ from members order by p,id limit 1`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			var id, integer int
+			var display float64
+			var text string
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&id, &display, &text, &integer))
+			require.Equal(t, 1, id)
+			require.Equal(t, 0.5, display)
+			require.Equal(t, "0.5000", text)
+			require.Zero(t, integer)
+
+			// A buffered window materializes the common scale.
+			var total int
+			row := conn.QueryRowContext(ctx, `select if(id=1,16383/32768,0.499980),sum(id) over()
+ from members order by id limit 1`)
+			require.NoError(t, row.Scan(&display, &total))
+			require.Equal(t, 0.499969, display)
+			require.Equal(t, 6, total)
+
+			// A text predicate reads the chosen branch. GROUP_CONCAT stores
+			// a common-scale value before formatting it.
+			tx, err := conn.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, `delete from members
+ where concat('v=',if(id=1,1/40000,0.123456))='v=0.0000'`)
+			require.NoError(t, err)
+			var ids string
+			require.NoError(t, tx.QueryRowContext(ctx, `select group_concat(id order by id),
+ group_concat(if(id=2,1/40000,0.123456) order by id) from members`).Scan(&ids, &text))
+			require.Equal(t, "2,3", ids)
+			require.Equal(t, "0.000025,0.123456", text)
+		})
+		t.Run("aggregate keys and window inputs", func(t *testing.T) {
+			var distinct, ordinary, materialized int
+			var text string
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(distinct if(id=1,1/40000,0/40000)),
+ sum(1/40000)>0, sum(distinct 1/40000)>0, group_concat(1/32)
+ from members where 1/32 = any(select 1/32 union all select null)`).Scan(&distinct, &ordinary, &materialized, &text))
+			require.Equal(t, []int{1, 1, 0}, []int{distinct, ordinary, materialized})
+			require.Equal(t, "0.0313,0.0313,0.0313", text)
+			var first, last, n int
+			require.NoError(t, conn.QueryRowContext(ctx, `select cast(min(19999/40000) over () as signed),
+ count(*), cast(max(19999/40000) over () as signed) from members`).Scan(&first, &n, &last))
+			require.Equal(t, []int{0, 3, 0}, []int{first, n, last})
+		})
+		t.Run("DISTINCT determines keys before assignment", func(t *testing.T) {
+			exec(t, "create table keys_out(x decimal(12,9))")
+			const keys = "select distinct if(id=1,1/40000,1/50000) from members"
+			exec(t, "insert into keys_out "+keys)
+			var count, positive int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),max(x)>0 from keys_out").Scan(&count, &positive))
+			require.Equal(t, []int{1, 0}, []int{count, positive})
+			require.NoError(t, conn.QueryRowContext(ctx, "select ("+keys+")>0").Scan(&positive))
+			require.Zero(t, positive)
+			// Neither a membership test nor an already unique projection
+			// needs to round the value for duplicate elimination.
+			require.NoError(t, conn.QueryRowContext(ctx, "select 1/40000 in ("+keys+")").Scan(&positive))
+			require.Equal(t, 1, positive)
+			var id int
+			var display string
+			row := conn.QueryRowContext(ctx, "select distinct id,if(id=1,1/40000,0) p from members having p")
+			require.NoError(t, row.Scan(&id, &display))
+			require.Equal(t, 1, id)
+			require.Equal(t, "0.0000", display)
+		})
+		t.Run("pagination survives HAVING pushdown", func(t *testing.T) {
+			for _, tc := range []struct {
+				query string
+				want  int
+			}{
+				{"select id as p from members having p limit 0", 0},
+				{"select 1/40000 as p from members having p limit 1 offset 1", 1},
+				{"select v as p from members having p limit 1 offset 1", 0},
+			} {
+				var n int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+tc.query+") d").Scan(&n), tc.query)
+				require.Equal(t, tc.want, n, tc.query)
+			}
+		})
+		t.Run("membership must not change the write set", func(t *testing.T) {
+			exec(t, "update members set v=99 where 0 in (select 1/40000)")
+			exec(t, "delete from members where 1/40000 not in (select 1/40000)")
+			var ids, values string
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id),
+ group_concat(coalesce(v,-1) order by id) from members`).Scan(&ids, &values))
+			require.Equal(t, "1,2,3", ids)
+			require.Equal(t, "1,0,-1", values)
+			// NULL must stay unknown when no arm matches, including nested
+			// set operations and binary protocol execution.
+			stmt, err := conn.PrepareContext(ctx, `select 1/32 in (select 0 union all (select 1/32 union all select 1)),
+ 0 not in (select 1/40000 union all select null)`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			var match bool
+			var unknown sql.NullBool
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&match, &unknown))
+			require.True(t, match)
+			require.False(t, unknown.Valid)
+		})
+		t.Run("numeric consumers and materialized columns", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var id, rounded int
+			var display string
+			row := conn.QueryRowContext(ctx, `with d as (select id, 19999/40000 x from src)
+ select id, x, cast(x as signed) from d where x<0.5`)
+			require.NoError(t, row.Scan(&id, &display, &rounded))
+			require.Equal(t, 7, id)
+			require.Equal(t, "0.5000", display)
+			require.Zero(t, rounded)
+			require.NoError(t, conn.QueryRowContext(ctx, `select cast(x as signed)
+ from (select 19999/40000 x from src limit 1) d`).Scan(&rounded))
+			require.Equal(t, 1, rounded)
+			require.NoError(t, conn.QueryRowContext(ctx, "select 1/40000 as p having p").Scan(&display))
+			require.Equal(t, "0.0000", display)
+		})
+		t.Run("assignment preserves the quotient", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			exec(t, "create table quotients(i bigint, f double, d decimal(12,9), s varchar(32))")
+			exec(t, "insert into quotients values (16383/32768, 1/32768, 16383/32768, 1/32)")
+			exec(t, "insert into quotients select -16383/32768, 1/32768, 16383/32768, 1/32 from src")
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from quotients
+ where i=0 and f>0 and d=0.499969482 and s='0.031250000'`).Scan(&count))
+			require.Equal(t, 2, count)
+			exec(t, "update quotients set i=if(f>0,16383/32768,1), f=-1/32768, s=cast(1/32 as char) where d<0.5")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from quotients where i=0 and f<0 and s='0.0313'").Scan(&count))
+			require.Equal(t, 2, count)
+		})
+		t.Run("arithmetic preserves quotient precision", func(t *testing.T) {
+			// A complete group of nine has no hidden digits. The integer
+			// coefficient still needs room to grow when the scales align.
+			exec(t, "set session div_precision_increment=9")
+			var aligned string
+			const whole = "999999999999999999999999999999"
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select cast('"+whole+"' as decimal(38,0)) + 1/2").Scan(&aligned))
+			require.Equal(t, whole+".500000000", aligned)
+
+			for _, scale := range []int{27, 28, 30} {
+				exec(t, fmt.Sprintf("set session div_precision_increment=%d", scale))
+				var sum, reverseSum, diff, reverseDiff, small string
+				row := conn.QueryRowContext(ctx, "select 200 + 1/2, 1/2 + 200, 200 - 1/2, 1/2 - 200, 20 + 1/2")
+				require.NoError(t, row.Scan(&sum, &reverseSum, &diff, &reverseDiff, &small))
+				suffix := ".5" + strings.Repeat("0", scale-1)
+				require.Equal(t, "200"+suffix, sum)
+				require.Equal(t, sum, reverseSum)
+				require.Equal(t, "199"+suffix, diff)
+				require.Equal(t, "-"+diff, reverseDiff)
+				require.Equal(t, "20"+suffix, small)
+				var wide string
+				row = conn.QueryRowContext(ctx, "select 1000000000000 + 1/2 from src")
+				require.NoError(t, row.Scan(&wide))
+				require.Equal(t, "1000000000000"+suffix, wide)
+
+				// A carry or product can overflow at working scale 36 even
+				// when each of the input coefficients fits on its own.
+				zeros := strings.Repeat("0", scale)
+				for _, tc := range []struct{ expr, want string }{
+					{"179/2 + 181/2", "180." + zeros},
+					{"179/2 - (-181/2)", "180." + zeros},
+					{"180/2 - 180/2", "0." + zeros},
+					{"(1/2) * 360", "180." + zeros},
+					{"(1/2) * 360 = 180", "1"},
+					{"cast(179/2 + 181/2 as decimal(10,2))", "180.00"},
+					{"360 * (1/2)", "180." + zeros},
+					{"(1/2) * -360", "-180." + zeros},
+					{"(1/2) * 1000000000000", "500000000000." + zeros},
+					{"(90/1) / (1/2)", "180." + zeros},
+					{"(9007199254740992/1) * (1/2)", "4503599627370496." + zeros},
+					{"(1/2) * 340", "170." + zeros},
+					{"(1/2) * 341", "170" + suffix},
+					{"cast(1/3 as decimal(10,2)) * 360", "118.80"},
+				} {
+					var got string
+					require.NoError(t, conn.QueryRowContext(ctx, "select "+tc.expr).Scan(&got), tc.expr)
+					require.Equal(t, tc.want, got, tc.expr)
+				}
+			}
+			var rounded, explicit, large string
+			row := conn.QueryRowContext(ctx, `select 200 + 1/3 + 1/3,
+ 200 + cast(1/2 as decimal(38,30)), 100000000 + 1/2 from src`)
+			require.NoError(t, row.Scan(&rounded, &explicit, &large))
+			require.Equal(t, "200.666666666666666666666666666667", rounded)
+			require.Equal(t, "200.500000000000000000000000000000", explicit)
+			require.Equal(t, "100000000.500000000000000000000000000000", large)
+
+			// Markers must not expose the six working digits. At scale 36
+			// 170 fits on its own but the sum with 0.5 overflows DECIMAL128.
+			stmt, err := conn.PrepareContext(ctx, `select id * 100 + 1/2, 1/2 - ?,
+ ? + 1/2, ? + 1/3 + 1/3 from src`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			var positive, negative, carry, chained string
+			require.NoError(t, stmt.QueryRowContext(ctx, 700, 170, 200).Scan(&positive, &negative, &carry, &chained))
+			require.Equal(t, "700.500000000000000000000000000000", positive)
+			require.Equal(t, "-699.500000000000000000000000000000", negative)
+			require.Equal(t, "170.500000000000000000000000000000", carry)
+			require.Equal(t, rounded, chained)
+		})
+		t.Run("quotient intermediates and aggregate inputs", func(t *testing.T) {
+			exec(t, "create table amounts (d decimal(38,0), v int)")
+			exec(t, "insert into amounts values (1,0),(3,0)")
+			exec(t, "set session div_precision_increment=4")
+			// Both coefficients end in a negative low limb. Neither fits in
+			// int64, even when the low limb alone would also fit in int32.
+			var small, large string
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ cast('-18446744073709551617' as decimal(38,0)) * (1/2),
+ (1/2) * cast('-18446744078004518912' as decimal(38,0))`).Scan(&small, &large))
+			require.Equal(t, "-9223372036854775808.5000", small)
+			require.Equal(t, "-9223372039002259456.0000", large)
+
+			var variance, deviation, median float64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select variance(d+0.5), stddev(d-0.5), median(d+0.5) from amounts").
+				Scan(&variance, &deviation, &median))
+			require.Equal(t, 1.0, variance)
+			require.Equal(t, 1.0, deviation)
+			require.Equal(t, 2.5, median)
+
+			exec(t, "set session div_precision_increment=18")
+			var product string
+			require.NoError(t, conn.QueryRowContext(ctx, "select (18446744073709551615/1)*10").Scan(&product))
+			require.Equal(t, "184467440737095516150.000000000000000000", product)
+
+			exec(t, "set session div_precision_increment=30")
+			exec(t, "update amounts set v=179/2+181/2 where (1/2)*360=180 and d=1")
+			var changed int
+			require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from amounts").Scan(&changed))
+			require.Equal(t, 180, changed)
+		})
+		t.Run("quotient predicate is independent of other rows", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=27")
+			exec(t, "create table quotient_batch (id int, n bigint, d decimal(28,0), hits int default 0)")
+			exec(t, "insert into quotient_batch(id,n,d) values (1, 0, '1000000000000000000000000000')")
+			check := func() {
+				t.Helper()
+				var id, positive int
+				var value string
+				require.NoError(t, conn.QueryRowContext(ctx,
+					"select id, (n+3/4)/d, (n+3/4)/d > 0 from quotient_batch order by id").Scan(&id, &value, &positive))
+				require.Equal(t, 1, id)
+				require.Equal(t, "0."+strings.Repeat("0", 26)+"1", value)
+				require.Equal(t, 1, positive)
+				exec(t, "update quotient_batch set hits=hits+1 where (n+3/4)/d > 0")
+			}
+			check()
+			exec(t, "insert into quotient_batch(id,n,d) values (2, 1000000000000, '1000000000000000000000000000')")
+			check()
+			var hits int
+			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
+			require.Equal(t, 2, hits)
+		})
+		t.Run("precision limits", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=30")
+			// 100.5 fits at scale 30 but not at the full working scale of 36.
+			// A floating fallback would round the tie to the even integer.
+			var direct, nested, negative, match, approximate int64
+			var displayed string
+			stmt, err := conn.PrepareContext(ctx, `select cast(201/2 as signed), cast(x as signed),
+ cast(-2000000000001/2 as signed), x, 0 in (select 201/2), 1e0 < 201/2
+ from (select abs(201/2) x from src) d`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&direct, &nested, &negative, &displayed, &match, &approximate))
+			require.Equal(t, []int64{101, 101, -1000000000001, 0, 1}, []int64{direct, nested, negative, match, approximate})
+			require.Equal(t, "100.500000000000000000000000000000", displayed)
+
+			// The first coefficient reaches 10^38; the second exceeds 128 bits.
+			var boundary, large string
+			var zeroDivisor sql.NullString
+			row := conn.QueryRowContext(ctx, "select 100000000/1, 1000000000/1, 1/0 from src")
+			require.NoError(t, row.Scan(&boundary, &large, &zeroDivisor))
+			require.Equal(t, "100000000.000000000000000000000000000000", boundary)
+			require.Equal(t, "1000000000.000000000000000000000000000000", large)
+			require.False(t, zeroDivisor.Valid)
+			var ordinary float64
+			row = conn.QueryRowContext(ctx, "select -100000000/1, -id/3, 1/(-0) from src")
+			require.NoError(t, row.Scan(&boundary, &ordinary, &zeroDivisor))
+			require.Equal(t, "-100000000.000000000000000000000000000000", boundary)
+			require.Equal(t, -7.0/3, ordinary)
+			require.False(t, zeroDivisor.Valid)
+		})
+		t.Run("strict mode", func(t *testing.T) {
+			exec(t, "create table dst(id int, v int default 7)")
+			exec(t, "alter table dst alter column v drop default")
+			const insert = "insert into dst(id) select id from src"
+			exec(t, "set session sql_mode=''")
+			exec(t, insert)
+			exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
+			_, err := conn.ExecContext(ctx, insert)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.Equal(t, uint16(1364), mysqlErr.Number)
+			var count, nonNull int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*), count(v) from dst").Scan(&count, &nonNull))
+			require.Equal(t, 1, count)
+			require.Zero(t, nonNull)
+		})
 	})
 }
 
@@ -598,6 +1055,195 @@ func TestShowCollationTextAndPreparedFilters(t *testing.T) {
 				defer preparedRows.Close()
 				require.ElementsMatch(t, tc.want, read(t, preparedRows))
 				require.NoError(t, preparedRows.Err())
+			})
+		}
+	})
+}
+
+func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) { _, err := db.ExecContext(ctx, q); require.NoError(t, err, q) }
+		exec("create database prefix_headers")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists prefix_headers")
+			require.NoError(t, err)
+		}()
+		exec("use prefix_headers")
+		exec("create table demo_index_log(i int) partition by hash(i) partitions 2")
+		exec("create table demo_index_plain(i int, key idx(i))")
+		for name, want := range map[string]int{"demo_index_log": 2, "demo_index_plain": 1, "__mo_index_": 0} {
+			var count int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from information_schema.partitions where table_schema='prefix_headers' and left(table_name,?)=?", len(name), name).Scan(&count))
+			require.Equal(t, want, count, name)
+		}
+		for i, sep := range []string{"", " "} {
+			name := fmt.Sprintf("view%d", i)
+			exec("CREATE VIEW \x60" + name + "\x60" + sep + "AS SELECT i AS k FROM demo_index_plain WITH LOCAL CHECK OPTION")
+			var def string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
+			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
+		}
+		exec("create table mixed(a varchar(20), b varchar(20) collate utf8_general_ci) default charset=latin1")
+		var metadata string
+		require.NoError(t, db.QueryRowContext(ctx, "select group_concat(concat(character_set_name, ':', collation_name) order by ordinal_position) from information_schema.columns where table_schema='prefix_headers' and table_name='mixed'").Scan(&metadata))
+		require.Equal(t, "latin1:latin1_swedish_ci,utf8:utf8_general_ci", metadata)
+
+		for i, tc := range []struct{ suffix, want string }{
+			{" -- WITH LOCAL CHECK OPTION\n;", "NONE"},
+			{" WITH /*policy*/ LOCAL CHECK OPTION", "LOCAL"},
+			{" # WITH CHECK OPTION\n;", "NONE"},
+		} {
+			name := fmt.Sprintf("comment%d", i)
+			body := "SELECT i FROM demo_index_plain WHERE '/*text*/'='/*text*/'"
+			exec("CREATE VIEW " + name + " AS " + body + tc.suffix)
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, tc.want, option)
+			require.Equal(t, body, def)
+		}
+		exec("create table string_filter(i int, code varchar(20))")
+		// The reader's mode differs from the creator's. A backslash is the
+		// final character of the string, not an escape for the closing quote.
+		body := `SELECT i FROM string_filter WHERE code='a\'`
+		exec("set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec("CREATE VIEW real_option AS " + body + " WITH /*policy*/ LOCAL CHECK OPTION")
+		exec("CREATE VIEW fake_option AS " + body + " -- WITH LOCAL CHECK OPTION\n;")
+		exec("CREATE VIEW slash_option AS " + body + " // WITH CHECK OPTION\n;")
+		exec("set sql_mode=''")
+		for _, tc := range []struct{ name, want string }{
+			{"real_option", "LOCAL"}, {"fake_option", "NONE"}, {"slash_option", "NONE"},
+		} {
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", tc.name).Scan(&def, &option))
+			require.Equal(t, tc.want, option, tc.name)
+			require.Equal(t, body, def, tc.name)
+		}
+		for j, gap := range []string{"", " "} {
+			name := fmt.Sprintf("literal%d", j)
+			body := "SELECT i FROM string_filter WHERE code='active'"
+			exec("CREATE VIEW " + name + " AS " + body + gap + "WITH LOCAL CHECK OPTION")
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, "LOCAL", option, name)
+			require.Equal(t, body, def, name)
+		}
+
+		exec("set sql_mode='ANSI_QUOTES'")
+		for i, quote := range []string{"\x60", `"`} {
+			for j, gap := range []string{"", " "} {
+				name := fmt.Sprintf("quoted%d%d", i, j)
+				body := "SELECT i AS k FROM " + quote + "demo_index_plain" + quote
+				exec("CREATE VIEW " + quote + name + quote + gap + "AS " + body + gap + "WITH LOCAL CHECK OPTION")
+				var def, option string
+				require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+				require.Equal(t, "LOCAL", option, name)
+				require.Equal(t, body, def, name)
+			}
+		}
+	})
+}
+
+func TestShowGrantsIncludesDirectAndRolePrivileges(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec("create database grant_inventory")
+		defer exec("drop database grant_inventory")
+		exec("create table grant_inventory.t (id int primary key)")
+		exec("create role inventory_role")
+		defer exec("drop role inventory_role")
+		exec("create user inventory_user identified by 'InventoryPass123!'")
+		defer exec("drop user inventory_user")
+		exec("grant inventory_role to inventory_user")
+		exec("grant insert on table grant_inventory.t to inventory_role")
+
+		grants := func() []string {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, "show grants for 'inventory_user'@'%'")
+			require.NoError(t, err)
+			defer rows.Close()
+			var result []string
+			for rows.Next() {
+				var row string
+				require.NoError(t, rows.Scan(&row))
+				result = append(result, row)
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+		const target = " `inventory_user`@`localhost`"
+		inherited := grants()
+		require.Contains(t, inherited, "GRANT insert ON table d.t"+target)
+		exec("grant select on table grant_inventory.t to 'inventory_user'@'%'")
+		exec("grant update on table grant_inventory.* to inventory_user")
+		tableGrant := "GRANT select ON table d.t" + target
+		databaseGrant := "GRANT update ON table d.*" + target
+		require.ElementsMatch(t, append(inherited, tableGrant, databaseGrant), grants())
+		exec("revoke select on table grant_inventory.t from inventory_user")
+		require.ElementsMatch(t, append(inherited, databaseGrant), grants())
+		exec("revoke update on table grant_inventory.* from 'inventory_user'@'%'")
+		require.ElementsMatch(t, inherited, grants())
+	})
+}
+
+func TestSchemataMatchesShowCreateDatabase(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		for _, tc := range []struct {
+			name, options, charset, collation string
+			declared                          bool
+		}{
+			{"sc_bare", "charset $utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci", false},
+			{"sc_opaque", "collate $$x collate utf8mb4_bin $$", "utf8mb4", "utf8mb4_0900_ai_ci", false},
+			{"sc_decoded", `charset utf8 collate _utf8mb4'utf8_bin\t'`, "utf8", "utf8_bin", true},
+			{"sc_quoted", "collate $tag$utf8mb4_bin$tag$", "utf8mb4", "utf8mb4_bin", true},
+			{"sc_binary", "character set binary", "binary", "binary", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := db.ExecContext(ctx, "create database "+tc.name+" "+tc.options)
+				require.NoError(t, err)
+				defer func() {
+					_, err := db.ExecContext(ctx, "drop database "+tc.name)
+					require.NoError(t, err)
+				}()
+				var name, ddl, charset, collation string
+				require.NoError(t, db.QueryRowContext(ctx, "show create database "+tc.name).Scan(&name, &ddl))
+				require.NoError(t, db.QueryRowContext(ctx, "select default_character_set_name, default_collation_name "+
+					"from information_schema.schemata where schema_name = ?", tc.name).Scan(&charset, &collation))
+				require.Equal(t, tc.charset, charset)
+				require.Equal(t, tc.collation, collation)
+				if tc.declared {
+					require.Contains(t, ddl, "CHARACTER SET "+charset+" COLLATE "+collation)
+				} else {
+					require.NotContains(t, ddl, " COLLATE ")
+				}
 			})
 		}
 	})

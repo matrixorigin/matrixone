@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -49,41 +48,43 @@ import (
 	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 )
 
-func TestDeleteWhenAccountNotExists(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	exec := mock_executor.NewMockSQLExecutor(ctrl)
-	ctx := defines.AttachAccountId(t.Context(), 12)
-	exec.EXPECT().Exec(gomock.Any(), "select account_name from mo_catalog.mo_account where account_id = 12", gomock.Any()).
-		DoAndReturn(func(ctx context.Context, _ string, opts executor.Options) (executor.Result, error) {
-			account, err := defines.GetAccountId(ctx)
-			require.NoError(t, err)
-			require.Equal(t, catalog.System_Account, account)
-			require.False(t, opts.WaitCommittedLogApplied())
-			return executor.Result{}, nil
+const firstRetirementPage = "select table_id, account_id from mo_catalog.mo_increment_gc order by table_id desc limit 256"
+
+func TestRetirementUsesDDLTransaction(t *testing.T) {
+	exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
+	op := &statementTestTxn{TxnOperator: &testTxnOperator{}, workspace: &statementTestWorkspace{}}
+	want := errors.New("record retirement failed")
+	exec.EXPECT().Exec(gomock.Any(), "insert into mo_catalog.mo_increment_gc (table_id, account_id) values (42, 12)", gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, opts executor.Options) (executor.Result, error) {
+			require.Same(t, op, opts.Txn())
+			require.True(t, opts.DisableIncrStatement())
+			require.True(t, opts.HasAccountID())
+			require.Equal(t, catalog.System_Account, opts.AccountID())
+			return executor.Result{}, want
 		})
-	store := &sqlStore{exec: exec}
-	ts, err := store.Delete(ctx, 42, timestamp.Timestamp{})
-	require.NoError(t, err)
-	require.True(t, ts.IsEmpty())
+	s := &service{store: &sqlStore{exec: exec}}
+	ctx := defines.AttachAccountId(t.Context(), 12)
+	require.Error(t, s.Delete(ctx, 42, nil))
+	require.ErrorIs(t, s.Delete(ctx, 42, op), want)
+	require.Empty(t, s.mu.deletes)
+	require.Empty(t, s.mu.destroyed)
 }
 
-func TestDeleteWhenAccountExists(t *testing.T) {
+func TestConsumeRetiredCounter(t *testing.T) {
+	commit := timestamp.Timestamp{PhysicalTime: 17}
 	for _, tc := range []struct {
 		name      string
-		affected  uint64
+		claimed   bool
 		commitTS  timestamp.Timestamp
 		commitErr error
 	}{
-		{name: "deleted", affected: 1, commitTS: timestamp.Timestamp{PhysicalTime: 17}},
-		{name: "no rows"},
-		{name: "commit failed", affected: 1, commitErr: moerr.NewClientClosedNoCtx()},
-		{name: "unknown outcome", affected: 1, commitErr: moerr.NewTxnUnknown(t.Context(), "delete")},
+		{name: "deleted", claimed: true, commitTS: commit},
+		{name: "already consumed by peer"},
+		{name: "commit failed", claimed: true, commitErr: moerr.NewClientClosedNoCtx()},
+		{name: "unknown outcome", claimed: true, commitErr: moerr.NewTxnUnknown(t.Context(), "delete")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			exec := mock_executor.NewMockSQLExecutor(ctrl)
-			te := mock_executor.NewMockTxnExecutor(ctrl)
-			expectDeleteSQL(t, exec, te, tc.affected, tc.commitTS, tc.commitErr)
+			exec := expectDeleteSQL(t, tc.claimed, tc.commitTS, tc.commitErr)
 			var waited timestamp.Timestamp
 			store := &sqlStore{exec: exec, waitLogtail: func(_ context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
 				waited = ts
@@ -97,15 +98,58 @@ func TestDeleteWhenAccountExists(t *testing.T) {
 	}
 }
 
+func retirementPage(t *testing.T, mp *mpool.MPool, ids []uint64) executor.Result {
+	t.Helper()
+	accounts := make([]uint32, len(ids))
+	for i := range accounts {
+		accounts[i] = 12
+	}
+	page := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint32.ToType()}, mp)
+	page.NewBatchWithRowCount(len(ids))
+	require.NoError(t, executor.AppendFixedRows(page, 0, ids))
+	require.NoError(t, executor.AppendFixedRows(page, 1, accounts))
+	return page.GetResult()
+}
+
+func TestRecoveryPassesPendingWorkAndWraps(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
+	ids := make([]uint64, deletePageSize)
+	for i := range ids {
+		ids[i] = uint64(len(ids) - i + 1)
+	}
+	// An outstanding page must not starve ID 1. A newer DROP committed
+	// above the cursor is picked up on the next sweep.
+	gomock.InOrder(
+		exec.EXPECT().Exec(gomock.Any(), firstRetirementPage, gomock.Any()).Return(retirementPage(t, mp, ids), nil),
+		exec.EXPECT().Exec(gomock.Any(), "select table_id, account_id from mo_catalog.mo_increment_gc where table_id < 2 order by table_id desc limit 256", gomock.Any()).Return(retirementPage(t, mp, []uint64{1}), nil),
+		exec.EXPECT().Exec(gomock.Any(), firstRetirementPage, gomock.Any()).Return(retirementPage(t, mp, []uint64{500, 2}), nil),
+	)
+	store := &sqlStore{exec: exec}
+	s := &service{store: store}
+	s.mu.destroyed = make(map[uint64]deleteCtx)
+	next := s.recoverDeletes(t.Context(), store, 0)
+	committed := deleteCtx{tableID: 2, accountID: 12, commitTS: timestamp.Timestamp{PhysicalTime: 17}}
+	s.mu.destroyed[2] = committed
+	next = s.recoverDeletes(t.Context(), store, next)
+	s.recoverDeletes(t.Context(), store, next)
+	require.Len(t, s.mu.destroyed, len(ids)+2)
+	require.Contains(t, s.mu.destroyed, uint64(1))
+	require.Contains(t, s.mu.destroyed, uint64(500))
+	require.Equal(t, committed, s.mu.destroyed[2])
+	require.Zero(t, mp.CurrNB())
+}
+
 // Exercise the actual cleanup loop and the cache lookup guard with an applied
 // timestamp that stays behind the committed DELETE for the first attempt.
 func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		exec := mock_executor.NewMockSQLExecutor(ctrl)
-		te := mock_executor.NewMockTxnExecutor(ctrl)
 		commitTS := timestamp.Timestamp{PhysicalTime: 17}
-		expectDeleteSQL(t, exec, te, 1, commitTS, nil)
+		exec := expectDeleteSQL(t, true, commitTS, nil)
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		exec.EXPECT().Exec(gomock.Any(), firstRetirementPage, gomock.Any()).Return(retirementPage(t, mp, []uint64{42}), nil)
 		// Keep the visibility dependency inside this bubble. The production
 		// timestamp waiter pools channels globally across tests and iterations.
 		applied := make(chan struct{})
@@ -120,12 +164,12 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 			}
 		}}
 		s := &service{store: store}
-		s.mu.destroyed = map[uint64]deleteCtx{42: {tableID: 42, accountID: 12}}
+		s.mu.destroyed = make(map[uint64]deleteCtx) // restart with no local DROP callback
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			s.destroyTables(ctx)
+			s.destroyTables(ctx, store)
 		}()
 		defer func() { cancel(); <-done }()
 
@@ -163,31 +207,34 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 	})
 }
 
-func expectDeleteSQL(t *testing.T, exec *mock_executor.MockSQLExecutor, te *mock_executor.MockTxnExecutor,
-	affected uint64, commitTS timestamp.Timestamp, commitErr error) {
+func expectDeleteSQL(t *testing.T, claimed bool, commitTS timestamp.Timestamp, commitErr error) *mock_executor.MockSQLExecutor {
 	t.Helper()
+	ctrl := gomock.NewController(t)
+	exec := mock_executor.NewMockSQLExecutor(ctrl)
+	te := mock_executor.NewMockTxnExecutor(ctrl)
 	op := &testTxnOperator{}
 	te.EXPECT().Txn().Return(op)
-	te.EXPECT().Exec("delete from mo_increment_columns where table_id = 42", gomock.Any()).
-		Return(executor.Result{AffectedRows: affected}, nil)
-	bat := &batch.Batch{}
-	bat.SetRowCount(1)
-	gomock.InOrder(
-		exec.EXPECT().Exec(gomock.Any(), "select account_name from mo_catalog.mo_account where account_id = 12", gomock.Any()).
-			Return(executor.Result{Batches: []*batch.Batch{bat}}, nil),
-		exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).
-			DoAndReturn(func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
-				account, err := defines.GetAccountId(ctx)
-				require.NoError(t, err)
-				require.Equal(t, uint32(12), account)
-				require.False(t, opts.WaitCommittedLogApplied())
-				if err := fn(te); err != nil {
-					return err
-				}
-				op.commitTS = commitTS
-				return commitErr
-			}),
-	)
+	locked := te.EXPECT().Exec("select account_id from mo_catalog.mo_account where account_id = 12 for share", gomock.Any())
+	var claim executor.Result
+	if claimed {
+		claim.AffectedRows = 1
+		te.EXPECT().Exec("delete from mo_increment_columns where table_id = 42", executor.StatementOption{}.WithAccountID(12)).
+			Return(executor.Result{AffectedRows: 1}, nil)
+	}
+	te.EXPECT().Exec("delete from mo_catalog.mo_increment_gc where table_id = 42 and account_id = 12", gomock.Any()).After(locked).Return(claim, nil)
+	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+			require.True(t, defines.ExactCatalogRows(ctx))
+			require.True(t, opts.HasAccountID())
+			require.Equal(t, catalog.System_Account, opts.AccountID())
+			require.False(t, opts.WaitCommittedLogApplied())
+			if err := fn(te); err != nil {
+				return err
+			}
+			op.commitTS = commitTS
+			return commitErr
+		})
+	return exec
 }
 
 var _ lockservice.LockService = new(testLockService)
@@ -1455,6 +1502,9 @@ func testReservationVisibility(t *testing.T, failWait bool) {
 	require.NoError(t, err)
 	require.NoError(t, executor.AppendBytesRows(cols, 5, [][]byte{raw}))
 	require.NoError(t, executor.AppendStringRows(cols, 6, []string{"id"}))
+	// The simulated three-minute allocation timeout spans several cleanup
+	// ticks. There are no committed retirements in this workload.
+	exec.EXPECT().Exec(gomock.Any(), firstRetirementPage, gomock.Any()).Return(executor.Result{}, nil).AnyTimes()
 	expectIndependentGetColumns(exec, 12, cols.GetResult())
 	locked, lockMP := newOffsetStepResult(t, [][]uint64{{49}}, [][]uint64{{1}})
 	defer mpool.DeleteMPool(lockMP)

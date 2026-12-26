@@ -379,6 +379,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %token LEX_ERROR
 %nonassoc EMPTY
+%nonassoc VIEW PROCEDURE ACCOUNT
 %left <str> UNION EXCEPT INTERSECT MINUS
 %nonassoc LOWER_THAN_ORDER
 %nonassoc ORDER
@@ -889,8 +890,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <keyParts> index_column_list index_column_list_opt
 %type <keyPart> index_column
 %type <indexOption> index_option_list index_option
-%type <roles> role_spec_list using_roles_opt
-%type <role> role_spec
+%type <roles> privilege_targets role_spec_list using_roles_opt
+%type <role> role_spec privilege_target
 %type <cstr> role_name
 %type <usernameRecord> user_name
 %type <user> user_spec drop_user_spec user_spec_with_identified
@@ -947,7 +948,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %type <lengthOpt> length_opt length_option_opt length timestamp_option_opt
 %type <lengthScaleOpt> float_length_opt decimal_length_opt
-%type <unsignedOpt> unsigned_opt header_opt parallel_opt strict_opt
+%type <unsignedOpt> unsigned_opt parallel_opt strict_opt
 %type <zeroFillOpt> zero_fill_opt
 %type <boolVal> global_scope exists_opt temporary_opt cycle_opt drop_table_opt rollup_opt
 %type <item> pwd_expire clear_pwd_opt
@@ -962,7 +963,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %type <boolVal> local_opt
 %type <duplicateKey> duplicate_opt
-%type <fields> load_fields field_item export_fields
+%type <fields> load_fields field_item export_fields field_enclosure
 %type <fieldsList> field_item_list
 %type <str> field_terminator starting_opt lines_terminated_opt starting lines_terminated
 %type <lines> load_lines export_lines_opt
@@ -997,7 +998,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> utility_option_name utility_option_arg
 %type <str> explain_option_key
 %type <str> explain_format_value trim_direction
-%type <str> priority_opt priority quick_opt ignore_opt wild_opt
+%type <str> header_opt priority_opt priority quick_opt ignore_opt wild_opt
 
 %type <str> account_name account_role_name
 %type <expr> account_name_or_param account_admin_name
@@ -1979,7 +1980,7 @@ mo_dump_stmt:
 		FilePath :  $5,
 		Fields:     $6,
 		Lines:      $7,
-		Header:     $8,
+		Header:     $8 != "false",
 		MaxFileSize:uint64($9)*1024,
 		ForceQuote: $10,
 	}
@@ -2334,7 +2335,32 @@ field_item:
             },
         }
     }
-|   OPTIONALLY ENCLOSED BY field_terminator
+|   field_enclosure
+    {
+        $$ = $1
+    }
+|   ESCAPED BY field_terminator
+    {
+        str := $3
+        if str != "\\" && len(str) > 1 {
+            yylex.Error("error field terminator")
+            goto ret1
+        }
+        var b byte
+        if len(str) != 0 {
+           b = byte(str[0])
+        } else {
+           b = 0
+        }
+        $$ = &tree.Fields{
+            EscapedBy: &tree.EscapedBy{
+                Value: b,
+            },
+        }
+    }
+
+field_enclosure:
+    OPTIONALLY ENCLOSED BY field_terminator
     {
         str := $4
         if str != "\\" && len(str) > 1 {
@@ -2373,25 +2399,6 @@ field_item:
             },
         }
     }
-|   ESCAPED BY field_terminator
-    {
-        str := $3
-        if str != "\\" && len(str) > 1 {
-            yylex.Error("error field terminator")
-            goto ret1
-        }
-        var b byte
-        if len(str) != 0 {
-           b = byte(str[0])
-        } else {
-           b = 0
-        }
-        $$ = &tree.Fields{
-            EscapedBy: &tree.EscapedBy{
-                Value: b,
-            },
-        }
-    }
 
 field_terminator:
     STRING
@@ -2421,7 +2428,7 @@ local_opt:
     }
 
 grant_stmt:
-    GRANT priv_list ON object_type priv_level TO role_spec_list grant_option_opt
+    GRANT priv_list ON object_type priv_level TO privilege_targets grant_option_opt
     {
         $$ = &tree.Grant{
             Typ: tree.GrantTypePrivilege,
@@ -2472,7 +2479,7 @@ grant_option_opt:
 // |    WITH MAX_USER_CONNECTIONS INTEGRAL
 
 revoke_stmt:
-    REVOKE exists_opt  priv_list ON object_type priv_level FROM role_spec_list
+    REVOKE exists_opt  priv_list ON object_type priv_level FROM privilege_targets
     {
         $$ = &tree.Revoke{
             Typ: tree.RevokeTypePrivilege,
@@ -2537,8 +2544,40 @@ priv_level:
         }
     }
 
+privilege_targets:
+    privilege_target
+    {
+        $$ = []*tree.Role{$1}
+    }
+|   privilege_targets ',' privilege_target
+    {
+        $$ = append($1, $3)
+    }
+
+privilege_target:
+    role_spec
+    {
+        $$ = $1
+    }
+|   role_spec '@' name_string
+    {
+        $$ = $1
+        host := $3
+        $$.UserHost = &host
+    }
+|   role_spec AT_ID
+    {
+        $$ = $1
+        host := $2
+        $$.UserHost = &host
+    }
+
 object_type:
-    TABLE
+    %prec EMPTY
+    {
+        $$ = tree.OBJECT_TYPE_TABLE
+    }
+|   TABLE
     {
         $$ = tree.OBJECT_TYPE_TABLE
     }
@@ -3502,6 +3541,7 @@ prepareable_stmt:
 |   replace_stmt
 |   delete_stmt
 |   drop_stmt
+|   truncate_table_stmt
 |   show_stmt
 |   update_stmt
 |   do_stmt
@@ -6548,7 +6588,7 @@ export_data_param_opt:
             SplitSize:    $5,
             Fields:       $6,
             Lines:        $7,
-            Header:       $8,
+            Header:       $8 == "true" || ($8 == "" && !$6.Optionally),
             MaxFileSize:  uint64($9)*1024,
             ForceQuote:   $10,
         }
@@ -6604,49 +6644,19 @@ export_fields:
             },
         }
     }
-|   FIELDS TERMINATED BY STRING ENCLOSED BY field_terminator
+|   FIELDS TERMINATED BY STRING field_enclosure
     {
-        str := $7
-        if str != "\\" && len(str) > 1 {
-            yylex.Error("export1 error field terminator")
-            goto ret1
-        }
-        var b byte
-        if len(str) != 0 {
-           b = byte(str[0])
-        } else {
-           b = 0
-        }
-        $$ = &tree.Fields{
-            Terminated: &tree.Terminated{
-                Value: $4,
-            },
-            EnclosedBy:  &tree.EnclosedBy{
-                Value: b,
-            },
-        }
+        $$ = $5
+        $$.Terminated = &tree.Terminated{Value: $4}
     }
-|   FIELDS ENCLOSED BY field_terminator
+|   FIELDS field_enclosure
     {
-        str := $4
-        if str != "\\" && len(str) > 1 {
-            yylex.Error("export2 error field terminator")
-            goto ret1
+        $$ = $2
+        delimiter := ","
+        if $$.Optionally {
+            delimiter = "\t"
         }
-        var b byte
-        if len(str) != 0 {
-           b = byte(str[0])
-        } else {
-           b = 0
-        }
-        $$ = &tree.Fields{
-            Terminated: &tree.Terminated{
-                Value: ",",
-            },
-            EnclosedBy:  &tree.EnclosedBy{
-                Value: b,
-            },
-        }
+        $$.Terminated = &tree.Terminated{Value: delimiter}
     }
 
 export_lines_opt:
@@ -6668,16 +6678,12 @@ export_lines_opt:
 
 header_opt:
     {
-        $$ = true
+        $$ = ""
     }
 |   HEADER STRING
     {
-        str := strings.ToLower($2)
-        if str == "true" {
-            $$ = true
-        } else if str == "false" {
-            $$ = false
-        } else {
+        $$ = strings.ToLower($2)
+        if $$ != "true" && $$ != "false" {
             yylex.Error("error header flag")
             goto ret1
         }
@@ -12635,13 +12641,7 @@ simple_expr:
     }
 |   simple_expr COLLATE collate_name
     {
-        $$ = $1
-        if lit := parenthesizedCollationLiteral($1); lit != nil {
-            switch strings.ToLower($3) {
-            case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
-                lit.ExplicitCollation = $3
-            }
-        }
+        $$ = setExplicitCollation($1, $3)
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {
@@ -16259,8 +16259,10 @@ not_keyword:
 
 %%
 
-// parenthesizedCollationLiteral finds the literal without dropping AST grouping.
-func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
+// Keep COLLATE on the entire operand, never on a computed input such as
+// one argument of CONCAT. Reuse existing parentheses on a format/parse cycle.
+func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
+    expr := operandExpr
     for {
         paren, ok := expr.(*tree.ParenExpr)
         if !ok {
@@ -16268,8 +16270,31 @@ func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
         }
         expr = paren.Expr
     }
-    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
-        return lit
+    normalized := strings.ToLower(name)
+    switch normalized {
+    case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin":
+        switch operand := expr.(type) {
+        case *tree.UnresolvedName:
+            operand.ExplicitCollation = normalized
+        case *tree.ParamExpr:
+            operand.ExplicitCollation = normalized
+        case *tree.NumVal:
+            // String literals are handled below.
+        default:
+            group, ok := operandExpr.(*tree.ParenExpr)
+            if !ok {
+                group = tree.NewParentExpr(operandExpr)
+            }
+            group.ExplicitCollation = normalized
+            return group
+        }
+    case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
+        // These collations have a separate path for character literals.
+    default:
+        return operandExpr
     }
-    return nil
+    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
+        lit.ExplicitCollation = name
+    }
+    return operandExpr
 }

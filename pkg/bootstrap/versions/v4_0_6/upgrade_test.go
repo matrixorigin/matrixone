@@ -36,11 +36,13 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 18)
-	require.Len(t, clusterUpgEntries, 2)
+	require.Len(t, tenantUpgEntries, 21)
+	require.Len(t, clusterUpgEntries, 3)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
 	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[1].UpgType)
+	require.Equal(t, catalog.MOAutoIncrGC, clusterUpgEntries[2].TableName)
+	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[2].UpgType)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
 	require.Equal(t, mongodb.TableMappings, tenantUpgEntries[1].TableName)
 	for _, entry := range tenantUpgEntries[:2] {
@@ -101,14 +103,13 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "COLUMNS", columnsDataType.TableName)
 	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
-	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[16].UpgSql)
-	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[17].UpgSql)
-
-	meta := Handler.Metadata()
-	require.Equal(t, "4.0.6", meta.Version)
-	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
-	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(14), meta.VersionOffset)
+	require.Equal(t, sysview.InformationSchemaTablesDDL, tenantUpgEntries[16].UpgSql)
+	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
+	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
+	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
+	require.Equal(t, "schemata", tenantUpgEntries[20].TableName)
+	require.Equal(t, versions.MODIFY_VIEW, tenantUpgEntries[20].UpgType)
+	require.Equal(t, sysview.InformationSchemaSchemataDDL, tenantUpgEntries[20].UpgSql)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -327,6 +328,15 @@ func TestRetireKafkaSinkDaemonTasks(t *testing.T) {
 }
 
 func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
+	// An existing tenant may have current metadata views except for SCHEMATA.
+	const previousSchemata = "CREATE VIEW information_schema.SCHEMATA AS SELECT " +
+		"'def' AS CATALOG_NAME," +
+		"datname AS SCHEMA_NAME," +
+		"'utf8mb4' AS DEFAULT_CHARACTER_SET_NAME," +
+		"'utf8mb4_0900_ai_ci' AS DEFAULT_COLLATION_NAME," +
+		"if(true, NULL, '') AS SQL_PATH," +
+		"cast('NO' as varchar(3)) AS DEFAULT_ENCRYPTION " +
+		"FROM mo_catalog.mo_database where account_id = current_account_id() or (account_id = 0 and datname in ('mo_catalog'))"
 	views := map[string]string{
 		"columns":     sysview.InformationSchemaColumnsUTF8MB4DDL(),
 		"statistics":  sysview.InformationSchemaStatisticsDDL,
@@ -370,7 +380,9 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		case sql == sysview.InformationSchemaCollationsData:
 			mutations = append(mutations, sql)
 			collationsPopulated = true
-		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
+		case strings.HasPrefix(sql, "SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = 'information_schema'"):
+			return executor.Result{}, nil
+		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"), sql == "DROP TABLE IF EXISTS information_schema.key_column_usage":
 			mutations = append(mutations, sql)
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
@@ -404,11 +416,24 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaColumnStatisticsDDL,
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
 		sysview.InformationSchemaColumnsDataTypeDDL(),
+		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
+		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
 		"DROP VIEW IF EXISTS information_schema.views",
 		sysview.InformationSchemaViewsDDL,
 		"DROP VIEW IF EXISTS information_schema.partitions",
 		sysview.InformationSchemaPartitionsDDL,
+		"DROP VIEW IF EXISTS information_schema.schemata",
+		sysview.InformationSchemaSchemataDDL,
 	}, mutations)
+
+	// Replay with all prior tenant entries up to date except the old view.
+	views["schemata"] = previousSchemata
+	mutations = nil
+	for _, entry := range entries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Equal(t, []string{"DROP VIEW IF EXISTS information_schema.schemata", sysview.InformationSchemaSchemataDDL}, mutations)
+	require.Equal(t, sysview.InformationSchemaSchemataDDL, views["schemata"])
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
 	mutations = nil

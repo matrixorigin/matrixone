@@ -46,6 +46,7 @@ def    mo_catalog    mo_iceberg_publish_jobs    BASE TABLE    Tae
 def    mo_catalog    mo_iceberg_refs    BASE TABLE    Tae
 def    mo_catalog    mo_iceberg_residency_policy    BASE TABLE    Tae
 def    mo_catalog    mo_iceberg_tables    BASE TABLE    Tae
+def    mo_catalog    mo_increment_gc    BASE TABLE    Tae
 def    mo_catalog    mo_index_update    BASE TABLE    Tae
 def    mo_catalog    mo_indexes    BASE TABLE    Tae
 def    mo_catalog    mo_iscp_log    BASE TABLE    Tae

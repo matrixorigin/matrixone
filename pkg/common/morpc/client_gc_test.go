@@ -432,7 +432,7 @@ func TestGlobalClientGC_StopGateRejectsDequeuedRegisteredCreate(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.clients[c] = struct{}{}
 	mgr.wg.Add(1)
-	go mgr.runCreateLoop(false)
+	go mgr.runCreateLoop(mgr.createC, false)
 	dequeueDeadline := time.Now().Add(5 * time.Second)
 	for len(mgr.createC) != 0 && time.Now().Before(dequeueDeadline) {
 		runtime.Gosched()
@@ -1480,6 +1480,7 @@ func TestStreamExpansionBurst(t *testing.T) {
 	}{
 		{"host bound", 3},
 		{"last slot", 4},
+		{"shared worker finishes before burst worker", 5},
 		{"worker bound", 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1563,8 +1564,30 @@ func TestStreamExpansionBurst(t *testing.T) {
 				defer got.Unlock()
 				require.Same(t, created, got)
 				pending = pending[:1]
+			case 5:
+				pending = append(pending, take(third))
+				// Model a ready burst receiver. The first miss must join
+				// the third claim before all three have been shared.
+				m.burstC = make(chan createRequest, 1)
+				require.Same(t, third, miss(prior))
+				fourth := miss(prior)
+				require.Len(t, m.burstC, 1)
+				burst := <-m.burstC
+				require.Same(t, fourth, burst.state)
+				pending = append(pending, burst)
+
+				// One ordinary claim expires. The replacement must use
+				// its shared slot, not wait for the busy burst worker.
+				require.True(t, c.expireBackendCreateQueue("peer", first))
+				_, err = finish(r1)
+				require.Error(t, err)
+				pending = pending[1:]
+				require.Same(t, fourth, miss(prior))
+				pending = append(pending, take(miss(prior)))
+				require.Empty(t, m.burstC)
 			case 8:
 				pending = append(pending, take(third))
+				// Without a listening burst worker, keep coalescing.
 				for range 6 {
 					miss(prior)
 				}
@@ -1579,6 +1602,72 @@ func TestStreamExpansionBurst(t *testing.T) {
 			require.Zero(t, m.outstandingCreates.Load())
 		})
 	}
+}
+
+// A full wave of exclusive streams must not spend the entire creation
+// budget queued behind three slow but successful dials (#29407). Hold those
+// dials open and require a fourth to enter without using the last shared slot.
+func TestStreamExpansionBurstWorker(t *testing.T) {
+	factory := &cappedCreateFactory{entered: make(chan string, 8), release: make(chan struct{}, 1)}
+	c := newQueuedStreamClient(t, 8, factory,
+		WithClientMaxBackendPerHost(8), WithClientParallelStreamExpansion())
+	m := c.gcManager
+	m.register(c)
+	defer func() {
+		close(factory.release)
+		m.stop()
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered := func(peer string) {
+		t.Helper()
+		select {
+		case got := <-factory.entered:
+			require.Equal(t, peer, got)
+		case <-ctx.Done():
+			t.Fatalf("no worker available for %s", peer)
+		}
+	}
+	miss := func(peer string, prior *backendCreateState) *backendCreateState {
+		t.Helper()
+		_, wait, err := c.getBackendForOperation(peer, true, prior)
+		require.ErrorIs(t, err, ErrBackendCreating)
+		return wait.state
+	}
+
+	prior := miss("peer", nil)
+	entered("peer")
+	factory.release <- struct{}{}
+	select {
+	case <-prior.done:
+	case <-ctx.Done():
+		t.Fatal("initial publication timed out")
+	}
+	b, _, err := c.getBackendForOperation("peer", true, nil)
+	require.NoError(t, err)
+	defer b.Unlock()
+	// Model waiters that lost the race for the first publication. No
+	// assumption about when the unbuffered receiver starts listening.
+	retry := time.NewTicker(time.Millisecond)
+	defer retry.Stop()
+	for factory.active.Load() < 4 {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("only %d concurrent creates entered", factory.active.Load())
+		case <-retry.C:
+			miss("peer", prior)
+		}
+	}
+	for range 4 {
+		entered("peer")
+	}
+	for range 8 {
+		miss("peer", prior)
+	}
+	require.Equal(t, int64(4), m.outstandingCreates.Load())
+	miss("other", nil)
+	entered("other")
+	require.Equal(t, int32(5), factory.max.Load())
 }
 
 // The caller whose creation succeeds has already canceled. Its sibling must

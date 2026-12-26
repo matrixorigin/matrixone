@@ -1135,6 +1135,16 @@ func isPositionedParseError(err error) bool {
 	return errors.As(err, &posPtr) && posPtr != nil
 }
 
+func mysqlWireErrorCode(err *moerr.Error) uint16 {
+	if err.ErrorCode() == moerr.ErrFileAlreadyExists {
+		return moerr.ER_FILE_EXISTS_ERROR
+	}
+	if err.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
+		return err.MySQLCode()
+	}
+	return err.ErrorCode()
+}
+
 func RewriteError(err error, username string) (uint16, string, string) {
 	if err == nil {
 		return moerr.ER_INTERNAL_ERROR, "", ""
@@ -1169,11 +1179,7 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
 		var moErr *moerr.Error
 		if errors.As(err, &moErr) {
-			if moErr.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
-				errorCode = moErr.MySQLCode()
-			} else {
-				errorCode = moErr.ErrorCode()
-			}
+			errorCode = mysqlWireErrorCode(moErr)
 			msg = err.Error()
 			sqlState = moErr.SqlState()
 		} else {

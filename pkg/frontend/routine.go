@@ -752,6 +752,10 @@ func (rt *Routine) migrateConnectionFromWithContext(
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 	}
+	// An explicit table lock is owned by this CN until UNLOCK or disconnect.
+	if ses.tableLocks.Load() != nil {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	if states := function.UserLevelLocksForMigration(ses.proc); len(states) > 0 {
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 	}

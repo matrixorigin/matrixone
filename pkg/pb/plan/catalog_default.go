@@ -19,6 +19,6 @@ package plan
 // their distinct representations. This predicate does not authorize sharing
 // the returned object with callers that may mutate it.
 func CatalogZeroDefault(d *Default) bool {
-	return d != nil && d.Expr == nil && d.OriginString == "" &&
+	return d != nil && !d.DefaultDropped && d.Expr == nil && d.OriginString == "" &&
 		d.XXX_unrecognized == nil && d.XXX_sizecache == 0
 }

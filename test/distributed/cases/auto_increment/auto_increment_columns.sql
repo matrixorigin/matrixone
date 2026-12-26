@@ -500,4 +500,14 @@ delete from issue_23143_copy_auto_increment where id >= 1000;
 alter table issue_23143_copy_auto_increment change column id new_id bigint unsigned not null auto_increment, auto_increment = 500;
 insert into issue_23143_copy_auto_increment(payload) values (5);
 select new_id from issue_23143_copy_auto_increment order by new_id;
+
+-- Retirement follows the physical DROP transaction, including rollback.
+set @retired_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'issue_23143_copy_auto_increment');
+begin;
+drop table issue_23143_copy_auto_increment;
+select count(*) as pending from mo_catalog.mo_increment_gc where table_id = @retired_id;
+rollback;
+select count(*) as pending from mo_catalog.mo_increment_gc where table_id = @retired_id;
+insert into issue_23143_copy_auto_increment(payload) values (6);
+select new_id from issue_23143_copy_auto_increment order by new_id;
 drop table issue_23143_copy_auto_increment;

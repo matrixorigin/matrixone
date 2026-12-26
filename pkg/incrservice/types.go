@@ -75,17 +75,13 @@ func (g *GeneratedIDs) recordAllocation(index int, ts timestamp.Timestamp) {
 type AutoIncrementService interface {
 	// UUID returns the uuid of this increment service, which comes from CN service.
 	UUID() string
-	// Create a separate transaction is used to create the cache service and insert records
-	// into catalog.AutoIncrTableName before the transaction that created the table is committed.
-	// When the transaction that created the table is rolled back, the corresponding records in
-	// catalog.AutoIncrTableName are deleted.
+	// Create inserts the counter rows in the creating transaction.
 	Create(ctx context.Context, tableID uint64, caches []AutoColumn, txn client.TxnOperator) error
 	// Reset consists of delete+create, if keep is true, then the new self-incrementing column cache
 	// will retain the value of the old cache
 	Reset(ctx context.Context, oldTableID, newTableID uint64, keep bool, txn client.TxnOperator) error
-	// Delete until the delete table transaction is committed, no operation is performed, only the
-	// records to be deleted are recorded. When the delete table transaction is committed, the
-	// delete operation is triggered.
+	// Delete records retirement in the DDL transaction. Only a committed
+	// retirement invalidates the local cache and permits counter cleanup.
 	Delete(ctx context.Context, tableID uint64, txn client.TxnOperator) error
 	// InsertValues inserts auto-column values, using a reset cache owned by txn when present.
 	InsertValues(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (GeneratedIDs, error)

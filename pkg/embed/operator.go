@@ -461,11 +461,20 @@ func (op *operator) waitHAKeeperRunningLocked(
 			state.State != logpb.HAKeeperRunning {
 			// not ready
 			op.reset.logger.Info("hakeeper not ready, retry")
-			time.Sleep(time.Second)
+			time.Sleep(op.readinessRetryInterval())
 			continue
 		}
 		return err
 	}
+}
+
+// Keep the same ready predicates and deadlines. A local test cluster can
+// become ready well within one production retry interval.
+func (op *operator) readinessRetryInterval() time.Duration {
+	if op.testing {
+		return 100 * time.Millisecond
+	}
+	return time.Second
 }
 
 // In test clusters TN recovery can outlast HAKeeper startup. Give both
@@ -513,7 +522,7 @@ func (op *operator) waitAnyShardReadyLocked(client logservice.CNHAKeeperClient) 
 			op.reset.logger.Info("shard ready")
 			return nil
 		}
-		time.Sleep(time.Second)
+		time.Sleep(op.readinessRetryInterval())
 	}
 }
 
@@ -548,7 +557,7 @@ func (op *operator) waitHAKeeperReadyLocked() (logservice.CNHAKeeperClient, erro
 			if err == nil {
 				return client, nil
 			}
-			time.Sleep(time.Second)
+			time.Sleep(op.readinessRetryInterval())
 		}
 	}
 }

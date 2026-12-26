@@ -483,6 +483,17 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			return nil, nil
 		}
 
+		if err := cwft.checkExplicitTableLocks(); err != nil {
+			return nil, err
+		}
+
+		// A text EXECUTE's original callback was chosen for the wrapper.
+		// Bind the assignment now that the actual SELECT is known, including
+		// when resetting the saved compile for another execution.
+		if isTextProtExecute && !cwft.ses.IsBackgroundSession() {
+			fill = owner.selectAssignmentOutputCallback(execCtx, cwft.stmt, fill)
+		}
+
 		if retComp == nil {
 			var schedulingSQLMode *string
 			if cwft.hasPreparedSchedulingSQLMode {
@@ -522,6 +533,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 
 	} else {
+		if err := cwft.checkExplicitTableLocks(); err != nil {
+			return nil, err
+		}
 		cwft.compile, err = createCompile(
 			execCtx,
 			cwft.ses,

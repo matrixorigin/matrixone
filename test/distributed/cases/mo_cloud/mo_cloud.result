@@ -49,18 +49,18 @@ XA  ¦  VARCHAR(3)  ¦  null  ¦  null  𝄀
 SAVEPOINTS  ¦  VARCHAR(3)  ¦  null  ¦  null
 SELECT attname AS name, mo_show_visible_bin(atttyp,3) AS data_type, replace(mo_table_col_max(att_database,att_relname,attname),'\\0', '') AS `maximum`,  mo_table_col_min(att_database,att_relname,attname) as minimum from mo_catalog.mo_columns where att_database='information_schema' and att_relname='key_column_usage' and attname NOT IN  ('__mo_rowid', '__mo_cpkey_col', '__mo_fake_pk_col') ORDER BY attnum;
 ➤ name[12,-1,0]  ¦  data_type[12,-1,0]  ¦  maximum[12,-1,0]  ¦  minimum[12,-1,0]  𝄀
-CONSTRAINT_CATALOG  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-CONSTRAINT_SCHEMA  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-CONSTRAINT_NAME  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-TABLE_CATALOG  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-TABLE_SCHEMA  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-TABLE_NAME  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-COLUMN_NAME  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-ORDINAL_POSITION  ¦  INT UNSIGNED(32)  ¦  null  ¦  null  𝄀
-POSITION_IN_UNIQUE_CONSTRAINT  ¦  INT UNSIGNED(32)  ¦  null  ¦  null  𝄀
-REFERENCED_TABLE_SCHEMA  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-REFERENCED_TABLE_NAME  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
-REFERENCED_COLUMN_NAME  ¦  VARCHAR(64)  ¦  null  ¦  null
+constraint_catalog  ¦  VARCHAR(3)  ¦  null  ¦  null  𝄀
+constraint_schema  ¦  VARCHAR(5000)  ¦  null  ¦  null  𝄀
+constraint_name  ¦  VARCHAR(5000)  ¦  null  ¦  null  𝄀
+table_catalog  ¦  VARCHAR(3)  ¦  null  ¦  null  𝄀
+table_schema  ¦  VARCHAR(5000)  ¦  null  ¦  null  𝄀
+table_name  ¦  VARCHAR(5000)  ¦  null  ¦  null  𝄀
+column_name  ¦  VARCHAR(256)  ¦  null  ¦  null  𝄀
+ordinal_position  ¦  BIGINT(0)  ¦  null  ¦  null  𝄀
+position_in_unique_constraint  ¦  BIGINT(0)  ¦  null  ¦  null  𝄀
+referenced_table_schema  ¦  VARCHAR(5000)  ¦  null  ¦  null  𝄀
+referenced_table_name  ¦  VARCHAR(5000)  ¦  null  ¦  null  𝄀
+referenced_column_name  ¦  VARCHAR(256)  ¦  null  ¦  null
 SELECT attname AS name, mo_show_visible_bin(atttyp,3) AS data_type, replace(mo_table_col_max(att_database,att_relname,attname),'\\0', '') AS `maximum`,  mo_table_col_min(att_database,att_relname,attname) as minimum from mo_catalog.mo_columns where att_database='information_schema' and att_relname='keywords' and attname NOT IN  ('__mo_rowid', '__mo_cpkey_col', '__mo_fake_pk_col') ORDER BY attnum;
 ➤ name[12,-1,0]  ¦  data_type[12,-1,0]  ¦  maximum[12,-1,0]  ¦  minimum[12,-1,0]  𝄀
 WORD  ¦  VARCHAR(64)  ¦  null  ¦  null  𝄀
@@ -227,21 +227,15 @@ engines  ¦  CREATE TABLE `engines` (
   `SAVEPOINTS` varchar(3) DEFAULT NULL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE information_schema.key_column_usage;
-➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
-key_column_usage  ¦  CREATE TABLE `key_column_usage` (
-  `CONSTRAINT_CATALOG` varchar(64) DEFAULT NULL,
-  `CONSTRAINT_SCHEMA` varchar(64) DEFAULT NULL,
-  `CONSTRAINT_NAME` varchar(64) DEFAULT NULL,
-  `TABLE_CATALOG` varchar(64) DEFAULT NULL,
-  `TABLE_SCHEMA` varchar(64) DEFAULT NULL,
-  `TABLE_NAME` varchar(64) DEFAULT NULL,
-  `COLUMN_NAME` varchar(64) DEFAULT NULL,
-  `ORDINAL_POSITION` int unsigned DEFAULT NULL,
-  `POSITION_IN_UNIQUE_CONSTRAINT` int unsigned DEFAULT NULL,
-  `REFERENCED_TABLE_SCHEMA` varchar(64) DEFAULT NULL,
-  `REFERENCED_TABLE_NAME` varchar(64) DEFAULT NULL,
-  `REFERENCED_COLUMN_NAME` varchar(64) DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+➤ View[12,-1,0]  ¦  Create View[12,-1,0]  ¦  character_set_client[12,-1,0]  ¦  collation_connection[12,-1,0]  𝄀
+key_column_usage  ¦  CREATE VIEW information_schema.KEY_COLUMN_USAGE AS
+ SELECT 'def' AS CONSTRAINT_CATALOG, db_name AS CONSTRAINT_SCHEMA,
+ constraint_name AS CONSTRAINT_NAME, 'def' AS TABLE_CATALOG,
+ db_name AS TABLE_SCHEMA, table_name AS TABLE_NAME, column_name AS COLUMN_NAME,
+ row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS ORDINAL_POSITION,
+ row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
+ refer_db_name AS REFERENCED_TABLE_SCHEMA, refer_table_name AS REFERENCED_TABLE_NAME,
+ refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys  ¦  utf8mb4  ¦  utf8mb4_general_ci
 SHOW CREATE TABLE information_schema.keywords;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 keywords  ¦  CREATE TABLE `keywords` (
@@ -512,18 +506,18 @@ XA  ¦  VARCHAR(3)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 SAVEPOINTS  ¦  VARCHAR(3)  ¦  YES  ¦    ¦  null  ¦    ¦  
 DESC `information_schema`.`key_column_usage` ;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-CONSTRAINT_CATALOG  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-CONSTRAINT_SCHEMA  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-CONSTRAINT_NAME  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-TABLE_CATALOG  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-TABLE_SCHEMA  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-TABLE_NAME  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-COLUMN_NAME  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-ORDINAL_POSITION  ¦  INT UNSIGNED(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-POSITION_IN_UNIQUE_CONSTRAINT  ¦  INT UNSIGNED(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-REFERENCED_TABLE_SCHEMA  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-REFERENCED_TABLE_NAME  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
-REFERENCED_COLUMN_NAME  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦  
+constraint_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+constraint_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+constraint_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+ordinal_position  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+position_in_unique_constraint  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+referenced_table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+referenced_table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+referenced_column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    ¦  
 DESC `information_schema`.`keywords` ;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 WORD  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -802,7 +796,7 @@ information_schema  ¦  columns  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  engines  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  events  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  files  ¦  r  ¦  accountadmin  𝄀
-information_schema  ¦  key_column_usage  ¦  r  ¦  accountadmin  𝄀
+information_schema  ¦  key_column_usage  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  keywords  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  parameters  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  partitions  ¦  v  ¦  accountadmin  𝄀
@@ -879,6 +873,7 @@ check_constraints  ¦  accountadmin  𝄀
 collation_character_set_applicability  ¦  accountadmin  𝄀
 column_statistics  ¦  accountadmin  𝄀
 columns  ¦  accountadmin  𝄀
+key_column_usage  ¦  accountadmin  𝄀
 partitions  ¦  accountadmin  𝄀
 processlist  ¦  accountadmin  𝄀
 referential_constraints  ¦  accountadmin  𝄀
@@ -907,21 +902,20 @@ server_snapshot_usage  ¦  accountadmin
 set mo_table_stats.use_old_impl = yes;
 SELECT relname AS `name`, mo_table_rows(reldatabase, relname) AS `rows`, mo_table_size(reldatabase, relname) AS `size`, if (role_name IS NULL, '-', role_name) AS `owner` FROM mo_catalog.mo_tables LEFT JOIN mo_catalog.mo_role ON mo_catalog.mo_tables.owner=role_id WHERE relkind IN ('r','e','cluster') AND reldatabase='information_schema';
 ➤ name[12,-1,0]  ¦  rows[-5,64,0]  ¦  size[-5,64,0]  ¦  owner[12,-1,0]  𝄀
-key_column_usage  ¦  0  ¦  0  ¦  accountadmin  𝄀
-profiling  ¦  0  ¦  0  ¦  accountadmin  𝄀
-user_privileges  ¦  0  ¦  0  ¦  accountadmin  𝄀
 character_sets  ¦  3  ¦  96  ¦  accountadmin  𝄀
-triggers  ¦  0  ¦  0  ¦  accountadmin  𝄀
+collations  ¦  12  ¦  384  ¦  accountadmin  𝄀
+column_privileges  ¦  0  ¦  0  ¦  accountadmin  𝄀
 engines  ¦  0  ¦  0  ¦  accountadmin  𝄀
-routines  ¦  0  ¦  0  ¦  accountadmin  𝄀
-parameters  ¦  0  ¦  0  ¦  accountadmin  𝄀
+events  ¦  0  ¦  0  ¦  accountadmin  𝄀
+files  ¦  0  ¦  0  ¦  accountadmin  𝄀
 keywords  ¦  747  ¦  23904  ¦  accountadmin  𝄀
+parameters  ¦  0  ¦  0  ¦  accountadmin  𝄀
+profiling  ¦  0  ¦  0  ¦  accountadmin  𝄀
+routines  ¦  0  ¦  0  ¦  accountadmin  𝄀
 schema_privileges  ¦  0  ¦  0  ¦  accountadmin  𝄀
 table_privileges  ¦  0  ¦  0  ¦  accountadmin  𝄀
-column_privileges  ¦  0  ¦  0  ¦  accountadmin  𝄀
-collations  ¦  12  ¦  384  ¦  accountadmin  𝄀
-events  ¦  0  ¦  0  ¦  accountadmin  𝄀
-files  ¦  0  ¦  0  ¦  accountadmin
+triggers  ¦  0  ¦  0  ¦  accountadmin  𝄀
+user_privileges  ¦  0  ¦  0  ¦  accountadmin
 SELECT relname AS `name`, mo_table_rows(reldatabase, relname) AS `rows`, mo_table_size(reldatabase, relname) AS `size`, if (role_name IS NULL, '-', role_name) AS `owner` FROM mo_catalog.mo_tables LEFT JOIN mo_catalog.mo_role ON mo_catalog.mo_tables.owner=role_id WHERE relkind IN ('r','e','cluster') AND reldatabase='mo_sample_data_tpch_sf1';
 ➤ name[12,-1,0]  ¦  rows[-5,64,0]  ¦  size[-5,64,0]  ¦  owner[12,-1,0]
 SELECT relname AS `name`, mo_table_rows(reldatabase, relname) AS `rows`, mo_table_size(reldatabase, relname) AS `size`, if (role_name IS NULL, '-', role_name) AS `owner` FROM mo_catalog.mo_tables LEFT JOIN mo_catalog.mo_role ON mo_catalog.mo_tables.owner=role_id WHERE relkind IN ('r','e','cluster') AND reldatabase='mysql';

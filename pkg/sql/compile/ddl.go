@@ -3967,6 +3967,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 	}
 
+	if _, err := c.lockTableReplacement(oldID, rel); err != nil {
+		return err
+	}
 	newID := rel.GetTableID(c.proc.Ctx)
 
 	for _, ftblId := range truncate.ForeignTbl {
@@ -5334,6 +5337,18 @@ func validateSequenceBounds[T constraints.Integer](ctx context.Context, minValue
 		return moerr.NewInvalidInputf(ctx, "STARTVALUE (%d) for sequence must between MINVALUE (%d) and MAXVALUE (%d)", startNum, minValue, maxValue)
 	}
 	return nil
+}
+
+// A session WRITE lock on the source must also cover its replacement.
+// Acquire it before any row locks on the private table can conflict with it.
+func (c *Compile) lockTableReplacement(oldID uint64, rel engine.Relation) (bool, error) {
+	owner, ok := c.proc.GetSession().(interface {
+		LockTableReplacement(context.Context, *process.Process, uint64, engine.Relation) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return owner.LockTableReplacement(c.proc.Ctx, c.proc, oldID, rel)
 }
 
 func doLockTable(

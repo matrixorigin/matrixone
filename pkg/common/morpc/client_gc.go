@@ -42,12 +42,13 @@ const (
 	// Increased from 1024 to 4096 to reduce request drops in high-load scenarios.
 	DefaultGCChannelBufferSize = 4096
 
-	// backendCreateWorkerCount is a process-wide hard bound on concurrent
-	// factory.Create calls admitted through automatic backend creation.
+	// Ordinary automatic creates share four workers. A sustained exclusive
+	// stream burst may additionally use one process-wide, unbuffered worker.
 	backendCreateWorkerCount = 4
 
-	// A single busy remote generation must not occupy all factory workers.
-	maxStreamCreatesPerRemote = backendCreateWorkerCount - 1
+	// Leave one ordinary worker available for a different remote or client.
+	maxSharedStreamCreates    = backendCreateWorkerCount - 1
+	maxStreamCreatesPerRemote = maxSharedStreamCreates + 1
 )
 
 var (
@@ -189,6 +190,7 @@ type clientGCManager struct {
 	// Channels for coordinating GC tasks
 	gcInactiveC chan gcInactiveRequest
 	createC     chan createRequest
+	burstC      chan createRequest
 
 	// Count from admission through worker completion, including dequeued
 	// requests waiting for the client lock and stale factory calls after reset.
@@ -259,6 +261,7 @@ func newClientGCManager() *clientGCManager {
 		channelBufferSize:          bufferSize,
 		gcInactiveC:                make(chan gcInactiveRequest, bufferSize),
 		createC:                    make(chan createRequest, bufferSize),
+		burstC:                     make(chan createRequest),
 		gcIdleIntervalC:            make(chan time.Duration, 1),
 		logger:                     logutil.GetPanicLoggerWithLevel(zap.ErrorLevel).Named("morpc-gc"),
 		gcInactiveDropCounter:      gcInactiveDropCounter,
@@ -294,7 +297,7 @@ func (m *clientGCManager) register(c *client) {
 func (m *clientGCManager) ensureStartedLocked() {
 	if !m.started {
 		m.started = true
-		workerCount := 2 + backendCreateWorkerCount
+		workerCount := 2 + backendCreateWorkerCount + 1
 		m.wg.Add(workerCount)
 		// "started" is also a readiness contract for callers such as package
 		// initialization. Do not return while a newly launched loop is still
@@ -314,9 +317,13 @@ func (m *clientGCManager) ensureStartedLocked() {
 		for worker := range backendCreateWorkerCount {
 			go func() {
 				startedC <- struct{}{}
-				m.runCreateLoop(worker == 0)
+				m.runCreateLoop(m.createC, worker == 0)
 			}()
 		}
+		go func() {
+			startedC <- struct{}{}
+			m.runCreateLoop(m.burstC, false)
+		}()
 		for range workerCount {
 			<-startedC
 		}
@@ -415,6 +422,7 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	head := c.mu.creating[backend]
 	tail, least := head, head
 	count := 0
+	shared := 0
 	if head != nil {
 		if head.generation != generation || !expand || head.assignments == 0 {
 			return head, head.generation == generation
@@ -424,6 +432,9 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 		// extra host slot reserved for a draining connection.
 		for claim := head; claim != nil; claim = claim.next {
 			count++
+			if !claim.burst {
+				shared++
+			}
 			tail = claim
 			if claim.assignments < least.assignments {
 				least = claim
@@ -446,11 +457,10 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	if m.stopping {
 		return nil, false
 	}
-	// With c.mu held, our two pending claims still own their reservations.
-	// Borrow a third only if they are the manager's entire outstanding work.
-	// A later competitor can use the next completion without a third refill.
+	// Allow expansion past two only while these exact claims account for
+	// all outstanding work, including requests already dequeued by workers.
 	if count >= 2 {
-		if len(m.createC) != 0 || !m.outstandingCreates.CompareAndSwap(2, 3) {
+		if len(m.createC) != 0 || !m.outstandingCreates.CompareAndSwap(int64(count), int64(count+1)) {
 			least.assignments++
 			return least, true
 		}
@@ -461,8 +471,17 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	if expand {
 		pending.assignments = 1
 	}
+	// Track the lane on the claim: an ordinary dial may finish before
+	// the burst dial. Never let one destination take all shared workers.
+	// The extra worker accepts a direct handoff only, so there is no
+	// second queue to drain on reset or shutdown.
+	queue := m.createC
+	if shared == maxSharedStreamCreates {
+		pending.burst = true
+		queue = m.burstC
+	}
 	select {
-	case m.createC <- createRequest{
+	case queue <- createRequest{
 		c:       c,
 		backend: backend,
 		state:   pending,
@@ -580,13 +599,13 @@ func (m *clientGCManager) runGCInactiveLoop() {
 }
 
 // runCreateLoop handles backend creation requests.
-func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
+func (m *clientGCManager) runCreateLoop(queue <-chan createRequest, updateQueueGauge bool) {
 	defer m.wg.Done()
 	m.logger.Debug("global create loop started")
 	defer m.logger.Debug("global create loop stopped")
 
 	// Only one of the fixed workers periodically samples queue length. Giving
-	// every worker its own ticker would create redundant wakeups and four
+	// every worker its own ticker would create redundant wakeups and multiple
 	// concurrent writes to the same Prometheus gauge cache line.
 	var ticker *time.Ticker
 	var tickerC <-chan time.Time
@@ -603,7 +622,7 @@ func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
 		case <-tickerC:
 			// Update queue length gauge
 			m.createQueueLengthGauge.Set(float64(len(m.createC)))
-		case req, ok := <-m.createC:
+		case req, ok := <-queue:
 			if !ok {
 				// Channel closed, exit
 				return

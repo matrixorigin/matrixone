@@ -103,6 +103,7 @@ const (
 
 	// MOAutoIncrTable mo auto increment table name
 	MOAutoIncrTable = "mo_increment_columns"
+	MOAutoIncrGC    = "mo_increment_gc"
 	// TableTailAttr are attrs in table tail
 	TableTailAttrDeleteRowID = objectio.TombstoneAttr_Rowid_Attr
 	TableTailAttrCommitTs    = objectio.TombstoneAttr_CommitTs_Attr

@@ -28,6 +28,7 @@ mo_iceberg_refs    r
 mo_iceberg_residency_policy    r
 mo_iceberg_tables    r
 mo_increment_columns    
+mo_increment_gc    r
 mo_index_update    r
 mo_indexes    r
 mo_iscp_log    r

@@ -1356,6 +1356,15 @@ func TestShowAndTruncatePreserveDeclaredTextCollations(t *testing.T) {
 	}
 }
 
+func TestEffectiveColumnCollation(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "create table source_t (body varchar(80), exact_body varchar(80) collate utf8mb4_bin) default character set utf8mb4 collate utf8mb4_0900_ai_ci", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	declared, tableDefault := createColumnCollations(stmt.(*tree.CreateTable))
+	require.Equal(t, "utf8mb4_0900_ai_ci", effectiveColumnCollation(declared, tableDefault, "body"))
+	require.Equal(t, "utf8mb4_bin", effectiveColumnCollation(declared, tableDefault, "exact_body"))
+}
+
 func TestCreateLikePersistsReplayableIndexDeclarations(t *testing.T) {
 	for _, tc := range []struct {
 		name, indexSQL, indexName, comment string
@@ -1483,6 +1492,12 @@ func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeclaredAutoIncrementSQLModes(t *testing.T) {
+	ctx := context.Background()
+	require.True(t, declaredAutoIncrement(ctx, `CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=500`))
+	require.False(t, declaredAutoIncrement(ctx, `CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) COMMENT='AUTO_INCREMENT=500'`))
 }
 
 func TestShowPluginsResultColumns(t *testing.T) {

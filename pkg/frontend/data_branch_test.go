@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -265,6 +266,18 @@ func TestFormatValIntoString_Time(t *testing.T) {
 
 	require.NoError(t, formatValIntoString(ses, val, types.New(types.T_time, 0, 6), &buf))
 	require.Equal(t, `'12:34:56.123456'`, buf.String())
+}
+
+func TestFormatValIntoString_TimestampIdentity(t *testing.T) {
+	ses := &Session{}
+	typ := types.New(types.T_timestamp, 0, 6)
+	ts := types.FromClockUTC(2024, 11, 3, 6, 30, 0, 123456)
+	var probe, apply bytes.Buffer
+	ses.SetTimeZone(time.UTC)
+	require.NoError(t, formatValIntoStringWithFloatCast(ses, ts, typ, &probe, true))
+	ses.SetTimeZone(time.FixedZone("EST", -5*3600))
+	require.NoError(t, formatValIntoString(ses, ts, typ, &apply))
+	require.Equal(t, probe.String(), apply.String())
 }
 
 func TestFormatValIntoString_Bit(t *testing.T) {

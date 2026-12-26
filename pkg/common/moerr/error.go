@@ -2390,3 +2390,16 @@ func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
 func NewCantChangeTxCharacteristics(ctx context.Context) *Error {
 	return newError(ctx, ErrCantChangeTxn)
 }
+
+// WithMySQLDiagnostic retains the engine code and message for internal
+// consumers while using the context-specific MySQL wire diagnostic.
+func WithMySQLDiagnostic(err error, code uint16, state string) error {
+	e, ok := err.(*Error)
+	if !ok {
+		return err
+	}
+	copyErr := *e
+	copyErr.mysqlCode = code
+	copyErr.sqlState = state
+	return &copyErr
+}

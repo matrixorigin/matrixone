@@ -1,0 +1,13 @@
+drop database if exists lower_index_test;
+create database lower_index_test;
+use lower_index_test;
+create table t (id int primary key, s varchar(30), v varchar(30), key ((lower(s))), key ((lower(v))));
+insert into t values (1,'ALICE','BOB'),(2,'DAVE','John');
+drop index functional_index on t;
+alter table t drop column s;
+update t set v='Bob' where id=2;
+select id from t force index (functional_index_2) where lower(v)='bob' order by id;
+alter table t drop index functional_index_2;
+alter table t drop column v;
+select id from t order by id;
+drop database lower_index_test;

@@ -1,6 +1,6 @@
 set global enable_privilege_cache = off;
 --env prepare statement
-drop user if exists user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
+drop user if exists direct_grant_peer,user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
 drop role if exists u_role,test_role,grant_role_1,role_sys_priv,role_account_priv_2,role_account_priv_3,role_account_priv_4,role_account_priv_5,role_account_priv_6,role_account_priv_7,role_account_priv_8,role_account_priv_9,role_account_priv_10,role_prepare_1;
 drop database if exists grant_db;
 drop database if exists testdb;
@@ -19,6 +19,8 @@ create database grant_db;
 create role test_role;
 create database testdb;
 create user testuser IDENTIFIED BY '123456';
+grant select,insert,update on testdb.* to test_role;
+select privilege_name,obj_type,privilege_level,with_grant_option from mo_catalog.mo_role_privs where role_name='test_role' order by privilege_name;
 grant select,insert,update on table testdb.* to test_role with grant option;
 select privilege_name,obj_type,privilege_level,with_grant_option from mo_catalog.mo_role_privs where role_name='test_role';
 grant all on account * to test_role;
@@ -27,8 +29,7 @@ grant OWNERSHIP on database *.* to test_role;
 grant OWNERSHIP on table *.* to test_role;
 select privilege_name,obj_type,privilege_level,with_grant_option from mo_catalog.mo_role_privs where role_name='test_role';
 
---grant privs异常测试：object_type和priv_level不对应，语法错误：缺省object_type，role不存在，权限直接赋予用户,grant相同role
-grant select,insert,update on testdb.* to test_role;
+--grant privs异常测试：object_type和priv_level不对应，语法错误，role不存在，权限直接赋予用户,grant相同role
 grant select,insert,update on account * to 'test_role';
 grant show tables,create,drop,alter on  testdb.* to 'test_role';
 grant show tables,create,drop,alter on  table testdb.* to 'test_role';
@@ -37,6 +38,58 @@ grant select,insert,update on table to 'test_role';
 grant select,insert,update on table testdb.* to 'trole';
 grant select,insert,create database on account * to test_role;
 grant select,insert,create database on account *.* to testuser;
+
+-- A direct GRANT belongs only to the current user, including after name reuse.
+create table testdb.direct_grant_target (id int primary key);
+insert into testdb.direct_grant_target values (27);
+create user direct_grant_peer identified by '123456';
+grant select on testdb.direct_grant_target to 'testuser'@'%';
+-- @session:id=304&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=305&user=sys:direct_grant_peer&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=314&user=sys:dump&password=111
+use testdb;
+grant select on direct_grant_target to direct_grant_peer;
+revoke select on direct_grant_target from 'testuser'@'%';
+-- @session
+-- @session:id=307&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=308&user=sys:direct_grant_peer&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+revoke select on testdb.direct_grant_target from direct_grant_peer;
+-- @session:id=310&user=sys:direct_grant_peer&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+grant select on testdb.* to testuser;
+-- @session:id=309&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=315&user=sys:dump&password=111
+use testdb;
+revoke select on * from testuser;
+-- @session
+-- @session:id=311&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=316&user=sys:dump&password=111
+use testdb;
+grant select on * to testuser;
+-- @session
+-- @session:id=313&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+drop user testuser;
+create user testuser identified by '123456';
+-- @session:id=312&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+drop user direct_grant_peer;
+drop table testdb.direct_grant_target;
 
 --grant role异常测试：role不存在,grant相同role，重新授权给moadmin
 grant role_not_exists to dump;
@@ -281,7 +334,7 @@ grant r1,r2 to r6,r7;
 grant r1,r2 to r6,r7;
 select mr.role_name,mp.role_name,obj_type,privilege_name,privilege_level from mo_catalog.mo_role_grant mg,mo_catalog.mo_role mr ,mo_catalog.mo_role_privs mp where  mg.grantee_id=mr.role_id and mg.granted_id = mp.role_id and mr.role_name in ('r6','r7');
 
-drop user if exists user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
+drop user if exists direct_grant_peer,user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
 drop role if exists u_role,test_role,test_role_2,grant_role_1,role_sys_priv,role_account_priv_2,role_account_priv_3,role_account_priv_4,role_account_priv_5,role_account_priv_6,role_account_priv_7,role_account_priv_8,role_account_priv_9,role_account_priv_10,role_prepare_1;
 drop database if exists grant_db;
 drop database if exists testdb;

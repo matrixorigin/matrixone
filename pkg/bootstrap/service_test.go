@@ -1189,6 +1189,20 @@ func (h *testVersionHandle) HandleCreateFrameworkDeps(txn executor.TxnExecutor) 
 	return nil
 }
 
+func TestCatalogTargetFor4_2_10(t *testing.T) {
+	// v4.2.9 shipped 4.0.6 at offset 5. All migrations for the next
+	// release share one target, regardless of entry count or merge order.
+	const releasedOffset uint32 = 5
+	var svc service
+	svc.initUpgrade()
+	target := svc.getFinalVersionHandle().Metadata()
+	require.Equal(t, "4.0.6", target.Version)
+	require.Equal(t, releasedOffset+1, target.VersionOffset)
+	require.Equal(t, "4.0.5", target.MinUpgradeVersion)
+	require.True(t, target.NeedUpgradeCluster())
+	require.True(t, target.NeedUpgradeTenant())
+}
+
 func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 	runtime.RunTest("", func(_ runtime.Runtime) {
 		pool := mpool.MustNewZero()
