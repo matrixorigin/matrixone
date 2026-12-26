@@ -22,6 +22,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
@@ -82,7 +83,7 @@ func TestReadS3ContentPrefixBoundary(t *testing.T) {
 	const expected = 1 << 20
 	// The last prefix byte can arrive together with EOF or a storage error.
 	// A second read would lose the first terminal result.
-	body := bytes.Repeat([]byte("x"), expected/8)
+	body := bytes.Repeat([]byte("x"), expected/maxS3ReadAheadFactor)
 	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
 		input := bytes.NewReader(body)
 		src := readerFunc(func(p []byte) (int, error) {
@@ -145,6 +146,33 @@ func TestReadS3ContentBudget(t *testing.T) {
 	}
 }
 
+func TestReadS3ContentDelaysBudgetAdmission(t *testing.T) {
+	const expected = (128 << 10) + 1
+	const capacity = expected + bytes.MinRead
+	budget := semaphore.NewWeighted(capacity)
+	body := bytes.Repeat([]byte("x"), expected)
+	// Split the response one byte before the rounded-up admission threshold.
+	const prefix = expected / maxS3ReadAheadFactor
+	input := io.MultiReader(
+		bytes.NewReader(body[:prefix]),
+		readerFunc(func(p []byte) (int, error) {
+			require.True(t, budget.TryAcquire(capacity), "slow prefix consumed the budget")
+			budget.Release(capacity)
+			p[0] = body[prefix]
+			return 1, io.EOF
+		}),
+		readerFunc(func(p []byte) (int, error) {
+			require.False(t, budget.TryAcquire(capacity), "missing reservation after reaching threshold")
+			return copy(p, body[prefix+1:]), io.EOF
+		}),
+	)
+	got, err := readS3Content(input, expected, budget)
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.True(t, budget.TryAcquire(capacity))
+	budget.Release(capacity)
+}
+
 func BenchmarkReadS3Content(b *testing.B) {
 	data := bytes.Repeat([]byte("content"), 512<<10)
 	for _, tc := range []struct {
@@ -165,4 +193,70 @@ func BenchmarkReadS3Content(b *testing.B) {
 			}
 		})
 	}
+}
+
+type partialRangeStorage struct {
+	dummyObjectStorage
+	body []byte
+}
+
+func (s *partialRangeStorage) Read(_ context.Context, _ string, start, end *int64) (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(s.body[*start:min(*end, int64(len(s.body)))])), nil
+}
+
+func TestS3ReadRetryAfterShortBatch(t *testing.T) {
+	const size = 256 << 10
+	ctx := t.Context()
+	storage := &partialRangeStorage{body: bytes.Repeat([]byte("a"), size/2)}
+	fs := &S3FS{name: "test", storage: storage}
+	dst := make([]byte, 0, 4)
+	v := IOVector{
+		FilePath: "file", Policy: SkipAllCache,
+		Entries: []IOEntry{
+			{Size: 4, ToCacheData: CacheOriginalData},
+			{Offset: 4, Size: 4, Data: dst},
+			{Offset: 8, Size: 4, Data: make([]byte, 1), ToCacheData: CacheOriginalData},
+			{Offset: 12, Size: size - 12},
+		},
+	}
+	err := fs.Read(ctx, &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	require.Equal(t, []byte("aaaa"), v.Entries[0].Data)
+	require.NotNil(t, v.Entries[0].CachedData)
+	require.Equal(t, []byte("aaaa"), v.Entries[2].Data)
+	v.ReleaseReadResultOnError()
+	require.Nil(t, v.Entries[0].Data, "a borrowed prefix must not pin the failed range")
+	require.Nil(t, v.Entries[0].CachedData)
+	require.Same(t, &dst[:4][0], &v.Entries[1].Data[0])
+	require.NotNil(t, v.Entries[2].Data, "preserve the explicit raw request on retry")
+	require.Zero(t, cap(v.Entries[2].Data), "detach the borrowed range even for an undersized destination")
+
+	storage.body = bytes.Repeat([]byte("b"), size)
+	require.NoError(t, fs.Read(ctx, &v))
+	defer v.Release()
+	require.Equal(t, []byte("bbbb"), v.Entries[0].CachedData.Bytes())
+	require.Equal(t, []byte("bbbb"), v.Entries[2].CachedData.Bytes())
+	require.Same(t, &dst[:4][0], &v.Entries[1].Data[0])
+	for _, e := range v.Entries {
+		require.Equal(t, storage.body[e.Offset:e.Offset+e.Size], e.Data)
+	}
+}
+
+func TestS3ReadReusesEntryAfterRelease(t *testing.T) {
+	ctx := t.Context()
+	storage := &partialRangeStorage{body: []byte("first")}
+	fs := &S3FS{name: "test", storage: storage}
+	v := IOVector{FilePath: "file", Policy: SkipAllCache, Entries: []IOEntry{{Size: 5}}}
+	require.NoError(t, fs.Read(ctx, &v))
+	v.Release()
+
+	// No bytes are delivered to the new destination before the read fails.
+	dst := []byte("reuse")
+	v.Entries[0].Data = dst
+	storage.body = nil
+	err := fs.Read(ctx, &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	v.ReleaseReadResultOnError()
+	require.Equal(t, dst, v.Entries[0].Data)
+	require.Same(t, &dst[0], &v.Entries[0].Data[0])
 }

@@ -1165,6 +1165,8 @@ const (
 	maxReadBufferPrealloc = int64(16 << 20)
 	// Up to one ordinary I/O buffer, avoid a separate prefix copy.
 	smallReadBuffer = 32 << 10
+	// Limit the size hint relative to bytes actually received on large reads.
+	maxS3ReadAheadFactor = 4
 )
 
 // Limit in-flight preallocation across clients. Completed buffers belong
@@ -1178,32 +1180,44 @@ func readS3Content(src io.Reader, expected int64, budget *semaphore.Weighted) ([
 	// Leave space for ReadFrom's EOF probe. Never wait for memory while
 	// holding a storage connection or stage a prefix on the fallback path.
 	size := expected + bytes.MinRead
-	if !budget.TryAcquire(size) {
-		return io.ReadAll(src)
+
+	// Small ranges do not need a prefix probe. Avoid an extra copy for this
+	// common case while retaining the same nonblocking budget fallback.
+	if expected <= smallReadBuffer {
+		if !budget.TryAcquire(size) {
+			return io.ReadAll(src)
+		}
+		defer budget.Release(size)
+		buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+		_, err := buf.ReadFrom(src)
+		return buf.Bytes(), err
+	}
+
+	// Let ReadAll grow with the response until enough of the body has
+	// arrived to justify the hint. A denied reservation keeps the same reader and
+	// continues incrementally, so the already-read prefix is never replayed.
+	remaining := (expected + maxS3ReadAheadFactor - 1) / maxS3ReadAheadFactor
+	var reserved bool
+	prefix, err := io.ReadAll(readerFunc(func(p []byte) (int, error) {
+		n, err := src.Read(p)
+		if err != nil || remaining <= 0 {
+			return n, err
+		}
+		remaining -= int64(n)
+		if remaining <= 0 && budget.TryAcquire(size) {
+			reserved = true
+			// Stop ReadAll at this chunk boundary and resume on body below.
+			return n, io.EOF
+		}
+		return n, err
+	}))
+	if !reserved {
+		return prefix, err
 	}
 	defer budget.Release(size)
-
-	var prefix []byte
-	if expected > smallReadBuffer {
-		// Grow with the response until the hint is within 8x of observed
-		// progress. Remember a real EOF accompanying the last prefix byte:
-		// ReadAll also returns nil for the EOF synthesized by LimitReader.
-		var eof bool
-		r := readerFunc(func(p []byte) (int, error) {
-			n, err := src.Read(p)
-			eof = err == io.EOF
-			return n, err
-		})
-		var err error
-		prefix, err = io.ReadAll(io.LimitReader(r, expected/8))
-		if err != nil || eof {
-			return prefix, err
-		}
-	}
-
 	buf := bytes.NewBuffer(make([]byte, 0, int(size)))
 	buf.Write(prefix)
-	_, err := buf.ReadFrom(src)
+	_, err = buf.ReadFrom(src)
 	return buf.Bytes(), err
 }
 

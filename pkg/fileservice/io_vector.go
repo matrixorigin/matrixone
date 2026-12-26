@@ -36,6 +36,8 @@ func (i *IOVector) Release() {
 		// Snapshot the owned resources, not the entire IOEntry. In particular,
 		// none of the read/converter inputs are needed on this hot release path.
 		data, releaseData, lease := entries[idx].CachedData, entries[idx].releaseData, entries[idx].decodeLease
+		// A subsequent read may install a different caller-owned destination.
+		entries[idx].dataBorrow = noDataBorrow
 		if data != nil {
 			data.Release()
 		}
@@ -53,6 +55,14 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.CachedData.Release()
 			entry.CachedData = nil
 		}
+		// Discard the failed batch without losing an explicit raw request.
+		switch entry.dataBorrow {
+		case borrowedExtent:
+			entry.Data = nil
+		case borrowedForRawOutput:
+			entry.Data = []byte{}
+		}
+		entry.dataBorrow = noDataBorrow
 		if release := entry.releaseData; entry.done && release != nil {
 			// A retry must not reuse aliases to the released buffer.
 			entry.releaseData = nil
