@@ -630,6 +630,78 @@ func TestPreparedNumericPredicateFiltering(t *testing.T) {
 	}
 }
 
+func TestPreparedDatetimeRangePruning(t *testing.T) {
+	for _, tc := range []struct {
+		name, bounds string
+		binary       bool
+	}{
+		{"text", "a > ? and a <= ?", false},
+		{"binary", "a > ? and a <= ?", true},
+		{"explicit", "a > cast(? as datetime) and a <= cast(? as datetime)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			ctx := &mock.ctxt
+			table := makeExprOptCompositeSortKeyTableDef()
+			table.Name, table.TblId = "dt_ranges", 99503
+			table.Cols[0].Typ = makeSimplePlan2Type(types.T_datetime)
+			table.Cols[1].Typ = makeSimplePlan2Type(types.T_varchar)
+			ctx.tables[table.Name] = table
+			ctx.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
+			proc := ctx.GetProcess()
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+				"select sum(c) from dt_ranges where "+tc.bounds+" and b = ?", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			sink := &loadAssignmentWarningSink{}
+			proc.WarningSink = sink
+			source := types.T_varchar.ToType()
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
+			for _, lo := range []string{"2026-05-01 10:00:00", "not-a-date", "2026-05-01 11:00:00"} {
+				params.CleanOnlyData()
+				var bindings []PreparedSourceBinding
+				var values []any
+				for i, value := range []string{lo, "2026-05-01 11:40:00", "17"} {
+					require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
+					bindings = append(bindings, PreparedSourceBinding{Position: int32(i), Type: source})
+					values = append(values, ParamValue{Value: value, SourceType: source, HasSourceType: true, IsBinaryProtocol: tc.binary})
+				}
+				proc.SetPrepareParams(params)
+				if tc.binary {
+					proc.SetPrepareParamsStringSource(types.StringSourceCOMStmt)
+				} else {
+					proc.SetPrepareParamsStringSource(types.StringSourceSQLPrepare)
+				}
+				bound, err := BuildPreparedExecutionPlan(ctx, stmt, bindings, values)
+				require.NoError(t, err)
+				require.Empty(t, sink.codes, "binding must not publish warnings")
+				var bounds []string
+				for _, n := range bound.Plan.GetQuery().Nodes {
+					if n.NodeType != planpb.Node_TABLE_SCAN {
+						continue
+					}
+					for _, f := range n.BlockFilterList {
+						if ScanStorageFilterEligible(proc, f, bound.DiagnosticFree) {
+							bounds = append(bounds, f.GetF().GetFunc().GetObjName())
+						}
+					}
+				}
+				if lo == "not-a-date" {
+					require.False(t, bound.DiagnosticFree)
+					require.NotContains(t, bounds, ">")
+					continue
+				}
+				require.True(t, bound.DiagnosticFree)
+				require.Contains(t, bounds, ">")
+				require.Contains(t, bounds, "<=")
+				require.True(t, bound.ValueDependent, "a literal must not enter the type-only plan cache")
+			}
+		})
+	}
+}
+
 func TestPreparedTemporalDecimalSpecialization(t *testing.T) {
 	for _, width := range []int{10, 38, 65} {
 		t.Run(fmt.Sprintf("decimal%d", width), func(t *testing.T) {
