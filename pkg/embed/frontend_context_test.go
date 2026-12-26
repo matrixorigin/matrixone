@@ -647,21 +647,69 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, -7.0/3, ordinary)
 			require.False(t, zeroDivisor.Valid)
 		})
-		t.Run("strict mode", func(t *testing.T) {
-			exec(t, "create table dst(id int, v int default 7)")
+		t.Run("dropped and explicit NULL defaults", func(t *testing.T) {
+			noDefault := func(err error) {
+				t.Helper()
+				var mysqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, uint16(1364), mysqlErr.Number)
+				require.Equal(t, "HY000", string(mysqlErr.SQLState[:]))
+			}
+			exec(t, "create table dst(id int primary key, v int default 7)")
+			exec(t, "insert into dst(id) values (1)")
+			stmt, err := conn.PrepareContext(ctx, "select default(v) from dst where id=?")
+			require.NoError(t, err)
+			defer stmt.Close()
+			var v sql.NullInt64
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
+			require.Equal(t, sql.NullInt64{Int64: 7, Valid: true}, v)
 			exec(t, "alter table dst alter column v drop default")
-			const insert = "insert into dst(id) select id from src"
 			exec(t, "set session sql_mode=''")
+			noDefault(stmt.QueryRowContext(ctx, 1).Scan(&v))
+			const insert = "insert into dst(id) select id from src"
 			exec(t, insert)
+			exec(t, "delete from dst where id=7 and v is null")
+			update, err := conn.PrepareContext(ctx, "update dst set v=default where id=?")
+			require.NoError(t, err)
+			defer update.Close()
+			_, err = update.ExecContext(ctx, 1)
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
+			require.Equal(t, sql.NullInt64{Valid: true}, v)
+			exec(t, "update dst set v=7 where id=1")
 			exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
-			_, err := conn.ExecContext(ctx, insert)
-			var mysqlErr *mysql.MySQLError
-			require.ErrorAs(t, err, &mysqlErr)
-			require.Equal(t, uint16(1364), mysqlErr.Number)
-			var count, nonNull int
-			require.NoError(t, conn.QueryRowContext(ctx, "select count(*), count(v) from dst").Scan(&count, &nonNull))
-			require.Equal(t, 1, count)
-			require.Zero(t, nonNull)
+			_, err = update.ExecContext(ctx, 1)
+			noDefault(err)
+			for _, query := range []string{insert, "insert into dst select 2, default(v) from dst where id=1",
+				"update dst set v=default(v) where id=1", "replace into dst(id) values (1)"} {
+				_, err = conn.ExecContext(ctx, query)
+				noDefault(err)
+			}
+			exec(t, "update dst set v=default where id=-1")
+			exec(t, "insert into dst(id) select id from src where id=-1")
+			exec(t, "set session sql_mode='TRADITIONAL'")
+			_, err = conn.ExecContext(ctx, "insert into dst values(2,default)")
+			noDefault(err)
+			exec(t, "insert into dst values(2,NULL)")
+			exec(t, "insert ignore into dst(id) values (3)")
+			var count, sum int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(v) from dst").Scan(&count, &sum))
+			require.Equal(t, 3, count)
+			require.Equal(t, 7, sum)
+			exec(t, "update ignore dst set v=default where id=1")
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
+			require.Equal(t, sql.NullInt64{Valid: true}, v)
+			exec(t, "alter table dst alter column v set default NULL")
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
+			require.False(t, v.Valid)
+			exec(t, "alter table dst alter column v set default 74")
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
+			require.Equal(t, sql.NullInt64{Int64: 74, Valid: true}, v)
+			exec(t, "insert into dst values (1,-1),(4,default(dst.v)) on duplicate key update v=default(dst.v)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst where v=74").Scan(&count))
+			require.Equal(t, 2, count)
+			_, err = conn.ExecContext(ctx, "insert into dst values (5,default(other.v))")
+			require.ErrorContains(t, err, "unknown table 'other'")
 		})
 	})
 }

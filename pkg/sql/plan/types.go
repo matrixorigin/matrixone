@@ -818,6 +818,7 @@ type boundColumn struct {
 
 type DefaultBinder struct {
 	baseBinder
+	defaultTable     *plan.TableDef // target of DEFAULT(column) in VALUES
 	typ              Type
 	cols             []string
 	storedEnumDomain *storedEnumDomain

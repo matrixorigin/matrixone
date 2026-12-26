@@ -941,6 +941,23 @@ func NewAssignIgnoreCast(parameters []*vector.Vector, result vector.FunctionResu
 	return newCast(parameters, result, proc, length, selectList, castModeAssignmentIgnore, true)
 }
 
+// DroppedDefaultOverload is bound only by DML. The planner supplies the
+// destination column type. Empty inputs must not trigger an error.
+const DroppedDefaultOverload = 3
+
+func droppedDefault(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *FunctionSelectList) error {
+	if length > 0 && !rows.IgnoreAllRow() && isStrictSqlMode(proc) {
+		for i := 0; i < length; i++ {
+			if !rows.Contains(uint64(i)) {
+				return moerr.NewNoDefaultForField(proc.Ctx, parameters[0].GetStringAt(0))
+			}
+		}
+	}
+	out := result.GetResultVector()
+	out.SetLength(0)
+	return out.UnionMulti(parameters[1], 0, length, proc.Mp())
+}
+
 // isStrictSqlMode reports whether the session sql_mode contains a strict flag
 // (STRICT_TRANS_TABLES / STRICT_ALL_TABLES). When the resolver is unavailable
 // (e.g. background/internal execution) it defaults to true, preserving the
@@ -951,7 +968,7 @@ func isStrictSqlMode(proc *process.Process) bool {
 	if proc != nil && proc.GetResolveVariableFunc() != nil {
 		if v, err := proc.GetResolveVariableFunc()("sql_mode", true, false); err == nil && v != nil {
 			if s, ok := v.(string); ok {
-				return sqlModeIsStrict(s)
+				return process.IsStrictMode(s)
 			}
 		}
 	}
@@ -961,20 +978,10 @@ func isStrictSqlMode(proc *process.Process) bool {
 		if mode == process.EmptySqlModeSentinel {
 			mode = "" // normalize sentinel — explicitly non-strict
 		}
-		return sqlModeIsStrict(mode)
+		return process.IsStrictMode(mode)
 	}
 	// Default to strict when sql_mode is unavailable (background/internal execution).
 	return true
-}
-
-func sqlModeIsStrict(mode string) bool {
-	for token := range strings.SplitSeq(mode, ",") {
-		switch strings.ToUpper(strings.TrimSpace(token)) {
-		case "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES", "TRADITIONAL":
-			return true
-		}
-	}
-	return false
 }
 
 // NewDiagnosticExplicitCast executes a newly bound CAST or CONVERT that

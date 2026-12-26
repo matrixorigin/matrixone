@@ -119,7 +119,7 @@ func bindRepeatedAssignment(
 	}
 	value = role.restoreExpr(value)
 	if explicit && isDefaultValExpr(value) {
-		value, err = getDefaultExpr(builder.GetContext(), col)
+		value, err = updateDefault(builder.GetContext(), col, isIgnore)
 		if err != nil {
 			return -1, nil, err
 		}

@@ -3072,7 +3072,25 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires one column")
 		}
 		name, ok := astExpr.Exprs[0].(*tree.UnresolvedName)
-		if !ok || b.ctx == nil || b.builder == nil {
+		if !ok || b.builder == nil {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
+		}
+		var target *plan.TableDef
+		switch binder := b.impl.(type) {
+		case *DefaultBinder:
+			target = binder.defaultTable
+		case *ReplaceValueBinder:
+			target = binder.tableDef
+		case *OndupUpdateBinder:
+			target = binder.tableDef
+		}
+		if target != nil {
+			if err := checkTargetQualifier(b.GetContext(), target, name); err != nil {
+				return nil, err
+			}
+			return valueColumnDefault(b.GetContext(), target, name)
+		}
+		if b.ctx == nil {
 			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
 		}
 		expr, err := b.impl.BindColRef(name, depth, false)
@@ -3085,7 +3103,7 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 				if def != nil && ref.ColPos >= 0 && int(ref.ColPos) < len(def.Cols) {
 					col := def.Cols[ref.ColPos]
 					if col.Default != nil {
-						return getDefaultExpr(b.GetContext(), col)
+						return namedDefault(b.GetContext(), col)
 					}
 				}
 			}

@@ -42,26 +42,21 @@ func (b *ReplaceValueBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot boo
 // matching MySQL's `REPLACE ... SET col = col + 1` semantics where the RHS
 // `col` is treated as DEFAULT(col).
 func (b *ReplaceValueBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _ bool) (*plan.Expr, error) {
-	// A qualified reference such as `other.v` or `db.t.v` must not be silently
-	// reinterpreted as DEFAULT(v) of the destination column. MySQL only documents
-	// the bare column-name case for `REPLACE ... SET col = col + 1`, so reject any
-	// qualifier rather than dropping it.
+	// Only a bare RHS column implicitly means DEFAULT(col). An explicit
+	// DEFAULT(table.col) goes through target qualification in the binder.
 	if astExpr.NumParts > 1 {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "qualified column reference '%s' is not allowed in replace set value", tree.String(astExpr, dialect.MYSQL))
 	}
+	return valueColumnDefault(b.GetContext(), b.tableDef, astExpr)
+}
+
+func valueColumnDefault(ctx context.Context, table *plan.TableDef, astExpr *tree.UnresolvedName) (*plan.Expr, error) {
 	colName := sqlcompat.ToLower(astExpr.ColName())
-	colIdx, ok := b.tableDef.Name2ColIndex[colName]
-	if !ok {
-		return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", astExpr.ColNameOrigin())
+	colIdx, ok := table.Name2ColIndex[colName]
+	if !ok || colIdx < 0 || int(colIdx) >= len(table.Cols) {
+		return nil, moerr.NewInvalidInputf(ctx, "column '%s' does not exist", astExpr.ColNameOrigin())
 	}
-	// A generated column has no accessible DEFAULT value; resolving it as
-	// DEFAULT(col) would either silently return NULL or fail with a confusing
-	// error. Explicitly reject it, consistent with how INSERT blocks explicit
-	// values for generated columns.
-	if b.tableDef.Cols[colIdx].GeneratedCol != nil {
-		return nil, moerr.NewInvalidInputf(b.GetContext(), "cannot reference generated column '%s' in replace set value", astExpr.ColNameOrigin())
-	}
-	return getDefaultExpr(b.GetContext(), b.tableDef.Cols[colIdx])
+	return namedDefault(ctx, table.Cols[colIdx])
 }
 
 func (b *ReplaceValueBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
