@@ -501,7 +501,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 					{"360 * (1/2)", "180." + zeros},
 					{"(1/2) * -360", "-180." + zeros},
 					{"(1/2) * 1000000000000", "500000000000." + zeros},
-					{"(90/1) / (1/2)", "180." + zeros},
+					{"(90/1) / (1/2)", "180." + strings.Repeat("0", 30)},
 					{"(9007199254740992/1) * (1/2)", "4503599627370496." + zeros},
 					{"(1/2) * 340", "170." + zeros},
 					{"(1/2) * 341", "170" + suffix},
@@ -565,27 +565,57 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from amounts").Scan(&changed))
 			require.Equal(t, 180, changed)
 		})
-		t.Run("quotient predicate is independent of other rows", func(t *testing.T) {
+		t.Run("nested division preserves predicate and write sets", func(t *testing.T) {
+			exec(t, "create table quotient_batch (id int primary key, n bigint, d decimal(28,0), hits int default 0)")
+			exec(t, "insert into quotient_batch(id,n,d) values (1,0,1000000000000)")
+			exec(t, "set session div_precision_increment=4")
+			// The display is zero, but the exact result 2.5e-13 is positive.
+			var value string
+			var positive, negative, rounded int
+			require.NoError(t, conn.QueryRowContext(ctx, `select (n+1/4)/d, (n+1/4)/d>0,
+ (n-1/4)/d<0, cast((n+1/4)/d as decimal(12,8))=0 from quotient_batch`).
+				Scan(&value, &positive, &negative, &rounded))
+			require.Equal(t, "0.00000000", value)
+			require.Equal(t, []int{1, 1, 1}, []int{positive, negative, rounded})
+			exec(t, "update quotient_batch set hits=hits+1 where (n+1/4)/d>0")
+			exec(t, "delete from quotient_batch where (n+1/4)/d=0")
+			var hits int
+			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
+			require.Equal(t, 1, hits)
+
+			// At a group boundary the first division's working and visible
+			// scales coincide. A second division still adds precision.
 			exec(t, "set session div_precision_increment=27")
-			exec(t, "create table quotient_batch (id int, n bigint, d decimal(28,0), hits int default 0)")
-			exec(t, "insert into quotient_batch(id,n,d) values (1, 0, '1000000000000000000000000000')")
+			exec(t, "update quotient_batch set d='1000000000000000000000000000'")
 			check := func() {
 				t.Helper()
-				var id, positive int
-				var value string
+				var id int
 				require.NoError(t, conn.QueryRowContext(ctx,
-					"select id, (n+3/4)/d, (n+3/4)/d > 0 from quotient_batch order by id").Scan(&id, &value, &positive))
+					"select id, (n+3/4)/d, (n+1/4)/d > 0 from quotient_batch order by id").Scan(&id, &value, &positive))
 				require.Equal(t, 1, id)
-				require.Equal(t, "0."+strings.Repeat("0", 26)+"1", value)
+				require.Equal(t, "0."+strings.Repeat("0", 27)+"750", value)
 				require.Equal(t, 1, positive)
 				exec(t, "update quotient_batch set hits=hits+1 where (n+3/4)/d > 0")
 			}
 			check()
 			exec(t, "insert into quotient_batch(id,n,d) values (2, 1000000000000, '1000000000000000000000000000')")
 			check()
-			var hits int
 			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
-			require.Equal(t, 2, hits)
+			require.Equal(t, 3, hits)
+
+			exec(t, "set session div_precision_increment=30")
+			exec(t, "create table wide_divisor(n bigint, d decimal(65,0))")
+			exec(t, "insert into wide_divisor values (0,'1"+strings.Repeat("0", 64)+"')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select (n+1/4)/d>0 from wide_divisor").Scan(&positive))
+			require.Equal(t, 1, positive)
+			exec(t, "insert into wide_divisor values (0,'"+strings.Repeat("9", 65)+"')")
+			_, err := conn.ExecContext(ctx, "delete from wide_divisor where (n+1/4)/d=0")
+			var rangeErr *mysql.MySQLError
+			require.ErrorAs(t, err, &rangeErr)
+			require.Equal(t, uint16(1690), rangeErr.Number)
+			var remaining int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from wide_divisor").Scan(&remaining))
+			require.Equal(t, 2, remaining)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

@@ -1147,6 +1147,20 @@ func decimalLiteralDivision(expr tree.Expr) *tree.BinaryExpr {
 	return &copyDiv
 }
 
+func (b *baseBinder) divisionIncrement() int32 {
+	b.builder.hasUntrackedSessionDependency = true
+	if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
+		if n, ok := v.(int64); ok && n >= 0 && n <= 30 {
+			return int32(n)
+		}
+	}
+	return 4
+}
+
+func decimalGroupScale(scale int32) int32 {
+	return (scale + 8) / 9 * 9
+}
+
 func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castType *Type) (*Expr, error) {
 	// Exact integer literals have zero input scale. Preserve DECIMAL metadata
 	// in the text and prepared statement protocols.
@@ -1154,18 +1168,12 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 	divisor, divisorNegative, rok := integerLiteralMagnitude(astExpr.Right)
 	// Leave zero divisors to normal binding so skipped branches retain their original coercion rules.
 	if lok && rok && divisor.B0_63 != 0 && b.builder != nil && b.builder.compCtx != nil {
-		b.builder.hasUntrackedSessionDependency = true
-		scale := int32(4)
-		if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
-			if n, ok := v.(int64); ok && n >= 0 && n <= 30 {
-				scale = int32(n)
-			}
-		}
+		scale := b.divisionIncrement()
 		// MySQL retains complete nine-digit fractional groups until an
 		// explicit DECIMAL cast. Round once at the requested scale, or
 		// truncate at the last available group and let CAST pad zeros.
 		displayScale := scale
-		available := (scale + 8) / 9 * 9
+		available := decimalGroupScale(scale)
 		if castType != nil {
 			scale = min(castType.Scale, available)
 		} else if b.division.working {
@@ -3402,16 +3410,44 @@ func coefficientDigits(expr *Expr) int32 {
 	return expr.Typ.Width
 }
 
-// A product can use both coefficients. Division scales the dividend
-// by the divisor's scale and up to six extra fractional places.
-func quotientProductNeedsWide(name string, args []*Expr) bool {
-	switch name {
-	case "*":
-		return coefficientDigits(args[0])+coefficientDigits(args[1]) > 38
-	case "/":
-		return coefficientDigits(args[0])+args[1].Typ.Scale+6 > 38
+// A division consuming another exact quotient needs its own working scale.
+// The public scale grows by the session increment. Calculation retains both
+// operands' fractional groups until the next display or cast boundary.
+func (b *baseBinder) bindWorkingDivision(args []*Expr) (*Expr, error) {
+	left, leftTracked := b.division.display[args[0]]
+	_, rightTracked := b.division.display[args[1]]
+	if !leftTracked && !rightTracked {
+		return nil, nil
 	}
-	return false
+	lw, ls := exactDecimalDigits(args[0].Typ)
+	rw, rs := exactDecimalDigits(args[1].Typ)
+	if lw == 0 || rw == 0 {
+		return nil, nil // approximate or non-numeric operand
+	}
+	increment := b.divisionIncrement()
+	display := ls
+	if leftTracked {
+		display = left.typ.Scale
+	}
+	display = min(30, display+increment)
+	// A 256-bit coefficient holds 76 full digits. Normally leave room
+	// for a uint64. A wide divisor can require more fractional digits:
+	// the smallest nonzero quotient exceeds 10^-(ls + rw - rs).
+	// Prefer a checked overflow to silently turning that quotient into 0.
+	const uint64Scale = 76 - 20
+	limit := min(65, max(uint64Scale, ls+rw-rs))
+	scale := min(limit, decimalGroupScale(ls+rs+increment))
+	integer := lw - ls + rs
+	output := Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale}
+	if integer+scale > 38 || lw > 38 || rw > 38 {
+		output.Id, output.Width = int32(types.T_decimal256), 65
+	}
+	result, err := bindScaledDivide(b.GetContext(), args, output, function.WorkingDivideOverload)
+	if err == nil {
+		output.Scale = display
+		b.division.remember(result, output)
+	}
+	return result, err
 }
 
 // Resolve the ordinary overload for expressions containing a quotient.
@@ -3458,7 +3494,7 @@ func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error
 		}
 	}
 	ret := resolved.GetReturnType()
-	if ret.Oid == types.T_decimal128 && len(args) == 2 && quotientProductNeedsWide(name, args) {
+	if ret.Oid == types.T_decimal128 && name == "*" && len(args) == 2 && coefficientDigits(args[0])+coefficientDigits(args[1]) > 38 {
 		// Widen the quotient at its working scale. The existing overload
 		// will promote its peer, and output keeps the declared scale.
 		for i, arg := range args {
@@ -3835,6 +3871,12 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 
 	if b.builder != nil {
+		if name == "/" && len(args) == 2 && len(b.division.display) != 0 && b.builder.queryPublication == nil {
+			if quotient, err := b.bindWorkingDivision(args); err != nil || quotient != nil {
+				builtinResult = true
+				return quotient, err
+			}
+		}
 		display, err := b.divisionDisplayType(name, args)
 		if err != nil {
 			return nil, err
@@ -3874,7 +3916,7 @@ func (b *baseBinder) bindFuncWithArgs(
 						display = e.Typ
 					}
 					b.division.remember(e, display, arms...)
-				} else if types.T(display.Id).IsDecimal() && e.Typ.Scale > display.Scale {
+				} else if types.T(display.Id).IsDecimal() && e.Typ.Scale >= display.Scale {
 					b.division.remember(e, display)
 				}
 			}
