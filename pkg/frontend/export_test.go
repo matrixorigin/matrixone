@@ -1291,6 +1291,10 @@ func TestOptionalExportEscapes(t *testing.T) {
 	fields := &tree.Fields{Optionally: true}
 	ep := &ExportConfig{userConfig: &tree.ExportParam{Fields: fields}}
 	require.Equal(t, []byte("a\\\"b\\\\c\\0"), ep.escapeField([]byte("a\"b\\c\x00"), '"'))
+	ep.userConfig.Lines = &tree.Lines{TerminatedBy: &tree.Terminated{Value: "\n"}}
+	require.Equal(t, []byte("row\\\n2"), ep.escapeField([]byte("row\n2"), '"'))
+	ep.userConfig.Lines.TerminatedBy.Value = "||"
+	require.Equal(t, []byte("a\\|b\nc"), ep.escapeField([]byte("a|b\nc"), '"'))
 	fields.Optionally = false
 	require.Equal(t, []byte("a\"\"b"), ep.escapeField([]byte("a\"b"), '"'))
 }

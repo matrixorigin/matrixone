@@ -469,7 +469,7 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 			switch vec.GetType().Oid { //get col
 			case types.T_json:
 				val := types.DecodeJson(vec.GetBytesAt(i))
-				value := addEscapeToString([]byte(val.String()), closeby)
+				value := ep.escapeField([]byte(val.String()), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_bool:
 				val := vector.GetFixedAtNoTypeCheck[bool](vec, i)
@@ -532,33 +532,33 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 					sendExportBatchByte(ctx, ByteChan, &BatchByte{err: err})
 					return
 				}
-				value := addEscapeToString([]byte(text), closeby)
+				value := ep.escapeField([]byte(text), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_float32:
 				arrStr := types.BytesToArrayToString[float32](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_float64:
 				arrStr := types.BytesToArrayToString[float64](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_bf16:
 				arrStr := types.BytesToArrayToString[types.BF16](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_float16:
 				arrStr := types.BytesToArrayToString[types.Float16](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_int8:
 				arrStr := types.BytesToArrayToString[int8](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_uint8:
 				// []uint8 aliases []byte; BytesToArrayToString[uint8] renders the values
 				// as an array string ("[1, 2, 3]"), not the raw bytes as a string.
 				arrStr := types.BytesToArrayToString[uint8](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_date:
 				val := vector.GetFixedAtNoTypeCheck[types.Date](vec, i)
@@ -650,7 +650,11 @@ func (ec *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
 	if !ec.userConfig.Fields.Optionally {
 		return addEscapeToString(value, enclosure)
 	}
-	needsEscape := func(b byte) bool { return b == 0 || b == '\\' || b == enclosure }
+	var lineStart byte
+	if lines := ec.userConfig.Lines; lines != nil && lines.TerminatedBy != nil && len(lines.TerminatedBy.Value) > 0 {
+		lineStart = lines.TerminatedBy.Value[0]
+	}
+	needsEscape := func(b byte) bool { return b == 0 || b == '\\' || b == enclosure || b == lineStart }
 	extra := 0
 	for _, b := range value {
 		if needsEscape(b) {
@@ -866,8 +870,13 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			jsonStr := value.(bytejson.ByteJson).String()
-			if err = formatOutputString(oq, []byte(jsonStr), symbol[i], closeby, flag[i], buffer); err != nil {
+			jsonText := []byte(value.(bytejson.ByteJson).String())
+			quoted := flag[i]
+			if oq.userConfig.Fields.Optionally {
+				jsonText = oq.escapeField(jsonText, closeby)
+				quoted = true
+			}
+			if err = formatOutputString(oq, jsonText, symbol[i], closeby, quoted, buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_UUID:
