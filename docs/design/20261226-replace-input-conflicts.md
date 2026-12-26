@@ -26,6 +26,12 @@ acquire no additional ordering guarantee. Validate all inputs, including
 ones that will be displaced. In particular a losing row must not escape
 NOT NULL, CHECK or child foreign key validation.
 
+An assigned DATE, DATETIME or TIMESTAMP can come directly from a stored
+column without a cast. If a conflict can displace an input, run PRE_INSERT
+even when no key needs to be generated. It applies the writer's temporal
+checks to every assigned row using the SQL mode at execution time. A single
+VALUES row or an input without conflict keys always reaches the writer.
+
 PRE_INSERT checks constraints and builds keys by target column position.
 The optimizer must retain the projection that puts the input in target order,
 even when an input assertion sits between the projection and PRE_INSERT.
@@ -41,9 +47,7 @@ partition predicates at execution, so a prepared statement sees ADD and
 DROP PARTITION. The check uses the writer's physical row selection,
 including its treatment of NULL. It keeps one bit per input row in the
 current batch and releases each predicate executor before the next one.
-A single VALUES row or an input without conflict keys always reaches the
-writer. HASH and KEY cover their full domains. These paths need no extra
-validation.
+HASH and KEY cover their full domains and need no partition check.
 
 * A new row survives if it is the last input on every key in which it
   participates. The first later equal key either removes it or finds that

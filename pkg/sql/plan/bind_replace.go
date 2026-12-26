@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1117,16 +1118,7 @@ func ensureName2ColIndexForReplace(tableDef *TableDef) {
 // PARTITION. The operator reads the predicates in the executing transaction.
 const ValidatePartitionOption = "validate_partition"
 
-func (builder *QueryBuilder) replaceNeedsPartitionCheck(
-	table *TableDef, input int32, cols map[string]int32, skip []bool,
-) (bool, error) {
-	if !features.IsPartitioned(table.FeatureFlag) || builder.replaceSingleValue(input) {
-		return false, nil
-	}
-	keys, err := builder.replaceConflictKeys(table, cols, skip)
-	if err != nil || len(keys) == 0 {
-		return false, err
-	}
+func (builder *QueryBuilder) replaceNeedsPartitionCheck(table *TableDef) (bool, error) {
 	proc := builder.compCtx.GetProcess()
 	meta, err := proc.GetPartitionService().GetPartitionMetadata(builder.GetContext(), table.TblId, proc.GetTxnOperator())
 	if err != nil {
@@ -1148,13 +1140,6 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 ) (int32, map[string]int32, []bool, error) {
 	colCount := len(tableDef.Cols)
 	colName2Idx := make(map[string]int32, colCount+len(tableDef.Indexes)*2)
-	hasAutoCol := false
-	for _, col := range tableDef.Cols {
-		if col.Typ.AutoIncr {
-			hasAutoCol = true
-			break
-		}
-	}
 
 	projList1 := make([]*plan.Expr, 0, colCount-1)
 	projList2 := make([]*plan.Expr, 0, colCount-1)
@@ -1162,8 +1147,10 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 	preInsertTag := builder.genNewBindTag()
 
 	var (
-		compPkeyExpr  *plan.Expr
-		clusterByExpr *plan.Expr
+		compPkeyExpr    *plan.Expr
+		clusterByExpr   *plan.Expr
+		hasAutoCol      bool
+		hasZeroTemporal bool
 	)
 
 	columnIsNull := make(map[string]bool, colCount)
@@ -1177,6 +1164,10 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 	materializeOrder := make([]int32, 0, colCount)
 
 	for i, col := range tableDef.Cols {
+		hasAutoCol = hasAutoCol || col.Typ.AutoIncr
+		if _, ok := types.ZeroTemporalText(types.T(col.Typ.Id)); ok {
+			hasZeroTemporal = true
+		}
 		if oldExpr, exists := insertColToExpr[col.Name]; exists {
 			if !col.Typ.AutoIncr && replaceExprAlwaysStaticNull(oldExpr, builder.qry, 0) {
 				columnIsNull[col.Name] = true
@@ -1346,6 +1337,7 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 
 	skipUniqueIdx := make([]bool, len(tableDef.Indexes))
 	pkName := tableDef.Pkey.PkeyColName
+	hasConflictKey := pkName != catalog.FakePrimaryKeyColName
 	pkPos := tableDef.Name2ColIndex[pkName]
 	for i, idxDef := range tableDef.Indexes {
 		// A unique index encodes its key with serial(...), which is NULL as soon as ANY
@@ -1353,7 +1345,6 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 		// unique key) and is never stored in the index table. Skip it when ANY part is
 		// statically NULL, not only when every part is. Non-unique indexes use
 		// serial_full (NULL preserved) and are never skipped here.
-		skipUniqueIdx[i] = false
 		if idxDef.Unique {
 			for _, part := range idxDef.Parts {
 				if columnIsNull[catalog.ResolveAlias(part)] {
@@ -1361,6 +1352,7 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 					break
 				}
 			}
+			hasConflictKey = hasConflictKey || !skipUniqueIdx[i]
 		}
 
 		idxTableName := idxDef.IndexTableName
@@ -1437,11 +1429,17 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 		}
 	}
 
-	validatePartition, err := builder.replaceNeedsPartitionCheck(tableDef, lastNodeID, colName2Idx, skipUniqueIdx)
-	if err != nil {
-		return 0, nil, nil, err
+	// A displaced input can delete a stored row without reaching the writer.
+	// PRE_INSERT checks temporal values using the SQL mode at execution time.
+	mayDisplace := hasConflictKey && !builder.replaceSingleValue(lastNodeID)
+	validatePartition := false
+	if mayDisplace && features.IsPartitioned(tableDef.FeatureFlag) {
+		validatePartition, err = builder.replaceNeedsPartitionCheck(tableDef)
+		if err != nil {
+			return 0, nil, nil, err
+		}
 	}
-	if hasAutoCol || compPkeyExpr != nil || clusterByExpr != nil || validatePartition {
+	if hasAutoCol || compPkeyExpr != nil || clusterByExpr != nil || validatePartition || (mayDisplace && hasZeroTemporal) {
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PRE_INSERT,
 			Children: []int32{lastNodeID},

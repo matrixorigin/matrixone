@@ -312,4 +312,35 @@ select * from ranged;
 ➤ i[4,32,0]  ¦  g[4,32,0]  𝄀
 1  ¦  null
 deallocate prepare repl;
+set @saved_mode = @@sql_mode;
+set sql_mode = '';
+create table temporal_src (seq int primary key, i int, u int, d date);
+create table temporal_dst (i int primary key, u int unique, d date);
+insert into temporal_dst values (1,99,'2026-01-01');
+insert into temporal_src values (1,1,10,'0000-00-00'),(2,2,10,'2026-02-01'),(3,2,20,'2026-03-01');
+prepare repl from 'replace into temporal_dst select i,u,d from temporal_src order by seq';
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+replace into temporal_dst select i,u,d from temporal_src order by seq;
+truncated type date value 0000-00-00 for column value, 1
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+1  ¦  99  ¦  2026-01-01
+select i from temporal_dst where u=99;
+➤ i[4,32,0]  𝄀
+1
+execute repl;
+truncated type date value 0000-00-00 for column value, 1
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+1  ¦  99  ¦  2026-01-01
+update temporal_src set d='2026-01-01' where seq=1;
+execute repl;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+2  ¦  20  ¦  2026-03-01
+deallocate prepare repl;
+set sql_mode = @saved_mode;
 drop database replace_conflict_lookup_27141;

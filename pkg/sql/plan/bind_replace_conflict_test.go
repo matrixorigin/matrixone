@@ -194,6 +194,41 @@ func (s replacePartitionCatalog) GetMetadata(_ context.Context, id uint64, _ cli
 	return s.meta, id == s.meta.TableID, nil
 }
 
+func TestReplaceTemporalInputValidation(t *testing.T) {
+	const batch = "replace into dept select deptno, dname, loc from dept order by deptno"
+	for _, tc := range []struct {
+		name string
+		typ  types.T
+		sql  string
+		want int
+	}{
+		{"date", types.T_date, batch, 1},
+		{"datetime", types.T_datetime, batch, 1},
+		{"timestamp", types.T_timestamp, batch, 1},
+		{"time", types.T_time, batch, 0},
+		{"year", types.T_year, batch, 0},
+		{"integer", types.T_int32, batch, 0},
+		{"single row", types.T_date, "replace into dept values (1, 'a', '2026-01-01')", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			table := mock.ctxt.tables["dept"]
+			table.Indexes = nil // A primary key alone can displace an input.
+			table.Cols[2].Typ = planpb.Type{Id: int32(tc.typ)}
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			var checks int
+			for _, n := range p.GetQuery().Nodes {
+				if n.NodeType == planpb.Node_PRE_INSERT {
+					require.NotEqual(t, ValidatePartitionOption, n.ExtraOptions)
+					checks++
+				}
+			}
+			require.Equal(t, tc.want, checks)
+		})
+	}
+}
+
 func TestReplacePartitionMetadataUnavailable(t *testing.T) {
 	proc := newPlanTestProcess(t)
 	proc.Base.PartitionService = partitionservice.DisabledService

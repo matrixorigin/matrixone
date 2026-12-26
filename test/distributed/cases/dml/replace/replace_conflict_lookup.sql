@@ -235,4 +235,27 @@ execute repl using @g;
 select * from ranged;
 deallocate prepare repl;
 
+-- Read a stored zero date so that the REPLACE cannot reject it at parse time.
+-- The first input matches the old primary key but loses its unique key.
+set @saved_mode = @@sql_mode;
+set sql_mode = '';
+create table temporal_src (seq int primary key, i int, u int, d date);
+create table temporal_dst (i int primary key, u int unique, d date);
+insert into temporal_dst values (1,99,'2026-01-01');
+insert into temporal_src values (1,1,10,'0000-00-00'),(2,2,10,'2026-02-01'),(3,2,20,'2026-03-01');
+prepare repl from 'replace into temporal_dst select i,u,d from temporal_src order by seq';
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+replace into temporal_dst select i,u,d from temporal_src order by seq;
+select * from temporal_dst order by i;
+select i from temporal_dst where u=99;
+-- A plan prepared in permissive mode must enforce the execution mode too.
+execute repl;
+select * from temporal_dst order by i;
+update temporal_src set d='2026-01-01' where seq=1;
+execute repl;
+select row_count();
+select * from temporal_dst order by i;
+deallocate prepare repl;
+set sql_mode = @saved_mode;
+
 drop database replace_conflict_lookup_27141;
