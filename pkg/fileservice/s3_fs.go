@@ -50,6 +50,7 @@ type S3FS struct {
 	name            string
 	storage         ObjectStorage
 	rawStorage      ObjectStorage
+	storageSlots    *objectStorageSemaphore
 	keyPrefix       string
 
 	memCache    *MemCache
@@ -182,9 +183,9 @@ func NewS3FS(
 		concurrency = 1024
 	}
 	fs.sparseReads = newSparseReadBudget(backend, args.MaxConnsPerHost, concurrency)
-	limited := newObjectStorageSemaphore(fs.storage, concurrency)
-	limited.active = &fs.sparseReads.pool.active
-	fs.storage = limited
+	fs.storageSlots = newObjectStorageSemaphore(fs.storage, concurrency)
+	fs.storageSlots.active = &fs.sparseReads.pool.active
+	fs.storage = fs.storageSlots
 
 	// metrics
 	fs.storage = newObjectStorageMetrics(
@@ -1222,8 +1223,11 @@ func readS3Content(src io.Reader, expected int64, budget *semaphore.Weighted) ([
 }
 
 func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, source *cacheRead) (err error) {
-	if vector.allDone() {
-		// all cache hit
+	last := len(vector.Entries) - 1
+	for last >= 0 && vector.Entries[last].done {
+		last--
+	}
+	if last < 0 {
 		return nil
 	}
 
@@ -1294,7 +1298,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			batch.probeEOF && len(batch.entries) == len(vector.Entries) {
 			cachePrefix = source
 		}
-		if err := s.readBatch(ctx, path.File, batch, getReader, cachePrefix); err != nil {
+		if err := s.readBatch(ctx, path.File, batch, &vector.Entries[last], getReader, cachePrefix); err != nil {
 			return err
 		}
 		entries = entries[len(batch.entries):]
@@ -1302,7 +1306,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 	return nil
 }
 
-func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
+func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch, last *IOEntry,
 	getReader func(context.Context, *int64, *int64, bool) (io.ReadCloser, error), cachePrefix *cacheRead,
 ) error {
 	entries, min, max := batch.entries, batch.start, batch.end
@@ -1513,6 +1517,14 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 					return err
 				}
 			} else {
+				// The caller can consume streams only after the entire vector
+				// returns. Never pin the last slot needed by another GET.
+				if entry != last && s.storageSlots.full() {
+					reader, err = replayS3Stream(ctx, reader, entry.Size)
+					if err != nil {
+						return err
+					}
+				}
 				raw := entry.setReadCloser(ctx, reader, s)
 				runtime.SetFinalizer(raw, func(r *extentReadCloser) { _ = r.Close() })
 			}
@@ -1529,6 +1541,31 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 	}
 
 	return nil
+}
+
+// Keep the opened version of the object while returning its storage permit.
+// As for dual-output reads, large and unbounded streams use a scratch file.
+func replayS3Stream(ctx context.Context, src io.ReadCloser, size int64) (io.ReadCloser, error) {
+	dst, replay, err := newExtentReplay(size)
+	if err != nil {
+		_ = src.Close()
+		return nil, err
+	}
+	var input io.Reader = readerFunc(func(p []byte) (int, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return src.Read(p)
+	})
+	if size >= 0 {
+		input = io.LimitReader(input, size)
+	}
+	_, err = io.Copy(dst, input)
+	if err = cmp.Or(err, src.Close(), ctx.Err()); err != nil {
+		_ = replay.Close()
+		return nil, err
+	}
+	return replay, nil
 }
 
 func (s *S3FS) readMergeKey(vector *IOVector) IOMergeKey {

@@ -45,7 +45,69 @@ func (s *progressStorage) Read(ctx context.Context, _ string, start, end *int64)
 
 func progressFS(s *progressStorage) (*S3FS, *objectStorageSemaphore) {
 	sem := newObjectStorageSemaphore(s, 2)
-	return &S3FS{name: "s3", rawStorage: &QCloudSDK{}, storage: sem, ioMerger: NewIOMerger()}, sem
+	return &S3FS{name: "s3", rawStorage: &QCloudSDK{}, storage: sem, storageSlots: sem, ioMerger: NewIOMerger()}, sem
+}
+
+func TestS3FSReadMoreStreamsThanPermits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), Concurrency: 2,
+	}, DisabledCacheConfig, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "obj", Entries: []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+	}))
+
+	// The caller cannot close a reader until the whole vector returns.
+	var a, b, c io.ReadCloser
+	v := IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 2, ReadCloserForRead: &a},
+		{Offset: 2, Size: 2, ReadCloserForRead: &b, ToCacheData: CacheOriginalData},
+		{Offset: 4, Size: 2, ReadCloserForRead: &c},
+	}}
+	if err := fs.Read(ctx, &v); err != nil {
+		v.ReleaseReadResultOnError()
+		t.Fatal(err)
+	}
+	defer v.Release()
+	require.Nil(t, v.Entries[1].CachedData)
+	for _, i := range []int{2, 1, 0} {
+		r := *v.Entries[i].ReadCloserForRead
+		require.NotNil(t, r)
+		data, err := io.ReadAll(r)
+		require.NoError(t, r.Close())
+		require.NoError(t, err)
+		require.Equal(t, "abcdef"[2*i:2*i+2], string(data))
+	}
+	require.Equal(t, "cd", string(v.Entries[1].CachedData.Bytes()))
+	require.Zero(t, fs.sparseReads.pool.active.Load())
+}
+
+func TestS3FSStreamPressurePreservesSourceErrors(t *testing.T) {
+	s := &progressStorage{open: func(_ context.Context, offset int64) io.Reader {
+		if offset == 0 {
+			return strings.NewReader("a")
+		}
+		return io.MultiReader(strings.NewReader("b"), iotest.ErrReader(io.ErrClosedPipe))
+	}}
+	fs, sem := progressFS(s)
+	var first, second io.ReadCloser
+	v := IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 1, ReadCloserForRead: &first},
+		{Offset: 1, Size: -1, ReadCloserForRead: &second},
+		{Offset: 2, Size: 1},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.ErrorIs(t, fs.Read(ctx, &v), io.ErrClosedPipe)
+	require.NotNil(t, first)
+	require.Nil(t, second)
+	require.EqualValues(t, 2, s.opens.Load())
+	v.ReleaseReadResultOnError()
+	require.Equal(t, s.opens.Load(), s.closes.Load())
+	require.Empty(t, sem.semaphore)
 }
 
 func stalledBody(ctx context.Context) io.Reader {
