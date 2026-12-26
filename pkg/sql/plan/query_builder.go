@@ -12427,7 +12427,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			binding.quotients = subCtx.quotients
 		}
 		for i := range headings {
-			if subCtx.unicodeCIColumn(projects[i]) {
+			if subCtx.unicodeCIResult(projects[i]) {
 				binding.markUnicodeCIColumn(i)
 			}
 		}

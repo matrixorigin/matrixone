@@ -16257,5 +16257,9 @@ func setExplicitCollation(expr tree.Expr, name string) {
         }
     case *tree.UnresolvedName:
         operand.ExplicitCollation = name
+    case *tree.FuncExpr:
+        operand.ExplicitCollation = name
+    case *tree.CaseExpr:
+        operand.ExplicitCollation = name
     }
 }

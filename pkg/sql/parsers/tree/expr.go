@@ -1008,9 +1008,19 @@ type FuncExpr struct {
 	WindowSpec *WindowSpec
 
 	OrderBy OrderBy
+
+	ExplicitCollation string
 }
 
 func (node *FuncExpr) Format(ctx *FmtCtx) {
+	if node.ExplicitCollation != "" {
+		plain := *node
+		plain.ExplicitCollation = ""
+		plain.Format(ctx)
+		ctx.WriteString(" collate ")
+		ctx.WriteString(node.ExplicitCollation)
+		return
+	}
 	// Preserve the CHAR USING syntax when stored SQL is rendered and reparsed.
 	// The third argument only identifies the planner's internal overload.
 	if node.FuncName != nil && strings.EqualFold(node.FuncName.Origin(), "convert") && len(node.Exprs) == 3 {
@@ -1698,6 +1708,8 @@ type CaseExpr struct {
 	Expr  Expr
 	Whens []*When
 	Else  Expr
+
+	ExplicitCollation string
 }
 
 func (node *CaseExpr) Format(ctx *FmtCtx) {
@@ -1718,6 +1730,10 @@ func (node *CaseExpr) Format(ctx *FmtCtx) {
 		node.Else.Format(ctx)
 	}
 	ctx.WriteString(" end")
+	if node.ExplicitCollation != "" {
+		ctx.WriteString(" collate ")
+		ctx.WriteString(node.ExplicitCollation)
+	}
 }
 
 // Accept implements NodeChecker interface

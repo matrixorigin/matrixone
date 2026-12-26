@@ -189,6 +189,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
+		if err == nil {
+			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
+		}
 
 	case *tree.UnresolvedName:
 		if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
@@ -358,6 +361,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.CaseExpr:
 		expr, err = b.bindCaseExpr(exprImpl, depth, isRoot)
+		if err == nil {
+			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
+		}
 
 	case *tree.IntervalExpr:
 		err = moerr.NewNYIf(b.GetContext(), "expr interval'%v'", exprImpl)
@@ -742,13 +748,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
 			}
 		}
-		// A column-side binary or general_ci override takes precedence over
-		// the declared Unicode comparison. Keep ordinary column types intact.
-		if name := astExpr.ExplicitCollation; name != "" && b.ctx.unicodeCIColumn(expr) {
-			if id := types.TextCollationForName(name); id != 0 {
-				(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
-			}
-		}
+		b.ctx.applyUnicodeCIOverride(expr, astExpr.ExplicitCollation)
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {

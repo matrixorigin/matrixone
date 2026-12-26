@@ -38,16 +38,34 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 					execSQLDB(t, ctx, db, q)
 				}
 				const customer = "customer varchar(64) collate utf8mb4_unicode_ci not null"
-				exec("create table t(id int primary key, " + customer + ", fee int not null" + tc.inline + ")")
+				const peer = "peer_name varchar(64) collate utf8mb4_unicode_ci not null"
+				exec("create table t(id int primary key, " + customer + ", " + peer + ", fee int not null, marks int not null" + tc.inline + ")")
 				// The unique key equates Maß with Mass, but Mas is a separate customer.
-				exec("insert into t values (41,'Maß',100),(42,'Mas',200),(43,'Other',300)")
+				exec("insert into t values (41,'Maß','MASS',100,0),(42,'Mas','MAS',200,0),(43,'Other','COFFEE',300,0)")
 				if tc.afterInsert != "" {
 					exec(tc.afterInsert)
 				}
 				exec("create table p(n int, " + customer + ")")
 				exec("insert into p values (1,'Mass'),(2,'Mas'),(3,'OTHER')")
 
+				checkEquality := func(table, left, right string, ids ...int) {
+					t.Helper()
+					for _, where := range []string{left + " = " + right, right + " = " + left} {
+						query := "select id from " + table + " where " + where + " order by id"
+						require.Equal(t, ids, queryIntColumn(t, ctx, db, query), query)
+					}
+				}
+
 				if tc.name == "inline" {
+					exec("create table mixed(id int, u varchar(32) collate utf8mb4_unicode_ci, g varchar(32) collate utf8mb4_general_ci)")
+					exec("insert into mixed values (1,'Maß','MASS'),(2,'Mas','MAS')")
+					checkEquality("mixed", "lower(u)", "lower(g)", 2)
+					checkEquality("mixed", "lower(u)", "lower(g) collate utf8mb4_unicode_ci", 1, 2)
+					checkEquality("mixed", "lower(u) collate utf8mb4_unicode_ci", "lower(g)", 1, 2)
+					checkEquality("mixed", "lower(u)", "lower(g) collate utf8mb4_bin", 2)
+					_, err := db.ExecContext(ctx, "select id from mixed where lower(u) collate utf8mb4_unicode_ci = lower(g) collate utf8mb4_general_ci")
+					require.ErrorContains(t, err, "Illegal mix of collations")
+
 					// CTAS must preserve the original strings when materializing an unindexed column.
 					exec("create table copied as select n,customer from p")
 					require.Equal(t, [][]string{{"Mass"}, {"Mas"}, {"OTHER"}},
@@ -74,6 +92,22 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 				} {
 					require.Equal(t, pred.ids, queryIntColumn(t, ctx, db, "select id from t where "+pred.where+" order by id"), pred.where)
 				}
+
+				// Inherited collation must survive functions on either side of equality.
+				checkEquality("t", "customer", "lower(peer_name)", 41, 42)
+				checkEquality("t", "customer", "lower(lower(peer_name))", 41, 42)
+				checkEquality("t", "customer", "concat(lower(peer_name),'')", 41, 42)
+				checkEquality("t", "customer", "case when id=43 then peer_name else lower(peer_name) end", 41, 42)
+				checkEquality("t", "lower(customer)", "lower(peer_name)", 41, 42)
+				checkEquality("t", "customer", "lower(peer_name) collate utf8mb4_bin")
+				// Binary equality distinguishes maß from mass but still matches mas.
+				checkEquality("t", "lower(customer)", "lower(peer_name) collate utf8mb4_bin", 42)
+
+				// Each bit records which operand order actually updated the row.
+				exec("update t set marks = marks + 1 where customer = lower(peer_name)")
+				exec("update t set marks = marks + 2 where lower(peer_name) = customer")
+				require.Equal(t, [][]string{{"41", "3"}, {"42", "3"}, {"43", "0"}},
+					queryStringRows(t, ctx, db, "select id,marks from t order by id"))
 
 				for _, join := range []string{
 					"t join p on t.customer = p.customer",

@@ -99,6 +99,12 @@ func mergeStringCollation(left, right stringCollation) stringCollation {
 	if left.identity == types.EnumCollationUTF8Bin || right.identity == types.EnumCollationUTF8Bin {
 		return stringCollation{identity: types.EnumCollationUTF8Bin, rank: left.rank}
 	}
+	// For a mixed, equally coercible pair retain the 4.2 general_ci
+	// comparison in either order. Explicit conflicts are checked first.
+	if left.identity == types.EnumCollationGeneralCI && right.identity == unicodeCILiteralCollation ||
+		right.identity == types.EnumCollationGeneralCI && left.identity == unicodeCILiteralCollation {
+		return stringCollation{identity: types.EnumCollationGeneralCI, rank: left.rank}
+	}
 	return left
 }
 
@@ -158,6 +164,21 @@ func stringResultValueIndexes(name string, count int) []int {
 	return nil
 }
 
+func inheritedStringCollation(name string, args []*Expr, resolve func(*Expr) (stringCollation, bool)) (stringCollation, bool) {
+	var result stringCollation
+	found := false
+	for _, index := range stringResultValueIndexes(name, len(args)) {
+		if candidate, ok := resolve(args[index]); ok {
+			if !found {
+				result, found = candidate, true
+			} else {
+				result = mergeStringCollation(result, candidate)
+			}
+		}
+	}
+	return result, found
+}
+
 func stringResultCollation(name string, args []*Expr, typ *Type) {
 	if !types.T(typ.Id).IsMySQLString() {
 		return
@@ -169,18 +190,7 @@ func stringResultCollation(name string, args []*Expr, typ *Type) {
 		(stringCollation{identity: uint32(types.CharsetBinary), rank: 2}).apply(typ)
 		return
 	}
-	indexes := stringResultValueIndexes(name, len(args))
-	var result stringCollation
-	found := false
-	for _, index := range indexes {
-		if candidate, ok := expressionStringCollation(args[index]); ok {
-			if !found {
-				result, found = candidate, true
-			} else {
-				result = mergeStringCollation(result, candidate)
-			}
-		}
-	}
+	result, found := inheritedStringCollation(name, args, expressionStringCollation)
 	if found {
 		// A coercible result with the type's own default needs no additional
 		// metadata. In particular, keep ordinary binary-valued functions

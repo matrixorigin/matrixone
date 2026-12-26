@@ -5952,6 +5952,24 @@ func TestLiteralCollateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestInheritedResultCollateRoundTrip(t *testing.T) {
+	for _, expr := range []string{"(lower(v))", "case when i = 1 then v else lower(v) end"} {
+		t.Run(expr, func(t *testing.T) {
+			const name = "utf8mb4_bin"
+			format := func(query string) string {
+				t.Helper()
+				stmt, err := ParseOne(t.Context(), query, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				return tree.String(stmt, dialect.MYSQL)
+			}
+			query := format("select " + expr + " collate " + name)
+			require.Equal(t, 1, strings.Count(query, " collate "+name), query)
+			require.Equal(t, query, format(query))
+		})
+	}
+}
+
 func TestParenthesizedLiteralCollateRoundTrip(t *testing.T) {
 	for _, expr := range []string{"('apple')", "(('apple'))"} {
 		t.Run(expr, func(t *testing.T) {

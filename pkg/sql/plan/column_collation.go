@@ -81,10 +81,40 @@ func (b *Binding) markUnicodeCIColumn(pos int) {
 	b.unicodeCI[pos] = true
 }
 
-func (bc *BindContext) unicodeCIColumn(expr *Expr) bool {
-	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI ||
-		(expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0) {
+// Honor explicit overrides on CI columns and their derived text without
+// writing the logical Unicode identity into a vector or a table definition.
+func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
+	if name == "" || bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI || !types.T(expr.Typ.Id).IsMySQLString() {
+		return
+	}
+	unicode := strings.EqualFold(name, "utf8mb4_unicode_ci")
+	id := types.TextCollationForName(name)
+	if unicode || id == types.CharsetUTF8 {
+		if bc.explicitUnicodeCI == nil {
+			bc.explicitUnicodeCI = make(map[*Expr]bool)
+		}
+		bc.explicitUnicodeCI[expr] = unicode
+		id = types.CharsetUTF8
+	}
+	if id != 0 {
+		(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
+	}
+}
+
+func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
+	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI {
 		return false
+	}
+	if explicit, ok := bc.explicitUnicodeCI[expr]; ok {
+		return explicit
+	}
+	// Resolve only arguments that determine the returned text. A CASE
+	// condition, for example, must not influence its result's collation.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		domain, ok := inheritedStringCollation(strings.ToLower(fn.Func.ObjName), fn.Args, func(arg *Expr) (stringCollation, bool) {
+			return expressionStringCollationForComparison(arg, bc, 0)
+		})
+		return ok && domain.identity == unicodeCILiteralCollation
 	}
 	var rel, pos int32
 	if col := expr.GetCol(); col != nil {

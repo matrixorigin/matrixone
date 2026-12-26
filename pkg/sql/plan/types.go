@@ -554,9 +554,13 @@ const (
 type BindContext struct {
 	// Working projections retain their declared scale for consumers that
 	// materialize a value, including text conversion and client output.
-	division           divisionContext
-	quotients          projectedQuotients
-	decimalOrderKeys   map[*Expr]*Expr
+	division         divisionContext
+	quotients        projectedQuotients
+	decimalOrderKeys map[*Expr]*Expr
+	// The two CI collations share a physical type. Remember an explicit
+	// choice only for the lifetime of this binder, including general_ci
+	// (false) overriding a Unicode input.
+	explicitUnicodeCI  map[*Expr]bool
 	materializedWindow bool
 	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
