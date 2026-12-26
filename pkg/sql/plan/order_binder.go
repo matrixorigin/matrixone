@@ -343,7 +343,7 @@ func (b *distinctOrderBinder) sourceProjectPosition(qualified tree.Expr, fields 
 
 func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 	if b.bindRawMySQLSpecialType {
-		raw, ok, err := distinctEnumRawProject(b.ctx, pos)
+		raw, ok, err := retainMemberProject(b.ctx, pos)
 		if err != nil {
 			return nil, err
 		}

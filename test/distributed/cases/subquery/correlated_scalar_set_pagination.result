@@ -109,4 +109,26 @@ select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_
 Subquery returns more than 1 row
 select o.k,(select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 1;
 Subquery returns more than 1 row
+create table page_member(k int, e enum('red','blue'));
+insert into page_member values (1,'red'),(2,'blue');
+prepare page_eq from 'select (select distinct i.k+1 from page_member i where i.k=o.k) as n from page_member o join page_member a on a.k=o.k where o.k=? limit 1';
+set @k=2;
+execute page_eq using @k;
+➤ n[-5,64,0]  𝄀
+3
+set @k=1;
+execute page_eq using @k;
+➤ n[-5,64,0]  𝄀
+2
+deallocate prepare page_eq;
+select (select distinct i.e+0 from page_member i where i.k>=o.k) as n from page_member o join page_member a on a.k=o.k order by o.k limit 1 offset 1;
+➤ n[-5,64,0]  𝄀
+2
+select (select distinct i.e+0 from page_member i where i.k>=o.k) as n from page_member o join page_member a on a.k=o.k order by o.k limit 1;
+Subquery returns more than 1 row
+insert into page_member values (2,'blue');
+select (select distinct i.k+1 from page_member i where i.k=o.k) as n from page_member o join page_member a on a.k=o.k order by o.k limit 2 offset 1;
+➤ n[-5,64,0]  𝄀
+3  𝄀
+3
 drop database correlated_scalar_set_pagination;

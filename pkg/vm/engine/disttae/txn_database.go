@@ -438,6 +438,23 @@ func physicalCopyColumnOrigins(tableID uint64, columns []catalog.Column, origins
 	return result
 }
 
+type alterCopyReplicaKey struct{}
+type alterCopyReplica struct {
+	database, table string
+	logicalID       uint64
+}
+
+// WithAlterCopyReplica identifies only the unpublished table created by COPY
+// ALTER. Other creates (including TRUNCATE and nested index DDL) publish normally.
+func WithAlterCopyReplica(ctx context.Context, database, table string, logicalID uint64) context.Context {
+	return context.WithValue(ctx, alterCopyReplicaKey{}, alterCopyReplica{database, table, logicalID})
+}
+
+func isAlterCopyReplica(ctx context.Context, database, table string, logicalID uint64) bool {
+	replica, ok := ctx.Value(alterCopyReplicaKey{}).(alterCopyReplica)
+	return ok && logicalID != 0 && replica == (alterCopyReplica{database, table, logicalID})
+}
+
 func (db *txnDatabase) createWithID(
 	ctx context.Context,
 	name string,
@@ -632,7 +649,12 @@ func (db *txnDatabase) createWithID(
 		}
 	}
 
-	{ // 5. Write logical_id index entry (after mo_columns to maintain entry ordering for TN)
+	// COPY creates its private replica with the source logical ID. Do not
+	// redirect that key to a transient name during the (potentially long)
+	// data copy. DROP still validates and removes the source mapping;
+	// RenameAsReplacement recreates the metadata under the public name
+	// outside the scoped CREATE context and publishes the final key.
+	if !isUpdate || !isAlterCopyReplica(ctx, db.databaseName, name, logicalId) {
 		if err = db.syncLogicalIdIndexInsert(ctx, logicalId, compositePk, isUpdate); err != nil {
 			return err
 		}

@@ -2980,6 +2980,11 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				newOp:      func() executeLogicOfOverload { return exactDecimal256To128 },
 			},
+			NumericPrefixCastOverload: {
+				overloadId: int(NumericPrefixCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return numericPrefixComparisonCast },
+			},
 		},
 	},
 

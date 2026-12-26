@@ -834,17 +834,30 @@ func TestProjectedSetNumericCastRespectsResultType(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	mock.ctxt.tables["nation"].Cols[1].Typ = plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
 
+	// A transparent derived table exposes the typed column itself. Check the
+	// input bitmap and the SQL result separately, independent of whether the
+	// optimizer needs an extra plain uint64 projection between them.
+	t.Run("derived table", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "select cast(name as unsigned) from (select n_name as name from nation) src")
+		require.NoError(t, err)
+		require.False(t, planHasVarcharToIntegerCast(p))
+		require.Empty(t, groupedNumericFunctions(p, moSetCastValueToIndexFun))
+		require.True(t, planHasExpr(p, func(e *plan.Expr) bool {
+			return e.GetCol() != nil && isSetPlanType(&e.Typ) && e.Typ.Enumvalues == ",a"
+		}))
+		cols := GetResultColumnsFromPlan(p)
+		require.Len(t, cols, 1)
+		require.Equal(t, int32(types.T_uint64), cols[0].Typ.Id)
+		require.Empty(t, cols[0].Typ.Enumvalues)
+		require.Zero(t, cols[0].Typ.EnumCollation)
+	})
+
 	for _, tc := range []struct {
 		name            string
 		sql             string
 		wantStringCast  bool
 		wantBitmapCarry bool
 	}{
-		{
-			name:            "derived table",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation) src",
-			wantBitmapCarry: true,
-		},
 		// Multiple SET inputs resolve to a string; SET and untyped NULL retain the domain.
 		{
 			name:           "pure set union all",

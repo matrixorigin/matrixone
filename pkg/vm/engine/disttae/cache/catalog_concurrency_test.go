@@ -160,3 +160,34 @@ func TestTableIDConcurrentPublicationAndGC(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, 1, cc.tables.byID.Len())
 }
+
+func BenchmarkGetTableByIdAndTime(b *testing.B) {
+	const tables = 4096
+	cc := NewCatalog()
+	for i := range tables {
+		name := fmt.Sprintf("t%04d", i)
+		for v := 1; v <= 4; v++ {
+			cc.setTableItem(&TableItem{
+				AccountId: 1, DatabaseId: 10, Id: uint64(i + 100), Name: name,
+				Ts: timestamp.Timestamp{PhysicalTime: int64(v)},
+			}, false)
+		}
+	}
+	snapshot := timestamp.Timestamp{PhysicalTime: 2}
+	for _, tc := range []struct {
+		name string
+		base uint64
+	}{
+		{"hit", 100},
+		{"miss", 100 + tables},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var i uint64
+			for b.Loop() {
+				cc.GetTableByIdAndTime(1, 10, tc.base+i%tables, snapshot)
+				i += 7919 // Walk all IDs in the same order as #35935.
+			}
+		})
+	}
+}

@@ -2639,7 +2639,8 @@ func TestQueryBuilder_appendOrderProjectionNode(t *testing.T) {
 	require.Equal(t, boundOrderBys[0].Expr.GetCol().ColPos, boundOrderBys[1].Expr.GetCol().ColPos)
 
 	sortID := builder.appendSortNode(bindCtx, orderProjectID, boundOrderBys)
-	resultID := builder.appendResultProjectionNode(bindCtx, sortID, resultLen, orderTag, false)
+	resultID, err := builder.appendResultProjectionNode(bindCtx, sortID, resultLen, orderTag, false)
+	require.NoError(t, err)
 	resultProject := builder.qry.Nodes[resultID]
 	require.Len(t, resultProject.ProjectList, resultLen)
 	for _, expr := range resultProject.ProjectList {
@@ -3716,7 +3717,8 @@ func TestQueryBuilder_appendResultProjectionNode(t *testing.T) {
 	// append sort node
 	nodeID = builder.appendSortNode(bindCtx, nodeID, boundOrderBys)
 	// append result projection node
-	nodeID = builder.appendResultProjectionNode(bindCtx, nodeID, resultLen, bindCtx.projectTag, false)
+	nodeID, err := builder.appendResultProjectionNode(bindCtx, nodeID, resultLen, bindCtx.projectTag, false)
+	require.NoError(t, err)
 	require.Equal(t, int32(3), nodeID)
 
 	resultProjectionNode := builder.qry.Nodes[3]

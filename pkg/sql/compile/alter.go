@@ -58,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
@@ -2054,6 +2055,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		birthAfter := lineageTxnOp.SnapshotTS().PhysicalTime
 		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, dbName, qry.CopyTableDef.Name, plan2.QueryPublicationLogicalID(oldDef), birthAfter, origins)
 	}
+	c.proc.Ctx = disttae.WithAlterCopyReplica(c.proc.Ctx, dbName, qry.CopyTableDef.Name, originRel.GetTableIdentity().LogicalID)
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
 	c.proc.Ctx = originalCtx
 	if err != nil {

@@ -107,4 +107,24 @@ select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_
 -- UNION ALL must retain duplicate values on the selected row.
 -- @metacmp(true)
 select o.k,(select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 1;
+-- Joined pages can use bounded arithmetic in a scalar DISTINCT.
+create table page_member(k int, e enum('red','blue'));
+insert into page_member values (1,'red'),(2,'blue');
+prepare page_eq from 'select (select distinct i.k+1 from page_member i where i.k=o.k) as n from page_member o join page_member a on a.k=o.k where o.k=? limit 1';
+set @k=2;
+-- @metacmp(true)
+execute page_eq using @k;
+set @k=1;
+-- @metacmp(true)
+execute page_eq using @k;
+deallocate prepare page_eq;
+-- Only k=1 has two distinct ordinals. OFFSET skips its cardinality error.
+-- @metacmp(true)
+select (select distinct i.e+0 from page_member i where i.k>=o.k) as n from page_member o join page_member a on a.k=o.k order by o.k limit 1 offset 1;
+-- @metacmp(true)
+select (select distinct i.e+0 from page_member i where i.k>=o.k) as n from page_member o join page_member a on a.k=o.k order by o.k limit 1;
+-- DISTINCT collapses inner duplicates while the join retains both page rows.
+insert into page_member values (2,'blue');
+-- @metacmp(true)
+select (select distinct i.k+1 from page_member i where i.k=o.k) as n from page_member o join page_member a on a.k=o.k order by o.k limit 2 offset 1;
 drop database correlated_scalar_set_pagination;

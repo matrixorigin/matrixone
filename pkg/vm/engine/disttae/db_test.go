@@ -74,7 +74,7 @@ func Test_requestSnapshotRead_Smoke(t *testing.T) {
 }
 
 func TestCreateTablePublishesLogicalIdentity(t *testing.T) {
-	for _, name := range []string{"v", catalog.IndexTableNamePrefix + "test"} {
+	for _, name := range []string{"v", "copy_replica", catalog.IndexTableNamePrefix + "test"} {
 		t.Run(name, func(t *testing.T) {
 			packer := types.NewPacker()
 			t.Cleanup(packer.Close)
@@ -94,6 +94,7 @@ func TestCreateTablePublishesLogicalIdentity(t *testing.T) {
 			txn.tableCache.Store(genTableKey(0, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
 				catalog.MO_CATALOG_ID, catalog.MO_CATALOG), &txnTableDelegate{origin: &txnTable{db: catDB}})
 			ctx := defines.AttachAccountId(context.Background(), 0)
+			ctx = WithAlterCopyReplica(ctx, "db", "copy_replica", 77)
 			if name != "v" {
 				// Hidden indexes must not inherit a base table's logical identity.
 				ctx = context.WithValue(ctx, defines.LogicalIdKey{}, uint64(77))
@@ -103,6 +104,15 @@ func TestCreateTablePublishesLogicalIdentity(t *testing.T) {
 			rel, err := db.Relation(ctx, name, nil)
 			require.NoError(t, err)
 			require.Equal(t, uint64(101), rel.GetTableID(ctx))
+			if name == "copy_replica" {
+				require.Equal(t, uint64(77), rel.GetTableDef(ctx).GetLogicalId())
+				require.Len(t, txn.writes, 2)
+				require.Equal(t, uint64(catalog.MO_TABLES_ID), txn.writes[0].tableId)
+				require.Equal(t, uint64(catalog.MO_COLUMNS_ID), txn.writes[1].tableId)
+				return
+			}
+			require.Len(t, txn.writes, 3)
+			require.Equal(t, uint64(catalog.MO_TABLES_LOGICAL_ID_INDEX_ID), txn.writes[2].tableId)
 			require.Equal(t, uint64(101), rel.GetTableDef(ctx).GetLogicalId())
 		})
 	}

@@ -313,26 +313,40 @@ func (cc *CatalogCache) Tables(accountId uint32, databaseId uint64,
 	return rs, rids
 }
 
+// B-tree comparisons make both search keys escape. Reuse the keys for one
+// lookup at a time, never the catalog entries returned to callers.
+type tableLookupKeys struct {
+	id, name TableItem
+}
+
+var tableLookupPool = sync.Pool{New: func() any { return new(tableLookupKeys) }}
+
 // GetTableByIdAndTime searches only the requested ID's retained insertions.
 // The name tree decides visibility: a tombstone or a new ID under the same
 // name can hide a candidate. Database zero searches across databases.
 func (cc *CatalogCache) GetTableByIdAndTime(accountID uint32, databaseId, tblId uint64, ts timestamp.Timestamp) *TableItem {
+	keys := tableLookupPool.Get().(*tableLookupKeys)
+	keys.id.AccountId, keys.id.DatabaseId, keys.id.Id = accountID, databaseId, tblId
+	keys.name.AccountId, keys.name.Ts = accountID, ts
+
 	tables := cc.tables
 	tables.idMu.RLock()
-	defer tables.idMu.RUnlock()
+	defer func() {
+		tables.idMu.RUnlock()
+		*keys = tableLookupKeys{}
+		tableLookupPool.Put(keys)
+	}()
 
 	var rel *TableItem
-	key := &TableItem{AccountId: accountID, Id: tblId, DatabaseId: databaseId}
-	var nameKey TableItem
-	tables.byID.Ascend(key, func(item *TableItem) bool {
+	tables.byID.Ascend(&keys.id, func(item *TableItem) bool {
 		if item.AccountId != accountID || item.Id != tblId || (databaseId != 0 && item.DatabaseId != databaseId) {
 			return false
 		}
-		if item.Name == "" || item.Ts.Greater(ts) || (item.DatabaseId == nameKey.DatabaseId && item.Name == nameKey.Name) {
+		if item.Name == "" || item.Ts.Greater(ts) || (item.DatabaseId == keys.name.DatabaseId && item.Name == keys.name.Name) {
 			return true
 		}
-		nameKey = TableItem{AccountId: accountID, DatabaseId: item.DatabaseId, Name: item.Name, Ts: ts}
-		tables.data.Ascend(&nameKey, func(visible *TableItem) bool {
+		keys.name.DatabaseId, keys.name.Name = item.DatabaseId, item.Name
+		tables.data.Ascend(&keys.name, func(visible *TableItem) bool {
 			// The first eligible insertion for this ID and name is the
 			// only possible match. Both trees store the same immutable pointer.
 			if visible == item {

@@ -23,13 +23,17 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -75,6 +79,46 @@ func TestGetChangedTableListWithNoTN(t *testing.T) {
 
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoAvailableBackend), err)
+	})
+}
+
+func TestGetChangedTableListMixedTimestamps(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	eng := &Engine{mp: mp}
+	eng.catalog.Store(cache.NewCatalog())
+	packer := types.NewPacker()
+	defer packer.Close()
+	for _, tbl := range []catalog.Table{
+		{AccountId: 1, DatabaseId: 10, TableId: 101, TableName: "a"},
+		{AccountId: 2, DatabaseId: 20, TableId: 202, TableName: "b"},
+	} {
+		bat, err := catalog.GenCreateTableTuple(tbl, mp, packer)
+		require.NoError(t, err)
+		defer bat.Clean(mp)
+		_, err = fillRandomRowidAndZeroTs(bat, mp)
+		require.NoError(t, err)
+		eng.GetLatestCatalogCache().InsertTable(bat)
+	}
+
+	client.RunTxnTests(func(cli client.TxnClient, _ rpc.TxnSender) {
+		eng.cli = cli
+		var to, oldest types.TS
+		var got []int64
+		err := GetChangedTableList(t.Context(), "", eng,
+			[]uint64{1, 2, 1, 1, 2}, []uint64{10, 20, 10, 10, 20}, []uint64{101, 202, 999, 101, 202},
+			[]timestamp.Timestamp{{PhysicalTime: 1}, {}, {}, {}, {}}, &to, &oldest, cmd_util.CheckChanged,
+			func(_, _, id int64, _, _, _ string, _ int, snapshot types.TS) {
+				require.Equal(t, to, snapshot)
+				got = append(got, id)
+			},
+			func(_ context.Context, _ txn.TxnMeta, req *cmd_util.GetChangedTableListReq, resp *cmd_util.GetChangedTableListResp) (func(), error) {
+				require.Equal(t, []uint64{101}, req.TableIds)
+				resp.AccIds, resp.DatabaseIds, resp.TableIds = req.AccIds, req.DatabaseIds, req.TableIds
+				return nil, nil
+			})
+		require.NoError(t, err)
+		require.Equal(t, []int64{202, 101, 202, 101}, got)
 	})
 }
 

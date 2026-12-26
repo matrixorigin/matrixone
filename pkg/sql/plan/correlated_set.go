@@ -1891,6 +1891,12 @@ func (builder *QueryBuilder) partitionCorrelatedInput(
 					!exprHasColRef(expr) || !correlatedScalarDomainRepeatableExpr(expr) {
 					return false
 				}
+				// A bounded integer projection cannot fail on an unmatched
+				// row. DISTINCT can keep its equality key without copying
+				// the outer page, just as it does for a bare column.
+				if rootDistinct && scalarDistinctIntegerSafe(expr) {
+					continue
+				}
 				requiresExactDomain = true
 			}
 		}

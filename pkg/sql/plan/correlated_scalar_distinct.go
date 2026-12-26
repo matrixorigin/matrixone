@@ -25,6 +25,13 @@ type scalarDistinctProbeInput struct {
 	consumers []*plan.Node
 }
 
+// A numeric DISTINCT key may use a stored ENUM ordinal. Prove the
+// conversion and every intermediate result before evaluating it eagerly.
+func scalarDistinctIntegerSafe(expr *Expr) bool {
+	_, ok := integerExpressionBoundsWithColumns(expr, nil, true)
+	return ok
+}
+
 // A probe can count the original DISTINCT key after matching only when the
 // subquery has one duplicate-eliminating boundary and pulling its predicates
 // up leaves their evaluation total. The scalar's output need not be the key.
@@ -43,7 +50,7 @@ func (builder *QueryBuilder) scalarDistinctProbe(id int32) scalarDistinctProbeIn
 				return scalarDistinctProbeInput{}
 			}
 			for _, expr := range node.ProjectList {
-				if hasCorrCol(expr) || (mysqlSpecialDisplayColumn(expr) == nil && !correlatedSetExpressionSafe(expr)) {
+				if hasCorrCol(expr) || !correlatedSetExpressionSafe(expr) && !scalarDistinctIntegerSafe(expr) {
 					return scalarDistinctProbeInput{}
 				}
 			}

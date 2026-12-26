@@ -16,11 +16,9 @@ package disttae
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/stretchr/testify/require"
@@ -210,15 +208,8 @@ func TestCheckpointSubscriptionTerminalPaths(t *testing.T) {
 				f.client.SetSubscribeState(10, 100, Unsubscribing)
 				expected = Unsubscribing
 			case "cleared":
-				f.client.subscriber = &logTailSubscriber{}
-				f.client.subscriber.mu.cond = sync.NewCond(&f.client.subscriber.mu)
-				f.client.subscriber.setReady()
-				f.client.subscriber.sendSubscribe = func(_ context.Context, id api.TableID) error {
-					require.Equal(t, api.TableID{DbId: 10, TbId: 100}, id)
-					return nil
-				}
 				f.client.subscribed.clearTable(10, 100)
-				expected = Subscribing
+				expected = Unsubscribed
 			case "database-mismatch":
 				f.client.SetSubscribeState(11, 100, SubRspReceived)
 			}

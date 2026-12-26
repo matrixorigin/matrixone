@@ -50,6 +50,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIssue36211CloneCopyLogicalIndex(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		exec := func(q string) { t.Helper(); execSQLRequire(t, ctx, db, q) }
+		exec("create database issue36211")
+		defer execSQLMaybe(t, ctx, db, "drop database if exists issue36211")
+		exec("create table issue36211.src(col4 bigint, v int)")
+		exec("insert into issue36211.src values (1,1),(2,2)")
+		exec("create table issue36211.dst clone issue36211.src")
+		var logical uint64
+		require.NoError(t, db.QueryRowContext(ctx,
+			"select rel_logical_id from mo_catalog.mo_tables where reldatabase='issue36211' and relname='dst'").Scan(&logical))
+		require.NotZero(t, logical)
+		const index = "mo_catalog.__mo_index_unique_mo_tables_logical_id"
+		check := func(want int) {
+			t.Helper()
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+index+" where __mo_index_idx_col=?", logical).Scan(&n))
+			require.Equal(t, want, n)
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+index+
+				" i join mo_catalog.mo_tables t on i.__mo_index_pri_col=t.__mo_cpkey_col "+
+				"where i.__mo_index_idx_col=? and t.relname='dst' and t.reldatabase='issue36211' and t.rel_logical_id=?", logical, logical).Scan(&n))
+			require.Equal(t, want, n)
+		}
+		check(1)
+		exec("alter table issue36211.dst add primary key(col4)")
+		check(1)
+		_, err = db.ExecContext(ctx, "insert into issue36211.dst values (1,3)")
+		require.ErrorContains(t, err, "Duplicate")
+		exec("alter table issue36211.dst drop primary key")
+		check(1)
+		exec("drop table issue36211.dst")
+		check(0)
+	})
+}
+
 func TestIssue23861FulltextSnapshotRestore(t *testing.T) {
 	embed.RunBaseClusterTests(t,
 		func(c embed.Cluster) {

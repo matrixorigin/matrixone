@@ -1213,6 +1213,11 @@ func (builder *QueryBuilder) finalizeDistinctGroupKeys(project *plan.Node, group
 			// result projections that may share its binding context.
 			for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
 				if visible >= 0 && raw >= 0 && int(visible) < len(groups) && int(raw) < len(groups) {
+					// Membership compares the original SET values. Two distinct
+					// bitmaps can have the same display (the empty member).
+					if ctx.memberConsumer == quantifiedMember && isSetPlanType(&groups[raw].Typ) {
+						continue
+					}
 					if physical == nil {
 						physical = slices.Clone(groups)
 					}

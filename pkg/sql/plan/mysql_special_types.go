@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
 // validateGeometrySRID rejects SRIDs that cannot be stored in the type Width
@@ -52,17 +54,21 @@ func enumHasEmptyMember(typ *plan.Type) bool {
 	return err == nil && slices.Contains(members, "")
 }
 
-// distinctEnumRawProject retains the representative ordinal alongside its
+// retainMemberProject keeps the typed ordinal or bitmap alongside its
 // visible label. The DISTINCT equality key excludes this payload slot.
-func distinctEnumRawProject(ctx *BindContext, visible int32) (int32, bool, error) {
+func retainMemberProject(ctx *BindContext, visible int32) (int32, bool, error) {
 	if pos, ok := ctx.mysqlSpecialRawProjectPositions[visible]; ok {
 		return pos, true, nil
 	}
 	if visible < 0 || int(visible) >= len(ctx.projects) {
 		return 0, false, nil
 	}
-	raw, ok := storedMySQLSpecialTypeExpr(ctx.projects[visible])
-	if !ok || !isEnumPlanType(&raw.Typ) {
+	display := ctx.projects[visible]
+	if !isEnumOrSetDisplayValueExpr(display) {
+		return 0, false, nil
+	}
+	raw := display.GetF().Args[1]
+	if !isEnumOrSetPlanType(&raw.Typ) {
 		return 0, false, nil
 	}
 	pos, err := appendOrderByProjectExpr(ctx, DeepCopyExpr(raw))
@@ -125,23 +131,29 @@ func mysqlSpecialDisplayColumn(expr *plan.Expr) *plan.Expr {
 	return raw
 }
 
-// bindMySQLSpecialTruthOperand uses the ordinal or bitmap only for a direct
-// column in a boolean context. Explicit string expressions keep their semantics.
+// A direct column or a singleton SELECT without FROM can expose a stored
+// ordinal or bitmap. A materialized scalar is an ordinary SQL value.
 func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
-	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct {
-		return expr, nil
-	}
-	if mysqlSpecialDisplayColumn(expr) != nil && isSetDisplayValueExpr(expr) {
-		if builder != nil && builder.queryPublication != nil {
-			// The publication binder validates the logical operand before
-			// its SET type is erased by a cast from the raw bitmap.
-			return expr, nil
+	operand := expr
+	switch unwrapParenExpr(ast).(type) {
+	case *tree.Subquery:
+		operand = builder.noFromSpecialScalarProjection(bindCtx, ast, expr)
+		if operand == nil {
+			if !builder.scalarMemberLabel(expr) {
+				return expr, nil
+			}
+			// Use the label's numeric prefix, then supply a boolean to all
+			// predicate consumers, including searched CASE.
+			number, err := appendCastBeforeExpr(ctx, expr, makeSimplePlan2Type(types.T_float64))
+			if err != nil {
+				return nil, err
+			}
+			return makePlan2CastExpr(ctx, number, plan.Type{Id: int32(types.T_bool)})
 		}
-		bitmap, _ := storedSetBitmapExpr(expr)
-		return makePlan2CastExpr(ctx, bitmap, plan.Type{Id: int32(types.T_bool)})
-	}
-	raw := enumDisplayColumn(expr)
-	if raw == nil {
+	case *tree.UnresolvedName:
+		if mysqlSpecialDisplayColumn(expr) != nil {
+			break
+		}
 		// A transparent projection can carry only the display value. If its
 		// domain has no empty member, the empty display uniquely denotes the
 		// zero ordinal; every nonempty display denotes a true ordinal.
@@ -154,6 +166,22 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 			return nil, err
 		}
 		return BindFuncExprImplByPlanExpr(ctx, ">", []*plan.Expr{length, makePlan2Int64ConstExprWithType(0)})
+	default:
+		return expr, nil
+	}
+	raw, ok, err := storedMySQLSpecialNumericExpr(ctx, bindCtx, operand)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, moerr.NewNYI(ctx, "numeric scalar with non-reversible ENUM/SET display")
+	}
+	if !isEnumPlanType(&raw.Typ) {
+		// Publication validation needs the logical SET before bitmap erasure.
+		if builder != nil && builder.queryPublication != nil {
+			return expr, nil
+		}
+		return makePlan2CastExpr(ctx, raw, plan.Type{Id: int32(types.T_bool)})
 	}
 	ordinal, err := appendCastBeforeExpr(ctx, raw, plan.Type{Id: int32(types.T_uint16)})
 	if err != nil {
@@ -1027,11 +1055,121 @@ func rejectNonReversibleCorrelatedNumeric(ctx context.Context, bindCtx *BindCont
 	return nil
 }
 
-// noFromSpecialScalarProjection exposes the same singleton projection that
-// flattenSubquery would expose, but only for a direct special-type column.
-// Keeping this proof narrow avoids moving subquery execution into an operand.
-func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Expr) *plan.Expr {
-	if b == nil || b.builder == nil || b.ctx == nil || expr == nil || expr.GetSub() == nil ||
+// DISTINCT retains a hidden storage key for a parent relation. A scalar
+// consumes the visible label, even when its caller later needs a number.
+func (b *baseBinder) useVisibleScalarResult(expr *plan.Expr) {
+	sub := expr.GetSub()
+	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 || !isEnumOrSetPlanType(&expr.Typ) {
+		return
+	}
+	node, ctx := b.subqueryNodeAndContext(expr)
+	if node == nil || node.NodeType != plan.Node_PROJECT || ctx == nil || len(ctx.results) != 1 || len(ctx.projects) == 0 || len(node.ProjectList) != 1 {
+		return
+	}
+	raw, ok := ctx.mysqlSpecialRawProjectPositions[0]
+	col := node.ProjectList[0].GetCol()
+	if !ok || col == nil || col.ColPos != raw {
+		return
+	}
+	display := GetColExpr(ctx.projects[0].Typ, col.RelPos, 0)
+	node.ProjectList[0], ctx.results[0] = display, display
+	expr.Typ = display.Typ
+	expr.Typ.NotNullable = false
+}
+
+// A string scalar is a member label only when the projection still has
+// its original ENUM/SET provenance. Explicit string expressions opt out.
+func (builder *QueryBuilder) scalarMemberLabel(expr *plan.Expr) bool {
+	sub := expr.GetSub()
+	if builder == nil || sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 ||
+		sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) || !types.T(expr.Typ.Id).IsMySQLString() {
+		return false
+	}
+	ctx := builder.ctxByNode[sub.NodeId]
+	return ctx != nil && (ctx.projectsScalarMemberLabel || ctx.mysqlSpecialNumericTypeForProject(0) != nil)
+}
+
+// A cached literal can still depend on a parameter or session value.
+func hasSourcedLiteral(expr *plan.Expr) bool {
+	if expr.GetLit().GetSrc() != nil {
+		return true
+	}
+	return slices.ContainsFunc(scalarExprChildren(expr), hasSourcedLiteral)
+}
+
+// Prove the bound predicate, not its SQL spelling. Parameters, session
+// inputs, volatile calls and warnings must stay on the execution path.
+func (builder *QueryBuilder) singletonFilterTrue(expr *plan.Expr) bool {
+	if lit := expr.GetLit(); lit != nil {
+		return lit.Src == nil && !lit.Isnull && lit.GetBval()
+	}
+	if builder.compCtx == nil || !rule.IsConstant(expr, false) || evaluationCountMatters(expr) || hasSourcedLiteral(expr) ||
+		defines.IsAuthorizationViewBinding(builder.GetContext()) || builder.odkuValidationParams != nil {
+		return false
+	}
+	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(expr), builder.compCtx.GetProcess(), false, true)
+	return err == nil && folded.GetLit() != nil && folded.GetLit().Src == nil && folded.GetLit().GetBval()
+}
+
+// Only look through operators that preserve one implicit row within the
+// same query block. In particular, no input-dependent filter may be lost.
+func (builder *QueryBuilder) singletonMemberProjection(id int32) *plan.Expr {
+	if builder.qry == nil || id < 0 || int(id) >= len(builder.ctxByNode) {
+		return nil
+	}
+	ctx := builder.ctxByNode[id]
+	if ctx == nil || len(ctx.projects) == 0 || len(ctx.results) != 1 {
+		return nil
+	}
+	for id >= 0 && int(id) < len(builder.qry.Nodes) && int(id) < len(builder.ctxByNode) && builder.ctxByNode[id] == ctx {
+		node := builder.qry.Nodes[id]
+		if node == nil || node.RankOption != nil || len(node.BlockFilterList) != 0 {
+			return nil
+		}
+		if node.Offset != nil {
+			if n, literal := getLiteralUint64(node.Offset); !literal || n != 0 || node.Offset.GetLit().Src != nil {
+				return nil
+			}
+		}
+		for _, filter := range node.FilterList {
+			if !builder.singletonFilterTrue(filter) {
+				return nil
+			}
+		}
+		// Ordering the lone result by itself (or its member key) is a no-op.
+		// Extra expressions may have effects or errors and cannot be elided.
+		for _, order := range node.OrderBy {
+			col := order.Expr.GetCol()
+			if col == nil || col.RelPos != ctx.projectTag || (col.ColPos != 0 && col.ColPos != ctx.mysqlSpecialRawProjectPositions[0]) {
+				return nil
+			}
+		}
+		if node.Limit != nil {
+			if n, literal := getLiteralUint64(node.Limit); !literal || n == 0 || node.Limit.GetLit().Src != nil {
+				return nil
+			}
+		}
+		switch node.NodeType {
+		case plan.Node_VALUE_SCAN:
+			if singleRowSetInput(node) {
+				return ctx.projects[0]
+			}
+			return nil
+		case plan.Node_PROJECT, plan.Node_DISTINCT, plan.Node_FILTER, plan.Node_SORT:
+			if len(node.Children) != 1 || node.Children[0] >= id {
+				return nil
+			}
+			id = node.Children[0]
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// Only expose a direct outer column when the SELECT cannot suppress its row.
+func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) *plan.Expr {
+	if builder == nil || bindCtx == nil || expr == nil || expr.GetSub() == nil ||
 		expr.GetSub().Typ != plan.SubqueryRef_SCALAR || expr.GetSub().RowSize != 1 {
 		return nil
 	}
@@ -1046,32 +1184,19 @@ func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Exp
 	case *tree.ParenSelect:
 		selectStmt = stmt.Select
 	}
-	if selectStmt == nil || selectStmt.With != nil || len(selectStmt.OrderBy) != 0 ||
-		selectStmt.Limit != nil || selectStmt.RankOption != nil || selectStmt.TimeWindow != nil {
+	if selectStmt == nil || selectStmt.With != nil ||
+		selectStmt.RankOption != nil || selectStmt.TimeWindow != nil {
 		return nil
 	}
 	clause, ok := selectStmt.Select.(*tree.SelectClause)
-	if !ok || clause.Distinct || clause.Where != nil || clause.GroupBy != nil || clause.Having != nil ||
+	if !ok || clause.GroupBy != nil || clause.Having != nil ||
 		len(clause.Exprs) != 1 || clause.From == nil || len(clause.From.Tables) != 1 {
 		return nil
 	}
 	if _, ok := unwrapParenExpr(clause.Exprs[0].Expr).(*tree.UnresolvedName); !ok {
 		return nil
 	}
-	from, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
-	if !ok {
-		return nil
-	}
-	table, ok := from.Expr.(*tree.TableName)
-	if !ok || table.ObjectName != "" {
-		return nil
-	}
-	node := b.builder.noFromSubqueryProject(expr.GetSub().NodeId)
-	if node == nil || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
-		len(node.ProjectList) != 1 || len(node.FilterList) != 0 || len(node.OrderBy) != 0 {
-		return nil
-	}
-	project := node.ProjectList[0]
+	project := builder.singletonMemberProjection(expr.GetSub().NodeId)
 	if project == nil {
 		return nil
 	}
@@ -1101,15 +1226,56 @@ func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Exp
 	if remainsCorrelated {
 		return nil
 	}
-	if _, raw := storedMySQLSpecialTypeExpr(exposed); !raw && b.ctx.mysqlSpecialNumericTypeForExpr(exposed) == nil {
+	if _, raw := storedMySQLSpecialTypeExpr(exposed); !raw && bindCtx.mysqlSpecialNumericTypeForExpr(exposed) == nil {
 		return nil
 	}
 	return exposed
 }
 
-// Apply the existing numeric-contract decision to the exposed projections,
-// publishing only operands that it actually recognizes as numeric.
-func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tree.Expr, args []*plan.Expr) ([]*plan.Expr, error) {
+// A materialized label participates in arithmetic as a DOUBLE. Against
+// an exact number it needs the MySQL numeric prefix, without rounding
+// either the label or the other operand. The comparison key reserves one
+// integral digit for overflow and one fractional digit for a remainder.
+func (b *baseBinder) numericScalarLabel(name string, args []*Expr, label *Expr) (*Expr, error) {
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "between":
+		var whole, scale int32
+		for _, arg := range args {
+			if arg == label || isNullLiteralExpr(arg) || b.builder.scalarMemberLabel(arg) {
+				continue
+			}
+			t := makeTypeByPlan2Expr(arg)
+			if digits, ok := function.IntegerDecimalDigits(t); ok {
+				whole = max(whole, digits)
+			} else if t.IsDecimal() {
+				if t.Width <= 0 {
+					t.Width = t.Oid.ToType().Width
+				}
+				whole = max(whole, t.Width-t.Scale)
+				scale = max(scale, t.Scale)
+			} else {
+				return appendCastBeforeExpr(b.GetContext(), label, makeSimplePlan2Type(types.T_float64))
+			}
+		}
+		if whole+scale > 0 {
+			precision := whole + scale + 2
+			oid := types.T_decimal128
+			if precision > 38 {
+				oid = types.T_decimal256
+			}
+			if precision > 76 {
+				return nil, moerr.NewNotSupported(b.GetContext(), "exact scalar comparison exceeds decimal precision")
+			}
+			target := types.New(oid, precision, scale+1)
+			return appendCastBeforeExprWithOverload(b.GetContext(), label, makePlan2Type(&target), function.NumericPrefixCastOverload)
+		}
+	}
+	return appendCastBeforeExpr(b.GetContext(), label, makeSimplePlan2Type(types.T_float64))
+}
+
+// A singleton column can expose its storage value. A scalar label in a
+// numeric expression uses MySQL's string-to-number conversion instead.
+func (b *baseBinder) bindSpecialScalarArgs(name string, astArgs []tree.Expr, args []*plan.Expr) ([]*plan.Expr, error) {
 	if len(astArgs) != len(args) {
 		return args, nil
 	}
@@ -1117,25 +1283,58 @@ func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tre
 		args[1].GetList() != nil && !mysqlSpecialInOperandIsLexical(args[0]) {
 		if tuple, ok := unwrapParenExpr(astArgs[1]).(*tree.Tuple); ok && len(tuple.Exprs) == len(args[1].GetList().List) {
 			for i, member := range args[1].GetList().List {
-				if b.noFromSpecialScalarProjection(tuple.Exprs[i], member) != nil {
+				if b.builder.noFromSpecialScalarProjection(b.ctx, tuple.Exprs[i], member) != nil {
 					return nil, moerr.NewNYI(b.GetContext(), "numeric scalar IN list needs a proven lossless shared type")
 				}
 			}
 		}
 	}
-	var staged []*plan.Expr
+	var result, staged []*plan.Expr
 	var candidates []bool
-	for i := range args {
-		if exposed := b.noFromSpecialScalarProjection(astArgs[i], args[i]); exposed != nil {
+	var targets []types.Type
+	var resolved bool
+	for i, arg := range args {
+		if arg.GetSub() == nil {
+			continue
+		}
+		if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, astArgs[i], arg); exposed != nil {
 			if staged == nil {
-				staged = append([]*plan.Expr(nil), args...)
+				staged = slices.Clone(args)
 				candidates = make([]bool, len(args))
 			}
 			staged[i], candidates[i] = exposed, true
+			continue
 		}
+		if !b.builder.scalarMemberLabel(arg) {
+			continue
+		}
+		// Resolve once from the unmodified types so lexical comparisons stay
+		// lexical. Like a direct member, a label makes string + string numeric.
+		if name != "+" || !stringPlusConcatenates(args) {
+			if !resolved {
+				resolved = true
+				if t, ok := mysqlSpecialNumericFunctionTargets(b.GetContext(), name, args); ok {
+					targets = t
+				}
+			}
+			if targets == nil || !targets[i].IsNumeric() {
+				continue
+			}
+		}
+		if result == nil {
+			result = slices.Clone(args)
+		}
+		value, err := b.numericScalarLabel(name, args, arg)
+		if err != nil {
+			return nil, err
+		}
+		result[i] = value
 	}
 	if staged == nil {
-		return args, nil
+		if result == nil {
+			return args, nil
+		}
+		return result, nil
 	}
 	if candidates[0] && mysqlSpecialInListMayNeedNumeric(name, staged) && !mysqlSpecialNumericInList(name, staged) {
 		return nil, moerr.NewNYI(b.GetContext(), "numeric scalar IN list needs a proven lossless shared type")
@@ -1144,7 +1343,6 @@ func (b *baseBinder) useStoredNoFromSpecialScalarArgs(name string, astArgs []tre
 	if err != nil {
 		return nil, err
 	}
-	var result []*plan.Expr
 	for i, candidate := range candidates {
 		if !candidate {
 			continue
