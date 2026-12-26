@@ -3093,7 +3093,10 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		if b.ctx == nil {
 			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
 		}
-		expr, err := b.impl.BindColRef(name, depth, false)
+		// Resolve the catalog column before ENUM/SET display conversion.
+		expr, err := b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
+			return b.impl.BindColRef(name, depth, false)
+		})
 		if err != nil {
 			return nil, err
 		}

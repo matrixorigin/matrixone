@@ -710,6 +710,26 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 2, count)
 			_, err = conn.ExecContext(ctx, "insert into dst values (5,default(other.v))")
 			require.ErrorContains(t, err, "unknown table 'other'")
+
+			// Named lookup returns labels. After DROP, ENUM still supports
+			// implicit assignment while a named lookup requires a default.
+			exec(t, "create table choices(id int primary key, e enum('a','b') default 'b', s set('x','y') default 'x,y', j json default null)")
+			exec(t, "insert into choices(id,j) values(1,'{}')")
+			var label, members string
+			require.NoError(t, conn.QueryRowContext(ctx, "select default(e),default(s) from choices").Scan(&label, &members))
+			require.Equal(t, "b", label)
+			require.Equal(t, "x,y", members)
+			exec(t, "alter table choices alter e drop default")
+			noDefault(conn.QueryRowContext(ctx, "select default(e) from choices").Scan(&label))
+			exec(t, "update choices set e=default")
+			exec(t, "insert into choices(id) values(2)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from choices where e is null").Scan(&count))
+			require.Equal(t, 2, count)
+			exec(t, "alter table choices alter j drop default")
+			exec(t, "update ignore choices set j=default where id=1")
+			var jsonValue string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(j as char) from choices where id=1").Scan(&jsonValue))
+			require.Equal(t, "null", jsonValue)
 		})
 	})
 }
