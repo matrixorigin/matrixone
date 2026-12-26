@@ -2117,7 +2117,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 			return err
 		}
 		if int64(len(entry.Data)) < entry.Size || entry.Size < 0 {
-			entry.Data = data
+			entry.borrowData(data)
 			if entry.Size < 0 {
 				entry.Size = int64(len(data))
 			}
@@ -2543,7 +2543,7 @@ func (r *fullObjectDiskCacheReader) fillVector(
 
 		usingCapturedData := int64(len(entry.Data)) < entry.Size
 		if usingCapturedData {
-			entry.Data = data
+			entry.borrowData(data)
 		} else {
 			copy(entry.Data, data)
 		}
@@ -2553,6 +2553,7 @@ func (r *fullObjectDiskCacheReader) fillVector(
 		}
 		if usingCapturedData && entry.CachedData != nil {
 			entry.Data = nil
+			entry.dataBorrow = noDataBorrow
 		}
 		r.vector.Entries[capture.index] = entry
 	}

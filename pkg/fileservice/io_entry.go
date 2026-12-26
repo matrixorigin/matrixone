@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
@@ -126,9 +127,49 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 			return &readDestinationError{err}
 		}
 	}
-	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
+	return nil
+}
+
+type dataBorrow uint8
+
+const (
+	noDataBorrow dataBorrow = iota
+	borrowedExtent
+	borrowedForRawOutput
+)
+
+// Remember whether the caller requested raw output even if the original
+// destination was too small. A retry must not become a cache-only read.
+func (i *IOEntry) borrowData(data []byte) {
+	i.dataBorrow = borrowedExtent
+	if i.Data != nil {
+		i.dataBorrow = borrowedForRawOutput
 	}
+	i.Data = data[:len(data):len(data)]
+}
+
+// Detach the extent on Close without resetting a reader still being used
+// by Read or io.Copy. Keep bytes.Reader's WriterTo fast path.
+type bytesReadCloser struct {
+	reader atomic.Pointer[bytes.Reader]
+}
+
+func (r *bytesReadCloser) Read(p []byte) (int, error) {
+	if reader := r.reader.Load(); reader != nil {
+		return reader.Read(p)
+	}
+	return 0, io.EOF
+}
+
+func (r *bytesReadCloser) WriteTo(w io.Writer) (int64, error) {
+	if reader := r.reader.Load(); reader != nil {
+		return reader.WriteTo(w)
+	}
+	return 0, nil
+}
+
+func (r *bytesReadCloser) Close() error {
+	r.reader.Store(nil)
 	return nil
 }
 
@@ -137,11 +178,15 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
 		return unwrapReadDestinationError(err)
 	}
-	if !i.hasStreamDestination() {
+	if i.ReadCloserForRead != nil {
+		r := new(bytesReadCloser)
+		r.reader.Store(bytes.NewReader(data))
+		*i.ReadCloserForRead = r
+	} else if i.WriterForRead == nil {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
-			i.Data = data[:len(data):len(data)]
+			i.borrowData(data)
 		}
 	}
 	if i.Size < 0 {

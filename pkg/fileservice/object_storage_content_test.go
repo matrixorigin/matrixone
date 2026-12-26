@@ -22,6 +22,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,7 +96,7 @@ func TestReadRangeContentPrefixBoundary(t *testing.T) {
 	const expected = 1 << 20
 	// The last prefix byte can arrive together with EOF or a storage error.
 	// A second read would lose the first terminal result.
-	body := bytes.Repeat([]byte("x"), expected/8)
+	body := bytes.Repeat([]byte("x"), expected/maxRangeReadAheadFactor)
 	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
 		input := bytes.NewReader(body)
 		src := readerFunc(func(p []byte) (int, error) {
@@ -147,7 +148,7 @@ func TestReadRangeContentAdmission(t *testing.T) {
 			g = newObjectStorageServer(openerStorage{open: func(context.Context, int64, int64) (io.ReadCloser, error) {
 				return io.NopCloser(readerFunc(func(p []byte) (int, error) {
 					var want int64
-					if received >= size/8 {
+					if received >= size/maxRangeReadAheadFactor {
 						want = tc.want
 					}
 					require.Equal(t, want, g.memoryInUse()[tc.class])
@@ -209,4 +210,89 @@ func TestReadRangeContentLeavesRoomForWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, payload, res.data)
 	require.NotNil(t, part)
+}
+
+func TestReadRangeContentRoundsUpBeforeReserving(t *testing.T) {
+	const size = 128<<10 + 1
+	const prefix = size / 4
+	body := bytes.Repeat([]byte("x"), size)
+	src := io.MultiReader(
+		bytes.NewReader(body[:prefix]),
+		readerFunc(func(p []byte) (int, error) {
+			require.Zero(t, rangePreallocBytes.Load())
+			p[0] = body[prefix]
+			return 1, io.EOF
+		}),
+		readerFunc(func(p []byte) (int, error) {
+			require.Equal(t, int64(size+bytes.MinRead), rangePreallocBytes.Load())
+			return copy(p, body[prefix+1:]), io.EOF
+		}),
+	)
+	got, err := readTestRange(t, src, size)
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.Zero(t, rangePreallocBytes.Load())
+}
+
+func TestS3ReadRetryAfterShortBatch(t *testing.T) {
+	const size = 256 << 10
+	body := bytes.Repeat([]byte("a"), size/2)
+	storage := &readTestObjectStorage{open: func(_ context.Context, _ string, start, end *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body[*start:min(*end, int64(len(body)))])), nil
+	}}
+	g := newObjectStorageServer(storage, 2)
+	defer g.close()
+	fs := &S3FS{name: "test", server: g, rawStorage: storage, ioMerger: NewIOMerger()}
+	dst := make([]byte, 4)
+	v := IOVector{FilePath: "file", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 4, ToCacheData: CacheOriginalData},
+		{Offset: 4, Size: 4, Data: dst},
+		{Offset: 8, Size: 4, Data: make([]byte, 1), ToCacheData: CacheOriginalData},
+		{Offset: 12, Size: size - 12},
+	}}
+	err := fs.Read(t.Context(), &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	require.Equal(t, []byte("aaaa"), v.Entries[0].Data)
+	require.NotNil(t, v.Entries[0].CachedData)
+	require.Equal(t, []byte("aaaa"), v.Entries[2].Data)
+	v.ReleaseReadResultOnError()
+	require.Nil(t, v.Entries[0].Data)
+	require.Nil(t, v.Entries[0].CachedData)
+	require.Same(t, &dst[0], &v.Entries[1].Data[0])
+	require.NotNil(t, v.Entries[2].Data, "the retry still needs raw output")
+	require.Zero(t, cap(v.Entries[2].Data), "detach the short response")
+
+	body = bytes.Repeat([]byte("b"), size)
+	require.NoError(t, fs.Read(t.Context(), &v))
+	defer v.Release()
+	require.Same(t, &dst[0], &v.Entries[1].Data[0])
+	for _, e := range v.Entries {
+		require.Equal(t, body[e.Offset:e.Offset+e.Size], e.Data)
+		if e.ToCacheData.Decode != nil {
+			require.Equal(t, e.Data, e.CachedData.Bytes())
+		}
+	}
+}
+
+func TestS3ReadReusesEntryAfterRelease(t *testing.T) {
+	body := []byte("first")
+	storage := &readTestObjectStorage{open: func(context.Context, string, *int64, *int64, *ObjectIdentity) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}}
+	g := newObjectStorageServer(storage, 2)
+	defer g.close()
+	fs := &S3FS{name: "test", server: g, rawStorage: storage, ioMerger: NewIOMerger()}
+	v := IOVector{FilePath: "file", Policy: SkipAllCache, Entries: []IOEntry{{Size: 5}}}
+	require.NoError(t, fs.Read(t.Context(), &v))
+	v.Release()
+
+	// The previous borrow must not cause cleanup to discard a new caller buffer.
+	dst := []byte("reuse")
+	v.Entries[0].Data = dst
+	body = nil
+	err := fs.Read(t.Context(), &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	v.ReleaseReadResultOnError()
+	require.Equal(t, dst, v.Entries[0].Data)
+	require.Same(t, &dst[0], &v.Entries[0].Data[0])
 }

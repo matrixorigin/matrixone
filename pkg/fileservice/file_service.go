@@ -184,6 +184,8 @@ type IOEntry struct {
 	ReadCloserForRead *io.ReadCloser
 	// At-most streams may end cleanly before their requested maximum.
 	readAtMost bool
+	// A raw slice borrowed from storage can keep a whole response alive.
+	dataBorrow dataBorrow
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
 	// number of bytes to be read is specified by Size field

@@ -146,6 +146,7 @@ func (i *IOVector) Release() {
 		// none of the read/converter inputs are needed on this hot release path.
 		entry := &entries[idx]
 		data, releaseCachedData, releaseData, lease := entry.CachedData, entry.releaseCachedData, entry.releaseData, entry.decodeLease
+		entry.dataBorrow = noDataBorrow
 		if data != nil {
 			data.Release()
 		}
@@ -170,6 +171,15 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.releaseCachedData()
 			entry.releaseCachedData = nil
 		}
+		// An earlier entry may have borrowed a slice before a later entry
+		// failed. Never reuse that slice as the retry's destination.
+		switch entry.dataBorrow {
+		case borrowedExtent:
+			entry.Data = nil
+		case borrowedForRawOutput:
+			entry.Data = []byte{}
+		}
+		entry.dataBorrow = noDataBorrow
 		if entry.done && entry.releaseData != nil {
 			entry.releaseData()
 			entry.releaseData = nil
@@ -201,6 +211,7 @@ func (i *IOVector) ReleaseReadBuffers() {
 			e.releaseData = nil
 		}
 		e.Data = nil
+		e.dataBorrow = noDataBorrow
 	}
 }
 

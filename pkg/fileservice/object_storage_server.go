@@ -887,6 +887,7 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 const (
 	maxRangePrealloc          = int64(16 << 20)
 	rangePreallocProcessLimit = int64(64 << 20)
+	maxRangeReadAheadFactor   = 4
 )
 
 // Like upload part buffers, speculative range buffers share a process cap
@@ -924,10 +925,10 @@ func readRangeContent(ctx context.Context, body io.Reader, rr rangeRead) ([]byte
 	}
 
 	// Let ReadAll grow with the response. Try once, after receiving at
-	// least 1/8 of the hint. A stalled prefix holds no reservation and a
+	// least a quarter of the hint. A stalled prefix holds no reservation and a
 	// denied request continues in the same ReadAll without replaying bytes.
 	size := expected + bytes.MinRead // ReadFrom needs room to probe EOF.
-	remaining := (expected + 7) / 8
+	remaining := (expected + maxRangeReadAheadFactor - 1) / maxRangeReadAheadFactor
 	var class requestClass
 	var reserved bool
 	prefix, err := io.ReadAll(readerFunc(func(p []byte) (int, error) {
