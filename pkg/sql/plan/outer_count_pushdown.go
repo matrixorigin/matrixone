@@ -237,20 +237,29 @@ func outerCountCostAllows(fact, preserved *plan.Stats, groups float64) bool {
 // Without complete membership, even identical NDVs and bounds can hide a
 // selective join that should prune rows before computing MIN or MAX.
 func (builder *QueryBuilder) outerExtremumWorthwhile(left, right *plan.Node, leftKey, rightKey *plan.ColRef) bool {
-	pk, unique := exactJoinDomain(left, leftKey, builder)
-	if pk == nil || pk.NullRows != 0 || pk.NonNullRows != unique {
+	pk := exactJoinDomain(left, leftKey, builder)
+	if pk == nil || pk.NullRows != 0 || pk.NonNullRows != pk.distinct {
 		return false
 	}
-	fact, distinct := exactJoinDomain(right, rightKey, builder)
-	if fact == nil || !analyzestats.IntegerDomainContains(pk, fact) {
+	fact := exactJoinDomain(right, rightKey, builder)
+	if fact == nil || !analyzestats.IntegerDomainContains(pk.IntegerDomain, fact.IntegerDomain) {
 		return false
 	}
-	joined := float64(fact.NonNullRows) + float64(unique-distinct)
-	groups := distinct
+	joined := float64(fact.NonNullRows) + float64(pk.distinct-fact.distinct)
+	groups := fact.distinct
 	if fact.NullRows > 0 {
 		groups++
 	}
-	return outerExtremumCostAllows(right.Stats, left.Stats, float64(groups), joined)
+	if !outerExtremumCostAllows(right.Stats, left.Stats, float64(groups), joined) {
+		return false
+	}
+	// Only accepted rewrites depend on both exact key sets. A rejected
+	// proposal must not keep invalidating the join-first fallback.
+	if recorder, ok := builder.compCtx.(interface{ RecordJoinDomain(JoinDomainDependency) }); ok {
+		recorder.RecordJoinDomain(pk.dependency)
+		recorder.RecordJoinDomain(fact.dependency)
+	}
+	return true
 }
 
 const outerExtremumMinJoinAggregateFraction = 0.9
