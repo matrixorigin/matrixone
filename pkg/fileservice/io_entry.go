@@ -122,10 +122,15 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
 		return unwrapReadDestinationError(err)
 	}
+	i.dataBorrow = noDataBorrow
 	if !i.hasStreamDestination() {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
+			i.dataBorrow = borrowedExtent
+			if i.Data != nil {
+				i.dataBorrow = borrowedForRawOutput
+			}
 			i.Data = data[:len(data):len(data)]
 		}
 	}

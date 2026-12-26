@@ -1114,6 +1114,8 @@ const (
 	maxReadBufferPrealloc = int64(16 << 20)
 	// Up to one ordinary I/O buffer, avoid a separate prefix copy.
 	smallReadBuffer = 32 << 10
+	// Limit the size hint relative to bytes actually received on large reads.
+	maxS3ReadAheadFactor = 4
 )
 
 // Limit in-flight preallocation across clients. Completed buffers belong
@@ -1140,10 +1142,10 @@ func readS3Content(src io.Reader, expected int64, budget *semaphore.Weighted) ([
 		return buf.Bytes(), err
 	}
 
-	// Let ReadAll grow with the response until the hint is within 8x of
-	// observed progress. A denied reservation keeps the same reader and
+	// Let ReadAll grow with the response until enough of the body has
+	// arrived to justify the hint. A denied reservation keeps the same reader and
 	// continues incrementally, so the already-read prefix is never replayed.
-	remaining := (expected + 7) / 8
+	remaining := (expected + maxS3ReadAheadFactor - 1) / maxS3ReadAheadFactor
 	var reserved bool
 	prefix, err := io.ReadAll(readerFunc(func(p []byte) (int, error) {
 		n, err := src.Read(p)
