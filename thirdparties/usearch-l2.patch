@@ -1,0 +1,17 @@
+--- a/include/usearch/index_plugins.hpp
++++ b/include/usearch/index_plugins.hpp
+@@ -2594,3 +2594,3 @@
+     inline result_t operator()(i8_t const* a, i8_t const* b, std::size_t dim) const noexcept {
+-        std::int32_t ab_deltas_sq{};
++        std::uint32_t ab_deltas_sq{};
+ #if USEARCH_USE_OPENMP
+@@ -2650,3 +2650,3 @@
+     inline result_t operator()(u8_t const* a, u8_t const* b, std::size_t dim) const noexcept {
+-        std::int32_t ab_deltas_sq{};
++        std::uint32_t ab_deltas_sq{};
+ #if USEARCH_USE_OPENMP
+@@ -3184,3 +3184,3 @@
+             case scalar_kind_t::bf16_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<bf16_t, f32_t>>; break;
+-            case scalar_kind_t::f16_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<f16_t, f32_t>>; break;
++            case scalar_kind_t::f16_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<f16_t, f64_t>>; break;
+             case scalar_kind_t::e5m2_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<e5m2_t, f32_t>>; break;

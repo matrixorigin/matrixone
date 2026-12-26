@@ -229,3 +229,8 @@ func TestHnswParamsFromTree_OpTypeControls(t *testing.T) {
 		})
 	}
 }
+
+func TestHnswConnectivityCreate(t *testing.T) {
+	_, err := CatalogHooks{}.ParamsFromTree(&tree.Index{IndexOption: &tree.IndexOption{AlgoParamM: 1}})
+	require.ErrorContains(t, err, "Connectivity must be at least 2")
+}
