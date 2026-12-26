@@ -1684,7 +1684,10 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	if used < 0 {
 		return false, process.ErrExecutionResourceInvalid
 	}
-	limit, err := ctr.memoryGrowthParticipant.RetainedLimit(uint64(used))
+	// Keep the same one-eighth cushion used by the chunk fast path
+	// when physical headroom shrinks across parallel group workers.
+	// Waiting for zero headroom can deny even the first spill allocation.
+	limit, err := ctr.memoryGrowthParticipant.RetainedLimitWithSpillMargin(uint64(used), uint64(used)/8)
 	if err != nil {
 		ctr.adaptiveLimit = 0
 		return false, err

@@ -185,6 +185,14 @@ func (b *ExecutionResourceBudget) physicalGrowthHeadroomForLocked(charged uint64
 func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	current uint64,
 ) (uint64, error) {
+	return p.RetainedLimitWithSpillMargin(current, 0)
+}
+
+// RetainedLimitWithSpillMargin leaves room for growth between the last
+// adaptive check and the first spill write. The margin is advisory only.
+// Cap it at one share of the physical safety reserve so the live set
+// cannot multiply a per-worker margin without bound.
+func (p *ExecutionMemoryGrowthParticipant) RetainedLimitWithSpillMargin(current, margin uint64) (uint64, error) {
 	if p == nil || p.generation == nil || p.released.Load() {
 		return 0, ErrExecutionResourceInvalid
 	}
@@ -257,6 +265,7 @@ func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	limit := min(queryLimit, cnLimit)
 	if growthHeadroom, measured, _ := b.physicalGrowthHeadroomForLocked(cnUsed); measured {
 		physicalShare := growthHeadroom / b.memoryGrowthParticipants
+		physicalShare -= min(physicalShare, margin, b.memoryHeadroomSafety/b.memoryGrowthParticipants)
 		physicalLimit := current
 		if physicalShare > ^uint64(0)-physicalLimit {
 			physicalLimit = ^uint64(0)
