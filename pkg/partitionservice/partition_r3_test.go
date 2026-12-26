@@ -37,7 +37,7 @@ func TestPartitionDDLR3LegacyEmpty(t *testing.T) {
 	}{
 		{"Hash", "hash(id)", true}, {"Key", "key(id)", true},
 		{"LinearHash", "linear hash(id)", true}, {"LinearKey", "linear key(id)", true},
-		{"Hash", "hash(id) partitions 1", false}, {"Key", "key(id) (partition p0)", false},
+		{"Hash", "hash(id) partitions 1", false}, {"Key", "key(id) (partition p0)", true},
 		{"Key", "hash(id)", false}, {"Hash", "linear hash(id)", false},
 		{"Range", "range(id) (partition p0 values less than (1))", false},
 		{"List", "list(id) (partition p0 values in (1))", false},

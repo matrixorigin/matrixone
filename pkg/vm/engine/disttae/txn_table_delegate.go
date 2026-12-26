@@ -17,6 +17,7 @@ package disttae
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/fagongzi/goetty/v2/buf"
@@ -1428,19 +1429,15 @@ func (tbl *txnTableDelegate) getReadRequest(
 	}, nil
 }
 
+// A nil slice reports an unpublished slot. Never expose a prefix of the
+// child indexes, even when some partitions have already replayed the DDL.
 func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	proc *process.Process, metadata partition.PartitionMetadata,
 ) ([]engine.Relation, error) {
 	e := tbl.origin.db.getEng()
-	idx := -1
-	for i, indexID := range tbl.parent.GetExtraInfo().IndexTables {
-		if indexID == tbl.origin.tableId {
-			idx = i
-			break
-		}
-	}
-	if idx == -1 {
-		panic("BUG: index table not found in main table")
+	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
+	if idx < 0 {
+		return nil, nil
 	}
 
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
@@ -1454,10 +1451,14 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, err
 		}
 
+		indexes := r.GetExtraInfo().GetIndexTables()
+		if idx >= len(indexes) || indexes[idx] == 0 {
+			return nil, nil
+		}
 		_, _, r, err = e.GetRelationById(
 			proc.Ctx,
 			proc.GetTxnOperator(),
-			r.GetExtraInfo().IndexTables[idx],
+			indexes[idx],
 		)
 		if err != nil {
 			return nil, err

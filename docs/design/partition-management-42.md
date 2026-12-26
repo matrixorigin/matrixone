@@ -32,8 +32,10 @@ counts and duplicate declarations prevent that recovery.
 
 Older HASH and KEY tables created without a count may have no children.
 To let DROP clean them up, an empty catalog must match the parent ID, original
-method and omitted count, with no declared names, child mappings or physical
-p0. New definitions default to one partition. An empty historical layout
+method and omitted count. Older versions could store names without creating
+any partitions. Cleanup requires no child mappings or physical tables under
+either generated or declared names. New definitions use the declared names
+or default to one partition. An empty historical layout
 rejects non-empty writes because there is no physical destination.
 
 RANGE and LIST changes retain the logical table and unaffected physical
@@ -67,7 +69,10 @@ handle and rebuilds its child list and pruning predicates. Active readers
 retain their original layout. Statement rollback discards stale delegates.
 CREATE publishes the layout to its own transaction after installing all
 children. Subsequent opens and handle resets use the same combined reader
-for new and committed parents and their logical indexes.
+for new and committed parents and their logical indexes. COMMENT and RENAME
+reuse the existing parent ID. During ADD INDEX the new hidden table opens
+directly until the parent and every child have installed the index slot.
+A missing slot on a committed index fails the read.
 
 ## Reading a subset
 

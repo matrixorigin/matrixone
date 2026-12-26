@@ -171,7 +171,9 @@ func openCreatedTable(ctx context.Context, origin *txnTable, proc *process.Proce
 	if index {
 		id = origin.extraInfo.ParentTableID
 	}
-	if !partitionservice.PartitionCreated(origin.db.op, id) {
+	// In-place ALTER also puts the original ID in tableOps. Only a newly
+	// allocated parent has to wait for CREATE to publish its children.
+	if origin.db.getTxn().IsTableCreatedInTxn(id) && !partitionservice.PartitionCreated(origin.db.op, id) {
 		return origin, nil
 	}
 	return openTxnTable(ctx, origin, proc, partitioned, index)
@@ -220,6 +222,14 @@ func openTxnTable(ctx context.Context, origin *txnTable, process *process.Proces
 				relations, err := tbl.getPartitionIndexesTables(process, metadata)
 				if err != nil {
 					return nil, err
+				}
+				if relations == nil {
+					// ADD INDEX opens the new hidden table to obtain its ID
+					// before installing the slot on the parent and children.
+					if db.getTxn().IsTableCreatedInTxn(origin.tableId) {
+						return origin, nil
+					}
+					return nil, moerr.NewInternalErrorf(ctx, "incomplete partition mapping for index %d", origin.tableId)
 				}
 				combined = newCombinedTxnTable(
 					tbl.origin,

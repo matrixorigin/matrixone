@@ -324,13 +324,21 @@ and reldatabase = %s and relname = %s)`, accountID, meta.TableID, sqlquote.Strin
 	}
 	defer res.Close()
 	var ddl string
+	var found bool
+	var readErr error
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		if rows == 1 {
-			ddl = executor.GetStringRows(cols[0])[0]
+		if rows == 0 {
+			return true
 		}
-		return false
+		if found || rows != 1 {
+			readErr = invalid
+			return false
+		}
+		found = true
+		ddl = executor.GetStringRows(cols[0])[0]
+		return true
 	})
-	if ddl == "" {
+	if readErr != nil || !found || ddl == "" {
 		return invalid
 	}
 	stmt, err := parsers.ParsePartitionCreate(ctx, &plan.TableDef{Createsql: ddl}, 1, "PIPES_AS_CONCAT")
@@ -339,20 +347,54 @@ and reldatabase = %s and relname = %s)`, accountID, meta.TableID, sqlquote.Strin
 	}
 	defer stmt.Free()
 	opt := stmt.PartitionOption
-	if opt == nil || opt.PartBy == nil || opt.PartBy.Num != 0 || len(opt.Partitions) != 0 {
+	if opt == nil || opt.PartBy == nil || opt.PartBy.Num != 0 || opt.SubPartBy != nil {
 		return invalid
 	}
 	switch method := opt.PartBy.PType.(type) {
 	case *tree.HashType:
 		if (!method.Linear && meta.Method == partition.PartitionMethod_Hash) || (method.Linear && meta.Method == partition.PartitionMethod_LinearHash) {
-			return nil
+			return verifyLegacyChildNames(txn, accountID, meta, opt.Partitions)
 		}
 	case *tree.KeyType:
 		if (!method.Linear && meta.Method == partition.PartitionMethod_Key) || (method.Linear && meta.Method == partition.PartitionMethod_LinearKey) {
-			return nil
+			return verifyLegacyChildNames(txn, accountID, meta, opt.Partitions)
 		}
 	}
 	return invalid
+}
+
+// Old CREATE used only the explicit count, even with declared names.
+// The parent lookup already excludes p0. Rule out both naming schemes
+// for every remaining candidate before treating an empty layout as legacy.
+func verifyLegacyChildNames(txn executor.TxnExecutor, accountID uint32, meta partition.PartitionMetadata, parts []*tree.Partition) error {
+	var names []string
+	for i, part := range parts {
+		generated := fmt.Sprintf("p%d", i)
+		if i > 0 {
+			names = append(names, sqlquote.String(GetPartitionTableName(meta.TableName, generated)))
+		}
+		if name := string(part.Name); name != generated {
+			names = append(names, sqlquote.String(GetPartitionTableName(meta.TableName, name)))
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	q := fmt.Sprintf("select 1 from mo_catalog.mo_tables where account_id = %d and reldatabase = %s and relname in (%s) limit 1",
+		accountID, sqlquote.String(meta.DatabaseName), strings.Join(names, ","))
+	res, err := txn.Exec(q, executor.StatementOption{})
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+	res.ReadRows(func(rows int, _ []*vector.Vector) bool {
+		if rows == 0 {
+			return true
+		}
+		err = moerr.NewInternalErrorNoCtxf("unexpected physical partition for empty table %d", meta.TableID)
+		return false
+	})
+	return err
 }
 
 func (s *storage) Create(
