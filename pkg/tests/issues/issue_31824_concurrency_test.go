@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +27,6 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
-	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,17 +42,8 @@ func TestIssue31824RepeatedIgnoreConcurrentCNs(t *testing.T) {
 			require.NoError(t, err)
 			defer dbs[i].Close()
 		}
-		database := testutils.GetDatabaseName(t)
-		_, err := dbs[0].ExecContext(ctx, "create database `"+database+"`")
-		require.NoError(t, err)
-		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cleanupCancel()
-			_, cleanupErr := dbs[0].ExecContext(cleanupCtx, "drop database if exists `"+database+"`")
-			if cleanupErr != nil {
-				t.Errorf("drop test database: %v", cleanupErr)
-			}
-		}()
+		database, cleanup := createRepeatedUpdateDatabase(t, ctx, dbs[0], 10*time.Second)
+		defer cleanup()
 		syncAuthenticatedClusterCommit(t, ctx, cluster)
 
 		for _, tc := range []struct {
@@ -189,17 +178,10 @@ func TestIssue31824RepeatedIgnoreLockRefresh(t *testing.T) {
 			require.NoError(t, e)
 			defer dbs[i].Close()
 		}
-		name := strings.ToLower(testutils.GetDatabaseName(t))
+		name, cleanup := createRepeatedUpdateDatabase(t, ctx, dbs[0], 15*time.Second)
+		defer cleanup()
 		table := "`" + name + "`.t"
-		_, e := dbs[0].ExecContext(ctx, "create database `"+name+"`")
-		require.NoError(t, e)
-		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
-			defer stop()
-			_, err := dbs[0].ExecContext(cleanup, "drop database if exists `"+name+"`")
-			require.NoError(t, err)
-		}()
-		_, e = dbs[0].ExecContext(ctx, "create table "+table+"(id int primary key,u int,v int,unique key uk_u(u))")
+		_, e := dbs[0].ExecContext(ctx, "create table "+table+"(id int primary key,u int,v int,unique key uk_u(u))")
 		require.NoError(t, e)
 		syncAuthenticatedClusterCommit(t, ctx, c)
 		holder, e := dbs[0].Conn(ctx)
