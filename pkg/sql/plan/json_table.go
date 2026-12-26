@@ -247,7 +247,7 @@ func (builder *QueryBuilder) buildJSONTableApply(tbl *tree.JoinTableExpr, joinTy
 			return nodeID, nil
 		}
 		ctx.binder = NewJoinOnBinder(builder, ctx)
-		conds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
+		conds, err := splitAndBindCondition(cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
 		}

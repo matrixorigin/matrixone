@@ -141,9 +141,9 @@ time3 TIMESTAMP
 );
 insert into t2 values ('1000-01-01', '0001-01-01 00:00:00.000000', '2020-01-01 00:00:00.000000');
 insert into t2 values ('1000-01-01', '9999-12-31 23:59:59.999999', '2020-01-01 00:00:00.000000');
-invalid input: invalid datetime value 9999-12-31 23:59:59.999999
+Data truncation: invalid input: invalid datetime value 9999-12-31 23:59:59.999999
 insert into t2 values ('9999-12-31', '9999-12-31 23:59:59.999999', '2020-01-01 00:00:00.000000');
-invalid input: invalid datetime value 9999-12-31 23:59:59.999999
+Data truncation: invalid input: invalid datetime value 9999-12-31 23:59:59.999999
 insert into t2 values ('1000-01-01', '0001-01-01 00:00:00.000000', '2021-01-01 00:00:00.000000');
 insert into t2 values ('1000-01-01', '0001-01-01 00:00:00.000000', '2021-01-01 00:00:00.000000');
 insert into t2 values ('1000-01-01', '0001-01-01 00:00:00.000000', '2021-01-01 00:00:00.000000');

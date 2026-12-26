@@ -4531,6 +4531,68 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 		})
 }
 
+func TestMetadataCurrentValueDoesNotAllocateOnColdService(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+		const tableID uint64 = 73
+		def := []AutoColumn{{ColName: "MiXeD", Step: 1, Offset: 50}}
+		require.NoError(t, ss[0].Create(ctx, tableID, def, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		defer func() { _ = ops[1].Rollback(ctx) }()
+
+		store := ss[1].store
+		before, err := store.GetColumns(ctx, tableID, nil)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		offset := before[0].Offset
+
+		for range 2 {
+			got, err := ss[1].CurrentValue(WithAutoIncrementEpoch(ctx, 7, nil), tableID, "mixed")
+			require.NoError(t, err)
+			require.Equal(t, offset+1, got)
+		}
+		got, err := ss[1].CurrentValue(WithAutoIncrementEpoch(ctx, 7, nil), tableID, "missing")
+		require.NoError(t, err)
+		require.Zero(t, got)
+		ss[1].mu.Lock()
+		n := len(ss[1].mu.tables)
+		ss[1].mu.Unlock()
+		require.Zero(t, n)
+		after, err := store.GetColumns(ctx, tableID, nil)
+		require.NoError(t, err)
+		require.Equal(t, offset, after[0].Offset)
+	})
+}
+
+func TestMetadataCurrentValueDoesNotLoadPrivateReset(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+		const tableID uint64 = 74
+		s := ss[0]
+		require.NoError(t, s.Create(ctx, tableID, newTestTableDef(1), ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		defer func() { _ = ops[1].Rollback(ctx) }()
+		require.NoError(t, s.SetOffset(ctx, tableID, "auto_0", 50, ops[1]))
+
+		key := privateResetKey{txnID: string(ops[1].Txn().ID), tableID: tableID}
+		s.mu.Lock()
+		private := s.mu.private[key]
+		s.mu.Unlock()
+		lazy, ok := private.(*lazyPrivateTableCache)
+		require.True(t, ok)
+
+		got, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 7, ops[1]), tableID, "auto_0")
+		require.NoError(t, err)
+		require.Equal(t, uint64(51), got)
+		lazy.mu.Lock()
+		allocated := lazy.mu.cache != nil || lazy.mu.build != nil
+		lazy.mu.Unlock()
+		require.False(t, allocated)
+		cols, err := s.store.GetColumns(ctx, tableID, ops[1])
+		require.NoError(t, err)
+		require.Len(t, cols, 1)
+		require.Equal(t, uint64(50), cols[0].Offset)
+	})
+}
+
 func TestServiceCurrentValue(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
 	mem := NewMemStore()

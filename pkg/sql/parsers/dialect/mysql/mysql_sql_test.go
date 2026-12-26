@@ -5873,6 +5873,7 @@ func TestDescribeColumnFilter(t *testing.T) {
 		stmt, err := ParseOne(context.Background(), sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
+		require.IsType(t, &tree.ShowColumns{}, stmt, sql)
 		filter := stmt.(*tree.ShowColumns).Like
 		require.NotNil(t, filter)
 		require.Equal(t, tree.ILIKE, filter.Op)
@@ -5923,6 +5924,22 @@ func TestSelectIntoUserVariables(t *testing.T) {
 	require.Len(t, again.(*tree.Select).IntoVariables(), 2)
 	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
 	require.Error(t, err)
+}
+
+func TestProjectionAssignmentRoundTrip(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select @v := 1 + 2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Equal(t, "v", stmt.(*tree.Select).AssignmentTarget())
+	sql := tree.String(stmt, dialect.MYSQL)
+	again, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err, sql)
+	defer again.Free()
+	require.Equal(t, "v", again.(*tree.Select).AssignmentTarget())
+	for _, bad := range []string{"select @v := 1 into @other", "select @v := 1 union select 2", "select @v :="} {
+		_, err := ParseOne(t.Context(), bad, 1)
+		require.Error(t, err, bad)
+	}
 }
 
 func TestLiteralCollateRoundTrip(t *testing.T) {

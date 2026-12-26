@@ -27,7 +27,7 @@ import (
 
 type varStdDevExec[
 	T float64 | types.Decimal128,
-	A types.Ints | types.UInts | types.Floats | types.Decimal64 | types.Decimal128] struct {
+	A types.Ints | types.UInts | types.Floats | types.Decimal] struct {
 	aggExec
 	isVar bool
 	isPop bool
@@ -43,14 +43,6 @@ func numericToFloat64[A types.Ints | types.UInts | types.Floats](a A, scale int3
 
 func float64ToResult(f float64, scale int32) (float64, error) {
 	return f, nil
-}
-
-func dec64ToF(d types.Decimal64, scale int32) float64 {
-	return types.Decimal64ToFloat64(d, scale)
-}
-
-func dec128ToF(d types.Decimal128, scale int32) float64 {
-	return types.Decimal128ToFloat64(d, scale)
 }
 
 func fToDec128(f float64, scale int32) (types.Decimal128, error) {
@@ -325,15 +317,17 @@ func makeVarStdDevExec(mp *mpool.MPool,
 	case types.T_float64:
 		return newVarStdDevExec[float64, float64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_decimal64:
-		return newVarStdDevExec[types.Decimal128, types.Decimal64](mp, isVar, isPop, aggID, isDistinct, param, dec64ToF, fToDec128)
+		return newVarStdDevExec[types.Decimal128, types.Decimal64](mp, isVar, isPop, aggID, isDistinct, param, types.Decimal64ToFloat64, fToDec128)
 	case types.T_decimal128:
-		return newVarStdDevExec[types.Decimal128, types.Decimal128](mp, isVar, isPop, aggID, isDistinct, param, dec128ToF, fToDec128)
+		return newVarStdDevExec[types.Decimal128, types.Decimal128](mp, isVar, isPop, aggID, isDistinct, param, types.Decimal128ToFloat64, fToDec128)
+	case types.T_decimal256:
+		return newVarStdDevExec[float64, types.Decimal256](mp, isVar, isPop, aggID, isDistinct, param, types.Decimal256ToFloat64, float64ToResult)
 	default:
 		panic(moerr.NewInternalErrorNoCtxf("unsupported type '%v' for var/stddev", param.Oid))
 	}
 }
 
-func newVarStdDevExec[T float64 | types.Decimal128, A types.Ints | types.UInts | types.Floats | types.Decimal64 | types.Decimal128](mp *mpool.MPool, isVar bool, isPop bool, aggID int64, isDistinct bool, param types.Type, a2f func(A, int32) float64, f2t func(float64, int32) (T, error)) AggFuncExec {
+func newVarStdDevExec[T float64 | types.Decimal128, A types.Ints | types.UInts | types.Floats | types.Decimal](mp *mpool.MPool, isVar bool, isPop bool, aggID int64, isDistinct bool, param types.Type, a2f func(A, int32) float64, f2t func(float64, int32) (T, error)) AggFuncExec {
 	var exec varStdDevExec[T, A]
 	exec.mp = mp
 	exec.isVar = isVar

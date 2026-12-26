@@ -309,7 +309,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				node.Children[0] = childID
 				node.FilterList = append(node.FilterList, cantPushdownChild...)
 			}
-		} else if len(cantPushdownChild) > 0 {
+		} else if len(cantPushdownChild) > 0 || node.Limit != nil || node.Offset != nil || node.RankOption != nil {
+			// Pushing all predicates into the child does not make pagination
+			// disposable. An empty filter compiles to just its row bounds.
 			node.Children[0] = childID
 			node.FilterList = cantPushdownChild
 		} else {
