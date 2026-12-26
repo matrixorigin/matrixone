@@ -77,6 +77,16 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		want int64
 	}{
 		{"select if(1/32768, 10, 20)", 10},
+		{"select cast(16383/32768 as signed)", 0},
+		{"select cast(-16383/32768 as signed)", 0},
+		{"select cast(16383/32768 as unsigned)", 0},
+		{"select cast(16385/32768 as signed)", 1},
+		{"select cast(-16385/32768 as signed)", -1},
+		{"select cast(cast(16383/32768 as decimal(10,4)) as signed)", 1},
+		{"select (32767/32768) div (32768/32768)", 0},
+		{"select (-32767/32768) div (32768/32768)", 0},
+		{"select (32768/32768) div (32769/32768)", 0},
+		{"select (32769/32768) div (32768/32768)", 1},
 		{"select sign(sin(1/32768))", 1},
 		{"select sign(sin(-1/32768))", -1},
 		{"select sign(sin(2/32768))", 1},
@@ -103,6 +113,8 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		t.Run(tc.sql, func(t *testing.T) {
 			_, folded := bindAndFoldDivision(t, tc.sql, 4)
 			switch v := folded.GetLit().GetValue().(type) {
+			case *plan.Literal_U64Val:
+				require.Equal(t, uint64(tc.want), v.U64Val)
 			case *plan.Literal_I64Val:
 				require.Equal(t, tc.want, v.I64Val)
 			case *plan.Literal_Dval:

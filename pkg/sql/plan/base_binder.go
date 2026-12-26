@@ -236,10 +236,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// A nested numeric expression (e.g. ABS) must not round its
 		// division operand before the explicit conversion.
 		previous := b.division
-		b.division = divisionContext{consume: types.T(typ.Id).IsDecimal() || types.T(typ.Id).IsFloat()}
+		target := types.T(typ.Id)
+		b.division = divisionContext{consume: target.IsDecimal() || target.IsFloat() || target.IsInteger()}
 		defer func() { b.division = previous }()
 		div := decimalLiteralDivision(exprImpl.Expr)
-		if div != nil && types.T(typ.Id).IsDecimal() {
+		if div != nil && target.IsDecimal() {
 			expr, err = b.bindDivision(div, depth, &typ)
 		} else if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
@@ -3222,9 +3223,9 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	// ordinary type is propagated separately, before folding can erase the
 	// operands. Comparisons and explicit decimal casts own their conversion.
 	switch name {
-	case "floor", "ceil", "ceiling", "round", "truncate", "sign":
-		// These functions perform their own rounding. Rounding a quotient
-		// to its display scale first can move it across an integer boundary.
+	case "floor", "ceil", "ceiling", "round", "truncate", "sign", "div":
+		// DIV truncates the quotient and needs both operands at working precision.
+		// Display rounding can move either operand across an integer boundary.
 		// SIGN maps the working value to an integer and must not see a
 		// displayed zero.
 		outer := b.division
