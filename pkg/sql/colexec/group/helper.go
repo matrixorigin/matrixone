@@ -1684,10 +1684,14 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	if used < 0 {
 		return false, process.ErrExecutionResourceInvalid
 	}
-	// Keep the same one-eighth cushion used by the chunk fast path
-	// when physical headroom shrinks across parallel group workers.
-	// Waiting for zero headroom can deny even the first spill allocation.
-	limit, err := ctr.memoryGrowthParticipant.RetainedLimitWithSpillMargin(uint64(used), uint64(used)/8)
+	// Leave room for the first spill allocation only when the resident
+	// state can be merged on reload. A single-stage UDA cannot recover
+	// from an early spill request, so keep its ordinary growth share.
+	var margin uint64
+	if ctr.canSpill() {
+		margin = uint64(used) / 8
+	}
+	limit, err := ctr.memoryGrowthParticipant.RetainedLimitWithSpillMargin(uint64(used), margin)
 	if err != nil {
 		ctr.adaptiveLimit = 0
 		return false, err

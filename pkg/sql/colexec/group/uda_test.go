@@ -247,3 +247,57 @@ func TestUdaSortRollup(t *testing.T) {
 		})
 	}
 }
+
+// With room for more allocations but less than the early spill margin,
+// only aggregates whose states can be combined should request a spill.
+func TestUdaAdaptiveSpillNeedsCombine(t *testing.T) {
+	const capacity, safety = 64 << 20, 4 << 20
+	for _, combine := range []bool{true, false} {
+		t.Run(map[bool]string{true: "combine", false: "single-stage"}[combine], func(t *testing.T) {
+			available := uint64(capacity)
+			budget := process.NewMemoryHeadroomBudgetForTesting(capacity, safety,
+				func() (uint64, bool) { return available, true })
+			generation, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer generation.Close()
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			require.NoError(t, proc.SetExecutionResourceBudgetForTesting(generation))
+			g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int32)},
+				[]aggexec.AggFuncExecExpression{udaSumAgg(t, 1, combine)})
+			g.SpillMem = 0
+			allocation := installGroupTestAllocation(t, g, proc, capacity, generation)
+			defer func() {
+				g.Free(proc, false, nil)
+				finalizeGroupTestAllocation(t, g, allocation)
+			}()
+			require.NoError(t, g.Prepare(proc))
+			require.NoError(t, g.ctr.ensureMemoryGrowthParticipant(1))
+			require.NotNil(t, g.ctr.memoryGrowthParticipant)
+			input := udaInput(proc, []int32{1, 2, 1}, []int64{1, 10, 2})
+			defer input.Clean(proc.Mp())
+			_, err = g.buildOneBatch(proc, input)
+			require.NoError(t, err)
+			require.Equal(t, combine, g.ctr.canSpill())
+			spill, err := g.ctr.needAdaptiveSpillForGrowth(g.OpAnalyzer, 0)
+			require.NoError(t, err)
+			require.False(t, spill)
+
+			// The test account uses a separate registry, so its outstanding
+			// charges are subtracted from the sample as unbacked growth.
+			used := uint64(g.ctr.memUsed())
+			headroom := min(used/16, uint64(safety/2))
+			require.Positive(t, headroom)
+			available = safety + generation.Used() + headroom
+			limit, err := g.ctr.memoryGrowthParticipant.RetainedLimit(used)
+			require.NoError(t, err)
+			require.Greater(t, limit, used)
+			// Refresh the advisory limit as on a new batch, rather than
+			// reusing the ample sample cached by the previous chunk.
+			g.ctr.adaptiveLimit = 0
+			spill, err = g.ctr.needAdaptiveSpillForChunk(g.OpAnalyzer, 0)
+			require.NoError(t, err)
+			require.Equal(t, combine, spill)
+		})
+	}
+}

@@ -305,3 +305,12 @@ func (p *ExecutionMemoryGrowthParticipant) Release() bool {
 	b.memoryGrowthParticipants--
 	return true
 }
+
+// NewMemoryHeadroomBudgetForTesting builds a private budget with deterministic
+// physical samples for operator tests, without changing the live CN provider.
+func NewMemoryHeadroomBudgetForTesting(capacity, safety uint64, sample func() (uint64, bool)) *ExecutionResourceBudget {
+	b := MustNewExecutionResourceBudget(capacity, capacity)
+	b.memoryHeadroomSafety = safety
+	b.memoryHeadroomProvider = sample
+	return b
+}
