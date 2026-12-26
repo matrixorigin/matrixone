@@ -177,9 +177,8 @@ const (
 	// cache borrow separately from the transient control-packet allowance.
 	proxyBackendAuthResponseLimit     = 1024
 	proxyBackendRetainedResponseLimit = proxyBackendAuthResponseLimit + frontend.PacketHeaderLength
-	// CN waits 200ms for the ExtraInfo preface before falling back to a direct
-	// MySQL handshake. Surface writes that consume a meaningful part of that
-	// budget without logging every successful backend connection.
+	// The CN's baseline first-byte probe is 200ms. Do not rely on the longer
+	// window for active proxy peers when reporting slow ExtraInfo writes.
 	slowBackendExtraInfoWriteThreshold = 100 * time.Millisecond
 )
 
