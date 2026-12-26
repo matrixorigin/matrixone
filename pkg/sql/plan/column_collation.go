@@ -53,7 +53,7 @@ func hasRawTextKey(table *TableDef, name string) bool {
 		if !idx.Unique || !slices.Contains(idx.Parts, name) {
 			continue
 		}
-		if unicodeCIIndex(idx) {
+		if IsUnicodeCIIndex(idx) {
 			return false
 		}
 		raw = true

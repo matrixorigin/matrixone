@@ -31,21 +31,80 @@ func TestUnicodeCIIndexEncoding(t *testing.T) {
 	}{
 		{"utf8mb4_unicode_ci", true}, {"utf8mb4_bin", false}, {"utf8mb4_general_ci", false},
 	} {
-		stmt, err := mysql.ParseOne(t.Context(), "create table ci(s varchar(30) collate "+tc.collation+" unique)", 1)
-		require.NoError(t, err)
-		idx := &IndexDef{Unique: true, IndexTableName: "hidden", Parts: []string{"s"}}
-		hidden := &ColDef{Typ: Type{Id: int32(types.T_varchar)}}
-		create := &pb.CreateTable{TableDef: &TableDef{Indexes: []*IndexDef{idx}}, IndexTables: []*TableDef{{Name: "hidden", Cols: []*ColDef{hidden}}}}
-		// No rewrite is inferred from a declaration on a released table.
-		require.False(t, unicodeCIIndex(idx))
-		require.NoError(t, markUnicodeCIIndexes(stmt.(*tree.CreateTable), create))
-		require.Equal(t, tc.marked, unicodeCIIndex(idx))
-		require.Equal(t, tc.marked, types.T(hidden.Typ.Id) == types.T_varbinary)
-		keys, materialize, err := insertUniqueLockKeyPrefixLengths(idx, false)
-		require.NoError(t, err)
-		require.Equal(t, tc.marked, materialize)
-		require.Equal(t, tc.marked, keys["s"] == unicodeCIWeightPart)
-		stmt.Free()
+		t.Run(tc.collation, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			columns := "(id int primary key, s varchar(30) collate " + tc.collation
+			inline, err := runOneStmt(mock, t, "create table inline_ci "+columns+" unique)")
+			require.NoError(t, err)
+			ddl := "create table ci " + columns + ")"
+			source, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			source.Createsql = ddl
+			registerCopyTestTable(mock, source)
+			add, err := runOneStmt(mock, t, "alter table ci add unique key uk(s)")
+			require.NoError(t, err)
+			actions := add.GetDdl().GetAlterTable().GetActions()
+			require.Len(t, actions, 1)
+			standalone, err := runOneStmt(mock, t, "create unique index uk on ci(s)")
+			require.NoError(t, err)
+			for _, create := range []*pb.CreateTable{
+				inline.GetDdl().GetCreateTable(),
+				actions[0].GetAddIndex().GetIndexInfo(),
+				standalone.GetDdl().GetCreateIndex().GetIndex(),
+			} {
+				require.Len(t, create.GetTableDef().GetIndexes(), 1)
+				require.Len(t, create.IndexTables, 1)
+				idx, hidden := create.TableDef.Indexes[0], create.IndexTables[0].Cols[0]
+				require.Equal(t, tc.marked, IsUnicodeCIIndex(idx))
+				require.Equal(t, tc.marked, types.T(hidden.Typ.Id) == types.T_varbinary)
+				keys, materialize, err := insertUniqueLockKeyPrefixLengths(idx, false)
+				require.NoError(t, err)
+				require.Equal(t, tc.marked, materialize)
+				require.Equal(t, tc.marked, keys["s"] == unicodeCIWeightPart)
+			}
+		})
+	}
+}
+
+func TestUnicodeCIIndexCopyReplay(t *testing.T) {
+	const ddl = "create table ci_copy (id int primary key, k varchar(40) collate utf8mb4_unicode_ci, unique key uk(k))"
+	for _, tc := range []struct {
+		name string
+		key  types.T
+	}{
+		{"legacy", types.T_varchar},
+		{"weighted", types.T_varbinary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91500)
+			src.TableDef.Createsql = ddl
+			if tc.key == types.T_varchar {
+				// Reproduce an upgraded index with a declaration but no marker.
+				src.TableDef.Indexes[0].IndexAlgoParams = ""
+				src.IndexTables[0].Cols[0].Typ = src.TableDef.Cols[1].Typ
+			}
+			built, err := runOneStmt(mock, t, "alter table ci_copy add column note int default 7, algorithm=copy")
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			require.True(t, alter.Options.SkipIndexesCopy["uk"])
+			stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			create.InheritedRawUniqueIndexes = AlterCopyRawUniqueIndexes(t.Context(), alter.TableDef, alter.CopyTableDef)
+			replay, err := BuildPlan(mock.CurrentContext(), create, false)
+			require.NoError(t, err)
+			dst := replay.GetDdl().GetCreateTable()
+			require.Equal(t, tc.key, types.T(dst.IndexTables[0].Cols[0].Typ.Id))
+			require.Equal(t, src.TableDef.Indexes[0].IndexAlgoParams, dst.TableDef.Indexes[0].IndexAlgoParams)
+			require.Equal(t, tc.key == types.T_varbinary, IsUnicodeCIIndex(dst.TableDef.Indexes[0]))
+			require.Equal(t, tc.key == types.T_varchar, hasRawTextKey(dst.TableDef, "k"))
+
+			// A replacement key with the same logical name must be planned as new.
+			alter.CopyTableDef.Indexes[0].IndexTableName = "replacement"
+			require.Empty(t, AlterCopyRawUniqueIndexes(t.Context(), alter.TableDef, alter.CopyTableDef))
+		})
 	}
 }
 

@@ -2043,6 +2043,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
 		WithInheritedChecks(tree.InheritedChecks(qry.GetCopyTableDef())).
 		WithInheritedGenerated(tree.InheritedGeneratedForReplay(qry.GetCopyTableDef())).
+		WithInheritedRawUniqueIndexes(plan2.AlterCopyRawUniqueIndexes(c.proc.Ctx, qry.TableDef, qry.CopyTableDef)).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	originalCtx := c.proc.Ctx

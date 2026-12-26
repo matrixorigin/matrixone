@@ -16,11 +16,11 @@ package plan
 
 import (
 	"context"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"strings"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 // A released index may contain raw text despite a COLLATE declaration.
@@ -28,32 +28,70 @@ import (
 // reinterpret the stored bytes of an unmarked index on upgrade.
 const unicodeCIIndexVersion = "utf8mb4_unicode_ci_v1"
 
-func markUnicodeCIIndexes(stmt *tree.CreateTable, create *pb.CreateTable) error {
-	for _, item := range stmt.Defs {
-		col, ok := item.(*tree.ColumnTableDef)
-		if !ok || columnCollationAttribute(col.Attributes) != "utf8mb4_unicode_ci" {
-			continue
-		}
-		for _, idx := range create.TableDef.Indexes {
-			if !idx.Unique || len(idx.Parts) != 1 || idx.Parts[0] != col.Name.ColName() || idx.IndexAlgoParams != "" {
-				continue
-			}
-			for _, hidden := range create.IndexTables {
-				if hidden.Name != idx.IndexTableName || len(hidden.Cols) == 0 || types.T(hidden.Cols[0].Typ.Id) != types.T_varchar {
-					continue
-				}
-				attrs, err := catalog.IndexParamsMapToJsonString(map[string]string{"key_encoding": unicodeCIIndexVersion})
-				if err != nil {
-					return err
-				}
-				idx.IndexAlgoParams = attrs
-				hidden.Cols[0].Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
-			}
-		}
+type uniqueIndexEncoding struct {
+	columnCollations   map[string]string
+	legacyBinaryPrefix map[string]bool
+	rawUnique          map[string]bool
+}
+
+// Decide the marker and physical key type together, after prefix and order
+// options have been recorded. All three ways to create a UNIQUE use this path.
+func (enc uniqueIndexEncoding) markUnicodeCIIndex(idx *IndexDef, key *ColDef) error {
+	if !idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" ||
+		types.T(key.Typ.Id) != types.T_varchar || enc.columnCollations[idx.Parts[0]] != "utf8mb4_unicode_ci" ||
+		enc.rawUnique[sqlcompat.ToLower(idx.IndexName)] {
+		return nil
 	}
+	params, err := catalog.IndexParamsMapToJsonString(map[string]string{"key_encoding": unicodeCIIndexVersion})
+	if err != nil {
+		return err
+	}
+	idx.IndexAlgoParams = params
+	key.Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
 	return nil
 }
-func unicodeCIIndex(idx *IndexDef) bool {
+
+// AlterCopyRawUniqueIndexes preserves the physical representation of surviving
+// raw VARCHAR keys. Match the hidden table and column identity, since a name
+// can be reused by DROP/ADD in the same ALTER.
+func AlterCopyRawUniqueIndexes(ctx context.Context, source, target *TableDef) map[string]bool {
+	var raw map[string]bool
+	var collations map[string]string
+	for _, old := range source.GetIndexes() {
+		if !old.Unique || len(old.Parts) != 1 || old.IndexAlgoParams != "" || old.IndexTableName == "" {
+			continue
+		}
+		if collations == nil {
+			collations, _ = declaredColumnCollations(ctx, source)
+			if len(collations) == 0 {
+				return nil
+			}
+		}
+		if collations[old.Parts[0]] != "utf8mb4_unicode_ci" {
+			continue
+		}
+		for _, idx := range target.GetIndexes() {
+			if idx.IndexTableName != old.IndexTableName || idx.IndexName != old.IndexName ||
+				!idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" {
+				continue
+			}
+			src, dst := FindColumn(source.Cols, old.Parts[0]), FindColumn(target.Cols, idx.Parts[0])
+			if src == nil || dst == nil || src.ColId != dst.ColId || src.Seqnum != dst.Seqnum ||
+				types.T(src.Typ.Id) != types.T_varchar || src.Typ.Id != dst.Typ.Id {
+				continue
+			}
+			if raw == nil {
+				raw = make(map[string]bool)
+			}
+			raw[sqlcompat.ToLower(idx.IndexName)] = true
+			break
+		}
+	}
+	return raw
+}
+
+// IsUnicodeCIIndex reports whether backfill and DML must use Unicode weights.
+func IsUnicodeCIIndex(idx *IndexDef) bool {
 	if idx == nil || !idx.Unique || len(idx.Parts) != 1 || !strings.Contains(idx.IndexAlgoParams, unicodeCIIndexVersion) {
 		return false
 	}
@@ -86,7 +124,7 @@ func decodeIndexPrefixTransform(transform int) (length int, binaryBytesV1 bool) 
 }
 
 func indexPartTransforms(idx *IndexDef) (map[string]int, error) {
-	if unicodeCIIndex(idx) {
+	if IsUnicodeCIIndex(idx) {
 		return map[string]int{idx.Parts[0]: unicodeCIWeightPart}, nil
 	}
 	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
@@ -126,7 +164,7 @@ func (b *baseBinder) unicodeCIColumn(arg *Expr) bool {
 		return false
 	}
 	for _, idx := range table.Indexes {
-		if unicodeCIIndex(idx) && idx.Parts[0] == table.Cols[col.ColPos].Name {
+		if IsUnicodeCIIndex(idx) && idx.Parts[0] == table.Cols[col.ColPos].Name {
 			return true
 		}
 	}
