@@ -16,9 +16,12 @@ package fulltext
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -184,11 +187,34 @@ func tokenPredicate(p *Pattern) string {
 	return fmt.Sprintf("word COLLATE utf8mb4_0900_ai_ci LIKE '%s' ESCAPE '!'", escape(text))
 }
 
+// The classic index also stores short tokens and stopwords. Apply the default
+// Boolean parser's lookup policy here, leaving other parsers and phrase positions
+// alone. A required term with no postings must still constrain its siblings.
+var booleanStopwords = []string{
+	"about", "are", "com", "for", "from", "how", "that", "the", "this", "und",
+	"was", "what", "when", "where", "who", "will", "with", "www",
+}
+
+func defaultWordParser(parser string) bool { return parser == "" || parser == "default" }
+
+// Count characters within a Latin token. Wider ngram runs (including CJK)
+// have their own prefix semantics and must keep using the tokenizer.
+func shortBooleanWord(word string) bool {
+	n := 0
+	for _, r := range word {
+		n++
+		if n >= 3 || !tokenizer.IsNgramLatin(r) || !unicode.Is(unicode.Latin, r) {
+			return false
+		}
+	}
+	return n > 0
+}
+
 // TEXT is a word. For english, it is fine to have a simple filter word = 'word".
 // For Chinese, word should be tokenize into ngram
 func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, error) {
 
-	if mode == int64(tree.FULLTEXT_BOOLEAN) && defaultWordParser(parser) && ignoredBooleanWord(p.Text) {
+	if mode == int64(tree.FULLTEXT_BOOLEAN) && defaultWordParser(parser) && (shortBooleanWord(p.Text) || slices.Contains(booleanStopwords, p.Text)) {
 		return fmt.Sprintf("SELECT doc_id FROM %s WHERE false", idxtbl), nil
 	}
 	if parser == "json_value" {
@@ -212,13 +238,22 @@ func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, e
 	return sql, nil
 }
 
-// Prefix queries can still match longer words when their prefix itself
-// is not indexed by InnoDB. Older MO indexes also contain the bare term.
+// Keep prefix_eq available to the index, then exclude ineligible matching
+// tokens. For example, th* matches theatre but neither th, the nor that.
 func skipIgnoredPrefix(parser, column, prefix string) string {
-	if !defaultWordParser(parser) || !ignoredBooleanWord(prefix) {
+	if !defaultWordParser(parser) || prefix == "" {
 		return ""
 	}
-	return fmt.Sprintf(" AND %s <> '%s'", column, escape(prefix))
+	var filter strings.Builder
+	if shortBooleanWord(prefix) {
+		fmt.Fprintf(&filter, " AND char_length(%s) >= 3", column)
+	}
+	for _, stop := range booleanStopwords {
+		if strings.HasPrefix(stop, prefix) {
+			fmt.Fprintf(&filter, " AND %s <> '%s'", column, stop)
+		}
+	}
+	return filter.String()
 }
 
 // PLUS node as JOIN.  Index is from TEXT/STAR node

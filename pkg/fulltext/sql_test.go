@@ -283,15 +283,31 @@ func TestPhraseTopKBM25SQL(t *testing.T) {
 
 func TestBooleanDefaultWordLookup(t *testing.T) {
 	mode := int64(tree.FULLTEXT_BOOLEAN)
-	for _, term := range []string{"+xy", "+the"} {
+	for _, term := range []string{"+xy", "+Àb", "+the", "+xy +database", "+database +the", "+xy +(<popular >database)"} {
 		ps, err := ParsePattern(term, mode, "")
 		require.NoError(t, err)
 		sql, err := PatternToSql(ps, mode, "idx", "", ALGO_TFIDF)
 		require.NoError(t, err)
 		require.Contains(t, sql, "WHERE false")
 	}
+	for _, term := range []string{"+t*", "+must +t*", "+must -t*"} {
+		ps, err := ParsePattern(term, mode, "default")
+		require.NoError(t, err)
+		sql, err := PatternToSql(ps, mode, "idx", "default", ALGO_TFIDF)
+		require.NoError(t, err)
+		require.Contains(t, sql, "prefix_eq(")
+		require.Contains(t, sql, "char_length(")
+		require.Contains(t, sql, "word) >= 3")
+		require.Contains(t, sql, "word <> 'that'")
+		require.Contains(t, sql, "word <> 'the'")
+		require.NotContains(t, sql, "word <> 'with'")
+	}
 	require.Equal(t, " AND word <> 'the'", skipIgnoredPrefix("", "word", "the"))
 	require.Empty(t, skipIgnoredPrefix("ngram", "word", "the"))
+	require.Empty(t, skipIgnoredPrefix("json_value", "word", "th"))
+	require.Empty(t, skipIgnoredPrefix("", "word", "中文"))
+	require.False(t, shortBooleanWord("中文"))
+	require.False(t, shortBooleanWord("àbc"))
 	words := []*Pattern{{Text: "no_prefix", Operator: TEXT}}
 	SetLike0900(words)
 	require.Contains(t, tokenPredicate(words[0]), "LIKE 'no!_prefix' ESCAPE '!'")
