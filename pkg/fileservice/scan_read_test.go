@@ -117,12 +117,19 @@ func TestScanReadEvictionReservationNotStolen(t *testing.T) {
 func TestScanReadFullObjectHandoff(t *testing.T) {
 	fs, storage, data := newDownloadContractFS(t, time.Hour)
 	ctx, stats := perfcounter.WithScanReadStats(t.Context())
-	v := IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 1024, Size: 8}}}
+	// A single uncontended registry lookup can take less than one clock
+	// tick. Accumulate lookups in one scan, all before the gated tail.
+	v := IOVector{FilePath: "object", Entries: make([]IOEntry, 32)}
+	for i := range v.Entries {
+		v.Entries[i] = IOEntry{Offset: 1024 + int64(i)*8, Size: 8}
+	}
 	defer v.Release()
 	done := make(chan error, 1)
 	go func() { done <- fs.Read(ctx, &v) }()
 	requireReturns(t, done)
-	require.Equal(t, data[1024:1032], v.Entries[0].Data)
+	for _, entry := range v.Entries {
+		require.Equal(t, data[entry.Offset:entry.Offset+entry.Size], entry.Data)
+	}
 	elapsed := stats.Load(perfcounter.S3ReadNS)
 	require.Positive(t, elapsed)
 	require.Positive(t, stats.Load(perfcounter.DownloadRegistryWaitNS))
