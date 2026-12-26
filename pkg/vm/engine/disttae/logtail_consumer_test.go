@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -54,6 +55,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail/service"
 )
+
+type observedDoneContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *observedDoneContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
 
 func TestCheckPeerReadBarrierReady(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -744,6 +756,37 @@ func TestAcquireAppliedLogtailReadBarrierFailsClosed(t *testing.T) {
 	})
 }
 
+func TestSubscriptionPollSharesReadLock(t *testing.T) {
+	var c PushClient
+	ent := &subEntry{state: Subscribing}
+	c.subscribed.m = map[uint64]*subEntry{2: ent}
+	// Simulate a concurrent logtail reader. Polls of existing records must
+	// not queue a writer and block other readers.
+	c.subscribed.rw.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ok, state, current, err := c.pollSubscriptionChange(t.Context(), 1, 2, Subscribing)
+		assert.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, Subscribing, state)
+		assert.Same(t, ent, current)
+		ok, state, current, err = c.pollSubscriptionChange(t.Context(), 1, 2, Unsubscribing)
+		assert.Same(t, ent, current)
+		assert.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, Subscribing, state)
+	}()
+	select {
+	case <-done:
+		c.subscribed.rw.RUnlock()
+	case <-time.After(2 * time.Second):
+		c.subscribed.rw.RUnlock()
+		<-done
+		t.Fatal("polling an existing subscription required a write lock")
+	}
+}
+
 func TestPushClient_GetState(t *testing.T) {
 	var c PushClient
 	c.subscribed.m = make(map[uint64]*subEntry)
@@ -1070,7 +1113,7 @@ func TestPushClient_DoGCUnusedTable(t *testing.T) {
 		ent.lastTs.Store(time.Now().Add(-time.Hour * 2).UnixNano())
 		c.subscribed.m[tid] = ent
 		ch := make(chan struct{})
-		c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+		c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 			go func() {
 				c.subscribed.rw.Lock()
 				defer c.subscribed.rw.Unlock()
@@ -1094,7 +1137,7 @@ func TestPushClient_DoGCUnusedTable(t *testing.T) {
 		ent.lastTs.Store(time.Now().Add(-time.Hour * 2).UnixNano())
 		c.subscribed.m[tid] = ent
 		ch := make(chan struct{})
-		c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+		c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 			go func() {
 				ch <- struct{}{}
 			}()
@@ -1265,49 +1308,28 @@ func TestPushClient_LoadAndConsumeLatestCkp(t *testing.T) {
 	// Test Case 1.1: Table is subscribed with SubRspReceived state, LazyLoadLatestCkp succeeds
 	dbID1, tableID1 := uint64(1), uint64(1)
 	c.SetSubscribeState(dbID1, tableID1, SubRspReceived)
-	state, err := c.loadAndConsumeLatestCkp(ctx, 0, tableID1, "table1", dbID1, "db1")
+	state, err := c.loadAndConsumeLatestCkp(ctx, 0, tableID1, "table1", dbID1, "db1", c.subscribed.m[tableID1])
 	assert.NoError(t, err)
 	assert.Equal(t, Subscribed, state)
 
 	// Test Case 1.2: Table is subscribed with Subscribed state
 	dbID12, tableID12 := uint64(12), uint64(12)
 	c.SetSubscribeState(dbID12, tableID12, Subscribed)
-	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID12, "table12", dbID12, "db12")
+	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID12, "table12", dbID12, "db12", c.subscribed.m[tableID12])
 	assert.NoError(t, err)
 	assert.Equal(t, Subscribed, state)
 
-	// Test Case 2.1: Table is not subscribed, subscriber is not ready
-	dbID21, tableID21 := uint64(21), uint64(21)
-	c.subscriber = &logTailSubscriber{} // not ready state
-	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID21, "table21", dbID21, "db21")
-	assert.Error(t, err)
-	assert.Equal(t, Unsubscribed, state)
-
-	// Test Case 2.2: Table is not subscribed, subscriber is ready and subscribeTable succeeds
-	dbID22, tableID22 := uint64(22), uint64(22)
-	c.subscriber = &logTailSubscriber{}
-	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
-	c.subscriber.setReady()
-	c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
-		return nil
-	}
-	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID22, "table22", dbID22, "db22")
-	assert.NoError(t, err)
-	assert.Equal(t, Subscribing, state)
-
-	// Test Case 2.3: Table is not subscribed, subscriber is ready but subscribeTable fails
-	dbID23, tableID23 := uint64(23), uint64(23)
-	c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
-		return moerr.NewInternalErrorNoCtx("mock subscribe error")
-	}
-	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID23, "table23", dbID23, "db23")
-	assert.Error(t, err)
-	assert.Equal(t, Unsubscribed, state)
+	// Reconnect cleared the table. Only the outer loop can retry after
+	// releasing the replay gate.
+	state, err = c.loadAndConsumeLatestCkp(ctx, 0, 21, "table21", 21, "db21", nil)
+	require.NoError(t, err)
+	require.Equal(t, Unsubscribed, state)
+	require.Empty(t, c.checkpointReplay)
 
 	// Test Case 3: Table exists but has other state (Unsubscribing)
 	dbID3, tableID3 := uint64(3), uint64(3)
 	c.SetSubscribeState(dbID3, tableID3, Unsubscribing)
-	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID3, "table3", dbID3, "db3")
+	state, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID3, "table3", dbID3, "db3", c.subscribed.m[tableID3])
 	assert.NoError(t, err)
 	assert.Equal(t, Unsubscribing, state)
 }
@@ -1402,9 +1424,10 @@ func TestRoutineControllerSendMethods(t *testing.T) {
 			}
 		}()
 
+		peer := &service.LogtailClient{}
 		// Call sendUnSubscribeResponse multiple times
 		for i := 0; i < 3; i++ {
-			rc.sendUnSubscribeResponse(&logtail.UnSubscribeResponse{}, time.Now())
+			rc.sendUnSubscribeResponse(&logtail.UnSubscribeResponse{}, time.Now(), peer)
 		}
 
 		// Verify that commands were added to the channel
@@ -1414,6 +1437,7 @@ func TestRoutineControllerSendMethods(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			cmd := <-rc.signalChan
 			assert.IsType(t, &cmdToConsumeUnSub{}, cmd)
+			assert.Same(t, peer, cmd.(*cmdToConsumeUnSub).client)
 		}
 	})
 
@@ -2444,7 +2468,7 @@ func TestDoGCUnusedTable_ConcurrentAccess(t *testing.T) {
 
 	// Track unsubscribe calls
 	var unsubCalls sync.Map
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		unsubCalls.Store(id.TbId, true)
 		return nil
 	}
@@ -2521,7 +2545,7 @@ func TestDoGCUnusedTable_RaceWithIsSubscribed(t *testing.T) {
 	c.subscriber.setReady()
 
 	var unsubCalled atomic.Int32
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		unsubCalled.Add(1)
 		return nil
 	}
@@ -2730,7 +2754,7 @@ func TestDoGCUnusedTable_ProtectedTables(t *testing.T) {
 	c.subscriber.setReady()
 
 	var unsubCalled atomic.Bool
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		unsubCalled.Store(true)
 		return nil
 	}
@@ -2759,7 +2783,7 @@ func TestDoGCUnusedTable_NonSubscribedState(t *testing.T) {
 	c.subscriber.setReady()
 
 	var unsubCalled atomic.Bool
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		unsubCalled.Store(true)
 		return nil
 	}
@@ -2790,7 +2814,7 @@ func TestGC_ConcurrentWithSubscribe(t *testing.T) {
 	c.subscriber.setReady()
 
 	var gcCount atomic.Int32
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		gcCount.Add(1)
 		return nil
 	}
@@ -2852,7 +2876,7 @@ func TestGC_ConcurrentWithUnsubscribe(t *testing.T) {
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
 
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		return nil
 	}
 
@@ -2978,7 +3002,7 @@ func TestGC_TimestampUpdateBetweenPhases(t *testing.T) {
 	c.subscriber.setReady()
 
 	var gcCalled atomic.Int32
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		gcCalled.Add(1)
 		return nil
 	}
@@ -3016,7 +3040,7 @@ func TestEmptyMap_Operations(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		return nil
 	}
 
@@ -3049,7 +3073,7 @@ func TestHighConcurrency_StressTest(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		return nil
 	}
 
@@ -3098,7 +3122,7 @@ func TestGC_FailedUnsubscribe(t *testing.T) {
 	c.subscriber.setReady()
 
 	var failCount atomic.Int32
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		failCount.Add(1)
 		return moerr.NewInternalErrorNoCtx("network error")
 	}
@@ -3161,7 +3185,7 @@ func TestConcurrent_GC_Subscribe_Unsubscribe_Read(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		return nil
 	}
 
@@ -3320,7 +3344,7 @@ func TestToSubIfUnsubscribed_Concurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			state, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
+			state, _, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
 			if err == nil && (state == Subscribing || state == Subscribed) {
 				successCount.Add(1)
 			}
@@ -3377,7 +3401,7 @@ func TestToSubIfUnsubscribedPreservesStateInstalledWhileWaitingReady(t *testing.
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				state, err := c.toSubIfUnsubscribed(ctx, dbID, tableID)
+				state, _, err := c.toSubIfUnsubscribed(ctx, dbID, tableID)
 				done <- result{state, err}
 			}()
 			select {
@@ -3420,10 +3444,10 @@ func TestToSubIfUnsubscribedPreservesStateInstalledWhileWaitingReady(t *testing.
 			require.Same(t, pending, got.pendingTo.Load())
 
 			if tc.state == SubRspReceived {
-				state, err := c.waitUntilSubscribingChanged(baseCtx, dbID, tableID)
+				state, _, err := c.waitForSubscriptionChange(baseCtx, dbID, tableID, Subscribing, entry)
 				require.NoError(t, err)
 				require.Equal(t, SubRspReceived, state)
-				state, err = c.toSubIfUnsubscribed(baseCtx, dbID, tableID)
+				state, _, err = c.toSubIfUnsubscribed(baseCtx, dbID, tableID)
 				require.NoError(t, err)
 				require.Equal(t, SubRspReceived, state)
 				require.Zero(t, sendCount.Load())
@@ -3461,7 +3485,7 @@ func TestToSubIfUnsubscribedConcurrentWaitReadySingleSend(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			state, err := c.toSubIfUnsubscribed(observed, dbID, tableID)
+			state, _, err := c.toSubIfUnsubscribed(observed, dbID, tableID)
 			results <- result{state, err}
 		}()
 	}
@@ -3516,7 +3540,7 @@ func TestToSubIfUnsubscribedCanceledWaitCanRetry(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		state, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
+		state, _, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
 		done <- result{state, err}
 	}()
 	select {
@@ -3537,11 +3561,132 @@ func TestToSubIfUnsubscribedCanceledWaitCanRetry(t *testing.T) {
 	require.Zero(t, c.subscribed.nextIncarnation)
 	require.Zero(t, sends.Load())
 	c.subscriber.setReady()
-	state, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
+	state, _, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
 	require.NoError(t, err)
 	require.Equal(t, Subscribing, state)
 	require.Equal(t, int32(1), sends.Load())
 	require.Equal(t, uint64(1), c.subscribed.m[100].incarnation)
+}
+
+func TestUnsubscribeTableSharesEnqueueResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &PushClient{subscriber: newLogTailSubscriber()}
+		c.subscribed.m = make(map[uint64]*subEntry)
+		c.SetSubscribeState(10, 100, Subscribed)
+		c.receivedLogTailTime.ready.Store(true)
+		peer := &service.LogtailClient{}
+		c.subscriber.swapClient(peer)
+		c.subscriber.setReady()
+		sends := 0
+		c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, client *service.LogtailClient, id api.TableID) error {
+			assert.Same(t, peer, client)
+			assert.Equal(t, api.TableID{DbId: 10, TbId: 100}, id)
+			sends++
+			if sends == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		unsubscribe := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() { done <- c.UnsubscribeTable(ctx, 0, 10, 100) }()
+			synctest.Wait()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		owner := unsubscribe(ctx)
+		follower := unsubscribe(t.Context())
+		require.Empty(t, follower, "no request has entered the queue")
+		require.True(t, c.IsSubscribed(100), "the sender must release the table lock")
+
+		other, stop := context.WithCancel(t.Context())
+		waiter := unsubscribe(other)
+		stop()
+		require.ErrorIs(t, <-waiter, context.Canceled)
+		require.Empty(t, owner)
+		cancel()
+		require.ErrorIs(t, <-owner, context.Canceled)
+		require.ErrorIs(t, <-follower, context.Canceled)
+		require.Equal(t, Subscribed, c.subscribed.m[100].state)
+
+		// A successful retry completes admission for subsequent callers
+		// even though no ACK has arrived yet.
+		require.NoError(t, c.UnsubscribeTable(t.Context(), 0, 10, 100))
+		require.NoError(t, c.UnsubscribeTable(t.Context(), 0, 10, 100))
+		require.Equal(t, Unsubscribing, c.subscribed.m[100].state)
+		require.Equal(t, 2, sends)
+	})
+}
+
+func TestSubscribeQueueDoesNotBlockOtherTables(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &PushClient{subscriber: newLogTailSubscriber()}
+		c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+		c.subscribed.eng = c.eng
+		c.subscribed.m = make(map[uint64]*subEntry)
+		c.SetSubscribeState(10, 100, Subscribed)
+		c.subscriber.setReady()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sends := 0
+		c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
+			sends++
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		done := make(chan error, 1)
+		go func() { done <- c.TryToSubscribeTable(ctx, 0, 10, 101, "db", "cold") }()
+		synctest.Wait()
+		require.Equal(t, 1, sends)
+		// Fail immediately if a regression would otherwise hang the lookup.
+		require.True(t, c.subscribed.rw.TryRLock())
+		c.subscribed.rw.RUnlock()
+		require.NoError(t, c.TryToSubscribeTable(t.Context(), 0, 10, 100, "db", "warm"))
+		changed, state, _, err := c.pollSubscriptionChange(t.Context(), 10, 101, Subscribing)
+		require.NoError(t, err)
+		require.False(t, changed)
+		require.Equal(t, Subscribing, state)
+		require.Equal(t, 1, sends)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.NotContains(t, c.subscribed.m, uint64(101))
+	})
+}
+
+func TestSubscribeSendFailureOnlyRemovesItsPendingEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state SubscribeState
+	}{
+		{"response received", SubRspReceived},
+		{"replacement pending", Subscribing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &PushClient{subscriber: newLogTailSubscriber()}
+			c.subscribed.eng = &Engine{}
+			c.subscribed.m = make(map[uint64]*subEntry)
+			c.subscriber.setReady()
+			var current *subEntry
+			c.subscriber.sendSubscribe = func(_ context.Context, id api.TableID) error {
+				require.True(t, c.subscribed.rw.TryLock())
+				c.subscribed.rw.Unlock()
+				if tc.state == SubRspReceived {
+					c.subscribed.setTableSubRspReceived(id.DbId, id.TbId)
+				} else {
+					c.SetSubscribeState(id.DbId, id.TbId, Subscribing)
+				}
+				_, current = c.subscribed.pollEntry(id.TbId)
+				return io.ErrClosedPipe
+			}
+			_, _, _, err := c.pollSubscriptionChange(t.Context(), 10, 100, Unsubscribing)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			state, ent := c.subscribed.pollEntry(100)
+			require.Equal(t, tc.state, state)
+			require.Same(t, current, ent)
+		})
+	}
 }
 
 func TestToSubIfUnsubscribedSendFailureCanRetry(t *testing.T) {
@@ -3558,94 +3703,36 @@ func TestToSubIfUnsubscribedSendFailureCanRetry(t *testing.T) {
 		}
 		return nil
 	}
-	state, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
+	state, _, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
 	require.ErrorIs(t, err, failure)
 	require.Equal(t, Unsubscribed, state)
 	require.Empty(t, c.subscribed.m)
 	require.Equal(t, uint64(1), c.subscribed.nextIncarnation)
-	state, err = c.toSubIfUnsubscribed(context.Background(), 1000, 100)
+	state, _, err = c.toSubIfUnsubscribed(context.Background(), 1000, 100)
 	require.NoError(t, err)
 	require.Equal(t, Subscribing, state)
 	require.Equal(t, 2, sends)
 	require.Equal(t, uint64(2), c.subscribed.m[100].incarnation)
 }
 
-// TestIsNotSubscribing_Concurrent tests concurrent isNotSubscribing calls
-func TestIsNotSubscribing_Concurrent(t *testing.T) {
-	ctx := context.Background()
-	var c PushClient
-	c.subscribed.m = make(map[uint64]*subEntry)
-	c.eng = &Engine{
-		partitions:  make(map[[2]uint64]*logtailreplay.Partition),
-		globalStats: &GlobalStats{},
+func TestConcurrentSubscriptionPollKeepsAttempt(t *testing.T) {
+	for _, waiting := range []SubscribeState{Subscribing, Unsubscribing} {
+		var c PushClient
+		entry := &subEntry{dbID: 1000, state: waiting}
+		c.subscribed.m = map[uint64]*subEntry{100: entry}
+
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Go(func() {
+				changed, state, current, err := c.pollSubscriptionChange(t.Context(), 1000, 100, waiting)
+				assert.NoError(t, err)
+				assert.False(t, changed)
+				assert.Equal(t, waiting, state)
+				assert.Same(t, entry, current)
+			})
+		}
+		wg.Wait()
 	}
-	c.subscribed.eng = c.eng
-	c.subscriber = &logTailSubscriber{}
-	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
-	c.subscriber.setReady()
-
-	// Pre-set table to Subscribing state
-	c.subscribed.m[100] = &subEntry{dbID: 1000, state: Subscribing}
-
-	var wg sync.WaitGroup
-	var subscribingCount atomic.Int32
-
-	// Multiple goroutines checking if table is subscribing
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ok, state, _ := c.isNotSubscribing(ctx, 1000, 100)
-			if !ok && state == Subscribing {
-				subscribingCount.Add(1)
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	// All should see Subscribing state
-	assert.Equal(t, int32(20), subscribingCount.Load())
-}
-
-// TestIsNotUnsubscribing_Concurrent tests concurrent isNotUnsubscribing calls
-func TestIsNotUnsubscribing_Concurrent(t *testing.T) {
-	ctx := context.Background()
-	var c PushClient
-	c.subscribed.m = make(map[uint64]*subEntry)
-	c.eng = &Engine{
-		partitions:  make(map[[2]uint64]*logtailreplay.Partition),
-		globalStats: &GlobalStats{},
-	}
-	c.subscribed.eng = c.eng
-	c.subscriber = &logTailSubscriber{}
-	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
-	c.subscriber.setReady()
-
-	// Pre-set table to Unsubscribing state
-	ent := &subEntry{dbID: 1000, state: Unsubscribing}
-	ent.lastTs.Store(time.Now().UnixNano())
-	c.subscribed.m[100] = ent
-
-	var wg sync.WaitGroup
-	var unsubscribingCount atomic.Int32
-
-	// Multiple goroutines checking if table is unsubscribing
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ok, state, _ := c.isNotUnsubscribing(ctx, 1000, 100)
-			if !ok && state == Unsubscribing {
-				unsubscribingCount.Add(1)
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	// All should see Unsubscribing state
-	assert.Equal(t, int32(20), unsubscribingCount.Load())
 }
 
 // TestLoadAndConsumeLatestCkp_Concurrent tests concurrent loadAndConsumeLatestCkp calls
@@ -3675,7 +3762,7 @@ func TestLoadAndConsumeLatestCkp_Concurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			state, err := c.loadAndConsumeLatestCkp(ctx, 0, 100, "test", 1000, "db")
+			state, err := c.loadAndConsumeLatestCkp(ctx, 0, 100, "test", 1000, "db", ent)
 			if err == nil && state == Subscribed {
 				successCount.Add(1)
 			}
@@ -3693,6 +3780,513 @@ func TestLoadAndConsumeLatestCkp_Concurrent(t *testing.T) {
 	c.subscribed.rw.RUnlock()
 }
 
+func TestSubscriptionLostBeforeSnapshot(t *testing.T) {
+	for _, mode := range []string{"replacement", "resubscribe", "cancel", "canceled rejoin", "send failure"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const dbID, tableID = uint64(1000), uint64(100)
+				var c PushClient
+				c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+				c.subscribed.eng = c.eng
+				c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived}}
+				c.subscriber = newLogTailSubscriber()
+				c.subscriber.setReady()
+				sends := 0
+				c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+					sends++
+					if mode == "resubscribe" {
+						return nil
+					}
+					return io.ErrClosedPipe
+				}
+
+				// Pause replay at its deferred gate release, after publishing Subscribed.
+				gate := make(chan struct{})
+				c.checkpointReplay = gate
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var ps *logtailreplay.PartitionState
+				var pending bool
+				var err error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					ps, err = c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db", &pending)
+				}()
+				<-gate
+				synctest.Wait()
+				require.Equal(t, Subscribed, c.subscribed.m[tableID].state)
+				c.subscriber.setNotReady()
+				delete(c.subscribed.m, tableID)
+				delete(c.eng.partitions, [2]uint64{dbID, tableID})
+				c.checkpointReplay = nil
+				if mode == "canceled rejoin" {
+					cancel()
+					c.SetSubscribeState(dbID, tableID, SubRspReceived)
+					c.subscriber.setReady()
+				}
+				close(gate)
+				synctest.Wait()
+
+				switch mode {
+				case "resubscribe":
+					c.subscriber.setReady()
+					synctest.Wait()
+					require.Equal(t, 1, sends)
+					c.subscribed.setTableSubRspReceived(dbID, tableID)
+					<-done
+					require.NoError(t, err)
+					require.NotNil(t, ps)
+					require.Same(t, c.subscribed.m[tableID].partition.Snapshot(), ps)
+					require.False(t, pending)
+					require.Equal(t, 1, sends)
+				case "replacement":
+					part := c.eng.GetOrCreateLatestPart(ctx, 0, dbID, tableID)
+					ent := c.subscribed.newEntry(dbID, tableID, Subscribed)
+					ent.partition = part
+					ent.pendingTo.Store(&timestamp.Timestamp{PhysicalTime: 1})
+					c.subscribed.m[tableID] = ent
+					c.subscriber.setReady()
+					<-done
+					require.NoError(t, err)
+					require.Same(t, part.Snapshot(), ps)
+					require.True(t, pending)
+					require.Zero(t, sends)
+				case "cancel", "canceled rejoin":
+					cancel()
+					<-done
+					require.ErrorIs(t, err, context.Canceled)
+					require.Nil(t, ps)
+					require.Zero(t, sends)
+					if mode == "canceled rejoin" {
+						require.False(t, c.subscribed.m[tableID].retrySubscribe)
+					}
+				case "send failure":
+					c.subscriber.setReady()
+					<-done
+					require.ErrorIs(t, err, io.ErrClosedPipe)
+					require.Nil(t, ps)
+					require.Equal(t, 1, sends)
+					require.Empty(t, c.subscribed.m)
+				}
+			})
+		})
+	}
+}
+
+func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c.subscribed.eng = c.eng
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived}}
+	c.subscriber = newLogTailSubscriber()
+	c.subscriber.setReady()
+	var sends int
+	c.subscriber.sendUnSubscribeForClient = func(_ context.Context, _ *service.LogtailClient, id api.TableID) error {
+		require.Equal(t, api.TableID{DbId: dbID, TbId: tableID}, id)
+		sends++
+		return nil
+	}
+
+	// Cancel only after this caller has joined the response and is waiting
+	// for checkpoint admission. The response now belongs to this attempt.
+	c.checkpointReplay = make(chan struct{}, 1)
+	c.checkpointReplay <- struct{}{}
+	base, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &observedDoneContext{Context: base, entered: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- c.TryToSubscribeTable(ctx, 0, dbID, tableID, "db", "t") }()
+	select {
+	case <-ctx.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscription did not reach checkpoint admission")
+	}
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	<-c.checkpointReplay
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+
+	state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
+	require.NoError(t, err)
+	require.Equal(t, Unsubscribing, state)
+	require.Equal(t, 1, sends)
+	require.Equal(t, Unsubscribing, c.subscribed.m[tableID].state)
+	oldPart := &logtailreplay.Partition{}
+	c.eng.partitions[[2]uint64{dbID, tableID}] = oldPart
+	c.subscriber.sendSubscribe = func(_ context.Context, id api.TableID) error {
+		require.Equal(t, api.TableID{DbId: dbID, TbId: tableID}, id)
+		sends++
+		return nil
+	}
+	ok, state, _, err := c.pollSubscriptionChange(context.Background(), dbID, tableID, Unsubscribing)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, Unsubscribing, state)
+	require.Equal(t, 1, sends, "fresh subscription must wait for TN ack")
+
+	// A late response must not revive the checkpoint while TN retires it.
+	c.subscribed.setTableSubRspReceived(dbID, tableID)
+	require.Equal(t, Unsubscribing, c.subscribed.m[tableID].state)
+	c.subscribed.setTableUnsubscribe(dbID, tableID)
+	require.NotContains(t, c.subscribed.m, tableID)
+	require.NotContains(t, c.eng.partitions, [2]uint64{dbID, tableID})
+	ok, state, _, err = c.pollSubscriptionChange(context.Background(), dbID, tableID, Unsubscribing)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, Subscribing, state)
+	require.Equal(t, 2, sends)
+	c.subscribed.setTableSubRspReceived(dbID, tableID)
+	require.False(t, c.subscribed.m[tableID].retrySubscribe)
+	state, err = c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
+	require.NoError(t, err)
+	require.Equal(t, Subscribed, state)
+	require.NotSame(t, oldPart, c.eng.partitions[[2]uint64{dbID, tableID}])
+}
+
+func TestFailedCheckpointReplayUnsubscribeSendFailureCanRetry(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived, retrySubscribe: true}}
+	c.subscriber = newLogTailSubscriber()
+	c.subscriber.sendUnSubscribeForClient = func(context.Context, *service.LogtailClient, api.TableID) error {
+		return moerr.NewInternalErrorNoCtx("send failed")
+	}
+	state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
+	require.Error(t, err)
+	require.Equal(t, InvalidSubState, state)
+	require.Equal(t, SubRspReceived, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+}
+
+func TestFailedCheckpointReplayConcurrentRetrySendsOneUnsubscribe(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived, retrySubscribe: true}}
+	c.subscriber = newLogTailSubscriber()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var sends atomic.Int32
+	c.subscriber.sendUnSubscribeForClient = func(context.Context, *service.LogtailClient, api.TableID) error {
+		sends.Add(1)
+		close(started)
+		<-release
+		return nil
+	}
+	type result struct {
+		state SubscribeState
+		err   error
+	}
+	results := make(chan result, 2)
+	attempt := c.subscribed.m[tableID]
+	retry := func() {
+		state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", attempt)
+		results <- result{state, err}
+	}
+	go retry()
+	<-started
+	go retry()
+	close(release)
+	for range 2 {
+		r := <-results
+		require.NoError(t, r.err)
+		require.Equal(t, Unsubscribing, r.state)
+	}
+	require.Equal(t, int32(1), sends.Load())
+}
+
+func TestCanceledSubscribeResponsePreservesRetryMarker(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c.subscribed.eng = c.eng
+	c.subscribed.m = make(map[uint64]*subEntry)
+	c.subscriber = newLogTailSubscriber()
+	c.subscriber.setReady()
+	sent := make(chan struct{})
+	c.subscriber.sendSubscribe = func(_ context.Context, id api.TableID) error {
+		require.Equal(t, api.TableID{DbId: dbID, TbId: tableID}, id)
+		close(sent)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db")
+		result <- err
+	}()
+	<-sent
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.Equal(t, Subscribing, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+
+	// The TN response arrives with a checkpoint after the query has given up.
+	part := logtailreplay.NewPartition("", nil, 0, dbID, tableID, nil)
+	require.NoError(t, part.Lock(context.Background()))
+	checkpointState, publish := part.MutateState()
+	checkpointState.AppendCheckpoint("invalid;invalid", part)
+	publish()
+	part.Unlock()
+	c.eng.partitions[[2]uint64{dbID, tableID}] = part
+	c.subscribed.setTableSubRspReceived(dbID, tableID)
+	require.Equal(t, SubRspReceived, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+	var unsubs int
+	c.subscriber.sendUnSubscribeForClient = func(context.Context, *service.LogtailClient, api.TableID) error {
+		unsubs++
+		return nil
+	}
+	state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
+	require.NoError(t, err)
+	require.Equal(t, Unsubscribing, state)
+	require.Equal(t, 1, unsubs)
+}
+
+func TestCanceledSubscriptionPollDoesNotAdoptAnotherRequest(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	for _, tc := range []struct {
+		name          string
+		waiting, next SubscribeState
+	}{
+		{"response after replacement", Subscribing, SubRspReceived},
+		{"another caller resubscribed", Unsubscribing, Subscribing},
+		{"another caller received a response", Unsubscribing, SubRspReceived},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c PushClient
+			c.subscribed.m = make(map[uint64]*subEntry)
+			c.SetSubscribeState(dbID, tableID, tc.waiting)
+			// The ticker already won the select. Cancellation and replacement
+			// happen before the poll gets to read the new entry.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			c.SetSubscribeState(dbID, tableID, tc.next)
+			changed, _, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, tc.waiting)
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, changed)
+			require.Nil(t, current)
+			require.False(t, c.subscribed.m[tableID].retrySubscribe)
+		})
+	}
+}
+
+func TestCanceledSubscribeWaitDoesNotMarkReplacement(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: Subscribing}}
+	c.subscriber = newLogTailSubscriber()
+	attempt := c.subscribed.m[tableID]
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := c.waitForSubscriptionChange(ctx, dbID, tableID, Subscribing, attempt)
+		result <- err
+	}()
+	replacement := &subEntry{dbID: dbID, state: Subscribing}
+	c.subscribed.rw.Lock()
+	c.subscribed.m[tableID] = replacement
+	c.subscribed.rw.Unlock()
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.False(t, replacement.retrySubscribe)
+}
+
+func TestCanceledSubscribeWaitAfterResponseMarksOriginalAttempt(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.eng = &Engine{}
+	c.subscribed.eng = c.eng
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: Subscribing}}
+	attempt := c.subscribed.m[tableID]
+	c.subscribed.setTableSubRspReceived(dbID, tableID)
+	require.Same(t, attempt, c.subscribed.m[tableID])
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := c.waitForSubscriptionChange(ctx, dbID, tableID, Subscribing, attempt)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, attempt.retrySubscribe)
+}
+
+func TestCanceledSubscribeAfterUnsubscribeRetryMarksReplacement(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c := &e.pClient
+	c.eng = e
+	c.subscribed.eng = e
+	old := &subEntry{dbID: dbID, state: Unsubscribing}
+	c.subscribed.m = map[uint64]*subEntry{tableID: old}
+	c.subscriber = newLogTailSubscriber()
+	c.subscriber.setReady()
+	sent := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+		close(sent)
+		<-release
+		return nil
+	}
+	base, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx := &observedDoneContext{Context: base, entered: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db")
+		result <- err
+	}()
+	select {
+	case <-ctx.entered: // the caller reached the unsubscribe wait with the old entry
+	case <-base.Done():
+		t.Fatal("caller did not reach unsubscribe wait")
+	}
+	c.subscribed.setTableUnsubscribe(dbID, tableID)
+	select {
+	case <-sent: // the retry created and sent a replacement subscription
+	case <-base.Done():
+		t.Fatal("replacement subscription was not sent")
+	}
+	cancel()
+	unblock()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled subscription did not return")
+	}
+	require.NotSame(t, old, c.subscribed.m[tableID])
+	require.Equal(t, Subscribing, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+}
+
+func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c := &e.pClient
+	c.eng = e
+	c.subscribed.eng = c.eng
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived, retrySubscribe: true}}
+	c.subscriber = newLogTailSubscriber()
+	oldClient, newClient := &service.LogtailClient{}, &service.LogtailClient{}
+	c.subscriber.swapClient(oldClient)
+	entered := make(chan *service.LogtailClient, 1)
+	release := make(chan struct{})
+	c.subscriber.sendUnSubscribeForClient = func(_ context.Context, client *service.LogtailClient, _ api.TableID) error {
+		entered <- client
+		<-release
+		return nil
+	}
+	type result struct {
+		state SubscribeState
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
+		done <- result{state, err}
+	}()
+	require.Same(t, oldClient, <-entered)
+	require.Empty(t, c.checkpointReplay, "retry must not retain the replay gate during network admission")
+	c.subscriber.swapClient(newClient)
+	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribe: &unsubscribeRequest{client: newClient}}
+	c.subscribed.rw.Lock()
+	c.subscribed.m[tableID] = replacement
+	c.subscribed.rw.Unlock()
+	close(release)
+	r := <-done
+	require.NoError(t, r.err)
+	require.Equal(t, Unsubscribing, r.state)
+	oldAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: oldClient}
+	require.NoError(t, oldAck.action(context.Background(), e, nil))
+	require.Same(t, replacement, c.subscribed.m[tableID])
+	newAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: newClient}
+	require.NoError(t, newAck.action(context.Background(), e, nil))
+	require.NotContains(t, c.subscribed.m, tableID)
+}
+
+func TestGCUnsubscribeStaysOnOriginalClient(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c := &e.pClient
+	c.eng = e
+	c.subscribed.eng = e
+	old := &subEntry{dbID: dbID, state: Subscribed}
+	old.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	c.subscribed.m = map[uint64]*subEntry{tableID: old}
+	c.subscriber = newLogTailSubscriber()
+	oldClient, newClient := &service.LogtailClient{}, &service.LogtailClient{}
+	c.subscriber.swapClient(oldClient)
+	entered := make(chan *service.LogtailClient, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	c.subscriber.sendUnSubscribeForClient = func(_ context.Context, client *service.LogtailClient, _ api.TableID) error {
+		entered <- client
+		<-release
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		c.doGCUnusedTable(context.Background())
+		close(done)
+	}()
+	select {
+	case peer := <-entered:
+		require.Same(t, oldClient, peer)
+	case <-time.After(5 * time.Second):
+		t.Fatal("GC did not send unsubscribe")
+	}
+	c.subscriber.swapClient(newClient)
+	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribe: &unsubscribeRequest{client: newClient}}
+	c.subscribed.rw.Lock()
+	c.subscribed.m[tableID] = replacement
+	c.subscribed.rw.Unlock()
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GC did not finish sending unsubscribe")
+	}
+	oldAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: oldClient}
+	require.NoError(t, oldAck.action(context.Background(), e, nil))
+	require.Same(t, replacement, c.subscribed.m[tableID])
+	newAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: newClient}
+	require.NoError(t, newAck.action(context.Background(), e, nil))
+	require.NotContains(t, c.subscribed.m, tableID)
+}
+
+func TestGCUnusedFailedCheckpointSubscription(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	var c PushClient
+	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived, retrySubscribe: true}}
+	c.subscribed.m[tableID].lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	c.subscriber = newLogTailSubscriber()
+	var sends int
+	c.subscriber.sendUnSubscribeForClient = func(context.Context, *service.LogtailClient, api.TableID) error {
+		sends++
+		return moerr.NewInternalErrorNoCtx("send failed")
+	}
+	c.doGCUnusedTable(context.Background())
+	require.Equal(t, 1, sends)
+	require.Equal(t, SubRspReceived, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+
+	// A failed send backs off, then retries when the entry ages again.
+	c.doGCUnusedTable(context.Background())
+	require.Equal(t, 1, sends)
+	c.subscribed.m[tableID].lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	c.subscriber.sendUnSubscribeForClient = func(context.Context, *service.LogtailClient, api.TableID) error {
+		sends++
+		return nil
+	}
+	c.doGCUnusedTable(context.Background())
+	require.Equal(t, 2, sends)
+	require.Equal(t, Unsubscribing, c.subscribed.m[tableID].state)
+}
+
 // TestConcurrent_ReadWrite_SameTable tests concurrent read and write on same table
 // This is the core reason why we need careful locking
 func TestConcurrent_ReadWrite_SameTable(t *testing.T) {
@@ -3707,7 +4301,7 @@ func TestConcurrent_ReadWrite_SameTable(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		return nil
 	}
 
@@ -3848,7 +4442,7 @@ func TestAllWriteOperations_Concurrent(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		return nil
 	}
 
@@ -3913,7 +4507,8 @@ func TestAllWriteOperations_Concurrent(t *testing.T) {
 				return
 			default:
 				for i := uint64(30); i < 50; i++ {
-					c.subscribed.clearTable(1000, i)
+					_, ent := c.subscribed.pollEntry(i)
+					c.subscribed.clearTable(i, ent)
 				}
 			}
 		}
@@ -4017,7 +4612,7 @@ func TestGC_FailureRetry(t *testing.T) {
 	c.subscriber.setReady()
 
 	var callCount atomic.Int32
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		callCount.Add(1)
 		return moerr.NewInternalErrorNoCtx("network error")
 	}
@@ -4073,7 +4668,7 @@ func TestGC_PartialFailure(t *testing.T) {
 	c.subscriber.setReady()
 
 	// Fail for odd table IDs, succeed for even
-	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
 		if id.TbId%2 == 1 {
 			return moerr.NewInternalErrorNoCtx("network error")
 		}
@@ -4208,4 +4803,26 @@ func TestIsSubscribed_StateChangeAfterCheck(t *testing.T) {
 	// Both should be non-zero in a proper concurrent test (initial read guarantees >=10)
 	assert.True(t, trueCount >= 10, "should have successful reads")
 	assert.True(t, falseCount > 0, "should observe non-subscribed states as well")
+}
+
+func TestSubscriptionWaitHandsOffOnlyTheObservedResponse(t *testing.T) {
+	const dbID, tableID = uint64(10), uint64(100)
+	for _, waiting := range []SubscribeState{Subscribing, Unsubscribing} {
+		var c PushClient
+		c.subscribed.m = make(map[uint64]*subEntry)
+		c.SetSubscribeState(dbID, tableID, waiting)
+		old := c.subscribed.m[tableID]
+		c.subscribed.setTableSubNotExist(dbID, tableID)
+		state, response, err := c.waitForSubscriptionChange(t.Context(), dbID, tableID, waiting, old)
+		require.NoError(t, err)
+		require.Equal(t, SubRspTableNotExist, state)
+		require.Same(t, c.subscribed.m[tableID], response)
+
+		// Another waiter can consume the same error and start over first.
+		c.subscribed.clearTable(tableID, response)
+		c.SetSubscribeState(dbID, tableID, Subscribing)
+		replacement := c.subscribed.m[tableID]
+		c.subscribed.clearTable(tableID, response)
+		require.Same(t, replacement, c.subscribed.m[tableID])
+	}
 }

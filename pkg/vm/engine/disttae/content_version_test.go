@@ -75,7 +75,7 @@ func TestTableContentVersionsRequireSnapshotAndContinuity(t *testing.T) {
 
 	// Reusing the same table ID and data revision after a subscription gap is
 	// insufficient: the subscription owner must establish fresh continuity.
-	e.pClient.subscribed.clearTable(10, 42)
+	e.pClient.subscribed.clearTable(42, e.pClient.subscribed.m[42])
 	require.False(t, read())
 	e.pClient.subscribed.setTableSubscribed(10, 42)
 	require.True(t, read())
