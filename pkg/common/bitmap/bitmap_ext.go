@@ -170,7 +170,7 @@ func (n *Bitmap) ToI64Array(out *[]int64) []int64 {
 // the last of them (all ones when numBits is a multiple of 64). Words
 // missing from data read as zero, so they are simply not returned.
 func (n *Bitmap) liveWords() ([]uint64, uint64) {
-	nwords := int((n.numBits + 63) / 64)
+	nwords := n.NumWords()
 	tail := ^uint64(0)
 	if len(n.data) < nwords {
 		return n.data, tail
@@ -190,7 +190,7 @@ func AppendRows[T int64 | uint64 | int | int32 | uint32](n *Bitmap, dst []T) []T
 	}
 	dst = slices.Grow(dst, int(n.popCount))
 	if n.shift != 0 {
-		for i := range n.nwords() {
+		for i := range n.backedWords() {
 			w := n.lword(i)
 			for w != 0 {
 				dst = append(dst, T(i*64+bits.TrailingZeros64(w)))
@@ -200,9 +200,9 @@ func AppendRows[T int64 | uint64 | int | int32 | uint32](n *Bitmap, dst []T) []T
 		return dst
 	}
 	words, tail := n.liveWords()
-	last := (n.numBits+63)/64 - 1
+	last := len(words) - 1
 	for i, w := range words {
-		if int64(i) == last {
+		if i == last {
 			w &= tail
 		}
 		base := T(i * 64)
@@ -231,7 +231,7 @@ func (n *Bitmap) ExpandBools(mask []bool, length int) []bool {
 		clear(mask) // one bulk clear beats per-word clears for sparse bitmaps
 	}
 	if n.shift != 0 {
-		for i := range n.nwords() {
+		for i := range n.backedWords() {
 			for w := n.lword(i); w != 0; w &= w - 1 {
 				if k := i*64 + bits.TrailingZeros64(w); k < length {
 					mask[k] = true
@@ -241,12 +241,12 @@ func (n *Bitmap) ExpandBools(mask []bool, length int) []bool {
 		return mask
 	}
 	words, tail := n.liveWords()
-	last := (n.numBits+63)/64 - 1
+	last := len(words) - 1
 	for i, w := range words {
 		if w == 0 {
 			continue
 		}
-		if int64(i) == last {
+		if i == last {
 			w &= tail
 		}
 		base := i * 64
@@ -312,7 +312,7 @@ func (n *Bitmap) MarshalSize() int {
 		return 0
 	}
 	if n.mp == nil {
-		return MarshalHeaderSize + n.nwords()*8
+		return MarshalHeaderSize + n.NumWords()*8
 	}
 	return MarshalHeaderSize + len(n.data)*8
 }
@@ -321,7 +321,7 @@ func (n *Bitmap) MarshalSize() int {
 func (n *Bitmap) Validate() error {
 	if n == nil || n.numBits < 0 || n.popCount < 0 ||
 		n.popCount > n.numBits ||
-		len(n.data) != int((n.numBits+63)/64) {
+		len(n.data) != n.NumWords() {
 		return moerr.NewInvalidInputNoCtx("invalid bitmap representation")
 	}
 	actual := int64(0)
@@ -428,7 +428,7 @@ func (n *Bitmap) MarshalToBytes(dst []byte) int {
 	}
 	nwords := len(n.data)
 	if n.mp == nil {
-		nwords = n.nwords()
+		nwords = n.NumWords()
 	}
 	size := MarshalHeaderSize + nwords*8
 	dst = dst[:size]
@@ -563,7 +563,7 @@ func (n *Bitmap) marshalReadOnlyTo(w io.Writer) error {
 // cleanWords returns ceil(Len/64) unshifted words with rows past Len clear,
 // the layout an owned bitmap keeps.
 func (n *Bitmap) cleanWords() []uint64 {
-	words := make([]uint64, n.nwords())
+	words := make([]uint64, n.NumWords())
 	for i := range words {
 		words[i] = n.lword(i)
 	}

@@ -73,7 +73,8 @@ func (n *Bitmap) InitView(src *Bitmap, start, end int64) {
 // Bits at or beyond nbits are ignored. The words must stay alive and
 // unchanged while n is in use. n's previous words are released first.
 func (n *Bitmap) InitReadOnlyWords(words []uint64, nbits int64) {
-	if nbits < 0 || int64(len(words)) < (nbits+63)/64 {
+	nw := (uint64(nbits) + 63) / 64
+	if nbits < 0 || uint64(len(words)) < nw {
 		panic(moerr.NewInternalErrorNoCtxf("invalid read-only bitmap: %d words for %d bits", len(words), nbits))
 	}
 	n.Free()
@@ -82,7 +83,6 @@ func (n *Bitmap) InitReadOnlyWords(words []uint64, nbits int64) {
 	if nbits == 0 {
 		return
 	}
-	nw := int((nbits + 63) / 64)
 	n.data = words[:nw:nw]
 	var count int
 	for _, w := range n.data[:nw-1] {
@@ -135,9 +135,10 @@ func (n *Bitmap) lword(i int) uint64 {
 	return w
 }
 
-// nwords is the number of logical words, ceil(Len/64).
-func (n *Bitmap) nwords() int {
-	return int((n.numBits + 63) / 64)
+// backedWords bounds scans of a view. Logical words beyond its backing
+// slice are all zero, even when the view starts inside a word.
+func (n *Bitmap) backedWords() int {
+	return min(n.NumWords(), len(n.data))
 }
 
 // lbitsFrom is bitsFrom for a read-only bitmap: the 64 rows starting at
@@ -172,7 +173,7 @@ func (n *Bitmap) shiftedNextSet(i uint64) uint64 {
 			return uint64(word)*64 + uint64(bits.TrailingZeros64(w))
 		}
 		word++
-		if word >= n.nwords() {
+		if word >= n.backedWords() {
 			return end
 		}
 		w = n.lword(word)
@@ -188,7 +189,7 @@ func (n *Bitmap) shiftedCountRange(start, end uint64) int {
 	}
 	first, last := int(start/64), int((end-1)/64)
 	count := 0
-	for i := first; i <= last; i++ {
+	for i := first; i <= last && i < len(n.data); i++ {
 		w := n.lword(i)
 		if i == first {
 			w &= ^uint64(0) << (start % 64)
@@ -210,7 +211,7 @@ func anySetNotInWords(n, other *Bitmap, start, end uint64) bool {
 		end = uint64(n.numBits)
 	}
 	first, last := int(start/64), int((end-1)/64)
-	for i := first; i <= last; i++ {
+	for i := first; i <= last && i < len(n.data); i++ {
 		w := n.lword(i)
 		if i == first {
 			w &= ^uint64(0) << (start % 64)
@@ -231,10 +232,10 @@ func anySetNotInWords(n, other *Bitmap, start, end uint64) bool {
 // isSameWords is IsSame through lword: the same number of logical words,
 // each equal.
 func isSameWords(n, b *Bitmap) bool {
-	if n.nwords() != b.nwords() {
+	if n.NumWords() != b.NumWords() {
 		return false
 	}
-	for i := range n.nwords() {
+	for i := range max(n.backedWords(), b.backedWords()) {
 		if n.lword(i) != b.lword(i) {
 			return false
 		}
@@ -245,8 +246,8 @@ func isSameWords(n, b *Bitmap) bool {
 // orBoundedWords is OrBounded for a read-only b; lim is already clamped to
 // both lengths and positive.
 func (n *Bitmap) orBoundedWords(b *Bitmap, lim int64) {
-	words := int((lim + 63) / 64)
-	for i := range words {
+	words := int((uint64(lim) + 63) / 64)
+	for i := range min(words, len(b.data)) {
 		w := b.lword(i)
 		if i == words-1 && lim%64 != 0 {
 			w &= ^uint64(0) >> uint64(64-lim%64)
@@ -258,7 +259,7 @@ func (n *Bitmap) orBoundedWords(b *Bitmap, lim int64) {
 // andWords is And for a read-only b; n has already been grown to b's
 // length.
 func (n *Bitmap) andWords(b *Bitmap) {
-	size := b.nwords()
+	size := b.NumWords()
 	n.popCount = 0
 	for i := range n.data {
 		if i < size {
@@ -276,7 +277,7 @@ func (n *Bitmap) initWithReadOnly(m *Bitmap, mp *mpool.MPool) error {
 	if err := n.prepareInit(mp); err != nil {
 		return err
 	}
-	words := m.nwords()
+	words := m.NumWords()
 	if err := n.resetWords(words); err != nil {
 		return err
 	}

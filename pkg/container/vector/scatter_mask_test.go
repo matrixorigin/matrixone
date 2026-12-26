@@ -16,6 +16,7 @@ package vector
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -83,6 +84,24 @@ func TestScatterByMaskInvertsUnionByMask(t *testing.T) {
 		}
 	}
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestScatterByMaskLongView(t *testing.T) {
+	mp := mpool.MustNewZero()
+	var base, mask bitmap.Bitmap
+	require.NoError(t, base.InitWithSize(1, mp))
+	defer base.Free()
+	base.Add(0)
+	mask.InitView(&base, 0, math.MaxInt64)
+
+	typ := types.T_int64.ToType()
+	src, dst := NewVec(typ, mp), NewVec(typ, mp)
+	defer src.Free(mp)
+	defer dst.Free(mp)
+	require.NoError(t, AppendFixed(src, int64(77), false, mp))
+	require.NoError(t, dst.ScatterByMask(src, &mask, 1, mp))
+	require.False(t, dst.IsNull(0))
+	require.Equal(t, int64(77), GetFixedAtNoTypeCheck[int64](dst, 0))
 }
 
 func TestScatterByMaskConst(t *testing.T) {

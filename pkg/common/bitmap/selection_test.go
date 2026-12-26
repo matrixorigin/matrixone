@@ -91,6 +91,49 @@ func requireSelRows(t *testing.T, want []bool, got *Bitmap) {
 	require.Equal(t, count, got.Count())
 }
 
+func TestNumWordsNearMaxInt64(t *testing.T) {
+	// A view can have a long zero tail without allocating any words for it.
+	for _, tc := range []struct {
+		length int64
+		words  int64
+	}{
+		{0, 0}, {1, 1}, {63, 1}, {64, 1}, {65, 2},
+		{math.MaxInt64 - 63, 1<<57 - 1},
+		{math.MaxInt64 - 62, 1 << 57},
+		{math.MaxInt64, 1 << 57},
+	} {
+		var view Bitmap
+		view.InitView(nil, 0, tc.length)
+		require.Equal(t, tc.words, int64(view.NumWords()), "length %d", tc.length)
+		require.Equal(t, MarshalHeaderSize+8*tc.words, int64(view.MarshalSize()))
+	}
+}
+
+func TestLongViewRetainsRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	var src Bitmap
+	require.NoError(t, src.InitWithSize(66, mp))
+	defer src.Free()
+	src.Add(65)
+
+	for _, start := range []int64{0, 1} {
+		var view, empty Bitmap
+		view.InitView(&src, start, math.MaxInt64)
+		empty.InitView(nil, start, math.MaxInt64)
+		row := uint64(65 - start)
+		require.False(t, view.IsSame(&empty))
+		require.False(t, empty.IsSame(&view))
+		require.Equal(t, 1, view.CountRange(0, uint64(view.Len())))
+		require.False(t, view.AnySetNotIn(&view, 0, uint64(view.Len())))
+		require.Equal(t, []uint64{row}, view.ToArray())
+		require.True(t, view.ExpandBools(nil, 66)[row])
+		it := view.IteratorValue()
+		require.True(t, it.HasNext())
+		require.Equal(t, row, it.Next())
+		require.False(t, it.HasNext())
+	}
+}
+
 func TestInitWithBools(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	mp := mpool.MustNewZero()

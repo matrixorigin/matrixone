@@ -48,6 +48,11 @@ func TestInitReadOnlyWords(t *testing.T) {
 
 	require.Panics(t, func() { n.InitReadOnlyWords(words[:1], 65) }, "too few words")
 	require.Panics(t, func() { n.InitReadOnlyWords(words, -1) })
+	// Reject an undersized slice before replacing the existing bitmap.
+	n.InitReadOnlyWords(words, 64)
+	require.Panics(t, func() { n.InitReadOnlyWords(words, math.MaxInt64) })
+	require.Equal(t, int64(64), n.Len())
+	require.True(t, n.Contains(63))
 
 	n.Free()
 	require.Equal(t, []uint64{1<<0 | 1<<63, 1<<1 | 1<<40, ^uint64(0)}, words, "Free leaves the words alone")

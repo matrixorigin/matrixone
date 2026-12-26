@@ -45,10 +45,11 @@ func (n *Bitmap) Word(i int) (res uint64) {
 // NumWords returns the number of words that cover n's rows, ceil(Len/64).
 // @ requires acc(n.Inv(), 1/4)
 // @ ensures acc(n.Inv(), 1/4) && n.ISeq() == old(n.ISeq()) && n.Len() == old(n.Len())
-// @ ensures res == int((n.Len()+63)/64)
+// @ ensures res == int((uint64(n.Len())+63)/64)
 // @ decreases
 func (n *Bitmap) NumWords() (res int) {
-	return int((n.Len() + 63) / 64)
+	// A view can extend to MaxInt64 even when it shares only one word.
+	return int((uint64(n.Len()) + 63) / 64)
 }
 
 // OrWord sets the bits of mask in word i (i < NumWords): bit b is row 64i+b. Every row it
