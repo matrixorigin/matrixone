@@ -2092,6 +2092,11 @@ var supportedOperators = []FuncNew{
 				retType:    func(args []types.Type) types.Type { return args[0] },
 				newOp:      func() executeLogicOfOverload { return queryPublicationDivide },
 			},
+			{
+				overloadId: WorkingDivideOverload,
+				retType:    func(args []types.Type) types.Type { return args[0] },
+				newOp:      func() executeLogicOfOverload { return workingDivide },
+			},
 		},
 	},
 

@@ -373,7 +373,7 @@ func (b *queryPublicationBinding) decimalIntegerDivideDomainIsCompatible(ctx con
 		operands = targets
 	}
 	for i, operand := range operands {
-		_, frozenScale := queryPublicationExactDigits(args[i].Typ)
+		_, frozenScale := exactDecimalDigits(args[i].Typ)
 		if !operand.Oid.IsDecimal() || operand.Scale != frozenScale {
 			return false
 		}
@@ -646,7 +646,7 @@ func bindQueryPublicationExactIntegerDivide(ctx context.Context, args []*Expr) (
 		if !oid.IsDecimal() && !oid.IsInteger() && oid != types.T_bool {
 			return nil, moerr.NewNotSupported(ctx, "mixed decimal integer division in a query publication")
 		}
-		operandWidths[i], operandScales[i] = queryPublicationExactDigits(arg.Typ)
+		operandWidths[i], operandScales[i] = exactDecimalDigits(arg.Typ)
 		if oid.IsUnsignedInt() {
 			out = types.T_uint64
 		}
@@ -674,7 +674,7 @@ func bindQueryPublicationExactModulo(ctx context.Context, args []*Expr) (*Expr, 
 	var width, scale int32
 	for _, arg := range args {
 		oid := types.T(arg.Typ.Id)
-		digits, fractional := queryPublicationExactDigits(arg.Typ)
+		digits, fractional := exactDecimalDigits(arg.Typ)
 		if !oid.IsDecimal() && !oid.IsInteger() && oid != types.T_bool {
 			return nil, moerr.NewNotSupported(ctx, "mixed decimal modulo in a query publication")
 		}
@@ -708,7 +708,7 @@ func bindQueryPublicationDecimalArithmetic(ctx context.Context, name string, arg
 	var declared, widths, scales [2]int32
 	for i, arg := range args {
 		oid := types.T(arg.Typ.Id)
-		declared[i], scales[i] = queryPublicationExactDigits(arg.Typ)
+		declared[i], scales[i] = exactDecimalDigits(arg.Typ)
 		if declared[i] == 0 {
 			return nil, moerr.NewNotSupported(ctx, "mixed decimal arithmetic in a query publication")
 		}
@@ -767,8 +767,8 @@ func bindQueryPublicationInteger(ctx context.Context, name string, args []*Expr,
 }
 
 func bindQueryPublicationDivide(ctx context.Context, args []*Expr, increment int32) (*Expr, error) {
-	leftWidth, leftScale := queryPublicationExactDigits(args[0].Typ)
-	rightWidth, rightScale := queryPublicationExactDigits(args[1].Typ)
+	leftWidth, leftScale := exactDecimalDigits(args[0].Typ)
+	rightWidth, rightScale := exactDecimalDigits(args[1].Typ)
 	if leftWidth == 0 || rightWidth == 0 {
 		return nil, moerr.NewNotSupported(ctx, "mixed decimal division in a query publication")
 	}
@@ -778,22 +778,28 @@ func bindQueryPublicationDivide(ctx context.Context, args []*Expr, increment int
 	if width > 38 || leftWidth > 38 || rightWidth > 38 {
 		physical = types.T_decimal256
 	}
+	return bindScaledDivide(ctx, args, Type{Id: int32(physical), Width: width, Scale: scale}, function.QueryPublicationDivideOverload)
+}
+
+// Both precision-bound overloads use the same argument conversions and carry
+// the result scale in the plan. Their rounding and SQL mode contracts differ.
+func bindScaledDivide(ctx context.Context, args []*Expr, output Type, overload int32) (*Expr, error) {
 	converted := make([]*Expr, 2)
 	for i, arg := range args {
-		digits, argScale := queryPublicationExactDigits(arg.Typ)
-		target := Type{Id: int32(physical), Width: digits, Scale: argScale}
+		digits, argScale := exactDecimalDigits(arg.Typ)
+		target := Type{Id: output.Id, Width: digits, Scale: argScale}
 		var err error
 		converted[i], err = appendCastBeforeExpr(ctx, arg, target)
 		if err != nil {
 			return nil, err
 		}
 	}
-	f := getFunctionObjRef(function.EncodeOverloadID(function.DIV, function.QueryPublicationDivideOverload), "/")
-	return &Expr{Typ: Type{Id: int32(physical), Width: width, Scale: scale},
+	f := getFunctionObjRef(function.EncodeOverloadID(function.DIV, overload), "/")
+	return &Expr{Typ: output,
 		Expr: &pb.Expr_F{F: &pb.Function{Func: f, Args: converted}}}, nil
 }
 
-func queryPublicationExactDigits(t Type) (int32, int32) {
+func exactDecimalDigits(t Type) (int32, int32) {
 	oid := types.T(t.Id)
 	if oid.IsDecimal() {
 		width := t.Width

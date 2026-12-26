@@ -2827,17 +2827,25 @@ func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.
 			if scaleAdj < 0 {
 				d256ScaleDownPow10(&rs[i], pow10a, twoStep, pow10b)
 			}
-		} else if scaleAdj == 0 || !d256MulQuo(*x, *y, -scaleAdj, false, &rs[i]) {
+		} else if scaleAdj == 0 || !d256MulQuo(*x, *y, -scaleAdj, decimalProduct, &rs[i]) {
 			return moerr.NewInvalidInputNoCtxf("Decimal256 Mul overflow: %s*%s", x.Format(scale1), y.Format(scale2))
 		}
 	}
 	return nil
 }
 
+type decimalScaleOp uint8
+
+const (
+	decimalProduct decimalScaleOp = iota
+	decimalQuotient
+	decimalTruncQuotient
+)
+
 // d256MulQuo is the cold path for a product or scaled dividend that
-// overflows before the division. Round the magnitude once, then check the
-// final coefficient. The caller handles zero divisors and NULLs.
-func d256MulQuo(x, y types.Decimal256, scale int32, divide bool, dst *types.Decimal256) bool {
+// overflows before the division. Apply the requested rounding once and
+// check the final coefficient. The caller handles zero divisors and NULLs.
+func d256MulQuo(x, y types.Decimal256, scale int32, op decimalScaleOp, dst *types.Decimal256) bool {
 	neg := d256Abs(&x) ^ d256Abs(&y)
 	var buf [32]byte
 	load := func(z *big.Int, v types.Decimal256) {
@@ -2852,12 +2860,12 @@ func d256MulQuo(x, y types.Decimal256, scale int32, divide bool, dst *types.Deci
 	load(&b, y)
 	factor.Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
 	mul, divisor := &b, &factor
-	if divide {
+	if op != decimalProduct {
 		mul, divisor = divisor, mul
 	}
 	a.Mul(&a, mul)
 	a.QuoRem(&a, divisor, &rem)
-	if rem.Lsh(&rem, 1).Cmp(divisor) >= 0 {
+	if op != decimalTruncQuotient && rem.Lsh(&rem, 1).Cmp(divisor) >= 0 {
 		a.Add(&a, big.NewInt(1))
 	}
 	if a.BitLen() > 255 {
@@ -3000,7 +3008,7 @@ func d256Div(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.
 	divGeneric := func(a, b types.Decimal256, dst *types.Decimal256) error {
 		r, _, err := a.Div(b, scale1, scale2)
 		if err != nil {
-			if d256MulQuo(a, b, scaleAdj, true, dst) {
+			if d256MulQuo(a, b, scaleAdj, decimalQuotient, dst) {
 				return nil
 			}
 			return moerr.NewInvalidInputNoCtxf("Decimal256 Div overflow: %s/%s", a.Format(scale1), b.Format(scale2))

@@ -466,6 +466,44 @@ func divFnVectorScalar(parameters []*vector.Vector, result vector.FunctionResult
 	}
 }
 
+// WorkingDivideOverload consumes an exact quotient. It truncates at the
+// last working digit. Only a later conversion to the display scale rounds.
+const WorkingDivideOverload = 3
+
+func workingDivide(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *FunctionSelectList) error {
+	left, right := parameters[0].GetType(), parameters[1].GetType()
+	out := result.GetResultVector().GetType()
+	shift := out.Scale - left.Scale + right.Scale
+	if out.Oid == types.T_decimal128 {
+		return specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal128) (z types.Decimal128, err error) {
+			err = d128IntDivOne(x, y, &z, shift, nil, 0, true, left.Scale, right.Scale)
+			return
+		}, rows)
+	}
+	return specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal256) (types.Decimal256, error) {
+		a, b := x, y
+		negative := d256Abs(&a) ^ d256Abs(&b)
+		var q types.Decimal256
+		if d256MulPow10(&a, shift) {
+			var err error
+			q, err = a.Div256Trunc(b)
+			if err != nil {
+				return q, err
+			}
+			d256Negate(&q, negative)
+		} else if !d256MulQuo(x, y, shift, decimalTruncQuotient, &q) {
+			return q, moerr.NewOutOfRange(proc.Ctx, "DECIMAL", "division")
+		}
+		// At the DECIMAL width limit the last nine-digit group is
+		// incomplete. Never turn an unrepresentable quotient into a
+		// zero that can match a write predicate.
+		if out.Scale == out.Width && d256IsZero(q) && !d256IsZero(x) {
+			return q, moerr.NewOutOfRange(proc.Ctx, "DECIMAL", "division")
+		}
+		return q, nil
+	}, rows)
+}
+
 func divFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	paramType := parameters[0].GetType()
 	switch paramType.Oid {
