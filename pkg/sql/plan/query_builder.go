@@ -3782,6 +3782,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// Use COALESCE coercion for each output column. In a comparison
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
+	var unicodeOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3849,6 +3850,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
 				if hasSetCollation {
 					setCollation.apply(&targetType)
+					// Resolve the logical domain in each branch before casts
+					// erase its provenance. Keep the existing physical type.
+					if setCollation.identity == types.EnumCollationGeneralCI && unicodeCISetOutput(subCtxList, columnIdx) {
+						unicodeOutputs = append(unicodeOutputs, columnIdx)
+					}
 				}
 			}
 
@@ -4046,6 +4052,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				},
 			},
 		})
+	}
+	for _, idx := range unicodeOutputs {
+		ctx.rememberUnicodeCI(ctx.projects[idx], true)
 	}
 	// A SQL set operation preserves a special type only when a single branch
 	// supplies it and all other branches are untyped NULLs. Two ENUM/SET
@@ -10644,14 +10653,9 @@ func appendSelectList(
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
 				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
 			} else {
-				for {
-					if parenExpr, ok := expr.(*tree.ParenExpr); ok {
-						expr = parenExpr.Expr
-					} else {
-						break
-					}
-				}
-				headingExpr := expr
+				// Parentheses may carry COLLATE. Strip them for the heading
+				// only, keeping the complete expression for binding.
+				headingExpr := unwrapParenExpr(expr)
 				if selectExpr.DisplayExpr != nil {
 					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
 				}

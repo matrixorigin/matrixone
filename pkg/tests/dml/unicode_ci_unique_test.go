@@ -82,7 +82,23 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 					{"customer = 'OTHER'", []int{43}},
 					{"customer collate utf8mb4_bin = 'Mass'", nil},
 					{"customer = 'Mass' collate utf8mb4_bin", nil},
+					{"customer in (select customer from p where n=1)", []int{41}},
 					{"customer in (select customer from p where n=2)", []int{42}},
+					{"customer in (select lower(customer) from p where n=1)", []int{41}},
+					{"customer in (select lower(customer) from p where n=2)", []int{42}},
+					{"customer = any (select lower(customer) from p where n=1)", []int{41}},
+					{"customer not in (select lower(customer) from p where n=2)", []int{41, 43}},
+					{"customer <> all (select lower(customer) from p where n=2)", []int{41, 43}},
+					{"customer in (select lower(customer) from p order by n limit 1)", []int{41}},
+					{"customer in (select v from (select lower(customer) as v from p order by n limit 1) x)", []int{41}},
+					{"customer in (select customer from p where n=1 union all select lower(customer) from p where n=1)", []int{41}},
+					{"customer in (select lower(customer) from p where n=1 union all select null)", []int{41}},
+					{"(customer collate utf8mb4_general_ci,id) < any (select customer,0 from p where n=1)", []int{41, 42}},
+					{"customer in (select lower(customer) collate utf8mb4_general_ci from p where n=2)", []int{41, 42}},
+					{"lower(customer) collate utf8mb4_general_ci in (select lower(customer) from p where n=1)", nil},
+					// Explicit general_ci equates Maß with Mas instead of Mass.
+					{"customer collate utf8mb4_general_ci in (select customer from p where n=1)", nil},
+					{"customer collate utf8mb4_general_ci in (select customer from p where n=2)", []int{41, 42}},
 					{"exists (select 1 from p where n=2 and t.customer = p.customer)", []int{42}},
 					{"exists (select 1 from p where n=2 and p.customer = t.customer)", []int{42}},
 					{"customer in ('Mass','OTHER')", []int{41, 43}},
@@ -107,6 +123,18 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 				exec("update t set marks = marks + 1 where customer = lower(peer_name)")
 				exec("update t set marks = marks + 2 where lower(peer_name) = customer")
 				require.Equal(t, [][]string{{"41", "3"}, {"42", "3"}, {"43", "0"}},
+					queryStringRows(t, ctx, db, "select id,marks from t order by id"))
+
+				// Only the inherited Unicode comparison should update Maß for Mass.
+				tx, err := db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				_, err = tx.ExecContext(ctx, "update t set marks = marks + 4 where customer in (select lower(customer) from p where n=1)")
+				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, "update t set marks = marks + 8 where customer collate utf8mb4_general_ci in (select customer from p where n=1)")
+				require.NoError(t, err)
+				require.NoError(t, tx.Commit())
+				require.Equal(t, [][]string{{"41", "7"}, {"42", "3"}, {"43", "0"}},
 					queryStringRows(t, ctx, db, "select id,marks from t order by id"))
 
 				for _, join := range []string{

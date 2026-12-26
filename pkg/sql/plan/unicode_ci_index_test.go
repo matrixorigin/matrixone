@@ -229,3 +229,25 @@ func TestUnicodeCIComparisonBinding(t *testing.T) {
 		require.Equal(t, want, scan.Cols[i].Typ.EnumEncoding)
 	}
 }
+
+func TestUnicodeCIQuantifiedOperandCopies(t *testing.T) {
+	typ := Type{Id: int32(types.T_varchar), EnumEncoding: types.EnumCollationGeneralCI}
+	outer := &BindContext{bindingByTag: map[int32]*Binding{
+		1: {unicodeCI: []bool{true, false}},
+	}}
+	inner := &BindContext{parent: outer}
+	general := GetColExpr(typ, 1, 0)
+	unicode := GetColExpr(typ, 1, 1)
+	outer.applyUnicodeCIOverride(general, "utf8mb4_general_ci")
+	outer.applyUnicodeCIOverride(unicode, "utf8mb4_unicode_ci")
+	tuple := &Expr{Expr: &pb.Expr_List{List: &pb.ExprList{List: []*Expr{general, unicode}}}}
+	copied := inner.copyComparisonExpr(tuple).GetList().List
+	for i, original := range tuple.GetList().List {
+		for _, operand := range []*Expr{original, inner.copyComparisonExpr(original), copied[i]} {
+			require.Equal(t, i == 1, inner.unicodeCIResult(operand))
+			require.Equal(t, types.EnumCollationGeneralCI, operand.Typ.EnumEncoding)
+			require.True(t, operand.Typ.CollationCoercibilitySet)
+			require.Zero(t, operand.Typ.CollationCoercibility)
+		}
+	}
+}

@@ -91,10 +91,7 @@ func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
 	unicode := strings.EqualFold(name, "utf8mb4_unicode_ci")
 	id := types.TextCollationForName(name)
 	if unicode || id == types.CharsetUTF8 {
-		if bc.explicitUnicodeCI == nil {
-			bc.explicitUnicodeCI = make(map[*Expr]bool)
-		}
-		bc.explicitUnicodeCI[expr] = unicode
+		bc.rememberUnicodeCI(expr, unicode)
 		id = types.CharsetUTF8
 	}
 	if id != 0 {
@@ -102,12 +99,23 @@ func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
 	}
 }
 
+func (bc *BindContext) rememberUnicodeCI(expr *Expr, unicode bool) {
+	if bc.unicodeCIOverrides == nil {
+		bc.unicodeCIOverrides = make(map[*Expr]bool)
+	}
+	bc.unicodeCIOverrides[expr] = unicode
+}
+
 func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI {
 		return false
 	}
-	if explicit, ok := bc.explicitUnicodeCI[expr]; ok {
-		return explicit
+	// The outer operand of IN/ANY/ALL was bound before the inner
+	// comparison. An explicit general_ci (false) must also win here.
+	for scope := bc; scope != nil; scope = scope.parent {
+		if unicode, ok := scope.unicodeCIOverrides[expr]; ok {
+			return unicode
+		}
 	}
 	// Resolve only arguments that determine the returned text. A CASE
 	// condition, for example, must not influence its result's collation.
@@ -128,16 +136,59 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	// A quantified comparison is bound in the inner scope. Its left operand
 	// may still refer to the outer table, and its right to a projected column.
 	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
-		if rel == scope.rootTag() && int(pos) < len(scope.projects) {
-			if col := scope.projects[pos].GetCol(); col != nil {
-				rel, pos = col.RelPos, col.ColPos
-			}
-		}
 		if b := scope.bindingByTag[rel]; b != nil {
-			return pos >= 0 && int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+			return int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+		}
+		// The synthetic result column carries the physical type and rank.
+		// Resolve the original SELECT expression (including LOWER or an
+		// explicit COLLATE) in its own scope, before any sort projection.
+		if (rel == scope.rootTag() || rel == scope.projectTag) && int(pos) < len(scope.projects) {
+			project := scope.projects[pos]
+			if col := project.GetCol(); col == nil || col.RelPos != rel {
+				return scope.unicodeCIResult(project)
+			}
 		}
 	}
 	return false
+}
+
+// Quantified set and tuple comparisons can bind an independent copy of
+// an operand. Preserve its explicit choice without changing the wire type.
+func (bc *BindContext) copyComparisonExpr(expr *Expr) *Expr {
+	clone := DeepCopyExpr(expr)
+	if bc == nil || expr == nil {
+		return clone
+	}
+	preserve := func(src, dst *Expr) {
+		if src.Typ.EnumEncoding == types.EnumCollationGeneralCI && src.Typ.CollationCoercibilitySet && src.Typ.CollationCoercibility == 0 {
+			bc.rememberUnicodeCI(dst, bc.unicodeCIResult(src))
+		}
+	}
+	if items := expr.GetList(); items != nil {
+		for i, item := range items.List {
+			preserve(item, clone.GetList().List[i])
+		}
+	} else {
+		preserve(expr, clone)
+	}
+	return clone
+}
+
+func unicodeCISetOutput(branches []*BindContext, idx int) bool {
+	var selected stringCollation
+	found := false
+	for _, branch := range branches {
+		candidate, ok := expressionStringCollationForComparison(branch.results[idx], branch, 0)
+		if !ok {
+			continue
+		}
+		if !found {
+			selected, found = candidate, true
+		} else {
+			selected = mergeStringCollation(selected, candidate)
+		}
+	}
+	return found && selected.identity == unicodeCILiteralCollation
 }
 
 func hasRawTextKey(table *TableDef, name string) bool {
