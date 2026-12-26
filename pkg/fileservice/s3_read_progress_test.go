@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,6 +85,84 @@ func TestS3FSReadMoreStreamsThanPermits(t *testing.T) {
 	}
 	require.Equal(t, "cd", string(v.Entries[1].CachedData.Bytes()))
 	require.Zero(t, fs.sparseReads.pool.active.Load())
+}
+
+// HTTP/1.1 cannot reuse the first GET's connection until its response body
+// has been consumed or closed. The caller only gets its readers after Read.
+func TestS3FSReadMoreStreamsThanConnections(t *testing.T) {
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("abcdef"))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
+		Concurrency: 2, MaxConnsPerHost: 1,
+	}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+
+	var first, last io.ReadCloser
+	v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 2, ReadCloserForRead: &first, ToCacheData: CacheOriginalData},
+		{Offset: 2, Size: 2},
+		{Offset: 4, Size: 2, ReadCloserForRead: &last},
+	}}
+	if err := fs.Read(ctx, &v); err != nil {
+		v.ReleaseReadResultOnError()
+		t.Fatal(err)
+	}
+	defer v.Release()
+	require.EqualValues(t, 3, gets.Load())
+	require.EqualValues(t, 1, fs.sparseReads.pool.active.Load(), "last stream stays live")
+	require.Nil(t, v.Entries[0].CachedData)
+	require.Equal(t, "cd", string(v.Entries[1].Data))
+	for _, i := range []int{2, 0} {
+		r := *v.Entries[i].ReadCloserForRead
+		require.NotNil(t, r)
+		data, err := io.ReadAll(r)
+		require.NoError(t, r.Close())
+		require.NoError(t, err)
+		require.Equal(t, "abcdef"[2*i:2*i+2], string(data))
+	}
+	require.Equal(t, "ab", string(v.Entries[0].CachedData.Bytes()))
+	require.Zero(t, fs.sparseReads.pool.active.Load())
+}
+
+// Hold real storage permits on a peer without opening a hundred sockets.
+// Its requests share the transport, but not the two local storage slots.
+func TestS3FSSharedStreamPressure(t *testing.T) {
+	fs := sparseBudgetFS(t, 0, 2)
+	peer := sparseBudgetFS(t, 0, int64(maxConnsPerHost))
+	check := func(wantLive int) {
+		t.Helper()
+		var a, b io.ReadCloser
+		v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+			{Size: 1, ReadCloserForRead: &a},
+			{Offset: 1, Size: 1, ReadCloserForRead: &b},
+		}}
+		if err := fs.Read(t.Context(), &v); err != nil {
+			v.ReleaseReadResultOnError()
+			t.Fatal(err)
+		}
+		defer v.Release()
+		defer a.Close()
+		defer b.Close()
+		require.Len(t, fs.storageSlots.semaphore, wantLive)
+	}
+	for i := 1; i < maxConnsPerHost; i++ {
+		r, err := peer.storage.Read(t.Context(), "peer", ptrTo[int64](0), ptrTo[int64](1))
+		require.NoError(t, err)
+		defer r.Close()
+		if i == 1 {
+			check(2) // Local concurrency is not a global connection limit.
+		}
+	}
+	check(1) // Replay the first stream and leave the last one live.
 }
 
 func TestS3FSStreamPressurePreservesSourceErrors(t *testing.T) {

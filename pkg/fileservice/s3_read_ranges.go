@@ -46,11 +46,12 @@ const maxSparseRangeReads = 8
 
 // Match newHTTPClient: all clients using the default transport share a
 // conservative budget across hosts. A dedicated transport has its own pool.
-var defaultSparsePool sparseReadPool
+var defaultSparsePool = sparseReadPool{maxConns: int64(maxConnsPerHost)}
 
 type sparseReadPool struct {
-	active atomic.Int64 // storage operations holding a semaphore permit
-	extra  atomic.Int64 // additional GETs reserved by parallel batches
+	maxConns int64        // HTTP limit for this transport, zero for non-HTTP backends
+	active   atomic.Int64 // storage operations holding a semaphore permit
+	extra    atomic.Int64 // additional GETs reserved by parallel batches
 }
 
 type sparseReadBudget struct {
@@ -62,10 +63,18 @@ func newSparseReadBudget(backend objectStorageBackend, connections int, concurre
 	if backend == objectStorageDisk || backend == objectStorageHDFS {
 		return sparseReadBudget{new(sparseReadPool), concurrency}
 	}
+	pool := &defaultSparsePool
 	if connections > 0 {
-		return sparseReadBudget{new(sparseReadPool), min(int64(connections), concurrency)}
+		pool = &sparseReadPool{maxConns: int64(connections)}
 	}
-	return sparseReadBudget{&defaultSparsePool, min(int64(maxConnsPerHost), concurrency)}
+	return sparseReadBudget{pool, min(pool.maxConns, concurrency)}
+}
+
+// A shared transport can run out of connections while the service still has
+// storage permits. Compare shared activity with the HTTP limit. The smaller
+// per-service budget only governs speculative reads.
+func (p *sparseReadPool) httpAtCapacity() bool {
+	return p != nil && p.maxConns > 0 && p.active.Load() >= p.maxConns
 }
 
 // One GET would run even on the serial path. Limit additional GETs to

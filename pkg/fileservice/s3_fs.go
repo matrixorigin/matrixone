@@ -1517,9 +1517,9 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch, last
 					return err
 				}
 			} else {
-				// The caller can consume streams only after the entire vector
-				// returns. Never pin the last slot needed by another GET.
-				if entry != last && s.storageSlots.full() {
+				// Until the vector returns, an unread response can hold both
+				// a storage permit and the HTTP connection needed by the next GET.
+				if entry != last && (s.storageSlots.full() || s.sparseReads.pool.httpAtCapacity()) {
 					reader, err = replayS3Stream(ctx, reader, entry.Size)
 					if err != nil {
 						return err
