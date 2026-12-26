@@ -43,7 +43,13 @@ type Tokenizer interface {
 
 // SimpleTokenizer holds no per-call state; concurrent Tokenize calls on the
 // same instance are safe.
-type SimpleTokenizer struct{}
+type SimpleTokenizer struct{ keepUnderscore bool }
+
+// NewWordTokenizer keeps underscores within words for default FULLTEXT
+// indexes. Explicit ngram indexes retain their existing boundaries.
+func NewWordTokenizer() *SimpleTokenizer {
+	return &SimpleTokenizer{keepUnderscore: true}
+}
 
 const simpleMaxInputSize = 1024 * 1024 * 1024
 
@@ -53,11 +59,16 @@ func NewSimpleTokenizer() *SimpleTokenizer {
 
 // simpleState carries the per-call tokenization state. Allocated once per
 // Tokenize invocation and threaded through the handler chain.
+func (st *simpleState) separator(r rune) bool {
+	return !(st.keepUnderscore && r == '_') && IsNgramSeparator(r)
+}
+
 type simpleState struct {
-	input        []byte
-	begin        int
-	currTokenPos int32
-	done         bool
+	keepUnderscore bool
+	input          []byte
+	begin          int
+	currTokenPos   int32
+	done           bool
 }
 
 // IsNgramSeparator reports whether a rune breaks a document or query token.
@@ -83,7 +94,7 @@ func IsNgramLatin(r rune) bool {
 type handler func(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler
 
 func beginToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if IsNgramSeparator(rune) {
+	if st.separator(rune) {
 		st.begin = pos
 		return breakerToken
 	} else if IsNgramLatin(rune) {
@@ -96,7 +107,7 @@ func beginToken(st *simpleState, pos int, rune rune, yield func(Token, error) bo
 }
 
 func breakerToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if IsNgramSeparator(rune) {
+	if st.separator(rune) {
 		return breakerToken
 	} else {
 		// if the breaker is not a single byte we increase token count.
@@ -114,7 +125,7 @@ func breakerToken(st *simpleState, pos int, rune rune, yield func(Token, error) 
 }
 
 func latinToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if IsNgramSeparator(rune) {
+	if st.separator(rune) {
 		outputLatin(st, pos, yield)
 		st.begin = pos
 		return breakerToken
@@ -129,7 +140,7 @@ func latinToken(st *simpleState, pos int, rune rune, yield func(Token, error) bo
 }
 
 func cjkToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if IsNgramSeparator(rune) {
+	if st.separator(rune) {
 		outputCJK(st, pos, yield)
 		st.begin = pos
 		return breakerToken
@@ -214,7 +225,7 @@ func outputCJK(st *simpleState, pos int, yield func(Token, error) bool) {
 	}
 }
 
-func (SimpleTokenizer) Tokenize(input []byte) iter.Seq2[Token, error] {
+func (t SimpleTokenizer) Tokenize(input []byte) iter.Seq2[Token, error] {
 	return func(yield func(Token, error) bool) {
 		if len(input) > simpleMaxInputSize {
 			yield(Token{}, moerr.NewInternalErrorNoCtx("input too large"))
@@ -224,7 +235,7 @@ func (SimpleTokenizer) Tokenize(input []byte) iter.Seq2[Token, error] {
 			return
 		}
 
-		st := &simpleState{input: input}
+		st := &simpleState{input: input, keepUnderscore: t.keepUnderscore}
 		h := handler(beginToken)
 
 		for pos, rune := range string(input) {

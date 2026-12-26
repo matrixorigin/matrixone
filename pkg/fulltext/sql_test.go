@@ -280,3 +280,29 @@ func TestPhraseTopKBM25SQL(t *testing.T) {
 	require.False(t, ok)
 	require.Empty(t, sql)
 }
+
+func TestBooleanDefaultWordLookup(t *testing.T) {
+	mode := int64(tree.FULLTEXT_BOOLEAN)
+	for _, term := range []string{"+xy", "+the"} {
+		ps, err := ParsePattern(term, mode, "")
+		require.NoError(t, err)
+		sql, err := PatternToSql(ps, mode, "idx", "", ALGO_TFIDF)
+		require.NoError(t, err)
+		require.Contains(t, sql, "WHERE false")
+	}
+	ps, err := ParsePattern(`+must -exclude +"exact phrase" +prefix*`, mode, "")
+	require.NoError(t, err)
+	sql, err := PatternToSql(ps, mode, "idx", "", ALGO_TFIDF)
+	require.NoError(t, err)
+	for _, word := range []string{"'must'", "'exclude'", "'exact'", "'phrase'", "'prefix'", "pos"} {
+		require.Contains(t, sql, word)
+	}
+	require.Equal(t, " AND word <> 'the'", skipIgnoredPrefix("", "word", "the"))
+	require.Empty(t, skipIgnoredPrefix("ngram", "word", "the"))
+	words, err := ParsePatternInNLMode("no_prefix", "")
+	require.NoError(t, err)
+	require.Len(t, words, 1)
+	require.Equal(t, "no_prefix", words[0].Text)
+	SetLike0900(words)
+	require.Contains(t, tokenPredicate(words[0]), "LIKE 'no!_prefix' ESCAPE '!'")
+}

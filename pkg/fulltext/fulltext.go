@@ -646,6 +646,15 @@ func CreatePattern(pattern string, parser string) (*Pattern, error) {
 
 	// check sub-expression
 	word = string(runeSlice[1:])
+	// Treat a signed phrase as one scoring term. GenTextSql resolves the
+	// text to positional postings before the required/excluded joins.
+	if (operator == PLUS || operator == MINUS) && len(word) >= 2 && word[0] == '"' && word[len(word)-1] == '"' {
+		body := strings.TrimSpace(word[1 : len(word)-1])
+		if body == "" {
+			return nil, moerr.NewInvalidInputNoCtx("empty fulltext phrase")
+		}
+		return &Pattern{Text: pattern, Operator: operator, Children: []*Pattern{{Text: body, Operator: TEXT}}}, nil
+	}
 	p, err := ParsePatternInBooleanMode(word, parser)
 	if err != nil {
 		return nil, err
@@ -755,9 +764,18 @@ func ParsePatternInBooleanMode(pattern string, parser string) ([]*Pattern, error
 	bracket := 0
 
 	var tokens []*Pattern
-
+	quoted := false
 	for i, r := range runeSlice {
-
+		if bracket == 0 && r == '"' && i > 0 && (quoted || runeSlice[i-1] == '+' || runeSlice[i-1] == '-') {
+			quoted = !quoted
+		}
+		if quoted {
+			if i == len(runeSlice)-1 {
+				return nil, moerr.NewInvalidInputNoCtx("unterminated fulltext phrase")
+			}
+			end = i
+			continue
+		}
 		if bracket > 0 {
 			if r == '(' {
 				bracket += 1
@@ -967,6 +985,9 @@ func ParsePatternInNLMode(pattern string, parser string) ([]*Pattern, error) {
 
 	list := make([]*Pattern, 0, 32)
 	tok := tokenizer.NewSimpleTokenizer()
+	if defaultWordParser(parser) {
+		tok = tokenizer.NewWordTokenizer()
+	}
 
 	currBytePos := int32(0)
 	currEndBytePos := int32(0)
@@ -1079,6 +1100,26 @@ func PatternOptimizeJoin(ps []*Pattern) []*Pattern {
 	return ret
 }
 
+// The default InnoDB parser omits short Latin words and stopwords.
+// Keep ngram and language-specific parsers independent of that policy.
+func ignoredBooleanWord(word string) bool {
+	for _, c := range word {
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	if len(word) < 3 {
+		return true
+	}
+	switch word {
+	case "about", "are", "com", "for", "from", "how", "that", "the", "this", "und", "was", "what", "when", "where", "who", "will", "with", "www":
+		return true
+	}
+	return false
+}
+
+func defaultWordParser(parser string) bool { return parser == "" || parser == "default" }
+
 // Parse search string into list of patterns
 func ParsePattern(pattern string, mode int64, parser string) ([]*Pattern, error) {
 	switch mode {
@@ -1109,6 +1150,23 @@ func ParsePattern(pattern string, mode int64, parser string) ([]*Pattern, error)
 			}
 		}
 
+		// A skipped required term must not make its valid siblings impossible.
+		// Keep a single empty search representable so the evaluator still has
+		// a keyword slot and the index scan returns an empty result.
+		if defaultWordParser(parser) {
+			hasRequired := false
+			filtered := make([]*Pattern, 0, len(ps))
+			for _, p := range ps {
+				if p.Operator == PLUS && len(p.Children) == 1 && p.Children[0].Operator == TEXT && ignoredBooleanWord(p.Children[0].Text) {
+					continue
+				}
+				hasRequired = hasRequired || p.Operator == PLUS
+				filtered = append(filtered, p)
+			}
+			if hasRequired {
+				ps = filtered
+			}
+		}
 		// re-order the pattern with the precedency PHRASE, PLUS > TEXT,STAR,GROUP,RANKLESS > MINUS
 		// GROUP can only have LESSTHAN and GREATERTHAN children
 		// PLUS, MINUS, RANKLESS can only have TEXT, STAR and GROUP Children and only have Single Child

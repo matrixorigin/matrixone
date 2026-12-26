@@ -166,10 +166,32 @@ func PhraseTopKBM25SQL(ps []*Pattern, mode int64, idxTable string, idfSq float64
 }
 
 // GenTextSql that support ngram in boolean mode
+// Use the index column declaration at lookup time, including indexes
+// built before the planner carried 0900 collation information.
+func SetLike0900(ps []*Pattern) {
+	for _, p := range ps {
+		p.like0900 = true
+		SetLike0900(p.Children)
+	}
+}
+
+func tokenPredicate(p *Pattern) string {
+	if !p.like0900 {
+		return fmt.Sprintf("word = '%s'", escape(p.Text))
+	}
+	// Token values are data. Escape wildcard characters even for terms
+	// obtained from an already-tokenized phrase.
+	text := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(p.Text)
+	return fmt.Sprintf("word COLLATE utf8mb4_0900_ai_ci LIKE '%s' ESCAPE '!'", escape(text))
+}
+
 // TEXT is a word. For english, it is fine to have a simple filter word = 'word".
 // For Chinese, word should be tokenize into ngram
 func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, error) {
 
+	if defaultWordParser(parser) && ignoredBooleanWord(p.Text) {
+		return fmt.Sprintf("SELECT doc_id FROM %s WHERE false", idxtbl), nil
+	}
 	if parser == "json_value" {
 		sql := fmt.Sprintf("SELECT doc_id FROM %s WHERE word = '%s'", idxtbl, escape(p.Text))
 		return sql, nil
@@ -180,12 +202,24 @@ func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, e
 		return "", err
 	}
 
+	if p.like0900 {
+		SetLike0900(ps)
+	}
 	sql, err := SqlPhrase(ps, mode, idxtbl, false)
 	if err != nil {
 		return "", err
 	}
 
 	return sql, nil
+}
+
+// Prefix queries can still match longer words when their prefix itself
+// is not indexed by InnoDB. Older MO indexes also contain the bare term.
+func skipIgnoredPrefix(parser, column, prefix string) string {
+	if !defaultWordParser(parser) || !ignoredBooleanWord(prefix) {
+		return ""
+	}
+	return fmt.Sprintf(" AND %s <> '%s'", column, escape(prefix))
 }
 
 // PLUS node as JOIN.  Index is from TEXT/STAR node
@@ -219,7 +253,7 @@ func GenJoinPlusSql(p *Pattern, mode int64, idxtbl string, parser string) ([]*Sq
 				return nil, moerr.NewInternalErrorNoCtx("wildcard search without character *")
 			}
 			prefix := kw[0 : len(kw)-1]
-			sql = fmt.Sprintf("%s AS (SELECT doc_id FROM %s WHERE prefix_eq(word,'%s'))", alias, idxtbl, escape(prefix))
+			sql = fmt.Sprintf("%s AS (SELECT doc_id FROM %s WHERE prefix_eq(word,'%s')%s)", alias, idxtbl, escape(prefix), skipIgnoredPrefix(parser, "word", prefix))
 			sqlnode.Children = append(sqlnode.Children, &SqlNode{Index: tp.Index, Label: alias, IsJoin: true, Sql: sql})
 		}
 
@@ -263,7 +297,7 @@ func GenJoinSql(p *Pattern, mode int64, idxtbl string, parser string) ([]*SqlNod
 				return nil, moerr.NewInternalErrorNoCtx("wildcard search without character *")
 			}
 			prefix := kw[0 : len(kw)-1]
-			sql = fmt.Sprintf("%s AS (SELECT doc_id FROM %s WHERE prefix_eq(word,'%s'))", alias, idxtbl, escape(prefix))
+			sql = fmt.Sprintf("%s AS (SELECT doc_id FROM %s WHERE prefix_eq(word,'%s')%s)", alias, idxtbl, escape(prefix), skipIgnoredPrefix(parser, "word", prefix))
 			sqlnode.Children = append(sqlnode.Children, &SqlNode{Index: idx, Label: alias, IsJoin: true, Sql: sql})
 			subidx++
 		}
@@ -329,7 +363,7 @@ func GenSql(p *Pattern, mode int64, idxtbl string, joinsql []*SqlNode, isJoin bo
 					return nil, moerr.NewInternalErrorNoCtx("wildcard search without character *")
 				}
 				prefix := kw[0 : len(kw)-1]
-				sql = fmt.Sprintf("SELECT doc_id, CAST(%d as int) FROM %s WHERE prefix_eq(word,'%s')", idx, idxtbl, escape(prefix))
+				sql = fmt.Sprintf("SELECT doc_id, CAST(%d as int) FROM %s WHERE prefix_eq(word,'%s')%s", idx, idxtbl, escape(prefix), skipIgnoredPrefix(parser, "word", prefix))
 				sqlnode.Sql = sql
 
 			}
@@ -362,7 +396,7 @@ func GenSql(p *Pattern, mode int64, idxtbl string, joinsql []*SqlNode, isJoin bo
 					}
 					prefix := kw[0 : len(kw)-1]
 					sql = fmt.Sprintf("SELECT %s.doc_id, CAST(%d as int) FROM %s as %s, %s WHERE %s.doc_id = %s.doc_id AND prefix_eq(%s.word, '%s')",
-						jn.Label, idx, idxtbl, alias, jn.Label, jn.Label, alias, alias, escape(prefix))
+						jn.Label, idx, idxtbl, alias, jn.Label, jn.Label, alias, alias, escape(prefix)) + skipIgnoredPrefix(parser, alias+".word", prefix)
 					sqlnode.Sql = sql
 
 				}
@@ -467,11 +501,11 @@ func SqlPhrase(ps []*Pattern, mode int64, idxtbl string, withIndex bool) (string
 
 		if tp.Operator == TEXT {
 			if withIndex {
-				sql = fmt.Sprintf("SELECT doc_id, CAST(%d as int) FROM %s WHERE word = '%s'",
-					tp.Index, idxtbl, escape(kw))
+				sql = fmt.Sprintf("SELECT doc_id, CAST(%d as int) FROM %s WHERE %s",
+					tp.Index, idxtbl, tokenPredicate(tp))
 			} else {
-				sql = fmt.Sprintf("SELECT doc_id FROM %s WHERE word = '%s'",
-					idxtbl, escape(kw))
+				sql = fmt.Sprintf("SELECT doc_id FROM %s WHERE %s",
+					idxtbl, tokenPredicate(tp))
 
 			}
 		} else {
@@ -513,7 +547,7 @@ func SqlPhrase(ps []*Pattern, mode int64, idxtbl string, withIndex bool) (string
 			var cond string
 			kw := tp.Text
 			if tp.Operator == TEXT {
-				cond = fmt.Sprintf("word = '%s'", escape(kw))
+				cond = tokenPredicate(tp)
 			} else {
 				if kw[len(kw)-1] != '*' {
 					return "", moerr.NewInternalErrorNoCtx("wildcard search without character *")

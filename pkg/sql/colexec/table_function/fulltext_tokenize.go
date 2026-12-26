@@ -199,6 +199,8 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 				return jerr
 			}
 			tok = jtok
+		} else if u.param.Parser == "" || u.param.Parser == "default" {
+			tok = tokenizer.NewWordTokenizer()
 		} else {
 			tok = tokenizer.NewSimpleTokenizer()
 		}
