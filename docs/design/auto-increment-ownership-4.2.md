@@ -134,10 +134,63 @@ through the internal replacement CREATE. Client TRUNCATE retains the
 existing transaction boundary and starts a new sequence. The logical
 table owns the allocator across its partitions.
 
-## Shutdown compatibility
+## Shutdown compatibility for ALTER
 
 The ALTER plan uses Action tag 14 and uint64 new_offset at tag 1, as on
 main. The catalog already has uint32 auto_incr_epoch at TableDef tag 38
-in v4.2.9 and 4.2-dev. There is no new durable encoding, catalog migration,
-error number or function overload. All services must be stopped before
-the binary swap. Mixed versions and downgrade are unsupported.
+in v4.2.9 and 4.2-dev. The ALTER change adds no durable encoding, catalog
+migration, error number or function overload. Stop all services before the
+binary swap. Mixed versions and downgrade are unsupported.
+
+## Recovering committed counter retirements
+
+[Issue #36228](https://github.com/matrixorigin/matrixone/issues/36228) and
+[PR #36253](https://github.com/matrixorigin/matrixone/pull/36253) cover a
+different failure. A CN can die after DROP commits and before its local
+worker removes the old counter. A longer shutdown drain cannot survive a
+crash. Deleting the counter in the DDL transaction can conflict with a
+reservation committed after its SI snapshot (error 20619).
+
+### Ownership and retry
+
+- Write the physical table ID and account ID to the sys table
+  `mo_catalog.mo_increment_gc` in the DDL transaction. A failed journal
+  write fails the DDL. Rollback publishes no retirement. Table IDs are
+  globally unique, so a replacement with the same name is independent.
+- Any CN can resume committed work. The worker reads up to 256 IDs per
+  page in descending order and starts a new sweep after the last page.
+  The idle scan costs one read per minute per CN. The backlog scales with
+  unprocessed retirements. If it keeps growing, inspect cleanup errors,
+  transaction availability and logtail progress before intervening.
+- For a non-sys tenant, lock its account row for share before claiming
+  work. DROP ACCOUNT takes the exclusive lock and removes outstanding
+  retirements in its transaction. Claim by deleting the exact table and
+  account pair. Only a successful claimant deletes that tenant's counter
+  rows, in the same transaction. A failed transaction leaves both for retry.
+  After a committed delete, retry visibility with the saved commit timestamp.
+  A missing table name never authorizes cleanup.
+
+### Upgrade and rollback
+
+1. Stop the 4.2.9 cluster and take a consistent full backup before starting
+   any 4.2.10 service. Retain the corresponding 4.2.9 binaries.
+2. Fresh bootstrap and the shared cluster migration in
+   [#36273](https://github.com/matrixorigin/matrixone/pull/36273) install
+   the journal when #36253 is included. Keep traffic stopped until catalog
+   `4.0.6` advances from offset 5 to 6 in state 2. Verify the sys table and
+   existing tenant views. Resume an interrupted upgrade on the same build.
+   Unpublished development layouts may require a rebuild. Audit pre-upgrade
+   orphans offline by account and physical ID. There is no automatic backfill.
+3. Restart 4.2.10 with pending entries intact. Recovery does not require
+   a successful final flush. Do not replay the journal independently from
+   a tenant snapshot or delete pending entries by hand.
+4. In-place downgrade is unsupported even when the journal is empty.
+   To roll back, stop all target services, restore the full pre-upgrade
+   backup and start 4.2.9. This discards all later writes, including DDL
+   and its pending retirements.
+
+Verify both crash points on a stopped copy of 4.2.9 data. Interrupt the
+upgrade before readiness and check it completes once. Then kill the CN
+after a committed DROP with a pending entry. After restart, both the old
+counter and the journal row must disappear. Recreate the name and check
+that new IDs stay distinct and unrelated counters survive.
