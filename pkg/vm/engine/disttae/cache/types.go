@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -267,61 +268,21 @@ func tableItemIDLess(a, b *TableItem) bool {
 }
 
 func tableItemLess(a, b *TableItem) bool {
-	if a.AccountId < b.AccountId {
-		return true
+	if a.AccountId != b.AccountId {
+		return a.AccountId < b.AccountId
 	}
-	if a.AccountId > b.AccountId {
-		return false
+	if a.DatabaseId != b.DatabaseId {
+		return a.DatabaseId < b.DatabaseId
 	}
-	if a.DatabaseId < b.DatabaseId {
-		return true
-	}
-	if a.DatabaseId > b.DatabaseId {
-		return false
-	}
-	if a.Name < b.Name {
-		return true
-	}
-	if a.Name > b.Name {
-		return false
+	if order := strings.Compare(a.Name, b.Name); order != 0 {
+		return order < 0
 	}
 
-	// Let's think about how to arrange items for the same name table.
-	// how many types of items does a table have?
-	// 1. create table (deleted=false, ts=t1, tid=x1, rowid=r1)
-	// 2. drop table (deleted=true, ts=t2, tid=x1, rowid=r1)
-	// 3. truncate
-	//    1. drop table (delete=true, ts=t1, tid=x1， rowid=r1)
-	//    2. create table (delete=false, ts=t1, tid=x2, rowid=r2)
-	// 4. alter table
-	//    1. delete table row (delete=true, ts=t1，tid=x1, rowid=r1)
-	//    2. create table row (delete=false, ts=t1, tid=x1, rowid=r2)
-	//
-	// Note: What logtail in mo_tables/mo_columns will CN receive is exactly dependent on what CN sends to TN.
-	// No matter how many ddl operations happened in one txn, it will eventually generate at most a pair of delete and insert batch.
-	// --- example1:
-	// begin;
-	// truncate table t1; (drop x1, create t1 with tid x2)
-	// truncate table t1; (drop x2, create t1 with tid x3)
-	// alter table t1 comment 'new comment1'; (as x3 is created in the txn, adjust its create batch with new comment1)
-	// alter table t1 comment 'new comment1'; (as x3 is created in the txn, adjust its create batch again)
-	// commit;
-	// --- TN received requests to drop x1 and create x3
-	// --- TN replayed logtail as:
-	// drop table t1 (delete=true, ts=t1, tid=x1, rowid=r1)
-	// create table t1 (delete=false, ts=t1, tid=x3, rowid=r2, comment='new comment2')
-	//
-	// Order rule:
-	// 1. By timestamp descending (order by txn)
-	// 2. By delete flag, delete is behind of insert (check the last status in the txn)
-	//
-	// Given the order of the items, it is simple to lookup a table by name:
-	// 1. Find the first item with the same name, if it is not deleted, return found, not found otherwise.
-
-	if a.Ts.Equal(b.Ts) { // happen in the same txn. it is a delete and a insert.
-		if !a.deleted && b.deleted {
-			return true
-		}
+	// Seek the newest version at or before the snapshot. TRUNCATE and ALTER
+	// can log a delete and an insert for the same name at commit. The insert
+	// must sort first so the name resolves to the replacement in that case.
+	if a.Ts.Equal(b.Ts) {
+		return !a.deleted && b.deleted
 	}
 	return a.Ts.Greater(b.Ts)
 }
