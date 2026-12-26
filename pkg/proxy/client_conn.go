@@ -1113,6 +1113,10 @@ skipConnCache:
 			)
 		}
 		if err != nil {
+			// An early cancellation can return before the router sees the attempt.
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
 			}

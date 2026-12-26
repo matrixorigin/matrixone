@@ -36,9 +36,10 @@ const (
 )
 
 type rebalancer struct {
-	sid     string
-	stopper *stopper.Stopper
-	logger  *log.MOLogger
+	resources *resourceClient
+	sid       string
+	stopper   *stopper.Stopper
+	logger    *log.MOLogger
 	// diagnosticLogger aggregates repeated backend connection failures across
 	// all connections owned by this proxy.
 	diagnosticLogger *logutil.RateLimitedLogger
@@ -65,6 +66,13 @@ type rebalancer struct {
 
 // rebalancerOption defines the function to set options of rebalancer.
 type rebalancerOption func(*rebalancer)
+
+func withLoadBalancing(resources *resourceClient) rebalancerOption {
+	return func(r *rebalancer) {
+		r.resources = resources
+		r.connManager.pending = make(map[string]int)
+	}
+}
 
 // withRebalancerDisabled sets if rebalancer is disabled.
 func withRebalancerDisabled() rebalancerOption {

@@ -17,6 +17,7 @@ package proxy
 import (
 	"math"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -116,18 +117,19 @@ func (t cnTunnels) del(uuid string, tun *tunnel) {
 
 // delOnePlaceholder deletes one placeholder tunnel from the CN server.
 // Placeholders are identified by checking if ctx is nil (real tunnels always have ctx set).
-func (t cnTunnels) delOnePlaceholder(uuid string) {
+func (t cnTunnels) delOnePlaceholder(uuid string) bool {
 	tunnels, ok := t[uuid]
 	if !ok {
-		return
+		return false
 	}
 	// Find and delete one placeholder tunnel (empty tunnel object with ctx == nil).
 	for tun := range tunnels {
 		if tun.ctx == nil {
 			tunnels.del(tun)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // count returns number of all tunnels. This method needs lock in connManager.
@@ -164,6 +166,9 @@ func (ci *connInfo) count() int {
 // connManager tracks the connections to backend CN servers.
 type connManager struct {
 	sync.Mutex
+	// Pending connections across label groups, guarded by the same lock as conns.
+	// Nil preserves the count-only policy when load-aware is disabled.
+	pending map[string]int
 	// LabelHash => connInfo
 	// The hash is a hashed value from labelInfo.
 	conns map[LabelHash]*connInfo
@@ -192,6 +197,16 @@ func newConnManager() *connManager {
 // by adding a placeholder tunnel, ensuring fair distribution during concurrent
 // connection establishment.
 func (m *connManager) selectOne(hash LabelHash, cns []*CNServer) *CNServer {
+	return m.selectCandidate(hash, cns, nil, false)
+}
+
+func (m *connManager) selectWithResources(hash LabelHash, cns []*CNServer, resources resourceSnapshot) *CNServer {
+	return m.selectCandidate(hash, cns, resources, true)
+}
+
+// The existing migration path reserves a slot too, but must keep its old
+// target selection. Only new logins use cross-group and pressure hints.
+func (m *connManager) selectCandidate(hash LabelHash, cns []*CNServer, resources resourceSnapshot, login bool) *CNServer {
 	m.Lock()
 	defer m.Unlock()
 
@@ -200,38 +215,48 @@ func (m *connManager) selectOne(hash LabelHash, cns []*CNServer) *CNServer {
 	}
 
 	ci, ok := m.conns[hash]
-	// There are no connections yet on all CN servers of this tenant.
-	// Select the first CN server and add a placeholder tunnel atomically.
 	if !ok {
-		selected := cns[0]
-		m.conns[hash] = newConnInfo(cns[0].reqLabel)
-		m.conns[hash].cnTunnels.add(selected.uuid, newPlaceholderTunnel())
-		return selected
+		ci = newConnInfo(cns[0].reqLabel)
+		m.conns[hash] = ci
 	}
 
+	// Retain the first candidate for equivalent choices, as in the old policy.
+	minCount, minTotal := math.MaxInt, math.MaxInt
 	var ret *CNServer
-	var minCount = math.MaxInt
 	for _, cn := range cns {
-		tunnels, ok := ci.cnTunnels[cn.uuid]
-		cnt := 0
-		if ok {
-			cnt = tunnels.count()
+		count, total := len(ci.cnTunnels[cn.uuid]), 0
+		if login && m.pending != nil {
+			total = len(m.cnTunnels[cn.uuid]) + m.pending[cn.uuid]
 		}
-
-		// Choose the CNServer that has the least connections on it.
-		if cnt < minCount {
-			ret = cn
-			minCount = cnt
+		if count < minCount || count == minCount && total < minTotal {
+			ret, minCount, minTotal = cn, count, total
+		}
+	}
+	if login && m.pending != nil && resources != nil {
+		now := time.Now()
+		if hot := resources.sample(ret.uuid, now); hot.hot() {
+			var cool *CNServer
+			best := math.MaxInt
+			for _, cn := range cns {
+				total := len(m.cnTunnels[cn.uuid]) + m.pending[cn.uuid]
+				if total > minTotal+1 || len(ci.cnTunnels[cn.uuid]) != minCount || !resources.sample(cn.uuid, now).coolerThan(hot) {
+					continue
+				}
+				if total < best {
+					cool, best = cn, total
+				}
+			}
+			if cool != nil {
+				ret = cool
+			}
 		}
 	}
 
-	// Atomically increment the connection count for the selected CN server
-	// by adding a placeholder tunnel. This will be replaced by the real
-	// tunnel in connect() if successful, or removed in selectOneFailed() if failed.
-	if ret != nil {
-		ci.cnTunnels.add(ret.uuid, newPlaceholderTunnel())
+	ci.cnTunnels.add(ret.uuid, newPlaceholderTunnel())
+	if m.pending != nil {
+		m.pending[ret.uuid]++
+		ret.reservation = m
 	}
-
 	return ret
 }
 
@@ -240,6 +265,10 @@ func (m *connManager) selectOne(hash LabelHash, cns []*CNServer) *CNServer {
 func (m *connManager) connect(cn *CNServer, t *tunnel) {
 	m.Lock()
 	defer m.Unlock()
+	if cn.reservation == m {
+		m.releasePending(m.conns[cn.hash], cn.uuid)
+		cn.reservation = nil
+	}
 	if t != nil {
 		ci, ok := m.conns[cn.hash]
 		if !ok {
@@ -250,7 +279,9 @@ func (m *connManager) connect(cn *CNServer, t *tunnel) {
 		} else {
 			// Remove one placeholder tunnel and add the real tunnel.
 			// The placeholder was added in selectOne to reserve the connection slot.
-			ci.cnTunnels.delOnePlaceholder(cn.uuid)
+			if m.pending == nil {
+				ci.cnTunnels.delOnePlaceholder(cn.uuid)
+			}
 			ci.cnTunnels.add(cn.uuid, t)
 		}
 
@@ -276,7 +307,26 @@ func (m *connManager) selectOneFailed(hash LabelHash, cnUUID string) {
 		return
 	}
 	// Remove one placeholder tunnel that was added in selectOne.
-	ci.cnTunnels.delOnePlaceholder(cnUUID)
+	m.releasePending(ci, cnUUID)
+}
+
+// Single-candidate and plugin-selected routes have no reservation. They
+// must never release another login's placeholder for the same (hash, CN).
+func (m *connManager) cancelSelection(cn *CNServer) {
+	if m.pending == nil || cn.reservation == m {
+		m.selectOneFailed(cn.hash, cn.uuid)
+		cn.reservation = nil
+	}
+}
+
+func (m *connManager) releasePending(ci *connInfo, id string) {
+	if ci != nil && ci.cnTunnels.delOnePlaceholder(id) && m.pending != nil {
+		if m.pending[id] <= 1 {
+			delete(m.pending, id)
+		} else {
+			m.pending[id]--
+		}
+	}
 }
 
 // disconnect removes a connection from connection manager.

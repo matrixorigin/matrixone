@@ -33,3 +33,12 @@ backend = "DISK-ETL"
 [proxy]
 uuid = "rd1dccb4-4d3c-41f8-b482-5251dc7a41bf"
 listen-address = "0.0.0.0:6001"
+
+# On 4.2.9-hotfix these default-on hints apply only to new logins.
+# Break equal label-group counts by this Proxy's total connections.
+# Set false and restart the Proxy to disable both hints.
+# load-aware = false
+
+# Prefer a cooler eligible CN on close ties using existing CPU and memory
+# heartbeats. Set false to keep only the count-based tie breaker.
+# resource-aware = false

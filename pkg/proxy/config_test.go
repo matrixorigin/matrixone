@@ -15,9 +15,14 @@
 package proxy
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	btoml "github.com/BurntSushi/toml"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
@@ -227,4 +232,57 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadAwareConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, input        string
+		enabled, resources bool
+	}{
+		{"default", "", true, true},
+		{"enabled", "load-aware = true\nresource-aware = true", true, true},
+		{"disabled", "load-aware = false", false, false},
+		{"resources off", "resource-aware = false", true, false},
+		{"master off", "load-aware = false\nresource-aware = true", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			_, err := btoml.Decode(tc.input, &cfg)
+			require.NoError(t, err)
+			require.Equal(t, tc.enabled, cfg.loadAwareEnabled())
+			cfg.FillDefault()
+			cfg.FillDefault()
+			require.NotNil(t, cfg.LoadAware)
+			require.Equal(t, tc.enabled, *cfg.LoadAware)
+			items, err := dumpProxyConfig(cfg)
+			require.NoError(t, err)
+			const key = "config.loadaware"
+			for k := range items {
+				if strings.HasPrefix(k, key) {
+					require.Equal(t, key, k)
+				}
+			}
+			require.Contains(t, items, key)
+			require.Equal(t, key, items[key].Name)
+			require.Equal(t, strconv.FormatBool(tc.enabled), items[key].CurrentValue)
+			require.Equal(t, "true", items[key].DefaultValue)
+			require.Equal(t, "advanced", items[key].Internal)
+
+			previous := runtime.ServiceRuntime("")
+			defer runtime.SetupServiceBasedRuntime("", previous)
+			rt := runtime.DefaultRuntime()
+			runtime.SetupServiceBasedRuntime(cfg.UUID, rt)
+			st := stopper.NewStopper("test-load-aware", stopper.WithLogger(rt.Logger().RawLogger()))
+			defer st.Stop()
+			h, err := newProxyHandler(t.Context(), rt, cfg, st, nil, &mockHAKeeperClient{}, true)
+			require.NoError(t, err)
+			defer h.Close()
+			require.Equal(t, tc.resources, h.rebalancer.resources != nil)
+			require.Equal(t, strconv.FormatBool(tc.resources), items["config.resourceaware"].CurrentValue)
+			require.Equal(t, "true", items["config.resourceaware"].DefaultValue)
+			require.Equal(t, tc.enabled, h.rebalancer.connManager.pending != nil)
+		})
+	}
+	_, err := btoml.Decode(`load-aware = "false"`, &Config{})
+	require.Error(t, err)
 }
