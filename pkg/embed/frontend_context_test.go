@@ -583,6 +583,18 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
 			require.Equal(t, 1, hits)
 
+			// Comparing the two quotients only to each other can mask an
+			// early rounding to zero. Check each against an independent bound.
+			var inline, alias, product, scalar, converted int
+			require.NoError(t, conn.QueryRowContext(ctx, `select 10000.0/d>0, v>0,
+ (10000.0/d)*0.000001>0, (select 10000.0/d)>0, cast(v as decimal(12,4))>0
+ from (select d,10000.0/d v from quotient_batch) s`).
+				Scan(&inline, &alias, &product, &scalar, &converted))
+			require.Equal(t, []int{1, 1, 1, 1, 0}, []int{inline, alias, product, scalar, converted})
+			exec(t, "delete from quotient_batch where 10000.0/d in (0,1)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select id from quotient_batch").Scan(&hits))
+			require.Equal(t, 1, hits)
+
 			// At a group boundary the first division's working and visible
 			// scales coincide. A second division still adds precision.
 			exec(t, "set session div_precision_increment=27")

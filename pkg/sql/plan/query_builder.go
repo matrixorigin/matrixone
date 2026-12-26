@@ -10945,23 +10945,18 @@ func bindProjectionExprWithNumericTarget(
 	if err != nil {
 		return nil, err
 	}
-	// A direct DECIMAL division can lack a display entry. Prepare it
-	// before projection hides the operands, just as for inline division.
 	display, tracked := projectionBinder.division.display[expr]
 	// A membership test or HAVING alias consumes the result itself. Only
 	// a subsequent numeric operand needs a physical scale slot.
 	var scale selectedScale
 	derived := ctx.memberConsumer == derivedMember || ctx.memberConsumer == unionAllMember
 	if ctx.division.working && (derived || ctx.memberConsumer == scalarMember) &&
-		(display.inputs != nil || display.digits != nil || derived && ordinaryDecimalDivision(expr)) {
+		(display.inputs != nil || display.digits != nil) {
 		op, err := projectionBinder.prepareDivisionOperand(expr)
 		if err != nil {
 			return nil, err
 		}
-		if !tracked {
-			display.typ = expr.Typ
-		}
-		expr, scale, tracked = op.value, op.selectedScale, true
+		expr, scale = op.value, op.selectedScale
 	}
 	if tracked && (testsAlias || ctx.isDistinct || ctx.memberConsumer == scalarMember || derived) {
 		column := divisionDisplay{typ: display.typ, selectedScale: scale}

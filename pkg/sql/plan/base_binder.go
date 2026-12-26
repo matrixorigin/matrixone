@@ -3317,7 +3317,7 @@ func (b *baseBinder) aggregateScale(pos int32) (selectedScale, error) {
 		}
 	}
 	// As for a scalar selector, never execute a volatile companion.
-	// Only exactQuotient knows whether this precision is actually needed.
+	// Only a subsequent division needs to check whether the scale varies.
 	if scalarResultMayChangeWhenRepeated(agg) {
 		return selectedScale{digits: agg, minimum: display.minimum}, nil
 	}
@@ -3439,7 +3439,6 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	if b.division.working {
 		return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	}
-	b.division.working = true
 	defer func() { b.division = divisionContext{} }()
 	result, err := b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	if err != nil || len(b.division.display) == 0 {
@@ -3473,11 +3472,6 @@ func (b *baseBinder) declaredDivision(expr *Expr) (*Expr, error) {
 	return expr, nil
 }
 
-func ordinaryDecimalDivision(e *Expr) bool {
-	f := e.GetF()
-	return f != nil && f.Func.Obj == function.EncodeOverloadID(function.DIV, 0) && types.T(e.Typ.Id).IsDecimal()
-}
-
 // Keep the numeric sources before binding inserts common-type casts.
 // Explicit conversions and functions that choose a new scale stop here.
 func (b *baseBinder) divisionInputs(name string, args []*Expr, indexes []int) []*Expr {
@@ -3492,7 +3486,7 @@ func (b *baseBinder) divisionInputs(name string, args []*Expr, indexes []int) []
 	case "abs", "unary_minus", "unary_plus", "+", "-", "*", "%", "mod":
 		for _, arg := range args {
 			d, tracked := b.division.display[arg]
-			if d.inputs != nil || d.digits != nil || (name == "*" && tracked) || ordinaryDecimalDivision(arg) {
+			if d.inputs != nil || d.digits != nil || (name == "*" && tracked) {
 				return slices.Clone(args)
 			}
 		}
@@ -3500,9 +3494,7 @@ func (b *baseBinder) divisionInputs(name string, args []*Expr, indexes []int) []
 	return nil
 }
 
-// Preserve pre-coercion operands when a conditional can change the selected
-// scale. Two ordinary divisions can share a standalone type even when a
-// subsequent division needs the original working digits of both.
+// Preserve pre-coercion operands when a conditional can change the selected scale.
 func (b *baseBinder) needsDivisionArms(args []*Expr, indexes []int) bool {
 	scale, working := int32(-1), int32(-1)
 	mixed := false
@@ -3520,8 +3512,7 @@ func (b *baseBinder) needsDivisionArms(args []*Expr, indexes []int) bool {
 			return false
 		}
 		_, digits := exactDecimalDigits(args[i].Typ)
-		mixed = mixed || ordinaryDecimalDivision(args[i]) ||
-			(scale >= 0 && scale != t.Scale) || (working >= 0 && working != digits)
+		mixed = mixed || (scale >= 0 && scale != t.Scale) || (working >= 0 && working != digits)
 		scale, working = t.Scale, digits
 	}
 	return mixed
@@ -3581,40 +3572,6 @@ func coefficientDigits(expr *Expr) int32 {
 	return expr.Typ.Width
 }
 
-// Division and comparisons consume working values before their standalone
-// overloads round them. A comparison continues through normal type binding.
-func (b *baseBinder) bindDivisionOperands(name string, args []*Expr) (*Expr, error) {
-	if name != "/" && name != "=" && name != "<=>" && !isNonEqComparison(name) {
-		return nil, nil
-	}
-	_, left := b.division.display[args[0]]
-	_, right := b.division.display[args[1]]
-	if !left && !right {
-		return nil, nil
-	}
-	if name == "/" {
-		for _, arg := range args {
-			if width, _ := exactDecimalDigits(arg.Typ); width == 0 {
-				return nil, nil // approximate or non-numeric operand
-			}
-		}
-		return b.exactQuotient(args[0], args[1])
-	}
-	// A projected quotient and the same inline expression must reach
-	// comparison at the same precision, in either order. Stop at CAST.
-	for i, arg := range args {
-		if !ordinaryDecimalDivision(arg) && b.division.display[arg].inputs == nil {
-			continue
-		}
-		op, err := b.prepareDivisionOperand(arg)
-		if err != nil {
-			return nil, err
-		}
-		args[i] = op.value
-	}
-	return nil, nil
-}
-
 // A conditional can select a different working scale in each row. Carry
 // only the scale expression through a division chain. Distributing the
 // arithmetic over both branches would duplicate operands at every level.
@@ -3625,16 +3582,6 @@ type divisionOperand struct {
 }
 
 func (b *baseBinder) prepareDivisionOperand(arg *Expr) (divisionOperand, error) {
-	// Restore the working precision of a direct DECIMAL division before
-	// its ordinary overload rounds to the standalone scale. Stop at CAST.
-	if ordinaryDecimalDivision(arg) {
-		f := arg.GetF()
-		v, err := b.exactQuotient(f.Args[0], f.Args[1])
-		if err != nil {
-			return divisionOperand{}, err
-		}
-		arg = v
-	}
 	_, scale := exactDecimalDigits(arg.Typ)
 	op := divisionOperand{value: arg, display: scale, selectedScale: selectedScale{minimum: scale}}
 	d, ok := b.division.display[arg]
@@ -3662,7 +3609,6 @@ func (b *baseBinder) prepareDivisionOperand(arg *Expr) (divisionOperand, error) 
 		op.display = 0
 	}
 	parts := make([]divisionOperand, len(d.inputs))
-	var values []*Expr
 	for _, pos := range indexes {
 		part, err := b.prepareDivisionOperand(d.inputs[pos])
 		if err != nil {
@@ -3671,28 +3617,6 @@ func (b *baseBinder) prepareDivisionOperand(arg *Expr) (divisionOperand, error) 
 		parts[pos] = part
 		if d.renderArms {
 			op.display = max(op.display, part.display)
-		}
-		if part.value != d.inputs[pos] {
-			if values == nil {
-				values = slices.Clone(d.inputs)
-			}
-			values[pos] = part.value
-		}
-	}
-	var err error
-	if values != nil {
-		if op.value, err = b.bindFunction(name, values); err != nil {
-			return divisionOperand{}, err
-		}
-	}
-	if name == "*" {
-		// The standalone product may already have discarded digits needed
-		// by the next division. Keep the full product in the working vector.
-		scale := parts[0].value.Typ.Scale + parts[1].value.Typ.Scale
-		if scale > op.value.Typ.Scale && scale <= op.value.Typ.Width {
-			product := *op.value
-			product.Typ.Scale = scale
-			op.value = &product
 		}
 	}
 	if op.value.Typ.Id == int32(types.T_decimal256) {
@@ -3706,7 +3630,8 @@ func (b *baseBinder) prepareDivisionOperand(arg *Expr) (divisionOperand, error) 
 			op.value = &v
 		}
 	}
-	op.selectedScale, err = b.operandScale(name, op.value.Typ.Scale, d.inputs, parts, indexes)
+	scaleInfo, err := b.operandScale(name, op.value.Typ.Scale, d.inputs, parts, indexes)
+	op.selectedScale = scaleInfo
 	return op, err
 }
 
@@ -3850,7 +3775,28 @@ func (op divisionOperand) scaleExpr() *Expr {
 	return makePlan2Int64ConstExprWithType(int64(op.minimum))
 }
 
-func (b *baseBinder) exactQuotient(x, y *Expr) (*Expr, error) {
+// Bind a working quotient before constant folding can round either operand.
+// Ordinary DECIMAL division keeps its declared type for display. A nested
+// quotient derives that type from the input's display scale instead.
+func (b *baseBinder) bindExactDivision(x, y *Expr) (*Expr, error) {
+	_, trackedX := b.division.display[x]
+	_, trackedY := b.division.display[y]
+	var declared Type
+	if !trackedX && !trackedY {
+		if !b.division.working || (!types.T(x.Typ.Id).IsDecimal() && !types.T(y.Typ.Id).IsDecimal()) {
+			return nil, nil
+		}
+		_, _, result, ok := function.ResolveNumericBinaryTypes("/", makeTypeByPlan2Expr(x), makeTypeByPlan2Expr(y), nil)
+		if !ok || !result.Oid.IsDecimal() {
+			return nil, nil
+		}
+		declared = makePlan2Type(&result)
+	}
+	for _, arg := range []*Expr{x, y} {
+		if width, _ := exactDecimalDigits(arg.Typ); width == 0 {
+			return nil, nil
+		}
+	}
 	left, err := b.prepareDivisionOperand(x)
 	if err != nil {
 		return nil, err
@@ -3881,8 +3827,11 @@ func (b *baseBinder) exactQuotient(x, y *Expr) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	output.Scale = min(30, left.display+increment)
-	display := divisionDisplay{typ: output}
+	if declared.Id == 0 {
+		declared = output
+		declared.Scale = min(30, left.display+increment)
+	}
+	display := divisionDisplay{typ: declared}
 	minimum := decimalGroupScale(left.minimum + right.minimum + increment)
 	if minimum < scale {
 		digits, err := b.quotientScaleExpr(left.scaleExpr(), right.scaleExpr(), increment)
@@ -3896,6 +3845,10 @@ func (b *baseBinder) exactQuotient(x, y *Expr) (*Expr, error) {
 		}
 		result.GetF().Args = append(result.GetF().Args, DeepCopyExpr(digits))
 		display.selectedScale = selectedScale{digits: digits, minimum: minimum}
+	}
+	result, err = foldBoundFunction(b.GetContext(), b.builder.compCtx.GetProcess(), result, b.builder)
+	if err != nil {
+		return nil, err
 	}
 	b.division.remember(result, display)
 	return result, nil
@@ -4177,6 +4130,10 @@ func (b *baseBinder) bindFuncWithArgs(
 		// 4. return [serialExpr, idxExpr, typeExpr]. Used in list_builtIn.go
 		args = []*Expr{serialExpr, idxExpr, typeExpr}
 	} else if args == nil {
+		// A scalar consumes working values even when its own result is
+		// materialized. Aggregate inputs follow bindAggregateCall instead.
+		working := b.division.working
+		workingArgs := working || !function.GetFunctionIsAggregateByName(name)
 		args = make([]*Expr, len(astArgs))
 		var functionContext numericFunctionContext
 		hasFunctionContext := false
@@ -4211,6 +4168,7 @@ func (b *baseBinder) bindFuncWithArgs(
 			}
 			var expr *Expr
 			var err error
+			b.division.working = workingArgs
 			switch {
 			case idx == 0 && (name == "if" || name == "iff"):
 				// IF evaluates DECIMAL truth directly, without a comparison vector.
@@ -4220,6 +4178,7 @@ func (b *baseBinder) bindFuncWithArgs(
 			default:
 				expr, err = b.impl.BindExpr(arg, depth, false)
 			}
+			b.division.working = working
 			b.numericParamType = paramType
 			b.numericSubqueryTarget = subqueryTarget
 			if err != nil {
@@ -4356,10 +4315,10 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 
 	if b.builder != nil {
-		if len(args) == 2 && len(b.division.display) != 0 && b.builder.queryPublication == nil {
-			if quotient, err := b.bindDivisionOperands(name, args); err != nil || quotient != nil {
+		if name == "/" && len(args) == 2 && b.builder.queryPublication == nil {
+			if q, err := b.bindExactDivision(args[0], args[1]); err != nil || q != nil {
 				builtinResult = true
-				return quotient, err
+				return q, err
 			}
 		}
 		inputs := b.divisionInputs(name, args, valueIndexes)
@@ -4367,7 +4326,27 @@ func (b *baseBinder) bindFuncWithArgs(
 		if err != nil {
 			return nil, err
 		}
-		e, err := b.bindFunction(name, args)
+		var e *Expr
+		if name == "*" && inputs != nil && b.division.working && b.builder.queryPublication == nil {
+			// The ordinary product caps the fractional scale. Preserve the
+			// coefficient before folding, just as for a working quotient.
+			e, err = bindFuncExprImplByPlanExpr(b.GetContext(), name, args, b.builder)
+			if err != nil {
+				return nil, err
+			}
+			if types.T(e.Typ.Id).IsDecimal() {
+				if display.Id == 0 {
+					display = e.Typ
+				}
+				scale := inputs[0].Typ.Scale + inputs[1].Typ.Scale
+				if scale > e.Typ.Scale && scale <= e.Typ.Width {
+					e.Typ.Scale = scale
+				}
+			}
+			e, err = foldBoundFunction(b.GetContext(), b.builder.compCtx.GetProcess(), e, b.builder)
+		} else {
+			e, err = b.bindFunction(name, args)
+		}
 		if err == nil {
 			// Do not expose the quotient's guard digits when the requested
 			// precision exceeds its declared scale.
@@ -4947,12 +4926,17 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 }
 
 func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
-	validationOnly := builder != nil && builder.odkuValidationParams != nil
 	retExpr, err := bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder)
 	if err != nil {
 		return nil, err
 	}
+	return foldBoundFunction(ctx, proc, retExpr, builder)
+}
 
+// Apply the same folding rules after ordinary overload resolution and after
+// setting a working decimal scale. This also folds casts inside operands.
+func foldBoundFunction(ctx context.Context, proc *process.Process, retExpr *Expr, builder *QueryBuilder) (*Expr, error) {
+	validationOnly := builder != nil && builder.odkuValidationParams != nil
 	// Source authorization consumes only bound object identities. Evaluating a
 	// stored expression here could perform work or side effects before admission.
 	if defines.IsAuthorizationViewBinding(ctx) {
