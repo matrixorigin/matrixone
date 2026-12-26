@@ -85,7 +85,7 @@ type Source struct {
 	readerReleased       []bool
 	producerReleased     bool
 	onAllReadersReleased func()
-	allReadersNotified   bool
+	remainingReaders     int
 }
 
 // MaxSourceRetainedBytes is the per-source in-memory retention bound before
@@ -204,6 +204,7 @@ func (s *Source) resetReadersLocked() {
 		s.readerWorkers[i] = 1
 	}
 	clear(s.readerReleased)
+	s.remainingReaders = len(s.readerReleased)
 }
 
 // Begin starts one execution generation. It must run before scope goroutines
@@ -255,7 +256,6 @@ func (s *Source) Begin(mp *mpool.MPool, spillConfig ...SpillConfig) error {
 	s.err = nil
 	s.active = true
 	s.producerReleased = false
-	s.allReadersNotified = false
 	s.resetReadersLocked()
 	clear(s.spillReadOffsets)
 	clear(s.spillReadPositions)
@@ -296,7 +296,7 @@ func (s *Source) AppendWithStats(bat *batch.Batch) (stats AppendStats, err error
 		s.mu.Unlock()
 		return stats, moerr.NewInternalErrorNoCtx("materialized sink source is not accepting data")
 	}
-	if s.allReadersReleasedLocked() {
+	if s.remainingReaders == 0 && s.onAllReadersReleased != nil {
 		stats.RetainedBytes = s.bytes
 		s.mu.Unlock()
 		return stats, nil
@@ -353,7 +353,7 @@ func (s *Source) AppendWithStats(bat *batch.Batch) (stats AppendStats, err error
 		}
 		return stats, moerr.NewInternalErrorNoCtx("materialized sink source stopped while copying data")
 	}
-	if s.allReadersReleasedLocked() {
+	if s.remainingReaders == 0 && s.onAllReadersReleased != nil {
 		s.bytes -= reserved
 		stats.RetainedBytes = s.bytes
 		cloned.Clean(clonedMP)
@@ -1156,8 +1156,8 @@ func (s *Source) ReleaseReader(readerID int) {
 		return
 	}
 	s.readerReleased[readerID] = true
-	if !s.allReadersNotified && s.allReadersReleasedLocked() {
-		s.allReadersNotified = true
+	s.remainingReaders--
+	if s.remainingReaders == 0 {
 		notifyFn = s.onAllReadersReleased
 	}
 	s.tryCleanLocked()
@@ -1184,6 +1184,7 @@ func (s *Source) Close() {
 	s.active = false
 	s.done = true
 	s.producerReleased = true
+	s.remainingReaders = 0
 	for i := range s.readerReleased {
 		s.readerReleased[i] = true
 	}
@@ -1214,23 +1215,8 @@ func (s *Source) failLocked(err error) {
 	s.wakeLocked()
 }
 
-func (s *Source) allReadersReleasedLocked() bool {
-	if len(s.readerReleased) == 0 {
-		return false
-	}
-	for _, released := range s.readerReleased {
-		if !released {
-			return false
-		}
-	}
-	return true
-}
-
 func (s *Source) allReleasedLocked() bool {
-	if !s.producerReleased {
-		return false
-	}
-	return s.allReadersReleasedLocked()
+	return s.producerReleased && s.remainingReaders == 0
 }
 
 func (s *Source) tryCleanLocked() {

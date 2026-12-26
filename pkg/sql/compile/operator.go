@@ -556,6 +556,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.Reg = srcConn.Reg
 		op.MergeSmallBatches = srcConn.MergeSmallBatches
 		op.PreserveQueuedPrefixOnError = srcConn.PreserveQueuedPrefixOnError
+		op.WaitForConsumer = srcConn.WaitForConsumer
 		op.SetInfo(&info)
 		return op
 	case vm.Shuffle:

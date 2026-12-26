@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -244,4 +245,50 @@ func TestHashBuildMarkWitnessEarlyStopAndThreeValuedLogic(t *testing.T) {
 		hbCancel.Free(procCancel, true, cancelErr)
 		colexec.FreeMockChildren(hbCancel)
 	})
+}
+
+// Only LoopJoin owns diagnostics for rows that actually reach the probe.
+// Evaluating the same predicate while building must not issue warnings,
+// even if there are no probe rows at all.
+func TestMarkWitnessDoesNotPublishWarnings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	proc.SetBaseProcessRunningStatus(true)
+	proc.GetSessionInfo().SqlMode = "ERROR_FOR_DIVISION_BY_ZERO"
+	sink := &process.WarningProbe{}
+	proc.WarningSink = sink
+	one := plan2.MakePlan2Int64ConstExprWithType(1)
+	col := &plan.Expr{Typ: types.T_int64.ToType().PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	div, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "div", []*plan.Expr{one, col})
+	require.NoError(t, err)
+	cond, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "=", []*plan.Expr{one, div})
+	require.NoError(t, err)
+	bat := makeMarkWitnessInt64Batch(t, proc.Mp(), []int64{0, 1}, nil)
+	hb := NewArgument()
+	defer hb.Release()
+	hb.NeedBatches = true
+	hb.JoinMapTag, hb.JoinMapRefCnt = 1, 1
+	hb.MarkWitnessCond = cond
+	hb.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat}))
+	defer colexec.FreeMockChildren(hb)
+	require.NoError(t, hb.SetAllocationAccount(newTestAllocationAccount(t)))
+	require.NoError(t, hb.Prepare(proc))
+	defer hb.Free(proc, false, nil)
+	defer hb.Reset(proc, false, nil)
+	_, err = vm.Exec(hb, proc)
+	require.NoError(t, err)
+	jm, err := message.ReceiveJoinMap(1, false, 0, proc.GetMessageBoard(), proc.Ctx)
+	require.NoError(t, err)
+	require.NotNil(t, jm)
+	jm.Free()
+	require.False(t, sink.Warned(), "speculative evaluation leaked a statement warning")
+	exec, err := colexec.NewExpressionExecutor(proc, cond)
+	require.NoError(t, err)
+	defer exec.Free()
+	_, err = exec.Eval(proc, []*batch.Batch{bat}, nil)
+	require.NoError(t, err)
+	require.True(t, sink.Warned(), "the same expression must warn when actually evaluated")
 }

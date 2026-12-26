@@ -165,10 +165,9 @@ type container struct {
 	// domainSource is live from Prepare until this build completes it.
 	domainSource *runtimefilter.LocalDomainSource
 	// listHasRow: a batch.IsListHasRowMark arrived (another bucket's list has a row).
-	listHasRow      bool
-	domainRows      int64
-	domainElapsed   time.Duration
-	markWitnessExec colexec.ExpressionExecutor
+	listHasRow    bool
+	domainRows    int64
+	domainElapsed time.Duration
 }
 
 // spillFileBundle is deliberately owned by hashbuild. A bucket retains its
@@ -557,8 +556,8 @@ type HashBuild struct {
 	DedupDeleteMarkerColIdx   int32
 	DedupDeleteKeepColIdxList []int32
 
-	// MarkWitnessCond is a coordinator-local predicate evaluated on copied build
-	// batches for right-table-only MARK joins; the first TRUE row stops reading.
+	// MarkWitnessCond is an optional, probe-independent predicate. A TRUE
+	// row fixes the MARK result, so later build batches are unnecessary.
 	MarkWitnessCond *plan.Expr
 
 	vm.OperatorBase
@@ -857,9 +856,6 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 		hashBuild.MembershipGroup.Reset()
 	}
 	hashBuild.ctr.hashmapBuilder.Reset(proc, !mapSucceed)
-	if hashBuild.ctr.markWitnessExec != nil {
-		hashBuild.ctr.markWitnessExec.ResetForNextQuery()
-	}
 	hashBuild.ctr.dropSpillScratchBuffers()
 	// Only clean up build files when the join map was NOT successfully sent.
 	// When mapSucceed=true, hashjoin owns the files and deletes them after reading.
@@ -909,10 +905,6 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 		hashBuild.MembershipGroup.Free()
 	}
 	hashBuild.ctr.hashmapBuilder.Free(proc)
-	if hashBuild.ctr.markWitnessExec != nil {
-		hashBuild.ctr.markWitnessExec.Free()
-		hashBuild.ctr.markWitnessExec = nil
-	}
 	hashBuild.ctr.freeSpillExprExecs()
 	hashBuild.ctr.dropSpillScratchBuffers()
 }

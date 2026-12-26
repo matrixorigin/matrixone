@@ -20,47 +20,37 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// A recursive loop is one cancellation unit. Each downstream publishing sink
+// has its own group, so releasing it only retires its own upstream reader.
+// Scopes (including parallel clones) borrow this immutable owner. Only the
+// reader counters change during execution.
 type recursiveGroup struct {
-	steps  map[int32]bool
-	scopes []*Scope
+	scopes    []*Scope
+	publish   bool
+	readers   []*atomic.Bool
+	remaining atomic.Int32
 }
 
-type retirableTarget struct {
-	totalConsumers  int32
-	activeConsumers atomic.Int32
-	retired         atomic.Bool
-}
-
-type streamingConsumerHandle struct {
-	retired atomic.Bool
-}
-
-// recursiveRetirementState coordinates consumer-driven cancellation of
-// recursive CTE producer groups and pure-forwarding publish steps.
 type recursiveRetirementState struct {
-	groups         []*recursiveGroup
-	stepToGroup    map[int32]*recursiveGroup
-	publishSteps   map[int32]bool
-	retirableSteps map[int32]bool
-
-	stepScopes       map[int32][]*Scope
-	scopeToStep      map[*Scope]int32
-	scopeToGroup     map[*Scope]*recursiveGroup
-	targets          map[int32]*retirableTarget
-	consumerHandles  []*streamingConsumerHandle
-	deferredSpoolFns []func()
-
+	stepToGroup        map[int32]*recursiveGroup
+	groups             []*recursiveGroup
 	compiledMatReaders map[int32]map[int]bool
 	prunedMatReaders   map[int32][]int
+}
+
+func (s *recursiveRetirementState) addGroup(step int32, publish bool) *recursiveGroup {
+	group := &recursiveGroup{publish: publish}
+	s.groups = append(s.groups, group)
+	s.stepToGroup[step] = group
+	return group
 }
 
 func queryHasRecursiveCTE(qry *plan.Query) bool {
@@ -116,258 +106,131 @@ func collectSubtreeNodes(qry *plan.Query, rootID int32, visit func(*plan.Node) b
 	return false
 }
 
-func subtreeHasDMLOrLock(qry *plan.Query, rootID int32) bool {
-	return collectSubtreeNodes(qry, rootID, func(n *plan.Node) bool {
-		return isDMLOrLockNodeType(n.NodeType)
-	})
-}
-
 func newRecursiveRetirementState(qry *plan.Query) *recursiveRetirementState {
 	if !queryHasRecursiveCTE(qry) {
 		return nil
 	}
 	state := &recursiveRetirementState{
 		stepToGroup:        make(map[int32]*recursiveGroup),
-		publishSteps:       make(map[int32]bool),
-		retirableSteps:     make(map[int32]bool),
-		stepScopes:         make(map[int32][]*Scope),
-		scopeToStep:        make(map[*Scope]int32),
-		scopeToGroup:       make(map[*Scope]*recursiveGroup),
-		targets:            make(map[int32]*retirableTarget),
 		compiledMatReaders: make(map[int32]map[int]bool),
 		prunedMatReaders:   make(map[int32][]int),
 	}
 
-	// Count all non-RecursiveCTE references to each step so shared anchors are
-	// never mistakenly owned by a single recursive group.
-	externalStepRefCount := make(map[int32]int)
-	for stepIdx, rootID := range qry.Steps {
-		_ = stepIdx
-		collectSubtreeNodes(qry, rootID, func(n *plan.Node) bool {
-			if n.NodeType == plan.Node_SINK_SCAN || n.NodeType == plan.Node_RECURSIVE_SCAN {
-				for _, src := range n.SourceStep {
-					externalStepRefCount[src]++
-				}
-			} else if n.NodeType == plan.Node_RECURSIVE_CTE {
-				// Anchor (SourceStep[0]) and members (SourceStep[1:]) are tracked
-				// separately when building each recursive group.
-				for _, src := range n.SourceStep {
-					externalStepRefCount[src]++
-				}
-			}
-			return false
-		})
+	// Walk each step once. Count all uses (including feedback) when deciding
+	// whether a seed belongs exclusively to a loop, but follow only ordinary
+	// SINK_SCAN edges when propagating retirement downstream.
+	type stepInfo struct {
+		sink   *plan.Node
+		loop   *plan.Node
+		writes bool
 	}
-
-	for stepIdx, rootID := range qry.Steps {
-		step := int32(stepIdx)
-		if rootID < 0 || int(rootID) >= len(qry.Nodes) {
+	steps := make([]stepInfo, len(qry.Steps))
+	uses := make(map[int32]int)
+	readers := make(map[int32][]int32)
+	for i, root := range qry.Steps {
+		if root < 0 || int(root) >= len(qry.Nodes) {
 			continue
 		}
-		sink := qry.Nodes[rootID]
-		if sink == nil || sink.NodeType != plan.Node_SINK || !sink.RecursiveSink {
-			continue
+		info := &steps[i]
+		if n := qry.Nodes[root]; n != nil && n.NodeType == plan.Node_SINK {
+			info.sink = n
 		}
-		var recCTENode *plan.Node
-		collectSubtreeNodes(qry, rootID, func(n *plan.Node) bool {
-			if n.NodeType == plan.Node_RECURSIVE_CTE {
-				recCTENode = n
-				return true
-			}
-			return false
-		})
-		if recCTENode == nil || len(recCTENode.SourceStep) == 0 {
-			continue
-		}
-
-		group := &recursiveGroup{
-			steps: map[int32]bool{step: true},
-		}
-		state.groups = append(state.groups, group)
-		state.stepToGroup[step] = group
-		state.retirableSteps[step] = true
-
-		// Anchor step: only include if exclusively consumed by this RecursiveCTE.
-		anchorStep := recCTENode.SourceStep[0]
-		if anchorStep >= 0 && int(anchorStep) < len(qry.Steps) && externalStepRefCount[anchorStep] == 1 {
-			anchorRootID := qry.Steps[anchorStep]
-			if anchorRootID >= 0 && int(anchorRootID) < len(qry.Nodes) {
-				anchorSink := qry.Nodes[anchorRootID]
-				if anchorSink != nil && anchorSink.NodeType == plan.Node_SINK &&
-					!anchorSink.RecursiveSink && !anchorSink.RecursiveCte &&
-					!subtreeHasDMLOrLock(qry, anchorRootID) {
-					group.steps[anchorStep] = true
-					state.stepToGroup[anchorStep] = group
-					state.retirableSteps[anchorStep] = true
+		collectSubtreeNodes(qry, root, func(n *plan.Node) bool {
+			info.writes = info.writes || isDMLOrLockNodeType(n.NodeType)
+			switch n.NodeType {
+			case plan.Node_RECURSIVE_CTE:
+				info.loop = n
+			case plan.Node_SINK_SCAN:
+				for _, src := range n.SourceStep {
+					readers[src] = append(readers[src], int32(i))
 				}
-			}
-		}
-
-		// Member steps: RecursiveCte sink steps.
-		for _, memberStep := range recCTENode.SourceStep[1:] {
-			if memberStep < 0 || int(memberStep) >= len(qry.Steps) {
-				continue
-			}
-			memberRootID := qry.Steps[memberStep]
-			if memberRootID < 0 || int(memberRootID) >= len(qry.Nodes) {
-				continue
-			}
-			memberSink := qry.Nodes[memberRootID]
-			if memberSink != nil && memberSink.NodeType == plan.Node_SINK && memberSink.RecursiveCte &&
-				!subtreeHasDMLOrLock(qry, memberRootID) {
-				group.steps[memberStep] = true
-				state.stepToGroup[memberStep] = group
-				state.retirableSteps[memberStep] = true
-			}
-		}
-	}
-
-	// Fixed-point discovery of pure-forwarding publish steps.
-	for {
-		added := false
-		for stepIdx, rootID := range qry.Steps {
-			step := int32(stepIdx)
-			if state.retirableSteps[step] {
-				continue
-			}
-			if rootID < 0 || int(rootID) >= len(qry.Nodes) {
-				continue
-			}
-			sink := qry.Nodes[rootID]
-			if sink == nil || sink.NodeType != plan.Node_SINK || sink.RecursiveSink || sink.RecursiveCte {
-				continue
-			}
-			if subtreeHasDMLOrLock(qry, rootID) {
-				continue
-			}
-			readsRetirable := collectSubtreeNodes(qry, rootID, func(n *plan.Node) bool {
-				if n.NodeType == plan.Node_SINK_SCAN {
-					for _, src := range n.SourceStep {
-						if state.retirableSteps[src] {
-							return true
-						}
-					}
-				}
+			case plan.Node_RECURSIVE_SCAN:
+			default:
 				return false
-			})
-			if readsRetirable {
-				state.publishSteps[step] = true
-				state.retirableSteps[step] = true
-				added = true
 			}
-		}
-		if !added {
-			break
-		}
+			for _, src := range n.SourceStep {
+				uses[src]++
+			}
+			return false
+		})
 	}
 
+	var queue []int32
+	for i, info := range steps {
+		if info.sink == nil || !info.sink.RecursiveSink || info.writes || info.loop == nil || len(info.loop.SourceStep) == 0 {
+			continue
+		}
+		group := state.addGroup(int32(i), false)
+		queue = append(queue, int32(i))
+		for j, src := range info.loop.SourceStep {
+			if src < 0 || int(src) >= len(steps) || steps[src].writes {
+				continue
+			}
+			sink := steps[src].sink
+			if sink == nil || sink.RecursiveSink || sink.RecursiveCte != (j != 0) || uses[src] != 1 {
+				continue
+			}
+			state.stepToGroup[src] = group
+			queue = append(queue, src)
+		}
+	}
+	for len(queue) != 0 {
+		src := queue[0]
+		queue = queue[1:]
+		for _, dst := range readers[src] {
+			info := steps[dst]
+			if info.sink == nil || info.sink.RecursiveSink || info.sink.RecursiveCte || info.writes || state.isRetirableStep(dst) {
+				continue
+			}
+			state.addGroup(dst, true)
+			queue = append(queue, dst)
+		}
+	}
 	return state
 }
 
 func (s *recursiveRetirementState) isRetirableStep(step int32) bool {
-	return s != nil && s.retirableSteps[step]
+	return s != nil && s.stepToGroup[step] != nil
 }
 
-func (s *recursiveRetirementState) getOrCreateTarget(step int32) *retirableTarget {
-	t, ok := s.targets[step]
-	if !ok {
-		t = &retirableTarget{}
-		s.targets[step] = t
-	}
-	return t
-}
-
-func (s *recursiveRetirementState) registerStreamingConsumer(step int32) func() {
-	target := s.getOrCreateTarget(step)
-	target.totalConsumers++
-	target.activeConsumers.Store(target.totalConsumers)
-
-	handle := &streamingConsumerHandle{}
-	s.consumerHandles = append(s.consumerHandles, handle)
-	return func() {
-		if handle.retired.CompareAndSwap(false, true) {
-			s.retireTarget(step)
-		}
-	}
-}
-
-func (s *recursiveRetirementState) retireTarget(step int32) {
-	if s == nil {
-		return
-	}
-	target := s.targets[step]
-	if target != nil {
-		if target.activeConsumers.Add(-1) > 0 {
-			return
-		}
-		if !target.retired.CompareAndSwap(false, true) {
-			return
-		}
-	}
-
-	if s.publishSteps[step] {
-		cancelScopes(s.stepScopes[step], process.ErrPipelineStopped)
-		return
-	}
-	if group := s.stepToGroup[step]; group != nil {
-		cancelScopes(group.scopes, process.ErrPipelineStopped)
-		return
-	}
-	cancelScopes(s.stepScopes[step], process.ErrPipelineStopped)
-}
-
-func isRecursiveProducerScope(c *Compile, s *Scope) bool {
-	return s != nil && (s.isRecursiveProducer || (c != nil && c.recursiveProducerScopes[s]))
-}
-
-func (s *recursiveRetirementState) recordStepScopes(step int32, scopes []*Scope, producerSet *map[*Scope]bool) {
-	if s == nil || !s.retirableSteps[step] || len(scopes) == 0 {
-		return
-	}
-	s.stepScopes[step] = append(s.stepScopes[step], scopes...)
-	if *producerSet == nil {
-		*producerSet = make(map[*Scope]bool)
-	}
+// Register one handle per streaming scan or shared materialized source.
+// A retry re-arms the same handles, only after the previous run has joined.
+func (s *recursiveRetirementState) registerConsumer(step int32) func() {
 	group := s.stepToGroup[step]
-	isPublish := s.publishSteps[step]
-	visited := make(map[*Scope]bool)
-	var markSubtree func(sub *Scope, topOwner *Scope)
-	markSubtree = func(sub *Scope, topOwner *Scope) {
-		if sub == nil || visited[sub] {
-			return
+	retired := new(atomic.Bool)
+	group.readers = append(group.readers, retired)
+	group.remaining.Add(1)
+	return func() {
+		if retired.CompareAndSwap(false, true) && group.remaining.Add(-1) == 0 {
+			cancelScopes(group.scopes, process.ErrPipelineStopped)
 		}
-		visited[sub] = true
-		(*producerSet)[sub] = true
-		sub.isRecursiveProducer = true
-		sub.recursiveProducerOwner = topOwner
-		s.scopeToStep[sub] = step
-		if group != nil {
-			s.scopeToGroup[sub] = group
-		}
-		if isPublish && len(sub.PreScopes) == 1 {
-			if child := sub.PreScopes[0]; child != nil && child.RootOp != nil {
+	}
+}
+
+func (s *recursiveRetirementState) recordStepScopes(step int32, scopes []*Scope) {
+	group := s.stepToGroup[step]
+	if group == nil {
+		return
+	}
+	group.scopes = append(group.scopes, scopes...)
+	for _, root := range scopes {
+		walkScopeTree(root, func(sc *Scope) bool {
+			sc.recursiveProducer = group
+			// With one input a publishing merge must see the prefix before
+			// the terminal error. Cancelling it from the child loses rows.
+			if group.publish && len(sc.PreScopes) == 1 && sc.PreScopes[0] != nil {
+				child := sc.PreScopes[0]
 				if conn, ok := child.RootOp.(*connector.Connector); ok && conn.PreserveQueuedPrefixOnError {
 					child.preserveParentPrefixOnError = true
 				}
 			}
-		}
-		for _, pre := range sub.PreScopes {
-			markSubtree(pre, topOwner)
-		}
-	}
-	for _, sc := range scopes {
-		if sc == nil {
-			continue
-		}
-		if group != nil {
-			group.scopes = append(group.scopes, sc)
-		}
-		markSubtree(sc, sc)
+			return false
+		})
 	}
 }
 
 func (s *recursiveRetirementState) recordCompiledMaterializedReader(step int32, readerID int) {
-	if s == nil {
+	if !s.isRetirableStep(step) {
 		return
 	}
 	m := s.compiledMatReaders[step]
@@ -386,13 +249,10 @@ func (s *recursiveRetirementState) finalizeMaterializedBindings(
 		return
 	}
 	for step, source := range materializedSources {
-		if source == nil || !s.retirableSteps[step] {
+		if source == nil || !s.isRetirableStep(step) {
 			continue
 		}
-		targetStep := step
-		source.SetOnAllReadersReleased(func() {
-			s.retireTarget(targetStep)
-		})
+		source.SetOnAllReadersReleased(s.registerConsumer(step))
 		plannedCount := len(materializedSinkScanNodes[step])
 		compiled := s.compiledMatReaders[step]
 		for readerID := 0; readerID < plannedCount; readerID++ {
@@ -418,107 +278,42 @@ func (s *recursiveRetirementState) releasePrunedReaders(materializedSources map[
 	}
 }
 
-func (s *recursiveRetirementState) recordDeferredDispatch(d *dispatch.Dispatch) {
-	if s == nil || d == nil {
-		return
-	}
-	s.deferredSpoolFns = append(s.deferredSpoolFns, d.FinalizeDeferredSpool)
-}
-
-func (s *recursiveRetirementState) recordDeferredSpoolFinalizer(fn func()) {
-	if s == nil || fn == nil {
-		return
-	}
-	s.deferredSpoolFns = append(s.deferredSpoolFns, fn)
-}
-
-func (s *recursiveRetirementState) finalizeDeferredDispatches() {
-	if s == nil {
-		return
-	}
-	for _, fn := range s.deferredSpoolFns {
-		fn()
-	}
-	visited := make(map[*Scope]bool)
-	var finalizeScopeTree func(sc *Scope)
-	finalizeScopeTree = func(sc *Scope) {
-		if sc == nil || visited[sc] {
-			return
-		}
-		visited[sc] = true
-		if sc.RootOp != nil {
-			_ = vm.HandleAllOp(sc.RootOp, func(_ vm.Operator, op vm.Operator) error {
-				switch t := op.(type) {
-				case *dispatch.Dispatch:
-					t.FinalizeDeferredSpool()
-				case *connector.Connector:
-					t.FinalizeDeferredSpool()
+// The scope tree owns both static senders and execution-local clones.
+// PreScopes includes parallel generations until Reset releases them.
+func (s *recursiveRetirementState) finalizeDeferredSpools() {
+	for _, group := range s.groups {
+		for _, root := range group.scopes {
+			walkScopeTree(root, func(sc *Scope) bool {
+				if sender, ok := sc.RootOp.(interface{ FinalizeDeferredSpool() }); ok {
+					sender.FinalizeDeferredSpool()
 				}
-				return nil
+				return false
 			})
 		}
-		for _, pre := range sc.PreScopes {
-			finalizeScopeTree(pre)
-		}
-		for _, gen := range sc.parallelGenerations {
-			finalizeScopeTree(gen)
-		}
-	}
-	for _, scopes := range s.stepScopes {
-		for _, sc := range scopes {
-			finalizeScopeTree(sc)
-		}
 	}
 }
 
-func (s *recursiveRetirementState) cancelProducerOnError(sc *Scope, cause error) {
-	if s == nil || sc == nil {
-		return
+func (s *Scope) cancelProducerOnError(cause error) {
+	if !s.preserveParentPrefixOnError && s.recursiveProducer != nil {
+		cancelScopes(s.recursiveProducer.scopes, cause)
 	}
-	if sc.preserveParentPrefixOnError {
-		if sc.Proc != nil && sc.Proc.Cancel != nil {
-			sc.Proc.Cancel(cause)
-		}
-		return
-	}
-	lookup := sc
-	if sc.recursiveProducerOwner != nil {
-		if _, ok := s.scopeToStep[lookup]; !ok {
-			if _, okGroup := s.scopeToGroup[lookup]; !okGroup {
-				lookup = sc.recursiveProducerOwner
-			}
-		}
-	}
-	if group := s.scopeToGroup[lookup]; group != nil {
-		cancelScopes(group.scopes, cause)
-	}
-	if step, ok := s.scopeToStep[lookup]; ok {
-		cancelScopes(s.stepScopes[step], cause)
-	}
-	if sc.Proc != nil && sc.Proc.Cancel != nil {
-		sc.Proc.Cancel(cause)
+	if s.Proc != nil && s.Proc.Cancel != nil {
+		s.Proc.Cancel(cause)
 	}
 }
 
 func (s *recursiveRetirementState) cancelAll() {
-	if s == nil {
-		return
-	}
-	for _, scopes := range s.stepScopes {
-		cancelScopes(scopes, process.ErrPipelineStopped)
+	for _, group := range s.groups {
+		cancelScopes(group.scopes, process.ErrPipelineStopped)
 	}
 }
 
 func (s *recursiveRetirementState) resetForRun() {
-	if s == nil {
-		return
-	}
-	for _, h := range s.consumerHandles {
-		h.retired.Store(false)
-	}
-	for _, t := range s.targets {
-		t.activeConsumers.Store(t.totalConsumers)
-		t.retired.Store(false)
+	for _, group := range s.groups {
+		for _, retired := range group.readers {
+			retired.Store(false)
+		}
+		group.remaining.Store(int32(len(group.readers)))
 	}
 }
 
@@ -530,43 +325,20 @@ func cancelScopes(scopes []*Scope, cause error) {
 	}
 }
 
-// subtreeReadsRetirableStep reports whether nodeID or any node in its subtree
-// reads from a retirable recursive CTE step (or directly contains RECURSIVE_CTE / RECURSIVE_SCAN).
-func (c *Compile) subtreeReadsRetirableStep(node *plan.Node) bool {
-	if c == nil || c.pn == nil || node == nil || c.recursiveRetirement == nil {
-		return false
-	}
-	qry := c.pn.GetQuery()
-	if qry == nil {
-		return false
-	}
-	visited := make(map[*plan.Node]bool)
-	var visit func(n *plan.Node) bool
-	visit = func(n *plan.Node) bool {
-		if n == nil || visited[n] {
-			return false
-		}
-		visited[n] = true
+func (s *recursiveRetirementState) subtreeReadsRetirableStep(qry *plan.Query, root int32) bool {
+	return collectSubtreeNodes(qry, root, func(n *plan.Node) bool {
 		switch n.NodeType {
 		case plan.Node_RECURSIVE_CTE, plan.Node_RECURSIVE_SCAN:
 			return true
 		case plan.Node_SINK_SCAN:
 			for _, src := range n.SourceStep {
-				if c.recursiveRetirement.isRetirableStep(src) {
-					return true
-				}
-			}
-		}
-		for _, childID := range n.Children {
-			if childID >= 0 && int(childID) < len(qry.Nodes) {
-				if visit(qry.Nodes[childID]) {
+				if s.isRetirableStep(src) {
 					return true
 				}
 			}
 		}
 		return false
-	}
-	return visit(node)
+	})
 }
 
 func isUnconditionalTrueOnList(onList []*plan.Expr) bool {
@@ -593,6 +365,15 @@ func exprOnlyReferencesRightCols(expr *plan.Expr) bool {
 	if plan2.ContainsVolatileFunction(expr) || plan2.ContainsSequenceFunction(expr) {
 		return false
 	}
+	return safeMarkOperand(expr)
+}
+
+// The volatility and sequence checks above visit the entire tree. Check
+// provenance and positive proof of purity once per operand, not once per ancestor.
+func safeMarkOperand(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
 	switch t := expr.Expr.(type) {
 	case *plan.Expr_Lit:
 		return t.Lit != nil
@@ -605,7 +386,7 @@ func exprOnlyReferencesRightCols(expr *plan.Expr) bool {
 			return false
 		}
 		for _, arg := range t.F.Args {
-			if !exprOnlyReferencesRightCols(arg) {
+			if !safeMarkOperand(arg) {
 				return false
 			}
 		}
@@ -615,7 +396,7 @@ func exprOnlyReferencesRightCols(expr *plan.Expr) bool {
 			return false
 		}
 		for _, item := range t.List.List {
-			if !exprOnlyReferencesRightCols(item) {
+			if !safeMarkOperand(item) {
 				return false
 			}
 		}
@@ -683,12 +464,7 @@ func (c *Compile) tryInstallRecursiveJoinEarlyStop(
 	if qry == nil || len(node.Children) < 2 {
 		return false
 	}
-	rightID := node.Children[1]
-	if rightID < 0 || int(rightID) >= len(qry.Nodes) {
-		return false
-	}
-	right := qry.Nodes[rightID]
-	if !c.subtreeReadsRetirableStep(right) {
+	if !c.recursiveRetirement.subtreeReadsRetirableStep(qry, node.Children[1]) {
 		return false
 	}
 
@@ -699,15 +475,35 @@ func (c *Compile) tryInstallRecursiveJoinEarlyStop(
 	}
 
 	// Case 2: Three-valued MARK join whose OnList only references right-side columns.
-	if node.JoinType == plan.Node_MARK && len(rs) == 1 && len(*buildScopes) >= 1 {
+	if node.JoinType == plan.Node_MARK && len(rs) == 1 {
 		if hb, ok := build.(*hashbuild.HashBuild); ok &&
-			!hb.NeedHashMap && !hb.IsShuffle && !hb.IsDedup &&
+			hb.NeedBatches && !hb.NeedHashMap && !hb.DirectInput && !hb.IsShuffle && !hb.IsDedup &&
 			hb.RuntimeFilterSpec == nil && hb.JoinDiagnostic == nil &&
 			onListOnlyReferencesRightCols(node.OnList) {
 			rewritten := rewriteJoinExprToHashBuildExpr(node.OnList)
 			hb.MarkWitnessCond = colexec.RewriteFilterExprList(rewritten)
 			return true
 		}
+	}
+	return false
+}
+
+// A local recursive reader is already a single stream. Putting an extra
+// asynchronous merge in front of a lazy UNION ALL would let the scan
+// observe the next recursion error before the union asks for another row.
+func (c *Compile) recursiveUnionReader(s *Scope) bool {
+	if c.recursiveRetirement == nil || s == nil || s.Magic != Merge || s.NodeInfo.Mcpu != 1 ||
+		s.IsEnd || len(s.PreScopes) != 0 || len(s.RemoteReceivRegInfos) != 0 {
+		return false
+	}
+	for op := s.RootOp; op != nil; {
+		if m, ok := op.(*merge.Merge); ok {
+			return m.SinkScan && (m.ConsumerRetire != nil || m.MaterializedSource != nil)
+		}
+		if op.GetOperatorBase().NumChildren() != 1 {
+			return false
+		}
+		op = op.GetOperatorBase().GetChildren(0)
 	}
 	return false
 }

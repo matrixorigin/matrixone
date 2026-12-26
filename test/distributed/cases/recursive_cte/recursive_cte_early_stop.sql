@@ -6,7 +6,7 @@ SET cte_max_recursion_depth = 2;
 WITH RECURSIVE r(n) AS (
     SELECT 1
     UNION ALL
-    SELECT n + 1 FROM r WHERE n < 10000
+    SELECT n + 1 FROM r
 )
 SELECT n FROM r LIMIT 3;
 
@@ -14,9 +14,14 @@ SELECT n FROM r LIMIT 3;
 WITH RECURSIVE r(n) AS (
     SELECT 1
     UNION ALL
-    SELECT n + 1 FROM r WHERE n < 10000
+    SELECT n + 1 FROM r
 )
 SELECT n FROM r LIMIT 4;
+
+-- Filter subqueries can stop on a witness. Global sorting still needs every row.
+SELECT 1 AS hit WHERE EXISTS (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT 1 FROM c);
+SELECT 1 AS hit WHERE 3 IN (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT n FROM c);
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT n FROM c ORDER BY n DESC LIMIT 3;
 
 -- 2. EXISTS / NOT EXISTS stop immediately on the anchor row.
 SET cte_max_recursion_depth = 0;
@@ -55,6 +60,17 @@ WITH RECURSIVE r(n) AS (
 )
 SELECT 99 NOT IN (SELECT n FROM r) AS not_in_without_null,
        99 IN (SELECT n FROM r) AS in_miss;
+
+-- Only the actual probe evaluates the division for statement diagnostics.
+SET @cte_saved_mode = @@sql_mode;
+SET sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO';
+WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT 1 IN (SELECT 1 DIV n FROM r) AS hit FROM (SELECT 1 AS k WHERE rand() < 0) t;
+SHOW COUNT(*) WARNINGS;
+WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT 1 IN (SELECT 1 DIV n FROM r) AS hit;
+SHOW COUNT(*) WARNINGS;
+SET sql_mode = @cte_saved_mode;
 
 -- 4. Multi-consumer materialized CTE early stop and mixed demand.
 SET cte_max_recursion_depth = 2;

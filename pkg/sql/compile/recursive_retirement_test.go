@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -69,11 +68,32 @@ func formatTestCell(vec *vector.Vector, row int) string {
 	}
 }
 
+// Capture assertions while the execution owns its scopes. Never return a
+// pooled Compile to a caller after its deferred Release.
+type recursivePlanFacts struct {
+	materialized, limit, witness, plainBuild bool
+	readers, remaining                       int
+}
+
+func inspectRecursivePlan(c *Compile) (facts recursivePlanFacts) {
+	facts.materialized = len(c.materializedSources) > 0
+	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
+		switch op := op.(type) {
+		case *limit.Limit:
+			facts.limit = true
+		case *hashbuild.HashBuild:
+			facts.witness = facts.witness || op.MarkWitnessCond != nil
+			facts.plainBuild = facts.plainBuild || op.NeedBatches && !op.NeedHashMap && op.MarkWitnessCond == nil
+		}
+	})
+	return facts
+}
+
 func compileAndRunRecursiveSQL(
 	t *testing.T,
 	sql string,
 	maxDepth int64,
-) (rows []string, compiled *Compile, err error) {
+) (rows []string, facts recursivePlanFacts, err error) {
 	t.Helper()
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	proc := testutil.NewProcess(t)
@@ -120,10 +140,27 @@ func compileAndRunRecursiveSQL(
 		return nil
 	})
 	if err != nil {
-		return nil, c, err
+		return nil, facts, err
 	}
+	facts = inspectRecursivePlan(c)
 	_, err = c.Run(0)
-	return rows, c, err
+	if state := c.recursiveRetirement; state != nil {
+		for _, group := range state.groups {
+			facts.readers += len(group.readers)
+			facts.remaining += int(group.remaining.Load())
+		}
+	}
+	return rows, facts, err
+}
+
+func newTestPublishState(step int32) *recursiveRetirementState {
+	s := &recursiveRetirementState{
+		stepToGroup:        make(map[int32]*recursiveGroup),
+		compiledMatReaders: make(map[int32]map[int]bool),
+		prunedMatReaders:   make(map[int32][]int),
+	}
+	s.addGroup(step, true)
+	return s
 }
 
 func TestRecursiveRetirementTopologyDiscovery(t *testing.T) {
@@ -163,7 +200,7 @@ func TestRecursiveRetirementTopologyDiscovery(t *testing.T) {
 		require.True(t, state.isRetirableStep(1), "member step must be retirable")
 		require.True(t, state.isRetirableStep(2), "recursive sink step must be retirable")
 		require.True(t, state.isRetirableStep(3), "publish step must be retirable")
-		require.True(t, state.publishSteps[3])
+		require.True(t, state.stepToGroup[3].publish)
 		require.False(t, state.isRetirableStep(4), "main output step must not be retirable")
 	})
 
@@ -201,16 +238,8 @@ func TestRecursiveRetirementTopologyDiscovery(t *testing.T) {
 		targetScope.Proc = c.proc.NewNoContextChildProc(0)
 		targetScope.Proc.BuildPipelineContext(c.proc.GetTopContext())
 
-		state := &recursiveRetirementState{
-			stepToGroup:        make(map[int32]*recursiveGroup),
-			publishSteps:       map[int32]bool{3: true},
-			retirableSteps:     map[int32]bool{3: true},
-			stepScopes:         map[int32][]*Scope{3: {targetScope}},
-			scopeToGroup:       make(map[*Scope]*recursiveGroup),
-			targets:            make(map[int32]*retirableTarget),
-			compiledMatReaders: make(map[int32]map[int]bool),
-			prunedMatReaders:   make(map[int32][]int),
-		}
+		state := newTestPublishState(3)
+		state.recordStepScopes(3, []*Scope{targetScope})
 		state.recordCompiledMaterializedReader(3, 0)
 		matSources := map[int32]*materialized.Source{3: src}
 		matNodes := map[int32][]int32{3: {10, 11}}
@@ -254,7 +283,7 @@ func TestRecursiveRetirementTopologyDiscovery(t *testing.T) {
 }
 
 func TestRecursiveCTELimitStopsAtExactDepthStress(t *testing.T) {
-	const sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10000) SELECT n FROM r LIMIT 3"
+	const sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 3"
 	for i := 0; i < 50; i++ {
 		rows, _, err := compileAndRunRecursiveSQL(t, sql, 2)
 		if err != nil {
@@ -272,6 +301,33 @@ func TestRecursiveCTELimitBeyondMaxDepthStillErrors(t *testing.T) {
 }
 
 func TestRecursiveCTEMultiConsumerEarlyStopAndMixedDemand(t *testing.T) {
+	t.Run("union retires both inputs without cancelling a separate reader", func(t *testing.T) {
+		const cte = `
+WITH RECURSIVE
+a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a),
+b(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM b),
+u AS (SELECT n FROM a UNION ALL SELECT n FROM b) `
+		rows, facts, err := compileAndRunRecursiveSQL(t, cte+"SELECT n FROM u LIMIT 1", 2)
+		require.NoError(t, err)
+		require.Equal(t, []string{"1"}, rows)
+		require.GreaterOrEqual(t, facts.readers, 2)
+		require.Zero(t, facts.remaining)
+
+		// The branch after a finite input must observe only the demand left
+		// over from that input, even when the total limit exceeds its depth.
+		const mixed = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) "
+		rows, _, err = compileAndRunRecursiveSQL(t, mixed+"SELECT 0 UNION ALL SELECT n FROM r LIMIT 4", 2)
+		require.NoError(t, err)
+		require.Equal(t, []string{"0", "1", "2", "3"}, rows)
+		_, _, err = compileAndRunRecursiveSQL(t, mixed+"SELECT 0 UNION ALL SELECT n FROM r LIMIT 5", 2)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCheckRecursiveLevel), "got: %v", err)
+
+		_, _, err = compileAndRunRecursiveSQL(t, cte+`
+SELECT (SELECT count(*) FROM (SELECT n FROM u LIMIT 1) z),
+       (SELECT count(*) FROM b)`, 2)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCheckRecursiveLevel), "got: %v", err)
+	})
+
 	t.Run("both materialized consumers stop early under depth bound", func(t *testing.T) {
 		const sql = `
 WITH RECURSIVE r(n) AS (
@@ -281,6 +337,7 @@ SELECT * FROM (SELECT n FROM r LIMIT 2) a
 JOIN (SELECT n FROM r LIMIT 3) b ON a.n = b.n`
 		rows, _, err := compileAndRunRecursiveSQL(t, sql, 2)
 		require.NoError(t, err)
+		slices.Sort(rows)
 		require.Equal(t, []string{"1,1", "2,2"}, rows)
 	})
 
@@ -294,6 +351,18 @@ SELECT (SELECT count(*) FROM (SELECT n FROM r LIMIT 2) a),
 		rows, _, err := compileAndRunRecursiveSQL(t, sql, 10)
 		require.NoError(t, err)
 		require.Equal(t, []string{"2,5"}, rows)
+	})
+
+	t.Run("a pruned reader cannot observe a recursive error", func(t *testing.T) {
+		const sql = `
+WITH RECURSIVE r(n) AS (
+	SELECT 1 UNION ALL SELECT CAST(IF(n = 1, 'bad_int', n + 1) AS BIGINT) FROM r
+)
+SELECT n FROM r LIMIT 0`
+		rows, facts, err := compileAndRunRecursiveSQL(t, sql, 1)
+		require.NoError(t, err)
+		require.Empty(t, rows)
+		require.Zero(t, facts.remaining)
 	})
 
 	t.Run("one LIMIT 0 pruned consumer and one LIMIT 2 consumer", func(t *testing.T) {
@@ -311,14 +380,17 @@ UNION ALL
 }
 
 func TestRecursiveCTEErrorsAndPanicPropagation(t *testing.T) {
-	t.Run("division by zero inside recursive member cancels group without deadlock", func(t *testing.T) {
+	t.Run("invalid cast inside recursive member cancels group without deadlock", func(t *testing.T) {
 		const sql = `
 WITH RECURSIVE r(n) AS (
 	SELECT 1 UNION ALL SELECT CAST(IF(n = 2, 'bad_int', n + 1) AS BIGINT) FROM r WHERE n < 5
 )
 SELECT n FROM r LIMIT 4`
-		_, _, err := compileAndRunRecursiveSQL(t, sql, 10)
-		require.Error(t, err)
+		rows, _, err := compileAndRunRecursiveSQL(t, strings.Replace(sql, "LIMIT 4", "LIMIT 2", 1), 10)
+		require.NoError(t, err)
+		require.Equal(t, []string{"1", "2"}, rows)
+		_, _, err = compileAndRunRecursiveSQL(t, sql, 10)
+		require.ErrorContains(t, err, "bad_int")
 	})
 
 	t.Run("producer panic is never swallowed in runOnce", func(t *testing.T) {
@@ -332,7 +404,7 @@ SELECT n FROM r LIMIT 4`
 		producer.Proc = c.proc.NewNoContextChildProc(0)
 
 		c.scopes = []*Scope{primary, producer}
-		c.recursiveProducerScopes = map[*Scope]bool{producer: true}
+		producer.recursiveProducer = &recursiveGroup{scopes: []*Scope{producer}}
 		producer.Magic = Merge
 		producer.RootOp = &panicTestOp{}
 		primary.Magic = Merge
@@ -386,19 +458,11 @@ func TestRecursiveCTEPreparedReuseAndEarlyStopJoins(t *testing.T) {
 		targetScope.Proc = c.proc.NewNoContextChildProc(0)
 		c.scopes = []*Scope{targetScope}
 
-		state := &recursiveRetirementState{
-			stepToGroup:        make(map[int32]*recursiveGroup),
-			publishSteps:       map[int32]bool{1: true},
-			retirableSteps:     map[int32]bool{1: true},
-			stepScopes:         map[int32][]*Scope{1: {targetScope}},
-			scopeToGroup:       make(map[*Scope]*recursiveGroup),
-			targets:            make(map[int32]*retirableTarget),
-			compiledMatReaders: make(map[int32]map[int]bool),
-			prunedMatReaders:   make(map[int32][]int),
-		}
+		state := newTestPublishState(1)
+		state.recordStepScopes(1, []*Scope{targetScope})
 		c.recursiveRetirement = state
-		retire1 := state.registerStreamingConsumer(1)
-		retire2 := state.registerStreamingConsumer(1)
+		retire1 := state.registerConsumer(1)
+		retire2 := state.registerConsumer(1)
 
 		// Run 1 via InitPipelineContextToExecuteQuery
 		c.InitPipelineContextToExecuteQuery()
@@ -466,56 +530,6 @@ func TestRecursiveCTEPreparedReuseAndEarlyStopJoins(t *testing.T) {
 	})
 
 	t.Run("compile installs Limit(1) on EXISTS and MarkWitnessCond on IN", func(t *testing.T) {
-		hasLimit1 := func(scopes []*Scope) bool {
-			found := false
-			for _, sc := range scopes {
-				var visit func(*Scope)
-				visit = func(s *Scope) {
-					if s == nil {
-						return
-					}
-					if s.RootOp != nil {
-						_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-							if _, ok := op.(*limit.Limit); ok {
-								found = true
-							}
-							return nil
-						})
-					}
-					for _, pre := range s.PreScopes {
-						visit(pre)
-					}
-				}
-				visit(sc)
-			}
-			return found
-		}
-		hasMarkWitness := func(scopes []*Scope) bool {
-			found := false
-			for _, sc := range scopes {
-				var visit func(*Scope)
-				visit = func(s *Scope) {
-					if s == nil {
-						return
-					}
-					if s.RootOp != nil {
-						_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-							if hb, ok := op.(*hashbuild.HashBuild); ok && hb.MarkWitnessCond != nil {
-								found = true
-							}
-							return nil
-						})
-					}
-					for _, pre := range s.PreScopes {
-						visit(pre)
-					}
-				}
-				visit(sc)
-			}
-			return found
-		}
-
-		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 		for _, tc := range []struct {
 			sql         string
 			wantLimit1  bool
@@ -524,91 +538,53 @@ func TestRecursiveCTEPreparedReuseAndEarlyStopJoins(t *testing.T) {
 			{"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT EXISTS (SELECT 1 FROM r)", true, false},
 			{"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT 3 IN (SELECT n FROM r)", false, true},
 		} {
-			proc := testutil.NewProcess(t)
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
-			compilerCtx.SetContext(ctx)
-			stmts, err := mysql.Parse(ctx, tc.sql, 1)
+			_, facts, err := compileAndRunRecursiveSQL(t, tc.sql, 2)
 			require.NoError(t, err)
-			query, err := plan2.NewBaseOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
-			require.NoError(t, err)
-			c := NewCompile("test", "test", tc.sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
-			require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, func(*batch.Batch, *perfcounter.CounterSet) error { return nil }))
-			require.Equal(t, tc.wantLimit1, hasLimit1(c.scopes))
-			require.Equal(t, tc.wantWitness, hasMarkWitness(c.scopes))
-			c.Release()
-			stmts[0].Free()
-			proc.Free()
+			require.Equal(t, tc.wantLimit1, facts.limit)
+			require.Equal(t, tc.wantWitness, facts.witness)
 		}
 	})
 
-	t.Run("no goroutine leak after early stop", func(t *testing.T) {
-		before := runtime.NumGoroutine()
-		const sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10000) SELECT n FROM r LIMIT 3"
-		rows, _, err := compileAndRunRecursiveSQL(t, sql, 2)
+	t.Run("early stop joins all registered readers", func(t *testing.T) {
+		const sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 3"
+		rows, facts, err := compileAndRunRecursiveSQL(t, sql, 2)
 		require.NoError(t, err)
 		require.Equal(t, []string{"1", "2", "3"}, rows)
-		time.Sleep(50 * time.Millisecond)
-		after := runtime.NumGoroutine()
-		require.LessOrEqual(t, after, before+4)
+		require.Positive(t, facts.readers)
+		require.Zero(t, facts.remaining)
 	})
 }
 
-func compileAndRunRecursiveSQLCheckMaterialized(
-	t *testing.T,
-	sql string,
-	maxDepth int64,
-	requireMaterialized bool,
-) ([]string, error) {
-	t.Helper()
-	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
-		switch name {
-		case "cte_max_recursion_depth":
-			return maxDepth, nil
-		case "sql_mode":
-			return "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO", nil
-		}
-		return nil, nil
-	})
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
-	compilerCtx.SetContext(ctx)
-	stmts, err := mysql.Parse(ctx, sql, 1)
-	require.NoError(t, err)
-	defer stmts[0].Free()
-	query, err := plan2.NewBaseOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
-	require.NoError(t, err)
-	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(
-		gomock.NewController(t), txn.TxnIsolation_RC,
-	)
-	proc.Ctx = ctx
-	proc.ReplaceTopCtx(ctx)
-
-	var rows []string
-	c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
-	defer c.Release()
-	err = c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-		if bat == nil {
-			return nil
-		}
-		for row := range bat.RowCount() {
-			vals := make([]string, len(bat.Vecs))
-			for col, vec := range bat.Vecs {
-				vals[col] = formatTestCell(vec, row)
+func TestRecursiveCTEConsumerDemand(t *testing.T) {
+	const cte = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) "
+	for _, tc := range []struct {
+		name, sql string
+		want      []string
+		exceeds   bool
+	}{
+		{"where exists", "SELECT 1 WHERE EXISTS (" + cte + "SELECT 1 FROM c)", []string{"1"}, false},
+		{"where in", "SELECT 1 WHERE 3 IN (" + cte + "SELECT n FROM c)", []string{"1"}, false},
+		{"where not in", "SELECT 1 WHERE 3 NOT IN (" + cte + "SELECT n FROM c)", nil, false},
+		{"skip filtered rows", cte + "SELECT n FROM c WHERE n > 1 LIMIT 2", []string{"2", "3"}, false},
+		{"offset", cte + "SELECT n FROM c LIMIT 1 OFFSET 2", []string{"3"}, false},
+		{"unresolved match", cte + "SELECT 4 IN (SELECT n FROM c)", nil, true},
+		{"aggregate needs all rows", cte + "SELECT count(*) FROM c", nil, true},
+		{"top needs all rows", cte + "SELECT n FROM c ORDER BY n DESC LIMIT 3", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, _, err := compileAndRunRecursiveSQL(t, tc.sql, 2)
+			if tc.exceeds {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrCheckRecursiveLevel), "expected 20819, got %v", err)
+				return
 			}
-			rows = append(rows, strings.Join(vals, ","))
-		}
-		return nil
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rows)
+		})
+	}
+	t.Run("outer projection error remains visible", func(t *testing.T) {
+		_, _, err := compileAndRunRecursiveSQL(t, cte+"SELECT CAST(concat('bad',n) AS BIGINT) FROM c LIMIT 1", 2)
+		require.ErrorContains(t, err, "bad1")
 	})
-	if err != nil {
-		return nil, err
-	}
-	if requireMaterialized {
-		require.NotEmpty(t, c.materializedSources, "expected query to compile with materialized.Source")
-	}
-	_, err = c.Run(0)
-	return rows, err
 }
 
 func TestRecursiveCTERealMaterializedSourceAndNestedAndEdgeCases(t *testing.T) {
@@ -624,7 +600,8 @@ SELECT a.n, b.n
 FROM (SELECT n FROM shared LIMIT 2) a
 JOIN (SELECT n FROM shared LIMIT 3) b ON a.n = b.n`
 		for i := 0; i < 20; i++ {
-			rows, err := compileAndRunRecursiveSQLCheckMaterialized(t, sql, 2, true)
+			rows, facts, err := compileAndRunRecursiveSQL(t, sql, 2)
+			require.True(t, facts.materialized)
 			require.NoError(t, err, "iteration %d failed", i)
 			slices.Sort(rows)
 			require.Equal(t, []string{"1,1", "2,2"}, rows)
@@ -641,7 +618,8 @@ shared AS (
 )
 SELECT (SELECT count(*) FROM (SELECT n FROM shared LIMIT 2) a),
        (SELECT count(*) FROM shared)`
-		rows, err := compileAndRunRecursiveSQLCheckMaterialized(t, sql, 10, true)
+		rows, facts, err := compileAndRunRecursiveSQL(t, sql, 10)
+		require.True(t, facts.materialized)
 		require.NoError(t, err)
 		require.Equal(t, []string{"2,5"}, rows)
 	})
@@ -657,7 +635,8 @@ shared AS (
 (SELECT n FROM shared LIMIT 2)
 UNION ALL
 (SELECT n FROM shared LIMIT 0)`
-		rows, err := compileAndRunRecursiveSQLCheckMaterialized(t, sql, 1, true)
+		rows, facts, err := compileAndRunRecursiveSQL(t, sql, 1)
+		require.True(t, facts.materialized)
 		require.NoError(t, err)
 		slices.Sort(rows)
 		require.Equal(t, []string{"1", "2"}, rows)
@@ -669,7 +648,7 @@ WITH RECURSIVE
 c1(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c1 WHERE n < 10000),
 c2(n) AS (SELECT n FROM c1 UNION ALL SELECT n + 100 FROM c2 WHERE n < 300)
 SELECT n FROM c2 LIMIT 2`
-		rows, err := compileAndRunRecursiveSQLCheckMaterialized(t, earlyStopSQL, 2, false)
+		rows, _, err := compileAndRunRecursiveSQL(t, earlyStopSQL, 2)
 		require.NoError(t, err)
 		require.Equal(t, []string{"1", "2"}, rows)
 
@@ -678,7 +657,7 @@ WITH RECURSIVE
 c1(n) AS (SELECT 1 UNION ALL SELECT CAST(IF(n = 2, 'bad', n + 1) AS BIGINT) FROM c1 WHERE n < 10),
 c2(n) AS (SELECT n FROM c1 UNION ALL SELECT n + 100 FROM c2 WHERE n < 300)
 SELECT n FROM c2 LIMIT 10`
-		_, err = compileAndRunRecursiveSQLCheckMaterialized(t, errCascadeSQL, 10, false)
+		_, _, err = compileAndRunRecursiveSQL(t, errCascadeSQL, 10)
 		require.Error(t, err)
 	})
 
@@ -689,72 +668,13 @@ WITH RECURSIVE r(n) AS (
 )
 SELECT CAST('bad' AS BIGINT) IN (SELECT n FROM r)
 FROM (SELECT 1 AS k WHERE rand() < 0) t`
-		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-		proc := testutil.NewProcess(t)
-		defer proc.Free()
-		proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
-			switch name {
-			case "cte_max_recursion_depth":
-				return int64(5), nil
-			case "sql_mode":
-				return "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO", nil
-			}
-			return nil, nil
-		})
-		compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
-		compilerCtx.SetContext(ctx)
-		stmts, err := mysql.Parse(ctx, sql, 1)
+		rows, facts, err := compileAndRunRecursiveSQL(t, sql, 5)
 		require.NoError(t, err)
-		defer stmts[0].Free()
-		query, err := plan2.NewBaseOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
-		require.NoError(t, err)
-		proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(
-			gomock.NewController(t), txn.TxnIsolation_RC,
-		)
-		proc.Ctx = ctx
-		proc.ReplaceTopCtx(ctx)
-
-		var rows []string
-		c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
-		defer c.Release()
-		require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-			if bat != nil {
-				for row := range bat.RowCount() {
-					rows = append(rows, formatTestCell(bat.Vecs[0], row))
-				}
-			}
-			return nil
-		}))
-
-		foundMarkWitness := false
-		for _, sc := range c.scopes {
-			var visit func(*Scope)
-			visit = func(s *Scope) {
-				if s == nil {
-					return
-				}
-				if s.RootOp != nil {
-					_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-						if hb, ok := op.(*hashbuild.HashBuild); ok && hb.MarkWitnessCond != nil {
-							foundMarkWitness = true
-						}
-						return nil
-					})
-				}
-				for _, pre := range s.PreScopes {
-					visit(pre)
-				}
-			}
-			visit(sc)
-		}
-		require.True(t, foundMarkWitness, "expected HashBuild.MarkWitnessCond to be installed")
-
-		_, err = c.Run(0)
-		require.NoError(t, err)
+		require.True(t, facts.witness)
 		require.Empty(t, rows)
 	})
 
-	t.Run("newParallelScope inherits isRecursiveProducer and finalizeDeferredDispatches cleans parallelGenerations", func(t *testing.T) {
+	t.Run("newParallelScope inherits group ownership and finalizeDeferredSpools cleans parallelGenerations", func(t *testing.T) {
 		c := NewMockCompile(t)
 		c.counterSet = &perfcounter.CounterSet{}
 		c.InitPipelineContextToExecuteQuery()
@@ -767,27 +687,17 @@ FROM (SELECT 1 AS k WHERE rand() < 0) t`
 		disp.PreserveQueuedPrefixOnError = true
 		root.setRootOperator(disp)
 
-		state := &recursiveRetirementState{
-			stepToGroup:        make(map[int32]*recursiveGroup),
-			publishSteps:       map[int32]bool{1: true},
-			retirableSteps:     map[int32]bool{1: true},
-			stepScopes:         make(map[int32][]*Scope),
-			scopeToStep:        make(map[*Scope]int32),
-			scopeToGroup:       make(map[*Scope]*recursiveGroup),
-			targets:            make(map[int32]*retirableTarget),
-			compiledMatReaders: make(map[int32]map[int]bool),
-			prunedMatReaders:   make(map[int32][]int),
-		}
+		state := newTestPublishState(1)
 		c.recursiveRetirement = state
-		state.recordStepScopes(1, []*Scope{root}, &c.recursiveProducerScopes)
+		state.recordStepScopes(1, []*Scope{root})
 
 		rs, workers := newParallelScope(root)
 		require.Len(t, workers, 2)
-		require.True(t, isRecursiveProducerScope(c, rs))
-		require.Same(t, root, rs.recursiveProducerOwner)
+		require.NotNil(t, rs.recursiveProducer)
+		require.Same(t, root.recursiveProducer, rs.recursiveProducer)
 		for _, w := range workers {
-			require.True(t, isRecursiveProducerScope(c, w))
-			require.Same(t, root, w.recursiveProducerOwner)
+			require.NotNil(t, w.recursiveProducer)
+			require.Same(t, root.recursiveProducer, w.recursiveProducer)
 			require.True(t, w.RootOp.(*dispatch.Dispatch).PreserveQueuedPrefixOnError)
 		}
 
@@ -796,8 +706,8 @@ FROM (SELECT 1 AS k WHERE rand() < 0) t`
 		cleanUnstartedScopeTree(workers[0], testErr, false, nil)
 		require.False(t, c.proc.Base.GetContextBase().Failed())
 
-		// finalizeDeferredDispatches must traverse parallelGenerations without error
-		state.finalizeDeferredDispatches()
+		// finalizeDeferredSpools must traverse parallelGenerations without error
+		state.finalizeDeferredSpools()
 		ReleaseScopes([]*Scope{root})
 	})
 
@@ -817,19 +727,9 @@ FROM (SELECT 1 AS k WHERE rand() < 0) t`
 		child.setRootOperator(conn)
 		parent.PreScopes = []*Scope{child}
 
-		state := &recursiveRetirementState{
-			stepToGroup:        make(map[int32]*recursiveGroup),
-			publishSteps:       map[int32]bool{2: true},
-			retirableSteps:     map[int32]bool{2: true},
-			stepScopes:         make(map[int32][]*Scope),
-			scopeToStep:        make(map[*Scope]int32),
-			scopeToGroup:       make(map[*Scope]*recursiveGroup),
-			targets:            make(map[int32]*retirableTarget),
-			compiledMatReaders: make(map[int32]map[int]bool),
-			prunedMatReaders:   make(map[int32][]int),
-		}
+		state := newTestPublishState(2)
 		c.recursiveRetirement = state
-		state.recordStepScopes(2, []*Scope{parent}, &c.recursiveProducerScopes)
+		state.recordStepScopes(2, []*Scope{parent})
 		require.True(t, child.preserveParentPrefixOnError)
 
 		parent.handlePreScopeError(c, child, true, moerr.NewCheckRecursiveLevel(c.proc.Ctx))
@@ -856,21 +756,11 @@ FROM (SELECT 1 AS k WHERE rand() < 0) t`
 		top.Proc.BuildPipelineContext(c.proc.GetTopContext())
 		child.Proc.BuildPipelineContext(top.Proc.Ctx)
 
-		state := &recursiveRetirementState{
-			stepToGroup:        make(map[int32]*recursiveGroup),
-			publishSteps:       map[int32]bool{3: true},
-			retirableSteps:     map[int32]bool{3: true},
-			stepScopes:         make(map[int32][]*Scope),
-			scopeToStep:        make(map[*Scope]int32),
-			scopeToGroup:       make(map[*Scope]*recursiveGroup),
-			targets:            make(map[int32]*retirableTarget),
-			compiledMatReaders: make(map[int32]map[int]bool),
-			prunedMatReaders:   make(map[int32][]int),
-		}
+		state := newTestPublishState(3)
 		c.recursiveRetirement = state
-		state.recordStepScopes(3, []*Scope{top}, &c.recursiveProducerScopes)
-		require.True(t, c.recursiveProducerScopes[top])
-		require.True(t, c.recursiveProducerScopes[child])
+		state.recordStepScopes(3, []*Scope{top})
+		require.Same(t, state.stepToGroup[3], top.recursiveProducer)
+		require.Same(t, state.stepToGroup[3], child.recursiveProducer)
 
 		// cancelStepsOnError on PreScope (even with readsSink=false) must cancel top/child
 		// without setting global MarkFailed or canceling primary.
@@ -1012,35 +902,9 @@ SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 		}
 		require.True(t, foundMarkWithLLMChatInOnList, "expected llm_chat to be inlined into Node_MARK.OnList")
 
-		foundMarkWitness := false
-		foundPlainMarkHashBuild := false
-		for _, sc := range c.scopes {
-			var visit func(*Scope)
-			visit = func(s *Scope) {
-				if s == nil {
-					return
-				}
-				if s.RootOp != nil {
-					_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-						if hb, ok := op.(*hashbuild.HashBuild); ok {
-							if hb.MarkWitnessCond != nil {
-								foundMarkWitness = true
-							}
-							if hb.NeedBatches && !hb.NeedHashMap && hb.MarkWitnessCond == nil {
-								foundPlainMarkHashBuild = true
-							}
-						}
-						return nil
-					})
-				}
-				for _, pre := range s.PreScopes {
-					visit(pre)
-				}
-			}
-			visit(sc)
-		}
-		require.False(t, foundMarkWitness, "MarkWitnessCond must not be installed when llm_chat is present")
-		require.True(t, foundPlainMarkHashBuild, "expected plain HashBuild without MarkWitnessCond for MARK join")
+		facts := inspectRecursivePlan(c)
+		require.False(t, facts.witness, "external functions must not be executed speculatively")
+		require.True(t, facts.plainBuild, "expected ordinary MARK build")
 
 		// Invalid oIndex on CAST must be rejected by exprOnlyReferencesRightCols.
 		invalidCastExpr := &plan.Expr{
@@ -1076,7 +940,7 @@ SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 		}
 		// Attach a SINK_SCAN child pointing to a retirable step.
 		var retirableStep int32 = -1
-		for step := range c.recursiveRetirement.retirableSteps {
+		for step := range c.recursiveRetirement.stepToGroup {
 			retirableStep = step
 			break
 		}
@@ -1117,32 +981,6 @@ SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 	})
 
 	t.Run("end-to-end MARK join NULL three-valued logic with MarkWitnessCond", func(t *testing.T) {
-		hasMarkWitness := func(scopes []*Scope) bool {
-			found := false
-			for _, sc := range scopes {
-				var visit func(*Scope)
-				visit = func(s *Scope) {
-					if s == nil {
-						return
-					}
-					if s.RootOp != nil {
-						_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-							if hb, ok := op.(*hashbuild.HashBuild); ok && hb.MarkWitnessCond != nil {
-								found = true
-							}
-							return nil
-						})
-					}
-					for _, pre := range s.PreScopes {
-						visit(pre)
-					}
-				}
-				visit(sc)
-			}
-			return found
-		}
-
-		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 		for _, tc := range []struct {
 			name     string
 			sql      string
@@ -1163,42 +1001,9 @@ SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				proc := testutil.NewProcess(t)
-				defer proc.Free()
-				proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
-					if name == "cte_max_recursion_depth" {
-						return tc.maxDepth, nil
-					}
-					return nil, nil
-				})
-				compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
-				compilerCtx.SetContext(ctx)
-				stmts, err := mysql.Parse(ctx, tc.sql, 1)
+				rows, facts, err := compileAndRunRecursiveSQL(t, tc.sql, tc.maxDepth)
 				require.NoError(t, err)
-				defer stmts[0].Free()
-				query, err := plan2.NewBaseOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
-				require.NoError(t, err)
-				proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(
-					gomock.NewController(t), txn.TxnIsolation_RC,
-				)
-				proc.Ctx = ctx
-				proc.ReplaceTopCtx(ctx)
-
-				var rows []string
-				c := NewCompile("test", "test", tc.sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
-				defer c.Release()
-				require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-					if bat != nil {
-						for row := range bat.RowCount() {
-							rows = append(rows, formatTestCell(bat.Vecs[0], row))
-						}
-					}
-					return nil
-				}))
-				require.True(t, hasMarkWitness(c.scopes), "expected MarkWitnessCond to be installed")
-
-				_, err = c.Run(0)
-				require.NoError(t, err)
+				require.True(t, facts.witness)
 				require.Equal(t, tc.want, rows)
 			})
 		}

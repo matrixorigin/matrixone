@@ -574,7 +574,6 @@ func (c *Compile) clear() {
 	c.fuzzys = c.fuzzys[:0]
 	c.scopes = c.scopes[:0]
 	c.auxiliaryProductScopes = nil
-	c.recursiveProducerScopes = nil
 	c.recursiveRetirement = nil
 	c.pn = nil
 	c.indexMaintenanceSpec = nil
@@ -814,6 +813,7 @@ type scopeRunResult struct {
 	err            error
 	scope          *Scope
 	recoveredPanic bool
+	startFailed    bool
 }
 
 func newScopeRunResult(err error, scope *Scope) scopeRunResult {
@@ -1166,7 +1166,11 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 				errC <- newScopeRunResult(c.run(scope), scope)
 			})
 			if errSubmit != nil {
-				errC <- newScopeRunResult(errSubmit, scope)
+				// An unstarted sender cannot publish an ordered terminal error.
+				// Its failure must unblock consumers through query cancellation.
+				result := newScopeRunResult(errSubmit, scope)
+				result.startFailed = true
+				errC <- result
 			}
 		}
 
@@ -1174,7 +1178,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		var recursiveProducerErr error
 		primaryRemaining := 0
 		for _, root := range c.scopes {
-			if !c.auxiliaryProductScopes[root] && !c.recursiveProducerScopes[root] {
+			if !c.auxiliaryProductScopes[root] && root.recursiveProducer == nil {
 				primaryRemaining++
 			}
 		}
@@ -1182,7 +1186,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			result := <-errC
 			quiesced = quiesced && !result.recoveredPanic
 			isAux := c.auxiliaryProductScopes[result.scope]
-			isRecProducer := c.recursiveProducerScopes[result.scope]
+			isRecProducer := result.scope != nil && result.scope.recursiveProducer != nil
 			if !isAux && !isRecProducer {
 				primaryRemaining--
 				if primaryRemaining == 0 {
@@ -1198,14 +1202,12 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			}
 			e := result.err
 
-			if isRecProducer && !result.recoveredPanic {
+			if isRecProducer && !result.recoveredPanic && !result.startFailed {
 				if e != nil {
 					if recursiveProducerErr == nil && !process.IsPipelineCancellationError(process.UnwrapPipelineFailure(e)) {
 						recursiveProducerErr = e
 					}
-					if c.recursiveRetirement != nil {
-						c.recursiveRetirement.cancelProducerOnError(result.scope, e)
-					}
+					result.scope.cancelProducerOnError(e)
 				}
 				continue
 			}
@@ -1225,7 +1227,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		}
 		close(errC)
 		if quiesced && c.recursiveRetirement != nil {
-			c.recursiveRetirement.finalizeDeferredDispatches()
+			c.recursiveRetirement.finalizeDeferredSpools()
 		}
 
 		if resultToThrowOut.err != nil {
@@ -1520,7 +1522,6 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	var err error
 	c.foundRowsOwnerNode = c.selectFoundRowsOwnerNode(qry)
 	c.auxiliaryProductScopes = nil
-	c.recursiveProducerScopes = nil
 	c.recursiveRetirement = newRecursiveRetirementState(qry)
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
@@ -1608,7 +1609,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 			return nil, err
 		}
 		if c.recursiveRetirement != nil {
-			c.recursiveRetirement.recordStepScopes(int32(i), scopes, &c.recursiveProducerScopes)
+			c.recursiveRetirement.recordStepScopes(int32(i), scopes)
 		}
 		steps = append(steps, scopes...)
 	}
@@ -2721,8 +2722,8 @@ func (c *Compile) receivesFromRunningStep(node *plan.Node, nodeID int32, firstSt
 }
 
 // compileSinkScanDrains compiles each sink scan below node nodeID that a
-// running step sends to as a scope of its own, with nothing above it: it
-// receives until the step ends and drops what it receives. LIMIT 0 drops the
+// running step sends to as a scope of its own. Ordinary scans drain the
+// input and recursive scans retire it during cleanup. LIMIT 0 drops the
 // subtree of such readers, but their steps run anyway and would block for good
 // on an edge that nobody reads. A recursion inside the subtree is never
 // dropped, see readsRunningStep.
@@ -2739,6 +2740,12 @@ func (c *Compile) compileSinkScanDrains(nodes []*plan.Node, nodeID int32, firstS
 			ss, err := c.compileSinkScanNode(node, id)
 			if err != nil {
 				return err
+			}
+			if len(node.SourceStep) == 1 && c.recursiveRetirement.isRetirableStep(node.SourceStep[0]) {
+				// This reader needs no rows. Preserve the literal LIMIT 0 on
+				// its pipeline so Reset can retire the input without a Call
+				// racing to consume a speculative recursive error.
+				ss = c.compileLimit(nodes[nodeID], ss)
 			}
 			drains = append(drains, ss...)
 			return nil
@@ -6934,6 +6941,11 @@ func (c *Compile) compileUnionAll(
 		branches = append(branches, c.lazyUnionAllBranches(rightScopes)...)
 		rs = c.newMergeScope(branches)
 		rs.LazyPreScopes = true
+		for _, branch := range rs.PreScopes {
+			if c.recursiveUnionReader(branch) {
+				branch.RootOp.(*connector.Connector).WaitForConsumer = true
+			}
+		}
 	} else {
 		// Keep the original concurrent UNION ALL topology when no streaming
 		// LIMIT can stop consumption. This avoids adding another connector,
@@ -7066,6 +7078,9 @@ func (c *Compile) compileParallelUnionAllBranch(
 // pass-through marker for the absorbed logical union node so ANALYZE still
 // attributes that node's rows only to its own descendants.
 func (c *Compile) lazyUnionAllBranches(scopes []*Scope) []*Scope {
+	if len(scopes) == 1 && c.recursiveUnionReader(scopes[0]) {
+		return scopes
+	}
 	if len(scopes) != 1 || scopes[0] == nil || !scopes[0].LazyPreScopes {
 		return []*Scope{c.newMergeScope(scopes)}
 	}
@@ -10123,8 +10138,8 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 			if c.recursiveRetirement != nil {
 				c.recursiveRetirement.recordCompiledMaterializedReader(step, readerID)
 			}
-		} else if c.recursiveRetirement != nil && c.recursiveRetirement.isRetirableStep(step) {
-			mergeArg.ConsumerRetire = c.recursiveRetirement.registerStreamingConsumer(step)
+		} else if c.recursiveRetirement.isRetirableStep(step) {
+			mergeArg.ConsumerRetire = c.recursiveRetirement.registerConsumer(step)
 		}
 	}
 	c.hasMergeOp = true
@@ -10148,54 +10163,35 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 	}
 
 	materializedSource := c.getMaterializedSource(step)
-	var rs *Scope
-	if materializedSource != nil || len(node.RuntimeFilterBuildList) != 0 {
-		// The materialized source and runtime filters are process-local state. Always terminate the
-		// producer at a local merge scope so it is never serialized as part of a
-		// remote scope without its consumers. Group same-CN shuffle buckets first
-		// so every remote producer scope is independently executable.
+	retirable := c.recursiveRetirement.isRetirableStep(step)
+	localMerge := materializedSource != nil || len(node.RuntimeFilterBuildList) != 0
+	// Materialized sources and runtime filters must stay on the coordinator.
+	if localMerge {
 		ss = c.groupShuffleBucketsByCNIfNeeded(ss)
+	}
+	var rs *Scope
+	if localMerge || !c.IsSingleScope(ss) {
 		rs = c.newMergeScope(ss)
-		// The source stores plain rows only: merge small batches in each
-		// producer pipeline, so all of them do not wait on this one scope.
-		// Retirable recursive CTE producers must stream each round immediately
-		// so early-stop consumers do not wait for 8192-row batching.
-		if !(c.recursiveRetirement != nil && c.recursiveRetirement.isRetirableStep(step)) {
+		if retirable {
+			// Forward each recursive round immediately, including a queued
+			// prefix preceding a speculative producer failure.
+			for _, pre := range rs.PreScopes {
+				if conn, ok := pre.RootOp.(*connector.Connector); ok {
+					conn.PreserveQueuedPrefixOnError = true
+				}
+			}
+		} else if localMerge {
 			mergeSmallInputBatches(rs)
-		} else {
-			for _, pre := range rs.PreScopes {
-				if pre != nil && pre.RootOp != nil {
-					if conn, ok := pre.RootOp.(*connector.Connector); ok {
-						conn.PreserveQueuedPrefixOnError = true
-						c.recursiveRetirement.recordDeferredSpoolFinalizer(conn.FinalizeDeferredSpool)
-					}
-				}
-			}
 		}
-	} else if c.IsSingleScope(ss) {
-		rs = ss[0]
 	} else {
-		rs = c.newMergeScope(ss)
-		if c.recursiveRetirement != nil && c.recursiveRetirement.isRetirableStep(step) {
-			for _, pre := range rs.PreScopes {
-				if pre != nil && pre.RootOp != nil {
-					if conn, ok := pre.RootOp.(*connector.Connector); ok {
-						conn.PreserveQueuedPrefixOnError = true
-						c.recursiveRetirement.recordDeferredSpoolFinalizer(conn.FinalizeDeferredSpool)
-					}
-				}
-			}
-		}
+		rs = ss[0]
 	}
 
 	currentFirstFlag := c.anal.isFirst
 	dispatchLocal := constructDispatchLocal(true, true, node.RecursiveSink, node.RecursiveCte, receivers)
 	dispatchLocal.MaterializedSource = materializedSource
 	dispatchLocal.KeyFilterSpecs = node.RuntimeFilterBuildList
-	if materializedSource == nil && c.recursiveRetirement != nil && c.recursiveRetirement.isRetirableStep(step) {
-		dispatchLocal.PreserveQueuedPrefixOnError = true
-		c.recursiveRetirement.recordDeferredDispatch(dispatchLocal)
-	}
+	dispatchLocal.PreserveQueuedPrefixOnError = materializedSource == nil && retirable
 	dispatchLocal.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(dispatchLocal)
 	c.anal.isFirst = false

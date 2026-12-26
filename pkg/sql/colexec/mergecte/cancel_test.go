@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -63,6 +64,7 @@ func (op *cancelMidCallOp) Call(proc *process.Process) (vm.CallResult, error) {
 func TestMergeCTEAnchorCancelDoesNotForgeLastTag(t *testing.T) {
 	t.Run("entry cancel check stops immediately", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
+		defer proc.Free()
 		proc.BuildPipelineContext(proc.GetTopContext())
 
 		arg := NewArgument().WithNodeCnt(1)
@@ -85,11 +87,11 @@ func TestMergeCTEAnchorCancelDoesNotForgeLastTag(t *testing.T) {
 		arg.Reset(proc, true, err)
 		arg.Free(proc, true, err)
 		colexec.FreeMockChildren(arg)
-		proc.Free()
 	})
 
 	t.Run("mid-call anchor nil on cancel does not forge LastTag", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
+		defer proc.Free()
 		proc.BuildPipelineContext(proc.GetTopContext())
 
 		arg := NewArgument().WithNodeCnt(1)
@@ -113,17 +115,17 @@ func TestMergeCTEAnchorCancelDoesNotForgeLastTag(t *testing.T) {
 
 		arg.Reset(proc, true, err)
 		arg.Free(proc, true, err)
-		proc.Free()
 	})
 
 	t.Run("mid-call recursive nil on cancel returns cancel error", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
+		defer proc.Free()
 		proc.BuildPipelineContext(proc.GetTopContext())
 
 		arg := NewArgument().WithNodeCnt(1)
 		defer arg.Release()
 
-		seed := colexec.MakeMockBatchs(proc.Mp())
+		seed := testbatch.Mixed(proc.Mp())
 		defer seed.Clean(proc.Mp())
 		anchor := &cancelMidCallOp{batches: []*batch.Batch{seed}}
 		feedback := &cancelMidCallOp{
@@ -152,6 +154,5 @@ func TestMergeCTEAnchorCancelDoesNotForgeLastTag(t *testing.T) {
 
 		arg.Reset(proc, true, err)
 		arg.Free(proc, true, err)
-		proc.Free()
 	})
 }

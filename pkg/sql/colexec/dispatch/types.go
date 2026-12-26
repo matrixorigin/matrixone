@@ -80,7 +80,6 @@ type Dispatch struct {
 	// runs, and is freed by Free or Release.
 	sendBuf           mpool.MessageBuffer
 	cleanupSpool      *pSpool.PipelineSpool
-	finalizeSpool     *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
 
 	// PreserveQueuedPrefixOnError keeps queued FIFO batches in the spool on
@@ -176,17 +175,7 @@ func (dispatch *Dispatch) DrainAllocationAccount(account *mpool.AllocationAccoun
 	if dispatch.ctr != nil && dispatch.ctr.sp != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	if dispatch.cleanupSpool != nil {
-		dispatch.cleanupSpool.FinalizeAfterConsumersQuiesced()
-		if dispatch.finalizeSpool == dispatch.cleanupSpool {
-			dispatch.finalizeSpool = nil
-		}
-		dispatch.cleanupSpool = nil
-	}
-	if dispatch.finalizeSpool != nil {
-		dispatch.finalizeSpool.FinalizeAfterConsumersQuiesced()
-		dispatch.finalizeSpool = nil
-	}
+	dispatch.FinalizeDeferredSpool()
 	return nil
 }
 
@@ -295,7 +284,6 @@ func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err 
 			allPublished &&
 			(proc == nil || proc.GetQueryContextError() == nil) {
 			dispatch.cleanupSpool = sp
-			dispatch.finalizeSpool = sp
 		} else {
 			abortErr := terminalErr
 			if !allEnded {
@@ -318,17 +306,15 @@ func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err 
 	dispatch.ctr = nil
 }
 
-// CleanupDeferredSpool frees the spool's cached batches after the paired Merge
-// cleanup has returned on a normal End path. With an allocation account the
-// spool is kept until the account is drained, so FinalizeAfterConsumersQuiesced
-// can release slots whose GetFromSpool signals were bypassed by a typed
-// terminal signal.
+// Release the cache as soon as the sender is done. A recursive sender can
+// still have pending slots behind a terminal signal. Retain the same spool
+// until every receiver has joined, just as for allocation-account draining.
 func (dispatch *Dispatch) CleanupDeferredSpool() {
 	if dispatch.cleanupSpool == nil {
 		return
 	}
 	dispatch.cleanupSpool.ReleaseCache()
-	if dispatch.allocationAccount != nil {
+	if dispatch.allocationAccount != nil || dispatch.PreserveQueuedPrefixOnError {
 		return
 	}
 	dispatch.cleanupSpool = nil
@@ -337,14 +323,10 @@ func (dispatch *Dispatch) CleanupDeferredSpool() {
 // FinalizeDeferredSpool releases any retained spool batches after all
 // pipeline goroutines have quiesced.
 func (dispatch *Dispatch) FinalizeDeferredSpool() {
-	if dispatch == nil || dispatch.finalizeSpool == nil {
-		return
-	}
-	dispatch.finalizeSpool.FinalizeAfterConsumersQuiesced()
-	if dispatch.cleanupSpool == dispatch.finalizeSpool {
+	if dispatch.cleanupSpool != nil {
+		dispatch.cleanupSpool.FinalizeAfterConsumersQuiesced()
 		dispatch.cleanupSpool = nil
 	}
-	dispatch.finalizeSpool = nil
 }
 
 func (dispatch *Dispatch) Free(proc *process.Process, pipelineFailed bool, err error) {

@@ -78,7 +78,7 @@ func TestConnectorPreserveQueuedPrefixOnError(t *testing.T) {
 		require.Equal(t, int64(0), mp.CurrNB())
 	})
 
-	t.Run("DrainAllocationAccount releases finalizeSpool with zero mpool leak", func(t *testing.T) {
+	t.Run("DrainAllocationAccount releases retained spool without leaks", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
 		mp := proc.Mp()
 		registry, err := mpool.NewAllocationAccountRegistry(1, 4_096)
@@ -100,9 +100,8 @@ func TestConnectorPreserveQueuedPrefixOnError(t *testing.T) {
 		conn.ctr.sp = sp
 
 		conn.Reset(proc, true, moerr.NewCheckRecursiveLevel(proc.Ctx))
-		require.NotNil(t, conn.finalizeSpool)
+		require.NotNil(t, conn.cleanupSpool)
 		require.NoError(t, conn.DrainAllocationAccount(account))
-		require.Nil(t, conn.finalizeSpool)
 		require.Nil(t, conn.cleanupSpool)
 		conn.FinalizeDeferredSpool()
 

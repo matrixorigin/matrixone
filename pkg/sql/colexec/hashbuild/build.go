@@ -99,17 +99,6 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	if hashBuild.IsShuffle && hashBuild.RuntimeFilterSpec == nil {
 		return moerr.NewInternalError(proc.Ctx, "shuffle hash build must have runtime filter")
 	}
-	if hashBuild.ctr.markWitnessExec != nil {
-		hashBuild.ctr.markWitnessExec.Free()
-		hashBuild.ctr.markWitnessExec = nil
-	}
-	if hashBuild.MarkWitnessCond != nil {
-		exec, execErr := colexec.NewExpressionExecutor(proc, hashBuild.MarkWitnessCond)
-		if execErr != nil {
-			return execErr
-		}
-		hashBuild.ctr.markWitnessExec = exec
-	}
 	if !hashBuild.NeedHashMap {
 		return nil
 	}
@@ -555,6 +544,22 @@ func (hashBuild *HashBuild) build(
 	if err := hashBuild.startMembershipKeys(proc); err != nil {
 		return err
 	}
+	// A MARK predicate is ordinarily evaluated by LoopJoin, and only if a
+	// probe row exists. Borrow the execution context but keep speculative
+	// warnings private. Both the executor and its sink live for one build.
+	var witness colexec.ExpressionExecutor
+	var witnessProc *process.Process
+	if hashBuild.MarkWitnessCond != nil {
+		witnessProc = proc.NewNoContextChildProc(0)
+		witnessProc.Ctx = proc.Ctx
+		witnessProc.WarningSink = &process.WarningProbe{}
+		var err error
+		witness, err = colexec.NewExpressionExecutor(witnessProc, hashBuild.MarkWitnessCond)
+		if err != nil {
+			return err
+		}
+		defer witness.Free()
+	}
 	for {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -655,17 +660,14 @@ func (hashBuild *HashBuild) build(
 				}
 			}
 		}
-		if ctr.markWitnessExec != nil {
-			found, evalErr := evaluateMarkWitness(proc, ctr.markWitnessExec, result.Batch)
+		if witness != nil {
+			found, evalErr := evaluateMarkWitness(witnessProc, witness, result.Batch)
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
 			if evalErr != nil {
-				// Propagate cancellation; otherwise abandon early-stop witness
-				// evaluation and let LoopJoin evaluate authoritatively (e.g. when
-				// the probe side has 0 rows).
-				if proc != nil && proc.Ctx.Err() != nil {
-					return evalErr
-				}
-				ctr.markWitnessExec.Free()
-				ctr.markWitnessExec = nil
+				// Only LoopJoin can decide whether an evaluation error is observable.
+				witness = nil
 			} else if found {
 				break
 			}
