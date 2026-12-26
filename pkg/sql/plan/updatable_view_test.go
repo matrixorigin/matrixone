@@ -107,6 +107,10 @@ func buildMockPlanForSQL(t *testing.T, ctx CompilerContext, sql string, isPrepar
 }
 
 func countViewCheckAsserts(q *plan.Query) int {
+	return countViewCheckAssertsByType(q, "view_check_failed")
+}
+
+func countViewCheckAssertsByType(q *plan.Query, want string) int {
 	if q == nil {
 		return 0
 	}
@@ -118,11 +122,16 @@ func countViewCheckAsserts(q *plan.Query) int {
 		}
 		if fn := e.GetF(); fn != nil {
 			if fn.Func.GetObjName() == "assert" && len(fn.Args) == 3 {
-				if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == "view_check_failed" {
+				if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == want {
 					n++
 				}
 			}
 			for _, a := range fn.Args {
+				walk(a)
+			}
+		}
+		if lst := e.GetList(); lst != nil {
+			for _, a := range lst.List {
 				walk(a)
 			}
 		}
@@ -134,8 +143,14 @@ func countViewCheckAsserts(q *plan.Query) int {
 		for _, f := range node.FilterList {
 			walk(f)
 		}
+		for _, p := range node.ProjectList {
+			walk(p)
+		}
 		if actions := node.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
 			for _, c := range actions.UpdateChecks {
+				walk(c)
+			}
+			for _, c := range actions.InsertChecks {
 				walk(c)
 			}
 		}
@@ -374,7 +389,6 @@ func TestUpdatableViewPlannerCore(t *testing.T) {
 		// Subquery WITH CHECK OPTION on INSERT / UPDATE / REPLACE / ODKU must flatten all Expr_Sub.
 		for _, q := range []string{
 			"insert into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)",
-			"insert ignore into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)",
 			"insert into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1) on duplicate key update n_name = 's2'",
 			"replace into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)",
 			"replace into v_sub_other set n_nationkey = 50, n_name = 's', n_regionkey = 1",
@@ -384,6 +398,14 @@ func TestUpdatableViewPlannerCore(t *testing.T) {
 			require.NoError(t, err, q)
 			require.False(t, hasRawSubquery(p.GetQuery()), "unflattened Expr_Sub in %s", q)
 			require.GreaterOrEqual(t, countViewCheckAsserts(p.GetQuery()), 1, q)
+		}
+		{
+			q := "insert ignore into v_sub_other (n_nationkey, n_name, n_regionkey) values (50, 's', 1)"
+			p, err := buildMockPlanForSQL(t, ctx, q, false)
+			require.NoError(t, err, q)
+			require.False(t, hasRawSubquery(p.GetQuery()), "unflattened Expr_Sub in %s", q)
+			require.Equal(t, 0, countViewCheckAsserts(p.GetQuery()), q)
+			require.GreaterOrEqual(t, countViewCheckAssertsByType(p.GetQuery(), "view_check_failed_ignore"), 1, q)
 		}
 
 		// Qualified views, ALTER VIEW stored def, ODKU VALUES()/AS row_alias, correlated subqueries in DML WHERE,
@@ -2306,6 +2328,141 @@ func TestUpdatableViewR6Regressions(t *testing.T) {
 		} {
 			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
 			require.Error(t, err, badSQL)
+		}
+	})
+}
+
+func TestUpdatableViewR8Regressions(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	registerTable("r8_t", 990001, []*plan.ColDef{intCol("id", true, false), intCol("x", false, true), rowIDCol})
+	registerTable("r8_allowed", 990002, []*plan.ColDef{intCol("x", true, false), rowIDCol})
+	registerTable("r8_other", 990003, []*plan.ColDef{intCol("id", true, false), intCol("y", false, true), rowIDCol})
+	registerMockUpdatableView(t, baseCtx, db, "r8_v", "create view r8_v as select id, x from r8_t where x > 0 with check option", 990101, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r8_v_subq", "create view r8_v_subq as select id, x from r8_t where x in (select x from r8_allowed) with check option", 990102, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r8_v1", "create view r8_v1 as select id, x from r8_t where x > 0", 990103, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r8_v2_casc", "create view r8_v2_casc as select id, x from r8_v1 where x < 100 with cascaded check option", 990104, []string{"id", "x"})
+
+	countAssertType := countViewCheckAssertsByType
+
+	t.Run("CR-1 ODKU InputCheckCount includes scalar view check option and subquery ODKU checks incoming and updated images", func(t *testing.T) {
+		p, err := buildMockPlanForSQL(t, ctx, "insert into r8_v values (1, -1) on duplicate key update x = values(x)", false)
+		require.NoError(t, err)
+		var foundODKU *plan.OdkuActionCtx
+		for _, node := range p.GetQuery().GetNodes() {
+			if uk := node.GetPreInsertUkCtx(); uk != nil && uk.OdkuActions != nil {
+				foundODKU = uk.OdkuActions
+				break
+			}
+		}
+		require.NotNil(t, foundODKU)
+		require.EqualValues(t, 1, foundODKU.InputCheckCount, "scalar view CHECK OPTION must be included in InputCheckCount for incoming-image validation")
+		require.GreaterOrEqual(t, len(foundODKU.UpdateChecks), 1)
+
+		// Chained CASCADED view has 2 scalar view checks -> InputCheckCount == 2.
+		pCasc, err := buildMockPlanForSQL(t, ctx, "insert into r8_v2_casc values (1, -1) on duplicate key update x = values(x)", false)
+		require.NoError(t, err)
+		foundODKU = nil
+		for _, node := range pCasc.GetQuery().GetNodes() {
+			if uk := node.GetPreInsertUkCtx(); uk != nil && uk.OdkuActions != nil {
+				foundODKU = uk.OdkuActions
+				break
+			}
+		}
+		require.NotNil(t, foundODKU)
+		require.EqualValues(t, 2, foundODKU.InputCheckCount)
+
+		// Subquery CHECK OPTION in ODKU validates both incoming and post-action images (>= 2 view_check_failed asserts).
+		pSubq, err := buildMockPlanForSQL(t, ctx, "insert into r8_v_subq values (1, 1) on duplicate key update x = 2", false)
+		require.NoError(t, err)
+		require.Equal(t, 2, countAssertType(pSubq.GetQuery(), "view_check_failed"))
+	})
+
+	t.Run("CR-2 INSERT IGNORE and UPDATE IGNORE emit view_check_failed_ignore instead of throwing view_check_failed", func(t *testing.T) {
+		for _, ignoreSQL := range []string{
+			"insert ignore into r8_v values (1, 1), (2, 0), (3, null)",
+			"insert ignore into r8_v select id, y from r8_other",
+			"insert ignore into r8_v2_casc values (1, 50), (2, -1)",
+			"insert ignore into r8_v_subq values (1, 10), (2, 99)",
+			"update ignore r8_v set x = x - 10",
+			"update ignore r8_v_subq set x = 99",
+			"update ignore r8_v join r8_other on r8_v.id = r8_other.id set r8_v.x = -1, r8_other.y = 5",
+			"update ignore r8_v as a join r8_v as b on a.id = b.id set a.x = -1, b.x = 5",
+			"update ignore r8_v_subq as a join r8_v_subq as b on a.id = b.id set a.x = 99, b.x = 2",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, ignoreSQL, false)
+			require.NoError(t, err, ignoreSQL)
+			require.GreaterOrEqual(t, countAssertType(p.GetQuery(), "view_check_failed_ignore"), 1, ignoreSQL)
+			require.Equal(t, 0, countAssertType(p.GetQuery(), "view_check_failed"), ignoreSQL)
+		}
+
+		// Strict DML continues to emit throwing view_check_failed (never ignore).
+		for _, strictSQL := range []string{
+			"insert into r8_v values (1, -1)",
+			"replace into r8_v values (1, -1)",
+			"update r8_v set x = -1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, strictSQL, false)
+			require.NoError(t, err, strictSQL)
+			require.GreaterOrEqual(t, countAssertType(p.GetQuery(), "view_check_failed"), 1, strictSQL)
+			require.Equal(t, 0, countAssertType(p.GetQuery(), "view_check_failed_ignore"), strictSQL)
+		}
+
+		// Public SQL cannot spoof view_check_failed_ignore.
+		for _, badSQL := range []string{
+			"select assert(true, 'db1\x00v1', 'view_check_failed_ignore')",
+			"select assert(false, 'db1\x00v1', 'view_check_failed_ignore')",
+			"select assert(true, 'db1\x00v1', cast('view_check_failed_ignore' as char(32)))",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+			require.Error(t, err, badSQL)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), badSQL)
 		}
 	})
 }

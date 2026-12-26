@@ -34,9 +34,15 @@ import (
 )
 
 const (
-	viewCheckFailedAssertType = "view_check_failed"
-	maxUpdatableViewDepth     = 64
+	viewCheckFailedAssertType       = "view_check_failed"
+	viewCheckFailedIgnoreAssertType = "view_check_failed_ignore"
+	maxUpdatableViewDepth           = 64
 )
+
+func isInternalViewCheckAssertType(s string) bool {
+	return strings.EqualFold(s, viewCheckFailedAssertType) ||
+		strings.EqualFold(s, viewCheckFailedIgnoreAssertType)
+}
 
 func newViewBaseRowColRef(colName string) *tree.UnresolvedName {
 	u := tree.NewUnresolvedName(tree.NewCStr(colName, 1))
@@ -63,16 +69,16 @@ func (b *baseBinder) guardPublicThreeArgAssert(
 		if lit.Isnull {
 			return expr, nil
 		}
-		if strings.EqualFold(lit.GetSval(), viewCheckFailedAssertType) {
-			return nil, moerr.NewNotSupported(ctx, "internal assert error type 'view_check_failed'")
+		if isInternalViewCheckAssertType(lit.GetSval()) {
+			return nil, moerr.NewNotSupportedf(ctx, "internal assert error type '%s'", strings.ToLower(lit.GetSval()))
 		}
 		f.Args[2] = makePlan2StringConstExprWithType(function.PublicAssertErrorTypePrefix + lit.GetSval())
 		return expr, nil
 	}
 	if b.builder != nil && b.builder.compCtx != nil && b.builder.compCtx.GetProcess() != nil && !hasSubquery(f.Args[2]) {
 		if folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(f.Args[2]), b.builder.compCtx.GetProcess(), false, true); err == nil && folded != nil {
-			if lit := folded.GetLit(); lit != nil && !lit.Isnull && strings.EqualFold(lit.GetSval(), viewCheckFailedAssertType) {
-				return nil, moerr.NewNotSupported(ctx, "internal assert error type 'view_check_failed'")
+			if lit := folded.GetLit(); lit != nil && !lit.Isnull && isInternalViewCheckAssertType(lit.GetSval()) {
+				return nil, moerr.NewNotSupportedf(ctx, "internal assert error type '%s'", strings.ToLower(lit.GetSval()))
 			}
 		}
 	}
@@ -4143,9 +4149,14 @@ func appendSubqueryViewCheckSpecsOnNode(
 	activePos int,
 	markRepeatedCapacity bool,
 	lookupColPos func(name string, tablePos int32) (int32, bool),
-) (int32, error) {
+	ignoreMode bool,
+) (int32, int, error) {
 	if len(specs) == 0 {
-		return lastNodeID, nil
+		return lastNodeID, activePos, nil
+	}
+	assertType := viewCheckFailedAssertType
+	if ignoreMode {
+		assertType = viewCheckFailedIgnoreAssertType
 	}
 	positional := builder.sinkColRef != nil
 	lookupTag := inputTag
@@ -4172,7 +4183,61 @@ func appendSubqueryViewCheckSpecsOnNode(
 			builder, tableDef, spec, lastNodeID, lookupTag, lookupColPos,
 		)
 		if err != nil {
-			return -1, err
+			return -1, activePos, err
+		}
+		errPayload := makePlan2StringConstExprWithType(spec.targetDB + "\x00" + spec.targetView)
+		if activePos >= 0 && ignoreMode {
+			activeRef := &plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_bool)},
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: lookupTag, ColPos: int32(activePos)}},
+			}
+			activeBool, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*plan.Expr{
+				activeRef, makePlan2BoolConstExprWithType(false),
+			})
+			if err != nil {
+				return -1, activePos, err
+			}
+			absent, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{DeepCopyExpr(activeBool)})
+			if err != nil {
+				return -1, activePos, err
+			}
+			pass, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{absent, checkExpr})
+			if err != nil {
+				return -1, activePos, err
+			}
+			viewOk, err := BindFuncExprImplByPlanExpr(
+				builder.GetContext(),
+				"assert",
+				[]*plan.Expr{
+					pass,
+					errPayload,
+					makePlan2StringConstExprWithType(assertType),
+				},
+			)
+			if err != nil {
+				return -1, activePos, err
+			}
+			nextActive, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{activeBool, viewOk})
+			if err != nil {
+				return -1, activePos, err
+			}
+			nextTag := builder.genNewBindTag()
+			if projection == nil {
+				projection = getProjectionByLastNodeWithTag(builder, lastNodeID, lookupTag)
+			}
+			projList := make([]*plan.Expr, 0, len(projection)+1)
+			projList = append(projList, DeepCopyExprList(projection)...)
+			projList = append(projList, nextActive)
+			activePos = len(projection)
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType:    plan.Node_PROJECT,
+				Children:    []int32{lastNodeID},
+				BindingTags: []int32{nextTag},
+				ProjectList: projList,
+			}, bindCtx)
+			lookupTag = nextTag
+			projection = getProjectionByLastNodeWithTag(builder, lastNodeID, lookupTag)
+			continue
 		}
 		if activePos >= 0 {
 			activeRef := &plan.Expr{
@@ -4181,25 +4246,24 @@ func appendSubqueryViewCheckSpecsOnNode(
 			}
 			absent, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{activeRef})
 			if err != nil {
-				return -1, err
+				return -1, activePos, err
 			}
 			checkExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{absent, checkExpr})
 			if err != nil {
-				return -1, err
+				return -1, activePos, err
 			}
 		}
-		errPayload := makePlan2StringConstExprWithType(spec.targetDB + "\x00" + spec.targetView)
 		assertExpr, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
 			"assert",
 			[]*plan.Expr{
 				checkExpr,
 				errPayload,
-				makePlan2StringConstExprWithType(viewCheckFailedAssertType),
+				makePlan2StringConstExprWithType(assertType),
 			},
 		)
 		if err != nil {
-			return -1, err
+			return -1, activePos, err
 		}
 		lastNodeID = builder.appendRowBoundFilter(bindCtx, lastNodeID, []*plan.Expr{assertExpr}, bindingProj)
 		if markRepeatedCapacity {
@@ -4207,7 +4271,7 @@ func appendSubqueryViewCheckSpecsOnNode(
 		}
 	}
 	if !positional {
-		return lastNodeID, nil
+		return lastNodeID, activePos, nil
 	}
 
 	newTag := builder.genNewBindTag()
@@ -4244,11 +4308,11 @@ func appendSubqueryViewCheckSpecsOnNode(
 			}
 		}
 		if _, err := builder.remapAllColRefs(rootID, step, colRefs, colRefBool, sinkColRef); err != nil {
-			return -1, err
+			return -1, activePos, err
 		}
 	}
 	builder.qry.Steps = builder.qry.Steps[:finalStep]
-	return lastNodeID, nil
+	return lastNodeID, activePos, nil
 }
 
 func appendSubqueryViewCheckOptionPlan(
@@ -4259,6 +4323,7 @@ func appendSubqueryViewCheckOptionPlan(
 	lastNodeID int32,
 	inputTag int32,
 	colName2Idx map[string]int32,
+	ignoreMode bool,
 ) (int32, error) {
 	specs := builder.subqueryViewCheckSpecsForTarget(tableDef, targetAlias)
 	if len(specs) == 0 {
@@ -4268,9 +4333,10 @@ func appendSubqueryViewCheckOptionPlan(
 		pos, ok := colName2Idx[tableDef.Name+"."+name]
 		return pos, ok
 	}
-	return appendSubqueryViewCheckSpecsOnNode(
-		builder, bindCtx, tableDef, specs, lastNodeID, inputTag, -1, false, lookup,
+	nextID, _, err := appendSubqueryViewCheckSpecsOnNode(
+		builder, bindCtx, tableDef, specs, lastNodeID, inputTag, -1, false, lookup, ignoreMode,
 	)
+	return nextID, err
 }
 
 func buildViewCheckOptionExprs(
@@ -4278,10 +4344,15 @@ func buildViewCheckOptionExprs(
 	tableDef *TableDef,
 	tableColProjList []*plan.Expr,
 	targetAlias string,
+	ignoreMode bool,
 ) ([]*plan.Expr, error) {
 	specs := builder.scalarViewCheckSpecsForTarget(tableDef, targetAlias)
 	if len(specs) == 0 {
 		return nil, nil
+	}
+	assertType := viewCheckFailedAssertType
+	if ignoreMode {
+		assertType = viewCheckFailedIgnoreAssertType
 	}
 	filterList := make([]*plan.Expr, 0, len(specs))
 	for _, spec := range specs {
@@ -4291,7 +4362,7 @@ func buildViewCheckOptionExprs(
 		}
 		// MySQL WITH CHECK OPTION requires the predicate to evaluate to TRUE:
 		// both FALSE and NULL (UNKNOWN) fail with ER_VIEW_CHECK_FAILED (1369).
-		// assert(..., errMsg, "view_check_failed") rejects both false and NULL.
+		// In IGNORE mode, view_check_failed_ignore emits warning 1369 and returns false.
 		errPayload := makePlan2StringConstExprWithType(spec.targetDB + "\x00" + spec.targetView)
 		assertExpr, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
@@ -4299,7 +4370,7 @@ func buildViewCheckOptionExprs(
 			[]*plan.Expr{
 				checkExpr,
 				errPayload,
-				makePlan2StringConstExprWithType(viewCheckFailedAssertType),
+				makePlan2StringConstExprWithType(assertType),
 			},
 		)
 		if err != nil {

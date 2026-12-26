@@ -631,8 +631,9 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			// Unchanged row violating view check must still fail 1369.
 			exec(t, "insert into f5_t values (2, 99)")
 			requireMySQLErr(t, execErr("insert into f5_v values (2, 99) on duplicate key update x = 99"), 1369, "HY000")
-			// Offered row invalid, duplicate UPDATE result valid -> succeeds (matching MySQL 8.0).
-			exec(t, "insert into f5_v values (1, 1) on duplicate key update x = 2")
+			// Offered row invalid even though duplicate UPDATE result would be valid ->
+			// MySQL 8.0 checks WITH CHECK OPTION on incoming row BEFORE conflict resolution -> 1369.
+			requireMySQLErr(t, execErr("insert into f5_v values (1, 1) on duplicate key update x = 2"), 1369, "HY000")
 			require.Equal(t, 2, queryInt(t, "select x from f5_t where id = 1"))
 			// FK-enabled table with subquery CHECK OPTION in ODKU.
 			exec(t, "create table f5_p (pid int primary key)")
@@ -1149,6 +1150,233 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			exec(t, "delete from r6_scope_v where exists (select 1 from r6_scope_local where r6_scope_local.k = r6_scope_v.exposed_key and r6_scope_local.id = 41)")
 			require.Equal(t, [][2]int{{2, 20}}, queryIntPairs(t, "select id, x from r6_scope_base order by id"))
 			exec(t, "rollback")
+		})
+
+		t.Run("r8_cr1_odku_check_option_and_cr2_ignore_warnings_real_wire", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			type warnRow struct {
+				level   string
+				code    int
+				message string
+			}
+			readWarnings := func(t *testing.T) []warnRow {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "show warnings")
+				require.NoError(t, err)
+				defer rows.Close()
+				var out []warnRow
+				for rows.Next() {
+					var w warnRow
+					require.NoError(t, rows.Scan(&w.level, &w.code, &w.message))
+					out = append(out, w)
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+			assertWarnings := func(t *testing.T, wantCount int, wantView string, msg string) {
+				t.Helper()
+				warns := readWarnings(t)
+				wc := queryInt(t, "select @@warning_count")
+				require.Equal(t, wantCount, wc, "%s: @@warning_count mismatch (warnings=%v)", msg, warns)
+				require.Len(t, warns, wantCount, "%s: SHOW WARNINGS len mismatch (warnings=%v)", msg, warns)
+				wantMsg := fmt.Sprintf("CHECK OPTION failed 'uv_db1.%s'", wantView)
+				for _, w := range warns {
+					require.Equal(t, "Warning", w.level, msg)
+					require.Equal(t, 1369, w.code, msg)
+					require.Equal(t, wantMsg, w.message, msg)
+				}
+			}
+
+			// ---- CR-1: ODKU WITH CHECK OPTION (incoming + updated image, MySQL 8.0 contract) ----
+			exec(t, "create table r8_cr1_t (id int primary key, x int)")
+			exec(t, "create view r8_cr1_v as select id, x from r8_cr1_t where x > 0 with check option")
+
+			// 1. Exact reviewer repro: fresh insert via ODKU outside view -> 1369, table empty.
+			requireMySQLErr(t, execErr("insert into r8_cr1_v values (1, -1) on duplicate key update x = values(x)"), 1369, "HY000")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r8_cr1_t"))
+			requireMySQLErr(t, execErr("insert into r8_cr1_v values (1, null) on duplicate key update x = 5"), 1369, "HY000")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r8_cr1_t"))
+
+			// Seed valid row (1, 10).
+			exec(t, "insert into r8_cr1_v values (1, 10) on duplicate key update x = values(x)")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+
+			// 2. Invalid incoming row targeting existing duplicate key where ODKU would make it valid -> 1369, unchanged.
+			requireMySQLErr(t, execErr("insert into r8_cr1_v values (1, -1) on duplicate key update x = 5"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+
+			// 3. Valid incoming row hitting duplicate key where ODKU makes updated image invalid -> 1369, unchanged.
+			requireMySQLErr(t, execErr("insert into r8_cr1_v values (1, 20) on duplicate key update x = -5"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+
+			// 4. Valid incoming row hitting duplicate key where ODKU makes updated image valid -> succeeds.
+			exec(t, "insert into r8_cr1_v values (1, 20) on duplicate key update x = 30")
+			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+
+			// Multi-row ODKU atomicity: row 2 invalid fresh insert aborts whole statement,
+			// and same-statement duplicate whose ODKU violates CHECK OPTION also aborts atomically.
+			requireMySQLErr(t, execErr("insert into r8_cr1_v values (2, 25), (3, -1) on duplicate key update x = values(x)"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+			requireMySQLErr(t, execErr("insert into r8_cr1_v values (2, 25), (2, 35) on duplicate key update x = -5"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+
+			// Fake-PK table with UNIQUE key ODKU through WITH CHECK OPTION view.
+			exec(t, "create table r8_cr1_uk_t (k int unique, x int)")
+			exec(t, "create view r8_cr1_uk_v as select k, x from r8_cr1_uk_t where x > 0 with check option")
+			requireMySQLErr(t, execErr("insert into r8_cr1_uk_v values (1, -1) on duplicate key update x = 5"), 1369, "HY000")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r8_cr1_uk_t"))
+			exec(t, "insert into r8_cr1_uk_v values (1, 10) on duplicate key update x = values(x)")
+			requireMySQLErr(t, execErr("insert into r8_cr1_uk_v values (1, -1) on duplicate key update x = 5"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r8_cr1_uk_v values (1, 20) on duplicate key update x = -5"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select k, x from r8_cr1_uk_t order by k"))
+
+			// Chained LOCAL vs CASCADED views on ODKU.
+			exec(t, "create view r8_cr1_v1 as select id, x from r8_cr1_t where x > 0")
+			exec(t, "create view r8_cr1_v2_casc as select id, x from r8_cr1_v1 where x < 100 with cascaded check option")
+			exec(t, "create view r8_cr1_v2_loc as select id, x from r8_cr1_v1 where x < 100 with local check option")
+			requireMySQLErr(t, execErr("insert into r8_cr1_v2_casc values (10, -1) on duplicate key update x = values(x)"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r8_cr1_v2_casc values (10, 200) on duplicate key update x = values(x)"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r8_cr1_v2_casc values (1, -1) on duplicate key update x = 50"), 1369, "HY000")
+			exec(t, "insert into r8_cr1_v2_casc values (10, 50) on duplicate key update x = values(x)")
+			// LOCAL checks only x < 100 (underlying r8_cr1_v1 has no CHECK OPTION).
+			exec(t, "insert into r8_cr1_v2_loc values (11, -5) on duplicate key update x = values(x)")
+			requireMySQLErr(t, execErr("insert into r8_cr1_v2_loc values (12, 200) on duplicate key update x = values(x)"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 30}, {10, 50}, {11, -5}}, queryIntPairs(t, "select id, x from r8_cr1_t order by id"))
+
+			// Subquery WITH CHECK OPTION on ODKU + REPLACE INTO.
+			exec(t, "create table r8_cr1_sub_t (id int primary key, x int)")
+			exec(t, "create table r8_cr1_allowed (x int primary key)")
+			exec(t, "insert into r8_cr1_allowed values (10), (20)")
+			exec(t, "create view r8_cr1_sub_v as select id, x from r8_cr1_sub_t where x in (select x from r8_cr1_allowed) with check option")
+			requireMySQLErr(t, execErr("insert into r8_cr1_sub_v values (1, -1) on duplicate key update x = 10"), 1369, "HY000")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r8_cr1_sub_t"))
+			exec(t, "insert into r8_cr1_sub_v values (1, 10) on duplicate key update x = values(x)")
+			requireMySQLErr(t, execErr("insert into r8_cr1_sub_v values (1, -1) on duplicate key update x = 20"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r8_cr1_sub_v values (1, 20) on duplicate key update x = -5"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr1_sub_t order by id"))
+			exec(t, "insert into r8_cr1_sub_v values (1, 20) on duplicate key update x = 20")
+			require.Equal(t, [][2]int{{1, 20}}, queryIntPairs(t, "select id, x from r8_cr1_sub_t order by id"))
+			requireMySQLErr(t, execErr("replace into r8_cr1_sub_v values (1, -1)"), 1369, "HY000")
+			exec(t, "replace into r8_cr1_sub_v values (1, 10)")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr1_sub_t order by id"))
+
+			// ---- CR-2: INSERT IGNORE & UPDATE IGNORE skip rejected rows with warning 1369 ----
+			exec(t, "create table r8_cr2_t (id int primary key, x int)")
+			exec(t, "create view r8_cr2_v as select id, x from r8_cr2_t where x > 0 with check option")
+
+			// 1. Exact reviewer repro: INSERT IGNORE VALUES with valid, 0, and NULL.
+			exec(t, "insert ignore into r8_cr2_v values (1, 1), (2, 0), (3, null)")
+			assertWarnings(t, 2, "r8_cr2_v", "INSERT IGNORE VALUES")
+			require.Equal(t, [][2]int{{1, 1}}, queryIntPairs(t, "select id, x from r8_cr2_t order by id"))
+
+			// 2. INSERT IGNORE SELECT.
+			exec(t, "create table r8_cr2_src (id int primary key, x int)")
+			exec(t, "insert into r8_cr2_src values (10, 5), (11, -3), (12, null), (13, 8)")
+			exec(t, "insert ignore into r8_cr2_v select id, x from r8_cr2_src")
+			assertWarnings(t, 2, "r8_cr2_v", "INSERT IGNORE SELECT")
+			require.Equal(t, [][2]int{{1, 1}, {10, 5}, {13, 8}}, queryIntPairs(t, "select id, x from r8_cr2_t order by id"))
+
+			// 3. INSERT IGNORE with composite unique key (verifies lock-key materialization before view CHECK filter).
+			exec(t, "create table r8_cr2_uk (id int primary key, k1 int, k2 int, x int, unique key uk_k (k1, k2))")
+			exec(t, "create view r8_cr2_uk_v as select id, k1, k2, x from r8_cr2_uk where x > 0 with check option")
+			exec(t, "insert ignore into r8_cr2_uk_v values (1, 1, 1, 10), (2, 2, 2, -5), (3, 1, 1, 20), (4, 3, 3, null)")
+			assertWarnings(t, 2, "r8_cr2_uk_v", "INSERT IGNORE composite unique key")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr2_uk order by id"))
+
+			// 4. Chained CASCADED view INSERT IGNORE: row failing BOTH v1 & v2 emits ONLY 1 warning per row.
+			exec(t, "create table r8_cr2_ct (id int primary key, x int)")
+			exec(t, "create view r8_cr2_cv1 as select id, x from r8_cr2_ct where x > 0")
+			exec(t, "create view r8_cr2_cv2 as select id, x from r8_cr2_cv1 where x > 5 with cascaded check option")
+			exec(t, "insert ignore into r8_cr2_cv2 values (1, 10), (2, -1), (3, 3), (4, null)")
+			assertWarnings(t, 3, "r8_cr2_cv2", "INSERT IGNORE chained CASCADED no double warning")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr2_ct order by id"))
+
+			// 5. Subquery WITH CHECK OPTION INSERT IGNORE.
+			exec(t, "create table r8_cr2_st (id int primary key, x int)")
+			exec(t, "create view r8_cr2_sv as select id, x from r8_cr2_st where x in (select x from r8_cr1_allowed) with check option")
+			exec(t, "insert ignore into r8_cr2_sv values (1, 10), (2, 99), (3, null), (4, 20)")
+			assertWarnings(t, 2, "r8_cr2_sv", "INSERT IGNORE subquery CHECK OPTION")
+			require.Equal(t, [][2]int{{1, 10}, {4, 20}}, queryIntPairs(t, "select id, x from r8_cr2_st order by id"))
+
+			// 6. Constant-false WITH CHECK OPTION INSERT IGNORE emits 1 warning per row (no constant-fold collapse).
+			exec(t, "create table r8_cr2_cf_t (id int primary key, x int)")
+			exec(t, "create view r8_cr2_cf_v as select id, x from r8_cr2_cf_t where 1 = 0 with check option")
+			exec(t, "insert ignore into r8_cr2_cf_v values (1, 10), (2, 20)")
+			assertWarnings(t, 2, "r8_cr2_cf_v", "INSERT IGNORE constant-false no fold collapse")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r8_cr2_cf_t"))
+
+			// 7. UPDATE IGNORE single-table (scalar CHECK OPTION, modern route).
+			exec(t, "update ignore r8_cr2_v set x = case id when 1 then 15 when 10 then -5 else null end")
+			assertWarnings(t, 2, "r8_cr2_v", "UPDATE IGNORE single-table scalar")
+			require.Equal(t, [][2]int{{1, 15}, {10, 5}, {13, 8}}, queryIntPairs(t, "select id, x from r8_cr2_t order by id"))
+
+			// 8. UPDATE IGNORE single-table (subquery CHECK OPTION).
+			exec(t, "update ignore r8_cr2_sv set x = case id when 1 then 20 else 99 end")
+			assertWarnings(t, 1, "r8_cr2_sv", "UPDATE IGNORE single-table subquery")
+			require.Equal(t, [][2]int{{1, 20}, {4, 20}}, queryIntPairs(t, "select id, x from r8_cr2_st order by id"))
+
+			// 9. UPDATE IGNORE multi-table LEFT JOIN (both unaliased and aliased view target):
+			// non-view target updated, rejected view row skipped with 1369, unmatched NULL-extended row emits 0 spurious warnings.
+			exec(t, "create table r8_cr2_mt (id int primary key, y int)")
+			exec(t, "insert into r8_cr2_mt values (1, 0), (10, 0), (99, 0)")
+			exec(t, "update ignore r8_cr2_mt left join r8_cr2_v on r8_cr2_mt.id = r8_cr2_v.id set r8_cr2_mt.y = 7, r8_cr2_v.x = case r8_cr2_mt.id when 1 then 25 else -1 end")
+			assertWarnings(t, 1, "r8_cr2_v", "UPDATE IGNORE multi-table LEFT JOIN")
+			require.Equal(t, [][2]int{{1, 7}, {10, 7}, {99, 7}}, queryIntPairs(t, "select id, y from r8_cr2_mt order by id"))
+			require.Equal(t, [][2]int{{1, 25}, {10, 5}, {13, 8}}, queryIntPairs(t, "select id, x from r8_cr2_t order by id"))
+
+			exec(t, "update ignore r8_cr2_mt left join r8_cr2_v as va on r8_cr2_mt.id = va.id set r8_cr2_mt.y = 9, va.x = case r8_cr2_mt.id when 1 then 26 else -4 end")
+			assertWarnings(t, 1, "r8_cr2_v", "UPDATE IGNORE aliased multi-table LEFT JOIN")
+			require.Equal(t, [][2]int{{1, 9}, {10, 9}, {99, 9}}, queryIntPairs(t, "select id, y from r8_cr2_mt order by id"))
+			require.Equal(t, [][2]int{{1, 26}, {10, 5}, {13, 8}}, queryIntPairs(t, "select id, x from r8_cr2_t order by id"))
+
+			// Table CHECK + view WITH CHECK OPTION combined under INSERT IGNORE and UPDATE IGNORE:
+			// row violating table CHECK is dropped before view CHECK (no spurious 1369), row violating only view CHECK emits 1369.
+			exec(t, "create table r8_cr2_chk_t (id int primary key, x int, constraint r8_chk_gt_neg10 check (x > -10))")
+			exec(t, "create view r8_cr2_chk_v as select id, x from r8_cr2_chk_t where x > 0 with check option")
+			exec(t, "insert ignore into r8_cr2_chk_v values (1, 10), (2, -20), (3, -5)")
+			assertWarnings(t, 1, "r8_cr2_chk_v", "INSERT IGNORE table CHECK + view CHECK")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r8_cr2_chk_t order by id"))
+			exec(t, "insert into r8_cr2_chk_v values (4, 40)")
+			exec(t, "update ignore r8_cr2_chk_v set x = case id when 1 then -20 else -5 end")
+			assertWarnings(t, 1, "r8_cr2_chk_v", "UPDATE IGNORE table CHECK + view CHECK")
+			require.Equal(t, [][2]int{{1, 10}, {4, 40}}, queryIntPairs(t, "select id, x from r8_cr2_chk_t order by id"))
+			exec(t, "update ignore r8_cr2_chk_v set id = id + 100, x = case id when 1 then -20 else -5 end")
+			assertWarnings(t, 1, "r8_cr2_chk_v", "UPDATE IGNORE key-admitted table CHECK + view CHECK")
+			require.Equal(t, [][2]int{{1, 10}, {4, 40}}, queryIntPairs(t, "select id, x from r8_cr2_chk_t order by id"))
+
+			// 10. UPDATE IGNORE repeated-target (scalar & subquery CHECK OPTION) + key-changing UPDATE IGNORE.
+			exec(t, "update ignore r8_cr2_v as a join r8_cr2_v as b on a.id = b.id set a.x = case a.id when 1 then 35 else -2 end, b.x = case b.id when 1 then 40 else -3 end")
+			// Row 1 passes both roles -> updated to 40; rows 10 and 13 fail both roles (2 roles x 2 rows = 4 warnings), old values kept.
+			assertWarnings(t, 4, "r8_cr2_v", "UPDATE IGNORE repeated-target scalar")
+			require.Equal(t, [][2]int{{1, 40}, {10, 5}, {13, 8}}, queryIntPairs(t, "select id, x from r8_cr2_t order by id"))
+
+			exec(t, "update ignore r8_cr2_sv as a join r8_cr2_sv as b on a.id = b.id set a.x = case a.id when 1 then 10 else 99 end, b.x = case b.id when 1 then 10 else 99 end")
+			assertWarnings(t, 2, "r8_cr2_sv", "UPDATE IGNORE repeated-target subquery")
+			require.Equal(t, [][2]int{{1, 10}, {4, 20}}, queryIntPairs(t, "select id, x from r8_cr2_st order by id"))
+
+			// Key-admitted UPDATE IGNORE changing PK and x on chained CASCADED view (no double warning).
+			exec(t, "insert into r8_cr2_ct values (20, 20)")
+			exec(t, "update ignore r8_cr2_cv2 set id = id + 100, x = case id when 1 then 50 else -10 end")
+			assertWarnings(t, 1, "r8_cr2_cv2", "UPDATE IGNORE key-admitted chained CASCADED")
+			require.Equal(t, [][2]int{{20, 20}, {101, 50}}, queryIntPairs(t, "select id, x from r8_cr2_ct order by id"))
+
+			// 11. PREPARE / EXECUTE with INSERT IGNORE and UPDATE IGNORE.
+			exec(t, "prepare r8_ins_ign from 'insert ignore into r8_cr2_v values (?, ?), (?, ?)'")
+			exec(t, "set @r8_k1 = 30, @r8_v1 = 30, @r8_k2 = 31, @r8_v2 = -1")
+			exec(t, "execute r8_ins_ign using @r8_k1, @r8_v1, @r8_k2, @r8_v2")
+			assertWarnings(t, 1, "r8_cr2_v", "PREPARE/EXECUTE INSERT IGNORE")
+			exec(t, "deallocate prepare r8_ins_ign")
+
+			exec(t, "prepare r8_upd_ign from 'update ignore r8_cr2_v set x = ? where id = ?'")
+			exec(t, "set @r8_bad = -9, @r8_id = 30")
+			exec(t, "execute r8_upd_ign using @r8_bad, @r8_id")
+			assertWarnings(t, 1, "r8_cr2_v", "PREPARE/EXECUTE UPDATE IGNORE")
+			require.Equal(t, 30, queryInt(t, "select x from r8_cr2_t where id = 30"))
+			exec(t, "deallocate prepare r8_upd_ign")
+
+			// 12. Public SQL cannot spoof view_check_failed_ignore.
+			require.Error(t, execErr("select assert(false, concat('uv_db1', char(0), 'r8_cr2_v'), 'view_check_failed_ignore')"))
+			require.Error(t, execErr("select assert(true, 'ok', 'view_check_failed_ignore')"))
 		})
 	})
 }

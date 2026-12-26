@@ -222,7 +222,7 @@ func appendCheckConstraintPlanWithColLookupAndAlias(
 		filterList = append(filterList, tableFilters...)
 	}
 	if hasViewChecks {
-		viewFilters, err := buildViewCheckOptionExprs(builder, tableDef, tableColProjList, targetAlias)
+		viewFilters, err := buildViewCheckOptionExprs(builder, tableDef, tableColProjList, targetAlias, ignoreMode)
 		if err != nil {
 			return 0, err
 		}
@@ -235,8 +235,8 @@ func appendCheckConstraintPlanWithColLookupAndAlias(
 		subqSpecs := builder.subqueryViewCheckSpecsForTarget(tableDef, targetAlias)
 		if len(subqSpecs) > 0 {
 			var err error
-			lastNodeID, err = appendSubqueryViewCheckSpecsOnNode(
-				builder, bindCtx, tableDef, subqSpecs, lastNodeID, inputTag, -1, false, lookupColPos,
+			lastNodeID, _, err = appendSubqueryViewCheckSpecsOnNode(
+				builder, bindCtx, tableDef, subqSpecs, lastNodeID, inputTag, -1, false, lookupColPos, ignoreMode,
 			)
 			if err != nil {
 				return 0, err

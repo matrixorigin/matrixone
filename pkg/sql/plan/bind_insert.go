@@ -2025,7 +2025,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// lock columns before that filter so its pass-through projection preserves the
 	// physical vectors consumed by LockOp.
 	lockKeysMaterializedBeforeChecks := false
-	if onDupAction == plan.Node_IGNORE && len(tableDef.Checks) > 0 {
+	if onDupAction == plan.Node_IGNORE && (len(tableDef.Checks) > 0 || builder.hasViewCheckOptions(tableDef, tableDef.OriginalName)) {
 		needsLockKeyProjection, err := hasMaterializedInsertUniqueLockKey(tableDef, skipUniqueIdx)
 		if err != nil {
 			return 0, err
@@ -2141,12 +2141,46 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	hasSubqViewChecks := false
 	if useTargetPk {
 		lastNodeID, selectTag, selectNode = builder.preserveODKUSourceColumns(bindCtx, lastNodeID, selectTag, scanTag, selectNode, orderedExprs, updateExprs)
+		hasSubqViewChecks = !dmlCtx.repartitionUnchanged && builder.hasSubqueryViewCheckOptions(tableDef, tableDef.OriginalName)
+		if hasSubqViewChecks {
+			// MySQL 8.0 evaluates WITH CHECK OPTION on every incoming offered
+			// row BEFORE duplicate-key conflict resolution (sql/sql_insert.cc).
+			incomingProjLen := len(selectNode.ProjectList)
+			incomingTyps := make([]plan.Type, incomingProjLen)
+			for i, e := range selectNode.ProjectList {
+				incomingTyps[i] = e.Typ
+			}
+			lastNodeID, err = appendSubqueryViewCheckOptionPlan(
+				builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, selectTag, colName2Idx, false,
+			)
+			if err != nil {
+				return 0, err
+			}
+			newTag := builder.genNewBindTag()
+			newProjList := make([]*plan.Expr, incomingProjLen)
+			for i := 0; i < incomingProjLen; i++ {
+				newProjList[i] = &plan.Expr{Typ: incomingTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
+			}
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType:    plan.Node_PROJECT,
+				Children:    []int32{lastNodeID},
+				ProjectList: newProjList,
+				BindingTags: []int32{newTag},
+			}, bindCtx)
+			for _, updateExpr := range orderedExprs {
+				replaceColRefTag(updateExpr, selectTag, newTag)
+			}
+			for _, updateExpr := range updateExprs {
+				replaceColRefTag(updateExpr, selectTag, newTag)
+			}
+			selectTag = newTag
+			selectNode = builder.qry.Nodes[lastNodeID]
+		}
 		oldSelectTag := selectTag
 		actionFKs, actionFinalPos, err = builder.odkuForeignKeyChecks(tableDef, scanTag, selectTag, selectNode, affectedCols)
 		if err != nil {
 			return 0, err
 		}
-		hasSubqViewChecks = !dmlCtx.repartitionUnchanged && builder.hasSubqueryViewCheckOptions(tableDef, tableDef.OriginalName)
 		if hasSubqViewChecks && actionFinalPos < 0 {
 			actionFinalPos = int32(len(selectNode.ProjectList))
 			selectNode.ProjectList = append(selectNode.ProjectList, makePlan2BoolConstExprWithType(true))
@@ -2321,7 +2355,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		if hasSubqViewChecks {
 			lastNodeID, err = appendSubqueryViewCheckOptionPlan(
-				builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, selectTag, colName2Idx,
+				builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, selectTag, colName2Idx, false,
 			)
 			if err != nil {
 				return 0, err

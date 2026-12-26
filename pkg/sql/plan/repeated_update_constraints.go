@@ -119,6 +119,18 @@ func appendRepeatedCandidate(
 		}
 		assertions = append(assertions, assert)
 	}
+	if isIgnore && len(checks) > 0 {
+		input = getProjectionByLastNode(builder, last)
+		activePos = len(input)
+		input = append(input, active)
+		last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
+		input = getProjectionByLastNode(builder, last)
+		for i, col := range table.Cols {
+			if col.Name != catalog.Row_ID {
+				lookup[i] = input[candidate[i]]
+			}
+		}
+	}
 	var subqViewChecks []viewCheckSpec
 	for _, spec := range viewChecks {
 		if spec.hasSubquery {
@@ -128,6 +140,47 @@ func appendRepeatedCandidate(
 		checkExpr, err := bindViewCheckExprAgainstTable(builder, table, spec, lookup)
 		if err != nil {
 			return -1, nil, nil, 0, err
+		}
+		if isIgnore {
+			activeBool, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*planpb.Expr{
+				DeepCopyExpr(input[activePos]), makePlan2BoolConstExprWithType(false),
+			})
+			if err != nil {
+				return -1, nil, nil, 0, err
+			}
+			absent, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*planpb.Expr{DeepCopyExpr(activeBool)})
+			if err != nil {
+				return -1, nil, nil, 0, err
+			}
+			pass, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*planpb.Expr{absent, checkExpr})
+			if err != nil {
+				return -1, nil, nil, 0, err
+			}
+			viewOk, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*planpb.Expr{
+				pass,
+				makePlan2StringConstExprWithType(spec.targetDB + "\x00" + spec.targetView),
+				makePlan2StringConstExprWithType(viewCheckFailedIgnoreAssertType),
+			})
+			if err != nil {
+				return -1, nil, nil, 0, err
+			}
+			nextActive, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*planpb.Expr{activeBool, viewOk})
+			if err != nil {
+				return -1, nil, nil, 0, err
+			}
+			activePos = len(input)
+			last = builder.appendNode(&planpb.Node{
+				NodeType:    planpb.Node_PROJECT,
+				Children:    []int32{last},
+				ProjectList: append(input, nextActive),
+			}, bindCtx)
+			input = getProjectionByLastNode(builder, last)
+			for i, col := range table.Cols {
+				if col.Name != catalog.Row_ID {
+					lookup[i] = input[candidate[i]]
+				}
+			}
+			continue
 		}
 		absent, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*planpb.Expr{DeepCopyExpr(input[activePos])})
 		if err != nil {
@@ -155,7 +208,7 @@ func appendRepeatedCandidate(
 		builder.markRepeatedUpdateCapacityFilter(last)
 	}
 	if len(subqViewChecks) > 0 {
-		last, err = appendSubqueryViewCheckSpecsOnNode(
+		last, activePos, err = appendSubqueryViewCheckSpecsOnNode(
 			builder, bindCtx, table, subqViewChecks, last, 0, activePos, true,
 			func(_ string, tablePos int32) (int32, bool) {
 				if int(tablePos) < 0 || int(tablePos) >= len(candidate) {
@@ -163,20 +216,11 @@ func appendRepeatedCandidate(
 				}
 				return int32(candidate[tablePos]), true
 			},
+			isIgnore,
 		)
 		if err != nil {
 			return -1, nil, nil, 0, err
 		}
 	}
-	if !isIgnore {
-		return last, names, proposals, activePos, nil
-	}
-	if len(checks) == 0 {
-		return last, names, proposals, activePos, nil
-	}
-	input = getProjectionByLastNode(builder, last)
-	activePos = len(input)
-	input = append(input, active)
-	last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
 	return last, names, proposals, activePos, nil
 }

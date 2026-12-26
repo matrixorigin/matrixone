@@ -15,6 +15,7 @@
 package function
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -32,8 +33,9 @@ import (
 // PublicAssertErrorTypePrefix is prepended by the SQL binder to the third
 // argument of every user-written 3-argument ASSERT() call. The runtime assert
 // executor strips this prefix once and rejects the planner-internal
-// "view_check_failed" discriminator for public calls without mutating any
-// non-reserved string or evaluating the argument more than once.
+// "view_check_failed" and "view_check_failed_ignore" discriminators for public
+// calls without mutating any non-reserved string or evaluating the argument
+// more than once.
 const PublicAssertErrorTypePrefix = "\x00mo_public_assert:"
 
 func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
@@ -15101,12 +15103,13 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 			},
 			{
-				overloadId: 2,
+				overloadId:           2,
+				rowScopedDiagnostics: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 						if length == 0 {
 							return nil
 						}
@@ -15121,6 +15124,10 @@ var supportedOthersBuiltIns = []FuncNew{
 
 						res := vector.MustFunctionResult[bool](result)
 						for i := uint64(0); i < uint64(length); i++ {
+							if selectList != nil && selectList.Contains(i) {
+								res.AppendMustNull()
+								continue
+							}
 							value3, null3 := errTypes.GetStrValue(i)
 							if null3 {
 								return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
@@ -15131,8 +15138,8 @@ var supportedOthersBuiltIns = []FuncNew{
 								publicCall = true
 								errType = errType[len(PublicAssertErrorTypePrefix):]
 							}
-							if publicCall && strings.EqualFold(errType, "view_check_failed") {
-								return moerr.NewNotSupported(proc.Ctx, "internal assert error type 'view_check_failed'")
+							if publicCall && (strings.EqualFold(errType, "view_check_failed") || strings.EqualFold(errType, "view_check_failed_ignore")) {
+								return moerr.NewNotSupportedf(proc.Ctx, "internal assert error type '%s'", strings.ToLower(errType))
 							}
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
@@ -15151,10 +15158,19 @@ var supportedOthersBuiltIns = []FuncNew{
 								if errType == "fk_ambiguous_parent_mapping" || errType == "fk_action_not_supported" {
 									return moerr.NewNotSupported(proc.Ctx, errMsg)
 								}
-								if errType == "view_check_failed" {
+								if errType == "view_check_failed" || errType == "view_check_failed_ignore" {
 									db, view, ok := strings.Cut(errMsg, "\x00")
 									if !ok || db == "" || view == "" || strings.ContainsRune(view, '\x00') {
 										return moerr.NewInternalError(proc.Ctx, "invalid view CHECK OPTION payload")
+									}
+									if errType == "view_check_failed_ignore" {
+										if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+											warnings.AddWarning(moerr.ER_VIEW_CHECK_FAILED, func() string {
+												return fmt.Sprintf("CHECK OPTION failed '%-.192s.%-.192s'", db, view)
+											})
+										}
+										res.AppendMustValue(false)
+										continue
 									}
 									return moerr.NewViewCheckFailed(proc.Ctx, db, view)
 								}

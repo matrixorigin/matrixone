@@ -49,7 +49,7 @@ func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, so
 	if err != nil {
 		return nil, err
 	}
-	c.InputCheckCount = uint32(len(table.EnforcedChecks()))
+	c.InputCheckCount = uint32(checkCount)
 	for _, list := range [][]*plan.Expr{c.InsertChecks, c.UpdateChecks} {
 		for i, e := range list {
 			list[i], err = builder.normalizeODKUExpr(e, imageTag, sourceTag)

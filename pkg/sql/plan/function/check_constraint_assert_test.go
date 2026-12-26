@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -254,5 +255,92 @@ func TestViewCheckOptionAssert(t *testing.T) {
 		var me *moerr.Error
 		require.ErrorAs(t, err, &me)
 		require.Equal(t, moerr.ErrNotSupported, me.ErrorCode())
+	})
+
+	t.Run("view_check_failed_ignore warns 1369 per failed row and returns false", func(t *testing.T) {
+		budget := process.NewWarningDiagnosticBudget(4096)
+		warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+		proc.SetWarningDiagnosticBatch(warnings)
+		defer proc.SetWarningDiagnosticBatch(nil)
+
+		nsp := &nulls.Nulls{}
+		nsp.Add(2)
+		flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false, false, true}, nsp)
+		payload := newVectorByType(mp, types.T_varchar.ToType(), []string{"db1\x00v1", "db1\x00v1", "db1\x00v1", "db1\x00v1"}, &nulls.Nulls{})
+		errType := newVectorByType(mp, types.T_varchar.ToType(), []string{"view_check_failed_ignore", "view_check_failed_ignore", "view_check_failed_ignore", "view_check_failed_ignore"}, &nulls.Nulls{})
+		defer flag.Free(mp)
+		defer payload.Free(mp)
+		defer errType.Free(mp)
+
+		fn := resolve()
+		ov, err := GetFunctionById(proc.Ctx, fn.GetEncodedOverloadID())
+		require.NoError(t, err)
+		require.True(t, ov.HasRowScopedDiagnostics())
+
+		res, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{flag, payload, errType}, 4)
+		require.NoError(t, err)
+		defer res.Free(mp)
+		require.Equal(t, []bool{true, false, false, true}, vector.MustFixedColWithTypeCheck[bool](res))
+
+		total, records, owner, charge, _ := warnings.Take()
+		if owner != nil {
+			defer owner.Release(charge)
+		}
+		require.EqualValues(t, 2, total)
+		require.Len(t, records, 2)
+		for _, rec := range records {
+			require.Equal(t, "Warning", rec.Level)
+			require.Equal(t, moerr.ER_VIEW_CHECK_FAILED, rec.Code)
+			require.Equal(t, "CHECK OPTION failed 'db1.v1'", rec.Message)
+		}
+	})
+
+	t.Run("view_check_failed_ignore respects selectList and rejects public spoof or malformed payload", func(t *testing.T) {
+		fn := resolve()
+		ov, err := GetFunctionById(proc.Ctx, fn.GetEncodedOverloadID())
+		require.NoError(t, err)
+		execFn, _, _, _ := ov.GetExecuteMethod()
+
+		budget := process.NewWarningDiagnosticBudget(4096)
+		warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+		proc.SetWarningDiagnosticBatch(warnings)
+		defer proc.SetWarningDiagnosticBatch(nil)
+
+		flag := newVectorByType(mp, types.T_bool.ToType(), []bool{false, false}, &nulls.Nulls{})
+		payload := newVectorByType(mp, types.T_varchar.ToType(), []string{"db1\x00v1", "db1\x00v1"}, &nulls.Nulls{})
+		errType := newVectorByType(mp, types.T_varchar.ToType(), []string{"view_check_failed_ignore", "view_check_failed_ignore"}, &nulls.Nulls{})
+		defer flag.Free(mp)
+		defer payload.Free(mp)
+		defer errType.Free(mp)
+
+		result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
+		defer result.Free()
+		require.NoError(t, result.PreExtendAndReset(2))
+		sel := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}
+		require.NoError(t, execFn([]*vector.Vector{flag, payload, errType}, result, proc, 2, sel))
+		rv := result.GetResultVector()
+		require.True(t, rv.GetNulls().Contains(0))
+		require.False(t, rv.GetNulls().Contains(1))
+		require.False(t, vector.MustFixedColWithTypeCheck[bool](rv)[1])
+
+		total, _, owner, charge, _ := warnings.Take()
+		if owner != nil {
+			owner.Release(charge)
+		}
+		require.EqualValues(t, 1, total)
+
+		// Public tagged view_check_failed_ignore rejected even when true.
+		pubFlag := newVectorByType(mp, types.T_bool.ToType(), []bool{true}, &nulls.Nulls{})
+		pubPayload := newVectorByType(mp, types.T_varchar.ToType(), []string{"db1\x00v1"}, &nulls.Nulls{})
+		pubErrType := newVectorByType(mp, types.T_varchar.ToType(), []string{pubPrefix + "view_check_failed_ignore"}, &nulls.Nulls{})
+		defer pubFlag.Free(mp)
+		defer pubPayload.Free(mp)
+		defer pubErrType.Free(mp)
+		res, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{pubFlag, pubPayload, pubErrType}, 1)
+		if res != nil {
+			res.Free(mp)
+		}
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
 	})
 }
