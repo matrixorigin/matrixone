@@ -80,6 +80,39 @@ func TestConditionalStringDomain(t *testing.T) {
 		} {
 			require.Equal(t, tc.want, queryRowsAsText(t, ctx, conn, tc.sql), tc.sql)
 		}
+
+		t.Run("temporal text fallbacks", func(t *testing.T) {
+			mustExec(t, ctx, conn, "create table dates(id int, d date, dt datetime, tm time, s mediumtext)")
+			mustExec(t, ctx, conn, "insert into dates values (1, null, null, null, repeat('x', 66560)), (2, '2024-05-01', '2024-05-01 10:00:00', '10:00:00', null)")
+			rows, err := conn.QueryContext(ctx, `select ifnull(d, 'N/A'), ifnull(dt, ''), ifnull(tm, 'none'),
+				if(d is null, 'N/A', d), case when d is not null then d else 'N/A' end
+				from dates order by id`)
+			require.NoError(t, err)
+			defer rows.Close()
+			cols, err := rows.ColumnTypes()
+			require.NoError(t, err)
+			require.Len(t, cols, 5)
+			for _, col := range cols {
+				require.Equal(t, "VARCHAR", col.DatabaseTypeName(), col.Name())
+			}
+			// Scan into strings so a NULL cannot pass as an empty fallback.
+			for _, want := range [][5]string{
+				{"N/A", "", "none", "N/A", "N/A"},
+				{"2024-05-01", "2024-05-01 10:00:00", "10:00:00", "2024-05-01", "2024-05-01"},
+			} {
+				require.True(t, rows.Next())
+				var got [5]string
+				require.NoError(t, rows.Scan(&got[0], &got[1], &got[2], &got[3], &got[4]))
+				require.Equal(t, want, got)
+			}
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+			requireNoWarnings(t, ctx, conn)
+			require.Equal(t, "1", queryRowsAsText(t, ctx, conn, "select count(*) from dates where ifnull(d, '') = ''"))
+			requireNoWarnings(t, ctx, conn)
+			mustExec(t, ctx, conn, "create table copied as select ifnull(d,s) as val, if(tm is null,s,tm) as picked from dates where id=1")
+			require.Equal(t, "66560,66560", queryRowsAsText(t, ctx, conn, "select length(val), length(picked) from copied"))
+		})
 	})
 }
 

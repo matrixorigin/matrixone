@@ -64,6 +64,51 @@ func mixedStringNumericToVarchar(source []types.Type) (types.Type, bool) {
 	return types.Type{}, false
 }
 
+// mixedConditionalStringType resolves IF/CASE value branches before the
+// overload cost search can cast a text fallback to a temporal type.
+func mixedConditionalStringType(source []types.Type) (types.Type, bool) {
+	if result, ok := mixedStringNumericToVarchar(source); ok {
+		return result, true
+	}
+	var hasText, hasTemporal, needsLOB bool
+	var bound stringResultBound
+	for _, typ := range source {
+		switch {
+		case typ.Oid == types.T_any:
+			// Untyped NULL has no value domain.
+		case isTemporalContextSource(typ.Oid):
+			hasTemporal = true
+		case isCollatedTextType(typ.Oid) && types.StaticStringDomain(typ) == types.StringDomainText:
+			hasText = true
+			input := declaredStringByteBound(typ)
+			needsLOB = needsLOB || typ.Oid == types.T_text || typ.Width > types.MaxVarcharLen || input.unknown
+			bound.unknown = bound.unknown || input.unknown
+			bound.bytes = max(bound.bytes, input.bytes)
+		default:
+			return types.Type{}, false
+		}
+	}
+	if !hasText || !hasTemporal {
+		return types.Type{}, false
+	}
+	result := types.T_varchar.ToType()
+	if needsLOB {
+		// TEXT widths are byte capacities. A zero-width expression is
+		// unbounded at runtime but becomes ordinary TEXT (65535 bytes) in
+		// CREATE TABLE AS SELECT. Publish a sufficient SQL subtype instead.
+		result = types.T_text.ToType()
+		switch {
+		case bound.unknown || bound.bytes > types.MaxMediumTextLen:
+			result.Width = types.MaxLongTextLen
+		case bound.bytes > types.MaxStringSize:
+			result.Width = types.MaxMediumTextLen
+		case bound.bytes <= types.MaxTinyTextLen:
+			result.Width = types.MaxTinyTextLen
+		}
+	}
+	return commonConditionalStringType(result, source), true
+}
+
 // conditionalTemporalCommonType keeps the widest temporal precision when a
 // CASE/IF branch is coerced. Reconstructing a type from only its OID loses the
 // source FSP and causes the cast inserted by the binder to round away
@@ -493,7 +538,7 @@ func legacyIffBooleanCheck(inputs []types.Type) checkResult {
 		if retType, ok := binaryStringCommonType(source); ok {
 			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
 		}
-		if retType, ok := mixedStringNumericToVarchar(source); ok {
+		if retType, ok := mixedConditionalStringType(source); ok {
 			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
 		}
 		if retType, ok := signedUnsignedIntegerCommonType(source); ok {
@@ -691,7 +736,7 @@ func legacyCaseBooleanCheck(inputs []types.Type) checkResult {
 			}
 			return newCheckResultWithCast(0, finalTypes)
 		}
-		if retType, ok := mixedStringNumericToVarchar(source); ok {
+		if retType, ok := mixedConditionalStringType(source); ok {
 			finalTypes := make([]types.Type, len(inputs))
 			for i := range finalTypes {
 				if i%2 == 0 {
@@ -948,7 +993,7 @@ func caseCheckTypes(_ []overload, inputs []types.Type) checkResult {
 			}
 			return newCheckResultWithCast(0, finalTypes)
 		}
-		if retType, ok := mixedStringNumericToVarchar(source); ok {
+		if retType, ok := mixedConditionalStringType(source); ok {
 			finalTypes := make([]types.Type, len(inputs))
 			for i := range finalTypes {
 				if i%2 == 0 {
@@ -1422,7 +1467,7 @@ func iffCheckTypes(_ []overload, inputs []types.Type) checkResult {
 		if retType, ok := binaryStringCommonType(source); ok {
 			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
 		}
-		if retType, ok := mixedStringNumericToVarchar(source); ok {
+		if retType, ok := mixedConditionalStringType(source); ok {
 			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
 		}
 		if retType, ok := signedUnsignedIntegerCommonType(source); ok {
