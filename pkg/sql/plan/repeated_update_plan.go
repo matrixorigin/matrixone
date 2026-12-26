@@ -87,6 +87,9 @@ func buildRepeatedUpdatePlan(
 	if err != nil {
 		return nil, err
 	}
+	if builder.viewDMLCtx != nil {
+		builder.viewDMLCtx.sourceEndNodeID = int32(len(builder.qry.Nodes))
+	}
 
 	countChanges := shouldCountClientUpdateChanges(ctx, info.objRef)
 	for _, target := range targets {

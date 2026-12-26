@@ -89,6 +89,9 @@ type UnresolvedName struct {
 	// StoredValue is set only on engine-generated column references that must
 	// preserve the physical ENUM/SET value for index maintenance.
 	StoredValue bool
+	// ViewBaseRow is set only on planner-generated column references targeting
+	// the physical base-table row of an updatable view predicate/check.
+	ViewBaseRow bool
 	//the number of name parts specified, including the star. Always 1 or greater.
 	NumParts int
 
@@ -142,6 +145,9 @@ func (node *UnresolvedName) ColNameOrigin() string {
 }
 
 func (node *UnresolvedName) Format(ctx *FmtCtx) {
+	if ctx.paramExprOffset && node.ViewBaseRow {
+		ctx.WriteString("\x01view_base_row:")
+	}
 	for i := node.NumParts - 1; i >= 0; i-- {
 		name := node.CStrParts[i].Origin()
 		if ctx.normalizeExprNames {

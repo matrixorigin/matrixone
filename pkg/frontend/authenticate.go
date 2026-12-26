@@ -7165,6 +7165,10 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 		default:
 			t = PrivilegeTypeSelect
 		}
+		insertNodeTyp := PrivilegeTypeInsert
+		if q.StmtType == plan.Query_UPDATE {
+			insertNodeTyp = PrivilegeTypeUpdate
+		}
 
 		if q.StmtType == plan.Query_UPDATE || q.StmtType == plan.Query_DELETE {
 			scanTargetTables = make(map[[2]string]struct{})
@@ -7316,7 +7320,7 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 							insertClusterTable = isClusterTable(dbName, tableName)
 						}
 						appendPt(privilegeTips{
-							typ:                   PrivilegeTypeInsert,
+							typ:                   insertNodeTyp,
 							objType:               objectTypeTable,
 							databaseName:          dbName,
 							tableName:             tableName,
@@ -7336,7 +7340,7 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 							parentTable = tableDef.Name
 						}
 						appendPt(privilegeTips{
-							typ:                   PrivilegeTypeInsert,
+							typ:                   insertNodeTyp,
 							objType:               objectTypeTable,
 							databaseName:          parentDb,
 							tableName:             parentTable,
@@ -7380,7 +7384,7 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 					if (q.StmtType == plan.Query_INSERT && node.GetTableDef().GetTableType() == catalog.SystemExternalRel) || !isIndexTable(tableName) {
 						insertClusterTable := isClusterTable(dbName, tableName)
 						appendPt(privilegeTips{
-							typ:                   PrivilegeTypeInsert,
+							typ:                   insertNodeTyp,
 							objType:               objectTypeTable,
 							databaseName:          dbName,
 							tableName:             tableName,

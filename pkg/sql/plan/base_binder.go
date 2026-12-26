@@ -191,23 +191,25 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
 
 	case *tree.UnresolvedName:
-		if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
-			expr = udfArg
-			break
-		}
-		if name, i, ok := procedureLocal(b.GetContext(), exprImpl); ok {
-			typ := types.T_text.ToType()
-			expr = &Expr{
-				Typ:  makePlan2Type(&typ),
-				Expr: &plan.Expr_V{V: &plan.VarRef{Name: name}},
+		if !exprImpl.ViewBaseRow {
+			if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
+				expr = udfArg
+				break
 			}
-			typeScopes, _ := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if typeScopes != nil && i < len(*typeScopes) {
-				if target, found := (*typeScopes)[i][name]; found {
-					return appendCastBeforeExpr(b.GetContext(), expr, target)
+			if name, i, ok := procedureLocal(b.GetContext(), exprImpl); ok {
+				typ := types.T_text.ToType()
+				expr = &Expr{
+					Typ:  makePlan2Type(&typ),
+					Expr: &plan.Expr_V{V: &plan.VarRef{Name: name}},
 				}
+				typeScopes, _ := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+				if typeScopes != nil && i < len(*typeScopes) {
+					if target, found := (*typeScopes)[i][name]; found {
+						return appendCastBeforeExpr(b.GetContext(), expr, target)
+					}
+				}
+				return expr, nil
 			}
-			return expr, nil
 		}
 		if exprImpl.StoredValue {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
@@ -607,7 +609,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 	db := astExpr.DbName()
 	name := semanticAstKey(astExpr)
 
-	if b.ctx.timeTag > 0 && (col == TimeWindowStart || col == TimeWindowEnd) {
+	if !astExpr.ViewBaseRow && b.ctx.timeTag > 0 && (col == TimeWindowStart || col == TimeWindowEnd) {
 		colPos := int32(len(b.ctx.times))
 		typ := plan.Type{Id: int32(types.T_timestamp)}
 		if b.ctx.timeBoundaryType != nil {
@@ -633,7 +635,26 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 	var typ *plan.Type
 	localErrCtx := errutil.ContextWithNoReport(b.GetContext(), true)
 
-	if len(table) == 0 {
+	if astExpr.ViewBaseRow {
+		for _, binding := range b.ctx.bindings {
+			if !binding.isViewBaseRow {
+				continue
+			}
+			colPos = binding.FindColumn(col)
+			if colPos == AmbiguousName {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+			}
+			if colPos != NotFound {
+				relPos = binding.tag
+				typ = DeepCopyType(binding.types[colPos])
+				table = binding.table
+				break
+			}
+		}
+		if colPos == NotFound {
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column %s does not exist", name)
+		}
+	} else if len(table) == 0 {
 		if binding, ok := b.ctx.bindingByCol[col]; ok {
 			if binding != nil {
 				relPos = binding.tag
@@ -2303,6 +2324,17 @@ func (b *baseBinder) numericColumnTypeInContext(
 	astExpr *tree.UnresolvedName,
 ) (typ Type, found bool, stop bool) {
 	col := astExpr.ColName()
+	if astExpr.ViewBaseRow {
+		for _, binding := range ctx.bindings {
+			if !binding.isViewBaseRow {
+				continue
+			}
+			if typ, found = bindingColumnType(binding, col); found {
+				return typ, true, true
+			}
+		}
+		return Type{}, false, false
+	}
 	table := astExpr.TblName()
 	if table == "" {
 		if binding, ok := ctx.bindingByCol[col]; ok {
@@ -3767,6 +3799,9 @@ func (b *baseBinder) bindFuncWithArgs(
 		if err != nil {
 			return nil, err
 		}
+		if collation == "" && enumPlainTextLiteral(args[0]) {
+			collation = b.declared0900ColumnCollation(args[1])
+		}
 		switch collation {
 		case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
 			name = "_unicode_ci_like"
@@ -3846,6 +3881,12 @@ func (b *baseBinder) bindFuncWithArgs(
 		}
 		e, err := b.bindFunction(name, args)
 		if err == nil {
+			if strings.EqualFold(name, "assert") && len(args) == 3 {
+				e, err = b.guardPublicThreeArgAssert(e)
+				if err != nil {
+					return nil, err
+				}
+			}
 			// Do not expose the quotient's guard digits when the requested
 			// precision exceeds its declared scale.
 			if (name == "round" || name == "truncate") && len(args) > 0 && types.T(e.Typ.Id).IsDecimal() {
@@ -3892,6 +3933,12 @@ func (b *baseBinder) bindFuncWithArgs(
 		// first look for builtin func
 		builtinExpr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
 		if err == nil {
+			if strings.EqualFold(name, "assert") && len(args) == 3 {
+				builtinExpr, err = b.guardPublicThreeArgAssert(builtinExpr)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if isIfNull {
 				builtinExpr.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}

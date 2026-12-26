@@ -775,6 +775,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		exprImpl.To, err = bc.qualifyColumnNames(exprImpl.To, expandAlias)
 
 	case *tree.UnresolvedName:
+		if exprImpl.ViewBaseRow {
+			return astExpr, nil
+		}
 		if havingBinder, ok := bc.binder.(*HavingBinder); ok && havingBinder.rollupHaving &&
 			!exprImpl.Star && exprImpl.NumParts > 0 {
 			exprImpl.CStrParts[0] = tree.NewCStr(exprImpl.ColName(), 1)
@@ -800,7 +803,11 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			if binding, ok := bc.bindingByCol[col]; ok {
 				if binding != nil {
 					if list := bc.outerUsingCols[col]; len(list) >= 2 {
-						return makeCoalesceUsingExprFromList(list, col, bc.lower), nil
+						coalesced := makeCoalesceUsingExprFromList(list, col, bc.lower)
+						if exprImpl.ExplicitCollation != "" {
+							return &tree.ParenExpr{Expr: coalesced, ExplicitCollation: exprImpl.ExplicitCollation}, nil
+						}
+						return coalesced, nil
 					}
 					exprImpl.NumParts = 2
 					exprImpl.CStrParts[1] = tree.NewCStr(binding.table, bc.lower)

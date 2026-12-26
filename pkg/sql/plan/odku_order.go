@@ -91,8 +91,14 @@ func (builder *QueryBuilder) odkuActionChecks(t *plan.TableDef, tag int32, affec
 	if err != nil {
 		return nil, nil, err
 	}
-	// Table CHECKs form the shared prefix of update checks, reused on each
-	// incoming row. NOT NULL checks below remain specific to the action.
+	viewChecks, err := buildViewCheckOptionExprs(builder, t, refs, t.OriginalName, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	updates = append(updates, viewChecks...)
+	// Table CHECKs and scalar view CHECK OPTION checks form the shared prefix
+	// of update checks, reused on each incoming row before conflict lookup.
+	// NOT NULL checks below remain specific to the action.
 	inserts := make([]*plan.Expr, 0, len(t.Cols))
 	for i, c := range t.Cols {
 		if c.Name == catalog.Row_ID || c.Default == nil || c.Default.NullAbility || strings.HasPrefix(c.Name, catalog.PrefixCBColName) {

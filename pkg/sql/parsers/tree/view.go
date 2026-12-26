@@ -14,7 +14,64 @@
 
 package tree
 
-import "github.com/matrixorigin/matrixone/pkg/common/reuse"
+import (
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+)
+
+const (
+	ViewCheckOptionLocal    = "LOCAL"
+	ViewCheckOptionCascaded = "CASCADED"
+)
+
+func NormalizeViewCheckOption(raw string) string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if upper == "" {
+		return ""
+	}
+	if strings.Contains(upper, ViewCheckOptionLocal) {
+		return ViewCheckOptionLocal
+	}
+	if strings.Contains(upper, ViewCheckOptionCascaded) || strings.Contains(upper, "CHECK") {
+		return ViewCheckOptionCascaded
+	}
+	return ""
+}
+
+func ExtractViewAlgorithm(raw string) string {
+	upper := strings.ToUpper(raw)
+	switch {
+	case strings.Contains(upper, "TEMPTABLE"):
+		return "TEMPTABLE"
+	case strings.Contains(upper, "MERGE"):
+		return "MERGE"
+	case strings.Contains(upper, "UNDEFINED"):
+		return "UNDEFINED"
+	default:
+		return ""
+	}
+}
+
+func formatViewAlgorithm(ctx *FmtCtx, alg string) {
+	switch ExtractViewAlgorithm(alg) {
+	case "MERGE":
+		ctx.WriteString("algorithm = merge ")
+	case "TEMPTABLE":
+		ctx.WriteString("algorithm = temptable ")
+	case "UNDEFINED":
+		ctx.WriteString("algorithm = undefined ")
+	}
+}
+
+func formatViewCheckOption(ctx *FmtCtx, opt string) {
+	switch NormalizeViewCheckOption(opt) {
+	case ViewCheckOptionLocal:
+		ctx.WriteString(" with local check option")
+	case ViewCheckOptionCascaded:
+		ctx.WriteString(" with cascaded check option")
+	}
+}
 
 func init() {
 	reuse.CreatePool[CreateView](
@@ -31,6 +88,8 @@ type CreateView struct {
 	ColNames    IdentifierList
 	AsSource    *Select
 	IfNotExists bool
+	CheckOption string
+	Algorithm   string
 }
 
 func NewCreateView(replace bool, name *TableName, colNames IdentifierList, asSource *Select, ifNotExists bool) *CreateView {
@@ -54,6 +113,7 @@ func (node *CreateView) Format(ctx *FmtCtx) {
 		ctx.WriteString("or replace ")
 	}
 
+	formatViewAlgorithm(ctx, node.Algorithm)
 	ctx.WriteString("view ")
 
 	if node.IfNotExists {
@@ -68,6 +128,7 @@ func (node *CreateView) Format(ctx *FmtCtx) {
 	}
 	ctx.WriteString(" as ")
 	node.AsSource.Format(ctx)
+	formatViewCheckOption(ctx, node.CheckOption)
 }
 
 func (node *CreateView) reset() {

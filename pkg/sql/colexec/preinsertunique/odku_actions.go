@@ -183,7 +183,7 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	if a.fkChanges, err = odkueval.CompileFKChanges(c.ForeignKeyChecks, left, right, proc, preInsertUnique.allocationAccount); err != nil {
 		return err
 	}
-	if c.ActionFinalColumn >= 0 {
+	if c.ActionFinalColumn >= 0 && len(c.ForeignKeyChecks) > 0 {
 		if a.lastFKEligibility, err = preInsertUnique.newODKUBatch(proc, len(c.ForeignKeyChecks), func(int) types.Type {
 			return types.T_bool.ToType()
 		}); err != nil {
@@ -550,10 +550,12 @@ func (preInsertUnique *PreInsertUnique) prepareODKUTarget(proc *process.Process)
 		}
 	}
 	if owner >= 0 && owner < int64(priorRows) && c.ActionFinalColumn >= 0 {
-		validate := false
-		for i, v := range a.lastFKEligibility.Vecs {
-			a.eligible[i] = vector.GetFixedAtNoTypeCheck[bool](v, int(owner))
-			validate = validate || a.eligible[i]
+		validate := len(c.ForeignKeyChecks) == 0 || c.PhysicalChangedColumn != 0
+		if a.lastFKEligibility != nil {
+			for i, v := range a.lastFKEligibility.Vecs {
+				a.eligible[i] = vector.GetFixedAtNoTypeCheck[bool](v, int(owner))
+				validate = validate || a.eligible[i]
+			}
 		}
 		if validate {
 			if err := preInsertUnique.appendODKUOutput(proc, int(owner), 1, false); err != nil {

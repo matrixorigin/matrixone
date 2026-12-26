@@ -960,6 +960,8 @@ func (builder *QueryBuilder) buildODKUInput(
 	skipUniqueIdx []bool,
 	incomingProjectList []*plan.Expr,
 	actions *plan.OdkuActionCtx,
+	preNumberedSingleRow bool,
+	preOrdinalPos int32,
 ) (int32, int32, error) {
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
@@ -969,7 +971,10 @@ func (builder *QueryBuilder) buildODKUInput(
 
 	// A proven singleton needs no numbering operator or restoration sort.
 	// Its ordinal is still materialized in the arbiter's fixed input layout.
-	singleRow := builder.odkuSourceAtMostOne(lastNodeID)
+	// When incoming view-check subqueries already captured the source ordinal
+	// (or proven singleton bound) before any check join, reuse that exact
+	// boundary without numbering a second time.
+	singleRow := preNumberedSingleRow || (preOrdinalPos < 0 && builder.odkuSourceAtMostOne(lastNodeID))
 	// Each stored key can match at most one row. The lookup chain therefore
 	// preserves the singleton bound, including the final resolved-PK lookup.
 	appendLookup := func(scanID int32, cond *plan.Expr) {
@@ -987,7 +992,9 @@ func (builder *QueryBuilder) buildODKUInput(
 		}
 	}
 	ordinalExpr := makePlan2Int64ConstExprWithType(1)
-	if !singleRow {
+	if preOrdinalPos >= 0 {
+		ordinalExpr = GetColExpr(incomingProjectList[preOrdinalPos].Typ, selectTag, preOrdinalPos)
+	} else if !singleRow {
 		var err error
 		lastNodeID, ordinalExpr, err = builder.numberDMLRows(bindCtx, lastNodeID)
 		if err != nil {
@@ -1200,8 +1207,14 @@ func (builder *QueryBuilder) buildODKUInput(
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}},
 		})
 	}
-	ordinalPos := int32(len(projectList))
-	projectList = append(projectList, DeepCopyExpr(ordinalExpr))
+	var ordinalPos int32
+	if preOrdinalPos >= 0 {
+		ordinalPos = preOrdinalPos
+	} else {
+		ordinalPos = int32(len(projectList))
+		projectList = append(projectList, DeepCopyExpr(ordinalExpr))
+	}
+	sourceColCount := len(projectList)
 	oldOffset := int32(len(projectList))
 	for i, col := range tableDef.Cols {
 		projectList = append(projectList, &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldTag, ColPos: int32(i)}}})
@@ -1234,8 +1247,8 @@ func (builder *QueryBuilder) buildODKUInput(
 		BindingTags: []int32{projectTag},
 	}, bindCtx)
 
-	actions.SourceColumns = make([]*plan.Expr, len(incomingProjectList)+1)
-	for i, expr := range projectList[:len(incomingProjectList)+1] {
+	actions.SourceColumns = make([]*plan.Expr, sourceColCount)
+	for i, expr := range projectList[:sourceColCount] {
 		actions.SourceColumns[i] = &plan.Expr{
 			Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: int32(i)}},
 		}
@@ -2025,7 +2038,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// lock columns before that filter so its pass-through projection preserves the
 	// physical vectors consumed by LockOp.
 	lockKeysMaterializedBeforeChecks := false
-	if onDupAction == plan.Node_IGNORE && len(tableDef.Checks) > 0 {
+	if onDupAction == plan.Node_IGNORE && (len(tableDef.Checks) > 0 || builder.hasViewCheckOptions(tableDef, tableDef.OriginalName)) {
 		needsLockKeyProjection, err := hasMaterializedInsertUniqueLockKey(tableDef, skipUniqueIdx)
 		if err != nil {
 			return 0, err
@@ -2042,6 +2055,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
+	earlyIgnoreSingleRow := false
+	preIgnoreOrdinalPos := int32(-1)
 	if onDupAction == plan.Node_FAIL {
 		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
 		if err != nil {
@@ -2058,6 +2073,44 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			selectNode = builder.qry.Nodes[lastNodeID]
 		}
 	} else if onDupAction == plan.Node_IGNORE {
+		if builder.hasSubqueryViewCheckOptions(tableDef, tableDef.OriginalName) {
+			if builder.odkuSourceAtMostOne(lastNodeID) {
+				earlyIgnoreSingleRow = true
+			} else if !builder.canSkipDedup(tableDef) && (!isFakePK || firstUniqueIdxPos >= 0) {
+				// Capture the original source ordinal BEFORE any incoming
+				// subquery view-check join (e.g. a right-oriented hash join or
+				// parallel MARK join) can reorder surviving rows ahead of
+				// first-winner IGNORE key admission.
+				var preIgnoreOrdExpr *plan.Expr
+				lastNodeID, preIgnoreOrdExpr, err = builder.numberDMLRows(bindCtx, lastNodeID)
+				if err != nil {
+					return 0, err
+				}
+				ordTag := builder.genNewBindTag()
+				ordProj := make([]*plan.Expr, len(selectNode.ProjectList)+1)
+				for i, e := range selectNode.ProjectList {
+					ordProj[i] = &plan.Expr{Typ: e.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
+				}
+				preIgnoreOrdinalPos = int32(len(selectNode.ProjectList))
+				ordProj[preIgnoreOrdinalPos] = DeepCopyExpr(preIgnoreOrdExpr)
+				lastNodeID = builder.appendNode(&plan.Node{
+					NodeType:    plan.Node_PROJECT,
+					Children:    []int32{lastNodeID},
+					ProjectList: ordProj,
+					BindingTags: []int32{ordTag},
+				}, bindCtx)
+				selectTag = ordTag
+				selectNode = builder.qry.Nodes[lastNodeID]
+			}
+		}
+		incomingProjLen := len(selectNode.ProjectList)
+		var incomingTyps []plan.Type
+		if preIgnoreOrdinalPos >= 0 {
+			incomingTyps = make([]plan.Type, incomingProjLen)
+			for i, e := range selectNode.ProjectList {
+				incomingTyps[i] = e.Typ
+			}
+		}
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
 			bindCtx,
@@ -2069,6 +2122,20 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		)
 		if err != nil {
 			return 0, err
+		}
+		if preIgnoreOrdinalPos >= 0 {
+			newTag := builder.genNewBindTag()
+			newProjList := make([]*plan.Expr, incomingProjLen)
+			for i := 0; i < incomingProjLen; i++ {
+				newProjList[i] = &plan.Expr{Typ: incomingTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
+			}
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType:    plan.Node_PROJECT,
+				Children:    []int32{lastNodeID},
+				ProjectList: newProjList,
+				BindingTags: []int32{newTag},
+			}, bindCtx)
+			selectTag = newTag
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
 
@@ -2138,12 +2205,87 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	var actionFKs []*plan.OdkuForeignKeyCheck
 	var odkuActions *plan.OdkuActionCtx
 	actionFinalPos := int32(-1)
+	hasSubqViewChecks := false
 	if useTargetPk {
 		lastNodeID, selectTag, selectNode = builder.preserveODKUSourceColumns(bindCtx, lastNodeID, selectTag, scanTag, selectNode, orderedExprs, updateExprs)
+		preNumberedSingleRow := false
+		preOrdinalPos := int32(-1)
+		hasSubqViewChecks = !dmlCtx.repartitionUnchanged && builder.hasSubqueryViewCheckOptions(tableDef, tableDef.OriginalName)
+		if hasSubqViewChecks {
+			// MySQL 8.0 evaluates WITH CHECK OPTION on every incoming offered
+			// row BEFORE duplicate-key conflict resolution (sql/sql_insert.cc).
+			// Capture the original source ordinal (or proven singleton bound)
+			// BEFORE incoming subquery joins so parallel/shuffled check joins
+			// cannot permute offered row order prior to ordered ODKU replay.
+			if builder.odkuSourceAtMostOne(lastNodeID) {
+				preNumberedSingleRow = true
+			} else {
+				var preOrdinalExpr *plan.Expr
+				lastNodeID, preOrdinalExpr, err = builder.numberDMLRows(bindCtx, lastNodeID)
+				if err != nil {
+					return 0, err
+				}
+				ordTag := builder.genNewBindTag()
+				ordProj := make([]*plan.Expr, len(selectNode.ProjectList)+1)
+				for i, e := range selectNode.ProjectList {
+					ordProj[i] = &plan.Expr{Typ: e.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
+				}
+				preOrdinalPos = int32(len(selectNode.ProjectList))
+				ordProj[preOrdinalPos] = DeepCopyExpr(preOrdinalExpr)
+				lastNodeID = builder.appendNode(&plan.Node{
+					NodeType:    plan.Node_PROJECT,
+					Children:    []int32{lastNodeID},
+					ProjectList: ordProj,
+					BindingTags: []int32{ordTag},
+				}, bindCtx)
+				for _, updateExpr := range orderedExprs {
+					replaceColRefTag(updateExpr, selectTag, ordTag)
+				}
+				for _, updateExpr := range updateExprs {
+					replaceColRefTag(updateExpr, selectTag, ordTag)
+				}
+				selectTag = ordTag
+				selectNode = builder.qry.Nodes[lastNodeID]
+			}
+			incomingProjLen := len(selectNode.ProjectList)
+			incomingTyps := make([]plan.Type, incomingProjLen)
+			for i, e := range selectNode.ProjectList {
+				incomingTyps[i] = e.Typ
+			}
+			lastNodeID, err = appendSubqueryViewCheckOptionPlan(
+				builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, selectTag, colName2Idx, false,
+			)
+			if err != nil {
+				return 0, err
+			}
+			newTag := builder.genNewBindTag()
+			newProjList := make([]*plan.Expr, incomingProjLen)
+			for i := 0; i < incomingProjLen; i++ {
+				newProjList[i] = &plan.Expr{Typ: incomingTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
+			}
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType:    plan.Node_PROJECT,
+				Children:    []int32{lastNodeID},
+				ProjectList: newProjList,
+				BindingTags: []int32{newTag},
+			}, bindCtx)
+			for _, updateExpr := range orderedExprs {
+				replaceColRefTag(updateExpr, selectTag, newTag)
+			}
+			for _, updateExpr := range updateExprs {
+				replaceColRefTag(updateExpr, selectTag, newTag)
+			}
+			selectTag = newTag
+			selectNode = builder.qry.Nodes[lastNodeID]
+		}
 		oldSelectTag := selectTag
 		actionFKs, actionFinalPos, err = builder.odkuForeignKeyChecks(tableDef, scanTag, selectTag, selectNode, affectedCols)
 		if err != nil {
 			return 0, err
+		}
+		if hasSubqViewChecks && actionFinalPos < 0 {
+			actionFinalPos = int32(len(selectNode.ProjectList))
+			selectNode.ProjectList = append(selectNode.ProjectList, makePlan2BoolConstExprWithType(true))
 		}
 		orderedNames, orderedExprs, changeCount, changeColumns := orderODKUUpdatePhases(tableDef, orderedNames, orderedExprs, explicitAssignments, implicitAssignments, autoUpdateCols)
 		odkuActions, err = builder.buildODKUActions(tableDef, scanTag, selectTag, colName2Idx, orderedNames, orderedExprs, affectedCols, actionFKs, actionFinalPos)
@@ -2153,8 +2295,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		odkuActions.ChangeCheckAssignmentCount = uint32(changeCount)
 		odkuActions.AutoUpdateAssignmentCount = uint32(implicitAssignments)
 		odkuActions.ChangeCheckColumns = changeColumns
-		// Keep final FK validation ahead of physical no-op filtering.
-		if len(actionFKs) > 0 {
+		// Keep final FK and subquery view CHECK OPTION validation ahead of physical no-op filtering.
+		if len(actionFKs) > 0 || hasSubqViewChecks {
 			odkuActions.PhysicalChangedColumn = uint32(len(selectNode.ProjectList) + 1)
 			selectNode.ProjectList = append(selectNode.ProjectList, makePlan2BoolConstExprWithType(true))
 		}
@@ -2174,7 +2316,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			}
 		}
 		lastNodeID, targetPkPos, err = builder.buildODKUInput(
-			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, targetSkip, selectNode.ProjectList, odkuActions)
+			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, targetSkip, selectNode.ProjectList, odkuActions,
+			preNumberedSingleRow, preOrdinalPos)
 		if err != nil {
 			return 0, err
 		}
@@ -2317,10 +2460,29 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		for _, fk := range actionFKs {
 			replaceColRefTag(fk.Eligibility, previousTag, selectTag)
 		}
-		if actionFinalPos >= 0 {
-			lastNodeID, err = builder.appendODKUActionFKChecks(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, actionFKs, actionFinalPos, selectNode.ProjectList)
+		if hasSubqViewChecks {
+			lastNodeID, err = appendSubqueryViewCheckOptionPlan(
+				builder, bindCtx, tableDef, tableDef.OriginalName, lastNodeID, selectTag, colName2Idx, false,
+			)
 			if err != nil {
 				return 0, err
+			}
+		}
+		if actionFinalPos >= 0 {
+			if len(actionFKs) > 0 {
+				lastNodeID, err = builder.appendODKUActionFKChecks(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, actionFKs, actionFinalPos, selectNode.ProjectList)
+				if err != nil {
+					return 0, err
+				}
+			} else {
+				lastNodeID = builder.appendNode(&plan.Node{
+					NodeType: plan.Node_FILTER,
+					Children: []int32{lastNodeID},
+					FilterList: []*plan.Expr{{
+						Typ:  plan.Type{Id: int32(types.T_bool)},
+						Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: actionFinalPos}},
+					}},
+				}, bindCtx)
 			}
 		}
 	}
@@ -2472,7 +2634,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 
 		checkPK := !useTargetPk && !skipPkDedup && !isFakePK
 		var ordinal *plan.Expr
-		if onDupAction == plan.Node_IGNORE && !builder.odkuSourceAtMostOne(selectNode.NodeId) {
+		if onDupAction == plan.Node_IGNORE && !earlyIgnoreSingleRow && (preIgnoreOrdinalPos >= 0 || !builder.odkuSourceAtMostOne(selectNode.NodeId)) {
 			count := 0
 			if checkPK {
 				count++
@@ -2482,10 +2644,14 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					count++
 				}
 			}
-			if count > 1 {
-				lastNodeID, ordinal, err = builder.numberDMLRows(bindCtx, lastNodeID)
-				if err != nil {
-					return 0, err
+			if count > 1 || (count == 1 && preIgnoreOrdinalPos >= 0) {
+				if preIgnoreOrdinalPos >= 0 {
+					ordinal = GetColExpr(selectNode.ProjectList[preIgnoreOrdinalPos].Typ, selectTag, preIgnoreOrdinalPos)
+				} else {
+					lastNodeID, ordinal, err = builder.numberDMLRows(bindCtx, lastNodeID)
+					if err != nil {
+						return 0, err
+					}
 				}
 			}
 		}
@@ -2751,8 +2917,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	delColName2Idx := make(map[string][2]int32)
 
 	// IGNORE must publish its post-dedup image even without regular indexes:
-	// discarded primary/unique-key conflicts must never reach fulltext/IVF.
-	if newProjLen > len(selectNode.ProjectList) || onDupAction == plan.Node_IGNORE && len(irregularIndexes) > 0 {
+	// discarded primary/unique-key conflicts must never reach fulltext/IVF, and
+	// ordered first-winner admission (ignoreKeys) requires projectInsertRows.
+	if newProjLen > len(selectNode.ProjectList) || len(ignoreKeys) > 0 || onDupAction == plan.Node_IGNORE && len(irregularIndexes) > 0 {
 		newProjList := make([]*plan.Expr, 0, newProjLen)
 		finalProjTag := builder.genNewBindTag()
 		pkPos := colName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
@@ -3549,6 +3716,9 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	// conversions, defaults, deduplication or write nodes.
 	if astSelect != nil && shareScalarSource {
 		lastNodeID = builder.reuseCTEs(lastNodeID, true)
+	}
+	if builder.viewDMLCtx != nil {
+		builder.viewDMLCtx.sourceEndNodeID = int32(len(builder.qry.Nodes))
 	}
 
 	lastNode := builder.qry.Nodes[lastNodeID]

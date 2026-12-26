@@ -106,7 +106,6 @@ a    b
 100000    3000
 commit;
 insert into view_tab1 values (200, 300);
-invalid input: cannot insert/update/delete from view
 commit;
 drop database db;
 use autocommit_1;
@@ -416,21 +415,22 @@ select * from view_t6;
 a    b
 100000    3000
 insert into view_t6 values (200, 300);
-invalid input: cannot insert/update/delete from view
 insert into view_t6 values (10, 10);
-invalid input: cannot insert/update/delete from view
 select * from view_t6;
 a    b
 100000    3000
+200    300
+10    10
 update view_t6 set a=100000 where b=3000;
-invalid input: cannot insert/update/delete from view
 select * from view_t6;
 a    b
+200    300
+10    10
 100000    3000
 delete from view_t6 where a=10;
-invalid input: cannot insert/update/delete from view
 select * from view_t6;
 a    b
+200    300
 100000    3000
 drop database db;
 use autocommit_1;

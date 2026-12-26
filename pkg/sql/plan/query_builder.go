@@ -8004,7 +8004,7 @@ func (builder *QueryBuilder) bindGroupBy(
 	if clause != nil {
 		for _, list := range clause.GroupByExprsList {
 			for _, group := range list {
-				if name, ok := group.(*tree.UnresolvedName); ok && name.TblName() == "" {
+				if name, ok := group.(*tree.UnresolvedName); ok && !name.ViewBaseRow && name.TblName() == "" {
 					col := name.ColName()
 					_, sourceColumn := ctx.bindingByCol[col]
 					alias, aliasExists := ctx.aliasMap[col]
@@ -8071,7 +8071,7 @@ func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.Se
 		return nil
 	}
 	name, ok := unwrapParenExpr(clause.Having.Expr).(*tree.UnresolvedName)
-	if !ok || name.NumParts != 1 || name.Star {
+	if !ok || name.ViewBaseRow || name.NumParts != 1 || name.Star {
 		return nil
 	}
 	key := name.ColName()
@@ -11104,6 +11104,8 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		viewStmt.Name = alterstmt.Name
 		viewStmt.ColNames = alterstmt.ColNames
 		viewStmt.AsSource = alterstmt.AsSource
+		viewStmt.CheckOption = alterstmt.CheckOption
+		viewStmt.Algorithm = alterstmt.Algorithm
 	}
 
 	defaultDatabase := viewData.DefaultDatabase
@@ -12198,6 +12200,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					}
 					builder.qry.Nodes[nodeID].FilterList = accountFilterExprs
 				}
+			}
+			nodeID, err = builder.applyViewDMLTargetOccurrence(nodeID, string(tbl.As.Alias), ctx)
+			if err != nil {
+				return 0, err
 			}
 		}
 		return

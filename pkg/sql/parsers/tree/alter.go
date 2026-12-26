@@ -530,10 +530,12 @@ func (node *AlterAccount) reset() {
 
 type AlterView struct {
 	statementImpl
-	IfExists bool
-	Name     *TableName
-	ColNames IdentifierList
-	AsSource *Select
+	IfExists    bool
+	Name        *TableName
+	ColNames    IdentifierList
+	AsSource    *Select
+	CheckOption string
+	Algorithm   string
 }
 
 func NewAlterView(exist bool, name *TableName, colNames IdentifierList, asSource *Select) *AlterView {
@@ -550,6 +552,7 @@ func (node *AlterView) Free() { reuse.Free[AlterView](node, nil) }
 func (node *AlterView) Format(ctx *FmtCtx) {
 	ctx.WriteString("alter ")
 
+	formatViewAlgorithm(ctx, node.Algorithm)
 	ctx.WriteString("view ")
 
 	if node.IfExists {
@@ -564,6 +567,7 @@ func (node *AlterView) Format(ctx *FmtCtx) {
 	}
 	ctx.WriteString(" as ")
 	node.AsSource.Format(ctx)
+	formatViewCheckOption(ctx, node.CheckOption)
 }
 
 func (node *AlterView) GetStatementType() string { return "Alter View" }

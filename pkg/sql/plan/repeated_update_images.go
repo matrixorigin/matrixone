@@ -79,7 +79,7 @@ func appendRepeatedImages(
 		last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
 		var proposals []int
 		last, names, proposals, activePos, err = appendRepeatedCandidate(
-			builder, bindCtx, last, table, first.rowIdPos, activePos, current, names, values[i], isIgnore,
+			builder, bindCtx, last, table, up.tableDef.OriginalName, first.rowIdPos, activePos, current, names, values[i], isIgnore,
 		)
 		if err != nil {
 			return -1, err

@@ -84,17 +84,17 @@ internal error: do not have privilege to execute the statement
 update statement_info set statement_id = "1111";
 internal error: do not have privilege to execute the statement
 update error_info set err_code = "1111";
-invalid input: cannot insert/update/delete from view
+The target table error_info of the UPDATE is not updatable
 update system.error_info set err_code = "1111";
-invalid input: cannot insert/update/delete from view
+The target table error_info of the UPDATE is not updatable
 insert into error_info values ("2022-10-09 00:00:00", "1", "1", "1", "1", "1");
-invalid input: cannot insert/update/delete from view
+The target table error_info of the INSERT is not insertable-into
 insert into system.error_info values ("2022-10-09 00:00:00", "1", "1", "1", "1", "1");
-invalid input: cannot insert/update/delete from view
+The target table error_info of the INSERT is not insertable-into
 delete from error_info;
-invalid input: cannot insert/update/delete from view
+The target table error_info of the DELETE is not updatable
 delete from system.error_info;
-invalid input: cannot insert/update/delete from view
+The target table error_info of the DELETE is not updatable
 delete from system.statement_info;
 internal error: do not have privilege to execute the statement
 use system_metrics;
@@ -167,13 +167,13 @@ internal error: do not have privilege to execute the statement
 create table system_metrics.A(a int);
 internal error: do not have privilege to execute the statement
 update sql_statement_total set type = "1";
-invalid input: cannot insert/update/delete from view
+The target table sql_statement_total of the UPDATE is not updatable
 update system_metrics.sql_statement_total set type = "1";
-invalid input: cannot insert/update/delete from view
+The target table sql_statement_total of the UPDATE is not updatable
 insert into sql_statement_total values ("2022-10-09 00:00:00",0,"1","1","1","1");
-invalid input: cannot insert/update/delete from view
+The target table sql_statement_total of the INSERT is not insertable-into
 insert into system_metrics.sql_statement_total values ("2022-10-09 00:00:00",0,"1","1","1","1");
-invalid input: cannot insert/update/delete from view
+The target table sql_statement_total of the INSERT is not insertable-into
 drop table if exists mysql.user;
 internal error: do not have privilege to execute the statement
 drop table if exists mysql.db;
