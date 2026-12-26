@@ -1,0 +1,54 @@
+drop database if exists like_explicit_collation;
+create database like_explicit_collation;
+use like_explicit_collation;
+create table qcoll (
+id int primary key,
+v varchar(30) collate utf8mb4_0900_ai_ci,
+p varchar(30) collate utf8mb4_0900_ai_ci
+);
+insert into qcoll values
+(1, 'A', 'a'),
+(2, 'a', 'a'),
+(3, 'Ab', 'a%'),
+(4, null, 'a'),
+(5, 'A', null),
+(6, 'A', '_');
+select id from qcoll where v like p order by id;
+id
+1
+2
+3
+6
+select id from qcoll where v like ('a' collate utf8mb4_bin) order by id;
+id
+2
+select id from qcoll where v like (p collate utf8mb4_0900_as_cs) order by id;
+id
+2
+6
+select id from qcoll where v like ('a' collate utf8mb4_0900_as_cs) order by id;
+id
+2
+select id from qcoll where (v collate utf8mb4_0900_as_cs) like p order by id;
+id
+2
+6
+select id from qcoll where (v collate utf8mb4_0900_ai_ci) like (p collate utf8mb4_0900_ai_ci) order by id;
+id
+1
+2
+3
+6
+select id from qcoll where (v collate utf8mb4_0900_ai_ci) like (p collate utf8mb4_0900_as_cs) order by id;
+Illegal mix of collations (utf8mb4_0900_ai_ci,EXPLICIT) and (utf8mb4_0900_as_cs,EXPLICIT) for operation 'like'
+select id from qcoll where v like ((p) collate utf8mb4_bin) order by id;
+id
+2
+6
+prepare pattern_stmt from 'select id from qcoll where v like (? collate utf8mb4_0900_as_cs) order by id';
+set @pat = 'a%';
+execute pattern_stmt using @pat;
+id
+2
+deallocate prepare pattern_stmt;
+drop database like_explicit_collation;

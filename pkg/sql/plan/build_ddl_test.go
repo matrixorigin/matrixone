@@ -3324,7 +3324,9 @@ func TestLike0900ExplicitOperands(t *testing.T) {
 	v := tree.NewUnresolvedColName("v")
 	b := &baseBinder{}
 	for _, args := range [][]tree.Expr{{v, &tree.ParenExpr{Expr: col}}, {col, v}} {
-		require.Equal(t, col.ExplicitCollation, b.like0900Collation(args, &Expr{}))
+		got, err := b.like0900Collation(args[0], args[1], &Expr{})
+		require.NoError(t, err)
+		require.Equal(t, col.ExplicitCollation, got)
 	}
 	defaults := enumDDLDefault{collation: "utf8mb4_0900_ai_ci"}
 	require.Equal(t, "utf8mb4_0900_ai_ci", effectiveColumnCollation(nil, defaults, "v"))

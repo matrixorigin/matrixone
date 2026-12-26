@@ -84,7 +84,7 @@ type ColumnItem struct {
 
 // the unresolved qualified name like column name.
 type UnresolvedName struct {
-	ExplicitCollation string // MySQL 0900 override for LIKE
+	ExplicitCollation string // Explicit COLLATE on a LIKE operand
 	exprImpl
 	// StoredValue is set only on engine-generated column references that must
 	// preserve the physical ENUM/SET value for index maintenance.

@@ -1976,13 +1976,18 @@ func NewVarExpr(n string, s bool, g bool, e Expr) *VarExpr {
 // select a from t1 where a > ?
 type ParamExpr struct {
 	exprImpl
-	Offset int
+	Offset            int
+	ExplicitCollation string
 }
 
 func (node *ParamExpr) Format(ctx *FmtCtx) {
 	ctx.WriteByte('?')
 	if ctx.paramExprOffset {
 		ctx.WriteString(strconv.Itoa(node.Offset))
+	}
+	if node.ExplicitCollation != "" {
+		ctx.WriteString(" collate ")
+		ctx.WriteString(node.ExplicitCollation)
 	}
 }
 

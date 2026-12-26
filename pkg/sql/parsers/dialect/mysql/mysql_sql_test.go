@@ -5935,6 +5935,19 @@ func TestLiteralCollateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLikeOperandCollateRoundTrip(t *testing.T) {
+	for _, operand := range []string{"p", "?"} {
+		query := "select v like ((" + operand + ") collate UTF8MB4_0900_AS_CS)"
+		for range 2 {
+			stmt, err := ParseOne(t.Context(), query, 1)
+			require.NoError(t, err)
+			query = tree.String(stmt, dialect.MYSQL)
+			stmt.Free()
+			require.Equal(t, "select v like (("+operand+" collate utf8mb4_0900_as_cs))", query)
+		}
+	}
+}
+
 func TestParenthesizedLiteralCollateRoundTrip(t *testing.T) {
 	for _, expr := range []string{"('apple')", "(('apple'))"} {
 		t.Run(expr, func(t *testing.T) {

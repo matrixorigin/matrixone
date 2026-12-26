@@ -12624,17 +12624,7 @@ simple_expr:
 |   simple_expr COLLATE collate_name
     {
         $$ = $1
-        if lit := parenthesizedCollationLiteral($1); lit != nil {
-            switch strings.ToLower($3) {
-            case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin", "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
-                lit.ExplicitCollation = $3
-            }
-        } else if col, ok := $1.(*tree.UnresolvedName); ok {
-            switch name := strings.ToLower($3); name {
-            case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
-                col.ExplicitCollation = name
-            }
-        }
+        setExplicitCollation($1, $3)
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {
@@ -16252,8 +16242,8 @@ not_keyword:
 
 %%
 
-// parenthesizedCollationLiteral finds the literal without dropping AST grouping.
-func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
+// Preserve the operand's grouping while attaching COLLATE to its leaf.
+func setExplicitCollation(expr tree.Expr, name string) {
     for {
         paren, ok := expr.(*tree.ParenExpr)
         if !ok {
@@ -16261,8 +16251,21 @@ func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
         }
         expr = paren.Expr
     }
-    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
-        return lit
+    normalized := strings.ToLower(name)
+    switch normalized {
+    case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin":
+        switch operand := expr.(type) {
+        case *tree.UnresolvedName:
+            operand.ExplicitCollation = normalized
+        case *tree.ParamExpr:
+            operand.ExplicitCollation = normalized
+        }
+    case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
+        // These collations have a separate path for character literals.
+    default:
+        return
     }
-    return nil
+    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
+        lit.ExplicitCollation = name
+    }
 }

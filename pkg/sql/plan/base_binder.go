@@ -3296,8 +3296,12 @@ func (b *baseBinder) bindFuncWithArgs(
 	if err != nil {
 		return nil, err
 	}
-	if name == "like" && len(astArgs) > 0 && (len(args) == 2 || len(args) == 3) && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) {
-		switch collation := b.like0900Collation(astArgs, args[0]); collation {
+	if name == "like" && len(astArgs) >= 2 && (len(args) == 2 || len(args) == 3) && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) {
+		collation, err := b.like0900Collation(astArgs[0], astArgs[1], args[0])
+		if err != nil {
+			return nil, err
+		}
+		switch collation {
 		case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
 			name = "_unicode_ci_like"
 			if len(args) == 2 {
