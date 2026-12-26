@@ -684,29 +684,57 @@ func preparePlanNeedsRebuild(schemaChanged, modeMismatch, protocolMismatch bool)
 	return schemaChanged || modeMismatch || protocolMismatch
 }
 
-// preparedVariableTypes retains the PREPARE-time value domain while adapting
-// decimal storage to the current value. Most executions do not allocate or
-// rebuild: the returned slice changes only when decimal precision changes.
+// Most PREPARE-time types stay fixed. SET display and conversion, however,
+// depend on the live domain, including transitions to and from plain values.
 func preparedVariableTypes(ses FeSession, bindings []userVariableTypeDependency) ([]userVariableTypeDependency, bool) {
 	var updated []userVariableTypeDependency
 	for i, binding := range bindings {
-		if !binding.exists || prepareParamKindFromType(binding.valueType.Oid) != vector.PrepareParamDecimal {
+		variable, err := ses.lookupUserDefinedVar(binding.name)
+		if err != nil {
 			continue
 		}
-		variable, err := ses.GetUserDefinedVar(binding.name)
-		if err != nil || variable.Value == nil || variable.Type == binding.valueType {
-			continue
+		live := userVariableDependency(binding.name, variable)
+		if binding.followSet || binding.isSet() || live.isSet() {
+			// Once a SET leaves its domain, do not freeze an incidental runtime
+			// type (e.g. integer) as a new PREPARE-time contract.
+			live.followSet = !live.isSet()
+		} else {
+			if !binding.exists || prepareParamKindFromType(binding.valueType.Oid) != vector.PrepareParamDecimal ||
+				variable == nil || variable.Value == nil || variable.Type == binding.valueType {
+				continue
+			}
+			live = binding
+			live.valueType = function.UserVariableDecimalType(variable.Value, prepareParamKindFromType(variable.Type.Oid))
 		}
-		typ := function.UserVariableDecimalType(variable.Value, prepareParamKindFromType(variable.Type.Oid))
-		if typ == binding.valueType {
+		if live == binding {
 			continue
 		}
 		if updated == nil {
 			updated = append([]userVariableTypeDependency(nil), bindings...)
 		}
-		updated[i].valueType = typ
+		updated[i] = live
 	}
 	return updated, updated != nil
+}
+
+// USING binds raw variable references. Keep only the domains, indexed by
+// parser ordinal, so a cached plan never owns a session value.
+func executeSetDomains(stmt *PrepareStmt, execute *plan.Execute) map[int]plan2.SetParameterDomain {
+	var domains map[int]plan2.SetParameterDomain
+	first := 1
+	if stmt.parameters != nil {
+		first = stmt.parameters.First
+	}
+	for i, arg := range execute.GetArgs() {
+		if !types.IsSetType(types.T(arg.Typ.Id), arg.Typ.Enumvalues, arg.Typ.EnumCollation) {
+			continue
+		}
+		if domains == nil {
+			domains = make(map[int]plan2.SetParameterDomain)
+		}
+		domains[first+i] = plan2.SetParameterDomain{Members: arg.Typ.Enumvalues, Collation: arg.Typ.EnumCollation}
+	}
+	return domains
 }
 
 func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerContext, prepared *PrepareStmt, fn func() error) error {
@@ -1028,10 +1056,12 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
 	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
+	setDomains := executeSetDomains(prepareStmt, execPlan)
+	setParamsChanged := !maps.Equal(setDomains, prepareStmt.setParamDomains)
 	// SQL UDFs are expanded into expressions. Their catalog rows have no
 	// table version to invalidate a prepared plan after replacement or DROP.
 	needRebuild := mustRebindPublishedView || prepareStmt.hasSQLUDF || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
-		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
+		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || setParamsChanged || timeZoneChanged
 
 	var rebuiltColDefData [][]byte
 	// QUERY publications already rebind on every execute. Bound arguments
@@ -1054,6 +1084,11 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, &planningStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
+				if len(setDomains) != 0 {
+					previous := compiler.GetContext()
+					compiler.SetContext(plan2.WithSetParameterDomains(previous, setDomains))
+					defer compiler.SetContext(previous)
+				}
 				if bindPublicationParams {
 					previous := compiler.GetContext()
 					compiler.SetContext(plan2.WithQueryPublicationPrepareParams(previous, cwft.proc))
@@ -1100,6 +1135,7 @@ func initExecuteStmtParamWithResolverInSession(
 
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.setParamDomains = setDomains
 		if variableTypesChanged {
 			prepareStmt.userVariableTypes = variableTypes
 		}

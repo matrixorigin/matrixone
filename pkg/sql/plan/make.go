@@ -856,12 +856,10 @@ func funcCastForSetType(ctx context.Context, expr *Expr, targetType Type) (*Expr
 	if !isSetPlanType(&targetType) {
 		return expr, nil
 	}
-	// Assignment from a variable, like assignment from a column, needs
-	// the source domain to map member positions into a different SET.
-	if isSetDisplayValueExpr(expr) && expr.GetF().Args[1].GetV() != nil {
+	// A validated SET display wraps a typed bitmap. Keep its member
+	// domain for remapping, including variables and EXECUTE markers.
+	if isSetDisplayValueExpr(expr) {
 		expr = DeepCopyExpr(expr.GetF().Args[1])
-	} else if raw := mysqlSpecialDisplayColumn(expr); raw != nil && isSetPlanType(&raw.Typ) {
-		expr = DeepCopyExpr(raw)
 	}
 	if isSetPlanType(&expr.Typ) {
 		if sameTypeMemberDomain(&expr.Typ, &targetType) {

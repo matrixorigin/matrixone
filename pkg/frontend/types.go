@@ -321,6 +321,7 @@ type PrepareStmt struct {
 	remapDb               map[string]string
 	defaultDatabase       string
 	userVariableTypes     []userVariableTypeDependency
+	setParamDomains       map[int]plan2.SetParameterDomain
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}

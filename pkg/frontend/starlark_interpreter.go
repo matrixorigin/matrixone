@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/monlp/llm"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -113,10 +114,31 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 // A top-level Starlark CALL uses the client session directly. Child CALLs
 // can already have staged outputs that the session will see only at commit.
 func (interpreter *Interpreter) starlarkUserVar(name string) (*UserDefinedVar, error) {
-	if value := interpreter.procedure.output(name); value != nil {
+	value := interpreter.procedure.output(name)
+	if value == nil {
+		var err error
+		value, err = interpreter.ses.GetUserDefinedVar(name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if value == nil {
+		return nil, moerr.NewInternalErrorf(interpreter.ctx, errorUserVariableDoesNotExist(), name)
+	}
+	if value.Value == nil || !types.IsSetType(value.Type.Oid, value.SetMembers, value.SetCollation) {
 		return value, nil
 	}
-	return interpreter.ses.GetUserDefinedVar(name)
+	// Expose SQL labels to Starlark without changing the staged or committed
+	// bitmap used by subsequent SQL assignments and numeric reads.
+	bits, ok := value.Value.(uint64)
+	if !ok {
+		return nil, moerr.NewInvalidArg(interpreter.ctx, "SET bitmap", value.Value)
+	}
+	label, err := types.ParseSetIndex(value.SetMembers, bits, value.SetCollation)
+	if err != nil {
+		return nil, err
+	}
+	return newUserDefinedVar(label, "", types.T_text.ToType(), nil), nil
 }
 
 func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string, bg bool) (err error) {

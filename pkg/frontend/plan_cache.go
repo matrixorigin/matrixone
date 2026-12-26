@@ -35,10 +35,26 @@ type cachedStatement struct {
 // A cached plan retains only the type information that influenced binding;
 // variable values remain owned by the session and are resolved at execution.
 type userVariableTypeDependency struct {
-	name       string
-	valueType  types.Type
-	setMembers string
-	exists     bool
+	name         string
+	valueType    types.Type
+	setMembers   string
+	setCollation uint32
+	exists       bool
+	followSet    bool // prepared reads that have left a SET domain
+}
+
+func userVariableDependency(name string, variable *UserDefinedVar) userVariableTypeDependency {
+	if variable == nil {
+		return userVariableTypeDependency{name: name, valueType: types.T_text.ToType()}
+	}
+	return userVariableTypeDependency{
+		name: name, valueType: variable.Type, exists: true,
+		setMembers: variable.SetMembers, setCollation: variable.SetCollation,
+	}
+}
+
+func (dep userVariableTypeDependency) isSet() bool {
+	return dep.exists && types.IsSetType(dep.valueType.Oid, dep.setMembers, dep.setCollation)
 }
 
 // Check at statement execution, not only at cache lookup: an earlier
@@ -46,8 +62,7 @@ type userVariableTypeDependency struct {
 func (cwft *TxnComputationWrapper) sessionPlanDependenciesChanged() bool {
 	for _, dep := range cwft.userVarTypes {
 		value, err := cwft.ses.lookupUserDefinedVar(dep.name)
-		exists := value != nil
-		if err != nil || exists != dep.exists || exists && (value.Type != dep.valueType || value.SetMembers != dep.setMembers) {
+		if err != nil || userVariableDependency(dep.name, value) != dep {
 			return true
 		}
 	}

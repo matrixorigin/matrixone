@@ -516,7 +516,7 @@ func (interpreter *Interpreter) FlushParam() error {
 				// lossy label must never become the only copy of an OUT value.
 				if scope := interpreter.procedure; !domain.DisplayReversible() && scope != nil && scope.outputs != nil {
 					out := newUserDefinedVar(v, "", typ, nil)
-					out.SetMembers = arg.Enumvalues
+					out.SetMembers, out.SetCollation = arg.Enumvalues, arg.EnumCollation
 					scope.outputs.user[sqlcompat.ToLower(name)] = out
 					continue
 				}
@@ -687,6 +687,9 @@ func (interpreter *Interpreter) withProcedureOutputs(bg bool, execute func() err
 	// outputs together, including any SET member definitions.
 	owner := scope.diagnostics
 	owner.mu.Lock()
+	if owner.userDefinedVars == nil {
+		owner.userDefinedVars = make(map[string]*UserDefinedVar, len(scope.outputs.user))
+	}
 	maps.Copy(owner.userDefinedVars, scope.outputs.user)
 	owner.mu.Unlock()
 	return nil

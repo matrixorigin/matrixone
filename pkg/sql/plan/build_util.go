@@ -313,7 +313,13 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 		case defines.MYSQL_TYPE_ENUM:
 			return makeEnumType(ctx, n.InternalType.EnumValues, types.EnumCollationLegacy)
 		case defines.MYSQL_TYPE_SET:
-			return makeSetType(n.InternalType.EnumValues, types.EnumCollationLegacy)
+			// An empty member list with a legacy identity means plain UINT64.
+			// SET('') needs an explicit identity even after trimming spaces.
+			members := n.InternalType.EnumValues
+			if len(members) == 1 && strings.TrimRight(members[0], " ") == "" {
+				return makeSetType(members, types.EnumCollationUTF8Bin)
+			}
+			return makeSetType(members, types.EnumCollationLegacy)
 		default:
 			return plan.Type{}, moerr.NewNYIf(ctx, "data type: '%s'", tree.String(&n.InternalType, dialect.MYSQL))
 		}

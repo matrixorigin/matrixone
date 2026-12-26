@@ -5416,20 +5416,6 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		return
 	}
 	projectionBinder.clientProjection = false
-	if targets, ok := builder.GetContext().Value(ProcedureIntoKey{Select: stmt}).([]plan.Type); ok && len(targets) == resultLen {
-		for i := range targets {
-			if !isSetDisplayValueExpr(ctx.projects[i]) {
-				continue
-			}
-			// Preserve the domain for member mapping and the bitmap for
-			// numeric targets. Apply casts only after checking cardinality.
-			if isSetPlanType(&targets[i]) {
-				ctx.projects[i] = ctx.projects[i].GetF().Args[1]
-			} else if usesMySQLSpecialStorageOnAssignment(targets[i]) {
-				ctx.projects[i], _ = storedSetBitmapExpr(ctx.projects[i])
-			}
-		}
-	}
 	// Simple IN/ANY/ALL can ignore duplicate inputs. When grouping or
 	// limiting affects the answer, membership sees the materialized rows.
 	if ctx.memberConsumer == quantifiedMember && (len(boundHavingList) > 0 ||
@@ -5669,6 +5655,28 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			return
 		}
 	}
+	// ORDER BY, HAVING and DISTINCT must see the same labels as the
+	// original SELECT. Save any required bitmap outside the equality key
+	// until the final result projection has selected the rows for INTO.
+	targets, _ := builder.GetContext().Value(ProcedureIntoKey{Select: stmt}).([]Type)
+	if len(targets) != resultLen {
+		targets = nil // The procedure reports the target count mismatch.
+	}
+	for i, target := range targets {
+		if !needsSetBitmapForInto(ctx.projects[i], target) {
+			continue
+		}
+		if ctx.isDistinct || len(boundOrderBys) != 0 || rowFilter != nil {
+			if _, _, err = retainMemberProject(ctx, int32(i)); err != nil {
+				return
+			}
+		} else if isSetPlanType(&target) {
+			ctx.projects[i] = ctx.projects[i].GetF().Args[1]
+		} else {
+			ctx.projects[i], _ = storedSetBitmapExpr(ctx.projects[i])
+		}
+	}
+
 	resultSourceTag := ctx.projectTag
 	// LIMIT 0 keeps the original bindings but never demands a projected row.
 	allowDemand = allowDemand || literal && limit == 0
@@ -5764,7 +5772,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		return
 	}
 
-	nodeID, err = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot && !ctx.normalizeGroupingSetDistinct)
+	nodeID, err = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot && !ctx.normalizeGroupingSetDistinct, targets...)
 	if err != nil {
 		return
 	}
@@ -10597,8 +10605,12 @@ func (builder *QueryBuilder) materializedSetBitmap(display *Expr, domain Type) (
 	return member, nil
 }
 
+func needsSetBitmapForInto(expr *Expr, target Type) bool {
+	return isSetDisplayValueExpr(expr) && (isSetPlanType(&target) || usesMySQLSpecialStorageOnAssignment(target))
+}
+
 func (builder *QueryBuilder) appendResultProjectionNode(
-	ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreMember bool,
+	ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreMember bool, intoTargets ...Type,
 ) (int32, error) {
 	node := builder.qry.Nodes[nodeID]
 	// DISTINCT/GROUP BY materialize labels. LIMIT does so for a derived
@@ -10620,18 +10632,25 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 			continue
 		}
 		pos := int32(i)
-		if materialize && ambiguousSetDisplay(expr) {
-			member, err := builder.materializedSetBitmap(GetColExpr(expr.Typ, sourceTag, pos), expr.GetF().Args[1].Typ)
+		into := i < len(intoTargets) && needsSetBitmapForInto(expr, intoTargets[i])
+		var ref *Expr
+		if (materialize || into && ctx.isDistinct) && ambiguousSetDisplay(expr) {
+			// Equal labels can have different source bitmaps. DISTINCT
+			// exposes the canonical member set of the resulting label.
+			var err error
+			ref, err = builder.materializedSetBitmap(GetColExpr(expr.Typ, sourceTag, pos), expr.GetF().Args[1].Typ)
 			if err != nil {
 				return 0, err
 			}
-			ctx.results = append(ctx.results, member)
-			continue
+		} else {
+			if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && (restoreMember || into) {
+				pos = raw
+			}
+			ref = GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
 		}
-		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
-			pos = raw
+		if into && !isSetPlanType(&intoTargets[i]) {
+			ref = setStorageBitmap(ref)
 		}
-		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
 		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {

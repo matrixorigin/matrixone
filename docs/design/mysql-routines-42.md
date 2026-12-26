@@ -64,7 +64,16 @@ list and the declared target domain. SET locals retain the bitmap and
 declared domain. Assignments between domains map by member, including the
 empty member. When different bitmaps have the same display text, OUT and
 INOUT keep the bitmap and domain in the session. SELECT displays the labels
-while numeric casts and EXECUTE USING can read the original bits.
+while numeric casts read the original bits. ORDER BY, HAVING and DISTINCT
+operate on the visible projection before INTO consumes the bitmap. DISTINCT
+maps equal labels to a canonical bitmap. Sorting alone retains the source
+bits. A singleton empty member uses an explicit binary collation to
+distinguish its domain from an unsigned integer.
+
+EXECUTE USING binds each SET marker to its current domain. Text contexts
+and Starlark receive labels, numeric contexts receive bitmaps, and SET
+targets map members from the source domain. Prepared direct reads of @s
+rebind when a SET domain changes or the variable enters or leaves SET.
 Binary and exact decimal output parameters retain their
 binary flag or decimal precision and scale when passed through session
 variables and EXECUTE USING, including for NULL outputs.
@@ -122,7 +131,10 @@ conversion error or remove a SELECT dependency from the plan. NULL and
 in-range integer initializers are safe to discard. A reference can disappear
 in arithmetic folded to NULL, a short-circuited BETWEEN, IN or tuple
 comparison, or an argument to a replaceable function. Such references alone
-cannot prove a read. This conservative check can reject valid routines.
+cannot prove a read. If a legacy SQL function expands to an untyped NULL
+in an arithmetic operand, binding the enclosing routine rejects the
+operation before folding can remove the other operand. These conservative
+checks can reject valid routines.
 
 A versioned SQL comment and a generated CAST or CASE identify compiled
 routines. Legacy LANGUAGE SQL AS bodies retain their original evaluation

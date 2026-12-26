@@ -490,6 +490,19 @@ func unwrapParenExpr(astExpr tree.Expr) tree.Expr {
 	}
 }
 
+// SetParameterDomain identifies a SQL EXECUTE marker whose display alone
+// cannot represent all of its source bitmaps.
+type SetParameterDomain struct {
+	Members   string
+	Collation uint32
+}
+
+type setParameterDomainsKey struct{}
+
+func WithSetParameterDomains(ctx context.Context, domains map[int]SetParameterDomain) context.Context {
+	return context.WithValue(ctx, setParameterDomainsKey{}, domains)
+}
+
 func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	typ := types.T_text.ToType()
 	param := &Expr{
@@ -502,6 +515,19 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 	}
 	if b.builder != nil && b.builder.odkuValidationParams != nil {
 		b.builder.odkuValidationParams[param.GetP().Pos] = DeepCopyExpr(param)
+	}
+	if ctx := b.GetContext(); ctx != nil {
+		domains, _ := ctx.Value(setParameterDomainsKey{}).(map[int]SetParameterDomain)
+		if domain, ok := domains[astExpr.Offset]; ok {
+			// Parameters travel as bytes. Decode the bitmap, then expose the
+			// same label and storage contracts as a SET column.
+			bits, err := appendCastBeforeExpr(ctx, param, Type{Id: int32(types.T_uint64)})
+			if err != nil {
+				return nil, err
+			}
+			bits.Typ.Enumvalues, bits.Typ.EnumCollation = domain.Members, domain.Collation
+			return makeEnumOrSetDisplayValue(ctx, bits)
+		}
 	}
 	if b.numericParamType != nil {
 		return appendCastBeforeExpr(b.GetContext(), param, *b.numericParamType)
@@ -529,6 +555,7 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 	}
 	var boundKind vector.PrepareParamKind
 	var members string
+	var memberCollation uint32
 	var frozen bool
 	if !astExpr.System && b.builder != nil && b.builder.compCtx != nil {
 		if resolver, ok := b.builder.compCtx.(interface {
@@ -539,7 +566,8 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 				b.builder.hasUntrackedSessionDependency = true
 			}
 			if resolveErr == nil && types.T(resolved.Id) != types.T_any {
-				typ, members = makeTypeByPlan2Type(resolved), resolved.Enumvalues
+				typ = makeTypeByPlan2Type(resolved)
+				members, memberCollation = resolved.Enumvalues, resolved.EnumCollation
 				boundKind, frozen = kind, isFrozen || b.builder.isPrepareStatement
 				if kind.IsString() && (b.builder.bindingSetExpression || collation == types.CharsetBinary) {
 					typ.Charset = collation
@@ -558,7 +586,7 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 				ValueKind: uint32(boundKind), ValueKindBound: frozen},
 		},
 	}
-	result.Typ.Enumvalues = members
+	result.Typ.Enumvalues, result.Typ.EnumCollation = members, memberCollation
 	if !astExpr.System && typ.Oid.IsMySQLString() {
 		// Coercibility belongs to the value and must survive materialization
 		// into a column or a scalar subquery result.
@@ -4254,6 +4282,20 @@ func (b *baseBinder) bindCall(
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	if schema != nil {
 		return b.bindCatalogFunction(*schema, callName, astArgs, args, depth, before)
+	}
+	// A replaceable SQL function may expand to an untyped NULL. Arithmetic
+	// would then discard the other operand, even when it contains a local
+	// assignment the routine compiler proved was read. Check after expansion
+	// on every bind, leaving ordinary legacy calls and literal NULLs alone.
+	if b.ctx != nil && b.ctx.sqlRoutineDB != "" {
+		switch name {
+		case "+", "-", "*", "/", "%":
+			for i, arg := range args {
+				if isNullExpr(arg) && !mayBindUntypedNull(astArgs[i], make(map[*tree.BinaryExpr]bool)) {
+					return nil, moerr.NewNotSupported(b.GetContext(), "untyped NULL from SQL routine arithmetic operand")
+				}
+			}
+		}
 	}
 	// An all-NULL conditional has a string result in MySQL. Without a type
 	// witness overload resolution otherwise picks the first numeric overload.

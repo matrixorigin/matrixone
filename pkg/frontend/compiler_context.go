@@ -1122,12 +1122,15 @@ func (tcc *TxnCompilerContext) ResolveUserVariableType(name string) (vector.Prep
 	return kind, collation, tracked, err
 }
 
-func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.PrepareParamKind, uint8, plan.Type, bool, bool, error) {
-	planType := func(typ types.Type, members string) plan.Type {
-		result := vector.TypeToProtoType(typ)
-		result.Enumvalues = members
-		return result
+func (dep userVariableTypeDependency) planType() plan.Type {
+	result := vector.TypeToProtoType(dep.valueType)
+	if dep.valueType.Oid == types.T_uint64 {
+		result.Enumvalues, result.EnumCollation = dep.setMembers, dep.setCollation
 	}
+	return result
+}
+
+func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.PrepareParamKind, uint8, plan.Type, bool, bool, error) {
 	if value, ok := resolveStoredProcedureVariable(tcc.execCtx.reqCtx, name); ok {
 		kind := prepareParamKindFromValue(value)
 		return kind, 0, vector.TypeToProtoType(userVariableValueType(value, kind, false, types.Type{})), false, false, nil
@@ -1137,7 +1140,7 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 		if staged := tcc.execCtx.setVariables; staged != nil {
 			if variable := staged.user[sqlcompat.ToLower(name)]; variable != nil {
 				typ := variable.Type
-				return prepareParamKindFromType(typ.Oid), typ.Charset, planType(typ, variable.SetMembers), true, true, nil
+				return prepareParamKindFromType(typ.Oid), typ.Charset, userVariableDependency(name, variable).planType(), true, true, nil
 			}
 		}
 		for _, binding := range tcc.execCtx.boundUserVariableTypes {
@@ -1145,34 +1148,29 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 				if !binding.exists {
 					return vector.PrepareParamNone, 0, vector.TypeToProtoType(types.T_text.ToType()), true, true, nil
 				}
-				return prepareParamKindFromType(binding.valueType.Oid), binding.valueType.Charset, planType(binding.valueType, binding.setMembers), true, true, nil
+				return prepareParamKindFromType(binding.valueType.Oid), binding.valueType.Charset, binding.planType(), true, true, nil
 			}
 		}
 	}
 	variable, err := tcc.lookupUserDefinedVar(name)
 	var kind vector.PrepareParamKind
 	var collation uint8
-	valueType := types.T_text.ToType()
-	var members string
-	if variable != nil {
-		valueType, members = variable.Type, variable.SetMembers
-		kind, collation = prepareParamKindFromType(valueType.Oid), valueType.Charset
+	binding := userVariableDependency(sqlcompat.ToLower(name), variable)
+	if binding.exists {
+		kind, collation = prepareParamKindFromType(binding.valueType.Oid), binding.valueType.Charset
 	}
 	tracked := false
-	if _, isClientSession := tcc.GetSession().(*Session); isClientSession && tcc.execCtx != nil {
+	if _, client := tcc.GetSession().(*Session); client || activeProcedureScope(tcc.execCtx.ses) != nil {
 		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
-			name = sqlcompat.ToLower(name)
 			found := false
 			for _, dep := range cw.userVarTypes {
-				if dep.name == name {
+				if dep.name == binding.name {
 					found = true
 					break
 				}
 			}
 			if !found {
-				cw.userVarTypes = append(cw.userVarTypes, userVariableTypeDependency{
-					name: name, valueType: valueType, setMembers: members, exists: variable != nil,
-				})
+				cw.userVarTypes = append(cw.userVarTypes, binding)
 			}
 			tracked = true
 		}
@@ -1180,7 +1178,7 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 	if err != nil {
 		return vector.PrepareParamNone, 0, plan.Type{}, tracked, false, err
 	}
-	return kind, collation, planType(valueType, members), tracked, false, nil
+	return kind, collation, binding.planType(), tracked, false, nil
 }
 
 func (tcc *TxnCompilerContext) ResolveUserVariableValueType(name string) (plan.Type, vector.PrepareParamKind, uint8, bool, bool, error) {
