@@ -425,18 +425,32 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
+			// 100.5 fits at scale 30 but not at the full working scale of 36.
+			// A floating fallback would round the tie to the even integer.
+			var direct, nested, negative, match, approximate int64
+			var displayed string
+			stmt, err := conn.PrepareContext(ctx, `select cast(201/2 as signed), cast(x as signed),
+ cast(-2000000000001/2 as signed), x, 0 in (select 201/2), 1e0 < 201/2
+ from (select abs(201/2) x from src) d`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&direct, &nested, &negative, &displayed, &match, &approximate))
+			require.Equal(t, []int64{101, 101, -1000000000001, 0, 1}, []int64{direct, nested, negative, match, approximate})
+			require.Equal(t, "100.500000000000000000000000000000", displayed)
+
 			// The first coefficient reaches 10^38; the second exceeds 128 bits.
-			var boundary, large float64
+			var boundary, large string
 			var zeroDivisor sql.NullString
 			row := conn.QueryRowContext(ctx, "select 100000000/1, 1000000000/1, 1/0 from src")
 			require.NoError(t, row.Scan(&boundary, &large, &zeroDivisor))
-			require.Equal(t, 100000000.0, boundary)
-			require.Equal(t, 1000000000.0, large)
+			require.Equal(t, "100000000.000000000000000000000000000000", boundary)
+			require.Equal(t, "1000000000.000000000000000000000000000000", large)
 			require.False(t, zeroDivisor.Valid)
+			var ordinary float64
 			row = conn.QueryRowContext(ctx, "select -100000000/1, -id/3, 1/(-0) from src")
-			require.NoError(t, row.Scan(&boundary, &large, &zeroDivisor))
-			require.Equal(t, -100000000.0, boundary)
-			require.Equal(t, -7.0/3, large)
+			require.NoError(t, row.Scan(&boundary, &ordinary, &zeroDivisor))
+			require.Equal(t, "-100000000.000000000000000000000000000000", boundary)
+			require.Equal(t, -7.0/3, ordinary)
 			require.False(t, zeroDivisor.Valid)
 		})
 		t.Run("strict mode", func(t *testing.T) {

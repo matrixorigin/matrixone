@@ -131,9 +131,6 @@ func fixedTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
 		}
 	}
 	check := fixedBinaryCastRule2[s1.Oid][s2.Oid]
-	if hasEnum && !check.cast && s2.Oid == types.T_decimal256 && s1.Oid == types.T_int32 {
-		check = tarTypes{cast: true, left: types.T_decimal256, right: types.T_decimal256}
-	}
 	if check.cast {
 		t1, t2 := check.left.ToType(), check.right.ToType()
 
@@ -746,6 +743,23 @@ func setMaxScaleForAll(source []types.Type) {
 	}
 }
 
+// Both binary cast tables promote numeric operands symmetrically. Register
+// the pair together so a wide quotient works on either side of an operator.
+func addDecimal256NumericRules(add func(types.T, types.T, types.T, types.T)) {
+	for _, other := range [...]types.T{
+		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_decimal64, types.T_decimal128, types.T_float32, types.T_float64,
+	} {
+		target := types.T_decimal256
+		if other.IsFloat() {
+			target = types.T_float64
+		}
+		add(other, types.T_decimal256, target, target)
+		add(types.T_decimal256, other, target, target)
+	}
+}
+
 func initFixed1() {
 	// cast [0] + [1] ==> [2] + [3]
 	ru := [][4]types.T{
@@ -1030,7 +1044,6 @@ func initFixed1() {
 		{types.T_decimal64, types.T_float64, types.T_float64, types.T_float64},
 		{types.T_decimal64, types.T_decimal64, types.T_decimal64, types.T_decimal64},
 		{types.T_decimal64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_decimal256, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal64, types.T_date, types.T_decimal64, types.T_decimal64},
 		{types.T_decimal64, types.T_time, types.T_decimal64, types.T_decimal64},
 		{types.T_decimal64, types.T_datetime, types.T_decimal64, types.T_decimal64},
@@ -1055,7 +1068,6 @@ func initFixed1() {
 		{types.T_decimal128, types.T_float64, types.T_float64, types.T_float64},
 		{types.T_decimal128, types.T_decimal64, types.T_decimal128, types.T_decimal128},
 		{types.T_decimal128, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_decimal256, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal128, types.T_date, types.T_decimal128, types.T_decimal128},
 		{types.T_decimal128, types.T_time, types.T_decimal128, types.T_decimal128},
 		{types.T_decimal128, types.T_datetime, types.T_decimal128, types.T_decimal128},
@@ -1067,18 +1079,6 @@ func initFixed1() {
 		{types.T_decimal128, types.T_blob, types.T_float64, types.T_float64},
 		{types.T_decimal128, types.T_text, types.T_float64, types.T_float64},
 		{types.T_decimal256, types.T_any, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int8, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int16, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int32, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int64, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint8, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint16, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint32, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint64, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_decimal256, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_decimal256, types.T_decimal64, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_decimal128, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal256, types.T_decimal256, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal256, types.T_date, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal256, types.T_time, types.T_decimal256, types.T_decimal256},
@@ -1507,6 +1507,7 @@ func initFixed1() {
 	for _, r := range ru {
 		addFixedBinaryCastRule1(r[0], r[1], r[2], r[3])
 	}
+	addDecimal256NumericRules(addFixedBinaryCastRule1)
 }
 
 func initFixed2() {
@@ -1790,7 +1791,6 @@ func initFixed2() {
 		{types.T_decimal64, types.T_float32, types.T_float64, types.T_float64},
 		{types.T_decimal64, types.T_float64, types.T_float64, types.T_float64},
 		{types.T_decimal64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_decimal256, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal64, types.T_date, types.T_decimal64, types.T_decimal64},
 		{types.T_decimal64, types.T_time, types.T_decimal64, types.T_decimal64},
 		{types.T_decimal64, types.T_datetime, types.T_decimal64, types.T_decimal64},
@@ -1814,7 +1814,6 @@ func initFixed2() {
 		{types.T_decimal128, types.T_float32, types.T_float64, types.T_float64},
 		{types.T_decimal128, types.T_float64, types.T_float64, types.T_float64},
 		{types.T_decimal128, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_decimal256, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal128, types.T_date, types.T_decimal128, types.T_decimal128},
 		{types.T_decimal128, types.T_time, types.T_decimal128, types.T_decimal128},
 		{types.T_decimal128, types.T_datetime, types.T_decimal128, types.T_decimal128},
@@ -1826,18 +1825,6 @@ func initFixed2() {
 		{types.T_decimal128, types.T_blob, types.T_float64, types.T_float64},
 		{types.T_decimal128, types.T_text, types.T_float64, types.T_float64},
 		{types.T_decimal256, types.T_any, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int8, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int16, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int32, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_int64, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint8, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint16, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint32, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_uint64, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_decimal256, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_decimal256, types.T_decimal64, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_decimal128, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal256, types.T_decimal256, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal256, types.T_date, types.T_decimal256, types.T_decimal256},
 		{types.T_decimal256, types.T_time, types.T_decimal256, types.T_decimal256},
@@ -2042,6 +2029,7 @@ func initFixed2() {
 	for _, r := range ru {
 		addFixedBinaryCastRule2(r[0], r[1], r[2], r[3])
 	}
+	addDecimal256NumericRules(addFixedBinaryCastRule2)
 }
 
 func initFixed3() {

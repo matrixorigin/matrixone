@@ -1167,9 +1167,7 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		} else if b.division.working {
 			scale = available
 		}
-		resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
-		// A scaled uint64 may need 50 digits even when its quotient
-		// fits DECIMAL(38, scale).
+		// A scaled uint64 may need up to 56 digits including guard digits.
 		scaled, err := dividend.Scale(scale)
 		if err != nil {
 			return nil, err
@@ -1185,24 +1183,31 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		if err != nil {
 			return nil, err
 		}
-		if scale > 18 {
-			limit, err := (types.Decimal256{B0_63: 1}).Scale(38)
+		if dividendNegative != divisorNegative {
+			wide = wide.Minus()
+		}
+		// Working and display scales can straddle the DECIMAL128 boundary.
+		// Size both from the original quotient, before any display cast.
+		quotientType := func(s int32) Type {
+			if s > 18 && !decimalCoefficientFitsColumn(wide, scale, 38, s) {
+				return Type{Id: int32(types.T_decimal256), Width: 20 + s, Scale: s}
+			}
+			return Type{Id: int32(types.T_decimal128), Width: min(38, 20+s), Scale: s}
+		}
+		resultType := quotientType(scale)
+		var result *Expr
+		if resultType.Id == int32(types.T_decimal256) {
+			// The plan literal format has no Decimal256 arm.
+			result, err = appendCastBeforeExpr(b.GetContext(), makePlan2StringConstExprWithType(wide.Format(scale)), resultType)
 			if err != nil {
 				return nil, err
 			}
-			if wide.Compare(limit) >= 0 {
-				return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
-			}
+		} else {
+			quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
+			result = MakePlan2Decimal128ExprWithType(quotient, &resultType)
 		}
-		quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
-		if dividendNegative != divisorNegative {
-			quotient = quotient.Minus()
-		}
-		result := MakePlan2Decimal128ExprWithType(quotient, &resultType)
 		if b.division.working && castType == nil && scale != displayScale {
-			display := resultType
-			display.Scale, display.Width = displayScale, min(38, 20+displayScale)
-			b.division.remember(result, display)
+			b.division.remember(result, quotientType(displayScale))
 		}
 		return result, nil
 	}
