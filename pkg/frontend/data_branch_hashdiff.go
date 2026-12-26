@@ -693,7 +693,11 @@ func lcaProbeJoinCastType(typ types.Type) (string, bool) {
 		return "VARBINARY", true
 	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
 		return typ.DescString(), true
-	case types.T_date, types.T_datetime, types.T_time, types.T_timestamp, types.T_year:
+	case types.T_datetime, types.T_time, types.T_timestamp:
+		// A bare temporal cast drops fractional seconds and can match a
+		// different row in the same second of the ancestor snapshot.
+		return fmt.Sprintf("%s(%d)", typ.String(), typ.Scale), true
+	case types.T_date, types.T_year:
 		return typ.String(), true
 	default:
 		return "", false

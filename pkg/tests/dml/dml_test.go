@@ -198,6 +198,24 @@ func openBranchTestDatabase(t *testing.T, c embed.Cluster) (*sql.DB, string) {
 	return db, name
 }
 
+func TestBranchMergeFractionalKeyWithWholeSecondNeighbor(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx := t.Context()
+		db, _ := openBranchTestDatabase(t, c)
+		execSQLDB(t, ctx, db, "create table events(k datetime(6) primary key, amount int)")
+		execSQLDB(t, ctx, db, "insert into events values ('2026-12-01 09:01:02',100),('2026-12-01 09:01:02.123456',200)")
+		execSQLDB(t, ctx, db, "data branch create table edits from events")
+		execSQLDB(t, ctx, db, "delete from edits where amount=200")
+
+		diff := fetchDiffRowsAsStrings(t, ctx, db, "data branch diff edits against events")
+		require.Equal(t, [][]string{{"edits", "DELETE", "2026-12-01 09:01:02.123456", "200"}}, diff)
+		execSQLDB(t, ctx, db, "data branch merge edits into events")
+		// The wrong delete leaves exactly one row too. Check its identity.
+		rows := fetchDiffRowsAsStrings(t, ctx, db, "select k='2026-12-01 09:01:02', amount from events")
+		require.Equal(t, [][]string{{"1", "100"}}, rows)
+	})
+}
+
 func TestDataBranchDiffAsFile(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
