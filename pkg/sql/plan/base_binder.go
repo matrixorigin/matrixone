@@ -2135,20 +2135,6 @@ func isNumericContextFunction(name string) bool {
 
 // controlFlowValueIndexes identifies the arguments that can become the
 // result of a conditional expression. Conditions do not supply its type.
-// isControlFlowCondition reports whether argument idx of a conditional is a
-// predicate rather than a selectable value.
-func isControlFlowCondition(name string, idx, count int) bool {
-	if name != "if" && name != "iff" && name != "case" {
-		return false
-	}
-	for _, value := range controlFlowValueIndexes(name, count) {
-		if value == idx {
-			return false
-		}
-	}
-	return true
-}
-
 func controlFlowValueIndexes(name string, count int) []int {
 	switch name {
 	case "if", "iff":
@@ -3209,18 +3195,10 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	case "between":
 		return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	default:
-		// Text and other non-arithmetic consumers must see the displayed value,
-		// in projections and in comparisons alike. Conditional results pass
-		// their selected value through to the comparison.
-		// A conditional's selected value flows to its consumer, so it keeps the
-		// consumer's numeric context and reports a display type of its own.
+		// Only conditional values inherit the consumer's precision.
+		// Other functions determine the domain of each argument below.
 		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
-		// Approximate numeric functions consume the quotient before display rounding.
-		if supportsGenericNumericFunctionContext(name) {
-			outer := b.division
-			b.division = divisionContext{consume: true}
-			defer func() { b.division = outer }()
-		} else if !conditional && (b.division.project || b.division.consume) {
+		if !conditional && (b.division.project || b.division.consume) {
 			outer := b.division
 			b.division = divisionContext{}
 			defer func() { b.division = outer }()
@@ -3497,18 +3475,18 @@ func (b *baseBinder) bindFuncWithArgs(
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 			}
-			// A conditional predicate tests truth at working precision, like a
-			// comparison, independent of whether the result is projected.
-			// Only a predicate gets its own context. Other arguments must keep
-			// writing to the shared context: it lazily creates the display map
-			// that records each operand's display scale.
-			condition := isControlFlowCondition(name, idx, len(astArgs))
+			// Predicates, DIV and scalar floating inputs consume working values.
+			// A mixed signature can still have text or integer arguments. Keep
+			// arithmetic and selected values in the enclosing display context.
+			predicate := booleanFunctionOperand(name, idx, len(astArgs))
+			working := predicate || name == "div" ||
+				(!b.division.consume && !b.division.project && function.RequiresFloatInput(name, idx, len(astArgs)))
 			outerDivision := b.division
-			if condition {
+			if working {
 				b.division = divisionContext{consume: true}
 			}
 			expr, err := b.impl.BindExpr(arg, depth, false)
-			if condition {
+			if working {
 				b.division = outerDivision
 			}
 			b.numericParamType = paramType
@@ -3516,7 +3494,7 @@ func (b *baseBinder) bindFuncWithArgs(
 			if err != nil {
 				return nil, err
 			}
-			if booleanFunctionOperand(name, idx, len(astArgs)) {
+			if predicate {
 				expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, arg, expr)
 				if err != nil {
 					return nil, err

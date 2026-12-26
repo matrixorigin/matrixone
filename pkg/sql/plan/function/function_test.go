@@ -1179,3 +1179,17 @@ func convertStringToTimeUtcNano(str string) int64 {
 	ts, _ := time.Parse("2006-01-02 15:04:05.999999999", str)
 	return ts.UTC().UnixNano()
 }
+
+func TestRequiresFloatInput(t *testing.T) {
+	for _, name := range []string{"sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cot", "degrees", "radians"} {
+		require.True(t, RequiresFloatInput(name, 0, 1), name)
+	}
+	require.True(t, RequiresFloatInput("atan2", 0, 2))
+	require.True(t, RequiresFloatInput("atan2", 1, 2))
+	require.True(t, RequiresFloatInput("st_geohash", 1, 3))
+	require.False(t, RequiresFloatInput("st_geohash", 2, 3))
+	require.False(t, RequiresFloatInput("atan2", 0, 1))
+	require.False(t, RequiresFloatInput("hex", 0, 1)) // has both text and numeric overloads
+	require.False(t, RequiresFloatInput("length", 0, 1))
+	require.False(t, RequiresFloatInput("not_registered", 0, 1))
+}
