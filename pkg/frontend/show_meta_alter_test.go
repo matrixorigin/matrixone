@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -22,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -94,5 +96,61 @@ func TestShowMetaUserCatalogName(t *testing.T) {
 		getSqlForUpdateStatusLockOfUserForever(userStatusLockForever, name),
 	} {
 		require.Contains(t, sql, `user_name = "u\\name"`)
+	}
+}
+
+func TestShowMetaAlterAuthOptions(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ses := newSes(gomock.NewController(t))
+	t.Cleanup(ses.Close)
+	lookup, err := getSqlForPasswordOfUser(ctx, "u1")
+	require.NoError(t, err)
+	admin, err := getSqlForCheckUserHasRole(ctx, rootName, moAdminRoleID)
+	require.NoError(t, err)
+	target, err := getSqlForCheckUserHasRole(ctx, "u1", moAdminRoleID)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantErr string
+		preTxn  bool
+	}{
+		{"random_password", "alter user u1 identified by random password", "password is empty string", false},
+		{"random_password_unlock", "alter user u1 identified by random password account unlock", "password is empty string", false},
+		{"empty_password", "alter user u1 identified by ''", "password is empty string", false},
+		{"empty_password_unlock", "alter user u1 identified by '' account unlock", "password is empty string", false},
+		{"with_plugin", "alter user u1 identified with 'ssl_plugin'", "only support password verification now", false},
+		{"with_empty_plugin", "alter user u1 identified with ''", "only support password verification now", false},
+		{"with_plugin_unlock", "alter user u1 identified with 'ssl_plugin' account unlock", "only support password verification now", false},
+		{"with_empty_plugin_unlock", "alter user u1 identified with '' account unlock", "only support password verification now", false},
+		{"random_password_lock", "alter user u1 identified by random password account lock", "not support identified with lock operation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			au, ok := stmt.(*tree.AlterUser)
+			require.True(t, ok)
+
+			bh := &backgroundExecTest{}
+			bh.init()
+			bh.sql2result[lookup] = newMrsForPasswordOfUser([][]any{{42, "", 1}})
+			bh.sql2result[admin] = newMrsForSqlForCheckUserHasRole([][]any{{0, 0}})
+			bh.sql2result[target] = &MysqlResultSet{}
+			stub := gostub.StubFunc(&NewBackgroundExec, bh)
+			defer stub.Reset()
+
+			err = handleAlterUser(ses, &ExecCtx{reqCtx: ctx, ses: ses, stmt: au}, au)
+			require.ErrorContains(t, err, tc.wantErr)
+			if tc.preTxn {
+				require.Empty(t, bh.executedSQLs)
+				return
+			}
+			require.Equal(t, []string{"begin", lookup, admin, target, "rollback;"}, bh.executedSQLs)
+			for _, q := range bh.executedSQLs {
+				require.False(t, strings.HasPrefix(strings.ToLower(q), "update "), "unexpected write: %s", q)
+			}
+		})
 	}
 }

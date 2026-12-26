@@ -136,6 +136,35 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		login(t, name, "third", "")
 	})
 
+	t.Run("alter_auth_options", func(t *testing.T) {
+		admin := connect(t, "dump:111")
+		mustExecAll(t, ctx, admin,
+			"create user meta_auth_opt identified by 'before'",
+			"alter user meta_auth_opt lock",
+		)
+		check(t, admin, "meta_auth_opt", "localhost", "forbid")
+		login(t, "sys#meta_auth_opt#public", "before", "user is locked")
+		for _, tc := range []struct {
+			name, sql, wantErr string
+		}{
+			{"random_password", "alter user meta_auth_opt identified by random password", "password is empty string"},
+			{"random_password_unlock", "alter user meta_auth_opt identified by random password account unlock", "password is empty string"},
+			{"empty_password", "alter user meta_auth_opt identified by ''", "password is empty string"},
+			{"empty_password_unlock", "alter user meta_auth_opt identified by '' account unlock", "password is empty string"},
+			{"with_plugin", "alter user meta_auth_opt identified with 'ssl_plugin'", "only support password verification now"},
+			{"with_empty_plugin_unlock", "alter user meta_auth_opt identified with '' account unlock", "only support password verification now"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := admin.ExecContext(ctx, tc.sql)
+				require.ErrorContains(t, err, tc.wantErr)
+				check(t, admin, "meta_auth_opt", "localhost", "forbid")
+			})
+		}
+		mustExecAll(t, ctx, admin, "alter user meta_auth_opt unlock")
+		check(t, admin, "meta_auth_opt", "localhost", "unlock")
+		login(t, "sys#meta_auth_opt#public", "before", "")
+	})
+
 	for _, tc := range []struct {
 		name, literal, lookup, stored string
 	}{

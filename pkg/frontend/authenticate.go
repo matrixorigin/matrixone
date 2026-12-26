@@ -3304,7 +3304,7 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 	// Authentication changes and an optional unlock share the same UPDATE.
 	// Password history is recorded in this transaction only after authorization.
 	if doLockOrUnlock == noneLockOrUnlockUser || user.AuthExist {
-		if user.IdentTyp != tree.AccountIdentifiedByPassword {
+		if user.IdentTyp != tree.AccountIdentifiedByPassword && user.IdentTyp != tree.AccountIdentifiedByRandomPassword {
 			return moerr.NewInternalError(ctx, "only support password verification now")
 		}
 		password := user.IdentStr
