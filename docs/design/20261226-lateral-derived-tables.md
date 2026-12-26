@@ -1,8 +1,8 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 2, 2026-12-26.
+Issues #25376 and #23099. Revision 3, 2026-12-27.
 
-The revision addresses the two independent reviews of 1f8f0296d2. The
+The revision addresses the independent reviews of 1f8f0296d2 and 437cfdd464. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -17,7 +17,10 @@ this extra scope. Carry dependencies through parentheses and nested joins.
 Reject a right operand of RIGHT or FULL JOIN when it reads the left operand
 of that edge. An independent right operand is legal.
 
-The lexer recognizes LATERAL before a parenthesized query. A qualified
+The lexer recognizes LATERAL in table-factor positions before a parenthesized
+SELECT, WITH, VALUES or TABLE query. Nested parentheses alone do not imply
+a query. An INSERT target or a call like `SELECT lateral((7))` stays an
+identifier when old SQL text is replayed. A qualified
 name after a dot and legacy unqualified identifiers in stored views remain
 identifiers. Formatting quotes the identifier when it is named lateral.
 
@@ -86,6 +89,28 @@ left join lateral (
   set arm projects the original visible columns followed by the private
   parameter key. This layout must hold even when only row count is needed.
 
+## Revision 3 decisions
+
+* Keep independent inputs intact and attach the parameter relation above
+  them. A CTE occurrence that acquired a private ordering column no longer
+  fits a shared scan of the original width. An independent set arm retains
+  its own column tag when the key comes from a different producer.
+* Attach below the physical PARTITION of a dependent WINDOW. Match every
+  logical partition expression, including the original SQL keys, in order.
+* Retain aggregates with subtotal flags, physical keys or filters. Projecting
+  raw keys would omit the synthetic NULLs of ROLLUP, so a correlated COUNT
+  could miss the group for which it should produce zero.
+* Check both operands of the bound quantified comparison and its original
+  left expression for observable evaluation counts. Reject unsafe calls,
+  including NEXTVAL, before execution. A conditional comparison that can
+  raise errors on skipped rows is also rejected. Use the existing residual
+  MARK predicate for equality that is not hash-exact. Preserve UNKNOWN.
+* Require repeatable visible values across both reads. Floating-point
+  aggregation can change with partial merge order. Refuse a replay without
+  proof of a single input row per group. Also check representative values
+  chosen by grouping, DISTINCT and UNION. A different visible encoding can
+  otherwise turn a rounding or collation difference into a missing row.
+
 ## Cost and limits
 
 Each domain contains at most as many tuples as its left input. A range
@@ -102,5 +127,6 @@ match back. Add a materialized common input before admitting those cases.
 For deterministic Top-N selection, include a unique tie-breaker in ORDER BY.
 
 The parser round-trip, planner capture checks and shared-cluster MySQL tests
-in `lateral_test.go` and `lateral_replay_test.go` cover separate contracts. The subquery
+in `lateral_test.go`, `lateral_replay_test.go` and `lateral_boundary_test.go`
+cover separate contracts. The subquery
 regression also checks empty and non-empty intermediate query blocks.

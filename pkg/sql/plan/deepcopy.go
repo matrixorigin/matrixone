@@ -292,6 +292,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		LockTargets:            make([]*plan.LockTarget, len(node.LockTargets)),
 		AnalyzeInfo:            DeepCopyAnalyzeInfo(node.AnalyzeInfo),
 		IsEnd:                  node.IsEnd,
+		RollupFilter:           node.RollupFilter,
 		ExternScan:             deepCopyExternScan(node.ExternScan),
 		SampleFunc:             DeepCopySampleFuncSpec(node.SampleFunc),
 		DedupColName:           node.DedupColName,

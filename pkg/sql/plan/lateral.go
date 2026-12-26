@@ -172,11 +172,25 @@ func (d *derivedDomain) validate(root int32) error {
 		default:
 			return true
 		}
-		if n.NodeType == plan.Node_WINDOW {
+		switch n.NodeType {
+		case plan.Node_WINDOW:
 			windows = append(windows, n)
-		}
-		if n.NodeType == plan.Node_AGG && !d.repeatableGrouping(n) {
-			return true
+		case plan.Node_AGG:
+			if !d.repeatableGrouping(n) {
+				return true
+			}
+		case plan.Node_DISTINCT:
+			// Equal display values can have different bytes. A private
+			// domain already groups by its full serialized tuple.
+			if d.derivedDomainKeys[n.NodeId] == nil && !d.unionDistinctInputRepeatable(n) {
+				return true
+			}
+		case plan.Node_UNION:
+			for _, e := range n.ProjectList {
+				if !unionRawEqualityType(e.Typ) {
+					return true
+				}
+			}
 		}
 		return n.NotCacheable || len(n.LockTargets) > 0 || n.RankOption != nil || n.Limit != nil || n.Offset != nil || !repeatableDerivedNode(n)
 	})
@@ -248,7 +262,7 @@ func repeatableDerivedNode(n *plan.Node) bool {
 	stable := true
 	visitDerivedExprs(n, func(e *Expr) {
 		if f := e.GetF(); f != nil {
-			if function.EvaluationCountMatters(f.Func.Obj&function.DistinctMask, f.Args...) {
+			if function.EvaluationCountMatters(f.Func.Obj&function.DistinctMask, f.Args...) || function.MayWarnOnIntegerCast(f) {
 				stable = false
 			}
 			if overload, ok := function.GetFunctionByIdWithoutError(f.Func.Obj & function.DistinctMask); ok && overload.CannotFold() && !overload.IsAgg() && !overload.IsWin() {
@@ -262,13 +276,25 @@ func repeatableDerivedNode(n *plan.Node) bool {
 // Replaying an ordered aggregate, or an arbitrary representative of a
 // group, is only deterministic when the grouping fixes its input row.
 func (d *derivedDomain) repeatableGrouping(n *plan.Node) bool {
+	for _, e := range n.GroupBy {
+		if !exactHashJoinEquality(e, e) {
+			return false
+		}
+	}
 	for _, agg := range n.AggList {
+		// Parallel partial sums need not merge in the same order twice.
+		// Even a one-bit difference changes the serialized lookup key.
+		typ := types.T(agg.Typ.Id)
+		orderSensitive := typ == types.T_float32 || typ == types.T_float64
 		id, _ := function.DecodeOverloadID(agg.GetF().Func.Obj & function.DistinctMask)
 		switch id {
 		case function.ANY_VALUE, function.FIRST_ROW, function.GROUP_CONCAT,
 			function.JSON_ARRAYAGG, function.JSON_OBJECTAGG, function.MAX_BY, function.MAX_BY_NON_NULL:
+			orderSensitive = true
+		}
+		if orderSensitive {
 			key := d.paginationOuterIdentity(n.Children[0])
-			return key != nil && slices.ContainsFunc(n.GroupBy, func(e *Expr) bool { return sameDerivedColumn(e, key) })
+			return key != nil && !slices.Contains(n.GroupingFlag, false) && slices.ContainsFunc(n.GroupBy, func(e *Expr) bool { return sameDerivedColumn(e, key) })
 		}
 	}
 	return true
@@ -407,10 +433,18 @@ func (d *derivedDomain) attach(input derivedInput) (derivedInput, error) {
 
 func (d *derivedDomain) partition(id int32) (derivedInput, error) {
 	n := d.qry.Nodes[id]
-	if len(n.Children) == 0 || n.NodeType == plan.Node_JOIN && !d.dependent[id] {
+	// Independent inputs, including shared CTE producers, keep their
+	// original schema. Attach the domain above the entire input.
+	if len(n.Children) == 0 || !d.dependent[id] {
 		return d.attach(derivedInput{id: id})
 	}
-	in, err := d.partition(n.Children[0])
+	// PARTITION orders the input of this specific WINDOW. Any attachment
+	// needed by a window argument must happen before that ordering.
+	child := &n.Children[0]
+	if part := d.qry.Nodes[*child]; n.NodeType == plan.Node_WINDOW && part.NodeType == plan.Node_PARTITION {
+		child = &part.Children[0]
+	}
+	in, err := d.partition(*child)
 	if err != nil {
 		return derivedInput{}, err
 	}
@@ -428,7 +462,7 @@ func (d *derivedDomain) partition(id int32) (derivedInput, error) {
 			}
 		}
 	}
-	n.Children[0] = in.id
+	*child = in.id
 	visitDerivedExprs(n, func(e *Expr) {
 		if c := e.GetCorr(); c != nil {
 			if v := in.values[[2]int32{c.RelPos, c.ColPos}]; v != nil {
@@ -498,6 +532,11 @@ func (d *derivedDomain) setArm(arm derivedInput, visible []*Expr) derivedInput {
 		return arm
 	}
 	source := arm.key.GetCol().RelPos
+	if n.NodeType == plan.Node_JOIN {
+		// An independent arm was attached above its output projection.
+		// Its visible columns and the domain key have different owners.
+		source = d.qry.Nodes[n.Children[0]].BindingTags[0]
+	}
 	cols := make([]*Expr, len(visible)+1)
 	for i, e := range visible {
 		cols[i] = GetColExpr(e.Typ, source, int32(i))
@@ -564,8 +603,25 @@ func (builder *QueryBuilder) flattenDerivedDomain(outer int32, sub *plan.Subquer
 	// is separate: two rows sharing a tuple can take different branches.
 	if !selective {
 		demand = nil
-	} else if !canEvaluateAllRows || !builder.scalarDemandAvailable(outer, demand) || hasCorrCol(demand) || scalarResultMayChangeWhenRepeated(demand) {
+	} else if !canEvaluateAllRows || !builder.scalarDemandAvailable(outer, demand) || hasCorrCol(demand) || evaluationCountMatters(demand) || scalarResultMayChangeWhenRepeated(demand) {
 		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "conditional LATERAL subquery without a safe branch demand")
+	}
+	// A MARK comparison may run once per candidate, including on a row
+	// outside the selected branch. Check the original operand as well as
+	// any conversions introduced by binding the comparison.
+	var pred *Expr
+	if sub.Child != nil {
+		comparison, err := builder.quantifiedMarkPredicate(sub, inner)
+		if err != nil {
+			return 0, nil, err
+		}
+		if evaluationCountMatters(sub.Child) || evaluationCountMatters(comparison) {
+			return 0, nil, moerr.NewNotSupported(builder.GetContext(), "unsafe quantified comparison in a correlated derived table")
+		}
+		pred, err = builder.argumentMarkPredicate(comparison, selective)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 	right, on, err := builder.decorrelateDerived(outer, sub.NodeId, ctx, ctx, plan.Node_INNER, demand)
 	if err != nil {
@@ -592,13 +648,6 @@ func (builder *QueryBuilder) flattenDerivedDomain(outer int32, sub *plan.Subquer
 		value := GetColExpr(inner.results[0].Typ, inner.topTag(), 0)
 		value.Typ.NotNullable = false
 		return root, value, nil
-	}
-	var pred *Expr
-	if sub.Child != nil {
-		pred, err = builder.quantifiedMarkPredicate(sub, inner)
-		if err != nil {
-			return 0, nil, err
-		}
 	}
 	negate := sub.Typ == plan.SubqueryRef_NOT_EXISTS || sub.Typ == plan.SubqueryRef_NOT_IN || sub.Typ == plan.SubqueryRef_ALL
 	return builder.insertMarkJoin(outer, right, preds, pred, negate, ctx)

@@ -172,7 +172,9 @@ func domainGroupingSafe(root, node *plan.Node, columns, filters []*Expr) bool {
 func domainNeedsOnlyGroupKeys(node *plan.Node, filters, columns []*Expr) bool {
 	// An implicit group also exists on empty input. An explicit group can
 	// only be elided when no domain expression reads an aggregate output.
-	if node.NodeType != plan.Node_AGG || len(node.BindingTags) != 2 || len(node.GroupBy) == 0 {
+	if node.NodeType != plan.Node_AGG || len(node.BindingTags) != 2 || len(node.GroupBy) == 0 ||
+		len(node.GroupByHashKey) != 0 || slices.Contains(node.GroupingFlag, false) || node.RollupFilter || node.IsEnd ||
+		len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 || len(node.ProjectList) != 0 {
 		return false
 	}
 	usesAggregate := func(expr *Expr) bool { return containsTag(expr, node.BindingTags[1]) }

@@ -313,14 +313,8 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	// introducing a derived query.
 	if typ == LATERAL {
 		typ = ID
-		if l.lastToken != '.' {
-			ahead := *l.scanner
-			if open, _ := ahead.Scan(); open == '(' {
-				switch next, _ := ahead.Scan(); next {
-				case SELECT, WITH, VALUES, '(':
-					typ = LATERAL
-				}
-			}
+		if l.lateralTableAhead() {
+			typ = LATERAL
 		}
 	}
 
@@ -411,6 +405,34 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	l.lastToken = typ
 	lval.str = str
 	return typ
+}
+
+// A query may also follow an INSERT target or be a function argument.
+// Check the table-factor position before looking through nested parentheses.
+func (l *Lexer) lateralTableAhead() bool {
+	switch l.lastToken {
+	case FROM, JOIN, STRAIGHT_JOIN, APPLY, UPDATE, USING, ',', '(':
+	case ID:
+		if l.previousToken != '{' { // { OJ table_reference }
+			return false
+		}
+	default:
+		return false
+	}
+	ahead := *l.scanner
+	if open, _ := ahead.Scan(); open != '(' {
+		return false
+	}
+	for {
+		switch next, _ := ahead.Scan(); next {
+		case '(':
+			continue
+		case SELECT, WITH, VALUES, TABLE:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // advanceWindowDDLContext tracks statement-level ALTER TABLE context,

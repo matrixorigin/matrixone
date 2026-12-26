@@ -99,7 +99,10 @@ func (builder *QueryBuilder) addWindowPartitionKeys(node *plan.Node, keys []*Exp
 		// The window already owns its tag in tag2NodeID.
 		part.BindingTags = node.BindingTags
 	}
-	for _, key := range spec.PartitionBy[original:] {
-		part.OrderBy = append(part.OrderBy, &plan.OrderBySpec{Expr: key, Flag: plan.OrderBySpec_INTERNAL})
+	// Rebuild from the bound spec. A new partition has no keys yet and
+	// a copied partition can still point at the pre-rewrite expressions.
+	part.OrderBy = make([]*plan.OrderBySpec, len(spec.PartitionBy))
+	for i, key := range spec.PartitionBy {
+		part.OrderBy[i] = &plan.OrderBySpec{Expr: key, Flag: plan.OrderBySpec_INTERNAL}
 	}
 }

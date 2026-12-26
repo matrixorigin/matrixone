@@ -63,7 +63,10 @@ func (builder *QueryBuilder) canReuseCTE(cteRef *CTERef, rootID int32) bool {
 
 	first := cteRef.occurrences[0]
 	for _, occurrence := range cteRef.occurrences {
-		if occurrence.isCorrelated || !sameCTEOutput(first, occurrence) ||
+		// A later rewrite may expose a private ordering key through one
+		// occurrence. The shared scan publishes only the original columns.
+		if occurrence.isCorrelated || len(builder.qry.Nodes[occurrence.rootID].ProjectList) != len(occurrence.types) ||
+			!sameCTEOutput(first, occurrence) ||
 			!builder.cteSubtreeIsDeterministic(occurrence.rootID, make(map[int32]bool)) {
 			return false
 		}
