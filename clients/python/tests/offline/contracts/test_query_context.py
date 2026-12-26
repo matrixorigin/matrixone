@@ -437,6 +437,54 @@ def test_scalar_exists_and_explicit_correlation_controls(rows, owner):
     assert execute(rows, owner.query(Parent).select(Parent.id).filter(~predicate).order_by(Parent.id)) == [(2,), (3,)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('clause', ['projection', 'predicate', 'inferred'])
+async def test_missing_mapped_source_rejects_before_dispatch_and_can_be_joined(rows, owner, clause):
+    calls = connect_owner_to_rows(owner, rows)
+    if clause == 'projection':
+        query = owner.query(Parent).select(Child.amount)
+    elif clause == 'predicate':
+        query = owner.query(Parent).select(Parent.id).filter(Child.amount == 2)
+    else:
+        query = owner.query(Parent.id).filter(Child.amount == 2)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        await resolve(query.all())
+    assert calls == []
+
+    query.join(Child, Parent.id == Child.parent_id).order_by(Child.id)
+    expected = [(2,), (3,), (None,)] if clause == 'projection' else [(1,)]
+    assert [tuple(row) for row in await resolve(query.all())] == expected
+
+
+def test_outer_source_check_distinguishes_aliases_and_nested_selects(rows):
+    client = Client()
+    child = aliased(Child, name='c')
+    query = client.query(Parent).join(child).filter(Child.id == 10)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        query.to_sql()
+
+    count = select(func.count(Detail.id)).where(Detail.child_id == child.id).scalar_subquery()
+    joined = client.query(Parent).select(child.id, count).join(child).order_by(child.id)
+    assert execute(rows, joined) == [(10, 1), (11, 0), (12, 0)]
+    raw = client.query(Parent).select(child.id).join('context_child AS c', 'c.parent_id=context_parent.id')
+    assert execute(rows, raw.filter(child.amount == 2)) == [(10,)]
+
+
+@pytest.mark.parametrize('target', ['main.context_child', '(SELECT * FROM context_child) AS context_child'])
+def test_outer_source_check_preserves_explicit_raw_sources(rows, target):
+    query = Client().query(Parent).select(Child.id).join(target, Parent.id == Child.parent_id)
+    assert execute(rows, query.order_by(Child.id)) == [(10,), (11,), (12,)]
+
+
+def test_outer_source_check_accepts_a_cloned_join_reference(rows):
+    from sqlalchemy.sql.visitors import cloned_traverse
+
+    source = select(Child.id, Child.parent_id).where(Child.id <= 11).subquery('children')
+    condition = cloned_traverse(source, {}, {}).c.id == 11
+    query = Client().query(Parent).select(source.c.id).join(source).filter(condition)
+    assert execute(rows, query) == [(11,)]
+
+
 def test_filter_before_join_and_normalized_string_sources(rows):
     predicate = exists(select(Detail.id).where(Detail.child_id == Child.id))
     client = Client()

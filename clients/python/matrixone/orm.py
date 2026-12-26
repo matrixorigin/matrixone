@@ -1152,6 +1152,31 @@ class BaseMatrixOneQuery:
     def _clauses(self, attribute):
         return [value() if callable(value) else value for value in getattr(self, attribute)]
 
+    def _validate_outer_sources(self, expression, projection, join_limit):
+        # SQLAlchemy exposes only the FROMs needed by this expression's outer
+        # scope. Walking nested SELECTs would reject their local tables.
+        required = expression._from_objects
+        if not required or (len(required) == 1 and required[0] is self._source_selectable):
+            return
+        from sqlalchemy.sql.base import _cloned_difference
+
+        joins = self._joined_selectables[:join_limit]
+        raw = self._raw_join_names[:joins.count(None)]
+        if None in raw:
+            # A complex raw JOIN can expose names the builder cannot infer.
+            return
+        # Inferred ON clauses already reference the current root alias.
+        admitted = [self._source_selectable, self._root_selectable, *joins]
+        if projection and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
+            admitted.append(selectable_of(self._read_entity))
+        # JOINs expose their constituent tables, but aliases hide the originals.
+        known = [part._deannotate() for source in admitted if source is not None for part in source._from_objects]
+        for source in _cloned_difference([table._deannotate() for table in required], known):
+            schema, name = getattr(source, 'schema', None), getattr(source, 'name', None)
+            if sum(n == name and (schema is None or db == schema) for db, n in raw) == 1:
+                continue
+            raise ValueError('Expression references an unavailable query source; provide an explicit JOIN')
+
     def _compile(self, expression, params=(), *, projection=False, predicate=False, join_limit=None, dialect=None):
         from sqlalchemy import table
         from sqlalchemy.sql import visitors
@@ -1160,6 +1185,9 @@ class BaseMatrixOneQuery:
 
         if not (predicate and hasattr(expression, 'compile_for_query')):
             expression = normalize_expression(expression)
+        if self._query_type == 'SELECT' and (self._is_sqlalchemy_model or self._check_projection_sources):
+            if isinstance(expression, ClauseElement):
+                self._validate_outer_sources(expression, projection, join_limit)
         if projection and self._table_alias and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
             source = selectable_of(self._read_entity)
             expression = adapt_expression(expression, source, source.alias(self._table_alias))
