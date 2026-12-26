@@ -76,4 +76,18 @@ unlock tables;
 select id from txn_lock_table where extra = 10;
 ➤ id[4,32,0]  𝄀
 1
+create table without_pk(v int);
+create table with_pk(v int primary key);
+lock tables without_pk write;
+not supported: LOCK TABLES requires an explicit primary key
+use issue_23129;
+insert into without_pk values(7);
+unlock tables;
+lock tables with_pk write;
+use issue_23129;
+set session lock_wait_timeout=1;
+insert into with_pk values(7);
+Lock wait timeout exceeded; try restarting transaction
+unlock tables;
+insert into with_pk values(7);
 drop database issue_23129;

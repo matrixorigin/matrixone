@@ -34,6 +34,8 @@ select id from qcoll where (v collate utf8mb4_0900_ai_ci) like (p collate utf8mb
 select id from qcoll where (v collate utf8mb4_0900_ai_ci) like (p collate utf8mb4_0900_as_cs) order by id;
 
 select id from qcoll where v like ((p) collate utf8mb4_bin) order by id;
+select id from qcoll where v like (concat(p,'') collate utf8mb4_0900_as_cs) order by id;
+select id from qcoll where (v collate utf8mb4_0900_ai_ci) like (concat(p,'') collate utf8mb4_0900_as_cs) order by id;
 prepare pattern_stmt from 'select id from qcoll where v like (? collate utf8mb4_0900_as_cs) order by id';
 set @pat = 'a%';
 execute pattern_stmt using @pat;

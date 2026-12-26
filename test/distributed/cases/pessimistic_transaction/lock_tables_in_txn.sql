@@ -60,4 +60,26 @@ update txn_lock_table set extra = 10 where id = 1;
 unlock tables;
 select id from txn_lock_table where extra = 10;
 
+-- Generated keys cannot provide the same exclusion as a declared key.
+create table without_pk(v int);
+create table with_pk(v int primary key);
+lock tables without_pk write;
+-- @session:id=2{
+use issue_23129;
+insert into without_pk values(7);
+-- @session}
+unlock tables;
+
+lock tables with_pk write;
+-- @session:id=2{
+use issue_23129;
+set session lock_wait_timeout=1;
+-- @regex("(?s)Lock wait timeout exceeded; try restarting transaction",true)
+insert into with_pk values(7);
+-- @session}
+unlock tables;
+-- @session:id=2{
+insert into with_pk values(7);
+-- @session}
+
 drop database issue_23129;
