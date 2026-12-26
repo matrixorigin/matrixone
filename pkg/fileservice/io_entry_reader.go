@@ -21,17 +21,33 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
+// writeEntry snapshots the write sources and range. Reads advance this
+// private copy without retaining cache data or changing the caller's entries.
+type writeEntry struct {
+	Offset, Size   int64
+	Data           []byte
+	ReaderForWrite io.Reader
+}
+
 type ioEntriesReader struct {
 	ctx     context.Context
-	entries []IOEntry
+	entries []writeEntry
 	offset  int64
 }
 
 var _ io.Reader = new(ioEntriesReader)
 
 func newIOEntriesReader(ctx context.Context, entries []IOEntry) *ioEntriesReader {
-	es := make([]IOEntry, len(entries))
-	copy(es, entries)
+	es := make([]writeEntry, len(entries))
+	for j := range entries {
+		e := &entries[j]
+		es[j] = writeEntry{
+			Offset:         e.Offset,
+			Size:           e.Size,
+			Data:           e.Data,
+			ReaderForWrite: e.ReaderForWrite,
+		}
+	}
 	return &ioEntriesReader{
 		ctx:     ctx,
 		entries: es,
@@ -59,7 +75,7 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 			return
 		}
 
-		entry := i.entries[0]
+		entry := &i.entries[0]
 
 		// gap
 		if i.offset < entry.Offset {
@@ -84,7 +100,7 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 		if entry.ReaderForWrite != nil && entry.Size < 0 {
 			// read from size unknown reader
 			bytesRead, err = entry.ReaderForWrite.Read(buf)
-			i.entries[0].Offset += int64(bytesRead)
+			entry.Offset += int64(bytesRead)
 			if err == io.EOF {
 				i.entries = i.entries[1:]
 			} else if err != nil {
@@ -105,9 +121,9 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 				err = moerr.NewSizeNotMatchNoCtx("")
 				return
 			}
-			i.entries[0].Offset += int64(bytesRead)
-			i.entries[0].Size -= int64(bytesRead)
-			if i.entries[0].Size == 0 {
+			entry.Offset += int64(bytesRead)
+			entry.Size -= int64(bytesRead)
+			if entry.Size == 0 {
 				i.entries = i.entries[1:]
 			}
 
@@ -125,10 +141,10 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 				err = moerr.NewSizeNotMatchNoCtx("")
 				return
 			}
-			i.entries[0].Data = entry.Data[bytesRead:]
-			i.entries[0].Offset += int64(bytesRead)
-			i.entries[0].Size -= int64(bytesRead)
-			if i.entries[0].Size == 0 {
+			entry.Data = entry.Data[bytesRead:]
+			entry.Offset += int64(bytesRead)
+			entry.Size -= int64(bytesRead)
+			if entry.Size == 0 {
 				i.entries = i.entries[1:]
 			}
 		}

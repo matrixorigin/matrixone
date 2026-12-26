@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -65,6 +66,28 @@ func TestIOEntriesReader(t *testing.T) {
 	}
 	assert.Nil(t, iotest.TestReader(newIOEntriesReader(ctx, entries), []byte("abc")))
 
+}
+
+func TestIOEntriesReaderSnapshotsWriteSources(t *testing.T) {
+	entries := []IOEntry{
+		{Offset: 1, Size: 3, Data: []byte("abc")},
+		{Offset: 5, Size: 2, ReaderForWrite: strings.NewReader("def")},
+		{Offset: 7, Size: -1, ReaderForWrite: strings.NewReader("gh")},
+	}
+	r := newIOEntriesReader(t.Context(), entries)
+	first := make([]byte, 2)
+	_, err := io.ReadFull(r, first)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0, 'a'}, first)
+	require.Equal(t, int64(1), entries[0].Offset)
+	require.Equal(t, int64(3), entries[0].Size)
+	require.Equal(t, "abc", string(entries[0].Data))
+
+	// A caller can reuse the descriptors while the original sources stay valid.
+	clear(entries)
+	rest, err := io.ReadAll(iotest.OneByteReader(r))
+	require.NoError(t, err)
+	require.Equal(t, "bc\x00degh", string(rest))
 }
 
 func TestReadToWriterPreservesFinalSourceError(t *testing.T) {
@@ -224,4 +247,24 @@ func TestReadFromBytesReaderCloseReleasesExtent(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, n)
 	require.Empty(t, got.String())
+}
+
+func BenchmarkIOEntriesReader(b *testing.B) {
+	ctx := b.Context()
+	for _, n := range []int{1, 256, 1024} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			entries := make([]IOEntry, n)
+			data := []byte("x")
+			for j := range entries {
+				entries[j] = IOEntry{Offset: int64(j), Size: 1, Data: data}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				r := newIOEntriesReader(ctx, entries)
+				if len(r.entries) != n {
+					b.Fatal("missing write entries")
+				}
+			}
+		})
+	}
 }
