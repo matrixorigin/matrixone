@@ -265,6 +265,11 @@ type Scope struct {
 	// one below a pre-scope that it reads.
 	buildFailed bool
 
+	// Immutable per-compilation / per-parallel-derivation flags for recursive
+	// producer isolation and single-stream FIFO prefix preservation.
+	recursiveProducer           *recursiveGroup
+	preserveParentPrefixOnError bool
+
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
 
@@ -328,6 +333,7 @@ type Compile struct {
 	// Non-owning producer regions: true marks an independent auxiliary job;
 	// false marks its result owner for original-error arbitration.
 	auxiliaryProductScopes map[*Scope]bool
+	recursiveRetirement    *recursiveRetirementState
 	// siriusRead is the single terminal owner for a hinted offload. It remains
 	// nil for every native statement.
 	siriusRead *siriusReadOwner

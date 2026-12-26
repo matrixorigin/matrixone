@@ -2262,6 +2262,18 @@ func Test_BuiltIn_LikeTrailingEscapeParity(t *testing.T) {
 			expected: []bool{true, true, false, false},
 		},
 		{
+			name:     "escaped backslash in first segment",
+			pattern:  `%a\\b%c%`,
+			values:   []string{`a\b c`, `a\\b c`, `a\b`, `ca\b`},
+			expected: []bool{true, false, false, false},
+		},
+		{
+			name:     "escaped ordinary character in later segment",
+			pattern:  `%%a%%%b\c%%`,
+			values:   []string{`a bc`, `a b\c`, `bc a`, `a b`},
+			expected: []bool{true, false, false, false},
+		},
+		{
 			name:     "escaped middle underscore uses general matcher",
 			pattern:  `%a\_b\\%`,
 			values:   []string{`path a_b\ here`, `a_b\`, `path aXb\ here`, `a_bX`},
@@ -3268,4 +3280,12 @@ func Test_BuiltIn_LikeAllocationMeasurement(t *testing.T) {
 		}
 	})
 	t.Logf("unicode_ci LIKE constant-pattern match: %.1f allocations/row for a %d-byte subject", unicodeAllocs, len(unicodeSubject))
+}
+
+func (rs *regexpSet) regularMatchForLikeOp(pat, str []byte) (bool, error) {
+	return rs.regularMatchForLikeOpWithEscape(pat, str, DefaultEscapeChar, true, likeFoldNone)
+}
+
+func (rs *regexpSet) regularMatchForLikeOpWithEscape(pat, str []byte, escape rune, escapeEnabled bool, fold likeFoldMode) (bool, error) {
+	return rs.likeMatchFn(context.Background(), false, escape, escapeEnabled, fold)(str, pat)
 }

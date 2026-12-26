@@ -443,6 +443,20 @@ func MustVectorToCachedWithMpool(toVec *vector.Vector, data fscache.Data, mp *mp
 	return nil
 }
 
+// CloneCachedVector copies a scoped view directly into the destination
+// pool. CloneWindowTo reads dictionary codes without flattening the source.
+func CloneCachedVector(data fscache.Data, pool *vector.VectorPool) (*vector.Vector, error) {
+	if pool == nil {
+		return nil, moerr.NewInvalidInputNoCtx("nil vector pool for object column clone")
+	}
+	var source vector.Vector
+	if err := bindCachedVectorForScope(&source, data); err != nil {
+		return nil, err
+	}
+	defer source.Free(nil)
+	return pool.Clone(&source)
+}
+
 // CopyCachedVectorRows materializes selected cache-backed rows into toVec
 // without exposing a writable alias to the cached representation. The source
 // is bound only for the duration of this call, while its FileService cache
@@ -1160,7 +1174,7 @@ func mustVectorTo(toVec *vector.Vector, buf []byte, trusted bool) (err error) {
 		err = toVec.UnmarshalBinaryV1(buf[IOEntryHeaderSize:])
 		return
 	}
-	panic(fmt.Sprintf("invalid column data: %s", header.String()))
+	return moerr.NewInvalidInputNoCtx("invalid object column data version")
 }
 
 func warnVectorDestinationNotEmpty(toVec *vector.Vector, inputBytes int) {
