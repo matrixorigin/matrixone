@@ -130,20 +130,22 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 	return nil
 }
 
-type dataBorrow uint8
+// A failed batch must detach borrowed extents and preserve explicit raw
+// requests, including those that needed a larger disk read buffer.
+type dataReset uint8
 
 const (
-	noDataBorrow dataBorrow = iota
-	borrowedExtent
-	borrowedForRawOutput
+	keepData dataReset = iota
+	discardBorrowed
+	restoreRawRequest
 )
 
 // Remember whether the caller requested raw output even if the original
 // destination was too small. A retry must not become a cache-only read.
 func (i *IOEntry) borrowData(data []byte) {
-	i.dataBorrow = borrowedExtent
+	i.dataReset = discardBorrowed
 	if i.Data != nil {
-		i.dataBorrow = borrowedForRawOutput
+		i.dataReset = restoreRawRequest
 	}
 	i.Data = data[:len(data):len(data)]
 }
@@ -475,6 +477,10 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 		i.Data = nil
 	}
 
+	if keepRaw && i.releaseData != nil && !i.hasStreamDestination() {
+		// A later failure will release this replacement, not the request.
+		i.dataReset = restoreRawRequest
+	}
 	i.done = true
 
 	return nil
@@ -510,10 +516,12 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 		if err != nil {
 			return nil, err
 		}
-		i.Data = slice
+		callerData := i.Data
 		if i.releaseData != nil {
 			i.releaseData()
+			callerData = nil // The previous backing allocation is no longer valid.
 		}
+		i.Data = slice
 		i.releaseData = func() {
 			dec.Deallocate()
 		}
@@ -523,7 +531,7 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 				return
 			}
 			released = true
-			i.Data = nil
+			i.Data = callerData
 			i.releaseData = nil
 			if i.ReadCloserForRead != nil {
 				*i.ReadCloserForRead = nil

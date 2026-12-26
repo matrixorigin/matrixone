@@ -153,6 +153,10 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 }
 
 func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
+	return readWithStreamCleanup(ctx, vector, l.readEntries)
+}
+
+func (l *LocalETLFS) readEntries(ctx context.Context, vector *IOVector) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
