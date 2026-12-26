@@ -18,9 +18,13 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -229,5 +233,219 @@ func TestRenameIndexWire(t *testing.T) {
 				exec(t, "drop index new_ix on "+table)
 			})
 		}
+	})
+}
+
+func TestRenameIndexConstraintLifecycleWire(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?charset=utf8mb4&timeout=10s", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		s := renameIndexSession{ctx: ctx, conn: conn}
+		ddl := func(t *testing.T, table string) string {
+			t.Helper()
+			var name, create string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table "+table).Scan(&name, &create))
+			return create
+		}
+		readConstraints := func(t *testing.T, table string) (*plan.PrimaryKeyDef, []*plan.ForeignKeyDef, []uint64, []*plan.IndexDef) {
+			t.Helper()
+			data := querySingleBytes(t, ctx, conn, "select `constraint` from mo_catalog.mo_tables where rel_id="+renameTableID(table))
+			var def engine.ConstraintDef
+			require.NoError(t, def.UnmarshalBinary(data))
+			var (
+				pk       *plan.PrimaryKeyDef
+				fkeys    []*plan.ForeignKeyDef
+				refChild []uint64
+				indexes  []*plan.IndexDef
+			)
+			for _, ct := range def.Cts {
+				switch typed := ct.(type) {
+				case *engine.PrimaryKeyDef:
+					pk = typed.Pkey
+				case *engine.ForeignKeyDef:
+					fkeys = typed.Fkeys
+				case *engine.RefChildTableDef:
+					refChild = typed.Tables
+				case *engine.IndexDef:
+					indexes = typed.Indexes
+				}
+			}
+			return pk, fkeys, refChild, indexes
+		}
+
+		s.exec(t, "create database rename_idx_constraints")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stop()
+			_, e := db.ExecContext(cleanup, "drop database rename_idx_constraints")
+			require.NoError(t, e)
+		}()
+		s.exec(t, "use rename_idx_constraints")
+		s.exec(t, "create table parent(id int primary key, k int, unique key pu(k), key p_extra(k))")
+		s.exec(t, "insert into parent values (1, 42)")
+
+		for _, tc := range []struct {
+			name     string
+			dropStmt func(table, idx string) string
+		}{
+			{
+				name: "standalone drop index",
+				dropStmt: func(table, idx string) string {
+					return "drop index " + idx + " on " + table
+				},
+			},
+			{
+				name: "alter table drop index",
+				dropStmt: func(table, idx string) string {
+					return "alter table " + table + " drop index " + idx
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				table := "child_standalone"
+				if tc.name != "standalone drop index" {
+					table = "child_alter"
+				}
+				s.exec(t, "create table "+table+"("+
+					"id int primary key, "+
+					"k int, "+
+					"u int, "+
+					"v int, "+
+					"unique key uq(u), "+
+					"key ci(k), "+
+					"key ci_chk(v), "+
+					"key ci_distinct(k), "+
+					"constraint fk_ref foreign key(k) references parent(k), "+
+					"constraint chk_pos check (v > 0))")
+				defer s.exec(t, "drop table "+table)
+				s.exec(t, "insert into "+table+" values (1, 42, 100, 10)")
+
+				childIDStr := s.value(t, "select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='"+table+"'")
+				childID, err := strconv.ParseUint(childIDStr, 10, 64)
+				require.NoError(t, err)
+
+				_, beforeFKs, _, _ := readConstraints(t, table)
+				require.Len(t, beforeFKs, 1)
+				require.Equal(t, "fk_ref", beforeFKs[0].Name)
+
+				// Rename indexes to collide with FK and CHECK names plus a distinct name.
+				s.exec(t, "alter table "+table+" rename index ci to fk_ref, rename key ci_chk to chk_pos, rename index ci_distinct to ci_renamed")
+				_, afterRenameFKs, _, afterRenameIdxs := readConstraints(t, table)
+				require.Equal(t, beforeFKs, afterRenameFKs)
+				require.Len(t, afterRenameIdxs, 4)
+
+				// Drop all three renamed indexes using the public DDL form under test,
+				// including case-insensitive resolution on the FK-colliding name.
+				s.exec(t, tc.dropStmt(table, "FK_REF"))
+				s.exec(t, tc.dropStmt(table, "chk_pos"))
+				if tc.name == "alter table drop index" {
+					s.exec(t, "alter table "+table+" drop key ci_renamed")
+				} else {
+					s.exec(t, tc.dropStmt(table, "ci_renamed"))
+				}
+
+				// Verify catalog ConstraintDef on child and parent: only target indexes dropped;
+				// PK, FK, parent RefChildTableDef, and surviving UNIQUE index remain intact.
+				pk, afterDropFKs, _, afterDropIdxs := readConstraints(t, table)
+				require.NotNil(t, pk)
+				require.Equal(t, []string{"id"}, pk.Names)
+				require.Equal(t, beforeFKs, afterDropFKs)
+				require.Len(t, afterDropIdxs, 1)
+				require.Equal(t, "uq", afterDropIdxs[0].IndexName)
+
+				_, _, parentRefChildren, _ := readConstraints(t, "parent")
+				require.True(t, slices.Contains(parentRefChildren, childID), "parent lost child FK reference: %v", parentRefChildren)
+
+				// Verify mo_indexes, mo_foreign_keys, and SHOW CREATE TABLE.
+				require.Equal(t, "0", s.value(t, "select count(*) from mo_catalog.mo_indexes where table_id="+renameTableID(table)+" and name in ('fk_ref','chk_pos','ci_renamed')"))
+				require.Equal(t, "1", s.value(t, "select count(*) from mo_catalog.mo_indexes where table_id="+renameTableID(table)+" and name='uq'"))
+				require.Equal(t, "1", s.value(t, "select count(*) from mo_catalog.mo_foreign_keys where db_name=database() and table_name='"+table+"' and constraint_name='fk_ref'"))
+				createSQL := ddl(t, table)
+				require.Contains(t, createSQL, "PRIMARY KEY (`id`)")
+				require.Contains(t, createSQL, "UNIQUE KEY `uq`")
+				require.Contains(t, createSQL, "CONSTRAINT `fk_ref` FOREIGN KEY")
+				require.Contains(t, createSQL, "CONSTRAINT `chk_pos` CHECK (`v` > 0)")
+				require.NotContains(t, createSQL, "KEY `fk_ref`")
+				require.NotContains(t, createSQL, "KEY `chk_pos`")
+				require.NotContains(t, createSQL, "KEY `ci_renamed`")
+
+				// Verify subsequent DML still enforces FK, CHECK, PK, and surviving UNIQUE constraints.
+				s.exec(t, "insert into "+table+" values (2, 42, 200, 20)")
+				_, err = conn.ExecContext(ctx, "insert into "+table+" values (3, 99, 300, 30)")
+				require.Error(t, err, "foreign key must remain enforced")
+				_, err = conn.ExecContext(ctx, "delete from parent where k=42")
+				require.Error(t, err, "parent delete must remain blocked by child foreign key")
+				_, err = conn.ExecContext(ctx, "insert into "+table+" values (4, 42, 400, 0)")
+				require.Error(t, err, "check constraint must remain enforced on insert")
+				_, err = conn.ExecContext(ctx, "update "+table+" set v=0 where id=1")
+				require.Error(t, err, "check constraint must remain enforced on update")
+				_, err = conn.ExecContext(ctx, "insert into "+table+" values (1, 42, 500, 50)")
+				require.Error(t, err, "primary key must remain enforced")
+				_, err = conn.ExecContext(ctx, "insert into "+table+" values (5, 42, 100, 50)")
+				require.Error(t, err, "surviving unique index must remain enforced")
+
+				// Once only the FK constraint remains with name fk_ref, dropping index fk_ref must fail
+				// (or no-op under IF EXISTS) without disturbing the FK constraint.
+				_, err = conn.ExecContext(ctx, tc.dropStmt(table, "fk_ref"))
+				require.Error(t, err)
+				s.exec(t, "drop index if exists fk_ref on "+table)
+				_, finalFKs, _, _ := readConstraints(t, table)
+				require.Equal(t, beforeFKs, finalFKs)
+			})
+		}
+
+		t.Run("lower expression index copy drop", func(t *testing.T) {
+			s.exec(t, "create table child_lower("+
+				"id int primary key, "+
+				"k int, "+
+				"v int, "+
+				"label varchar(24), "+
+				"key lx ((lower(label))), "+
+				"key ly ((lower(label))), "+
+				"constraint fk_low foreign key(k) references parent(k), "+
+				"constraint chk_low check (v > 0))")
+			defer s.exec(t, "drop table child_lower")
+			s.exec(t, "insert into child_lower values (1, 42, 10, 'Alpha')")
+			s.exec(t, "alter table child_lower rename index lx to fk_low, rename key ly to chk_low")
+			s.exec(t, "drop index fk_low on child_lower")
+			s.exec(t, "alter table child_lower drop index chk_low")
+
+			_, fks, _, idxs := readConstraints(t, "child_lower")
+			require.Len(t, fks, 1)
+			require.Equal(t, "fk_low", fks[0].Name)
+			require.Empty(t, idxs)
+			createSQL := ddl(t, "child_lower")
+			require.Contains(t, createSQL, "CONSTRAINT `fk_low` FOREIGN KEY")
+			require.Contains(t, createSQL, "CONSTRAINT `chk_low` CHECK (`v` > 0)")
+			s.exec(t, "insert into child_lower values (2, 42, 20, 'Beta')")
+			_, err := conn.ExecContext(ctx, "insert into child_lower values (3, 99, 30, 'BadFK')")
+			require.Error(t, err)
+			_, err = conn.ExecContext(ctx, "insert into child_lower values (4, 42, -1, 'BadChk')")
+			require.Error(t, err)
+		})
+
+		t.Run("parent refchild preserved across index rename and drop", func(t *testing.T) {
+			s.exec(t, "create table child_keep(id int primary key, k int, constraint fk_keep foreign key(k) references parent(k))")
+			defer s.exec(t, "drop table child_keep")
+			s.exec(t, "insert into child_keep values (1, 42)")
+
+			s.exec(t, "alter table parent rename key pu to pu_renamed, rename index p_extra to fk_keep")
+			s.exec(t, "drop index fk_keep on parent")
+
+			_, _, refs, idxs := readConstraints(t, "parent")
+			require.NotEmpty(t, refs)
+			require.Len(t, idxs, 1)
+			require.Equal(t, "pu_renamed", idxs[0].IndexName)
+			_, err := conn.ExecContext(ctx, "delete from parent where k=42")
+			require.Error(t, err, "parent RefChildTableDef must remain enforced")
+		})
 	})
 }

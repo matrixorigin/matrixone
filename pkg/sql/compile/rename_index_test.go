@@ -18,9 +18,11 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	_ "github.com/matrixorigin/matrixone/pkg/indexplugin/all"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -57,4 +59,63 @@ func TestRenameIndexCopyVisibility(t *testing.T) {
 		"update mo_catalog.mo_indexes set is_visible = 0 where table_id = 42 and name = 'C'",
 	}, spy.executedSQLs)
 	require.Zero(t, pool.CurrNB())
+}
+
+func TestRenameIndexDropConstraintPreservesIndependentConstraints(t *testing.T) {
+	pk := &engine.PrimaryKeyDef{
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+	}
+	fks := &engine.ForeignKeyDef{
+		Fkeys: []*plan.ForeignKeyDef{
+			{Name: "fk_shared", ForeignTbl: 10},
+			{Name: "fk_other", ForeignTbl: 20},
+		},
+	}
+	refs := &engine.RefChildTableDef{Tables: []uint64{101, 202}}
+	stream := &engine.StreamConfigsDef{
+		Configs: []*plan.Property{{Key: "k", Value: "v"}},
+	}
+	idxs := &engine.IndexDef{
+		Indexes: []*plan.IndexDef{
+			{
+				IndexName:          "fk_shared",
+				IndexTableName:     "__meta",
+				IndexAlgo:          "hnsw",
+				IndexAlgoTableType: catalog.Hnsw_TblType_Metadata,
+			},
+			{
+				IndexName:          "fk_shared",
+				IndexTableName:     "__storage",
+				IndexAlgo:          "hnsw",
+				IndexAlgoTableType: catalog.Hnsw_TblType_Storage,
+			},
+			{
+				IndexName:      "idx_keep",
+				IndexTableName: "__keep",
+			},
+		},
+	}
+	oldCt := &engine.ConstraintDef{
+		Cts: []engine.Constraint{pk, fks, refs, stream, idxs},
+	}
+
+	newCt, dropTables, err := makeNewDropConstraint(oldCt, "fk_shared")
+	require.NoError(t, err)
+	require.Equal(t, []string{"__storage", "__meta"}, dropTables)
+	require.Len(t, newCt.Cts, 5)
+	require.Equal(t, pk, newCt.Cts[0])
+	gotFKs, ok := newCt.Cts[1].(*engine.ForeignKeyDef)
+	require.True(t, ok)
+	require.Len(t, gotFKs.Fkeys, 2)
+	require.Equal(t, "fk_shared", gotFKs.Fkeys[0].Name)
+	require.Equal(t, "fk_other", gotFKs.Fkeys[1].Name)
+	require.Equal(t, refs, newCt.Cts[2])
+	require.Equal(t, stream, newCt.Cts[3])
+	gotIdxs, ok := newCt.Cts[4].(*engine.IndexDef)
+	require.True(t, ok)
+	require.Len(t, gotIdxs.Indexes, 1)
+	require.Equal(t, "idx_keep", gotIdxs.Indexes[0].IndexName)
+
+	// Verify caller's original IndexDef slice was not mutated in place.
+	require.Len(t, idxs.Indexes, 3)
 }

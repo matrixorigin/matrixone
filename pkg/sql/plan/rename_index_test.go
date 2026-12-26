@@ -84,3 +84,96 @@ func TestRenameIndexPlan(t *testing.T) {
 		})
 	}
 }
+
+func TestRenameIndexDropPreservesIndependentConstraintsPlan(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	parent, err := buildTestCreateTableStmt(mock, "create table parent_c(id int primary key, k int, unique key pu(k))")
+	require.NoError(t, err)
+	parent.TblId, parent.DbName = 9100, mock.ctxt.DefaultDatabase()
+	for i, col := range parent.Cols {
+		col.ColId, col.Seqnum = uint64(i+1), uint32(i)
+	}
+	mock.ctxt.tables[parent.Name] = parent
+	mock.ctxt.objects[parent.Name] = &ObjectRef{Obj: int64(parent.TblId), ObjName: parent.Name, SchemaName: parent.DbName}
+	mock.ctxt.id2name[parent.TblId] = parent.Name
+
+	child, err := buildTestCreateTableStmt(mock,
+		"create table child_c(id int primary key, k int, v int, key ix(k), key iy(v), key `ſ`(k), "+
+			"constraint fk_ref foreign key (k) references parent_c(k), constraint chk_pos check (v > 0))")
+	require.NoError(t, err)
+	child.TblId, child.DbName = 9101, mock.ctxt.DefaultDatabase()
+	for i, col := range child.Cols {
+		col.ColId, col.Seqnum = uint64(i+1), uint32(i)
+	}
+	child.Fkeys[0].Cols = []uint64{child.Cols[1].ColId}
+	mock.ctxt.tables[child.Name] = child
+	mock.ctxt.objects[child.Name] = &ObjectRef{Obj: int64(child.TblId), ObjName: child.Name, SchemaName: child.DbName}
+	mock.ctxt.id2name[child.TblId] = child.Name
+
+	// Dropping a non-index constraint name through index DDL must never resolve to FK or CHECK.
+	for _, q := range []string{
+		"drop index fk_ref on child_c",
+		"drop index chk_pos on child_c",
+		"alter table child_c drop index fk_ref",
+		"alter table child_c drop key chk_pos",
+		"drop index s on child_c",
+		"alter table child_c drop index s",
+	} {
+		_, err := buildSingleStmt(mock, t, q)
+		require.Error(t, err, q)
+	}
+	noopPlan, err := buildSingleStmt(mock, t, "drop index if exists fk_ref on child_c")
+	require.NoError(t, err)
+	require.Empty(t, noopPlan.GetDdl().GetDropIndex().GetIndexName())
+
+	// Renaming indexes to match FK/CHECK constraint names must leave non-index constraints intact
+	// in both INPLACE and COPY modes.
+	for _, mode := range []string{"inplace", "copy"} {
+		p, err := buildSingleStmt(mock, t, "alter table child_c rename index ix to fk_ref, rename key iy to chk_pos, algorithm="+mode)
+		require.NoError(t, err, mode)
+		alter := p.GetDdl().GetAlterTable()
+		require.Len(t, alter.TableDef.Fkeys, 1)
+		require.Equal(t, "fk_ref", alter.TableDef.Fkeys[0].Name)
+		require.Len(t, alter.TableDef.Checks, 1)
+		require.Equal(t, "chk_pos", alter.TableDef.Checks[0].Name)
+		if mode == "copy" {
+			require.Len(t, alter.CopyTableDef.Fkeys, 1)
+			require.Equal(t, "fk_ref", alter.CopyTableDef.Fkeys[0].Name)
+			require.Len(t, alter.CopyTableDef.Checks, 1)
+			require.Equal(t, "chk_pos", alter.CopyTableDef.Checks[0].Name)
+			require.Contains(t, alter.CreateTmpTableSql, "`fk_ref`")
+			require.Contains(t, alter.CreateTmpTableSql, "`chk_pos`")
+		}
+	}
+
+	// Simulate post-rename catalog where indexes share names with FK and CHECK constraints.
+	child.Indexes[0].IndexName = "fk_ref"
+	child.Indexes[1].IndexName = "chk_pos"
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"drop index FK_REF on child_c", "fk_ref"},
+		{"drop index CHK_POS on child_c", "chk_pos"},
+	} {
+		p, err := buildSingleStmt(mock, t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.want, p.GetDdl().GetDropIndex().GetIndexName())
+	}
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"alter table child_c drop index FK_REF", "fk_ref"},
+		{"alter table child_c drop key CHK_POS", "chk_pos"},
+	} {
+		p, err := buildSingleStmt(mock, t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		actions := p.GetDdl().GetAlterTable().GetActions()
+		require.Len(t, actions, 1)
+		drop := actions[0].GetDrop()
+		require.NotNil(t, drop)
+		require.Equal(t, plan.AlterTableDrop_INDEX, drop.Typ)
+		require.Equal(t, tc.want, drop.Name)
+	}
+}

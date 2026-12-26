@@ -3451,31 +3451,34 @@ func dispatchPluginDropIndexes(
 	}
 }
 
+// makeNewDropConstraint removes only index definitions matching dropName so
+// standalone DROP INDEX preserves unrelated constraints such as foreign keys.
 func makeNewDropConstraint(oldCt *engine.ConstraintDef, dropName string) (*engine.ConstraintDef, []string, error) {
 	dropIndexTables := []hiddenIndexTableDrop{}
-	// must fount dropName because of being checked in plan
-	for i := 0; i < len(oldCt.Cts); i++ {
-		ct := oldCt.Cts[i]
-		switch def := ct.(type) {
-		case *engine.ForeignKeyDef:
-			pred := func(fkDef *plan.ForeignKeyDef) bool {
-				return fkDef.Name == dropName
-			}
-			def.Fkeys = plan2.RemoveIf[*plan.ForeignKeyDef](def.Fkeys, pred)
-			oldCt.Cts[i] = def
-		case *engine.IndexDef:
-			pred := func(index *plan.IndexDef) bool {
-				if index.IndexName == dropName && len(index.IndexTableName) > 0 {
+	newCt := &engine.ConstraintDef{
+		Cts: make([]engine.Constraint, len(oldCt.Cts)),
+	}
+	// must find dropName because of being checked in plan
+	for i, ct := range oldCt.Cts {
+		def, ok := ct.(*engine.IndexDef)
+		if !ok {
+			newCt.Cts[i] = ct
+			continue
+		}
+		kept := make([]*plan.IndexDef, 0, len(def.Indexes))
+		for _, index := range def.Indexes {
+			if index.IndexName == dropName {
+				if len(index.IndexTableName) > 0 {
 					dropIndexTables = append(dropIndexTables, hiddenIndexTableDrop{
 						name:     index.IndexTableName,
 						priority: hiddenIndexTableDropPriority(index),
 					})
 				}
-				return index.IndexName == dropName
+				continue
 			}
-			def.Indexes = plan2.RemoveIf[*plan.IndexDef](def.Indexes, pred)
-			oldCt.Cts[i] = def
+			kept = append(kept, index)
 		}
+		newCt.Cts[i] = &engine.IndexDef{Indexes: kept}
 	}
 	sort.SliceStable(dropIndexTables, func(i, j int) bool {
 		return dropIndexTables[i].priority > dropIndexTables[j].priority
@@ -3484,7 +3487,7 @@ func makeNewDropConstraint(oldCt *engine.ConstraintDef, dropName string) (*engin
 	for _, table := range dropIndexTables {
 		dropIndexTableNames = append(dropIndexTableNames, table.name)
 	}
-	return oldCt, dropIndexTableNames, nil
+	return newCt, dropIndexTableNames, nil
 }
 
 type hiddenIndexTableDrop struct {
