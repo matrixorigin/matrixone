@@ -373,6 +373,15 @@ func mergeTopTerminalCapacityError(ctx context.Context, err error) error {
 	if (reason == mpool.AllocationFailureCapacity ||
 		reason == mpool.AllocationFailureAllocatorLimit) &&
 		!mpool.IsMPoolCapacityFailure(err) {
+		// A child can propagate a physical admission failure through Call.
+		// Increasing a process limit cannot create physical headroom.
+		var admission *process.ExecutionResourceError
+		if errors.As(err, &admission) && admission.Kind == process.ExecutionResourceErrorAdmission &&
+			admission.Component == process.ExecutionResourceComponentMemory && admission.PhysicalMemory != nil {
+			return moerr.NewResourceExhaustedf(ctx,
+				"physical memory budget exceeded (requested=%d, used=%d, limit=%d); %s",
+				admission.Requested, admission.Used, admission.Cap, admission.PhysicalMemory.String())
+		}
 		return moerr.NewResourceExhaustedf(
 			ctx,
 			"merge top memory capacity exceeded; reduce LIMIT or query concurrency, or increase processLimitationSize",
