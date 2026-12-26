@@ -1,5 +1,5 @@
 set global enable_privilege_cache = off;
-drop user if exists user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
+drop user if exists direct_grant_peer,user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
 drop role if exists u_role,test_role,grant_role_1,role_sys_priv,role_account_priv_2,role_account_priv_3,role_account_priv_4,role_account_priv_5,role_account_priv_6,role_account_priv_7,role_account_priv_8,role_account_priv_9,role_account_priv_10,role_prepare_1;
 drop database if exists grant_db;
 drop database if exists testdb;
@@ -16,6 +16,12 @@ create database grant_db;
 create role test_role;
 create database testdb;
 create user testuser IDENTIFIED BY '123456';
+grant select,insert,update on testdb.* to test_role;
+select privilege_name,obj_type,privilege_level,with_grant_option from mo_catalog.mo_role_privs where role_name='test_role' order by privilege_name;
+privilege_name    obj_type    privilege_level    with_grant_option
+insert    table    d.*    0
+select    table    d.*    0
+update    table    d.*    0
 grant select,insert,update on table testdb.* to test_role with grant option;
 select privilege_name,obj_type,privilege_level,with_grant_option from mo_catalog.mo_role_privs where role_name='test_role';
 privilege_name    obj_type    privilege_level    with_grant_option
@@ -39,8 +45,6 @@ update    table    d.*    1
 account all    account    *    0
 database ownership    database    *.*    0
 table ownership    table    *.*    0
-grant select,insert,update on testdb.* to test_role;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 36 near " testdb.* to test_role;";
 grant select,insert,update on account * to 'test_role';
 internal error: the privilege "select" can only be granted to the object type "table" or "view"
 grant show tables,create,drop,alter on  testdb.* to 'test_role';
@@ -57,13 +61,52 @@ grant select,insert,create database on account * to test_role;
 internal error: the privilege "select" can only be granted to the object type "table" or "view"
 grant select,insert,create database on account *.* to testuser;
 internal error: there is no role testuser
+create table testdb.direct_grant_target (id int primary key);
+insert into testdb.direct_grant_target values (27);
+create user direct_grant_peer identified by '123456';
+grant select on testdb.direct_grant_target to 'testuser'@'%';
+select id from testdb.direct_grant_target;
+id
+27
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+use testdb;
+grant select on direct_grant_target to direct_grant_peer;
+revoke select on direct_grant_target from 'testuser'@'%';
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+select id from testdb.direct_grant_target;
+id
+27
+revoke select on testdb.direct_grant_target from direct_grant_peer;
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+grant select on testdb.* to testuser;
+select id from testdb.direct_grant_target;
+id
+27
+use testdb;
+revoke select on * from testuser;
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+use testdb;
+grant select on * to testuser;
+select id from testdb.direct_grant_target;
+id
+27
+drop user testuser;
+create user testuser identified by '123456';
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+drop user direct_grant_peer;
+drop table testdb.direct_grant_target;
 grant role_not_exists to dump;
 internal error: there is no role role_not_exists
 grant moadmin to user_not_exists;
 internal error: there is no role or user user_not_exists
 create role grant_role_1;
 grant  create account, drop account, alter account on *  to 'grant_role_1' with grant option;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 55 near " *  to 'grant_role_1' with grant option;";
+internal error: the privilege create account can not be granted
 grant grant_role_1 to grant_role_1;
 cannot grant role grant_role_1 to grant_role_1
 grant show tables,create table,drop table on database * to moadmin;
@@ -455,7 +498,7 @@ r7    r2    database    create table    *.*
 r7    r2    table    select    *.*
 r7    r2    table    insert    *.*
 r7    r2    table    update    *.*
-drop user if exists user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
+drop user if exists direct_grant_peer,user1,user2,user3,user4,user5,user11,user12,testuser,user_grant_1,user_grant_3,user_grant_4,user_grant_5,user_grant_6,user_grant_7,user_grant_8,user_grant_9,user_grant_10,user_prepare_01;
 drop role if exists u_role,test_role,test_role_2,grant_role_1,role_sys_priv,role_account_priv_2,role_account_priv_3,role_account_priv_4,role_account_priv_5,role_account_priv_6,role_account_priv_7,role_account_priv_8,role_account_priv_9,role_account_priv_10,role_prepare_1;
 drop database if exists grant_db;
 drop database if exists testdb;

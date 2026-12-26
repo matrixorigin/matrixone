@@ -22,6 +22,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
 // Bound each scenario group independently while keeping one shared cluster.
@@ -30,6 +35,17 @@ func boundedPickScenario(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// Observe the transaction outcome before the scheduled task handles contention.
+type lineageGCTestExecutor struct {
+	executor.SQLExecutor
+	txnErr error
+}
+
+func (e *lineageGCTestExecutor) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+	e.txnErr = e.SQLExecutor.ExecTxn(ctx, fn, opts)
+	return e.txnErr
 }
 
 func TestBoundedPickRestoreLevels(t *testing.T) {
@@ -95,6 +111,41 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		}
 	}
 
+	t.Run("lineage_gc", func(t *testing.T) {
+		ctx := boundedPickScenario(t)
+		fixture(t, ctx, system)
+		defer run(t, ctx, system, "drop database pick_scope")
+
+		// Hold the foreground lock until GC has returned. A waiting GC cannot
+		// make progress here, just as it cannot while restore needs its locks.
+		tx, err := system.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		var id uint64
+		require.NoError(t, tx.QueryRowContext(ctx,
+			"select table_id from mo_catalog.mo_branch_metadata for update").Scan(&id))
+
+		exec := &lineageGCTestExecutor{SQLExecutor: cn.RawService().(cnservice.Service).GetSQLExecutor()}
+		gc := compile.DataBranchLineageGCExecutor(exec)
+		gcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		require.NoError(t, gc(gcCtx, nil))
+		require.True(t, moerr.IsMoErrCode(exec.txnErr, moerr.ErrLockConflict), "%v", exec.txnErr)
+		require.NoError(t, tx.Commit())
+	})
+
+	withPITR := func(t *testing.T, ctx context.Context, scope string, restore func(string)) {
+		t.Helper()
+		run(t, ctx, system, "create pitr pick_scope_policy for "+scope+" range 1 'h'")
+		// A failed restore must not leave this policy behind for cross_account.
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			run(t, cleanupCtx, system, "drop pitr pick_scope_policy")
+		}()
+		restore(time.Now().Format("2006-01-02 15:04:05.999999999"))
+	}
+
 	for _, tc := range scopes {
 		for _, method := range []string{"snapshot", "pitr"} {
 			t.Run(tc.name+"/"+method, func(t *testing.T) {
@@ -107,10 +158,10 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 						"update pick_scope.dst set v=99 where k=1", tc.restoreSnapshot+" {snapshot=pick_scope_state}",
 						"drop snapshot pick_scope_state")
 				} else {
-					run(t, ctx, system, "create pitr pick_scope_policy for "+tc.pitrScope+" range 1 'h'")
-					at := time.Now().Format("2006-01-02 15:04:05.999999999")
-					run(t, ctx, system, "update pick_scope.dst set v=99 where k=1",
-						tc.restorePitr+" from pitr pick_scope_policy '"+at+"'", "drop pitr pick_scope_policy")
+					withPITR(t, ctx, tc.pitrScope, func(at string) {
+						run(t, ctx, system, "update pick_scope.dst set v=99 where k=1",
+							tc.restorePitr+" from pitr pick_scope_policy '"+at+"'")
+					})
 				}
 				checkPick(t, ctx, system)
 				run(t, ctx, system, "drop database pick_scope")
@@ -196,10 +247,9 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 			"restore account pick_scope_source {snapshot=pick_scope_state} to account pick_scope_target",
 			"drop snapshot pick_scope_state")
 		checkPick(t, ctx, target)
-		run(t, ctx, system, "create pitr pick_scope_policy for cluster range 1 'h'")
-		at := time.Now().Format("2006-01-02 15:04:05.999999999")
-		run(t, ctx, system, "restore account pick_scope_target from pitr pick_scope_policy '"+at+"' pick_scope_source",
-			"drop pitr pick_scope_policy")
+		withPITR(t, ctx, "cluster", func(at string) {
+			run(t, ctx, system, "restore account pick_scope_target from pitr pick_scope_policy '"+at+"' pick_scope_source")
+		})
 		checkPick(t, ctx, target)
 		run(t, ctx, system, "drop account pick_scope_target", "drop account pick_scope_source")
 	})

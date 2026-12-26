@@ -414,7 +414,9 @@ func constructCreateTableSQLWithAutoIncrement(
 					if col.Typ.Id == int32(types.T_timestamp) {
 						buf.WriteString(" NULL")
 					}
-					buf.WriteString(" DEFAULT NULL")
+					if !col.Default.DefaultDropped {
+						buf.WriteString(" DEFAULT NULL")
+					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)

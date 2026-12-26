@@ -44,10 +44,7 @@ check_reads() {
 if [[ $phase == seed ]]; then
     "${client[@]}" -e 'CREATE DATABASE json_array_upgrade'
 else
-    # The service accepts SQL before the target catalog upgrade completes.
-    expect "SELECT state FROM mo_catalog.mo_version
-            WHERE version='4.0.6' AND version_offset>=13
-            ORDER BY version_offset DESC LIMIT 1" 2
+    bash "$(dirname "$0")/wait_for_catalog.sh" "$@"
 fi
 for kind in stored virtual; do
     table=pairs_$kind

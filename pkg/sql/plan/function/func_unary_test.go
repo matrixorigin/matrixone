@@ -10688,3 +10688,24 @@ func TestCheckAsyncDatalinkSourceEligibility(t *testing.T) {
 	require.NoError(t, denied.result.PreExtendAndReset(denied.fnLength))
 	require.ErrorContains(t, denied.fn(denied.parameters, denied.result, proc, denied.fnLength, nil), "asynchronous indexes require remote Datalink sources")
 }
+
+func TestExplicitLastInsertID(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.Base.LastInsertID = new(uint64)
+	typ := types.T_uint64.ToType()
+	for _, tc := range []struct {
+		value uint64
+		null  bool
+	}{{77, false}, {0, true}, {42, false}, {0, false}} {
+		proc.ResetStatementInsertIDs()
+		require.False(t, proc.HasExplicitInsertID())
+		values := []uint64{tc.value}
+		nulls := []bool{tc.null}
+		fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, values, nulls)}, NewFunctionTestResult(typ, false, values, nulls), SetLastInsertID)
+		ok, info := fc.Run()
+		require.True(t, ok, info)
+		require.True(t, proc.HasExplicitInsertID())
+		require.Equal(t, tc.value, proc.GetLastInsertID())
+		require.Zero(t, proc.GetStatementLastInsertID())
+	}
+}

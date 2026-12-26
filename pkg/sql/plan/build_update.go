@@ -1041,6 +1041,7 @@ func selectUpdateTables(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.
 		Limit:   stmt.Limit,
 		With:    stmt.With,
 	}
+	bindCtx.division.working = true
 	bindCtx.numericProjectionTypes = make([]Type, len(selectList))
 	for pos, typ := range legacyNumericTargets {
 		bindCtx.numericProjectionTypes[pos] = typ

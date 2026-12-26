@@ -54,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -2140,18 +2141,20 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 	}
 }
 
-func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
-	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
+func expiredAlterLineageGCResults(t *testing.T, now time.Time) (string, map[string]executor.Result) {
+	t.Helper()
 	cloneTS := now.Add(-48 * time.Hour).UnixNano()
-	ctrl := gomock.NewController(t)
-	c := newAlterCopyPrecheckCompile(t, ctrl, &alterCopyInsertSpyExecutor{})
-	mp := c.proc.Mp()
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
 
 	metadataSQL := fmt.Sprintf(
 		"select table_id, p_table_id, clone_ts, creator, level, table_deleted from %s.%s for update",
 		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA,
 	)
-	results := map[string]executor.Result{
+	return metadataSQL, map[string]executor.Result{
 		metadataSQL: newAlterLineageMetadataResult(
 			t, mp, []uint64{2}, []uint64{1}, []int64{cloneTS},
 			[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
@@ -2166,6 +2169,11 @@ func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
 			[]uint64{1}, []uint8{24}, []string{"h"},
 		),
 	}
+}
+
+func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
+	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
+	metadataSQL, results := expiredAlterLineageGCResults(t, now)
 	var executed []string
 	sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		executed = append(executed, sql)
@@ -2219,29 +2227,7 @@ func TestDataBranchLineageGCExecutorSetsDeadline(t *testing.T) {
 
 func TestCompactExpiredAlterDataBranchLineageWithExecutorPropagatesDeleteError(t *testing.T) {
 	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
-	cloneTS := now.Add(-48 * time.Hour).UnixNano()
-	ctrl := gomock.NewController(t)
-	c := newAlterCopyPrecheckCompile(t, ctrl, &alterCopyInsertSpyExecutor{})
-	mp := c.proc.Mp()
-	metadataSQL := fmt.Sprintf(
-		"select table_id, p_table_id, clone_ts, creator, level, table_deleted from %s.%s for update",
-		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA,
-	)
-	results := map[string]executor.Result{
-		metadataSQL: newAlterLineageMetadataResult(
-			t, mp, []uint64{2}, []uint64{1}, []int64{cloneTS},
-			[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
-		),
-		alterDataBranchLineageEdgeSQL(): newAlterLineageEdgeResult(
-			t, mp, []string{databranchutils.BranchSnapshotName(2)}, []int64{cloneTS},
-			[]string{"tenant"}, []string{"db"}, []string{"tbl"}, []uint64{1},
-		),
-		alterDataBranchSnapshotSourceSQL(): newAlterLineageSnapshotSourceResult(t, mp, nil, nil, nil, nil, nil, nil),
-		alterDataBranchPitrSourceSQL(): newAlterLineagePitrSourceResult(
-			t, mp, []string{"table"}, []string{"tenant"}, []string{"db"}, []string{"tbl"},
-			[]uint64{1}, []uint8{24}, []string{"h"},
-		),
-	}
+	_, results := expiredAlterLineageGCResults(t, now)
 	wantErr := errors.New("delete failed")
 	snapshotDeleteSQL := "delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')"
 	sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
@@ -2255,6 +2241,57 @@ func TestCompactExpiredAlterDataBranchLineageWithExecutorPropagatesDeleteError(t
 		compactExpiredAlterDataBranchLineageWithExecutor(context.Background(), sqlExecutor, now),
 		wantErr,
 	)
+}
+
+func TestDataBranchLineageGCExecutorDefersLockConflict(t *testing.T) {
+	rollbackErr := errors.New("rollback failed")
+	for _, tc := range []struct {
+		name                 string
+		cancel               bool
+		rollbackErr, wantErr error
+	}{
+		{name: "next scheduled run"},
+		{name: "parent canceled", cancel: true, wantErr: context.Canceled},
+		{name: "rollback failed", rollbackErr: rollbackErr, wantErr: rollbackErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctrl := gomock.NewController(t)
+			sqlExec := mock_executor.NewMockSQLExecutor(ctrl)
+			tx := mock_executor.NewMockTxnExecutor(ctrl)
+			metadataSQL, results := expiredAlterLineageGCResults(t, time.Now())
+			sys := executor.StatementOption{}.WithAccountID(catalog.System_Account).WithWaitPolicy(lock.WaitPolicy_FastFail)
+			for sql, result := range results {
+				tx.EXPECT().Exec(sql, sys).Return(result, nil)
+			}
+			accounts := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, results[metadataSQL].Mp)
+			accounts.NewBatchWithRowCount(1)
+			require.NoError(t, executor.AppendFixedRows(accounts, 0, []int32{42}))
+			conflict := moerr.NewLockConflictNoCtx()
+			gomock.InOrder(
+				tx.EXPECT().Exec(databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}), sys).Return(accounts.GetResult(), nil),
+				tx.EXPECT().Exec(alterDataBranchSnapshotSourceSQL(), sys.WithAccountID(42)).Return(executor.Result{}, nil),
+				tx.EXPECT().Exec(databranchutils.BuildAlterLineageSnapshotDeleteSQL([]string{"__mo_branch_2"}), sys).Return(executor.Result{}, nil),
+				tx.EXPECT().Exec(databranchutils.BuildAlterLineageMetadataDeleteSQL([]uint64{2}), sys).Return(executor.Result{}, conflict),
+			)
+			sqlExec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+					// A conflict after deleting snapshots must reach ExecTxn to
+					// roll back the pair, even if the task itself can defer.
+					err := fn(tx)
+					require.Same(t, conflict, err)
+					if tc.cancel {
+						cancel()
+					}
+					if tc.rollbackErr != nil {
+						return errors.Join(err, tc.rollbackErr)
+					}
+					return err
+				})
+			require.ErrorIs(t, DataBranchLineageGCExecutor(sqlExec)(ctx, nil), tc.wantErr)
+		})
+	}
 }
 
 func newAlterLineageMetadataResult(

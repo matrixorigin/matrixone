@@ -656,3 +656,16 @@ func HandleSqlForRecordByStatementWithSQLMode(ctx context.Context, sql string, s
 	}
 	return records, nil
 }
+
+// ParseCatalogDDL reads stored MySQL DDL whose original session mode is unavailable.
+func ParseCatalogDDL(ctx context.Context, ddl string) tree.Statement {
+	var stmt tree.Statement
+	for _, mode := range [...]string{"", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
+		parsed, err := ParseOneWithSQLMode(ctx, dialect.MYSQL, ddl, 1, mode)
+		if err == nil {
+			stmt = parsed
+			break
+		}
+	}
+	return stmt
+}

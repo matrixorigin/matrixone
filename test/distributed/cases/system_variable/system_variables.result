@@ -209,18 +209,18 @@ user_privileges
 views
 desc key_column_usage;
 Field    Type    Null    Key    Default    Extra    Comment
-CONSTRAINT_CATALOG    VARCHAR(64)    YES        null        
-CONSTRAINT_SCHEMA    VARCHAR(64)    YES        null        
-CONSTRAINT_NAME    VARCHAR(64)    YES        null        
-TABLE_CATALOG    VARCHAR(64)    YES        null        
-TABLE_SCHEMA    VARCHAR(64)    YES        null        
-TABLE_NAME    VARCHAR(64)    YES        null        
-COLUMN_NAME    VARCHAR(64)    YES        null        
-ORDINAL_POSITION    INT UNSIGNED(32)    YES        null        
-POSITION_IN_UNIQUE_CONSTRAINT    INT UNSIGNED(32)    YES        null        
-REFERENCED_TABLE_SCHEMA    VARCHAR(64)    YES        null        
-REFERENCED_TABLE_NAME    VARCHAR(64)    YES        null        
-REFERENCED_COLUMN_NAME    VARCHAR(64)    YES        null        
+constraint_catalog    VARCHAR(3)    NO        null        
+constraint_schema    VARCHAR(5000)    NO        null        
+constraint_name    VARCHAR(5000)    NO        null        
+table_catalog    VARCHAR(3)    NO        null        
+table_schema    VARCHAR(5000)    NO        null        
+table_name    VARCHAR(5000)    NO        null        
+column_name    VARCHAR(256)    NO        null        
+ordinal_position    BIGINT(0)    NO        null        
+position_in_unique_constraint    BIGINT(0)    NO        null        
+referenced_table_schema    VARCHAR(5000)    NO        null        
+referenced_table_name    VARCHAR(5000)    NO        null        
+referenced_column_name    VARCHAR(256)    NO        null        
 select table_name, column_name from key_column_usage limit 2;
 table_name    column_name
 desc columns;
