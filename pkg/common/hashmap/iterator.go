@@ -846,6 +846,166 @@ func (itr *transactionalIntIterator) Preflight(
 	return nil
 }
 
+// SupportsIntKeyLookup checks the encoding before a consumer accepts a batch
+// whose new groups must be validated against this index.
+func SupportsIntKeyLookup(build Iterator) bool {
+	b, ok := build.(*intHashMapIterator)
+	return ok && b != nil && b.mp != nil && !b.mp.hasNull
+}
+
+// PreviewMatchedIntGroups admits only keys in build. Committed groups must
+// be a subset of build. The returned build ordinals identify
+// newly matched keys and are borrowed until the next build lookup.
+// Plan values always belong to the grouping map, never the build map.
+func PreviewMatchedIntGroups(
+	groups TransactionalIterator, build Iterator, start, count int, vecs []*vector.Vector, base uint64, plan *InsertPlan,
+) ([]uint64, int, error) {
+	plan.reset()
+	g, ok := groups.(*transactionalIntIterator)
+	if plan == nil || !ok || g == nil || g.intHashMapIterator == nil || g.mp == nil || g.mp.hasNull ||
+		!SupportsIntKeyLookup(build) || g.intHashMapIterator == build || g.mp.rows != base ||
+		len(vecs) != 1 || vecs[0] == nil || !vecs[0].GetType().Oid.IsInteger() ||
+		vecs[0].IsDict() || vecs[0].HasNull() {
+		return nil, 0, mpool.ErrAllocationAccountInvalid
+	}
+	ids, valid, err := g.Find(start, count, vecs)
+	if err != nil {
+		return nil, 0, err
+	}
+	b := build.(*intHashMapIterator)
+	b.ensureCapacity(count)
+	n, runs := b.collectUnresolved(g.keys[:count], ids)
+	plan.direct = g.mp.direct != nil
+	clear(plan.inserted[:count])
+	matched, missed := 0, 0
+	if n > 0 {
+		b.findEncodedKeys(n)
+		// Compact only verified matches into the front of the lookup
+		// scratch. Keep the original positions to scatter the group IDs.
+		for i, id := range b.values[:n] {
+			row := b.keyOffs[i]
+			if runs {
+				end := uint32(b.zValues[i])
+				if id == 0 {
+					clear(valid[row:end])
+					missed += int(end - row)
+					continue
+				}
+				b.zValues[matched] = int64(end)
+			} else if id == 0 {
+				valid[row] = 0
+				missed++
+				continue
+			}
+			b.values[matched], b.keyOffs[matched] = id, row
+			matched++
+		}
+	}
+	plan.count, plan.base, plan.epoch = count, base, g.epoch
+	plan.complete, plan.version = true, g.mp.hashMap.Version()
+	if matched > 0 {
+		// The two maps have unrelated IDs. Reuse lookup scratch to plan
+		// only verified proposals, keeping the build ordinals for the join.
+		proposals := b.hashes[:matched]
+		var first [UnitLimit]uint8
+		if !plan.direct {
+			for i, row := range b.keyOffs[:matched] {
+				b.keys[i] = g.hashes[row]
+			}
+			plan.newGroups, plan.version, plan.complete, err = g.mp.hashMap.PlanInsertBatch(
+				matched, base, nil, b.keys[:matched], nil, proposals,
+				plan.slots[:matched], first[:matched], false, true)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if plan.direct || !plan.complete {
+			// A unique build ordinal is an exact key identity. Direct plans
+			// need no collision slots. A full hash table resolves them on resize.
+			clear(proposals)
+			plan.newGroups, err = previewMissingIntHashes(base, nil, b.values[:matched], proposals, first[:matched], false)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		// Row numbers are increasing and row >= i. Expand backwards so
+		// scattering slots cannot overwrite another proposal's source.
+		for i := matched - 1; i >= 0; i-- {
+			row := b.keyOffs[i]
+			ids[row], plan.inserted[row] = proposals[i], first[i]
+			plan.slots[row] = plan.slots[i]
+			if runs {
+				for j := int64(row) + 1; j < b.zValues[i]; j++ {
+					ids[j] = proposals[i]
+				}
+			}
+		}
+		if plan.direct {
+			copy(plan.slots[:count], g.keys[:count])
+		}
+	}
+	plan.intOwner, plan.ready = g, true
+	return b.values[:matched], missed, nil
+}
+
+func sameFourKeys(v *[4]uint64, key uint64) bool {
+	return (v[0]^key)|(v[1]^key)|(v[2]^key)|(v[3]^key) == 0
+}
+
+// collectUnresolved gathers keys and positions for a single bounded lookup.
+func (itr *intHashMapIterator) collectUnresolved(keys, ids []uint64) (int, bool) {
+	// Equal adjacent keys share a Group ID or one unresolved lookup.
+	// A constant first block selects the encoding, never the result.
+	if len(keys) >= 4 && sameFourKeys((*[4]uint64)(keys), keys[0]) {
+		n := 0
+		for start := 0; start < len(keys); {
+			end := start + 1
+			for end+4 <= len(keys) {
+				v := (*[4]uint64)(keys[end : end+4])
+				if !sameFourKeys(v, keys[start]) {
+					break
+				}
+				end += 4
+			}
+			for end < len(keys) && keys[end] == keys[start] {
+				end++
+			}
+			if ids[start] == 0 {
+				itr.keys[n], itr.keyOffs[n], itr.zValues[n] = keys[start], uint32(start), int64(end)
+				n++
+			}
+			start = end
+		}
+		return n, true
+	}
+	n := 0
+	collect := func(i int, id uint64) {
+		// Reuse the unclaimed slot until the next hole. The write is
+		// unconditional to avoid branching on randomly interleaved hits.
+		itr.keys[n], itr.keyOffs[n] = keys[i], uint32(i)
+		if id == 0 {
+			n++
+		}
+	}
+	i := 0
+	for ; i+4 <= len(ids); i += 4 {
+		v := (*[4]uint64)(ids[i : i+4])
+		// A missing group is zero and underflows on subtraction. A
+		// high-bit ID conservatively takes the individual checks too.
+		if (v[0]-1)|(v[1]-1)|(v[2]-1)|(v[3]-1) < 1<<63 {
+			continue
+		}
+		collect(i, v[0])
+		collect(i+1, v[1])
+		collect(i+2, v[2])
+		collect(i+3, v[3])
+	}
+	for ; i < len(ids); i++ {
+		collect(i, ids[i])
+	}
+	return n, false
+}
+
 func (itr *transactionalIntIterator) PreviewInsert(
 	start, count int,
 	vecs []*vector.Vector,

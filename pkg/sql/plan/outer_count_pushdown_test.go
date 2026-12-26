@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -265,11 +267,53 @@ func TestRangeCountGroupingCost(t *testing.T) {
 	require.False(t, b.rangeCountPays(input, outer, keys[:1]), "high NDV even within one batch")
 }
 
-// outerExtremumTestBuilder replaces the COUNT fixture's measure with name(v).
+type outerDomainWorkspace struct{ client.Workspace }
+
+func (*outerDomainWorkspace) JoinDomainCurrent(_, _ uint64, snapshot types.TS) bool {
+	return snapshot == types.BuildTS(2, 0)
+}
+
+func (*outerDomainWorkspace) Readonly() bool { return true }
+
+func setOuterDomainReader(t *testing.T, ctx *fixedStatsCompilerContext) {
+	t.Helper()
+	op, closeClient := client.NewTestTxnOperator(t.Context())
+	t.Cleanup(closeClient)
+	op.AddWorkspace(&outerDomainWorkspace{})
+	ctx.GetProcess().Base.TxnOperator = op
+}
+
+// Give both sides the same set of odd keys. Min/max and NDV alone would
+// also admit an unrelated table with mostly even keys.
+func outerTestDistribution(table *plan.TableDef, col *plan.ColDef, rows, distinct int) *statsinfo.ExactJoinDistribution {
+	oid := types.T(col.Typ.Id)
+	base := uint64(1)
+	if oid.IsSignedInt() {
+		base += 1 << (8*oid.TypeLen() - 1)
+	}
+	span := 2*distinct - 1
+	bitmap := bytes.Repeat([]byte{0x55}, (span+7)/8)
+	bitmap[len(bitmap)-1] &= 0xff >> ((-span) & 7)
+	snapshot := types.BuildTS(2, 0)
+	return &statsinfo.ExactJoinDistribution{Version: statsinfo.ExactJoinDistributionVersion, IntegerDomainSnapshot: snapshot[:],
+		TableVersion: table.Version, PopulationRows: uint64(rows),
+		IntegerDomains: []*statsinfo.IntegerDomain{{Name: col.Name, Seqnum: col.Seqnum, TypeId: uint32(oid),
+			Base: base, Span: uint32(span), Bitmap: bitmap, NonNullRows: uint64(rows)}}}
+}
+
 func outerExtremumTestBuilder(t *testing.T, name string) (*QueryBuilder, int32) {
 	t.Helper()
 	b, root := outerCountTestBuilder(t)
 	right, agg := b.qry.Nodes[1], b.qry.Nodes[3]
+	ctx := b.compCtx.(*fixedStatsCompilerContext)
+	setOuterDomainReader(t, ctx)
+	cache := ctx.statsCache
+	for _, n := range b.qry.Nodes[:2] {
+		n.Stats.TableCnt = n.Stats.Outcnt
+		cache.Set(n.TableDef.TblId, &statsinfo.StatsInfo{TableName: "test", TableCnt: n.Stats.Outcnt,
+			NdvMap:           map[string]float64{"k": 100},
+			JoinDistribution: outerTestDistribution(n.TableDef, n.TableDef.Cols[0], int(n.Stats.Outcnt), 100)})
+	}
 	measure, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, []*plan.Expr{
 		GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1)})
 	require.NoError(t, err)
@@ -301,6 +345,12 @@ func TestOuterExtremumPushdownPreservesOutputs(t *testing.T) {
 				oldType := b.qry.Nodes[3].AggList[0].Typ
 				outType := oldType
 				outType.NotNullable = false
+				if filtered {
+					before := proto.Clone(b.qry)
+					require.False(t, b.pushDownOuterCounts(root))
+					require.True(t, proto.Equal(before, b.qry), "rejected rewrite must not mutate the plan")
+					return
+				}
 				require.True(t, b.pushDownOuterCounts(root))
 				restored := b.qry.Nodes[3]
 				require.Equal(t, plan.Node_PROJECT, restored.NodeType)
@@ -321,11 +371,6 @@ func TestOuterExtremumPushdownPreservesOutputs(t *testing.T) {
 				require.Equal(t, oldType, partial.AggList[0].Typ)
 				require.Equal(t, partial.BindingTags[0], join.OnList[0].GetF().Args[1].GetCol().RelPos)
 				input := b.qry.Nodes[partial.Children[0]]
-				if filtered {
-					require.Equal(t, plan.Node_FILTER, input.NodeType)
-					require.Len(t, input.FilterList, 1)
-					input = b.qry.Nodes[input.Children[0]]
-				}
 				require.Equal(t, right.NodeId, input.NodeId)
 				before := proto.Clone(b.qry)
 				require.False(t, b.pushDownOuterCounts(root))
@@ -384,39 +429,112 @@ func TestOuterExtremumPushdownRejections(t *testing.T) {
 	}
 }
 
-func TestOuterExtremumCostBoundaries(t *testing.T) {
+func TestOuterExtremumDomainEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name                    string
-		rows, groups, preserved float64
-		want                    bool
+		name string
+		want bool
 	}{
-		// G >= P: admit iff 2G <= F.
-		{"half-groups", 1024, 512, 1024, true}, {"over-half", 1024, 513, 1024, false},
-		// G > P: admit iff 2G*G <= F*P.
-		{"fixture", 32768, 8206, 8192, true}, {"selective-boundary", 2048, 64, 4, true},
-		{"selective", 2048, 64, 3, false},
-		{"tiny", 1023, 1, 1023, false}, {"zero", 1024, 0, 100, false},
-		{"unknown", 1024, -1, 300, false}, {"nan", math.NaN(), 1, 300, false},
-		{"nan-preserved", 1024, 1, math.NaN(), false}, {"infinite", 1024, math.Inf(1), 300, false},
-		{"huge", 1024, math.MaxFloat64, math.MaxFloat64, false},
+		{"sparse subset", true}, {"different interior", false}, {"missing evidence", false},
+		{"absent snapshot", false}, {"short snapshot", false}, {"long snapshot", false},
+		{"stale snapshot", false}, {"no reader", false},
+		{"stale version", false}, {"partial column", false}, {"same name different type", false},
+		{"duplicate identity", false}, {"missing pk row", false}, {"malformed", false},
+		{"nullable fact", true}, {"mostly null", false}, {"large fact", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, outerExtremumCostAllows(&plan.Stats{Outcnt: tc.rows}, &plan.Stats{Outcnt: tc.preserved}, tc.groups))
+			b, root := outerExtremumTestBuilder(t, "min")
+			left, right := b.qry.Nodes[0], b.qry.Nodes[1]
+			ls := b.getStatsInfoByTableID(left.TableDef.TblId).GetStats()
+			rs := b.getStatsInfoByTableID(right.TableDef.TblId).GetStats()
+			dist := rs.JoinDistribution
+			key := dist.IntegerDomains[0]
+			switch tc.name {
+			case "sparse subset":
+				key.Bitmap[0] &^= 4
+			case "different interior":
+				key.Bitmap[0] ^= 6 // replace 3 by 2, preserving both extrema and NDV
+			case "missing evidence":
+				rs.JoinDistribution = nil
+			case "absent snapshot":
+				dist.IntegerDomainSnapshot = nil
+			case "short snapshot":
+				dist.IntegerDomainSnapshot = dist.IntegerDomainSnapshot[:len(types.TS{})-1]
+			case "long snapshot":
+				dist.IntegerDomainSnapshot = append(dist.IntegerDomainSnapshot, 0)
+			case "stale snapshot":
+				dist.IntegerDomainSnapshot[0]++
+			case "no reader":
+				b.compCtx.GetProcess().Base.TxnOperator = nil
+			case "stale version":
+				right.TableDef.Version++
+			case "partial column":
+				key.Seqnum++
+			case "same name different type":
+				key.TypeId = uint32(types.T_uint32)
+			case "duplicate identity":
+				dist.IntegerDomains = append(dist.IntegerDomains, key)
+			case "missing pk row":
+				ls.JoinDistribution.IntegerDomains[0].Bitmap[0] &^= 4
+			case "malformed":
+				key.Bitmap = nil
+			case "nullable fact", "mostly null":
+				right.TableDef.Cols[0].Typ.NotNullable = false
+				key.NullRows = 1000
+				if tc.name == "mostly null" {
+					key.NullRows = 9500
+				}
+				key.NonNullRows -= key.NullRows
+			case "large fact":
+				n := statsinfo.ExactJoinMaxRows + 1
+				dist.PopulationRows, key.NonNullRows = n, n
+				rs.TableCnt, right.Stats.TableCnt, right.Stats.Outcnt = float64(n), float64(n), float64(n)
+			}
+			before := proto.Clone(b.qry)
+			require.Equal(t, tc.want, b.pushDownOuterCounts(root))
+			if !tc.want {
+				require.True(t, proto.Equal(before, b.qry))
+			}
 		})
 	}
-	require.False(t, outerExtremumCostAllows(nil, &plan.Stats{Outcnt: 1}, 1))
-	require.False(t, outerExtremumCostAllows(&plan.Stats{Outcnt: 4096}, nil, 1))
+}
+
+func TestOuterExtremumCostBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		rows, groups, preserved, joined float64
+		want                            bool
+	}{
+		// Exact join-first rows must be at least 90% of F, with a 2x partial reduction.
+		{"half-groups", 1024, 512, 1024, 1536, true}, {"over-half", 1024, 513, 1024, 1535, false},
+		{"fixture", 32768, 8206, 8192, 32712, true}, {"coverage-boundary", 10000, 1000, 900, 9000, true},
+		{"below-coverage-boundary", 10000, 1000, 899, 8990, false},
+		{"selective", 2048, 64, 4, 128, false}, {"low-match-large", 2097152, 32768, 4096, 262144, false},
+		{"disjoint-equal-cardinality", 2097152, 32768, 32768, 32768, false},
+		{"full-match", 2097152, 32768, 32768, 2097152, true},
+		{"tiny", 1023, 1, 1023, 1023, false}, {"zero", 1024, 0, 100, 100, false},
+		{"unknown", 1024, -1, 300, 1000, false}, {"nan", math.NaN(), 1, 300, 300, false},
+		{"nan-preserved", 1024, 1, math.NaN(), 300, false}, {"infinite", 1024, math.Inf(1), 300, 300, false},
+		{"unknown-join", 1024, 1, 300, -1, false},
+		{"huge", 1024, math.MaxFloat64, math.MaxFloat64, math.MaxFloat64, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, outerExtremumCostAllows(&plan.Stats{Outcnt: tc.rows}, &plan.Stats{Outcnt: tc.preserved}, tc.groups, tc.joined))
+		})
+	}
+	require.False(t, outerExtremumCostAllows(nil, &plan.Stats{Outcnt: 1}, 1, 1))
+	require.False(t, outerExtremumCostAllows(&plan.Stats{Outcnt: 4096}, nil, 1, 1))
 	// COUNT keeps its stricter gate: the fixture estimate does not admit COUNT.
 	require.False(t, outerCountCostAllows(&plan.Stats{Outcnt: 32768}, &plan.Stats{Outcnt: 8192}, 8206))
 }
 
 // outerExtremumSQLPlan builds sql on the tpch mock with 1000 customers and
-// 10000 orders over 1016 o_custkey values.
+// 10000 orders over 1000 matching o_custkey values.
 func outerExtremumSQLPlan(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
 		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
 	}}
+	setOuterDomainReader(t, ctx)
 	for _, name := range []string{"customer", "orders"} {
 		table := ctx.tables[name]
 		require.NotNil(t, table)
@@ -427,13 +545,20 @@ func outerExtremumSQLPlan(t *testing.T, sql string) *plan.Query {
 		s := &statsinfo.StatsInfo{TableCnt: rows, BlockNumber: 1, TableName: name,
 			NdvMap: map[string]float64{}, SizeMap: map[string]uint64{}, DataTypeMap: map[string]uint64{},
 			MinValMap: map[string]float64{}, MaxValMap: map[string]float64{}}
-		for _, col := range table.Cols {
+		key := "c_custkey"
+		if name == "orders" {
+			key = "o_custkey"
+		}
+		for i, col := range table.Cols {
+			col.Seqnum = uint32(i)
 			s.NdvMap[col.Name], s.SizeMap[col.Name], s.DataTypeMap[col.Name] = rows, uint64(rows*8), uint64(col.Typ.Id)
 			s.MinValMap[col.Name], s.MaxValMap[col.Name] = 1, rows
+			if col.Name == key {
+				s.NdvMap[key], s.MaxValMap[key] = 1000, 1999
+				s.JoinDistribution = outerTestDistribution(table, col, int(rows), 1000)
+			}
 		}
-		if name == "orders" {
-			s.NdvMap["o_custkey"], s.MaxValMap["o_custkey"] = 1016, 1016
-		}
+		require.NotNil(t, s.JoinDistribution)
 		ctx.statsCache.Set(table.TblId, s)
 	}
 	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
@@ -483,7 +608,7 @@ func TestOuterExtremumSQLReachability(t *testing.T) {
 		want      bool
 	}{
 		{"min", "select c_custkey, min(o_totalprice) from customer left join orders on c_custkey=o_custkey group by c_custkey", true},
-		{"max-filtered", "select c_custkey, max(o_shippriority) from customer left join orders on c_custkey=o_custkey and o_orderkey > 10 group by c_custkey", true},
+		{"max-filtered", "select c_custkey, max(o_shippriority) from customer left join orders on c_custkey=o_custkey and o_orderkey > 10 group by c_custkey", false},
 		{"selective-preserved", "select c_custkey, min(o_totalprice) from customer left join orders on c_custkey=o_custkey where c_nationkey = 5 group by c_custkey", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
