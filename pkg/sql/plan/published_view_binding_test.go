@@ -809,16 +809,29 @@ func TestPublishedViewBindingScopeAndPublicControls(t *testing.T) {
 }
 
 func TestPublishedViewBindingRejectsLateral(t *testing.T) {
-	f := newPublishedViewBindingFixture(t)
-	const viewSQL = "create view src.v as select x.k from base a join lateral (select a.k) x on true"
-	stmt, err := mysql.ParseOne(f.GetContext(), viewSQL, f.lower)
-	require.NoError(t, err)
-	defer stmt.Free()
-	require.False(t, (publishedViewAdmission{}).walkSelect(stmt.(*tree.CreateView).AsSource))
+	t.Run("root_lateral_falls_back_to_public", func(t *testing.T) {
+		f := newPublishedViewBindingFixture(t)
+		const viewSQL = "create view src.v as select x.k from base a join lateral (select a.k) x on true"
+		stmt, err := mysql.ParseOne(f.GetContext(), viewSQL, f.lower)
+		require.NoError(t, err)
+		defer stmt.Free()
+		require.False(t, (publishedViewAdmission{}).walkSelect(stmt.(*tree.CreateView).AsSource))
 
-	f.view("v", 41, "src", viewSQL, "k")
-	p, err := f.build("select * from sub.v", true)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
-	require.Nil(t, p)
-	require.Empty(t, f.private)
+		f.view("v", 41, "src", viewSQL, "k")
+		p, err := f.build("select * from sub.v", true)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+		require.Nil(t, p)
+		require.Empty(t, f.private)
+	})
+	t.Run("nested_lateral_after_private_read", func(t *testing.T) {
+		f := newPublishedViewBindingFixture(t)
+		f.named["inner_v"] = true
+		f.view("v", 41, "src", "create view src.v as select b.k from base b cross join inner_v", "k")
+		f.view("inner_v", 42, "src", "create view src.inner_v as select x.k from base a join lateral (select a.k) x on true", "k")
+		p, err := f.build("select * from sub.v", true)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+		require.Nil(t, p)
+		require.Equal(t, []string{"v->base", "v->inner_v"}, f.private)
+		require.Equal(t, []string{"sub.v"}, f.public)
+	})
 }

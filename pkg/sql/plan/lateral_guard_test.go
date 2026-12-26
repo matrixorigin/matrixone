@@ -258,6 +258,86 @@ func TestLateralGuardLike0900Collation(t *testing.T) {
 			sql:  "select max(n_name) s from nation having s like 'a'",
 			want: []wantLike{{"like", false}},
 		},
+		{
+			name: "lateral_chained_alias",
+			sql:  "select x.direct_hit, x.via_alias from nation q join lateral (select q.n_name as z) a on true join lateral (select q.n_name like 'a' as direct_hit, a.z like 'a' as via_alias) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}, {"_unicode_ci_like", false}},
+		},
+		{
+			name: "derived_table_prefix",
+			sql:  "select x.hit from (select n_name as z from nation) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "outer_groupby_key",
+			sql:  "select q.n_name, (select d.hit from lateral (select q.n_name like 'a' as hit) d) from nation q group by q.n_name",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "derived_groupby_key",
+			sql:  "select x.hit from (select n_name as z from nation group by n_name) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "swapped_reordered_columns",
+			sql:  "select x.m1, x.m2 from (select n_comment as z, n_name as y from nation) a join lateral (select a.z like 'a' as m1, a.y like 'a' as m2) x on true",
+			want: []wantLike{{"_unicode_ci_like", true}, {"_unicode_ci_like", false}},
+		},
+		{
+			name: "multi_level_renamed_derived",
+			sql:  "select x.hit from (select b.w as k from (select n_name as w from nation) b) a join lateral (select a.k like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "derived_distinct_order_limit",
+			sql:  "select a.z like 'a' as hit from (select distinct n_name as z from nation order by n_name limit 1) a",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "derived_table_default_0900",
+			sql:  "select x.hit from (select r_name as z from region) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "derived_not_like",
+			sql:  "select x.hit from (select n_name as z from nation) a join lateral (select a.z not like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "derived_explicit_collate_override_0900",
+			sql:  "select x.hit from (select (n_name collate utf8mb4_0900_as_cs) as z from nation) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", true}},
+		},
+		{
+			name: "chained_lateral_explicit_collate_0900",
+			sql:  "select x.hit from nation q join lateral (select (q.n_name collate utf8mb4_0900_as_cs) as z) a on true join lateral (select a.z as y) b on true join lateral (select b.y like 'a' as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", true}},
+		},
+		{
+			name: "derived_explicit_collate_bin_suppresses_0900",
+			sql:  "select x.hit from (select (n_name collate utf8mb4_bin) as z from nation) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"like", false}},
+		},
+		{
+			name: "derived_concat_negative",
+			sql:  "select x.hit from (select concat(n_name, '') as z from nation) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"like", false}},
+		},
+		{
+			name: "derived_aggregate_negative",
+			sql:  "select x.hit from (select max(n_name) as z from nation) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"like", false}},
+		},
+		{
+			name: "derived_union_negative",
+			sql:  "select x.hit from (select n_name as z from nation union select r_name as z from region) a join lateral (select a.z like 'a' as hit) x on true",
+			want: []wantLike{{"like", false}},
+		},
+		{
+			name: "derived_explicit_outer_override",
+			sql:  "select x.hit from (select n_name as z from nation) a join lateral (select a.z like ('a' collate utf8mb4_0900_as_cs) as hit) x on true",
+			want: []wantLike{{"_unicode_ci_like", true}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := runOneStmt(newMock(), t, tc.sql)
@@ -275,6 +355,10 @@ func TestLateralGuardLike0900Collation(t *testing.T) {
 	}
 	t.Run("lateral_explicit_conflict", func(t *testing.T) {
 		_, err := runOneStmt(newMock(), t, "select x.m1 from nation q join lateral (select (q.n_name collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs) m1) x on true")
+		require.ErrorContains(t, err, "Illegal mix of collations")
+	})
+	t.Run("derived_explicit_outer_conflict", func(t *testing.T) {
+		_, err := runOneStmt(newMock(), t, "select x.hit from (select n_name as z from nation) a join lateral (select (a.z collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs) as hit) x on true")
 		require.ErrorContains(t, err, "Illegal mix of collations")
 	})
 }

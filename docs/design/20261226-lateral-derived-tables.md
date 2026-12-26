@@ -1,9 +1,10 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 5, 2026-12-27.
+Issues #25376 and #23099. Revision 6, 2026-12-27.
+Status: Approved by gemini_brain (Supervisor) on 2026-12-27 for 4.2-dev PR delivery.
 
 The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464,
-ca4d1010df and c91d50b79d. The
+ca4d1010df, c91d50b79d and 12ee42ae75. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -151,8 +152,29 @@ left join lateral (
   preserve `FROM`, and `RETURNING`, `INTO_USER_VARIABLE` and `ON DUPLICATE KEY
   UPDATE` reset back to expression mode.
 * Reject `AliasedTableExpr.Lateral` in `publishedViewAdmission.tableAllowed`
-  so published views using `LATERAL` return `ErrNotSupported` cleanly rather
-  than failing inside draft binding.
+  so published-view private draft admission declines `LATERAL` (`ErrNotSupported`
+  internally) and falls back to public resolution (`ErrNoSuchTable` if the
+  referenced base table is unpublished; direct `ErrNotSupported` propagation
+  only when a private dependency was already requested, such as a nested view
+  following a private read).
+
+## Revision 6 decisions
+
+* Resolve `utf8mb4_0900_*` `LIKE` subject collations structurally through pure
+  column pass-through outputs across `Node_PROJECT` (ordinary derived tables,
+  multi-level renamed/reordered projections, CTEs, and decorrelated chained
+  `LATERAL` domains), `Node_AGG` (`BindingTags[0]` grouping keys), and active
+  outer `BindContext.groupTag` expressions, while recording explicit projection
+  `COLLATE` overrides in `QueryBuilder.likeExplicitCollation` (and preserving
+  them across `copyCorrelatedSetInput`) and never inheriting declared collations
+  onto computed expressions, aggregates, or set operations.
+* Keep `lateralClauseFuncFrom` sticky at its parenthesis level in the MySQL
+  lexer so tokens inside `SUBSTRING`/`SUBSTR`/`MID`/`TRIM`/`EXTRACT` (including
+  `returning` and `VALUES(...)`) cannot leave function-`FROM` mode before `FROM`;
+  disambiguate non-reserved `RETURNING` contextually so table names, `AS returning`
+  aliases, and `ON` operands preserve table-reference/join context while real DML
+  `RETURNING` clauses reset to expression mode; and preserve `lateralClauseJoinOn`
+  for `VALUES(col)` expressions.
 
 ## Cost and limits
 

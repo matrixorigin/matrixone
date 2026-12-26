@@ -355,6 +355,8 @@ type QueryBuilder struct {
 	derivedDomainKeys map[int32]*Expr
 	// Plan nodes mutated in place during LATERAL replay stabilization.
 	mutatedPlanNodes map[int32]bool
+	// Explicit COLLATE recorded on projected expressions for LIKE 0900 lookup.
+	likeExplicitCollation map[[2]int32]string
 
 	nextBindTag                 int32
 	nextMsgTag                  int32

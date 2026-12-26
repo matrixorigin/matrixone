@@ -8229,6 +8229,13 @@ func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
 	}
 
 	resultLen = len(ctx.projects)
+	if !ctx.sampleFunc.hasSampleFunc {
+		for i := 0; i < len(selectList) && i < resultLen; i++ {
+			if explicit := explicitLikeCollation(selectList[i].Expr); explicit != "" {
+				builder.setLikeExplicitCollation(ctx.projectTag, int32(i), explicit)
+			}
+		}
+	}
 	if builder.distinctStoresQuotients(ctx) {
 		// A constant cannot distinguish two rows. Keep its working value
 		// for HAVING or assignment even when other keys need grouping.

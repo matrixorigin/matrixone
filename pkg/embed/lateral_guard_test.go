@@ -62,8 +62,14 @@ func TestLateralGuardMySQL(t *testing.T) {
 		exec("insert into qc values(1,'A','A','a'),(2,'a!b','a!b','A!!%'),(3,null,'A',null)")
 		exec("create table qd(id int primary key, v varchar(30)) default collate = utf8mb4_0900_ai_ci")
 		exec("insert into qd values(1,'A')")
+		exec("create table qc_cs(id int primary key, v varchar(30) collate utf8mb4_0900_as_cs)")
+		exec("insert into qc_cs values(1,'A')")
 		exec("create table pidx(k int, index ix(k))")
 		exec("insert into pidx values(10),(20)")
+		exec("create table pret(k int primary key, returning varchar(20))")
+		exec("insert into pret values(1,'abcdef')")
+		exec("create table returning(k int primary key)")
+		exec("insert into returning values(1)")
 		exec("create function lateral(x int) returns int language sql as '$1'")
 
 		query := func(t *testing.T, q string) ([]string, error) {
@@ -130,6 +136,20 @@ func TestLateralGuardMySQL(t *testing.T) {
 			{"index_hint_group_by_lateral", "select pidx.k, x.z from pidx force index for group by (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
 			{"index_hint_join_lateral", "select pidx.k, x.z from pidx use index for join (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
 			{"substring_from_lateral_subquery", "select substring('abcdef' from (select x.k from q, lateral (select q.k + 1 k) x limit 1))", []string{"bcdef"}},
+			{"like_0900_chained_lateral", "select x.direct_hit, x.via_alias from qc q join lateral (select q.v as z) a on true join lateral (select q.v like 'a' as direct_hit, a.z like 'a' as via_alias) x on true where q.id = 1", []string{"1,1"}},
+			{"like_0900_derived_prefix", "select x.hit from (select v as z from qc where id = 1) a join lateral (select a.z like 'a' as hit) x on true", []string{"1"}},
+			{"like_0900_outer_groupby", "select q.v, (select d.hit from lateral (select q.v like 'a' as hit) d) from qc q where q.id = 1 group by q.v", []string{"A,1"}},
+			{"like_0900_swapped_columns", "select x.m1, x.m2 from (select w as z, v as y from qc where id = 1) a join lateral (select a.z like 'a' as m1, a.y like 'a' as m2) x on true", []string{"0,1"}},
+			{"like_0900_same_col_name_diff_collation", "select x.m1, x.m2 from qc q1 join qc_cs q2 on q1.id = q2.id join lateral (select q1.v as a, q2.v as b) m on true join lateral (select m.a like 'a' as m1, m.b like 'a' as m2) x on true where q1.id = 1", []string{"1,0"}},
+			{"like_0900_derived_table_default", "select x.hit from (select v as z from qd) a join lateral (select a.z like 'a' as hit) x on true", []string{"1"}},
+			{"like_0900_derived_not_like", "select x.hit from (select v as z from qc where id = 1) a join lateral (select a.z not like 'a' as hit) x on true", []string{"0"}},
+			{"like_0900_derived_null", "select x.hit from (select v as z from qc where id = 3) a join lateral (select a.z like 'a' as hit) x on true", []string{"NULL"}},
+			{"like_0900_derived_explicit_override", "select x.hit from (select (v collate utf8mb4_0900_as_cs) as z from qc where id = 1) a join lateral (select a.z like 'a' as hit) x on true", []string{"0"}},
+			{"like_0900_derived_concat_negative", "select x.hit from (select concat(v, '') as z from qc where id = 1) a join lateral (select a.z like 'a' as hit) x on true", []string{"0"}},
+			{"returning_as_alias_join_lateral", "select returning.k, x.z from pret as returning join lateral (select returning.k z) x on true", []string{"1,1"}},
+			{"returning_as_alias_comma_lateral", "select returning.k, x.z from pret as returning, lateral (select 1 z) x", []string{"1,1"}},
+			{"returning_table_join_lateral", "select returning.k, x.z from returning join lateral (select returning.k z) x on true", []string{"1,1"}},
+			{"substring_returning_col_udf", "select substring(returning from lateral((select 2))) from pret", []string{"bcdef"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := query(t, tc.sql)
@@ -150,6 +170,14 @@ func TestLateralGuardMySQL(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "create view vl_sub_from as select substring('abcdef' from lateral((select 2))) as s")
 			require.NoError(t, err)
 			got, err := query(t, "select s from vl_sub_from")
+			require.NoError(t, err)
+			require.Equal(t, []string{"bcdef"}, got)
+		})
+
+		t.Run("legacy_view_substring_returning_col", func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "create view vl_sub_ret as select substring(returning from lateral((select 2))) as s from pret")
+			require.NoError(t, err)
+			got, err := query(t, "select s from vl_sub_ret")
 			require.NoError(t, err)
 			require.Equal(t, []string{"bcdef"}, got)
 		})

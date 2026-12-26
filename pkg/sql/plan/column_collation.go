@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -208,35 +209,81 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 	if subject == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
 		return "", nil
 	}
-	var relPos, colPos int32
-	if col := subject.GetCol(); col != nil {
-		relPos, colPos = col.RelPos, col.ColPos
-	} else if corr := subject.GetCorr(); corr != nil {
-		relPos, colPos = corr.RelPos, corr.ColPos
-	} else {
-		return "", nil
-	}
-	binding := b.findLikeSubjectBinding(relPos)
-	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
-		return "", nil
-	}
-	table := b.builder.qry.Nodes[binding.nodeId].TableDef
-	if table == nil || colPos < 0 || int(colPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
-		return "", nil
-	}
-	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
-	return effectiveColumnCollation(columns, tableDefault, table.Cols[colPos].Name), nil
+	return b.resolveLikeSubjectCollation(subject), nil
 }
 
-func (b *baseBinder) findLikeSubjectBinding(tag int32) *Binding {
-	for scope := b.ctx; scope != nil; scope = scope.parent {
-		if binding := scope.bindingByTag[tag]; binding != nil {
-			return binding
+func (builder *QueryBuilder) setLikeExplicitCollation(tag, pos int32, collation string) {
+	if builder.likeExplicitCollation == nil {
+		builder.likeExplicitCollation = make(map[[2]int32]string)
+	}
+	builder.likeExplicitCollation[[2]int32{tag, pos}] = collation
+}
+
+// resolveLikeSubjectCollation traces pure column pass-through outputs across
+// projections, derived tables, chained LATERAL domains, and GROUP BY keys back
+// to an explicit projection COLLATE or base table column declaration. Computed
+// expressions, aggregates, and set operations stop resolution.
+func (b *baseBinder) resolveLikeSubjectCollation(subject *Expr) string {
+	var seen map[[2]int32]bool
+	for cur := subject; cur != nil; {
+		var relPos, colPos int32
+		if col := cur.GetCol(); col != nil {
+			relPos, colPos = col.RelPos, col.ColPos
+		} else if corr := cur.GetCorr(); corr != nil {
+			relPos, colPos = corr.RelPos, corr.ColPos
+		} else {
+			return ""
 		}
-		if tb, ok := scope.binder.(*TableBinder); ok && tb.ctx != nil {
-			if binding := tb.ctx.bindingByTag[tag]; binding != nil {
-				return binding
+		ref := [2]int32{relPos, colPos}
+		if seen[ref] {
+			return ""
+		}
+		if seen == nil {
+			seen = make(map[[2]int32]bool)
+		}
+		seen[ref] = true
+
+		if explicit, ok := b.builder.likeExplicitCollation[ref]; ok {
+			return explicit
+		}
+		if groupExpr := b.findLikeGroupExpr(relPos, colPos); groupExpr != nil {
+			cur = groupExpr
+			continue
+		}
+		nodeID, ok := b.builder.tag2NodeID[relPos]
+		if !ok || nodeID < 0 || int(nodeID) >= len(b.builder.qry.Nodes) {
+			return ""
+		}
+		node := b.builder.qry.Nodes[nodeID]
+		if table := node.TableDef; table != nil {
+			if colPos < 0 || int(colPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
+				return ""
 			}
+			columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
+			return effectiveColumnCollation(columns, tableDefault, table.Cols[colPos].Name)
+		}
+		switch node.NodeType {
+		case plan.Node_PROJECT:
+			if colPos < 0 || int(colPos) >= len(node.ProjectList) {
+				return ""
+			}
+			cur = node.ProjectList[colPos]
+		case plan.Node_AGG:
+			if len(node.BindingTags) == 0 || node.BindingTags[0] != relPos || colPos < 0 || int(colPos) >= len(node.GroupBy) {
+				return ""
+			}
+			cur = node.GroupBy[colPos]
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func (b *baseBinder) findLikeGroupExpr(tag, pos int32) *Expr {
+	for scope := b.ctx; scope != nil; scope = scope.parent {
+		if scope.groupTag > 0 && scope.groupTag == tag && pos >= 0 && int(pos) < len(scope.groups) {
+			return scope.groups[pos]
 		}
 	}
 	return nil

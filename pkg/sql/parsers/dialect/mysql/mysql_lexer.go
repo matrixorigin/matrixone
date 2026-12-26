@@ -486,13 +486,15 @@ func (l *Lexer) lateralTableAhead() bool {
 
 // advanceLateralContext tracks table-reference clauses vs expression clauses
 // across nested parentheses so ',' and '(' admit LATERAL only inside a
-// table-reference clause, function FROM and SELECT options stay expressions,
-// index-hint FOR ORDER/GROUP BY preserves FROM, and UPDATE modifiers work.
+// table-reference clause, function FROM stays sticky within its paren level,
+// index-hint FOR ORDER/GROUP BY preserves FROM, non-reserved RETURNING and
+// VALUES(col) do not clobber table/ON context, and UPDATE modifiers work.
 func (l *Lexer) advanceLateralContext(typ int) {
 	switch typ {
 	case ';', 0:
 		l.lateralClause = lateralClauseExpr
 		l.lateralClauseStack = l.lateralClauseStack[:0]
+		return
 	case '(':
 		next := lateralClauseExpr
 		if l.lateralTablePos() {
@@ -509,16 +511,19 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		}
 		l.lateralClauseStack = append(l.lateralClauseStack, outer)
 		l.lateralClause = next
+		return
 	case ')':
 		if n := len(l.lateralClauseStack); n > 0 {
 			l.lateralClause = l.lateralClauseStack[n-1]
 			l.lateralClauseStack = l.lateralClauseStack[:n-1]
 		}
-	case FROM:
-		if l.lateralClause != lateralClauseFuncFrom {
-			l.lateralClause = lateralClauseTableRef
-		}
-	case USING:
+		return
+	}
+	if l.lateralClause == lateralClauseFuncFrom {
+		return
+	}
+	switch typ {
+	case FROM, USING:
 		l.lateralClause = lateralClauseTableRef
 	case JOIN, STRAIGHT_JOIN, APPLY:
 		if l.lateralClause != lateralClauseExpr {
@@ -543,13 +548,51 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		if l.lastToken != FOR {
 			l.lateralClause = lateralClauseExpr
 		}
-	case SELECT, WITH, WHERE, HAVING, LIMIT, SET, VALUES, INTO, INTO_USER_VARIABLE,
-		RETURNING, WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
+	case VALUES:
+		if l.lateralClause == lateralClauseJoinOn {
+			ahead := *l.scanner
+			if next, _ := ahead.Scan(); next == '(' {
+				return
+			}
+		}
+		l.lateralClause = lateralClauseExpr
+	case RETURNING:
+		l.advanceReturningContext()
+	case SELECT, WITH, WHERE, HAVING, LIMIT, SET, INTO, INTO_USER_VARIABLE,
+		WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
 		l.lateralClause = lateralClauseExpr
 	default:
 		if l.lateralClause == lateralClauseUpdateMod {
 			l.lateralClause = lateralClauseTableRef
 		}
+	}
+}
+
+// advanceReturningContext distinguishes the DML RETURNING clause from the
+// non-reserved identifier `returning` used as a table name, alias, or ON operand.
+func (l *Lexer) advanceReturningContext() {
+	switch l.lateralClause {
+	case lateralClauseUpdateMod:
+		l.lateralClause = lateralClauseTableRef
+	case lateralClauseTableRef:
+		if !l.lateralTablePos() && l.lastToken != '.' && l.lastToken != AS {
+			l.lateralClause = lateralClauseExpr
+		}
+	case lateralClauseJoinOn:
+		switch l.lastToken {
+		case '.', ON, '=', '<', '>', NE, LE, GE, NULL_SAFE_EQUAL,
+			AND, OR, XOR, NOT, '!', '+', '-', '*', '/', '%', WHEN, THEN, ELSE:
+			return
+		}
+		ahead := *l.scanner
+		switch next, _ := ahead.Scan(); next {
+		case ',', ')', '.', ';', 0, JOIN, STRAIGHT_JOIN, LEFT, RIGHT, FULL,
+			INNER, OUTER, CROSS, NATURAL, DEDUP, APPLY,
+			'=', '<', '>', NE, LE, GE, NULL_SAFE_EQUAL,
+			AND, OR, XOR, IS, IN, LIKE, ILIKE, REGEXP, BETWEEN:
+			return
+		}
+		l.lateralClause = lateralClauseExpr
 	}
 }
 

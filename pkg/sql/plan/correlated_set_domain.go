@@ -386,6 +386,14 @@ func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, 
 		builder.queryPublicationBoundaries[copy.BindingTags[0]] = boundary
 	}
 	copied := builder.appendNode(copy, ctx)
+	if len(builder.likeExplicitCollation) > 0 && node.NodeType == plan.Node_PROJECT && len(node.BindingTags) > 0 {
+		oldTag, newTag := node.BindingTags[0], copy.BindingTags[0]
+		for i := range node.ProjectList {
+			if coll, ok := builder.likeExplicitCollation[[2]int32{oldTag, int32(i)}]; ok {
+				builder.setLikeExplicitCollation(newTag, int32(i), coll)
+			}
+		}
+	}
 	if key := builder.derivedDomainKeys[id]; key != nil {
 		next := DeepCopyExpr(key)
 		remapCorrelatedSetDomainExpr(next, tags)
