@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1634,7 +1635,7 @@ func (builder *QueryBuilder) tryCoveringIndexScan(idxDef *plan.IndexDef, node *p
 
 	idxNode := &plan.Node{
 		NodeType:     plan.Node_TABLE_SCAN,
-		TableDef:     idxTableDef,
+		TableDef:     attachExplainIndexKeyCols(idxTableDef, node.TableDef, idxDef),
 		ObjRef:       idxObjRef,
 		ParentObjRef: DeepCopyObjectRef(node.ObjRef),
 		IndexScanInfo: plan.IndexScanInfo{
@@ -3553,7 +3554,7 @@ func (builder *QueryBuilder) tryIndexOnlyScanWithOrigFilters(idxDef *IndexDef, n
 
 	idxTableNode := &plan.Node{
 		NodeType:            plan.Node_TABLE_SCAN,
-		TableDef:            idxTableDef,
+		TableDef:            attachExplainIndexKeyCols(idxTableDef, node.TableDef, idxDef),
 		IndexScanInfo:       idxScanInfo,
 		ObjRef:              idxObjRef,
 		ParentObjRef:        node.ObjRef,
@@ -3629,7 +3630,7 @@ func (builder *QueryBuilder) trySpatialIndexOnlyScan(idxDef *IndexDef, node *pla
 
 	idxTableNodeID := builder.appendNode(&plan.Node{
 		NodeType:      plan.Node_TABLE_SCAN,
-		TableDef:      idxTableDef,
+		TableDef:      attachExplainIndexKeyCols(idxTableDef, node.TableDef, idxDef),
 		IndexScanInfo: idxScanInfo,
 		ObjRef:        idxObjRef,
 		ParentObjRef:  node.ObjRef,
@@ -4791,4 +4792,59 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 		}
 	}
 	return accessID, nil
+}
+
+const explainIndexKeyColsPropKey = "__mo_explain_index_key_cols"
+
+type explainIndexKeyColMeta struct {
+	Name    string `json:"n"`
+	TypeId  int32  `json:"t"`
+	Width   int32  `json:"w,omitempty"`
+	Scale   int32  `json:"s,omitempty"`
+	NotNull bool   `json:"nn,omitempty"`
+}
+
+// attachExplainIndexKeyCols clones idxTableDef and records the owning base
+// table's logical key column types/nullability in a TableDef property so
+// EXPLAIN FORMAT=TRADITIONAL can compute exact key_len even when an index-only
+// rewrite removes the base table scan.
+func attachExplainIndexKeyCols(idxTableDef, baseTableDef *plan.TableDef, idxDef *plan.IndexDef) *plan.TableDef {
+	if idxTableDef == nil || baseTableDef == nil || idxDef == nil {
+		return idxTableDef
+	}
+	metas := make([]explainIndexKeyColMeta, 0, len(idxDef.Parts))
+	for _, part := range idxDef.Parts {
+		if part == "" || strings.HasPrefix(part, catalog.AliasPrefix) {
+			continue
+		}
+		if pos, ok := baseTableDef.Name2ColIndex[part]; ok && pos >= 0 && int(pos) < len(baseTableDef.Cols) && baseTableDef.Cols[pos] != nil {
+			col := baseTableDef.Cols[pos]
+			metas = append(metas, explainIndexKeyColMeta{
+				Name:    col.Name,
+				TypeId:  col.Typ.Id,
+				Width:   col.Typ.Width,
+				Scale:   col.Typ.Scale,
+				NotNull: col.NotNull || col.Typ.NotNullable,
+			})
+		}
+	}
+	if len(metas) > 0 {
+		if raw, err := json.Marshal(metas); err == nil {
+			cloned := CloneTableDefForPlan(idxTableDef, true)
+			props := make([]*plan.PropertyDef, 0, len(idxTableDef.Props)+1)
+			for _, prop := range idxTableDef.Props {
+				if prop != nil && prop.Key == explainIndexKeyColsPropKey {
+					continue
+				}
+				props = append(props, prop)
+			}
+			props = append(props, &plan.PropertyDef{
+				Key:   explainIndexKeyColsPropKey,
+				Value: string(raw),
+			})
+			cloned.Props = props
+			return cloned
+		}
+	}
+	return idxTableDef
 }

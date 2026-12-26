@@ -167,9 +167,6 @@ func (c *MockCleaner) SetBackupProtection(protectedTS types.TS) error {
 	return nil
 }
 
-func (c *MockCleaner) UpdateBackupProtection(protectedTS types.TS) {
-}
-
 func (c *MockCleaner) RemoveBackupProtection() {
 }
 

@@ -23,50 +23,85 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// A previous scalar join preserves the outer rows. Its result is not
-// needed when all parameter references still bind to the left input.
-func (builder *QueryBuilder) beforeScalarJoins(root int32) int32 {
-	for {
+// Scalar joins and ordinary windows preserve the input rows. Use their
+// input only when the correlation and demand still bind there. In particular,
+// never cross a filter, rank restriction or page to obtain a larger domain.
+func (builder *QueryBuilder) correlatedSetRowInput(root int32) int32 {
+	for root >= 0 && int(root) < len(builder.qry.Nodes) {
 		node := builder.qry.Nodes[root]
-		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_SINGLE || node.IsRightJoin ||
-			len(node.Children) != 2 || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
+		if node == nil || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
 			node.NotCacheable || node.IsEnd || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 ||
-			len(node.ProjectList) != 0 || len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+			len(node.ProjectList) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+			return root
+		}
+		switch node.NodeType {
+		case plan.Node_JOIN:
+			if node.JoinType != plan.Node_SINGLE || node.IsRightJoin || len(node.Children) != 2 || len(node.OrderBy) != 0 {
+				return root
+			}
+		case plan.Node_WINDOW, plan.Node_PARTITION:
+			if len(node.Children) != 1 {
+				return root
+			}
+		default:
 			return root
 		}
 		root = node.Children[0]
 	}
+	return root
 }
 
-// repeatableCorrelatedSetPage admits a small, primary-key-ordered page only
-// when each read selects the same rows and can use an ordered scan.
-func (builder *QueryBuilder) repeatableCorrelatedSetPage(root int32, scan *plan.Node, columns []*Expr) *plan.Node {
+// A copied page must select the same rows. Preserve the original input
+// (including WHERE) and the order through the unique key. For an exact
+// domain only, use the scan row identity to break otherwise unspecified
+// ties in both reads. Never impose an order just to optimize a total arm.
+func (builder *QueryBuilder) prepareCorrelatedSetPage(root int32, scan *plan.Node, key *Expr, columns []*Expr, exact bool) *plan.Node {
 	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || builder.sqlCalcFoundRows || scan == nil || scan.TableDef == nil ||
 		len(scan.BindingTags) != 1 {
 		return nil
 	}
-	page := builder.qry.Nodes[builder.beforeScalarJoins(root)]
-	if _, ok := correlatedSetInputBeforePage(page); !ok {
+	page := builder.qry.Nodes[builder.correlatedSetRowInput(root)]
+	input, ok := correlatedSetInputBeforePage(page)
+	if !ok || len(page.BindingTags) != 0 || !staticIntegerLiteral(page.Limit) ||
+		page.Offset != nil && !staticIntegerLiteral(page.Offset) || blockTopLimit(page.Limit, page.Offset) == nil {
 		return nil
 	}
-	if page.Children[0] != scan.NodeId || len(page.BindingTags) != 0 || len(page.OrderBy) != 1 ||
-		!staticIntegerLiteral(page.Limit) || page.Offset != nil && !staticIntegerLiteral(page.Offset) ||
-		blockTopLimit(page.Limit, page.Offset) == nil || !builder.correlatedSetValueDomainSafe(scan.NodeId, columns) {
+	if input != scan.NodeId {
+		filter := builder.qry.Nodes[input]
+		if !exact || filter.NodeType != plan.Node_FILTER || len(filter.Children) != 1 || filter.Children[0] != scan.NodeId {
+			return nil
+		}
+	}
+	if key.GetCol() == nil || scan.SampleFunc != nil || len(scan.RuntimeFilterProbeList) != 0 ||
+		!builder.correlatedSetValueDomainInputSafe(input, columns, exactSetDomain, nil) {
 		return nil
 	}
-	order := page.OrderBy[0]
-	if order == nil || order.Expr == nil || order.Expr.GetCol() == nil ||
-		!types.T(order.Expr.Typ.Id).IsInteger() ||
-		!canPushPrimaryKeyOrderedLimit(scan, order.Expr.GetCol()) || !packedOrderMatchesColumn(order, order.Expr.Typ) {
+	// For total arms, only duplicate pagination when the scan can provide
+	// the order cheaply. An exact domain needs the page for correctness.
+	if !exact && (len(page.OrderBy) == 0 || !canPushPrimaryKeyOrderedLimit(scan, key.GetCol())) {
 		return nil
 	}
-	// A single integer primary key is both a total order and the row identity.
-	// Other types and composite keys need their own comparison proof.
-	key := scan.TableDef.Pkey
-	if len(key.Names) != 1 || key.Names[0] != key.PkeyColName ||
-		scan.TableDef.Cols[order.Expr.GetCol().ColPos].Typ.Id != order.Expr.Typ.Id {
-		return nil
+	for i, order := range page.OrderBy {
+		expr := order.GetExpr()
+		col := expr.GetCol()
+		if col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) ||
+			scan.TableDef.Cols[col.ColPos].Typ.Id != expr.Typ.Id {
+			return nil
+		}
+		if col.ColPos == key.GetCol().ColPos {
+			if i+1 == len(page.OrderBy) {
+				return page
+			}
+			// The original sort still evaluates any trailing keys.
+			ordered := *page
+			ordered.OrderBy = page.OrderBy[: i+1 : i+1]
+			return &ordered
+		}
+		if !exact || !types.T(expr.Typ.Id).IsInteger() {
+			return nil
+		}
 	}
+	page.OrderBy = append(page.OrderBy, &plan.OrderBySpec{Expr: DeepCopyExpr(key), Flag: plan.OrderBySpec_INTERNAL})
 	return page
 }
 
@@ -176,7 +211,7 @@ type setDomainMode uint8
 
 const (
 	ordinarySetDomain setDomainMode = iota
-	scalarSetDomain
+	exactSetDomain
 	aggregateSetDomain
 )
 
@@ -202,6 +237,16 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 			}
 			seenTags[tag] = true
 		}
+		if node.NodeType == plan.Node_SORT && mode == exactSetDomain && len(columns) > 0 &&
+			id == builder.correlatedSetRowInput(root) {
+			// The branch guard needs the preceding scalar on this page.
+			// Use the same boundary proof as a direct copy of the page.
+			scan, key, _, _ := builder.correlatedSetScanDomain(id, columns[0].GetCorr().RelPos)
+			page := builder.prepareCorrelatedSetPage(id, scan, key, columns, true)
+			// A shortened order would still copy unproved trailing expressions.
+			// Keep the input in this walk's shared binding and node checks.
+			return page != nil && len(page.OrderBy) == len(node.OrderBy) && visit(node.Children[0])
+		}
 		if node.Limit != nil || node.Offset != nil || node.RankOption != nil || node.NotCacheable ||
 			len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
 			return false
@@ -226,8 +271,10 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				!node.IsRightJoin && !node.IsEnd && len(node.BindingTags) == 1 &&
 				len(node.FilterList) == 0 && len(node.BlockFilterList) == 0 &&
 				slices.ContainsFunc(filters, func(e *Expr) bool { return containsTag(e, node.BindingTags[0]) })
+			single := mode == exactSetDomain && node.JoinType == plan.Node_SINGLE &&
+				!node.IsRightJoin && !node.IsEnd && node.SingleJoinDistinctKey == nil
 			ordinary := len(node.BindingTags) == 0 &&
-				(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT)
+				(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT || single)
 			if len(node.Children) != 2 || len(node.ProjectList) != 0 || !mark && !ordinary {
 				return false
 			}
@@ -236,7 +283,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				return false
 			}
 		case plan.Node_UNION_ALL:
-			if !forAggregate || len(node.Children) != 2 || len(node.BindingTags) != 1 || node.IsEnd ||
+			if mode == ordinarySetDomain || len(node.Children) != 2 || len(node.BindingTags) != 1 || node.IsEnd ||
 				len(node.OnList) != 0 || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 {
 				return false
 			}
@@ -250,11 +297,7 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				}
 				// Parameters are fixed for this execution, including in the
 				// original WHERE below an outer grouping.
-				if mode == scalarSetDomain && id == root && node.NodeType == plan.Node_FILTER &&
-					correlatedScalarDomainPredicateSafe(expr) {
-					continue
-				}
-				if forAggregate && node.NodeType == plan.Node_FILTER {
+				if mode != ordinarySetDomain && node.NodeType == plan.Node_FILTER {
 					if !correlatedScalarDomainPredicateSafe(expr) {
 						return false
 					}
@@ -273,6 +316,20 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 					return false
 				}
 			}
+		}
+		if id == root && domainNeedsOnlyGroupKeys(node, filters) {
+			// Match the key-only projection in copyCorrelatedDomainInput.
+			// A scalar used by an aggregate can be skipped only if every
+			// grouping expression still binds to the remaining input.
+			if !visit(builder.correlatedSetRowInput(node.Children[0])) {
+				return false
+			}
+			for _, key := range node.GroupBy {
+				if !containsOnlyTags(key, seenTags) {
+					return false
+				}
+			}
+			return true
 		}
 		for _, child := range node.Children {
 			if !visit(child) {
@@ -318,6 +375,9 @@ func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, 
 		for _, expr := range list {
 			remapCorrelatedSetDomainExpr(expr, tags)
 		}
+	}
+	for _, order := range copy.OrderBy {
+		remapCorrelatedSetDomainExpr(order.Expr, tags)
 	}
 	for i, old := range node.BindingTags {
 		copy.BindingTags[i] = builder.genNewBindTag()
@@ -421,7 +481,7 @@ func (builder *QueryBuilder) copyCorrelatedDomainInput(root int32, ctx *BindCont
 	// Both the semi join and DISTINCT ignore duplicates. When only
 	// group keys are needed, project them without repeating aggregation.
 	if node := builder.qry.Nodes[input]; domainNeedsOnlyGroupKeys(node, filters) {
-		child := builder.copyCorrelatedSetInput(node.Children[0], ctx, tags)
+		child := builder.copyCorrelatedSetInput(builder.correlatedSetRowInput(node.Children[0]), ctx, tags)
 		keys := DeepCopyExprList(node.GroupBy)
 		for _, key := range keys {
 			remapCorrelatedSetDomainExpr(key, tags)

@@ -74,6 +74,44 @@ ALTER TABLE tiup.employee MODIFY COLUMN id BIGINT AUTO_INCREMENT;
 SELECT id FROM t WHERE k = 'abc' ORDER BY id;
 ```
 
+### 浮点键和二进制前缀索引
+
+从 4.2.9 升级时，先停写并保留可恢复的原始备份。在隔离副本上等待目录升级完成，再以各租户管理员身份逐库执行下列盘点。对物理克隆、快照和 PITR 恢复出来的表也执行同一检查。升级不会自动决定冲突行的归属。
+
+```sql
+SELECT t.relname, t.rel_id, i.name, i.type, i.ordinal_position, i.column_name,
+       CASE WHEN LENGTH(c.attr_enum) > 0 THEN mo_show_visible_bin_enum(c.atttyp, c.attr_enum)
+            ELSE mo_show_visible_bin(c.atttyp, 3) END AS column_type,
+       mo_index_sub_part(i.algo_params, i.column_name) AS prefix_len,
+       i.algo_params
+FROM mo_catalog.mo_tables t
+JOIN mo_catalog.mo_indexes i ON i.table_id = t.rel_id
+LEFT JOIN mo_catalog.mo_columns c ON c.att_relname_id = t.rel_id AND c.attname = i.column_name
+WHERE t.account_id = current_account_id() AND t.reldatabase = DATABASE()
+ORDER BY t.relname, i.name, i.ordinal_position;
+```
+
+保留完整索引的所有列，包含不可见索引。对照 `SHOW CREATE TABLE` 核对列和前缀。参数无法解析时 `prefix_len` 也可能为空。遇到缺列、未知编码或父表和分区叶定义不一致时，先查清差异再切换。分区表须逐叶核对，并按实际约束范围检查跨分区冲突，参见[分区表的盘点和影子表切换](enum_set_index_upgrade_42.md)。
+
+- 对含 `FLOAT` 或 `DOUBLE` 的主键和唯一键，检查是否有不同物理键在数值比较时相等。旧数据可能同时保存负零和正零。即使查询已能返回所有匹配，仍要解决重复键。
+- 对 `BINARY`、`VARBINARY`、`BLOB` 的正长度前缀，检查 `algo_params` 中的 `binary_prefix_encoding`。未标记的唯一和普通前缀索引均须重建。需要计算旧索引键的写入会报 `offline rebuild`。仅更新非索引列可能成功，不能据此放流。
+
+以下示例分别检查浮点主键和两字节唯一前缀。按基础行全表扫描，核对执行计划。二进制值 `0xC3A941` 和 `0xC3A942` 的前两个字节均为 `C3A9`。用十六进制的前四位检查可避免按字符截断。
+
+```sql
+SELECT k+0 AS numeric_key, COUNT(*) FROM floats_src
+GROUP BY k+0 HAVING COUNT(*) > 1;
+
+SELECT LEFT(HEX(k), 4) AS prefix_hex, COUNT(*) FROM bytes_src IGNORE INDEX(uk)
+WHERE k IS NOT NULL GROUP BY LEFT(HEX(k), 4) HAVING COUNT(*) > 1;
+```
+
+复合键需将所有键列按定义顺序加入分组，用实际前缀长度及对应的比较规则。唯一键任一分量为 NULL 的行不参与冲突判定。示例用于定位冲突，最终以目标表重建及唯一性校验为准。
+
+发现冲突后保留原表，由数据负责人明确每一行的目标键。用核准的映射从基础行写入新建的空表，或在无冲突时按原定义重建受影响的索引。禁止直接补写目录标记。切换前核对所有主键、关联外键、行值及依赖索引，确认二进制前缀已标记为 `bytes_v1`。比较全表和索引路径的查询结果，检查 JOIN 的实际行对，验证非冲突写入、重复键拒绝、回滚及重启后的结果。任一项未通过时保留备份并继续停流。
+
+可用[跨版本回归脚本](../../test/upgrade/index_keys.sh)在一次性测试集群上演练。依次在 4.2.9 运行 `seed`、停机升级且目录就绪后运行 `upgrade`、重启后运行 `verify`。脚本创建专用测试库，示例中给两行分配的新值仅适用于测试数据。
+
 ## 客户端与事务
 
 | 场景 | 升级后行为 | 迁移检查 |

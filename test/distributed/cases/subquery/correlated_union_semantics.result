@@ -87,6 +87,71 @@ execute p using @first_key;
 execute p using @second_key;
 ➤ id[4,32,0]
 deallocate prepare p;
+insert into page_outer values (4,1,1),(5,1,2),(6,1,null),(7,9,1);
+prepare p from 'select o.id from page_outer o where o.a=? and exists (select case when x.v=o.b then 1 else 2 end from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 1 from inner_t y where y.k=o.a limit 1 offset 1) order by o.id';
+execute p using @first_key,@first_key;
+➤ id[4,32,0]  𝄀
+5  𝄀
+6
+set @missing_key=9;
+set @invalid_key='bad';
+execute p using @missing_key,@invalid_key;
+➤ id[4,32,0]
+execute p using @first_key,@invalid_key;
+invalid argument cast to int, bad value bad
+execute p using @first_key,@second_key;
+➤ id[4,32,0]  𝄀
+4  𝄀
+6
+deallocate prepare p;
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by o.id limit 1 offset 6';
+execute p using @invalid_key;
+➤ id[4,32,0]  ¦  miss[-7,1,0]  𝄀
+7  ¦  1
+deallocate prepare p;
+prepare p from 'select o.id+1 as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+execute p using @invalid_key;
+➤ ord[-5,64,0]  ¦  miss[-7,1,0]  𝄀
+8  ¦  1
+deallocate prepare p;
+prepare p from 'select o.id, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by (miss)+0,o.id limit 1';
+execute p using @invalid_key;
+invalid argument cast to int, bad value bad
+execute p using @second_key;
+➤ id[4,32,0]  ¦  miss[-7,1,0]  𝄀
+2  ¦  0
+deallocate prepare p;
+prepare unsafe_page from 'select abs(o.id) as ord, not exists (select x.v from inner_t x where x.k=o.a and (x.v=o.b or x.v=?) union select 99 limit 1 offset 1) as miss from page_outer o order by 1 limit 1 offset 6';
+correlated set without a safe evaluation boundary is not yet implemented
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.id desc,o.b limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+7  ¦  null
+select o.id,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o order by o.a desc,o.id limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+7  ¦  null
+prepare p from 'select o.id,(select cast(concat(''bad'',i.v) as signed) from inner_t i where i.k=o.a union all select 88 from inner_t i where i.k=o.id and i.k=3) as n from page_outer o where o.id>=? order by o.id limit 1 offset 1';
+execute p using @first_key;
+invalid argument cast to int, bad value bad2
+execute p using @second_key;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  88
+execute p using @missing_key;
+➤ id[4,32,0]  ¦  n[-5,64,0]
+deallocate prepare p;
+select o.id,if(o.id<=3,11,(select cast(concat('bad',i.v) as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100)) as n from page_outer o where o.id>=2 order by o.id limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  11
+select o.id,(select length(concat('abc',i.v)) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 order by coalesce(n,0)+greatest(o.b,1) desc limit 1 offset 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  null
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=1 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+➤ a[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  9
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id<=3 group by o.a having max(o.b)=2 order by n+max(o.b)+row_number() over(order by o.a) desc limit 1;
+invalid argument cast to int, bad value bad
+select o.a,(select cast(if(i.k=2,'bad','9') as signed) from inner_t i where i.k=o.a union all select 0 from inner_t i where i.k=o.a and i.k>100) as n from page_outer o where o.id=1 group by o.a order by n+max(n) desc limit 1;
+➤ a[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  9
 drop table page_outer;
 select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 ➤ id[4,32,0]  ¦  hit[-7,1,0]  ¦  miss[-7,1,0]  𝄀
@@ -634,6 +699,11 @@ select case when o.id=0 then (select sum(v) from fallible where k<o.id) else 42 
 42
 select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
 invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=2;
+➤ n[3,38,0]  𝄀
+99999999999999999999999999999999999999
+select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=3;
+invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
 update fallible set s='1' where k=1;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=2;
 ➤ n[-5,64,0]  𝄀
@@ -664,6 +734,109 @@ execute p using @fallible_id;
 ➤ n[-5,64,0]  𝄀
 1
 deallocate prepare p;
+insert into fallible(k,s) values (3,'10'),(4,'50');
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n desc limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+4  ¦  50
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by ((n)) limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  10
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by coalesce(n+0,0) desc limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+4  ¦  50
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by n+(select max(v) from scalar_i) desc limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+4  ¦  50
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  null  𝄀
+0  ¦  null  𝄀
+2  ¦  7  𝄀
+3  ¦  8  𝄀
+4  ¦  50
+select o.id,if((select v from scalar_i where k=o.id)>0,7,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=2 order by n+o.id limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  7
+select coalesce((select v from scalar_i where k=o.id and v<0),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100)) as n from scalar_o o where o.id=2;
+invalid argument cast to int, bad value bad
+select coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id)) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select o.id,coalesce((select v from scalar_i where k=o.id),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>0 union all select 0 from fallible where k=o.id and cast(s as signed)<0)) as n from scalar_o o order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  null  𝄀
+0  ¦  null  𝄀
+2  ¦  7  𝄀
+3  ¦  8  𝄀
+4  ¦  50
+select coalesce((select v from scalar_i where k=o.id and v<0),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id=2;
+invalid argument cast to int, bad value bad
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union all select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select o.id,coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>0 union select k from fallible where k=o.id and cast(s as signed)>0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+2  ¦  7  𝄀
+4  ¦  4
+select coalesce((select v from scalar_i where k=o.id),(select k from fallible where k=o.id and cast(s as signed)>10 union select 0 from fallible where k=o.id and cast(s as signed)>20)) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<>3 union all select v from scalar_i where k=o.id and k=3)) as n from scalar_o o where o.id>=2 order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  7  𝄀
+3  ¦  8  𝄀
+4  ¦  50
+select o.id,coalesce((select v from scalar_i where k=o.id union all select 0 from scalar_i where k=o.id and k<0),(select cast(s as signed) from fallible where k=o.id union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id in (2,4) order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  7  𝄀
+4  ¦  50
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and cast(s as signed)>10 union select 50 from fallible where k=o.id and k=4)) as n from scalar_o o where o.id>=2 order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  7  𝄀
+3  ¦  null  𝄀
+4  ¦  50
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id>=2 order by o.id limit 1 offset 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  50
+select o.id,(select 50 from fallible where k=o.id and cast(s as signed)>0 union select 50 from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select (select 50 from fallible where k=o.id and cast(s as signed)>0 union select cast(s as signed) from fallible where k=o.id and k>=3) as n from scalar_o o where o.id=2;
+invalid argument cast to int, bad value bad
+select (select v from fallible where k=o.id and cast(s as signed)>0 union select 0 from fallible where k=o.id and k=4) as n from scalar_o o where o.id=4;
+Subquery returns more than 1 row
+select o.id,(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0) as n from scalar_o o where o.id>=3 order by o.id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+select o.id,coalesce((select v from scalar_i where k=o.id),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+2  ¦  7  𝄀
+4  ¦  4
+select o.id,coalesce((select v from scalar_i where k=o.id),(select avg(k) from fallible where k=o.id and cast(s as signed)>0 group by k union select 4 from fallible where k=o.id and k>=4)) as n from scalar_o o where o.id>=2 order by o.id limit 2 offset 1;
+➤ id[4,32,0]  ¦  n[8,53,31]  𝄀
+3  ¦  8.0  𝄀
+4  ¦  4.0
+select o.id,coalesce((select v from scalar_i where k=o.id and k<>2),(select max(k) from fallible where k=o.id and cast(s as signed)>0 group by k union all select k from fallible where k=o.id and k<0)) as n from scalar_o o where o.id in (2,4) order by o.id;
+invalid argument cast to int, bad value bad
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n>0,0,(select v from scalar_i)) limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  10
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n<0,0,(select v from scalar_i)) limit 1;
+Subquery returns more than 1 row
+select o.id,coalesce((select v from scalar_i where k=o.id and k=2),(select cast(s as signed) from fallible where k=o.id and k<=3 and abs(k)>0 union all select cast(s as signed)+k from fallible where k=o.id and k>3)) n from scalar_o o where o.id>=2 order by o.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  7  𝄀
+3  ¦  10  𝄀
+4  ¦  54
+select (select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=3 order by n+if(n=10,0,(select v from scalar_i where k=o.id)),o.id limit 1;
+➤ n[-5,64,0]  𝄀
+50
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select 0 from fallible where k=o.id and k>100) n from scalar_o o where o.id>=2 order by n+(select null),o.id limit 1;
+correlated set without a safe evaluation boundary is not yet implemented
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by if(o.id=2,0,n) desc limit 1;
+correlated set without a safe evaluation boundary is not yet implemented
+select distinct o.id,(select cast(s as signed) from fallible where k=o.id union select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=3 order by 1 limit 1;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  10
+select o.id,(select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id>=2 order by n+0 desc limit 1;
+invalid argument cast to int, bad value bad
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  ¦  e[12,-1,0]  𝄀
 0  ¦  null  ¦  null  𝄀

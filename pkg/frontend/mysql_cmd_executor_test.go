@@ -6236,171 +6236,80 @@ func TestDataBranchDiffAndMergeAllowExplicitTransaction(t *testing.T) {
 }
 
 func TestMysqlCmdExecutor_HandleShowBackendServers(t *testing.T) {
-	sid := ""
-	runtime.RunTest(
-		sid,
-		func(rt runtime.Runtime) {
-			ctx := context.TODO()
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-
-			eng := mock_frontend.NewMockEngine(ctrl)
-			eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			eng.EXPECT().Database(ctx, gomock.Any(), nil).Return(nil, nil).AnyTimes()
-			txnClient := mock_frontend.NewMockTxnClient(ctrl)
-
-			sv, err := getSystemVariables("test/system_vars_config.toml")
-			if err != nil {
-				t.Error(err)
-			}
-			pu := config.NewParameterUnit(sv, eng, txnClient, nil)
-			pu.SV.SkipCheckUser = true
-			setPu("", pu)
-			ioses, err := NewIOSession(&testConn{}, pu, "")
-			if err != nil {
-				t.Error(err)
-			}
-			proto := NewMysqlClientProtocol(sid, 0, ioses, 1024, pu.SV)
-
-			ses := NewSession(ctx, sid, proto, nil)
-			proto.SetSession(ses)
-			//ses.proto = proto
-
-			convey.Convey("no labels", t, func() {
-				ses.mrs = &MysqlResultSet{}
-				cluster := clusterservice.NewMOCluster(
-					sid,
-					nil,
-					0,
-					clusterservice.WithDisableRefresh(),
-					clusterservice.WithServices(
-						[]metadata.CNService{
-							{
-								ServiceID:  "s1",
-								SQLAddress: "addr1",
-								WorkState:  metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s2",
-								SQLAddress: "addr2",
-								WorkState:  metadata.WorkState_Working,
-							},
-						},
-						nil,
-					),
-				)
-				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
-				defer cluster.Close()
-				ses.SetTenantInfo(&TenantInfo{Tenant: "t1"})
-				proto.connectAttrs = map[string]string{}
-				ec := newTestExecCtx(ctx, ctrl)
-
-				err = handleShowBackendServers(ses, ec)
-				require.NoError(t, err)
-				rs := ses.GetMysqlResultSet()
-				require.Equal(t, uint64(4), rs.GetColumnCount())
-				require.Equal(t, uint64(2), rs.GetRowCount())
-			})
-
-			convey.Convey("filter label", t, func() {
-				ses.mrs = &MysqlResultSet{}
-				cluster := clusterservice.NewMOCluster(
-					sid,
-					nil,
-					0,
-					clusterservice.WithDisableRefresh(),
-					clusterservice.WithServices(
-						[]metadata.CNService{
-							{
-								ServiceID:  "s1",
-								SQLAddress: "addr1",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t1"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s2",
-								SQLAddress: "addr2",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t2"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s3",
-								SQLAddress: "addr3",
-								WorkState:  metadata.WorkState_Working,
-							},
-						},
-						nil,
-					),
-				)
-				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
-				ses.SetTenantInfo(&TenantInfo{Tenant: "t1"})
-				proto.connectAttrs = map[string]string{}
-				ec := newTestExecCtx(ctx, ctrl)
-
-				err = handleShowBackendServers(ses, ec)
-				require.NoError(t, err)
-				rs := ses.GetMysqlResultSet()
-				require.Equal(t, uint64(4), rs.GetColumnCount())
-				require.Equal(t, uint64(1), rs.GetRowCount())
-
-				row, err := rs.GetRow(ctx, 0)
-				require.NoError(t, err)
-				require.Equal(t, "s1", row[0])
-				require.Equal(t, "addr1", row[1])
-			})
-
-			convey.Convey("filter label sys account", t, func() {
-				ses.mrs = &MysqlResultSet{}
-				cluster := clusterservice.NewMOCluster(
-					sid,
-					nil,
-					0,
-					clusterservice.WithDisableRefresh(),
-					clusterservice.WithServices(
-						[]metadata.CNService{
-							{
-								ServiceID:  "s1",
-								SQLAddress: "addr1",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t1"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s2",
-								SQLAddress: "addr2",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t2"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s3",
-								SQLAddress: "addr3",
-								WorkState:  metadata.WorkState_Working,
-							},
-						},
-						nil,
-					),
-				)
-				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
-				ses.SetTenantInfo(&TenantInfo{Tenant: "sys", User: "dump"})
-				proto.connectAttrs = map[string]string{}
-				ec := newTestExecCtx(ctx, ctrl)
-
-				err = handleShowBackendServers(ses, ec)
-				require.NoError(t, err)
-				rs := ses.GetMysqlResultSet()
-				require.Equal(t, uint64(4), rs.GetColumnCount())
-				require.Equal(t, uint64(3), rs.GetRowCount())
-			})
+	labeled := []metadata.CNService{
+		{
+			ServiceID:  "s1",
+			SQLAddress: "addr1",
+			WorkState:  metadata.WorkState_Working,
+			Labels:     map[string]metadata.LabelList{"account": {Labels: []string{"t1"}}},
 		},
-	)
+		{
+			ServiceID:  "s2",
+			SQLAddress: "addr2",
+			WorkState:  metadata.WorkState_Working,
+			Labels:     map[string]metadata.LabelList{"account": {Labels: []string{"t2"}}},
+		},
+		{ServiceID: "s3", SQLAddress: "addr3", WorkState: metadata.WorkState_Working},
+	}
+	for _, tc := range []struct {
+		name   string
+		tenant *TenantInfo
+		cns    []metadata.CNService
+		want   [][]any
+	}{
+		{
+			name:   "no labels",
+			tenant: &TenantInfo{Tenant: "t1"},
+			cns: []metadata.CNService{
+				{ServiceID: "s1", SQLAddress: "addr1", WorkState: metadata.WorkState_Working},
+				{ServiceID: "s2", SQLAddress: "addr2", WorkState: metadata.WorkState_Working},
+			},
+			want: [][]any{
+				{"s1", "addr1", "Working", ""},
+				{"s2", "addr2", "Working", ""},
+			},
+		},
+		{
+			name:   "filter by account",
+			tenant: &TenantInfo{Tenant: "t1"},
+			cns:    labeled,
+			want:   [][]any{{"s1", "addr1", "Working", "account:t1;"}},
+		},
+		{
+			name:   "sys dump sees all servers",
+			tenant: &TenantInfo{Tenant: "sys", User: "dump"},
+			cns:    labeled,
+			want: [][]any{
+				{"s1", "addr1", "Working", "account:t1;"},
+				{"s2", "addr2", "Working", "account:t2;"},
+				{"s3", "addr3", "Working", ""},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sid := t.Name()
+			rt := runtime.DefaultRuntime()
+			runtime.SetupServiceBasedRuntime(sid, rt)
+			defer runtime.RemoveServiceBasedRuntime(sid, rt)
+			cluster := clusterservice.NewMOCluster(sid, nil, 0,
+				clusterservice.WithDisableRefresh(),
+				clusterservice.WithServices(tc.cns, nil),
+			)
+			defer cluster.Close()
+			rt.SetGlobalVariables(runtime.ClusterService, cluster)
 
+			ses := &Session{feSessionImpl: feSessionImpl{
+				service: sid,
+				tenant:  tc.tenant,
+				respr:   &NullResp{username: tc.tenant.User},
+				mrs:     &MysqlResultSet{},
+			}}
+			require.NoError(t, handleShowBackendServers(ses, &ExecCtx{reqCtx: t.Context()}))
+			rs := ses.GetMysqlResultSet()
+			require.Equal(t, uint64(4), rs.GetColumnCount())
+			require.ElementsMatch(t, tc.want, rs.Data)
+		})
+	}
 }
 
 func Test_RecordParseErrorStatement(t *testing.T) {
@@ -6522,12 +6431,20 @@ func Test_getExplainOption(t *testing.T) {
 	})
 	require.NotNil(t, err)
 
+	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "tree"}})
+	require.Nil(t, err)
+	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TREE)
+
+	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "traditional"}})
+	require.Nil(t, err)
+	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TRADITIONAL)
+
 	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "dot"}})
 	require.NotNil(t, err)
 
 	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "???"}})
 	require.NotNil(t, err)
-	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "traditional"}})
+	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "xml"}})
 	require.NotNil(t, err)
 
 	// other

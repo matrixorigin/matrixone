@@ -52,11 +52,13 @@ type FormatSettings struct {
 }
 
 type ExplainDataBuffer struct {
-	Start       int
-	End         int
-	CurrentLine int
-	NodeSize    int
-	Lines       []string
+	Start           int
+	End             int
+	CurrentLine     int
+	NodeSize        int
+	Lines           []string
+	TraditionalRows []ExplainTraditionalRow
+	treeStyle       bool
 }
 
 func NewExplainDataBuffer() *ExplainDataBuffer {
@@ -87,7 +89,18 @@ func calcSpaceNum(level int) int {
 
 func (buf *ExplainDataBuffer) PushNewLine(line string, isNewNode bool, level int) {
 	prefix := ""
-	if level <= 0 {
+	if buf.treeStyle {
+		indentLevel := level
+		if indentLevel < 0 {
+			indentLevel = 0
+		}
+		if isNewNode {
+			prefix = strings.Repeat("    ", indentLevel) + "-> "
+		} else {
+			prefix = strings.Repeat("    ", indentLevel+1)
+		}
+		line = strings.TrimRight(line, " ")
+	} else if level <= 0 {
 		if isNewNode {
 			prefix += ""
 		} else {
@@ -132,10 +145,12 @@ func (buf *ExplainDataBuffer) ToString() string {
 type ExplainFormat int32
 
 const (
-	EXPLAIN_FORMAT_TEXT ExplainFormat = 0
-	EXPLAIN_FORMAT_XML  ExplainFormat = 1
-	EXPLAIN_FORMAT_JSON ExplainFormat = 2
-	EXPLAIN_FORMAT_DOT  ExplainFormat = 3
+	EXPLAIN_FORMAT_TEXT        ExplainFormat = 0
+	EXPLAIN_FORMAT_XML         ExplainFormat = 1
+	EXPLAIN_FORMAT_JSON        ExplainFormat = 2
+	EXPLAIN_FORMAT_DOT         ExplainFormat = 3
+	EXPLAIN_FORMAT_TREE        ExplainFormat = 4
+	EXPLAIN_FORMAT_TRADITIONAL ExplainFormat = 5
 )
 
 type ExplainOptions struct {

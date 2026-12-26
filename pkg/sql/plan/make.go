@@ -144,6 +144,14 @@ func makePlan2Decimal128ConstNullExpr() *plan.Expr {
 	}
 }
 
+func makeTypedNull(typ plan.Type) *plan.Expr {
+	typ.NotNullable = false
+	return &plan.Expr{
+		Typ:  typ,
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+	}
+}
+
 func makePlan2NullConstExprWithType() *plan.Expr {
 	return &plan.Expr{
 		Expr: &plan.Expr_Lit{

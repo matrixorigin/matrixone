@@ -200,7 +200,7 @@ func TestRebuildPreparedExplainJSONKeepsExplainColumn(t *testing.T) {
 }
 
 func TestPreparedExplainJSONResultColumnIsExplainForEveryExplainKind(t *testing.T) {
-	jsonOptions := []tree.OptionElem{{Name: tree.FormatOption, Value: "'json'"}}
+	jsonOptions := []tree.OptionElem{{Name: tree.FormatOption, Value: "json"}}
 	preparedQuery := &planPb.Plan{Plan: &planPb.Plan_Query{Query: &planPb.Query{}}}
 
 	analyze := tree.NewExplainAnalyze(&tree.Select{}, "json")

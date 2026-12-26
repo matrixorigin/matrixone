@@ -129,15 +129,6 @@ func (c *checkpointCleaner) SetBackupProtection(ts types.TS) error {
 	return c.setBackupProtection(types.Uuid{}, ts)
 }
 
-func (c *checkpointCleaner) UpdateBackupProtection(ts types.TS) {
-	b := &c.backupProtection
-	b.Lock()
-	defer b.Unlock()
-	if _, ok := b.byOwner[types.Uuid{}]; ok {
-		b.byOwner[types.Uuid{}] = backupLease{ts: ts, renewed: time.Now()}
-	}
-}
-
 func (c *checkpointCleaner) RemoveBackupProtection() {
 	c.RemoveBackupLease(types.Uuid{})
 }

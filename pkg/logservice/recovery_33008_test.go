@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -610,8 +611,28 @@ func TestInitialHAKeeperOrphanRestoresQuorum(t *testing.T) {
 	require.NoError(t, native.StartReplica(members, false, hakeeper.NewStateMachine, getRaftConfig(shard, 3)))
 	require.True(t, native.HasNodeInfo(shard, 3))
 	require.Equal(t, int64(-1), services[2].store.getReplicaID(shard))
-	closeStore(2)
-	closeStore(0)
+	// Both voters must restart at their original Raft addresses. Check that
+	// Close released each listener, then hold its port while the other voter
+	// shuts down or recovers. Only Dragonboat serves Raft traffic.
+	pause := func(i int) func() {
+		t.Helper()
+		closeStore(i)
+		port, err := net.Listen("tcp4", configs[i].RaftAddress)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if port != nil {
+				require.NoError(t, port.Close())
+			}
+		})
+		return func() {
+			t.Helper()
+			require.NoError(t, port.Close())
+			port = nil
+			open(i)
+		}
+	}
+	restartThird := pause(2)
+	restartFirst := pause(0)
 
 	prefix := pb.ShardInfoQueryResult{ShardID: shard, Epoch: 2, Replicas: map[uint64]pb.ReplicaInfo{
 		1: {UUID: members[1]}, 2: {UUID: members[2]},
@@ -640,14 +661,14 @@ func TestInitialHAKeeperOrphanRestoresQuorum(t *testing.T) {
 		defer cancel()
 		require.NoError(t, s.BootstrapHAKeeper(ctx, configs[2]))
 	}
-	open(2)
+	restartThird()
 	waitForRecoveryPeers(t, t.Context(), phaseTimeout, services[1], services[2])
 	bootstrapStore()
 	require.Equal(t, int64(3), services[2].store.getReplicaID(shard), "the valid voter must reopen")
 	require.Equal(t, members, readMembership(1).Nodes)
 
 	// A newer peer view proves retirement even when another peer has a prefix.
-	open(0)
+	restartFirst()
 	waitForRecoveryPeers(t, t.Context(), phaseTimeout, services[0], services[1])
 	services[2].store.removeMetadata(shard, 3)
 	closeStore(2)

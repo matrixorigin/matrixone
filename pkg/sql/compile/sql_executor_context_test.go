@@ -609,3 +609,19 @@ func TestInternalExecutorRollbackPreservesTypedError(t *testing.T) {
 		})
 	}
 }
+
+func TestInternalStatementContextSuppressesInheritedJSONMergeWarning(t *testing.T) {
+	parent := plan.WithJSONMergeWarningContext(
+		context.Background(), nil, plan.JSONMergeWarningUser)
+	internal := markInternalJSONMergeWarningContext(
+		newInternalStatementContext(parent))
+
+	origin, ok := plan.JSONMergeWarningOriginFromContext(internal)
+	require.True(t, ok)
+	require.Equal(t, plan.JSONMergeWarningInternalReprepare, origin)
+
+	// Parent context must keep its user origin unchanged.
+	parentOrigin, parentOK := plan.JSONMergeWarningOriginFromContext(parent)
+	require.True(t, parentOK)
+	require.Equal(t, plan.JSONMergeWarningUser, parentOrigin)
+}

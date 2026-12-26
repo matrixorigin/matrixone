@@ -309,15 +309,17 @@ type PrepareStmt struct {
 	OnlyFullGroupBy       bool
 	// onlyFullGroupBySet distinguishes a captured disabled mode from legacy or
 	// minimal in-memory fixtures that predate this plan dependency.
-	onlyFullGroupBySet bool
-	timeZone           *time.Location
-	ParamTypes         []byte
-	ColDefData         [][]byte
-	IsCloudNonuser     bool
-	proc               *process.Process
-	remapDb            map[string]string
-	defaultDatabase    string
-	userVariableTypes  []userVariableTypeDependency
+	onlyFullGroupBySet    bool
+	NoBackslashEscapes    bool
+	noBackslashEscapesSet bool
+	timeZone              *time.Location
+	ParamTypes            []byte
+	ColDefData            [][]byte
+	IsCloudNonuser        bool
+	proc                  *process.Process
+	remapDb               map[string]string
+	defaultDatabase       string
+	userVariableTypes     []userVariableTypeDependency
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}
@@ -1715,6 +1717,7 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	oldMatrixOneNative := false
 	oldNoUnsignedSubtraction := false
 	oldOnlyFullGroupBy := false
+	oldNoBackslashEscapes := false
 	oldOptimizerHints := ""
 	oldTimeZone := ses.GetTimeZone()
 	oldUpdateChangedRows := false
@@ -1726,6 +1729,7 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
 		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
 		oldOnlyFullGroupBy = ses.sqlModeHasOnlyFullGroupBy()
+		oldNoBackslashEscapes = ses.sqlModeHasNoBackslashEscapes()
 	} else if name == "optimizer_hints" {
 		old, _ := ses.GetSessionSysVar(name)
 		oldOptimizerHints, _ = old.(string)
@@ -1756,7 +1760,7 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 		ses.SetTimeZone(prepared.timeZone)
 	}
 	if name == "sql_mode" {
-		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy, val)
+		ses.updateSqlModeCachesWithEscape(oldMatrixOneNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy, oldNoBackslashEscapes, val)
 	}
 	if name == "optimizer_hints" && oldOptimizerHints != val.(string) {
 		ses.cleanCache()

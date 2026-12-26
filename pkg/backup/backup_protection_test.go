@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/rpc"
@@ -290,88 +291,6 @@ func TestBackupProtectionMetadataFileFiltering(t *testing.T) {
 		assert.NotContains(t, copiedFiles, fileName,
 			"File %s created after backup should not be copied", fileName)
 	}
-}
-
-// TestBackupProtectionExpiration tests that protection expires after 20 minutes
-func TestBackupProtectionExpiration(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
-	ctx := context.Background()
-
-	opts := config.WithLongScanAndCKPOptsAndQuickGC(nil)
-	db := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer db.Close()
-	defer opts.Fs.Close(ctx)
-
-	cleaner := db.DiskCleaner.GetCleaner()
-	now := time.Now()
-	backupTS := types.BuildTS(now.UnixNano(), 0)
-
-	// Set backup protection
-	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
-	require.NoError(t, cleaner.SetBackupProtection(backupTS))
-	var lastUpdateTime time.Time
-	protectedTS, _, isActive := cleaner.GetBackupProtection()
-	assert.True(t, isActive)
-	assert.True(t, protectedTS.EQ(&backupTS))
-
-	// Manually set lastUpdateTime to 21 minutes ago to simulate expiration
-	// Note: This requires accessing internal state, so we test via Process method
-	// which checks expiration internally
-
-	// Update protection to simulate it's been 21 minutes
-	// We can't directly modify lastUpdateTime, but we can verify the expiration logic
-	// by checking that Process removes expired protection
-
-	// For this test, we verify the expiration check logic works
-	// In real scenario, Process() will check and remove expired protection
-	cleaner.UpdateBackupProtection(backupTS)
-	protectedTS, lastUpdateTime, isActive = cleaner.GetBackupProtection()
-	assert.True(t, isActive)
-	assert.WithinDuration(t, time.Now(), lastUpdateTime, time.Second)
-
-	// Remove protection manually to test removal
-	cleaner.RemoveBackupProtection()
-	_, _, isActive = cleaner.GetBackupProtection()
-	assert.False(t, isActive, "Protection should be inactive after removal")
-}
-
-// TestBackupProtectionUpdate tests that protection can be updated
-func TestBackupProtectionUpdate(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
-	ctx := context.Background()
-
-	opts := config.WithLongScanAndCKPOptsAndQuickGC(nil)
-	db := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer db.Close()
-	defer opts.Fs.Close(ctx)
-
-	cleaner := db.DiskCleaner.GetCleaner()
-	now := time.Now()
-	ts1 := types.BuildTS(now.UnixNano(), 0)
-	ts2 := types.BuildTS(now.Add(time.Minute).UnixNano(), 0)
-
-	// Set initial protection
-	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
-	require.NoError(t, cleaner.SetBackupProtection(ts1))
-	protectedTS, lastUpdateTime1, isActive := cleaner.GetBackupProtection()
-	assert.True(t, isActive)
-	assert.True(t, protectedTS.EQ(&ts1))
-
-	// Update protection
-	time.Sleep(10 * time.Millisecond) // Ensure different update time
-	cleaner.UpdateBackupProtection(ts2)
-	protectedTS, lastUpdateTime2, isActive := cleaner.GetBackupProtection()
-	assert.True(t, isActive)
-	assert.True(t, protectedTS.EQ(&ts2), "Protected TS should be updated")
-	assert.True(t, lastUpdateTime2.After(lastUpdateTime1), "Last update time should be updated")
-
-	// Try to update when not active (should be ignored)
-	cleaner.RemoveBackupProtection()
-	cleaner.UpdateBackupProtection(ts1)
-	_, _, isActive = cleaner.GetBackupProtection()
-	assert.False(t, isActive, "Update should not activate protection if not active")
 }
 
 // TestBackupProtectionCheckpointFiltering tests that checkpoints are filtered correctly during GC
@@ -940,9 +859,14 @@ func TestBackupProtectionOverlap(t *testing.T) {
 		}
 	}
 	require.NoError(t, db.DiskCleaner.FlushQueue(ctx))
+	// Make the same incremental checkpoints eligible on every pass. Live
+	// files alone can survive a full scan even without backup protection.
+	before := cleaner.GetScanWaterMark()
+	eligible := func(*checkpoint.CheckpointEntry) bool { return true }
 	checkGC := func(t *testing.T) {
 		t.Helper()
-		require.NoError(t, cleaner.Process(ctx, nil))
+		require.NoError(t, cleaner.Process(ctx, eligible))
+		require.Same(t, before, cleaner.GetScanWaterMark(), "GC scanned while a backup was active")
 		for name := range files {
 			_, err := opts.Fs.StatFile(ctx, name)
 			require.NoError(t, err, name)
@@ -986,5 +910,14 @@ func TestBackupProtectionOverlap(t *testing.T) {
 			_, _, active = cleaner.GetBackupProtection()
 			require.False(t, active)
 		})
+	}
+
+	// Positive control. The same pass must make progress after both releases.
+	require.NoError(t, cleaner.Process(ctx, eligible))
+	after := cleaner.GetScanWaterMark()
+	require.NotNil(t, after)
+	if before != nil {
+		start, end := before.GetEnd(), after.GetEnd()
+		require.True(t, end.GT(&start))
 	}
 }

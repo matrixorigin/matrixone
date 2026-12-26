@@ -98,6 +98,7 @@ func TestBatchPairFilterEligibility(t *testing.T) {
 		{"cast(nextval('s') as signed) < 0", true},
 		{"cast(nextval('s') as signed) % 2 = 1", true},
 		{"rand() < 0.5e0", true},
+		{"case when l.o_orderkey=r.o_orderkey then rand() < 0.5e0 else false end", false},
 		{"nextval('s') <> r.o_comment", true},
 		{"cast(nextval(l.o_comment) as signed) > 0", true},
 		{"cast(nextval(l.o_comment) as signed) > cast(r.o_comment as signed)", false},
@@ -123,8 +124,12 @@ func TestBatchPairFilterEligibility(t *testing.T) {
 				}
 			}
 			require.Len(t, filters, 1)
-			_, ok := BatchPairFilterColumns(filters[0])
+			_, ok := BatchPairFilterColumns(filters[0], false)
 			require.Equal(t, tc.batch, ok)
+			// SINGLE can stop early. Never prefetch a generator, even
+			// inside a CASE that references both inputs.
+			_, ok = BatchPairFilterColumns(filters[0], true)
+			require.False(t, ok)
 		})
 	}
 }

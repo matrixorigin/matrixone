@@ -64,10 +64,18 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 
 	if !b.insideAgg {
 		if colPos, ok := b.ctx.groupByAst[astStr]; ok {
-			return b.groupedColumnRef(colPos, 0)
+			expr, err := b.groupedColumnRef(colPos, 0)
+			if err == nil {
+				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
+			}
+			return expr, err
 		}
 		if colPos, ok := b.ctx.timeByAst[astStr]; ok {
-			return makeTimeWindowProjectionExpr(b.GetContext(), b.ctx, astExpr, colPos)
+			expr, err := makeTimeWindowProjectionExpr(b.GetContext(), b.ctx, astExpr, colPos)
+			if err == nil {
+				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
+			}
+			return expr, err
 		}
 	}
 
@@ -75,6 +83,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 		if b.insideAgg {
 			return nil, moerr.NewInvalidInput(b.GetContext(), "nested aggregate function")
 		}
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return &plan.Expr{
 			Typ: b.ctx.aggregates[colPos].Typ,
 			Expr: &plan.Expr_Col{
@@ -87,6 +96,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 	}
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return &plan.Expr{
 			Typ: b.ctx.sampleFunc.columns[colPos].Typ,
 			Expr: &plan.Expr_Col{
@@ -99,6 +109,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 	}
 
 	if colPos, ok := b.ctx.windowByAst[astStr]; ok {
+		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
 		return &plan.Expr{
 			Typ: b.ctx.windows[colPos].Typ,
 			Expr: &plan.Expr_Col{

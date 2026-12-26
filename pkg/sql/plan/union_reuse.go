@@ -153,7 +153,9 @@ func (builder *QueryBuilder) canReuseRepeatableUnionInputs(leftID, rightID int32
 			}
 			for _, list := range [][]*plan.Expr{node.ProjectList, node.FilterList, node.BlockFilterList, node.OnList, node.GroupBy} {
 				for _, expr := range list {
-					if !repeatableUnionExpr(expr) {
+					// A fallible correlated arm needs its match boundary.
+					// Folding it into DISTINCT would evaluate it before SINGLE.
+					if !repeatableUnionExpr(expr) || resultCtx.isCorrelated && !resultCtx.hasSingleRow && !scalarUnionExprSafe(expr) {
 						return false
 					}
 				}

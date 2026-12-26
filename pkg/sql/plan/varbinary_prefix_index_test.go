@@ -232,7 +232,7 @@ func TestVarbinaryPrefixIndex_ExpressionsAndProjection(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy_unmarked_binary_prefix_preserves_substring", func(t *testing.T) {
+	t.Run("reject_unconverted_binary_prefix", func(t *testing.T) {
 		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 		legacyTransforms, err := indexPartTransforms(&IndexDef{
 			Parts:           []string{"k", "b"},
@@ -241,23 +241,9 @@ func TestVarbinaryPrefixIndex_ExpressionsAndProjection(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		for _, tc := range []struct {
-			name     string
-			typ      plan.Type
-			wantFunc string
-			wantOID  types.T
-		}{
-			{"varbinary", plan.Type{Id: int32(types.T_varbinary), Width: 40}, "substring", types.T_blob},
-			{"binary", plan.Type{Id: int32(types.T_binary), Width: 10}, "substring", types.T_blob},
-			{"blob", plan.Type{Id: int32(types.T_blob), Width: types.MaxBlobLen}, "cast", types.T_varbinary},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				expr, err := builder.makeIndexPartExpr(0, 1, "b", tc.typ, legacyTransforms)
-				require.NoError(t, err)
-				require.Equal(t, int32(tc.wantOID), expr.Typ.Id)
-				require.Equal(t, tc.wantFunc, expr.GetF().Func.ObjName)
-				require.False(t, prefixExprContainsFunc(expr, "_index_binary_prefix"))
-			})
+		for _, typ := range []types.T{types.T_varbinary, types.T_binary, types.T_blob} {
+			_, err := builder.makeIndexPartExpr(0, 1, "b", plan.Type{Id: int32(typ)}, legacyTransforms)
+			require.ErrorContains(t, err, "offline rebuild", "%v", typ)
 		}
 
 		// Unknown encoding fails closed.
@@ -312,8 +298,7 @@ func TestVarbinaryPrefixIndex_ExpressionsAndProjection(t *testing.T) {
 			require.Equal(t, "_index_binary_prefix", proj[idx].GetF().Func.ObjName)
 		}
 
-		// Legacy unmarked transforms stay on substring (and cast for BLOB).
-		legacyID, legacyCols, err := appendIndexPrefixProjection(
+		_, _, err = appendIndexPrefixProjection(
 			builder,
 			bindCtx,
 			&plan.TableDef{Name: "t"},
@@ -324,13 +309,7 @@ func TestVarbinaryPrefixIndex_ExpressionsAndProjection(t *testing.T) {
 			map[string]int{"vb": 4, "bl": 4},
 			false,
 		)
-		require.NoError(t, err)
-		require.Equal(t, []int32{4, 5}, legacyCols)
-		legacyProj := builder.qry.Nodes[legacyID].ProjectList
-		require.Equal(t, "substring", legacyProj[4].GetF().Func.ObjName)
-		require.Equal(t, "cast", legacyProj[5].GetF().Func.ObjName)
-		require.False(t, prefixExprContainsFunc(legacyProj[4], "_index_binary_prefix"))
-		require.False(t, prefixExprContainsFunc(legacyProj[5], "_index_binary_prefix"))
+		require.ErrorContains(t, err, "offline rebuild")
 	})
 }
 
@@ -434,7 +413,7 @@ func TestVarbinaryPrefixIndex_DDLAndDMLPlans(t *testing.T) {
 }
 
 func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
-	t.Run("legacy_composite_and_blob_dml_preserve_substring_and_alter_copy_rebuilds", func(t *testing.T) {
+	t.Run("reject_legacy_key_maintenance_allow_copy_rebuild", func(t *testing.T) {
 		mock := NewMockOptimizer(true)
 
 		// 1. Legacy composite VARBINARY unique + secondary prefix index (unmarked IndexAlgoParams).
@@ -450,10 +429,8 @@ func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
 			"REPLACE INTO t_leg_comp VALUES (1, 10, 0x0102030407)",
 			"INSERT INTO t_leg_comp VALUES (2, 10, 0x0102030408) ON DUPLICATE KEY UPDATE k = 11",
 		} {
-			p, err := runOneStmt(mock, t, sqlStr)
-			require.NoError(t, err, sqlStr)
-			require.False(t, planContainsFuncName(p, "_index_binary_prefix"), "legacy index must not switch to _index_binary_prefix: %s", sqlStr)
-			require.True(t, planContainsFuncName(p, "substring"), "legacy index must stay on substring: %s", sqlStr)
+			_, err := runOneStmt(mock, t, sqlStr)
+			require.ErrorContains(t, err, "offline rebuild", "%s", sqlStr)
 		}
 
 		// ALTER TABLE ... ALGORITHM=COPY MUST NOT clone or skip unique dedup for legacy binary-prefix indexes.
@@ -470,10 +447,8 @@ func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
 			"CREATE TABLE t_leg_blob (id INT PRIMARY KEY, b BLOB, UNIQUE KEY uq_b (b(4)))", 92010)
 		ctBlob.TableDef.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"b:4"}`
 
-		insBlob, err := runOneStmt(mock, t, "INSERT INTO t_leg_blob VALUES (1, 0x0102030405)")
-		require.NoError(t, err)
-		require.False(t, planContainsFuncName(insBlob, "_index_binary_prefix"))
-		require.True(t, planContainsFuncName(insBlob, "substring"))
+		_, err = runOneStmt(mock, t, "INSERT INTO t_leg_blob VALUES (1, 0x0102030405)")
+		require.ErrorContains(t, err, "offline rebuild")
 
 		altBlob, err := runOneStmt(mock, t, "ALTER TABLE t_leg_blob ADD COLUMN extra INT, ALGORITHM=COPY")
 		require.NoError(t, err)
@@ -487,8 +462,7 @@ func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
 		ctBinUQ.TableDef.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"b:4"}`
 		ctBinUQ.IndexTables[0].Cols[0].Typ = Type{Id: int32(types.T_binary), Width: 10}
 		_, err = runOneStmt(mock, t, "INSERT INTO t_leg_bin_uq VALUES (1, 0x0102030405)")
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "index key type mismatch")
+		require.ErrorContains(t, err, "offline rebuild")
 
 		altBinUQ, err := runOneStmt(mock, t, "ALTER TABLE t_leg_bin_uq ADD COLUMN extra INT, ALGORITHM=COPY")
 		require.NoError(t, err)
@@ -500,8 +474,7 @@ func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
 		ctBinSK.TableDef.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"b:4"}`
 		ctBinSK.IndexTables[0].Cols[0].Typ = Type{Id: int32(types.T_binary), Width: 10}
 		_, err = runOneStmt(mock, t, "INSERT INTO t_leg_bin_sk VALUES (0x0102030405, 1)")
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "index key type mismatch")
+		require.ErrorContains(t, err, "offline rebuild")
 
 		// 4. Control: fresh bytes_v1 table CAN still clone and skip dedup across ALTER COPY!
 		registerCreateTableWithIndexesForTest(t, mock,
@@ -558,7 +531,7 @@ func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
 		require.Error(t, err)
 		require.False(t, skipUniqueIdxDedup(old, target, ctx.alterColMap, nil)["uq_bad"])
 
-		// repeatedIndexKey uses bytes_v1 for marked binary index and substring for legacy.
+		// Repeated updates must follow the same key contract as direct writes.
 		builder := NewQueryBuilder(plan.Query_UPDATE, NewMockCompilerContext(true), false, true)
 		input := []*plan.Expr{
 			{Typ: old.Cols[0].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "id"}}},
@@ -573,14 +546,20 @@ func TestVarbinaryPrefixIndex_LegacyUpgradeAndAlterCopy(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, prefixExprContainsFunc(v1Key, "_index_binary_prefix"))
 
-		legKey, err := repeatedIndexKey(builder, old, &plan.IndexDef{
+		_, err = repeatedIndexKey(builder, old, &plan.IndexDef{
 			Unique:          true,
 			Parts:           []string{"b"},
 			IndexAlgoParams: `{"prefix_lengths":"b:4"}`,
 		}, input, []int{0, 1, 2})
+		require.ErrorContains(t, err, "offline rebuild")
+
+		textKey, err := repeatedIndexKey(builder, old, &plan.IndexDef{
+			Unique:          true,
+			Parts:           []string{"s"},
+			IndexAlgoParams: `{"prefix_lengths":"s:4"}`,
+		}, input, []int{0, 1, 2})
 		require.NoError(t, err)
-		require.False(t, prefixExprContainsFunc(legKey, "_index_binary_prefix"))
-		require.True(t, prefixExprContainsFunc(legKey, "substring"))
+		require.True(t, prefixExprContainsFunc(textKey, "substring"))
 	})
 }
 

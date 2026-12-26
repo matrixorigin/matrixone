@@ -161,7 +161,7 @@ func buildQueryPublicationPreparedStatement(
 		planned, err := func() (*Plan, error) {
 			params.proof = proof
 			defer func() { params.proof = nil }()
-			return build(cloneTreeNode(stmt), &slots)
+			return build(cloneTreeNodeWithContext(ctx.GetContext(), stmt), &slots)
 		}()
 		if len(proof.used) == 0 {
 			return planned, err
@@ -182,7 +182,7 @@ func buildQueryPublicationPreparedStatement(
 		}
 		allowed = proof.used
 	}
-	return build(cloneTreeNode(stmt), nil)
+	return build(cloneTreeNodeWithContext(ctx.GetContext(), stmt), nil)
 }
 
 func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, parameters *tree.ParameterRange, paramSlots *map[int]int) (*Plan, error) {

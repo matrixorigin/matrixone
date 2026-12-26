@@ -32,8 +32,16 @@ select * from t order by id;
 
 -- A key released by an earlier row can be reused.
 create table r(id int primary key, v int);
-insert into r values (1,100),(2,200),(5,500);
+insert into r values (5,500),(1,100),(2,200);
 update r set id=id+3 order by id desc;
+select * from r order by id;
+
+-- LIMIT still selects by old primary key when numbering is skipped.
+update r set id=id+10 limit 0;
+select * from r order by id;
+update r set id=id+10 limit 1;
+select * from r order by id;
+update r set id=id+1 order by id desc limit 1;
 select * from r order by id;
 
 create table u(id int primary key, u int unique, v int);

@@ -705,3 +705,21 @@ func TestSessionSQLModePresenceMatcherUsesExactToken(t *testing.T) {
 	require.False(t, nilSes.sqlModeHasOnlyFullGroupBy())
 	require.True(t, (&Session{}).sqlModeHasOnlyFullGroupBy())
 }
+
+func TestJSONMergePlanIsNeverReusedFromPlanCache(t *testing.T) {
+	pc := newPlanCache(2)
+	stmt := &trackedStatement{}
+	input := &UserInput{sql: "select json_merge('[1]', '[2]')"}
+	input.genHash()
+	ses := &Session{planCache: pc}
+	ses.cacheTestPlan(input.getHash(), []tree.Statement{stmt}, []*plan.Plan{{}})
+	require.True(t, ses.planCache.isCached(input.getHash()))
+
+	require.Nil(t, cachedPlanForInput(ses, input))
+	require.False(t, ses.planCache.isCached(input.getHash()))
+	require.Equal(t, 1, stmt.freed)
+
+	// Empty key and nil planCache must be no-ops.
+	ses.removeCachedPlan("")
+	(&Session{}).removeCachedPlan(input.getHash())
+}

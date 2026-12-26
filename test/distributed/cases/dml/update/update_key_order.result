@@ -65,13 +65,31 @@ select * from t order by id;
 13  ¦  105  𝄀
 14  ¦  205
 create table r(id int primary key, v int);
-insert into r values (1,100),(2,200),(5,500);
+insert into r values (5,500),(1,100),(2,200);
 update r set id=id+3 order by id desc;
 select * from r order by id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 4  ¦  100  𝄀
 5  ¦  200  𝄀
 8  ¦  500
+update r set id=id+10 limit 0;
+select * from r order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  100  𝄀
+5  ¦  200  𝄀
+8  ¦  500
+update r set id=id+10 limit 1;
+select * from r order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5  ¦  200  𝄀
+8  ¦  500  𝄀
+14  ¦  100
+update r set id=id+1 order by id desc limit 1;
+select * from r order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5  ¦  200  𝄀
+8  ¦  500  𝄀
+15  ¦  100
 create table u(id int primary key, u int unique, v int);
 insert into u values (1,10,0),(2,20,0);
 update u set u=case id when 1 then 20 else 30 end;
