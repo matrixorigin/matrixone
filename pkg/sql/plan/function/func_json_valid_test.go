@@ -1677,18 +1677,34 @@ func TestJsonArrayAppend(t *testing.T) {
 			path, amount,
 			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"-7"}, nil),
 			path, amount,
+			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"12"}, nil),
 		}, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
 		defer tc.Free()
 		tc.parameters[2].SetPrepareParamKind(vector.PrepareParamDecimal)
 		tc.parameters[4].SetPrepareParamKind(vector.PrepareParamInteger)
+		// The binary protocol transports DOUBLE 12.0 as "12" plus the type.
+		tc.parameters[8].SetPrepareParamKind(vector.PrepareParamFloat)
 		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
 		require.NoError(t, tc.fn(tc.parameters, tc.result, proc, tc.fnLength, nil))
 		vec := tc.GetResultVectorDirectly()
-		require.Equal(t, `[9007199254740993.00, -7, "9007199254740993.00"]`, jsonVectorRowString(t, vec, 0))
+		require.Equal(t, `[9007199254740993.00, -7, "9007199254740993.00", 12]`, jsonVectorRowString(t, vec, 0))
 		arr := types.DecodeJson(vec.GetBytesAt(0))
 		require.Equal(t, bytejson.TpCodeDecimal, arr.GetArrayElem(0).Type)
 		require.Equal(t, bytejson.TpCodeInt64, arr.GetArrayElem(1).Type)
 		require.Equal(t, bytejson.TpCodeString, arr.GetArrayElem(2).Type)
+		require.Equal(t, bytejson.TpCodeFloat64, arr.GetArrayElem(3).Type)
+	})
+
+	t.Run("non-finite prepared double", func(t *testing.T) {
+		v := vector.NewVec(types.T_text.ToType())
+		defer v.Free(proc.Mp())
+		require.NoError(t, vector.AppendStringList(v, []string{"NaN", "+Inf", "-Inf"}, nil, proc.Mp()))
+		v.SetPrepareParamKind(vector.PrepareParamFloat)
+		op := newOpBuiltInJsonSet()
+		for row := 0; row < v.Length(); row++ {
+			_, err := op.buildJsonModifyValue(proc, v, row, bytejson.JsonModifyArrayAppend)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+		}
 	})
 
 	t.Run("invalid prepared decimal", func(t *testing.T) {

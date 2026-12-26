@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -1880,10 +1881,14 @@ func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functi
 			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid decimal parameter for %s", functionName)
 		}
 		return newTypedByteJson(bytejson.TpCodeDecimal, value), true, nil
-	case vector.PrepareParamFloat32:
+	case vector.PrepareParamFloat32, vector.PrepareParamFloat:
 		value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
 		if err != nil {
 			return bytejson.Null, true, err
+		}
+		// ParseFloat accepts NaN and infinities, but JSON numbers do not.
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid floating-point parameter for %s", functionName)
 		}
 		out, err := bytejson.CreateByteJSON(value)
 		return out, true, err
