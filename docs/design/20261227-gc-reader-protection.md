@@ -93,12 +93,22 @@ SELECT mo_ctl('cn', 'gc_readers',
   'retire-fenced <CNID> <Generation> <QueryAddress> CONFIRM-PROCESS-AND-STORAGE-FENCED');
 ```
 
-4. A matching live response or matching current route vetoes the command.
-   The administrator supplies the evidence when a dead process cannot
-   reply. If the command times out, inspect the registry again before
-   retrying. A missing entry needs no further action. Verify that any
-   replacement is still registered. Check that the GC watermark advances
-   after the next eligible checkpoint and all older readers finish.
+4. By default a registered replacement must answer at the old address.
+   A connection error or a two-second probe timeout blocks retirement.
+   For a permanently offline address, first verify the external fencing
+   record for the exact process. Only then append ` offline-fence=<record-id>`
+   inside the parameter string. This permits a connection error or probe
+   timeout while the command itself is still active. It cannot override a
+   canceled or expired command, a live reader, an unidentified reply or a
+   matching route. Use a non-secret record ID of 1 to 128 ASCII characters.
+   Start with a letter or digit and use only letters, digits, dots, hyphens,
+   underscores and colons. The CN logs the reference and caller. The
+   operator is responsible for its validity. MatrixOne cannot verify the
+   external record.
+5. After a timeout, inspect the registry again before retrying. A missing
+   entry needs no further action. Verify that any replacement is still
+   registered. Check that the GC watermark advances after the next
+   eligible checkpoint and all older readers finish.
 
 ## Upgrade, restore and rollback
 

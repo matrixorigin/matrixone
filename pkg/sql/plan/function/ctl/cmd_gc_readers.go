@@ -16,18 +16,25 @@ package ctl
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 const gcFenceAttestation = "CONFIRM-PROCESS-AND-STORAGE-FENCED"
+
+var offlineFenceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
 // Only a system administrator can attest to out-of-band isolation.
 // See docs/design/20261227-gc-reader-protection.md.
@@ -40,9 +47,17 @@ func handleGCReaders(proc *process.Process, service serviceType, parameter strin
 	}
 	args := strings.Fields(parameter)
 	list := len(args) == 1 && args[0] == "list"
-	retire := len(args) == 5 && args[0] == "retire-fenced" && args[4] == gcFenceAttestation
+	retire := (len(args) == 5 || len(args) == 6) && args[0] == "retire-fenced" && args[4] == gcFenceAttestation
 	if service != cn || (!list && !retire) {
 		return Result{}, moerr.NewInvalidInput(proc.Ctx, "expected CN GC_READERS list or explicit fencing attestation for the exact reader")
+	}
+	var evidence string
+	if len(args) == 6 {
+		var ok bool
+		evidence, ok = strings.CutPrefix(args[5], "offline-fence=")
+		if !ok || !offlineFenceID.MatchString(evidence) {
+			return Result{}, moerr.NewInvalidInput(proc.Ctx, "expected offline-fence=<external isolation record ID>")
+		}
 	}
 	ctx, cancel := context.WithTimeout(proc.Ctx, 10*time.Second)
 	defer cancel()
@@ -61,20 +76,33 @@ func handleGCReaders(proc *process.Process, service serviceType, parameter strin
 	if !ok || !reader.Valid() || reader.CNID != args[1] || reader.Generation != args[2] || reader.QueryAddress != args[3] {
 		return Result{}, moerr.NewInvalidInput(ctx, "unknown GC reader, verify CN ID, generation and query address with list")
 	}
-	// Even without a route, a live reader may still answer on its old endpoint.
-	if err := rejectLiveGCReader(ctx, proc, reader, details.GCReaders); err != nil {
-		return Result{}, err
+	// A permanently decommissioned address needs a separate isolation
+	// record. It cannot override a live reply or a canceled command.
+	probeErr := checkGCReaderReplacement(ctx, proc, reader, details.GCReaders)
+	switch {
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case probeErr != nil && (evidence == "" || !morpc.IsConnectionError(probeErr)):
+		err = probeErr
+	default:
+		// Check the authorizing statement as well as the pipeline RPC
+		// context before committing this irreversible operation.
+		if err = proc.GetQueryContextError(); err == nil {
+			err = hk.UpdateGCReader(ctx, pb.GCReaderUpdate{Action: pb.RetireFencedGCReader, Reader: reader})
+		}
 	}
-	if err := hk.UpdateGCReader(ctx, pb.GCReaderUpdate{Action: pb.RetireFencedGCReader, Reader: reader}); err != nil {
+	logutil.Warn("fenced GC reader retirement", zap.Uint32("user", defines.GetUserId(caller)),
+		zap.String("cn", reader.CNID), zap.String("generation", reader.Generation),
+		zap.String("address", reader.QueryAddress), zap.String("offline-fence", evidence),
+		zap.NamedError("probe-error", probeErr), zap.Bool("confirmed", err == nil), zap.Error(err))
+	if err != nil {
 		return Result{}, err
 	}
 	return Result{Method: GCReadersMethod, Data: reader}, nil
 }
 
-// A probe can veto an operator decision, never establish that a process is
-// fenced. A crashed process cannot reply. Only the explicit attestation above
-// permits recovery when the old endpoint is unreachable.
-func rejectLiveGCReader(ctx context.Context, proc *process.Process, reader pb.GCReader, registry *pb.GCReaderRegistry) error {
+// A live process can still answer even after it disappeared from routing.
+func checkGCReaderReplacement(ctx context.Context, proc *process.Process, reader pb.GCReader, registry *pb.GCReaderRegistry) error {
 	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cli := proc.GetQueryClient()
@@ -83,15 +111,22 @@ func rejectLiveGCReader(ctx context.Context, proc *process.Process, reader pb.GC
 		defer cli.Release(resp)
 	}
 	if err != nil {
-		return ctx.Err()
+		if resp != nil {
+			return moerr.NewInternalError(ctx, "ambiguous GC reader reply")
+		}
+		return err
 	}
 	report := resp.GetMinTimestampResponse()
-	if report == nil || report.GCGeneration == reader.Generation {
+	if report == nil {
+		return moerr.NewInternalError(ctx, "missing GC reader reply")
+	}
+	if report.GCGeneration == reader.Generation {
 		return moerr.NewInternalError(ctx, "GC reader endpoint is still live, confirm process isolation")
 	}
 	replacement, ok := registry.Readers[report.GCGeneration]
-	if !ok || replacement.CNID != report.CNID || replacement.QueryAddress != reader.QueryAddress {
+	if !ok || !replacement.Valid() || replacement.Generation != report.GCGeneration ||
+		replacement.CNID != report.CNID || replacement.QueryAddress != reader.QueryAddress {
 		return moerr.NewInternalError(ctx, "unidentified GC reader at the old endpoint")
 	}
-	return ctx.Err()
+	return nil
 }
