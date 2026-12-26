@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
@@ -408,4 +409,65 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 			require.Equal(t, before, storage.bytes.Load(), "published file must satisfy the next read")
 		})
 	}
+}
+
+// A read to EOF bypasses a pending disk fill. If publication fails, its
+// retry can instead be served by a new full-object fill.
+func TestS3FSRawOutputOnFullObjectRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), pendingPublicationTestWatchdog)
+	defer cancel()
+	fs := newAllocationTestS3FS(t)
+	const body = "0123456789"
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "obj", Policy: SkipAllCache,
+		Entries: []IOEntry{{Size: int64(len(body)), Data: []byte(body)}},
+	}))
+
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var failSync atomic.Bool
+	fs.diskCache.fileSync = func(*os.File) error {
+		if !failSync.Swap(true) {
+			close(started)
+			<-release
+			return errors.New("publication failed")
+		}
+		return nil
+	}
+	first := IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 1}}}
+	require.NoError(t, fs.Read(ctx, &first))
+	first.Release()
+	waitPendingPublicationSignal(t, "cache finalizer start", started, unblock)
+
+	// Request both outputs with empty, short and sufficient buffers.
+	v := IOVector{FilePath: "obj"}
+	for _, n := range []int{0, 1, 7} {
+		v.Entries = append(v.Entries, IOEntry{
+			Offset: 3, Size: -1, Data: make([]byte, n), ToCacheData: CacheOriginalData,
+		})
+	}
+	injected := errors.New("conversion failed")
+	var failed atomic.Bool
+	v.Entries = append(v.Entries, IOEntry{Size: -1, ToCacheData: CacheDataConstructor{
+		Decode: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+			if !failed.Swap(true) {
+				return nil, injected
+			}
+			return CacheOriginalData.Decode(ctx, r, data, a)
+		},
+	}})
+	defer v.Release()
+	require.ErrorIs(t, fs.Read(ctx, &v), injected)
+	v.ReleaseReadResultOnError()
+	unblock()
+	fs.FlushCache(ctx)
+	require.NoError(t, ctx.Err())
+	require.NoError(t, fs.Read(ctx, &v))
+	for _, entry := range v.Entries[:3] {
+		require.Equal(t, []byte(body[3:]), entry.Data)
+		require.Equal(t, entry.Data, entry.CachedData.Bytes())
+	}
+	require.Nil(t, v.Entries[3].Data, "a conversion alone must not retain the capture")
+	require.Equal(t, []byte(body), v.Entries[3].CachedData.Bytes())
 }

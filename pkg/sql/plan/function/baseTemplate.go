@@ -103,7 +103,35 @@ func decimalBatchArith[TIn templateDec, TOut templateDecOut](parameters []*vecto
 	} else {
 		v2 = p2.UnSafeGetAllValue()
 	}
-	err := arithFn(v1, v2, rss, scale1, scale2, rsNull)
+	var err error
+	if c1 && c2 && length > 1 {
+		// A mask on logical row zero must not suppress a value needed elsewhere.
+		// Track kernel-generated NULLs independently from that existing mask.
+		var value [1]TOut
+		kernelNulls, nullErr := nulls.NewWithSize(1, proc.Mp())
+		if nullErr != nil {
+			return nullErr
+		}
+		defer kernelNulls.Free()
+		err = arithFn(v1, v2, value[:], scale1, scale2, kernelNulls)
+		if err == nil {
+			if kernelNulls.Contains(0) {
+				for row := 0; row < length; row++ {
+					if !rsNull.Contains(uint64(row)) {
+						rsNull.Add(uint64(row))
+					}
+				}
+			} else {
+				for row := 0; row < length; row++ {
+					if !rsNull.Contains(uint64(row)) {
+						rss[row] = value[0]
+					}
+				}
+			}
+		}
+	} else {
+		err = arithFn(v1, v2, rss, scale1, scale2, rsNull)
+	}
 	if err != nil {
 		if moerr.IsMoErrCode(err, moerr.ErrInvalidInput) {
 			return moerr.NewOutOfRange(proc.Ctx, "DECIMAL", err.Error())
