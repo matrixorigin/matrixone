@@ -30,6 +30,14 @@ import (
 )
 
 func TestPartitionDDLR4Wire(t *testing.T) {
+	runPartitionWireCases(t, "comment", "rename", "create_index", "committed_index", "second_index", "rollback_index", "legacy_key")
+}
+
+func TestPartitionDDLR5Wire(t *testing.T) {
+	runPartitionWireCases(t, "swap_auto", "swap_create", "swap_two", "swap_unique", "swap_rollback")
+}
+
+func runPartitionWireCases(t *testing.T, scenarios ...string) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -37,7 +45,7 @@ func TestPartitionDDLR4Wire(t *testing.T) {
 		require.NoError(t, err)
 		defer db.Close()
 		db.SetMaxIdleConns(0)
-		for _, scenario := range []string{"comment", "rename", "create_index", "committed_index", "second_index", "rollback_index", "legacy_key"} {
+		for _, scenario := range scenarios {
 			t.Run(scenario, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 				defer cancel()
@@ -81,10 +89,75 @@ func TestPartitionDDLR4Wire(t *testing.T) {
 				const byHash = "hash(id) partitions 2"
 				const add = "alter table t add index k(v)"
 				const all = "select id from t order by id"
-				const byIndex = "select id from t force index(k) where v=21 order by id"
-				const indexName = `select distinct index_table_name from mo_catalog.mo_indexes where name='k' and table_id in
+				indexName := func(key string) string {
+					return `select distinct index_table_name from mo_catalog.mo_indexes where name=` + sqlquote.String(key) + ` and table_id in
  (select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase=database() and relname='t')`
+				}
+				hiddenRows := func(c *sql.Conn, key string, ids, values []int) {
+					t.Helper()
+					var hidden string
+					require.NoError(t, c.QueryRowContext(ctx, indexName(key)).Scan(&hidden))
+					from := " from " + sqlquote.Ident(hidden) + " order by __mo_index_pri_col"
+					rows(c, "select __mo_index_pri_col"+from, ids...)
+					if values != nil {
+						rows(c, "select serial_extract(__mo_index_idx_col, 0 as int)"+from, values...)
+						rows(c, "select serial_extract(__mo_index_idx_col, 1 as int)"+from, ids...)
+					}
+				}
+				absent := func(c *sql.Conn, key string) {
+					t.Helper()
+					var hidden string
+					require.ErrorIs(t, c.QueryRowContext(ctx, indexName(key)).Scan(&hidden), sql.ErrNoRows)
+				}
 				switch scenario {
+				case "swap_auto", "swap_create", "swap_two", "swap_unique", "swap_rollback":
+					extra, key, action := "", "k1", "add index k1(b)"
+					switch scenario {
+					case "swap_two":
+						extra, key, action = ",key k1(a,b)", "k2", "add index k2(b)"
+					case "swap_unique":
+						action = "add unique key k1(b,id)"
+					}
+					ddl := "create table t(id int primary key,a int,b int,key k0(a)" + extra + ") partition by " + byHash
+					switch scenario {
+					case "swap_auto":
+						exec(a, ddl, "insert into t values(1,10,20)")
+					case "swap_create":
+						exec(a, "begin", ddl, "insert into t values(1,10,20),(2,12,30)")
+					default:
+						exec(a, ddl, "insert into t values(1,10,20),(2,12,30)", "begin", "alter table t comment='swap'")
+					}
+					exec(a, "alter table t drop index k0, "+action)
+					if scenario == "swap_auto" {
+						hiddenRows(a, key, []int{1}, []int{20})
+						exec(a, "insert into t values(2,12,30),(3,14,20)")
+					} else {
+						hiddenRows(a, key, []int{1, 2}, []int{20, 30})
+						exec(a, "insert into t values(3,14,20)")
+					}
+					check := func(c *sql.Conn) {
+						t.Helper()
+						absent(c, "k0")
+						rows(c, "select id from t force index("+key+") where b=20 order by id", 1, 3)
+						hiddenRows(c, key, []int{1, 2, 3}, []int{20, 30, 20})
+						if extra != "" {
+							rows(c, "select id from t force index(k1) where a=12", 2)
+							hiddenRows(c, "k1", []int{1, 2, 3}, nil)
+						}
+					}
+					check(a)
+					switch scenario {
+					case "swap_rollback":
+						exec(a, "rollback")
+						absent(b, key)
+						rows(b, all, 1, 2)
+						hiddenRows(b, "k0", []int{1, 2}, []int{10, 12})
+					case "swap_auto":
+						check(b)
+					default:
+						exec(a, "commit")
+						check(b)
+					}
 				case "comment", "rename":
 					exec(a, "create table dst(id int primary key)", schema+"range(id) (partition p0 values less than (10),partition p1 values less than (20))", "insert into t values(1,1),(11,21)", "begin")
 					table := "t"
@@ -151,29 +224,30 @@ and c.reldatabase=t.reldatabase and t.relname='t' and c.relname='%!%p0%!%t' and 
 					rows(a, fmt.Sprintf("select count(*) from mo_catalog.mo_tables where account_id=0 and rel_id in (%d,%d)", parent, child), 0)
 					return
 				default:
+					key := "k"
 					switch scenario {
 					case "create_index":
 						exec(a, "begin", schema+byHash, add, "insert into t values (11,21)")
 					case "second_index":
 						exec(a, "create table t(id int primary key,v int, key k(v)) partition by "+byHash, "insert into t values (11,21)", "begin", "alter table t add unique key uk(v,id)")
-						rows(a, "select id from t force index(uk) where v=21 and id=11", 11)
+						key = "uk"
 					default:
 						exec(a, schema+byHash, "insert into t values (11,21)", "begin", add)
 					}
+					byIndex := "select id from t force index(" + key + ") where v=21 order by id"
 					rows(a, byIndex, 11)
 					exec(a, "insert into t values(12,21),(13,31)")
 					rows(a, byIndex, 11, 12)
 					// Check the logical index itself so a table scan cannot mask missing children.
-					var hidden string
-					require.NoError(t, a.QueryRowContext(ctx, indexName).Scan(&hidden))
-					rows(a, "select __mo_index_pri_col from "+sqlquote.Ident(hidden)+" order by __mo_index_pri_col", 11, 12, 13)
+					hiddenRows(a, key, []int{11, 12, 13}, []int{21, 21, 31})
 					if scenario == "rollback_index" {
 						exec(a, "rollback")
 						rows(b, all, 11)
-						require.ErrorIs(t, b.QueryRowContext(ctx, indexName).Scan(&hidden), sql.ErrNoRows)
+						absent(b, key)
 					} else {
 						exec(a, "commit")
 						rows(b, byIndex, 11, 12)
+						hiddenRows(b, key, []int{11, 12, 13}, []int{21, 21, 31})
 						rows(b, all, 11, 12, 13)
 					}
 				}

@@ -2709,7 +2709,7 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		case plan.AlterTable_COPY:
 			return s.doAlterTable(c, cleanup)
 		default:
-			// alter primary table
+			defer partitionservice.MarkPartitionAlterInProgress(c.proc.GetTxnOperator(), qry.TableDef.TblId)()
 			if err := s.doAlterTable(c, cleanup); err != nil {
 				return err
 			}

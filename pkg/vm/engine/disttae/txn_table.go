@@ -170,6 +170,11 @@ func openCreatedTable(ctx context.Context, origin *txnTable, proc *process.Proce
 	id := origin.tableId
 	if index {
 		id = origin.extraInfo.ParentTableID
+		// DROP + ADD can reuse a slot while children still point at the
+		// dropped index. Backfill must open the new index directly.
+		if origin.db.getTxn().IsTableCreatedInTxn(origin.tableId) && partitionservice.PartitionAlterInProgress(origin.db.op, id) {
+			return origin, nil
+		}
 	}
 	// In-place ALTER also puts the original ID in tableOps. Only a newly
 	// allocated parent has to wait for CREATE to publish its children.

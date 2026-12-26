@@ -103,3 +103,82 @@ func TestPartitionDDLR4Relation(t *testing.T) {
 		require.Nil(t, r)
 	})
 }
+
+func TestPartitionDDLR5SlotReuse(t *testing.T) {
+	eng := &Engine{}
+	op, txn := newResetTxnForTest(t, eng)
+	ps := &r4PartitionService{}
+	txn.proc.Base.PartitionService = ps
+	txn.proc.Base.TxnOperator = op
+	txn.proc.Ctx = defines.AttachAccountId(t.Context(), 0)
+	db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
+	txn.databaseOps.addCreateDatabase(genDatabaseKey(0, "db"), 1, db)
+	add := func(id uint64, name string, flags uint64) *txnTable {
+		obj := &txnTable{db: db, tableId: id, tableName: name, extraInfo: &api.SchemaExtra{FeatureFlag: flags}, eng: eng}
+		txn.tableOps.addCreateTable(genTableKey(0, name, 10, "db"), 1, obj)
+		return obj
+	}
+	parent := add(100, "t", features.Partitioned)
+	idx := add(200, "k1", features.IndexTable)
+	idx.extraInfo.ParentTableID = 100
+	txn.tableOps.addCreatedInTxn(200, 2)
+	// Parent already reuses slot 0 for the new index while children still hold
+	// the dropped index IDs at slot 0.
+	parent.extraInfo.IndexTables = []uint64{200}
+	first, second := add(101, "a", features.Partition), add(102, "b", features.Partition)
+	first.extraInfo.IndexTables = []uint64{201}
+	second.extraInfo.IndexTables = []uint64{202}
+	add(201, "k0a", features.IndexTable).extraInfo.ParentTableID = 101
+	add(202, "k0b", features.IndexTable).extraInfo.ParentTableID = 102
+
+	const alterKey = "partitionservice.altering.100"
+	const otherKey = "partitionservice.altering.999"
+
+	t.Run("alter_in_progress_returns_raw_index", func(t *testing.T) {
+		op.Set(alterKey, true)
+		defer op.Delete(alterKey)
+		r, err := openCreatedTable(txn.proc.Ctx, idx, txn.proc)
+		require.NoError(t, err)
+		require.Same(t, idx, r)
+
+		h := idx.NewRelationHandle().(*txnTableDelegate)
+		require.NoError(t, h.Reset(op))
+		require.False(t, h.combined.is)
+
+		// The parent itself stays combined so index backfill reads partition rows.
+		pr, err := openCreatedTable(txn.proc.Ctx, parent, txn.proc)
+		require.NoError(t, err)
+		pdel, ok := pr.(*txnTableDelegate)
+		require.True(t, ok)
+		require.True(t, pdel.combined.is)
+	})
+
+	t.Run("unrelated_parent_marker_keeps_combined", func(t *testing.T) {
+		op.Set(otherKey, true)
+		defer op.Delete(otherKey)
+		r, err := openCreatedTable(txn.proc.Ctx, idx, txn.proc)
+		require.NoError(t, err)
+		del, ok := r.(*txnTableDelegate)
+		require.True(t, ok)
+		require.True(t, del.combined.is)
+	})
+
+	t.Run("after_alter_clears_index_is_combined", func(t *testing.T) {
+		r, err := openCreatedTable(txn.proc.Ctx, idx, txn.proc)
+		require.NoError(t, err)
+		del, ok := r.(*txnTableDelegate)
+		require.True(t, ok)
+		require.True(t, del.combined.is)
+	})
+
+	t.Run("committed_index_ignores_alter_marker", func(t *testing.T) {
+		txn.tableOps.rollbackLastStatement(2)
+		op.Set(alterKey, true)
+		defer op.Delete(alterKey)
+		r, err := openCreatedTable(txn.proc.Ctx, idx, txn.proc)
+		require.NoError(t, err)
+		del, ok := r.(*txnTableDelegate)
+		require.True(t, ok)
+		require.True(t, del.combined.is)
+	})
+}

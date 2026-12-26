@@ -95,6 +95,24 @@ func PartitionCreated(op client.TxnOperator, id uint64) bool {
 	return ok
 }
 
+const alteringPartitionKey = "partitionservice.altering.%d"
+
+// MarkPartitionAlterInProgress spans the parent ALTER and every child replay.
+// A nested scope must leave the enclosing scope's marker in place.
+func MarkPartitionAlterInProgress(op client.TxnOperator, id uint64) func() {
+	key := fmt.Sprintf(alteringPartitionKey, id)
+	if _, active := op.Get(key); active {
+		return func() {}
+	}
+	op.Set(key, true)
+	return func() { op.Delete(key) }
+}
+
+func PartitionAlterInProgress(op client.TxnOperator, id uint64) bool {
+	_, active := op.Get(fmt.Sprintf(alteringPartitionKey, id))
+	return active
+}
+
 func (s *Service) Redefine(
 	ctx context.Context,
 	tableID uint64,

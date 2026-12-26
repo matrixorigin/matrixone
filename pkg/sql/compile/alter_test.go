@@ -81,6 +81,43 @@ func (changedPartitionLayout) GetPartitionMetadata(context.Context, uint64, clie
 	return partition.PartitionMetadata{Partitions: []partition.Partition{{PartitionID: 12}, {PartitionID: 14}}}, nil
 }
 
+func TestPartitionDDLR5AlterScope(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op, closeTxn := client.NewTestTxnOperator(t.Context())
+	defer closeTxn()
+	proc.Base.TxnOperator = op
+	proc.Base.PartitionService = changedPartitionLayout{}
+	eng := mock_frontend.NewMockEngine(gomock.NewController(t))
+	qry := &plan2.AlterTable{
+		Database: "db", TableDef: &plan2.TableDef{Name: "t", TblId: 42, FeatureFlag: features.Partitioned},
+		AlgorithmType: plan2.AlterTable_INPLACE,
+	}
+	scope := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+		DdlType:    plan2.DataDefinition_ALTER_TABLE,
+		Definition: &plan2.DataDefinition_AlterTable{AlterTable: qry},
+	}}}}
+	// Fail during the parent ALTER. Cleanup must restore the enclosing
+	// scope, including on error, without affecting a different table.
+	const key = "partitionservice.altering.42"
+	stop := errors.New("stop at parent")
+	eng.EXPECT().Database(gomock.Any(), "db", op).Times(2).
+		DoAndReturn(func(context.Context, string, client.TxnOperator) (engine.Database, error) {
+			_, active := op.Get(key)
+			assert.True(t, active)
+			_, other := op.Get("partitionservice.altering.43")
+			assert.False(t, other)
+			return nil, stop
+		})
+	for _, nested := range []bool{false, true} {
+		if nested {
+			op.Set(key, true)
+		}
+		require.ErrorIs(t, scope.AlterTable(&Compile{proc: proc, e: eng, disableLock: true}), stop)
+		_, active := op.Get(key)
+		require.Equal(t, nested, active)
+	}
+}
+
 func TestAlterPartitionStaleLayout(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	_, txnOp := newTestTxnClientAndOpWithPessimistic(gomock.NewController(t))
