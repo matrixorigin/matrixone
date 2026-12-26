@@ -1190,6 +1190,12 @@ func (m *todoSupporter) hasPendingOneShot() bool {
 	return false
 }
 
+func (m *todoSupporter) hasFreshUserOneShot() bool {
+	return slices.ContainsFunc(m.triggers, func(t *MMsgTaskTrigger) bool {
+		return t.byUser && t.expire.IsZero() && t.retryUntil.IsZero()
+	})
+}
+
 // pruneExpiredManualRetries runs on the scheduler loop, independently of
 // resource admission. It also returns the next expiry for PauseAll's timer.
 func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
@@ -1340,11 +1346,14 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 			supp.paused = true
 			now := a.clock.Now()
 			due := now.Add(time.Hour * 24)
-			if retryDue, ok := a.nextManualRetryDue(supp, now); ok {
+			retryDue, retrying := a.nextManualRetryDue(supp, now)
+			if retrying {
 				due = retryDue
-				if supp.todo.readyAt.Before(due) {
-					due = supp.todo.readyAt
-				}
+			}
+			// Pause suppresses automatic merges, not a user's first attempt.
+			// The trigger may already have consumed later object notifications.
+			if supp.todo.readyAt.Before(due) && (retrying || supp.hasFreshUserOneShot()) {
+				due = supp.todo.readyAt
 			}
 			a.pq.Update(supp.todo, due)
 		}

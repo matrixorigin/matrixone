@@ -78,7 +78,7 @@ func TestObjectOpsCoalescingMatchesLegacy(t *testing.T) {
 }
 
 func TestObjectOpsCommandOrder(t *testing.T) {
-	for _, command := range []string{"query", "pause", "patch"} {
+	for _, command := range []string{"query", "pause", "patch", "manual_then_pause"} {
 		t.Run(command, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const base = 5 * time.Second
@@ -104,6 +104,13 @@ func TestObjectOpsCommandOrder(t *testing.T) {
 					synctest.Wait()
 				})
 				defer release()
+				if command == "manual_then_pause" {
+					// Both commands precede the notifications, but the trigger
+					// can consume all of them before the pause is dispatched.
+					opts := NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Hour, DefaultLayerZeroOpts.CPoints)
+					require.NoError(t, sched.SendTrigger(NewMMsgTaskTrigger(table).WithByUser(true).WithL0(opts)))
+					sched.PauseTable(table)
+				}
 				for i := range objectOpsTriggerThreshold + 1 {
 					stats := newTestObjectStats(t, int32(i), int32(i+1), 1<<20, 100, 0, nil, 0)
 					table.stats = append(table.stats, stats)
@@ -122,6 +129,14 @@ func TestObjectOpsCommandOrder(t *testing.T) {
 					sched.PauseTable(table)
 					release()
 					require.Equal(t, 24*time.Hour, requireQuery(t, sched, table).NextCheckDue)
+				case "manual_then_pause":
+					release()
+					answer := requireQuery(t, sched, table)
+					require.False(t, answer.AutoMergeOn)
+					require.Equal(t, 1, answer.DataMergeCnt, "next check in %s", answer.NextCheckDue)
+					clock.Advance(base)
+					synctest.Wait()
+					require.Equal(t, 1, requireQuery(t, sched, table).DataMergeCnt)
 				case "patch":
 					// The patch expires before the next periodic check.
 					opts := NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Hour, DefaultLayerZeroOpts.CPoints)
