@@ -16,8 +16,10 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -26,12 +28,16 @@ import (
 
 const lowerIndexPrefix = "__mo_lower_idx_"
 
+const lowerFunctionalIndexName = "functional_index"
+
 // Lower single-part LOWER(varchar) keys to stored generated columns so
 // ordinary secondary-index maintenance also handles updates and deletes.
 // Leave unsupported expressions to the existing key-part validator.
 // Clone changed nodes to preserve the submitted DDL for replay and logging.
 func lowerIndexColumns(stmt *tree.CreateTable) (*tree.CreateTable, map[string]bool) {
 	var hidden map[string]bool
+	var columnNames, indexNames map[string]bool
+	var nextColumn, nextIndex int
 	for i, item := range stmt.Defs {
 		idx, ok := item.(*tree.Index)
 		if !ok || len(idx.KeyParts) != 1 || idx.KeyParts[0].Expr == nil || (idx.KeyType != tree.INDEX_TYPE_INVALID && idx.KeyType != tree.INDEX_TYPE_BTREE) {
@@ -65,12 +71,18 @@ func lowerIndexColumns(stmt *tree.CreateTable) (*tree.CreateTable, map[string]bo
 			continue
 		}
 		if hidden == nil {
+			columnNames, indexNames = lowerIndexNames(stmt)
 			clone := *stmt
 			clone.Defs = append(tree.TableDefs(nil), stmt.Defs...)
 			stmt = &clone
 			hidden = make(map[string]bool)
 		}
-		part := fmt.Sprintf("%s%d", lowerIndexPrefix, i)
+		part := fmt.Sprintf("%s%d", lowerIndexPrefix, nextColumn)
+		for columnNames[part] {
+			nextColumn++
+			part = fmt.Sprintf("%s%d", lowerIndexPrefix, nextColumn)
+		}
+		nextColumn++
 		hidden[part] = true
 		column := &tree.ColumnTableDef{Name: tree.NewUnresolvedColName(part), Type: source.Type, Attributes: []tree.ColumnAttribute{&tree.AttributeGeneratedAlways{Expr: fn, Stored: true}}}
 		newKey := *key
@@ -79,12 +91,88 @@ func lowerIndexColumns(stmt *tree.CreateTable) (*tree.CreateTable, map[string]bo
 		newIndex := *idx
 		newIndex.KeyParts = []*tree.KeyPart{&newKey}
 		if newIndex.Name == "" {
-			newIndex.Name = "functional_index"
+			for newIndex.Name == "" {
+				nextIndex++
+				name := lowerFunctionalIndexName
+				if nextIndex > 1 {
+					name = fmt.Sprintf("%s_%d", name, nextIndex)
+				}
+				if !indexNames[name] {
+					newIndex.Name = name
+				}
+			}
 		}
 		stmt.Defs[i] = &newIndex
 		stmt.Defs = append(stmt.Defs, column)
 	}
 	return stmt, hidden
+}
+
+// Scan names only when the first supported expression is encountered.
+// Explicit names later in the CREATE must also be reserved.
+func lowerIndexNames(stmt *tree.CreateTable) (map[string]bool, map[string]bool) {
+	columns, indexes := make(map[string]bool), make(map[string]bool)
+	for _, item := range stmt.Defs {
+		switch def := item.(type) {
+		case *tree.ColumnTableDef:
+			columns[strings.ToLower(def.Name.ColName())] = true
+		case *tree.Index:
+			indexes[strings.ToLower(def.Name)] = true
+		case *tree.UniqueIndex:
+			indexes[strings.ToLower(def.Name)] = true
+		case *tree.FullTextIndex:
+			indexes[strings.ToLower(def.Name)] = true
+		}
+	}
+	return columns, indexes
+}
+
+// A non-unique physical index includes an implicit primary-key locator.
+// Only user key parts count when matching a single-part expression index.
+func findLowerIndex(table *TableDef, name string) (int, *ColDef) {
+	if table == nil {
+		return -1, nil
+	}
+	for i, index := range table.Indexes {
+		if !strings.EqualFold(index.IndexName, name) {
+			continue
+		}
+		var owned *ColDef
+		for _, part := range index.Parts {
+			if catalog.IsAlias(part) {
+				continue
+			}
+			col := FindColumn(table.Cols, part)
+			if owned != nil || col == nil || !isLowerIndexColumn(col) {
+				return -1, nil
+			}
+			owned = col
+		}
+		return i, owned
+	}
+	return -1, nil
+}
+
+func hasLowerIndex(table *TableDef, name string) bool {
+	_, owned := findLowerIndex(table, name)
+	return owned != nil
+}
+
+// The caller owns a deep copy. Preserve shared columns until the last
+// dependent index is removed.
+func dropLowerIndexFromTableDef(table *TableDef, name string) bool {
+	i, owned := findLowerIndex(table, name)
+	if owned == nil {
+		return false
+	}
+	table.Indexes = slices.Delete(table.Indexes, i, i+1)
+	for _, index := range table.Indexes {
+		if slices.Contains(index.Parts, owned.Name) {
+			return true
+		}
+	}
+	table.Cols = slices.DeleteFunc(table.Cols, func(col *ColDef) bool { return col == owned })
+	return true
 }
 
 func isLowerIndexColumn(col *plan.ColDef) bool {

@@ -4453,6 +4453,20 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 		}
 	}
 
+	// LOWER expression indexes are represented by a private stored generated
+	// column. Route their standalone DROP through the COPY alter path so the
+	// owned column is removed together with the index. Ordinary indexes retain
+	// the lightweight in-place drop path below.
+	if hasLowerIndex(tableDef, dropIndex.IndexName) {
+		alter := &tree.AlterTable{
+			Table: stmt.TableName,
+			Options: tree.AlterTableOptions{
+				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: stmt.Name},
+			},
+		}
+		return buildAlterTable(alter, ctx)
+	}
+
 	return &Plan{
 		Plan: &plan.Plan_Ddl{
 			Ddl: &plan.DataDefinition{
