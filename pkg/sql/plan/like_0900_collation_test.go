@@ -104,3 +104,29 @@ func TestLike0900ExplicitOperandCollation(t *testing.T) {
 		})
 	}
 }
+
+func TestComputedLikeCollationAfterQualification(t *testing.T) {
+	for _, tc := range []struct {
+		sql      string
+		conflict bool
+	}{
+		{"select 'AA' like (concat('a','a') collate utf8mb4_0900_as_cs)", false},
+		{"select ('AA' collate utf8mb4_0900_ai_ci) like (concat('a','a') collate utf8mb4_0900_as_cs)", true},
+	} {
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+		qualified, err := new(BindContext).qualifyColumnNames(expr, NoAlias)
+		require.NoError(t, err)
+		cmp := qualified.(*tree.ComparisonExpr)
+		binder := &baseBinder{sysCtx: t.Context()}
+		got, err := binder.like0900Collation(cmp.Left, cmp.Right, &Expr{})
+		if tc.conflict {
+			require.ErrorContains(t, err, "Illegal mix of collations")
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, "utf8mb4_0900_as_cs", got)
+		}
+	}
+}

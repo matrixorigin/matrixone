@@ -6162,3 +6162,25 @@ func TestPreparedTruncateTable(t *testing.T) {
 	defer stmt.Free()
 	require.IsType(t, &tree.TruncateTable{}, stmt.(*tree.PrepareStmt).Stmt)
 }
+
+func TestComputedLikeCollateRoundTrip(t *testing.T) {
+	query := "select v like (concat(p,p) collate utf8mb4_0900_as_cs)"
+	for i := 0; i < 2; i++ {
+		stmt, err := ParseOne(t.Context(), query, 1)
+		require.NoError(t, err)
+		comparison := firstSelectExpr(t, stmt).(*tree.ComparisonExpr)
+		pattern := comparison.Right
+		for {
+			group, ok := pattern.(*tree.ParenExpr)
+			require.True(t, ok, "missing computed COLLATE in %s", query)
+			pattern = group.Expr
+			if group.ExplicitCollation != "" {
+				require.Equal(t, "utf8mb4_0900_as_cs", group.ExplicitCollation)
+				require.IsType(t, (*tree.FuncExpr)(nil), pattern)
+				break
+			}
+		}
+		query = tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+		stmt.Free()
+	}
+}

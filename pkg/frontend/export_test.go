@@ -1378,3 +1378,36 @@ func TestOptionalExportEscapesTerminators(t *testing.T) {
 	ep.userConfig.Lines.TerminatedBy.Value = "!!"
 	require.Equal(t, []byte("a\\!b\\,c"), ep.escapeField([]byte("a!b,c"), 0))
 }
+
+func TestOptionalOutfileEmptySeparator(t *testing.T) {
+	ep := &ExportConfig{ctx: t.Context(), proc: sysFileAccessTestProcess(), mrs: &MysqlResultSet{}, userConfig: &tree.ExportParam{
+		Fields: &tree.Fields{Optionally: true, Terminated: &tree.Terminated{}, EnclosedBy: &tree.EnclosedBy{Value: '"'}},
+		Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: "\n"}},
+	}}
+	for i := 0; i < 2; i++ {
+		col := new(MysqlColumn)
+		col.SetColumnType(defines.MYSQL_TYPE_LONG)
+		ep.mrs.AddColumn(col)
+	}
+	initExportFileParam(ep, ep.mrs)
+	const want = "\"1\"\"23\"\n\"12\"\"3\"\n\\N\"7\"\n"
+	var got string
+	stub := gostub.Stub(&writeDataToCSVFile, func(_ *ExportConfig, row []byte) error { got += string(row); return nil })
+	defer stub.Reset()
+	for _, row := range [][]any{{1, 23}, {12, 3}, {nil, 7}} {
+		ep.mrs.Data = [][]any{row}
+		require.NoError(t, exportDataFromResultSetToCSVFile(ep))
+	}
+	require.Equal(t, want, got)
+	mp := mpool.MustNewZero()
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = testutil.NewVector(3, types.T_int32.ToType(), mp, false, []int32{1, 12, 0})
+	bat.Vecs[0].GetNulls().Add(2)
+	bat.Vecs[1] = testutil.NewVector(3, types.T_int32.ToType(), mp, false, []int32{23, 3, 7})
+	bat.SetRowCount(3)
+	ch := make(chan *BatchByte, 1)
+	constructByte(t.Context(), &backSession{feSessionImpl: feSessionImpl{pool: mp}}, bat, 0, ch, ep)
+	result := <-ch
+	require.NoError(t, result.err)
+	require.Equal(t, want, string(result.writeByte))
+}
