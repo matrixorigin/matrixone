@@ -151,6 +151,14 @@ func TestCollatedRangeEvaluatesSubjectOnce(t *testing.T) {
 			require.NoError(t, err, sql)
 			require.Len(t, groupedNumericFunctions(p, "rand"), 1, sql)
 		}
+		for _, subject := range []string{"cast(rand() as char)", "cast(rand() as binary)"} {
+			mock := newMySQLSpecialOrderMock()
+			mock.ctxt.tables["enum_order_t"].Cols[3].Typ.EnumEncoding = types.EnumCollationGeneralCI
+			sql := "select " + subject + " " + op + " v and binary v from enum_order_t"
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			require.Len(t, groupedNumericFunctions(p, "rand"), 1, sql)
+		}
 	}
 }
 
