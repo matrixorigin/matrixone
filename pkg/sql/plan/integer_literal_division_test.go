@@ -139,6 +139,13 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		{4, "select sign(sqrt(2/32768))", "1"},
 		{4, "select floor(sqrt(32767/32768))", "0"},
 		{4, "select floor(sqrt(32766/32768))", "0"},
+		{4, "select cast(16383/32768 as signed)", "0"},
+		{4, "select cast(-16383/32768 as signed)", "0"},
+		{4, "select cast(16385/32768 as signed)", "1"},
+		{4, "select cast(-16385/32768 as signed)", "-1"},
+		{4, "select cast(16383/32768 as unsigned)", "0"},
+		{4, "select cast(abs(-16383/32768) as signed)", "0"},
+		{4, "select cast(cast(16383/32768 as decimal(10,4)) as signed)", "1"},
 		{4, "select if(cast(1/32768 as double),10,20)", "10"},
 		{4, "select if(cast(2/32768 as double),10,20)", "10"},
 		{4, "select if(cast(-1/32768 as double),10,20)", "10"},
@@ -183,6 +190,7 @@ func TestIntegerLiteralDivisionTextConsumersInComparisons(t *testing.T) {
 		sql  string
 		want bool
 	}{
+		{"select concat('', 16383/32768) = '0.5000'", true},
 		{"select concat('q=', 1/3) = 'q=0.3333'", true},
 		{"select concat('q=', 1/3) = 'q=0.333333333'", false},
 		{"select concat('q=', -1/3) = 'q=-0.3333'", true},
@@ -234,6 +242,8 @@ func formatFoldedNumeric(t *testing.T, e *planpb.Expr) string {
 		return types.Decimal64(v.Decimal64Val.A).Format(e.Typ.Scale)
 	case *planpb.Literal_Dval:
 		return fmt.Sprint(v.Dval)
+	case *planpb.Literal_U64Val:
+		return fmt.Sprint(v.U64Val)
 	case *planpb.Literal_I64Val:
 		return fmt.Sprint(v.I64Val)
 	default:

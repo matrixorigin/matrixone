@@ -213,10 +213,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// A nested numeric expression (e.g. ABS) must not round its
 		// division operand before the explicit conversion.
 		previous := b.division
-		b.division = divisionContext{consume: types.T(typ.Id).IsDecimal() || types.T(typ.Id).IsFloat()}
+		target := types.T(typ.Id)
+		b.division = divisionContext{consume: target.IsDecimal() || target.IsFloat() || target.IsInteger()}
 		defer func() { b.division = previous }()
 		div := decimalLiteralDivision(exprImpl.Expr)
-		if div != nil && types.T(typ.Id).IsDecimal() {
+		if div != nil && target.IsDecimal() {
 			expr, err = b.bindDivision(div, depth, &typ)
 		} else if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
