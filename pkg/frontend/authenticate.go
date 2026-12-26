@@ -2237,6 +2237,7 @@ func getSqlForDeleteUser(userId int64) []string {
 	return []string{
 		fmt.Sprintf(deleteUserFromMoUserFormat, userId),
 		fmt.Sprintf(deleteUserFromMoUserGrantFormat, userId),
+		fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, userPrivilegeID(userId)),
 	}
 }
 
@@ -5107,6 +5108,47 @@ func doDropProcedure(ctx context.Context, ses *Session, dp *tree.DropProcedure) 
 	}
 }
 
+// mo_role_privs.role_id is a signed INT. Catalog roles use nonnegative
+// IDs. Reserve the negative range for direct grants keyed by immutable
+// account-local user IDs, including user zero. Never grant to a shared
+// default role or insert a user principal into the role membership graph.
+func userPrivilegeID(id int64) int64 { return -1 - id }
+
+func resolvePrivilegeTarget(ctx context.Context, bh BackgroundExec, target *tree.Role, object tree.ObjectType) (*verifiedRole, error) {
+	name := target.UserName
+	if target.UserHost == nil {
+		sql, err := getSqlForRoleIdOfRole(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		role, err := verifyRoleFunc(ctx, bh, sql, name, roleType)
+		if err != nil || role != nil {
+			return role, err
+		}
+	}
+	if object != tree.OBJECT_TYPE_TABLE {
+		return nil, nil
+	}
+	query := "select user_id from mo_catalog.mo_user where user_name = " + quoteSQLStringLiteral(name)
+	if target.UserHost != nil {
+		host := *target.UserHost
+		if host == "%" {
+			host = rootHost
+		}
+		query += " and user_host = " + quoteSQLStringLiteral(host)
+	}
+	user, err := verifyRoleFunc(ctx, bh, query, name, userType)
+	if err != nil || user == nil {
+		return nil, err
+	}
+	if user.id < 0 || user.id > 2147483647 {
+		return nil, moerr.NewInternalError(ctx, "invalid user ID for grant")
+	}
+	user.id = userPrivilegeID(user.id)
+	user.name = fmt.Sprintf("@user:%d", -user.id-1)
+	return user, nil
+}
+
 // doRevokePrivilege accomplishes the RevokePrivilege statement
 func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivilege, bh BackgroundExec) (err error) {
 	var vr *verifiedRole
@@ -5131,11 +5173,7 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 		if account.IsNameOfAdminRoles(user.UserName) {
 			return moerr.NewInternalErrorf(ctx, "the privilege can not be revoked from the role %s", user.UserName)
 		}
-		sql, err = getSqlForRoleIdOfRole(ctx, user.UserName)
-		if err != nil {
-			return err
-		}
-		vr, err = verifyRoleFunc(ctx, bh, sql, user.UserName, roleType)
+		vr, err = resolvePrivilegeTarget(ctx, bh, user, rp.ObjType)
 		if err != nil {
 			return err
 		}
@@ -5800,7 +5838,7 @@ func matchPrivilegeTypeWithObjectType(ctx context.Context, privType PrivilegeTyp
 // doGrantPrivilege accomplishes the GrantPrivilege statement
 func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivilege, bh BackgroundExec) (err error) {
 	var erArray []ExecResult
-	var roleId int64
+
 	var privType PrivilegeType
 	var objType objectType
 	var objId int64
@@ -5829,35 +5867,15 @@ func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivileg
 		if account != nil && account.IsNameOfAdminRoles(role.UserName) {
 			return moerr.NewInternalErrorf(ctx, "the privilege can not be granted to the role %s", role.UserName)
 		}
-		sql, err = getSqlForRoleIdOfRole(ctx, role.UserName)
+		verifiedRoles[i], err = resolvePrivilegeTarget(ctx, bh, role, gp.ObjType)
 		if err != nil {
 			return err
 		}
-		bh.ClearExecResultSet()
-		err = bh.Exec(ctx, sql)
-		if err != nil {
-			return err
-		}
-
-		erArray, err = getResultSet(ctx, bh)
-		if err != nil {
-			return err
-		}
-
-		if execResultArrayHasData(erArray) {
-			for j := uint64(0); j < erArray[0].GetRowCount(); j++ {
-				roleId, err = erArray[0].GetInt64(ctx, j, 0)
-				if err != nil {
-					return err
-				}
-			}
-		} else {
+		if verifiedRoles[i] == nil {
 			return moerr.NewInternalErrorf(ctx, "there is no role %s", role.UserName)
 		}
-		verifiedRoles[i] = &verifiedRole{
-			typ:  roleType,
-			name: role.UserName,
-			id:   roleId,
+		if verifiedRoles[i].typ == userType && gp.GrantOption {
+			return moerr.NewNotSupported(ctx, "WITH GRANT OPTION on a direct user privilege")
 		}
 	}
 
@@ -8377,6 +8395,16 @@ func determineUserHasPrivilegeSetAtSnapshot(ctx context.Context, ses *Session, p
 		roleID = matchedRoleID
 		ret = true
 		return ret, stats, roleID, err
+	}
+	// Direct grants supplement active roles without becoming grantable roles.
+	// They cannot provide ownership or participate in the role graph traversal.
+	if priv.objType == objectTypeTable && !priv.needMatchedRole {
+		direct := &btree.Set[int64]{}
+		direct.Insert(userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())))
+		yes, _, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, direct, priv, enableCache, compoundChecks)
+		if err != nil || yes {
+			return yes, stats, roleID, err
+		}
 	}
 	/*
 		step 3: !!!NOTE all roleid in Rk has been processed by the algorithm 2.
