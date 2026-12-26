@@ -713,4 +713,34 @@ select r.id, p.pid, r.ref_g from fk_rounded r join fk_precision p on r.ref_g = p
 id    pid    ref_g
 30    NULL    3.34
 40    4    4.00
+create table fk_pairs(u int, v int, primary key(u, v));
+create table fk_leaf(
+id int primary key, x int,
+y int generated always as (x + 1) stored,
+foreign key(x) references fk_single(g) on update cascade,
+foreign key(x, y) references fk_pairs(u, v)
+);
+insert into fk_origin values (5), (6);
+insert into fk_single(pid, fallback) values (5, 15), (6, 16);
+insert into fk_pairs values (5, 6), (6, 7), (15, 16), (16, 7);
+insert into fk_leaf(id, x) values (50, 5), (60, 6);
+delete from fk_origin where id in (5, 6);
+Cannot add or update a child row: a foreign key constraint fails
+select id from fk_origin where id in (5, 6) order by id;
+id
+5
+6
+select pid, g from fk_single where fallback in (15, 16) order by g;
+pid    g
+5    5
+6    6
+select id, x, y from fk_leaf order by id;
+id    x    y
+50    5    6
+60    6    7
+delete from fk_origin where id = 5;
+select id, x, y from fk_leaf order by id;
+id    x    y
+50    15    16
+60    6    7
 drop database check_constraint_test;

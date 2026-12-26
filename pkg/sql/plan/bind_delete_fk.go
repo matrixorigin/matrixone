@@ -410,29 +410,19 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 		updates[col.Name] = len(project)
 		project = append(project, value)
 	}
-	var checked []*plan.ForeignKeyDef
+	up := getDmlPlanCtx()
+	defer putDmlPlanCtx(up)
 	if checkReferences {
 		var err error
-		node, checked, err = builder.checkCascadeReferences(bindCtx, root.tableDef.TblId, child, node, columns, project, updates)
+		node, up.fkLookups, err = builder.checkCascadeAssignments(bindCtx, root.tableDef.TblId, child, node, columns, project, updates)
 		if err != nil {
 			return err
 		}
 	}
 	tag := builder.genNewBindTag()
 	node = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{node}, ProjectList: project, BindingTags: []int32{tag}}, bindCtx)
-	if len(checked) > 0 {
-		table := *child
-		table.Fkeys = checked
-		var err error
-		node, tag, err = appendOutgoingFKLookup(builder, bindCtx, node, tag, &table, updateRowPositions(child, updates))
-		if err != nil {
-			return err
-		}
-	}
 	sink := appendSinkNodeWithTag(builder, bindCtx, node, tag)
 	builder.keepSinkColumns(sink)
-	up := getDmlPlanCtx()
-	defer putDmlPlanCtx(up)
 	up.objRef = target.ref
 	up.tableDef = child
 	up.updatePkCol = primaryKeyUpdated(child, updates)
@@ -472,14 +462,14 @@ func carriesDeleteValue(writes []deleteAssignment) bool {
 }
 
 // A cascade proves one reference, not every FK sharing the column.
-// Check stable parents normally. For a changing parent, the value must
-// agree with its own cascade, or leave the reference unchanged or NULL.
-func (builder *QueryBuilder) checkCascadeReferences(
+// Check competing assignments while their match markers are available.
+// Stable parents must be looked up later, using the complete child key.
+func (builder *QueryBuilder) checkCascadeAssignments(
 	bindCtx *BindContext, root uint64, table *TableDef, node int32,
 	columns map[uint64][]deleteAssignment, project []*Expr, updates map[string]int,
 ) (int32, []*plan.ForeignKeyDef, error) {
 	ctx := builder.GetContext()
-	var checked []*plan.ForeignKeyDef
+	var lookups []*plan.ForeignKeyDef
 	var checks []*Expr
 	var positions []int
 	for i, col := range table.Cols {
@@ -489,7 +479,7 @@ func (builder *QueryBuilder) checkCascadeReferences(
 		}
 		value := project[updates[col.Name]]
 		for _, fk := range table.Fkeys {
-			if !slices.Contains(fk.Cols, col.ColId) || slices.Contains(checked, fk) {
+			if !slices.Contains(fk.Cols, col.ColId) || slices.Contains(lookups, fk) {
 				continue
 			}
 			k := slices.IndexFunc(writes, func(w deleteAssignment) bool {
@@ -504,7 +494,7 @@ func (builder *QueryBuilder) checkCascadeReferences(
 					return 0, nil, err
 				}
 				if stable {
-					checked = append(checked, fk)
+					lookups = append(lookups, fk)
 					continue
 				}
 			}
@@ -551,7 +541,7 @@ func (builder *QueryBuilder) checkCascadeReferences(
 	if len(checks) > 0 {
 		node = builder.appendRowBoundFilter(bindCtx, node, checks, nil)
 	}
-	return node, checked, nil
+	return node, lookups, nil
 }
 
 // Each input row is a surviving reference to a key that is going away.

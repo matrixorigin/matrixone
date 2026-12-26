@@ -111,11 +111,12 @@ type dmlPlanCtx struct {
 	checkMode              updateCheckMode
 	allDelTableIDs         map[uint64]struct{}
 	allDelTables           map[FkReferKey]struct{}
+	fkLookups              []*plan.ForeignKeyDef
 	fkActionRoot           uint64 // single explicit write target; zero if no root is proven
-	isFkRecursionCall      bool   //if update plan was recursion called by parent table( ref foreign key), we do not check parent's foreign key contraint
-	lockTable              bool   //we need lock table in stmt: delete from tbl
-	checkInsertPkDup       bool   //if we need check for duplicate values in insert batch.  eg:insert into t values (1).  load data will not check
-	updatePkCol            bool   //if update stmt will update the primary key or one of pks
+	isFkRecursionCall      bool
+	lockTable              bool //we need lock table in stmt: delete from tbl
+	checkInsertPkDup       bool //if we need check for duplicate values in insert batch.  eg:insert into t values (1).  load data will not check
+	updatePkCol            bool //if update stmt will update the primary key or one of pks
 	pkFilterExprs          []*Expr
 	isDeleteWithoutFilters bool
 	// MULTI_UPDATE owns the root delete. Its descendants share
@@ -4055,7 +4056,7 @@ func makePreUpdateDeletePlan(
 	// A foreign-key action supplies assignments without going through UPDATE binding.
 	if delCtx.isFkRecursionCall && delCtx.updateColLength > 0 {
 		var err error
-		lastNodeId, rowTag, err = appendForeignKeyGeneratedUpdate(builder, bindCtx, lastNodeId, rowTag, delCtx)
+		lastNodeId, rowTag, err = appendForeignKeyUpdate(builder, bindCtx, lastNodeId, rowTag, delCtx)
 		if err != nil || lastNodeId < 0 {
 			return lastNodeId, err
 		}

@@ -544,7 +544,9 @@ func updateRowPositions(table *TableDef, updates map[string]int) []int {
 	return rowPositions
 }
 
-func appendForeignKeyGeneratedUpdate(
+// A cascade and a generated expression can change different parts of one
+// key. Check that key once, after materializing the complete new row.
+func appendForeignKeyUpdate(
 	builder *QueryBuilder, bindCtx *BindContext, last int32, rowTag int32, update *dmlPlanCtx,
 ) (int32, int32, error) {
 	table := update.tableDef
@@ -560,17 +562,16 @@ func appendForeignKeyGeneratedUpdate(
 			return last, rowTag, err
 		}
 	}
-	if !hasGenerated {
+	var generated []int
+	var err error
+	if hasGenerated {
+		generated, err = affectedGeneratedColumns(table, slices.Collect(maps.Keys(update.updateColPosMap)))
+		if err != nil {
+			return -1, rowTag, err
+		}
+	}
+	if len(generated) == 0 && len(update.fkLookups) == 0 {
 		return last, rowTag, nil
-	}
-
-	names := make([]string, 0, len(update.updateColPosMap))
-	for name := range update.updateColPosMap {
-		names = append(names, name)
-	}
-	generated, err := affectedGeneratedColumns(table, names)
-	if err != nil || len(generated) == 0 {
-		return last, rowTag, err
 	}
 	rowPositions := updateRowPositions(table, update.updateColPosMap)
 	for _, i := range generated {
@@ -593,9 +594,10 @@ func appendForeignKeyGeneratedUpdate(
 		update.updateColPosMap[col.Name] = rowPositions[i]
 		update.updateColLength++
 	}
-	var checked, restricted []*plan.ForeignKeyDef
+	checked := update.fkLookups
+	var restricted []*plan.ForeignKeyDef
 	for _, fk := range table.Fkeys {
-		if updatedGeneratedFKColumn(table, fk, generated, rowPositions) == "" {
+		if updatedGeneratedFKColumn(table, fk, generated, rowPositions) == "" || slices.Contains(update.fkLookups, fk) {
 			continue
 		}
 		stable, err := fkParentIsStable(builder, bindCtx, update.fkActionRoot, fk.ForeignTbl)
@@ -686,7 +688,7 @@ func appendGeneratedOutgoingFKChecks(
 		if projection == nil {
 			projection = getProjectionByLastNodeWithTag(builder, last, rowTag)
 		}
-		unchanged, err := generatedOutgoingFKUnchanged(ctx, table, fk, projection, rowPositions)
+		unchanged, err := outgoingFKUnchanged(ctx, table, fk, projection, rowPositions)
 		if err != nil {
 			return -1, err
 		}
@@ -726,7 +728,7 @@ func nullableOrUnchangedFK(ctx context.Context, table *TableDef, fk *plan.Foreig
 	return combinePlanDisjunction(ctx, append(nullableParts, unchanged))
 }
 
-func generatedOutgoingFKUnchanged(ctx context.Context, table *TableDef, fk *plan.ForeignKeyDef, projection []*Expr, rowPositions []int) (*Expr, error) {
+func outgoingFKUnchanged(ctx context.Context, table *TableDef, fk *plan.ForeignKeyDef, projection []*Expr, rowPositions []int) (*Expr, error) {
 	parts := make([]*Expr, 0, len(fk.Cols))
 	for i, col := range table.Cols {
 		if rowPositions[i] == i || !slices.Contains(fk.Cols, col.ColId) {
@@ -771,7 +773,7 @@ func appendOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext, last, r
 	ctx := builder.GetContext()
 	assertions := make([]*Expr, len(oks))
 	for i, ok := range oks {
-		unchanged, err := generatedOutgoingFKUnchanged(ctx, table, table.Fkeys[i], projection, rowPositions)
+		unchanged, err := outgoingFKUnchanged(ctx, table, table.Fkeys[i], projection, rowPositions)
 		if err != nil {
 			return -1, rowTag, err
 		}
