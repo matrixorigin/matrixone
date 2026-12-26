@@ -18,6 +18,7 @@ import (
 	"context"
 	"math/rand"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -81,6 +82,50 @@ func BenchmarkDataCache(b *testing.B) {
 	for _, mix := range []int{95, 50} {
 		b.Run("get"+strconv.Itoa(mix), func(b *testing.B) {
 			runBench(b, newDataCache(1<<16, 4096), mix)
+		})
+	}
+}
+
+// Scan a working set larger than the CPU caches. The file name on a later
+// read has the same contents but need not share the cached string's backing.
+func BenchmarkDataCacheScan(b *testing.B) {
+	const n = 1 << 18
+	ctx := context.Background()
+	cache := newTestDataCache(64 << 30)
+	b.Cleanup(func() { cache.Flush(ctx) })
+	keys := make([]fscache.CacheKey, n)
+	var path, readPath string
+	for i := range keys {
+		if i%512 == 0 {
+			path = "018d803e-2012-74be-a473-000000000000_" + strconv.Itoa(i/512)
+			readPath = strings.Clone(path)
+		}
+		k := fscache.CacheKey{Path: path, Offset: int64(i%512) << 15, Sz: 32768, Representation: "column"}
+		d := newBenchData(1)
+		inserted, err := cache.Set(ctx, k, d)
+		d.Release()
+		if err != nil || !inserted {
+			b.Fatal("failed to populate cache", err)
+		}
+		k.Path = readPath
+		keys[i] = k
+	}
+	for _, hit := range []bool{true, false} {
+		b.Run("hit="+strconv.FormatBool(hit), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := range b.N {
+				k := keys[i%n]
+				if !hit {
+					k.Offset++
+				}
+				d, ok := cache.Get(ctx, k)
+				if ok {
+					d.Release()
+				}
+				if ok != hit {
+					b.Fatal("unexpected lookup result")
+				}
+			}
 		})
 	}
 }

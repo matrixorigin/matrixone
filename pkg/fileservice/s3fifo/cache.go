@@ -201,10 +201,20 @@ type entry[K comparable, V Value] struct {
 }
 
 type indexShard[K comparable, V Value] struct {
-	mu    sync.Mutex
-	index map[K]*entry[K, V]
+	mu sync.Mutex
+	// The shard hash also selects a bucket. Keep the hashes beside the
+	// pointers so a lookup normally needs to read just one entry's key.
+	buckets   []indexBucket[K, V]
+	inBuckets int
+	overflow  map[K]*entry[K, V]
 	// groups holds the first entry of each group.
 	groups map[string]*entry[K, V]
+}
+
+// Four slots fit in 64 bytes on a 64-bit machine.
+type indexBucket[K comparable, V Value] [4]struct {
+	hash uint64
+	e    *entry[K, V]
 }
 
 type policyShard[K comparable, V Value] struct {
@@ -230,8 +240,11 @@ func New[K comparable, V Value](opts Options[K, V]) *Cache[K, V] {
 	}
 	c := &Cache[K, V]{opts: opts}
 	c.sketch = newSketch(c.capacity())
+	// Empty shards share one read-only bucket so lookup needs no empty
+	// case. The first insertion gives the shard its own bucket pair.
+	empty := make([]indexBucket[K, V], 1)
 	for i := range c.index {
-		c.index[i].index = make(map[K]*entry[K, V])
+		c.index[i].buckets = empty
 		if opts.Group != nil {
 			c.index[i].groups = make(map[string]*entry[K, V])
 		}
@@ -294,7 +307,7 @@ func (c *Cache[K, V]) get(key K, admit func(size int64) (release func(), err err
 		ix.mu.Lock()
 	}
 	defer ix.mu.Unlock()
-	e := ix.index[key]
+	e := ix.lookup(hash, key)
 	if e == nil {
 		return value, nil, false, nil
 	}
@@ -374,10 +387,11 @@ func (c *Cache[K, V]) Contains(key K) bool {
 
 // CurrentSeq returns the sequence number of key's cached value, assigned when it was set.
 func (c *Cache[K, V]) CurrentSeq(key K) (uint64, bool) {
-	ix := c.indexOf(c.opts.Hash(key))
+	hash := c.opts.Hash(key)
+	ix := c.indexOf(hash)
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if e := ix.index[key]; e != nil {
+	if e := ix.lookup(hash, key); e != nil {
 		return e.seq, true
 	}
 	return 0, false
@@ -397,7 +411,8 @@ func (c *Cache[K, V]) Set(key K, value V, size int64, versions ...fscache.ReadVe
 	}
 	hash := c.opts.Hash(key)
 	ps, ix := c.policyOf(hash), c.indexOf(hash)
-	if ix.contains(key) {
+	checkedSeq := c.seq.Load()
+	if ix.contains(hash, key) {
 		return false, false
 	}
 	limit, hot := int64(math.MaxInt64), false
@@ -427,9 +442,9 @@ func (c *Cache[K, V]) Set(key K, value V, size int64, versions ...fscache.ReadVe
 	var seq uint64
 	var result insertResult
 	if hot {
-		seq, result = c.evictAndPublish(ix, e, limit, version)
+		seq, result = c.evictAndPublish(ix, e, limit, version, checkedSeq)
 	} else {
-		seq, result = c.publish(ix, e, limit, version)
+		seq, result = c.publish(ix, e, limit, version, checkedSeq)
 	}
 	if result != insertOK {
 		return false, result == insertRejected
@@ -450,15 +465,15 @@ const (
 
 // evictAndPublish evicts until e fits within limit and publishes it, each batch under one hold
 // of the evictor, so that the room a batch makes is e's; the evicted values are released after.
-func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limit int64, version fscache.ReadVersion) (uint64, insertResult) {
+func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limit int64, version fscache.ReadVersion, checkedSeq uint64) (uint64, insertResult) {
 	var buf [evictBatch]removal[K, V]
 	for {
 		c.evictor.Lock()
-		seq, result := c.publish(ix, e, limit, version)
+		seq, result := c.publish(ix, e, limit, version, checkedSeq)
 		removed, done := buf[:0], false
 		if result == insertRejected {
 			removed, _, done = c.evictBatch(c.capacity(), limit-max(e.size-c.reserved(e.value), 0), removed)
-			seq, result = c.publish(ix, e, limit, version)
+			seq, result = c.publish(ix, e, limit, version, checkedSeq)
 		}
 		c.evictor.Unlock()
 		c.finishAll(removed)
@@ -471,10 +486,13 @@ func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limi
 
 // publish charges e within limit and indexes it, unless its key is already cached, and returns
 // its sequence number. e is not queued yet.
-func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64, version fscache.ReadVersion) (uint64, insertResult) {
+func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64, version fscache.ReadVersion, checkedSeq uint64) (uint64, insertResult) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if _, cached := ix.index[e.key]; cached || !version.Current() {
+	// Every insertion advances seq under its shard lock. If it has not
+	// changed since before Set's first lookup, the key is still absent.
+	// Object invalidation is independent and must always be checked.
+	if (c.seq.Load() != checkedSeq && ix.lookup(e.hash, e.key) != nil) || !version.Current() {
 		return 0, insertCached
 	}
 	if !c.charge(e.value, e.size, 0, limit) {
@@ -482,7 +500,7 @@ func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64,
 	}
 	e.seq = c.seq.Add(1)
 	c.entries.Add(1)
-	ix.index[e.key] = e
+	ix.insert(e)
 	ix.addToGroup(c.opts.Group, e)
 	return e.seq, insertOK
 }
@@ -581,7 +599,7 @@ func (c *Cache[K, V]) Replace(key K, value V, size int64) bool {
 			value.Release()
 		}
 	}()
-	r, e, seq, q, ok := c.replace(ps, ix, key, value, size)
+	r, e, seq, q, ok := c.replace(ps, ix, hash, key, value, size)
 	if !ok {
 		return false
 	}
@@ -595,15 +613,15 @@ func (c *Cache[K, V]) Replace(key K, value V, size int64) bool {
 // replace swaps the value of key's entry and takes it out of its queue until queue puts it
 // back. It returns the old value's removal, the entry, its new sequence number, and the queue it
 // was in; the window when it was moving between queues.
-func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K, value V, size int64) (r removal[K, V], e *entry[K, V], seq uint64, q queueID, ok bool) {
-	if !ix.contains(key) {
+func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], hash uint64, key K, value V, size int64) (r removal[K, V], e *entry[K, V], seq uint64, q queueID, ok bool) {
+	if !ix.contains(hash, key) {
 		return r, nil, 0, 0, false
 	}
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	e = ix.index[key]
+	e = ix.lookup(hash, key)
 	if e == nil {
 		return r, nil, 0, 0, false
 	}
@@ -626,18 +644,19 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 // Delete removes key and releases its value.
 func (c *Cache[K, V]) Delete(key K) {
 	hash := c.opts.Hash(key)
-	if r, ok := c.remove(c.policyOf(hash), c.indexOf(hash), key, nil); ok {
+	if r, ok := c.remove(hash, key, nil); ok {
 		c.finish(r)
 	}
 }
 
 // remove takes key out of the cache, only if its entry is e when e is not nil.
-func (c *Cache[K, V]) remove(ps *policyShard[K, V], ix *indexShard[K, V], key K, e *entry[K, V]) (removal[K, V], bool) {
+func (c *Cache[K, V]) remove(hash uint64, key K, e *entry[K, V]) (removal[K, V], bool) {
+	ps, ix := c.policyOf(hash), c.indexOf(hash)
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	cur := ix.index[key]
+	cur := ix.lookup(hash, key)
 	if cur == nil || (e != nil && cur != e) {
 		return removal[K, V]{}, false
 	}
@@ -652,7 +671,7 @@ func (c *Cache[K, V]) DeleteGroup(group string) {
 	for i := range c.index {
 		ix := &c.index[i]
 		for _, e := range ix.groupEntries(group) {
-			if r, ok := c.remove(c.policyOf(e.hash), ix, e.key, e); ok {
+			if r, ok := c.remove(e.hash, e.key, e); ok {
 				c.finish(r)
 			}
 		}
@@ -1045,7 +1064,7 @@ func (c *Cache[K, V]) evictLocked(ps *policyShard[K, V], e *entry[K, V]) removal
 
 // removeLocked takes e out of the index, its group, its queue and Used.
 func (c *Cache[K, V]) removeLocked(ps *policyShard[K, V], ix *indexShard[K, V], e *entry[K, V], reason Reason) removal[K, V] {
-	delete(ix.index, e.key)
+	ix.erase(e)
 	ix.removeFromGroup(c.opts.Group, e)
 	if q := ps.queueOf(e); q != nil {
 		fromQ := e.queue
@@ -1110,11 +1129,81 @@ func (ps *policyShard[K, V]) queueOf(e *entry[K, V]) *fifo[K, V] {
 	return ps.queueByID(e.queue)
 }
 
-func (ix *indexShard[K, V]) contains(key K) bool {
+func (ix *indexShard[K, V]) contains(hash uint64, key K) bool {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	_, ok := ix.index[key]
-	return ok
+	return ix.lookup(hash, key) != nil
+}
+
+// The low bits have already selected the shard. The caller holds ix.mu
+// throughout lookup, insertion (including growth), or removal.
+func (ix *indexShard[K, V]) bucket(hash uint64) *indexBucket[K, V] {
+	return &ix.buckets[(hash/IndexShards)&uint64(len(ix.buckets)-1)]
+}
+
+func (ix *indexShard[K, V]) lookup(hash uint64, key K) *entry[K, V] {
+	b := ix.bucket(hash)
+	for i := range b {
+		if b[i].hash == hash && b[i].e != nil && b[i].e.key == key {
+			return b[i].e
+		}
+	}
+	return ix.overflow[key]
+}
+
+func (ix *indexShard[K, V]) insert(e *entry[K, V]) {
+	if len(ix.buckets) == 1 {
+		ix.buckets = make([]indexBucket[K, V], 2)
+	}
+	if ix.insertSlot(e) {
+		return
+	}
+	// Split only when the target bucket is full and the shard is at least
+	// half full. Bound the work under the shard lock to splitting 128 KiB.
+	if ix.inBuckets >= 2*len(ix.buckets) && len(ix.buckets) < 4096 {
+		old := ix.buckets
+		ix.buckets = make([]indexBucket[K, V], 2*len(old))
+		for i := range old {
+			for j, slot := range old[i] {
+				if slot.e != nil {
+					// Doubling only splits buckets, so each slot keeps
+					// its position. Overflow entries stay in the map.
+					ix.bucket(slot.hash)[j] = slot
+				}
+			}
+		}
+		if ix.insertSlot(e) {
+			return
+		}
+	}
+	if ix.overflow == nil {
+		ix.overflow = make(map[K]*entry[K, V])
+	}
+	ix.overflow[e.key] = e
+}
+
+func (ix *indexShard[K, V]) insertSlot(e *entry[K, V]) bool {
+	b := ix.bucket(e.hash)
+	for i := range b {
+		if b[i].e == nil {
+			b[i].hash, b[i].e = e.hash, e
+			ix.inBuckets++
+			return true
+		}
+	}
+	return false
+}
+
+func (ix *indexShard[K, V]) erase(e *entry[K, V]) {
+	b := ix.bucket(e.hash)
+	for i := range b {
+		if b[i].e == e {
+			b[i].e = nil
+			ix.inBuckets--
+			return
+		}
+	}
+	delete(ix.overflow, e.key)
 }
 
 func (ix *indexShard[K, V]) groupEntries(group string) []*entry[K, V] {

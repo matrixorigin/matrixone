@@ -105,25 +105,33 @@ func (s *sketch) slot(h uint64, i int) (word int, shift uint) {
 // most one block of a sweep under way.
 func (s *sketch) increment(hash uint64, sample int64) {
 	h := spread(hash)
-	added := false
-	for i := 0; i < 4; i++ {
-		w, shift := s.slot(h, i)
-		word := &s.table[w]
-		for {
-			old := word.Load()
-			if (old>>shift)&15 == sketchMaxFrequency {
-				break
-			}
-			if word.CompareAndSwap(old, old+(1<<shift)) {
-				added = true
-				break
-			}
-		}
-	}
-	if added && s.additions.Add(1) >= max(sample, sketchMinSample) {
+	// Each counter is in a different word. Compute their locations once
+	// before the first CAS and always visit all four, even on saturation.
+	w0, shift0 := s.slot(h, 0)
+	w1, shift1 := s.slot(h, 1)
+	w2, shift2 := s.slot(h, 2)
+	w3, shift3 := s.slot(h, 3)
+	table := s.table
+	a := incrementCounter(&table[w0], shift0)
+	b := incrementCounter(&table[w1], shift1)
+	c := incrementCounter(&table[w2], shift2)
+	d := incrementCounter(&table[w3], shift3)
+	if (a || b || c || d) && s.additions.Add(1) >= max(sample, sketchMinSample) {
 		s.startAging()
 	}
 	s.ageBlock()
+}
+
+func incrementCounter(word *atomic.Uint64, shift uint) bool {
+	for {
+		old := word.Load()
+		if (old>>shift)&15 == sketchMaxFrequency {
+			return false
+		}
+		if word.CompareAndSwap(old, old+(1<<shift)) {
+			return true
+		}
+	}
 }
 
 // estimate returns the least of hash's counters.

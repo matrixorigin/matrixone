@@ -230,7 +230,8 @@ func readOneBlockWithMeta(
 
 	blkmeta := meta.GetBlockMeta(uint32(blk))
 	maxSeqnum := blkmeta.GetMaxSeqnum()
-	spec := ColumnReadSpecFromContext(ctx)
+	var spec *ColumnReadSpec
+	var specLoaded bool
 	specialLayout := ResolveSpecialColumnLayout(blkmeta)
 	for i, seqnum := range seqnums {
 		// special columns
@@ -254,6 +255,12 @@ func readOneBlockWithMeta(
 
 		// need fill vector
 		if seqnum > maxSeqnum || seqnum >= blkmeta.GetMetaColumnCount() || blkmeta.ColumnMeta(seqnum).DataType() == 0 {
+			// Only a missing data column needs the read schema. A nil
+			// spec is also a result, shared by all such columns here.
+			if !specLoaded {
+				spec = ColumnReadSpecFromContext(ctx)
+				specLoaded = true
+			}
 			if spec.Classify(seqnum, maxSeqnum, false) == ColCorruptedMissing {
 				err = moerr.NewInternalErrorNoCtxf("column sequence %d is missing within block layout ending at %d", seqnum, maxSeqnum)
 				return
