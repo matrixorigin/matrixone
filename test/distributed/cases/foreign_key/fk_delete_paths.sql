@@ -25,6 +25,20 @@ insert into a2 values (100,'A1');
 insert into g values (1,20,'A1',41),(2,30,'A1',42);
 insert into twins values (10,20),(10,20),(10,30);
 
+-- Keep the join inputs in their original order. Both writers must use
+-- physical child columns after the optimizer binds the action.
+set @old_hints=@@optimizer_hints;
+set session optimizer_hints='joinOrdering=1';
+begin;
+delete from p where id=2;
+select * from g order by id;
+rollback;
+begin;
+replace into p values (2,22);
+select * from g order by id;
+rollback;
+set session optimizer_hints=@old_hints;
+
 -- Several explicit writers cannot share one update image. Reject before writing.
 create table z(pid int);
 insert into z values (1),(1);

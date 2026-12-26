@@ -170,6 +170,36 @@ func (builder *QueryBuilder) appendDeleteActions(bindCtx *BindContext, root *dml
 	return nil
 }
 
+func foreignKeyRowProject(table *TableDef, tag int32) []*Expr {
+	project := make([]*Expr, len(table.Cols))
+	for i, col := range table.Cols {
+		project[i] = GetColExpr(col.Typ, tag, int32(i))
+		project[i].GetCol().Name = col.Name
+	}
+	return project
+}
+
+// Self-cascades and surviving child updates must both exclude physical
+// rows that another writer already deletes.
+func (builder *QueryBuilder) excludeDeletedRows(bindCtx *BindContext, input int32, row *Expr, step, pos int32) (int32, error) {
+	if step < 0 || int(step) >= len(builder.qry.Steps) || pos < 0 ||
+		int(pos) >= len(builder.qry.Nodes[builder.qry.Steps[step]].ProjectList) {
+		return 0, moerr.NewInternalError(builder.GetContext(), "missing row ID in delete source")
+	}
+	tag := builder.genNewBindTag()
+	deleted := builder.appendTaggedSinkScan(bindCtx, step, tag)
+	equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
+		DeepCopyExpr(row), GetColExpr(row.Typ, tag, pos),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return builder.appendNode(&Node{
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_ANTI,
+		Children: []int32{input, deleted}, OnList: []*Expr{equal},
+	}, bindCtx), nil
+}
+
 func (builder *QueryBuilder) appendDeleteChildAction(
 	bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget, actions []deleteActionMatch, restrict bool,
 ) error {
@@ -181,10 +211,7 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 		NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{}, ObjRef: target.ref,
 		TableDef: CloneTableDefForPlan(child, true), BindingTags: []int32{childTag},
 	}, bindCtx)
-	project := make([]*Expr, len(child.Cols))
-	for i, col := range child.Cols {
-		project[i] = GetColExpr(col.Typ, childTag, int32(i))
-	}
+	project := foreignKeyRowProject(child, childTag)
 	// A semi join suffices for one constraint. For multiple constraints
 	// keep one boolean per match, never a Cartesian product of parent rows.
 	var matches []*Expr
@@ -271,21 +298,11 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 		excluded = append(excluded, source.step)
 	}
 	for _, step := range excluded {
-		if step < 0 {
-			return moerr.NewInternalErrorf(ctx, "missing row IDs for %s", child.Name)
-		}
-		tag := builder.genNewBindTag()
-		deleted := builder.appendTaggedSinkScan(bindCtx, step, tag)
-		row := project[target.rowID]
-		equal, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{
-			DeepCopyExpr(row), GetColExpr(row.Typ, tag, int32(target.rowID)),
-		})
+		var err error
+		node, err = builder.excludeDeletedRows(bindCtx, node, project[target.rowID], step, int32(target.rowID))
 		if err != nil {
 			return err
 		}
-		node = builder.appendNode(&Node{
-			NodeType: plan.Node_JOIN, JoinType: plan.Node_ANTI, Children: []int32{node, deleted}, OnList: []*Expr{equal},
-		}, bindCtx)
 	}
 	if restrict {
 		return builder.appendReferenceError(bindCtx, node)
