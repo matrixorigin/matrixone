@@ -206,7 +206,7 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 	// Drain the recursive producer independently of its table writers and checks.
 	readerTag := builder.genNewBindTag()
 	closureRead := builder.appendTaggedSinkScan(bindCtx, closureStep, readerTag)
-	reachedStep := builder.appendCascadeMaterialization(bindCtx, closureRead, readerTag)
+	reachedStep := builder.appendDMLMaterialization(bindCtx, closureRead, readerTag)
 	for _, table := range tables {
 		reached := builder.appendTaggedSinkScan(bindCtx, reachedStep, builder.genNewBindTag())
 		rows, tag, err := builder.appendCascadeTableRows(bindCtx, table, reached)
@@ -224,7 +224,7 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 				return err
 			}
 		}
-		step := builder.appendCascadeMaterialization(bindCtx, rows, tag)
+		step := builder.appendDMLMaterialization(bindCtx, rows, tag)
 		if err = builder.checkReplaceCascadeParent(bindCtx, root.tableDef, replaceStep, table, step); err != nil {
 			return err
 		}
@@ -237,13 +237,6 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 	}
 	builder.qry.HasForeignKeyAction = true
 	return nil
-}
-
-func (builder *QueryBuilder) appendCascadeMaterialization(bindCtx *BindContext, rows, tag int32) int32 {
-	sink := appendSinkNodeWithTag(builder, bindCtx, rows, tag)
-	builder.qry.Nodes[sink].ExtraOptions = materialized.CTESinkOption
-	builder.preserveSinkProjection[sink] = struct{}{}
-	return builder.appendStep(sink)
 }
 
 func (builder *QueryBuilder) appendCascadeTableRows(bindCtx *BindContext, table cascadeTable, ids int32) (int32, int32, error) {

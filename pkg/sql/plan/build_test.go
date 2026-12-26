@@ -6067,66 +6067,35 @@ func TestReplaceScalarSubqueriesInValuesAndSet(t *testing.T) {
 	}
 	require.True(t, ordinalDropped)
 
-	containsNode := func(rootID, targetID int32) bool {
-		visited := make(map[int32]struct{})
-		var visit func(int32) bool
-		visit = func(nodeID int32) bool {
-			if nodeID == targetID {
-				return true
-			}
-			if nodeID < 0 || int(nodeID) >= len(query.Nodes) {
-				return false
-			}
-			if _, ok := visited[nodeID]; ok {
-				return false
-			}
-			visited[nodeID] = struct{}{}
-			for _, childID := range query.Nodes[nodeID].Children {
-				if visit(childID) {
-					return true
-				}
-			}
-			return false
+	// Input order must be restored below the window assigning REPLACE
+	// positions. A later sort cannot repair positions assigned out of order.
+	source := replaceValuesSource(t, query)
+	require.Contains(t, source, valuesSortID)
+}
+
+// Only the subtree below the input ordinal belongs to VALUES expansion.
+// The conflict plan has its own UNION ALLs for owners and physical actions.
+func replaceValuesSource(t *testing.T, q *plan.Query) map[int32]*plan.Node {
+	t.Helper()
+	nodes := make(map[int32]*plan.Node)
+	var visit func(int32)
+	visit = func(id int32) {
+		if nodes[id] != nil {
+			return
 		}
-		return visit(rootID)
-	}
-	containsDedup := func(rootID int32) bool {
-		visited := make(map[int32]struct{})
-		var visit func(int32) bool
-		visit = func(nodeID int32) bool {
-			if nodeID < 0 || int(nodeID) >= len(query.Nodes) {
-				return false
-			}
-			if _, ok := visited[nodeID]; ok {
-				return false
-			}
-			visited[nodeID] = struct{}{}
-			node := query.Nodes[nodeID]
-			if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
-				node.DedupJoinCtx != nil && node.DedupJoinCtx.DedupBuildKeepLast {
-				return true
-			}
-			for _, childID := range node.Children {
-				if visit(childID) {
-					return true
-				}
-			}
-			return false
-		}
-		return visit(rootID)
-	}
-	orderStep, arbitrationStep := -1, -1
-	for step, rootID := range query.Steps {
-		if containsNode(rootID, valuesSortID) {
-			orderStep = step
-		}
-		if containsDedup(rootID) {
-			arbitrationStep = step
+		nodes[id] = q.Nodes[id]
+		for _, child := range q.Nodes[id].Children {
+			visit(child)
 		}
 	}
-	require.NotEqual(t, -1, orderStep, "VALUES order boundary must be materialized in a query step")
-	require.NotEqual(t, -1, arbitrationStep, "REPLACE plan must contain keep-last arbitration")
-	require.Less(t, orderStep, arbitrationStep, "VALUES order must be restored before keep-last arbitration")
+	for _, n := range q.Nodes {
+		if n.NodeType == plan.Node_WINDOW && len(n.WinSpecList) == 1 && n.WinSpecList[0].GetW().GetName() == "row_number" {
+			require.Len(t, n.Children, 1)
+			visit(n.Children[0])
+		}
+	}
+	require.NotEmpty(t, nodes)
+	return nodes
 }
 
 func makeReplaceValuesWithSingleSubquery(rowCount int) string {
@@ -6165,12 +6134,16 @@ func TestReplaceScalarSubqueryLargeValuesBatchesLiterals(t *testing.T) {
 	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, makeReplaceValuesWithSingleSubquery(rowCount))
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
-	require.LessOrEqual(t, len(query.Nodes), maxPlanNodes,
+	small, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, makeReplaceValuesWithSingleSubquery(3))
+	require.NoError(t, err)
+	require.Len(t, query.Nodes, len(small.GetQuery().Nodes), "literal row count must not grow the scheduled plan")
+	source := replaceValuesSource(t, query)
+	require.LessOrEqual(t, len(source), maxPlanNodes,
 		"one subquery must not expand every literal VALUES row into a scheduled branch")
 
 	unionAllCount := 0
 	literalBatchRows := int32(0)
-	for _, node := range query.Nodes {
+	for _, node := range source {
 		if node.NodeType == plan.Node_UNION_ALL {
 			unionAllCount++
 			require.Len(t, node.Children, 2, "source UNION ALL must have one subquery and one literal batch")
@@ -6191,7 +6164,7 @@ func TestReplaceScalarSubqueryValuesBranchLimit(t *testing.T) {
 	require.LessOrEqual(t, len(query.Nodes), 320)
 
 	unionAllCount := 0
-	for _, node := range query.Nodes {
+	for _, node := range replaceValuesSource(t, query) {
 		if node.NodeType == plan.Node_UNION_ALL {
 			unionAllCount++
 		}
@@ -7436,14 +7409,14 @@ func findDedupBuildKeepLastFlags(query *plan.Query) []bool {
 func TestDedupBuildKeepLastOnlyForReplace(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 
-	replacePlan, err := runOneStmt(mock, t, "REPLACE INTO dept VALUES (1, 'Sales', 'NY')")
+	replacePlan, err := runOneStmt(mock, t, "REPLACE INTO self_ref VALUES (1, NULL, 'a'),(1,NULL,'b')")
 	if err != nil {
 		t.Fatalf("%+v", err)
 	}
 	replaceFlags := findDedupBuildKeepLastFlags(replacePlan.GetQuery())
 	assert.NotEmpty(t, replaceFlags, "REPLACE plan should contain DEDUP JOIN nodes")
 	for _, flag := range replaceFlags {
-		assert.True(t, flag, "REPLACE DEDUP JOIN should keep the last duplicate build row")
+		assert.True(t, flag, "single-key REPLACE DEDUP JOIN should keep the last duplicate build row")
 	}
 
 	updatePlan, err := runOneStmt(mock, t, "update dept set deptno = '50' where loc = 'NEW YORK'")

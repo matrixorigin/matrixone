@@ -48,7 +48,7 @@ replace into replace_record values
     (9, 'key-9', 'replaced-batch-insert', 1);
 select row_count();
 
--- Branch merging must preserve the source order used by keep-last deduplication.
+-- The last row claiming the unique key wins.
 replace into replace_record values
     (11, 'key-11', 'replaced-duplicate-first', 1),
     (12, 'key-11', 'replaced-duplicate-last', 1);
@@ -60,5 +60,51 @@ select count(*) as total,
        sum(case when payload like 'replaced-%' then 1 else 0 end) as payload_replaced
 from replace_record;
 select * from replace_record order by id;
+
+
+-- A displaced input still removes an earlier row. Its old key becomes reusable.
+create table chain (id int primary key, u int unique, v int not null, key ix(v));
+insert into chain values (9,10,90),(8,80,80);
+begin;
+replace into chain values (1,10,1),(2,10,2),(2,20,3);
+select row_count();
+select * from chain order by id;
+insert into chain values (1,10,4);
+select id from chain force index (ix) where v in (1,2,3,4,90) order by id;
+rollback;
+
+-- Both survivors hit one stored row. Count that physical delete only once.
+replace into chain values (9,11,1),(1,10,2);
+select row_count();
+
+-- Rotating two unique keys deletes each old row once. The table size stays constant.
+begin;
+replace into chain values (9,10,4),(1,11,5);
+select row_count();
+select count(*) from chain;
+select * from chain order by id;
+rollback;
+
+-- An invalid middle input must abort the statement even if it loses.
+replace into chain values (1,10,1),(2,10,null),(2,20,3);
+select * from chain order by id;
+
+-- Opposite key orders must agree. A NULL part exempts only that key.
+create table forward_keys (a int,b int,c int,unique(a),unique(b,c));
+create table reverse_keys (a int,b int,c int,unique(b,c),unique(a));
+create table src (seq int primary key,a int,b int,c int);
+insert into src values (3,2,20,1),(1,1,10,1),(2,2,10,1),(4,null,20,null),(5,null,20,null);
+replace into forward_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from forward_keys;
+replace into reverse_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from reverse_keys;
+
+-- A delete-only action must use the stored partition, even when no partition accepts NULL.
+create table routed (g int,i int,u int,primary key(g,i),unique(g,u)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed values (1,9,10),(4,9,10);
+replace into routed values (4,1,10),(4,2,10),(4,2,20);
+select row_count();
+insert into routed values (4,1,10);
+select * from routed order by g,i;
 
 drop database replace_conflict_lookup_27141;

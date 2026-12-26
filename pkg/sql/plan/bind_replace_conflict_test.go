@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,39 +58,113 @@ func TestReplaceConflictLookupUsesEquiJoins(t *testing.T) {
 func requireReplaceConflictLookupPlan(t *testing.T, query *planpb.Query, wantBranchMerge bool) {
 	t.Helper()
 	require.NotNil(t, query)
-	hasConflictUnion := false
-	hasSourceOrdinal := false
-	hasOrdinalSort := false
-	joinCount := 0
+	var semi, validation int
 	for _, node := range query.Nodes {
-		if node.NodeType == planpb.Node_UNION {
-			hasConflictUnion = true
-		}
-		require.NotEqual(t, planpb.Node_UNION_ALL, node.NodeType,
-			"conflict candidates must be deduplicated across lookup branches")
-		if node.NodeType == planpb.Node_WINDOW {
-			for _, spec := range node.WinSpecList {
-				if spec.GetW().GetName() == "row_number" {
-					hasSourceOrdinal = true
-				}
-			}
-		}
-		if node.NodeType == planpb.Node_SORT {
-			hasOrdinalSort = true
-		}
+		require.NotEqual(t, planpb.Node_UNION, node.NodeType,
+			"victims must not depend on DISTINCT over source/old row pairs")
 		if node.NodeType != planpb.Node_JOIN {
 			continue
 		}
-		joinCount++
+		switch node.JoinType {
+		case planpb.Node_SEMI:
+			semi++
+			require.Len(t, node.OnList, 1)
+			require.Equal(t, "=", node.OnList[0].GetF().GetFunc().GetObjName())
+		case planpb.Node_DEDUP:
+			validation++
+			require.Equal(t, !wantBranchMerge, node.GetDedupJoinCtx().GetDedupBuildKeepLast())
+			if wantBranchMerge {
+				require.NotEmpty(t, node.GetDedupJoinCtx().GetOldColList(), "validation needs all releases")
+			}
+		case planpb.Node_MARK:
+			t.Fatal("a victim lookup must not turn into a correlated MARK join")
+		}
 		for _, condition := range node.OnList {
 			require.False(t, expressionContainsFunction(condition, "or"),
 				"REPLACE conflict lookup must not contain an OR join predicate")
 		}
 	}
-	require.Equal(t, wantBranchMerge, hasConflictUnion)
-	require.Equal(t, wantBranchMerge, hasSourceOrdinal)
-	require.Equal(t, wantBranchMerge, hasOrdinalSort)
-	require.Positive(t, joinCount)
+	require.Positive(t, validation)
+	if wantBranchMerge {
+		require.GreaterOrEqual(t, semi, 2, "index and base row membership must each be checked once")
+	} else {
+		require.Zero(t, semi)
+	}
+}
+
+func TestReplaceOwnersUseAllKeysOnlyForBatches(t *testing.T) {
+	for _, tc := range []struct {
+		sql      string
+		wantKeys int
+	}{
+		{"replace into dept values (1,'a','x')", 0},
+		{"replace into dept values (1,'a','x'),(2,'a','y'),(2,'b','z')", 2},
+		{"replace into dept_composite_uk values (1,'a','x'),(2,'a','x'),(2,'a','y')", 2},
+		{"replace into self_ref values (1,null,'a'),(1,null,'b')", 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			var ordinals, owners int
+			for _, node := range p.GetQuery().Nodes {
+				for _, spec := range node.WinSpecList {
+					if spec.GetW().GetName() == "row_number" {
+						ordinals++
+					}
+				}
+				for _, agg := range node.AggList {
+					if agg.GetF().GetFunc().GetObjName() == "max" {
+						require.Len(t, node.GroupBy, 1)
+						owners++
+					}
+				}
+			}
+			require.Equal(t, tc.wantKeys, owners)
+			if tc.wantKeys > 0 {
+				require.Equal(t, 1, ordinals)
+			} else {
+				require.Zero(t, ordinals)
+			}
+		})
+	}
+}
+
+// A streaming input must be drained by the hash build while the other
+// reader produces keys. Probing it would wait on the counts it feeds.
+func TestReplacePayloadStaysOutOfKeyReplay(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		"replace into dept values (1,'a','x'), (2,'a','y'), (2,'b','z')")
+	require.NoError(t, err)
+	q := p.GetQuery()
+	var replays, builds, actionJoins int
+	for _, n := range q.Nodes {
+		if n.NodeType == planpb.Node_SINK && n.ExtraOptions == materialized.CTESinkOption {
+			replays++
+			require.Len(t, n.ProjectList, 3, "two keys and source position")
+		}
+		if n.NodeType != planpb.Node_JOIN {
+			continue
+		}
+		switch n.JoinType {
+		case planpb.Node_RIGHT:
+			build := q.Nodes[n.Children[1]]
+			if build.NodeType == planpb.Node_SINK_SCAN {
+				require.True(t, n.IsRightJoin)
+				require.Len(t, build.SourceStep, 1)
+				input := q.Nodes[q.Steps[build.SourceStep[0]]]
+				require.Empty(t, input.ExtraOptions)
+				require.Len(t, input.ProjectList, 5, "three base columns, the encoded index key and source position")
+				builds++
+			}
+		case planpb.Node_OUTER:
+			actionJoins++
+			require.Len(t, n.OnList, 1)
+			require.Equal(t, "=", n.OnList[0].GetF().GetFunc().GetObjName())
+		}
+	}
+	require.Equal(t, 1, replays)
+	require.Equal(t, 1, builds)
+	require.Equal(t, 1, actionJoins)
 }
 
 func expressionContainsFunction(expr *planpb.Expr, name string) bool {

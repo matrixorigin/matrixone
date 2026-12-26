@@ -85,400 +85,121 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes, cascade)
 }
 
-func (builder *QueryBuilder) appendReplaceConflictLookup(
-	bindCtx *BindContext,
-	lastNodeID int32,
-	selectTag int32,
-	fullProjTag int32,
-	selectNode *plan.Node,
-	objRef *plan.ObjectRef,
-	tableDef *plan.TableDef,
-	idxObjRefs []*plan.ObjectRef,
-	idxTableDefs []*plan.TableDef,
-	colName2Idx map[string]int32,
-	skipUniqueIdx []bool,
+// appendReplaceOldColumns keeps every old index expression bound to the real
+// snapshot row. A writer-only action gets a typed NULL in each of these slots.
+func (builder *QueryBuilder) appendReplaceOldColumns(
+	projection []*plan.Expr, fullProjTag, oldScanTag int32, tableDef *TableDef,
 	oldColName2Idx map[string][2]int32,
-	needsOldIndexMaintenance bool,
-) (int32, []*plan.Expr, error) {
-	branchCount := 0
-	if tableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
-		branchCount++
-	}
-	for i, idxDef := range tableDef.Indexes {
-		if idxDef.Unique && !skipUniqueIdx[i] {
-			branchCount++
+) ([]*plan.Expr, error) {
+	// A parent action may need any old column. Otherwise the writer needs
+	// only physical identities and index keys, never the old payload.
+	needed := map[string]bool{catalog.Row_ID: true, tableDef.Pkey.PkeyColName: true}
+	for _, idx := range tableDef.Indexes {
+		if !indexTableStoresSerializedKey(idx) {
+			needed[indexPrimaryPartName(idx)] = true
 		}
 	}
-
-	replacementColumnCount := len(selectNode.ProjectList)
-	var sourceOrdinalType plan.Type
-	sourceOrdinalPos := int32(-1)
-	sourceStep := int32(-1)
-	if branchCount > 1 {
-		// Every lookup branch is a LEFT JOIN so an insert-only source row survives,
-		// but the same source/old-row pair may be found by several constraints.
-		// Carry a per-input ordinal through UNION DISTINCT: it removes only those
-		// duplicate candidates, without collapsing equal source rows that the
-		// downstream keep-last logic must still see.
-		rowNumberFunc, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
-		if err != nil {
-			return 0, nil, err
+	for i, col := range tableDef.Cols {
+		if len(tableDef.RefChildTbls) == 0 && !needed[col.Name] {
+			continue
 		}
-		sourceOrdinalType = rowNumberFunc.Typ
-		ordinalTag := builder.genNewBindTag()
-		windowID := builder.appendNode(&plan.Node{
-			NodeType: plan.Node_WINDOW,
-			Children: []int32{lastNodeID},
-			WinSpecList: []*plan.Expr{{
-				Typ: rowNumberFunc.Typ,
-				Expr: &plan.Expr_W{W: &plan.WindowSpec{
-					WindowFunc: rowNumberFunc,
-					Name:       "row_number",
-					Frame: &plan.FrameClause{
-						Type:  plan.FrameClause_ROWS,
-						Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
-						End:   &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true},
-					},
-				}},
-			}},
-			WindowIdx:   0,
-			BindingTags: []int32{ordinalTag},
-			SpillMem:    builder.sortSpillMem,
-		}, bindCtx)
-
-		sourceTag := builder.genNewBindTag()
-		sourceProjection := make([]*plan.Expr, 0, replacementColumnCount+1)
-		for i, expr := range selectNode.ProjectList {
-			sourceProjection = append(sourceProjection, &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: selectTag,
-					ColPos: int32(i),
-				}},
-			})
-		}
-		sourceOrdinalPos = int32(len(sourceProjection))
-		sourceProjection = append(sourceProjection, &plan.Expr{
-			Typ: rowNumberFunc.Typ,
+		oldColName2Idx[tableDef.Name+"."+col.Name] = [2]int32{fullProjTag, int32(len(projection))}
+		projection = append(projection, &plan.Expr{
+			Typ: col.Typ,
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: ordinalTag,
-				ColPos: 0,
+				RelPos: oldScanTag,
+				ColPos: int32(i),
 			}},
 		})
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_PROJECT,
-			Children:    []int32{windowID},
-			ProjectList: sourceProjection,
-			BindingTags: []int32{sourceTag},
-		}, bindCtx)
-		selectTag = sourceTag
-
-		sourceSinkID := appendSinkNode(builder, bindCtx, lastNodeID)
-		sourceStep = builder.appendStep(sourceSinkID)
-	}
-	newSource := func() (int32, int32) {
-		if sourceStep < 0 {
-			return lastNodeID, selectTag
-		}
-		tag := builder.genNewBindTag()
-		nodeID := appendSinkScanNode(builder, bindCtx, sourceStep)
-		builder.qry.Nodes[nodeID].BindingTags = []int32{tag}
-		return nodeID, tag
-	}
-	newMainScan := func() (int32, int32) {
-		tag := builder.genNewBindTag()
-		builder.addNameByColRef(tag, tableDef)
-		nodeID := builder.appendNode(&plan.Node{
-			NodeType:     plan.Node_TABLE_SCAN,
-			TableDef:     CloneTableDefForPlan(tableDef, true),
-			ObjRef:       objRef,
-			BindingTags:  []int32{tag},
-			ScanSnapshot: bindCtx.snapshot,
-		}, bindCtx)
-		return nodeID, tag
 	}
 
-	ordinalOutputPos := int32(-1)
-	buildProjection := func(sourceTag, oldScanTag int32) ([]*plan.Expr, error) {
-		projection := make([]*plan.Expr, 0, replacementColumnCount+len(tableDef.Cols)+len(tableDef.Indexes)+1)
-		for i, expr := range selectNode.ProjectList[:replacementColumnCount] {
-			projection = append(projection, &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: sourceTag,
-					ColPos: int32(i),
-				}},
-			})
-		}
-		for i, col := range tableDef.Cols {
-			oldColName2Idx[tableDef.Name+"."+col.Name] = [2]int32{fullProjTag, int32(len(projection))}
-			projection = append(projection, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: oldScanTag,
-					ColPos: int32(i),
-				}},
-			})
-		}
+	for _, idxDef := range tableDef.Indexes {
 
-		for i, idxDef := range tableDef.Indexes {
-			if skipUniqueIdx[i] && !needsOldIndexMaintenance {
-				continue
-			}
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
+		oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTablePrimaryColName] =
+			oldColName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
+
+		if idxDef.KeyFormat == collation.KeyFormatV1 && len(idxDef.Parts) == 1 {
+			rawPart := indexPrimaryRawPart(idxDef)
+			partName := catalog.ResolveAlias(rawPart)
+			colIdx := tableDef.Name2ColIndex[partName]
+			partExpr := &plan.Expr{Typ: tableDef.Cols[colIdx].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldScanTag, ColPos: colIdx, Name: partName}}}
+			idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, rawPart, prefixLengths, idxDef)
 			if err != nil {
 				return nil, err
 			}
-			oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTablePrimaryColName] =
-				oldColName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
-
-			if idxDef.KeyFormat == collation.KeyFormatV1 && len(idxDef.Parts) == 1 {
-				rawPart := indexPrimaryRawPart(idxDef)
-				partName := catalog.ResolveAlias(rawPart)
-				colIdx := tableDef.Name2ColIndex[partName]
-				partExpr := &plan.Expr{Typ: tableDef.Cols[colIdx].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldScanTag, ColPos: colIdx, Name: partName}}}
-				idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, rawPart, prefixLengths, idxDef)
-				if err != nil {
-					return nil, err
-				}
-				idxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{idxExpr})
-				if err != nil {
-					return nil, err
-				}
-				oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] = [2]int32{fullProjTag, int32(len(projection))}
-				projection = append(projection, idxExpr)
-				continue
+			idxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{idxExpr})
+			if err != nil {
+				return nil, err
 			}
-			if !indexTableStoresSerializedKey(idxDef) {
-				rawPart := indexPrimaryRawPart(idxDef)
-				partName := catalog.ResolveAlias(rawPart)
-				if indexPartPrefixLength(rawPart, prefixLengths) == 0 {
-					oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] =
-						oldColName2Idx[tableDef.Name+"."+partName]
-					continue
-				}
-				colIdx := tableDef.Name2ColIndex[partName]
-				partExpr := &plan.Expr{
-					Typ: tableDef.Cols[colIdx].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: oldScanTag,
-						ColPos: colIdx,
-					}},
-				}
-				idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, rawPart, prefixLengths, idxDef)
-				if err != nil {
-					return nil, err
-				}
+			oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] = [2]int32{fullProjTag, int32(len(projection))}
+			projection = append(projection, idxExpr)
+			continue
+		}
+		if !indexTableStoresSerializedKey(idxDef) {
+			rawPart := indexPrimaryRawPart(idxDef)
+			partName := catalog.ResolveAlias(rawPart)
+			if indexPartPrefixLength(rawPart, prefixLengths) == 0 {
 				oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] =
-					[2]int32{fullProjTag, int32(len(projection))}
-				projection = append(projection, idxExpr)
+					oldColName2Idx[tableDef.Name+"."+partName]
 				continue
 			}
-
-			args := make([]*plan.Expr, len(idxDef.Parts))
-			for j, part := range idxDef.Parts {
-				partName := catalog.ResolveAlias(part)
-				colIdx := tableDef.Name2ColIndex[partName]
-				args[j] = &plan.Expr{
-					Typ: tableDef.Cols[colIdx].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: oldScanTag,
-						ColPos: colIdx,
-					}},
-				}
-				if (idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique) || indexPartPrefixLength(part, prefixLengths) > 0 {
-					args[j], err = builder.makeDMLIndexPartExpr(args[j], tableDef.Cols[colIdx].Typ, part, prefixLengths, idxDef)
-					if err != nil {
-						return nil, err
-					}
-				}
+			colIdx := tableDef.Name2ColIndex[partName]
+			partExpr := &plan.Expr{
+				Typ: tableDef.Cols[colIdx].Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: oldScanTag,
+					ColPos: colIdx,
+				}},
 			}
-			idxExpr := args[0]
-			if idxDef.KeyFormat == collation.KeyFormatV1 {
-				idxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
-				if err != nil {
-					return nil, err
-				}
-			} else if len(args) > 1 {
-				idxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
-				if err != nil {
-					return nil, err
-				}
+			idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, rawPart, prefixLengths, idxDef)
+			if err != nil {
+				return nil, err
 			}
 			oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] =
 				[2]int32{fullProjTag, int32(len(projection))}
 			projection = append(projection, idxExpr)
-		}
-		if sourceOrdinalPos >= 0 {
-			ordinalOutputPos = int32(len(projection))
-			projection = append(projection, &plan.Expr{
-				Typ: sourceOrdinalType,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: sourceTag,
-					ColPos: sourceOrdinalPos,
-				}},
-			})
-		}
-
-		return projection, nil
-	}
-
-	branchIDs := make([]int32, 0, branchCount)
-	branchTags := make([]int32, 0, branchCount)
-	appendBranch := func(sourceTag, oldScanNodeID, oldScanTag int32) error {
-		branchTag := builder.genNewBindTag()
-		projection, err := buildProjection(sourceTag, oldScanTag)
-		if err != nil {
-			return err
-		}
-		branchIDs = append(branchIDs, builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_PROJECT,
-			Children:    []int32{oldScanNodeID},
-			ProjectList: projection,
-			BindingTags: []int32{branchTag},
-		}, bindCtx))
-		branchTags = append(branchTags, branchTag)
-		return nil
-	}
-
-	if tableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
-		sourceNodeID, sourceTag := newSource()
-		oldScanNodeID, oldScanTag := newMainScan()
-		pkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
-		newPkPos := colName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
-		condition, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			{Typ: tableDef.Cols[pkPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: sourceTag, ColPos: newPkPos}}},
-			{Typ: tableDef.Cols[pkPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldScanTag, ColPos: pkPos}}},
-		})
-		joinID := builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{sourceNodeID, oldScanNodeID},
-			JoinType: plan.Node_LEFT,
-			OnList:   []*plan.Expr{condition},
-		}, bindCtx)
-		if err := appendBranch(sourceTag, joinID, oldScanTag); err != nil {
-			return 0, nil, err
-		}
-	}
-
-	for i, idxDef := range tableDef.Indexes {
-		if !idxDef.Unique || skipUniqueIdx[i] {
 			continue
 		}
-		sourceNodeID, sourceTag := newSource()
-		idxTag := builder.genNewBindTag()
-		builder.addNameByColRef(idxTag, idxTableDefs[i])
-		idxScanID := builder.appendNode(&plan.Node{
-			NodeType:     plan.Node_TABLE_SCAN,
-			TableDef:     idxTableDefs[i],
-			ObjRef:       idxObjRefs[i],
-			BindingTags:  []int32{idxTag},
-			ScanSnapshot: bindCtx.snapshot,
-		}, bindCtx)
-		newIndexPos, ok := colName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName]
-		if !ok {
-			return 0, nil, moerr.NewInternalErrorf(builder.GetContext(),
-				"bind replace err, can not find new unique index key for %s", idxDef.IndexTableName)
-		}
-		idxKeyPos := idxTableDefs[i].Name2ColIndex[catalog.IndexTableIndexColName]
-		idxKeyTyp := idxTableDefs[i].Cols[idxKeyPos].Typ
-		indexCondition, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			{Typ: idxKeyTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: sourceTag, ColPos: newIndexPos}}},
-			{Typ: idxKeyTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: idxTag, ColPos: idxKeyPos}}},
-		})
-		indexJoinID := builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{sourceNodeID, idxScanID},
-			JoinType: plan.Node_LEFT,
-			OnList:   []*plan.Expr{indexCondition},
-		}, bindCtx)
 
-		oldScanNodeID, oldScanTag := newMainScan()
-		idxPrimaryPos := idxTableDefs[i].Name2ColIndex[catalog.IndexTablePrimaryColName]
-		oldPkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
-		oldPkTyp := tableDef.Cols[oldPkPos].Typ
-		mainCondition, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			{Typ: oldPkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: idxTag, ColPos: idxPrimaryPos}}},
-			{Typ: oldPkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldScanTag, ColPos: oldPkPos}}},
-		})
-		mainJoinID := builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{indexJoinID, oldScanNodeID},
-			JoinType: plan.Node_LEFT,
-			OnList:   []*plan.Expr{mainCondition},
-		}, bindCtx)
-		if err := appendBranch(sourceTag, mainJoinID, oldScanTag); err != nil {
-			return 0, nil, err
-		}
-	}
-
-	if len(branchIDs) == 0 {
-		return 0, nil, moerr.NewInternalError(builder.GetContext(), "bind replace err, no conflict lookup branch")
-	}
-	if len(branchIDs) == 1 {
-		builder.qry.Nodes[branchIDs[0]].BindingTags[0] = fullProjTag
-		return branchIDs[0], builder.qry.Nodes[branchIDs[0]].ProjectList, nil
-	}
-
-	unionID := branchIDs[0]
-	unionInputTag := branchTags[0]
-	for branchIdx := 1; branchIdx < len(branchIDs); branchIdx++ {
-		leftNode := builder.qry.Nodes[unionID]
-		rightNode := builder.qry.Nodes[branchIDs[branchIdx]]
-		unionProjection := make([]*plan.Expr, len(leftNode.ProjectList))
-		for i, expr := range leftNode.ProjectList {
-			unionProjection[i] = &plan.Expr{
-				Typ: setOperationOutputType(plan.Node_UNION, expr.Typ, rightNode.ProjectList[i].Typ),
+		args := make([]*plan.Expr, len(idxDef.Parts))
+		for j, part := range idxDef.Parts {
+			partName := catalog.ResolveAlias(part)
+			colIdx := tableDef.Name2ColIndex[partName]
+			args[j] = &plan.Expr{
+				Typ: tableDef.Cols[colIdx].Typ,
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: unionInputTag,
-					ColPos: int32(i),
+					RelPos: oldScanTag,
+					ColPos: colIdx,
 				}},
 			}
+			if (idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique) || indexPartPrefixLength(part, prefixLengths) > 0 {
+				args[j], err = builder.makeDMLIndexPartExpr(args[j], tableDef.Cols[colIdx].Typ, part, prefixLengths, idxDef)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
-		unionTag := builder.genNewBindTag()
-		unionID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_UNION,
-			Children:    []int32{unionID, branchIDs[branchIdx]},
-			ProjectList: unionProjection,
-			BindingTags: []int32{unionTag},
-		}, bindCtx)
-		unionInputTag = unionTag
-	}
-
-	// UNION DISTINCT is unordered. Restore source order before the DEDUP joins so
-	// duplicate VALUES rows retain REPLACE's existing keep-last semantics.
-	orderedUnionID := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_SORT,
-		Children: []int32{unionID},
-		OrderBy: []*plan.OrderBySpec{{
-			Expr: &plan.Expr{
-				Typ: sourceOrdinalType,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: unionInputTag,
-					ColPos: ordinalOutputPos,
-				}},
-			},
-			Flag: plan.OrderBySpec_ASC | plan.OrderBySpec_INTERNAL,
-		}},
-		SpillMem: builder.sortSpillMem,
-	}, bindCtx)
-	finalProjection := make([]*plan.Expr, ordinalOutputPos)
-	for i := range finalProjection {
-		finalProjection[i] = &plan.Expr{
-			Typ: builder.qry.Nodes[unionID].ProjectList[i].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: unionInputTag,
-				ColPos: int32(i),
-			}},
+		idxExpr := args[0]
+		if idxDef.KeyFormat == collation.KeyFormatV1 {
+			idxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
+			if err != nil {
+				return nil, err
+			}
+		} else if len(args) > 1 {
+			idxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
+			if err != nil {
+				return nil, err
+			}
 		}
+		oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] =
+			[2]int32{fullProjTag, int32(len(projection))}
+		projection = append(projection, idxExpr)
 	}
-	finalID := builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_PROJECT,
-		Children:    []int32{orderedUnionID},
-		ProjectList: finalProjection,
-		BindingTags: []int32{fullProjTag},
-	}, bindCtx)
-	return finalID, finalProjection, nil
+	return projection, nil
 }
 
 func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
@@ -498,12 +219,31 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 	selectNode := builder.qry.Nodes[lastNodeID]
 	selectTag := selectNode.BindingTags[0]
+	keys, err := builder.replaceConflictKeys(tableDef, colName2Idx, skipUniqueIdx)
+	if err != nil {
+		return 0, err
+	}
+	multiKey := len(keys) > 1
+	var routing []int32
+	if multiKey {
+		routing = PartitionRoutingColumns(tableDef)
+	}
+	inputWidth := len(selectNode.ProjectList)
+	// Number the evaluated input before any FK join can reorder it. Only a
+	// proven singleton can omit arbitration on a multi-key table.
+	ordered := multiKey && !builder.replaceSingleValue(lastNodeID)
+	if ordered {
+		lastNodeID, err = builder.appendReplaceOrdinal(bindCtx, lastNodeID)
+		if err != nil {
+			return 0, err
+		}
+		selectTag = builder.qry.Nodes[lastNodeID].BindingTags[0]
+	}
 
 	// Validate the final replacement-row image before looking up or deleting any
 	// conflicting old rows. appendNodesForReplaceStmt has already applied defaults,
 	// assignment casts, generated columns, and PRE_INSERT processing, so CHECK sees
 	// the same values that MULTI_UPDATE would write.
-	var err error
 	lastNodeID, err = appendCheckConstraintPlan(
 		builder,
 		bindCtx,
@@ -538,7 +278,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 	fullProjTag := builder.genNewBindTag()
 	fullProjList := make([]*plan.Expr, 0, len(selectNode.ProjectList)+len(tableDef.Cols))
-	for i, expr := range selectNode.ProjectList {
+	for i, expr := range selectNode.ProjectList[:inputWidth] {
 		fullProjList = append(fullProjList, &plan.Expr{
 			Typ: expr.Typ,
 			Expr: &plan.Expr_Col{
@@ -555,18 +295,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 	oldColName2Idx := make(map[string][2]int32, len(tableDef.Cols)+len(tableDef.Indexes)*2)
 
-	// Check whether the table has any unique secondary index.
-	// For fake PK tables with no unique indexes (no PK, no UK), REPLACE behaves like INSERT.
-	// Skip the LEFT JOIN to avoid a cross join (empty join condition) that would incorrectly
-	// match and delete all existing rows.
-	hasUniqueIdx := false
-	for i, idxDef := range tableDef.Indexes {
-		if idxDef.Unique && !skipUniqueIdx[i] {
-			hasUniqueIdx = true
-			break
-		}
-	}
-	needsOldIndexMaintenance := !isFakePK || hasUniqueIdx
+	// A heap without any active unique key has no stored victims.
+	hasUniqueIdx := multiKey || (isFakePK && len(keys) > 0)
+	needsOldIndexMaintenance := len(keys) > 0
 	for i, idxDef := range tableDef.Indexes {
 		if skipUniqueIdx[i] && !needsOldIndexMaintenance {
 			continue
@@ -579,20 +310,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		ensureName2ColIndexForReplace(idxTableDefs[i])
 	}
 
-	// get old columns from existing main table
-	//
-	// Real-PK path: skip the LEFT JOIN entirely. The old columns are filled as
-	// NULL placeholders here and later captured on-the-fly by the PK DEDUP JOIN
-	// from the same main-table scan that performs conflict detection
-	// (OldColCaptureList is populated below). This merges the two main-table
-	// scans (LEFT JOIN + DEDUP JOIN) into one.
-	//
-	// Fake-PK tables take a separate branch: the main-table scan there
-	// co-exists with index-table scans, so no merge is possible and we keep the
-	// legacy LEFT JOIN path unchanged.
-	// Merged-scan only works when every index is single-part. Multi-part
-	// indexes require serial(old_c1, old_c2, ...) which needs an intermediate
-	// PROJECT after capture — deferred to a follow-up PR.
+	// A PK-only conflict can capture old columns during final validation.
+	// Multi-part indexes need a separate projection of the old encoded key.
 	hasMultiPartIdx := false
 	if !isFakePK {
 		for _, idxDef := range tableDef.Indexes {
@@ -602,9 +321,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			}
 		}
 	}
-	// Merged-scan is disabled when the table has unique secondary indexes because
-	// one incoming row can conflict with different old rows through different keys.
-	// Those tables use one equality-only lookup branch per constraint below.
+	// A secondary UNIQUE can select a different old row from the PK.
+	// Find these victims independently of the surviving inputs.
 	useMergedMainScan := !isFakePK && !hasMultiPartIdx && !hasUniqueIdx
 	if isFakePK && !hasUniqueIdx {
 		// No PK/UK: use NULL expressions for old columns so MULTI_UPDATE only inserts
@@ -668,20 +386,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}, bindCtx)
 	} else {
 		lastNodeID, fullProjList, err = builder.appendReplaceConflictLookup(
-			bindCtx,
-			lastNodeID,
-			selectTag,
-			fullProjTag,
-			selectNode,
-			objRef,
-			tableDef,
-			idxObjRefs,
-			idxTableDefs,
-			colName2Idx,
-			skipUniqueIdx,
-			oldColName2Idx,
-			needsOldIndexMaintenance,
-		)
+			bindCtx, lastNodeID, selectTag, fullProjTag, fullProjList, keys, ordered,
+			objRef, tableDef, idxObjRefs, idxTableDefs, oldColName2Idx, routing)
 		if err != nil {
 			return 0, err
 		}
@@ -790,7 +496,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		oldPkPos := oldColName2Idx[tableDef.Name+"."+pkName]
 
 		dedupJoinCtx := &plan.DedupJoinCtx{
-			DedupBuildKeepLast: true,
+			DedupBuildKeepLast: !multiKey,
 		}
 		if useMergedMainScan {
 			// Merged-scan mode: only capture the old columns that downstream
@@ -931,7 +637,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			DedupColName:      dedupColName,
 			DedupColTypes:     dedupColTypes,
 			DedupJoinCtx: &plan.DedupJoinCtx{
-				DedupBuildKeepLast: true,
+				DedupBuildKeepLast: !multiKey,
 				OldColList:         replaceDedupOldColList(oldPkPos),
 			},
 		}, bindCtx)
@@ -1232,6 +938,21 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 	}
 
+	if len(routing) > 0 {
+		// The two UNION branches carry the routing values of their actual
+		// row after the image columns. Each action has one physical target.
+		main := updateCtxList[0]
+		for i := len(fullProjList) - len(routing); i < len(fullProjList); i++ {
+			main.PartitionCols = append(main.PartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: int32(len(finalProjList))})
+			finalProjList = append(finalProjList, GetColExpr(fullProjList[i].Typ, fullProjTag, int32(i)))
+		}
+		// Composite routing uses old and new layouts. Identical layouts
+		// tell PartitionMultiUpdate to prune just once.
+		if len(routing) > 1 {
+			main.PartitionCols = append(main.PartitionCols, main.PartitionCols...)
+		}
+	}
+
 	if buildParentFKActions {
 		// Append the auxiliary old-parent image after every existing DML/index
 		// column. Native index keys rely on the legacy prefix positions above.
@@ -1264,20 +985,18 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		BindingTags: []int32{finalProjTag},
 	}, bindCtx)
 
-	// REPLACE into an irregular-index table: the finalProj image carries both the
-	// new row (base columns) and the matched old row's PK, so materialize it once
-	// and let the main plan, the insert maintenance (new entries) and the delete
-	// maintenance (drop the old entries, keyed by the old PK) all read it.
-	if len(irregularIndexes) > 0 && replaceOldPkPos >= 0 {
-		lastNodeID, err = builder.appendOnDupIrregularMaintSource(
-			bindCtx, lastNodeID, finalProjTag, replaceOldPkPos, replaceOldPkTyp,
-			-1, -1, -1,
-			irregularIndexes, nil, -1, nil, tableDef, objRef)
+	// Index maintenance must consume the same locked actions as MULTI_UPDATE.
+	// Only synchronous indexes have a receiver for these extra source steps.
+	var synchronous []*plan.IndexDef
+	for _, idx := range irregularIndexes {
+		sync, _, err := syncIrregularIndex(idx)
 		if err != nil {
 			return 0, err
 		}
+		if sync {
+			synchronous = append(synchronous, idx)
+		}
 	}
-
 	if len(lockTargets) > 0 && !buildParentFKActions {
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_LOCK_OP,
@@ -1288,6 +1007,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			BindingTags: []int32{finalProjTag},
 			LockTargets: lockTargets,
 		}, bindCtx)
+		if len(synchronous) > 0 {
+			builder.preserveReplaceLockOutput(lastNodeID)
+		}
 		applyLockTableFallback(builder)
 	}
 
@@ -1311,10 +1033,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			BindingTags: []int32{finalProjTag},
 			LockTargets: lockTargets,
 		}, bindCtx)
-		if builder.preserveLockProjection == nil {
-			builder.preserveLockProjection = make(map[int32]struct{})
-		}
-		builder.preserveLockProjection[lockedSourceID] = struct{}{}
+		builder.preserveReplaceLockOutput(lockedSourceID)
 		applyLockTableFallback(builder)
 
 		sharedSinkID := appendSinkNode(builder, bindCtx, lockedSourceID)
@@ -1324,6 +1043,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		actionSourceID := appendSinkScanNode(builder, bindCtx, sharedStep)
 		actionInputTag := builder.genNewBindTag()
 		builder.qry.Nodes[actionSourceID].BindingTags = []int32{actionInputTag}
+		if multiKey {
+			actionSourceID, err = builder.filterReplaceAction(bindCtx, actionSourceID, oldParentColFinalPos[catalog.Row_ID])
+			if err != nil {
+				return 0, err
+			}
+		}
 		actionTag := builder.genNewBindTag()
 		actionProjection := make([]*plan.Expr, len(tableDef.Cols))
 		for i, col := range tableDef.Cols {
@@ -1396,6 +1121,27 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		builder.qry.Nodes[lastNodeID].BindingTags = []int32{finalProjTag}
 	}
 
+	if len(synchronous) > 0 {
+		lastNodeID, err = builder.appendOnDupIrregularMaintSource(
+			bindCtx, lastNodeID, finalProjTag, replaceOldPkPos, replaceOldPkTyp,
+			-1, -1, -1, synchronous, nil, -1, nil, tableDef, objRef)
+		if err != nil {
+			return 0, err
+		}
+		if multiKey {
+			// Tokenizers and vector builders must never see placeholder images.
+			source := builder.irregularMaintSourceStep
+			builder.irregularMaintSourceStep, err = builder.replaceActionStep(bindCtx, source, newPkIdx)
+			if err != nil {
+				return 0, err
+			}
+			builder.irregularMaintDeleteStep, err = builder.replaceActionStep(bindCtx, source, oldParentColFinalPos[catalog.Row_ID])
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+
 	// Self-referencing FK constraint checks are handled by DetectSqls (generated in
 	// bindAndOptimizeReplaceQuery) which run after the REPLACE execution to verify
 	// that no child rows reference deleted parent rows.
@@ -1412,6 +1158,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	}, bindCtx)
 
 	return lastNodeID, nil
+}
+
+// A LOCK feeding a shared sink must pass through the complete action
+// projection, including columns that are not lock targets.
+func (builder *QueryBuilder) preserveReplaceLockOutput(id int32) {
+	if builder.preserveLockProjection == nil {
+		builder.preserveLockProjection = make(map[int32]struct{})
+	}
+	builder.preserveLockProjection[id] = struct{}{}
 }
 
 func ensureName2ColIndexForReplace(tableDef *TableDef) {
@@ -1617,6 +1372,13 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 	}
 	for _, expr := range projList2 {
 		replaceColRefTag(expr, projTag1, materializedTag)
+	}
+
+	// A later conflict can discard an input before MULTI_UPDATE sees it.
+	// Check the supplied image here, leaving auto-increment NULLs to PRE_INSERT.
+	lastNodeID, err = builder.appendInsertInputNotNullAssertions(tmpCtx, tableDef, lastNodeID, colIdxToProjPos)
+	if err != nil {
+		return 0, nil, nil, err
 	}
 
 	validIndexes, _ := getValidIndexes(tableDef)

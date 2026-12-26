@@ -1,0 +1,142 @@
+# Ordered REPLACE across multiple unique keys
+
+[Main issue #36279](https://github.com/matrixorigin/matrixone/issues/36279)
+concerns a successful statement that leaves the wrong rows in the table.
+
+```sql
+CREATE TABLE r(i INT PRIMARY KEY, k INT UNIQUE);
+REPLACE INTO r VALUES (1,10),(2,10),(2,20);
+SELECT * FROM r ORDER BY i;
+INSERT INTO r VALUES (3,10);
+```
+
+The second input displaces the first through k. The third displaces the
+second through i. Only (2,20) survives, so the insert must be able to reuse
+10. Running independent keep-last passes over a shrinking input loses this
+property. A pass on i discards the second row before the k pass can see
+its effect. A lookup that associates each input with every stored match can
+also delete the same physical row more than once.
+
+## Decide the two sets independently
+
+Number the fully evaluated input rows once, before foreign key checks that
+can reorder them. VALUES follows source order. An ordered SELECT uses its
+delivered order after LIMIT and OFFSET. Unordered input and tied sort keys
+acquire no additional ordering guarantee. Validate all inputs, including
+ones that will be displaced. In particular a losing row must not escape
+NOT NULL, CHECK or child foreign key validation.
+
+* A new row survives if it is the last input on every key in which it
+  participates. The first later equal key either removes it or finds that
+  it is already gone. A removed row can never come back. A row with no
+  participating keys survives.
+* A stored row is deleted if any input matches any of its keys. Its first
+  such match deletes it even if that input later loses. Each stored row
+  contributes one physical deletion.
+
+| Stored | Ordered input | Surviving input | Stored deletions |
+| --- | --- | --- | --- |
+| Empty | (1,10), (2,10), (2,20) | (2,20) | None |
+| (9,10) | (1,10), (1,20) | (1,20) | (9,10) |
+| (9,10) | (9,11), (1,10) | Both | (9,10) once |
+| (9,10), (8,11) | (9,11) | (9,11) | Both |
+| Empty | (1,NULL), (2,NULL) | Both | None |
+
+This rule describes target uniqueness. The existing FK and cascade planners
+remain responsible for referential actions. It does not simulate arbitrary
+side effects after each intermediate input.
+
+## Plan and resource ownership
+
+[The planner](../../pkg/sql/plan/bind_replace_conflict.go) counts a user PK
+and each active UNIQUE index once. A generated heap PK and ordinary indexes
+contribute no claims. Zero or one active key keeps the existing conflict
+path. A proven singleton VALUES needs only stored lookups. Estimates never
+justify this shortcut.
+
+Use the actual assigned PK and index slots, including prefix expressions,
+compound encoding, decimal conversions and collation weights. Ignore NULL keys
+and values that do not compare equal to themselves under the key comparator.
+Compute MAX(position) grouped by each participating key separately. UNION ALL
+of those positions retains one credit per constraint. Group by position and
+compare its credit count, defaulting to zero, with the number of participating
+keys on the input. This handles a heap row with all UNIQUE keys NULL.
+
+The key readers share a query-owned [materialized source](../../pkg/sql/internal/materialized/source.go).
+It holds at most 64 MiB or 4,096 in-memory batches before spilling additional
+batches under the query budget. When the input already contains just the
+keys in order and the position, all readers can use it directly. Otherwise
+a streaming DML sink supplies two eager consumers.
+
+1. One projects the key slots and position into the replayable source.
+2. The other builds the preserved side of a RIGHT join on position. Its
+   probe reads the counts. Building on the counts instead could strand the
+   producer on a full queue while that build waited for its own input.
+
+The retained key projection scales with all inputs, including duplicates.
+A large projection can exhaust a restrictive spill quota even when the
+previous plan fit in memory. This fails the statement before publication.
+The caller can retry with sufficient temporary storage.
+
+This keeps the full payload out of the replay format. A single legal input
+row, for example five 15 MiB LONGTEXT fields, can exceed the 64 MiB replay
+record limit. The existing hash build owns that image and charges it to
+the execution budget. This budget can exceed the source retention limit.
+There is no extra global state, per-row Go map, or unaccounted fallback.
+
+For stored deletions read the complete key source, including losing inputs.
+The real PK contributes candidates directly. A SEMI join of each UNIQUE
+index with its input keys contributes stored PKs. UNION ALL the candidates
+and use one SEMI join on the main table. Each physical target appears once.
+Use the statement snapshot and retain the real old RowID, PK, index keys
+and parent columns required by FK actions.
+
+## Writing and failure handling
+
+On an unpartitioned table a batch can pack a writer and a victim with the
+same real PK into one execution row. Each side has at most one such row.
+A FULL OUTER join preserves both unmatched sides. This keeps a same-PK update from
+doubling the rows sent to validation, index lookups and locks. For a heap,
+a partitioned target or a single input, concatenate the two sets with
+UNION ALL. Every missing image has typed NULLs, including its serialized
+index slots. Compute old index expressions before introducing those NULLs.
+
+A partitioned table can store the old and new image in different partitions,
+even for the same PK. Carry the old routing columns on the delete branch
+and the new ones on the insert branch. Bind those slots explicitly in the
+main update context. A missing new image cannot route the delete. Composite
+partition expressions use the existing identical old and new layouts to
+prune each action once, including its colocated index writes.
+
+The final DEDUP checks retain their old-key release lists. A remaining
+conflict fails the statement. Keep the existing lock targets on new and
+released keys. Identify inserts by the new physical PK and deletions by
+the old RowID. Synchronous index maintenance and parent actions read the
+locked images, filtered by those identities. A retry rebuilds both sets
+from the refreshed snapshot. Errors and cancellation propagate through
+the existing query and transaction cleanup paths.
+
+Affected rows count physical main-table writes plus distinct stored
+deletes. The third example reports three, even though two inputs matched
+the same old row. Intermediate input displacements do not count.
+
+For N inputs and K active keys the owner branches emit at most K × N
+positions. Hash state depends on distinct key bytes, the input width and
+the stored matches. The validation joins still need global release
+visibility. Their state cannot be arbitrarily partitioned or spilled.
+High-cardinality full conflicts can cost more than the previous plan.
+Duplicate-heavy and wide inputs avoid sorting and deduplicating wide pairs.
+
+## Deployment
+
+The design for independent key decisions and the revision for streaming
+wide payloads were approved before implementation. The change uses existing
+plan nodes and requires no catalog, storage or RPC migration. Upgrade all
+planning CNs and reprepare cached statements before relying on the fix.
+Rollback restores the old behavior. Rebuilding indexes cannot identify
+incorrect historical rows. Reconcile those against the ordered source or
+an authoritative snapshot.
+
+The [SQL regression](../../test/distributed/cases/dml/replace/replace_conflict_lookup.sql)
+covers key reuse, rollback, duplicate victims, a losing invalid row,
+reversed key declarations, nullable composite keys and partition routing.

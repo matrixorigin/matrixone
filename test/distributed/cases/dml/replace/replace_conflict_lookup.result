@@ -64,4 +64,70 @@ id    external_key    payload    revision
 9    key-9    replaced-batch-insert    1
 10    key-10    replaced-insert-only    1
 12    key-11    replaced-duplicate-last    1
+create table chain (id int primary key, u int unique, v int not null, key ix(v));
+insert into chain values (9,10,90),(8,80,80);
+begin;
+replace into chain values (1,10,1),(2,10,2),(2,20,3);
+select row_count();
+row_count()
+2
+select * from chain order by id;
+id    u    v
+2    20    3
+8    80    80
+insert into chain values (1,10,4);
+select id from chain force index (ix) where v in (1,2,3,4,90) order by id;
+id
+1
+2
+rollback;
+replace into chain values (9,11,1),(1,10,2);
+select row_count();
+row_count()
+3
+begin;
+replace into chain values (9,10,4),(1,11,5);
+select row_count();
+row_count()
+4
+select count(*) from chain;
+count(*)
+3
+select * from chain order by id;
+id    u    v
+1    11    5
+8    80    80
+9    10    4
+rollback;
+replace into chain values (1,10,1),(2,10,null),(2,20,3);
+Column 'v' cannot be null
+select * from chain order by id;
+id    u    v
+1    10    2
+8    80    80
+9    11    1
+create table forward_keys (a int,b int,c int,unique(a),unique(b,c));
+create table reverse_keys (a int,b int,c int,unique(b,c),unique(a));
+create table src (seq int primary key,a int,b int,c int);
+insert into src values (3,2,20,1),(1,1,10,1),(2,2,10,1),(4,null,20,null),(5,null,20,null);
+replace into forward_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from forward_keys;
+count(*)    sum(a)    sum(b)    sum(c)
+3    2    60    1
+replace into reverse_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from reverse_keys;
+count(*)    sum(a)    sum(b)    sum(c)
+3    2    60    1
+create table routed (g int,i int,u int,primary key(g,i),unique(g,u)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed values (1,9,10),(4,9,10);
+replace into routed values (4,1,10),(4,2,10),(4,2,20);
+select row_count();
+row_count()
+2
+insert into routed values (4,1,10);
+select * from routed order by g,i;
+g    i    u
+1    9    10
+4    1    10
+4    2    20
 drop database replace_conflict_lookup_27141;
