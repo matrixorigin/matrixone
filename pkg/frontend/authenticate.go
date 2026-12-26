@@ -10575,6 +10575,9 @@ func initGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	if err != nil {
 		return err
 	}
+	if strings.ContainsRune(ca.AdminName, '"') {
+		return moerr.NewInvalidInput(ctx, `the admin name cannot contain '"'`)
+	}
 
 	if ca.IdentTyp == tree.AccountIdentifiedByPassword {
 		if len(ca.IdentStr) == 0 {

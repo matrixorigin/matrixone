@@ -397,3 +397,20 @@ func TestShowMetaAccountAdminLiteral(t *testing.T) {
 		})
 	}
 }
+
+func TestShowMetaAccountAdminRejectsDoubleQuote(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ses := newSes(gomock.NewController(t))
+	t.Cleanup(ses.Close)
+	bh := &backgroundExecTest{}
+	bh.init()
+	err := InitGeneralTenant(ctx, bh, ses, &createAccount{
+		Name:      "acc_dq",
+		AdminName: `a"b`,
+		IdentTyp:  tree.AccountIdentifiedByPassword,
+		IdentStr:  "111",
+	})
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
+	require.Empty(t, bh.executedSQLs)
+}

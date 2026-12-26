@@ -195,6 +195,15 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		var ddl string
 		require.NoError(t, conn.QueryRowContext(ctx, "show create user current_user()").Scan(&ddl))
 		assert.True(t, strings.Contains(ddl, `'ad\\name'`))
+
+		mustExecAll(t, ctx, sys, `alter account meta_spelling admin_name 'ad\\name' identified by '222'`)
+		login(t, `meta_spelling#ad\name#accountadmin`, "111", "check password failed")
+		conn2 := connect(t, `meta_spelling#ad\name#accountadmin:222`)
+		var ddl2 string
+		require.NoError(t, conn2.QueryRowContext(ctx, "show create user current_user()").Scan(&ddl2))
+		assert.True(t, strings.Contains(ddl2, `'ad\\name'`))
+		_, err := sys.ExecContext(ctx, `alter account meta_spelling admin_name 'a"b' identified by '333'`)
+		require.Error(t, err)
 	})
 
 	t.Run("literal_grantee", func(t *testing.T) {
@@ -377,40 +386,46 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 
 	t.Run("tenant_admin_quotes", func(t *testing.T) {
 		sys := connect(t, "dump:111")
-		for _, tc := range []struct {
-			name, account, literal, want string
-		}{
-			{"single_quote", "meta_quote", "'o''brien'", "o'brien"},
-			{"double_quote", "meta_dquote", `'a"b'`, `a"b`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				mustExecAll(t, ctx, sys, "create account "+tc.account+" admin_name "+tc.literal+" identified by '111'")
-				t.Cleanup(func() {
-					cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
-					defer cancel()
-					mustExecAll(t, cleanup, sys, "drop account "+tc.account)
-				})
-				var accountID uint32
-				var storedAdmin string
-				require.NoError(t, sys.QueryRowContext(ctx,
-					"select account_id, admin_name from mo_catalog.mo_account where account_name = ?", tc.account).Scan(&accountID, &storedAdmin))
-				assert.Equal(t, tc.want, storedAdmin)
-
-				res, err := internal.Exec(defines.AttachAccountId(ctx, accountID),
-					"select user_name from mo_catalog.mo_user order by user_id",
-					executor.Options{}.WithAccountID(accountID).WithWaitCommittedLogApplied())
-				require.NoError(t, err)
-				defer res.Close()
-				var storedUsers []string
-				res.ReadRows(func(_ int, cols []*vector.Vector) bool {
-					for _, raw := range executor.GetBytesRows(cols[0]) {
-						storedUsers = append(storedUsers, string(raw))
-					}
-					return true
-				})
-				assert.Equal(t, []string{tc.want}, storedUsers)
+		t.Run("single_quote", func(t *testing.T) {
+			mustExecAll(t, ctx, sys, "create account meta_quote admin_name 'o''brien' identified by '111'")
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				mustExecAll(t, cleanup, sys, "drop account meta_quote")
 			})
-		}
+			var accountID uint32
+			var storedAdmin string
+			require.NoError(t, sys.QueryRowContext(ctx,
+				"select account_id, admin_name from mo_catalog.mo_account where account_name = 'meta_quote'").Scan(&accountID, &storedAdmin))
+			assert.Equal(t, "o'brien", storedAdmin)
+
+			res, err := internal.Exec(defines.AttachAccountId(ctx, accountID),
+				"select user_name from mo_catalog.mo_user order by user_id",
+				executor.Options{}.WithAccountID(accountID).WithWaitCommittedLogApplied())
+			require.NoError(t, err)
+			defer res.Close()
+			var storedUsers []string
+			res.ReadRows(func(_ int, cols []*vector.Vector) bool {
+				for _, raw := range executor.GetBytesRows(cols[0]) {
+					storedUsers = append(storedUsers, string(raw))
+				}
+				return true
+			})
+			assert.Equal(t, []string{"o'brien"}, storedUsers)
+		})
+		t.Run("double_quote", func(t *testing.T) {
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				mustExecAll(t, cleanup, sys, "drop account if exists meta_dquote")
+			})
+			_, err := sys.ExecContext(ctx, `create account meta_dquote admin_name 'a"b' identified by '111'`)
+			require.Error(t, err)
+			var count int
+			require.NoError(t, sys.QueryRowContext(ctx,
+				"select count(*) from mo_catalog.mo_account where account_name = 'meta_dquote'").Scan(&count))
+			assert.Zero(t, count)
+		})
 	})
 
 	t.Run("suspended_reopened_account_admin", func(t *testing.T) {
