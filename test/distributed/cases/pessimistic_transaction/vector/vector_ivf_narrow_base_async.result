@@ -11,9 +11,15 @@ create index xi8 using ivfflat on ni8(v) lists=2 op_type 'vector_l2_ops' ASYNC;
 create table nu8(a int primary key, v vecuint8(4));
 insert into nu8 values (1,'[1,1,1,1]'),(2,'[3,3,3,3]'),(3,'[5,5,5,5]'),(4,'[50,50,50,50]'),(5,'[52,52,52,52]'),(6,'[54,54,54,54]');
 create index xu8 using ivfflat on nu8(v) lists=2 op_type 'vector_l2_ops' ASYNC;
-select sleep(30);
-➤ sleep(30)[-6,8,0]  𝄀
-0
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
+relname
+nbf
+nhf
+ni8
+nu8
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 ➤ a[4,32,0]  𝄀
 1  𝄀
@@ -58,9 +64,6 @@ insert into nbf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into nhf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into ni8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into nu8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
-select sleep(30);
-➤ sleep(30)[-6,8,0]  𝄀
-0
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 ➤ a[4,32,0]  𝄀
 1  𝄀
@@ -101,13 +104,19 @@ select a from nu8 order by l2_distance(v,'[54,54,54,54]') limit 3;
 6  𝄀
 8  𝄀
 5
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
+relname
+nbf
+nhf
+ni8
+nu8
 update nbf set v = '[55,55,55,55]' where a = 1;
 update nhf set v = '[55,55,55,55]' where a = 1;
 update ni8 set v = '[55,55,55,55]' where a = 1;
 update nu8 set v = '[55,55,55,55]' where a = 1;
-select sleep(30);
-➤ sleep(30)[-6,8,0]  𝄀
-0
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 ➤ a[4,32,0]  𝄀
 7  𝄀
@@ -128,6 +137,15 @@ select a from nu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 7  𝄀
 2  𝄀
 3
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and l.watermark <> '0-0' and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
+relname
+nbf
+nhf
+ni8
+nu8
 drop table nbf;
 drop table nhf;
 drop table ni8;

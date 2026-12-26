@@ -379,7 +379,7 @@ func RunCuvs(c *IndexConsumer, ctx context.Context, errch chan error, r DataRetr
 			return
 		case recordBytes, open := <-c.sqlBufSendCh:
 			if !open {
-				err := c.RunTxn(ctx, r, time.Hour, func(sqlproc *sqlexec.SqlProcess) error {
+				err := c.runOutputTxn(ctx, r, time.Hour, func(sqlproc *sqlexec.SqlProcess) error {
 					if objectio.ISCPIndexCuvsSaveErrInjected() {
 						return injectedISCPIndexErr("cuvs save")
 					}

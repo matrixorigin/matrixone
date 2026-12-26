@@ -622,3 +622,182 @@ func TestLoadColumns2NeedCopyReleasesSourceCachedData(t *testing.T) {
 	require.Equal(t, types.BuildTS(42, 0), vectors[0].Get(0))
 	vectors[0].Close()
 }
+
+func makeVarlenBlock(t testing.TB, rows, width int) (fileservice.FileService, objectio.Location) {
+	t.Helper()
+	ctx := context.Background()
+	cacheCapacity := toml.ByteSize(32 << 20)
+	fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(),
+		fileservice.CacheConfig{MemoryCapacity: &cacheCapacity}, nil)
+	require.NoError(t, err)
+	fs.SetAsyncUpdate(false)
+	t.Cleanup(func() { fs.Close(ctx) })
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType())
+	value := []byte(strings.Repeat("v", width))
+	for i := range rows {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), false, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], value, i == 1, mp))
+	}
+	bat.SetRowCount(rows)
+	writer := ConstructWriter(0, []uint16{0, 1}, -1, false, false, fs)
+	_, err = writer.WriteBatch(bat)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	stats := writer.GetObjectStats()
+	return fs, stats.ObjectLocation()
+}
+
+type inspectColumnsFS struct {
+	fileservice.FileService
+	inspect func(*fileservice.IOEntry)
+}
+
+func (fs inspectColumnsFS) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if err := fs.FileService.Read(ctx, v); err != nil {
+		return err
+	}
+	if len(v.Entries) == 2 {
+		fs.inspect(&v.Entries[1])
+	}
+	return nil
+}
+
+func TestLoadColumns2Isolation(t *testing.T) {
+	fs, loc := makeVarlenBlock(t, 64, 128)
+	cols := []uint16{0, 1}
+	typs := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	pool := containers.NewVectorPool(t.Name(), 4, containers.WithMPool(mp))
+	defer pool.Destory()
+	for _, tc := range []struct {
+		name    string
+		policy  fileservice.Policy
+		private bool
+	}{
+		{"cached", 0, false},
+		{"skip-reads", fileservice.SkipCacheReads, false},
+		{"skip-writes", fileservice.SkipCacheWrites, false},
+		{"uncached", fileservice.SkipAllCache | fileservice.SkipFullFilePreloads, true},
+	} {
+		for _, owned := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/owned=%t", tc.name, owned), func(t *testing.T) {
+				var backing []byte
+				var hit bool
+				check := inspectColumnsFS{fs, func(entry *fileservice.IOEntry) {
+					hit = entry.WasFromCache()
+					require.Equal(t, tc.private, entry.ToCacheData.Format == "")
+					if tc.private && !owned {
+						backing = entry.CachedData.Bytes()
+					}
+				}}
+				for read := range 2 {
+					vecs, release, err := LoadColumns2(t.Context(), cols, typs, check, loc, tc.policy, owned, pool)
+					require.NoError(t, err)
+					require.Equal(t, owned, release == nil)
+					if tc.policy == 0 && read == 1 {
+						require.True(t, hit, "the isolation check must read from the warmed cache")
+					}
+					require.Equal(t, int64(17), vecs[0].Get(17))
+					v := vecs[1].GetDownstreamVector()
+					require.True(t, v.IsNull(1))
+					require.Equal(t, strings.Repeat("v", 128), v.GetStringAt(0))
+					if tc.private && !owned {
+						var view vector.Vector
+						require.NoError(t, objectio.MustVectorTo(&view, backing))
+						require.Same(t, &view.GetArea()[0], &v.GetArea()[0])
+					}
+					// Mutate both views after checking the original wire format.
+					// The next read must still see the original payload and nulls.
+					v.GetBytesAt(0)[0] = 'X'
+					v.GetNulls().Del(1)
+					for _, col := range vecs {
+						col.Close()
+					}
+					if release != nil {
+						release()
+					}
+					backing = nil
+				}
+			})
+		}
+	}
+}
+
+func TestLoadColumns2RejectsCorruptTransientColumn(t *testing.T) {
+	fs, loc := makeVarlenBlock(t, 64, 128)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for _, owned := range []bool{false, true} {
+		for _, badVersion := range []bool{false, true} {
+			t.Run(fmt.Sprintf("owned=%t/badVersion=%t", owned, badVersion), func(t *testing.T) {
+				tracked := &releaseTrackingFS{FileService: fs}
+				corrupt := inspectColumnsFS{tracked, func(entry *fileservice.IOEntry) {
+					raw := entry.CachedData.Bytes()
+					if badVersion {
+						objectio.DecodeIOEntryHeader(raw).Version = 0xffff
+						return
+					}
+					var view vector.Vector
+					require.NoError(t, objectio.MustVectorTo(&view, raw))
+					bad := uint32(len(raw) + 1)
+					copy(view.GetData()[4:8], types.EncodeUint32(&bad))
+				}}
+				pool := containers.NewVectorPool(t.Name(), 4, containers.WithMPool(mp))
+				cols, release, err := LoadColumns2(t.Context(), []uint16{0, 1},
+					[]types.Type{types.T_int64.ToType(), types.T_varchar.ToType()},
+					corrupt, loc, fileservice.SkipAllCache, owned, pool)
+				require.Error(t, err)
+				require.Nil(t, cols)
+				require.Nil(t, release)
+				require.Zero(t, tracked.outstanding.Load())
+				pool.Destory()
+				require.Zero(t, mp.CurrNB())
+			})
+		}
+	}
+}
+
+func BenchmarkLoadColumns2Varlen(b *testing.B) {
+	ctx := context.Background()
+	for _, width := range []int{8, 128} {
+		fs, loc := makeVarlenBlock(b, 8192, width)
+		for _, tc := range []struct {
+			name   string
+			policy fileservice.Policy
+			owned  bool
+		}{
+			{"uncached", fileservice.SkipAllCache, false},
+			{"cached-copy", 0, true},
+			{"cached", 0, false},
+		} {
+			b.Run(fmt.Sprintf("%s/width=%d", tc.name, width), func(b *testing.B) {
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				pool := containers.NewVectorPool(b.Name(), 4, containers.WithMPool(mp))
+				defer pool.Destory()
+				cols, typs := []uint16{1}, []types.Type{types.T_varchar.ToType()}
+				b.ReportAllocs()
+				for b.Loop() {
+					vecs, release, err := LoadColumns2(ctx, cols, typs, fs, loc, tc.policy, tc.owned, pool)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if vecs[0].Length() != 8192 {
+						b.Fatal("wrong row count")
+					}
+					vecs[0].Close()
+					if release != nil {
+						release()
+					}
+				}
+			})
+		}
+	}
+}

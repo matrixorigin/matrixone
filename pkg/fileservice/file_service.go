@@ -130,6 +130,16 @@ type CacheDataConstructor struct {
 	Validate CacheDataValidator
 }
 
+// A raw extent can alias a much larger storage response. Remember whether
+// the caller explicitly requested raw bytes if we have to discard that alias.
+type dataBorrow uint8
+
+const (
+	noDataBorrow dataBorrow = iota
+	borrowedExtent
+	borrowedForRawOutput
+)
+
 type IOEntry struct {
 	// offset in file
 	// when writing or mutating, offset can be arbitrary value, gaps between provided data are zero-filled
@@ -182,6 +192,8 @@ type IOEntry struct {
 
 	// readAtMost allows a raw reader to end cleanly before Size at file EOF.
 	readAtMost bool
+
+	dataBorrow dataBorrow
 
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache
