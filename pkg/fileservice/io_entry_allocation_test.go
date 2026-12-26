@@ -76,7 +76,7 @@ func TestIOEntryReadBufferAllocation(t *testing.T) {
 		require.Equal(t, 1, allocator.calls)
 		require.False(t, entry.done)
 		require.Nil(t, entry.Data)
-		require.Nil(t, entry.releaseData)
+		require.Nil(t, entry.resources)
 		offset, err := file.Seek(0, io.SeekCurrent)
 		require.NoError(t, err)
 		require.Zero(t, offset)
@@ -149,7 +149,7 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 				require.False(t, entry.done)
 				require.Nil(t, entry.Data)
 				require.Nil(t, entry.CachedData)
-				require.Nil(t, entry.releaseData)
+				require.Nil(t, entry.resources)
 				require.Equal(t, 1, readAllocator.calls)
 				require.Zero(t, copyAllocator.calls)
 				require.Zero(t, counters.FileService.S3.Get.Load())
@@ -214,7 +214,7 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 
 			vector.ReleaseReadResultOnError()
 			require.False(t, entry.done)
-			require.Nil(t, entry.releaseData)
+			require.Nil(t, entry.resources)
 			require.Equal(t, ownedBuffers, firstRead.releases)
 			if tc.data == nil {
 				require.Nil(t, entry.Data)
@@ -271,7 +271,7 @@ func TestLocalFSReadBufferAllocationRollback(t *testing.T) {
 	require.Equal(t, 2, allocator.calls)
 	require.Equal(t, 1, allocator.releases)
 	require.Nil(t, vector.Entries[0].Data)
-	require.Nil(t, vector.Entries[0].releaseData)
+	require.Nil(t, vector.Entries[0].resources)
 	require.False(t, vector.Entries[1].done)
 }
 
@@ -467,7 +467,7 @@ func TestS3FSRawOutputAcrossCacheRetries(t *testing.T) {
 	fs.diskCache.Flush(ctx)
 	require.ErrorIs(t, fs.Read(ctx, &v), fault)
 	require.Same(t, fs.diskCache, v.Entries[0].fromCache)
-	require.NotNil(t, v.Entries[0].releaseData)
+	require.NotNil(t, v.Entries[0].resources)
 	require.Same(t, fs.memCache, v.Entries[1].fromCache)
 	v.ReleaseReadResultOnError()
 
@@ -538,4 +538,126 @@ func TestFailedDiskReadOwnsOnlyItsPublishedReader(t *testing.T) {
 	got, err := io.ReadAll(out)
 	require.NoError(t, err)
 	require.Equal(t, "xyz", string(got))
+}
+
+func TestIOEntryRollbackDoesNotReleaseReplacement(t *testing.T) {
+	allocator := &limitedReadAllocator{successes: 2}
+	ctx := context.WithValue(t.Context(), ioEntryAllocatorKey{}, allocator)
+	v := IOVector{Entries: []IOEntry{{Size: 1, Data: []byte{}}}}
+	entry := &v.Entries[0]
+	rollback, err := entry.prepareData(ctx)
+	require.NoError(t, err)
+
+	entry.Size = 3
+	require.NoError(t, entry.readFrom(ctx, strings.NewReader("new"), nil))
+	require.Equal(t, 1, allocator.releases)
+
+	// A deferred cleanup for the first allocation no longer owns this entry.
+	err = io.ErrUnexpectedEOF
+	rollback(&err)
+	require.Equal(t, "new", string(entry.Data))
+	require.Equal(t, 1, allocator.releases)
+	v.ReleaseReadResultOnError()
+	v.ReleaseReadResultOnError()
+	require.NotNil(t, entry.Data, "a retry still requests raw bytes")
+	require.Zero(t, cap(entry.Data), "the released backing must not be reused")
+	require.Nil(t, entry.resources)
+	require.Equal(t, 2, allocator.releases)
+}
+
+func TestIOEntryStreamCleanupPreservesBufferRollback(t *testing.T) {
+	allocator := &limitedReadAllocator{successes: 1}
+	ctx := context.WithValue(t.Context(), ioEntryAllocatorKey{}, allocator)
+	var out io.ReadCloser
+	v := IOVector{Entries: []IOEntry{{Size: 3, ReadCloserForRead: &out}}}
+	entry := &v.Entries[0]
+	rollback, err := entry.prepareData(ctx)
+	require.NoError(t, err)
+	entry.publishBytesReader(entry.Data)
+	copied := IOVector{Entries: []IOEntry{*entry}}
+
+	v.ReleaseReadResultOnError()
+	require.Nil(t, out)
+	require.Zero(t, allocator.releases, "only the rollback owns the unfinished buffer")
+	err = io.ErrUnexpectedEOF
+	rollback(&err)
+	require.Nil(t, entry.Data)
+	require.Equal(t, 1, allocator.releases)
+	copied.Release()
+	require.Equal(t, 1, allocator.releases, "copies share a single buffer release")
+}
+
+func TestFailedReadDoesNotCloseReusedOutput(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewMemoryFS("memory", DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "object", Entries: []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+	}))
+
+	var out io.ReadCloser
+	first := IOVector{FilePath: "object", Entries: []IOEntry{
+		{Size: 3, ReadCloserForRead: &out},
+		{Offset: 6, Size: 1},
+	}}
+	require.Error(t, fs.Read(ctx, &first))
+	original := out
+	require.NotNil(t, original)
+
+	next := IOVector{FilePath: "object", Entries: []IOEntry{
+		{Offset: 3, Size: 3, ReadCloserForRead: &out},
+	}}
+	require.NoError(t, fs.Read(ctx, &next))
+	defer next.Release()
+	current := out
+	require.NotNil(t, current)
+	defer current.Close()
+
+	first.ReleaseReadResultOnError()
+	first.ReleaseReadResultOnError()
+	require.Same(t, current, out)
+	_, err = original.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	got, err := io.ReadAll(out)
+	require.NoError(t, err)
+	require.Equal(t, "def", string(got))
+}
+
+func TestFailedReadDoesNotCloseCopiedEntryReader(t *testing.T) {
+	for _, backend := range []string{"MEM", "DISK", "DISK-ETL", "S3"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			fs := newReadContractFS(t, backend, t.TempDir(), false)
+			require.NoError(t, fs.Write(ctx, IOVector{
+				FilePath: "object", Entries: []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+			}))
+
+			var first, second io.ReadCloser
+			v := IOVector{FilePath: "object", Entries: []IOEntry{
+				{Size: 3, ReadCloserForRead: &first},
+				{Offset: 3, Size: 1, WriterForRead: writerFunc(func([]byte) (int, error) {
+					return 0, io.ErrClosedPipe
+				})},
+			}}
+			require.ErrorIs(t, fs.Read(ctx, &v), io.ErrClosedPipe)
+			require.NotNil(t, first)
+			defer first.Close()
+
+			// Reuse the range descriptor with an independent output slot.
+			next := IOVector{FilePath: v.FilePath, Entries: []IOEntry{v.Entries[0]}}
+			next.Entries[0].Offset = 3
+			next.Entries[0].ReadCloserForRead = &second
+			require.NoError(t, fs.Read(ctx, &next))
+			defer next.Release()
+			require.NotNil(t, second)
+			defer second.Close()
+
+			v.ReleaseReadResultOnError()
+			require.Nil(t, first)
+			got, err := io.ReadAll(second)
+			require.NoError(t, err)
+			require.Equal(t, "def", string(got))
+		})
+	}
 }
