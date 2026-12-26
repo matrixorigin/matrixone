@@ -28,9 +28,9 @@ import (
 	"golang.org/x/net/idna"
 )
 
-// HTTP/1 connection ownership ends on return to the idle pool or socket
-// close. A decoder can have unread buffered output after either event, or
-// fail before either event. Keep response bodies out of the accounting.
+// Count demand for HTTP/1 slots, including requests waiting for a
+// connection. A decoder can outlive its socket or fail before the socket
+// is free, so response bodies cannot tell us when a slot becomes available.
 type httpConnPool struct {
 	*http.Transport
 	mu    sync.Mutex
@@ -47,9 +47,9 @@ func newHTTPTransport(t *http.Transport) *profilerRoundTripper[*http.Transport] 
 	pool := &httpConnPool{Transport: t, busy: make(map[httpOrigin]int)}
 	pool.plain.New = func() any {
 		h := &plainHTTPTrace{httpConnLease: httpConnLease{pool: pool}}
-		h.hooks = httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-			GotConn: h.gotConn, PutIdleConn: h.returned,
-		})
+		h.trace.GotConn = h.gotConn
+		h.trace.PutIdleConn = h.returned
+		h.hooks = httptrace.WithClientTrace(context.Background(), &h.trace)
 		return h
 	}
 	// Observe the proxy decision made by Transport itself. A second call
@@ -61,8 +61,10 @@ func newHTTPTransport(t *http.Transport) *profilerRoundTripper[*http.Transport] 
 		if selectProxy != nil {
 			proxy, err = selectProxy(req)
 		}
-		if lease, ok := req.Context().Value(ctxKeyHTTPLease{}).(*httpConnLease); ok && err == nil {
-			lease.origin = connectionOrigin(req, proxy)
+		if err == nil {
+			if lease, _ := req.Context().Value(ctxKeyHTTPLease{}).(*httpConnLease); lease != nil {
+				lease.acquire(connectionOrigin(req, proxy))
+			}
 		}
 		return proxy, err
 	}
@@ -117,12 +119,26 @@ func connectionOrigin(req *http.Request, proxy *url.URL) httpOrigin {
 	return key
 }
 
-// A lease belongs to one HTTP request. A just-returned connection can
-// already be in use by another request when PutIdleConn runs.
+// A lease starts at transport route selection, before dialing or TLS.
+// A retry replaces the previous attempt. An idle callback can arrive
+// after the same socket has been handed to another request.
 type httpConnLease struct {
-	pool   *httpConnPool
+	pool *httpConnPool
+
+	// Protected by pool.mu. An active lease without a socket is pending.
 	origin httpOrigin
-	conn   *profilerConn // protected by pool.mu
+	conn   *profilerConn
+	active bool
+}
+
+func (l *httpConnLease) acquire(origin httpOrigin) {
+	p := l.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l.releaseLocked()
+	l.origin = origin
+	l.active = true
+	p.busy[origin]++
 }
 
 func (l *httpConnLease) gotConn(info httptrace.GotConnInfo) {
@@ -133,54 +149,64 @@ func (l *httpConnLease) gotConn(info httptrace.GotConnInfo) {
 			break
 		}
 		if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+			l.release()
 			return
 		}
 		conn = tlsConn.NetConn()
 	}
 	c, ok := conn.(*profilerConn)
-	if !ok || c.pool != l.pool {
-		return
-	}
 	p := l.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if c.closed {
+	if !ok || c.pool != p || c.closed {
+		l.releaseLocked()
 		return
 	}
-	// Transport retries may move this request to another socket.
-	l.releaseLocked()
+	if !l.active || c.owner == l {
+		return
+	}
 	if c.owner != nil {
 		c.owner.releaseLocked()
 	}
 	c.owner = l
-	c.origin = l.origin
 	l.conn = c
-	p.busy[c.origin]++
 }
 
 func (l *httpConnLease) putIdle(err error) {
-	if err != nil {
-		// The idle pool rejected this socket. Close will retire it.
-		return
+	// If the pool rejected the connection, Close will retire it.
+	if err == nil {
+		l.release()
 	}
+}
+
+func (l *httpConnLease) release() {
 	l.pool.mu.Lock()
 	l.releaseLocked()
 	l.pool.mu.Unlock()
 }
 
 func (l *httpConnLease) releaseLocked() {
-	if l.conn == nil {
+	if !l.active {
 		return
 	}
-	key := l.conn.origin
-	l.conn.owner = nil
-	l.conn.origin = httpOrigin{}
-	l.conn = nil
-	p := l.pool
-	p.busy[key]--
-	if p.busy[key] == 0 {
-		delete(p.busy, key)
+	if l.conn != nil {
+		l.conn.owner = nil
+		l.conn = nil
 	}
+	p := l.pool
+	p.busy[l.origin]--
+	if p.busy[l.origin] == 0 {
+		delete(p.busy, l.origin)
+	}
+	l.active = false
+	l.origin = httpOrigin{}
+}
+
+func (l *httpConnLease) full() bool {
+	p := l.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return l.conn != nil && p.MaxConnsPerHost > 0 && p.busy[l.origin] >= p.MaxConnsPerHost
 }
 
 // A response with no body can return its connection before RoundTrip
@@ -188,6 +214,7 @@ func (l *httpConnLease) releaseLocked() {
 // Errors, early close and multiplexed requests need no special cleanup.
 type plainHTTPTrace struct {
 	httpConnLease
+	trace    httptrace.ClientTrace
 	hooks    context.Context
 	finished atomic.Bool
 }
@@ -202,14 +229,6 @@ func (h *plainHTTPTrace) returned(err error) {
 func (h *plainHTTPTrace) done() {
 	if h.finished.Swap(true) {
 		h.finished.Store(false)
-		h.origin = httpOrigin{}
 		h.pool.plain.Put(h)
 	}
-}
-
-func (l *httpConnLease) full() bool {
-	p := l.pool
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return l.conn != nil && p.MaxConnsPerHost > 0 && p.busy[l.conn.origin] >= p.MaxConnsPerHost
 }

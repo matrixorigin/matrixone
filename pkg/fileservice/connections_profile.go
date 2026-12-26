@@ -103,7 +103,6 @@ type profilerConn struct {
 	sample *connectionsProfileSample
 	pool   *httpConnPool
 	owner  *httpConnLease // protected by pool.mu
-	origin httpOrigin
 	closed bool
 }
 
@@ -161,42 +160,70 @@ func (c *httpRequestContext) Value(k any) any {
 	return c.Context.Value(k)
 }
 
-func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
-	marker := ctx.Value(httpTraceKey{})
-	sample := connectionsProfiler.Sample(1, 1)
-	if marker == nil && p.pool != nil && httptrace.ContextClientTrace(ctx) == nil {
-		h := p.pool.plain.Get().(*plainHTTPTrace)
-		ctx = &httpRequestContext{Context: ctx, sample: sample, lease: &h.httpConnLease, hooks: h.hooks}
-		resp, err := p.upstream.RoundTrip(req.WithContext(ctx))
-		if err == nil {
-			// Leave private transport hooks out of the caller's request.
-			resp.Request = req
-			h.done()
+// Clone a caller's trace and chain only our two hooks. Attaching a second
+// trace to the parent would compose those callbacks using reflection.
+// The clone belongs to this request, including any late callbacks.
+func (c *httpRequestContext) withCallerTrace(parent *httptrace.ClientTrace) {
+	h := &struct {
+		httpConnLease
+		httptrace.ClientTrace
+	}{ClientTrace: *parent}
+	gotConn, putIdle := parent.GotConn, parent.PutIdleConn
+	h.GotConn = func(info httptrace.GotConnInfo) {
+		h.gotConn(info)
+		if gotConn != nil {
+			gotConn(info)
 		}
-		return resp, err
+	}
+	h.PutIdleConn = func(err error) {
+		h.putIdle(err)
+		if putIdle != nil {
+			putIdle(err)
+		}
+	}
+	c.lease = &h.httpConnLease
+	c.hooks = httptrace.WithClientTrace(context.Background(), &h.ClientTrace)
+}
+
+func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := &httpRequestContext{Context: req.Context(), sample: connectionsProfiler.Sample(1, 1)}
+	marker := req.Context().Value(httpTraceKey{})
+	var plain *plainHTTPTrace
+	if marker != nil {
+		info := newTraceInfo()
+		ctx.lease = &info.lease
+		ctx.lease.pool = p.pool
+		ctx.Context = httptrace.WithClientTrace(ctx.Context, info.trace)
+	} else if p.pool != nil {
+		if caller := httptrace.ContextClientTrace(ctx.Context); caller != nil {
+			ctx.withCallerTrace(caller)
+			ctx.lease.pool = p.pool
+		} else {
+			plain = p.pool.plain.Get().(*plainHTTPTrace)
+			ctx.lease, ctx.hooks = &plain.httpConnLease, plain.hooks
+		}
 	}
 
-	var lease *httpConnLease
-	if marker != nil {
-		// A caller's trace may outlive RoundTrip. Keep it request-local.
-		info := newTraceInfo()
-		lease = &info.lease
-		ctx = httptrace.WithClientTrace(ctx, info.trace)
-	} else if p.pool != nil {
-		lease = new(httpConnLease)
-		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: lease.gotConn, PutIdleConn: lease.putIdle})
-	}
-	if p.pool != nil {
-		lease.pool = p.pool
-	}
-	ctx = &httpRequestContext{Context: ctx, sample: sample, lease: lease}
 	resp, err := p.upstream.RoundTrip(req.WithContext(ctx))
-	if p.pool != nil && err == nil {
-		resp.Request = req
-		if stats, ok := marker.(*s3ReadStats); ok {
-			stats.httpFull.Store(lease.full())
-		}
+	if p.pool == nil {
+		return resp, err
 	}
-	return resp, err
+	if err != nil {
+		// A failed dial or handshake has no idle or close callback.
+		ctx.lease.release()
+		return resp, err
+	}
+	resp.Request = req
+	if _, switched := resp.Body.(io.Writer); switched {
+		// net/http hands a writable upgraded socket to the caller and
+		// removes it from MaxConnsPerHost without closing it.
+		ctx.lease.release()
+	}
+	if stats, ok := marker.(*s3ReadStats); ok {
+		stats.httpFull.Store(ctx.lease.full())
+	}
+	if plain != nil {
+		plain.done()
+	}
+	return resp, nil
 }

@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -33,6 +34,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,12 +195,16 @@ func TestHTTPConnectionHandoff(t *testing.T) {
 	}
 	a, b := socket(), socket()
 	old, next := &httpConnLease{pool: pool}, &httpConnLease{pool: pool}
+	key := httpOrigin{scheme: "https", host: "example.org", port: "443"}
+	old.acquire(key)
 	old.gotConn(httptrace.GotConnInfo{Conn: a})
+	next.acquire(key)
 	next.gotConn(httptrace.GotConnInfo{Conn: a, Reused: true})
 	old.putIdle(nil)
 	require.False(t, old.full())
 	require.True(t, next.full())
 	require.Equal(t, 1, pool.busy[next.origin])
+	next.acquire(key)
 	next.gotConn(httptrace.GotConnInfo{Conn: b})
 	require.NoError(t, a.Close())
 	require.True(t, next.full())
@@ -208,6 +214,119 @@ func TestHTTPConnectionHandoff(t *testing.T) {
 	next.putIdle(nil)
 	require.Empty(t, pool.busy)
 	require.Zero(t, b.sample.Alive.Load())
+}
+
+// A blocked dial already occupies one MaxConnsPerHost slot. Its failure
+// must restore capacity even though GotConn and PutIdleConn never run.
+func TestHTTPConnectionPendingDial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	blocked := make(chan struct{})
+	resume := make(chan struct{})
+	var attempts atomic.Int32
+	dialErr := errors.New("dial failed")
+	tr := newHTTPTransport(&http.Transport{
+		MaxConnsPerHost: 2,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if attempts.Add(1) == 1 {
+				close(blocked)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+				return nil, dialErr
+			}
+			return httpDialer.DialContext(ctx, network, addr)
+		},
+	})
+	defer tr.upstream.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	failed := make(chan error, 1)
+	go func() {
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		failed <- err
+	}()
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	open := func(full bool) io.ReadCloser {
+		t.Helper()
+		stats := new(s3ReadStats)
+		resp, err := tr.RoundTrip(req.WithContext(context.WithValue(ctx, httpTraceKey{}, stats)))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		require.Equal(t, full, stats.httpFull.Load())
+		return resp.Body
+	}
+	// Keep the second connection busy until the blocked dial fails.
+	// Otherwise Transport can satisfy the first request with that connection.
+	body := open(true)
+	close(resume)
+	select {
+	case err := <-failed:
+		require.ErrorIs(t, err, dialErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err = io.Copy(io.Discard, body)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, open(false))
+	require.NoError(t, err)
+}
+
+func TestHTTPConnectionUpgradeTransfersOwnership(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") == "" {
+			_, _ = io.WriteString(w, "ok")
+			return
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: chat/1\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = io.Copy(conn, rw.Reader)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tr := newHTTPTransport(&http.Transport{MaxConnsPerHost: 2})
+	defer tr.upstream.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "chat/1")
+	peer, err := tr.RoundTrip(req)
+	require.NoError(t, err)
+	defer peer.Body.Close()
+	require.Equal(t, http.StatusSwitchingProtocols, peer.StatusCode)
+	stats := new(s3ReadStats)
+	get, err := http.NewRequestWithContext(context.WithValue(ctx, httpTraceKey{}, stats), http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := tr.RoundTrip(get)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.False(t, stats.httpFull.Load())
+	_, err = peer.Body.(io.Writer).Write([]byte("x"))
+	require.NoError(t, err)
+	var buf [1]byte
+	_, err = io.ReadFull(peer.Body, buf[:])
+	require.NoError(t, err)
+	require.Equal(t, byte('x'), buf[0])
 }
 
 func TestHTTPConnectionLifetime(t *testing.T) {
