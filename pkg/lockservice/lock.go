@@ -336,11 +336,7 @@ func (l Lock) GetLockMode() pb.LockMode {
 // IterHolders iter lock holders, if holders is empty means the last holder is closed
 // and the lock is waiting first waiter to get this lock.
 func (l Lock) IterHolders(fn func(holder pb.WaitTxn) bool) {
-	for _, txn := range l.holders.txns {
-		if !fn(txn) {
-			return
-		}
-	}
+	l.holders.iter(fn)
 }
 
 // IterHolders iter which txn is waiting for this lock
@@ -373,18 +369,36 @@ func (l Lock) String() string {
 }
 
 func newHolders() *holders {
-	return &holders{
-		txns: map[string]pb.WaitTxn{},
-	}
+	return &holders{}
 }
 
 func (h *holders) add(txn pb.WaitTxn) {
-	h.txns[util.UnsafeBytesToString(txn.TxnID)] = txn
+	if h.many == nil {
+		if !h.hasOne || bytes.Equal(h.one.TxnID, txn.TxnID) {
+			h.one, h.hasOne = txn, true
+			return
+		}
+		h.many = map[string]pb.WaitTxn{util.UnsafeBytesToString(h.one.TxnID): h.one}
+		h.one, h.hasOne = pb.WaitTxn{}, false
+	}
+	h.many[util.UnsafeBytesToString(txn.TxnID)] = txn
+}
+
+func (h *holders) iter(yield func(pb.WaitTxn) bool) {
+	if h.hasOne {
+		yield(h.one)
+		return
+	}
+	for _, txn := range h.many {
+		if !yield(txn) {
+			return
+		}
+	}
 }
 
 func (h *holders) String() string {
 	var buf bytes.Buffer
-	for _, txn := range h.txns {
+	for txn := range h.iter {
 		buf.WriteString(fmt.Sprintf("%x ", txn.TxnID))
 	}
 	return strings.TrimSpace(buf.String())
@@ -394,39 +408,46 @@ func (h *holders) size() int {
 	if h == nil {
 		return 0
 	}
-	return len(h.txns)
+	if h.hasOne {
+		return 1
+	}
+	return len(h.many)
 }
 
 func (h *holders) contains(txnID []byte) bool {
-	_, ok := h.txns[util.UnsafeBytesToString(txnID)]
+	if h.hasOne {
+		return bytes.Equal(h.one.TxnID, txnID)
+	}
+	_, ok := h.many[util.UnsafeBytesToString(txnID)]
 	return ok
 }
 
 func (h *holders) remove(txnID []byte) {
-	delete(h.txns, util.UnsafeBytesToString(txnID))
+	if h.hasOne {
+		if bytes.Equal(h.one.TxnID, txnID) {
+			h.clear()
+		}
+		return
+	}
+	delete(h.many, util.UnsafeBytesToString(txnID))
 }
 
-func (h *holders) replace(
-	from []byte,
-	to pb.WaitTxn) {
-	fromKey := util.UnsafeBytesToString(from)
-	if _, ok := h.txns[fromKey]; !ok {
+func (h *holders) replace(from []byte, to pb.WaitTxn) {
+	if !h.contains(from) {
 		panic("BUG: missing holder")
 	}
-	delete(h.txns, fromKey)
-	h.txns[util.UnsafeBytesToString(to.TxnID)] = to
+	h.remove(from)
+	h.add(to)
 }
 
 func (h *holders) clear() {
-	for k := range h.txns {
-		delete(h.txns, k)
-	}
+	*h = holders{}
 }
 
 func (h *holders) getTxnSlice() []pb.WaitTxn {
-	values := make([]pb.WaitTxn, 0, len(h.txns))
-	for _, v := range h.txns {
-		values = append(values, v)
+	values := make([]pb.WaitTxn, 0, h.size())
+	for txn := range h.iter {
+		values = append(values, txn)
 	}
 	return values
 }

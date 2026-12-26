@@ -502,20 +502,27 @@ func (f *MemPKFilter) FilterVector(
 	packer *types.Packer,
 	skipMask *objectio.Bitmap,
 ) {
-	keys := EncodePrimaryKeyVector(vec, packer)
+	var set map[string]struct{}
 	if len(f.disjuncts) == 0 && f.op == function.IN && f.inSet != nil {
-		set := f.inSet()
-		for i, key := range keys {
-			if _, ok := set[string(key)]; !ok {
-				skipMask.Add(uint64(i))
+		set = f.inSet()
+	}
+	row := 0
+	visitEncodedPrimaryKeyVector(vec, packer, func(key []byte, repeats int) {
+		var match bool
+		if set != nil {
+			_, match = set[string(key)]
+		} else {
+			match = f.matches(key)
+		}
+		if !match {
+			for i := range repeats {
+				skipMask.Add(uint64(row + i))
 			}
 		}
-		return
-	}
-	for i := 0; i < len(keys); i++ {
-		if !f.matches(keys[i]) {
-			skipMask.Add(uint64(i))
-		}
+		row += repeats
+	})
+	if row != vec.Length() {
+		panic(fmt.Sprintf("bad result, expecting %v, got %v", vec.Length(), row))
 	}
 }
 

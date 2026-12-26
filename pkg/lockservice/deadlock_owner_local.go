@@ -94,7 +94,7 @@ func (l *localLockTable) detectOwnerLocalDeadlockLocked(
 
 func ownerLocalHolderKeys(lock Lock) []ownerLocalTxnKey {
 	holders := make([]ownerLocalTxnKey, 0, lock.holders.size())
-	for _, holder := range lock.holders.txns {
+	for holder := range lock.holders.iter {
 		holders = append(holders, newOwnerLocalTxnKey(holder))
 	}
 	return holders

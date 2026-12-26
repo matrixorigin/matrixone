@@ -446,7 +446,6 @@ func (mw *waiterEvents) checkOrphan(v checkOrphan) {
 	}
 
 	holders := func() []pb.WaitTxn {
-		var holders []pb.WaitTxn
 		v.lt.mu.RLock()
 		defer v.lt.mu.RUnlock()
 
@@ -455,10 +454,7 @@ func (mw *waiterEvents) checkOrphan(v checkOrphan) {
 			return nil
 		}
 
-		for _, v := range lock.holders.txns {
-			holders = append(holders, v)
-		}
-		return holders
+		return lock.holders.getTxnSlice()
 	}()
 	if len(holders) == 0 {
 		return

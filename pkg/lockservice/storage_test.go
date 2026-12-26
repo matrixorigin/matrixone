@@ -213,7 +213,7 @@ func newTestLock(txnID []byte) Lock {
 }
 
 func firstHolder(h *holders) []byte {
-	for _, v := range h.txns {
+	for v := range h.iter {
 		return v.TxnID
 	}
 	return nil

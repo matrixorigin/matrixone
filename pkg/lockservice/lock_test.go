@@ -113,3 +113,54 @@ func TestHoldersReplaceMigratesTxnKey(t *testing.T) {
 	assert.True(t, h.contains(to.TxnID))
 	assert.Equal(t, []pb.WaitTxn{to}, h.getTxnSlice())
 }
+
+func BenchmarkHoldersSingleOwner(b *testing.B) {
+	txn := pb.WaitTxn{TxnID: []byte("owner"), CreatedOn: "cn"}
+	var live [1024]*holders
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		h := newHolders()
+		h.add(txn)
+		live[i%len(live)] = h
+	}
+	if live[0].size() != 1 {
+		b.Fatal("missing owner")
+	}
+}
+
+func TestHoldersInlineLifecycle(t *testing.T) {
+	h := newHolders()
+	a := pb.WaitTxn{TxnID: []byte("a"), CreatedOn: "first"}
+	b := pb.WaitTxn{TxnID: []byte("b"), CreatedOn: "other"}
+	h.add(a)
+	a.CreatedOn = "updated"
+	h.add(a)
+	h.remove(b.TxnID)
+	assert.Nil(t, h.many)
+	assert.Equal(t, []pb.WaitTxn{a}, h.getTxnSlice())
+	assert.Equal(t, []ownerLocalTxnKey{newOwnerLocalTxnKey(a)}, ownerLocalHolderKeys(Lock{holders: h}))
+
+	h.add(b)
+	assert.ElementsMatch(t, []pb.WaitTxn{a, b}, h.getTxnSlice())
+	n := 0
+	Lock{holders: h}.IterHolders(func(pb.WaitTxn) bool { n++; return false })
+	assert.Equal(t, 1, n)
+	b.WaiterAddress = "moved"
+	h.replace(a.TxnID, b)
+	assert.Equal(t, []pb.WaitTxn{b}, h.getTxnSlice())
+	assert.False(t, h.contains(a.TxnID))
+	h.remove(b.TxnID)
+	assert.Zero(t, h.size())
+	h.add(a)
+	h.clear()
+	assert.Equal(t, holders{}, *h)
+
+	// An empty ID is still a holder, and nil and empty have the same map key.
+	h.add(pb.WaitTxn{})
+	h.add(pb.WaitTxn{TxnID: []byte{}})
+	assert.Equal(t, 1, h.size())
+	assert.True(t, h.contains(nil))
+	h.remove(nil)
+	assert.Equal(t, holders{}, *h)
+	assert.Panics(t, func() { h.replace(a.TxnID, b) })
+}

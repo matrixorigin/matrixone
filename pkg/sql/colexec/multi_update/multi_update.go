@@ -16,6 +16,7 @@ package multi_update
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"time"
 
@@ -162,7 +163,21 @@ func (update *MultiUpdate) Call(proc *process.Process) (vm.CallResult, error) {
 	case UpdateWriteS3:
 		return update.update_s3(proc, analyzer)
 	case UpdateWriteTable:
-		return update.update(proc, analyzer)
+		result, err := update.update(proc, analyzer)
+		// A LIMIT can return its final rows and ExecStop in the same call.
+		if err == nil && update.ctr.deleteWriters != nil && (result.Batch == nil || result.Status == vm.ExecStop) {
+			if err = update.flushDeleteWriters(proc, analyzer); err != nil {
+				result = vm.CancelResult
+			}
+		}
+		if err != nil && update.ctr.deleteWriters != nil {
+			// PipelineStopCause treats a joined error as a real failure.
+			// Preserve the original stop when cleanup succeeds.
+			if cleanupErr := update.discardDeleteWriters(proc); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
+		return result, err
 	case UpdateFlushS3Info:
 		return update.updateFlushS3Info(proc, analyzer)
 	default:
