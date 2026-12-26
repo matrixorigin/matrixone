@@ -1117,35 +1117,6 @@ func streamEntries(vector *IOVector) int {
 	return n
 }
 
-// clearStreams empties the stream slots of the entries of vector, so a stream an entry
-// holds afterwards is one the read gave it. A stream a slot held before is not closed.
-func clearStreams(vector *IOVector) {
-	for i := range vector.Entries {
-		if r := vector.Entries[i].ReadCloserForRead; r != nil {
-			*r = nil
-		}
-	}
-}
-
-// closeStreams closes the streams the read gave the entries of vector, clears them, and
-// releases the entry buffers they read or leaves them to the streams that hold them.
-func closeStreams(vector *IOVector) {
-	for i := range vector.Entries {
-		e := &vector.Entries[i]
-		r := e.ReadCloserForRead
-		if r == nil || *r == nil {
-			continue
-		}
-		_ = (*r).Close()
-		*r = nil
-		if e.releaseData != nil {
-			e.releaseData()
-			e.releaseData = nil
-		}
-		e.Data = nil
-	}
-}
-
 // countRead counts a read of the object of key in, then reports whether the object is being
 // deleted.
 func (s *S3FS) countRead(count *countedRead, key string) bool {
@@ -2117,9 +2088,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 			return err
 		}
 		if int64(len(entry.Data)) < entry.Size || entry.Size < 0 {
-			entry.Data = data
+			entry.borrowData(data)
 			if entry.Size < 0 {
-				entry.Size = int64(len(data))
+				entry.resolveReadToEnd(len(data))
 			}
 		} else {
 			copy(entry.Data, data)
@@ -2538,12 +2509,11 @@ func (r *fullObjectDiskCacheReader) fillVector(
 			if len(data) == 0 {
 				return moerr.NewEmptyRangeNoCtx(file)
 			}
-			entry.Size = int64(len(data))
+			entry.resolveReadToEnd(len(data))
 		}
 
-		usingCapturedData := int64(len(entry.Data)) < entry.Size
-		if usingCapturedData {
-			entry.Data = data
+		if int64(len(entry.Data)) < entry.Size {
+			entry.borrowData(data)
 		} else {
 			copy(entry.Data, data)
 		}
@@ -2551,8 +2521,9 @@ func (r *fullObjectDiskCacheReader) fillVector(
 		if err := entry.setCachedData(ctx, allocator); err != nil {
 			return err
 		}
-		if usingCapturedData && entry.CachedData != nil {
+		if entry.dataReset == discardBorrowed && entry.CachedData != nil {
 			entry.Data = nil
+			entry.dataReset = keepData
 		}
 		r.vector.Entries[capture.index] = entry
 	}

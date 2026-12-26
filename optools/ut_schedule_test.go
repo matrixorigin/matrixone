@@ -1366,7 +1366,7 @@ case "$MODE" in
   PREBUILT_RACE_REPORT="$report"; CLUSTER_PREBUILD_DRAIN_FAILED=1 ;;
  joined) PREBUILT_RACE_REPORT="$report" ;;
  midpoint)
-  python3 - "$report.00" "${UT_MIDPOINT_FILL_MIB:-9}" <<'PYFIXTURE'
+  python3 - "$report.00" <<'PYFIXTURE'
 import pathlib, sys
 report = pathlib.Path(sys.argv[1])
 terminal = report.read_bytes()
@@ -1378,13 +1378,14 @@ terminal = terminal.replace(
     b'{"Action":"fail","Package":"example/issues","Test":"TestShardFailure"',
     1,
 )
-block = line * ((1024 * 1024 + len(line) - 1) // len(line))
+# Keep the failure beyond both 8 MiB clips without processing hundreds of
+# thousands of synthetic test starts under the harness deadline.
+output = b'{"Action":"output","Package":"example/noise","Output":"' + b'x' * 8192 + b'"}\n'
+padding = [output] * (9 * 1024 * 1024 // len(output) + 1)
 with report.open("wb") as stream:
-    for group in range(2):
-        for _ in range(int(sys.argv[2])):
-            stream.write(block)
-        if not group:
-            stream.write(terminal)
+    stream.writelines(padding)
+    stream.write(terminal)
+    stream.writelines(padding)
 PYFIXTURE
   PREBUILT_RACE_REPORT="$report"; CURRENT_UT_DRAIN_FAILED=1 ;;
  prebuilt|empty-main) PREBUILT_RACE_REPORT="$report"; CURRENT_UT_DRAIN_FAILED=1 ;;

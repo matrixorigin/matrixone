@@ -351,6 +351,8 @@ type PrepareStmt struct {
 	// protocolVersion is the cluster protocol used to build PreparePlan.
 	// A version change can alter internal function IDs in generated DML plans.
 	protocolVersion int64
+	// First versions read by PreparePlan, independent of the request wrapper.
+	statsDeps planStatsDependencies
 	// needsRebuild marks a stale prepared plan after execution-time retry or
 	// a session planning setting changes. EXECUTE owns the actual rebuild.
 	needsRebuild bool
@@ -412,9 +414,8 @@ type PrepareStmt struct {
 	// that marker's canonical numeric parameter category, matching MySQL's
 	// one-way parameter-type evolution without retaining source-width limits.
 	bitCountOverloadParamPositions []int32
-	// bitCountNumericParamTypes is bounded by the statement parameter count and
-	// belongs to the current prepared-plan generation. A zero entry means that
-	// the corresponding BIT_COUNT marker has not observed a numeric value.
+	// bitCountNumericParamTypes follows the marker's binding across optimizer
+	// rebuilds. It has one slot per parameter. A zero slot has no numeric history.
 	bitCountNumericParamTypes []types.Type
 	// conversionParamPositions identifies BIN/CONV value markers once per
 	// prepared-plan generation. SQL EXECUTE uses it to restore the variable's
@@ -430,6 +431,7 @@ type PrepareStmt struct {
 	// preceding execution's literal.
 	runtimeSpecializationKey    string
 	runtimePlan                 *plan.Plan
+	runtimeStats                planStatsDependencies
 	runtimeDiagnosticCandidates []*plan.Expr
 	runtimeDecimalFloatProofs   []plan2.PreparedDecimalFloatProof
 	runtimeColDefData           [][]byte
@@ -902,6 +904,7 @@ func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
 	oldRuntimeCompile := prepareStmt.runtimeCompile
 	prepareStmt.runtimeSpecializationKey = ""
 	prepareStmt.runtimePlan = nil
+	prepareStmt.runtimeStats = planStatsDependencies{}
 	prepareStmt.runtimeDiagnosticCandidates = nil
 	prepareStmt.runtimeDecimalFloatProofs = nil
 	prepareStmt.runtimeColDefData = nil
@@ -910,6 +913,7 @@ func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
 }
 
 func (prepareStmt *PrepareStmt) Close() {
+	prepareStmt.statsDeps = planStatsDependencies{}
 	prepareStmt.temporalTypes = nil
 	prepareStmt.temporalTypesResetPending = false
 	prepareStmt.fieldTypes = nil
@@ -938,6 +942,8 @@ func (prepareStmt *PrepareStmt) Close() {
 		prepareStmt.PrepareStmt.Free()
 	}
 	prepareStmt.integerArithmeticBindings = nil
+	prepareStmt.bitCountNumericParamTypes = nil
+	prepareStmt.bitCountOverloadParamPositions = nil
 	if prepareStmt.ParamTypes != nil {
 		prepareStmt.ParamTypes = nil
 	}

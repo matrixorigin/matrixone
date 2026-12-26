@@ -82,6 +82,10 @@ type Dispatch struct {
 	cleanupSpool      *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
 
+	// PreserveQueuedPrefixOnError keeps queued FIFO batches in the spool on
+	// producer cancellation/error when the query itself has not failed.
+	PreserveQueuedPrefixOnError bool
+
 	// MaterializedSource is used by a multi-reference CTE whose consumers can
 	// have execution dependencies on one another. It is local-only and bypasses
 	// the lock-step pipeline spool fan-out.
@@ -171,10 +175,7 @@ func (dispatch *Dispatch) DrainAllocationAccount(account *mpool.AllocationAccoun
 	if dispatch.ctr != nil && dispatch.ctr.sp != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	if dispatch.cleanupSpool != nil {
-		dispatch.cleanupSpool.FinalizeAfterConsumersQuiesced()
-		dispatch.cleanupSpool = nil
-	}
+	dispatch.FinalizeDeferredSpool()
 	return nil
 }
 
@@ -220,8 +221,9 @@ func (dispatch *Dispatch) AdoptCleanupState(from *Dispatch) {
 
 // Publish once per sender/receiver. Queue delivery is only an optimization;
 // the edge owns durable completion and the first fatal cause.
-func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*process.WaitRegister, signal process.PipelineSignal) bool {
-	allEnded := true
+func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*process.WaitRegister, signal process.PipelineSignal) (allEnded, allPublished bool) {
+	allEnded = true
+	allPublished = true
 	for i, reg := range localRegs {
 		effective, ok := reg.PublishTerminal(signal)
 		if ok {
@@ -231,6 +233,7 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 			continue
 		}
 		allEnded = false
+		allPublished = false
 		chLen, chCap := process.WaitRegisterChannelState(reg)
 		process.WarnPipelineCleanupf(
 			proc,
@@ -242,7 +245,7 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 			chCap,
 			signal.TerminalErr())
 	}
-	return allEnded
+	return allEnded, allPublished
 }
 
 func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err error) {
@@ -270,11 +273,16 @@ func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err 
 		}
 	}
 
-	allEnded := publishTerminalSignalsToLocalRegs(proc, dispatch.LocalRegs, terminalSignal)
+	allEnded, allPublished := publishTerminalSignalsToLocalRegs(proc, dispatch.LocalRegs, terminalSignal)
 	if dispatch.ctr != nil && dispatch.ctr.sp != nil {
 		sp := dispatch.ctr.sp
 
 		if terminalSignal.EventType == process.EventEnd && allEnded {
+			dispatch.cleanupSpool = sp
+		} else if dispatch.PreserveQueuedPrefixOnError &&
+			terminalSignal.EventType == process.EventError &&
+			allPublished &&
+			(proc == nil || proc.GetQueryContextError() == nil) {
 			dispatch.cleanupSpool = sp
 		} else {
 			abortErr := terminalErr
@@ -298,20 +306,27 @@ func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err 
 	dispatch.ctr = nil
 }
 
-// CleanupDeferredSpool frees the spool's cached batches after the paired Merge
-// cleanup has returned on a normal End path. With an allocation account the
-// spool is kept until the account is drained, so FinalizeAfterConsumersQuiesced
-// can release slots whose GetFromSpool signals were bypassed by a typed
-// terminal signal.
+// Release the cache as soon as the sender is done. A recursive sender can
+// still have pending slots behind a terminal signal. Retain the same spool
+// until every receiver has joined, just as for allocation-account draining.
 func (dispatch *Dispatch) CleanupDeferredSpool() {
 	if dispatch.cleanupSpool == nil {
 		return
 	}
 	dispatch.cleanupSpool.ReleaseCache()
-	if dispatch.allocationAccount != nil {
+	if dispatch.allocationAccount != nil || dispatch.PreserveQueuedPrefixOnError {
 		return
 	}
 	dispatch.cleanupSpool = nil
+}
+
+// FinalizeDeferredSpool releases any retained spool batches after all
+// pipeline goroutines have quiesced.
+func (dispatch *Dispatch) FinalizeDeferredSpool() {
+	if dispatch.cleanupSpool != nil {
+		dispatch.cleanupSpool.FinalizeAfterConsumersQuiesced()
+		dispatch.cleanupSpool = nil
+	}
 }
 
 func (dispatch *Dispatch) Free(proc *process.Process, pipelineFailed bool, err error) {

@@ -230,6 +230,8 @@ func (w *likeSweep) run(rows, first, last, lo, hi int) int {
 
 	// Eight starts at a time, as in asciiSegment.index. The middle byte is
 	// tested too: one false candidate costs as much as many words.
+	// skipClean goes on 16 starts at a time, but only after a word without a
+	// candidate: where they are frequent it would test every start twice.
 	s, area := &w.segments[0], w.area[:hi]
 	k := len(s.needle)
 	mid := k / 2
@@ -245,7 +247,7 @@ func (w *likeSweep) run(rows, first, last, lo, hi int) int {
 		// subtraction can mark a byte that is neither; matchAt rejects it.
 		found := ((x-asciiSearchOnes)&^x | a) & asciiSearchHighs
 		if found == 0 {
-			i += 8
+			i = skipClean(area, i+8, s)
 			continue
 		}
 		i = w.look(i, lo, found, a)

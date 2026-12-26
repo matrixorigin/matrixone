@@ -471,3 +471,24 @@ func TestDictColumnLargerThanPlainIsWrittenPlain(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, dict)
 }
+
+func TestCloneCachedVectorDict(t *testing.T) {
+	mp := newDictTestPool(t)
+	pool := vector.NewVectorPool(t.Name(), 4, vector.WithMPool(mp))
+	defer pool.Close()
+	for _, oid := range []types.T{types.T_int64, types.T_varchar} {
+		src := newDictTestColumn(t, mp, oid, 7)
+		data := dictCacheData(t, src, compress.Lz4)
+		var view vector.Vector
+		require.NoError(t, bindCachedVectorForScope(&view, data))
+		require.True(t, view.IsDict())
+		cloned, err := CloneCachedVector(data, pool)
+		require.NoError(t, err)
+		require.False(t, cloned.IsDict())
+		requireSameDictColumn(t, src, cloned)
+		cloned.GetNulls().Del(0)
+		require.True(t, view.IsNull(0))
+		vector.ReleaseVector(cloned)
+		view.Free(nil)
+	}
+}

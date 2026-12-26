@@ -45,7 +45,11 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 		if err != nil {
 			return err
 		}
-		connector.ctr.sp = pSpool.InitMyPipelineSpool(spoolMP, 1)
+		if connector.WaitForConsumer {
+			connector.ctr.sp = pSpool.NewSingleSlotSpool(spoolMP)
+		} else {
+			connector.ctr.sp = pSpool.InitMyPipelineSpool(spoolMP, 1)
+		}
 	}
 
 	if connector.OpAnalyzer == nil {
@@ -57,7 +61,8 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 }
 
 func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
-	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) {
+	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) ||
+		(connector.WaitForConsumer && !connector.ctr.sp.WaitForCapacity(proc.Ctx)) {
 		return vm.CancelResult, process.ResolvePipelineSendError(proc, connector.Reg)
 	}
 

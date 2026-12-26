@@ -91,6 +91,9 @@ func (mergeCTE *MergeCTE) checkRecursionDepth(proc *process.Process) error {
 }
 
 func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
+	if err, isCanceled := vm.CancelCheck(proc); isCanceled {
+		return vm.CancelResult, err
+	}
 	analyzer := mergeCTE.OpAnalyzer
 
 	result := vm.NewCallResult()
@@ -111,6 +114,10 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, nil
 			}
 			if result.Batch == nil {
+				if cancelErr, isCanceled := vm.CancelCheck(proc); isCanceled {
+					result.Status = vm.ExecStop
+					return result, cancelErr
+				}
 				ctr.status = sendLastTag
 			} else if _, err = ctr.addBatch(proc, analyzer, result.Batch); err != nil {
 				result.Status = vm.ExecStop
@@ -144,6 +151,10 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, nil
 			}
 			if result.Batch == nil {
+				if cancelErr, isCanceled := vm.CancelCheck(proc); isCanceled {
+					result.Status = vm.ExecStop
+					return result, cancelErr
+				}
 				result.Status = vm.ExecStop
 				return result, nil
 			}

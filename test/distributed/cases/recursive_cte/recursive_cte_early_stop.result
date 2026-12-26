@@ -1,0 +1,152 @@
+SET @saved_cte_max_recursion_depth = @@cte_max_recursion_depth;
+SET cte_max_recursion_depth = 2;
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r
+)
+SELECT n FROM r LIMIT 3;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r
+)
+SELECT n FROM r LIMIT 4;
+recursive level out of range
+SELECT 1 AS hit WHERE EXISTS (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT 1 FROM c);
+➤ hit[-5,64,0]  𝄀
+1
+SELECT 1 AS hit WHERE 3 IN (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT n FROM c);
+➤ hit[-5,64,0]  𝄀
+1
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT n FROM c ORDER BY n DESC LIMIT 3;
+recursive level out of range
+SET cte_max_recursion_depth = 0;
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r WHERE n < 10000
+)
+SELECT EXISTS (SELECT 1 FROM r) AS has_row,
+NOT EXISTS (SELECT 1 FROM r) AS no_row;
+➤ has_row[-6,8,0]  ¦  no_row[-6,8,0]  𝄀
+1  ¦  0
+SET cte_max_recursion_depth = 2;
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r WHERE n < 10000
+)
+SELECT 3 IN (SELECT n FROM r) AS in_hit,
+3 NOT IN (SELECT n FROM r) AS not_in_hit,
+3 = ANY (SELECT n FROM r) AS any_hit;
+➤ in_hit[-6,8,0]  ¦  not_in_hit[-6,8,0]  ¦  any_hit[-6,8,0]  𝄀
+1  ¦  0  ¦  1
+SET cte_max_recursion_depth = 10;
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT CASE WHEN n = 2 THEN NULL ELSE n + 1 END FROM r WHERE n < 4
+)
+SELECT 99 NOT IN (SELECT n FROM r) AS not_in_with_null;
+➤ not_in_with_null[-6,8,0]  𝄀
+null
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r WHERE n < 4
+)
+SELECT 99 NOT IN (SELECT n FROM r) AS not_in_without_null,
+99 IN (SELECT n FROM r) AS in_miss;
+➤ not_in_without_null[-6,8,0]  ¦  in_miss[-6,8,0]  𝄀
+1  ¦  0
+SET @cte_saved_mode = @@sql_mode;
+SET sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO';
+WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT 1 IN (SELECT 1 DIV n FROM r) AS hit FROM (SELECT 1 AS k WHERE rand() < 0) t;
+➤ hit[-6,8,0]  𝄀
+SHOW COUNT(*) WARNINGS;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT 1 IN (SELECT 1 DIV n FROM r) AS hit;
+➤ hit[-6,8,0]  𝄀
+1
+SHOW COUNT(*) WARNINGS;
+➤ @@session.warning_count[-5,0,0]  𝄀
+1
+SET sql_mode = @cte_saved_mode;
+SET cte_max_recursion_depth = 2;
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r WHERE n < 10000
+),
+shared AS (
+SELECT n, rand() AS rnd FROM r
+)
+SELECT a.n, b.n
+FROM (SELECT n FROM shared LIMIT 2) a
+JOIN (SELECT n FROM shared LIMIT 3) b ON a.n = b.n
+ORDER BY a.n, b.n;
+➤ n[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r WHERE n < 10000
+),
+shared AS (
+SELECT n, rand() AS rnd FROM r
+)
+(SELECT n FROM shared LIMIT 2)
+UNION ALL
+(SELECT n FROM shared LIMIT 0)
+ORDER BY n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2
+SET cte_max_recursion_depth = 10;
+WITH RECURSIVE r(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM r WHERE n < 5
+),
+shared AS (
+SELECT n, rand() AS rnd FROM r
+)
+SELECT (SELECT count(*) FROM (SELECT n FROM shared LIMIT 2) a) AS limited_cnt,
+(SELECT count(*) FROM shared) AS full_cnt;
+➤ limited_cnt[-5,64,0]  ¦  full_cnt[-5,64,0]  𝄀
+2  ¦  5
+WITH RECURSIVE seed AS (
+SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3
+),
+r(n) AS (
+SELECT n FROM seed
+UNION ALL
+SELECT n + 10 FROM r WHERE n < 100
+)
+SELECT (SELECT 1 FROM r LIMIT 1) AS early_r,
+(SELECT count(*) FROM seed) AS full_seed;
+➤ early_r[-5,64,0]  ¦  full_seed[-5,64,0]  𝄀
+1  ¦  3
+SET cte_max_recursion_depth = 2;
+PREPARE p_early_stop FROM 'WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10000) SELECT n FROM r LIMIT 3';
+EXECUTE p_early_stop;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+EXECUTE p_early_stop;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+DEALLOCATE PREPARE p_early_stop;
+SET cte_max_recursion_depth = @saved_cte_max_recursion_depth;

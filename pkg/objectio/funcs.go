@@ -134,6 +134,10 @@ const ShareScopedDecodedColumn ReadOneBlockOption = 1
 // Each reader owns its cache data reference, including any separately pinned view.
 const ShareInFlightArray ReadOneBlockOption = 2
 
+// BindTransientColumns lets a consumer validate private columns as it binds
+// them. It may borrow the decoded bytes until the IOVector is released.
+const BindTransientColumns ReadOneBlockOption = 3
+
 const firstPhysicalArray = -2
 
 func ReadOneBlock(
@@ -148,13 +152,20 @@ func ReadOneBlock(
 	policy fileservice.Policy,
 	options ...ReadOneBlockOption,
 ) (ioVec fileservice.IOVector, err error) {
+	factory := columnCacheConstructorFactory
 	sharedPosition := -1
 	if len(seqnums) == 1 && len(typs) == 1 && slices.Contains(options, ShareScopedDecodedColumn) {
 		sharedPosition = 0
 	} else if len(seqnums) == len(typs) && slices.Contains(options, ShareInFlightArray) {
 		sharedPosition = firstPhysicalArray
+	} else if policy&fileservice.SkipAllCache == fileservice.SkipAllCache && slices.Contains(options, BindTransientColumns) {
+		// An unnamed decoder cannot publish a cache value or share a decode.
+		// Unmarked bytes get the full validation on bind.
+		factory = func(size int64, algo uint8) CacheConstructor {
+			return CacheConstructor{Decode: constructorFactory(size, algo).Decode}
+		}
 	}
-	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, columnCacheConstructorFactory, policy,
+	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, factory, policy,
 		sharedPosition, nil)
 }
 
