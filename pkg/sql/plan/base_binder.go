@@ -1190,10 +1190,13 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		if dividendNegative != divisorNegative {
 			wide = wide.Minus()
 		}
-		// Working and display scales can straddle the DECIMAL128 boundary.
-		// Size both from the original quotient, before any display cast.
+		// An arithmetic operand must retain the integer range of the
+		// original uint64, even if this particular quotient is small.
+		// At scale 36, for example, two 90s fit separately but not as a sum.
+		// Standalone values and explicit casts only need their own digits.
+		working := b.division.working && castType == nil
 		quotientType := func(s int32) Type {
-			if s > 18 && !decimalCoefficientFitsColumn(wide, scale, 38, s) {
+			if 20+s > 38 && (working || !decimalCoefficientFitsColumn(wide, scale, 38, s)) {
 				return Type{Id: int32(types.T_decimal256), Width: 20 + s, Scale: s}
 			}
 			return Type{Id: int32(types.T_decimal128), Width: min(38, 20+s), Scale: s}
@@ -1210,7 +1213,7 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 			quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
 			result = MakePlan2Decimal128ExprWithType(quotient, &resultType)
 		}
-		if b.division.working && castType == nil && scale != displayScale {
+		if working {
 			b.division.remember(result, quotientType(displayScale))
 		}
 		return result, nil
@@ -3381,62 +3384,37 @@ func (b *baseBinder) visibleDivision(expr *Expr, text bool) (*Expr, error) {
 	return b.bindFunction(name, args)
 }
 
-// Only the working value has guard digits. Widen it before the kernel runs,
-// leaving ordinary equal-scale decimals and explicit casts on their usual path.
-func (b *baseBinder) widenDivisionArithmetic(name string, args []*Expr, result *types.Type) error {
-	if len(args) != 2 || result.Oid != types.T_decimal128 || (name != "+" && name != "-" && name != "*") {
-		return nil
+// Bound an exact coefficient before multiplication. A literal quotient
+// often uses only a fraction of its uint64 input domain, so e.g. n*(1/2)
+// at the default scale stays on the ordinary DECIMAL128 path.
+func coefficientDigits(expr *Expr) int32 {
+	if n, ok := function.IntegerDecimalDigits(makeTypeByPlan2Expr(expr)); ok {
+		return n
 	}
-	for i, arg := range args {
-		display, ok := b.division.display[arg]
-		if !ok || arg.Typ.Scale <= display.typ.Scale || types.T(arg.Typ.Id) != types.T_decimal128 {
-			continue
+	if v, ok := decimalLiteralCoefficient(expr); ok {
+		if v.Sign() {
+			v = v.Minus()
 		}
-		peer := makeTypeByPlan2Expr(args[1-i])
-		if name == "*" {
-			// The product may need the sum of the two coefficient widths.
-			// Bound the displayed integer part separately from its scale.
-			width, scale := peer.Width, peer.Scale
-			if digits, integer := function.IntegerDecimalDigits(peer); integer {
-				width, scale = digits, 0
-				// Small integer constants need not widen the published type.
-				if lit := args[1-i].GetLit(); lit != nil && !lit.Isnull {
-					if v, ok := literalSignedValue(lit); ok {
-						width = signedIntegerLiteralWidth(v) - 1
-					} else if v, ok := literalUnsignedValue(lit); ok {
-						width = int32(len(strconv.FormatUint(v, 10)))
-					}
-				}
-			} else if !peer.Oid.IsDecimal() || peer.Oid == types.T_decimal256 {
-				return nil
-			}
-			if arg.Typ.Width+width <= 38 {
-				return nil
-			}
-			// A literal quotient often uses fewer digits than its declared
-			// domain. Keep a provably safe product eligible for constant folding.
-			if v, ok := decimalLiteralCoefficient(arg); ok && decimal256FitsPrecision(v, 38-width) {
-				return nil
-			}
-			if (arg.Typ.Width-arg.Typ.Scale)+(width-scale)+result.Scale > 38 {
-				*result = types.New(types.T_decimal256, 65, result.Scale)
-			}
-		} else if peer.Oid != types.T_decimal128 || arg.Typ.Scale != peer.Scale ||
-			arg.Typ.Width != 38 || peer.Width != 38 {
-			// The shared resolver already handles different scales. At equal
-			// scales only two full-width operands can overflow on a carry.
-			return nil
+		if v.B64_127|v.B128_191|v.B192_255 == 0 {
+			return int32(len(strconv.FormatUint(v.B0_63, 10)))
 		}
-		wide := arg.Typ
-		wide.Id = int32(types.T_decimal256)
-		var err error
-		args[i], err = appendCastBeforeExpr(b.GetContext(), arg, wide)
-		return err
 	}
-	return nil
+	return expr.Typ.Width
 }
 
-// Resolve the ordinary overload only when a quotient has hidden digits.
+// A product can use both coefficients. Division scales the dividend
+// by the divisor's scale and up to six extra fractional places.
+func quotientProductNeedsWide(name string, args []*Expr) bool {
+	switch name {
+	case "*":
+		return coefficientDigits(args[0])+coefficientDigits(args[1]) > 38
+	case "/":
+		return coefficientDigits(args[0])+args[1].Typ.Scale+6 > 38
+	}
+	return false
+}
+
+// Resolve the ordinary overload for expressions containing a quotient.
 // Numeric inputs use the working value. A conversion to text must see the
 // declared scale, even inside a comparison or another numeric expression.
 func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error) {
@@ -3480,8 +3458,21 @@ func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error
 		}
 	}
 	ret := resolved.GetReturnType()
-	if err := b.widenDivisionArithmetic(name, args, &ret); err != nil {
-		return Type{}, err
+	if ret.Oid == types.T_decimal128 && len(args) == 2 && quotientProductNeedsWide(name, args) {
+		// Widen the quotient at its working scale. The existing overload
+		// will promote its peer, and output keeps the declared scale.
+		for i, arg := range args {
+			if _, ok := b.division.display[arg]; ok && arg.Typ.Id == int32(types.T_decimal128) {
+				target := arg.Typ
+				target.Id = int32(types.T_decimal256)
+				args[i], err = appendCastBeforeExpr(b.GetContext(), arg, target)
+				if err != nil {
+					return Type{}, err
+				}
+				ret = types.New(types.T_decimal256, 65, ret.Scale)
+				break
+			}
+		}
 	}
 	return makePlan2Type(&ret), nil
 }
@@ -5120,6 +5111,16 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				Id:          int32(types.T_float64),
 				NotNullable: args[0].Typ.NotNullable,
 			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	case "median", "approx_percentile":
+		// Order statistics have DECIMAL128 kernels. Accept a wider
+		// intermediate only if its coefficient fits without rounding.
+		if len(args) > 0 && args[0].Typ.Id == int32(types.T_decimal256) && args[0].Typ.Scale <= 38 {
+			target := types.New(types.T_decimal128, 38, args[0].Typ.Scale)
+			args[0], err = appendCastBeforeExprWithOverload(ctx, args[0], makePlan2Type(&target), function.ExactDecimalCastOverload)
 			if err != nil {
 				return nil, err
 			}

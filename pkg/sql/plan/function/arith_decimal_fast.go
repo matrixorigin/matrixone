@@ -27,7 +27,9 @@ package function
 //   - Integer Div: d64IntDiv, d128IntDiv, d256IntDiv (DIV operator)
 
 import (
+	"encoding/binary"
 	"math"
+	"math/big"
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -530,7 +532,7 @@ func d128DivPow10(x *types.Decimal128, n int32) {
 		d128DivPow10Once(x, types.Pow10[n])
 		return
 	}
-	d128DivPow10Once(x, types.Pow10[19])
+	d128QuoRem(x, types.Pow10[19])
 	d128DivPow10Once(x, types.Pow10[n-19])
 }
 
@@ -542,13 +544,13 @@ func d128ScaleDown(x *types.Decimal128, n int32) {
 }
 
 // d128ScaleDownPow10 divides signed D128 by pre-computed pow10 factor(s).
-// d128Abs/d128DivPow10Once/d128Negate all inline (costs 48, 66, 38).
 func d128ScaleDownPow10(x *types.Decimal128, pow10a uint64, twoStep bool, pow10b uint64) {
 	sign := d128Abs(x)
-	d128DivPow10Once(x, pow10a)
 	if twoStep {
-		d128DivPow10Once(x, pow10b)
+		d128QuoRem(x, pow10a)
+		pow10a = pow10b
 	}
+	d128DivPow10Once(x, pow10a)
 	d128Negate(x, sign)
 }
 
@@ -1407,25 +1409,26 @@ func d64AllFitInt32(vs []types.Decimal64) bool {
 	return or == 0
 }
 
-// d256AllFitInt64 checks whether every D256 element fits in int64 range.
-// True when B64_127, B128_191, B192_255 are all sign extension of B0_63 bit 63.
+// Each upper limb must independently match the sign extension of bit 63.
+// Compare before combining the differences. In Go, | and ^ have equal precedence.
+func d256Excess64(x *types.Decimal256) uint64 {
+	ext := uint64(int64(x.B0_63) >> 63)
+	return (x.B64_127 ^ ext) | (x.B128_191 ^ ext) | (x.B192_255 ^ ext)
+}
+
 func d256AllFitInt64(vs []types.Decimal256, n int) bool {
 	for i := 0; i < n; i++ {
-		signExt := uint64(int64(vs[i].B0_63) >> 63)
-		if vs[i].B64_127^signExt|vs[i].B128_191^signExt|vs[i].B192_255^signExt != 0 {
+		if d256Excess64(&vs[i]) != 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// d256AllFitInt32 checks whether every D256 element fits in int32 range [-2^31, 2^31-1].
-// Uses OR-reduce: upper limbs must be sign extension AND B0_63 must fit in int32.
 func d256AllFitInt32(vs []types.Decimal256, n int) bool {
 	var or uint64
 	for i := 0; i < n; i++ {
-		signExt := uint64(int64(vs[i].B0_63) >> 63)
-		or |= vs[i].B64_127 ^ signExt | vs[i].B128_191 ^ signExt | vs[i].B192_255 ^ signExt
+		or |= d256Excess64(&vs[i])
 		or |= (vs[i].B0_63 + 0x80000000) >> 32
 	}
 	return or == 0
@@ -1934,19 +1937,25 @@ func d256ScaleUpPow10(x *types.Decimal256, pow10a uint64, twoStep bool, pow10b u
 // n must be >= 1. Uses loop for n > 19 (same approach as d256MulPow10).
 func d256DivPow10(x *types.Decimal256, n int32) {
 	for n > 19 {
-		d256DivPow10Once(x, types.Pow10[19])
+		d256QuoRem(x, types.Pow10[19])
 		n -= 19
 	}
 	d256DivPow10Once(x, types.Pow10[n])
 }
 
-// d256DivPow10Once divides unsigned D256 x by d in-place with round-half-up.
-func d256DivPow10Once(x *types.Decimal256, d uint64) {
+// Discard low digits without rounding. Only the final division rounds.
+func d256QuoRem(x *types.Decimal256, d uint64) uint64 {
 	var rem uint64
 	x.B192_255, rem = bits.Div64(0, x.B192_255, d)
 	x.B128_191, rem = bits.Div64(rem, x.B128_191, d)
 	x.B64_127, rem = bits.Div64(rem, x.B64_127, d)
 	x.B0_63, rem = bits.Div64(rem, x.B0_63, d)
+	return rem
+}
+
+// d256DivPow10Once divides unsigned D256 x by d in-place with round-half-up.
+func d256DivPow10Once(x *types.Decimal256, d uint64) {
+	rem := d256QuoRem(x, d)
 	// Branchless round half-up: round = 1 iff 2*rem >= d.
 	dblLo, dblHi := bits.Add64(rem, rem, 0)
 	_, borrow := bits.Sub64(dblLo, d, 0)
@@ -1969,10 +1978,11 @@ func d256ScaleDown(x *types.Decimal256, n int32) {
 // Eliminates d256ScaleDown→d256DivPow10 wrapper chain; d256Abs/d256Negate inline.
 func d256ScaleDownPow10(x *types.Decimal256, pow10a uint64, twoStep bool, pow10b uint64) {
 	sign := d256Abs(x)
-	d256DivPow10Once(x, pow10a)
 	if twoStep {
-		d256DivPow10Once(x, pow10b)
+		d256QuoRem(x, pow10a)
+		pow10a = pow10b
 	}
+	d256DivPow10Once(x, pow10a)
 	d256Negate(x, sign)
 }
 
@@ -2796,47 +2806,66 @@ func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.
 		return nil
 	}
 
-	if len1 == len2 {
-		for i := 0; i < len1; i++ {
-			if hasNull && bmp.Contains(uint64(i)) {
-				continue
-			}
-			if err := d256MulInline(&v1[i], &v2[i], &rs[i], scale1, scale2); err != nil {
-				return err
-			}
+	// The product may need more than 256 bits before rescaling. Apply
+	// the scale once per output, including in mixed narrow/wide batches.
+	pow10a, twoStep, pow10b := scalePow10Factors(-scaleAdj)
+	for i := range rs {
+		if hasNull && bmp.Contains(uint64(i)) {
+			continue
 		}
-	} else if len1 == 1 {
-		for i := 0; i < len2; i++ {
-			if hasNull && bmp.Contains(uint64(i)) {
-				continue
+		x, y := &v1[min(i, len1-1)], &v2[min(i, len2-1)]
+		if d256MulInline(x, y, &rs[i]) {
+			if scaleAdj < 0 {
+				d256ScaleDownPow10(&rs[i], pow10a, twoStep, pow10b)
 			}
-			if err := d256MulInline(&v1[0], &v2[i], &rs[i], scale1, scale2); err != nil {
-				return err
-			}
-		}
-	} else {
-		for i := 0; i < len1; i++ {
-			if hasNull && bmp.Contains(uint64(i)) {
-				continue
-			}
-			if err := d256MulInline(&v1[i], &v2[0], &rs[i], scale1, scale2); err != nil {
-				return err
-			}
-		}
-	}
-	// Batch-level scale-down for slow path only.
-	if scaleAdj < 0 {
-		pow10a, twoStep, pow10b := scalePow10Factors(-scaleAdj)
-		for i := range rs {
-			d256ScaleDownPow10(&rs[i], pow10a, twoStep, pow10b)
+		} else if scaleAdj == 0 || !d256MulQuo(*x, *y, -scaleAdj, false, &rs[i]) {
+			return moerr.NewInvalidInputNoCtxf("Decimal256 Mul overflow: %s*%s", x.Format(scale1), y.Format(scale2))
 		}
 	}
 	return nil
 }
 
+// d256MulQuo is the cold path for a product or scaled dividend that
+// overflows before the division. Round the magnitude once, then check the
+// final coefficient. The caller handles zero divisors and NULLs.
+func d256MulQuo(x, y types.Decimal256, scale int32, divide bool, dst *types.Decimal256) bool {
+	neg := d256Abs(&x) ^ d256Abs(&y)
+	var buf [32]byte
+	load := func(z *big.Int, v types.Decimal256) {
+		binary.BigEndian.PutUint64(buf[:], v.B192_255)
+		binary.BigEndian.PutUint64(buf[8:], v.B128_191)
+		binary.BigEndian.PutUint64(buf[16:], v.B64_127)
+		binary.BigEndian.PutUint64(buf[24:], v.B0_63)
+		z.SetBytes(buf[:])
+	}
+	var a, b, factor, rem big.Int
+	load(&a, x)
+	load(&b, y)
+	factor.Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
+	mul, divisor := &b, &factor
+	if divide {
+		mul, divisor = divisor, mul
+	}
+	a.Mul(&a, mul)
+	a.QuoRem(&a, divisor, &rem)
+	if rem.Lsh(&rem, 1).Cmp(divisor) >= 0 {
+		a.Add(&a, big.NewInt(1))
+	}
+	if a.BitLen() > 255 {
+		return false
+	}
+	a.FillBytes(buf[:])
+	dst.B192_255 = binary.BigEndian.Uint64(buf[:])
+	dst.B128_191 = binary.BigEndian.Uint64(buf[8:])
+	dst.B64_127 = binary.BigEndian.Uint64(buf[16:])
+	dst.B0_63 = binary.BigEndian.Uint64(buf[24:])
+	d256Negate(dst, neg)
+	return true
+}
+
 // d256MulInline performs a single D256 multiply with inlined schoolbook 4×4 cross-product.
 // Uses a single overflow flag instead of per-branch error returns.
-func d256MulInline(x, y *types.Decimal256, dst *types.Decimal256, scale1, scale2 int32) error {
+func d256MulInline(x, y *types.Decimal256, dst *types.Decimal256) bool {
 	xc := *x
 	signxU := d256Abs(&xc)
 	yc := *y
@@ -2846,7 +2875,7 @@ func d256MulInline(x, y *types.Decimal256, dst *types.Decimal256, scale1, scale2
 
 	// Early overflow: if both operands have high limbs set, product can't fit.
 	if (x3 != 0 && (y3|y2|y1) != 0) || (x2 != 0 && (y3|y2) != 0) || (x1 != 0 && y3 != 0) {
-		return moerr.NewInvalidInputNoCtxf("Decimal256 Mul overflow: %s*%s", x.Format(scale1), y.Format(scale2))
+		return false
 	}
 
 	// Schoolbook 4×4 cross-product. Overflow flag avoids per-step error branches.
@@ -2897,13 +2926,13 @@ func d256MulInline(x, y *types.Decimal256, dst *types.Decimal256, scale1, scale2
 	ovf |= ca
 
 	if ovf != 0 || z3>>63 != 0 {
-		return moerr.NewInvalidInputNoCtxf("Decimal256 Mul overflow: %s*%s", x.Format(scale1), y.Format(scale2))
+		return false
 	}
 
 	z := types.Decimal256{B0_63: z0, B64_127: z1, B128_191: z2, B192_255: z3}
 	d256Negate(&z, signxU^signyU)
 	*dst = z
-	return nil
+	return true
 }
 
 // d256DivKernel returns a batch division kernel for Decimal256.
@@ -2950,13 +2979,21 @@ func d256Div(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.
 	// Pre-scan: if all elements fit in D128, use the fast D128 division path
 	// for the entire batch without per-element fit checks.
 	if d256AllFitD128(v1) && d256AllFitD128(v2) {
-		return d256DivViaD128(v1, v2, rs, scaleAdj, rsnull, shouldError, scale1, scale2, hasNull, bmp)
+		// The inputs may fit yet the scaled quotient may not. In that
+		// case compute it in the requested result domain.
+		err := d256DivViaD128(v1, v2, rs, scaleAdj, rsnull, shouldError, scale1, scale2, hasNull, bmp)
+		if !moerr.IsMoErrCode(err, moerr.ErrInvalidInput) {
+			return err
+		}
 	}
 
 	// Slow path: use generic D256 division.
 	divGeneric := func(a, b types.Decimal256, dst *types.Decimal256) error {
 		r, _, err := a.Div(b, scale1, scale2)
 		if err != nil {
+			if d256MulQuo(a, b, scaleAdj, true, dst) {
+				return nil
+			}
 			return moerr.NewInvalidInputNoCtxf("Decimal256 Div overflow: %s/%s", a.Format(scale1), b.Format(scale2))
 		}
 		*dst = r
@@ -5064,11 +5101,17 @@ func d128Mul1Limb(x *types.Decimal128, f uint64) bool {
 	return true
 }
 
-// d128DivPow10Once divides unsigned D128 x by d in-place with round-half-up.
-func d128DivPow10Once(x *types.Decimal128, d uint64) {
+// Discard low digits without rounding. Only the final division rounds.
+func d128QuoRem(x *types.Decimal128, d uint64) uint64 {
 	var rem uint64
 	x.B64_127, rem = bits.Div64(0, x.B64_127, d)
 	x.B0_63, rem = bits.Div64(rem, x.B0_63, d)
+	return rem
+}
+
+// d128DivPow10Once divides unsigned D128 x by d in-place with round-half-up.
+func d128DivPow10Once(x *types.Decimal128, d uint64) {
+	rem := d128QuoRem(x, d)
 	// Branchless round half-up: round = 1 iff rem >= ceil(d/2).
 	_, borrow := bits.Sub64(rem, (d+1)>>1, 0)
 	round := 1 - borrow

@@ -387,12 +387,16 @@ func TestDecimal256Format(t *testing.T) {
 	}
 }
 
-func TestDecimal256ToFloat64NegativeScale(t *testing.T) {
-	x := Decimal256FromInt64(123)
-	if got := Decimal256ToFloat64(x, -2); got != 12300 {
-		t.Fatalf("unexpected Decimal256ToFloat64 result: %v", got)
+func TestDecimal256ToFloat64(t *testing.T) {
+	require.Equal(t, 12300.0, Decimal256ToFloat64(Decimal256FromInt64(123), -2))
+	for _, bit := range []int{127, 128, 200} {
+		x := Decimal256{B0_63: 1}.Left(bit)
+		want := math.Ldexp(1, bit) / 10
+		require.Equal(t, want, Decimal256ToFloat64(x, 1))
+		require.Equal(t, -want, Decimal256ToFloat64(x.Minus(), 1))
 	}
 }
+
 func TestCompare64(t *testing.T) {
 	x := Decimal64(0)
 	y := ^x
@@ -1126,6 +1130,13 @@ func TestDecimal256Div256TruncQuoRem(t *testing.T) {
 		bigQ.QuoRem(bx, by, bigRem)
 		require.Equal(t, bigQ.String(), toBig(gotQ).String())
 		require.Equal(t, bigRem.String(), toBig(gotRem).String())
+
+		rounded, err := x.Div256(y)
+		require.NoError(t, err)
+		if bigRem.Lsh(bigRem, 1).Cmp(by) >= 0 {
+			bigQ.Add(bigQ, big.NewInt(1))
+		}
+		require.Equal(t, bigQ.String(), toBig(rounded).String())
 	}
 
 	// Zero dividend, divide-by-zero, exact multiples, and dividend < divisor.
@@ -1168,6 +1179,8 @@ func TestDecimal256Div256TruncQuoRem(t *testing.T) {
 	maxUint256 := Decimal256{B0_63: ^uint64(0), B64_127: ^uint64(0), B128_191: ^uint64(0), B192_255: ^uint64(0)}
 	boundaries := []Decimal256{
 		{B0_63: 1},
+		{B0_63: 2},
+		{B192_255: 1 << 62},
 		{B0_63: 100},
 		pow10(19),
 		{B64_127: 1},

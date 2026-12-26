@@ -462,7 +462,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from quotients where i=0 and f<0 and s='0.0313'").Scan(&count))
 			require.Equal(t, 2, count)
 		})
-		t.Run("addition and subtraction align division operands", func(t *testing.T) {
+		t.Run("arithmetic preserves quotient precision", func(t *testing.T) {
 			// A complete group of nine has no hidden digits. The integer
 			// coefficient still needs room to grow when the scales align.
 			exec(t, "set session div_precision_increment=9")
@@ -472,7 +472,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				"select cast('"+whole+"' as decimal(38,0)) + 1/2").Scan(&aligned))
 			require.Equal(t, whole+".500000000", aligned)
 
-			for _, scale := range []int{27, 30} {
+			for _, scale := range []int{27, 28, 30} {
 				exec(t, fmt.Sprintf("set session div_precision_increment=%d", scale))
 				var sum, reverseSum, diff, reverseDiff, small string
 				row := conn.QueryRowContext(ctx, "select 200 + 1/2, 1/2 + 200, 200 - 1/2, 1/2 - 200, 20 + 1/2")
@@ -500,7 +500,9 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 					{"cast(179/2 + 181/2 as decimal(10,2))", "180.00"},
 					{"360 * (1/2)", "180." + zeros},
 					{"(1/2) * -360", "-180." + zeros},
-					{"(1/2) * 1000000000", "500000000." + zeros},
+					{"(1/2) * 1000000000000", "500000000000." + zeros},
+					{"(90/1) / (1/2)", "180." + zeros},
+					{"(9007199254740992/1) * (1/2)", "4503599627370496." + zeros},
 					{"(1/2) * 340", "170." + zeros},
 					{"(1/2) * 341", "170" + suffix},
 					{"cast(1/3 as decimal(10,2)) * 360", "118.80"},
@@ -530,6 +532,38 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "-699.500000000000000000000000000000", negative)
 			require.Equal(t, "170.500000000000000000000000000000", carry)
 			require.Equal(t, rounded, chained)
+		})
+		t.Run("quotient intermediates and aggregate inputs", func(t *testing.T) {
+			exec(t, "create table amounts (d decimal(38,0), v int)")
+			exec(t, "insert into amounts values (1,0),(3,0)")
+			exec(t, "set session div_precision_increment=4")
+			// Both coefficients end in a negative low limb. Neither fits in
+			// int64, even when the low limb alone would also fit in int32.
+			var small, large string
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ cast('-18446744073709551617' as decimal(38,0)) * (1/2),
+ (1/2) * cast('-18446744078004518912' as decimal(38,0))`).Scan(&small, &large))
+			require.Equal(t, "-9223372036854775808.5000", small)
+			require.Equal(t, "-9223372039002259456.0000", large)
+
+			var variance, deviation, median float64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select variance(d+0.5), stddev(d-0.5), median(d+0.5) from amounts").
+				Scan(&variance, &deviation, &median))
+			require.Equal(t, 1.0, variance)
+			require.Equal(t, 1.0, deviation)
+			require.Equal(t, 2.5, median)
+
+			exec(t, "set session div_precision_increment=18")
+			var product string
+			require.NoError(t, conn.QueryRowContext(ctx, "select (18446744073709551615/1)*10").Scan(&product))
+			require.Equal(t, "184467440737095516150.000000000000000000", product)
+
+			exec(t, "set session div_precision_increment=30")
+			exec(t, "update amounts set v=179/2+181/2 where (1/2)*360=180 and d=1")
+			var changed int
+			require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from amounts").Scan(&changed))
+			require.Equal(t, 180, changed)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

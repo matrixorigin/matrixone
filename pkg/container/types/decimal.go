@@ -1106,46 +1106,24 @@ func (x Decimal128) Div128Trunc(y Decimal128) (Decimal128, error) {
 	return x.div128Trunc(y)
 }
 
+// Div256 divides magnitudes, rounding a half up. Doubling a large
+// dividend for the rounding bit can turn it negative or discard a bit.
 func (x Decimal256) Div256(y Decimal256) (Decimal256, error) {
-	if y.B128_191 == 0 && y.B192_255 == 0 && y.B64_127 == 0 {
-		if y.B0_63 == 0 {
-			return x, moerr.NewInvalidInputNoCtx("Decimal256 Div by Zero")
-		}
-		x = x.Left(1)
-		z := Decimal256{0, 0, 0, 0}
-		z.B192_255, z.B128_191 = bits.Div64(0, x.B192_255, y.B0_63)
-		z.B128_191, z.B64_127 = bits.Div64(z.B128_191, x.B128_191, y.B0_63)
-		z.B64_127, z.B0_63 = bits.Div64(z.B64_127, x.B64_127, y.B0_63)
-		z.B0_63, _ = bits.Div64(z.B0_63, x.B0_63, y.B0_63)
-		if z.B0_63&1 == 0 {
-			z = z.Right(1)
-		} else {
-			z, _ = z.Right(1).Add256(Decimal256{1, 0, 0, 0})
-		}
-		return z, nil
-	} else {
-		x = x.Left(1)
-		w := Decimal256{1, 0, 0, 0}
-		z := Decimal256{0, 0, 0, 0}
-		for y.Compare(x) <= 0 {
-			y = y.Left(1)
-			w = w.Left(1)
-		}
-		for y.B0_63 != 0 || y.B64_127 != 0 || y.B128_191 != 0 || y.B192_255 != 0 {
-			y = y.Right(1)
-			w = w.Right(1)
-			if y.Compare(x) <= 0 {
-				z, _ = z.Add256(w)
-				x, _ = x.Sub256(y)
-			}
-		}
-		if z.B0_63&1 == 0 {
-			z = z.Right(1)
-		} else {
-			z, _ = z.Right(1).Add256(Decimal256{1, 0, 0, 0})
-		}
-		return z, nil
+	q, rem, err := x.div256TruncQuoRem(y)
+	if err != nil || rem == (Decimal256{}) {
+		return q, err
 	}
+	// The unsigned half always fits in the signed range. A remainder
+	// with its high bit set is larger than any such half.
+	half, odd := div256ByUint64(y, 2)
+	if rem.Sign() || half.Less(rem) || (rem == half && odd == 0) {
+		var carry uint64
+		q.B0_63, carry = bits.Add64(q.B0_63, 1, 0)
+		q.B64_127, carry = bits.Add64(q.B64_127, 0, carry)
+		q.B128_191, carry = bits.Add64(q.B128_191, 0, carry)
+		q.B192_255, _ = bits.Add64(q.B192_255, 0, carry)
+	}
+	return q, nil
 }
 
 func (x Decimal256) div256Trunc(y Decimal256) (Decimal256, error) {
@@ -1669,6 +1647,10 @@ func Decimal64ToFloat64(x Decimal64, scale int32) float64 {
 		x = x.Minus()
 	}
 	y := float64(x)
+	return scaleDecimalFloat64(y, scale, signx)
+}
+
+func scaleDecimalFloat64(y float64, scale int32, signx bool) float64 {
 	for scale > 19 {
 		scale -= 19
 		y /= float64(Pow10[19])
@@ -1695,23 +1677,7 @@ func Decimal128ToFloat64(x Decimal128, scale int32) float64 {
 	}
 	y := float64(x.B64_127) * FloatHigh
 	y += float64(x.B0_63)
-	for scale > 19 {
-		scale -= 19
-		y /= float64(Pow10[19])
-	}
-	if scale >= 0 {
-		y /= float64(Pow10[scale])
-	} else {
-		for scale < -19 {
-			scale += 19
-			y *= float64(Pow10[19])
-		}
-		y *= float64(Pow10[-scale])
-	}
-	if signx {
-		y = -y
-	}
-	return y
+	return scaleDecimalFloat64(y, scale, signx)
 }
 
 func Decimal64FromFloat64(x float64, width, scale int32) (y Decimal64, err error) {
@@ -1859,15 +1825,12 @@ func Decimal256ToFloat64(x Decimal256, scale int32) float64 {
 	if sign {
 		x = x.Minus()
 	}
-	for x.B128_191 != 0 || x.B192_255 != 0 {
-		x, _ = x.Scale(-1)
-		scale--
-	}
-	y := Decimal128ToFloat64(Decimal128{x.B0_63, x.B64_127}, scale)
-	if sign {
-		y = -y
-	}
-	return y
+	// All four limbs are unsigned after taking the magnitude. In
+	// particular, bit 127 is not a sign bit, even if the high half is zero.
+	y := float64(x.B192_255)*FloatHigh + float64(x.B128_191)
+	y = y*FloatHigh + float64(x.B64_127)
+	y = y*FloatHigh + float64(x.B0_63)
+	return scaleDecimalFloat64(y, scale, sign)
 }
 
 func Parse64(x string) (y Decimal64, scale int32, err error) {
