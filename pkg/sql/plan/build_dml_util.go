@@ -696,8 +696,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		delCtx.sourceStep = builder.appendStep(lockedSinkID)
 	}
 	isUpdate := delCtx.updateColLength > 0
-	// The shared planner has already subtracted all permanent deletes
-	// from its update input. Only combine the permanent delete streams.
+	// Only legacy writers can encounter an earlier stream for the same
+	// table. Shared actions already have one complete deletion source.
 	if !sharedActions {
 		id := delCtx.tableDef.TblId
 		if prev, ok := builder.deleteStreams[id]; ok {
@@ -1546,7 +1546,7 @@ func appendSelfReferCascadeSource(
 		BindingTags: []int32{descendantTag},
 	}, bindCtx)
 
-	recursiveConds, _, err := builder.deleteKeyConditions(childTableDef, childTableDef, fk, cteTag, descendantTag, false)
+	recursiveConds, _, err := builder.deleteKeyConditions(childTableDef, childTableDef, fk, cteTag, descendantTag)
 	if err != nil {
 		return 0, err
 	}

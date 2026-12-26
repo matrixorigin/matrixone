@@ -4592,6 +4592,9 @@ func TestDeleteCascadeComponent(t *testing.T) {
 			OnDelete: plan.ForeignKeyDef_CASCADE,
 		})
 	}
+	// One edge references a non-unique prefix of (id, pid). Both the
+	// direct edge and the grouped prefix must share the same frontier.
+	b.Pkey.Names = []string{"id", "pid"}
 	for _, sql := range []string{"delete from replace_fk_p where id = 1", "replace into replace_fk_p values (1,'x')"} {
 		p, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err)

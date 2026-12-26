@@ -35,22 +35,21 @@ func (b *QueryBuilder) bindCascadeSources(ctx *BindContext, root *dmlPlanCtx) er
 			}
 			seen[id] = true
 			obj, child := ref, parent
-			if id != 0 {
-				if t := root.deleteActions[id]; t != nil {
-					obj, child = t.ref, t.table
-				} else {
-					var err error
-					obj, child, err = b.compCtx.ResolveById(id, nil)
-					if err != nil {
-						return err
-					}
-					if child == nil {
-						return moerr.NewInternalErrorf(b.GetContext(), "missing cascade table %d", id)
-					}
+			if t := root.deleteActions[id]; t != nil {
+				obj, child = t.ref, t.table
+			} else if id != 0 {
+				var err error
+				obj, child, err = b.compCtx.ResolveById(id, nil)
+				if err != nil {
+					return err
+				}
+				if child == nil {
+					return moerr.NewInternalErrorf(b.GetContext(), "missing cascade table %d", id)
 				}
 			}
 			for _, fk := range child.Fkeys {
-				if fk.ForeignTbl != parent.TblId && !(fk.ForeignTbl == 0 && child.TblId == parent.TblId) {
+				self := fk.ForeignTbl == 0 && child.TblId == parent.TblId
+				if fk.ForeignTbl != parent.TblId && !self {
 					continue
 				}
 				m := deleteActionMatch{parent: parent, fk: fk, root: explicit}
@@ -59,17 +58,18 @@ func (b *QueryBuilder) bindCascadeSources(ctx *BindContext, root *dmlPlanCtx) er
 					m.columns = fk.Cols
 				case plan.ForeignKeyDef_CASCADE:
 					switch {
-					case fk.ForeignTbl == 0 && b.qry.StmtType == plan.Query_DELETE:
+					case self && b.qry.StmtType == plan.Query_DELETE:
 						// A filtered self-delete retains its immediate restriction.
 						if explicit && root.isDeleteWithoutFilters && !b.roleRuleRowLocalWrite && !util.TableIsClusterTable(parent.GetTableType()) {
 							continue
 						}
 					case child.TblId == root.tableDef.TblId && !explicit:
-						if fk.ForeignTbl == 0 {
+						// The root self-cascade is already bound from the explicit source.
+						if self {
 							continue
-						} // already covered by the root self-cascade
+						}
 						m.checkCoverage = true
-					case explicit && fk.ForeignTbl == 0 && slices.ContainsFunc(child.Fkeys, func(other *plan.ForeignKeyDef) bool {
+					case explicit && self && slices.ContainsFunc(child.Fkeys, func(other *plan.ForeignKeyDef) bool {
 						return other != fk && other.ForeignTbl == 0 && other.OnDelete == plan.ForeignKeyDef_CASCADE
 					}):
 						m.checkCoverage = true
@@ -127,19 +127,27 @@ func (b *QueryBuilder) bindCascadeSources(ctx *BindContext, root *dmlPlanCtx) er
 
 func (b *QueryBuilder) bindCascadeGroup(ctx *BindContext, root *dmlPlanCtx, group []*deleteActionTarget) error {
 	b.qry.HasForeignKeyAction = true
-	cyclic := len(group) > 1 || slices.ContainsFunc(group[0].cascades, func(m deleteActionMatch) bool { return !m.root && m.parent.TblId == group[0].table.TblId })
+	cyclic := len(group) > 1 || slices.ContainsFunc(group[0].cascades, func(m deleteActionMatch) bool {
+		return !m.root && m.parent.TblId == group[0].table.TblId
+	})
+	for i, t := range group {
+		t.label = int32(i)
+	}
 	var inputs, edges []int32
 	for _, t := range group {
 		for _, m := range t.cascades {
-			child, tag := b.scanDeleteChild(ctx, t)
-			if !m.root && root.deleteActions[m.parent.TblId].component == t.component {
-				edge, err := b.cascadeEdge(ctx, root.deleteActions[m.parent.TblId], t, m.fk, child, tag)
+			if parent := root.deleteActions[m.parent.TblId]; !m.root && parent.component == t.component {
+				// Reserve labels [0, len(group)) for tables. Each FK adds at
+				// least one edge, so a grouped key always gets a fresh label.
+				keyLabel := int32(len(group) + len(edges))
+				var err error
+				edges, err = b.appendCascadeEdges(ctx, edges, parent, t, m.fk, keyLabel)
 				if err != nil {
 					return err
 				}
-				edges = append(edges, edge)
 				continue
 			}
+			child, tag := b.scanDeleteChild(ctx, t)
 			matched, _, err := b.appendDeleteMatch(ctx, child, t.table, tag, root.sourceStep, m, true)
 			if err != nil {
 				return err
@@ -153,7 +161,7 @@ func (b *QueryBuilder) bindCascadeGroup(ctx *BindContext, root *dmlPlanCtx, grou
 				return b.bindCascadeWriter(ctx, root, t, source, 0)
 			}
 			if cyclic {
-				cols = []*Expr{makePlan2Uint64ConstExprWithType(t.table.TblId), cols[t.rowID]}
+				cols = []*Expr{makePlan2Int32ConstExprWithType(t.label), cols[t.rowID]}
 			}
 			inputs = append(inputs, b.cascadeProject(ctx, matched, cols))
 		}
@@ -174,7 +182,7 @@ func (b *QueryBuilder) bindCascadeGroup(ctx *BindContext, root *dmlPlanCtx, grou
 		vt := b.genNewBindTag()
 		victims := b.appendDeleteRowScan(ctx, step, vt)
 		keys := getProjectionByLastNodeWithTag(b, victims, vt)
-		isTable, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*Expr{keys[0], makePlan2Uint64ConstExprWithType(t.table.TblId)})
+		isTable, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*Expr{keys[0], makePlan2Int32ConstExprWithType(t.label)})
 		if err != nil {
 			return err
 		}
@@ -223,19 +231,103 @@ func (b *QueryBuilder) cascadeUnion(ctx *BindContext, arms []int32, op plan.Node
 	return id, tag
 }
 
-// Inside a cyclic component, describe a matched edge using only its two
-// physical endpoints. The frontier can then cross tables of different widths.
-func (b *QueryBuilder) cascadeEdge(ctx *BindContext, parent, t *deleteActionTarget, fk *plan.ForeignKeyDef, child, tag int32) (int32, error) {
-	ps, pt := b.scanDeleteChild(ctx, parent)
-	conds, _, err := b.deleteKeyConditions(parent.table, t.table, fk, pt, tag, false)
+// A table row or a distinct referenced key in one cyclic component.
+// The label isolates keys from physical rows even when their Rowids coincide.
+type cascadeEndpoint struct {
+	node, label int32
+	row         *Expr
+	key         []*Expr
+}
+
+func (b *QueryBuilder) cascadeEndpoint(ctx *BindContext, t *deleteActionTarget, ids []uint64) (cascadeEndpoint, error) {
+	scan, tag := b.scanDeleteChild(ctx, t)
+	key, err := b.deleteKeyColumns(t.table, tag, ids)
+	if err != nil {
+		return cascadeEndpoint{}, err
+	}
+	return cascadeEndpoint{node: scan, label: t.label, key: key, row: GetColExpr(t.table.Cols[t.rowID].Typ, tag, int32(t.rowID))}, nil
+}
+
+func (b *QueryBuilder) cascadeEdge(ctx *BindContext, from, to cascadeEndpoint) (int32, error) {
+	conds, err := b.matchDeleteKeys(from.key, to.key)
 	if err != nil {
 		return 0, err
 	}
-	join := b.appendNode(&Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{ps, child}, OnList: conds}, ctx)
+	join := b.appendNode(&Node{
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER,
+		Children: []int32{from.node, to.node}, OnList: conds,
+	}, ctx)
 	return b.cascadeProject(ctx, join, []*Expr{
-		makePlan2Uint64ConstExprWithType(parent.table.TblId), GetColExpr(parent.table.Cols[parent.rowID].Typ, pt, int32(parent.rowID)),
-		makePlan2Uint64ConstExprWithType(t.table.TblId), GetColExpr(t.table.Cols[t.rowID].Typ, tag, int32(t.rowID)),
+		makePlan2Int32ConstExprWithType(from.label), from.row,
+		makePlan2Int32ConstExprWithType(to.label), to.row,
 	}), nil
+}
+
+// For a non-unique prefix, P parents and C children with the same key
+// need P+C edges. A direct join would materialize P*C before recursion,
+// even for an empty frontier. Both ends read the same grouped relation.
+// The representative Rowid identifies a key only within this FK.
+func (b *QueryBuilder) cascadeKeyGroup(ctx *BindContext, parent *deleteActionTarget, ids []uint64, label int32) (func() cascadeEndpoint, error) {
+	src, err := b.cascadeEndpoint(ctx, parent, ids)
+	if err != nil {
+		return nil, err
+	}
+	rep, err := BindFuncExprImplByPlanExpr(b.GetContext(), "any_value", []*Expr{src.row})
+	if err != nil {
+		return nil, err
+	}
+	groupTag, aggTag := b.genNewBindTag(), b.genNewBindTag()
+	group := b.appendNode(&Node{
+		NodeType: plan.Node_AGG, Children: []int32{src.node}, BindingTags: []int32{groupTag, aggTag},
+		GroupBy: src.key, AggList: []*Expr{rep}, SpillMem: b.aggSpillMem,
+	}, ctx)
+	cols := make([]*Expr, len(ids)+1)
+	for i, k := range src.key {
+		cols[i] = GetColExpr(k.Typ, groupTag, int32(i))
+	}
+	cols[len(ids)] = GetColExpr(rep.Typ, aggTag, 0)
+	project := b.cascadeProject(ctx, group, cols)
+	sink := appendSinkNodeWithTag(b, ctx, project, b.qry.Nodes[project].BindingTags[0])
+	b.keepSinkColumns(sink)
+	step := b.appendStep(sink)
+	return func() cascadeEndpoint {
+		tag := b.genNewBindTag()
+		node := b.appendDeleteRowScan(ctx, step, tag)
+		refs := getProjectionByLastNodeWithTag(b, node, tag)
+		return cascadeEndpoint{node: node, label: label, key: refs[:len(ids)], row: refs[len(ids)]}
+	}, nil
+}
+
+func (b *QueryBuilder) appendCascadeEdges(ctx *BindContext, edges []int32, parent, child *deleteActionTarget, fk *plan.ForeignKeyDef, label int32) ([]int32, error) {
+	from, err := b.cascadeEndpoint(ctx, parent, fk.ForeignCols)
+	if err != nil {
+		return nil, err
+	}
+	to, err := b.cascadeEndpoint(ctx, child, fk.Cols)
+	if err != nil {
+		return nil, err
+	}
+	unique, err := updateParentReferenceIsUnique(b.GetContext(), parent.table, fk.ForeignCols)
+	if err != nil {
+		return nil, err
+	}
+	if !unique {
+		key, err := b.cascadeKeyGroup(ctx, parent, fk.ForeignCols, label)
+		if err != nil {
+			return nil, err
+		}
+		edge, err := b.cascadeEdge(ctx, from, key())
+		if err != nil {
+			return nil, err
+		}
+		edges = append(edges, edge)
+		from = key()
+	}
+	edge, err := b.cascadeEdge(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	return append(edges, edge), nil
 }
 
 // One recursive term sees every internal edge. UNION DISTINCT deduplicates
@@ -246,17 +338,18 @@ func (b *QueryBuilder) cascadeClosure(ctx *BindContext, inputs, edges []int32) (
 	b.keepSinkColumns(initialSink)
 	initialStep := b.appendStep(initialSink)
 	proj := getProjectionByLastNodeWithTag(b, initialSink, cteTag)
-	scan := b.appendNode(&Node{NodeType: plan.Node_RECURSIVE_SCAN, SourceStep: []int32{initialStep}, ProjectList: proj, BindingTags: []int32{cteTag},
-		TableDef: &TableDef{Cols: []*ColDef{{Name: "table_id", Typ: proj[0].Typ}, {Name: "row_id", Typ: proj[1].Typ}}}}, ctx)
-	right, et := b.cascadeUnion(ctx, edges, plan.Node_UNION_ALL)
-	edge := getProjectionByLastNodeWithTag(b, right, et)
-	terms := make([]*Expr, 2)
-	for i := range terms {
-		cond, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*Expr{DeepCopyExpr(proj[i]), edge[i]})
-		if err != nil {
-			return 0, err
-		}
-		terms[i] = cond
+	scan := b.appendNode(&Node{
+		NodeType: plan.Node_RECURSIVE_SCAN, SourceStep: []int32{initialStep},
+		ProjectList: proj, BindingTags: []int32{cteTag},
+		TableDef: &TableDef{Cols: []*ColDef{
+			{Name: "label", Typ: proj[0].Typ}, {Name: "row_id", Typ: proj[1].Typ},
+		}},
+	}, ctx)
+	right, edgeTag := b.cascadeUnion(ctx, edges, plan.Node_UNION_ALL)
+	edge := getProjectionByLastNodeWithTag(b, right, edgeTag)
+	terms, err := b.matchDeleteKeys(edge[:2], DeepCopyExprList(proj))
+	if err != nil {
+		return 0, err
 	}
 	join := b.appendNode(&Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{scan, right}, OnList: terms}, ctx)
 	rec := b.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{join}, ProjectList: edge[2:], BindingTags: []int32{cteTag}}, ctx)
@@ -278,11 +371,10 @@ func (builder *QueryBuilder) finishCascadeRecursion(bindCtx *BindContext, initia
 		ProjectList: getProjectionByLastNodeWithTag(builder, initialSinkID, cteTag),
 		BindingTags: []int32{cteTag},
 	}, bindCtx)
-	cteSourceStep := int32(len(builder.qry.Steps))
-	builder.qry.Nodes[recursiveScanID].SourceStep[0] = cteSourceStep
 	cteSinkID := appendSinkNodeWithTag(builder, bindCtx, cteScanID, cteTag)
 	builder.qry.Nodes[cteSinkID].RecursiveSink = true
 	builder.keepSinkColumns(cteSinkID)
-	return builder.appendStep(cteSinkID)
-
+	step := builder.appendStep(cteSinkID)
+	builder.qry.Nodes[recursiveScanID].SourceStep[0] = step
+	return step
 }

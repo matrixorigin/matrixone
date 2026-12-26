@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 8 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 9 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -106,27 +106,31 @@ child retains its normal membership join. Union multiple incoming sources
 before locking and writing a table once. No recursive operator, repeated
 catalog walk or extra scan is needed on an acyclic path.
 
-For each cyclic group seed one recursive UNION DISTINCT with the
-(table ID, physical row ID) pairs reached from outside the group. Build
-the internal edges by matching each FK against its full parent key with
-ordinary typed equality. Follow edges from the last frontier until no new
-pairs remain. One recursive input and one visited set serve the group.
-The existing MergeCTE owns the DISTINCT set, cancellation, memory
-accounting, recursion limit, reset and release. Cycles in the data
-terminate by physical identity. Never stop at an arbitrary graph depth.
-Join the resulting IDs back to each member, then use its normal lock and
-write path. All checks, rewrites and outgoing actions use those same
-locked sources. Errors, including a depth limit, abort the statement.
+Seed one recursive UNION DISTINCT per cyclic component from all completed
+external inputs. Inside a component, a pair of local table label and physical
+row ID identifies a victim. For a unique parent key, ordinary typed equality
+yields direct edges from parents to matching children. Each round follows all
+internal edges from the previous frontier. The existing MergeCTE owns the
+visited set, cancellation, memory accounting, depth limit, reset and release.
+Join the final IDs back to each member. Checks, updates and outgoing actions
+share its normal locked row source. An error aborts the whole statement.
 
-The planner walks O(tables + FKs) relationships. Recursive work is local
-to cyclic groups. Their joins can scan the member tables even for a point
-delete. For V reached rows and E matching internal parent-child pairs,
-the distinct set scales with V and an edge hash build with E. Duplicate
-parent witnesses can inflate E. Measure high fan-out and empty inputs
-separately. Compare acyclic plans, narrow and wide batches with the
-previous revision. Reject a repeatable material regression on acyclic
-inputs. Validate both table orders, mirror data, multiple entries,
-a closed data cycle, deep chains, rollback and subsequent reuse.
+For a non-unique referenced prefix, a direct join can materialize P × C
+matches for P parents and C children even when no root is deleted. Instead
+group the parents by the full referenced tuple once. A representative
+physical row ID identifies each group under a label private to that FK.
+Both sides read the same grouped result. Following a parent to the key
+and then to its children costs P + C edges and an extra recursive level.
+A key cannot select its representative parent for deletion. Keep SQL
+equality at both joins so NULL never creates an edge.
+
+Only cyclic components build internal edges. Their joins may scan all
+member rows even for an empty deletion. The visited set grows with reached
+rows and keys. The grouped relation grows with distinct non-unique
+prefixes. Check empty inputs and high fan-out separately. Compare acyclic
+plans, narrow and wide batches with the previous revision. Check both table
+orders, mirror data, multiple entries, a closed data cycle, deep chains,
+cancellation, rollback and subsequent reuse.
 
 The explicit target stays under MULTI_UPDATE ownership. An edge back
 to that target is a coverage check against the rows already owned by

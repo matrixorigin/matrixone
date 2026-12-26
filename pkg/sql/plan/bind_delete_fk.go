@@ -50,6 +50,7 @@ type deleteActionTarget struct {
 	rowID     int
 	cascades  []deleteActionMatch
 	component *deleteActionTarget
+	label     int32 // local to a cyclic component
 	matches   []deleteActionMatch
 	checks    []deleteActionMatch
 	positions map[uint64]deleteKeyUpdate
@@ -261,7 +262,7 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	}
 	parentTag := builder.genNewBindTag()
 	parent := builder.appendDeleteRowScan(bindCtx, step, parentTag)
-	conds, keys, err := builder.deleteKeyConditions(m.parent, child, m.fk, parentTag, childTag, m.update != nil)
+	conds, keys, err := builder.deleteKeyConditions(m.parent, child, m.fk, parentTag, childTag)
 	if err != nil {
 		return 0, deleteAssignment{}, err
 	}
@@ -280,7 +281,7 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	var marker, value *Expr
 	var changes []*Expr
 	for i, key := range keys {
-		if !distinct && i != m.trigger {
+		if m.update == nil || (!distinct && i != m.trigger) {
 			continue
 		}
 		update, ok := m.update.positions[m.fk.ForeignCols[i]]
@@ -340,33 +341,44 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	return node, deleteAssignment{fk: m.fk, match: marker, value: value}, nil
 }
 
-func (builder *QueryBuilder) deleteKeyConditions(parent, child *TableDef, fk *plan.ForeignKeyDef, parentTag, childTag int32, needKeys bool) ([]*Expr, []*Expr, error) {
-	ctx := builder.GetContext()
-	if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
-		return nil, nil, moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
-	}
-	var keys []*Expr
-	if needKeys {
-		keys = make([]*Expr, len(fk.Cols))
-	}
-	conds := make([]*Expr, len(fk.Cols))
-	for i, id := range fk.Cols {
-		left := slices.IndexFunc(child.Cols, func(col *ColDef) bool { return col.ColId == id })
-		right := slices.IndexFunc(parent.Cols, func(col *ColDef) bool { return col.ColId == fk.ForeignCols[i] })
-		if left < 0 || right < 0 {
-			return nil, nil, moerr.NewInternalErrorf(ctx, "missing foreign key column for %s", child.Name)
+func (builder *QueryBuilder) deleteKeyColumns(table *TableDef, tag int32, ids []uint64) ([]*Expr, error) {
+	cols := make([]*Expr, len(ids))
+	for i, id := range ids {
+		pos := slices.IndexFunc(table.Cols, func(col *ColDef) bool { return col.ColId == id })
+		if pos < 0 {
+			return nil, moerr.NewInternalErrorf(builder.GetContext(), "missing foreign key column for %s", table.Name)
 		}
-		key := GetColExpr(parent.Cols[right].Typ, parentTag, int32(right))
-		eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{GetColExpr(child.Cols[left].Typ, childTag, int32(left)), key})
+		cols[i] = GetColExpr(table.Cols[pos].Typ, tag, int32(pos))
+	}
+	return cols, nil
+}
+
+func (builder *QueryBuilder) matchDeleteKeys(parent, child []*Expr) ([]*Expr, error) {
+	if len(parent) == 0 || len(parent) != len(child) {
+		return nil, moerr.NewInternalError(builder.GetContext(), "inconsistent foreign key columns")
+	}
+	conds := make([]*Expr, len(child))
+	for i := range child {
+		eq, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{child[i], parent[i]})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		conds[i] = eq
-		if needKeys {
-			keys[i] = key
-		}
 	}
-	return conds, keys, nil
+	return conds, nil
+}
+
+func (builder *QueryBuilder) deleteKeyConditions(parent, child *TableDef, fk *plan.ForeignKeyDef, parentTag, childTag int32) ([]*Expr, []*Expr, error) {
+	keys, err := builder.deleteKeyColumns(parent, parentTag, fk.ForeignCols)
+	if err != nil {
+		return nil, nil, err
+	}
+	refs, err := builder.deleteKeyColumns(child, childTag, fk.Cols)
+	if err != nil {
+		return nil, nil, err
+	}
+	conds, err := builder.matchDeleteKeys(keys, refs)
+	return conds, keys, err
 }
 
 func (builder *QueryBuilder) scanDeleteChild(bindCtx *BindContext, target *deleteActionTarget) (node, tag int32) {
