@@ -170,8 +170,8 @@ type IOEntry struct {
 	// when reading, pass -1 to read to the end of file
 	Size int64
 
-	// raw content
-	// when reading, if len(Data) < Size, a new Size-lengthed byte slice will be allocated
+	// Without a stream destination, non-nil Data requests raw bytes even
+	// when ToCacheData is set. Read grows the slice as needed.
 	Data        []byte
 	releaseData func()
 
@@ -184,6 +184,10 @@ type IOEntry struct {
 	ReadCloserForRead *io.ReadCloser
 	// At-most streams may end cleanly before their requested maximum.
 	readAtMost bool
+	// How to restore the raw destination if another entry fails.
+	dataReset dataReset
+	// Size holds the result of a read-to-end request until error cleanup.
+	resolvedReadToEnd bool
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
 	// number of bytes to be read is specified by Size field
