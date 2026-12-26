@@ -415,6 +415,30 @@ def test_alias_root_target_chain_and_realias_share_one_identity(rows, owner):
     assert execute(rows, root) == [(2,)]
 
 
+@pytest.mark.asyncio
+async def test_filter_by_uses_the_current_mapped_join_target(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    query = owner.query(Parent).join(Child, Parent.id == Child.parent_id).filter_by(id=10)
+    assert [parent.id for parent in await resolve(query.all())] == [1]
+
+    # Each filter keeps the namespace active when it was added.
+    child = aliased(Child)
+    chain = owner.query(Parent).filter_by(id=1).leftjoin(child).filter_by(id=10).join(Detail).filter_by(id=100)
+    assert [parent.id for parent in await resolve(chain.all())] == [1]
+
+
+def test_joined_filter_by_rejects_root_only_fields_without_partial_predicates(rows):
+    query = Client().query(Child).join(Parent)
+    with pytest.raises(ValueError, match='amount'):
+        query.filter_by(id=2, amount=3)
+    assert execute(rows, query.select(Child.id).filter_by(id=1).order_by(Child.id)) == [(10,), (11,)]
+
+
+def test_filter_by_after_raw_join_does_not_keep_the_previous_mapped_target(rows):
+    query = Client().query(Parent).join(Child).join('context_detail AS d', 'd.child_id = context_child.id')
+    assert execute(rows, query.select(Parent.id).filter_by(id=1)) == [(1,)]
+
+
 def test_scalar_exists_and_explicit_correlation_controls(rows, owner):
     parent = aliased(Parent, name='p')
     for correlation in ('auto', 'explicit', 'except', 'none'):

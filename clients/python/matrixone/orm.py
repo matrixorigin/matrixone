@@ -1498,6 +1498,10 @@ class BaseMatrixOneQuery:
         self._joined_selectables.append(right)
         if right is None:
             self._raw_join_names.append(join_name(target))
+        if self._is_sqlalchemy_model:
+            # A mapped query follows its last JOIN. Column-only projections
+            # retain their inferred namespace and restricted alias fields.
+            self._filter_entity = target if _entity_info(target) is not None else self.model_class
         return self
 
     def innerjoin(self, target, onclause=None) -> "BaseMatrixOneQuery":
@@ -1584,7 +1588,7 @@ class BaseMatrixOneQuery:
         return self
 
     def filter_by(self, **kwargs):
-        """Filter named columns; unknown model fields cannot broaden a query."""
+        """Filter model queries by the latest JOIN target, or the root for an unmapped JOIN."""
         entity = self._filter_entity
         if entity is not None:
             info = _entity_info(entity)
