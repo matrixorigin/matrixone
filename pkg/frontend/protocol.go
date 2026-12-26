@@ -257,8 +257,7 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 		}
 		var myerr *moerr.Error
 		if errors.As(err, &myerr) {
-			var code uint16
-			code = mysqlWireErrorCode(myerr)
+			code := mysqlWireErrorCode(myerr)
 			errMsg := err.Error()
 			if attachAbort != "" {
 				errMsg = fmt.Sprintf("%s\n%s", myerr.Error(), attachAbort)

@@ -1294,3 +1294,11 @@ func TestOptionalExportEscapes(t *testing.T) {
 	fields.Optionally = false
 	require.Equal(t, []byte("a\"\"b"), ep.escapeField([]byte("a\"b"), '"'))
 }
+
+func TestExistingOutfileWireCode(t *testing.T) {
+	err := moerr.NewFileAlreadyExistsNoCtx("export.csv")
+	code, state, _ := RewriteError(err, "")
+	require.Equal(t, moerr.ER_FILE_EXISTS_ERROR, code)
+	require.Equal(t, "HY000", state)
+	require.Equal(t, moerr.ErrFileAlreadyExists, err.ErrorCode())
+}
