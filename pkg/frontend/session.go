@@ -185,8 +185,8 @@ type Session struct {
 	tempTableRenames map[string][]tempTableRename
 	// ddlVersion changes after every successful session DDL. It covers
 	// transaction-local catalog writes that are not visible in CatalogCache.
-	ddlVersion      atomic.Uint64
-	hasLockedTables atomic.Bool
+	ddlVersion atomic.Uint64
+	tableLocks atomic.Pointer[explicitTableLocks]
 
 	// The compatibility default of @@transaction_isolation does not imply
 	// an override of the cluster's transaction policy.
@@ -270,7 +270,8 @@ type Session struct {
 
 	// sentRows used to record rows it sent to client for motrace.StatementInfo.
 	// If there is NO exec_plan, sentRows will be 0.
-	sentRows atomic.Int64
+	cursorBytes atomic.Int64
+	sentRows    atomic.Int64
 	// writeBytes count of bytes send back to client.
 	writeBytes int
 	// packetCounter count the tcp packet send to client.
@@ -1166,6 +1167,9 @@ func (ses *Session) Close() {
 	// The connection is already being closed, but its catalog cleanup is
 	// still owned by the frontend and can use the remaining dependencies.
 	cleanupCtx := context.WithoutCancel(ses.getCleanupContext())
+	if err := ses.releaseTableLocks(cleanupCtx); err != nil {
+		logutil.Error("table lock cleanup failed", zap.Error(err))
+	}
 	if err := ses.dropTemporaryTables(cleanupCtx); err != nil {
 		logutil.Error("temporary table cleanup failed", zap.Error(err))
 	}

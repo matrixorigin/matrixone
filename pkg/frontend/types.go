@@ -299,6 +299,7 @@ func (ec *engineColumnInfo) GetType() types.T {
 }
 
 type PrepareStmt struct {
+	cursor                *readOnlyCursor
 	authorization         *preparedAuthorization
 	Name                  string
 	Sql                   string
@@ -707,6 +708,7 @@ func getStatementType(stmt tree.Statement) tree.StatementType {
 //}
 
 func (prepareStmt *PrepareStmt) Close() {
+	prepareStmt.closeCursor()
 	prepareStmt.authorization = nil
 	prepareStmt.userVariableTypes = nil
 	if prepareStmt.params != nil {
@@ -997,6 +999,7 @@ type ExecCtx struct {
 	executeParamTypes []byte
 	resper            Responser
 	results           []ExecResult
+	cursor            *readOnlyCursor
 	prepareColDef     [][]byte
 	returning         *returningState
 	isIssue3482       bool
@@ -1056,6 +1059,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.implicitCommit = false
 	execCtx.results = nil
 	execCtx.prepareColDef = nil
+	execCtx.cursor = nil
 	execCtx.rewriteEnabled = false
 }
 

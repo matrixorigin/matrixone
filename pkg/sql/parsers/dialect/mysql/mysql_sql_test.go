@@ -5969,6 +5969,19 @@ func TestLiteralCollateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLikeOperandCollateRoundTrip(t *testing.T) {
+	for _, operand := range []string{"p", "?"} {
+		query := "select v like ((" + operand + ") collate UTF8MB4_0900_AS_CS)"
+		for range 2 {
+			stmt, err := ParseOne(t.Context(), query, 1)
+			require.NoError(t, err)
+			query = tree.String(stmt, dialect.MYSQL)
+			stmt.Free()
+			require.Equal(t, "select v like (("+operand+" collate utf8mb4_0900_as_cs))", query)
+		}
+	}
+}
+
 func TestParenthesizedLiteralCollateRoundTrip(t *testing.T) {
 	for _, expr := range []string{"('apple')", "(('apple'))"} {
 		t.Run(expr, func(t *testing.T) {
@@ -6157,5 +6170,34 @@ func TestNamedWindowR2FormatReparseQuotedNames(t *testing.T) {
 		roundTrip(t, "select row_number() over "+q+" window "+q+" as ()")
 		roundTrip(t, "select row_number() over ("+q+") from t window "+q+" as ()")
 		roundTrip(t, "select row_number() over ("+q+" order by a) from t window "+q+" as ()")
+	}
+}
+
+func TestPreparedTruncateTable(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "prepare st from truncate table d.t", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.IsType(t, &tree.TruncateTable{}, stmt.(*tree.PrepareStmt).Stmt)
+}
+
+func TestComputedLikeCollateRoundTrip(t *testing.T) {
+	query := "select v like (concat(p,p) collate utf8mb4_0900_as_cs)"
+	for i := 0; i < 2; i++ {
+		stmt, err := ParseOne(t.Context(), query, 1)
+		require.NoError(t, err)
+		comparison := firstSelectExpr(t, stmt).(*tree.ComparisonExpr)
+		pattern := comparison.Right
+		for {
+			group, ok := pattern.(*tree.ParenExpr)
+			require.True(t, ok, "missing computed COLLATE in %s", query)
+			pattern = group.Expr
+			if group.ExplicitCollation != "" {
+				require.Equal(t, "utf8mb4_0900_as_cs", group.ExplicitCollation)
+				require.IsType(t, (*tree.FuncExpr)(nil), pattern)
+				break
+			}
+		}
+		query = tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+		stmt.Free()
 	}
 }

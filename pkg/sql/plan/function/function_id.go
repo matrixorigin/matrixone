@@ -867,12 +867,13 @@ const (
 	// Generated only for DML comparison keys. Never persisted in table expressions.
 	CONSTRAINT_KEY = 664
 	// Byte-exact prefix extraction for BINARY/VARBINARY/BLOB index keys.
-	INDEX_BINARY_PREFIX  = 665
-	UCA0900_AI_CI_KEY    = 666
-	UNICODE_CI_ORDER_KEY = 667
-	UCA0900_AI_CI_LIKE   = 668
-	JSON_SEARCH          = 669
-	FUNCTION_END_NUMBER  = 670
+	INDEX_BINARY_PREFIX   = 665
+	UCA0900_AI_CI_KEY     = 666
+	UNICODE_CI_ORDER_KEY  = 667
+	UCA0900_AI_CI_LIKE    = 668
+	JSON_SEARCH           = 669
+	MO_DATABASE_COLLATION = 670
+	FUNCTION_END_NUMBER   = 671
 )
 
 // functionIdRegister is what function we have registered already.
@@ -882,6 +883,7 @@ var functionIdRegister = map[string]int32{
 	"_unicode_ci_order_key":        UNICODE_CI_ORDER_KEY,
 	"_uca0900_ai_ci_key":           UCA0900_AI_CI_KEY,
 	"_uca0900_ai_ci_like":          UCA0900_AI_CI_LIKE,
+	"_mo_database_collation":       MO_DATABASE_COLLATION,
 	"_mo_view_sql":                 MO_VIEW_SQL,
 	"_unicode_ci_like":             UNICODE_CI_LIKE,
 	"_enum_general_ci_key":         ENUM_GENERAL_CI_KEY,

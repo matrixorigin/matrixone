@@ -768,7 +768,8 @@ var predefinedFunids = map[int]int{
 	UNICODE_CI_ORDER_KEY:        667,
 	UCA0900_AI_CI_LIKE:          668,
 	JSON_SEARCH:                 669,
-	FUNCTION_END_NUMBER:         670,
+	MO_DATABASE_COLLATION:       670,
+	FUNCTION_END_NUMBER:         671,
 }
 
 func Test_funids(t *testing.T) {
