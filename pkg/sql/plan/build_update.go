@@ -570,7 +570,7 @@ func appendForeignKeyUpdate(
 			return -1, rowTag, err
 		}
 	}
-	if len(generated) == 0 && len(update.fkLookups) == 0 {
+	if len(generated) == 0 && len(update.fkRechecks) == 0 {
 		return last, rowTag, nil
 	}
 	rowPositions := updateRowPositions(table, update.updateColPosMap)
@@ -594,13 +594,14 @@ func appendForeignKeyUpdate(
 		update.updateColPosMap[col.Name] = rowPositions[i]
 		update.updateColLength++
 	}
-	checked := update.fkLookups
-	var restricted []*plan.ForeignKeyDef
+	var checked, restricted []*plan.ForeignKeyDef
 	for _, fk := range table.Fkeys {
-		if updatedGeneratedFKColumn(table, fk, generated, rowPositions) == "" || slices.Contains(update.fkLookups, fk) {
+		if !slices.Contains(update.fkRechecks, fk) && !slices.ContainsFunc(generated, func(i int) bool {
+			return rowPositions[i] != i && slices.Contains(fk.Cols, table.Cols[i].ColId)
+		}) {
 			continue
 		}
-		stable, err := fkParentIsStable(builder, bindCtx, update.fkActionRoot, fk.ForeignTbl)
+		stable, err := update.canLookupParentKey(builder, bindCtx, fk)
 		if err != nil {
 			return -1, rowTag, err
 		}
@@ -611,9 +612,7 @@ func appendForeignKeyUpdate(
 		}
 	}
 	if len(restricted) > 0 {
-		restrictedTable := *table
-		restrictedTable.Fkeys = restricted
-		last, err = appendGeneratedOutgoingFKChecks(builder, bindCtx, last, rowTag, &restrictedTable, generated, rowPositions)
+		last, err = appendRestrictedFKChecks(builder, bindCtx, last, rowTag, table, restricted, rowPositions)
 		if err != nil {
 			return -1, rowTag, err
 		}
@@ -626,23 +625,39 @@ func appendForeignKeyUpdate(
 	return appendOutgoingFKLookup(builder, bindCtx, last, rowTag, &checkedTable, rowPositions)
 }
 
-func updatedGeneratedFKColumn(table *TableDef, fk *plan.ForeignKeyDef, generated, rowPositions []int) string {
-	for _, i := range generated {
-		col := table.Cols[i]
-		if rowPositions[i] != i && slices.Contains(fk.Cols, col.ColId) {
-			return col.Name
+// The shared action graph is complete before rewrites are bound. A parent
+// may be rewritten without changing the referenced key. Only deletions and
+// assignments to a key component (including generated ones) invalidate it.
+func (up *dmlPlanCtx) canLookupParentKey(builder *QueryBuilder, bindCtx *BindContext, fk *plan.ForeignKeyDef) (bool, error) {
+	root, parent := up.fkActionRoot, fk.ForeignTbl
+	if root == 0 || parent == 0 || parent == root {
+		return false, nil
+	}
+	if up.deleteActions == nil {
+		return fkParentIsStable(builder, bindCtx, root, parent)
+	}
+	if _, deleted := builder.deleteStreams[parent]; deleted {
+		return false, nil
+	}
+	target := up.deleteActions[parent]
+	if target == nil || len(target.matches) == 0 {
+		return true, nil
+	}
+	if target.positions == nil {
+		return false, nil
+	}
+	for _, id := range fk.ForeignCols {
+		if _, changes := target.positions[id]; changes {
+			return false, nil
 		}
 	}
-	return ""
+	return true, nil
 }
 
 // An outgoing parent can be checked against the current snapshot only when
 // this statement cannot change it. Actions flow from the sole explicit target
 // to its FK descendants, so walk upstream from the prospective parent.
 func fkParentIsStable(builder *QueryBuilder, bindCtx *BindContext, root, parent uint64) (bool, error) {
-	if root == 0 || parent == 0 {
-		return false, nil
-	}
 	pending := []uint64{parent}
 	seen := make(map[uint64]struct{})
 	for len(pending) > 0 {
@@ -673,21 +688,14 @@ func fkParentIsStable(builder *QueryBuilder, bindCtx *BindContext, root, parent 
 
 // If a parent may change in this statement, the snapshot alone cannot prove a
 // new reference. Retain the existing unchanged/NULL rule for those parents.
-func appendGeneratedOutgoingFKChecks(
+func appendRestrictedFKChecks(
 	builder *QueryBuilder, bindCtx *BindContext, last int32, rowTag int32,
-	table *TableDef, generated, rowPositions []int,
+	table *TableDef, restricted []*plan.ForeignKeyDef, rowPositions []int,
 ) (int32, error) {
-	var projection []*Expr
-	assertions := make([]*Expr, 0, len(table.Fkeys))
+	projection := getProjectionByLastNodeWithTag(builder, last, rowTag)
+	assertions := make([]*Expr, 0, len(restricted))
 	ctx := builder.GetContext()
-	for _, fk := range table.Fkeys {
-		generatedName := updatedGeneratedFKColumn(table, fk, generated, rowPositions)
-		if generatedName == "" {
-			continue
-		}
-		if projection == nil {
-			projection = getProjectionByLastNodeWithTag(builder, last, rowTag)
-		}
+	for _, fk := range restricted {
 		unchanged, err := outgoingFKUnchanged(ctx, table, fk, projection, rowPositions)
 		if err != nil {
 			return -1, err
@@ -697,14 +705,11 @@ func appendGeneratedOutgoingFKChecks(
 			return -1, err
 		}
 		assert, err := bindForeignKeyUpdateAssertion(ctx, allowed,
-			fmt.Sprintf("foreign key action changing generated column '%s' constrained by another foreign key", generatedName))
+			fmt.Sprintf("foreign key action changing reference '%s' to a potentially modified parent key", fk.Name))
 		if err != nil {
 			return -1, err
 		}
 		assertions = append(assertions, assert)
-	}
-	if len(assertions) == 0 {
-		return last, nil
 	}
 	if rowTag != 0 {
 		projection = nil // column remapping builds the executable projection

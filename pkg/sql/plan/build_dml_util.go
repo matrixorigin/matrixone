@@ -111,7 +111,7 @@ type dmlPlanCtx struct {
 	checkMode              updateCheckMode
 	allDelTableIDs         map[uint64]struct{}
 	allDelTables           map[FkReferKey]struct{}
-	fkLookups              []*plan.ForeignKeyDef
+	fkRechecks             []*plan.ForeignKeyDef
 	fkActionRoot           uint64 // single explicit write target; zero if no root is proven
 	isFkRecursionCall      bool
 	lockTable              bool //we need lock table in stmt: delete from tbl

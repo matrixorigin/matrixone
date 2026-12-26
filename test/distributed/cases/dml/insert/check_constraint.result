@@ -762,4 +762,39 @@ select id, x, y from fk_leaf order by id;
 id    x    y
 50    15    16
 60    6    7
+create table fk_linked(
+u int, v int, pid int, primary key(u, v),
+foreign key(pid) references fk_origin(id) on delete set null
+);
+create table fk_linked_leaf(
+id int primary key, x int,
+y int generated always as (if(x = 27, null, x + 1)) stored,
+foreign key(x, y) references fk_linked(u, v),
+foreign key(x) references fk_single(g) on update cascade
+);
+insert into fk_origin values (17), (18);
+insert into fk_single(pid, fallback) values (17, 27), (18, 28);
+insert into fk_linked values (17, 18, 17), (18, 19, 18);
+insert into fk_linked_leaf(id, x) values (170, 17), (180, 18);
+delete from fk_origin where id in (17, 18);
+Cannot add or update a child row: a foreign key constraint fails
+select id, x, y from fk_linked_leaf order by id;
+id    x    y
+170    17    18
+180    18    19
+select u, v, pid from fk_linked order by u;
+u    v    pid
+17    18    17
+18    19    18
+insert into fk_linked values (28, 29, null);
+delete from fk_origin where id in (17, 18);
+select id, x, y from fk_linked_leaf order by id;
+id    x    y
+170    27    NULL
+180    28    29
+select u, v, pid from fk_linked order by u;
+u    v    pid
+17    18    NULL
+18    19    NULL
+28    29    NULL
 drop database check_constraint_test;

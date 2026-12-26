@@ -414,7 +414,7 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 	defer putDmlPlanCtx(up)
 	if checkReferences {
 		var err error
-		node, up.fkLookups, err = builder.checkCascadeAssignments(bindCtx, root.tableDef.TblId, child, node, columns, project, updates)
+		node, up.fkRechecks, err = builder.checkCascadeAssignments(bindCtx, child, node, columns, project, updates)
 		if err != nil {
 			return err
 		}
@@ -463,13 +463,13 @@ func carriesDeleteValue(writes []deleteAssignment) bool {
 
 // A cascade proves one reference, not every FK sharing the column.
 // Check competing assignments while their match markers are available.
-// Stable parents must be looked up later, using the complete child key.
+// Other references need the complete child key, including generated values.
 func (builder *QueryBuilder) checkCascadeAssignments(
-	bindCtx *BindContext, root uint64, table *TableDef, node int32,
+	bindCtx *BindContext, table *TableDef, node int32,
 	columns map[uint64][]deleteAssignment, project []*Expr, updates map[string]int,
 ) (int32, []*plan.ForeignKeyDef, error) {
 	ctx := builder.GetContext()
-	var lookups []*plan.ForeignKeyDef
+	var rechecks []*plan.ForeignKeyDef
 	var checks []*Expr
 	var positions []int
 	for i, col := range table.Cols {
@@ -479,30 +479,27 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 		}
 		value := project[updates[col.Name]]
 		for _, fk := range table.Fkeys {
-			if !slices.Contains(fk.Cols, col.ColId) || slices.Contains(lookups, fk) {
+			if !slices.Contains(fk.Cols, col.ColId) {
 				continue
 			}
 			k := slices.IndexFunc(writes, func(w deleteAssignment) bool {
 				return w.fk.ForeignTbl == fk.ForeignTbl && w.fk.Name == fk.Name
 			})
-			if k >= 0 && len(writes) == 1 && isSameColumnType(writes[k].value.Typ, col.Typ) {
+			if k < 0 {
+				if !slices.Contains(rechecks, fk) {
+					rechecks = append(rechecks, fk)
+				}
 				continue
 			}
-			if k < 0 {
-				stable, err := fkParentIsStable(builder, bindCtx, root, fk.ForeignTbl)
-				if err != nil {
-					return 0, nil, err
-				}
-				if stable {
-					lookups = append(lookups, fk)
-					continue
-				}
+			w := writes[k]
+			if len(writes) == 1 && isSameColumnType(w.value.Typ, col.Typ) {
+				continue
 			}
 			// A cast can succeed and still round away the referenced key.
 			// Validate the final assignment against the original parent value.
 			allowed := makePlan2BoolConstExprWithType(true)
 			reason := "lossy foreign key cascade on column '" + col.Name + "'"
-			if k < 0 || len(writes) > 1 {
+			if len(writes) > 1 {
 				reason = "conflicting foreign key actions on column '" + col.Name + "'"
 				if positions == nil {
 					positions = updateRowPositions(table, updates)
@@ -516,20 +513,17 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 					return 0, nil, err
 				}
 			}
-			if k >= 0 {
-				w := writes[k]
-				want := w.value
-				if want == nil {
-					want = makeTypedNull(col.Typ)
-				}
-				equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(want)})
-				if err != nil {
-					return 0, nil, err
-				}
-				allowed, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{DeepCopyExpr(w.match), equal, allowed})
-				if err != nil {
-					return 0, nil, err
-				}
+			want := w.value
+			if want == nil {
+				want = makeTypedNull(col.Typ)
+			}
+			equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(want)})
+			if err != nil {
+				return 0, nil, err
+			}
+			allowed, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{DeepCopyExpr(w.match), equal, allowed})
+			if err != nil {
+				return 0, nil, err
 			}
 			check, err := bindForeignKeyUpdateAssertion(ctx, allowed, reason)
 			if err != nil {
@@ -541,7 +535,7 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 	if len(checks) > 0 {
 		node = builder.appendRowBoundFilter(bindCtx, node, checks, nil)
 	}
-	return node, lookups, nil
+	return node, rechecks, nil
 }
 
 // Each input row is a surviving reference to a key that is going away.
