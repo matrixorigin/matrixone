@@ -249,6 +249,12 @@ type Scope struct {
 	// roleRuleRenameAdmissionChecked certifies that a complete RENAME TABLE
 	// batch passed admission before any child rename mutates catalog state.
 	roleRuleRenameAdmissionChecked bool
+	// renamedEvolvedTarget records an evolved table renamed by alterTableInplace
+	// so doAlterTable / RenameTable verifies I1 after all D/T/physical locks.
+	renamedEvolvedTarget *SchemaEvolutionTarget
+	// renamedEvolvedBatch collects evolved targets across a multi-table
+	// RENAME TABLE statement so A is acquired once after all child renames.
+	renamedEvolvedBatch *[]SchemaEvolutionTarget
 
 	// resourceExecutedLocally distinguishes a planned remote scope that fell
 	// back to MergeRun from a scope that was actually dispatched. It is
@@ -258,6 +264,11 @@ type Scope struct {
 	// buildFailed is set by MergeRun when a join build of the scope failed, or
 	// one below a pre-scope that it reads.
 	buildFailed bool
+
+	// Immutable per-compilation / per-parallel-derivation flags for recursive
+	// producer isolation and single-stream FIFO prefix preservation.
+	recursiveProducer           *recursiveGroup
+	preserveParentPrefixOnError bool
 
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
@@ -308,6 +319,12 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	// nullAwarePlain maps a null-aware ANTI join that runs as main's plain
+	// ANTI join on a reused shuffle (nullAwareStaysPlainOnReuse) to the copy
+	// of its node that its operators are built from.
+	nullAwarePlain map[*plan.Node]*plan.Node
+	// nullAwareLimit: see NullAwareSessionLimit.
+	nullAwareLimit nullAwareLimit
 	// Unprepared source metadata owners, never scheduled or run.
 	dependentSourceScopes []*Scope
 	scopes                []*Scope
@@ -316,6 +333,7 @@ type Compile struct {
 	// Non-owning producer regions: true marks an independent auxiliary job;
 	// false marks its result owner for original-error arbitration.
 	auxiliaryProductScopes map[*Scope]bool
+	recursiveRetirement    *recursiveRetirementState
 	// siriusRead is the single terminal owner for a hinted offload. It remains
 	// nil for every native statement.
 	siriusRead *siriusReadOwner
@@ -457,6 +475,9 @@ type Compile struct {
 	// Protect both the registry and its mutable executors for the whole operation.
 	filterExprMu   sync.Mutex
 	filterExprExes []colexec.ExpressionExecutor
+	// recursivePaginationShare is execution-local memo state for a recursive
+	// CTE's volatile OFFSET and its non-feedback result consumer.
+	recursivePaginationShare *colexec.PaginationExpressionShare
 
 	// compiledLocalRuntimeFilterNodes records SINGLE nodes with current-CN
 	// runtime-filter producers which were actually visited by compilePlanScope.

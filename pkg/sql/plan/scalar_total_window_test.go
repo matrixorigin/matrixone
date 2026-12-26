@@ -264,16 +264,21 @@ func TestWindowScalarTotalCost(t *testing.T) {
 func TestWindowScalarTotalType(t *testing.T) {
 	setPlanTestCNs(t, 1)
 	const from = "from partsupp, supplier where ps_suppkey = s_suppkey"
+	// Partsupp's measures are also preaggregated before the supplier lookup.
+	// Restoring the merged SUM of a DECIMAL64 adds one exact cast per group.
+	// COUNT's restore is coalesce(cast(sum DECIMAL128 as BIGINT), 0), a
+	// numeric cast to an integer.
 	for _, tc := range []struct {
-		agg      string
-		cast     bool
-		overload int32
+		agg       string
+		casts     int
+		overload  int32
+		coalesced int
 	}{
 		{agg: "sum(ps_supplycost * ps_availqty)"},
 		{agg: "max(ps_supplycost)"},
-		{agg: "sum(ps_supplycost)", cast: true, overload: function.ExactDecimalCastOverload}, // a DECIMAL64
-		{agg: "sum(ps_availqty)", cast: true, overload: function.ExactDecimalCastOverload},
-		{agg: "count(*)", cast: true},
+		{agg: "sum(ps_supplycost)", casts: 2, overload: function.ExactDecimalCastOverload}, // a DECIMAL64
+		{agg: "sum(ps_availqty)", casts: 1, overload: function.ExactDecimalCastOverload},
+		{agg: "count(*)", casts: 1, coalesced: 1},
 	} {
 		t.Run(tc.agg, func(t *testing.T) {
 			sql := fmt.Sprintf("select s_nationkey, %[1]s as v, (select %[1]s %[2]s) as total %[2]s group by s_nationkey", tc.agg, from)
@@ -288,17 +293,33 @@ func TestWindowScalarTotalType(t *testing.T) {
 			got := root.ProjectList[2].Typ
 			require.Equal(t, []int32{want.Id, want.Width, want.Scale}, []int32{got.Id, got.Width, got.Scale})
 
-			casts := 0
+			casts, coalesced := 0, 0
 			for _, n := range query.Nodes {
 				for _, expr := range n.ProjectList {
-					if fn := expr.GetF(); fn != nil && fn.Func.ObjName == "cast" {
+					fn := expr.GetF()
+					if fn != nil && fn.Func.ObjName == "cast" {
 						_, overload := function.DecodeOverloadID(fn.Func.Obj)
 						require.Equal(t, tc.overload, overload)
 						casts++
 					}
+					if fn == nil || fn.Func.ObjName != "coalesce" {
+						continue
+					}
+					require.Equal(t, int32(types.T_int64), expr.Typ.Id)
+					require.True(t, expr.Typ.NotNullable)
+					for _, arg := range fn.Args {
+						walkPlanExpr(arg, func(e *planpb.Expr) {
+							if f := e.GetF(); f != nil && f.Func.ObjName == "cast" {
+								require.Equal(t, int32(types.T_int64), e.Typ.Id, "no DECIMAL cast in the restore")
+								require.Equal(t, int32(types.T_decimal128), f.Args[0].Typ.Id)
+								coalesced++
+							}
+						})
+					}
 				}
 			}
-			require.Equal(t, tc.cast, casts == 1, "%d casts", casts)
+			require.Equal(t, tc.casts, casts)
+			require.Equal(t, tc.coalesced, coalesced)
 		})
 	}
 }

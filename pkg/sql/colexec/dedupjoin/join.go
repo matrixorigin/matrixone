@@ -108,12 +108,17 @@ func receiveWorkerMsg(ctx context.Context, mailbox *WorkerJoinMailbox) (*WorkerJ
 // its own and marks the bucket. First-wins semantics across workers: the
 // merger retains whichever worker's values arrive first.
 func (ctr *container) mergeCaptured(ap *DedupJoin, msg *WorkerJoinMsg, proc *process.Process) error {
+	if msg.captured == nil || msg.captured.Count() == 0 || msg.capturedVecs == nil {
+		return nil
+	}
+	if ctr.capturedVecs == nil {
+		if err := ctr.initCaptureBuffers(ap, proc); err != nil {
+			return err
+		}
+	}
 	stateMP, err := ap.stateMP(proc)
 	if err != nil {
 		return err
-	}
-	if ctr.capturedVecs == nil || msg.capturedVecs == nil {
-		return nil
 	}
 	itr := msg.captured.Iterator()
 	for itr.HasNext() {
@@ -281,6 +286,11 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 	}
+	if err = dedupJoin.ctr.prepareLabelChecks(dedupJoin.UpdateColExprList, dedupJoin.UpdateColIdxList, dedupJoin.Result); err != nil {
+		dedupJoin.ctr.cleanEvalVectors()
+		dedupJoin.ctr.cleanExprExecutor()
+		return err
+	}
 	if len(dedupJoin.ctr.rowChecks) == 0 && len(dedupJoin.UpdateRowChecks) > 0 {
 		dedupJoin.ctr.rowChecks, err = hashbuild.NewExpressionExecutors(proc, dedupJoin.UpdateRowChecks, dedupJoin.allocationAccount)
 		if err != nil {
@@ -412,9 +422,10 @@ func (dedupJoin *DedupJoin) Call(proc *process.Process) (vm.CallResult, error) {
 						return result, allocationErr
 					}
 					if ok && ctr.mp != nil {
-						// BucketReady: init capture buffers for REPLACE spill path.
+						// BucketReady: prepare capture metadata for the REPLACE spill
+						// path. Per-row storage is allocated on the first conflict.
 						if ctr.batchRowCount > 0 && len(dedupJoin.OldColCapturePlaceholderIdxList) > 0 {
-							if err := ctr.initCaptureBuffers(dedupJoin, proc); err != nil {
+							if err := ctr.prepareCapture(dedupJoin, proc); err != nil {
 								return result, hashbuild.TerminalBudgetError(proc.Ctx, err)
 							}
 						}
@@ -535,18 +546,17 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 		}
 	}
 	if ctr.batchRowCount > 0 && len(dedupJoin.OldColCapturePlaceholderIdxList) > 0 {
-		if err = ctr.initCaptureBuffers(dedupJoin, proc); err != nil {
+		if err = ctr.prepareCapture(dedupJoin, proc); err != nil {
 			return err
 		}
 	}
 	return
 }
 
-// initCaptureBuffers allocates per-capture-entry vectors pre-filled with NULL
-// (one slot per build bucket) and pre-computes the Result→capture mapping.
-// Only invoked when OldColCapturePlaceholderIdxList is non-empty, i.e. the
-// REPLACE INTO merged main-table scan path.
-func (ctr *container) initCaptureBuffers(ap *DedupJoin, proc *process.Process) error {
+// prepareCapture validates the bucket mapping and computes the Result→capture
+// mapping without allocating per-row capture storage. No-hit finalize uses this
+// mapping to emit NULL placeholders directly into its result vectors.
+func (ctr *container) prepareCapture(ap *DedupJoin, proc *process.Process) error {
 	if !ctr.mp.HashOnUnique() {
 		// REPLACE INTO only issues capture when deduplicating on a unique key,
 		// in which case every build row produces its own bucket. The non-unique
@@ -554,28 +564,8 @@ func (ctr *container) initCaptureBuffers(ap *DedupJoin, proc *process.Process) e
 		// supported here.
 		return moerr.NewInternalError(proc.Ctx, "dedup join old-col capture requires hashOnUnique build")
 	}
-	stateMP, err := ap.stateMP(proc)
-	if err != nil {
-		return err
-	}
-	n := len(ap.OldColCapturePlaceholderIdxList)
-	ctr.capturedMP = stateMP
-	ctr.capturedVecs = make([]*vector.Vector, n)
-	for i, probePos := range ap.OldColCaptureProbeIdxList {
-		typ := ap.LeftTypes[probePos]
-		vec := vector.NewVec(typ, stateMP)
-		if err := vector.AppendMultiFixed(vec, 0, true, int(ctr.batchRowCount), stateMP); err != nil {
-			vec.Free(stateMP)
-			ctr.capturedVecs[i] = nil
-			return err
-		}
-		ctr.capturedVecs[i] = vec
-	}
-	ctr.captured.Free()
-	ctr.captured, err = colexec.NewRowBitmap(ctr.batchRowCount, proc.Mp())
-	if err != nil {
-		ctr.cleanCaptured(proc)
-		return err
+	if ctr.captureResultIdx != nil {
+		return nil
 	}
 	ctr.captureResultIdx = make([]int32, len(ap.Result))
 	for j := range ctr.captureResultIdx {
@@ -591,6 +581,39 @@ func (ctr *container) initCaptureBuffers(ap *DedupJoin, proc *process.Process) e
 				break
 			}
 		}
+	}
+	return nil
+}
+
+// initCaptureBuffers allocates per-capture-entry vectors pre-filled with NULL
+// (one slot per build bucket) on the first actual conflict.
+func (ctr *container) initCaptureBuffers(ap *DedupJoin, proc *process.Process) error {
+	if err := ctr.prepareCapture(ap, proc); err != nil {
+		return err
+	}
+	stateMP, err := ap.stateMP(proc)
+	if err != nil {
+		return err
+	}
+	n := len(ap.OldColCapturePlaceholderIdxList)
+	ctr.capturedMP = stateMP
+	ctr.capturedVecs = make([]*vector.Vector, n)
+	for i, probePos := range ap.OldColCaptureProbeIdxList {
+		typ := ap.LeftTypes[probePos]
+		vec := vector.NewVec(typ, stateMP)
+		if err := vector.AppendMultiFixed(vec, 0, true, int(ctr.batchRowCount), stateMP); err != nil {
+			vec.Free(stateMP)
+			ctr.capturedVecs[i] = nil
+			ctr.cleanCaptured(proc)
+			return err
+		}
+		ctr.capturedVecs[i] = vec
+	}
+	ctr.captured.Free()
+	ctr.captured, err = colexec.NewRowBitmap(ctr.batchRowCount, proc.Mp())
+	if err != nil {
+		ctr.cleanCaptured(proc)
+		return err
 	}
 	return nil
 }
@@ -770,7 +793,7 @@ func (ctr *container) finalizeODKUActionRows(
 				}
 				ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 				outcome, err := ctr.applyUpdateExpressions(
-					proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+					proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, ctr.finalizeActionIdx == count-1)
 				if err != nil {
 					return err
 				}
@@ -974,9 +997,9 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 				for j, rp := range ap.Result {
 					if rp.Rel == 1 {
 						if len(ctr.captureResultIdx) > 0 && ctr.captureResultIdx[j] >= 0 {
-							// Capture column: when matched==0, no probe hit any
-							// bucket, so capturedVecs are still all-NULL. Emit a
-							// pre-filled NULL vector directly instead of copying.
+							// Capture column: when no bucket was captured, emit NULL
+							// placeholders directly without requiring per-row capture
+							// storage. Otherwise copy the captured values.
 							cIdx := ctr.captureResultIdx[j]
 							if ctr.captured != nil && ctr.captured.Count() > 0 {
 								typ := ap.RightTypes[rp.Pos]
@@ -1186,14 +1209,14 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 				}
 				err = ctr.withRestoredJoinBat1Vectors(ap.UpdateColIdxList, func() error {
 					ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-					for _, sel := range sels[1:] {
+					for i, sel := range sels[1:] {
 						idx1, idx2 = sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
 						if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
 							return err
 						}
 						ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 						outcome, err := ctr.applyUpdateExpressions(
-							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, i == len(sels)-2)
 						if err != nil {
 							return err
 						}
@@ -1268,6 +1291,7 @@ func (ctr *container) withRestoredJoinBat1Vectors(updateCols []int32, fn func() 
 func (ctr *container) applyUpdateExpressions(
 	proc *process.Process,
 	updateCols, checkCols []int32,
+	checkLabels bool, // no other action follows for this row
 ) (updateOutcome, error) {
 	// Callers seed joinBat1 from SetJoinBatchValues; after the first action this
 	// method leaves it materialized in stableUpdateVecs. Thus the current image
@@ -1310,6 +1334,9 @@ func (ctr *container) applyUpdateExpressions(
 	changed := snapshotChanged(ctr.actionBeforeVecs, ctr.joinBat1, checkCols)
 	if !changed {
 		restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
+		if checkLabels {
+			ctr.checkFinishedRow()
+		}
 		return updateUnchanged, nil
 	}
 	for _, check := range ctr.rowChecks {
@@ -1339,6 +1366,9 @@ func (ctr *container) applyUpdateExpressions(
 		}
 	}
 
+	if checkLabels {
+		ctr.checkFinishedRow()
+	}
 	if err := ctr.stabilizeUpdateVectors(proc); err != nil {
 		return updateUnchanged, err
 	}
@@ -1856,7 +1886,7 @@ func (ctr *container) recordODKUExplicitAction(
 }
 
 func (ctr *container) flushODKUResult(proc *process.Process) {
-	if !ctr.odkuSummary.HasGenerated && !ctr.odkuSummary.HasAction && !ctr.odkuSummary.HasSuccessfulAction {
+	if ctr.odkuSummary == (process.ODKUResultSummary{}) {
 		return
 	}
 	proc.MergeODKUResultSummary(ctr.odkuSummary)
@@ -1991,6 +2021,9 @@ func (ctr *container) probeODKUActionRows(
 		ctr.probeBat = bat
 		ctr.probeRow = 0
 	}
+	if !ctr.updateSuspended {
+		ctr.resultProbeRow = ctr.probeRow
+	}
 	if ctr.joinBat1 == nil {
 		ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(bat, proc.Mp())
 	}
@@ -2046,7 +2079,7 @@ func (ctr *container) probeODKUActionRows(
 					}
 					ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 					outcome, err := ctr.applyUpdateExpressions(
-						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, false) // see checkProbedRows
 					if err != nil {
 						return err
 					}
@@ -2093,14 +2126,14 @@ func (ctr *container) probeODKUActionRows(
 			}
 			if yield {
 				result.Batch = ctr.rbat
-				return nil
+				return ctr.checkProbedRows(bat, ctr.resultProbeRow, ctr.rbat.Vecs[ap.ActionFinalResultPos])
 			}
 		}
 	}
 	ctr.probeBat = nil
 	ctr.probeRow = 0
 	result.Batch = ctr.rbat
-	return nil
+	return ctr.checkProbedRows(bat, ctr.resultProbeRow, ctr.rbat.Vecs[ap.ActionFinalResultPos])
 }
 
 func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
@@ -2195,6 +2228,11 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 				// alongside the build row in finalize().
 				if len(ap.OldColCapturePlaceholderIdxList) > 0 {
 					bucket := uint64(vals[k] - 1)
+					if ctr.capturedVecs == nil {
+						if err := ctr.initCaptureBuffers(ap, proc); err != nil {
+							return err
+						}
+					}
 					if !ctr.captured.Contains(bucket) {
 						for cIdx, probePos := range ap.OldColCaptureProbeIdxList {
 							if err := ctr.capturedVecs[cIdx].Copy(bat.Vecs[probePos], int64(bucket), int64(i+k), stateMP); err != nil {
@@ -2263,7 +2301,7 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 							ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 						}
 						outcome, err := ctr.applyUpdateExpressions(
-							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, false) // see checkProbedRows
 						if err != nil {
 							return err
 						}
@@ -2295,6 +2333,9 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 	}
 	if warningsEnabled {
 		duplicateWarnings.Flush(proc)
+	}
+	if err := ctr.checkProbedRows(bat, 0, nil); err != nil {
+		return err
 	}
 	result.Batch = ctr.rbat
 	ap.ctr.lastPos = 0

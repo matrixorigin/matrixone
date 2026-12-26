@@ -17,6 +17,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
 	"os"
 	"path"
@@ -244,7 +245,7 @@ func saveTaeFilesList(ctx context.Context, Fs fileservice.FileService, taeFiles 
 		return err
 	}
 	//save tae files list
-	err = writeFile(ctx, Fs, taeList, []byte(metas))
+	err = writeManifestFile(ctx, Fs, taeList, []byte(metas))
 	if err != nil {
 		return err
 	}
@@ -256,7 +257,59 @@ func saveTaeFilesList(ctx context.Context, Fs fileservice.FileService, taeFiles 
 		return err
 	}
 
-	return writeFile(ctx, Fs, taeSum, []byte(metas))
+	return writeManifestFile(ctx, Fs, taeSum, []byte(metas))
+}
+
+// writeManifestFile resumes a manifest data/checksum pair on a write-once
+// fileservice. Existing files are reused only when their bytes are identical.
+func writeManifestFile(ctx context.Context, fs fileservice.FileService, path string, data []byte) error {
+	if err := writeManifestPart(ctx, fs, path, data); err != nil {
+		return err
+	}
+	checksum := sha256.Sum256(data)
+	return writeManifestPart(ctx, fs, path+".sha256", checksum[:])
+}
+
+func writeManifestPart(ctx context.Context, fs fileservice.FileService, path string, data []byte) error {
+	existing, err := readFile(ctx, fs, path)
+	if err == nil {
+		if !bytes.Equal(existing, data) {
+			return moerr.NewInternalErrorf(ctx, "backup manifest file does not match requested publication: %s", path)
+		}
+		return nil
+	}
+	if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		if moerr.IsMoErrCode(err, moerr.ErrEmptyRange) {
+			entry, statErr := fs.StatFile(ctx, path)
+			if statErr != nil {
+				return statErr
+			}
+			if entry.Size == 0 {
+				if len(data) != 0 {
+					return moerr.NewInternalErrorf(ctx, "backup manifest file does not match requested publication: %s", path)
+				}
+				return nil
+			}
+		}
+		return err
+	}
+
+	_, err = fileservice.DoWithRetry(
+		"BackupWrite",
+		func() (int, error) {
+			return 0, fs.Write(ctx, fileservice.IOVector{
+				FilePath: path,
+				Entries: []fileservice.IOEntry{{
+					Offset: 0,
+					Size:   int64(len(data)),
+					Data:   data,
+				}},
+			})
+		},
+		64,
+		fileservice.IsRetryableError,
+	)
+	return err
 }
 
 // fromCsvBytes converts the csv bytes to the array of string

@@ -2151,6 +2151,36 @@ func (ses *Session) takeTempTables() ([]sessionTempTable, *TenantInfo) {
 	return tempTables, tenant
 }
 
+func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExecutor, error) {
+	serviceRuntime := moruntime.ServiceRuntime(service)
+	if serviceRuntime == nil {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: service runtime is not ready")
+	}
+	v, ok := serviceRuntime.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: internal SQL executor is not ready")
+	}
+	exec, ok := v.(executor.SQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: invalid internal SQL executor")
+	}
+	return exec, nil
+}
+
+func dropPhysicalTempTable(
+	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
+) error {
+	// These are stored catalog names. Preserve their spelling during parsing.
+	lowerCaseTableNames := int64(0)
+	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name),
+		opts.WithLowerCaseTableNames(&lowerCaseTableNames))
+	if err != nil {
+		return err
+	}
+	res.Close()
+	return nil
+}
+
 func dropSessionTempTables(
 	ctx context.Context,
 	service string,
@@ -2161,17 +2191,9 @@ func dropSessionTempTables(
 	if len(tempTables) == 0 {
 		return nil
 	}
-	serviceRuntime := moruntime.ServiceRuntime(service)
-	if serviceRuntime == nil {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: service runtime is not ready")
-	}
-	v, ok := serviceRuntime.GetGlobalVariables(moruntime.InternalSQLExecutor)
-	if !ok {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: internal SQL executor is not ready")
-	}
-	exec, ok := v.(executor.SQLExecutor)
-	if !ok {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: invalid internal SQL executor")
+	exec, err := tempTableSQLExecutor(ctx, service)
+	if err != nil {
+		return err
 	}
 	opts := executor.Options{}.WithTimeZone(timeZone)
 	if tenant != nil {
@@ -2191,13 +2213,12 @@ func dropSessionTempTables(
 		if tbl.identity.internal {
 			continue
 		}
-		dropSQL := "DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent(tbl.dbName, tbl.realName)
-		res, err := exec.Exec(ctx, dropSQL, opts)
-		if err != nil {
-			cleanupErr = errors.Join(cleanupErr, err)
-			continue
+		if err := ctx.Err(); err != nil {
+			return errors.Join(cleanupErr, err)
 		}
-		res.Close()
+		if err := dropPhysicalTempTable(ctx, exec, opts, tbl.dbName, tbl.realName); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 	}
 	return cleanupErr
 }
@@ -2239,17 +2260,28 @@ func (ses *Session) Close() {
 	if len(tempTables) > 0 {
 		service := ses.GetService()
 		timeZone := ses.GetTimeZone()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		// Disconnect cleanup outlives the connection, but must finish before
+		// the CN tears down the SQL executor and its transaction dependencies.
+		rm := ses.getRoutineManager()
+		parent := context.Background()
+		if rm != nil && rm.tempTableCleanupCtx != nil {
+			parent = rm.tempTableCleanupCtx
+		}
+		ctx, cancel := context.WithTimeout(parent, time.Minute)
+		cleanup := func() {
 			defer cancel()
-
-			_, _ = ExecuteFuncWithRecover(func() error {
-				if err := dropSessionTempTables(ctx, service, timeZone, tenantInfo, tempTables); err != nil {
-					logutil.Errorf("failed to clean temporary tables: %v", err)
-				}
-				return nil
+			err, _ := ExecuteFuncWithRecover(func() error {
+				return dropSessionTempTables(ctx, service, timeZone, tenantInfo, tempTables)
 			})
-		}()
+			if err != nil {
+				logutil.Errorf("failed to clean temporary tables: %v", err)
+			}
+		}
+		if rm != nil {
+			rm.tempTableCleanupWG.Go(cleanup)
+		} else {
+			go cleanup()
+		}
 	}
 
 	if ses.proc != nil {
@@ -2362,7 +2394,7 @@ func (ses *Session) IsBackgroundSession() bool {
 func (ses *Session) cachePlan(sql string, stmts []tree.Statement, plans []*plan.Plan, versions ...int64) {
 	ses.cachePlanWithSnapshotsAndStatsVersions(
 		sql, stmts, plans, make([]timestamp.Timestamp, len(plans)),
-		make([]map[optimizerStatsTableKey]uint64, len(plans)), versions...)
+		make([]planStatsDependencies, len(plans)), versions...)
 }
 
 func (ses *Session) cachePlanWithStatsVersions(
@@ -2386,7 +2418,7 @@ func (ses *Session) cachePlanWithSnapshots(
 ) {
 	ses.cachePlanWithSnapshotsAndStatsVersions(
 		sql, stmts, plans, planSnapshotTS,
-		make([]map[optimizerStatsTableKey]uint64, len(plans)), versions...)
+		make([]planStatsDependencies, len(plans)), versions...)
 }
 
 func (ses *Session) cachePlanWithSnapshotsAndStatsVersions(
@@ -2394,7 +2426,7 @@ func (ses *Session) cachePlanWithSnapshotsAndStatsVersions(
 	stmts []tree.Statement,
 	plans []*plan.Plan,
 	planSnapshotTS []timestamp.Timestamp,
-	planStatsVersions []map[optimizerStatsTableKey]uint64,
+	planStatsVersions []planStatsDependencies,
 	versions ...int64,
 ) {
 	if len(sql) == 0 {
@@ -2494,7 +2526,7 @@ func (ses *Session) updateCachedPlanGeneration(
 	expectedPlan *plan.Plan,
 	newPlan *plan.Plan,
 	planSnapshotTS timestamp.Timestamp,
-	statsVersions map[optimizerStatsTableKey]uint64,
+	dependencies planStatsDependencies,
 ) bool {
 	if len(sql) == 0 {
 		return false
@@ -2505,7 +2537,7 @@ func (ses *Session) updateCachedPlanGeneration(
 		return false
 	}
 	return ses.planCache.updatePlanGeneration(
-		sql, index, expectedPlan, newPlan, planSnapshotTS, statsVersions)
+		sql, index, expectedPlan, newPlan, planSnapshotTS, dependencies)
 }
 
 func (ses *Session) invalidateCachedPlanGeneration(
@@ -4375,7 +4407,7 @@ func (ses *Session) inheritPhysicalConnection(prev *Session) {
 
 // resetWith rebuilds the candidate session from the account-global snapshot
 // and optionally lets the caller publish connection-specific state before the
-// previous generation is retired. Keeping that hook before closeForReset makes
+// previous generation is retired. Keeping that hook before prepareForReset makes
 // a failed candidate initialization leave the live session untouched.
 func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose func() error) error {
 	if ses == nil || prev == nil {
@@ -4427,7 +4459,7 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 		}
 	}
 
-	return prev.closeForReset(ctx)
+	return prev.prepareForReset(ctx)
 }
 
 // errSessionResetConnectionMustClose marks an error after the old session
@@ -4435,10 +4467,9 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 // ERR response alone cannot restore physical temporary-table state.
 var errSessionResetConnectionMustClose = moerr.NewInternalErrorNoCtx("session reset must close connection")
 
-// closeForReset retires a session generation while preserving the physical
-// protocol connection. All reusable server-side state must be gone before
-// the replacement generation can be published.
-func (ses *Session) closeForReset(ctx context.Context) error {
+// prepareForReset rolls back the old transaction and removes temporary tables
+// while the old session still represents the connection in session inventories.
+func (ses *Session) prepareForReset(ctx context.Context) error {
 	// rollback the transactions in the old session.
 	rollbackCtx := ses.getCleanupContext()
 	if ctx != nil {
@@ -4496,8 +4527,6 @@ func (ses *Session) closeForReset(ctx context.Context) error {
 			zap.Error(err))
 		return errors.Join(err, errSessionResetConnectionMustClose)
 	}
-	// close the previous session.
-	ses.ReserveConnAndClose()
 	return nil
 }
 

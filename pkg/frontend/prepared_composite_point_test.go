@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -300,4 +301,65 @@ func testPreparedCompositePointEliminatedByIndexReusesCache(t *testing.T, hint s
 	value, err := cw.proc.GetPrepareParamsAt(2)
 	require.NoError(t, err)
 	require.Equal(t, "r2", string(value), "the reused plan must see the new binding")
+}
+
+func TestPreparedDatetimeRangeAfterZeroDate(t *testing.T) {
+	base, table := preparedCompositePointTable(t)
+	table.Cols[table.Name2ColIndex["ps_partkey"]].Typ = plan.Type{Id: int32(types.T_datetime), NotNullable: true}
+	ctx := &preparedStatsTestCompiler{
+		preparedTestCompiler: &preparedTestCompiler{CompilerContext: base, proc: base.GetProcess()},
+		stats:                &pbstats.StatsInfo{TableCnt: 128}, table: table,
+	}
+	const sql = "select sum(ps_availqty) from partsupp where ps_partkey > ? and ps_partkey <= ? and ps_suppkey = ?"
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQLWithCompilerContext(t, 36278, sql, ctx,
+		func(ctx context.Context, ses *Session) {
+			require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", ""))
+		})
+	ctx.proc, prepared.proc = cw.proc, cw.proc
+	prepared.defaultDatabase = "tpch"
+	t.Cleanup(func() {
+		cw.proc.SetPrepareParams(nil)
+		prepared.Close()
+		ses.Close()
+	})
+
+	var firstKey string
+	execute := func(lo, hi string) []string {
+		t.Helper()
+		setPreparedCompositePointParams(t, prepared, cw, lo, hi, "17")
+		p := executePreparedCompositePoint(t, ses, prepared, cw, execCtx, ctx)
+		retry := cw.preparedExecutionRetry()
+		require.NotNil(t, retry)
+		key := preparedTemporalBindingKey(preparedFieldBindingKey(preparedExecutionBindingKey(retry.bindings, retry.paramVals), retry.fieldTypes), retry.temporalTypes)
+		if firstKey == "" {
+			firstKey = key
+		} else {
+			require.Equal(t, firstKey, key)
+		}
+		var bounds []string
+		for _, n := range p.GetQuery().Nodes {
+			if n.NodeType != plan.Node_TABLE_SCAN {
+				continue
+			}
+			for _, f := range n.BlockFilterList {
+				if plan2.ScanStorageFilterEligible(cw.proc, f, true) {
+					bounds = append(bounds, f.GetF().GetFunc().GetObjName())
+				}
+			}
+		}
+		return bounds
+	}
+
+	const zero = "0000-00-00 00:00:00"
+	require.NotContains(t, execute(zero, zero), ">")
+	// Follow normal execution: install a candidate if one was offered.
+	// Rebuilding the plan unconditionally would hide a stale cache hit.
+	if cw.runtimeCacheTarget != nil {
+		c := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
+		require.True(t, cw.installRuntimeCacheCandidate(c))
+	}
+	bounds := execute("2026-05-01 10:00:00", "2026-05-01 11:40:00")
+	require.Contains(t, bounds, ">")
+	require.Contains(t, bounds, "<=")
+	require.Nil(t, cw.runtimeCacheTarget)
 }

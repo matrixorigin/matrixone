@@ -258,3 +258,37 @@ func analyticSphericalDistance(lon1, lat1, lon2, lat2 float64) float64 {
 	cosAngle = math.Max(-1, math.Min(1, cosAngle))
 	return math.Acos(cosAngle) * EarthRadiusMeters
 }
+
+// Fréchet distance follows the vertex order, not just the vertex set. A
+// reversed route shares every vertex with the original route, yet its
+// starting and ending positions are separated by two degrees of longitude.
+func TestGeodeticFrechetDistancePreservesRouteOrder(t *testing.T) {
+	a := wkt(t, "LINESTRING(0 0,1 0,2 0)")
+	reversed := wkt(t, "LINESTRING(2 0,1 0,0 0)")
+	densified := wkt(t, "LINESTRING(0 0,0.5 0,1 0,1.5 0,2 0)")
+
+	for _, tc := range []struct {
+		name  string
+		other Geometry
+		want  float64
+	}{
+		{"same route", a, 0},
+		{"reversed route", reversed, 2 * oneDegreeMeters},
+		{"densified route", densified, 0.5 * oneDegreeMeters},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pair := range [][2]Geometry{{a, tc.other}, {tc.other, a}} {
+				got, ok := GeodeticFrechetDistance(pair[0], pair[1])
+				require.True(t, ok)
+				require.InDelta(t, tc.want, got, 1e-6)
+			}
+		})
+	}
+	// Unordered vertex-set comparison intentionally gives zero in both
+	// directions, establishing that this is a Fréchet ordering contract.
+	for _, pair := range [][2]Geometry{{a, reversed}, {reversed, a}} {
+		got, ok := GeodeticDirectedHausdorffDistance(pair[0], pair[1])
+		require.True(t, ok)
+		require.InDelta(t, 0, got, 1e-6)
+	}
+}

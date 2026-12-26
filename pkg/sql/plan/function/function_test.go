@@ -1487,6 +1487,8 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		// statement.
 		UNSIGNED_DECIMAL_ADMISSION: true, UNSIGNED_DECIMAL_ADMISSION_STRICT: true,
 		UNSIGNED_DECIMAL_ADMISSION_IGNORE: true,
+		STATEMENT_DIGEST_TEXT:             true,
+		STATEMENT_DIGEST:                  true,
 	}
 	annotated := 0
 	for _, fn := range allSupportedFunctions {

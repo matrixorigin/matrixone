@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -46,6 +47,7 @@ type RoutineManager struct {
 	disconnectProbeScratch []activeClientRequest
 	ctx                    context.Context
 	clients                map[*Conn]*Routine
+	proxyPeers             map[netip.Addr]int // live connections with valid ExtraInfo, guarded by mu
 	workerWG               sync.WaitGroup
 	cleanKillQueueInterval time.Duration
 	pu                     *config.ParameterUnit
@@ -57,6 +59,11 @@ type RoutineManager struct {
 	service          string
 	sessionManager   *queryservice.SessionManager
 	cancel           context.CancelFunc
+
+	// Disconnect DROPs can still be submitted after rm.ctx is cancelled.
+	tempTableCleanupCtx    context.Context
+	cancelTempTableCleanup context.CancelFunc
+	tempTableCleanupWG     sync.WaitGroup
 }
 
 type AccountRoutineManager struct {
@@ -181,9 +188,32 @@ func (rm *RoutineManager) getCtx() context.Context {
 	return rm.ctx
 }
 
+// A busy proxy may miss the normal first-byte probe. Give it a bounded
+// grace period, but never infer protocol or identity from the address:
+// a direct MySQL client can share the same IP and still needs a greeting.
+func (rm *RoutineManager) proxyProbeTimeout(peer netip.Addr) time.Duration {
+	if rm == nil || !peer.IsValid() {
+		return defaultSaltReadTimeout
+	}
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	if rm.proxyPeers[peer] > 0 {
+		return 500 * time.Millisecond
+	}
+	return defaultSaltReadTimeout
+}
+
 func (rm *RoutineManager) setRoutine(rs *Conn, id uint32, r *Routine) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+	if peer := rs.proxyPeer; peer.IsValid() {
+		if rm.proxyPeers == nil {
+			rm.proxyPeers = make(map[netip.Addr]int)
+		}
+		if _, exists := rm.clients[rs]; !exists {
+			rm.proxyPeers[peer]++
+		}
+	}
 	rm.clients[rs] = r
 	rm.routinesByConnID[id] = r
 }
@@ -261,6 +291,12 @@ func (rm *RoutineManager) deleteRoutine(rs *Conn) *Routine {
 	defer rm.mu.Unlock()
 	if rt, ok = rm.clients[rs]; ok {
 		delete(rm.clients, rs)
+		if peer := rs.proxyPeer; peer.IsValid() {
+			rm.proxyPeers[peer]--
+			if rm.proxyPeers[peer] == 0 {
+				delete(rm.proxyPeers, peer)
+			}
+		}
 	}
 	if rt != nil {
 		connID := rt.getConnectionID()
@@ -671,6 +707,8 @@ func NewRoutineManager(ctx context.Context, service string) (*RoutineManager, er
 		cancel()
 		return nil, moerr.NewInternalErrorf(ctx, "parameter unit mismatch for service %q", service)
 	}
+
+	rm.tempTableCleanupCtx, rm.cancelTempTableCleanup = context.WithCancel(context.Background())
 
 	// add kill connect routine
 	interval := time.Duration(sv.KillRountinesInterval) * time.Second

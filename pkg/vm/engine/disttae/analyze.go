@@ -98,6 +98,7 @@ func (r *analyzeSelectedRange) retainRow(seed *[32]byte, identity []byte, cache 
 }
 
 type analyzeColumnState struct {
+	domain       *analyzestats.IntegerDomain
 	distribution *analyzestats.ByteRangeSampler
 	column       *plan.ColDef
 	tableVersion uint32
@@ -152,6 +153,7 @@ func (tbl *txnTable) AnalyzeTable(
 	}
 	applyAnalyzeDefaults(&request)
 
+	snapshot := types.TimestampToTS(tbl.db.op.SnapshotTS())
 	populationRows, err := tbl.StarCount(ctx)
 	if err != nil {
 		return nil, err
@@ -217,21 +219,29 @@ func (tbl *txnTable) AnalyzeTable(
 	stringSlots := analyzeByteRangeSlots(columns, qBlocks)
 	columnsPerPass := int(request.ColumnsPerPass)
 	var domains []analyzeIntegerDomain
+	joinDomains := selectJoinDomains(tableDef, columns, qBlocks, uint64(len(selectedBlocks)), populationBlocks)
 	var memo analyzeDecisionCache
 	stmt, _ := request.ResourceProcess.(*process.Process)
-	if stmt != nil && stmt.Base != nil && columnsPerPass < len(columns) && q.Numerator < q.Denominator {
-		reserve, err := stmt.GetExecutionTransientMemoryAdmission()
+	useMemo := columnsPerPass < len(columns) && q.Numerator < q.Denominator
+	var reserve analyzeMemoryAdmission
+	if stmt != nil && stmt.Base != nil && (len(joinDomains.columns) > 0 || useMemo) {
+		reserve, err = stmt.GetExecutionTransientMemoryAdmission()
 		if err != nil {
 			return nil, err
 		}
+	}
+	if reserve != nil && useMemo {
 		defer memo.release()
 		if err := memo.allocate(len(selected), reserve); err != nil {
 			return nil, err
 		}
 	}
 	// At most one column pass owns a reservation. Release on all returns.
-	var held *process.ExecutionTransientMemoryReservation
-	defer func() { held.Release() }()
+	var held, domainHeld *process.ExecutionTransientMemoryReservation
+	defer func() {
+		domainHeld.Release()
+		held.Release()
+	}()
 	for first := 0; first < len(columns); first += columnsPerPass {
 		last := min(first+columnsPerPass, len(columns))
 		states := make([]analyzeColumnState, last-first)
@@ -280,6 +290,12 @@ func (tbl *txnTable) AnalyzeTable(
 				}
 			}
 		}
+		if reserve != nil && len(joinDomains.columns) > 0 {
+			domainHeld, err = joinDomains.admit(states, columns[first:last], workers, reserve)
+			if err != nil {
+				return nil, err
+			}
+		}
 		var passRows, passBytes uint64
 		if workers > 1 {
 			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows, held)
@@ -288,6 +304,11 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		if err != nil {
 			return nil, err
+		}
+		if domainHeld != nil {
+			joinDomains.finishPass(states, columns[first:last], populationRows)
+			domainHeld.Release()
+			domainHeld = nil
 		}
 		if first == 0 {
 			result.SampleRows = passRows
@@ -338,6 +359,7 @@ func (tbl *txnTable) AnalyzeTable(
 			return nil, err
 		}
 	}
+	joinDomains.attach(stats, tableDef.Version, populationRows, snapshot)
 	return result, nil
 }
 
@@ -764,6 +786,9 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		if d := states[0].distribution; d != nil {
 			p.s[0].distribution = d.NewPart()
 		}
+		if states[0].domain != nil {
+			p.s[0].domain = analyzestats.NewIntegerDomain(typ.Oid)
+		}
 		shard := data.DataSlice(lo, hi)
 		memo := analyzeDecisionShard(decisions, lo, hi)
 		g.Go(func() error {
@@ -792,6 +817,9 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 			if err := d.Merge(s.distribution); err != nil {
 				return 0, 0, err
 			}
+		}
+		if states[0].domain != nil {
+			states[0].domain.Merge(s.domain)
 		}
 		rows += p.rows
 		bytes += p.bytes
@@ -964,6 +992,11 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 					var raw []byte
 					if !isNull {
 						raw = valueVector.GetRawBytesAt(row)
+					}
+					// The key set covers all visible rows, including those
+					// excluded by ordinary row sampling.
+					if domain := states[columnIndex].domain; domain != nil {
+						domain.Observe(raw, isNull)
 					}
 					if retainRow && states[columnIndex].distribution != nil {
 						if sampleErr := states[columnIndex].distribution.Observe(distributionPriority, identity, raw, isNull); sampleErr != nil {

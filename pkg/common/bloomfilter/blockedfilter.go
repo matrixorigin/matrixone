@@ -148,6 +148,15 @@ func (f *BlockedFilter) Shrink(keys int64) {
 	f.blocks = dst
 }
 
+// Storage returns the filter's whole allocation, what Shrink cut off included,
+// for a caller that replaces the filter with a structure of its own. The first
+// write to it ends the filter: from then on nothing may test it. The memory
+// stays the filter's, until Free.
+func (f *BlockedFilter) Storage() []byte {
+	blocks := f.blocks[:cap(f.blocks)]
+	return util.UnsafeSliceCast[byte](blocks)
+}
+
 // FalsePositiveRate returns the fraction of absent keys the filter passes.
 // An absent key picks a block and one bit in each of its eight words, all
 // uniformly, so it passes a block with the product of the words' fill
@@ -430,6 +439,9 @@ const blockedFilterProbeChunk = 1024
 // per row against a 32 MiB filter, on 10 threads). Keys that seldom repeat
 // (an unsorted column) do not repay the extra passes, so once a chunk finds
 // more than half of its keys distinct, the rest are tested in one pass.
+//
+// After an edit, check with go tool objdump that the first pass's loop still
+// starts at a multiple of 8 bytes: Apple cores run it 12 to 18% slower if not.
 func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
 	var hashes [blockedFilterProbeChunk]uint64
 	var run [blockedFilterProbeChunk]uint16

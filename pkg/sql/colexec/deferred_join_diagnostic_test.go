@@ -98,6 +98,30 @@ func TestDeferredJoinConstantSemanticErrorActivation(t *testing.T) {
 	owner.Reset()
 }
 
+// The NULLs of a deferred error are no NULL key of the build (#35912).
+func TestDeferredJoinDiagnosticReportsDeferredError(t *testing.T) {
+	var none *DeferredJoinDiagnostic
+	require.False(t, none.HasDeferredError())
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	owner := new(DeferredJoinDiagnostic)
+	owner.Prepare(proc)
+	require.False(t, owner.HasDeferredError())
+	executor := &deferredJoinConstantExecutor{
+		executor: &failingExpressionExecutor{},
+		owner:    owner,
+		typ:      types.T_int64.ToType(),
+	}
+	defer executor.Free()
+	input := batch.NewWithSize(0)
+	input.SetRowCount(1)
+	_, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.True(t, owner.HasDeferredError())
+	owner.Reset()
+	require.False(t, owner.HasDeferredError())
+}
+
 func TestDeferredJoinErrorClasses(t *testing.T) {
 	require.True(t, deferJoinExpressionError(moerr.NewWrongArguments(context.Background(), "PERIOD_DIFF")))
 	require.True(t, deferJoinExpressionError(moerr.NewInvalidInputNoCtx("invalid time")))

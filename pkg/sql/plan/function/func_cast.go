@@ -1041,7 +1041,7 @@ func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrap
 // BINARY/VARBINARY and TEXT/BLOB limits count every assigned byte, including spaces.
 func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	mode := castModeAssignment
-	if isStrictSqlMode(proc) {
+	if !asksSqlModeLate(parameters) && !isOneFittingText(parameters, length) && isStrictSqlMode(proc) {
 		mode = castModeStrictStringWidth
 	}
 	return newCast(parameters, result, proc, length, mode, true)
@@ -7825,6 +7825,7 @@ func strToSignedWithProc[T constraints.Signed](
 	var i uint64
 	var l = uint64(length)
 	isBinary := to.ArgumentIsBin(0)
+	// Complete decimal and scientific character input uses the assignment contract.
 	if mode.isAssignment() {
 		bitSize = integerAssignmentBitSize(to.GetType(), bitSize)
 		if isBinary && IsBinaryCharacterType(from.GetType()) {
@@ -7879,15 +7880,18 @@ func strToSignedWithProc[T constraints.Signed](
 					if moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
 						return err
 					}
-					if (mode == castModeAssignmentIgnore || (mode == castModeAssignment && !isStrictSqlMode(proc))) &&
-						!isBinary && !isAssignmentSpecialNumericSyntax(s) {
-						if prefix, hasPrefix, truncated, prefixErr := assignmentIntegerPrefix(s); hasPrefix {
+					if mode.isAssignment() && !isBinary && !isAssignmentSpecialNumericSyntax(s) {
+						adjustAssignment := mode == castModeAssignmentIgnore ||
+							(mode == castModeAssignment && !isStrictSqlMode(proc))
+						if prefix, hasPrefix, truncated, adjusted, prefixErr := assignmentIntegerPrefix(s); hasPrefix {
 							if prefixErr == nil {
 								var prefixed int64
 								prefixed, prefixErr = parseSignedCastString(prefix, bitSize)
-								if prefixErr == nil {
+								if prefixErr == nil && (adjustAssignment || !truncated) {
 									if truncated {
 										appendTruncatedAssignmentConversionWarning(proc, "INTEGER", s)
+									} else if adjusted {
+										appendAdjustedAssignmentConversionNote(proc, "INTEGER", s)
 									}
 									result = T(prefixed)
 									if err = to.Append(result, false); err != nil {
@@ -7896,7 +7900,7 @@ func strToSignedWithProc[T constraints.Signed](
 									continue
 								}
 							}
-							if errors.Is(prefixErr, strconv.ErrRange) {
+							if adjustAssignment && errors.Is(prefixErr, strconv.ErrRange) {
 								clipped := int64(maxBitValue(bitSize - 1))
 								if strings.HasPrefix(prefix, "-") {
 									clipped = -int64(uint64(1) << (bitSize - 1))
@@ -7907,8 +7911,10 @@ func strToSignedWithProc[T constraints.Signed](
 								}
 								continue
 							}
-							err = prefixErr
-						} else if isIntegerLexicalConversionError(err) {
+							if adjustAssignment || !truncated {
+								err = prefixErr
+							}
+						} else if adjustAssignment && isIntegerLexicalConversionError(err) {
 							appendInvalidAssignmentConversionWarning(proc, "INTEGER", s)
 							result = 0
 							if err = to.Append(result, false); err != nil {
@@ -8172,6 +8178,19 @@ func appendTruncatedAssignmentConversionWarning(proc *process.Process, targetTyp
 	)
 }
 
+func appendAdjustedAssignmentConversionNote(proc *process.Process, targetType, value string) {
+	if proc == nil {
+		return
+	}
+	message := util.Abbreviate(fmt.Sprintf("Data truncated for %s value: '%-.128s'", targetType, value), -1)
+	if appender, ok := proc.GetWarningSink().(process.NoteDiagnosticAppender); ok {
+		appender.AppendNoteDiagnostic(moerr.WARN_DATA_TRUNCATED, message)
+		return
+	}
+	// Legacy sinks cannot retain the note level; keep the diagnostic visible.
+	appendTruncatedAssignmentConversionWarning(proc, targetType, value)
+}
+
 func appendTemporalAssignmentConversionWarning(proc *process.Process, targetType, value string) {
 	if proc == nil {
 		return
@@ -8191,7 +8210,7 @@ func appendTemporalAssignmentConversionWarning(proc *process.Process, targetType
 // numeric. The shared parser keeps precision beyond float64 and bounds work by
 // input length, even for large exponents.
 func ParseDecimalInteger(value string) (string, error) {
-	integer, hasPrefix, truncated, err := assignmentIntegerPrefix(value)
+	integer, hasPrefix, truncated, _, err := assignmentIntegerPrefix(value)
 	if !hasPrefix || truncated {
 		return "", strconv.ErrSyntax
 	}
@@ -8199,39 +8218,40 @@ func ParseDecimalInteger(value string) (string, error) {
 }
 
 // assignmentIntegerPrefix returns the exact decimal prefix rounded to an
-// integer using assignment semantics and whether a non-whitespace suffix is
-// discarded. It is intentionally separate from leadingDecimalIntegerPrefix,
-// which serves explicit casts and truncates at the decimal point. hasPrefix
-// distinguishes lexical values such as "abc" from numeric values that round
-// to zero.
-func assignmentIntegerPrefix(s string) (integer string, hasPrefix, truncated bool, err error) {
+// integer using assignment semantics, whether a non-whitespace suffix is
+// discarded, and whether rounding discards a nonzero fraction. It is
+// intentionally separate from leadingDecimalIntegerPrefix, which serves
+// explicit casts and truncates at the decimal point. hasPrefix distinguishes
+// lexical values such as "abc" from numeric values that round to zero.
+func assignmentIntegerPrefix(s string) (integer string, hasPrefix, truncated, adjusted bool, err error) {
 	prefix, negative, ok := scanDecimalFloatPrefix(s)
 	if !ok {
-		return "", false, false, nil
+		return "", false, false, false, nil
 	}
 	prefixEnd := skipASCIISpace(s, 0) + len(prefix)
 	truncated = skipASCIISpace(s, prefixEnd) < len(s)
-	value, overflow := roundedDecimalPrefixMagnitude(prefix)
+	value, overflow, adjusted := roundedDecimalPrefixMagnitude(prefix)
 	if overflow {
 		// The magnitude is unrepresentable, but assignment still needs the
 		// scanned sign to choose the nearest destination bound.
 		if negative {
-			return "-", true, truncated, strconv.ErrRange
+			return "-", true, truncated, adjusted, strconv.ErrRange
 		}
-		return "+", true, truncated, strconv.ErrRange
+		return "+", true, truncated, adjusted, strconv.ErrRange
 	}
 	integer = strconv.FormatUint(value, 10)
 	if negative {
 		integer = "-" + integer
 	}
-	return integer, true, truncated, nil
+	return integer, true, truncated, adjusted, nil
 }
 
 // roundedDecimalPrefixMagnitude converts a scanned decimal mantissa/exponent
 // to an integer magnitude without float conversion or exponent-sized
 // allocation. Only the at-most-20 destination digits are accumulated; long
-// mantissas and exponents are inspected in place.
-func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
+// mantissas and exponents are inspected in place. adjusted reports whether the
+// exact input has a nonzero fractional part, independently of rounding.
+func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool, bool) {
 	start := 0
 	if len(prefix) > 0 && (prefix[0] == '+' || prefix[0] == '-') {
 		start++
@@ -8246,6 +8266,7 @@ func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
 
 	var digitsBeforeDecimal, digitCount int64
 	firstNonZero := int64(-1)
+	lastNonZero := int64(-1)
 	seenDecimal := false
 	for i := start; i < mantissaEnd; i++ {
 		c := prefix[i]
@@ -8254,13 +8275,16 @@ func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
 			continue
 		}
 		if !isASCIIDigit(c) {
-			return 0, true
+			return 0, true, false
 		}
 		if !seenDecimal {
 			digitsBeforeDecimal++
 		}
-		if firstNonZero < 0 && c != '0' {
-			firstNonZero = digitCount
+		if c != '0' {
+			if firstNonZero < 0 {
+				firstNonZero = digitCount
+			}
+			lastNonZero = digitCount
 		}
 		digitCount++
 	}
@@ -8292,6 +8316,7 @@ func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
 		}
 	}
 	decimalPosition := saturatingDecimalPosition(digitsBeforeDecimal, exponent, exponentLimit)
+	adjusted := firstNonZero >= 0 && lastNonZero >= decimalPosition
 
 	integerDigitEnd := decimalPosition
 	if integerDigitEnd < 0 {
@@ -8306,13 +8331,13 @@ func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
 		if decimalPosition > digitCount {
 			zeroDigits := decimalPosition - digitCount
 			if zeroDigits > 20-significantDigits {
-				return 0, true
+				return 0, true, adjusted
 			}
 			significantDigits += zeroDigits
 		}
 	}
 	if significantDigits > 20 {
-		return 0, true
+		return 0, true, adjusted
 	}
 
 	var magnitude uint64
@@ -8329,7 +8354,7 @@ func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
 		if firstNonZero >= 0 && digitIndex >= firstNonZero && digitIndex < integerDigitEnd {
 			digit := uint64(c - '0')
 			if magnitude > (math.MaxUint64-digit)/10 {
-				return 0, true
+				return 0, true, adjusted
 			}
 			magnitude = magnitude*10 + digit
 		}
@@ -8338,18 +8363,18 @@ func roundedDecimalPrefixMagnitude(prefix string) (uint64, bool) {
 	if decimalPosition > digitCount {
 		for zeroDigits := decimalPosition - digitCount; zeroDigits > 0; zeroDigits-- {
 			if magnitude > math.MaxUint64/10 {
-				return 0, true
+				return 0, true, adjusted
 			}
 			magnitude *= 10
 		}
 	}
 	if decimalPosition >= 0 && decimalPosition < digitCount && roundingDigit >= '5' {
 		if magnitude == math.MaxUint64 {
-			return 0, true
+			return 0, true, adjusted
 		}
 		magnitude++
 	}
-	return magnitude, false
+	return magnitude, false, adjusted
 }
 
 func saturatingDecimalPosition(integerDigits, exponent, limit int64) int64 {
@@ -9038,6 +9063,7 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 	var i uint64
 	var l = uint64(length)
 	isBinary := to.ArgumentIsBin(0)
+	// Complete decimal and scientific character input uses the assignment contract.
 	if mode.isAssignment() {
 		bitSize = integerAssignmentBitSize(to.GetType(), bitSize)
 		if isBinary && IsBinaryCharacterType(from.GetType()) {
@@ -9086,15 +9112,18 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 				if moerr.IsMoErrCode(tErr, moerr.ErrOutOfRange) {
 					return tErr
 				}
-				if (mode == castModeAssignmentIgnore || (mode == castModeAssignment && !isStrictSqlMode(proc))) &&
-					!isBinary && !isAssignmentSpecialNumericSyntax(*res) {
-					if prefix, hasPrefix, truncated, prefixErr := assignmentIntegerPrefix(*res); hasPrefix {
+				if mode.isAssignment() && !isBinary && !isAssignmentSpecialNumericSyntax(*res) {
+					adjustAssignment := mode == castModeAssignmentIgnore ||
+						(mode == castModeAssignment && !isStrictSqlMode(proc))
+					if prefix, hasPrefix, truncated, adjusted, prefixErr := assignmentIntegerPrefix(*res); hasPrefix {
 						if prefixErr == nil {
 							var prefixed uint64
 							prefixed, prefixErr = parseUnsignedCastString(prefix, bitSize)
-							if prefixErr == nil {
+							if prefixErr == nil && (adjustAssignment || !truncated) {
 								if truncated {
 									appendTruncatedAssignmentConversionWarning(proc, "INTEGER", *res)
+								} else if adjusted {
+									appendAdjustedAssignmentConversionNote(proc, "INTEGER", *res)
 								}
 								if err := to.Append(T(prefixed), false); err != nil {
 									return err
@@ -9103,9 +9132,9 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 							}
 						}
 						// The unsigned parser reports a negative nonzero integer as
-						// syntax, but an assignment must clip that numeric value to 0.
-						if errors.Is(prefixErr, strconv.ErrRange) ||
-							(strings.HasPrefix(prefix, "-") && errors.Is(prefixErr, strconv.ErrSyntax)) {
+						// syntax, but a non-strict assignment must clip it to 0.
+						if adjustAssignment && (errors.Is(prefixErr, strconv.ErrRange) ||
+							(strings.HasPrefix(prefix, "-") && errors.Is(prefixErr, strconv.ErrSyntax))) {
 							clipped := maxBitValue(bitSize)
 							if strings.HasPrefix(prefix, "-") {
 								clipped = 0
@@ -9116,8 +9145,10 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 							}
 							continue
 						}
-						tErr = prefixErr
-					} else if isIntegerLexicalConversionError(tErr) {
+						if adjustAssignment || !truncated {
+							tErr = prefixErr
+						}
+					} else if adjustAssignment && isIntegerLexicalConversionError(tErr) {
 						appendInvalidAssignmentConversionWarning(proc, "INTEGER", *res)
 						if err := to.Append(T(0), false); err != nil {
 							return err

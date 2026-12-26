@@ -55,6 +55,41 @@ func runAssignmentIgnoreStringCast(t *testing.T, sourceType, targetType types.Ty
 	return result, session, nil
 }
 
+func runAssignmentStringCast(t *testing.T, targetType types.Type,
+	values []string, nulls []bool, sqlMode string) (*vector.Vector, *numericWarningSession, error) {
+	t.Helper()
+	session := &numericWarningSession{}
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() {
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	proc.Session = session
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+		if name == "sql_mode" {
+			return sqlMode, nil
+		}
+		return nil, nil
+	})
+	tc := NewFunctionTestCase(
+		proc,
+		[]FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), values, nulls),
+			NewFunctionTestInput(targetType, emptyCastTargetValues(targetType), nil),
+		},
+		NewFunctionTestResult(targetType, false, nil, nil),
+		NewAssignCast,
+	)
+	t.Cleanup(tc.Free)
+	result, err := tc.DebugRun()
+	if err != nil {
+		return nil, session, err
+	}
+	require.Equal(t, targetType, *result.GetType())
+	require.Equal(t, len(values), result.Length())
+	return result, session, nil
+}
+
 func emptyCastTargetValues(typ types.Type) any {
 	switch typ.Oid {
 	case types.T_int8:
@@ -121,7 +156,7 @@ func TestAssignmentIgnoreAdjustsLexicalNumericAndTemporalValues(t *testing.T) {
 			stripWarningMessages(session.warnings))
 	})
 
-	t.Run("complete unsigned decimal and exponent do not warn", func(t *testing.T) {
+	t.Run("complete unsigned values note only fractional adjustment", func(t *testing.T) {
 		result, session, err := runAssignmentIgnoreStringCast(
 			t, types.T_varchar.ToType(), types.T_uint32.ToType(),
 			[]string{"12.9", "1e2", "12.9tail", "1e2tail"}, nil, false)
@@ -131,6 +166,8 @@ func TestAssignmentIgnoreAdjustsLexicalNumericAndTemporalValues(t *testing.T) {
 			{code: moerr.WARN_DATA_TRUNCATED},
 			{code: moerr.WARN_DATA_TRUNCATED},
 		}, stripWarningMessages(session.warnings))
+		require.Equal(t, []numericWarning{{code: moerr.WARN_DATA_TRUNCATED}},
+			stripWarningMessages(session.notes))
 	})
 
 	t.Run("fraction and exponent numeric prefixes round", func(t *testing.T) {
@@ -146,6 +183,8 @@ func TestAssignmentIgnoreAdjustsLexicalNumericAndTemporalValues(t *testing.T) {
 			{code: moerr.WARN_DATA_TRUNCATED},
 			{code: moerr.WARN_DATA_TRUNCATED},
 		}, stripWarningMessages(session.warnings))
+		require.Equal(t, []numericWarning{{code: moerr.WARN_DATA_TRUNCATED}},
+			stripWarningMessages(session.notes))
 	})
 
 	t.Run("unsigned negative clips to zero", func(t *testing.T) {
@@ -511,7 +550,7 @@ func TestAssignmentPrefixClassification(t *testing.T) {
 		{value: "abc", hasIntegerPrefix: false, hasDecimalPrefix: false},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			integerPrefix, hasIntegerPrefix, truncated, err := assignmentIntegerPrefix(tc.value)
+			integerPrefix, hasIntegerPrefix, truncated, _, err := assignmentIntegerPrefix(tc.value)
 			require.NoError(t, err)
 			require.Equal(t, tc.hasIntegerPrefix, hasIntegerPrefix)
 			require.Equal(t, tc.truncated, truncated)
@@ -551,6 +590,77 @@ func TestAssignmentIgnoreClipsRoundedStringToIntegerBounds(t *testing.T) {
 				stripWarningMessages(session.warnings))
 		})
 	}
+}
+
+func TestAssignmentDecimalTextSQLModes(t *testing.T) {
+	for _, sqlMode := range []string{"STRICT_TRANS_TABLES", ""} {
+		name := "nonstrict"
+		if sqlMode != "" {
+			name = "strict"
+		}
+		t.Run(name+"/signed", func(t *testing.T) {
+			result, session, err := runAssignmentStringCast(t, types.T_int64.ToType(),
+				[]string{"1.5", "-1.5", "2.5", "1e2", "1.0", "100e-2", "1.4"}, nil, sqlMode)
+			require.NoError(t, err)
+			require.Equal(t, []int64{2, -2, 3, 100, 1, 1, 1},
+				vector.MustFixedColWithTypeCheck[int64](result))
+			require.Empty(t, session.warnings)
+			require.Equal(t, []numericWarning{
+				{code: moerr.WARN_DATA_TRUNCATED},
+				{code: moerr.WARN_DATA_TRUNCATED},
+				{code: moerr.WARN_DATA_TRUNCATED},
+				{code: moerr.WARN_DATA_TRUNCATED},
+			}, stripWarningMessages(session.notes))
+		})
+
+		t.Run(name+"/unsigned", func(t *testing.T) {
+			result, session, err := runAssignmentStringCast(t, types.T_uint64.ToType(),
+				[]string{"1.5", "2.5", "1e2", "1.0", "100e-2", "1.4"}, nil, sqlMode)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{2, 3, 100, 1, 1, 1},
+				vector.MustFixedColWithTypeCheck[uint64](result))
+			require.Empty(t, session.warnings)
+			require.Equal(t, []numericWarning{
+				{code: moerr.WARN_DATA_TRUNCATED},
+				{code: moerr.WARN_DATA_TRUNCATED},
+				{code: moerr.WARN_DATA_TRUNCATED},
+			}, stripWarningMessages(session.notes))
+		})
+	}
+}
+
+func TestAssignmentDecimalTextStrictControls(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target types.Type
+		value  string
+	}{
+		{name: "signed suffix", target: types.T_int64.ToType(), value: "1.5tail"},
+		{name: "signed invalid", target: types.T_int64.ToType(), value: "abc"},
+		{name: "signed rounded overflow", target: types.T_int8.ToType(), value: "127.5"},
+		{name: "unsigned suffix", target: types.T_uint64.ToType(), value: "1.5tail"},
+		{name: "unsigned invalid", target: types.T_uint64.ToType(), value: "abc"},
+		{name: "unsigned rounded overflow", target: types.T_uint8.ToType(), value: "255.5"},
+		{name: "unsigned negative", target: types.T_uint8.ToType(), value: "-0.5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, session, err := runAssignmentStringCast(t, tc.target,
+				[]string{tc.value}, nil, "STRICT_TRANS_TABLES")
+			require.Error(t, err)
+			require.Empty(t, session.warnings)
+		})
+	}
+
+	t.Run("nonstrict suffix and invalid policies remain distinct", func(t *testing.T) {
+		result, session, err := runAssignmentStringCast(t, types.T_int64.ToType(),
+			[]string{"1.5tail", "abc"}, nil, "")
+		require.NoError(t, err)
+		require.Equal(t, []int64{2, 0}, vector.MustFixedColWithTypeCheck[int64](result))
+		require.Equal(t, []numericWarning{
+			{code: moerr.WARN_DATA_TRUNCATED},
+			{code: moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD},
+		}, stripWarningMessages(session.warnings))
+	})
 }
 
 func TestNonStrictStringAssignmentClipsNegativeMagnitude(t *testing.T) {

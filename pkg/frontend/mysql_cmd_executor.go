@@ -3350,7 +3350,9 @@ func createPrepareStmtInSession(
 	var preparePlan *plan.Plan
 	protocolVersion := currentProtocolVersion(executionProc)
 	execCtx.directIndexReadAdmitted = false
+	var statsDeps planStatsDependencies
 	err := execCtx.withRootSQL(originSQL, func() (err error) {
+		defer executionSes.GetTxnCompileCtx().beginPreparedStats(&statsDeps)()
 		// Quoted SQL PREPARE starts with PrepareString in the outer request,
 		// while authorization must inspect the parsed PrepareStmt being bound.
 		previousStmt := execCtx.stmt
@@ -3419,12 +3421,14 @@ func createPrepareStmtInSession(
 
 	fixedIntegerParamPositions, hasPaginationParams, hasLagLeadParams :=
 		preparedFixedIntegerParamPositions(prepareControl.Plan)
+	numericMarkers, bitCountMarkers := plan2.PreparedPlanNumericMarkers(prepareControl.Plan)
 	prepareStmt := &PrepareStmt{
 		groupConcatMaxLenFloor:   groupConcatFloor,
 		Name:                     preparePlan.GetDcl().GetPrepare().GetName(),
 		Sql:                      originSQL,
-		compile:                  comp,
+		compiles:                 preparedCompiles{first: comp},
 		PreparePlan:              preparePlan,
+		statsDeps:                statsDeps,
 		PrepareStmt:              saveStmt,
 		NativeMode:               mysql.HasMatrixOneNativeSQLMode(sqlMode),
 		OnlyFullGroupBy:          mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
@@ -3441,10 +3445,9 @@ func createPrepareStmtInSession(
 		ddlVersion:               owner.getDDLVersion(),
 		cloneSQL:                 cloneSQL,
 		protocolVersion:          protocolVersion,
-		numericOverloadParamPositions: plan2.PreparedPlanNumericFallbackParamPositions(
-			prepareControl.Plan),
-		bitCountOverloadParamPositions: plan2.PreparedPlanBitCountFallbackParamPositions(
-			prepareControl.Plan),
+
+		numericOverloadParamPositions:  numericMarkers,
+		bitCountOverloadParamPositions: bitCountMarkers,
 		conversionParamPositions: plan2.PreparedPlanConversionParamPositions(
 			prepareControl.Plan),
 		inetNtoaParamPositions: plan2.PreparedPlanInetNtoaParamPositions(
@@ -3882,6 +3885,14 @@ func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, b
 	ses.SetMysqlResultSet(nil)
 	execCtx.results = results
 	return nil
+}
+
+// refreshCallerSequenceStateAfterCall replaces the reused caller process's
+// sequence snapshot after a successful top-level CALL. InitSeq clears pending
+// additions and deletion keys before the session-owned state is copied.
+func refreshCallerSequenceStateAfterCall(ses *Session, proc *process.Process) {
+	proc.InitSeq()
+	ses.CopySeqToProc(proc)
 }
 
 func procedureCallerAffectedRows(execCtx *ExecCtx) int64 {
@@ -4886,6 +4897,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 			tcw.cachedPlanSQL = execCtx.input.getHash()
 			tcw.cachedPlanIndex = i
 			tcw.cachedPlanGeneration = cached.plans[i]
+			tcw.cachedJoinDomains = cached.planStatsVersions[i].domains
 			tcw.planSnapshotTS = cached.planSnapshotTS[i]
 			tcw.hasPlanSnapshotTS = true
 			tcw.planGenerationReused = true
@@ -6612,7 +6624,7 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 			return err
 		}
 		if reused, ok := execCtx.cw.(*TxnComputationWrapper); ok && reused.planGenerationReused && !flag {
-			flag, err = plan2.CachedPlanStatsChanged(execCtx.cw.Plan(), ses.GetTxnCompileCtx())
+			flag, err = plan2.CachedPlanStatsChanged(execCtx.cw.Plan(), ses.GetTxnCompileCtx(), reused.cachedJoinDomains...)
 			if err != nil {
 				return err
 			}
@@ -7594,6 +7606,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if err != nil {
 			return err
 		}
+		if _, ok := stmt.(*tree.CallStmt); ok &&
+			isTopLevelClientStatement(ses, execCtx, currentInput) &&
+			!ses.GetIsInternal() {
+			// The procedure published through its own process. Refresh this reused
+			// caller process before a later statement can read stale sequence state.
+			refreshCallerSequenceStateAfterCall(ses, proc)
+		}
 
 		if stagedSQLMode && hasMoreStatements {
 			if epoch != nil {
@@ -7676,7 +7695,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}
 
 	cacheProtocolVersion := currentProtocolVersion(proc)
-	planStatsVersions := make([]map[optimizerStatsTableKey]uint64, len(cws))
+	planStatsVersions := make([]planStatsDependencies, len(cws))
 	planSnapshotTS := make([]timestamp.Timestamp, len(cws))
 	for i, cw := range cws {
 		tcw, ok := cw.(*TxnComputationWrapper)
@@ -7688,7 +7707,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if !hasPlanSnapshotTS {
 			return nil
 		}
-		planStatsVersions[i] = tcw.optimizerStatsVersions
+		planStatsVersions[i] = tcw.statsDeps
 	}
 
 	plans := make([]*plan.Plan, len(cws))

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,6 +101,7 @@ type TxnComputationWrapper struct {
 	runtimeCacheTarget             *PrepareStmt
 	runtimeCacheKey                string
 	runtimeCachePlan               *plan.Plan
+	runtimeCacheStats              planStatsDependencies
 	runtimeCacheDiagnostics        []*plan.Expr
 	runtimeCacheDecimalFloatProofs []plan2.PreparedDecimalFloatProof
 	runtimeCacheColDefData         [][]byte
@@ -133,11 +135,12 @@ type TxnComputationWrapper struct {
 	hasPreparedSchedulingSQLMode bool
 	preparedSchedulingSQL        string
 
-	// protocolVersion and optimizerStatsVersions are captured when the plan is
+	// protocolVersion and statsDeps are captured when the plan is
 	// built. The session plan cache uses them instead of values observed later
 	// when execution completes.
-	protocolVersion        int64
-	optimizerStatsVersions map[optimizerStatsTableKey]uint64
+	protocolVersion   int64
+	statsDeps         planStatsDependencies
+	cachedJoinDomains []plan2.JoinDomainDependency
 
 	// A reusable logical plan and its generation snapshot are one immutable
 	// binding. cachedPlan* identifies the session-cache slot so a definition
@@ -228,6 +231,7 @@ func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
 	cwft.cachedPlanSQL = ""
 	cwft.cachedPlanIndex = 0
 	cwft.cachedPlanGeneration = nil
+	cwft.cachedJoinDomains = nil
 	cwft.freeStmt()
 	cwft.stmt = stmt
 	cwft.stmtBorrowed = false
@@ -251,6 +255,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 }
 
 func (cwft *TxnComputationWrapper) Clear() {
+	cwft.discardRuntimeCacheCandidate()
 	cwft.releaseRuntimeCacheRetiredCompiles()
 	cwft.plan = nil
 	cwft.proc = nil
@@ -268,27 +273,17 @@ func (cwft *TxnComputationWrapper) Clear() {
 	cwft.preparedSchedulingSQLMode = ""
 	cwft.hasPreparedSchedulingSQLMode = false
 	cwft.preparedSchedulingSQL = ""
-	cwft.optimizerStatsVersions = nil
+	cwft.statsDeps = planStatsDependencies{}
 	cwft.planSnapshotTS = timestamp.Timestamp{}
 	cwft.hasPlanSnapshotTS = false
 	cwft.planGenerationReused = false
 	cwft.cachedPlanSQL = ""
 	cwft.cachedPlanIndex = 0
 	cwft.cachedPlanGeneration = nil
+	cwft.cachedJoinDomains = nil
 	cwft.schedulingTrace.Reset()
 	cwft.executionIntent = nil
 	cwft.executionIntentValidated = false
-}
-
-func (cwft *TxnComputationWrapper) recordOptimizerStatsVersion(key optimizerStatsTableKey, version uint64) {
-	if cwft.optimizerStatsVersions == nil {
-		cwft.optimizerStatsVersions = make(map[optimizerStatsTableKey]uint64)
-	}
-	// Keep the first observed version. If publication happens between repeated
-	// reads, admission against the newer current version will reject the plan.
-	if _, exists := cwft.optimizerStatsVersions[key]; !exists {
-		cwft.optimizerStatsVersions[key] = version
-	}
 }
 
 func (cwft *TxnComputationWrapper) ParamVals() []any {
@@ -405,7 +400,8 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
-		clear(cwft.optimizerStatsVersions)
+		clear(cwft.statsDeps.versions)
+		cwft.statsDeps.domains = nil
 		compiler := cwft.ses.GetTxnCompileCtx()
 		restoreForceCopy := propagateForceCopyAddColumn(execCtx.reqCtx, compiler)
 		defer restoreForceCopy()
@@ -887,9 +883,10 @@ func (cwft *TxnComputationWrapper) completeCompileExecution(
 	}
 
 	if cwft.preparedStmt != nil {
-		invalidatedCompile := cwft.preparedStmt.invalidateCachedCompile()
-		if invalidatedCompile != nil && runningCompile != invalidatedCompile {
-			invalidatedCompile.Release()
+		for _, invalidatedCompile := range cwft.preparedStmt.invalidateCachedCompile() {
+			if runningCompile != invalidatedCompile {
+				invalidatedCompile.Release()
+			}
 		}
 	}
 	if cwft.cachedPlanSQL != "" {
@@ -902,7 +899,7 @@ func (cwft *TxnComputationWrapper) completeCompileExecution(
 					cwft.cachedPlanGeneration,
 					cwft.plan,
 					cwft.planSnapshotTS,
-					cwft.optimizerStatsVersions,
+					cwft.statsDeps,
 				)
 			}
 			if !updated {
@@ -1582,12 +1579,13 @@ func initExecuteStmtParamWithResolverInSession(
 	// represent. FK-sensitive plans observe the current foreign_key_checks
 	// value, while subscription metadata plans expand the current visible
 	// subscription set. Rebuild both classes on every EXECUTE.
-	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
-		prepareStmt.sqlModeFlagsSet && (prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy ||
-			prepareStmt.BoolSumAvg != currentBoolSumAvg ||
-			prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction) ||
-		prepareStmt.divPrecisionIncrementSet &&
-			prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
+	nativeModeMismatch := prepareStmt.NativeMode != currentNativeMode
+	boolModeMismatch := prepareStmt.sqlModeFlagsSet && prepareStmt.BoolSumAvg != currentBoolSumAvg
+	numericModeMismatch := boolModeMismatch ||
+		prepareStmt.sqlModeFlagsSet && prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
+		prepareStmt.divPrecisionIncrementSet && prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
+	modeMismatch := nativeModeMismatch || numericModeMismatch ||
+		prepareStmt.sqlModeFlagsSet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
@@ -1599,40 +1597,25 @@ func initExecuteStmtParamWithResolverInSession(
 		// Compare against the installed specialization that may actually be
 		// reused, including its captured counts and executable join strategy.
 		candidate := executionPlan
+		deps := prepareStmt.statsDeps
 		if executionPlan.GetQuery() != nil && len(preparePlan.ParamTypes) > 0 && prepareStmt.runtimePlan != nil {
 			candidate = prepareStmt.runtimePlan
+			deps = prepareStmt.runtimeStats
 		}
-		statsChanged, err := plan2.CachedPlanStatsChanged(candidate, planningContext)
-		if err != nil {
-			prepareStmt.needsRebuild = true
-			return nil, nil, nil, "", false, err
+		// Explicit ANALYZE can change distribution without changing row counts.
+		needRebuild = !optimizerStatsVersionsCurrent(owner.GetService(), deps.versions)
+		if !needRebuild {
+			statsChanged, err := plan2.CachedPlanStatsChanged(candidate, planningContext, deps.domains...)
+			if err != nil {
+				prepareStmt.needsRebuild = true
+				return nil, nil, nil, "", false, err
+			}
+			needRebuild = statsChanged
 		}
-		needRebuild = statsChanged
 	}
 	cwft.planGenerationReused = !needRebuild
-	fieldTypes := prepareStmt.fieldTypes
-	temporalTypes := prepareStmt.temporalTypes
-	// Session DDL and temporary-table revisions conservatively invalidate plans,
-	// not SQL type history. Reset for changed captured table/routine dependencies or
-	// type-affecting mode/protocol changes. Rebinding may discover a different
-	// dependency (e.g. a temporary table shadow), checked before publication.
-	boolModeMismatch := prepareStmt.sqlModeFlagsSet && prepareStmt.BoolSumAvg != currentBoolSumAvg
-	numericModeMismatch := boolModeMismatch ||
-		prepareStmt.sqlModeFlagsSet && prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
-		prepareStmt.divPrecisionIncrementSet && prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
-	resetTemporalTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.temporalTypesResetPending
-	if resetTemporalTypes {
-		temporalTypes = nil
-	}
-	resetFieldTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.fieldTypesResetPending
-	if resetFieldTypes {
-		fieldTypes = nil
-	}
-	var previousNumericContext context.Context
-	if numericModeMismatch && fieldTypes != nil {
-		previousNumericContext = function.WithNoUnsignedSubtraction(reqCtx, prepareStmt.NoUnsignedSubtraction)
-		previousNumericContext = function.WithDivPrecisionIncrement(previousNumericContext, int32(prepareStmt.divPrecisionIncrement))
-	}
+	resetTemporalTypes := prepareStmt.temporalTypesResetPending
+	resetFieldTypes := prepareStmt.fieldTypesResetPending
 	var pendingGroupConcatColDefData [][]byte
 	pendingGroupConcatColDefDataSet := false
 	rebuildCommitted := false
@@ -1655,22 +1638,29 @@ func initExecuteStmtParamWithResolverInSession(
 	}()
 
 	// Rebuild the plan when catalog schema, session temporary-table name
-	// resolution, FK-check state, protocol, or compatibility mode changed. The
+	// resolution, statistics, FK-check state, protocol, or compatibility mode changed. The
 	// rollout gate also forces a current-transaction plan until every lock owner
 	// understands the plan-generation snapshot wire contract.
 	if needRebuild {
 		execCtx.directIndexReadAdmitted = false
-		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
+		var statsDeps planStatsDependencies
+		newPlan, err := func() (*plan.Plan, error) {
+			defer executionSes.GetTxnCompileCtx().beginPreparedStats(&statsDeps)()
+			return rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
+		}()
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
 		prepareTs := currentTxnSnapshotTSForProcess(cwft.proc)
 		newPreparePlan := newPlan.GetDcl().GetPrepare()
-		if preparedFieldDependenciesChanged(preparePlan.GetSchemas(), newPreparePlan.GetSchemas()) {
-			resetFieldTypes = true
-			fieldTypes = nil
-			resetTemporalTypes = true
-			temporalTypes = nil
+		// Optimizer invalidation (including ANALYZE and join-key changes)
+		// replaces a plan without changing its parameter declarations. Check
+		// both the old binding and what re-resolution actually found, e.g.
+		// a temporary table shadowing the original.
+		bindingChanged := schemaChanged || routineChanged || nativeModeMismatch ||
+			protocolMismatch || preparedFieldDependenciesChanged(preparePlan.GetSchemas(), newPreparePlan.GetSchemas())
+		if bindingChanged {
+			resetFieldTypes, resetTemporalTypes = true, true
 		}
 		var txnHaveDDL bool
 		switch prepareStmt.PrepareStmt.(type) {
@@ -1691,6 +1681,7 @@ func initExecuteStmtParamWithResolverInSession(
 		preparePlan = newPreparePlan
 		executionPlan = preparePlan.Plan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.statsDeps = statsDeps
 		prepareStmt.directIndexReadAdmitted = execCtx.directIndexReadAdmitted
 		rebuildCommitted = true
 		prepareStmt.directResultParamPositions = plan2.PreparedPlanDirectResultParamPositions(executionPlan)
@@ -1698,19 +1689,14 @@ func initExecuteStmtParamWithResolverInSession(
 			plan2.PreparedJSONComparisonParamPositions(executionPlan)
 		prepareStmt.jsonMemberOfParamPositions =
 			plan2.PreparedJSONMemberOfParamPositions(executionPlan)
-		prepareStmt.numericOverloadParamPositions = plan2.PreparedPlanNumericFallbackParamPositions(
-			newPreparePlan.Plan)
-		prepareStmt.bitCountOverloadParamPositions = plan2.PreparedPlanBitCountFallbackParamPositions(
-			newPreparePlan.Plan)
+		numericMarkers, bitCountMarkers := plan2.PreparedPlanNumericMarkers(executionPlan)
+		prepareStmt.numericOverloadParamPositions = numericMarkers
+		prepareStmt.refreshBitCountMarkers(bitCountMarkers, bindingChanged)
 		prepareStmt.refreshGenerateSeriesParamMetadata(newPreparePlan.Plan)
 		prepareStmt.conversionParamPositions = plan2.PreparedPlanConversionParamPositions(
 			newPreparePlan.Plan)
 		prepareStmt.inetNtoaParamPositions = plan2.PreparedPlanInetNtoaParamPositions(
 			newPreparePlan.Plan)
-		// Parameter type evolution belongs to one prepared-plan generation. The
-		// rebuilt plan has resolved against fresh metadata and must not inherit a
-		// numeric BIT_COUNT category selected by the preceding generation.
-		prepareStmt.bitCountNumericParamTypes = nil
 		prepareStmt.refreshFixedIntegerParamPositions(newPreparePlan.Plan)
 		if hasPreparedGroupConcat {
 			pendingGroupConcatColDefData = newColDefData
@@ -1773,11 +1759,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if needRebuild {
 		prepareStmt.clearRuntimeSpecializationCache()
 	}
-	if needRebuild && prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
+	if needRebuild && prepareStmt.compiles.releaseAll() {
 		prepareStmt.compileNeedsRebuild = true
 	}
 
@@ -1787,41 +1769,11 @@ func initExecuteStmtParamWithResolverInSession(
 		if !executionSes.IsBackgroundSession() && !executionIntent.Explicit {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				planReuse(false, preparePlan.Plan, preparedPhysicalCompile).reusable {
-				// Prepare-time compiles are cached and must not retain a statement-owned trace.
-				// The execution path attaches the current wrapper trace after cache retrieval.
-				comp, err := createCompile(
-					execCtx,
-					executionSes,
-					cwft.proc,
-					prepareStmt.defaultDatabase,
-					true,
-					originSQL,
-					originSQL,
-					&prepareStmt.schedulingSQLMode,
-					prepareStmt.PrepareStmt,
-					preparePlan.Plan,
-					&prepareStmt.Ts,
-					cwft.planGenerationReused,
-					owner.GetOutputCallback(execCtx),
-					true,
-					nil,
-					nil,
-					groupConcatMaxLenFloor,
-					nil,
-					&prepareStmt.legacyRadixBinding,
-				)
+				comp, err := newPreparedCompile(execCtx, owner, executionSes, cwft, prepareStmt, preparePlan, originSQL, groupConcatMaxLenFloor)
 				if err != nil {
-					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
-						return nil, nil, nil, "", false, err
-					}
+					return nil, nil, nil, "", false, err
 				}
-				// do not save ap query now()
-				if comp != nil && !comp.IsTpQuery() {
-					comp.SetIsPrepare(false)
-					comp.Release()
-					comp = nil
-				}
-				prepareStmt.compile = comp
+				prepareStmt.compiles.first = comp
 			}
 			prepareStmt.compileNeedsRebuild = false
 		}
@@ -1936,15 +1888,23 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 		}
 	}
+	fieldTypes, temporalTypes := prepareStmt.fieldTypes, prepareStmt.temporalTypes
+	if resetFieldTypes {
+		fieldTypes = nil
+	}
+	if resetTemporalTypes {
+		temporalTypes = nil
+	}
+	bitCountChanged := false
 	runtimePlanApplied := false
 	var cachedRuntimeCompile *compile.Compile
 	var runtimeColDefData [][]byte
 	if sourceBindingQuery {
-		prepareStmt.rememberBitCountSourceTypes(cwft.paramVals)
 		cwft.paramBindings, err = preparedExecutionBindingsInto(reqCtx, &prepareStmt.bindings, cwft.paramVals, prepareStmt.ParamTypes, prepareStmt.bitCountNumericParamTypes)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
+		bitCountChanged = prepareStmt.bindBitCountSourceTypes(cwft.paramVals, cwft.paramBindings)
 		if err = installTypedPrepareParams(cwft.proc, cwft.paramBindings, &prepareStmt.typedParams); err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
@@ -1977,8 +1937,12 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 		if !runtimePlanApplied {
 			var bound *plan2.PreparedExecutionPlan
+			// A specialization depends on the original binding as well as any
+			// additional tables read while optimizing the bound query.
+			statsDeps := prepareStmt.statsDeps.clone()
 			err = execCtx.withRootSQL(originSQL, func() error {
 				compiler := executionSes.GetTxnCompileCtx()
+				defer compiler.beginPreparedStats(&statsDeps)()
 				database := compiler.GetDatabase()
 				compiler.SetDatabase(prepareStmt.defaultDatabase)
 				defer compiler.SetDatabase(database)
@@ -1992,7 +1956,9 @@ func initExecuteStmtParamWithResolverInSession(
 					ctx = plan2.WithPreparedTemporalTypes(ctx, temporalTypes)
 					return buildPreparedBoundQuery(ctx, executionSes, planningContext, prepareStmt.PrepareStmt, cwft.paramBindings, cwft.paramVals)
 				}
-				if previousNumericContext != nil && fieldTypes != nil {
+				if numericModeMismatch && fieldTypes != nil {
+					previousNumericContext := function.WithNoUnsignedSubtraction(reqCtx, prepareStmt.NoUnsignedSubtraction)
+					previousNumericContext = function.WithDivPrecisionIncrement(previousNumericContext, int32(prepareStmt.divPrecisionIncrement))
 					// A history-free candidate cannot impose stale numeric casts.
 					// Reuse it if contracts change; otherwise bind with old facts.
 					candidate, candidateErr := build(nil)
@@ -2031,6 +1997,7 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 			if cacheable {
 				cwft.runtimeCacheTarget, cwft.runtimeCacheKey, cwft.runtimeCachePlan = prepareStmt, key, executionPlan
+				cwft.runtimeCacheStats = statsDeps
 				cwft.runtimeCacheDiagnostics = bound.DiagnosticCandidates
 				cwft.runtimeCacheDecimalFloatProofs = bound.DecimalFloatProofs
 			}
@@ -2075,27 +2042,37 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.preparedSchedulingSQLMode = prepareStmt.schedulingSQLMode
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
-	retComp := prepareStmt.compile
+	// The cached compile for this execution's sql_select_limit setting; a
+	// statement whose NOT IN join depends on it caches one per setting.
+	retComp, buildOther := prepareStmt.compiles.get(func() bool { return sessionSelectLimitFinite(executionSes) })
 	if cachedRuntimeCompile != nil {
-		retComp = cachedRuntimeCompile
+		retComp, buildOther = cachedRuntimeCompile, false
 	} else if runtimePlanApplied || prepareStmt.hasPaginationParams {
 		// The cached compile was built from the prepare-time parameter types and
 		// cannot execute a plan whose overloads, result metadata, or pagination
 		// values must be rebound for this execution. An AP runtime cache hit
 		// reuses only the logical plan; its physical topology must be rebuilt.
-		retComp = nil
+		retComp, buildOther = nil, false
 	}
 	if executionSes.IsBackgroundSession() {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
-		retComp = nil
+		retComp, buildOther = nil, false
 	}
-	if retComp != nil {
+	if retComp != nil || buildOther {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if executionIntent.Explicit || siriusStatementSelected(originSQL, prepareStmt.PrepareStmt) {
-			retComp = nil
+			retComp, buildOther = nil, false
 		}
+	}
+	if buildOther {
+		comp, err := newPreparedCompile(execCtx, owner, executionSes, cwft, prepareStmt, preparePlan, originSQL, groupConcatMaxLenFloor)
+		if err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		prepareStmt.compiles.setOther(comp)
+		retComp = comp
 	}
 	executionStmt, owned, err := freshPreparedCloneStatement(reqCtx, prepareStmt)
 	if err != nil {
@@ -2117,6 +2094,9 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.compileNeedsRebuild = false
 		// Publish only after binding, diagnostics, metadata, and AST cloning
 		// succeed. A rejected execution leaves the previous snapshot intact.
+		if bitCountChanged {
+			prepareStmt.commitBitCountSourceTypes(cwft.paramBindings)
+		}
 		prepareStmt.fieldTypes = fieldTypes
 		prepareStmt.fieldTypesResetPending = false
 		prepareStmt.temporalTypes = temporalTypes
@@ -2140,6 +2120,7 @@ func (cwft *TxnComputationWrapper) discardRuntimeCacheCandidate() {
 	cwft.runtimeCacheTarget = nil
 	cwft.runtimeCacheKey = ""
 	cwft.runtimeCachePlan = nil
+	cwft.runtimeCacheStats = planStatsDependencies{}
 	cwft.runtimeCacheDiagnostics = nil
 	cwft.runtimeCacheDecimalFloatProofs = nil
 	cwft.runtimeCacheColDefData = nil
@@ -2163,6 +2144,7 @@ func (cwft *TxnComputationWrapper) installRuntimeCacheCandidate(runtimeCompile *
 	}
 	retiredCompile := cwft.runtimeCacheTarget.installRuntimeSpecializationCache(
 		cwft.runtimeCacheKey, cwft.runtimeCachePlan, runtimeCompile, cwft.runtimeCacheDiagnostics, cwft.runtimeCacheDecimalFloatProofs, cwft.runtimeCacheColDefData)
+	cwft.runtimeCacheTarget.runtimeStats = cwft.runtimeCacheStats
 	if retiredCompile != nil {
 		// NewCompile has already installed runtimeCompile's execution state on the
 		// shared session Process. Releasing the displaced compile here would call
@@ -2634,6 +2616,24 @@ func preparedConversionRuntimeType(value any) (types.Type, bool) {
 		return types.T_text.ToType(), true
 	default:
 		return types.Type{}, false
+	}
+}
+
+// Numeric history belongs to the handle and the individual BIT_COUNT marker.
+// Replanning can change which markers need fallback. Drop a removed marker's
+// history so a later reappearance starts with the binary-string default.
+func (prepareStmt *PrepareStmt) refreshBitCountMarkers(positions []int32, bindingChanged bool) {
+	previous := prepareStmt.bitCountOverloadParamPositions
+	prepareStmt.bitCountOverloadParamPositions = positions
+	history := prepareStmt.bitCountNumericParamTypes
+	if bindingChanged || len(positions) == 0 {
+		prepareStmt.bitCountNumericParamTypes = nil
+	} else if len(history) > 0 && !slices.Equal(previous, positions) {
+		for pos := range history {
+			if _, kept := slices.BinarySearch(positions, int32(pos)); !kept {
+				history[pos] = types.Type{}
+			}
+		}
 	}
 }
 
@@ -3151,6 +3151,63 @@ func (cwft *TxnComputationWrapper) markUnscopedPlanRebuilt() {
 	if ses, ok := cwft.ses.(*Session); ok && cwft.cachedPlanSQL != "" {
 		ses.invalidateCachedPlanGeneration(cwft.cachedPlanSQL, cwft.cachedPlanIndex, cwft.cachedPlanGeneration)
 	}
+}
+
+// sessionSelectLimitFinite reports whether the session's sql_select_limit is
+// finite now; an unknown value counts as finite.
+func sessionSelectLimitFinite(ses FeSession) bool {
+	value, err := ses.GetSessionSysVar(plan2.SQLSelectLimitVariable)
+	limit, ok := value.(uint64)
+	return err != nil || !ok || limit != math.MaxUint64
+}
+
+// newPreparedCompile builds the compile a prepared statement caches across
+// executions, or nil for a statement that is not a TP query.
+func newPreparedCompile(
+	execCtx *ExecCtx,
+	owner *Session,
+	executionSes FeSession,
+	cwft *TxnComputationWrapper,
+	prepareStmt *PrepareStmt,
+	preparePlan *plan.Prepare,
+	originSQL string,
+	groupConcatMaxLenFloor uint64,
+) (*compile.Compile, error) {
+	// Prepare-time compiles are cached and must not retain a statement-owned trace.
+	// The execution path attaches the current wrapper trace after cache retrieval.
+	comp, err := createCompile(
+		execCtx,
+		executionSes,
+		cwft.proc,
+		prepareStmt.defaultDatabase,
+		true,
+		originSQL,
+		originSQL,
+		&prepareStmt.schedulingSQLMode,
+		prepareStmt.PrepareStmt,
+		preparePlan.Plan,
+		&prepareStmt.Ts,
+		cwft.planGenerationReused,
+		owner.GetOutputCallback(execCtx),
+		true,
+		nil,
+		nil,
+		groupConcatMaxLenFloor,
+		nil,
+		&prepareStmt.legacyRadixBinding,
+	)
+	if err != nil {
+		if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
+			return nil, err
+		}
+	}
+	// do not save ap query now()
+	if comp != nil && !comp.IsTpQuery() {
+		comp.SetIsPrepare(false)
+		comp.Release()
+		comp = nil
+	}
+	return comp, nil
 }
 
 func createCompile(

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -80,7 +81,7 @@ func makeTestCases(t *testing.T) []projectionTestCase {
 func TestProjection(t *testing.T) {
 
 	for _, tc := range makeTestCases(t) {
-		bat := MakeMockBatchs(tc.proc.Mp())
+		bat := testbatch.Mixed(tc.proc.Mp())
 		err := tc.PrepareProjection(tc.proc)
 		require.NoError(t, err)
 		_, err = tc.EvalProjection(bat, tc.proc)
@@ -88,7 +89,7 @@ func TestProjection(t *testing.T) {
 		tc.ResetProjection(tc.proc)
 		bat.Clean(tc.proc.Mp())
 
-		bat = MakeMockBatchs(tc.proc.Mp())
+		bat = testbatch.Mixed(tc.proc.Mp())
 		err = tc.PrepareProjection(tc.proc)
 		require.NoError(t, err)
 		_, err = tc.EvalProjection(bat, tc.proc)

@@ -4,12 +4,14 @@
 
 import re
 from collections import Counter
+from functools import cached_property
 from typing import NamedTuple, Optional
 
 from sqlalchemy import Column
 from sqlalchemy.sql.elements import Label, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
+from ._query_compilation import outer_scope
 from ._sql_literals import _SIMPLE_IDENTIFIER, _WORD, _quoted_or_comment_end, identifier_parts
 
 
@@ -49,6 +51,7 @@ _JOIN_NAME = re.compile(
     rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})(?:\s+(?:AS\s+)?({_PROJECTION_NAME}))?',
     re.IGNORECASE,
 )
+_JOIN_ALIAS = re.compile(rf'\bAS\s+({_PROJECTION_NAME})\s*$', re.IGNORECASE)
 _ALIAS = re.compile(rf'\s({_PROJECTION_NAME})$')
 
 
@@ -62,6 +65,9 @@ def join_name(target):
     """Record the visible name of a simple raw JOIN. Complex SQL stays opaque."""
     match = _JOIN_NAME.fullmatch(target.strip()) if isinstance(target, str) else None
     if not match:
+        alias = _JOIN_ALIAS.search(target.strip()) if isinstance(target, str) else None
+        if alias:
+            return None, identifier_parts(alias.group(1))[0]
         return None
     schema, name, alias = match.groups()
     if alias:
@@ -226,6 +232,7 @@ class _Field(NamedTuple):
     qualifier: tuple = ()
     alias: Optional[str] = None
     star: bool = False
+    opaque: bool = False  # Raw SQL with no verifiable column reference.
     result_key: Optional[str] = None
     entity: Optional[EntitySlot] = None
 
@@ -263,7 +270,7 @@ class _Field(NamedTuple):
         if self.qualifier and actual:
             qualified = '.'.join((*self.qualifier, requested))
             if actual.lower() == qualified.lower():
-                actual = actual[-len(requested):]
+                actual = actual[-len(requested) :]
         if not actual or actual.lower() != requested.lower():
             raise ValueError('Cannot map unverified column name. Use an explicit alias.')
         return actual
@@ -277,12 +284,12 @@ def _raw_field(sql, expression):
         suffix = _ALIAS.search(sql)
         if suffix:
             alias = _unquote(suffix[1])
-            source = re.sub(r'(?i)\s+AS$', '', sql[:suffix.start()].rstrip())
+            source = re.sub(r'(?i)\s+AS$', '', sql[: suffix.start()].rstrip())
             match = _COLUMN_REFERENCE.fullmatch(source)
     if match and match['left'].count('(') == match['right'].count(')'):
         qualifier = tuple(_unquote(part) for part in (match['schema'], match['table']) if part)
         return _Field(expression, reference=match['name'], qualifier=qualifier, alias=alias)
-    return _Field(expression, alias=alias)
+    return _Field(expression, alias=alias, opaque=True)
 
 
 def _fields(column):
@@ -388,6 +395,10 @@ class Projection:
                 fields.append(field)
         self.fields = tuple(fields)
 
+    @cached_property
+    def scope(self):
+        return outer_scope(self.columns)
+
     @property
     def has_entities(self):
         return bool(self._entities)
@@ -481,7 +492,7 @@ class Projection:
                 continue
             columns, opaque = _source_columns(field.qualifier, sources, raw_names)
             width = len(names) - len(self.fields) + 1 if stars == 1 else len(columns)
-            actual = names[len(slots):len(slots) + width]
+            actual = names[len(slots) : len(slots) + width]
             if width < 1 or (stars > 1 and (opaque or list(actual) != [c.name for c in columns])):
                 raise ValueError('Cannot determine wildcard boundaries for query result')
             if dialect is None:
@@ -555,23 +566,25 @@ class RowData:
 
     @classmethod
     def from_rows(cls, rows, labels):
-        # Keep exact labels authoritative. Offer legacy dot access only
-        # when one distinct label maps to an otherwise unused spelling.
-        if not any(' ' in label for label in labels):
+        if len(set(labels)) == len(labels) and not any(' ' in label for label in labels):
             return [cls(row, labels) for row in rows]
-        names = set(labels)
-        aliases = {}
-        for name in names:
-            alias = name.replace(' ', '_')
-            if alias not in names and alias != '_values':
-                aliases[alias] = name if alias not in aliases else None
-        pairs = [(alias, name) for alias, name in aliases.items() if name is not None]
-        return [cls(row, labels, pairs) for row in rows]
 
-    def __init__(self, values, labels, aliases=()):
-        self.__dict__.update(zip(labels, values))
-        for alias, name in aliases:
-            self.__dict__[alias] = self.__dict__[name]
+        # Resolve duplicate labels and space-normalized aliases once per result.
+        # Exact names win, and ambiguous alias spellings stay unavailable.
+        first, aliases = {}, {}
+        for i, name in enumerate(labels):
+            first.setdefault(name, i)
+        for name, i in first.items():
+            alias = name.replace(' ', '_')
+            if alias not in first and alias != '_values':
+                aliases[alias] = i if alias not in aliases else None
+        first.update((alias, i) for alias, i in aliases.items() if i is not None)
+        positions = first.values()
+        return [cls(row, first, positions) for row in rows]
+
+    def __init__(self, values, labels, positions=None):
+        fields = values if positions is None else (values[i] for i in positions)
+        self.__dict__.update(zip(labels, fields))
         self._values = values
 
     def __getitem__(self, index):

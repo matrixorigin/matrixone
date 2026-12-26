@@ -3343,7 +3343,7 @@ func TestTxnComputationWrapperCompileRefreshesProfileForBinaryExecute(t *testing
 		Sql:                 prepareString.Sql,
 		PreparePlan:         preparePlan,
 		PrepareStmt:         stmts[0],
-		compile:             compile.NewCompile("", "", prepareString.Sql, "", "", nil, proc, stmts[0], false, nil, time.Now()),
+		compiles:            preparedCompiles{first: compile.NewCompile("", "", prepareString.Sql, "", "", nil, proc, stmts[0], false, nil, time.Now())},
 		getFromSendLongData: make(map[int]struct{}),
 	}
 	defer prepareStmt.Close()
@@ -3390,7 +3390,14 @@ func Test_mce(t *testing.T) {
 		}).AnyTimes()
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		eng.EXPECT().Database(ctx, gomock.Any(), txnOperator).Return(nil, nil).AnyTimes()
+		eng.EXPECT().Database(gomock.Any(), gomock.Any(), txnOperator).Do(
+			func(stmtCtx context.Context, _ string, _ txnclient.TxnOperator) {
+				accountID, err := defines.GetAccountId(stmtCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(sysAccountID), accountID)
+				require.NotNil(t, stmtCtx.Done())
+				require.NoError(t, stmtCtx.Err())
+			}).Return(nil, nil).MinTimes(1)
 
 		txnOperator.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
 		txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
@@ -8256,15 +8263,24 @@ func TestCompilerContextRecordsTheStatsVersionActuallyRead(t *testing.T) {
 	_, firstVersion := ses.getStatsCacheWithVersion(key)
 	require.NotContains(t, ses.statsCacheVersions, tableID,
 		"a failed or uncached stats read must not grow session version metadata")
+	var prepared planStatsDependencies
+	stop := tcc.beginPreparedStats(&prepared)
 	_, _, recordedVersion := tcc.getStatsCacheVersion(key)
 	require.Equal(t, firstVersion, recordedVersion)
-	require.Equal(t, firstVersion, wrapper.optimizerStatsVersions[key])
+	require.Equal(t, firstVersion, wrapper.statsDeps.versions[key])
 
 	advanceOptimizerStatsVersion(ses.GetService(), key)
 	_, _, currentVersion := tcc.getStatsCacheVersion(key)
 	require.NotEqual(t, firstVersion, currentVersion)
-	require.Equal(t, firstVersion, wrapper.optimizerStatsVersions[key],
+	stop()
+	require.Equal(t, firstVersion, wrapper.statsDeps.versions[key],
 		"a plan that read both sides of publication must retain its stale dependency and be rejected")
+	require.Equal(t, map[optimizerStatsTableKey]uint64{key: firstVersion}, prepared.versions)
+	require.False(t, optimizerStatsVersionsCurrent(ses.GetService(), prepared.versions))
+	other := optimizerStatsTableKey{tableID: tableID + 1}
+	tcc.getStatsCacheVersion(other)
+	require.Contains(t, wrapper.statsDeps.versions, other)
+	require.NotContains(t, prepared.versions, other, "later reads must not mutate the prepared generation")
 }
 
 func TestSessionStatsCacheDoesNotAliasSameTableIDAcrossAccounts(t *testing.T) {
@@ -12099,7 +12115,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 			// gets the opportunity to undo registration.
 			captureRegistered := func(stmt *PrepareStmt) error {
 				registered = stmt
-				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compile != nil
+				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compiles.first != nil
 				return injectedErr
 			}
 			original := ses.respr
@@ -12135,7 +12151,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 			require.Equal(t, expectedName, registered.Name)
 			require.NotContains(t, ses.prepareStmts, expectedName)
 			require.Same(t, existing, ses.prepareStmts[existingName])
-			require.Nil(t, registered.compile, "Close must release the compiled statement")
+			require.Nil(t, registered.compiles.first, "Close must release the compiled statement")
 			require.Nil(t, execCtx.prepareStmt)
 		})
 	}
@@ -13809,7 +13825,7 @@ func TestPreparedGroupConcatFloorCapturedWithoutPhysicalCompile(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		require.Nil(t, prepared.compile, "explicit placement must exercise uncached prepare")
+		require.Nil(t, prepared.compiles.first, "explicit placement must exercise uncached prepare")
 		require.Equal(t, uint64(1024), prepared.groupConcatMaxLenFloor)
 		require.NoError(t, ses.SetSessionSysVar(ctx, "group_concat_max_len", int64(5)))
 		require.Equal(t, uint64(1024), prepared.groupConcatMaxLenFloor, "the logical prepared owner retains its original floor")
@@ -13838,15 +13854,17 @@ func TestWriteExplainJSONMalformedLiteralHasNoResult(t *testing.T) {
 
 func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 	for _, tc := range []struct {
-		name, sql string
-		rows      float64
-		rebuild   bool
+		name, sql     string
+		rows          float64
+		rebuild       bool
+		expiredDomain bool
 	}{
-		{"minor point growth", "select n_name from nation where n_nationkey=1", 129, false},
-		{"material point growth", "select n_name from nation where n_nationkey=1", 256, true},
-		{"stable range", "select n_name from nation where n_nationkey>=1", 128, false},
-		{"minor range growth", "select n_name from nation where n_nationkey>=1", 129, false},
-		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true},
+		{"minor point growth", "select n_name from nation where n_nationkey=1", 129, false, false},
+		{"material point growth", "select n_name from nation where n_nationkey=1", 256, true, false},
+		{"expired key domain", "select n_name from nation", 128, true, true},
+		{"stable range", "select n_name from nation where n_nationkey>=1", 128, false, false},
+		{"minor range growth", "select n_name from nation where n_nationkey>=1", 129, false, false},
+		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := plan.NewMockCompilerContext(false, newPlanTestProcess(t))
@@ -13873,7 +13891,16 @@ func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 			}
 			input := &UserInput{sql: tc.sql}
 			input.genHash()
-			ses.cachePlan(input.getHash(), stmts, []*plan0.Plan{cached})
+			if tc.expiredDomain {
+				// The mock workspace cannot confirm an old analyzed snapshot.
+				compiler := ses.GetTxnCompileCtx()
+				compiler.tcw = initialCW
+				compiler.RecordJoinDomain(plan.JoinDomainDependency{})
+				ses.cachePlanWithSnapshotsAndStatsVersions(input.getHash(), stmts, []*plan0.Plan{cached},
+					[]timestamp.Timestamp{{}}, []planStatsDependencies{initialCW.statsDeps})
+			} else {
+				ses.cachePlan(input.getHash(), stmts, []*plan0.Plan{cached})
+			}
 			defer ses.cleanCache()
 			ec.input = input
 			cws, err := GetComputationWrapper(ec, "tpch", "root", nil, ses.GetProc(), ses)

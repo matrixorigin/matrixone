@@ -287,7 +287,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 					}
 					if legacyBinary {
 						if ref := arg.GetCol(); ref != nil && ref.RelPos == 0 && !compatible[ref.ColPos] {
-							if rawPos, ok := rawPositions[ref.ColPos]; ok && legacyBinaryVarcharWidening(arg.Typ, target.Cols[rawPos].Typ) {
+							if rawPos, ok := rawPositions[ref.ColPos]; ok && legacyBinaryVarcharWideningAfterDumpRestore(arg.Typ, original.Cols[ref.ColPos].Typ, target.Cols[rawPos].Typ) {
 								// The released BINARY overload is byte-capped independently of the
 								// source declaration. Adapt only a direct VARCHAR widening and
 								// retain the original overload and result metadata.
@@ -566,6 +566,30 @@ func legacyBinaryVarcharWidening(oldType, newType planpb.Type) bool {
 		oldType.Scale == newType.Scale && oldType.AutoIncr == newType.AutoIncr &&
 		oldType.Enumvalues == newType.Enumvalues && oldType.Charset == newType.Charset &&
 		oldType.SameCollation(newType) && oldType.PadSpace == newType.PadSpace
+}
+
+// legacyBinaryVarcharWideningAfterDumpRestore admits declaration / argument
+// divergence produced when LOAD normalizes legacy text to utf8mb4_bin or when
+// released INPLACE widening leaves a previously narrower BINARY argument. The
+// original declaration still has to match every requested non-width attribute,
+// and the argument must have the same type ID and non-width metadata without
+// being wider than that declaration: target metadata alone proves nothing.
+func legacyBinaryVarcharWideningAfterDumpRestore(argType, originalType, newType planpb.Type) bool {
+	if !legacyBinaryVarcharWidening(originalType, newType) ||
+		argType.Id != originalType.Id || argType.Width < 0 || argType.Width > originalType.Width ||
+		argType.Scale != originalType.Scale || argType.AutoIncr != originalType.AutoIncr ||
+		argType.Enumvalues != originalType.Enumvalues || argType.PadSpace != originalType.PadSpace {
+		return false
+	}
+	if argType.SameCollation(originalType) {
+		return true
+	}
+	if argType.Charset != uint32(types.CharsetLegacy) || originalType.Charset != uint32(types.CharsetUTF8MB4Bin) {
+		return false
+	}
+	restoredArgument := argType
+	restoredArgument.Charset = originalType.Charset
+	return restoredArgument.SameCollation(originalType)
 }
 
 func retainedDefaultBinary(col *planpb.ColDef) bool {

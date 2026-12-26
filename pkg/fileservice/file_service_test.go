@@ -1227,3 +1227,55 @@ func fixedSplit(data []byte, l int) (ret [][]byte) {
 		data = data[l:]
 	}
 }
+
+func TestFailedReadClosesLocalStreams(t *testing.T) {
+	ctx := t.Context()
+	mem, err := NewMemoryFS("mem", DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	local, err := NewLocalFS(ctx, "local", t.TempDir(), DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	etl, err := NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+
+	for _, fs := range []FileService{mem, local, etl} {
+		t.Run(fs.Name(), func(t *testing.T) {
+			defer fs.Close(ctx)
+			require.NoError(t, fs.Write(ctx, IOVector{
+				FilePath: "file", Entries: []IOEntry{{Size: 3, Data: []byte("abc")}},
+			}))
+			// The third slot still holds an earlier read's stream. The failed
+			// batch owns only the first stream, already open when Write fails.
+			var out, opened io.ReadCloser
+			old := &readCloser{closeFunc: func() error {
+				t.Error("closed a caller-owned stream")
+				return nil
+			}}
+			var untouched io.ReadCloser = old
+			fault := errors.New("writer failed")
+			v := IOVector{FilePath: "file", Entries: []IOEntry{
+				{Size: 1, ReadCloserForRead: &out},
+				{Offset: 1, Size: 1, WriterForRead: writerFunc(func([]byte) (int, error) {
+					opened = out
+					return 0, fault
+				})},
+				{Offset: 2, Size: 1, ReadCloserForRead: &untouched},
+			}}
+			require.ErrorIs(t, fs.Read(ctx, &v), fault)
+			v.ReleaseReadResultOnError()
+			require.NotNil(t, opened)
+			require.Nil(t, out)
+			require.Nil(t, untouched)
+			n, err := opened.Read(make([]byte, 1))
+			require.Error(t, err)
+			require.Zero(t, n)
+
+			v.Entries = v.Entries[:1]
+			require.NoError(t, fs.Read(ctx, &v))
+			defer v.Release()
+			data, err := io.ReadAll(out)
+			require.NoError(t, err)
+			require.NoError(t, out.Close())
+			require.Equal(t, []byte("a"), data)
+		})
+	}
+}

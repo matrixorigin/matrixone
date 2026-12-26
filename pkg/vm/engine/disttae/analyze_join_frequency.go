@@ -35,7 +35,6 @@ import (
 
 const (
 	exactJoinMaxEntries     = 4096
-	exactJoinMaxProtoBytes  = 16 << 10
 	exactJoinAdmissionBytes = 8 << 20
 )
 
@@ -233,7 +232,7 @@ func (tbl *txnTable) collectExactJoinDistribution(
 		}
 		distribution.Pairs = append(distribution.Pairs, pair)
 	}
-	if proto.Size(distribution) > exactJoinMaxProtoBytes {
+	if proto.Size(distribution) > pbstats.ExactJoinMaxProtoBytes {
 		return nil, nil
 	}
 	return distribution, nil
