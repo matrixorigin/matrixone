@@ -4534,8 +4534,7 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 func TestMetadataCurrentValueDoesNotAllocateOnColdService(t *testing.T) {
 	runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
 		const tableID uint64 = 73
-		// An INPLACE rename changes the SQL name, not the allocator key or ordinal.
-		def := []AutoColumn{{ColName: "MiXeD", ColIndex: 2, catalogName: "renamed", Step: 1, Offset: 50}}
+		def := []AutoColumn{{ColName: "MiXeD", Step: 1, Offset: 50}}
 		require.NoError(t, ss[0].Create(ctx, tableID, def, ops[0]))
 		require.NoError(t, ops[0].Commit(ctx))
 		defer func() { _ = ops[1].Rollback(ctx) }()
@@ -4546,17 +4545,12 @@ func TestMetadataCurrentValueDoesNotAllocateOnColdService(t *testing.T) {
 		require.Len(t, before, 1)
 		offset := before[0].Offset
 
-		// The creating CN still has the first reserved ID. The cold CN must
-		// instead read the next unreserved ID without advancing the store.
-		local, err := ss[0].CurrentValueByIndex(WithAutoIncrementEpoch(ctx, 0, nil), tableID, 2)
-		require.NoError(t, err)
-		require.Equal(t, uint64(51), local)
 		for range 2 {
-			got, err := ss[1].CurrentValueByIndex(WithAutoIncrementEpoch(ctx, 7, nil), tableID, 2)
+			got, err := ss[1].CurrentValue(WithAutoIncrementEpoch(ctx, 7, nil), tableID, "mixed")
 			require.NoError(t, err)
 			require.Equal(t, offset+1, got)
 		}
-		got, err := ss[1].CurrentValueByIndex(WithAutoIncrementEpoch(ctx, 7, nil), tableID, 0)
+		got, err := ss[1].CurrentValue(WithAutoIncrementEpoch(ctx, 7, nil), tableID, "missing")
 		require.NoError(t, err)
 		require.Zero(t, got)
 		ss[1].mu.Lock()
@@ -4585,7 +4579,7 @@ func TestMetadataCurrentValueDoesNotLoadPrivateReset(t *testing.T) {
 		lazy, ok := private.(*lazyPrivateTableCache)
 		require.True(t, ok)
 
-		got, err := s.CurrentValueByIndex(WithAutoIncrementEpoch(ctx, 7, ops[1]), tableID, 0)
+		got, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 7, ops[1]), tableID, "auto_0")
 		require.NoError(t, err)
 		require.Equal(t, uint64(51), got)
 		lazy.mu.Lock()

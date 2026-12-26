@@ -70,9 +70,9 @@ func TestShowAutoIncrementUsesVisibleAllocatorKey(t *testing.T) {
 		{Name: "idnew", OriginName: "IdNew", Typ: auto},
 		{Name: "plain"},
 	}}
-	require.Equal(t, 1, visibleAutoIncrColumnIndex(def, "idnew"))
-	require.Equal(t, -1, visibleAutoIncrColumnIndex(def, "IdNew"))
-	require.Equal(t, -1, visibleAutoIncrColumnIndex(def, catalog.FakePrimaryKeyColName))
-	require.Equal(t, -1, visibleAutoIncrColumnIndex(def, "plain"))
-	require.Equal(t, -1, visibleAutoIncrColumnIndex(nil, "idnew"))
+	require.True(t, hasVisibleAutoIncrColumn(def, "idnew"))
+	require.False(t, hasVisibleAutoIncrColumn(def, "IdNew"))
+	require.False(t, hasVisibleAutoIncrColumn(def, catalog.FakePrimaryKeyColName))
+	require.False(t, hasVisibleAutoIncrColumn(def, "plain"))
+	require.False(t, hasVisibleAutoIncrColumn(nil, "idnew"))
 }

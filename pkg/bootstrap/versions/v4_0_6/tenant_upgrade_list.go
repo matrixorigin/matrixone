@@ -42,10 +42,10 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
 	upgradeColumnsDataTypeView(),
-	constraintView("views", sysview.InformationSchemaViewsDDL),
-	constraintView("partitions", sysview.InformationSchemaPartitionsDDL),
 	constraintView("tables", sysview.InformationSchemaTablesDDL),
 	upgradeKeyColumnUsage(),
+	constraintView("views", sysview.InformationSchemaViewsDDL),
+	constraintView("partitions", sysview.InformationSchemaPartitionsDDL),
 }
 
 // Previous versions installed KEY_COLUMN_USAGE as an empty catalog table.

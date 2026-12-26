@@ -62,15 +62,14 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		// Use the epoch-aware metadata read without reserving a range.
 		if wantedColumn != nil {
 			column, isNull := wantedColumn.GetStrValue(i)
-			colIndex := visibleAutoIncrColumnIndex(tableDef, string(column))
-			if isNull || colIndex < 0 {
+			if isNull || !hasVisibleAutoIncrColumn(tableDef, string(column)) {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
 				continue
 			}
-			value, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValueByIndex(
-				incrservice.WithAutoIncrementEpoch(proc.Ctx, tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator()), relation.GetTableID(proc.Ctx), colIndex)
+			value, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValue(
+				incrservice.WithAutoIncrementEpoch(proc.Ctx, tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator()), relation.GetTableID(proc.Ctx), string(column))
 			if err != nil {
 				return err
 			}
@@ -102,16 +101,16 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-func visibleAutoIncrColumnIndex(tableDef *plan.TableDef, name string) int {
+func hasVisibleAutoIncrColumn(tableDef *plan.TableDef, name string) bool {
 	if tableDef == nil || tableDef.GetViewSql().GetView() != "" {
-		return -1
+		return false
 	}
-	for i, col := range tableDef.Cols {
+	for _, col := range tableDef.Cols {
 		if col != nil && col.Name == name && !col.Hidden && col.Typ.AutoIncr {
-			return i
+			return true
 		}
 	}
-	return -1
+	return false
 }
 
 func getTableAutoIncrCol(tableDef *plan.TableDef) int {

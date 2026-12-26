@@ -103,10 +103,10 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "COLUMNS", columnsDataType.TableName)
 	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
-	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[16].UpgSql)
-	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[17].UpgSql)
-	require.Equal(t, sysview.InformationSchemaTablesDDL, tenantUpgEntries[18].UpgSql)
-	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[19].UpgSql)
+	require.Equal(t, sysview.InformationSchemaTablesDDL, tenantUpgEntries[16].UpgSql)
+	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
+	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
+	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -404,12 +404,12 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaColumnStatisticsDDL,
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
 		sysview.InformationSchemaColumnsDataTypeDDL(),
+		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
+		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
 		"DROP VIEW IF EXISTS information_schema.views",
 		sysview.InformationSchemaViewsDDL,
 		"DROP VIEW IF EXISTS information_schema.partitions",
 		sysview.InformationSchemaPartitionsDDL,
-		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
-		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
 	}, mutations)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).

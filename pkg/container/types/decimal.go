@@ -987,17 +987,8 @@ func (x Decimal128) Div128(y Decimal128) (Decimal128, error) {
 }
 
 func (x Decimal128) div128Trunc(y Decimal128) (Decimal128, error) {
-	if y.B0_63 == 0 && y.B64_127 == 0 {
-		return x, moerr.NewInvalidInputNoCtxf("Decimal128 Div by Zero: %s/%s", x.Format(0), y.Format(0))
-	}
-	if y.B64_127 == 0 {
-		x.B64_127, y.B64_127 = bits.Div64(0, x.B64_127, y.B0_63)
-		x.B0_63, _ = bits.Div64(y.B64_127, x.B0_63, y.B0_63)
-	} else {
-		x, _, err := x.div128TruncQuoRem(y)
-		return x, err
-	}
-	return x, nil
+	q, _, err := x.div128TruncQuoRem(y)
+	return q, err
 }
 
 // div128TruncQuoRem divides unsigned Decimal128 magnitudes without dropping
@@ -1058,46 +1049,24 @@ func (x Decimal128) Div128Trunc(y Decimal128) (Decimal128, error) {
 	return x.div128Trunc(y)
 }
 
+// Div256 divides magnitudes, rounding a half up. Doubling a large
+// dividend for the rounding bit can turn it negative or discard a bit.
 func (x Decimal256) Div256(y Decimal256) (Decimal256, error) {
-	if y.B128_191 == 0 && y.B192_255 == 0 && y.B64_127 == 0 {
-		if y.B0_63 == 0 {
-			return x, moerr.NewInvalidInputNoCtx("Decimal256 Div by Zero")
-		}
-		x = x.Left(1)
-		z := Decimal256{0, 0, 0, 0}
-		z.B192_255, z.B128_191 = bits.Div64(0, x.B192_255, y.B0_63)
-		z.B128_191, z.B64_127 = bits.Div64(z.B128_191, x.B128_191, y.B0_63)
-		z.B64_127, z.B0_63 = bits.Div64(z.B64_127, x.B64_127, y.B0_63)
-		z.B0_63, _ = bits.Div64(z.B0_63, x.B0_63, y.B0_63)
-		if z.B0_63&1 == 0 {
-			z = z.Right(1)
-		} else {
-			z, _ = z.Right(1).Add256(Decimal256{1, 0, 0, 0})
-		}
-		return z, nil
-	} else {
-		x = x.Left(1)
-		w := Decimal256{1, 0, 0, 0}
-		z := Decimal256{0, 0, 0, 0}
-		for y.Compare(x) <= 0 {
-			y = y.Left(1)
-			w = w.Left(1)
-		}
-		for y.B0_63 != 0 || y.B64_127 != 0 || y.B128_191 != 0 || y.B192_255 != 0 {
-			y = y.Right(1)
-			w = w.Right(1)
-			if y.Compare(x) <= 0 {
-				z, _ = z.Add256(w)
-				x, _ = x.Sub256(y)
-			}
-		}
-		if z.B0_63&1 == 0 {
-			z = z.Right(1)
-		} else {
-			z, _ = z.Right(1).Add256(Decimal256{1, 0, 0, 0})
-		}
-		return z, nil
+	q, rem, err := x.div256TruncQuoRem(y)
+	if err != nil || rem == (Decimal256{}) {
+		return q, err
 	}
+	// The unsigned half always fits in the signed range. A remainder
+	// with its high bit set is larger than any such half.
+	half, odd := div256ByUint64(y, 2)
+	if rem.Sign() || half.Less(rem) || (rem == half && odd == 0) {
+		var carry uint64
+		q.B0_63, carry = bits.Add64(q.B0_63, 1, 0)
+		q.B64_127, carry = bits.Add64(q.B64_127, 0, carry)
+		q.B128_191, carry = bits.Add64(q.B128_191, 0, carry)
+		q.B192_255, _ = bits.Add64(q.B192_255, 0, carry)
+	}
+	return q, nil
 }
 
 func (x Decimal256) div256Trunc(y Decimal256) (Decimal256, error) {
@@ -1196,24 +1165,8 @@ func (x Decimal128) Mod128(y Decimal128) (Decimal128, error) {
 	if y.B0_63 == 0 && y.B64_127 == 0 {
 		return x, moerr.NewInvalidInputNoCtxf("Decimal128 Mod by Zero: %s%%%s", x.Format(0), y.Format(0))
 	}
-	if y.B64_127 == 0 {
-		_, x.B64_127 = bits.Div64(0, x.B64_127, y.B0_63)
-		_, x.B0_63 = bits.Div64(x.B64_127, x.B0_63, y.B0_63)
-		x.B64_127 = 0
-	} else {
-		if !x.Less(y) {
-			n := bits.LeadingZeros64(y.B64_127)
-			x1 := x.Right(1)
-			v, _ := bits.Div64(x1.B64_127, x1.B0_63, y.Right(64-n).B0_63)
-			v >>= 63 - n
-			x1, _ = y.Mul128(Decimal128{v - 1, 0})
-			x, _ = x.Sub128(x1)
-			if !x.Less(y) {
-				x, _ = x.Sub128(y)
-			}
-		}
-	}
-	return x, nil
+	_, rem, err := x.div128TruncQuoRem(y)
+	return rem, err
 }
 
 func (x Decimal256) Mod256(y Decimal256) (Decimal256, error) {
@@ -2430,12 +2383,9 @@ func (x Decimal128) Format(scale int32) string {
 		x = x.Minus()
 	}
 	for x.B64_127 != 0 || x.B0_63 != 0 {
-		y, _ := x.Mod128(Decimal128{Pow10[1], 0})
-		a = fmt.Sprintf("%c", y.B0_63+'0') + a
-		x, _ = x.Div128(Decimal128{Pow10[1], 0})
-		if y.B0_63 >= 5 {
-			x, _ = x.Sub128(Decimal128{1, 0})
-		}
+		var digit Decimal128
+		x, digit, _ = x.div128TruncQuoRem(Decimal128{B0_63: 10})
+		a = fmt.Sprintf("%c", digit.B0_63+'0') + a
 		scale--
 		if scale == 0 {
 			a = "." + a
@@ -2466,17 +2416,12 @@ func (x Decimal256) Format(scale int32) string {
 	const decimal256FormatBufSize = 80
 	var buf [decimal256FormatBufSize]byte
 	i := len(buf)
-	one := Decimal256{1, 0, 0, 0}
-	ten := Decimal256{10, 0, 0, 0}
 
 	for x.B0_63 != 0 || x.B64_127 != 0 || x.B128_191 != 0 || x.B192_255 != 0 {
-		y, _ := x.Mod256(ten)
+		var digit uint64
+		x, digit = div256ByUint64(x, 10)
 		i--
-		buf[i] = byte(y.B0_63) + '0'
-		x, _ = x.Div256(ten)
-		if y.B0_63 >= 5 {
-			x, _ = x.Sub256(one)
-		}
+		buf[i] = byte(digit) + '0'
 		scale--
 		if scale == 0 {
 			i--
