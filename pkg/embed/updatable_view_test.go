@@ -1677,5 +1677,194 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			require.Equal(t, [][2]int{{10, 10}}, queryIntPairs(t, "select u, x from r10_uk_only_t where u is not null order by u"))
 			require.Equal(t, 2, queryInt(t, "select count(*) from r10_uk_only_t where u is null"))
 		})
+
+		t.Run("r10c_like_collation_and_check_option_real_wire", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			type warnRow struct {
+				level   string
+				code    int
+				message string
+			}
+			readWarnings := func(t *testing.T) []warnRow {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "show warnings")
+				require.NoError(t, err)
+				defer rows.Close()
+				var out []warnRow
+				for rows.Next() {
+					var w warnRow
+					require.NoError(t, rows.Scan(&w.level, &w.code, &w.message))
+					out = append(out, w)
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+			assertWarnings := func(t *testing.T, wantCount int, wantView string, msg string) {
+				t.Helper()
+				warns := readWarnings(t)
+				wc := queryInt(t, "select @@warning_count")
+				require.Equal(t, wantCount, wc, "%s: @@warning_count mismatch (warnings=%v)", msg, warns)
+				require.Len(t, warns, wantCount, "%s: SHOW WARNINGS len mismatch (warnings=%v)", msg, warns)
+				wantMsg := fmt.Sprintf("CHECK OPTION failed 'uv_db1.%s'", wantView)
+				for _, w := range warns {
+					require.Equal(t, "Warning", w.level, msg)
+					require.Equal(t, 1369, w.code, msg)
+					require.Equal(t, wantMsg, w.message, msg)
+				}
+			}
+			queryIDStr := func(t *testing.T, q string) [][2]string {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var out [][2]string
+				for rows.Next() {
+					var id int
+					var s string
+					require.NoError(t, rows.Scan(&id, &s))
+					out = append(out, [2]string{fmt.Sprintf("%d", id), s})
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+
+			// 1. Exact R10b-F1 witness: conflicting explicit LIKE collations on view DELETE/UPDATE/ODKU
+			// MUST raise 1267 (Illegal mix of collations) and leave all rows intact.
+			exec(t, "create table r10c_t (id int primary key, s varchar(30) collate utf8mb4_0900_ai_ci)")
+			exec(t, "insert into r10c_t values (1, 'A'), (2, 'a')")
+			exec(t, "create view r10c_v as select id, s as vcol from r10c_t")
+			exec(t, "create view r10c_v2 as select id, vcol as vcol2 from r10c_v")
+			exec(t, "create view r10c_v_comp as select id, concat(s, '') as vcol from r10c_t")
+			exec(t, "create view r10c_v_sel_cs as select id, (s collate utf8mb4_0900_as_cs) as sc from r10c_t")
+
+			// Control on base table.
+			requireMySQLErr(t, execErr("delete from r10c_t where (s collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)"), 1267, "HY000")
+			require.Equal(t, [][2]string{{"1", "A"}, {"2", "a"}}, queryIDStr(t, "select id, s from r10c_t order by id"))
+
+			// Rewritten view DML statements: direct, NOT LIKE, reversed operands, aliased, UPDATE, chained, computed, SELECT-list collated, ODKU, prepared.
+			for _, q := range []string{
+				"delete from r10c_v where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+				"delete from r10c_v where (vcol collate utf8mb4_0900_ai_ci) not like ('a' collate utf8mb4_0900_as_cs)",
+				"delete from r10c_v where ('a' collate utf8mb4_0900_as_cs) like (vcol collate utf8mb4_0900_ai_ci)",
+				"delete a from r10c_v as a where (a.vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+				"update r10c_v set vcol = 'X' where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+				"delete from r10c_v2 where (vcol2 collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+				"delete from r10c_v_comp where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+				"delete from r10c_v_sel_cs where (sc collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+				"insert into r10c_v values (1, 'z') on duplicate key update vcol = if((vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs), 'x', 'y')",
+			} {
+				requireMySQLErr(t, execErr(q), 1267, "HY000")
+				require.Equal(t, [][2]string{{"1", "A"}, {"2", "a"}}, queryIDStr(t, "select id, s from r10c_t order by id"), q)
+			}
+
+			// Prepared statement with explicit COLLATE conflict is rejected at PREPARE time with 1267,
+			// while a valid explicit COLLATE override on the parameter matches only 'a' at EXECUTE time.
+			requireMySQLErr(t, execErr("prepare r10c_del_prep from 'delete from r10c_v where (vcol collate utf8mb4_0900_ai_ci) like (? collate utf8mb4_0900_as_cs)'"), 1267, "HY000")
+			require.Equal(t, [][2]string{{"1", "A"}, {"2", "a"}}, queryIDStr(t, "select id, s from r10c_t order by id"))
+			exec(t, "prepare r10c_del_ok from 'delete from r10c_v where vcol like (? collate utf8mb4_0900_as_cs)'")
+			exec(t, "set @r10c_pat = 'a'")
+			exec(t, "execute r10c_del_ok using @r10c_pat")
+			require.Equal(t, [][2]string{{"1", "A"}}, queryIDStr(t, "select id, s from r10c_t order by id"))
+			exec(t, "deallocate prepare r10c_del_ok")
+			exec(t, "insert into r10c_t values (2, 'a')")
+
+			// Valid explicit COLLATE overrides: as_cs on ai_ci column matches ONLY 'a', not 'A'.
+			exec(t, "update r10c_v set vcol = 'b' where (vcol collate utf8mb4_0900_as_cs) like 'a'")
+			require.Equal(t, [][2]string{{"1", "A"}, {"2", "b"}}, queryIDStr(t, "select id, s from r10c_t order by id"))
+			exec(t, "update r10c_t set s = 'a' where id = 2")
+			exec(t, "delete from r10c_v_comp where (vcol collate utf8mb4_0900_as_cs) like 'a'")
+			require.Equal(t, [][2]string{{"1", "A"}}, queryIDStr(t, "select id, s from r10c_t order by id"))
+			exec(t, "insert into r10c_t values (2, 'a')")
+			exec(t, "delete from r10c_v_sel_cs where sc like 'a'")
+			require.Equal(t, [][2]string{{"1", "A"}}, queryIDStr(t, "select id, s from r10c_t order by id"))
+
+			// 2. Exact R10b-F1 implicit CHECK OPTION witness: ai_ci accepts ('A','a'), as_cs rejects with 1369.
+			exec(t, "create table r10c_tc_ci (id int primary key, s varchar(30) collate utf8mb4_0900_ai_ci, p varchar(30) collate utf8mb4_0900_ai_ci)")
+			exec(t, "create view r10c_vc_ci as select id, s, p from r10c_tc_ci where s like p with check option")
+			exec(t, "insert into r10c_vc_ci values (1, 'A', 'a')")
+			require.Equal(t, [][2]string{{"1", "A"}}, queryIDStr(t, "select id, s from r10c_tc_ci order by id"))
+			requireMySQLErr(t, execErr("insert into r10c_vc_ci values (2, 'A', 'b')"), 1369, "HY000")
+
+			exec(t, "create table r10c_tc_cs (id int primary key, s varchar(30) collate utf8mb4_0900_as_cs, p varchar(30) collate utf8mb4_0900_as_cs)")
+			exec(t, "create view r10c_vc_cs as select id, s, p from r10c_tc_cs where s like p with check option")
+			requireMySQLErr(t, execErr("insert into r10c_vc_cs values (1, 'A', 'a')"), 1369, "HY000")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r10c_tc_cs"))
+
+			// INSERT IGNORE & UPDATE IGNORE on implicit as_cs CHECK OPTION view must emit 1369 warnings and keep valid rows.
+			exec(t, "insert ignore into r10c_vc_cs values (1, 'A', 'a'), (2, 'a', 'a')")
+			assertWarnings(t, 1, "r10c_vc_cs", "INSERT IGNORE implicit as_cs CHECK OPTION")
+			require.Equal(t, [][2]string{{"2", "a"}}, queryIDStr(t, "select id, s from r10c_tc_cs order by id"))
+
+			requireMySQLErr(t, execErr("update r10c_vc_cs set s = 'A' where id = 2"), 1369, "HY000")
+			require.Equal(t, [][2]string{{"2", "a"}}, queryIDStr(t, "select id, s from r10c_tc_cs order by id"))
+
+			exec(t, "update ignore r10c_vc_cs set s = 'A' where id = 2")
+			assertWarnings(t, 1, "r10c_vc_cs", "UPDATE IGNORE implicit as_cs CHECK OPTION")
+			require.Equal(t, [][2]string{{"2", "a"}}, queryIDStr(t, "select id, s from r10c_tc_cs order by id"))
+
+			// ODKU against implicit as_cs CHECK OPTION (both incoming-row and updated-row rejection).
+			requireMySQLErr(t, execErr("insert into r10c_vc_cs values (2, 'a', 'a') on duplicate key update s = 'A'"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r10c_vc_cs values (3, 'A', 'a') on duplicate key update s = 'a'"), 1369, "HY000")
+			require.Equal(t, [][2]string{{"2", "a"}}, queryIDStr(t, "select id, s from r10c_tc_cs order by id"))
+
+			// Table-level DEFAULT COLLATE utf8mb4_0900_as_cs.
+			exec(t, "create table r10c_tc_tbl_cs (id int primary key, s varchar(30), p varchar(30)) default collate utf8mb4_0900_as_cs")
+			exec(t, "create view r10c_vc_tbl_cs as select id, s, p from r10c_tc_tbl_cs where s like p with check option")
+			requireMySQLErr(t, execErr("insert into r10c_vc_tbl_cs values (1, 'A', 'a')"), 1369, "HY000")
+			exec(t, "insert into r10c_vc_tbl_cs values (1, 'a', 'a')")
+			require.Equal(t, [][2]string{{"1", "a"}}, queryIDStr(t, "select id, s from r10c_tc_tbl_cs order by id"))
+
+			// 3. Subquery CHECK OPTION (projected slots + correlated outer-row LIKE) on as_cs vs ai_ci.
+			exec(t, "create table r10c_pats (id int primary key, pat varchar(30) collate utf8mb4_0900_ai_ci)")
+			exec(t, "insert into r10c_pats values (1, 'a')")
+			exec(t, "create view r10c_vc_sub_cs as select id, s, p from r10c_tc_cs where s like p and exists (select 1 from r10c_pats where id = 1) with check option")
+			exec(t, "create view r10c_vc_corr_cs as select id, s, p from r10c_tc_cs where exists (select 1 from r10c_pats rp where r10c_tc_cs.s like rp.pat) with check option")
+			exec(t, "create view r10c_vc_corr_ci as select id, s, p from r10c_tc_ci where exists (select 1 from r10c_pats rp where r10c_tc_ci.s like rp.pat) with check option")
+
+			exec(t, "delete from r10c_tc_cs")
+			requireMySQLErr(t, execErr("insert into r10c_vc_sub_cs values (1, 'A', 'a')"), 1369, "HY000")
+			exec(t, "insert ignore into r10c_vc_sub_cs values (1, 'A', 'a'), (2, 'a', 'a')")
+			assertWarnings(t, 1, "r10c_vc_sub_cs", "INSERT IGNORE subquery as_cs CHECK OPTION")
+			require.Equal(t, [][2]string{{"2", "a"}}, queryIDStr(t, "select id, s from r10c_tc_cs order by id"))
+			requireMySQLErr(t, execErr("update r10c_vc_sub_cs set s = 'A' where id = 2"), 1369, "HY000")
+			exec(t, "update ignore r10c_vc_sub_cs set s = 'A' where id = 2")
+			assertWarnings(t, 1, "r10c_vc_sub_cs", "UPDATE IGNORE subquery as_cs CHECK OPTION")
+			require.Equal(t, [][2]string{{"2", "a"}}, queryIDStr(t, "select id, s from r10c_tc_cs order by id"))
+
+			// Correlated subquery LIKE on outer column: as_cs rejects 'A', ai_ci accepts 'A'.
+			requireMySQLErr(t, execErr("insert into r10c_vc_corr_cs values (3, 'A', 'a')"), 1369, "HY000")
+			exec(t, "insert into r10c_vc_corr_cs values (3, 'a', 'a')")
+			requireMySQLErr(t, execErr("update r10c_vc_corr_cs set s = 'A' where id = 3"), 1369, "HY000")
+			exec(t, "insert into r10c_vc_corr_ci values (10, 'A', 'a')")
+			require.Equal(t, 2, queryInt(t, "select count(*) from r10c_tc_ci"))
+
+			// 4. Chained LOCAL vs CASCADED CHECK OPTION over implicit as_cs base table.
+			exec(t, "create view r10c_ch_base as select id, s as s1, p as p1 from r10c_tc_cs where s like p")
+			exec(t, "create view r10c_ch_casc as select id, s1, p1 from r10c_ch_base where id > 0 with cascaded check option")
+			exec(t, "create view r10c_ch_loc as select id, s1, p1 from r10c_ch_base where id > 0 with local check option")
+			requireMySQLErr(t, execErr("insert into r10c_ch_casc values (20, 'A', 'a')"), 1369, "HY000")
+			exec(t, "insert into r10c_ch_loc values (20, 'A', 'a')")
+			// Row 20 is outside r10c_ch_base (s like p under as_cs is false), so DELETE through r10c_ch_loc removes 0 rows.
+			exec(t, "delete from r10c_ch_loc where id = 20")
+			require.Equal(t, 1, queryInt(t, "select count(*) from r10c_tc_cs where id = 20"))
+
+			// 5. ODKU & UPDATE implicit 0900 column LIKE on views with as_cs vs ai_ci columns.
+			exec(t, "create view r10c_v_cs as select id, s as vcol, p as pcol from r10c_tc_cs")
+			exec(t, "insert into r10c_v_cs values (20, 'A', 'a') on duplicate key update pcol = if(vcol like 'a', 'matched', 'nomatch')")
+			require.Equal(t, [][2]string{{"20", "nomatch"}}, queryIDStr(t, "select id, p from r10c_tc_cs where id = 20"))
+			exec(t, "update r10c_v_cs set pcol = if(vcol like 'a', 'u_matched', 'u_nomatch') where id = 20")
+			require.Equal(t, [][2]string{{"20", "u_nomatch"}}, queryIDStr(t, "select id, p from r10c_tc_cs where id = 20"))
+
+			exec(t, "create view r10c_v_ci as select id, s as vcol, p as pcol from r10c_tc_ci")
+			exec(t, "insert into r10c_v_ci values (1, 'A', 'a') on duplicate key update pcol = if(vcol like 'a', 'matched', 'nomatch')")
+			require.Equal(t, [][2]string{{"1", "matched"}}, queryIDStr(t, "select id, p from r10c_tc_ci where id = 1"))
+			exec(t, "update r10c_v_ci set pcol = if(vcol like 'a', 'u_matched', 'u_nomatch') where id = 1")
+			require.Equal(t, [][2]string{{"1", "u_matched"}}, queryIDStr(t, "select id, p from r10c_tc_ci where id = 1"))
+
+			// DML RETURNING on views remains rejected (F3 contract preserved).
+			retErr := execErr("insert into r10c_v_cs values (21, 'A', 'a') returning vcol like 'a'")
+			require.Error(t, retErr)
+			require.Contains(t, retErr.Error(), "DML RETURNING does not support view")
+		})
 	})
 }

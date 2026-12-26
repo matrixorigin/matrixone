@@ -1112,16 +1112,18 @@ func validateViewDefinitionForCheckOption(
 				}
 				continue
 			}
-			if expr.NumParts == 1 || matchesViewSourceQualifier(ctx, expr.TblName(), expr.DbName(), srcQualifier, srcName, srcDB, srcAlias != "") {
+			if expr.ExplicitCollation == "" && (expr.NumParts == 1 || matchesViewSourceQualifier(ctx, expr.TblName(), expr.DbName(), srcQualifier, srcName, srcDB, srcAlias != "")) {
 				if ic, exists := innerColMap[sqlcompat.ToLower(expr.ColName())]; exists && ic.baseCol != "" {
 					hasUpdatableCol = true
 				}
 			}
 		default:
-			if u, isCol := unwrapParenExpr(se.Expr).(*tree.UnresolvedName); isCol && !u.Star {
-				if u.NumParts == 1 || matchesViewSourceQualifier(ctx, u.TblName(), u.DbName(), srcQualifier, srcName, srcDB, srcAlias != "") {
-					if ic, exists := innerColMap[sqlcompat.ToLower(u.ColName())]; exists && ic.baseCol != "" {
-						hasUpdatableCol = true
+			if explicitLikeCollation(se.Expr) == "" {
+				if u, isCol := unwrapParenExpr(se.Expr).(*tree.UnresolvedName); isCol && !u.Star {
+					if u.NumParts == 1 || matchesViewSourceQualifier(ctx, u.TblName(), u.DbName(), srcQualifier, srcName, srcDB, srcAlias != "") {
+						if ic, exists := innerColMap[sqlcompat.ToLower(u.ColName())]; exists && ic.baseCol != "" {
+							hasUpdatableCol = true
+						}
 					}
 				}
 			}
@@ -1348,7 +1350,7 @@ func resolveUpdatableView(
 
 			// Check whether expression is a simple column reference.
 			unwrapped := unwrapParenExpr(se.Expr)
-			if u, isCol := unwrapped.(*tree.UnresolvedName); isCol && !u.Star {
+			if u, isCol := unwrapped.(*tree.UnresolvedName); isCol && !u.Star && explicitLikeCollation(se.Expr) == "" {
 				if u.NumParts > 1 {
 					if !matchesViewSourceQualifier(ctx, u.TblName(), u.DbName(), srcQualifier, layer.sourceName, layer.sourceDB, layer.sourceAlias != "") {
 						return nil, moerr.NewBadView(ctx.GetContext(), layer.db, layer.name)
@@ -1617,6 +1619,23 @@ func matchesViewSourceQualifier(
 	return true
 }
 
+func applyExplicitCollation(expr tree.Expr, explicitCollation string) tree.Expr {
+	if expr == nil || explicitCollation == "" {
+		return expr
+	}
+	switch e := expr.(type) {
+	case *tree.UnresolvedName:
+		if !e.Star {
+			e.ExplicitCollation = explicitCollation
+			return e
+		}
+	case *tree.ParenExpr:
+		e.ExplicitCollation = explicitCollation
+		return e
+	}
+	return &tree.ParenExpr{Expr: expr, ExplicitCollation: explicitCollation}
+}
+
 func wrapForSubstitution(expr tree.Expr, targetAlias string, keepViewBaseRow bool) tree.Expr {
 	cloned := cloneTreeNode(expr)
 	if !keepViewBaseRow {
@@ -1638,10 +1657,14 @@ func rebindBaseRowQualifier(e tree.Expr, targetAlias string) tree.Expr {
 	res, _ := rewriteTreeExpr(e, func(node tree.Expr) (tree.Expr, bool, error) {
 		if n, ok := node.(*tree.UnresolvedName); ok {
 			if n.ViewBaseRow && !n.Star {
+				var out *tree.UnresolvedName
 				if targetAlias == "" {
-					return tree.NewUnresolvedName(tree.NewCStr(n.ColNameOrigin(), 1)), true, nil
+					out = tree.NewUnresolvedName(tree.NewCStr(n.ColNameOrigin(), 1))
+				} else {
+					out = tree.NewUnresolvedName(tree.NewCStr(targetAlias, 1), tree.NewCStr(n.ColNameOrigin(), 1))
 				}
-				return tree.NewUnresolvedName(tree.NewCStr(targetAlias, 1), tree.NewCStr(n.ColNameOrigin(), 1)), true, nil
+				out.ExplicitCollation = n.ExplicitCollation
+				return out, true, nil
 			}
 			return node, true, nil
 		}
@@ -2018,11 +2041,12 @@ func (rw *viewExprRewriter) rewriteExpr(e tree.Expr) (tree.Expr, error) {
 			fnName := funcExprLowerName(n)
 			if ((rw.allowValuesFunc && fnName == "values") || fnName == "default") && len(n.Exprs) == 1 {
 				if u, ok := unwrapParenExpr(n.Exprs[0]).(*tree.UnresolvedName); ok && !u.Star {
+					outerColl := explicitLikeCollation(n.Exprs[0])
 					repl, err := rw.rewriteColRef(u)
 					if err != nil {
 						return nil, true, err
 					}
-					n.Exprs[0] = repl
+					n.Exprs[0] = applyExplicitCollation(repl, outerColl)
 					return n, true, nil
 				}
 			}
@@ -2433,6 +2457,14 @@ func (rw *viewExprRewriter) substituteMapping(m viewColumnMapping, outAlias stri
 }
 
 func (rw *viewExprRewriter) rewriteColRef(u *tree.UnresolvedName) (tree.Expr, error) {
+	repl, err := rw.rewriteColRefInner(u)
+	if err != nil {
+		return nil, err
+	}
+	return applyExplicitCollation(repl, u.ExplicitCollation), nil
+}
+
+func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName) (tree.Expr, error) {
 	if u.ViewBaseRow {
 		return u, nil
 	}
@@ -4021,6 +4053,7 @@ func bindViewCheckExprAgainstTable(
 	}
 	binding := NewBinding(0, -1, tableDef.DbName, tableDef.Name, tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
 	binding.isViewBaseRow = true
+	binding.colSourceTable = tableDef
 	checkBindCtx.bindings = []*Binding{binding}
 	checkBindCtx.bindingByTag[0] = binding
 
@@ -4111,6 +4144,7 @@ func bindViewCheckExprOnNode(
 	}
 	binding := NewBinding(inputTag, lastNodeID, tableDef.DbName, tableDef.Name, tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
 	binding.isViewBaseRow = true
+	binding.colSourceTable = tableDef
 	checkBindCtx.bindings = []*Binding{binding}
 	checkBindCtx.bindingByTag[inputTag] = binding
 
@@ -4457,6 +4491,7 @@ func (builder *QueryBuilder) applyViewDMLTargetOccurrence(nodeID int32, alias st
 		}
 		binding := NewBinding(scanTag, nodeID, tableDef.DbName, tableDef.Name, tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
 		binding.isViewBaseRow = true
+		binding.colSourceTable = tableDef
 		layerCtx.bindings = []*Binding{binding}
 		layerCtx.bindingByTag[scanTag] = binding
 

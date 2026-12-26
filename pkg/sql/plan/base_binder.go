@@ -3799,6 +3799,9 @@ func (b *baseBinder) bindFuncWithArgs(
 		if err != nil {
 			return nil, err
 		}
+		if collation == "" && enumPlainTextLiteral(args[0]) {
+			collation = b.declared0900ColumnCollation(args[1])
+		}
 		switch collation {
 		case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
 			name = "_unicode_ci_like"

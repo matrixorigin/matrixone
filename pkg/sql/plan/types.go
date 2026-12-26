@@ -931,6 +931,10 @@ type Binding struct {
 	indexBackfillRaw bool
 	// Updatable-view predicate/check binding matched only by ViewBaseRow AST refs.
 	isViewBaseRow bool
+	// Optional physical table metadata for synthetic or projected bindings (such as
+	// updatable-view CHECK OPTION bindings) whose nodeId is -1 or whose projected
+	// slot indices do not match TableDef.Cols positions.
+	colSourceTable *TableDef
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)

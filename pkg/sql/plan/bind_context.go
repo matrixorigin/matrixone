@@ -803,7 +803,11 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			if binding, ok := bc.bindingByCol[col]; ok {
 				if binding != nil {
 					if list := bc.outerUsingCols[col]; len(list) >= 2 {
-						return makeCoalesceUsingExprFromList(list, col, bc.lower), nil
+						coalesced := makeCoalesceUsingExprFromList(list, col, bc.lower)
+						if exprImpl.ExplicitCollation != "" {
+							return &tree.ParenExpr{Expr: coalesced, ExplicitCollation: exprImpl.ExplicitCollation}, nil
+						}
+						return coalesced, nil
 					}
 					exprImpl.NumParts = 2
 					exprImpl.CStrParts[1] = tree.NewCStr(binding.table, bc.lower)

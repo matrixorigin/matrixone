@@ -170,7 +170,7 @@ func explicitLikeCollation(ast tree.Expr) string {
 			break
 		}
 		if paren.ExplicitCollation != "" {
-			return paren.ExplicitCollation
+			return strings.ToLower(paren.ExplicitCollation)
 		}
 		ast = paren.Expr
 	}
@@ -178,9 +178,9 @@ func explicitLikeCollation(ast tree.Expr) string {
 	case *tree.NumVal:
 		return strings.ToLower(v.ExplicitCollation)
 	case *tree.UnresolvedName:
-		return v.ExplicitCollation
+		return strings.ToLower(v.ExplicitCollation)
 	case *tree.ParamExpr:
-		return v.ExplicitCollation
+		return strings.ToLower(v.ExplicitCollation)
 	}
 	return ""
 }
@@ -203,23 +203,62 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 		return patternExplicit, nil
 	}
 
-	// For existing 4.2 tables the column declaration is retained in the
-	// CREATE SQL, not the storage selector.
-	if subject == nil {
-		return "", nil
+	return b.declared0900ColumnCollation(subject), nil
+}
+
+// declared0900ColumnCollation resolves a column's declared 0900 collation from
+// its physical table CREATE SQL, supporting regular table-scan bindings,
+// correlated outer-row references, and synthetic/projected bindings carrying
+// colSourceTable metadata (such as updatable-view CHECK OPTION bindings).
+func (b *baseBinder) declared0900ColumnCollation(expr *Expr) string {
+	if expr == nil || b.ctx == nil || b.builder == nil {
+		return ""
 	}
-	col := subject.GetCol()
-	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
-		return "", nil
+	var relPos, colPos int32
+	if col := expr.GetCol(); col != nil {
+		relPos, colPos = col.RelPos, col.ColPos
+	} else if corr := expr.GetCorr(); corr != nil {
+		relPos, colPos = corr.RelPos, corr.ColPos
+	} else {
+		return ""
 	}
-	binding := b.ctx.bindingByTag[col.RelPos]
-	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
-		return "", nil
+	var binding *Binding
+	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
+		if found := ctx.bindingByTag[relPos]; found != nil {
+			binding = found
+			break
+		}
 	}
-	table := b.builder.qry.Nodes[binding.nodeId].TableDef
-	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
-		return "", nil
+	var table *TableDef
+	var colName string
+	if binding == nil {
+		if ondup, ok := b.impl.(*OndupUpdateBinder); ok && ondup.tableDef != nil &&
+			(relPos == ondup.scanTag || relPos == ondup.selectTag) &&
+			colPos >= 0 && int(colPos) < len(ondup.tableDef.Cols) {
+			table = ondup.tableDef
+			colName = ondup.tableDef.Cols[colPos].Name
+		} else {
+			return ""
+		}
+	} else if binding.colSourceTable != nil {
+		table = binding.colSourceTable
+		if colPos < 0 || int(colPos) >= len(binding.cols) {
+			return ""
+		}
+		colName = binding.cols[colPos]
+	} else {
+		if b.builder.qry == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+			return ""
+		}
+		table = b.builder.qry.Nodes[binding.nodeId].TableDef
+		if table == nil || colPos < 0 || int(colPos) >= len(table.Cols) {
+			return ""
+		}
+		colName = table.Cols[colPos].Name
+	}
+	if table == nil || colName == "" || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
+		return ""
 	}
 	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
-	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
+	return effectiveColumnCollation(columns, tableDefault, colName)
 }

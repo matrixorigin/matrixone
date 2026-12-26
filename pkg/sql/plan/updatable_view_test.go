@@ -3084,3 +3084,240 @@ func TestUpdatableViewR10InsertIgnoreSubqueryOrder(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdatableViewR10cLikeCollationPreservation(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: pk},
+			Default: &plan.Default{NullAbility: !pk},
+		}
+	}
+	varcharCol := func(name string) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_varchar), Width: 30},
+			Default: &plan.Default{NullAbility: true},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, createSQL string, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Createsql:     createSQL,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+			Pkey:          &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]},
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	registerTable("r10c_t_ci", 993001,
+		"CREATE TABLE r10c_t_ci (id INT PRIMARY KEY, s VARCHAR(30) COLLATE utf8mb4_0900_ai_ci, p VARCHAR(30) COLLATE utf8mb4_0900_ai_ci)",
+		[]*plan.ColDef{intCol("id", true), varcharCol("s"), varcharCol("p"), rowIDCol})
+	registerTable("r10c_t_cs", 993002,
+		"CREATE TABLE r10c_t_cs (id INT PRIMARY KEY, s VARCHAR(30) COLLATE utf8mb4_0900_as_cs, p VARCHAR(30) COLLATE utf8mb4_0900_as_cs)",
+		[]*plan.ColDef{intCol("id", true), varcharCol("s"), varcharCol("p"), rowIDCol})
+	registerTable("r10c_t_tbl_cs", 993003,
+		"CREATE TABLE r10c_t_tbl_cs (id INT PRIMARY KEY, s VARCHAR(30), p VARCHAR(30)) DEFAULT COLLATE utf8mb4_0900_as_cs",
+		[]*plan.ColDef{intCol("id", true), varcharCol("s"), varcharCol("p"), rowIDCol})
+	registerTable("r10c_aux", 993004,
+		"CREATE TABLE r10c_aux (id INT PRIMARY KEY, pat VARCHAR(30) COLLATE utf8mb4_0900_ai_ci)",
+		[]*plan.ColDef{intCol("id", true), varcharCol("pat"), rowIDCol})
+
+	registerMockUpdatableView(t, baseCtx, db, "r10c_v_ci",
+		"create view r10c_v_ci as select id, s as vcol, p as pcol from r10c_t_ci",
+		993101, []string{"id", "vcol", "pcol"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_v_chain",
+		"create view r10c_v_chain as select id, vcol as vcol2, pcol as pcol2 from r10c_v_ci",
+		993102, []string{"id", "vcol2", "pcol2"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_v_comp",
+		"create view r10c_v_comp as select id, concat(s, '') as vcol, p as pcol from r10c_t_ci",
+		993103, []string{"id", "vcol", "pcol"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_v_sel_cs",
+		"create view r10c_v_sel_cs as select id, (s collate utf8mb4_0900_as_cs) as sc from r10c_t_ci",
+		993104, []string{"id", "sc"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_ci",
+		"create view r10c_vc_ci as select id, s, p from r10c_t_ci where s like p with check option",
+		993105, []string{"id", "s", "p"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_cs",
+		"create view r10c_vc_cs as select id, s, p from r10c_t_cs where s like p with check option",
+		993106, []string{"id", "s", "p"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_tbl_cs",
+		"create view r10c_vc_tbl_cs as select id, s, p from r10c_t_tbl_cs where s like p with check option",
+		993107, []string{"id", "s", "p"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_sub_cs",
+		"create view r10c_vc_sub_cs as select id, s, p from r10c_t_cs where s like p and exists (select 1 from r10c_aux where id > 0) with check option",
+		993108, []string{"id", "s", "p"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_corr_cs",
+		"create view r10c_vc_corr_cs as select id, s, p from r10c_t_cs where exists (select 1 from r10c_aux a where r10c_t_cs.s like a.pat) with check option",
+		993109, []string{"id", "s", "p"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_sub_ci",
+		"create view r10c_vc_sub_ci as select id, s, p from r10c_t_ci where s like p and exists (select 1 from r10c_aux where id > 0) with check option",
+		993110, []string{"id", "s", "p"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_explicit_conflict",
+		"create view r10c_vc_explicit_conflict as select id, vcol, pcol from r10c_v_ci where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs) with check option",
+		993111, []string{"id", "vcol", "pcol"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_explicit_override",
+		"create view r10c_vc_explicit_override as select id, vcol, pcol from r10c_v_ci where (vcol collate utf8mb4_0900_as_cs) like pcol with check option",
+		993112, []string{"id", "vcol", "pcol"})
+	registerMockUpdatableView(t, baseCtx, db, "r10c_vc_lit_cs",
+		"create view r10c_vc_lit_cs as select id, s, p from r10c_t_cs where 'A' like p with check option",
+		993113, []string{"id", "s", "p"})
+
+	findUnicodeCILikeFlags := func(q *plan.Query) []bool {
+		var flags []bool
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func.GetObjName() == "_unicode_ci_like" && len(fn.Args) == 4 {
+					if lit := fn.Args[3].GetLit(); lit != nil {
+						flags = append(flags, lit.GetBval())
+					}
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+		}
+		for _, n := range q.Nodes {
+			if n == nil {
+				continue
+			}
+			for _, f := range n.FilterList {
+				walk(f)
+			}
+			for _, p := range n.ProjectList {
+				walk(p)
+			}
+			for _, o := range n.OnList {
+				walk(o)
+			}
+			if actions := n.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+				for _, act := range actions.UpdateChecks {
+					walk(act)
+				}
+				for _, act := range actions.InsertChecks {
+					walk(act)
+				}
+			}
+		}
+		return flags
+	}
+
+	t.Run("explicit conflicting LIKE collations raise 1267 across view DML and stored predicates", func(t *testing.T) {
+		for _, sql := range []string{
+			"delete from r10c_v_ci where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"delete from r10c_v_ci where (vcol collate utf8mb4_0900_ai_ci) not like ('a' collate utf8mb4_0900_as_cs)",
+			"delete from r10c_v_ci where ('a' collate utf8mb4_0900_as_cs) like (vcol collate utf8mb4_0900_ai_ci)",
+			"delete a from r10c_v_ci as a where (a.vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"update r10c_v_ci set pcol = 'x' where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"delete from r10c_v_chain where (vcol2 collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"delete from r10c_v_comp where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"delete from r10c_v_sel_cs where (sc collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"insert into r10c_v_ci (id, vcol, pcol) values (1, 'A', 'a') on duplicate key update pcol = if((vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs), 'x', 'y')",
+			"insert into r10c_vc_explicit_conflict values (1, 'a', 'a')",
+			"delete from r10c_vc_explicit_conflict where id = 1",
+			"delete v from r10c_v_ci v left join (select id, s as vcol from r10c_t_ci) r using (vcol) where (vcol collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+			"select a.id from r10c_t_ci a full join r10c_t_cs b using (s) where (s collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs)",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.Error(t, err, "expected 1267 Illegal mix of collations for %s", sql)
+			require.Contains(t, err.Error(), "Illegal mix of collations", sql)
+		}
+	})
+
+	t.Run("view SELECT explicit COLLATE marks column read-only and preserves as_cs in LIKE", func(t *testing.T) {
+		p, err := buildMockPlanForSQL(t, ctx, "delete from r10c_v_sel_cs where sc like 'a'", false)
+		require.NoError(t, err)
+		flags := findUnicodeCILikeFlags(p.GetQuery())
+		require.NotEmpty(t, flags, "SELECT-list COLLATE utf8mb4_0900_as_cs must emit 4-arg _unicode_ci_like")
+		for _, f := range flags {
+			require.True(t, f, "SELECT-list COLLATE utf8mb4_0900_as_cs must survive rewrite")
+		}
+
+		_, err = buildMockPlanForSQL(t, ctx, "update r10c_v_sel_cs set sc = 'b' where id = 1", false)
+		require.Error(t, err, "collated view SELECT expression should not be directly updatable")
+	})
+
+	t.Run("explicit COLLATE override on view column survives in DELETE, UPDATE, and CHECK OPTION", func(t *testing.T) {
+		for _, tc := range []struct {
+			sql      string
+			wantCS   bool
+			minCount int
+		}{
+			{"delete from r10c_v_ci where (vcol collate utf8mb4_0900_as_cs) like pcol", true, 1},
+			{"delete from r10c_v_ci where vcol like (pcol collate utf8mb4_0900_as_cs)", true, 1},
+			{"delete from r10c_v_comp where (vcol collate utf8mb4_0900_as_cs) like 'a'", true, 1},
+			{"insert into r10c_vc_explicit_override values (1, 'A', 'a')", true, 1},
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
+			require.NoError(t, err, tc.sql)
+			flags := findUnicodeCILikeFlags(p.GetQuery())
+			require.GreaterOrEqual(t, len(flags), tc.minCount, "expected _unicode_ci_like(4-arg) for %s", tc.sql)
+			for _, f := range flags {
+				require.Equal(t, tc.wantCS, f, tc.sql)
+			}
+		}
+	})
+
+	t.Run("implicit declared 0900 collation survives scalar and subquery CHECK OPTION on INSERT and UPDATE", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			sql    string
+			wantCS bool
+		}{
+			{"scalar INSERT ai_ci", "insert into r10c_vc_ci values (1, 'A', 'a')", false},
+			{"scalar INSERT as_cs", "insert into r10c_vc_cs values (1, 'A', 'a')", true},
+			{"scalar INSERT table default as_cs", "insert into r10c_vc_tbl_cs values (1, 'A', 'a')", true},
+			{"scalar UPDATE as_cs", "update r10c_vc_cs set s = 'A' where id = 1", true},
+			{"subquery INSERT ai_ci", "insert into r10c_vc_sub_ci values (1, 'A', 'a')", false},
+			{"subquery INSERT as_cs", "insert into r10c_vc_sub_cs values (1, 'A', 'a')", true},
+			{"subquery UPDATE as_cs (shifted projected slots)", "update r10c_vc_sub_cs set s = 'A' where id = 1", true},
+			{"correlated subquery INSERT as_cs", "insert into r10c_vc_corr_cs values (1, 'A', 'a')", true},
+			{"correlated subquery UPDATE as_cs", "update r10c_vc_corr_cs set s = 'A' where id = 1", true},
+			{"plain literal LIKE declared as_cs column", "insert into r10c_vc_lit_cs values (1, 'a', 'a')", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
+				require.NoError(t, err, tc.sql)
+				flags := findUnicodeCILikeFlags(p.GetQuery())
+				require.NotEmpty(t, flags, "expected _unicode_ci_like(4-arg) with 0900 collation for %s", tc.sql)
+				for _, f := range flags {
+					require.Equal(t, tc.wantCS, f, "wrong case-sensitivity flag for %s", tc.sql)
+				}
+			})
+		}
+	})
+}
