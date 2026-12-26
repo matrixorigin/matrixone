@@ -244,7 +244,7 @@ func (c *Controller) handleCustomized(cmd *controlCmd) {
 	}
 }
 
-func (cmd *controlCmd) finishModeSwitch(name string, start time.Time, err error, steps stepFuncs) {
+func (c *controlCmd) finishModeSwitch(name string, start time.Time, err error, steps stepFuncs) {
 	logger := logutil.Info
 	var rollbackErr error
 	if err != nil {
@@ -256,12 +256,12 @@ func (cmd *controlCmd) finishModeSwitch(name string, start time.Time, err error,
 		}
 	}
 	logger(name+"-Done",
-		zap.String("cmd", cmd.String()),
+		zap.String("cmd", c.String()),
 		zap.Duration("duration", time.Since(start)),
 		zap.NamedError("rollback-error", rollbackErr),
 		zap.Error(err),
 	)
-	cmd.setError(err)
+	c.setError(err)
 }
 
 func (c *Controller) handleToReplayCmd(cmd *controlCmd) {

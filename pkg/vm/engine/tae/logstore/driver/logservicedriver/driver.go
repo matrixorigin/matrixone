@@ -16,7 +16,6 @@ package logservicedriver
 
 import (
 	"context"
-	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 )
@@ -236,11 +236,11 @@ func (d *LogServiceDriver) CheckWriteTail(ctx context.Context) error {
 		return err
 	}
 	defer client.Putback()
-	ctx, cancel := context.WithTimeout(ctx, DefaultOneTryTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, DefaultOneTryTimeout, moerr.CauseReadFromLogService)
 	defer cancel()
 	truncated, err := client.wrapped.GetTruncatedLsn(ctx)
 	if err != nil {
-		return fmt.Errorf("check WAL truncation before promotion: %w", err)
+		return errutil.Wrap(moerr.AttachCause(ctx, err), "check WAL truncation before promotion")
 	}
 	if truncated > covered {
 		return moerr.NewInternalErrorNoCtxf("WAL truncated through %d beyond local position %d, reopen the replica before promotion", truncated, covered)
@@ -251,7 +251,7 @@ func (d *LogServiceDriver) CheckWriteTail(ctx context.Context) error {
 		}
 		records, next, err := client.wrapped.Read(ctx, first, DefaultRecordSize)
 		if err != nil {
-			return fmt.Errorf("check WAL tail before promotion: %w", err)
+			return errutil.Wrap(moerr.AttachCause(ctx, err), "check WAL tail before promotion")
 		}
 		// An untruncated anchor must still be present in an inclusive read.
 		if first == covered && (len(records) == 0 || records[0].Lsn != covered) {
