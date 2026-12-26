@@ -47,10 +47,11 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 		return nil, nil
 	}
 
-	// A later index rename can reassign the old logical name. Group
-	// only identical payloads and address the actual backing tables.
+	// The deferred catalog update runs after REINDEX and AUTO_UPDATE.
+	// Keep only the INCLUDE change and the original backing tables here.
+	// A logical name can be reassigned before the update runs.
 	groups := make(map[string][]string)
-	var paramsOrder []string
+	var includeOrder []string
 	for _, indexDef := range tableDef.Indexes {
 		if indexDef == nil || !strings.EqualFold(indexDef.IndexAlgo, algo) {
 			continue
@@ -88,20 +89,24 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 			return nil, err
 		}
 		indexDef.IndexAlgoParams = algoParams
-		if _, seen := groups[algoParams]; !seen {
-			paramsOrder = append(paramsOrder, algoParams)
+		if _, seen := groups[encodedIncludeColumns]; !seen {
+			includeOrder = append(includeOrder, encodedIncludeColumns)
 		}
-		groups[algoParams] = append(groups[algoParams], sqlquote.String(indexDef.IndexTableName))
+		groups[encodedIncludeColumns] = append(groups[encodedIncludeColumns], sqlquote.String(indexDef.IndexTableName))
 	}
 
-	if len(paramsOrder) == 0 {
+	if len(includeOrder) == 0 {
 		return nil, nil
 	}
-	sqls := make([]string, 0, len(paramsOrder))
-	for _, params := range paramsOrder {
+	sqls := make([]string, 0, len(includeOrder))
+	for _, columns := range includeOrder {
+		// Match the key migration above without replacing build options
+		// or the typed session_vars of the current catalog row.
 		sqls = append(sqls, fmt.Sprintf(
-			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and index_table_name in (%s) ; ",
-			sqlquote.String(params), tableDef.TblId, strings.Join(groups[params], ", ")))
+			"update `mo_catalog`.`mo_indexes` set algo_params = "+
+				"json_set(json_remove(algo_params, '$.include_columns'), '$.included_columns', %s) "+
+				"where table_id = %d and index_table_name in (%s) ; ",
+			sqlquote.String(columns), tableDef.TblId, strings.Join(groups[columns], ", ")))
 	}
 	return sqls, nil
 }

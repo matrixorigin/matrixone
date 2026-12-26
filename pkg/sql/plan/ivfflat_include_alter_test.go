@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -88,7 +89,8 @@ func TestUpdateRenameColumnInTableDefRenamesIvfIncludeMetadata(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"[\\"headline\\",\\"category\\"]","lists":"2","op_type":"vector_l2_ops"}'`)
+	require.Contains(t, sqls[0], "'$.included_columns', "+sqlquote.String(`["headline","category"]`))
+	require.NotContains(t, sqls[0], "lists")
 	require.Contains(t, sqls[0], "index_table_name in ('meta_tbl', 'centroids_tbl', 'entries_tbl')")
 
 	for _, indexDef := range tableDef.Indexes {
@@ -124,7 +126,9 @@ func TestRenameIncludedColumnsForAlgoSyncsAlgoParams(t *testing.T) {
 	sqls, err := renameIncludedColumnsForAlgo(tableDef, catalog.MoIndexCagraAlgo.ToString(), "title", "headline")
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"headline,category","op_type":"vector_l2_ops"}'`)
+	require.Contains(t, sqls[0], "json_remove(algo_params, '$.include_columns')")
+	require.Contains(t, sqls[0], "'$.included_columns', 'headline,category'")
+	require.NotContains(t, sqls[0], "op_type")
 
 	for _, indexDef := range tableDef.Indexes {
 		require.Equal(t, []string{"headline", "category"}, indexDef.IncludedColumns)
@@ -155,7 +159,9 @@ func TestRenameIncludedColumnsForAlgoFallsBackToLegacyAlgoParams(t *testing.T) {
 	sqls, err := renameIncludedColumnsForAlgo(tableDef, catalog.MoIndexCagraAlgo.ToString(), "title", "headline")
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"headline,category","op_type":"vector_l2_ops"}'`)
+	require.Contains(t, sqls[0], "json_remove(algo_params, '$.include_columns')")
+	require.Contains(t, sqls[0], "'$.included_columns', 'headline,category'")
+	require.NotContains(t, sqls[0], "op_type")
 
 	for _, indexDef := range tableDef.Indexes {
 		require.Equal(t, []string{"headline", "category"}, indexDef.IncludedColumns)
