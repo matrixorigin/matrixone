@@ -131,6 +131,47 @@ type writerFunc func([]byte) (int, error)
 
 func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
 
+func TestFailedReadPreservesReplacementReader(t *testing.T) {
+	for _, backend := range []string{"MEM", "DISK", "DISK-ETL", "S3"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			fs := newReadContractFS(t, backend, t.TempDir(), false)
+			require.NoError(t, fs.Write(ctx, IOVector{
+				FilePath: "obj", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+			}))
+
+			var out io.ReadCloser
+			failed := IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+				{Size: 2, ReadCloserForRead: &out},
+				{Offset: 5, Size: 1, WriterForRead: writerFunc(func([]byte) (int, error) {
+					return 0, io.ErrClosedPipe
+				})},
+			}}
+			require.ErrorIs(t, fs.Read(ctx, &failed), io.ErrClosedPipe)
+			if out != nil {
+				require.NoError(t, out.Close())
+				out = nil
+			}
+
+			// A second read can reuse the output variable before deferred
+			// cleanup of the failed vector runs.
+			next := IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+				{Offset: 2, Size: 3, ReadCloserForRead: &out},
+			}}
+			require.NoError(t, fs.Read(ctx, &next))
+			defer next.Release()
+			require.NotNil(t, out)
+			defer out.Close()
+			failed.ReleaseReadResultOnError()
+			require.NotNil(t, out)
+			data, err := io.ReadAll(out)
+			require.NoError(t, err)
+			require.Equal(t, "cde", string(data))
+		})
+	}
+}
+
 // A named decoder returns different bytes from the raw extent. Prime it first,
 // then check each caller destination whether the bytes come from disk or storage.
 func TestFileServiceReadDestinations(t *testing.T) {
