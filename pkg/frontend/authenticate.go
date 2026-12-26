@@ -11587,8 +11587,9 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	var body string
 	if cf.Language == string(tree.SQL) {
-		body = cf.Body
-		if cf.Routine != nil {
+		if cf.Routine == nil {
+			body = plan2.LegacySQLBody(cf.Body)
+		} else {
 			body, err = plan2.CompileSQLRoutine(execCtx.reqCtx, cf, sessionSQLModeForParser(ses))
 			if err != nil {
 				return err

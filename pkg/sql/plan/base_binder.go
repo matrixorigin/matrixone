@@ -211,9 +211,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			typeScopes, _ := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
 			if typeScopes != nil && i < len(*typeScopes) {
 				if target, found := (*typeScopes)[i][name]; found {
-					if isEnumPlanType(&target) {
-						// Procedure locals hold labels. Rebuild the ordinal using
-						// the declared domain before applying column display rules.
+					if isEnumOrSetPlanType(&target) {
+						// Rebuild the ordinal or bitmap from the local's labels
+						// before applying the usual column display rules.
 						stored, err := makePlan2AssignmentCastExpr(b.GetContext(), expr, target)
 						if err != nil || b.bindRawMySQLSpecialType || exprImpl.StoredValue {
 							return stored, err
@@ -4494,7 +4494,7 @@ func (b *baseBinder) bindCatalogFunction(schema, name string, astArgs []tree.Exp
 				break
 			}
 		}
-		if before.unsafeOperands != b.builder.unsafeUdfOperands && strings.HasPrefix(udf.Body, sqlRoutinePrefix) {
+		if _, routine := splitSQLRoutine(udf.Body); routine && before.unsafeOperands != b.builder.unsafeUdfOperands {
 			return nil, moerr.NewNotSupported(b.GetContext(), "volatile argument in a scalar SQL routine")
 		}
 	}
@@ -4785,7 +4785,7 @@ func bindFuncExprImplUdf(
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
 		}
-		body, routine := strings.CutPrefix(udf.Body, sqlRoutinePrefix)
+		body, routine := splitSQLRoutine(udf.Body)
 		if routine && b.ctx != nil {
 			// Resolve unqualified tables and nested calls in the defining
 			// database. Leave the session and sibling expressions untouched.

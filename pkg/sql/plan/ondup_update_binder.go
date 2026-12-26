@@ -41,12 +41,11 @@ func NewOndupUpdateBinder(sysCtx context.Context, builder *QueryBuilder, ctx *Bi
 
 func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	if funcExpr, ok := astExpr.(*tree.FuncExpr); ok {
-		funcRef, ok := funcExpr.Func.FunctionReference.(*tree.UnresolvedName)
-		if !ok {
+		if _, ok := funcExpr.Func.FunctionReference.(*tree.UnresolvedName); !ok {
 			return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 		}
 
-		if funcRef.ColName() == "values" {
+		if bareFunctionName(funcExpr) == "values" {
 			if len(funcExpr.Exprs) != 1 {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", funcExpr.Exprs)
 			}

@@ -497,14 +497,22 @@ func evalSimplePlanExpr(ctx context.Context, planExpr *plan.Expr, feSes FeSessio
 	}
 	defer free()
 	// A stored procedure rebinds values through their declared SQL types.
-	// Retain fractional seconds and use the target ENUM label for local and
-	// output variables, independent of the physical ordinal in the vector.
+	// Retain fractional seconds and expose the target ENUM/SET labels
+	// instead of a physical ordinal or bitmap.
 	if targetType != nil && !vec.IsNull(0) {
 		switch vec.GetType().Oid {
 		case types.T_time:
 			return vector.GetFixedAtNoTypeCheck[types.Time](vec, 0).String2(targetType.Scale), nil
 		case types.T_datetime:
 			return vector.GetFixedAtNoTypeCheck[types.Datetime](vec, 0).String2(targetType.Scale), nil
+		case types.T_uint64:
+			if types.IsSetType(types.T_uint64, targetType.Enumvalues, targetType.EnumCollation) {
+				domain, err := types.GetSetDomain(targetType.Enumvalues, targetType.EnumCollation)
+				if err != nil {
+					return nil, err
+				}
+				return domain.FormatValue(vector.GetFixedAtNoTypeCheck[uint64](vec, 0))
+			}
 		case types.T_enum:
 			if targetType.Enumvalues != "" {
 				members, err := types.DecodeEnumMembers(targetType.Enumvalues, targetType.EnumEncoding)

@@ -45,6 +45,9 @@ type starlarkInterpreter struct {
 }
 
 func convertToStarlarkValue(ctx context.Context, v any) (starlark.Value, error) {
+	if v == nil {
+		return starlark.None, nil
+	}
 	val := reflect.ValueOf(v)
 	kind := val.Kind()
 	if kind == reflect.Ptr {
@@ -107,11 +110,20 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 	})
 }
 
-func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string, bg bool) error {
+// A top-level Starlark CALL uses the client session directly. Child CALLs
+// can already have staged outputs that the session will see only at commit.
+func (interpreter *Interpreter) starlarkUserVar(name string) (*UserDefinedVar, error) {
+	if value := interpreter.procedure.output(name); value != nil {
+		return value, nil
+	}
+	return interpreter.ses.GetUserDefinedVar(name)
+}
+
+func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string, bg bool) (err error) {
 	// preamble
 	interpreter.bh.ClearExecResultSet()
 	// use current database
-	err := interpreter.bh.Exec(interpreter.ctx, "use "+sqlquote.Ident(dbName))
+	err = interpreter.bh.Exec(interpreter.ctx, "use "+sqlquote.Ident(dbName))
 	if err != nil {
 		return err
 	}
@@ -149,13 +161,13 @@ func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string
 			}
 
 			if interpreter.argsAttr[k] == tree.TYPE_IN || interpreter.argsAttr[k] == tree.TYPE_INOUT {
-				value, err := interpreter.ses.GetUserDefinedVar(varParam.Name)
-				if value == nil || err != nil {
+				value, lookupErr := interpreter.starlarkUserVar(varParam.Name)
+				if value == nil || lookupErr != nil {
 					return moerr.NewInvalidInputf(interpreter.ctx, "parameter %s with type INOUT or IN has to have a specified value.", k)
 				}
-				starlarkValue, err := convertToStarlarkValue(interpreter.ctx, value.Value)
-				if err != nil {
-					return err
+				starlarkValue, convErr := convertToStarlarkValue(interpreter.ctx, value.Value)
+				if convErr != nil {
+					return convErr
 				}
 				si.predeclared[k] = starlarkValue
 			}
@@ -163,13 +175,13 @@ func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string
 			if interpreter.argsAttr[k] == tree.TYPE_OUT || interpreter.argsAttr[k] == tree.TYPE_INOUT {
 				return moerr.NewInvalidInput(interpreter.ctx, "OUT or INOUT parameter must be passed in as an @variable")
 			}
-			value, err := interpreter.GetSimpleExprValueWithSpVar(v)
-			if err != nil {
-				return err
+			value, evalErr := interpreter.GetSimpleExprValueWithSpVar(v)
+			if evalErr != nil {
+				return evalErr
 			}
-			starlarkValue, err := convertToStarlarkValue(interpreter.ctx, value)
-			if err != nil {
-				return err
+			starlarkValue, convErr := convertToStarlarkValue(interpreter.ctx, value)
+			if convErr != nil {
+				return convErr
 			}
 			si.predeclared[k] = starlarkValue
 		}
@@ -201,7 +213,8 @@ func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string
 		}
 		gv := globals[k]
 		if gv != nil {
-			av, err := convertFromStarlarkValue(interpreter.ctx, gv)
+			var av any
+			av, err = convertFromStarlarkValue(interpreter.ctx, gv)
 			if err != nil {
 				return err
 			}
@@ -388,7 +401,7 @@ func (si *starlarkInterpreter) moGetVar(thread *starlark.Thread, b *starlark.Bui
 		return starlark.NewList(ret), nil
 	}
 
-	value, err := si.interp.ses.GetUserDefinedVar(name)
+	value, err := si.interp.starlarkUserVar(name)
 	if err != nil {
 		ret[1] = si.failed(err)
 		return starlark.NewList(ret), nil
@@ -431,11 +444,12 @@ func (si *starlarkInterpreter) moSetVar(thread *starlark.Thread, b *starlark.Bui
 
 func (si *starlarkInterpreter) llmGetVar(name, orig string) string {
 	if orig == "" {
-		value, err := si.interp.ses.GetUserDefinedVar(name)
+		value, err := si.interp.starlarkUserVar(name)
 		if err != nil {
 			return ""
 		}
-		return value.Value.(string)
+		option, _ := value.Value.(string)
+		return option
 	}
 	return orig
 }

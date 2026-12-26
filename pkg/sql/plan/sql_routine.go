@@ -19,9 +19,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -33,6 +35,27 @@ import (
 // Only routines created through this compiler have the call-by-value contract.
 // Legacy LANGUAGE SQL AS expressions retain their original binding rules.
 const sqlRoutinePrefix = "/*mo_scalar_routine_v1*/ "
+
+// A legacy LANGUAGE SQL AS body may start with the same comment. The
+// compiler emits only a typed RETURN or an IF lowered to a CASE. Do not
+// classify a legacy catalog row by its leading comment alone.
+func splitSQLRoutine(body string) (string, bool) {
+	if expr, marked := strings.CutPrefix(body, sqlRoutinePrefix); marked &&
+		(strings.HasPrefix(expr, "cast(") || strings.HasPrefix(expr, "case when ")) {
+		return expr, true
+	}
+	return body, false
+}
+
+// LegacySQLBody disambiguates newly written legacy expressions even if
+// their entire text looks like compiler output. The leading comment is
+// inert in both expression and SELECT bodies, including on older readers.
+func LegacySQLBody(body string) string {
+	if _, routine := splitSQLRoutine(body); routine {
+		return "/**/" + body
+	}
+	return body
+}
 
 // Check the bound expression, including calls expanded from legacy UDFs.
 // Some volatile overloads are stable for a statement and therefore absent
@@ -69,7 +92,7 @@ func CompileSQLRoutine(ctx context.Context, cf *tree.CreateFunction, mode string
 		if decl.Name == nil || decl.Name.NumParts != 1 || decl.DefaultVal != nil {
 			return "", moerr.NewInvalidInput(ctx, "SQL routine parameters require a name and type")
 		}
-		if err := c.declare(scope, decl.Name.ColName(), decl.Type, fmt.Sprintf("$%d", i+1)); err != nil {
+		if err := c.declare(scope, decl.Name.ColName(), decl.Type, fmt.Sprintf("$%d", i+1), false); err != nil {
 			return "", err
 		}
 	}
@@ -87,6 +110,7 @@ func CompileSQLRoutine(ctx context.Context, cf *tree.CreateFunction, mode string
 
 type routineValue struct {
 	typ, sql string
+	pending  bool // the last assignment has no guaranteed read on this path yet
 }
 
 type routineScope map[string]routineValue
@@ -114,24 +138,39 @@ func (c *routineCompiler) castType(typ tree.ResolvableTypeReference) string {
 	return tree.StringWithOpts(tree.NewReturnType(typ), dialect.MYSQL, c.opts...)
 }
 
-func (c *routineCompiler) declare(scope routineScope, name string, typ tree.ResolvableTypeReference, value string) error {
+func (c *routineCompiler) declare(scope routineScope, name string, typ tree.ResolvableTypeReference, value string, pending bool) error {
 	name = sqlcompat.ToLower(name)
 	if _, exists := scope[name]; exists {
 		return moerr.NewInvalidInputf(c.ctx, "duplicate routine variable %s", name)
 	}
-	if _, err := getTypeFromAst(c.ctx, typ); err != nil {
+	target, err := getTypeFromAst(c.ctx, typ)
+	if err != nil {
 		return err
 	}
+	// An in-range integer initializer (often DEFAULT 0 before SELECT
+	// INTO) cannot raise a conversion diagnostic if it is overwritten.
+	if width, signed, ok := integerTypeWidth(types.T(target.Id)); pending && ok && !isEnumOrSetPlanType(&target) {
+		if signed {
+			_, err = strconv.ParseInt(value, 10, width)
+		} else {
+			_, err = strconv.ParseUint(value, 10, width)
+		}
+		pending = err != nil
+	}
 	scope[name] = routineValue{typ: c.castType(typ)}
-	return c.assign(scope, name, value)
+	return c.assign(scope, name, value, pending)
 }
 
-func (c *routineCompiler) assign(scope routineScope, name, sql string) error {
+func (c *routineCompiler) assign(scope routineScope, name, sql string, pending bool) error {
 	name = sqlcompat.ToLower(name)
 	v, found := scope[name]
 	if !found {
 		return moerr.NewInvalidInputf(c.ctx, "undeclared routine variable %s", name)
 	}
+	if v.pending {
+		return moerr.NewNotSupportedf(c.ctx, "unused assignment to routine variable %s", name)
+	}
+	v.pending = pending
 	v.sql = "cast(" + sql + " as " + v.typ + ")"
 	scope[name] = v
 	return c.charge(len(v.sql))
@@ -143,6 +182,46 @@ func (c *routineCompiler) charge(n int) error {
 		return moerr.NewInvalidInput(c.ctx, "SQL routine expansion limit exceeded")
 	}
 	return nil
+}
+
+// Inlining an unused assignment would remove its implicit conversion and
+// potentially an entire SELECT. Track reads on each control-flow path. A
+// read under short-circuiting syntax, a replaceable UDF, or a query that
+// might have no input rows cannot discharge an earlier assignment.
+func (scope routineScope) consume(expr tree.Expr) {
+	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
+		switch n := node.(type) {
+		case *tree.CaseExpr:
+			if n.Expr != nil {
+				scope.consume(n.Expr)
+			} else if len(n.Whens) > 0 {
+				scope.consume(n.Whens[0].Cond)
+			}
+			return false
+		case *tree.AndExpr, *tree.OrExpr, *tree.Subquery:
+			return false
+		case *tree.FuncExpr:
+			name := bareFunctionName(n)
+			switch name {
+			case "if", "iff", "ifnull", "coalesce", "nullif":
+				if len(n.Exprs) > 0 {
+					scope.consume(n.Exprs[0])
+				}
+				return false
+			}
+			builtin, _ := function.RoutineBuiltinSafety(name)
+			return builtin && !function.GetFunctionIsAggregateByName(name)
+		case *tree.UnresolvedName:
+			if n.NumParts == 1 && !n.Star {
+				key := sqlcompat.ToLower(n.ColName())
+				if value := scope[key]; value.pending {
+					value.pending = false
+					scope[key] = value
+				}
+			}
+		}
+		return true
+	})
 }
 
 // Substitute only name nodes, never text inside a string, a function name or
@@ -207,6 +286,7 @@ func (c *routineCompiler) expression(scope routineScope, expr tree.Expr, stored 
 	if err != nil {
 		return "", err
 	}
+	scope.consume(expr)
 	return sql, c.charge(len(sql))
 }
 
@@ -228,7 +308,7 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 				return "", err
 			}
 			for _, name := range s.Variables {
-				if err := c.declare(scope, name, s.ColumnType, value); err != nil {
+				if err := c.declare(scope, name, s.ColumnType, value, !isNullAstExpr(s.DefaultVal)); err != nil {
 					return "", err
 				}
 			}
@@ -241,7 +321,7 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 				if err != nil {
 					return "", err
 				}
-				if err := c.assign(scope, a.Name, value); err != nil {
+				if err := c.assign(scope, a.Name, value, !isNullAstExpr(a.Value)); err != nil {
 					return "", err
 				}
 			}
@@ -263,13 +343,19 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 			if err != nil {
 				return "", err
 			}
-			if err := c.assign(scope, clause.IntoLocals[0], "("+value+")"); err != nil {
+			scope.consume(clause.Exprs[0].Expr)
+			if err := c.assign(scope, clause.IntoLocals[0], "("+value+")", true); err != nil {
 				return "", err
 			}
 		case *tree.ReturnStmt:
 			value, err := c.expression(scope, s.Expr, false)
 			if err != nil {
 				return "", err
+			}
+			for name, local := range scope {
+				if local.pending {
+					return "", moerr.NewNotSupportedf(c.ctx, "unused assignment to routine variable %s", name)
+				}
 			}
 			return "cast(" + value + " as " + c.ret + ")", nil
 		case *tree.IfStmt:

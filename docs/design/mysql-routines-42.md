@@ -36,7 +36,10 @@ also identify stored calls and can delimit names containing punctuation or
 spaces. The four routine words `RETURN`, `DETERMINISTIC`, `READS` and
 `MODIFIES` remain valid identifiers. The AST stores the definer as separate
 account fields and preserves quoted languages and explicit assignment scopes
-when a definition is formatted.
+when a definition is formatted. Only bare builtin calls participate in
+special rewrites such as SQL_AUTO_IS_NULL or implicit NAME_CONST headings.
+Explicit stored calls retain their identity even if the expanded expression
+has the same shape as the builtin.
 
 `COMMENT` and `SQL SECURITY` use the existing catalog fields. The authenticated
 creator remains the stored owner. A supplied `DEFINER` cannot grant privileges
@@ -56,18 +59,26 @@ copies one typed row across batches and passes no result set to the client.
 The interpreter holds the copy through assignment, then frees it on every
 exit. Physical vectors keep binary JSON, fractional temporal precision, UUID,
 YEAR and wide decimals intact. ENUM conversion uses the projection's member
-list and the declared target domain.
+list and the declared target domain. SET values use member labels in the
+target domain's order. Reads of a local reconstruct the corresponding
+ordinal or bitmap. Binary and exact decimal output parameters retain their
+binary flag or decimal precision and scale when passed through session
+variables and EXECUTE USING, including for NULL outputs.
 Projection width and target types are checked before assigning values. NULL
 is a value. An empty result preserves existing values and issues a warning.
 More than one row is an error. Ordinary SELECTs retain their result boundaries.
 
 OUT starts as NULL even for an undefined caller variable. INOUT reads the
-caller value first. Nested CALLs share pending outputs for the duration of
-the outer transaction. Later statements can read those values. The owner
-publishes them after successful commit, with later assignments to an alias
-taking precedence. A failed statement or commit discards pending outputs.
+caller value first. SQL and Starlark CALLs read pending outputs before
+session values. This includes mo.getvar and Starlark configuration lookups.
+Each successful nested call passes its outputs back to its parent in
+declaration order. A failed call discards its own outputs even when the
+caller handles the error. The transaction owner publishes the final values
+only after a successful commit. A conversion or commit error propagates to
+the caller and leaves previously published values intact.
 Explicit session writes such as SET @x remain session writes, supersede an
-earlier pending output of the same name and survive rollback.
+earlier pending output of the same name and survive rollback. SET NAMES
+and SET CHARACTER SET are unsupported in procedures.
 
 ## Scalar SQL functions
 
@@ -99,9 +110,20 @@ explicit casts that can emit diagnostics. At bind time, every actual operand
 is checked for evaluation-count sensitivity, even for an unused parameter.
 For example, `f_add(RAND(), 1)` and `f_add(NEXTVAL('s'), 1)` fail before
 execution. Assign a volatile result to a session variable first when the
-application needs one evaluation. A versioned SQL comment in the catalog
-body identifies compiled routines. Legacy LANGUAGE SQL AS expressions retain
-their original evaluation rules when called independently.
+application needs one evaluation.
+
+The compiler rejects an assignment that could be overwritten or go unread
+on a path to RETURN. An unused local could otherwise hide its implicit
+conversion error or remove a SELECT dependency from the plan. NULL and
+in-range integer initializers are safe to discard. A conditional operand
+or argument to a replaceable function alone cannot prove that a value will
+be evaluated. This check is conservative and can reject valid routines.
+
+A versioned SQL comment and a generated CAST or CASE identify compiled
+routines. Legacy LANGUAGE SQL AS bodies retain their original evaluation
+rules when called independently. When a legacy body would match both the
+marker and the generated expression shape, the writer adds an inert comment
+before the body to distinguish the two forms.
 
 The compiler bounds expansion work and branching depth. The binder tracks
 active signatures, bounds copied argument trees and unwinds on errors. This
@@ -112,3 +134,5 @@ The regression suite is named `TestMySQLRoutine`. Wire tests run two
 pinned MySQL connections against a shared embedded cluster. The R2 tests
 use the prefix `TestMySQLRoutineR2` and include typed output, rollback,
 scope isolation, catalog lookup, formatting and prepared execution.
+TestMySQLRoutineR3 covers nested Starlark transactions, output metadata,
+assignment dependencies, explicit stored calls and binding boundaries.

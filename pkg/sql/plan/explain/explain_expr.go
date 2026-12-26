@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
@@ -190,7 +191,7 @@ func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions,
 				buf.WriteString("@@session." + exprImpl.V.Name)
 			}
 		} else {
-			buf.WriteString("@" + exprImpl.V.Name)
+			buf.WriteString("@" + strings.TrimPrefix(exprImpl.V.Name, plan2.ProcedureUserVariablePrefix))
 		}
 	case *plan.Expr_P:
 		buf.WriteString("?")

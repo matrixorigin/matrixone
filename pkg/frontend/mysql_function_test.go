@@ -52,7 +52,7 @@ func TestMySQLRoutineFunctionCatalog(t *testing.T) {
 	}
 	const prefix = "create function db.f(x int) returns int "
 	t.Run("write_expression", func(t *testing.T) {
-		require.NoError(t, create(t, prefix+"sql security invoker comment 'a''b' begin declare y int; select x + 1 into y; if x < 0 then set y = 0; elseif x is null then return 8; end if; return y; end"))
+		require.NoError(t, create(t, prefix+"sql security invoker comment 'a''b' begin declare y int; select x + 1 into y; if y < 1 then set y = 0; elseif x is null then return 8; end if; return y; end"))
 		sql := strings.Join(bh.executedSQLs, "\n")
 		for _, part := range []string{"insert into mo_catalog.mo_user_defined_function", "case when", "cast($1 as int)", "select ", "as int)", "INVOKER", "a'b", "commit;"} {
 			require.Contains(t, sql, part)
@@ -63,6 +63,7 @@ func TestMySQLRoutineFunctionCatalog(t *testing.T) {
 		require.Contains(t, strings.Join(bh.executedSQLs, "\n"), "cast(concat('x $1', cast($1 as varchar(10))) as varchar(20))")
 	})
 	for _, tc := range []struct{ name, sql, reason string }{
+		{"discarded_select_on_branch", prefix + "sql security invoker comment 'a''b' begin declare y int; select x + 1 into y; if x < 0 then set y = 0; elseif x is null then return 8; end if; return y; end", "unused assignment"},
 		{"unnamed", "create function db.f(int) returns int return 1", "require a name"},
 		{"duplicates", prefix + "begin declare X int; return X; end", "duplicate"},
 		{"unknown_name", prefix + "return caller_column", "undeclared"},

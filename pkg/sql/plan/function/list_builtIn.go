@@ -12473,7 +12473,7 @@ var supportedOthersBuiltIns = []FuncNew{
 		functionId: CHARSET,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    charsetTypeMatch,
 
 		Overloads: []overload{
 			{

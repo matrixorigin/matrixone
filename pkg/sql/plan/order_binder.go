@@ -17,7 +17,6 @@ package plan
 import (
 	"reflect"
 	"strconv"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -91,10 +90,7 @@ func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bo
 		return [2]int32{}, false
 	}
 	col := name.ColName()
-	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
-		if ctx != b.ctx && ctx.binder == nil {
-			continue
-		}
+	for ctx := b.ctx; ctx != nil; ctx = ctx.columnParent() {
 		var binding *Binding
 		if name.NumParts == 1 {
 			var found bool
@@ -132,7 +128,7 @@ func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string,
 		return "", false
 	}
 	name, ok := fn.Func.FunctionReference.(*tree.UnresolvedName)
-	if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "coalesce") {
+	if !ok || name.NumParts != 1 || bareFunctionName(fn) != "coalesce" {
 		return "", false
 	}
 	first, ok := unwrapParenExpr(fn.Exprs[0]).(*tree.UnresolvedName)
@@ -168,7 +164,7 @@ func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string,
 
 func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	if fn, ok := astExpr.(*tree.FuncExpr); ok && b.groupingOrder &&
-		fn.WindowSpec == nil && strings.EqualFold(windowFuncAstName(fn), "grouping") {
+		fn.WindowSpec == nil && bareFunctionName(fn) == "grouping" {
 		pos, err := b.directGroupingOrderOperandPosition(fn)
 		if err != nil {
 			return nil, err
@@ -360,7 +356,7 @@ func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 // GROUPING() call can never match a constant projection such as 0 or 1.
 func (b *distinctOrderBinder) directGroupingOrderOperandPosition(astExpr *tree.FuncExpr) (int32, error) {
 	expandAlias := NoAlias
-	if b.aliasFirst && !strings.EqualFold(windowFuncAstName(astExpr), "grouping") {
+	if b.aliasFirst && bareFunctionName(astExpr) != "grouping" {
 		var ambiguousErr error
 		walkGroupingSetOrderByExpr(astExpr, func(node tree.Expr) bool {
 			if _, ok := node.(*tree.Subquery); ok {

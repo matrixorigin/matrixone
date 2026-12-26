@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -52,23 +54,28 @@ type procedureExecutionScope struct {
 	diagnostics *Session
 	foundRows   uint64
 
-	// Nested SQL calls borrow the outermost CALL's transaction. Its pending
-	// outputs are visible to subsequent statements but private to this CALL.
+	// A child sees pending outputs of its callers, but a failed CALL must
+	// not leak partial results when a Starlark caller handles the error.
+	parent  *procedureExecutionScope
 	outputs *setVariableOverlay
 }
 
 func (scope *procedureExecutionScope) output(name string) *UserDefinedVar {
-	if scope == nil || scope.outputs == nil {
-		return nil
+	name = sqlcompat.ToLower(name)
+	for ; scope != nil && scope.outputs != nil; scope = scope.parent {
+		if v := scope.outputs.user[name]; v != nil {
+			return v
+		}
 	}
-	return scope.outputs.user[sqlcompat.ToLower(name)]
+	return nil
 }
 
-// An explicit SET or DO is a session write even if the procedure rolls back.
-// On success it supersedes any earlier nested OUT to the same variable.
+// Explicit SET and DO writes survive rollback and supersede every older
+// pending assignment to the same session variable.
 func (scope *procedureExecutionScope) supersedeOutput(name string) {
-	if scope != nil && scope.outputs != nil {
-		delete(scope.outputs.user, sqlcompat.ToLower(name))
+	name = sqlcompat.ToLower(name)
+	for ; scope != nil && scope.outputs != nil; scope = scope.parent {
+		delete(scope.outputs.user, name)
 	}
 }
 
@@ -461,18 +468,33 @@ func (interpreter *Interpreter) SetSpVar(name string, value interface{}) error {
 	return moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
 }
 
-// Both SQL and Starlark children borrow the SQL parent's transaction.
-// Only that parent can publish the accumulated OUT values after COMMIT.
-func (interpreter *Interpreter) inheritProcedureOutputs() {
-	if caller, ok := interpreter.ses.(*backSession); ok && caller.procedure != nil {
-		interpreter.procedure.outputs = caller.procedure.outputs
-	}
+func (interpreter *Interpreter) assignOutput(name string, value any) error {
+	return interpreter.assignTypedOutput(name, value, types.Type{})
 }
 
-func (interpreter *Interpreter) assignOutput(name string, value any) error {
+func (interpreter *Interpreter) assignTypedOutput(name string, value any, declared types.Type) error {
+	// Both binary data and exact decimals are materialized as Go strings.
+	// Preserve the assignment type even for NULL. Other values, including
+	// Starlark results, follow the session's normal inference rules.
+	var typ types.Type
+	switch kind := prepareParamKindFromType(declared.Oid); kind {
+	case vector.PrepareParamBinaryString, vector.PrepareParamDecimal:
+		typ = userVariableValueType(value, kind, false, declared)
+	}
 	if scope := interpreter.procedure; scope != nil && scope.outputs != nil {
 		owner := scope.diagnostics
-		return scope.outputs.stageUser(owner, name, value, "", owner.userDefinedVarType(value, false))
+		if typ.Oid == types.T_any {
+			typ = owner.userDefinedVarType(value, false)
+			if prev := scope.output(name); typ.Oid == types.T_any && prev != nil {
+				typ = prev.Type
+			}
+		}
+		return scope.outputs.stageUser(owner, name, value, "", typ)
+	}
+	if typ.Oid != types.T_any {
+		if owner := upstreamUserSession(interpreter.ses); owner != nil {
+			return owner.setUserDefinedVarWithType(name, value, "", typ)
+		}
 	}
 	return interpreter.ses.SetUserDefinedVar(name, value, "")
 }
@@ -482,7 +504,7 @@ func (interpreter *Interpreter) FlushParam() error {
 		v := (*interpreter.varScope)[0][k]
 		if _, ok := interpreter.argsMap[k]; ok && (interpreter.argsAttr[k] == tree.TYPE_INOUT || interpreter.argsAttr[k] == tree.TYPE_OUT) {
 			name := interpreter.argsMap[k].(*tree.VarExpr).Name
-			if err := interpreter.assignOutput(name, v); err != nil {
+			if err := interpreter.assignTypedOutput(name, v, plan2.MakeTypeByPlan2Type(interpreter.argsType[k])); err != nil {
 				return err
 			}
 		}
@@ -602,9 +624,8 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	})
 }
 
-// Nested CALLs share one output overlay. Each invocation stages its own
-// outputs in declaration order, and the transaction owner publishes the
-// final values only after its body and deferred finishTxn both succeed.
+// A successful child returns its outputs to the caller. Only the owner
+// publishes to the session, after its deferred finishTxn has succeeded.
 func (interpreter *Interpreter) withProcedureOutputs(bg bool, execute func() error) error {
 	if interpreter.argsOrder == nil {
 		// Direct users of the interpreter may provide only an argument map.
@@ -613,23 +634,31 @@ func (interpreter *Interpreter) withProcedureOutputs(bg bool, execute func() err
 		}
 	}
 	scope := interpreter.procedure
-	if scope != nil {
-		if !bg && scope.diagnostics != nil {
-			scope.outputs = &setVariableOverlay{user: make(map[string]*UserDefinedVar)}
-		} else if bg {
-			interpreter.inheritProcedureOutputs()
-		}
-		defer func() { scope.outputs = nil }()
+	if scope == nil || scope.diagnostics == nil {
+		return execute()
 	}
-
+	if bg {
+		caller, ok := interpreter.ses.(*backSession)
+		if !ok || caller.procedure == nil || caller.procedure.outputs == nil {
+			return execute()
+		}
+		scope.parent = caller.procedure
+	}
+	scope.outputs = &setVariableOverlay{user: make(map[string]*UserDefinedVar)}
+	defer func() {
+		scope.outputs = nil
+		scope.parent = nil
+	}()
 	if err := execute(); err != nil {
 		return err
 	}
-	if !bg && scope != nil && scope.outputs != nil {
-		for name, v := range scope.outputs.user {
-			if err := scope.diagnostics.setUserDefinedVarWithType(name, v.Value, v.Sql, v.Type); err != nil {
-				return err
-			}
+	if scope.parent != nil {
+		maps.Copy(scope.parent.outputs.user, scope.outputs.user)
+		return nil
+	}
+	for name, v := range scope.outputs.user {
+		if err := scope.diagnostics.setUserDefinedVarWithType(name, v.Value, v.Sql, v.Type); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1000,7 +1029,9 @@ func (interpreter *Interpreter) setVariables(assignments []*tree.VarAssignmentEx
 		}()
 		for _, assign := range assignments {
 			name := sqlcompat.ToLower(assign.Name)
-			if !assign.System {
+			// SET NAMES and SET CHARACTER SET also have System=false, but
+			// only an explicit @ assignment writes a user variable.
+			if !assign.System && assign.ExplicitScope != "" {
 				if owner == nil {
 					return moerr.NewInternalError(interpreter.ctx, "do not support set user defined var in background exec")
 				}
@@ -1018,7 +1049,7 @@ func (interpreter *Interpreter) setVariables(assignments []*tree.VarAssignmentEx
 				continue
 			}
 
-			if assign.ExplicitScope != "" || assign.Global || assign.Unqualified || assign.SetNames {
+			if !assign.System || assign.ExplicitScope != "" || assign.Global || assign.Unqualified || assign.SetNames {
 				return moerr.NewNotSupported(interpreter.ctx, "SET of system variables in a stored procedure")
 			}
 			declaredType, ok := interpreter.GetSpVarType(name)

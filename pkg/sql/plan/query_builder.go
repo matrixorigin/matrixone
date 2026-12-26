@@ -7261,12 +7261,11 @@ func requiresGrouping(expr *tree.FuncExpr) bool {
 	if expr.WindowSpec != nil {
 		return false
 	}
-	funcRef, ok := expr.Func.FunctionReference.(*tree.UnresolvedName)
-	if !ok {
+	if _, ok := expr.Func.FunctionReference.(*tree.UnresolvedName); !ok {
 		return true
 	}
-	funcName := funcRef.ColName()
-	return function.GetFunctionIsAggregateByName(funcName) || strings.EqualFold(funcName, "grouping")
+	funcName := bareFunctionName(expr)
+	return function.GetFunctionIsAggregateByName(funcName) || funcName == "grouping"
 }
 
 func rewriteRollupWindowExprs(exprs tree.Exprs, state *rollupWindowRewriteState) (tree.Exprs, bool) {
@@ -7822,6 +7821,16 @@ func normalizeSqlAutoIsNullPredicate(where tree.Expr) tree.Expr {
 	}
 }
 
+// bareFunctionName is for syntax-dependent builtin rules. An explicit
+// stored call can have the same short name and even expand to the same
+// bound expression, but it must not inherit builtin rewrites or metadata.
+func bareFunctionName(fn *tree.FuncExpr) string {
+	if fn.Schema != "" || fn.Quoted {
+		return ""
+	}
+	return sqlcompat.ToLower(windowFuncAstName(fn))
+}
+
 // sqlAutoIsNullWholeClauseExpr reports whether the already paren-unwrapped
 // whole-WHERE expression can carry the sql_auto_is_null rewrite. MySQL
 // resolves the one-argument builtin ISNULL(x) to the same comparison
@@ -7838,8 +7847,7 @@ func sqlAutoIsNullWholeClauseExpr(whereAst tree.Expr) bool {
 	case *tree.IsNullExpr:
 		return true
 	case *tree.FuncExpr:
-		return len(expr.Exprs) == 1 &&
-			expr.FuncName != nil && expr.FuncName.Compare() == "isnull"
+		return len(expr.Exprs) == 1 && bareFunctionName(expr) == "isnull"
 	default:
 		return false
 	}
@@ -8949,7 +8957,7 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 		case *tree.FuncExpr:
 			// Fresh aggregate and window calls need the original branch scope,
 			// even when every column named by their arguments is visible.
-			name := sqlcompat.ToLower(windowFuncAstName(typedExpr))
+			name := bareFunctionName(typedExpr)
 			if typedExpr.WindowSpec != nil || name == "grouping" || function.GetFunctionIsAggregateByName(name) ||
 				function.GetFunctionIsWinFunByName(name) {
 				needsHidden = true
@@ -9060,7 +9068,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 			case *tree.Subquery, *tree.FullTextMatchExpr:
 				available = false
 			case *tree.FuncExpr:
-				name := sqlcompat.ToLower(windowFuncAstName(node))
+				name := bareFunctionName(node)
 				allowProjectedCall := false
 				if node.WindowSpec == nil {
 					if distinct {
@@ -9326,7 +9334,7 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 		var groupArgErr error
 		walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
 			fn, ok := expr.(*tree.FuncExpr)
-			if !ok || fn.WindowSpec != nil || !strings.EqualFold(windowFuncAstName(fn), "grouping") {
+			if !ok || fn.WindowSpec != nil || bareFunctionName(fn) != "grouping" {
 				return true
 			}
 			for i := range fn.Exprs {
@@ -9430,7 +9438,7 @@ func qualifyBoundGroupingOrderExpr(ctx *BindContext, astExpr tree.Expr) (tree.Ex
 	var bindErr error
 	walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
 		funcExpr, ok := expr.(*tree.FuncExpr)
-		if !ok || funcExpr.FuncName == nil || !strings.EqualFold(funcExpr.FuncName.Origin(), "grouping") {
+		if !ok || bareFunctionName(funcExpr) != "grouping" {
 			return true
 		}
 		for i := range funcExpr.Exprs {
@@ -9447,8 +9455,7 @@ func qualifyBoundGroupingOrderExpr(ctx *BindContext, astExpr tree.Expr) (tree.Ex
 	}
 
 	walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
-		if fn, ok := expr.(*tree.FuncExpr); ok && fn.FuncName != nil &&
-			strings.EqualFold(fn.FuncName.Origin(), "grouping") {
+		if fn, ok := expr.(*tree.FuncExpr); ok && bareFunctionName(fn) == "grouping" {
 			return false
 		}
 		name, ok := expr.(*tree.UnresolvedName)
@@ -9583,7 +9590,7 @@ func protectGroupingFunctionArguments(astExpr tree.Expr) []*tree.UnresolvedName 
 	var protectedNames []*tree.UnresolvedName
 	walkGroupingSetOrderByExpr(astExpr, func(expr tree.Expr) bool {
 		function, ok := expr.(*tree.FuncExpr)
-		if !ok || function.FuncName == nil || function.FuncName.Compare() != "grouping" {
+		if !ok || bareFunctionName(function) != "grouping" {
 			return true
 		}
 		for _, arg := range function.Exprs {
@@ -9614,7 +9621,7 @@ func containsGroupingFunction(astExpr tree.Expr) bool {
 	walkGroupingSetOrderByExpr(unwrapParenExpr(astExpr), func(expr tree.Expr) bool {
 		switch typedExpr := expr.(type) {
 		case *tree.FuncExpr:
-			if typedExpr.FuncName != nil && typedExpr.FuncName.Compare() == "grouping" {
+			if bareFunctionName(typedExpr) == "grouping" {
 				found = true
 				return false
 			}
@@ -10838,7 +10845,7 @@ func appendSelectList(
 
 func nameConstHeading(expr tree.Expr) (string, bool) {
 	fn, ok := expr.(*tree.FuncExpr)
-	if !ok || fn.FuncName == nil || !strings.EqualFold(fn.FuncName.Origin(), "name_const") || len(fn.Exprs) != 2 {
+	if !ok || bareFunctionName(fn) != "name_const" || len(fn.Exprs) != 2 {
 		return "", false
 	}
 

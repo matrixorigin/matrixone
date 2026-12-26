@@ -250,7 +250,7 @@ func (bc *BindContext) cteInBinding(name string) bool {
 		return true
 	}
 	cur := bc.parent
-	for cur != nil {
+	for cur != nil && cur.sqlUdfArgs == nil {
 		if _, ok := cur.boundCtes[name]; ok {
 			return true
 		}

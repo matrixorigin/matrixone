@@ -280,6 +280,15 @@ const (
 	matchFailed   matchCheckStatus = 2
 )
 
+// CHARSET inspects the input type. Coercing a binary value to VARCHAR
+// first would report the connection charset instead of the value's charset.
+func charsetTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	if len(inputs) == 1 && inputs[0].Oid.IsMySQLString() {
+		return newCheckResultWithSuccess(0)
+	}
+	return fixedTypeMatch(overloads, inputs)
+}
+
 // SHA2 reads bytes directly from every MySQL string type. Matching those
 // inputs as VARCHAR would narrow TEXT/BLOB to 65535 bytes before hashing.
 // Keep normal scalar conversion and the independent digest-size cast.
