@@ -1,0 +1,153 @@
+drop account if exists ua_one;
+drop account if exists `ua-two`;
+create account ua_one admin_name 'dump' identified by 'uaPass123';
+create account `ua-two` admin_name 'admin' identified by 'uaPass123';
+drop user if exists ua_guest;
+create user ua_guest identified by 'uaPass123';
+use account ua_one;
+internal error: USE ACCOUNT requires an authenticated sys:dump connection
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+sys
+drop user ua_guest;
+create database ua_db;
+create table ua_db.t (id int primary key, v int);
+use account sys;
+internal error: USE ACCOUNT requires an authenticated sys:dump connection
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+ua_one
+create database ua_db;
+create table ua_db.t (id int primary key, v int);
+use account ua_one;
+internal error: USE ACCOUNT requires an authenticated sys:dump connection
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+ua-two
+select account_id into @ua_id from mo_catalog.mo_account where account_name='ua_one';
+use account ua_one;
+select current_account_name(), current_account_id() = @ua_id, current_user_name(), current_role_name();
+➤ current_account_name()[12,-1,0]  ¦  current_account_id() = @ua_id[-7,1,0]  ¦  current_user_name()[12,-1,0]  ¦  current_role_name()[12,-1,0]  𝄀
+ua_one  ¦  1  ¦  dump  ¦  moadmin
+use ua_db;
+use account ua_one;
+select database();
+➤ database()[12,-1,0]  𝄀
+ua_db
+use account ua_missing;
+internal error: account ua_missing does not exist
+select current_account_name(), database();
+➤ current_account_name()[12,-1,0]  ¦  database()[12,-1,0]  𝄀
+ua_one  ¦  ua_db
+use account 42;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 14 near " 42;";
+use account `ua-two`;
+select current_account_name(), database();
+➤ current_account_name()[12,-1,0]  ¦  database()[12,-1,0]  𝄀
+ua-two  ¦  null
+use account sys;
+select current_account_name(), current_account_id(), database();
+➤ current_account_name()[12,-1,0]  ¦  current_account_id()[4,32,0]  ¦  database()[12,-1,0]  𝄀
+sys  ¦  0  ¦  null
+begin;
+use account ua_one;
+insert into ua_db.t values (1, 10);
+use account `ua-two`;
+insert into ua_db.t values (1, 20);
+select * from ua_db.t;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  20
+use account ua_one;
+select * from ua_db.t;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+rollback;
+select current_account_name(), count(*) from ua_db.t;
+➤ current_account_name()[12,-1,0]  ¦  count(*)[-5,64,0]  𝄀
+ua_one  ¦  0
+use account `ua-two`;
+select count(*) from ua_db.t;
+➤ count(*)[-5,64,0]  𝄀
+0
+begin;
+insert into ua_db.t values (1, 21);
+use account ua_one;
+insert into ua_db.t values (1, 11);
+use account sys;
+commit;
+select * from ua_db.t;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  11
+select * from ua_db.t;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  21
+use account ua_one;
+use ua_db;
+use account sys;
+use account ua_one;
+select current_account_name(), current_account_id() = @ua_id, database();
+➤ current_account_name()[12,-1,0]  ¦  current_account_id() = @ua_id[-7,1,0]  ¦  database()[12,-1,0]  𝄀
+ua_one  ¦  1  ¦  null
+use ua_db;
+create temporary table ua_tmp (id int);
+use account sys;
+internal error: drop temporary tables before USE ACCOUNT
+select current_account_name(), database();
+➤ current_account_name()[12,-1,0]  ¦  database()[12,-1,0]  𝄀
+ua_one  ¦  ua_db
+drop temporary table ua_tmp;
+prepare ua_q from 'select v from ua_db.t';
+execute ua_q;
+➤ v[4,32,0]  𝄀
+11
+use account `ua-two`;
+execute ua_q;
+Unknown prepared statement handler (ua_q) given to EXECUTE
+select v from ua_db.t;
+➤ v[4,32,0]  𝄀
+21
+use account sys;
+begin;
+use account ua_one;
+insert into ua_db.t values (2, 12);
+use account `ua-two`;
+insert into ua_db.t values (1, 22);
+Duplicate entry '1' for key 'id'
+rollback;
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  21
+use account ua_one;
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  11
+use account sys;
+set autocommit=0;
+use account ua_one;
+update ua_db.t set v=12 where id=1;
+use account `ua-two`;
+delete from ua_db.t where id=1;
+rollback;
+select current_account_name(), v from ua_db.t;
+➤ current_account_name()[12,-1,0]  ¦  v[4,32,0]  𝄀
+ua-two  ¦  21
+use account ua_one;
+select v from ua_db.t;
+➤ v[4,32,0]  𝄀
+11
+use account sys;
+set autocommit=1;
+alter account ua_one suspend;
+use account ua_one;
+internal error: account ua_one is not open
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+sys
+alter account ua_one open;
+use account ua_one;
+select v from ua_db.t;
+➤ v[4,32,0]  𝄀
+11
+use account sys;
+drop account ua_one;
+drop account `ua-two`;

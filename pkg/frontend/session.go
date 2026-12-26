@@ -139,6 +139,8 @@ const (
 )
 
 type Session struct {
+	// The authenticated tenant remains the owner of the connection.
+	executionAccount atomic.Pointer[executionAccount]
 	feSessionImpl
 	showFields atomic.Uint64
 
@@ -1112,7 +1114,7 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 		return cause
 	}
 	if tenant := ses.GetTenantInfo(); tenant != nil {
-		ctx = defines.AttachAccount(ctx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+		ctx = defines.AttachAccount(ctx, ses.executionAccountID(tenant.GetTenantID()), tenant.GetUserID(), tenant.GetDefaultRoleID())
 	}
 	accountID, err := defines.GetAccountId(ctx)
 	if err != nil {
@@ -1791,6 +1793,9 @@ func (ses *Session) GetCmd() CommandType {
 //
 // With stmt = nil, should be only called in TxnHandler.NewTxn, TxnHandler.CommitTxn, TxnHandler.RollbackTxn
 func (ses *Session) GetTenantNameWithStmt(stmt tree.Statement) string {
+	if a := ses.executionAccount.Load(); a != nil {
+		return a.name
+	}
 	tenant := sysAccountName
 	if ses.GetTenantInfo() != nil && (stmt == nil || !IsPrepareStatement(stmt)) {
 		tenant = ses.GetTenantInfo().GetTenant()
@@ -2854,6 +2859,9 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	// update information in the new session.
 	ses.tenant = prev.tenant.Copy()
 	ses.accountId = prev.accountId
+	if prev.executionAccount.Load() != nil {
+		ses.accountId = sysAccountID
+	}
 	ses.label = make(map[string]string, len(prev.label))
 	for k, v := range prev.label {
 		ses.label[k] = v

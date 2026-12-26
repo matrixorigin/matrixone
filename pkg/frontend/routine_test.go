@@ -1436,3 +1436,15 @@ func TestSessionResetWaitCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestUseAccountPreventsMigration(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})
+	resp := &query.MigrateConnFromResponse{}
+	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedNotSafeToStartTransfer())
+	ses.executionAccount.Store(nil)
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+}

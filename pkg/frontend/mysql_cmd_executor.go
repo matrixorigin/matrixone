@@ -4271,6 +4271,11 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 			}
 			proc.Base.SessionInfo.CurrentRoleContext = process.CurrentRoleContext{Mode: mode, AccountID: tenant.TenantID, UserID: tenant.UserID, PrimaryRoleID: tenant.DefaultRoleID, AccountName: tenant.Tenant, UserName: tenant.User}
 			tenant.mu.Unlock()
+			if client, ok := ses.(*Session); ok {
+				if a := client.executionAccount.Load(); a != nil {
+					account = a.name
+				}
+			}
 			proc.Base.SessionInfo.Account = account
 			proc.Base.SessionInfo.Role = role
 		}
@@ -4501,6 +4506,7 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 }
 
 func authenticateStatementRequirement(reqCtx context.Context, ses *Session, stmt tree.Statement, priv *privilege) (statistic.StatsArray, error) {
+	reqCtx = ses.authorizationContext(reqCtx)
 	var stats statistic.StatsArray
 	stats.Reset()
 
@@ -4591,6 +4597,7 @@ func authenticateCanExecuteStatementAndPlan(reqCtx context.Context, ses *Session
 }
 
 func authenticateStatementAndPlan(reqCtx context.Context, ses *Session, stmt tree.Statement, p *plan.Plan, requirement *privilege) (statistic.StatsArray, error) {
+	reqCtx = ses.authorizationContext(reqCtx)
 	var stats statistic.StatsArray
 	stats.Reset()
 
@@ -4624,6 +4631,7 @@ func authenticateUserCanExecutePrepareOrExecute(reqCtx context.Context, ses *Ses
 }
 
 func authenticatePreparedStatement(reqCtx context.Context, ses *Session, stmt tree.Statement, p *plan.Plan, prepared *PrepareStmt) (statistic.StatsArray, error) {
+	reqCtx = ses.authorizationContext(reqCtx)
 	var stats statistic.StatsArray
 	stats.Reset()
 
