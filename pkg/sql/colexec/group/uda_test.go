@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -298,6 +299,23 @@ func TestUdaAdaptiveSpillNeedsCombine(t *testing.T) {
 			spill, err = g.ctr.needAdaptiveSpillForChunk(g.OpAnalyzer, 0)
 			require.NoError(t, err)
 			require.Equal(t, combine, spill)
+
+			// A finite allocation that still fits the ordinary share must not
+			// reject a single-stage UDA. Crossing that share must still trigger
+			// capacity handling for both variants, even without the margin.
+			remaining := limit - used
+			require.Greater(t, remaining, uint64(1))
+			spill, err = g.ctr.needAdaptiveSpillForChunk(g.OpAnalyzer, remaining-1)
+			require.NoError(t, err)
+			require.Equal(t, combine, spill)
+			spill, err = g.ctr.needAdaptiveSpillForChunk(g.OpAnalyzer, remaining+1)
+			require.NoError(t, err)
+			require.True(t, spill)
+			if !combine {
+				retried, err := g.retryBuildBatchAfterCapacity(proc, mpool.ErrAllocationAccountCapacity)
+				require.False(t, retried)
+				require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+			}
 		})
 	}
 }
