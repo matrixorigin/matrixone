@@ -216,6 +216,39 @@ func TestBranchMergeFractionalKeyWithWholeSecondNeighbor(t *testing.T) {
 	})
 }
 
+func TestBranchMergeTimestampRepeatedHour(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx := t.Context()
+		db, _ := openBranchTestDatabase(t, c)
+		db.SetMaxOpenConns(1) // Keep the time zone changes on the same session.
+		execSQLDB(t, ctx, db, "set time_zone = '+00:00'")
+		execSQLDB(t, ctx, db, "create table events(k timestamp(6) primary key, amount int)")
+		execSQLDB(t, ctx, db, `insert into events values
+			('2024-11-03 05:30:00.123456',100),
+			('2024-11-03 06:30:00.123456',200),
+			('2024-11-03 06:30:00.000000',300)`)
+		execSQLDB(t, ctx, db, "data branch create table edits from events")
+		execSQLDB(t, ctx, db, "delete from edits where amount=200")
+
+		// Both fractional keys display as 01:30 in the repeated hour.
+		execSQLDB(t, ctx, db, "set time_zone = 'America/New_York'")
+		diff := fetchDiffRowsAsStrings(t, ctx, db, "data branch diff edits against events")
+		require.Equal(t, [][]string{{"edits", "DELETE", "2024-11-03 01:30:00.123456", "200"}}, diff)
+		execSQLDB(t, ctx, db, "data branch merge edits into events")
+		execSQLDB(t, ctx, db, "set time_zone = '+00:00'")
+		rows := fetchDiffRowsAsStrings(t, ctx, db, "select k, amount from events order by k")
+		require.Equal(t, [][]string{
+			{"2024-11-03 05:30:00.123456", "100"},
+			{"2024-11-03 06:30:00.000000", "300"},
+		}, rows)
+
+		execSQLDB(t, ctx, db, "update edits set amount=101 where amount=100")
+		execSQLDB(t, ctx, db, "update events set amount=102 where amount=100")
+		_, err := db.ExecContext(ctx, "data branch merge edits into events")
+		require.ErrorContains(t, err, "conflict:")
+	})
+}
+
 func TestDataBranchDiffAsFile(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)

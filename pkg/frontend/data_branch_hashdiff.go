@@ -1373,7 +1373,7 @@ func hashDiffIfHasLCA(
 	conflictError := func(wrapped batchWithKind, baseName, baseKind string, row int) error {
 		tarRow := make([]any, 1)
 		tarVec := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
-		if err := extractRowFromVector(ctx, ses, tarVec, 0, tarRow, row, false); err != nil {
+		if err := extractDataBranchSQLRowValue(ctx, ses, tarVec, 0, tarRow, row); err != nil {
 			return err
 		}
 		buf := acquireBuffer(tblStuff.bufPool)
