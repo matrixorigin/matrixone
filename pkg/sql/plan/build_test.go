@@ -5126,23 +5126,19 @@ func TestReplaceParentSideFKCombinesSetNullActions(t *testing.T) {
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_sp VALUES (1, 'p1_new')")
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
-	updates := 0
-	foundPhysicalRowGrouping := false
+	// The same child row may match both constraints. Read it once and apply
+	// all changes before writing it back, even when both parents match.
+	scans, updates := 0, 0
 	for _, node := range query.Nodes {
-		if node.NodeType == plan.Node_AGG {
-			for _, groupExpr := range node.GroupBy {
-				if groupExpr.Typ.Id == int32(types.T_Rowid) {
-					foundPhysicalRowGrouping = true
-				}
-			}
+		if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef.GetName() == child.Name {
+			scans++
 		}
 		if node.NodeType == plan.Node_INSERT && node.InsertCtx != nil &&
-			node.InsertCtx.TableDef != nil && node.InsertCtx.TableDef.Name == "replace_fk_sc" {
+			node.InsertCtx.TableDef.GetName() == child.Name {
 			updates++
 		}
 	}
-	assert.True(t, foundPhysicalRowGrouping,
-		"combined SET NULL actions must group by Row_ID so physically distinct duplicate rows remain distinct")
+	require.Equal(t, 1, scans, "SET NULL actions on the same child should share one scan")
 	require.Equal(t, 1, updates,
 		"all SET NULL columns for one child row must be emitted by one base-table update")
 }

@@ -98,4 +98,37 @@ insert into t values (9,1,null),(5,2,9),(8,8,5),(4,4,9);
 replace into t values (1,1,null),(2,1,null),(2,2,null);
 select * from t order by i;
 insert into t values (9,1,null),(5,5,null);
+-- A cascade reaches both mixed-action grandchildren. Reversing the FK
+-- declarations must preserve the same survivors and release both unique keys.
+create table branch_b(i int primary key, p int, foreign key(p) references r(i) on delete cascade);
+insert into branch_b values (9,9),(5,5);
+create table branch_a(i int primary key, p int, foreign key(p) references r(i) on delete cascade);
+insert into branch_a values (9,9),(5,5);
+create table nested_a(j int primary key, a int, b int, u int unique, foreign key(a) references branch_a(i) on delete cascade, foreign key(b) references branch_a(i) on delete set null);
+insert into nested_a values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table nested_b(j int primary key, a int, b int, u int unique, foreign key(b) references branch_b(i) on delete set null, foreign key(a) references branch_b(i) on delete cascade);
+insert into nested_b values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+-- Two branches reach row 3. A delete wins over an update, while two
+-- SET NULL actions must update the same physical row together.
+create table both_paths(j int primary key, a int, b int, u int unique, foreign key(b) references branch_b(i) on delete set null, foreign key(a) references branch_a(i) on delete cascade);
+insert into both_paths values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table both_columns(j int primary key, a int, b int, u int unique, foreign key(a) references branch_a(i) on delete set null, foreign key(b) references branch_b(i) on delete set null);
+insert into both_columns values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+-- Equal values in a table without a declared key must remain separate rows.
+create table twins(a int, b int, foreign key(a) references branch_a(i) on delete set null, foreign key(b) references branch_b(i) on delete set null);
+insert into twins values (9,9),(9,9),(9,5),(5,9),(5,5);
+begin;
+replace into r values (9,2),(9,2);
+select * from nested_a order by j;
+insert into nested_a values (1,5,5,11),(3,5,5,13);
+select * from nested_b order by j;
+insert into nested_b values (1,5,5,11),(3,5,5,13);
+select * from both_paths order by j;
+insert into both_paths values (1,5,5,11),(3,5,5,13);
+select * from both_columns order by j;
+select * from twins order by a,b;
+rollback;
+select * from nested_b order by j;
+select * from both_columns order by j;
+
 drop database replace_claims;
