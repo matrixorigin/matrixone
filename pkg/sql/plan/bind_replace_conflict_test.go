@@ -15,13 +15,17 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,6 +185,24 @@ func TestReplacePayloadStaysOutOfKeyReplay(t *testing.T) {
 	require.Equal(t, 1, actionJoins)
 }
 
+type replacePartitionCatalog struct {
+	partitionservice.PartitionStorage
+	meta partition.PartitionMetadata
+}
+
+func (s replacePartitionCatalog) GetMetadata(_ context.Context, id uint64, _ client.TxnOperator) (partition.PartitionMetadata, bool, error) {
+	return s.meta, id == s.meta.TableID, nil
+}
+
+func TestReplacePartitionMetadataUnavailable(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.Base.PartitionService = partitionservice.DisabledService
+	mock := NewMockOptimizer(true, proc)
+	mock.ctxt.tables["dept"].FeatureFlag |= features.Partitioned
+	_, err := runOneStmt(mock, t, "replace into dept values (1,'a','x'),(2,'a','y')")
+	require.ErrorContains(t, err, "partition metadata storage is unavailable")
+}
+
 func TestReplacePartitionRouting(t *testing.T) {
 	for _, tc := range []struct {
 		table, sql string
@@ -197,7 +219,8 @@ func TestReplacePartitionRouting(t *testing.T) {
 		{"dept", "replace into dept values (1,'x','A'),(1,'y','B')", []int32{2}, false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			proc := newPlanTestProcess(t)
+			mock := NewMockOptimizer(true, proc)
 			table := mock.ctxt.tables[tc.table]
 			table.FeatureFlag |= features.Partitioned
 			table.Partition = &planpb.Partition{}
@@ -206,6 +229,15 @@ func TestReplacePartitionRouting(t *testing.T) {
 					Def: GetColExpr(table.Cols[pos].Typ, 0, pos),
 				})
 			}
+			method := partition.PartitionMethod_List
+			if len(tc.columns) > 1 {
+				method = partition.PartitionMethod_Key
+			}
+			proc.Base.PartitionService = partitionservice.NewService(partitionservice.Config{}, replacePartitionCatalog{
+				meta: partition.PartitionMetadata{
+					TableID: table.TblId, Method: method, Partitions: []partition.Partition{{Name: "p0"}},
+				},
+			})
 			p, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 			var main *planpb.UpdateCtx
