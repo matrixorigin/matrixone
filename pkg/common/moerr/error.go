@@ -2154,6 +2154,17 @@ func NewErrWrongColumnName(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrWrongColumnName, k)
 }
 
+// NewTooLongIdentifier keeps the invalid index name classification and
+// reports the more specific MySQL identifier-length diagnostic.
+func NewTooLongIdentifier(ctx context.Context, name string) *Error {
+	err := NewErrWrongNameForIndex(ctx, name)
+	item := MysqlErrorMsgRefer[ER_TOO_LONG_IDENT]
+	err.mysqlCode = ER_TOO_LONG_IDENT
+	err.sqlState = item.SqlStates[0]
+	err.message = fmt.Sprintf(item.ErrorMsgOrFormat, name)
+	return err
+}
+
 func NewErrWrongNameForIndex(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrWrongNameForIndex, k)
 }

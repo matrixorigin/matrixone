@@ -17,7 +17,6 @@ package plan
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -48,10 +47,10 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 		return nil, nil
 	}
 
-	type includeUpdate struct {
-		algoParams string
-	}
-	updatedByIndexName := make(map[string]includeUpdate)
+	// A later index rename can reassign the old logical name. Group
+	// only identical payloads and address the actual backing tables.
+	groups := make(map[string][]string)
+	var paramsOrder []string
 	for _, indexDef := range tableDef.Indexes {
 		if indexDef == nil || !strings.EqualFold(indexDef.IndexAlgo, algo) {
 			continue
@@ -80,31 +79,29 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 			return nil, err
 		}
 		params[catalog.IncludedColumns] = encodedIncludeColumns
-		algoParams, err := catalog.IndexParamsMapToJsonString(params)
+		vars, err := catalog.IndexParamsSessionVars(indexDef.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
+		algoParams, err := catalog.IndexParamsMapToJsonStringWithSessionVars(params, vars)
 		if err != nil {
 			return nil, err
 		}
 		indexDef.IndexAlgoParams = algoParams
-		update := includeUpdate{algoParams: algoParams}
-		updatedByIndexName[indexDef.IndexName] = update
+		if _, seen := groups[algoParams]; !seen {
+			paramsOrder = append(paramsOrder, algoParams)
+		}
+		groups[algoParams] = append(groups[algoParams], sqlquote.String(indexDef.IndexTableName))
 	}
 
-	if len(updatedByIndexName) == 0 {
+	if len(paramsOrder) == 0 {
 		return nil, nil
 	}
-
-	indexNames := make([]string, 0, len(updatedByIndexName))
-	for indexName := range updatedByIndexName {
-		indexNames = append(indexNames, indexName)
-	}
-	sort.Strings(indexNames)
-
-	sqls := make([]string, 0, len(indexNames))
-	for _, indexName := range indexNames {
-		update := updatedByIndexName[indexName]
+	sqls := make([]string, 0, len(paramsOrder))
+	for _, params := range paramsOrder {
 		sqls = append(sqls, fmt.Sprintf(
-			"update `mo_catalog`.`mo_indexes` set algo_params = '%s' where table_id = %d and name = '%s' ; ",
-			sqlquote.EscapeString(update.algoParams), tableDef.TblId, sqlquote.EscapeString(indexName)))
+			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and index_table_name in (%s) ; ",
+			sqlquote.String(params), tableDef.TblId, strings.Join(groups[params], ", ")))
 	}
 	return sqls, nil
 }

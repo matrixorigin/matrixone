@@ -763,7 +763,7 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	}
 	for _, ni := range ct.GetTableDef().Indexes {
 		for _, si := range src.Indexes {
-			if !sqlcompat.EqualFold(si.IndexName, ni.IndexName) || si.IndexAlgoTableType != ni.IndexAlgoTableType {
+			if !sameIndexName(si.IndexName, ni.IndexName) || si.IndexAlgoTableType != ni.IndexAlgoTableType {
 				continue
 			}
 			// CREATE folds parsed index identifiers. LIKE and CLONE must
@@ -1228,6 +1228,13 @@ func buildCreateTable(
 
 	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
+	}
+	if inherited := stmt.InheritedTableDefault; inherited != nil && len(inherited.IndexNames) != 0 {
+		for _, idx := range createTable.TableDef.Indexes {
+			if name, ok := inherited.IndexNames[sqlcompat.ToLower(idx.IndexName)]; ok {
+				idx.IndexName = name
+			}
+		}
 	}
 
 	v, ok := getAutoIncrementOffsetFromVariables(ctx)
@@ -4274,7 +4281,7 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 	// check index
 	indexName := string(stmt.Name)
 	for _, def := range tableDef.Indexes {
-		if sqlcompat.EqualFold(def.IndexName, indexName) {
+		if sameIndexName(def.IndexName, indexName) {
 			return nil, moerr.NewDuplicateKey(ctx.GetContext(), indexName)
 		}
 	}
@@ -4435,17 +4442,8 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 	}
 
 	// check index
-	dropIndex.IndexName = string(stmt.Name)
-	found := false
-
-	for _, indexdef := range tableDef.Indexes {
-		if sqlcompat.EqualFold(dropIndex.IndexName, indexdef.IndexName) {
-			dropIndex.IndexName = indexdef.IndexName
-			found = true
-			break
-		}
-	}
-
+	var found bool
+	dropIndex.IndexName, found = resolveIndexName(tableDef.Indexes, string(stmt.Name))
 	if !found {
 		if stmt.IfExists {
 			// An empty index name represents the no-op path for DROP INDEX IF EXISTS.

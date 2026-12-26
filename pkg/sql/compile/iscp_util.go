@@ -16,9 +16,11 @@ package compile
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -246,6 +248,76 @@ func (c *Compile) renameIndex(table *plan.TableDef, db, name, old, next string) 
 	return nil
 }
 
+// A restored index can still be waiting for its first ALTER REINDEX. Match
+// the entire initializer produced by the plugin before regenerating it. A
+// textual substitution could change a database, table or literal as well.
+func (c *Compile) renamedIndexJobSpec(table *plan.TableDef, db, old, next, checkpoint string) (string, error) {
+	query := "select job_spec, job_status from mo_catalog.mo_iscp_log where " + checkpoint
+	res, err := c.runSqlWithResultAndOptions(query, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return "", err
+	}
+	defer res.Close()
+	var spec *iscp.JobSpec
+	var status *iscp.JobStatus
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 0 {
+			return true
+		}
+		spec, err = iscp.UnmarshalJobSpec(cols[0].GetBytesAt(0))
+		if err == nil {
+			status, err = iscp.UnmarshalJobStatus(cols[1].GetBytesAt(0))
+		}
+		return false
+	})
+	if err != nil {
+		return "", err
+	}
+	if spec == nil || spec.IndexName != old {
+		return "", moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+	}
+	// Patch only the bound fields, retaining any newer fields in the JSON.
+	expr := fmt.Sprintf("json_set(job_spec, '$.IndexName', %s)", sqlquote.String(next))
+	if status.Stage != iscp.JobStage_Init || spec.InitSQLCoversSnapshot || spec.InitSQL == "" {
+		return expr, nil
+	}
+	initSQL, err := base64.StdEncoding.DecodeString(spec.InitSQL)
+	if err != nil {
+		return "", err
+	}
+	// Normal async builds may seed physical tables or invoke a TVF.
+	if strings.HasPrefix(string(initSQL), "SELECT ") || strings.HasPrefix(string(initSQL), "INSERT ") {
+		return expr, nil
+	}
+	var algo string
+	defs := make(map[string]*plan.IndexDef)
+	for _, idx := range table.Indexes {
+		if idx.IndexName == old {
+			algo = idx.IndexAlgo
+			member := *idx
+			defs[catalog.ToLower(idx.IndexAlgoTableType)] = &member
+		}
+	}
+	plugin, ok := indexplugin.Get(algo)
+	if !ok {
+		return "", moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+	}
+	ctx := newPluginCompileCtx(nil, c, table.TblId, nil, nil, db, table, nil)
+	_, original, err := plugin.Compile().RestoreInitSQL(ctx, defs)
+	if err != nil || original != string(initSQL) {
+		return "", moerr.NewInternalErrorf(c.proc.Ctx, "cannot rebind initializer for index %q", old)
+	}
+	for _, member := range defs {
+		member.IndexName = next
+	}
+	_, rebound, err := plugin.Compile().RestoreInitSQL(ctx, defs)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(rebound))
+	return fmt.Sprintf("json_set(%s, '$.InitSQL', %s)", expr, sqlquote.String(encoded)), nil
+}
+
 // ISCP replays inserts keyed by (account, table, job name, generation).
 // Retire the old generation explicitly so a stale consumer cannot advance
 // the successor's watermark. Carry over the initializer, progress and errors
@@ -264,6 +336,12 @@ func (c *Compile) renameIndexJob(table *plan.TableDef, db, name, old, next strin
 	if err := DrainIndexCdcTaskConsumer(c, table, db, name, old); err != nil {
 		return err
 	}
+	checkpoint := fmt.Sprintf("account_id = %d and table_id = %d and job_name = %s and job_id = %d",
+		account, id, sqlquote.String(job.JobName), generation)
+	spec, err := c.renamedIndexJobSpec(table, db, old, next, checkpoint+" and drop_at is null")
+	if err != nil {
+		return err
+	}
 	if _, err = DeleteCdcTask(c, job); err != nil {
 		return err
 	}
@@ -279,12 +357,12 @@ func (c *Compile) renameIndexJob(table *plan.TableDef, db, name, old, next strin
 	// committed checkpoint, as ISCP does on task takeover.
 	sql := fmt.Sprintf("insert into mo_catalog.mo_iscp_log "+
 		"(account_id,table_id,job_name,job_id,job_spec,job_state,watermark,job_status,create_at,drop_at) "+
-		"select account_id,table_id,%s,%d,json_set(job_spec, '$.IndexName', %s),"+
+		"select account_id,table_id,%s,%d,%s,"+
 		"if(job_state in (%d,%d),%d,job_state),watermark,job_status,create_at,null "+
-		"from mo_catalog.mo_iscp_log where account_id = %d and table_id = %d and job_name = %s and job_id = %d and drop_at is not null",
-		sqlquote.String(job.JobName), previous+1, sqlquote.String(next),
+		"from mo_catalog.mo_iscp_log where %s and drop_at is not null",
+		sqlquote.String(job.JobName), previous+1, spec,
 		iscp.ISCPJobState_Pending, iscp.ISCPJobState_Running, iscp.ISCPJobState_Completed,
-		account, id, sqlquote.String(genCdcTaskJobID(old)), generation)
+		checkpoint)
 	res, err := c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
 	if err != nil {
 		return err

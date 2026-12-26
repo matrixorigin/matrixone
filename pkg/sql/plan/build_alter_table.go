@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -222,13 +223,14 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 
 	var snapshot *Snapshot
 	var tableDef *TableDef
+	var ref *ObjectRef
 	var err error
 	if resolver, ok := cctx.(interface {
 		ResolveForAlterCopy(string, string) (*ObjectRef, *TableDef, error)
 	}); ok {
-		_, tableDef, err = resolver.ResolveForAlterCopy(schemaName, tableName)
+		ref, tableDef, err = resolver.ResolveForAlterCopy(schemaName, tableName)
 	} else {
-		_, tableDef, err = cctx.Resolve(schemaName, tableName, snapshot)
+		ref, tableDef, err = cctx.Resolve(schemaName, tableName, snapshot)
 		tableDef = CloneTableDefForPlan(tableDef, true)
 	}
 	if err != nil {
@@ -261,7 +263,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		return nil, err
 	}
 
-	return buildAlterTableCopy(stmt, cctx, &source, schemaName, recompute)
+	return buildAlterTableCopy(stmt, cctx, ref, &source, schemaName, recompute)
 }
 
 func isNewStoredColumnIndex(options []tree.AlterTableOption, idx *tree.Index) bool {
@@ -305,19 +307,35 @@ func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index
 	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), nil, ctx)
 }
 
+// Index keys use the same equivalence as CREATE, ADD and index hints.
+// Unicode simple folding also equates distinct legal keys such as s and ſ.
+func sameIndexName(a, b string) bool {
+	return a == b || sqlcompat.ToLower(a) == sqlcompat.ToLower(b)
+}
+
 func resolveIndexName(indexes []*plan.IndexDef, name string) (string, bool) {
+	var match string
+	var ambiguous bool
 	for _, idx := range indexes {
-		if sqlcompat.EqualFold(idx.IndexName, name) {
-			return idx.IndexName, true
+		if idx.IndexName == name {
+			return name, true
+		}
+		if sameIndexName(idx.IndexName, name) {
+			// Multiple physical members may share one exact logical name.
+			ambiguous = ambiguous || match != "" && match != idx.IndexName
+			match = idx.IndexName
 		}
 	}
-	return name, false
+	if match == "" || ambiguous {
+		return name, false
+	}
+	return match, true
 }
 
 // renameIndex changes a logical group, never its hidden tables. The slice
 // belongs to the caller but its elements may still belong to the cached plan.
 func renameIndex(ctx context.Context, table string, indexes []*plan.IndexDef, opt *tree.AlterOptionRenameIndex) (*plan.AlterTableName, error) {
-	if sqlcompat.EqualFold(opt.OldName, PrimaryKeyName) {
+	if sameIndexName(opt.OldName, PrimaryKeyName) {
 		return nil, moerr.NewErrWrongNameForIndex(ctx, opt.OldName)
 	}
 	old, ok := resolveIndexName(indexes, opt.OldName)
@@ -325,11 +343,16 @@ func renameIndex(ctx context.Context, table string, indexes []*plan.IndexDef, op
 		return nil, moerr.NewErrKeyDoesNotExist(ctx, opt.OldName, table)
 	}
 	name := opt.NewName
-	if sqlcompat.EqualFold(name, PrimaryKeyName) || name == "" || strings.HasSuffix(name, " ") {
+	if utf8.RuneCountInString(name) > 64 {
+		return nil, moerr.NewTooLongIdentifier(ctx, name)
+	}
+	if sameIndexName(name, PrimaryKeyName) || name == "" || strings.HasSuffix(name, " ") {
 		return nil, moerr.NewErrWrongNameForIndex(ctx, name)
 	}
-	if other, exists := resolveIndexName(indexes, name); exists && other != old {
-		return nil, moerr.NewDuplicateKey(ctx, name)
+	for _, idx := range indexes {
+		if idx.IndexName != old && sameIndexName(idx.IndexName, name) {
+			return nil, moerr.NewDuplicateKey(ctx, name)
+		}
 	}
 	applyIndexRename(indexes, old, name)
 	return &plan.AlterTableName{OldName: old, NewName: name}, nil
@@ -429,7 +452,7 @@ func setAlterCopyTableProperty(tableDef *TableDef, key, value string) {
 	})
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *ObjectRef, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
 	if err != nil {
@@ -596,10 +619,31 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		copyAutoIncrement = autoIncrementValueToOffset(autoIncrement.Value) + 1
 	}
 
+	// Each partition replays this CREATE before the parent is published.
+	// Carry catalog visibility through surviving backing tables only.
+	var invisible []string
+	if tableDef.Partition != nil {
+		names, err := invisibleIndexesForReplay(cctx, ref, tableDef, nil)
+		if err != nil {
+			return nil, err
+		}
+		hidden := make(map[string]bool)
+		for _, idx := range tableDef.Indexes {
+			if idx.IndexTableName != "" && slices.Contains(names, idx.IndexName) {
+				hidden[idx.IndexTableName] = true
+			}
+		}
+		for _, idx := range copyTableDef.Indexes {
+			if hidden[idx.IndexTableName] {
+				invisible = append(invisible, idx.IndexName)
+			}
+		}
+	}
+
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
 	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithAutoIncrement(
-		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true, copyAutoIncrement,
+		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true, copyAutoIncrement, invisible...,
 	)
 	if createTmpStmt != nil {
 		defer createTmpStmt.Free()
@@ -1473,7 +1517,7 @@ func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.Al
 	render := *table
 	render.Indexes = slices.Clone(table.Indexes)
 	setVisibility := func(name string, visible bool) {
-		invisible = slices.DeleteFunc(invisible, func(old string) bool { return sqlcompat.EqualFold(old, name) })
+		invisible = slices.DeleteFunc(invisible, func(old string) bool { return sameIndexName(old, name) })
 		if !visible {
 			invisible = append(invisible, name)
 		}
@@ -1495,7 +1539,7 @@ func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.Al
 			rename := action.GetRenameIndex()
 			applyIndexRename(render.Indexes, rename.OldName, rename.NewName)
 			for i, name := range invisible {
-				if sqlcompat.EqualFold(name, rename.OldName) {
+				if sameIndexName(name, rename.OldName) {
 					invisible[i] = rename.NewName
 				}
 			}

@@ -89,7 +89,7 @@ func TestUpdateRenameColumnInTableDefRenamesIvfIncludeMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"[\\"headline\\",\\"category\\"]","lists":"2","op_type":"vector_l2_ops"}'`)
-	require.Contains(t, sqls[0], "name = 'idx_ivf'")
+	require.Contains(t, sqls[0], "index_table_name in ('meta_tbl', 'centroids_tbl', 'entries_tbl')")
 
 	for _, indexDef := range tableDef.Indexes {
 		require.Equal(t, []string{"headline", "category"}, indexDef.IncludedColumns)

@@ -528,19 +528,24 @@ func (s *Scope) AlterView(c *Compile) error {
 // options it honors on a rebuild and rejects the rest. Returns nil when the
 // statement is not an ALTER TABLE carrying a matching REINDEX option (e.g. an
 // unexpected statement shape); an empty/zero option set yields an empty map.
-func reindexSpecifiedParams(stmt tree.Statement, indexName string) map[string]string {
+func reindexSpecifiedParams(stmt tree.Statement, indexName string, ordinal int) map[string]string {
 	at, ok := stmt.(*tree.AlterTable)
 	if !ok {
 		return nil
 	}
 	var opt *tree.AlterOptionAlterReIndex
 	for _, o := range at.Options {
-		if ro, ok := o.(*tree.AlterOptionAlterReIndex); ok && sqlcompat.EqualFold(string(ro.Name), indexName) {
+		ro, ok := o.(*tree.AlterOptionAlterReIndex)
+		if !ok {
+			continue
+		}
+		if ordinal == 0 {
 			opt = ro
 			break
 		}
+		ordinal--
 	}
-	if opt == nil {
+	if opt == nil || sqlcompat.ToLower(string(opt.Name)) != sqlcompat.ToLower(indexName) {
 		return nil
 	}
 	m := make(map[string]string)
@@ -953,6 +958,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 	did := rel.GetDBID(c.proc.Ctx)
 	tid := rel.GetTableID(c.proc.Ctx)
 	renameTracker := newInplaceRenameColumnTracker(qry.GetTableDef())
+	// A rename can free a name for another index in this statement.
+	// REINDEX actions stay in clause order even when hints are elided.
+	reindexOrdinal := 0
 
 	for _, action := range qry.Actions {
 		if action == nil {
@@ -1264,9 +1272,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 			forceSync := tableAlterIndex.ForceSync
 			constraintName := tableAlterIndex.IndexName
 			paramUpdate := compileplugin.ReindexParamUpdate{
-				Params: reindexSpecifiedParams(c.stmt, constraintName),
+				Params: reindexSpecifiedParams(c.stmt, constraintName, reindexOrdinal),
 				Merge:  tableAlterIndex.Merge,
 			}
+			reindexOrdinal++
 			multiTableIndexes := make(map[string]*MultiTableIndex)
 
 			for _, indexDef := range oTableDef.Indexes {

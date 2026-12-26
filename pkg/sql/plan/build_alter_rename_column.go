@@ -159,15 +159,13 @@ func updateRenameColumnInTableDef(
 		return nil, err
 	}
 	sqls = append(sqls, pluginAlterSQLs...)
-	updatedNames := make(map[string]bool, len(updatedIndexes))
+	// These statements run after all INPLACE actions. A logical name
+	// can have moved to another index by then. Each prefix belongs to
+	// the original physical member, even when its column was renamed.
 	for _, index := range updatedIndexes {
-		if updatedNames[index.IndexName] {
-			continue
-		}
-		updatedNames[index.IndexName] = true
 		sqls = append(sqls, fmt.Sprintf(
-			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and name = %s ; ",
-			sqlquote.String(index.IndexAlgoParams), tableDef.TblId, sqlquote.String(index.IndexName)))
+			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and index_table_name = %s ; ",
+			sqlquote.String(index.IndexAlgoParams), tableDef.TblId, sqlquote.String(index.IndexTableName)))
 	}
 
 	// update primary key

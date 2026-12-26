@@ -513,11 +513,7 @@ func DeepCopyIndexOption(indexOption *plan.IndexOption) *plan.IndexOption {
 	if indexOption == nil {
 		return nil
 	}
-	newIndexOption := &plan.IndexOption{
-		CreateExtraTable: indexOption.CreateExtraTable,
-	}
-
-	return newIndexOption
+	return proto.Clone(indexOption).(*plan.IndexOption)
 }
 
 func DeepCopyOnUpdate(old *plan.OnUpdate) *plan.OnUpdate {
