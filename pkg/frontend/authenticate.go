@@ -1272,7 +1272,7 @@ var (
 				creator,
 				owner,
 				default_role
-    		) values("%s", "%s", "%s", "%s", "%s", %s, '%s', "%s",%d, %d, %d);`
+			) values(%s, %s, "%s", "%s", "%s", %s, '%s', "%s",%d, %d, %d);`
 	initMoRolePrivFormat = `insert into mo_catalog.mo_role_privs(
 				role_id,
 				role_name,
@@ -1319,7 +1319,7 @@ const (
 
 	updatePasswordHistoryOfUserFormat = `update mo_catalog.mo_user set password_history = '%s' where user_name = "%s";`
 
-	updatePasswordOfUserFormat = `update mo_catalog.mo_user set authentication_string = "%s" , password_last_changed = utc_timestamp() where user_name = "%s" order by user_id;`
+	updatePasswordOfUserFormat = `update mo_catalog.mo_user set authentication_string = "%s" , password_last_changed = utc_timestamp()%s where user_name = "%s" order by user_id;`
 
 	updateStatusUnlockOfUserFormat = `update mo_catalog.mo_user set status = "%s", login_attempts = 0 where user_name = "%s" order by user_id;`
 
@@ -1793,51 +1793,61 @@ func getSqlForPasswordOfUser(ctx context.Context, user string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(getPasswordOfUserFormat, user), nil
+	// User names exclude both quote characters, but can contain literal
+	// backslashes. The background SQL parser processes escapes independently.
+	return fmt.Sprintf(getPasswordOfUserFormat, sqlquote.EscapeString(user)), nil
 }
 
 func getPasswordHistotyOfUserSql(user string) string {
-	return fmt.Sprintf(getPasswordHistotyOfUsrFormat, user)
+	return fmt.Sprintf(getPasswordHistotyOfUsrFormat, sqlquote.EscapeString(user))
 }
 
 func getLockInfoOfUserSql(user string) string {
-	return fmt.Sprintf(getLockInfoOfUserFormat, user)
+	return fmt.Sprintf(getLockInfoOfUserFormat, sqlquote.EscapeString(user))
 }
 
 func getExpiredTimeOfUserSql(user string) string {
-	return fmt.Sprintf(getExpiredTimeOfUserFormat, user)
+	return fmt.Sprintf(getExpiredTimeOfUserFormat, sqlquote.EscapeString(user))
 }
 
 func getSqlForUpdatePasswordHistoryOfUser(passwordHistory, user string) string {
-	return fmt.Sprintf(updatePasswordHistoryOfUserFormat, passwordHistory, user)
+	return fmt.Sprintf(updatePasswordHistoryOfUserFormat, passwordHistory, sqlquote.EscapeString(user))
 }
 
 func getSqlForUpdatePasswordOfUser(ctx context.Context, password, user string) (string, error) {
+	return getSqlForPasswordChange(ctx, password, user, false)
+}
+
+func getSqlForPasswordChange(ctx context.Context, password, user string, unlock bool) (string, error) {
 	err := inputNameIsInvalid(ctx, user)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(updatePasswordOfUserFormat, password, user), nil
+	var unlockClause string
+	if unlock {
+		unlockClause = `, status = "` + userStatusUnlock + `", login_attempts = 0`
+	}
+	return fmt.Sprintf(updatePasswordOfUserFormat, password, unlockClause, sqlquote.EscapeString(user)), nil
 }
 
 func getSqlForUpdateUnlcokStatusOfUser(status, user string) string {
-	return fmt.Sprintf(updateStatusUnlockOfUserFormat, status, user)
+	return fmt.Sprintf(updateStatusUnlockOfUserFormat, status, sqlquote.EscapeString(user))
 }
 
 func getSqlForUpdateLoginAttemptsOfUser(user string) string {
-	return fmt.Sprintf(updateLoginAttemptsOfUserFormat, user)
+	return fmt.Sprintf(updateLoginAttemptsOfUserFormat, sqlquote.EscapeString(user))
 }
 
 func getSqlForUpdateLockTimeOfUser(user string) string {
-	return fmt.Sprintf(updateLockTimeOfUserFormat, user)
+	return fmt.Sprintf(updateLockTimeOfUserFormat, sqlquote.EscapeString(user))
 }
 
 func getSqlForUpdateStatusLockOfUser(status, user string) string {
-	return fmt.Sprintf(updateStatusLockOfUserFormat, status, user)
+	return fmt.Sprintf(updateStatusLockOfUserFormat, status, sqlquote.EscapeString(user))
 }
 
 func getSqlForUpdateStatusLockOfUserForever(status string, user string) string {
-	return fmt.Sprintf(updateStatusLockOfUserForeverFormat, status, user)
+	return fmt.Sprintf(updateStatusLockOfUserForeverFormat, status, sqlquote.EscapeString(user))
 }
 
 func getSqlForCheckRoleExists(ctx context.Context, roleID int, roleName string) (string, error) {
@@ -1857,7 +1867,7 @@ func getSqlForRoleIdOfRole(ctx context.Context, roleName string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(roleIdOfRoleFormat, roleName), nil
+	return fmt.Sprintf(roleIdOfRoleFormat, sqlquote.EscapeString(roleName)), nil
 }
 
 func getSqlForUpdateRoleName(ctx context.Context, oldName, newName string) (string, error) {
@@ -1893,7 +1903,7 @@ func getSqlForCheckUserHasRole(ctx context.Context, userName string, roleId int6
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(checkUserHasRoleFormat, userName, roleId), nil
+	return fmt.Sprintf(checkUserHasRoleFormat, sqlquote.EscapeString(userName), roleId), nil
 }
 
 func getSqlForCheckUserGrantWGO(roleId, userId int64) string {
@@ -3180,7 +3190,7 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 		if _, ok := au.MiscOpt.(*tree.UserMiscOptionAccountUnlock); ok {
 			doLockOrUnlock = unlockUser
 		} else if _, ok := au.MiscOpt.(*tree.UserMiscOptionAccountLock); ok {
-			if user.IdentStr != "" {
+			if user.AuthExist {
 				msg := "not support identified with lock operation, use `alter user xx lock` instead"
 				return moerr.NewInternalError(ctx, msg)
 			}
@@ -3210,12 +3220,21 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 	}
 	hostName := user.Hostname
 
-	// check the user exists or not
-	sql, err = getSqlForPasswordOfUser(ctx, userName)
-	if err != nil {
-		return err
+	// The catalog has one row per user name. Keep name-only ALTER working
+	// for custom hosts, but verify a supplied concrete host before any write.
+	if hostName == "" || hostName == "%" {
+		sql, err = getSqlForPasswordOfUser(ctx, userName)
+		if err != nil {
+			return err
+		}
+	} else {
+		if err = inputNameIsInvalid(ctx, userName); err != nil {
+			return err
+		}
+		sql = fmt.Sprintf("select user_id from mo_catalog.mo_user where user_name = %s and lower(user_host) = lower(%s);",
+			sqlquote.String(userName), sqlquote.String(hostName))
 	}
-	vr, err = verifyRoleFunc(ctx, bh, sql, userName, roleType)
+	vr, err = verifyRoleFunc(ctx, bh, sql, userName, userType)
 	if err != nil {
 		return err
 	}
@@ -3269,8 +3288,16 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 		return err
 	}
 	targetUserIsAdmin := execResultArrayHasData(userArray)
+	if !getPu(ses.GetService()).SV.SkipCheckPrivilege && targetUserIsAdmin && !currentUserIsAdmin && currentUser != userName {
+		return moerr.NewInternalErrorf(ctx, "Operation ALTER USER failed for '%s'@'%s', don't have the privilege to alter", userName, hostName)
+	}
 
-	if doLockOrUnlock == noneLockOrUnlockUser {
+	// Authentication changes and an optional unlock share the same UPDATE.
+	// Password history is recorded in this transaction only after authorization.
+	if doLockOrUnlock == noneLockOrUnlockUser || user.AuthExist {
+		if user.IdentTyp != tree.AccountIdentifiedByPassword {
+			return moerr.NewInternalError(ctx, "only support password verification now")
+		}
 		password := user.IdentStr
 		// check password
 		if len(password) == 0 {
@@ -3296,51 +3323,16 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 			return err
 		}
 
-		if getPu(ses.GetService()).SV.SkipCheckPrivilege {
-			sql, err = getSqlForUpdatePasswordOfUser(ctx, encryption, userName)
-			if err != nil {
-				return err
-			}
-			err = bh.Exec(ctx, sql)
-			if err != nil {
-				return err
-			}
-		} else {
-			if (targetUserIsAdmin && !currentUserIsAdmin) && currentUser != userName {
-				return moerr.NewInternalErrorf(ctx, "Operation ALTER USER failed for '%s'@'%s', don't have the privilege to alter", userName, hostName)
-			}
-			sql, err = getSqlForUpdatePasswordOfUser(ctx, encryption, userName)
-			if err != nil {
-				return err
-			}
-			err = bh.Exec(ctx, sql)
-			if err != nil {
-				return err
-			}
+		sql, err = getSqlForPasswordChange(ctx, encryption, userName, doLockOrUnlock == unlockUser)
+		if err != nil {
+			return err
 		}
+	} else if doLockOrUnlock == lockUser {
+		sql = getSqlForUpdateStatusLockOfUserForever(userStatusLockForever, userName)
 	} else {
-		if doLockOrUnlock == lockUser {
-			sql = getSqlForUpdateStatusLockOfUserForever(userStatusLockForever, userName)
-		} else {
-			sql = getSqlForUpdateUnlcokStatusOfUser(userStatusUnlock, userName)
-		}
-
-		if getPu(ses.GetService()).SV.SkipCheckPrivilege {
-			err = bh.Exec(ctx, sql)
-			if err != nil {
-				return err
-			}
-		} else {
-			if (targetUserIsAdmin && !currentUserIsAdmin) && currentUser != userName {
-				return moerr.NewInternalErrorf(ctx, "Operation ALTER USER failed for '%s'@'%s', don't have the privilege to alter", userName, hostName)
-			}
-			err = bh.Exec(ctx, sql)
-			if err != nil {
-				return err
-			}
-		}
+		sql = getSqlForUpdateUnlcokStatusOfUser(userStatusUnlock, userName)
 	}
-	return err
+	return bh.Exec(ctx, sql)
 }
 
 type alterAccount struct {
@@ -6771,7 +6763,10 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		})
 		writeDatabaseAndTableDirectly = true
 		appendWriteTableNamesDatabaseNames(st.Tables)
-	case *tree.ShowProcessList, *tree.ShowErrors, *tree.ShowWarnings, *tree.ShowVariables,
+	// SHOW CREATE USER/PROCEDURE also check the resolved principal or
+	// definer and object-scoped privileges at execution, including EXECUTE.
+	case *tree.ShowCreateProcedure, *tree.ShowCreateUserStmt,
+		*tree.ShowProcessList, *tree.ShowErrors, *tree.ShowWarnings, *tree.ShowVariables,
 		*tree.ShowStatus, *tree.ShowTarget, *tree.ShowTableStatus,
 		*tree.ShowGrants, *tree.ShowCollation, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber,
@@ -10717,7 +10712,7 @@ func createTablesInMoCatalogOfGeneralTenant(ctx context.Context, bh BackgroundEx
 		}
 	}
 
-	initMoAccount = fmt.Sprintf(initMoAccountWithoutIDFormat, ca.Name, ca.AdminName, status, types.CurrentTimestamp().String2(time.UTC, 0), comment, finalVersion)
+	initMoAccount = fmt.Sprintf(initMoAccountWithoutIDFormat, ca.Name, sqlquote.EscapeString(ca.AdminName), status, types.CurrentTimestamp().String2(time.UTC, 0), comment, finalVersion)
 	// execute the insert
 	err = bh.Exec(ctx, initMoAccount)
 	if err != nil {
@@ -10883,7 +10878,7 @@ func createTablesInMoCatalogOfGeneralTenant2(bh BackgroundExec, ca *createAccoun
 	}
 
 	// the first user id in the general tenant
-	initMoUser1 := fmt.Sprintf(initMoUserFormat, newTenant.GetUserID(), rootHost, name, encryption, status,
+	initMoUser1 := fmt.Sprintf(initMoUserFormat, newTenant.GetUserID(), rootHost, sqlquote.EscapeString(name), encryption, status,
 		types.CurrentTimestamp().String2(time.UTC, 0), rootExpiredTime, rootLoginType,
 		newTenant.GetUserID(), newTenant.GetDefaultRoleID(), accountAdminRoleID)
 	addSqlIntoSet(initMoUser1)
@@ -11144,11 +11139,13 @@ func InitUser(ctx context.Context, ses *Session, tenant *TenantInfo, cu *createU
 		}
 	}
 
-	// TODO: get password_option or lock_option. there is no field in mo_user to store it.
+	// Preserve the temporary lock used by legacy CREATE USER ... LOCK.
+	// Explicit ACCOUNT LOCK stays in force until an administrator unlocks it.
 	status = userStatusUnlock
-	if cu.MiscOpt != nil {
-		if _, ok := cu.MiscOpt.(*tree.UserMiscOptionAccountLock); ok {
-			status = userStatusLock
+	if lock, ok := cu.MiscOpt.(*tree.UserMiscOptionAccountLock); ok {
+		status = userStatusLock
+		if lock.AccountKeyword {
+			status = userStatusLockForever
 		}
 	}
 
@@ -11262,7 +11259,7 @@ func InitUser(ctx context.Context, ses *Session, tenant *TenantInfo, cu *createU
 		if len(user.Hostname) == 0 || user.Hostname == "%" {
 			host = rootHost
 		}
-		initMoUser1 := fmt.Sprintf(initMoUserWithoutIDFormat, host, user.Username, encryption, status,
+		initMoUser1 := fmt.Sprintf(initMoUserWithoutIDFormat, sqlquote.String(host), sqlquote.String(userName), encryption, status,
 			types.CurrentTimestamp().String2(time.UTC, 0), rootExpiredTime, string(passwordHistory), rootLoginType,
 			tenant.GetUserID(), tenant.GetDefaultRoleID(), newRoleId)
 

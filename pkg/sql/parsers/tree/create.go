@@ -5266,6 +5266,7 @@ func (node *UserMiscOptionPasswordLockTimeUnbounded) Free() {
 
 type UserMiscOptionAccountLock struct {
 	userMiscOptionImpl
+	AccountKeyword bool
 }
 
 func NewUserMiscOptionAccountLock() *UserMiscOptionAccountLock {
@@ -5274,6 +5275,9 @@ func NewUserMiscOptionAccountLock() *UserMiscOptionAccountLock {
 }
 
 func (node *UserMiscOptionAccountLock) Format(ctx *FmtCtx) {
+	if node.AccountKeyword {
+		ctx.WriteString("account ")
+	}
 	ctx.WriteString("lock")
 }
 
@@ -5289,9 +5293,13 @@ func (node *UserMiscOptionAccountLock) Free() {
 
 type UserMiscOptionAccountUnlock struct {
 	userMiscOptionImpl
+	AccountKeyword bool
 }
 
 func (node *UserMiscOptionAccountUnlock) Format(ctx *FmtCtx) {
+	if node.AccountKeyword {
+		ctx.WriteString("account ")
+	}
 	ctx.WriteString("unlock")
 }
 

@@ -37,7 +37,49 @@ Name    Status    Type    Library    License
 show profiles;
 1
 show privileges;
-1
+Privilege    Context    Comment
+All    Accounts,Databases,Tables    All privileges at the specified scope
+Alter    Tables    Use ALTER TABLE or ALTER VIEW in MatrixOne
+Alter account    Server Admin    Change account settings
+Alter role    Accounts    Change roles
+Alter table    Databases    Change table structure
+Alter user    Accounts    Change users
+Alter view    Databases    Change views
+Connect    Accounts    Connect to the account
+Create    Databases,Tables,Indexes    Use CREATE DATABASE, CREATE TABLE or INDEX in MatrixOne
+Create account    Server Admin    Create accounts
+Create database    Accounts    Create databases
+Create role    Accounts    Create roles
+Create table    Databases    Create tables
+Create user    Accounts    Create users
+Create view    Databases    Create views
+Delete    Tables    Delete existing rows
+Drop    Databases,Tables    Use DROP DATABASE, DROP TABLE or DROP VIEW in MatrixOne
+Drop account    Server Admin    Drop accounts
+Drop database    Accounts    Drop databases
+Drop role    Accounts    Drop roles
+Drop table    Databases    Drop tables
+Drop user    Accounts    Drop users
+Drop view    Databases    Drop views
+Execute    Functions    CALL uses database privileges in MatrixOne
+File    File access on server    MySQL compatibility name only
+Grant option    Databases,Tables,Functions,Procedures    Use WITH GRANT OPTION to delegate privileges
+Index    Tables    Create or drop indexes
+Insert    Tables    Insert new rows
+Manage grants    Accounts    Manage grants
+Ownership    Databases,Tables    Own a database or table
+Process    Server Admin    MySQL compatibility name only
+Reference    Tables    Create foreign keys
+References    Tables    Use REFERENCE in MatrixOne
+Reload    Server Admin    MySQL compatibility name only
+Select    Tables    Retrieve rows from table
+Show databases    Accounts    List databases
+Show tables    Databases    List tables
+Show view    Views    MySQL compatibility name only
+Super    Server Admin    MySQL compatibility name only
+Truncate    Tables    Truncate tables
+Update    Tables    Update existing rows
+Upgrade account    Server Admin    Upgrade accounts
 show tables;
 Tables_in_test_db
 test_table
@@ -127,7 +169,49 @@ Name    Status    Type    Library    License
 show profiles;
 1
 show privileges;
-1
+Privilege    Context    Comment
+All    Accounts,Databases,Tables    All privileges at the specified scope
+Alter    Tables    Use ALTER TABLE or ALTER VIEW in MatrixOne
+Alter account    Server Admin    Change account settings
+Alter role    Accounts    Change roles
+Alter table    Databases    Change table structure
+Alter user    Accounts    Change users
+Alter view    Databases    Change views
+Connect    Accounts    Connect to the account
+Create    Databases,Tables,Indexes    Use CREATE DATABASE, CREATE TABLE or INDEX in MatrixOne
+Create account    Server Admin    Create accounts
+Create database    Accounts    Create databases
+Create role    Accounts    Create roles
+Create table    Databases    Create tables
+Create user    Accounts    Create users
+Create view    Databases    Create views
+Delete    Tables    Delete existing rows
+Drop    Databases,Tables    Use DROP DATABASE, DROP TABLE or DROP VIEW in MatrixOne
+Drop account    Server Admin    Drop accounts
+Drop database    Accounts    Drop databases
+Drop role    Accounts    Drop roles
+Drop table    Databases    Drop tables
+Drop user    Accounts    Drop users
+Drop view    Databases    Drop views
+Execute    Functions    CALL uses database privileges in MatrixOne
+File    File access on server    MySQL compatibility name only
+Grant option    Databases,Tables,Functions,Procedures    Use WITH GRANT OPTION to delegate privileges
+Index    Tables    Create or drop indexes
+Insert    Tables    Insert new rows
+Manage grants    Accounts    Manage grants
+Ownership    Databases,Tables    Own a database or table
+Process    Server Admin    MySQL compatibility name only
+Reference    Tables    Create foreign keys
+References    Tables    Use REFERENCE in MatrixOne
+Reload    Server Admin    MySQL compatibility name only
+Select    Tables    Retrieve rows from table
+Show databases    Accounts    List databases
+Show tables    Databases    List tables
+Show view    Views    MySQL compatibility name only
+Super    Server Admin    MySQL compatibility name only
+Truncate    Tables    Truncate tables
+Update    Tables    Update existing rows
+Upgrade account    Server Admin    Upgrade accounts
 show tables;
 Tables_in_test_db
 test_table

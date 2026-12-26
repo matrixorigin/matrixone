@@ -863,7 +863,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <comparisionExpr> like_opt
 %type <fullOpt> full_opt
 %type <str> database_name_opt auth_string constraint_keyword_opt constraint_keyword
-%type <userMiscOption> pwd_or_lck pwd_or_lck_opt
+%type <userMiscOption> pwd_or_lck pwd_or_lck_opt user_lock_option
 //%type <userMiscOptions> pwd_or_lck_list
 
 %type <expr> literal num_literal
@@ -4840,27 +4840,10 @@ alter_user_stmt:
         // Use the temporary variables to call the function
         $$ = tree.NewAlterUser(ifExists, users, role, miscOpt, commentOrAttribute)
     }
-|   ALTER USER exists_opt user_name UNLOCK user_comment_or_attribute_opt
+|   ALTER USER exists_opt user_name user_lock_option user_comment_or_attribute_opt
     {
-        ifExists := $3
-        var Username = $4.Username
-        var Hostname = $4.Hostname
-        user := tree.NewUser(Username,Hostname,nil)
-        users := []*tree.User{user}
-        miscOpt := tree.NewUserMiscOptionAccountUnlock()
-        commentOrAttribute := $6
-        $$ = tree.NewAlterUser(ifExists, users, nil, miscOpt, commentOrAttribute)
-    }
-|   ALTER USER exists_opt user_name LOCK user_comment_or_attribute_opt
-    {
-        ifExists := $3
-        var Username = $4.Username
-        var Hostname = $4.Hostname
-        user := tree.NewUser(Username,Hostname,nil)
-        users := []*tree.User{user}
-        miscOpt := tree.NewUserMiscOptionAccountLock()
-        commentOrAttribute := $6
-        $$ = tree.NewAlterUser(ifExists, users, nil, miscOpt, commentOrAttribute)
+        user := tree.NewUser($4.Username, $4.Hostname, nil)
+        $$ = tree.NewAlterUser($3, []*tree.User{user}, nil, $5, $6)
     }
 
 default_role_opt:
@@ -4903,8 +4886,20 @@ pwd_or_lck_opt:
 //        $$ = append($1, $2)
 //    }
 
-pwd_or_lck:
-    UNLOCK
+user_lock_option:
+    ACCOUNT UNLOCK
+    {
+        opt := tree.NewUserMiscOptionAccountUnlock()
+        opt.AccountKeyword = true
+        $$ = opt
+    }
+|   ACCOUNT LOCK
+    {
+        opt := tree.NewUserMiscOptionAccountLock()
+        opt.AccountKeyword = true
+        $$ = opt
+    }
+|   UNLOCK
     {
         $$ = tree.NewUserMiscOptionAccountUnlock()
     }
@@ -4912,6 +4907,9 @@ pwd_or_lck:
     {
         $$ = tree.NewUserMiscOptionAccountLock()
     }
+
+pwd_or_lck:
+    user_lock_option
 |   pwd_expire
     {
         $$ = tree.NewUserMiscOptionPasswordExpireNone()
@@ -5388,6 +5386,18 @@ show_target_filter_stmt:
         s.Where = $4
         $$ = s
     }
+|   SHOW ENGINES
+    {
+        $$ = &tree.ShowTarget{Type: tree.ShowEngines}
+    }
+|   SHOW STORAGE ENGINES
+    {
+        $$ = &tree.ShowTarget{Type: tree.ShowEngines}
+    }
+|   SHOW PRIVILEGES
+    {
+        $$ = &tree.ShowTarget{Type: tree.ShowPrivileges}
+    }
 
 show_target:
     CONFIG
@@ -5397,10 +5407,6 @@ show_target:
 |    charset_keyword
     {
         $$ = &tree.ShowTarget{Type: tree.ShowCharset}
-    }
-|    ENGINES
-    {
-        $$ = &tree.ShowTarget{Type: tree.ShowEngines}
     }
 |    TRIGGERS from_or_in_opt db_name_opt
     {
@@ -5413,10 +5419,6 @@ show_target:
 |    PLUGINS
     {
         $$ = &tree.ShowTarget{Type: tree.ShowPlugins}
-    }
-|    PRIVILEGES
-    {
-        $$ = &tree.ShowTarget{Type: tree.ShowPrivileges}
     }
 |    PROFILES
     {
@@ -5686,6 +5688,22 @@ show_create_stmt:
             Name: $5,
             AtTsExpr: $6,
         }
+    }
+|   SHOW CREATE PROCEDURE table_name_unresolved
+    {
+        $$ = &tree.ShowCreateProcedure{Name: $4}
+    }
+|   SHOW CREATE USER
+    {
+        $$ = &tree.ShowCreateUserStmt{}
+    }
+|   SHOW CREATE USER CURRENT_USER braces_opt
+    {
+        $$ = &tree.ShowCreateUserStmt{}
+    }
+|   SHOW CREATE USER user_name
+    {
+        $$ = &tree.ShowCreateUserStmt{User: $4}
     }
 |   SHOW CREATE PUBLICATION db_name
     {

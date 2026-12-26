@@ -81,13 +81,20 @@ func bindShowMetadataDatabase(stmt tree.Statement, defaultDatabase func() string
 		if st.TargetDatabase() == "" {
 			st.DBName = defaultDatabase()
 		}
+	case *tree.ShowCreateProcedure:
+		st.Name = bindShowObjectName(st.Name, defaultDatabase)
 	case *tree.ShowCreateTable:
-		if st.Name != nil && st.Name.GetDBName() == "" {
-			if db := defaultDatabase(); db != "" {
-				st.Name = tree.NewUnresolvedObjectName(db, st.Name.GetTableName())
-			}
+		st.Name = bindShowObjectName(st.Name, defaultDatabase)
+	}
+}
+
+func bindShowObjectName(name *tree.UnresolvedObjectName, defaultDatabase func() string) *tree.UnresolvedObjectName {
+	if name != nil && name.GetDBName() == "" {
+		if db := defaultDatabase(); db != "" {
+			return tree.NewUnresolvedObjectName(db, name.GetTableName())
 		}
 	}
+	return name
 }
 
 func showMetadataVisibilitySQL(stmt tree.Statement, currentDatabase string, protocolVersion int64) (string, string) {

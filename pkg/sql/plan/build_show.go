@@ -1082,7 +1082,6 @@ func showTableStatusProjection(autoIncr string, publishedViews bool, owners map[
 	return sql.String()
 }
 
-// TODO: Implement show target
 // Native prepares need a plan even though text SHOW COLLATION is handled by the frontend.
 func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, error) {
 	const sql = "SELECT COLLATION_NAME AS `Collation`, CHARACTER_SET_NAME AS `Charset`, ID AS `Id`, " +
@@ -1104,10 +1103,75 @@ func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, e
 	return returnByRewriteSQL(ctx, sql, typ)
 }
 
+// Match MySQL 8.0 SHOW ENGINES widths. InnoDB is the compatibility
+// name for the default TAE engine.
+const showEnginesSQL = "SELECT CAST(column_0 AS VARCHAR(64)) AS `Engine`, " +
+	"CAST(column_1 AS VARCHAR(8)) AS `Support`, CAST(column_2 AS VARCHAR(80)) AS `Comment`, " +
+	"CAST(column_3 AS VARCHAR(3)) AS `Transactions`, CAST(column_4 AS VARCHAR(3)) AS `XA`, " +
+	"CAST(column_5 AS VARCHAR(3)) AS `Savepoints` FROM (VALUES " +
+	"ROW('InnoDB', 'DEFAULT', 'MySQL compatibility name for MatrixOne TAE', 'YES', 'NO', 'YES'), " +
+	"ROW('TAE', 'YES', 'MatrixOne transactional storage engine', 'YES', 'NO', 'YES')" +
+	") AS v ORDER BY column_0"
+
+// SHOW PRIVILEGES describes privilege names, independent of the caller's
+// grants. Distinguish the MySQL vocabulary from MatrixOne's grant syntax.
+// Keep the VALUES scan wide enough for names and contexts that exceed
+// MySQL's display widths (10 and 15). The frontend sets wire metadata.
+const showPrivilegesSQL = "SELECT CAST(column_0 AS VARCHAR(64)) AS `Privilege`, " +
+	"CAST(column_1 AS VARCHAR(64)) AS `Context`, CAST(column_2 AS VARCHAR(128)) AS `Comment` " +
+	`FROM (VALUES
+	ROW('All', 'Accounts,Databases,Tables', 'All privileges at the specified scope'),
+	ROW('Alter', 'Tables', 'Use ALTER TABLE or ALTER VIEW in MatrixOne'),
+	ROW('Alter account', 'Server Admin', 'Change account settings'),
+	ROW('Alter role', 'Accounts', 'Change roles'),
+	ROW('Alter table', 'Databases', 'Change table structure'),
+	ROW('Alter user', 'Accounts', 'Change users'),
+	ROW('Alter view', 'Databases', 'Change views'),
+	ROW('Connect', 'Accounts', 'Connect to the account'),
+	ROW('Create', 'Databases,Tables,Indexes', 'Use CREATE DATABASE, CREATE TABLE or INDEX in MatrixOne'),
+	ROW('Create account', 'Server Admin', 'Create accounts'),
+	ROW('Create database', 'Accounts', 'Create databases'),
+	ROW('Create role', 'Accounts', 'Create roles'),
+	ROW('Create table', 'Databases', 'Create tables'),
+	ROW('Create user', 'Accounts', 'Create users'),
+	ROW('Create view', 'Databases', 'Create views'),
+	ROW('Delete', 'Tables', 'Delete existing rows'),
+	ROW('Drop', 'Databases,Tables', 'Use DROP DATABASE, DROP TABLE or DROP VIEW in MatrixOne'),
+	ROW('Drop account', 'Server Admin', 'Drop accounts'),
+	ROW('Drop database', 'Accounts', 'Drop databases'),
+	ROW('Drop role', 'Accounts', 'Drop roles'),
+	ROW('Drop table', 'Databases', 'Drop tables'),
+	ROW('Drop user', 'Accounts', 'Drop users'),
+	ROW('Drop view', 'Databases', 'Drop views'),
+	ROW('Execute', 'Functions', 'CALL uses database privileges in MatrixOne'),
+	ROW('File', 'File access on server', 'MySQL compatibility name only'),
+	ROW('Grant option', 'Databases,Tables,Functions,Procedures', 'Use WITH GRANT OPTION to delegate privileges'),
+	ROW('Index', 'Tables', 'Create or drop indexes'),
+	ROW('Insert', 'Tables', 'Insert new rows'),
+	ROW('Manage grants', 'Accounts', 'Manage grants'),
+	ROW('Ownership', 'Databases,Tables', 'Own a database or table'),
+	ROW('Process', 'Server Admin', 'MySQL compatibility name only'),
+	ROW('Reference', 'Tables', 'Create foreign keys'),
+	ROW('References', 'Tables', 'Use REFERENCE in MatrixOne'),
+	ROW('Reload', 'Server Admin', 'MySQL compatibility name only'),
+	ROW('Select', 'Tables', 'Retrieve rows from table'),
+	ROW('Show databases', 'Accounts', 'List databases'),
+	ROW('Show tables', 'Databases', 'List tables'),
+	ROW('Show view', 'Views', 'MySQL compatibility name only'),
+	ROW('Super', 'Server Admin', 'MySQL compatibility name only'),
+	ROW('Truncate', 'Tables', 'Truncate tables'),
+	ROW('Update', 'Tables', 'Update existing rows'),
+	ROW('Upgrade account', 'Server Admin', 'Upgrade accounts')
+	) AS v ORDER BY column_0`
+
 func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	sql := ""
 	switch stmt.Type {
+	case tree.ShowEngines:
+		sql = showEnginesSQL
+	case tree.ShowPrivileges:
+		sql = showPrivilegesSQL
 	case tree.ShowPlugins:
 		// Expose the protocol schema without advertising uninstalled MySQL plugins.
 		sql = "select '' as `Name`, '' as `Status`, '' as `Type`, cast(null as varchar(64)) as `Library`, '' as `License` where 0"

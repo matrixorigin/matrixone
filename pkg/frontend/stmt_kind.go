@@ -212,7 +212,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 	case *tree.SetTransaction, *tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction, *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
 		return true, nil
 		//show
-	case *tree.ShowCreateTable,
+	case *tree.ShowCreateTable, *tree.ShowCreateProcedure, *tree.ShowCreateUserStmt,
 		*tree.ShowCreateView,
 		*tree.ShowCreateDatabase,
 		*tree.ShowColumns,
