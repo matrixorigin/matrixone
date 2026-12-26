@@ -393,7 +393,7 @@ type PrepareStmt struct {
 	// merely to classify a runtime parameter.
 	fixedIntegerParamPositions []int32
 	hasPaginationParams        bool
-	hasLagLeadParams           bool
+	hasNthValueVariable        bool
 	paramKinds                 []types.StringConversionKind
 	// jsonComparisonParamPositions is computed once per prepared-plan
 	// generation; the protocol type decides those parameters' binding kind.
