@@ -1025,7 +1025,7 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 	if subquery.Typ == plan.SubqueryRef_ANY || subquery.Typ == plan.SubqueryRef_ALL {
 		op = subquery.Op
 	}
-	comparison, err := builder.generateRowComparison(op, DeepCopyExpr(subquery.Child), subCtx, false)
+	comparison, err := builder.generateRowComparison(op, subCtx.copyComparisonExpr(subquery.Child), subCtx, false)
 	if err != nil {
 		return 0, nil, false, err
 	}

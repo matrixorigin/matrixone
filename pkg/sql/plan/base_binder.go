@@ -145,6 +145,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindNumVal(numVal, b.defaultValueBindType())
 	case *tree.ParenExpr:
 		expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
+		if err == nil {
+			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
+		}
 
 	case *tree.OrExpr:
 		expr, err = b.bindFuncExprImplByAstExpr("or", []tree.Expr{exprImpl.Left, exprImpl.Right}, depth)
@@ -742,6 +745,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
 			}
 		}
+		b.ctx.applyUnicodeCIOverride(expr, astExpr.ExplicitCollation)
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
@@ -999,7 +1003,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasExplicitRangeCollation(args) {
+	if hasBoundRangeCollation(args, b.ctx) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err

@@ -404,7 +404,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 				if ref.Typ == plan.SubqueryRef_ANY || ref.Typ == plan.SubqueryRef_ALL {
 					op = ref.Op
 				}
-				comparison, compareErr := builder.generateRowComparison(op, DeepCopyExpr(ref.Child), builder.ctxByNode[ref.NodeId], false)
+				comparison, compareErr := builder.generateRowComparison(op, subCtx.copyComparisonExpr(ref.Child), subCtx, false)
 				canReuseSet = compareErr == nil && paginationExpressionSafeWithLiteralCasts(comparison, true) &&
 					!unsafeCorrelatedSetMembership(comparison)
 			}

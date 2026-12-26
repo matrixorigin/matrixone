@@ -119,6 +119,23 @@ func TestBuildCreateUniqueIndexDuplicateCheckSQL(t *testing.T) {
 		require.Equal(t, "SELECT `order` FROM `test`.`orders` WHERE `order` IS NOT NULL GROUP BY `order` HAVING count(*) > 1 LIMIT 1", sql)
 	})
 
+	t.Run("Unicode weight key", func(t *testing.T) {
+		idx := &planpb.IndexDef{
+			IndexTableName:  "hidden",
+			Unique:          true,
+			Parts:           []string{"order"},
+			IndexAlgoParams: `{"key_encoding":"utf8mb4_unicode_ci_v1"}`,
+		}
+		source := &planpb.TableDef{Name: "orders", Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id"}}
+		check, err := buildCreateUniqueIndexDuplicateCheckSQL("test", source, idx)
+		require.NoError(t, err)
+		require.Equal(t, "SELECT min(`order`) FROM `test`.`orders` WHERE _unicode_ci_key(`order`) IS NOT NULL GROUP BY _unicode_ci_key(`order`) HAVING count(*) > 1 LIMIT 1", check)
+
+		insert, err := genInsertIndexTableSql(source, idx, "test", true)
+		require.NoError(t, err)
+		require.Equal(t, "insert into  `test`.`hidden` select (_unicode_ci_key(`order`)), `id` from `test`.`orders` where (_unicode_ci_key(`order`)) is not null;", insert)
+	})
+
 	t.Run("compound column", func(t *testing.T) {
 		indexDef := &planpb.IndexDef{
 			IndexName:      "u_order_id",

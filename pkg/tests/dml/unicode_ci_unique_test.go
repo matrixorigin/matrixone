@@ -1,0 +1,157 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dml
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/stretchr/testify/require"
+)
+
+func TestUnicodeCIUniquePredicates(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		for _, tc := range []struct {
+			name, inline, afterInsert string
+		}{
+			{"inline", ", unique key uk(customer)", ""},
+			{"alter", "", "alter table t add unique index uk(customer)"},
+			{"create", "", "create unique index uk on t(customer)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				db, _ := openBranchTestDatabase(t, c)
+				exec := func(q string) {
+					t.Helper()
+					execSQLDB(t, ctx, db, q)
+				}
+				const customer = "customer varchar(64) collate utf8mb4_unicode_ci not null"
+				const peer = "peer_name varchar(64) collate utf8mb4_unicode_ci not null"
+				exec("create table t(id int primary key, " + customer + ", " + peer + ", fee int not null, marks int not null" + tc.inline + ")")
+				// The unique key equates Maß with Mass, but Mas is a separate customer.
+				exec("insert into t values (41,'Maß','MASS',100,0),(42,'Mas','MAS',200,0),(43,'Other','COFFEE',300,0)")
+				if tc.afterInsert != "" {
+					exec(tc.afterInsert)
+				}
+				exec("create table p(n int, " + customer + ")")
+				exec("insert into p values (1,'Mass'),(2,'Mas'),(3,'OTHER')")
+
+				checkEquality := func(table, left, right string, ids ...int) {
+					t.Helper()
+					for _, where := range []string{left + " = " + right, right + " = " + left} {
+						query := "select id from " + table + " where " + where + " order by id"
+						require.Equal(t, ids, queryIntColumn(t, ctx, db, query), query)
+					}
+				}
+
+				if tc.name == "inline" {
+					exec("create table mixed(id int, u varchar(32) collate utf8mb4_unicode_ci, g varchar(32) collate utf8mb4_general_ci)")
+					exec("insert into mixed values (1,'Maß','MASS'),(2,'Mas','MAS')")
+					checkEquality("mixed", "lower(u)", "lower(g)", 2)
+					checkEquality("mixed", "lower(u)", "lower(g) collate utf8mb4_unicode_ci", 1, 2)
+					checkEquality("mixed", "lower(u) collate utf8mb4_unicode_ci", "lower(g)", 1, 2)
+					checkEquality("mixed", "lower(u)", "lower(g) collate utf8mb4_bin", 2)
+					_, err := db.ExecContext(ctx, "select id from mixed where lower(u) collate utf8mb4_unicode_ci = lower(g) collate utf8mb4_general_ci")
+					require.ErrorContains(t, err, "Illegal mix of collations")
+
+					// CTAS must preserve the original strings when materializing an unindexed column.
+					exec("create table copied as select n,customer from p")
+					require.Equal(t, [][]string{{"Mass"}, {"Mas"}, {"OTHER"}},
+						queryStringRows(t, ctx, db, "select customer from copied order by n"))
+				}
+
+				for _, pred := range []struct {
+					where string
+					ids   []int
+				}{
+					{"customer = 'Maß'", []int{41}},
+					{"customer = 'Mass'", []int{41}},
+					{"customer = 'Mas'", []int{42}},
+					{"customer = 'OTHER'", []int{43}},
+					{"customer collate utf8mb4_bin = 'Mass'", nil},
+					{"customer = 'Mass' collate utf8mb4_bin", nil},
+					{"customer in (select customer from p where n=1)", []int{41}},
+					{"customer in (select customer from p where n=2)", []int{42}},
+					{"customer in (select lower(customer) from p where n=1)", []int{41}},
+					{"customer in (select lower(customer) from p where n=2)", []int{42}},
+					{"customer = any (select lower(customer) from p where n=1)", []int{41}},
+					{"customer not in (select lower(customer) from p where n=2)", []int{41, 43}},
+					{"customer <> all (select lower(customer) from p where n=2)", []int{41, 43}},
+					{"customer in (select lower(customer) from p order by n limit 1)", []int{41}},
+					{"customer in (select v from (select lower(customer) as v from p order by n limit 1) x)", []int{41}},
+					{"customer in (select customer from p where n=1 union all select lower(customer) from p where n=1)", []int{41}},
+					{"customer in (select lower(customer) from p where n=1 union all select null)", []int{41}},
+					{"(customer collate utf8mb4_general_ci,id) < any (select customer,0 from p where n=1)", []int{41, 42}},
+					{"customer in (select lower(customer) collate utf8mb4_general_ci from p where n=2)", []int{41, 42}},
+					{"lower(customer) collate utf8mb4_general_ci in (select lower(customer) from p where n=1)", nil},
+					// Explicit general_ci equates Maß with Mas instead of Mass.
+					{"customer collate utf8mb4_general_ci in (select customer from p where n=1)", nil},
+					{"customer collate utf8mb4_general_ci in (select customer from p where n=2)", []int{41, 42}},
+					{"exists (select 1 from p where n=2 and t.customer = p.customer)", []int{42}},
+					{"exists (select 1 from p where n=2 and p.customer = t.customer)", []int{42}},
+					{"customer in ('Mass','OTHER')", []int{41, 43}},
+					{"customer between 'Mass' and 'Mass'", []int{41}},
+					{"customer between 'Mas' and 'Mas'", []int{42}},
+					{"customer not between 'Mas' and 'Mas'", []int{41, 43}},
+				} {
+					require.Equal(t, pred.ids, queryIntColumn(t, ctx, db, "select id from t where "+pred.where+" order by id"), pred.where)
+				}
+
+				// Inherited collation must survive functions on either side of equality.
+				checkEquality("t", "customer", "lower(peer_name)", 41, 42)
+				checkEquality("t", "customer", "lower(lower(peer_name))", 41, 42)
+				checkEquality("t", "customer", "concat(lower(peer_name),'')", 41, 42)
+				checkEquality("t", "customer", "case when id=43 then peer_name else lower(peer_name) end", 41, 42)
+				checkEquality("t", "lower(customer)", "lower(peer_name)", 41, 42)
+				checkEquality("t", "customer", "lower(peer_name) collate utf8mb4_bin")
+				// Binary equality distinguishes maß from mass but still matches mas.
+				checkEquality("t", "lower(customer)", "lower(peer_name) collate utf8mb4_bin", 42)
+
+				// Each bit records which operand order actually updated the row.
+				exec("update t set marks = marks + 1 where customer = lower(peer_name)")
+				exec("update t set marks = marks + 2 where lower(peer_name) = customer")
+				require.Equal(t, [][]string{{"41", "3"}, {"42", "3"}, {"43", "0"}},
+					queryStringRows(t, ctx, db, "select id,marks from t order by id"))
+
+				// Only the inherited Unicode comparison should update Maß for Mass.
+				tx, err := db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				_, err = tx.ExecContext(ctx, "update t set marks = marks + 4 where customer in (select lower(customer) from p where n=1)")
+				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, "update t set marks = marks + 8 where customer collate utf8mb4_general_ci in (select customer from p where n=1)")
+				require.NoError(t, err)
+				require.NoError(t, tx.Commit())
+				require.Equal(t, [][]string{{"41", "7"}, {"42", "3"}, {"43", "0"}},
+					queryStringRows(t, ctx, db, "select id,marks from t order by id"))
+
+				for _, join := range []string{
+					"t join p on t.customer = p.customer",
+					"p join t on p.customer = t.customer",
+				} {
+					rows := queryStringRows(t, ctx, db, "select t.id,p.n from "+join+" order by t.id,p.n")
+					require.Equal(t, [][]string{{"41", "1"}, {"42", "2"}, {"43", "3"}}, rows, join)
+				}
+
+				const balances = "select id,fee from t order by id"
+				exec("update t set fee = fee + 10 where customer = 'Mas'")
+				exec("update t set fee = fee + 1 where customer = 'Mass'")
+				require.Equal(t, [][]string{{"41", "101"}, {"42", "210"}, {"43", "300"}}, queryStringRows(t, ctx, db, balances))
+				exec("delete from t where customer between 'Mas' and 'Mas'")
+				require.Equal(t, [][]string{{"41", "101"}, {"43", "300"}}, queryStringRows(t, ctx, db, balances))
+			})
+		}
+	})
+}
