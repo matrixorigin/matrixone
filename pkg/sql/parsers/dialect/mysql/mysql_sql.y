@@ -379,7 +379,6 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %token LEX_ERROR
 %nonassoc EMPTY
-%nonassoc VIEW PROCEDURE ACCOUNT
 %left <str> UNION EXCEPT INTERSECT MINUS
 %nonassoc LOWER_THAN_ORDER
 %nonassoc ORDER
@@ -890,8 +889,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <keyParts> index_column_list index_column_list_opt
 %type <keyPart> index_column
 %type <indexOption> index_option_list index_option
-%type <roles> privilege_targets role_spec_list using_roles_opt
-%type <role> role_spec privilege_target
+%type <roles> role_spec_list using_roles_opt
+%type <role> role_spec
 %type <cstr> role_name
 %type <usernameRecord> user_name
 %type <user> user_spec drop_user_spec user_spec_with_identified
@@ -2428,7 +2427,7 @@ local_opt:
     }
 
 grant_stmt:
-    GRANT priv_list ON object_type priv_level TO privilege_targets grant_option_opt
+    GRANT priv_list ON object_type priv_level TO role_spec_list grant_option_opt
     {
         $$ = &tree.Grant{
             Typ: tree.GrantTypePrivilege,
@@ -2479,7 +2478,7 @@ grant_option_opt:
 // |    WITH MAX_USER_CONNECTIONS INTEGRAL
 
 revoke_stmt:
-    REVOKE exists_opt  priv_list ON object_type priv_level FROM privilege_targets
+    REVOKE exists_opt  priv_list ON object_type priv_level FROM role_spec_list
     {
         $$ = &tree.Revoke{
             Typ: tree.RevokeTypePrivilege,
@@ -2544,40 +2543,8 @@ priv_level:
         }
     }
 
-privilege_targets:
-    privilege_target
-    {
-        $$ = []*tree.Role{$1}
-    }
-|   privilege_targets ',' privilege_target
-    {
-        $$ = append($1, $3)
-    }
-
-privilege_target:
-    role_spec
-    {
-        $$ = $1
-    }
-|   role_spec '@' name_string
-    {
-        $$ = $1
-        host := $3
-        $$.UserHost = &host
-    }
-|   role_spec AT_ID
-    {
-        $$ = $1
-        host := $2
-        $$.UserHost = &host
-    }
-
 object_type:
-    %prec EMPTY
-    {
-        $$ = tree.OBJECT_TYPE_TABLE
-    }
-|   TABLE
+    TABLE
     {
         $$ = tree.OBJECT_TYPE_TABLE
     }

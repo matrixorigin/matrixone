@@ -463,10 +463,6 @@ func (resper *MysqlResp) respColumnDefsWithoutFlush(ses *Session, execCtx *ExecC
 		mysql COM_QUERY response: End after the column has been sent.
 		send EOF packet
 	*/
-	if execCtx.cursor != nil {
-		execCtx.cursor.columns = append([]Column(nil), mrs.Columns...)
-		return nil
-	}
 	err = resper.mysqlRrWr.WriteEOFIFAndNoFlush(0, ses.GetTxnHandler().GetServerStatus())
 	if err != nil {
 		return
@@ -488,12 +484,7 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 			ses.AddSeqValues(execCtx.proc)
 			ses.SetSeqLastValue(execCtx.proc)
 		}
-		status := checkMoreResultSet(ses.getStatusAfterTxnIsEnded(), execCtx.isLastStmt)
-		if execCtx.cursor != nil {
-			status |= SERVER_STATUS_CURSOR_EXISTS
-			execCtx.cursor.open = true
-		}
-		err2 := resper.mysqlRrWr.WriteEOFOrOK(ses.statementWarningCount(), status)
+		err2 := resper.mysqlRrWr.WriteEOFOrOK(ses.statementWarningCount(), checkMoreResultSet(ses.getStatusAfterTxnIsEnded(), execCtx.isLastStmt))
 		if err2 != nil {
 			err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
 			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)

@@ -209,34 +209,6 @@ func TestCompoundPrivilegeAlternativesStaySeparate(t *testing.T) {
 	require.False(t, ok, "partial success in different alternatives must not satisfy either compound")
 }
 
-func TestDirectTablePrivilegeAllowDenyAndMatchedRoleScope(t *testing.T) {
-	ctx := defines.AttachAccountId(t.Context(), 3)
-	ses, bh := newCompoundPrivilegeSession(t, nil, nil, false, false)
-	priv := compoundTablePrivileges("a")
-	entry := privilegeEntriesMap[PrivilegeTypeSelect]
-	entry.objType = objectTypeTable
-	entry.databaseName = "compound_db"
-	entry.tableName = "a"
-	query, err := getSqlForPrivilege(ctx, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())), entry, privilegeLevelDatabaseTable)
-	require.NoError(t, err)
-
-	bh.sql2result[query] = newMrsForWithGrantOptionPrivilege([][]interface{}{{entry.privilegeId, false}})
-	ok, _, _, err := determineUserHasPrivilegeSet(ctx, ses, priv)
-	require.NoError(t, err)
-	require.True(t, ok, "a direct table grant should authorize the matching user")
-
-	bh.sql2result[query] = newMrsForWithGrantOptionPrivilege(nil)
-	ok, _, _, err = determineUserHasPrivilegeSet(ctx, ses, priv)
-	require.NoError(t, err)
-	require.False(t, ok, "an absent direct table grant must deny the user")
-
-	bh.sql2result[query] = newMrsForWithGrantOptionPrivilege([][]interface{}{{entry.privilegeId, false}})
-	priv.needMatchedRole = true
-	ok, _, _, err = determineUserHasPrivilegeSet(ctx, ses, priv)
-	require.NoError(t, err)
-	require.False(t, ok, "direct grants must not satisfy role-bound requirements")
-}
-
 func TestCompoundPrivilegeChecksScope(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -295,18 +267,12 @@ func newCompoundPrivilegeSession(t *testing.T, grants map[int64][]string, inheri
 	getPu("").StorageEngine = reader
 	getPu("").TxnClient = &authorizationSnapshotReader{snapshot: snapshot}
 	ses.GetPrivilegeCache().certificate = authorizationCertificate{principal: currentAuthorizationPrincipal(ses), reusableFrom: snapshot}
-	roles := []int64{5, 7, 9}
-	for _, role := range roles {
+	for _, role := range []int64{5, 7, 9} {
 		var children [][]interface{}
 		for _, child := range inherited[role] {
 			children = append(children, []interface{}{child, false})
 		}
 		bh.sql2result[getSqlForInheritedRoleIdOfRoleId(role)] = newMrsForInheritedRoleIdOfRoleId(children)
-	}
-	// Direct grants are outside the role graph. A compound table check can
-	// still probe its originating view for every principal.
-	direct := userPrivilegeID(int64(ses.GetTenantInfo().GetUserID()))
-	for _, role := range append(roles, direct) {
 		for _, table := range []string{"a", "b", "missing", "v"} {
 			objType := objectTypeTable
 			if table == "v" {

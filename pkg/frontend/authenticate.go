@@ -1397,9 +1397,12 @@ const (
 	insertRolePrivsFormat = `insert into mo_catalog.mo_role_privs(role_id,role_name,obj_type,obj_id,privilege_id,privilege_name,privilege_level,operation_user_id,granted_time,with_grant_option) 
 								values (%d,"%s","%s",%d,%d,"%s","%s",%d,"%s",%v);`
 
-	deleteRolePrivsFormat = `delete from mo_catalog.mo_role_privs
-		where role_id = %d and obj_type = "%s" and obj_id = %d
-		and privilege_id = %d and privilege_level in (%s);`
+	deleteRolePrivsFormat = `delete from mo_catalog.mo_role_privs 
+       									where role_id = %d 
+       									    and obj_type = "%s" 
+       									    and obj_id = %d 
+       									    and privilege_id = %d 
+       									    and privilege_level = "%s";`
 
 	checkDatabaseFormat          = `select dat_id from mo_catalog.mo_database where datname = %s;`
 	checkDatabaseByAccountFormat = `select dat_id from mo_catalog.mo_database where datname = %s and account_id = %d;`
@@ -1954,11 +1957,11 @@ func getSqlForCheckRoleHasPrivilegeWGOWithObj(privilegeId int64, objType objectT
 }
 
 func getSqlForCheckRoleHasPrivilegeWGOWithObjAndLevel(privilegeId int64, objType objectType, objId int64, privilegeLevel privilegeLevelType) string {
-	return fmt.Sprintf(checkRoleHasPrivilegeWGOWithObjAndLevelFormat, privilegeId, objType, objId, scopedPrivilegeLevelsSQL(privilegeLevel))
+	return fmt.Sprintf(checkRoleHasPrivilegeWGOWithObjAndLevelFormat, privilegeId, objType, objId, scopedGrantOptionPrivilegeLevelsSQL(privilegeLevel))
 }
 
 func getSqlForCheckRoleHasPrivilegeWGOWithObjAndExactLevel(privilegeId int64, objType objectType, objId int64, privilegeLevel privilegeLevelType) string {
-	return fmt.Sprintf(checkRoleHasPrivilegeWGOWithObjAndLevelFormat, privilegeId, objType, objId, exactPrivilegeLevelSQL(privilegeLevel))
+	return fmt.Sprintf(checkRoleHasPrivilegeWGOWithObjAndLevelFormat, privilegeId, objType, objId, exactGrantOptionPrivilegeLevelSQL(privilegeLevel))
 }
 
 func getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObj(privilegeId, allPrivId, ownershipPrivId int64, objType objectType, objId int64) string {
@@ -1966,15 +1969,15 @@ func getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObj(privilegeId, allPri
 }
 
 func getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(privilegeId, allPrivId, ownershipPrivId int64, objType objectType, objId int64, privilegeLevel privilegeLevelType) string {
-	return fmt.Sprintf(checkRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevelFormat, privilegeId, allPrivId, ownershipPrivId, objType, objId, scopedPrivilegeLevelsSQL(privilegeLevel))
+	return fmt.Sprintf(checkRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevelFormat, privilegeId, allPrivId, ownershipPrivId, objType, objId, scopedGrantOptionPrivilegeLevelsSQL(privilegeLevel))
 }
 
 func getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndExactLevel(privilegeId, allPrivId, ownershipPrivId int64, objType objectType, objId int64, privilegeLevel privilegeLevelType) string {
-	return fmt.Sprintf(checkRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevelFormat, privilegeId, allPrivId, ownershipPrivId, objType, objId, exactPrivilegeLevelSQL(privilegeLevel))
+	return fmt.Sprintf(checkRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevelFormat, privilegeId, allPrivId, ownershipPrivId, objType, objId, exactGrantOptionPrivilegeLevelSQL(privilegeLevel))
 }
 
-func scopedPrivilegeLevelsSQL(privilegeLevel privilegeLevelType) string {
-	levels := append([]privilegeLevelType{privilegeLevel}, equivalentScopedPrivilegeLevels(privilegeLevel)...)
+func scopedGrantOptionPrivilegeLevelsSQL(privilegeLevel privilegeLevelType) string {
+	levels := append([]privilegeLevelType{privilegeLevel}, equivalentScopedGrantOptionPrivilegeLevels(privilegeLevel)...)
 	parts := make([]string, 0, len(levels))
 	for _, level := range levels {
 		parts = append(parts, fmt.Sprintf(`"%s"`, level))
@@ -1982,7 +1985,7 @@ func scopedPrivilegeLevelsSQL(privilegeLevel privilegeLevelType) string {
 	return strings.Join(parts, ",")
 }
 
-func exactPrivilegeLevelSQL(privilegeLevel privilegeLevelType) string {
+func exactGrantOptionPrivilegeLevelSQL(privilegeLevel privilegeLevelType) string {
 	return fmt.Sprintf(`"%s"`, privilegeLevel)
 }
 
@@ -2002,16 +2005,8 @@ func getSqlForInsertRolePrivs(roleId int64, roleName, objType string, objId, pri
 	return fmt.Sprintf(insertRolePrivsFormat, roleId, roleName, objType, objId, privilegeId, privilegeName, privilegeLevel, operationUserId, grantedTime, withGrantOption)
 }
 
-func getSqlForDeleteRolePrivs(role *verifiedRole, objType objectType, objID int64, privilege PrivilegeType, level privilegeLevelType) string {
-	// Direct table grants are checked by resolved object ID. Both t and d.t
-	// (likewise * and d.*) can already be stored for the same scope.
-	var levels string
-	if role.typ == userType && objType == objectTypeTable {
-		levels = scopedPrivilegeLevelsSQL(level)
-	} else {
-		levels = exactPrivilegeLevelSQL(level)
-	}
-	return fmt.Sprintf(deleteRolePrivsFormat, role.id, objType, objID, privilege, levels)
+func getSqlForDeleteRolePrivs(roleId int64, objType string, objId, privilegeId int64, privilegeLevel string) string {
+	return fmt.Sprintf(deleteRolePrivsFormat, roleId, objType, objId, privilegeId, privilegeLevel)
 }
 
 func getSqlForCheckWithGrantOptionForTableStarStarWithObjType(objType objectType, roleId int64, privId PrivilegeType) string {
@@ -2242,7 +2237,6 @@ func getSqlForDeleteUser(userId int64) []string {
 	return []string{
 		fmt.Sprintf(deleteUserFromMoUserFormat, userId),
 		fmt.Sprintf(deleteUserFromMoUserGrantFormat, userId),
-		fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, userPrivilegeID(userId)),
 	}
 }
 
@@ -5113,47 +5107,6 @@ func doDropProcedure(ctx context.Context, ses *Session, dp *tree.DropProcedure) 
 	}
 }
 
-// mo_role_privs.role_id is a signed INT. Catalog roles use nonnegative
-// IDs. Reserve the negative range for direct grants keyed by immutable
-// account-local user IDs, including user zero. Never grant to a shared
-// default role or insert a user principal into the role membership graph.
-func userPrivilegeID(id int64) int64 { return -1 - id }
-
-func resolvePrivilegeTarget(ctx context.Context, bh BackgroundExec, target *tree.Role, object tree.ObjectType) (*verifiedRole, error) {
-	name := target.UserName
-	if target.UserHost == nil {
-		sql, err := getSqlForRoleIdOfRole(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		role, err := verifyRoleFunc(ctx, bh, sql, name, roleType)
-		if err != nil || role != nil {
-			return role, err
-		}
-	}
-	if object != tree.OBJECT_TYPE_TABLE {
-		return nil, nil
-	}
-	query := "select user_id from mo_catalog.mo_user where user_name = " + quoteSQLStringLiteral(name)
-	if target.UserHost != nil {
-		host := *target.UserHost
-		if host == "%" {
-			host = rootHost
-		}
-		query += " and user_host = " + quoteSQLStringLiteral(host)
-	}
-	user, err := verifyRoleFunc(ctx, bh, query, name, userType)
-	if err != nil || user == nil {
-		return nil, err
-	}
-	if user.id < 0 || user.id > 2147483647 {
-		return nil, moerr.NewInternalError(ctx, "invalid user ID for grant")
-	}
-	user.name = fmt.Sprintf("@user:%d", user.id)
-	user.id = userPrivilegeID(user.id)
-	return user, nil
-}
-
 // doRevokePrivilege accomplishes the RevokePrivilege statement
 func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivilege, bh BackgroundExec) (err error) {
 	var vr *verifiedRole
@@ -5178,16 +5131,13 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 		if account.IsNameOfAdminRoles(user.UserName) {
 			return moerr.NewInternalErrorf(ctx, "the privilege can not be revoked from the role %s", user.UserName)
 		}
-		vr, err = resolvePrivilegeTarget(ctx, bh, user, rp.ObjType)
+		sql, err = getSqlForRoleIdOfRole(ctx, user.UserName)
 		if err != nil {
 			return err
 		}
-		if vr != nil && vr.typ == userType {
-			for _, priv := range rp.Privileges {
-				if len(priv.ColumnList) > 0 {
-					return moerr.NewNotSupported(ctx, "column-level direct user revokes")
-				}
-			}
+		vr, err = verifyRoleFunc(ctx, bh, sql, user.UserName, roleType)
+		if err != nil {
+			return err
 		}
 		verifiedRoles[i] = vr
 		if vr == nil {
@@ -5232,7 +5182,7 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 			if privType == PrivilegeTypeConnect && isPublicRole(role.name) {
 				return moerr.NewInternalErrorf(ctx, "the privilege %s can not be revoked from the role %s", privType, role.name)
 			}
-			sql = getSqlForDeleteRolePrivs(role, objType, objId, privType, privLevel)
+			sql = getSqlForDeleteRolePrivs(role.id, objType.String(), objId, int64(privType), privLevel.String())
 			bh.ClearExecResultSet()
 			err = bh.Exec(ctx, sql)
 			if err != nil {
@@ -5850,7 +5800,7 @@ func matchPrivilegeTypeWithObjectType(ctx context.Context, privType PrivilegeTyp
 // doGrantPrivilege accomplishes the GrantPrivilege statement
 func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivilege, bh BackgroundExec) (err error) {
 	var erArray []ExecResult
-
+	var roleId int64
 	var privType PrivilegeType
 	var objType objectType
 	var objId int64
@@ -5879,22 +5829,35 @@ func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivileg
 		if account != nil && account.IsNameOfAdminRoles(role.UserName) {
 			return moerr.NewInternalErrorf(ctx, "the privilege can not be granted to the role %s", role.UserName)
 		}
-		verifiedRoles[i], err = resolvePrivilegeTarget(ctx, bh, role, gp.ObjType)
+		sql, err = getSqlForRoleIdOfRole(ctx, role.UserName)
 		if err != nil {
 			return err
 		}
-		if verifiedRoles[i] == nil {
-			return moerr.NewInternalErrorf(ctx, "there is no role %s", role.UserName)
+		bh.ClearExecResultSet()
+		err = bh.Exec(ctx, sql)
+		if err != nil {
+			return err
 		}
-		if verifiedRoles[i].typ == userType {
-			for _, priv := range gp.Privileges {
-				if len(priv.ColumnList) > 0 {
-					return moerr.NewNotSupported(ctx, "column-level direct user grants")
+
+		erArray, err = getResultSet(ctx, bh)
+		if err != nil {
+			return err
+		}
+
+		if execResultArrayHasData(erArray) {
+			for j := uint64(0); j < erArray[0].GetRowCount(); j++ {
+				roleId, err = erArray[0].GetInt64(ctx, j, 0)
+				if err != nil {
+					return err
 				}
 			}
+		} else {
+			return moerr.NewInternalErrorf(ctx, "there is no role %s", role.UserName)
 		}
-		if verifiedRoles[i].typ == userType && gp.GrantOption {
-			return moerr.NewNotSupported(ctx, "WITH GRANT OPTION on a direct user privilege")
+		verifiedRoles[i] = &verifiedRole{
+			typ:  roleType,
+			name: role.UserName,
+			id:   roleId,
 		}
 	}
 
@@ -8415,16 +8378,6 @@ func determineUserHasPrivilegeSetAtSnapshot(ctx context.Context, ses *Session, p
 		ret = true
 		return ret, stats, roleID, err
 	}
-	// Direct grants supplement active roles without becoming grantable roles.
-	// They cannot provide ownership or participate in the role graph traversal.
-	if priv.objType == objectTypeTable && !priv.needMatchedRole {
-		direct := &btree.Set[int64]{}
-		direct.Insert(userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())))
-		yes, _, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, direct, priv, enableCache, compoundChecks)
-		if err != nil || yes {
-			return yes, stats, roleID, err
-		}
-	}
 	/*
 		step 3: !!!NOTE all roleid in Rk has been processed by the algorithm 2.
 		RVisited is the set of all roleid that has been processed.
@@ -9825,7 +9778,7 @@ func broaderDatabaseScopeRoleSet(
 	return roleSet, nil
 }
 
-func equivalentScopedPrivilegeLevels(privilegeLevel privilegeLevelType) []privilegeLevelType {
+func equivalentScopedGrantOptionPrivilegeLevels(privilegeLevel privilegeLevelType) []privilegeLevelType {
 	switch privilegeLevel {
 	case privilegeLevelDatabaseStar:
 		return []privilegeLevelType{privilegeLevelStar}

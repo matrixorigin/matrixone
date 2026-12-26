@@ -6378,15 +6378,3 @@ func TestWireColumnLabel(t *testing.T) {
 		}
 	}
 }
-
-func TestReadOnlyCursorExecuteFlag(t *testing.T) {
-	proto, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select ?")
-	defer stmt.Close()
-	packet := []byte{1, 1, 0, 0, 0, 0, 1, uint8(defines.MYSQL_TYPE_TINY), 0, 10}
-	require.NoError(t, proto.ParseExecuteData(context.Background(), proc, stmt, packet, 0))
-	require.Equal(t, "10", stmt.params.GetStringAt(0))
-	packet[0] = 2
-	require.ErrorContains(t, proto.ParseExecuteData(context.Background(), proc, stmt, packet, 0), "unsupported Prepare flag")
-	packet[0] = 1
-	require.Error(t, proto.ParseExecuteData(context.Background(), proc, stmt, packet[:4], 0))
-}

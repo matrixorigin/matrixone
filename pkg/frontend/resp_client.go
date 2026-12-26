@@ -291,9 +291,6 @@ func (resper *MysqlResp) RespResult(execCtx *ExecCtx, crs *perfcounter.CounterSe
 		}
 	}
 
-	if execCtx.cursor != nil {
-		return execCtx.cursor.append(bat)
-	}
 	return resper.writeClientBatch(execCtx, crs, bat)
 }
 

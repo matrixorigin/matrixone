@@ -377,11 +377,8 @@ func (mp *MysqlProtocolImpl) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet
 	mrs := MysqlResultSet{}
 	//Warning: Don't change ResultColumns in this.
 	//Reference the shared ResultColumns of the session among multi-thread.
-	if execCtx.cursor != nil {
-		mrs.Columns = execCtx.cursor.columns
-	} else {
-		mrs.Columns = execCtx.ses.GetMysqlResultSet().Columns
-	}
+	sesMrs := execCtx.ses.GetMysqlResultSet()
+	mrs.Columns = sesMrs.Columns
 
 	ses := execCtx.ses.(*Session)
 	isShowTableStatus := ses.GetShowStmtType() == ShowTableStatus
@@ -919,13 +916,11 @@ func (mp *MysqlProtocolImpl) ParseExecuteData(ctx context.Context, proc *process
 		return moerr.NewInternalError(ctx, "malform packet")
 
 	}
-	if flag != 0 && flag != 1 {
+	if flag != 0 {
+		// TODO only support CURSOR_TYPE_NO_CURSOR flag now
 		return moerr.NewInvalidInputf(ctx, "unsupported Prepare flag '%v'", flag)
 	}
 
-	if len(data)-pos < 4 {
-		return moerr.NewInvalidInput(ctx, "truncated COM_STMT_EXECUTE iteration count")
-	}
 	// skip iteration-count, always 1
 	pos += 4
 
@@ -3698,7 +3693,7 @@ func (mp *MysqlProtocolImpl) writeResultSetRow2(
 	var err error = nil
 
 	// XXX now we known COM_QUERY will use textRow, COM_STMT_EXECUTE use binaryRow
-	useBinaryRow := cmd == COM_STMT_EXECUTE || cmd == COM_STMT_FETCH
+	useBinaryRow := cmd == COM_STMT_EXECUTE
 
 	writeRows := func() error {
 		//make rows into the batch

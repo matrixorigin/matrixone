@@ -5925,8 +5925,6 @@ func authenticatePlanWithTablePrivilegesInDatabase(
 	sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 	for _, table := range tables {
 		addExactTablePrivilegeResultsForRole(t, sql2result, 0, table)
-		table.allowed = nil
-		addExactTablePrivilegeResultsForRole(t, sql2result, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())), table)
 	}
 	sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId(nil)
 
@@ -6413,13 +6411,13 @@ func Test_determineDML(t *testing.T) {
 			}
 
 			var rows [][]interface{}
-			roles := []int64{0, 1, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID()))}
+			roles := []int{0, 1}
 			makeSql := func(entry privilegeEntry, grantRole1 bool) {
 				pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
 				convey.So(err, convey.ShouldBeNil)
 				for _, pl := range pls {
 					for _, roleId := range roles {
-						sql, err := getSqlForPrivilege(context.TODO(), roleId, entry, pl)
+						sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
 						convey.So(err, convey.ShouldBeNil)
 						if roleId == 1 && grantRole1 {
 							rows = [][]interface{}{
@@ -6509,13 +6507,13 @@ func Test_determineDML(t *testing.T) {
 			}
 
 			var rows [][]interface{}
-			roles := []int64{0, 1, 2, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID()))}
+			roles := []int{0, 1, 2}
 			makeSql := func(entry privilegeEntry) {
 				pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
 				convey.So(err, convey.ShouldBeNil)
 				for _, pl := range pls {
 					for _, roleId := range roles {
-						sql, err := getSqlForPrivilege(context.TODO(), roleId, entry, pl)
+						sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
 						convey.So(err, convey.ShouldBeNil)
 						rows = [][]interface{}{}
 						sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
@@ -6585,7 +6583,6 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 			PrivilegeTypeInsert: true,
 			PrivilegeTypeDelete: false,
 		})
-		addTablePrivilegeResultsForRole(t, sql2result, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())), dbName, tableName, nil)
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
 		bh := newBh(ctrl, sql2result)
@@ -6625,7 +6622,6 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 			PrivilegeTypeInsert: true,
 			PrivilegeTypeDelete: false,
 		})
-		addTablePrivilegeResultsForRole(t, sql2result, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())), dbName, tableName, nil)
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
 		bh := newBh(ctrl, sql2result)
@@ -6656,7 +6652,6 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 			PrivilegeTypeInsert: true,
 			PrivilegeTypeDelete: false,
 		})
-		addTablePrivilegeResultsForRole(t, sql2result, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())), dbName, tableName, nil)
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
 		bh := newBh(ctrl, sql2result)
@@ -6687,7 +6682,6 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 			PrivilegeTypeInsert: true,
 			PrivilegeTypeDelete: false,
 		})
-		addTablePrivilegeResultsForRole(t, sql2result, userPrivilegeID(int64(ses.GetTenantInfo().GetUserID())), dbName, tableName, nil)
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
 		bh := newBh(ctrl, sql2result)
@@ -14102,7 +14096,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "missing_db")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{})
-		dbStarLevelFragment := scopedPrivilegeLevelsSQL(privilegeLevelDatabaseStar)
+		dbStarLevelFragment := scopedGrantOptionPrivilegeLevelsSQL(privilegeLevelDatabaseStar)
 
 		roleSet, err := getRoleSetThatPrivilegeGrantedToWGOScoped(
 			ctx,

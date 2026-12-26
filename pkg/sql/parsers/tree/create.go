@@ -4587,16 +4587,9 @@ func NewCreateRole(ife bool, r []*Role) *CreateRole {
 type Role struct {
 	NodeFormatter
 	UserName string
-	UserHost *string // explicit account target in an object privilege grant
 }
 
 func (node *Role) Format(ctx *FmtCtx) {
-	if node.UserHost != nil {
-		ctx.WriteString(sqlquote.StringWithMode(node.UserName, ctx.NoBackslashEscape()))
-		ctx.WriteByte('@')
-		ctx.WriteString(sqlquote.StringWithMode(*node.UserHost, ctx.NoBackslashEscape()))
-		return
-	}
 	ctx.WriteString(node.UserName)
 }
 
