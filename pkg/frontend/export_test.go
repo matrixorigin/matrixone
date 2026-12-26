@@ -1416,6 +1416,24 @@ func TestOptionalOutfileEmptySeparator(t *testing.T) {
 	require.Equal(t, want, string(result.writeByte))
 }
 
+func TestParquetReleasedColumnNames(t *testing.T) {
+	// The 4.2 reader treats these as distinct under Unicode 15.
+	mrs := &MysqlResultSet{}
+	for _, name := range []string{"Ɤ", "ɤ"} {
+		col := new(MysqlColumn)
+		col.SetName(name)
+		col.SetColumnType(defines.MYSQL_TYPE_LONG)
+		mrs.AddColumn(col)
+	}
+	writer, err := NewParquetWriter(t.Context(), mrs)
+	require.NoError(t, err)
+	data, err := writer.Close()
+	require.NoError(t, err)
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.ElementsMatch(t, [][]string{{"Ɤ"}, {"ɤ"}}, file.Schema().Columns())
+}
+
 func TestParquetEmptyExport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty.parquet")
 	ep := &ExportConfig{ctx: t.Context(), proc: sysFileAccessTestProcess(), userConfig: &tree.ExportParam{FilePath: path, ExportFormat: "parquet"}}

@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,17 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/parquet-go/parquet-go"
 )
 
 // ParquetWriter handles writing data to Parquet format
 type ParquetWriter struct {
-	ctx         context.Context
 	buf         *bytes.Buffer
 	writer      *parquet.GenericWriter[any]
-	schema      *parquet.Schema
 	columnNames []string
-	columnTypes []defines.MysqlType
 }
 
 // NewParquetWriter creates a new ParquetWriter
@@ -47,25 +44,22 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 	}
 
 	columnNames := make([]string, len(mrs.Columns))
-	columnTypes := make([]defines.MysqlType, len(mrs.Columns))
-	columnNamesSeen := make(map[string]struct{}, len(mrs.Columns))
-
-	// Build parquet schema from column definitions using Group (map[string]Node)
-	group := make(parquet.Group)
+	seen := make(map[string]struct{}, len(mrs.Columns))
+	group := make(parquet.Group, len(mrs.Columns))
 	for i, col := range mrs.Columns {
-		columnNames[i] = col.Name()
-		columnKey := strings.ToLower(columnNames[i])
-		if _, exists := columnNamesSeen[columnKey]; exists {
-			return nil, moerr.NewInvalidInputf(ctx, "duplicate column name %q in parquet export", columnNames[i])
-		}
-		columnNamesSeen[columnKey] = struct{}{}
-		// Get the column type from MysqlColumn
 		mysqlCol, ok := col.(*MysqlColumn)
-		if !ok {
+		if !ok || mysqlCol == nil {
 			return nil, moerr.NewInternalError(ctx, "invalid column type")
 		}
-		columnTypes[i] = mysqlCol.ColumnType()
-		group[columnNames[i]] = buildParquetNode(columnTypes[i], mysqlCol.Flag())
+		name := mysqlCol.Name()
+		// Match LOAD DATA's 4.2 case mapping while preserving the original field name.
+		key := sqlcompat.ToLower(name)
+		if _, exists := seen[key]; exists {
+			return nil, moerr.NewInvalidInputf(ctx, "duplicate column name %q in parquet export", name)
+		}
+		seen[key] = struct{}{}
+		columnNames[i] = name
+		group[name] = buildParquetNode(mysqlCol.ColumnType(), mysqlCol.Flag())
 	}
 
 	schema := parquet.NewSchema("export", group)
@@ -73,12 +67,9 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 	writer := parquet.NewGenericWriter[any](buf, schema)
 
 	return &ParquetWriter{
-		ctx:         ctx,
 		buf:         buf,
 		writer:      writer,
-		schema:      schema,
 		columnNames: columnNames,
-		columnTypes: columnTypes,
 	}, nil
 }
 
@@ -210,15 +201,12 @@ func vectorValueToParquet(vec *vector.Vector, i int, timeZone *time.Location) (a
 		val := vector.GetFixedAtNoTypeCheck[types.Time](vec, i).String2(scale)
 		return val, nil
 	case types.T_timestamp:
-		// The internal timestamp stores the instant as microseconds since the
-		// Gregorian epoch used by MatrixOne. Parquet's adjusted UTC timestamp
-		// stores microseconds since the Unix epoch, so subtract the same epoch
-		// offset here. This representation is independent of the session zone.
 		val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i)
 		if val == types.ZeroTimestamp {
 			return nil, moerr.NewInvalidInputNoCtx("cannot export zero TIMESTAMP to Parquet. Cast it to text or replace it with NULL")
 		}
-		return int64(val) - int64(types.UnixMicroToTimestamp(0)), nil
+		// The Parquet UTC epoch is 1970, while MatrixOne counts from year 1.
+		return int64(val - types.UnixMicroToTimestamp(0)), nil
 	case types.T_decimal64:
 		scale := vec.GetType().Scale
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, i).Format(scale)
