@@ -31,7 +31,42 @@ func NewWhereBinder(builder *QueryBuilder, ctx *BindContext) *WhereBinder {
 }
 
 func (b *WhereBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if isRoot && depth == 0 {
+		b.condition = astExpr
+		defer func() { b.condition = nil }()
+	}
 	return b.baseBindExpr(astExpr, depth, isRoot)
+}
+
+// Only a predicate local to one input can be evaluated before that input
+// is materialized. A correlated comparison can also use an inner column.
+func (b *WhereBinder) localTo(source *Binding) bool {
+	if b.ctx.parent == nil && len(b.ctx.bindings) == 1 {
+		return true
+	}
+	local := true
+	walkGroupingSetOrderByExpr(b.condition, func(e tree.Expr) bool {
+		if !local {
+			return false
+		}
+		switch name := e.(type) {
+		case *tree.Subquery:
+			local = false
+		case *tree.UnresolvedName:
+			for scope := b.ctx; scope != nil; scope = scope.parent {
+				binding := scope.bindingByCol[name.ColName()]
+				if table := name.TblName(); table != "" {
+					binding = b.resolveTableBinding(scope, name.DbName(), table)
+				}
+				if binding != nil {
+					local = binding == source
+					break
+				}
+			}
+		}
+		return local
+	})
+	return local
 }
 
 func (b *WhereBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {

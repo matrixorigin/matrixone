@@ -623,8 +623,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			RelPos: corr.RelPos, ColPos: hidden.ColPos, Depth: corr.Depth,
 		}}}
 	}
-	_, filter := b.impl.(*WhereBinder)
-	return b.divisionReference(ref, display, filter || !binding.quotients.filterOnly)
+	where, filter := b.impl.(*WhereBinder)
+	return b.divisionReference(ref, display, !binding.quotients.filterOnly || filter && where.localTo(binding))
 }
 
 // A subquery in an aggregate argument runs before grouping. Its outer
@@ -3581,20 +3581,38 @@ func coefficientDigits(expr *Expr) int32 {
 	return expr.Typ.Width
 }
 
-// Division consumes the working digits of both operands. Only the dividend
-// contributes to the scale reported to the client.
-func (b *baseBinder) bindWorkingDivision(args []*Expr) (*Expr, error) {
+// Division and comparisons consume working values before their standalone
+// overloads round them. A comparison continues through normal type binding.
+func (b *baseBinder) bindDivisionOperands(name string, args []*Expr) (*Expr, error) {
+	if name != "/" && name != "=" && name != "<=>" && !isNonEqComparison(name) {
+		return nil, nil
+	}
 	_, left := b.division.display[args[0]]
 	_, right := b.division.display[args[1]]
 	if !left && !right {
 		return nil, nil
 	}
-	for _, arg := range args {
-		if width, _ := exactDecimalDigits(arg.Typ); width == 0 {
-			return nil, nil // approximate or non-numeric operand
+	if name == "/" {
+		for _, arg := range args {
+			if width, _ := exactDecimalDigits(arg.Typ); width == 0 {
+				return nil, nil // approximate or non-numeric operand
+			}
 		}
+		return b.exactQuotient(args[0], args[1])
 	}
-	return b.exactQuotient(args[0], args[1])
+	// A projected quotient and the same inline expression must reach
+	// comparison at the same precision, in either order. Stop at CAST.
+	for i, arg := range args {
+		if !ordinaryDecimalDivision(arg) && b.division.display[arg].inputs == nil {
+			continue
+		}
+		op, err := b.prepareDivisionOperand(arg)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = op.value
+	}
+	return nil, nil
 }
 
 // A conditional can select a different working scale in each row. Carry
@@ -3879,7 +3897,7 @@ func (b *baseBinder) exactQuotient(x, y *Expr) (*Expr, error) {
 		result.GetF().Args = append(result.GetF().Args, DeepCopyExpr(digits))
 		display.selectedScale = selectedScale{digits: digits, minimum: minimum}
 	}
-	b.division.display[result] = display
+	b.division.remember(result, display)
 	return result, nil
 }
 
@@ -4338,8 +4356,8 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 
 	if b.builder != nil {
-		if name == "/" && len(args) == 2 && len(b.division.display) != 0 && b.builder.queryPublication == nil {
-			if quotient, err := b.bindWorkingDivision(args); err != nil || quotient != nil {
+		if len(args) == 2 && len(b.division.display) != 0 && b.builder.queryPublication == nil {
+			if quotient, err := b.bindDivisionOperands(name, args); err != nil || quotient != nil {
 				builtinResult = true
 				return quotient, err
 			}

@@ -554,6 +554,7 @@ const (
 	derivedMember                         // the output becomes a table in another query block
 	scalarMember
 	quantifiedMember
+	unionAllMember // a branch that can receive an outer filter
 )
 
 type BindContext struct {
@@ -872,6 +873,7 @@ type TableBinder struct {
 
 type WhereBinder struct {
 	baseBinder
+	condition tree.Expr
 }
 
 type GroupBinder struct {
