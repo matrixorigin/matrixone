@@ -296,7 +296,7 @@ func (builder *QueryBuilder) isSafePreProjectionCollatedOrderKey(expr *plan.Expr
 			return nil, false, false
 		}
 	case "_uca0900_ai_ci_key", "_unicode_ci_order_key":
-		if len(fn.Args) != 1 {
+		if len(fn.Args) != 1 && !(fn.Func.ObjName == "_uca0900_ai_ci_key" && len(fn.Args) == 2 && fn.Args[1].GetLit() != nil) {
 			return nil, false, false
 		}
 		if col, src, ok := projectSource(fn.Args[0]); ok {

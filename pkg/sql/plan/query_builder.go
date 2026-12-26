@@ -3622,7 +3622,7 @@ func (builder *QueryBuilder) materializeSetEqualityKeys() error {
 			}
 			enc := node.ProjectList[pos].Typ.EnumEncoding
 			if types.T(node.ProjectList[pos].Typ.Id).IsMySQLString() &&
-				(enc == unicodeCILiteralCollation || enc == uca0900AICollation) {
+				isUCAPlannerCollation(enc) {
 				needsUCAKey = true
 			}
 		}
@@ -8070,7 +8070,7 @@ func (builder *QueryBuilder) bindGroupBy(
 	if clause != nil {
 		for _, list := range clause.GroupByExprsList {
 			for _, group := range list {
-				if name, ok := group.(*tree.UnresolvedName); ok && name.TblName() == "" {
+				if name, ok := group.(*tree.UnresolvedName); ok && name.TblName() == "" && name.ExplicitCollation == "" {
 					col := name.ColName()
 					_, sourceColumn := ctx.bindingByCol[col]
 					alias, aliasExists := ctx.aliasMap[col]
@@ -9732,17 +9732,22 @@ func (builder *QueryBuilder) bindOrderBy(
 	return
 }
 
-func collatedOrderKeyFuncName(expr *plan.Expr) string {
+func bindCollatedOrderKey(ctx context.Context, expr *plan.Expr) (*plan.Expr, bool, error) {
 	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
-		return ""
+		return expr, false, nil
 	}
 	switch expr.Typ.EnumEncoding {
 	case uca0900AICollation:
-		return "_uca0900_ai_ci_key"
+		key, err := BindFuncExprImplByPlanExpr(ctx, "_uca0900_ai_ci_key", []*plan.Expr{expr})
+		return key, true, err
+	case uca0900ASCSCollation:
+		key, err := BindFuncExprImplByPlanExpr(ctx, "_uca0900_ai_ci_key", []*plan.Expr{expr, makePlan2BoolConstExprWithType(true)})
+		return key, true, err
 	case unicodeCILiteralCollation:
-		return "_unicode_ci_order_key"
+		key, err := BindFuncExprImplByPlanExpr(ctx, "_unicode_ci_order_key", []*plan.Expr{expr})
+		return key, true, err
 	default:
-		return ""
+		return expr, false, nil
 	}
 }
 
@@ -9754,9 +9759,10 @@ func collatedOrderKeyFuncName(expr *plan.Expr) string {
 func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, expr *plan.Expr) (*plan.Expr, error) {
 	col := expr.GetCol()
 	if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
-		if keyFn := collatedOrderKeyFuncName(expr); keyFn != "" &&
-			containsOnlyTags(expr, map[int32]bool{ctx.projectTag: true}) {
-			return BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{expr})
+		if containsOnlyTags(expr, map[int32]bool{ctx.projectTag: true}) {
+			if key, ok, err := bindCollatedOrderKey(builder.GetContext(), expr); ok || err != nil {
+				return key, err
+			}
 		}
 		return expr, nil
 	}
@@ -9805,27 +9811,26 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 			return nil, err
 		}
 	} else {
-		keyFn := collatedOrderKeyFuncName(expr)
-		if keyFn == "" {
-			if explicitCollate && types.T(expr.Typ.Id).IsMySQLString() {
-				if targetCollation := persistedTextCollation(expr.Typ.EnumEncoding); targetCollation != 0 {
-					// Materialize an executable post-projection sort key with the
-					// consumer's native charset so ORDER/TOP/merge/spill compare
-					// under the requested collation without altering the visible
-					// output column or re-evaluating volatile projections.
-					colTyp := projectExpr.Typ
-					sanitizePlannerCollationType(&colTyp, false)
-					target := makeSimplePlan2Type(types.T_text)
-					(stringCollation{identity: targetCollation, rank: 0}).apply(&target)
-					return appendCastBeforeExpr(builder.GetContext(), GetColExpr(colTyp, col.RelPos, col.ColPos), target)
-				}
-			}
-			return expr, nil
-		}
 		// Compute UCA sort keys from the already-projected column rather than
 		// copying projectExpr into the same PROJECT so volatile expressions
 		// (such as NEXTVAL()) are evaluated only once per row.
-		return BindFuncExprImplByPlanExpr(builder.GetContext(), keyFn, []*plan.Expr{expr})
+		if key, ok, err := bindCollatedOrderKey(builder.GetContext(), expr); ok || err != nil {
+			return key, err
+		}
+		if explicitCollate && types.T(expr.Typ.Id).IsMySQLString() {
+			if targetCollation := persistedTextCollation(expr.Typ.EnumEncoding); targetCollation != 0 {
+				// Materialize an executable post-projection sort key with the
+				// consumer's native charset so ORDER/TOP/merge/spill compare
+				// under the requested collation without altering the visible
+				// output column or re-evaluating volatile projections.
+				colTyp := projectExpr.Typ
+				sanitizePlannerCollationType(&colTyp, false)
+				target := makeSimplePlan2Type(types.T_text)
+				(stringCollation{identity: targetCollation, rank: 0}).apply(&target)
+				return appendCastBeforeExpr(builder.GetContext(), GetColExpr(colTyp, col.RelPos, col.ColPos), target)
+			}
+		}
+		return expr, nil
 	}
 
 	colPos, err := appendOrderByProjectExpr(ctx, orderKeyExpr)

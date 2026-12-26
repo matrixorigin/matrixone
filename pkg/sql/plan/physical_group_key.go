@@ -43,6 +43,9 @@ func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, 
 		name = "_unicode_ci_key"
 	case uca0900AICollation:
 		name = "_uca0900_ai_ci_key"
+	case uca0900ASCSCollation:
+		key, err := BindFuncExprImplByPlanExpr(ctx, "_uca0900_ai_ci_key", []*Expr{expr, makePlan2BoolConstExprWithType(true)})
+		return key, err == nil, err
 	default:
 		return expr, false, nil
 	}

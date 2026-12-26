@@ -1740,6 +1740,18 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 						require.Equal(t, [][2]string{{"a", "z"}, {"z", "a"}}, queryStringPairRows(t,
 							"SELECT DISTINCT k, v AS k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci"))
 
+						// R21 first-parent regression: utf8mb4_0900_as_cs must also bind source-first under DISTINCT.
+						require.Equal(t, [][2]string{{"z", "a"}}, queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_as_cs LIMIT 1"))
+						require.Equal(t, [][2]string{{"z", "a"}, {"a", "z"}}, queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY (k COLLATE utf8mb4_0900_as_cs)"))
+						require.Equal(t, [][2]string{{"z", "a"}, {"a", "z"}}, queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY r16_shadow.k COLLATE utf8mb4_0900_as_cs"))
+						require.Equal(t, [][2]string{{"a", "z"}}, queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY k LIMIT 1"))
+						require.Equal(t, [][2]string{{"a", "z"}, {"z", "a"}}, queryStringPairRows(t,
+							"SELECT DISTINCT k, v AS k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_as_cs"))
+
 						// Combined R16-H1 + R16-H2: DISTINCT source shadowing with native general_ci vs bin.
 						exec("CREATE TABLE r17_shadow_case (k VARCHAR(16) COLLATE utf8mb4_bin, v VARCHAR(16) COLLATE utf8mb4_bin)")
 						exec("INSERT INTO r17_shadow_case VALUES ('Z', 'a'), ('a', 'Z')")
@@ -1999,6 +2011,114 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 							// Direct executor UTF-8 validation on 0xff remains intact (Error 3854).
 							directHexErr := queryExpectErr(t, "SELECT 0xff COLLATE utf8mb4_general_ci")
 							require.Contains(t, directHexErr.Error(), "Cannot convert string")
+						})
+
+						// R21-H1 & R21-M1: explicit utf8mb4_0900_as_cs end-to-end semantics
+						// across equality, LIKE/NOT LIKE/ESCAPE, computed/prepared operands,
+						// U+0000/NULL, DISTINCT, GROUP BY, ORDER BY, derived tables, and
+						// utf8/utf8mb3 LIKE alias equivalence.
+						t.Run("R21_explicit_0900_as_cs_and_utf8_like_aliases", func(t *testing.T) {
+							exec("CREATE TABLE r21_mix (" +
+								"id INT PRIMARY KEY, " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"p VARCHAR(12) COLLATE utf8mb4_unicode_ci)")
+							exec("INSERT INTO r21_mix VALUES " +
+								"(1, 'A', 'a'), " +
+								"(2, 'a', 'a'), " +
+								"(3, NULL, 'a'), " +
+								"(4, 'A', NULL), " +
+								"(5, CONCAT('a', CONVERT(0x00 USING utf8mb4)), 'a')")
+
+							// Exact R21-H1 2-row slice (id IN (1, 2)): equality, LIKE, LIKE ESCAPE, DISTINCT, GROUP BY, ORDER BY.
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM r21_mix WHERE id IN (1, 2) AND (v COLLATE utf8mb4_0900_as_cs) = 'a' ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) LIKE p ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM r21_mix WHERE v LIKE (p COLLATE utf8mb4_0900_as_cs) ESCAPE '!' ORDER BY id"))
+							require.Equal(t, []int{1, 5}, queryIntList(
+								"SELECT id FROM r21_mix WHERE v NOT LIKE (p COLLATE utf8mb4_0900_as_cs) ESCAPE '!' ORDER BY id"))
+
+							// Whole-string UCA 9.0.0 AS_CS ignores embedded U+0000 while staying case-sensitive,
+							// whereas LIKE preserves one-rune matching (so id=5 matches 'a_' but not 'a').
+							require.Equal(t, []int{2, 5}, queryIntList(
+								"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) = 'a' ORDER BY id"))
+							require.Equal(t, []int{5}, queryIntList(
+								"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) LIKE 'a_' ORDER BY id"))
+
+							// Computed operands and PREPARE/EXECUTE with explicit utf8mb4_0900_as_cs.
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM r21_mix WHERE (CONCAT(v, '') COLLATE utf8mb4_0900_as_cs) LIKE p ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM r21_mix WHERE v LIKE (CONCAT(p, '') COLLATE utf8mb4_0900_as_cs) ORDER BY id"))
+							exec("PREPARE r21_like_stmt FROM 'SELECT id FROM r21_mix WHERE v LIKE (? COLLATE utf8mb4_0900_as_cs) ORDER BY id'")
+							exec("SET @r21_pat = 'a'")
+							require.Equal(t, []int{2}, queryIntList("EXECUTE r21_like_stmt USING @r21_pat"))
+							exec("SET @r21_pat = 'A'")
+							require.Equal(t, []int{1, 4}, queryIntList("EXECUTE r21_like_stmt USING @r21_pat"))
+							exec("SET @r21_pat = 'a_'")
+							require.Equal(t, []int{5}, queryIntList("EXECUTE r21_like_stmt USING @r21_pat"))
+							exec("SET @r21_pat = NULL")
+							require.Empty(t, queryIntList("EXECUTE r21_like_stmt USING @r21_pat"))
+							exec("DEALLOCATE PREPARE r21_like_stmt")
+
+							// DISTINCT, GROUP BY, alias GROUP BY, ORDER BY ('a' < 'A' in UCA 9.0.0 AS_CS), and derived table.
+							gotDistinct := queryStringList(t,
+								"SELECT DISTINCT v COLLATE utf8mb4_0900_as_cs AS c FROM r21_mix WHERE id IN (1, 2) ORDER BY c COLLATE utf8mb4_0900_as_cs")
+							require.Equal(t, []string{"a", "A"}, gotDistinct)
+							require.Equal(t, []int{1, 1}, queryIntList(
+								"SELECT COUNT(*) FROM r21_mix WHERE id IN (1, 2) GROUP BY v COLLATE utf8mb4_0900_as_cs ORDER BY COUNT(*)"))
+							require.Equal(t, []int{1, 1}, queryIntList(
+								"SELECT COUNT(*) FROM (SELECT v AS a FROM r21_mix WHERE id IN (1, 2)) t GROUP BY a COLLATE utf8mb4_0900_as_cs ORDER BY COUNT(*)"))
+							require.Equal(t, []int{2, 1}, queryIntList(
+								"SELECT id FROM r21_mix WHERE id IN (1, 2) ORDER BY v COLLATE utf8mb4_0900_as_cs"))
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"SELECT COUNT(*) FROM r21_mix WHERE id IN (1, 2, 5) GROUP BY v COLLATE utf8mb4_0900_as_cs ORDER BY COUNT(*)"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM (SELECT id, v COLLATE utf8mb4_0900_as_cs AS s FROM r21_mix WHERE id IN (1, 2)) d WHERE s = 'a'"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM (SELECT id, v COLLATE utf8mb4_0900_as_cs AS s FROM r21_mix WHERE id IN (1, 2)) d WHERE s LIKE 'a'"))
+
+							// Non-DISTINCT volatile alias ORDER BY k COLLATE utf8mb4_0900_as_cs stays single-eval.
+							exec("CREATE SEQUENCE r21_seq START WITH 9")
+							gotSeq := queryStringList(t,
+								"SELECT NEXTVAL('r21_seq') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_as_cs")
+							require.Equal(t, []string{"10", "9"}, gotSeq)
+							require.Equal(t, 10, queryInt("SELECT CURRVAL('r21_seq')"))
+
+							// Negative controls: un-overridden 255 vs 224 and genuine explicit conflict stay 1267.
+							for _, badSQL := range []string{
+								"SELECT id FROM r21_mix WHERE v LIKE p",
+								"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_ai_ci) LIKE (p COLLATE utf8mb4_0900_as_cs)",
+							} {
+								err := queryExpectErr(t, badSQL)
+								require.Contains(t, err.Error(), "Illegal mix of collations", badSQL)
+							}
+
+							// R21-M1: utf8_* and utf8mb3_* aliases are canonically equivalent in LIKE.
+							for _, tc := range []struct {
+								sql  string
+								want int
+							}{
+								{"SELECT (CONVERT('a' USING utf8) COLLATE utf8_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_unicode_ci)", 1},
+								{"SELECT (CONVERT('A' USING utf8) COLLATE utf8mb3_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8_unicode_ci)", 1},
+								{"SELECT (CONVERT('A' USING utf8) COLLATE utf8_general_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_general_ci)", 1},
+								{"SELECT (CONVERT('a' USING utf8) COLLATE utf8mb3_general_ci) LIKE (CONVERT('A' USING utf8) COLLATE utf8_general_ci)", 1},
+								{"SELECT (CONVERT('a' USING utf8) COLLATE utf8_bin) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_bin)", 1},
+								{"SELECT (CONVERT('A' USING utf8) COLLATE utf8mb3_bin) LIKE (CONVERT('a' USING utf8) COLLATE utf8_bin)", 0},
+								{"SELECT ('a' COLLATE utf8_unicode_ci) LIKE (('A') COLLATE utf8mb3_unicode_ci) ESCAPE '!'", 1},
+								{"SELECT ('A' COLLATE utf8_bin) NOT LIKE ('a' COLLATE utf8mb3_bin)", 1},
+							} {
+								require.Equal(t, tc.want, queryInt(tc.sql), tc.sql)
+							}
+
+							for _, badAliasSQL := range []string{
+								"SELECT (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_unicode_ci)",
+								"SELECT (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_unicode_ci) LIKE (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)",
+							} {
+								err := queryExpectErr(t, badAliasSQL)
+								require.Contains(t, err.Error(), "Illegal mix of collations", badAliasSQL)
+							}
 						})
 					})
 				})

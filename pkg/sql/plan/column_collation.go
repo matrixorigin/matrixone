@@ -67,6 +67,8 @@ func bindColumnCollations(ctx context.Context, table *TableDef) *TableDef {
 		switch name {
 		case "utf8mb4_0900_ai_ci":
 			identity = uca0900AICollation
+		case "utf8mb4_0900_as_cs":
+			identity = uca0900ASCSCollation
 		case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
 			identity = unicodeCILiteralCollation
 		default:
@@ -220,6 +222,16 @@ func explicitLikeCollation(ast tree.Expr) string {
 	}
 }
 
+// Normalize MySQL's utf8 charset alias to utf8mb3 without conflating distinct
+// charsets such as utf8mb4 and utf8mb3.
+func canonicalLikeCollationName(name string) string {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "utf8_") {
+		return "utf8mb3_" + strings.TrimPrefix(lower, "utf8_")
+	}
+	return lower
+}
+
 // Resolve the comparison collation before falling back to a declared column
 // or table default. COLLATE has coercibility zero in MySQL, so either explicit
 // operand wins over an implicit declaration. Two different explicit names are
@@ -227,7 +239,8 @@ func explicitLikeCollation(ast tree.Expr) string {
 func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject *Expr) (string, error) {
 	subjectExplicit := explicitLikeCollation(subjectAst)
 	patternExplicit := explicitLikeCollation(patternAst)
-	if subjectExplicit != "" && patternExplicit != "" && subjectExplicit != patternExplicit {
+	if subjectExplicit != "" && patternExplicit != "" &&
+		canonicalLikeCollationName(subjectExplicit) != canonicalLikeCollationName(patternExplicit) {
 		return "", moerr.NewIllegalMixOfCollations(
 			b.GetContext(), subjectExplicit, "EXPLICIT", patternExplicit, "EXPLICIT", "like")
 	}
@@ -239,8 +252,15 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 	}
 
 	// For existing 4.2 tables the column declaration is retained in the
-	// CREATE SQL, not the storage selector.
+	// CREATE SQL, not the storage selector. If comparison resolution already
+	// selected a non-0900 domain (for example binary/utf8mb4_bin precedence),
+	// keep that resolved domain instead of re-reading the subject declaration.
 	if subject == nil {
+		return "", nil
+	}
+	if (subject.Typ.EnumEncoding != 0 || subject.Typ.CollationCoercibilitySet) &&
+		subject.Typ.EnumEncoding != uca0900AICollation &&
+		subject.Typ.EnumEncoding != uca0900ASCSCollation {
 		return "", nil
 	}
 	col := subject.GetCol()

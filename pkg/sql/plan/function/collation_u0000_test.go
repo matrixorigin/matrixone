@@ -337,3 +337,89 @@ func TestUCA0900AICILike(t *testing.T) {
 	require.NoError(t, cres.PreExtendAndReset(1))
 	require.ErrorIs(t, fn([]*vector.Vector{cv0, cv1, cv2}, cres, cancelProc, 1, nil), context.Canceled)
 }
+
+func TestUCA0900ASCSKeyCompareBetween(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	keyFn, keyRet := lookupExecOverload(t, "_uca0900_ai_ci_key", []types.Type{types.T_varchar.ToType(), types.T_bool.ToType()})
+	cmpFn, cmpRet := lookupExecOverload(t, "_uca0900_ai_ci_key", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_bool.ToType()})
+	btwFn, btwRet := lookupExecOverload(t, "_uca0900_ai_ci_key", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_bool.ToType()})
+
+	inputs := []string{"", "\x00", " ", "a", "a\x00", "A", "á", "a ", "a\x00b", "ab"}
+	vIn := vector.NewVec(types.T_varchar.ToType())
+	vTrue, err := vector.NewConstFixed(types.T_bool.ToType(), true, len(inputs), proc.Mp())
+	require.NoError(t, err)
+	defer vIn.Free(proc.Mp())
+	defer vTrue.Free(proc.Mp())
+	for _, s := range inputs {
+		require.NoError(t, vector.AppendBytes(vIn, []byte(s), false, proc.Mp()))
+	}
+	res := vector.NewFunctionResultWrapper(keyRet, proc.Mp())
+	defer res.Free()
+	require.NoError(t, res.PreExtendAndReset(len(inputs)))
+	require.NoError(t, keyFn([]*vector.Vector{vIn, vTrue}, res, proc, len(inputs), nil))
+	outVec := res.GetResultVector()
+	keys := make([][]byte, len(inputs))
+	for i := range inputs {
+		keys[i] = append([]byte(nil), outVec.GetBytesAt(i)...)
+	}
+
+	// U+0000 is ignorable at all 3 UCA 9.0.0 levels; case, accent, and trailing space stay distinct.
+	require.Equal(t, keys[0], keys[1], "'' == '\\0'")
+	require.Equal(t, keys[3], keys[4], "'a' == 'a\\0'")
+	require.Equal(t, keys[8], keys[9], "'a\\0b' == 'ab'")
+	require.NotEqual(t, keys[3], keys[5], "'a' != 'A'")
+	require.Less(t, bytes.Compare(keys[3], keys[5]), 0, "'a' < 'A' under utf8mb4_0900_as_cs")
+	require.NotEqual(t, keys[3], keys[6], "'a' != 'á'")
+	require.NotEqual(t, keys[3], keys[7], "'a' != 'a ' (NO PAD)")
+	require.Less(t, bytes.Compare(keys[1], keys[2]), 0, "'\\0' < ' '")
+
+	// Verify 3-arg compare agrees with key byte order across all pairs.
+	lefts := []string{"\x00", "a", "A", "a", "a", "a\x00b"}
+	rights := []string{"", "A", "a", "á", "a ", "ab"}
+	wantSigns := []int{0, -1, 1, -1, -1, 0}
+	vL := vector.NewVec(types.T_varchar.ToType())
+	vR := vector.NewVec(types.T_varchar.ToType())
+	vFlag, err := vector.NewConstFixed(types.T_bool.ToType(), true, len(lefts), proc.Mp())
+	require.NoError(t, err)
+	defer vL.Free(proc.Mp())
+	defer vR.Free(proc.Mp())
+	defer vFlag.Free(proc.Mp())
+	for i := range lefts {
+		require.NoError(t, vector.AppendBytes(vL, []byte(lefts[i]), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(vR, []byte(rights[i]), false, proc.Mp()))
+	}
+	cmpRes := vector.NewFunctionResultWrapper(cmpRet, proc.Mp())
+	defer cmpRes.Free()
+	require.NoError(t, cmpRes.PreExtendAndReset(len(lefts)))
+	require.NoError(t, cmpFn([]*vector.Vector{vL, vR, vFlag}, cmpRes, proc, len(lefts), nil))
+	cmps := vector.MustFixedColWithTypeCheck[int64](cmpRes.GetResultVector())
+	for i, want := range wantSigns {
+		require.Equal(t, want, cmpSign(int(cmps[i])), "%q vs %q", lefts[i], rights[i])
+	}
+
+	// Verify 4-arg BETWEEN under utf8mb4_0900_as_cs ('a' < 'A' < 'b').
+	bVals := []string{"a", "A", "a\x00", "B", "a "}
+	bLo := []string{"a", "a", "a", "a", "a"}
+	bHi := []string{"A", "A", "a", "A", "a"}
+	wantBtw := []bool{true, true, true, false, false}
+	v0 := vector.NewVec(types.T_varchar.ToType())
+	v1 := vector.NewVec(types.T_varchar.ToType())
+	v2 := vector.NewVec(types.T_varchar.ToType())
+	v3, err := vector.NewConstFixed(types.T_bool.ToType(), true, len(bVals), proc.Mp())
+	require.NoError(t, err)
+	defer v0.Free(proc.Mp())
+	defer v1.Free(proc.Mp())
+	defer v2.Free(proc.Mp())
+	defer v3.Free(proc.Mp())
+	for i := range bVals {
+		require.NoError(t, vector.AppendBytes(v0, []byte(bVals[i]), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(v1, []byte(bLo[i]), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(v2, []byte(bHi[i]), false, proc.Mp()))
+	}
+	btwRes := vector.NewFunctionResultWrapper(btwRet, proc.Mp())
+	defer btwRes.Free()
+	require.NoError(t, btwRes.PreExtendAndReset(len(bVals)))
+	require.NoError(t, btwFn([]*vector.Vector{v0, v1, v2, v3}, btwRes, proc, len(bVals), nil))
+	gotBtw := vector.MustFixedColWithTypeCheck[bool](btwRes.GetResultVector())
+	require.Equal(t, wantBtw, gotBtw[:len(wantBtw)])
+}

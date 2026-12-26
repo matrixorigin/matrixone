@@ -198,7 +198,15 @@ func unicodeCIOrderKey(args []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
+func uca0900Collation(args []*vector.Vector, flagIdx int) colldata.Collation {
+	if len(args) > flagIdx && !args[flagIdx].IsConstNull() && vector.GetFixedAtNoTypeCheck[bool](args[flagIdx], 0) {
+		return as0900
+	}
+	return uca0900AI
+}
+
 func uca0900AIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	col := uca0900Collation(args, 1)
 	input := vector.GenerateFunctionStrParameter(args[0])
 	out := vector.MustFunctionResult[types.Varlena](result)
 	var key []byte
@@ -207,7 +215,7 @@ func uca0900AIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ 
 		null = null || selected.Contains(row)
 		key = key[:0]
 		if !null {
-			key = uca0900AI.WeightString(key, v, 0)
+			key = col.WeightString(key, v, 0)
 		}
 		if err := out.AppendBytes(key, null); err != nil {
 			return err
@@ -221,6 +229,7 @@ func compareUCA0900AI(left, right string) int {
 }
 
 func uca0900AICompare(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	col := uca0900Collation(args, 2)
 	left := vector.GenerateFunctionStrParameter(args[0])
 	right := vector.GenerateFunctionStrParameter(args[1])
 	out := vector.MustFunctionResult[int64](result)
@@ -230,13 +239,20 @@ func uca0900AICompare(args []*vector.Vector, result vector.FunctionResultWrapper
 		null := ln || rn || selected.Contains(row)
 		var cmp int64
 		if !null {
-			cmp = int64(uca0900AI.Collate(l, r, false))
+			cmp = int64(col.Collate(l, r, false))
 		}
 		if err := out.Append(cmp, null); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func uca0900Between(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	col := uca0900Collation(args, 3)
+	return betweenStringRows(args[:3], result, rows, selected, func(a, b []byte) int {
+		return col.Collate(a, b, false)
+	})
 }
 
 // PAD SPACE compares primary weights, including expansions and ignorable

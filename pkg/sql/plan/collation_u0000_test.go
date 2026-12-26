@@ -3347,6 +3347,30 @@ func TestCollationU0000R17NativeOrderAndDistinctShadowing(t *testing.T) {
 				wantSlot:    1,
 				wantKeyFunc: "_uca0900_ai_ci_key",
 			},
+			{
+				name:        "exact_distinct_shadow_as_cs_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY k COLLATE utf8mb4_0900_as_cs",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:        "paren_distinct_shadow_as_cs_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY (k COLLATE utf8mb4_0900_as_cs)",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:        "qualified_distinct_shadow_as_cs_control_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY r17_shadow.k COLLATE utf8mb4_0900_as_cs",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:        "distinct_rollup_shadow_as_cs_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow GROUP BY v, r17_shadow.k WITH ROLLUP ORDER BY k COLLATE utf8mb4_0900_as_cs",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				p, err := buildSingleStmt(mock, t, tc.sql)
@@ -3881,5 +3905,237 @@ func TestCollationU0000R19CharUCAAndDerivedBinaryPagination(t *testing.T) {
 		gotText, err := evalCast([]byte("abc"), false, uint32(types.CharsetUTF8))
 		require.NoError(t, err)
 		require.Equal(t, []byte("abc"), gotText)
+	})
+}
+
+func TestR21Explicit0900ASCSAndLikeUTF8Aliases(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddlMix = "CREATE TABLE r21_mix (" +
+		"id INT PRIMARY KEY, " +
+		"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+		"p VARCHAR(12) COLLATE utf8mb4_unicode_ci, " +
+		"b VARCHAR(12) COLLATE utf8mb4_bin)"
+	pMix, err := buildSingleStmt(mock, t, ddlMix)
+	require.NoError(t, err)
+	tdMix := pMix.GetDdl().GetCreateTable().TableDef
+	tdMix.Createsql = ddlMix
+	tdMix.TblId = 9211
+	mock.ctxt.objects["r21_mix"] = &planpb.ObjectRef{Obj: 9211, SchemaName: "tpch", ObjName: "r21_mix"}
+	mock.ctxt.tables["r21_mix"] = tdMix
+
+	var planContainsFuncCall func(p *planpb.Plan, target string, minArgs int) bool
+	planContainsFuncCall = func(p *planpb.Plan, target string, minArgs int) bool {
+		found := false
+		var walk func(*planpb.Expr)
+		walk = func(e *planpb.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func != nil && fn.Func.ObjName == target && len(fn.Args) >= minArgs {
+					found = true
+					return
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+			if list := e.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		if q := p.GetQuery(); q != nil {
+			for _, node := range q.Nodes {
+				for _, list := range [][]*planpb.Expr{node.ProjectList, node.FilterList, node.GroupBy, node.AggList, node.OnList} {
+					for _, e := range list {
+						walk(e)
+					}
+				}
+				for _, ob := range node.OrderBy {
+					walk(ob.GetExpr())
+				}
+			}
+		}
+		if dcl := p.GetDcl(); dcl != nil && dcl.GetPrepare() != nil && dcl.GetPrepare().GetPlan() != nil {
+			if planContainsFuncCall(dcl.GetPrepare().GetPlan(), target, minArgs) {
+				found = true
+			}
+		}
+		return found
+	}
+
+	t.Run("R21_H1_explicit_0900_as_cs_comparison_like_group_distinct_order", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			sql      string
+			wantFunc string
+			minArgs  int
+		}{
+			{
+				name:     "eq_explicit_as_cs_column",
+				sql:      "SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) = 'a' ORDER BY id",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  2,
+			},
+			{
+				name:     "lt_explicit_as_cs_column",
+				sql:      "SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) < 'A' ORDER BY id",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  3,
+			},
+			{
+				name:     "between_explicit_as_cs_column",
+				sql:      "SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) BETWEEN 'a' AND 'A' ORDER BY id",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  4,
+			},
+			{
+				name:     "like_subject_explicit_as_cs_over_224_255",
+				sql:      "SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) LIKE p ORDER BY id",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "like_pattern_explicit_as_cs_escape_over_224_255",
+				sql:      "SELECT id FROM r21_mix WHERE v LIKE (p COLLATE utf8mb4_0900_as_cs) ESCAPE '!' ORDER BY id",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "not_like_pattern_explicit_as_cs_escape",
+				sql:      "SELECT id FROM r21_mix WHERE v NOT LIKE (p COLLATE utf8mb4_0900_as_cs) ESCAPE '!' ORDER BY id",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "like_computed_subject_as_cs",
+				sql:      "SELECT id FROM r21_mix WHERE (CONCAT(v, '') COLLATE utf8mb4_0900_as_cs) LIKE p ORDER BY id",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "like_computed_pattern_as_cs",
+				sql:      "SELECT id FROM r21_mix WHERE v LIKE (CONCAT(p, '') COLLATE utf8mb4_0900_as_cs) ORDER BY id",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "prepare_like_param_as_cs",
+				sql:      "PREPARE r21_ps FROM 'SELECT id FROM r21_mix WHERE v LIKE (? COLLATE utf8mb4_0900_as_cs) ORDER BY id'",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "distinct_as_cs_key",
+				sql:      "SELECT DISTINCT v COLLATE utf8mb4_0900_as_cs FROM r21_mix",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  2,
+			},
+			{
+				name:     "group_by_as_cs_key",
+				sql:      "SELECT COUNT(*) FROM r21_mix GROUP BY v COLLATE utf8mb4_0900_as_cs",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  2,
+			},
+			{
+				name:     "group_by_alias_as_cs_key",
+				sql:      "SELECT v COLLATE utf8mb4_0900_as_cs AS a, COUNT(*) FROM r21_mix GROUP BY a",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  2,
+			},
+			{
+				name:     "group_by_derived_alias_as_cs_key",
+				sql:      "SELECT COUNT(*) FROM (SELECT v AS a FROM r21_mix) t GROUP BY a COLLATE utf8mb4_0900_as_cs",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  2,
+			},
+			{
+				name:     "order_by_as_cs_key",
+				sql:      "SELECT id, v FROM r21_mix ORDER BY v COLLATE utf8mb4_0900_as_cs",
+				wantFunc: "_uca0900_ai_ci_key",
+				minArgs:  2,
+			},
+			{
+				name:     "derived_as_cs_like",
+				sql:      "SELECT id FROM (SELECT id, v COLLATE utf8mb4_0900_as_cs AS s FROM r21_mix) d WHERE s LIKE 'a'",
+				wantFunc: "_unicode_ci_like",
+				minArgs:  4,
+			},
+			{
+				name:     "ctas_as_cs_sanitized",
+				sql:      "CREATE TABLE r21_ctas AS SELECT v COLLATE utf8mb4_0900_as_cs AS c FROM r21_mix",
+				wantFunc: "",
+				minArgs:  0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				if tc.wantFunc != "" {
+					require.True(t, planContainsFuncCall(p, tc.wantFunc, tc.minArgs),
+						"expected %s (argc>=%d) in plan for %s", tc.wantFunc, tc.minArgs, tc.sql)
+				}
+			})
+		}
+
+		// Negative controls: implicit 255 vs 224 without override and genuine explicit conflicts still raise 1267.
+		for _, badSQL := range []string{
+			"SELECT id FROM r21_mix WHERE v LIKE p",
+			"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_ai_ci) LIKE (p COLLATE utf8mb4_0900_as_cs)",
+			"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_as_cs) LIKE (CONCAT(p, '') COLLATE utf8mb4_0900_ai_ci)",
+			"SELECT id FROM r21_mix WHERE (v COLLATE utf8mb4_0900_ai_ci) = (p COLLATE utf8mb4_0900_as_cs)",
+		} {
+			_, err := buildSingleStmt(mock, t, badSQL)
+			require.ErrorContains(t, err, "Illegal mix of collations", badSQL)
+			var mix *moerr.Error
+			require.ErrorAs(t, err, &mix, badSQL)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode(), badSQL)
+		}
+
+		// Implicit 0900_ai_ci LIKE utf8mb4_bin preserves binary precedence (must NOT override to _uca0900_ai_ci_like).
+		binLikePlan, err := buildSingleStmt(mock, t, "SELECT id FROM r21_mix WHERE v LIKE b")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, binLikePlan)
+		require.False(t, planContainsFuncCall(binLikePlan, "_uca0900_ai_ci_like", 1),
+			"implicit utf8mb4_0900_ai_ci LIKE utf8mb4_bin must keep binary like")
+
+		// GROUP BY alias COLLATE utf8mb4_0900_as_cs must preserve the explicit
+		// collation rather than binding the uncollated alias projection.
+		_, groupErr := buildSingleStmt(mock, t, "SELECT v AS a, COUNT(*) FROM r21_mix GROUP BY a COLLATE utf8mb4_0900_as_cs")
+		require.ErrorContains(t, groupErr, "must appear in the GROUP BY clause")
+	})
+
+	t.Run("R21_M1_like_utf8_utf8mb3_alias_equivalence", func(t *testing.T) {
+		for _, okSQL := range []string{
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_unicode_ci)",
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8mb3_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8_unicode_ci)",
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8_general_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_general_ci)",
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8mb3_general_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8_general_ci)",
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8_bin) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_bin)",
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8mb3_bin) LIKE (CONVERT('a' USING utf8) COLLATE utf8_bin)",
+			"SELECT ('a' COLLATE utf8_unicode_ci) LIKE (('a') COLLATE utf8mb3_unicode_ci) ESCAPE '!'",
+			"SELECT ('a' COLLATE utf8_bin) NOT LIKE ('A' COLLATE utf8mb3_bin)",
+		} {
+			p, err := buildSingleStmt(mock, t, okSQL)
+			require.NoError(t, err, okSQL)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+		}
+
+		// Distinct charsets (utf8mb4 vs utf8mb3) and distinct collations (unicode_ci vs 0900_ai_ci) stay 1267.
+		for _, badSQL := range []string{
+			"SELECT (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8mb3_unicode_ci)",
+			"SELECT (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_unicode_ci) LIKE (CONVERT('a' USING utf8) COLLATE utf8_unicode_ci)",
+			"SELECT (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_unicode_ci) LIKE (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)",
+			"SELECT (CONVERT('a' USING utf8) COLLATE utf8_unicode_ci) LIKE (CONVERT('a' USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)",
+		} {
+			_, err := buildSingleStmt(mock, t, badSQL)
+			require.ErrorContains(t, err, "Illegal mix of collations", badSQL)
+			var mix *moerr.Error
+			require.ErrorAs(t, err, &mix, badSQL)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode(), badSQL)
+		}
 	})
 }

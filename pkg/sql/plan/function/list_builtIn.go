@@ -14015,6 +14015,9 @@ var supportedOthersBuiltIns = []FuncNew{
 			{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return uca0900AIKey }},
 			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return uca0900AICompare }},
 			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return collatedBetween(compareUCA0900AI) }},
+			{overloadId: 3, args: []types.T{types.T_varchar, types.T_bool}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return uca0900AIKey }},
+			{overloadId: 4, args: []types.T{types.T_varchar, types.T_varchar, types.T_bool}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return uca0900AICompare }},
+			{overloadId: 5, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_bool}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return uca0900Between }},
 		},
 	},
 	{

@@ -129,7 +129,7 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 			if valueChanged && fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() && len(valueIndexes) != 0 {
 				if isRegexpMatchTypeValueFunc(fnName, len(fn.Args)) &&
 					expr.Typ.CollationCoercibilitySet &&
-					(expr.Typ.EnumEncoding == uca0900AICollation || expr.Typ.EnumEncoding == unicodeCILiteralCollation) {
+					isUCAPlannerCollation(expr.Typ.EnumEncoding) {
 					// Preserve the logical UCA result domain across enclosing
 					// rebinds instead of re-deriving from physically lowered
 					// CharsetUTF8(3) runtime matcher arguments.
@@ -236,20 +236,25 @@ func enumComparisonIdentity(args []*Expr, bindCtx *BindContext) (uint32, bool) {
 }
 
 // Planner-only UCA collation markers: 224 for utf8mb4_unicode_ci (UCA 4.0.0
-// PAD SPACE) and 255 for utf8mb4_0900_ai_ci (UCA 9.0.0 NO PAD). They stay
-// strictly inside planner binding/optimization and are normalized back to
-// released 4.2 storage/wire charsets (<= types.CharsetUTF8) before leaving the
-// planner.
+// PAD SPACE), 255 for utf8mb4_0900_ai_ci (UCA 9.0.0 NO PAD), and 278 for
+// utf8mb4_0900_as_cs (UCA 9.0.0 NO PAD, AS CS). They stay strictly inside
+// planner binding/optimization and are normalized back to released 4.2
+// storage/wire charsets (<= types.CharsetUTF8) before leaving the planner.
 const (
 	unicodeCILiteralCollation uint32 = 224
 	uca0900AICollation        uint32 = 255
+	uca0900ASCSCollation      uint32 = 278
 )
+
+func isUCAPlannerCollation(id uint32) bool {
+	return id == unicodeCILiteralCollation || id == uca0900AICollation || id == uca0900ASCSCollation
+}
 
 func persistedTextCollation(id uint32) uint32 {
 	switch id {
 	case unicodeCILiteralCollation:
 		return uint32(types.CharsetUTF8)
-	case uca0900AICollation:
+	case uca0900AICollation, uca0900ASCSCollation:
 		return types.EnumCollationLegacy
 	default:
 		return id
@@ -894,14 +899,15 @@ func sanitizePlanCollations(p *plan.Plan) {
 func isCollatedTextIdentity(id uint32) bool {
 	return id == types.EnumCollationGeneralCI ||
 		id == types.EnumCollationUTF8Bin ||
-		id == unicodeCILiteralCollation ||
-		id == uca0900AICollation
+		isUCAPlannerCollation(id)
 }
 
 func explicitCollationIdentity(name string) (uint32, bool) {
 	switch strings.ToLower(name) {
 	case "utf8mb4_0900_ai_ci":
 		return uca0900AICollation, true
+	case "utf8mb4_0900_as_cs":
+		return uca0900ASCSCollation, true
 	case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
 		return unicodeCILiteralCollation, true
 	case "utf8mb4_general_ci", "utf8_general_ci", "utf8mb3_general_ci":
@@ -1102,7 +1108,7 @@ func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected strin
 		}
 		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 		castIdentity := selected.identity
-		if castIdentity == unicodeCILiteralCollation || castIdentity == uca0900AICollation {
+		if isUCAPlannerCollation(castIdentity) {
 			// Use released CharsetUTF8 on the runtime cast target so func_cast
 			// enforces UTF-8 validation without emitting planner-only markers.
 			castIdentity = uint32(types.CharsetUTF8)
@@ -1279,7 +1285,7 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 			continue
 		}
 		selected, found := stringComparisonCollation(args, bindCtx)
-		if !found || selected.hasConflict() || selected.identity == uca0900AICollation || selected.identity == unicodeCILiteralCollation ||
+		if !found || selected.hasConflict() || isUCAPlannerCollation(selected.identity) ||
 			(!isParameter && (binary || selected.identity != types.EnumCollationGeneralCI)) {
 			continue
 		}
@@ -1325,6 +1331,8 @@ func explicitCollationName(id uint32) string {
 		return "utf8mb4_unicode_ci"
 	case uca0900AICollation:
 		return "utf8mb4_0900_ai_ci"
+	case uca0900ASCSCollation:
+		return "utf8mb4_0900_as_cs"
 	default:
 		return types.EnumCollationName(id)
 	}
@@ -1367,8 +1375,7 @@ func hasExplicitRangeCollation(args []*Expr) bool {
 		}
 		explicit = explicit ||
 			(arg.Typ.CollationCoercibilitySet && (arg.Typ.CollationCoercibility == 0 || arg.Typ.CollationCoercibility == 1)) ||
-			arg.Typ.EnumEncoding == uca0900AICollation ||
-			arg.Typ.EnumEncoding == unicodeCILiteralCollation
+			isUCAPlannerCollation(arg.Typ.EnumEncoding)
 	}
 	return explicit
 }
@@ -1389,18 +1396,24 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 		// Equality keys discard trailing spaces, so they cannot order a
 		// longer value whose next character sorts below a space.
 		switch selected.identity {
-		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation, uca0900AICollation:
+		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation, uca0900AICollation, uca0900ASCSCollation:
 			operands, err := coerceWeakerBinaryStrings(ctx, args, selected)
+			if err != nil {
+				return "", nil, err
+			}
 			if selected.identity == types.EnumCollationGeneralCI {
-				return "_enum_general_ci_compare", operands, err
+				return "_enum_general_ci_compare", operands, nil
 			}
 			if selected.identity == unicodeCILiteralCollation {
-				return "_unicode_ci_key", operands, err
+				return "_unicode_ci_key", operands, nil
 			}
 			if selected.identity == uca0900AICollation {
-				return "_uca0900_ai_ci_key", operands, err
+				return "_uca0900_ai_ci_key", operands, nil
 			}
-			return "_collation_utf8_bin_compare", operands, err
+			if selected.identity == uca0900ASCSCollation {
+				return "_uca0900_ai_ci_key", append(operands, makePlan2BoolConstExprWithType(true)), nil
+			}
+			return "_collation_utf8_bin_compare", operands, nil
 		}
 	}
 	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx)
@@ -1486,8 +1499,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		operands := args[:2]
 		explicitOrUCA := func(e *Expr) bool {
 			return (e.Typ.CollationCoercibilitySet && (e.Typ.CollationCoercibility == 0 || e.Typ.CollationCoercibility == 1)) ||
-				e.Typ.EnumEncoding == uca0900AICollation ||
-				e.Typ.EnumEncoding == unicodeCILiteralCollation
+				isUCAPlannerCollation(e.Typ.EnumEncoding)
 		}
 		if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) {
 			selected, found := enumComparisonCollation(operands, bindCtx)
@@ -1504,6 +1516,8 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 				// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
 				if selected.identity == unicodeCILiteralCollation || selected.identity == uca0900AICollation {
 					selected.identity = types.EnumCollationGeneralCI
+				} else if selected.identity == uca0900ASCSCollation {
+					selected.identity = types.EnumCollationUTF8Bin
 				}
 				converted, err = enumLikeWithCharset(ctx, converted, selected.identity)
 				if err != nil {
@@ -1537,6 +1551,13 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			}
 			return enumLikeWithCharset(ctx, converted, selected.identity)
 		}
+		if found && selected.identity == types.EnumCollationLegacy && isUCAPlannerCollation(args[0].Typ.EnumEncoding) {
+			result := append([]*Expr(nil), args...)
+			subject := DeepCopyExpr(args[0])
+			selected.apply(&subject.Typ)
+			result[0] = subject
+			return result, nil
+		}
 		return args, nil
 	}
 	if len(args) != 2 {
@@ -1563,8 +1584,8 @@ func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stri
 		resolved.apply(&fn.Args[1].Typ)
 	}
 	if len(converted) >= 2 &&
-		resolved.identity == types.EnumCollationGeneralCI &&
-		(converted[1].Typ.EnumEncoding == uca0900AICollation || converted[1].Typ.EnumEncoding == unicodeCILiteralCollation) {
+		(resolved.identity == types.EnumCollationGeneralCI || resolved.identity == types.EnumCollationUTF8Bin) &&
+		isUCAPlannerCollation(converted[1].Typ.EnumEncoding) {
 		pat := *converted[1]
 		pat.Typ.EnumEncoding = resolved.identity
 		converted[1] = &pat
@@ -1576,8 +1597,7 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 	operands := args[:2]
 	explicitOrUCA := func(e *Expr) bool {
 		return (e.Typ.CollationCoercibilitySet && (e.Typ.CollationCoercibility == 0 || e.Typ.CollationCoercibility == 1)) ||
-			e.Typ.EnumEncoding == uca0900AICollation ||
-			e.Typ.EnumEncoding == unicodeCILiteralCollation
+			isUCAPlannerCollation(e.Typ.EnumEncoding)
 	}
 	if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) {
 		selected, found := enumComparisonCollation(operands, bindCtx)
@@ -1589,6 +1609,9 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 		if found && selected.identity == types.EnumCollationLegacy {
 			switch {
 			case hasExplicitUTF8MB4Bin(&operands[0].Typ) || hasExplicitUTF8MB4Bin(&operands[1].Typ):
+				selected.identity = types.EnumCollationUTF8Bin
+			case operands[0].Typ.EnumEncoding == uca0900ASCSCollation &&
+				!(operands[1].Typ.CollationCoercibilitySet && operands[1].Typ.CollationCoercibility == 0):
 				selected.identity = types.EnumCollationUTF8Bin
 			case (operands[0].Typ.EnumEncoding == uca0900AICollation || operands[0].Typ.EnumEncoding == unicodeCILiteralCollation) &&
 				!(operands[1].Typ.CollationCoercibilitySet && operands[1].Typ.CollationCoercibility == 0):
@@ -1603,6 +1626,8 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 			// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
 			if selected.identity == unicodeCILiteralCollation || selected.identity == uca0900AICollation {
 				selected.identity = types.EnumCollationGeneralCI
+			} else if selected.identity == uca0900ASCSCollation {
+				selected.identity = types.EnumCollationUTF8Bin
 			}
 			converted, err = regexpOperandWithCollation(ctx, converted, selected)
 			if err != nil {
@@ -1653,7 +1678,7 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 		return nil, err
 	}
 	identity := selected.identity
-	if identity != unicodeCILiteralCollation && identity != uca0900AICollation && identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
+	if !isUCAPlannerCollation(identity) && identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
 		if result, ok, err := enumLiteralEquality(args, identity); ok || err != nil {
 			return result, err
 		}
@@ -1662,6 +1687,7 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 		return args, nil
 	}
 	keyName, compareName := "_enum_general_ci_key", "_enum_general_ci_compare"
+	asCSFlag := false
 	switch identity {
 	case types.EnumCollationUTF8Bin:
 		keyName, compareName = "_collation_utf8_bin_key", "_collation_utf8_bin_compare"
@@ -1669,9 +1695,16 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 		keyName, compareName = "_unicode_ci_key", "_unicode_ci_key"
 	case uca0900AICollation:
 		keyName, compareName = "_uca0900_ai_ci_key", "_uca0900_ai_ci_key"
+	case uca0900ASCSCollation:
+		keyName, compareName = "_uca0900_ai_ci_key", "_uca0900_ai_ci_key"
+		asCSFlag = true
 	}
 	if name == "<" || name == "<=" || name == ">" || name == ">=" {
-		cmp, err := BindFuncExprImplByPlanExpr(ctx, compareName, args)
+		cmpArgs := args
+		if asCSFlag {
+			cmpArgs = []*Expr{args[0], args[1], makePlan2BoolConstExprWithType(true)}
+		}
+		cmp, err := BindFuncExprImplByPlanExpr(ctx, compareName, cmpArgs)
 		if err != nil {
 			return nil, err
 		}
@@ -1692,6 +1725,9 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 			copy.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
 			return &copy, nil
 		}
+		if asCSFlag {
+			return BindFuncExprImplByPlanExpr(ctx, keyName, []*Expr{expr, makePlan2BoolConstExprWithType(true)})
+		}
 		return BindFuncExprImplByPlanExpr(ctx, keyName, []*Expr{expr})
 	}
 	result := make([]*Expr, len(args))
@@ -1708,8 +1744,7 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 func bindUsingEqExpr(bc *BindContext, leftEq, rightEq *Expr) (*Expr, error) {
 	eqArgs := []*Expr{leftEq, rightEq}
 	hasUCAOrConflict := func(e *Expr) bool {
-		return e != nil && (e.Typ.EnumEncoding == uca0900AICollation ||
-			e.Typ.EnumEncoding == unicodeCILiteralCollation ||
+		return e != nil && (isUCAPlannerCollation(e.Typ.EnumEncoding) ||
 			(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1))
 	}
 	if hasUCAOrConflict(leftEq) || hasUCAOrConflict(rightEq) {

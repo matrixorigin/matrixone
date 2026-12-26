@@ -144,7 +144,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		numVal := tree.NewNumVal(exprImpl.Unit, exprImpl.Unit, false, tree.P_char)
 		expr, err = b.bindNumVal(numVal, b.defaultValueBindType())
 	case *tree.ParenExpr:
-		expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
+		if exprImpl.ExplicitCollation != "" {
+			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
+			if err == nil {
+				expr, err = applyExplicitCollation(b.GetContext(), expr, exprImpl.ExplicitCollation)
+			}
+		} else {
+			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
+		}
 
 	case *tree.CollateExpr:
 		expr, err = b.bindCollateExpr(exprImpl, depth)
@@ -194,11 +201,16 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
 
 	case *tree.UnresolvedName:
-		if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
-			expr = udfArg
-			break
+		explicitCollation := exprImpl.ExplicitCollation
+		colRef := exprImpl
+		if explicitCollation != "" {
+			plain := *exprImpl
+			plain.ExplicitCollation = ""
+			colRef = &plain
 		}
-		if name, i, ok := procedureLocal(b.GetContext(), exprImpl); ok {
+		if udfArg, ok := b.bindSQLUdfArgument(colRef); ok {
+			expr = udfArg
+		} else if name, i, ok := procedureLocal(b.GetContext(), colRef); ok {
 			typ := types.T_text.ToType()
 			expr = &Expr{
 				Typ:  makePlan2Type(&typ),
@@ -207,17 +219,18 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			typeScopes, _ := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
 			if typeScopes != nil && i < len(*typeScopes) {
 				if target, found := (*typeScopes)[i][name]; found {
-					return appendCastBeforeExpr(b.GetContext(), expr, target)
+					expr, err = appendCastBeforeExpr(b.GetContext(), expr, target)
 				}
 			}
-			return expr, nil
-		}
-		if exprImpl.StoredValue {
+		} else if colRef.StoredValue {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
-				return b.impl.BindColRef(exprImpl, depth, isRoot)
+				return b.impl.BindColRef(colRef, depth, isRoot && explicitCollation == "")
 			})
 		} else {
-			expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
+			expr, err = b.impl.BindColRef(colRef, depth, isRoot && explicitCollation == "")
+		}
+		if err == nil && explicitCollation != "" {
+			expr, err = applyExplicitCollation(b.GetContext(), expr, explicitCollation)
 		}
 
 	case *tree.SerialExtractExpr:
@@ -481,6 +494,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 	}
 	if b.builder != nil && b.builder.odkuValidationParams != nil {
 		b.builder.odkuValidationParams[param.GetP().Pos] = DeepCopyExpr(param)
+	}
+	if astExpr.ExplicitCollation != "" {
+		return applyExplicitCollation(b.GetContext(), param, astExpr.ExplicitCollation)
 	}
 	if b.numericParamType != nil {
 		return appendCastBeforeExpr(b.GetContext(), param, *b.numericParamType)
@@ -3812,6 +3828,12 @@ func (b *baseBinder) bindFuncWithArgs(
 		if len(args) == 2 {
 			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
 		}
+	} else if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == uca0900ASCSCollation {
+		name = "_unicode_ci_like"
+		if len(args) == 2 {
+			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
+		}
+		args = append(args, makePlan2BoolConstExprWithType(true))
 	}
 	// Resolving the subject after ENUM conversion keeps plain literals out
 	// of the display cast, which would discard their connection collation.
@@ -3865,7 +3887,7 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	applyLogicalRegexpResult := func(expr *plan.Expr) {
 		if logicalRegexpResult.CollationCoercibilitySet &&
-			(logicalRegexpResult.EnumEncoding == uca0900AICollation || logicalRegexpResult.EnumEncoding == unicodeCILiteralCollation) &&
+			isUCAPlannerCollation(logicalRegexpResult.EnumEncoding) &&
 			types.T(expr.Typ.Id).IsMySQLString() {
 			expr.Typ.EnumEncoding = logicalRegexpResult.EnumEncoding
 			expr.Typ.CollationCoercibility = logicalRegexpResult.CollationCoercibility
@@ -6970,10 +6992,24 @@ func unwrapCollateAndParenExpr(expr tree.Expr) (tree.Expr, []string) {
 	for {
 		switch e := expr.(type) {
 		case *tree.ParenExpr:
+			if e.ExplicitCollation != "" {
+				collations = append(collations, e.ExplicitCollation)
+			}
 			expr = e.Expr
 		case *tree.CollateExpr:
 			collations = append(collations, e.Collation)
 			expr = e.Expr
+		case *tree.UnresolvedName:
+			if e.ExplicitCollation != "" {
+				collations = append(collations, e.ExplicitCollation)
+				plain := *e
+				plain.ExplicitCollation = ""
+				expr = &plain
+			}
+			if len(collations) > 1 {
+				slices.Reverse(collations)
+			}
+			return expr, collations
 		default:
 			if len(collations) > 1 {
 				slices.Reverse(collations)
@@ -6996,7 +7032,7 @@ func applyExplicitCollation(ctx context.Context, expr *Expr, collation string) (
 	if needsCast {
 		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 		castID := id
-		if castID == unicodeCILiteralCollation || castID == uca0900AICollation {
+		if isUCAPlannerCollation(castID) {
 			castID = uint32(types.CharsetUTF8)
 		}
 		(stringCollation{identity: castID, rank: 0}).apply(&target)
