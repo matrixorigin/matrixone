@@ -78,16 +78,17 @@ func TestReadRangeContentPreservesReadError(t *testing.T) {
 
 func TestReadRangeContentShortBody(t *testing.T) {
 	// A large request can stall or fail after only a few packets.
+	const maxEarlyBuffer = 32 << 10
 	body := bytes.Repeat([]byte("x"), 4096)
 	r := bytes.NewReader(body)
 	src := readerFunc(func(p []byte) (int, error) {
-		require.LessOrEqual(t, len(p), rangePreallocPrefixThreshold)
+		require.LessOrEqual(t, len(p), maxEarlyBuffer)
 		return r.Read(p)
 	})
 	got, err := readTestRange(t, src, maxRangePrealloc)
 	require.NoError(t, err)
 	require.Equal(t, body, got)
-	require.LessOrEqual(t, cap(got), rangePreallocPrefixThreshold)
+	require.LessOrEqual(t, cap(got), maxEarlyBuffer)
 }
 
 func TestReadRangeContentPrefixBoundary(t *testing.T) {
@@ -142,16 +143,25 @@ func TestReadRangeContentAdmission(t *testing.T) {
 			}
 			var g *objectStorageServer
 			var src io.Reader
+			var received int
 			g = newObjectStorageServer(openerStorage{open: func(context.Context, int64, int64) (io.ReadCloser, error) {
 				return io.NopCloser(readerFunc(func(p []byte) (int, error) {
-					require.Equal(t, tc.want, g.memoryInUse()[tc.class])
-					return src.Read(p)
+					var want int64
+					if received >= size/8 {
+						want = tc.want
+					}
+					require.Equal(t, want, g.memoryInUse()[tc.class])
+					require.Equal(t, tc.inUse+want, rangePreallocBytes.Load())
+					n, err := src.Read(p)
+					received += n
+					return n, err
 				})), nil
 			}}, 2)
 			defer g.close()
 			g.memoryLimit = tc.budget
 			data := bytes.Repeat([]byte("x"), size)
 			for _, terminal := range []error{nil, context.Canceled} {
+				received = 0
 				src = bytes.NewReader(data)
 				if terminal != nil {
 					src = io.MultiReader(src, iotest.ErrReader(terminal))
@@ -164,4 +174,39 @@ func TestReadRangeContentAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A stream write can use the remaining budget while a range is waiting
+// for bytes. The range then has to finish without a speculative buffer.
+func TestReadRangeContentLeavesRoomForWrite(t *testing.T) {
+	const partSize = 64 << 10
+	const expected = 32 << 10
+	ctx := t.Context()
+	payload := bytes.Repeat([]byte("a"), expected)
+	src := bytes.NewReader(payload)
+	var part *writePart
+	var g *objectStorageServer
+	g = newObjectStorageServer(openerStorage{open: func(context.Context, int64, int64) (io.ReadCloser, error) {
+		return io.NopCloser(readerFunc(func(p []byte) (int, error) {
+			if part == nil {
+				var err error
+				input := bytes.NewReader(make([]byte, partSize))
+				part, err = readWritePart(ctx, g, input, partSize, defaultParallelMultipartPartSize)
+				require.NoError(t, err)
+				require.NotNil(t, part.buf, "a pending range forced an upload to disk")
+			}
+			require.Zero(t, rangePreallocBytes.Load())
+			return src.Read(p)
+		})), nil
+	}}, 2)
+	defer g.close()
+	defer func() {
+		part.release()
+		require.Zero(t, g.memoryInUse())
+	}()
+	g.memoryLimit = partBufferCharge(partSize, defaultParallelMultipartPartSize)
+	res, err := g.Do(ctx, rangeRead{key: "range", end: expected})
+	require.NoError(t, err)
+	require.Equal(t, payload, res.data)
+	require.NotNil(t, part)
 }
