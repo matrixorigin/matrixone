@@ -483,9 +483,17 @@ filters on the order ID. Use `.filter(User.id == 10)` to match the user ID.
 Filters already added keep their original meaning. A column-only query
 retains its inferred model for named filters.
 
-`select()` changes the result columns. For bulk UPDATE or DELETE, start from
-the table or model you intend to change. A projection from a different source,
-a multi-table query or a source inferred only from a filter cannot authorize a write.
+`select()` replaces the result columns. Selecting a single-table subclass
+limits the result to that subtype, even when sorting by a base-class column.
+Replacing those columns removes only the restriction introduced by that
+projection. A subtype chosen in `query()` stays in effect. Expressions that
+combine mapped properties from different sources need an explicit JOIN.
+Tables used only inside a nested SELECT stay local to that SELECT.
+
+For bulk UPDATE or DELETE, start from the table or model you intend to change.
+The SDK rejects projections that switch targets, combine sources or contain
+unverified raw SQL expressions. A source inferred only for a read cannot
+authorize a write.
 
 **Recommended Practices:**
 - ✅ Use `session()` for multi-statement transactions

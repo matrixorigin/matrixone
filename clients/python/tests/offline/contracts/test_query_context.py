@@ -190,7 +190,7 @@ def test_mutation_accepts_original_entity_and_its_columns():
     client = Client()
     for root in (Parent, 'context_parent'):
         expected = client.query(root).filter_by(id=1).update(id=9).to_sql()
-        for projection in [(Parent,), (Parent.id,), (Parent, Parent.id)]:
+        for projection in [(Parent,), (Parent.id,), (Parent, Parent.id), (text('context_parent.id'),)]:
             assert client.query(root).select(*projection).filter_by(id=1).update(id=9).to_sql() == expected
     assert client.query(Line).select(Line.parent).update(id=9).to_sql() == client.query(Line).update(id=9).to_sql()
 
@@ -518,11 +518,12 @@ def test_scalar_exists_and_explicit_correlation_controls(rows, owner):
 async def test_expression_select_uses_only_its_outer_sources(rows, owner):
     calls = connect_owner_to_rows(owner, rows)
     assert [tuple(row) for row in await resolve(owner.query(literal(1)).all())] == [(1,)]
+    assert [tuple(row) for row in await resolve(owner.query(1).all())] == [(1,)]
     count = owner.query(func.count()).filter(Parent.id > 1)
     assert [tuple(row) for row in await resolve(count.all())] == [(2,)]
     nested = select(func.count(Child.id)).where(Child.parent_id == Parent.id).scalar_subquery()
     assert [tuple(row) for row in await resolve(owner.query(nested).filter(Parent.id == 1).all())] == [(2,)]
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_inferred_select_uses_join_left_side_and_current_alias(rows):
@@ -555,22 +556,26 @@ def test_write_expressions_cannot_introduce_another_target():
 @pytest.mark.parametrize('root', ['mapped-column', 'named-table'])
 @pytest.mark.parametrize('operation', ['update', 'delete'])
 @pytest.mark.parametrize(
-    'projection', ['mapped-entity', 'mapped-column', 'qualified', 'wildcard', 'mixed', 'text', 'literal-column']
+    'projection',
+    [
+        pytest.param(Child, id='mapped-entity'),
+        pytest.param(Child.id, id='mapped-column'),
+        pytest.param(aliased(Parent, select(Parent).where(Parent.id == 1).subquery()), id='derived'),
+        'context_detail.id',
+        'context_detail.*',
+        'context_parent.id, context_detail.id',
+        'context_parent.id, context_detail.id + 1',
+        pytest.param(text('context_detail.id'), id='text'),
+        pytest.param(text('context_detail.id + 1'), id='text-expression'),
+        pytest.param(literal_column('context_detail.id'), id='literal-column'),
+        pytest.param(literal_column('context_detail.id + 1'), id='literal-expression'),
+    ],
 )
 def test_write_projection_cannot_change_or_hide_its_target(root, operation, projection):
     client = Client()
     client.execute = Mock(side_effect=AssertionError('must reject before execution'))
     query = client.query(Parent.id) if root == 'mapped-column' else client.query('context_parent')
-    projected = {
-        'mapped-entity': Child,
-        'mapped-column': Child.id,
-        'qualified': 'context_detail.id',
-        'wildcard': 'context_detail.*',
-        'mixed': 'context_parent.id, context_detail.id',
-        'text': text('context_detail.id'),
-        'literal-column': literal_column('context_detail.id'),
-    }[projection]
-    query.select(projected)
+    query.select(projection)
     with pytest.raises(ValueError, match='single target'):
         query.update(id=9).execute() if operation == 'update' else query.delete()
     client.execute.assert_not_called()
@@ -610,42 +615,64 @@ async def test_rootless_mapped_scalar_filter_infers_its_owner(rows, owner):
 async def test_typed_projection_infers_mapped_owner_without_hoisting_nested_select(rows, owner):
     connect_owner_to_rows(owner, rows)
     expression = func.coalesce(Line.parent, 0)
-    direct = owner.query(expression).filter(Line.id == 10)
-    late = owner.query(func.count()).select(expression).filter(Line.id == 10)
-    assert [tuple(row) for row in await resolve(direct.all())] == [(2,)]
-    assert [tuple(row) for row in await resolve(late.all())] == [(2,)]
+    for query in (owner.query(expression), owner.query(func.count()).select(expression)):
+        assert sorted(row[0] for row in await resolve(query.all())) == [0, 0, 2, 3]
     assert [tuple(row) for row in await resolve(owner.query(func.count()).filter(expression == 2).all())] == [(1,)]
     reverse = func.coalesce(0, Line.parent)
     assert [tuple(row) for row in await resolve(owner.query(func.count()).filter(reverse == 2).all())] == [(0,)]
 
     standalone = select(func.count(Child.id)).scalar_subquery()
     wrapped = owner.query(func.coalesce(standalone, 0))
-    assert wrapped._select_scope()._root_selectable is None
     assert [tuple(row) for row in await resolve(wrapped.all())] == [(4,)]
 
 
-@pytest.mark.parametrize('expression', [func.coalesce(Child.id, 0), func.coalesce(0, Child.id)])
-def test_write_target_validation_is_independent_of_function_operand_order(expression):
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_compound_property_requires_all_outer_owners(rows, owner, reverse):
+    calls = connect_owner_to_rows(owner, rows)
+    lookup = func.coalesce(Line.parent, 0)
+    total = (lookup + Parent.id if reverse else Parent.id + lookup).label('total')
+    query = owner.query(Parent).select(total)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        await resolve(query.all())
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        await resolve(owner.query(total).all())
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        await resolve(owner.query(func.count()).filter(total > 0).all())
+    assert calls == []
+    query.join(Line, Parent.id == Line.parent_id).order_by(Line.id)
+    assert [row[0] for row in await resolve(query.all())] == [3, 4, 2]
+
+    # An ordinary nested SELECT declares its own Line source.
+    nested = select(func.max(Line.id)).scalar_subquery()
+    query = owner.query(Parent).select(Parent.id + nested).order_by(Parent.id)
+    assert [row[0] for row in await resolve(query.all())] == [14, 15, 16]
+
+
+def test_two_scalar_properties_keep_their_distinct_outer_aliases(rows):
     client = Client()
-    client.execute = Mock(side_effect=AssertionError('must reject before execution'))
-    query = client.query(Parent).select(expression)
-    with pytest.raises(ValueError, match='single target'):
-        query.update(id=9).execute()
-    with pytest.raises(ValueError, match='single target'):
-        query.delete()
-    client.execute.assert_not_called()
+    peer = aliased(Line, name='peer')
+    total = func.coalesce(Line.parent, 0) + func.coalesce(peer.parent, 0)
+    query = client.query(total)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        query.to_sql()
+    query.join(peer, Line.id + 1 == peer.id).order_by(Line.id)
+    assert [row[0] for row in execute(rows, query)] == [5, 3, 0]
 
 
 @pytest.mark.parametrize('reverse', [False, True])
-def test_write_target_validation_keeps_wrapped_scalar_owner(reverse):
+def test_compound_write_requires_all_outer_owners(reverse):
     client = Client()
     client.execute = Mock(side_effect=AssertionError('must reject before execution'))
-    expression = func.coalesce(0, Line.parent) if reverse else func.coalesce(Line.parent, 0)
-    query = client.query(Parent).select(expression)
+    expression = Line.parent + Parent.id if reverse else Parent.id + Line.parent
     with pytest.raises(ValueError, match='single target'):
-        query.update(id=9).execute()
+        client.query(Parent).select(expression).update(id=9).execute()
     with pytest.raises(ValueError, match='single target'):
-        query.delete()
+        client.query(Parent).select(expression).delete()
+    with pytest.raises(ValueError, match='single target'):
+        client.query(Parent).update(id=expression).execute()
+    with pytest.raises(ValueError, match='single target'):
+        client.query(Parent).filter(expression > 0).delete()
     client.execute.assert_not_called()
 
 

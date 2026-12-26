@@ -90,17 +90,48 @@ def test_subclass_projection_keeps_write_scope(people):
     client, person, employee = people
     assert [row[0] for row in client.query(employee.id).all()] == [1]
     assert client.query(sa.func.count(employee.id)).first()[0] == 1
-    assert [row[0] for row in client.query(sa.func.count()).select(employee.id).all()] == [1]
     alias = sa.orm.aliased(employee, name="worker")
     assert [row[0] for row in client.query(alias.id.label("worker_id")).all()] == [1]
-    late_alias = client.query(sa.func.count()).select(alias.id).alias("late_worker")
-    assert [row[0] for row in late_alias.all()] == [1]
     assert [row[0].id for row in client.query(person, employee.salary).all()] == [1]
     joined = client.query(person, alias.id).outerjoin(alias, person.id == alias.id).order_by(person.id)
     assert [(row[0].id, row[1]) for row in joined.all()] == [(1, 1), (2, None)]
     client.query(employee.id).filter(employee.id == 2).update(display_name="wrong").execute()
     client.query(employee.id).filter(employee.id == 2).delete()
     assert client.query(person).filter_by(id=2).first().name == "Ben"
+
+
+def test_late_subtype_scope_is_local_to_the_current_select(people):
+    client, person, employee = people
+    client.execute("INSERT INTO people VALUES (3,'Cal','contractor',NULL,42)")
+    expected = client.execute(sa.select(employee.id).order_by(person.id)).all()
+    assert expected == [(1,)]
+    query = client.query(sa.func.count()).select(employee.id).order_by(person.id)
+    assert [tuple(row) for row in query.all()] == expected
+    assert [tuple(row) for row in query.order_by(None).all()] == expected
+    sql = query.to_sql()
+    assert query.to_sql() == sql
+    assert query.select(sa.func.count()).one()[0] == 1
+    assert [row[0] for row in query.select(person.id).order_by(person.id).all()] == [1, 2, 3]
+
+    alias = sa.orm.aliased(employee, name="worker")
+    late_alias = client.query(sa.func.count()).select(alias.id).alias("late_worker")
+    assert [tuple(row) for row in late_alias.all()] == expected
+    joined = client.query(sa.literal(1)).select(person.id, alias.id).outerjoin(alias, person.id == alias.id)
+    assert [tuple(row) for row in joined.order_by(person.id).all()] == [(1, 1), (2, None), (3, None)]
+
+
+def test_subtype_projection_distinguishes_the_declared_and_current_scope(people):
+    client, person, employee = people
+    for root in (person, person.id, person.__tablename__, person.__table__.c.id):
+        query = client.query(root).select(employee).order_by(person.id)
+        assert [row[0].id for row in query.all()] == [1]
+        assert [row[0] for row in query.select(person.id).all()] == [1, 2]
+    # Replacing a projection must not remove a restriction declared at query creation.
+    assert [row[0] for row in client.query(employee.id).select(person.id).all()] == [1]
+    for expression in (person.id + employee.id, employee.id + person.id):
+        assert [row[0] for row in client.query(expression).all()] == [2]
+        with pytest.raises(ValueError, match='single target'):
+            client.query(person).select(expression).delete()
 
 
 def test_column_and_named_roots_cannot_widen_subclass_writes(people):

@@ -39,7 +39,7 @@ from ._query_compilation import (
     statement_compilation,
     compile_cte,
     collect_native_ctes,
-    mapped_label,
+    outer_scope,
     normalize_expression,
     validate_alias_field,
 )
@@ -155,62 +155,12 @@ def _subtype_predicate(entity):
     return getattr(entity, prop.key).in_(identities)
 
 
-def _projection_entities(statement):
-    entities = {}
-    for desc in statement.column_descriptions:
-        entity = desc.get('entity')
-        # A relabeled property can describe its underlying table instead of
-        # the alias that owns the expression.
-        if isinstance(desc.get('expr'), Label):
-            owner, mapped = mapped_label(desc['expr'])
-            if mapped is not None:
-                entity = owner.entity
-        if entity is not None:
-            entities[entity] = None
-    return list(entities)
-
-
-def _expression_owners(expression):
-    """Find mapped owners exposed by an expression, not by nested SELECTs."""
-    if type(expression) is LogicalIn:
-        expression = normalize_expression(expression.column)
-    if not isinstance(expression, ClauseElement):
-        return ()
-    from sqlalchemy import select
-
-    return _projection_entities(select(expression))
-
-
-def _outer_sources(expression):
-    """A nested SELECT owns its FROMs. A mapped scalar can still need an outer row."""
-    if not isinstance(expression, ClauseElement):
-        return ()
-    sources = list(expression._from_objects)
-    # A column_property can compile to a scalar subquery with no outer FROM.
-    # SQLAlchemy records its mapped owner through labels and typed functions.
-    for entity in _expression_owners(expression):
-        source = selectable_of(entity)
-        if source is not None and all(source._deannotate() is not item._deannotate() for item in sources):
-            sources.append(source)
-    return sources
-
-
 def _missing_sources(required, visible):
     from sqlalchemy.sql.base import _cloned_difference
 
     # A JOIN exposes its members, an alias hides the underlying table.
     known = [part._deannotate() for source in visible if source is not None for part in source._from_objects]
     return _cloned_difference([source._deannotate() for source in required], known)
-
-
-def _projection_scope(entities, source, model=None):
-    """Only constrain the root here. Joined subtypes belong in their ON clause."""
-    for entity in entities:
-        if entity is model:
-            continue
-        predicate = _subtype_predicate(entity)
-        if predicate is not None and selectable_of(entity)._deannotate() is source._deannotate():
-            yield predicate
 
 
 def _project_columns(columns, query):
@@ -259,7 +209,7 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
         expressions = [item for item in projection if not isinstance(item, str)]
         statement = select(*expressions) if expressions else None
         sources = statement.get_final_froms() if statement is not None else []
-        entities = _projection_entities(statement) if statement is not None else []
+        _, entities = query._projection.scope
         # A mapped scalar subquery can have no outer FROM of its own.
         if not sources and len(entities) == 1:
             sources = [selectable_of(entities[0])]
@@ -268,9 +218,7 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
             query._table_name = getattr(sources[0], 'name', None)
             if len(sources) == 1 and len(entities) == 1:
                 query._filter_entity = entities[0]
-            # Retain the original source scope even if select() later replaces the output.
-            for predicate in _projection_scope(entities, sources[0]):
-                query.filter(predicate)
+            query._source_entities = entities
         else:
             for item in projection:
                 if isinstance(item, str) and '.' in item:
@@ -1063,6 +1011,7 @@ class BaseMatrixOneQuery:
         self._where_params = []
         self._group_by_columns = []
         self._source_selectable = selectable_of(model_class)
+        self._source_entities = ()
         self._root_selectable = self._source_selectable
         self._joined_selectables = []
         self._raw_join_names = []
@@ -1104,9 +1053,7 @@ class BaseMatrixOneQuery:
                 self._table_name = None if inspected.is_aliased_class else _model_table_name(model_class)
                 mapper = inspected.mapper
                 self._columns = {prop.key: getattr(model_class, prop.key) for prop in mapper.column_attrs}
-                predicate = _subtype_predicate(model_class)
-                if predicate is not None:
-                    self.filter(predicate)
+                self._source_entities = (model_class,)
             else:
                 # Fallback to class name for non-SQLAlchemy model objects.
                 self._table_name = getattr(model_class, "_table_name", model_class.__name__.lower())
@@ -1170,20 +1117,18 @@ class BaseMatrixOneQuery:
 
         # Derive a read scope for this build alone. Clearing ORDER BY or
         # replacing a projection must not retain its table or create a DML target.
-        expressions = list(
-            chain(
-                self._projection.columns,
-                self._where_conditions,
-                self._group_by_columns,
-                self._having_conditions,
-                self._order_by_columns,
-                (onclause for _, onclause, _ in self._joins),
-            )
+        projected, entities = self._projection.scope
+        clauses = chain(
+            self._where_conditions,
+            self._group_by_columns,
+            self._having_conditions,
+            self._order_by_columns,
+            (onclause for _, onclause, _ in self._joins),
         )
-        required = [source for expression in expressions for source in _outer_sources(expression)]
-        if not required:
-            return self
-        roots = _missing_sources(required, self._joined_selectables)
+        required, clause_entities = outer_scope(
+            normalize_expression(expr.column) if type(expr) is LogicalIn else expr for expr in clauses
+        )
+        roots = _missing_sources(projected + required, self._joined_selectables)
         if not roots:
             return self
         root = roots.pop()
@@ -1193,17 +1138,10 @@ class BaseMatrixOneQuery:
         query._source_selectable = query._root_selectable = root
         if self._table_alias:
             query.alias(self._table_alias)
-        if self.model_class is None:
-            owners = set()
-            for expression in expressions:
-                for entity in _expression_owners(expression):
-                    source = selectable_of(entity)
-                    if source is not None and source._deannotate() is root._deannotate():
-                        owners.add(entity)
-            if len(owners) == 1:
-                predicate = _subtype_predicate(next(iter(owners)))
-                if predicate is not None:
-                    query._where_conditions.append(predicate)
+        # Sorting and filtering can supply a missing FROM, but cannot change
+        # the subtype selected from it.
+        if not any(selectable_of(entity)._deannotate() is root for entity in entities):
+            query._source_entities = clause_entities
         return query
 
     def _select_from(self):
@@ -1292,8 +1230,8 @@ class BaseMatrixOneQuery:
         except (TypeError, ValueError):
             return False
         target = parts[-1], parts[0] if len(parts) == 2 else None
-        source = inspected.mapper.local_table
-        return (source.name, source.schema) == target
+        source = inspected.selectable
+        return isinstance(source, TableClause) and (source.name, source.schema) == target
 
     def _compile(self, expression, params=(), *, projection=False, predicate=False, join_limit=None, dialect=None):
         from sqlalchemy import table
@@ -1348,9 +1286,8 @@ class BaseMatrixOneQuery:
                 parts = identifier_parts(self._table_name, qualified=True)
                 contextual_root = table(parts[-1], schema=parts[0] if len(parts) == 2 else None)
         if isinstance(expression, ClauseElement) and contextual_root is not None:
-            self._check_sources(
-                _outer_sources(expression), projection=projection, join_limit=join_limit, root=contextual_root
-            )
+            sources, _ = outer_scope((expression,))
+            self._check_sources(sources, projection=projection, join_limit=join_limit, root=contextual_root)
         if projection and self._table_alias and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
             source = selectable_of(self._read_entity)
             expression = adapt_expression(expression, source, source.alias(self._table_alias))
@@ -1429,8 +1366,6 @@ class BaseMatrixOneQuery:
 
     def _check_write_projection(self):
         """A replacement projection never retargets an UPDATE or DELETE."""
-        from sqlalchemy import select
-
         error = 'UPDATE/DELETE requires a single target matching the original source'
         expressions = []
         for _, field in self._projection.result_slots(self._projection.fields):
@@ -1441,21 +1376,15 @@ class BaseMatrixOneQuery:
                     self._check_sources([selectable_of(field.entity.target)], projection=True)
                     raise ValueError(error)
                 continue
-            if field.star or field.reference:
-                if not self._projection_uses_only_target(field):
-                    raise ValueError(error)
-            elif isinstance(field.expression, str) and not field.reference:
+            if field.opaque or ((field.star or field.reference) and not self._projection_uses_only_target(field)):
                 raise ValueError(error)
-            expression = field.entity.target if field.entity else field.expression
+            expression = field.expression
             if expression is not None and not isinstance(expression, str):
                 expressions.append(expression)
         if not expressions:
             return
 
-        statement = select(*expressions)
-        sources = list(statement.get_final_froms())
-        # Mapped scalar subqueries have an owner even without an outer FROM.
-        sources.extend(selectable_of(entity) for entity in _projection_entities(statement))
+        sources, owners = outer_scope(expressions)
         if self._source_selectable is not None:
             self._check_sources(sources)
         elif sources and isinstance(self.model_class, str):
@@ -1466,7 +1395,6 @@ class BaseMatrixOneQuery:
         allowed_entities = (self._filter_entity,)
         if self._is_sqlalchemy_model:
             allowed_entities += (self._read_entity,)
-        owners = {owner for expression in expressions for owner in _expression_owners(expression)}
         if any(owner not in allowed_entities and not self._entity_matches_write_target(owner) for owner in owners):
             raise ValueError(error)
 
@@ -1849,15 +1777,14 @@ class BaseMatrixOneQuery:
         self._offset_count = count
         return self
 
-    def _where_sql(self):
+    def _where_sql(self, projected=()):
+        """Only SELECT adds current projection constraints. JOIN subtypes belong in ON."""
         clauses = self._clauses('_where_conditions', predicate=True)
-        if self._projection and self._is_sqlalchemy_model and self.model_class.__mapper__.polymorphic_on is not None:
-            from sqlalchemy import select
-
-            statement = select(*(col for col in self._projection.columns if not isinstance(col, str)))
-            for predicate in _projection_scope(
-                _projection_entities(statement), self._source_selectable, self.model_class
-            ):
+        if self._source_selectable is None:
+            return clauses
+        for entity in dict.fromkeys(self._source_entities + projected):
+            predicate = _subtype_predicate(entity)
+            if predicate is not None and selectable_of(entity)._deannotate() is self._source_selectable._deannotate():
                 clauses.append(self._compile(predicate, predicate=True))
         return clauses
 
@@ -1896,7 +1823,8 @@ class BaseMatrixOneQuery:
         builder._joins = [self._render_join(i, *join) for i, join in enumerate(self._joins)]
 
         # Add WHERE conditions and parameters
-        builder._where_conditions = self._where_sql()
+        _, projected_entities = self._projection.scope
+        builder._where_conditions = self._where_sql(projected_entities)
         builder._where_params = self._where_params.copy()
 
         # Add GROUP BY columns

@@ -4,12 +4,14 @@
 
 import re
 from collections import Counter
+from functools import cached_property
 from typing import NamedTuple, Optional
 
 from sqlalchemy import Column
 from sqlalchemy.sql.elements import Label, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
+from ._query_compilation import outer_scope
 from ._sql_literals import _SIMPLE_IDENTIFIER, _WORD, _quoted_or_comment_end, identifier_parts
 
 
@@ -230,6 +232,7 @@ class _Field(NamedTuple):
     qualifier: tuple = ()
     alias: Optional[str] = None
     star: bool = False
+    opaque: bool = False  # Raw SQL with no verifiable column reference.
     result_key: Optional[str] = None
     entity: Optional[EntitySlot] = None
 
@@ -286,7 +289,7 @@ def _raw_field(sql, expression):
     if match and match['left'].count('(') == match['right'].count(')'):
         qualifier = tuple(_unquote(part) for part in (match['schema'], match['table']) if part)
         return _Field(expression, reference=match['name'], qualifier=qualifier, alias=alias)
-    return _Field(expression, alias=alias)
+    return _Field(expression, alias=alias, opaque=True)
 
 
 def _fields(column):
@@ -391,6 +394,10 @@ class Projection:
                     field = field._replace(entity=entities[i])
                 fields.append(field)
         self.fields = tuple(fields)
+
+    @cached_property
+    def scope(self):
+        return outer_scope(self.columns)
 
     @property
     def has_entities(self):
