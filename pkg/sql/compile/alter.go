@@ -2125,6 +2125,16 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 	sourceAutoCols := mapCloneAutoIncrColumns(qry.TableDef, qry.CopyTableDef, true)
 	opt := executor.StatementOption{}.WithAlterTableCopy(dbName, alterCopyOpt, sourceAutoCols)
+	locked, err := c.lockTableReplacement(oldId, newRel)
+	if err != nil {
+		return err
+	}
+	if locked {
+		if opt.InternalInsertOptions() == nil {
+			return moerr.NewInternalError(c.proc.Ctx, "missing ALTER COPY insert options")
+		}
+		opt.InternalInsertOptions().LockedCopyTarget = newRel.GetTableID(c.proc.Ctx)
+	}
 	insertTmpDataSQL := alterCopySQLAtLineageSnapshot(qry.InsertTmpDataSql, lineagePlan)
 	err = func() error {
 		if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {

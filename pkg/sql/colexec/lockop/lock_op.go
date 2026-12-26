@@ -761,7 +761,7 @@ func lockTableWithModeAndContext(
 	changeDef bool,
 	retryOnRefresh, forShare bool) error {
 	txnOp := proc.GetTxnOperator()
-	if !txnOp.Txn().IsPessimistic() {
+	if !txnOp.Txn().IsPessimistic() || txnOp.LockSkipped(tableID, mode) {
 		return nil
 	}
 	parker := types.NewPacker()

@@ -2032,8 +2032,25 @@ func (tc *txnOperator) trimResponses(result *rpc.SendResult, err error) (*rpc.Se
 	return result, nil
 }
 
+type tableLockReleaseKey struct{}
+
+// ReleaseTableLocks retires the lock-only operator without committing a
+// workspace. Writers waiting on it must observe the latest commit made by
+// the owning session, even if the session ends with a rollback or disconnect.
+func ReleaseTableLocks(ctx context.Context, owner TxnOperator, committed timestamp.Timestamp) error {
+	if !committed.IsEmpty() {
+		ctx = context.WithValue(ctx, tableLockReleaseKey{}, committed)
+	}
+	return owner.Rollback(ctx)
+}
+
 func (tc *txnOperator) unlock(ctx context.Context) error {
 	tc.lockAdmissionClosed.Store(true)
+	if tc.reset.workspace == nil && tc.inRollback() {
+		if ts, ok := ctx.Value(tableLockReleaseKey{}).(timestamp.Timestamp); ok {
+			return tc.lockService.Unlock(ctx, tc.mu.txn.ID, ts)
+		}
+	}
 	readOnlyWithoutLocks := tc.reset.workspace != nil &&
 		tc.reset.workspace.Readonly() && len(tc.mu.lockTables) == 0
 	if !tc.reset.commitNeedsResolution && (readOnlyWithoutLocks || tc.inRollback()) {

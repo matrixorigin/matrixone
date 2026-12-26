@@ -418,7 +418,9 @@ func validateAlterTableCopyOptions(
 			}
 		case *tree.AlterOptionDrop:
 			supported = option.Typ == tree.AlterTableDropColumn ||
-				option.Typ == tree.AlterTableDropPrimaryKey
+				option.Typ == tree.AlterTableDropPrimaryKey ||
+				((option.Typ == tree.AlterTableDropIndex || option.Typ == tree.AlterTableDropKey) &&
+					hasLowerIndex(tableDef, string(option.Name)))
 		default:
 			supported = false
 		}
@@ -520,6 +522,10 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			case tree.AlterTableDropColumn:
 				err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx)
 				delete(columnCollations, string(option.Name))
+			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
+				if !dropLowerIndexFromTableDef(copyTableDef, string(option.Name)) {
+					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
+				}
 			case tree.AlterTableDropPrimaryKey:
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 			default:
@@ -1333,10 +1339,13 @@ func ResolveAlterTableAlgorithm(
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
 				requiresCopy = true
-			case tree.AlterTableDropIndex:
-				// INPLACE-only
-			case tree.AlterTableDropKey:
-				// INPLACE-only
+			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
+				// LOWER indexes own a private stored generated column. Dropping
+				// only the constraint would leave that column in the schema and
+				// make a later DROP COLUMN fail, so rebuild the table atomically.
+				if hasLowerIndex(tableDef, string(option.Name)) {
+					requiresCopy = true
+				}
 			case tree.AlterTableDropPrimaryKey:
 				requiresCopy = true
 			case tree.AlterTableDropForeignKey:

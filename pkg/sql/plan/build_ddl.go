@@ -1653,6 +1653,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	if fallbackErr != nil {
 		return fallbackErr
 	}
+	stmt, lowerKeys := lowerIndexColumns(stmt)
 	// Pre-scan all column definitions so that generated columns can reference
 	// base columns defined later in the CREATE TABLE statement (forward reference).
 	var allColDefs []*ColDef
@@ -1891,6 +1892,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				OnUpdate:     onUpdateExpr,
 				Comment:      comment,
 				GeneratedCol: generatedCol,
+				Hidden:       lowerKeys[colName],
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
@@ -4451,6 +4453,20 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 		} else {
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "not found index: %s", dropIndex.IndexName)
 		}
+	}
+
+	// LOWER expression indexes are represented by a private stored generated
+	// column. Route their standalone DROP through the COPY alter path so the
+	// owned column is removed together with the index. Ordinary indexes retain
+	// the lightweight in-place drop path below.
+	if hasLowerIndex(tableDef, dropIndex.IndexName) {
+		alter := &tree.AlterTable{
+			Table: stmt.TableName,
+			Options: tree.AlterTableOptions{
+				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: stmt.Name},
+			},
+		}
+		return buildAlterTable(alter, ctx)
 	}
 
 	return &Plan{
