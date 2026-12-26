@@ -103,6 +103,8 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 			entry.Offset += int64(bytesRead)
 			if err == io.EOF {
 				i.entries = i.entries[1:]
+				// Only this source ended. A later entry may fill the buffer.
+				err = nil
 			} else if err != nil {
 				return
 			}

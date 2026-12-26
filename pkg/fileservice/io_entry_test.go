@@ -90,6 +90,31 @@ func TestIOEntriesReaderSnapshotsWriteSources(t *testing.T) {
 	require.Equal(t, "bc\x00degh", string(rest))
 }
 
+func TestIOEntriesReaderContinuesAfterUnknownLengthStream(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  io.Reader
+	}{
+		{"separate EOF", strings.NewReader("a")},
+		{"EOF with data", iotest.DataErrReader(strings.NewReader("a"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newIOEntriesReader(t.Context(), []IOEntry{
+				{Size: -1, ReaderForWrite: tc.src},
+				{Offset: 2, Size: 3, Data: []byte("bcd")},
+			})
+			// The first buffer fills in the middle of the next entry.
+			buf := make([]byte, 3)
+			n, err := r.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, "a\x00b", string(buf[:n]))
+			rest, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, "cd", string(rest))
+		})
+	}
+}
+
 func TestReadToWriterPreservesFinalSourceError(t *testing.T) {
 	sentinel := errors.New("invalid source checksum")
 	var out bytes.Buffer
