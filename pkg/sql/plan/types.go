@@ -786,6 +786,14 @@ type divisionDisplay struct {
 	// Only IF and CASE expose the selected arm's own scale to a string
 	// consumer. Keep their bound operands before common-type coercion.
 	arms []*Expr
+	selectedScale
+}
+
+// Retain a scale expression only while different rows can need different
+// precision. Once every branch reaches the vector scale, discard it.
+type selectedScale struct {
+	digits  *Expr
+	minimum int32
 }
 
 // A derived binding shares the projection's sparse type map. Slot numbers

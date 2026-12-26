@@ -617,6 +617,43 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from wide_divisor").Scan(&remaining))
 			require.Equal(t, 2, remaining)
 		})
+		t.Run("division uses the selected arm before coercion", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			exec(t, "create table denominators(id int primary key, n int, d int)")
+			exec(t, "insert into denominators values (1,1,3),(2,1,3),(3,0,3),(4,0,-3)")
+			const different = "(n+1/4)/d <> (n+1/4)/(case when id=2 then 1/2 else d end)"
+			stmt, err := conn.PrepareContext(ctx, "select "+different+" from denominators where id=?")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for id, want := range []int{0, 1, 0, 0} {
+				var got int
+				require.NoError(t, stmt.QueryRowContext(ctx, id+1).Scan(&got))
+				require.Equal(t, want, got)
+			}
+			// The arms can have identical display scales and different
+			// working scales. Both forms must select only the second row.
+			var changed int
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from denominators where
+ (n+1/4)/cast(d as decimal(20,4)) <> (n+1/4)/if(id=2,1/2,cast(d as decimal(20,4)))`).Scan(&changed))
+			require.Equal(t, 1, changed)
+			_, err = conn.ExecContext(ctx, "delete from denominators where (n+1/4)/if(rand()>0.5,1/2,d)>0")
+			require.ErrorContains(t, err, "volatile condition")
+			exec(t, "delete from denominators where "+different)
+			var ids string
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
+			require.Equal(t, "1,3,4", ids)
+
+			// At increment 1 a DECIMAL sub-division contributes a full group
+			// of nine digits, even when selected inside another expression.
+			exec(t, "set session div_precision_increment=1")
+			exec(t, "alter table denominators modify d decimal(20,0)")
+			exec(t, "update denominators set d='1000000000000000000' where id=3")
+			var direct, mixed, uniform int
+			require.NoError(t, conn.QueryRowContext(ctx, `select (n+1/4)/(d/2)>0,
+ (n+1/4)/if(id=1,1/2,d/2)>0, (n+1/4)/if(id=1,d/3,d/2)>0
+ from denominators where id=3`).Scan(&direct, &mixed, &uniform))
+			require.Equal(t, []int{1, 1, 1}, []int{direct, mixed, uniform})
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// 100.5 fits at scale 30 but not at the full working scale of 36.

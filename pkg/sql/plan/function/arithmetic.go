@@ -470,17 +470,24 @@ func divFnVectorScalar(parameters []*vector.Vector, result vector.FunctionResult
 // last working digit. Only a later conversion to the display scale rounds.
 const WorkingDivideOverload = 3
 
+// MaxWorkingScale is the precision limit used for exact SQL division.
+const MaxWorkingScale = 65
+
 func workingDivide(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *FunctionSelectList) error {
 	left, right := parameters[0].GetType(), parameters[1].GetType()
 	out := result.GetResultVector().GetType()
 	shift := out.Scale - left.Scale + right.Scale
 	if out.Oid == types.T_decimal128 {
-		return specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal128) (z types.Decimal128, err error) {
+		err := specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal128) (z types.Decimal128, err error) {
 			err = d128IntDivOne(x, y, &z, shift, nil, 0, true, left.Scale, right.Scale)
 			return
 		}, rows)
+		if err != nil || len(parameters) == 2 {
+			return err
+		}
+		return truncateWorkingDigits[types.Decimal128](result.GetResultVector(), parameters[2])
 	}
-	return specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal256) (types.Decimal256, error) {
+	err := specialTemplateForDivFunction(parameters, result, proc, length, func(x, y types.Decimal256) (types.Decimal256, error) {
 		a, b := x, y
 		negative := d256Abs(&a) ^ d256Abs(&b)
 		var q types.Decimal256
@@ -497,11 +504,42 @@ func workingDivide(parameters []*vector.Vector, result vector.FunctionResultWrap
 		// At the DECIMAL width limit the last nine-digit group is
 		// incomplete. Never turn an unrepresentable quotient into a
 		// zero that can match a write predicate.
-		if out.Scale == out.Width && d256IsZero(q) && !d256IsZero(x) {
+		if out.Scale == MaxWorkingScale && d256IsZero(q) && !d256IsZero(x) {
 			return q, moerr.NewOutOfRange(proc.Ctx, "DECIMAL", "division")
 		}
 		return q, nil
 	}, rows)
+	if err != nil || len(parameters) == 2 {
+		return err
+	}
+	return truncateWorkingDigits[types.Decimal256](result.GetResultVector(), parameters[2])
+}
+
+// The vector has one scale. Clear only the extra digits contributed by
+// unselected branches and keep the vector's scale for the next operation.
+func truncateWorkingDigits[T interface {
+	types.Decimal128 | types.Decimal256
+	ScaleTruncate(int32) (T, error)
+}](out, scales *vector.Vector) error {
+	scale := out.GetType().Scale
+	digits := vector.GenerateFunctionFixedTypeParameter[int64](scales)
+	values := vector.MustFixedColNoTypeCheck[T](out)
+	for i, v := range values {
+		n, null := digits.GetValue(uint64(i))
+		if null || n >= int64(scale) || out.IsNull(uint64(i)) {
+			continue
+		}
+		drop := scale - int32(n)
+		t, err := v.ScaleTruncate(-drop)
+		if err != nil {
+			return err
+		}
+		values[i], err = t.ScaleTruncate(drop)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func divFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

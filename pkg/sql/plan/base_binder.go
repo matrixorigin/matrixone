@@ -1157,8 +1157,10 @@ func (b *baseBinder) divisionIncrement() int32 {
 	return 4
 }
 
+const decimalGroupDigits = 9
+
 func decimalGroupScale(scale int32) int32 {
-	return (scale + 8) / 9 * 9
+	return (scale + decimalGroupDigits - 1) / decimalGroupDigits * decimalGroupDigits
 }
 
 func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castType *Type) (*Expr, error) {
@@ -3355,15 +3357,22 @@ func (b *baseBinder) declaredDivision(expr *Expr) (*Expr, error) {
 	return expr, nil
 }
 
-// Detect differences before the conditional coerces its arms to one type.
-func (b *baseBinder) mixedDecimalScales(args []*Expr, indexes []int) bool {
-	scale := int32(-1)
+func ordinaryDecimalDivision(e *Expr) bool {
+	f := e.GetF()
+	return f != nil && f.Func.Obj == function.EncodeOverloadID(function.DIV, 0) && types.T(e.Typ.Id).IsDecimal()
+}
+
+// Preserve pre-coercion operands when a conditional can change the selected
+// scale. Two ordinary divisions can share a standalone type even when a
+// subsequent division needs the original working digits of both.
+func (b *baseBinder) needsDivisionArms(args []*Expr, indexes []int) bool {
+	scale, working := int32(-1), int32(-1)
 	mixed := false
 	for _, i := range indexes {
 		t := &args[i].Typ
 		if d, ok := b.division.display[args[i]]; ok {
 			t = &d.typ
-			mixed = mixed || d.arms != nil
+			mixed = mixed || d.arms != nil || d.digits != nil
 		}
 		oid := types.T(t.Id)
 		if oid == types.T_any {
@@ -3372,8 +3381,10 @@ func (b *baseBinder) mixedDecimalScales(args []*Expr, indexes []int) bool {
 		if !oid.IsDecimal() && !oid.IsInteger() {
 			return false
 		}
-		mixed = mixed || (scale >= 0 && scale != t.Scale)
-		scale = t.Scale
+		_, digits := exactDecimalDigits(args[i].Typ)
+		mixed = mixed || ordinaryDecimalDivision(args[i]) ||
+			(scale >= 0 && scale != t.Scale) || (working >= 0 && working != digits)
+		scale, working = t.Scale, digits
 	}
 	return mixed
 }
@@ -3431,44 +3442,158 @@ func coefficientDigits(expr *Expr) int32 {
 	return expr.Typ.Width
 }
 
-// A division consuming another exact quotient needs its own working scale.
-// The public scale grows by the session increment. Calculation retains both
-// operands' fractional groups until the next display or cast boundary.
+// Division consumes the working digits of both operands. Only the dividend
+// contributes to the scale reported to the client.
 func (b *baseBinder) bindWorkingDivision(args []*Expr) (*Expr, error) {
-	left, leftTracked := b.division.display[args[0]]
-	_, rightTracked := b.division.display[args[1]]
-	if !leftTracked && !rightTracked {
+	_, left := b.division.display[args[0]]
+	_, right := b.division.display[args[1]]
+	if !left && !right {
 		return nil, nil
 	}
-	lw, ls := exactDecimalDigits(args[0].Typ)
-	rw, rs := exactDecimalDigits(args[1].Typ)
-	if lw == 0 || rw == 0 {
-		return nil, nil // approximate or non-numeric operand
+	for _, arg := range args {
+		if width, _ := exactDecimalDigits(arg.Typ); width == 0 {
+			return nil, nil // approximate or non-numeric operand
+		}
 	}
-	increment := b.divisionIncrement()
-	display := ls
-	if leftTracked {
-		display = left.typ.Scale
+	return b.exactQuotient(args[0], args[1], b.divisionIncrement())
+}
+
+// A conditional can select a different working scale in each row. Carry
+// only the scale expression through a division chain. Distributing the
+// arithmetic over both branches would duplicate operands at every level.
+type divisionOperand struct {
+	value   *Expr
+	display int32
+	selectedScale
+}
+
+func (b *baseBinder) prepareDivisionOperand(arg *Expr, increment int32) (divisionOperand, error) {
+	// Restore the working precision of a direct DECIMAL division before
+	// its ordinary overload rounds to the standalone scale. Stop at CAST.
+	if ordinaryDecimalDivision(arg) {
+		f := arg.GetF()
+		v, err := b.exactQuotient(f.Args[0], f.Args[1], increment)
+		if err != nil {
+			return divisionOperand{}, err
+		}
+		arg = v
 	}
-	display = min(30, display+increment)
-	// A 256-bit coefficient holds 76 full digits. Normally leave room
-	// for a uint64. A wide divisor can require more fractional digits:
-	// the smallest nonzero quotient exceeds 10^-(ls + rw - rs).
-	// Prefer a checked overflow to silently turning that quotient into 0.
+	_, scale := exactDecimalDigits(arg.Typ)
+	op := divisionOperand{value: arg, display: scale, selectedScale: selectedScale{minimum: scale}}
+	d, ok := b.division.display[arg]
+	if !ok {
+		return op, nil
+	}
+	op.display = d.typ.Scale
+	if d.digits != nil {
+		op.selectedScale = d.selectedScale
+	}
+	if d.arms == nil {
+		return op, nil
+	}
+	name := arg.GetF().Func.ObjName
+	values, digits := slices.Clone(d.arms), slices.Clone(d.arms)
+	changed := false
+	op.display, op.minimum = 0, function.MaxWorkingScale
+	for _, pos := range controlFlowValueIndexes(name, len(values)) {
+		if types.T(values[pos].Typ.Id) == types.T_any {
+			digits[pos] = makePlan2Int64ConstExprWithType(0)
+			continue
+		}
+		part, err := b.prepareDivisionOperand(values[pos], increment)
+		if err != nil {
+			return divisionOperand{}, err
+		}
+		changed = changed || part.value != values[pos]
+		values[pos], digits[pos] = part.value, part.scaleExpr()
+		op.display = max(op.display, part.display)
+		op.minimum = min(op.minimum, part.minimum)
+	}
+	var err error
+	if changed {
+		if op.value, err = b.bindFunction(name, values); err != nil {
+			return divisionOperand{}, err
+		}
+	}
+	if op.minimum < op.value.Typ.Scale {
+		op.digits, err = b.bindFunction(name, digits)
+	}
+	return op, err
+}
+
+func (op divisionOperand) scaleExpr() *Expr {
+	if op.digits != nil {
+		return op.digits
+	}
+	return makePlan2Int64ConstExprWithType(int64(op.minimum))
+}
+
+func (b *baseBinder) exactQuotient(x, y *Expr, increment int32) (*Expr, error) {
+	left, err := b.prepareDivisionOperand(x, increment)
+	if err != nil {
+		return nil, err
+	}
+	right, err := b.prepareDivisionOperand(y, increment)
+	if err != nil {
+		return nil, err
+	}
+	lw, ls := exactDecimalDigits(left.value.Typ)
+	rw, rs := exactDecimalDigits(right.value.Typ)
+	// Reserve 20 of the 76 coefficient digits for a uint64 unless a
+	// wide divisor needs more precision to distinguish a value from zero.
+	// Account for the actual digits of widened literals such as d/3/5.
 	const uint64Scale = 76 - 20
-	limit := min(65, max(uint64Scale, ls+rw-rs))
+	needed := ls + rw - rs
+	if needed > uint64Scale {
+		needed = min(needed, ls+coefficientDigits(right.value)-rs)
+	}
+	limit := min(function.MaxWorkingScale, max(uint64Scale, needed))
 	scale := min(limit, decimalGroupScale(ls+rs+increment))
-	integer := lw - ls + rs
-	output := Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale}
-	if integer+scale > 38 || lw > 38 || rw > 38 {
-		output.Id, output.Width = int32(types.T_decimal256), 65
+	width := max(1, lw-ls+rs+scale)
+	output := Type{Id: int32(types.T_decimal128), Width: min(function.MaxWorkingScale, width), Scale: scale}
+	if width > 38 || lw > 38 || rw > 38 {
+		output.Id = int32(types.T_decimal256)
 	}
-	result, err := bindScaledDivide(b.GetContext(), args, output, function.WorkingDivideOverload)
-	if err == nil {
-		output.Scale = display
-		b.division.remember(result, output)
+	result, err := bindScaledDivide(b.GetContext(), []*Expr{left.value, right.value}, output, function.WorkingDivideOverload)
+	if err != nil {
+		return nil, err
 	}
-	return result, err
+	output.Scale = min(30, left.display+increment)
+	display := divisionDisplay{typ: output}
+	minimum := decimalGroupScale(left.minimum + right.minimum + increment)
+	if minimum < scale {
+		digits, err := b.quotientScaleExpr(left.scaleExpr(), right.scaleExpr(), increment)
+		if err != nil {
+			return nil, err
+		}
+		// Evaluate only stable conditions twice. Keep column references
+		// independent because the optimizer remaps them in place.
+		if scalarResultMayChangeWhenRepeated(digits) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "volatile condition in mixed-scale decimal division")
+		}
+		result.GetF().Args = append(result.GetF().Args, DeepCopyExpr(digits))
+		display.selectedScale = selectedScale{digits: digits, minimum: minimum}
+	}
+	b.division.display[result] = display
+	return result, nil
+}
+
+// Vector counterpart of decimalGroupScale. This expression is needed
+// only while the selected arms can end in different nine-digit groups.
+func (b *baseBinder) quotientScaleExpr(left, right *Expr, increment int32) (*Expr, error) {
+	total, err := b.bindFunction("+", []*Expr{left, right})
+	if err != nil {
+		return nil, err
+	}
+	padded, err := b.bindFunction("+", []*Expr{total, makePlan2Int64ConstExprWithType(int64(increment) + decimalGroupDigits - 1)})
+	if err != nil {
+		return nil, err
+	}
+	groups, err := b.bindFunction("div", []*Expr{padded, makePlan2Int64ConstExprWithType(decimalGroupDigits)})
+	if err != nil {
+		return nil, err
+	}
+	return b.bindFunction("*", []*Expr{groups, makePlan2Int64ConstExprWithType(decimalGroupDigits)})
 }
 
 // Resolve the ordinary overload for expressions containing a quotient.
@@ -3904,7 +4029,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		}
 		// IFNULL is lowered to CASE but exposes its common scale, like COALESCE.
 		var arms []*Expr
-		if !isIfNull && (name == "if" || name == "iff" || name == "case") && b.mixedDecimalScales(args, valueIndexes) {
+		if !isIfNull && (name == "if" || name == "iff" || name == "case") && b.needsDivisionArms(args, valueIndexes) {
 			arms = slices.Clone(args)
 		}
 		e, err := b.bindFunction(name, args)
