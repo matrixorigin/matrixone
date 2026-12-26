@@ -22,22 +22,42 @@ alter table r drop partition p1;
 HASH and KEY counts change the modulo in every routing predicate. The
 existing replacement transaction rebuilds the table and its indexes, then
 swaps the replacement into place. This requires space for an indexed copy.
-The count must remain between 1 and 8192.
+The count must remain between 1 and 8192. Declared names follow their
+ordinal through a resize. For example, with `(partition p1, partition p0)`,
+p1 owns remainder zero. New children default to pN and a collision rejects
+the ADD. For older catalogs containing generated p0 through pN, named reads,
+SHOW CREATE and TRUNCATE recover declared names from the original CREATE
+by position. They preserve the stored physical names and IDs. Inconsistent
+counts and duplicate declarations prevent that recovery.
 
 RANGE and LIST changes retain the logical table and unaffected physical
 children. The ordered partition catalog is authoritative after the first
-in-place change. The planner binds the proposed layout using the current
-column definitions. It validates the complete name set and bounds before
-issuing writes. ADD stores the new predicates only. DROP discards rows
-in the named children. The next surviving range takes over the gap for
-future inserts. For example, after the DROP above, 11 belongs to p2.
+in-place change. ADD binds only the proposed predicates against
+the current columns. RANGE checks the last retained boundary and each new
+successor. LIST compares each new value against earlier values with null-safe
+equality. Deterministic CASE bounds remain legal. DROP discards the named
+children, renumbers survivors and changes only the first surviving RANGE
+predicate after each gap. For example, after the DROP above, 11 belongs to
+p2. LIST DROP does no pairwise value comparisons.
 
-The executor uses the same database, catalog and source locking order as
-partition replacement. The plan records the ordered child IDs used at bind
-time. A different layout requires replanning. TRUNCATE validates all targets
-first and records the replacement IDs. A failed lookup aborts the operation.
-Physical and catalog changes share the caller's transaction. No existing
-partition table, index or catalog row needs migration.
+## Transactions and cached relations
+
+The executor locks the database, the table catalog entry, the source table
+and then the tenant's `mo_partition_metadata` row by its uint64 table ID.
+An RC lock conflict can advance the snapshot and require a fresh plan.
+Metadata cache entries belong to one transaction snapshot. The executor
+evicts them on retry, before validating the locked layout and on return.
+ADD and DROP compare the planned sequence of child IDs before writing.
+TRUNCATE resolves all names under the lock and records the replacement IDs.
+DROP checks the deleted ID count before updating the parent count or
+dropping physical children. A missing mapping, wrong count or invalid
+ordinal fails the statement. Catalog writes and child DDL share the
+caller's transaction.
+
+A combined table or index handle belongs to the immutable layout used to
+open it. After a snapshot change or eviction, the next lookup reopens the
+handle and rebuilds its child list and pruning predicates. Active readers
+retain their original layout. Statement rollback discards stale delegates.
 
 ## Reading a subset
 
@@ -48,6 +68,15 @@ MySQL error 1735. Repeating a name reads that partition once. A second alias
 of the same table has an independent selection. Covering index replacement
 is disabled on these scans because a combined index spans every partition.
 Ordinary scans retain their index choices.
+
+Binding checks named partitions in the scan's tenant and snapshot even for
+`LIMIT 0`, false filters and discarded projections. Authorization metadata
+retains the names when a scalar projection disappears. EXECUTE rebinds
+these queries because another session can change partitions without changing
+the parent schema version. INSERT, REPLACE, UPDATE, DELETE and MERGE reject
+explicit partition selection on write targets before DML lowering. A SELECT
+source or a subquery can still read a named subset. A quoted partition
+named `` `all` `` is distinct from the ALL operation.
 
 The changes introduce no new keywords or stored expression IDs. They do
 not extend the set of partition key types or implement subpartitioning,

@@ -256,6 +256,9 @@ func (e *visibilityReplayTxnExecutor) Exec(sql string, opts executor.StatementOp
 		return partitionservice.NewUint64ScalarResultForTest(e.t, mp, e.tableID+e.childCount), nil
 	}
 	query := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID)
+	if strings.Contains(sql, "set partition_count =") {
+		return executor.Result{AffectedRows: 1}, nil
+	}
 	if sql != query {
 		return executor.Result{}, nil
 	}

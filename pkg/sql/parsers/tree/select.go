@@ -799,7 +799,7 @@ func (node *AliasedTableExpr) Format(ctx *FmtCtx) {
 	node.Expr.Format(ctx)
 	if len(node.Partitions) != 0 {
 		ctx.WriteString(" partition (")
-		node.Partitions.Format(ctx)
+		ctx.writePartitionNames(node.Partitions)
 		ctx.WriteByte(')')
 	}
 	if node.As.Alias != "" {

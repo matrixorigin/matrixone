@@ -90,6 +90,7 @@ func getPruneTablesFunc(
 	proc *process.Process,
 	metadata partition.PartitionMetadata,
 	db *txnDatabase,
+	parent *txnTable,
 ) pruneFunc {
 	return func(
 		ctx context.Context,
@@ -99,8 +100,11 @@ func getPruneTablesFunc(
 		// statement's partitions were dropped, truncated or replaced.
 		var selected []bool
 		if len(param.PartitionNames) > 0 {
-			var err error
-			selected, err = partitionservice.ResolvePartitionNames(ctx, metadata, param.PartitionNames)
+			layout, err := partitionservice.WithDeclaredNames(ctx, metadata, parent.GetTableDef(ctx))
+			if err != nil {
+				return nil, err
+			}
+			selected, err = partitionservice.ResolvePartitionNames(ctx, layout, param.PartitionNames)
 			if err != nil {
 				return nil, err
 			}

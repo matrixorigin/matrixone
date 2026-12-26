@@ -927,9 +927,9 @@ func TestPartitionDDLDropFailureStopsBeforeNextWrite(t *testing.T) {
 			calls++
 			switch calls {
 			case 1:
-				require.Contains(t, sql, "partition_count = 1")
-			case 2:
 				require.Contains(t, sql, "partition_id in (10,12)")
+			case 2:
+				require.Contains(t, sql, "partition_count = 1")
 			case 3:
 				require.Contains(t, sql, "partition_id = 11")
 				require.True(t, opts.HasParams())
@@ -941,7 +941,10 @@ func TestPartitionDDLDropFailureStopsBeforeNextWrite(t *testing.T) {
 			if calls == failure {
 				return executor.Result{}, injected
 			}
-			return executor.Result{}, nil
+			if calls == 1 {
+				return executor.Result{AffectedRows: 2}, nil
+			}
+			return executor.Result{AffectedRows: 1}, nil
 		}}}
 		err := st.DropPartitions(ctx, def, meta, []string{"P0", "p2"}, defs, nil)
 		require.ErrorIs(t, err, injected)
@@ -976,7 +979,7 @@ func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testin
 				if strings.HasPrefix(sql, "select rel_id from mo_catalog.mo_tables") {
 					return NewUint64ScalarResultForTest(t, mp, newPartID), nil
 				}
-				return executor.Result{}, nil
+				return executor.Result{AffectedRows: 1}, nil
 			},
 		},
 	}
@@ -1009,4 +1012,56 @@ func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testin
 	err := st.TruncatePartitions(ctx, def, meta, []string{"missing_part"}, nil)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnknownPartition))
+}
+
+func TestPartitionDDLValidateCatalogMutations(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	def := &plan.TableDef{TblId: 21, Name: "t"}
+	meta := partition.PartitionMetadata{TableID: 21, TableName: "t", Partitions: []partition.Partition{
+		{Name: "left", PartitionID: 2, PartitionTableName: "first"},
+		{Name: "right", PartitionID: 3, PartitionTableName: "second", Position: 1},
+	}}
+	for _, fail := range []int{2, 3} {
+		calls := 0
+		st := &storage{exec: repartitionTestExecutor{run: func(q string, opts executor.StatementOption) (executor.Result, error) {
+			calls++
+			if calls == 3 {
+				require.Contains(t, q, "partition_ordinal_position = 0")
+				require.NotContains(t, q, "partition_expression", "a retained LIST predicate must stay byte-identical")
+				require.False(t, opts.HasParams())
+			}
+			if calls == fail {
+				return executor.Result{}, nil
+			}
+			return executor.Result{AffectedRows: 1}, nil
+		}}}
+		require.Error(t, st.DropPartitions(ctx, def, meta, []string{"left"}, []*plan.PartitionDef{{}}, nil))
+		require.Equal(t, fail, calls)
+	}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	var statements []string
+	st := &storage{exec: repartitionTestExecutor{run: func(q string, opts executor.StatementOption) (executor.Result, error) {
+		statements = append(statements, q)
+		if strings.HasPrefix(q, "select rel_id") {
+			return NewUint64ScalarResultForTest(t, mp, 15), nil
+		}
+		return executor.Result{}, nil
+	}}}
+	require.Error(t, st.TruncatePartitions(ctx, def, meta, []string{"left", "right"}, nil))
+	require.Len(t, statements, 3)
+	require.Contains(t, statements[2], "where partition_id = 2 and primary_table_id = 21")
+}
+
+func TestPartitionDDLNumberedValidation(t *testing.T) {
+	def := newTestTablePartitionDefine(1, []string{"a"}, []types.T{types.T_int32}, 2, partition.PartitionMethod_Hash)
+	stmt := newTestHashOption(t, "a", 2)
+	defer stmt.Free()
+	opt := stmt.PartitionOption
+	opt.Partitions = []*tree.Partition{tree.NewPartition("West", nil, nil, nil), tree.NewPartition("west", nil, nil, nil)}
+	_, err := numberedPartitions(partition.PartitionMetadata{}, opt, def)
+	require.Error(t, err)
+	opt.PartBy.Num = 3
+	_, err = numberedPartitions(partition.PartitionMetadata{}, opt, def)
+	require.Error(t, err)
 }

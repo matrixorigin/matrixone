@@ -17,11 +17,13 @@ package partitionservice
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -289,6 +291,10 @@ func (s *Service) TruncatePartitions(
 		return err
 	}
 
+	metadata, err = WithDeclaredNames(ctx, metadata, def)
+	if err != nil {
+		return err
+	}
 	if len(partitions) == 0 {
 		for _, p := range metadata.Partitions {
 			partitions = append(partitions, p.Name)
@@ -405,6 +411,73 @@ func (s *Service) readMetadata(
 
 func (s *Service) GetStorage() PartitionStorage {
 	return s.store
+}
+
+func numberedPartitions(meta partition.PartitionMetadata, option *tree.PartitionOption, def *plan.TableDef) (partition.PartitionMetadata, error) {
+	count := option.PartBy.Num
+	if count == 0 {
+		count = uint64(max(1, len(option.Partitions)))
+	}
+	if count > uint64(len(def.GetPartition().GetPartitionDefs())) || (len(option.Partitions) > 0 && uint64(len(option.Partitions)) != count) {
+		return partition.PartitionMetadata{}, moerr.NewInvalidInputNoCtx("partition count does not match definitions")
+	}
+	seen := make(map[string]bool, count)
+	for i, d := range def.Partition.PartitionDefs[:count] {
+		name := fmt.Sprintf("p%d", i)
+		if len(option.Partitions) > 0 {
+			name = string(option.Partitions[i].Name)
+		}
+		key := sqlcompat.ToLower(name)
+		if seen[key] {
+			return partition.PartitionMetadata{}, moerr.NewSameNamePartition(context.Background(), name)
+		}
+		seen[key] = true
+		meta.Partitions = append(meta.Partitions, partition.Partition{Name: name, PartitionTableName: GetPartitionTableName(def.Name, name), Position: uint32(i), Expr: d.Def})
+	}
+	return meta, nil
+}
+
+// WithDeclaredNames recovers names for legacy HASH/KEY catalogs that stored
+// p0..pN regardless of the declaration. Only the logical names change. Keep
+// the original child IDs, physical names and immutable cache entry intact.
+func WithDeclaredNames(ctx context.Context, meta partition.PartitionMetadata, def *plan.TableDef) (partition.PartitionMetadata, error) {
+	switch meta.Method {
+	case partition.PartitionMethod_Hash, partition.PartitionMethod_Key, partition.PartitionMethod_LinearHash, partition.PartitionMethod_LinearKey:
+	default:
+		return meta, nil
+	}
+	for i, p := range meta.Partitions {
+		if p.Name != fmt.Sprintf("p%d", i) {
+			return meta, nil
+		}
+	}
+	if def.GetCreatesql() == "" {
+		return meta, nil
+	}
+	create, err := parsers.ParsePartitionCreate(ctx, def, 1, "PIPES_AS_CONCAT")
+	if err != nil {
+		return meta, err
+	}
+	defer create.Free()
+	opt := create.PartitionOption
+	if opt == nil || len(opt.Partitions) == 0 {
+		return meta, nil
+	}
+	if len(opt.Partitions) != len(meta.Partitions) {
+		return meta, moerr.NewInvalidInput(ctx, "ambiguous historical partition count")
+	}
+	meta.Partitions = slices.Clone(meta.Partitions)
+	seen := make(map[string]bool, len(meta.Partitions))
+	for i, p := range opt.Partitions {
+		name := string(p.Name)
+		key := sqlcompat.ToLower(name)
+		if seen[key] {
+			return meta, moerr.NewSameNamePartition(ctx, name)
+		}
+		seen[key] = true
+		meta.Partitions[i].Name = name
+	}
+	return meta, nil
 }
 
 func (s *Service) getManualPartitions(

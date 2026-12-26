@@ -11990,7 +11990,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			// the aliased one here.
 			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else {
+			// A columns-only LIMIT 0 descriptor has no table ID or partition flag.
+			skip := builder.isSkipResolveTableDef
+			builder.isSkipResolveTableDef = skip && len(tbl.Partitions) == 0
 			nodeID, err = builder.buildTable(tbl.Expr, ctx, tableInput)
+			builder.isSkipResolveTableDef = skip
 		}
 		if err != nil {
 			return

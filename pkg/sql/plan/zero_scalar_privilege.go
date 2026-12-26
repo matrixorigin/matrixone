@@ -103,6 +103,7 @@ func (builder *QueryBuilder) retainZeroScalarAuthorizationSources(root int32, co
 		}
 		if isScan {
 			carrier.NodeType = plan.Node_TABLE_SCAN
+			carrier.PartitionNames = slices.Clone(node.PartitionNames)
 			carrier.ObjRef = DeepCopyObjectRef(node.ObjRef)
 			carrier.ParentObjRef = DeepCopyObjectRef(node.ParentObjRef)
 			if node.TableDef != nil {
@@ -126,6 +127,7 @@ func zeroScalarSourceCoversCarrier(source, carrier *plan.Node) bool {
 		!proto.Equal(source.ObjRef, carrier.ObjRef) ||
 		!proto.Equal(source.ParentObjRef, carrier.ParentObjRef) ||
 		!proto.Equal(source.ScanSnapshot, carrier.ScanSnapshot) ||
+		!slices.Equal(source.PartitionNames, carrier.PartitionNames) ||
 		!slices.Equal(source.OriginViews, carrier.OriginViews) || source.DirectView != carrier.DirectView ||
 		(carrier.NotCacheable && !source.NotCacheable) {
 		return false

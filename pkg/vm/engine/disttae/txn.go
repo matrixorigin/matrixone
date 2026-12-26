@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -2915,6 +2916,12 @@ func (txn *Transaction) getCachedTableByKey(
 	var tbl *txnTableDelegate
 	if v, ok := txn.tableCache.Load(cacheKey); ok {
 		tbl = v.(*txnTableDelegate)
+		// The parent schema version does not change on in-place partition DDL.
+		// Reopen stale combined handles without modifying active readers.
+		if tbl.combined.layout != nil && !partitionservice.PartitionLayoutCurrent(txn.op, tbl.combined.layout) {
+			txn.tableCache.CompareAndDelete(cacheKey, tbl)
+			return nil
+		}
 
 		if txn.op.IsSnapOp() || !txn.op.Txn().IsRCIsolation() {
 			// if the table has been put into tableCache in snapshot read txn, keep it as it is, do not check new version.

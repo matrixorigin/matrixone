@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -118,6 +119,7 @@ type txnTableDelegate struct {
 	// combined info
 	combined struct {
 		tbl     *combinedTxnTable
+		layout  *partition.Partition
 		is      bool
 		tableID uint64
 	}
@@ -1272,7 +1274,8 @@ func (tbl *txnTableDelegate) Reset(op client.TxnOperator) error {
 	if txn.tableCache != nil {
 		if value, ok := txn.tableCache.Load(tbl.cacheKey); ok {
 			canonical := value.(*txnTableDelegate)
-			if canonical.origin.lastTS.Equal(op.SnapshotTS()) {
+			// Combined handles can become stale within a single snapshot.
+			if canonical.combined.layout == nil && canonical.origin.lastTS.Equal(op.SnapshotTS()) {
 				canonical.origin.proc.Store(txn.proc)
 				tbl.bindCanonical(canonical)
 				return nil
@@ -1422,18 +1425,8 @@ func (tbl *txnTableDelegate) getReadRequest(
 }
 
 func (tbl *txnTableDelegate) getPartitionIndexesTables(
-	proc *process.Process,
+	proc *process.Process, metadata partition.PartitionMetadata,
 ) ([]engine.Relation, error) {
-	ps := proc.GetPartitionService()
-	metadata, err := ps.GetPartitionMetadata(
-		proc.Ctx,
-		tbl.parent.GetTableID(proc.Ctx),
-		proc.GetTxnOperator(),
-	)
-	if err != nil {
-		return nil, err
-	}
-
 	e := tbl.origin.db.getEng()
 	idx := -1
 	for i, indexID := range tbl.parent.GetExtraInfo().IndexTables {

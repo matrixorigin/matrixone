@@ -137,7 +137,7 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	}
 	builder.returningRequested = stmt.HasReturning()
 
-	if !stmt.Overwrite && len(stmt.PartitionNames) != 0 {
+	if (!stmt.Overwrite && len(stmt.PartitionNames) != 0) || hasPartitionTarget(stmt.Table) {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "INSERT with explicit PARTITION selection")
 	}
 	rootId, err := builder.bindInsert(stmt, bindCtx)
@@ -218,7 +218,7 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
-	if len(stmt.PartitionNames) != 0 {
+	if len(stmt.PartitionNames) != 0 || hasPartitionTarget(stmt.Table) {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "REPLACE with explicit PARTITION selection")
 	}
 	rootId, err := builder.bindReplace(stmt, bindCtx)
@@ -375,7 +375,7 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	}
 	builder.returningRequested = stmt.HasReturning()
 
-	if len(stmt.PartitionNames) != 0 {
+	if len(stmt.PartitionNames) != 0 || hasPartitionTarget(stmt.Tables...) || hasPartitionTarget(stmt.TableRefs...) {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "DELETE with explicit PARTITION selection")
 	}
 	rootId, err := builder.bindDelete(ctx, stmt, bindCtx)
@@ -419,6 +419,9 @@ func bindAndOptimizeUpdateQuery(ctx CompilerContext, stmt *tree.Update, isPrepar
 	defer func() {
 		v2.TxnStatementBuildDeleteHistogram.Observe(time.Since(start).Seconds())
 	}()
+	if hasPartitionTarget(stmt.Tables...) {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "UPDATE with explicit PARTITION selection")
+	}
 	if err := validateMultiTableUpdateClauses(ctx, stmt); err != nil {
 		return nil, err
 	}

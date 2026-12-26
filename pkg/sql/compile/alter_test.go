@@ -84,6 +84,7 @@ func TestAlterPartitionStaleLayout(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	_, txnOp := newTestTxnClientAndOpWithPessimistic(gomock.NewController(t))
 	proc.Base.TxnOperator = txnOp
+	txnOp.(*mock_frontend.MockTxnOperator).EXPECT().Delete("partitionservice.metadata.42").Times(6)
 	proc.Base.PartitionService = changedPartitionLayout{}
 	for _, ids := range [][]uint64{{12}, {12, 13}, {14, 12}} {
 		qry := &plan2.AlterTable{
@@ -107,7 +108,8 @@ func TestAlterPartitionRedefinitionLocks(t *testing.T) {
 		lockError error
 		want      []string
 	}{
-		{name: "success", want: []string{"database", "catalog table", "resolve source", "source", "redefine"}},
+		{name: "success", want: []string{"database", "catalog table", "resolve source", "source", "partition metadata", "redefine"}},
+		{name: "metadata retry", failAt: "partition metadata", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database", "catalog table", "resolve source", "source", "partition metadata"}},
 		{name: "database retry", failAt: "database", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database"}},
 		{name: "catalog table retry", failAt: "catalog table", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database", "catalog table"}},
 		{name: "source retry", failAt: "source", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database", "catalog table", "resolve source", "source"}},
@@ -147,6 +149,15 @@ func TestAlterPartitionRedefinitionLocks(t *testing.T) {
 			}
 			stubs := gostub.New()
 			defer stubs.Reset()
+			calls := 1
+			if tc.failAt == "" {
+				calls++
+			}
+			txnOp.(*mock_frontend.MockTxnOperator).EXPECT().Delete("partitionservice.metadata.42").Times(calls)
+			stubs.Stub(&lockPartitionMetadata, func(_ *Compile, id uint64) error {
+				require.Equal(t, tableID, id)
+				return takeLock("partition metadata")
+			})
 			stubs.Stub(&lockMoDatabase, func(_ *Compile, db string, mode lock.LockMode) error {
 				require.Equal(t, dbName, db)
 				require.Equal(t, lock.LockMode_Shared, mode)

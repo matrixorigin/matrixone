@@ -32,6 +32,9 @@ func bindAndOptimizeMergeQuery(ctx CompilerContext, stmt *tree.Merge, isPrepareS
 }
 
 func buildIcebergMergePlan(stmt *tree.Merge, ctx CompilerContext, isPrepareStmt bool) (*Plan, error) {
+	if hasPartitionTarget(stmt.Target) {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "MERGE with explicit PARTITION selection")
+	}
 	target, err := resolveIcebergMergeTarget(ctx, stmt)
 	if err != nil {
 		return nil, err

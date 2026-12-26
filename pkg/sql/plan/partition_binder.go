@@ -25,7 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 func NewPartitionBinder(builder *QueryBuilder, ctx *BindContext) *PartitionBinder {
@@ -62,6 +62,18 @@ func (p *PartitionBinder) BindTimeWindowFunc(funcName string, astExpr *tree.Func
 }
 
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
+	switch option.PartBy.PType.(type) {
+	case *tree.HashType, *tree.KeyType:
+		if option.PartBy.Num == 0 {
+			option.PartBy.Num = uint64(max(1, len(option.Partitions)))
+		}
+		if option.PartBy.Num > 8192 {
+			return nil, moerr.NewErrTooManyPartitions(ctx)
+		}
+		if len(option.Partitions) > 0 && uint64(len(option.Partitions)) != option.PartBy.Num {
+			return nil, moerr.NewInvalidInput(ctx, "partition count does not match definitions")
+		}
+	}
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {
 	case *tree.HashType:
@@ -145,10 +157,36 @@ func (p *PartitionBinder) validatePartitionConstant(ctx context.Context, value t
 	if err != nil {
 		return err
 	}
-	if !rule.IsConstant(bound, false) {
+	if !isPartitionConstant(bound) {
 		return moerr.NewPartitionConstDomain(ctx)
 	}
 	return nil
+}
+
+// A literal CASE has no row dependencies even though the optimizer must
+// preserve its branch semantics. Evaluate the complete expression, never
+// fold individual branches or accept parameters, variables or volatile calls.
+func isPartitionConstant(expr *plan.Expr) bool {
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_Lit, *plan.Expr_T, *plan.Expr_Vec:
+		return true
+	case *plan.Expr_List:
+		return !slices.ContainsFunc(e.List.List, func(arg *plan.Expr) bool { return !isPartitionConstant(arg) })
+	case *plan.Expr_F:
+		id := e.F.Func.GetObj()
+		f, ok := function.GetFunctionByIdWithoutError(id)
+		fid, _ := function.DecodeOverloadID(id)
+		if !ok || f.IsRealTimeRelated() || (fid != function.CASE && f.CannotFold()) || function.MayWarnOnIntegerCast(e.F) {
+			return false
+		}
+		for _, arg := range e.F.Args {
+			if !isPartitionConstant(arg) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (p *PartitionBinder) constructRangeExpression(
@@ -269,7 +307,7 @@ func (p *PartitionBinder) constructListExpression(
 	}
 	// helper to evaluate constant equality between two value expressions
 	constEqual := func(a, b tree.Expr) (bool, error) {
-		eq := tree.NewComparisonExpr(tree.EQUAL, a, b)
+		eq := tree.NewComparisonExpr(tree.NULL_SAFE_EQUAL, a, b)
 		bound, err := p.BindExpr(eq, 0, false)
 		if err != nil {
 			return false, err

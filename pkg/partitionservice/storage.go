@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -46,6 +47,31 @@ import (
 const (
 	txnBasedMetadataCacheKey = "partitionservice.metadata.%d"
 )
+
+// Keep just one immutable layout per table. RC advances SnapshotTS on
+// statement boundaries and lock retries without replacing the transaction.
+type cachedLayout struct {
+	snapshot timestamp.Timestamp
+	metadata partition.PartitionMetadata
+}
+
+func InvalidatePartitionMetadata(op client.TxnOperator, id uint64) {
+	op.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, id))
+}
+
+// PartitionLayoutCurrent also guards combined parent and index delegates.
+// DDL evicts the entry even when its transaction snapshot has not moved.
+func PartitionLayoutCurrent(op client.TxnOperator, first *partition.Partition) bool {
+	if first == nil {
+		return false
+	}
+	v, ok := op.Get(fmt.Sprintf(txnBasedMetadataCacheKey, first.PrimaryTableID))
+	if !ok {
+		return false
+	}
+	layout := v.(*cachedLayout)
+	return layout.snapshot.Equal(op.Txn().SnapshotTS) && len(layout.metadata.Partitions) > 0 && &layout.metadata.Partitions[0] == first
+}
 
 type storage struct {
 	sid               string
@@ -104,6 +130,7 @@ func (s *storage) GetMetadata(
 	}
 
 	key := ""
+	var snapshot timestamp.Timestamp
 
 	opts := executor.Options{}.
 		WithTxn(txnOp).
@@ -111,8 +138,11 @@ func (s *storage) GetMetadata(
 		WithAccountID(accountID)
 	if txnOp != nil {
 		key = fmt.Sprintf(txnBasedMetadataCacheKey, tableID)
+		snapshot = txnOp.Txn().SnapshotTS
 		if v, ok := txnOp.Get(key); ok {
-			return v.(partition.PartitionMetadata), true, nil
+			if layout := v.(*cachedLayout); layout.snapshot.Equal(snapshot) {
+				return layout.metadata, true, nil
+			}
 		}
 		opts = opts.WithDisableIncrStatement()
 	}
@@ -151,15 +181,19 @@ func (s *storage) GetMetadata(
 			}
 
 			n := uint32(0)
+			var readErr error
 			res.ReadRows(
 				func(
 					rows int,
 					cols []*vector.Vector,
 				) bool {
-					if rows > 1 {
-						panic(fmt.Sprintf("BUG: read %d partition metadata rows, expect 1", rows))
+					if rows == 0 {
+						return true
 					}
-
+					if found || rows != 1 {
+						readErr = moerr.NewInternalErrorf(ctx, "invalid partition metadata for table %d", tableID)
+						return false
+					}
 					found = true
 					for i := 0; i < rows; i++ {
 						metadata.TableID = tableID
@@ -176,8 +210,8 @@ func (s *storage) GetMetadata(
 			)
 			res.Close()
 
-			if !found {
-				return nil
+			if readErr != nil || !found {
+				return readErr
 			}
 
 			res, err = txn.Exec(
@@ -210,23 +244,28 @@ func (s *storage) GetMetadata(
 					rows int,
 					cols []*vector.Vector,
 				) bool {
-					found = true
+					// Decode each result column once per batch, not once per child.
+					tables, names := executor.GetStringRows(cols[1]), executor.GetStringRows(cols[2])
+					bounds, expressions := executor.GetStringRows(cols[4]), executor.GetStringRows(cols[5])
 					for i := 0; i < rows; i++ {
-						v := []byte(executor.GetStringRows(cols[5])[i])
+						v := []byte(expressions[i])
 						expr := &plan.Expr{}
-						err = expr.Unmarshal(v)
-						if err != nil {
-							panic(err)
+						if readErr = expr.Unmarshal(v); readErr != nil {
+							return false
+						}
+						if executor.GetFixedRows[uint32](cols[3])[i] != uint32(len(metadata.Partitions)) {
+							readErr = moerr.NewInternalErrorf(ctx, "invalid partition order for table %d", tableID)
+							return false
 						}
 						metadata.Partitions = append(
 							metadata.Partitions,
 							partition.Partition{
 								PartitionID:        executor.GetFixedRows[uint64](cols[0])[i],
 								PrimaryTableID:     tableID,
-								PartitionTableName: executor.GetStringRows(cols[1])[i],
-								Name:               executor.GetStringRows(cols[2])[i],
+								PartitionTableName: tables[i],
+								Name:               names[i],
 								Position:           executor.GetFixedRows[uint32](cols[3])[i],
-								ExprStr:            executor.GetStringRows(cols[4])[i],
+								ExprStr:            bounds[i],
 								Expr:               expr,
 								ExprWithRowID:      getExprWithRowID(v),
 							},
@@ -237,20 +276,19 @@ func (s *storage) GetMetadata(
 			)
 			res.Close()
 
-			if n != uint32(len(metadata.Partitions)) {
-				panic(
-					fmt.Sprintf("partition count not match, expect %d, got %d",
-						n,
-						len(metadata.Partitions)),
-				)
+			if readErr != nil {
+				return readErr
 			}
-
+			if n == 0 || n != uint32(len(metadata.Partitions)) {
+				return moerr.NewInternalErrorf(ctx, "partition count mismatch for table %d: expected %d, got %d", tableID, n, len(metadata.Partitions))
+			}
 			return nil
-		},
-		opts,
-	)
-	if found && txnOp != nil {
-		txnOp.Set(key, metadata)
+		}, opts)
+	if err != nil {
+		return partition.PartitionMetadata{}, false, err
+	}
+	if found && txnOp != nil && snapshot.Equal(txnOp.Txn().SnapshotTS) {
+		txnOp.Set(key, &cachedLayout{snapshot: snapshot, metadata: metadata})
 	}
 	return metadata, found, err
 }
@@ -282,7 +320,7 @@ func (s *storage) Create(
 			},
 		)
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		InvalidatePartitionMetadata(txnOp, def.TblId)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -330,7 +368,7 @@ func (s *storage) Redefine(
 		WithTxn(txnOp).
 		WithAccountID(accountID)
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, tableID))
+		InvalidatePartitionMetadata(txnOp, tableID)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -711,7 +749,7 @@ func (s *storage) Rename(
 		WithAccountID(accountID)
 
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		InvalidatePartitionMetadata(txnOp, def.TblId)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -719,50 +757,31 @@ func (s *storage) Rename(
 		ctx,
 		func(txn executor.TxnExecutor) error {
 			for _, p := range metadata.Partitions {
+				child := GetPartitionTableName(newName, p.Name)
 				txn.Use(metadata.DatabaseName)
-				res, err := txn.Exec(
-					fmt.Sprintf(
-						"rename table `%s` to `%s`",
-						p.PartitionTableName,
-						GetPartitionTableName(newName, p.Name),
-					),
-					executor.StatementOption{}.
-						WithIgnoreForeignKey().
-						WithIgnorePublish(),
-				)
+				res, err := txn.Exec("rename table "+sqlquote.Ident(p.PartitionTableName)+" to "+sqlquote.Ident(child),
+					executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish())
 				if err != nil {
 					return err
 				}
 				res.Close()
-
 				txn.Use(catalog.MO_CATALOG)
-				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_table_name = '%s' where partition_table_name = '%s' and primary_table_id = %d",
-						catalog.MOPartitionTables,
-						GetPartitionTableName(newName, p.Name),
-						p.PartitionTableName,
-						metadata.TableID,
-					),
-					executor.StatementOption{},
-				)
+				res, err = txn.Exec(fmt.Sprintf("update %s set partition_table_name = ? where partition_id = %d and primary_table_id = %d",
+					catalog.MOPartitionTables, p.PartitionID, metadata.TableID), executor.StatementOption{}.WithParams([]string{child}))
 				if err != nil {
 					return err
 				}
 				res.Close()
-
-				res, err = txn.Exec(
-					fmt.Sprintf("update %s set table_name = '%s' where table_id = %d",
-						catalog.MOPartitionMetadata,
-						newName,
-						metadata.TableID,
-					),
-					executor.StatementOption{},
-				)
-				if err != nil {
-					return err
+				if res.AffectedRows != 1 {
+					return moerr.NewInternalErrorf(ctx, "cannot rename partition %d", p.PartitionID)
 				}
-				res.Close()
 			}
+			txn.Use(catalog.MO_CATALOG)
+			res, err := txn.Exec(fmt.Sprintf("update %s set table_name = ? where table_id = %d", catalog.MOPartitionMetadata, metadata.TableID), executor.StatementOption{}.WithParams([]string{newName}))
+			if err != nil {
+				return err
+			}
+			res.Close()
 			return nil
 		},
 		opts,
@@ -792,7 +811,7 @@ func (s *storage) AddPartitions(
 			},
 		)
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		InvalidatePartitionMetadata(txnOp, def.TblId)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -807,6 +826,7 @@ func (s *storage) AddPartitions(
 			defer stmt.Free()
 
 			err = s.updatePartitionCount(
+				ctx,
 				metadata,
 				txn,
 			)
@@ -850,7 +870,7 @@ func (s *storage) DropPartitions(
 		WithAccountID(accountID)
 
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		InvalidatePartitionMetadata(txnOp, def.TblId)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -882,31 +902,43 @@ func (s *storage) DropPartitions(
 	}
 	metadata.Partitions = kept
 	return s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-		if err := s.updatePartitionCount(metadata, txn); err != nil {
-			return err
-		}
+		txn.Use(catalog.MO_CATALOG)
 		res, err := txn.Exec(fmt.Sprintf("delete from %s where primary_table_id = %d and partition_id in (%s)",
 			catalog.MOPartitionTables, metadata.TableID, strings.Join(ids, ",")), executor.StatementOption{})
 		if err != nil {
 			return err
 		}
 		res.Close()
+		if res.AffectedRows != uint64(len(removed)) {
+			return moerr.NewInternalErrorf(ctx, "partition delete expected %d rows, got %d", len(removed), res.AffectedRows)
+		}
+		if err := s.updatePartitionCount(ctx, metadata, txn); err != nil {
+			return err
+		}
 		for i, p := range kept {
 			if p.Position == uint32(i) {
 				continue
 			}
 			// RANGE expressions include the previous upper bound. Moving just
 			// the ordinal would leave an unrouteable gap after a middle DROP.
-			expr, err := partitionDefs[i].Def.Marshal()
-			if err != nil {
-				return err
+			assignment := fmt.Sprintf("partition_ordinal_position = %d", i)
+			opt := executor.StatementOption{}
+			if def := partitionDefs[i].GetDef(); def != nil {
+				expr, err := def.Marshal()
+				if err != nil {
+					return err
+				}
+				assignment += ", partition_expression = ?"
+				opt = opt.WithParams([]string{string(expr)})
 			}
-			res, err := txn.Exec(fmt.Sprintf("update %s set partition_ordinal_position = %d, partition_expression = ? where partition_id = %d and primary_table_id = %d",
-				catalog.MOPartitionTables, i, p.PartitionID, metadata.TableID), executor.StatementOption{}.WithParams([]string{string(expr)}))
+			res, err = txn.Exec(fmt.Sprintf("update %s set %s where partition_id = %d and primary_table_id = %d", catalog.MOPartitionTables, assignment, p.PartitionID, metadata.TableID), opt)
 			if err != nil {
 				return err
 			}
 			res.Close()
+			if res.AffectedRows != 1 {
+				return moerr.NewInternalErrorf(ctx, "cannot move partition %d", p.PartitionID)
+			}
 		}
 		txn.Use(metadata.DatabaseName)
 		for _, p := range removed {
@@ -944,7 +976,7 @@ func (s *storage) TruncatePartitions(
 		)
 
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		InvalidatePartitionMetadata(txnOp, def.TblId)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -1001,6 +1033,9 @@ func (s *storage) TruncatePartitions(
 					return err
 				}
 				res.Close()
+				if res.AffectedRows != 1 {
+					return moerr.NewInternalErrorf(ctx, "cannot replace partition %d", target.PartitionID)
+				}
 			}
 
 			return nil
@@ -1023,7 +1058,7 @@ func (s *storage) Delete(
 		WithTxn(txnOp).
 		WithAccountID(accountID)
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, metadata.TableID))
+		InvalidatePartitionMetadata(txnOp, metadata.TableID)
 		opts = opts.WithDisableIncrStatement()
 	}
 
@@ -1060,10 +1095,7 @@ func (s *storage) Delete(
 			txn.Use(metadata.DatabaseName)
 			for _, p := range metadata.Partitions {
 				res, err = txn.Exec(
-					fmt.Sprintf(
-						"drop table `%s`",
-						p.PartitionTableName,
-					),
+					"drop table "+sqlquote.Ident(p.PartitionTableName),
 					executor.StatementOption{}.
 						WithIgnorePublish().
 						WithIgnoreForeignKey(),
@@ -1230,6 +1262,7 @@ func (s *storage) createPartitionMetadata(
 }
 
 func (s *storage) updatePartitionCount(
+	ctx context.Context,
 	metadata partition.PartitionMetadata,
 	txn executor.TxnExecutor,
 ) error {
@@ -1254,6 +1287,9 @@ func (s *storage) updatePartitionCount(
 		return err
 	}
 	res.Close()
+	if res.AffectedRows != 1 {
+		return moerr.NewInternalErrorf(ctx, "cannot update partition count for table %d", metadata.TableID)
+	}
 	return nil
 }
 

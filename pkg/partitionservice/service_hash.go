@@ -15,8 +15,6 @@
 package partitionservice
 
 import (
-	"fmt"
-
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -50,17 +48,5 @@ func (s *Service) getMetadataByHashType(
 		Columns:      []string{ctx.String()},
 	}
 
-	for i := uint64(0); i < option.PartBy.Num; i++ {
-		name := fmt.Sprintf("p%d", i)
-		metadata.Partitions = append(
-			metadata.Partitions,
-			partition.Partition{
-				Name:               name,
-				PartitionTableName: GetPartitionTableName(def.Name, name),
-				Position:           uint32(i),
-				Expr:               def.Partition.PartitionDefs[i].Def,
-			},
-		)
-	}
-	return metadata, nil
+	return numberedPartitions(metadata, option, def)
 }

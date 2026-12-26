@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -91,6 +92,9 @@ func bindManualPartitionChange(ctx CompilerContext, tableDef *plan.TableDef, cre
 	// The parser owns both ASTs. Keep their pooled slices intact until Free.
 	option.Partitions = make([]*tree.Partition, 0, len(original))
 	offset := 0
+	// A surviving LIST predicate never changes. RANGE needs a new lower
+	// bound only on the first survivor after each removed run.
+	var rebind []bool
 	switch op := clause.(type) {
 	case *tree.AlterPartitionAddPartitionClause:
 		if len(op.Partitions) == 0 {
@@ -121,10 +125,16 @@ func bindManualPartitionChange(ctx CompilerContext, tableDef *plan.TableDef, cre
 		for _, name := range op.PartitionNames {
 			drop[sqlcompat.ToLower(string(name))] = true
 		}
+		_, isRange := option.PartBy.PType.(*tree.RangeType)
+		gap := false
 		for _, part := range original {
-			if !drop[sqlcompat.ToLower(string(part.Name))] {
-				option.Partitions = append(option.Partitions, part)
+			if drop[sqlcompat.ToLower(string(part.Name))] {
+				gap = true
+				continue
 			}
+			option.Partitions = append(option.Partitions, part)
+			rebind = append(rebind, isRange && gap)
+			gap = false
 		}
 		if len(original)-len(option.Partitions) != len(op.PartitionNames) {
 			return nil, moerr.NewDropPartitionNonExistent(req)
@@ -141,18 +151,64 @@ func bindManualPartitionChange(ctx CompilerContext, tableDef *plan.TableDef, cre
 	if err := builder.addBinding(id, tree.AliasClause{}, binding); err != nil {
 		return nil, err
 	}
-	defs, err := NewPartitionBinder(builder, binding).buildPartitionDefs(req, &option)
-	if err != nil {
-		return nil, err
+	binder := NewPartitionBinder(builder, binding)
+	defs := make([]*plan.PartitionDef, len(option.Partitions)-offset)
+	for i := range defs {
+		// An empty definition means keep the stored predicate. Avoid copying
+		// historical expressions into the plan and back through the catalog.
+		defs[i] = &plan.PartitionDef{}
+		if rebind != nil && !rebind[i] {
+			continue
+		}
+		switch method := option.PartBy.PType.(type) {
+		case *tree.RangeType:
+			column := method.Expr
+			if len(method.ColumnList) > 0 {
+				column = method.ColumnList[0]
+			}
+			defs[i].Def, err = binder.constructRangeExpression(req, &option, column, i+offset)
+		case *tree.ListType:
+			column := method.Expr
+			if len(method.ColumnList) > 0 {
+				column = method.ColumnList[0]
+			}
+			defs[i].Def, err = binder.constructListExpression(req, &option, column, i+offset)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return defs.PartitionDefs[offset:], nil
+	return defs, nil
+}
+
+// Check the write-side table tree before either DML planner lowers it to
+// a SELECT. Derived tables and expression subqueries start new read scopes.
+func hasPartitionTarget(tables ...tree.TableExpr) bool {
+	for _, table := range tables {
+		switch t := table.(type) {
+		case *tree.AliasedTableExpr:
+			if len(t.Partitions) > 0 || hasPartitionTarget(t.Expr) {
+				return true
+			}
+		case *tree.ParenTableExpr:
+			if hasPartitionTarget(t.Expr) {
+				return true
+			}
+		case *tree.JoinTableExpr:
+			if hasPartitionTarget(t.Left, t.Right) {
+				return true
+			}
+		case *tree.ApplyTableExpr:
+			if hasPartitionTarget(t.Left, t.Right) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (builder *QueryBuilder) bindPartitionSelection(scan *plan.Node, names tree.IdentifierList) error {
 	ctx := builder.GetContext()
-	if builder.qry.StmtType != plan.Query_SELECT {
-		return moerr.NewNotSupported(ctx, "explicit partition selection requires SELECT")
-	}
 	if scan.NodeType != plan.Node_TABLE_SCAN || !features.IsPartitioned(scan.TableDef.GetFeatureFlag()) {
 		return moerr.NewPartitionClauseOnNonpartitioned(ctx)
 	}
@@ -160,17 +216,28 @@ func (builder *QueryBuilder) bindPartitionSelection(scan *plan.Node, names tree.
 	for i, name := range names {
 		scan.PartitionNames[i] = string(name)
 	}
-	// Reject unknown names even for constant-false filters. Historical and
-	// published reads use the execution-time snapshot and tenant instead.
-	if scan.ScanSnapshot == nil && scan.ObjRef.PubInfo == nil {
-		proc := builder.compCtx.GetProcess()
-		metadata, err := proc.GetPartitionService().GetPartitionMetadata(ctx, scan.TableDef.TblId, proc.GetTxnOperator())
-		if err != nil {
-			return err
+	// Validate before any projection or LIMIT shortcut can discard the scan.
+	proc := builder.compCtx.GetProcess()
+	op := proc.GetTxnOperator()
+	if snapshot := scan.ScanSnapshot; IsSnapshotValid(snapshot) {
+		op = op.CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
 		}
-		if _, err = partitionservice.ResolvePartitionNames(ctx, metadata, scan.PartitionNames); err != nil {
-			return err
-		}
+	}
+	if pub := scan.ObjRef.GetPubInfo(); pub != nil {
+		ctx = defines.AttachAccountId(ctx, uint32(pub.GetTenantId()))
+	}
+	meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx, scan.TableDef.TblId, op)
+	if err != nil {
+		return err
+	}
+	meta, err = partitionservice.WithDeclaredNames(ctx, meta, scan.TableDef)
+	if err != nil {
+		return err
+	}
+	if _, err = partitionservice.ResolvePartitionNames(ctx, meta, scan.PartitionNames); err != nil {
+		return err
 	}
 	// The combined secondary index spans all children. A covering-index
 	// substitution would bypass the selected base relations. Keep this local

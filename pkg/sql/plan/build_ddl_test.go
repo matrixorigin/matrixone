@@ -3333,3 +3333,32 @@ func TestPartitionDDLPlanRoundTrip(t *testing.T) {
 	require.NoError(t, decoded.Unmarshal(data))
 	require.Equal(t, change.SourcePartitionIds, decoded.SourcePartitionIds)
 }
+
+func TestPartitionDDLBoundaryDependencies(t *testing.T) {
+	for _, bound := range []string{"a", "case when a>0 then 10 else 0 end", "rand()", "now()"} {
+		stmt, err := mysql.ParseOne(t.Context(), "create table t (a int) partition by range(a) (partition p0 values less than ("+bound+"))", 1)
+		require.NoError(t, err)
+		_, err = newTestPartitionBinder().buildPartitionDefs(t.Context(), stmt.(*tree.CreateTable).PartitionOption)
+		stmt.Free()
+		require.Error(t, err, bound)
+	}
+	for _, item := range []struct {
+		method string
+		valid  bool
+	}{
+		{"hash(a) (partition west, partition east)", true},
+		{"key(a) partitions 2 (partition west)", false},
+		{"hash(a) partitions 8193", false},
+	} {
+		stmt, err := mysql.ParseOne(t.Context(), "create table t (a int) partition by "+item.method, 1)
+		require.NoError(t, err)
+		part, err := newTestPartitionBinder().buildPartitionDefs(t.Context(), stmt.(*tree.CreateTable).PartitionOption)
+		stmt.Free()
+		if item.valid {
+			require.NoError(t, err)
+			require.Len(t, part.PartitionDefs, 2)
+		} else {
+			require.Error(t, err)
+		}
+	}
+}

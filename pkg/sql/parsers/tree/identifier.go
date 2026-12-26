@@ -46,6 +46,17 @@ func (node *IdentifierList) Format(ctx *FmtCtx) {
 	}
 }
 
+// A quoted partition called ALL denotes a single child. Commas, dashes
+// and escaped backticks must also survive the default formatter.
+func (ctx *FmtCtx) writePartitionNames(names IdentifierList) {
+	for i, name := range names {
+		if i > 0 {
+			ctx.WriteString(", ")
+		}
+		writeMaintenanceIdentifier(ctx, name)
+	}
+}
+
 func (ctx *FmtCtx) WriteIdentifier(identifier Identifier) {
 	quote := ctx.quoteIdentifier
 	if !quote && ctx.quoteSpecialIdentifiers {

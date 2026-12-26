@@ -975,7 +975,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// value, which does not invalidate prepared statements. Rebuild them for
 	// every EXECUTE so both enabled->disabled and disabled->enabled transitions
 	// observe the current setting.
-	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
+	catalogSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
 		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
 		prepareStmt.onlyFullGroupBySet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy ||
@@ -986,7 +986,7 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
 	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
-	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
+	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || catalogSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
 	var rebuiltColDefData [][]byte
@@ -1399,7 +1399,7 @@ func shouldCachePrepareCompile(p *plan.Plan) bool {
 		return true
 	}
 	for _, node := range query.GetNodes() {
-		if node.GetExtraOptions() == plan2.PublishedViewStreamOption {
+		if node.GetExtraOptions() == plan2.PublishedViewStreamOption || len(node.GetPartitionNames()) > 0 {
 			return false
 		}
 		if node != nil && node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
@@ -1423,6 +1423,13 @@ func shouldRebuildPreparePlan(schemaChanged bool, p *plan.Plan) bool {
 		return schemaChanged
 	}
 	query := p.GetQuery()
+	// In-place partition changes do not advance the parent schema version.
+	// Rebind even non-executing privilege carriers on each EXECUTE.
+	for _, node := range query.GetNodes() {
+		if len(node.GetPartitionNames()) > 0 {
+			return true
+		}
+	}
 	return query != nil && query.GetHasForeignKeyAction()
 }
 

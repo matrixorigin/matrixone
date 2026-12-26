@@ -1967,7 +1967,7 @@ func (node *AlterPartitionDropPartitionClause) Format(ctx *FmtCtx) {
 		ctx.WriteString("all")
 		return
 	}
-	node.PartitionNames.Format(ctx)
+	ctx.writePartitionNames(node.PartitionNames)
 }
 
 func (node AlterPartitionDropPartitionClause) TypeName() string {
@@ -2001,7 +2001,7 @@ func (node *AlterPartitionTruncatePartitionClause) Format(ctx *FmtCtx) {
 	if node.OnAllPartitions {
 		ctx.WriteString("all")
 	} else {
-		node.PartitionNames.Format(ctx)
+		ctx.writePartitionNames(node.PartitionNames)
 	}
 }
 

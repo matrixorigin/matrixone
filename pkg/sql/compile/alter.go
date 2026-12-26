@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -2791,6 +2792,9 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	}
 
 	ctx, txn := c.proc.Ctx, c.proc.GetTxnOperator()
+	id := qry.TableDef.TblId
+	// Discard any metadata loaded by nested DDL on both success and rollback.
+	defer partitionservice.InvalidatePartitionMetadata(txn, id)
 	if !c.disableLock && txn.Txn().IsPessimistic() {
 		if err := c.lockPartitionRedefinition(qry); err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
@@ -2801,7 +2805,7 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	}
 	// In-place DDL can change routing without changing the parent table ID.
 	// Recheck the layout bound by the planner before issuing the first write.
-	id := qry.TableDef.TblId
+	partitionservice.InvalidatePartitionMetadata(txn, id)
 	change := qry.AlterPartition
 	if ids := change.SourcePartitionIds; len(ids) > 0 {
 		meta, err := ps.GetPartitionMetadata(ctx, id, txn)
@@ -2866,7 +2870,28 @@ func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
 	if err != nil {
 		return err
 	}
-	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
+	if err := lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true); err != nil {
+		return err
+	}
+	return lockPartitionMetadata(c, qry.TableDef.TblId)
+}
+
+// In-place changes leave mo_tables unchanged. Use the same uint64 primary
+// key and SQL lock group as writes to the tenant's partition catalog so an
+// RC reader that lost the race advances its snapshot and replans.
+var lockPartitionMetadata = func(c *Compile, id uint64) error {
+	rel, err := getRelFromMoCatalog(c, catalog.MOPartitionMetadata)
+	if err != nil {
+		return err
+	}
+	keys := batch.NewWithSize(1)
+	keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+	defer keys.Clean(c.proc.Mp())
+	if err = vector.AppendFixed(keys.Vecs[0], id, false, c.proc.Mp()); err != nil {
+		return err
+	}
+	keys.SetRowCount(1)
+	return lockop.LockRows(c.e, c.proc, rel, rel.GetTableID(c.proc.Ctx), keys, 0, *keys.Vecs[0].GetType(), lock.LockMode_Exclusive, lock.Sharding_None, 0, true)
 }
 
 func (s *Scope) doAlterTable(c *Compile, cleanup *alterCopyAutoIncrementCleanup) error {

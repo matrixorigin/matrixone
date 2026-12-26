@@ -183,23 +183,26 @@ func newTxnTable(
 			proc := tbl.origin.proc.Load()
 
 			var combined *combinedTxnTable
+			id := item.Id
+			if !item.IsPartitionTable() {
+				id = item.ExtraInfo.ParentTableID
+			}
+			metadata, err := ps.GetPartitionMetadata(ctx, id, db.op)
+			if err != nil {
+				return nil, err
+			}
+			if len(metadata.Partitions) > 0 {
+				tbl.combined.layout = &metadata.Partitions[0]
+			}
 			if item.IsPartitionTable() {
-				metadata, err := ps.GetPartitionMetadata(
-					ctx,
-					item.Id,
-					db.op,
-				)
-				if err != nil {
-					return nil, err
-				}
 				combined = newCombinedTxnTable(
 					tbl.origin,
 					getPartitionTableFunc(proc, metadata, db),
-					getPruneTablesFunc(proc, metadata, db),
+					getPruneTablesFunc(proc, metadata, db, tbl.origin),
 					getPartitionPrunePKFunc(proc, metadata, db),
 				)
 			} else {
-				relations, err := tbl.getPartitionIndexesTables(process)
+				relations, err := tbl.getPartitionIndexesTables(process, metadata)
 				if err != nil {
 					return nil, err
 				}

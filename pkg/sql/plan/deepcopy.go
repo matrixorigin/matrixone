@@ -853,6 +853,9 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 			InsertTmpDataSql:  df.AlterTable.InsertTmpDataSql,
 			Actions:           make([]*plan.AlterTable_Action, len(df.AlterTable.Actions)),
 		}
+		if change := df.AlterTable.AlterPartition; change != nil {
+			AlterTable.AlterPartition = proto.Clone(change).(*plan.AlterPartitionOption)
+		}
 		for i, action := range df.AlterTable.Actions {
 			if action == nil {
 				continue

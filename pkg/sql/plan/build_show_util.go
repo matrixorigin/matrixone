@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
@@ -893,14 +894,35 @@ func constructCreateTableSQLWithAutoIncrement(
 				partition.PartitionMethod_LinearHash,
 				partition.PartitionMethod_Key,
 				partition.PartitionMethod_LinearKey:
+				meta, err = partitionservice.WithDeclaredNames(newCtx, meta, tableDef)
+				if err != nil {
+					return "", nil, err
+				}
 				partitionBy += fmt.Sprintf(" partitions %d", len(meta.Partitions))
+				// A count-only descriptor has no declared names. Emit a
+				// definition list only when the layout has a custom name.
+				for i, p := range meta.Partitions {
+					if p.Name == "" || p.Name == fmt.Sprintf("p%d", i) {
+						continue
+					}
+					names := make([]string, len(meta.Partitions))
+					for j, child := range meta.Partitions {
+						name := child.Name
+						if name == "" {
+							name = fmt.Sprintf("p%d", j)
+						}
+						names[j] = "partition " + sqlquote.Ident(name)
+					}
+					partitionBy += " (" + strings.Join(names, ", ") + ")"
+					break
+				}
 			default:
 				partitionBy += " ("
 				for i, p := range meta.Partitions {
 					if i > 0 {
 						partitionBy += ", "
 					}
-					partitionBy += "partition" + " " + p.Name + " " + p.ExprStr
+					partitionBy += tree.String(&tree.Partition{Name: tree.Identifier(p.Name)}, dialect.MYSQL) + " " + p.ExprStr
 				}
 				partitionBy += ")"
 			}
