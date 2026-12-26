@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -53,6 +54,12 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	// ENUM ordinals and SET bitmaps rather than their display values.
 	if err = builder.normalizeDeleteOldValueProjection(lastNodeId, tblInfo.tableDefs, colName2Idx); err != nil {
 		return nil, err
+	}
+	if stmt.Ignore && len(tblInfo.tableDefs) == 1 && len(tblInfo.tableDefs[0].RefChildTbls) != 0 && !tblInfo.isMulti {
+		lastNodeId, err = builder.filterReferencedDeletes(queryBindCtx, lastNodeId, tblInfo.tableDefs[0], colName2Idx[0])
+		if err != nil {
+			return nil, err
+		}
 	}
 	sourceStep := builder.appendStep(lastNodeId)
 	query, err := builder.createQuery()
@@ -120,4 +127,78 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 			Query: query,
 		},
 	}, err
+}
+
+// filterReferencedDeletes marks protected rows after ORDER BY/LIMIT and before
+// the DELETE source is shared by the base table, indexes and cascading actions.
+// Keep the normal FK checks downstream, including their locking and race checks.
+func (builder *QueryBuilder) filterReferencedDeletes(bind *BindContext, input int32, parent *plan.TableDef, positions map[string]int32) (int32, error) {
+	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
+	if err != nil || !enabled {
+		return input, err
+	}
+	source := builder.qry.Nodes[input]
+	tag := source.BindingTags[0]
+	ctx := builder.GetContext()
+	parentCols := make(map[uint64]*plan.Expr)
+	for _, c := range parent.Cols {
+		if pos, ok := positions[c.Name]; ok {
+			parentCols[c.ColId] = GetColExpr(c.Typ, tag, pos)
+		}
+	}
+	last := input
+	for _, id := range parent.RefChildTbls {
+		// Self references require reasoning about the entire set being removed.
+		if id == 0 || id == parent.TblId {
+			continue
+		}
+		obj, child, err := builder.compCtx.ResolveById(id, bind.snapshot)
+		if err != nil {
+			return 0, err
+		}
+		if child == nil {
+			return 0, moerr.NewInternalErrorf(ctx, "foreign-key child table %d not found", id)
+		}
+		for _, fk := range child.Fkeys {
+			if fk.ForeignTbl != parent.TblId || (fk.OnDelete != plan.ForeignKeyDef_RESTRICT && fk.OnDelete != plan.ForeignKeyDef_NO_ACTION) {
+				continue
+			}
+			childTag := builder.genNewBindTag()
+			builder.addNameByColRef(childTag, child)
+			scan := builder.appendNode(&plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: child, ObjRef: obj, BindingTags: []int32{childTag}, ScanSnapshot: bind.snapshot}, bind)
+			childCols := make(map[uint64]*plan.Expr)
+			for j, c := range child.Cols {
+				childCols[c.ColId] = GetColExpr(c.Typ, childTag, int32(j))
+			}
+			preds := make([]*plan.Expr, len(fk.Cols))
+			for i, col := range fk.Cols {
+				lhs, rhs := parentCols[fk.ForeignCols[i]], childCols[col]
+				if lhs == nil || rhs == nil {
+					return 0, moerr.NewInternalError(ctx, "missing DELETE IGNORE foreign key column")
+				}
+				preds[i], err = BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{DeepCopyExpr(lhs), DeepCopyExpr(rhs)})
+				if err != nil {
+					return 0, err
+				}
+			}
+			// EXISTS semantics keep a parent row unique even with many children.
+			join, matched, err := builder.insertMarkJoin(last, scan, preds, nil, false, bind)
+			if err != nil {
+				return 0, err
+			}
+			ok, err := BindFuncExprImplByPlanExpr(ctx, "not", []*plan.Expr{matched})
+			if err != nil {
+				return 0, err
+			}
+			keep, err := BindFuncExprImplByPlanExpr(ctx, "assert", []*plan.Expr{ok, makePlan2StringConstExprWithType("Cannot delete or update a parent row: a foreign key constraint fails"), makePlan2StringConstExprWithType("fk_ignore_row_is_referenced")})
+			if err != nil {
+				return 0, err
+			}
+			last = builder.appendRowBoundFilter(bind, join, []*plan.Expr{keep}, nil)
+		}
+	}
+	if last == input {
+		return input, nil
+	}
+	return builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, BindingTags: []int32{builder.genNewBindTag()}, Children: []int32{last}, ProjectList: getProjectionByLastNodeWithTag(builder, input, tag)}, bind), nil
 }
