@@ -199,9 +199,12 @@ func (s *storage) GetMetadata(
 						metadata.TableID = tableID
 						metadata.TableName = executor.GetStringRows(cols[0])[i]
 						metadata.DatabaseName = executor.GetStringRows(cols[1])[i]
-						metadata.Method = partition.PartitionMethod(
-							partition.PartitionMethod_value[executor.GetStringRows(cols[2])[i]],
-						)
+						method, ok := partition.PartitionMethod_value[executor.GetStringRows(cols[2])[i]]
+						if !ok {
+							readErr = moerr.NewInternalErrorf(ctx, "invalid partition method for table %d", tableID)
+							return false
+						}
+						metadata.Method = partition.PartitionMethod(method)
 						metadata.Description = executor.GetStringRows(cols[3])[i]
 						n = executor.GetFixedRows[uint32](cols[4])[i]
 					}
@@ -279,7 +282,10 @@ func (s *storage) GetMetadata(
 			if readErr != nil {
 				return readErr
 			}
-			if n == 0 || n != uint32(len(metadata.Partitions)) {
+			if n == 0 && len(metadata.Partitions) == 0 {
+				return verifyLegacyEmptyLayout(ctx, txn, accountID, metadata)
+			}
+			if n != uint32(len(metadata.Partitions)) {
 				return moerr.NewInternalErrorf(ctx, "partition count mismatch for table %d: expected %d, got %d", tableID, n, len(metadata.Partitions))
 			}
 			return nil
@@ -291,6 +297,62 @@ func (s *storage) GetMetadata(
 		txnOp.Set(key, &cachedLayout{snapshot: snapshot, metadata: metadata})
 	}
 	return metadata, found, err
+}
+
+// Before omitted HASH/KEY counts defaulted to one, CREATE persisted a
+// parent with no children. Permit that exact shape to open for DROP. No
+// synthetic p0 is added: pruning still rejects every non-empty write.
+func verifyLegacyEmptyLayout(ctx context.Context, txn executor.TxnExecutor, accountID uint32, meta partition.PartitionMetadata) error {
+	invalid := moerr.NewInternalErrorf(ctx, "invalid empty partition layout for table %d", meta.TableID)
+	switch meta.Method {
+	case partition.PartitionMethod_Hash, partition.PartitionMethod_LinearHash,
+		partition.PartitionMethod_Key, partition.PartitionMethod_LinearKey:
+	default:
+		return invalid
+	}
+	// Read the original declaration directly. Resolving the parent through
+	// the engine here would recursively open the same partition layout.
+	q := fmt.Sprintf(`select rel_createsql from mo_catalog.mo_tables
+where account_id = %d and rel_id = %d and reldatabase = %s and relname = %s
+and not exists (select 1 from mo_catalog.mo_tables where account_id = %d
+and reldatabase = %s and relname = %s)`, accountID, meta.TableID, sqlquote.String(meta.DatabaseName),
+		sqlquote.String(meta.TableName), accountID, sqlquote.String(meta.DatabaseName),
+		sqlquote.String(GetPartitionTableName(meta.TableName, "p0")))
+	res, err := txn.Exec(q, executor.StatementOption{})
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+	var ddl string
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 1 {
+			ddl = executor.GetStringRows(cols[0])[0]
+		}
+		return false
+	})
+	if ddl == "" {
+		return invalid
+	}
+	stmt, err := parsers.ParsePartitionCreate(ctx, &plan.TableDef{Createsql: ddl}, 1, "PIPES_AS_CONCAT")
+	if err != nil {
+		return err
+	}
+	defer stmt.Free()
+	opt := stmt.PartitionOption
+	if opt == nil || opt.PartBy == nil || opt.PartBy.Num != 0 || len(opt.Partitions) != 0 {
+		return invalid
+	}
+	switch method := opt.PartBy.PType.(type) {
+	case *tree.HashType:
+		if (!method.Linear && meta.Method == partition.PartitionMethod_Hash) || (method.Linear && meta.Method == partition.PartitionMethod_LinearHash) {
+			return nil
+		}
+	case *tree.KeyType:
+		if (!method.Linear && meta.Method == partition.PartitionMethod_Key) || (method.Linear && meta.Method == partition.PartitionMethod_LinearKey) {
+			return nil
+		}
+	}
+	return invalid
 }
 
 func (s *storage) Create(

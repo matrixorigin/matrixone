@@ -1,0 +1,103 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/stretchr/testify/require"
+)
+
+// Simulate persisted bounds accepted by older binders. DROP keeps the
+// original predicate, ADD must never evaluate a column on an empty batch.
+func TestPartitionDDLR3RetainedBounds(t *testing.T) {
+	for _, method := range []string{"range", "range columns", "list", "list columns"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := NewMockOptimizer(false).CurrentContext()
+			def := newTestTableDef(1, []string{"a"}, []types.T{types.T_int32})
+			op, tail := "less than", "maxvalue"
+			if method == "list" || method == "list columns" {
+				op, tail = "in", "30"
+			}
+			prefix := "create table c(a int) partition by " + method + "(a) (partition p0 values " + op + " (a)"
+			drop := &tree.AlterPartitionDropPartitionClause{PartitionNames: tree.IdentifierList{"tail"}}
+			kept, err := bindManualPartitionChange(ctx, def, prefix+", partition tail values "+op+" ("+tail+"))", drop)
+			require.NoError(t, err)
+			require.Len(t, kept, 1)
+			require.Nil(t, kept[0].Def)
+			add, err := mysql.ParseOne(t.Context(), "alter table c add partition (partition hi values "+op+" (20))", 1)
+			require.NoError(t, err)
+			defer add.Free()
+			require.NotPanics(t, func() {
+				var defs []*plan.PartitionDef
+				defs, err = bindManualPartitionChange(ctx, def, prefix+")", add.(*tree.AlterTable).PartitionOption)
+				require.Nil(t, defs)
+			})
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 1563, sqlErr.MySQLCode())
+		})
+	}
+}
+
+func TestPartitionDDLR3ScanDependencies(t *testing.T) {
+	scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{ObjName: "t"}, TableDef: &plan.TableDef{Name: "t"}, PartitionNames: []string{"p0"}, NotCacheable: true}
+	b := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{scan}}}
+	t.Run("join", func(t *testing.T) {
+		require.False(t, b.canDiscardJoinInput(0))
+	})
+	t.Run("window", func(t *testing.T) {
+		c := windowValidationPrivilegeCarrier(scan)
+		require.Equal(t, scan.PartitionNames, c.PartitionNames)
+		require.True(t, c.NotCacheable)
+		key := windowValidationPrivilegeCarrierKey(c)
+		c.PartitionNames[0] = "p1"
+		require.Equal(t, "p0", scan.PartitionNames[0])
+		require.NotEqual(t, key, windowValidationPrivilegeCarrierKey(c))
+		c.PartitionNames[0] = "p0"
+		c.NotCacheable = false
+		require.NotEqual(t, key, windowValidationPrivilegeCarrierKey(c))
+	})
+}
+
+// The SQL binder can normalize approx_count to count before this pass.
+// Test the optimizer's own input directly, including the unfiltered control.
+func TestPartitionDDLR3ApproxCount(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		b := NewQueryBuilder(plan.Query_SELECT, NewMockOptimizer(false).CurrentContext(), false, true)
+		scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: newTestTableDef(1, []string{"id"}, []types.T{types.T_int32}), BindingTags: []int32{b.genNewBindTag()}}
+		if named {
+			scan.PartitionNames = []string{"p0"}
+			scan.NotCacheable = true
+		}
+		child := b.appendNode(scan, nil)
+		fn := &plan.Function{Func: &plan.ObjectRef{ObjName: "approx_count"}, Args: []*plan.Expr{{}}}
+		agg := &plan.Node{NodeType: plan.Node_AGG, Children: []int32{child}, AggList: []*plan.Expr{{Expr: &plan.Expr_F{F: fn}}}}
+		root := b.appendNode(agg, nil)
+		b.rewriteStarApproxCount(root)
+		if named {
+			require.Equal(t, "approx_count", fn.Func.ObjName)
+			require.Same(t, scan, b.qry.Nodes[agg.Children[0]])
+		} else {
+			require.Equal(t, "sum", fn.Func.ObjName)
+			require.Equal(t, "metadata_scan", b.qry.Nodes[agg.Children[0]].TableDef.TblFunc.Name)
+		}
+	}
+}

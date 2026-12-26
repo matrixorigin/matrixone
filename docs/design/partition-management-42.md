@@ -30,12 +30,19 @@ SHOW CREATE and TRUNCATE recover declared names from the original CREATE
 by position. They preserve the stored physical names and IDs. Inconsistent
 counts and duplicate declarations prevent that recovery.
 
+Older HASH and KEY tables created without a count may have no children.
+To let DROP clean them up, an empty catalog must match the parent ID, original
+method and omitted count, with no declared names, child mappings or physical
+p0. New definitions default to one partition. An empty historical layout
+rejects non-empty writes because there is no physical destination.
+
 RANGE and LIST changes retain the logical table and unaffected physical
 children. The ordered partition catalog is authoritative after the first
 in-place change. ADD binds only the proposed predicates against
 the current columns. RANGE checks the last retained boundary and each new
 successor. LIST compares each new value against earlier values with null-safe
-equality. Deterministic CASE bounds remain legal. DROP discards the named
+equality. Retained operands must be independent of table rows before
+constant evaluation. Deterministic CASE bounds remain legal. DROP discards the named
 children, renumbers survivors and changes only the first surviving RANGE
 predicate after each gap. For example, after the DROP above, 11 belongs to
 p2. LIST DROP does no pairwise value comparisons.
@@ -58,6 +65,9 @@ A combined table or index handle belongs to the immutable layout used to
 open it. After a snapshot change or eviction, the next lookup reopens the
 handle and rebuilds its child list and pruning predicates. Active readers
 retain their original layout. Statement rollback discards stale delegates.
+CREATE publishes the layout to its own transaction after installing all
+children. Subsequent opens and handle resets use the same combined reader
+for new and committed parents and their logical indexes.
 
 ## Reading a subset
 
@@ -71,11 +81,16 @@ Ordinary scans retain their index choices.
 
 Binding checks named partitions in the scan's tenant and snapshot even for
 `LIMIT 0`, false filters and discarded projections. Authorization metadata
-retains the names when a scalar projection disappears. EXECUTE rebinds
-these queries because another session can change partitions without changing
-the parent schema version. INSERT, REPLACE, UPDATE, DELETE and MERGE reject
-explicit partition selection on write targets before DML lowering. A SELECT
-source or a subquery can still read a named subset. A quoted partition
+retains names for folded scalar projections and unused windows. Named
+scans survive LEFT JOIN elimination, and `approx_count(*)` reads the chosen
+partitions. EXECUTE rebinds these queries and prepared partition ALTERs
+because another session can change child IDs without changing the parent
+schema version.
+
+INSERT, REPLACE, UPDATE, DELETE and MERGE reject explicit partition selection
+on write targets before DML lowering. This restriction also covers read-only
+aliases in the direct UPDATE or DELETE join tree. A SELECT source or a
+subquery can still read a named subset. A quoted partition
 named `` `all` `` is distinct from the ALL operation.
 
 The changes introduce no new keywords or stored expression IDs. They do

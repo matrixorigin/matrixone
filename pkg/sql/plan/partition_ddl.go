@@ -152,6 +152,22 @@ func bindManualPartitionChange(ctx CompilerContext, tableDef *plan.TableDef, cre
 		return nil, err
 	}
 	binder := NewPartitionBinder(builder, binding)
+	// LIST ADD compares each new value against all retained operands on
+	// an empty batch. Validate those operands once, even for a multi-ADD.
+	// DROP never compares LIST values.
+	if _, list := option.PartBy.PType.(*tree.ListType); list && offset > 0 {
+		for _, part := range original {
+			values, ok := part.Values.(*tree.ValuesIn)
+			if !ok {
+				return nil, moerr.NewPartitionsMustBeDefined(req, "LIST")
+			}
+			for _, value := range values.ValueList {
+				if err := binder.validatePartitionConstant(req, value); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	defs := make([]*plan.PartitionDef, len(option.Partitions)-offset)
 	for i := range defs {
 		// An empty definition means keep the stored predicate. Avoid copying

@@ -76,13 +76,23 @@ func (s *Service) Create(
 		return err
 	}
 
-	return s.store.Create(
-		ctx,
-		def,
-		stmt,
-		metadata,
-		txnOp,
-	)
+	if err = s.store.Create(ctx, def, stmt, metadata, txnOp); err != nil {
+		return err
+	}
+	if txnOp != nil {
+		txnOp.Set(fmt.Sprintf(createdPartitionKey, tableID), true)
+	}
+	return nil
+}
+
+// The parent is visible to CREATE itself before its children exist. Publish
+// readiness only after the last child and index have been installed. Physical
+// IDs are unique, and tableOps controls visibility after statement rollback.
+const createdPartitionKey = "partitionservice.created.%d"
+
+func PartitionCreated(op client.TxnOperator, id uint64) bool {
+	_, ok := op.Get(fmt.Sprintf(createdPartitionKey, id))
+	return ok
 }
 
 func (s *Service) Redefine(

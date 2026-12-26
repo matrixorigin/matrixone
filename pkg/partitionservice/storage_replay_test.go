@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -181,9 +182,16 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 	}
 }
 
-type visibilityReplayTxn struct{ client.TxnOperator }
+// Keep replay local to the planner fixture. A second txn client would
+// replace the mock optimizer's service runtime and its SQL executor.
+type visibilityReplayTxn struct {
+	client.TxnOperator
+	cache sync.Map
+}
 
-func (*visibilityReplayTxn) Delete(string) {}
+func (op *visibilityReplayTxn) Set(key string, value any)  { op.cache.Store(key, value) }
+func (op *visibilityReplayTxn) Get(key string) (any, bool) { return op.cache.Load(key) }
+func (op *visibilityReplayTxn) Delete(key string)          { op.cache.Delete(key) }
 
 type visibilityReplayRelation struct {
 	engine.Relation
@@ -365,6 +373,7 @@ func TestRepartitionResizeReplay(t *testing.T) {
 				require.Equal(t, action.count, fresh.PartitionOption.PartBy.Num)
 				children := make(map[string]bool)
 				exec.onCreate = func(sql string, opts executor.StatementOption) {
+					require.False(t, partitionservice.PartitionCreated(txn, def.TblId))
 					child := parse(sql).(*tree.CreateTable)
 					require.Nil(t, child.PartitionOption)
 					require.Contains(t, sql, "keep")
@@ -377,6 +386,7 @@ func TestRepartitionResizeReplay(t *testing.T) {
 					visibilityReplayEngine{t: t, txn: txn, def: def}, sqlplan.ValidatePartitionGeneratedDeclarations)
 				service := partitionservice.NewService(partitionservice.Config{}, physical)
 				require.NoError(t, service.Create(ctx, def.TblId, fresh, txn))
+				require.True(t, partitionservice.PartitionCreated(txn, def.TblId))
 				require.Len(t, children, int(action.count))
 				if tc.legacy {
 					// The intermediate NULL is valid only with its private marker.

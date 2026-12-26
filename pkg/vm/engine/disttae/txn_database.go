@@ -122,8 +122,7 @@ func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (eng
 	// get relation from the txn created tables cache: created by this txn
 	if !openSys {
 		if v := txn.tableOps.existAndActive(key); v != nil {
-			v.proc.Store(p)
-			return v, nil
+			return openCreatedTable(ctx, v, p)
 		}
 	}
 

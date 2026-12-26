@@ -886,12 +886,14 @@ func windowValidationPrivilegeCarrier(node *plan.Node) *plan.Node {
 	}
 
 	carrier := &plan.Node{
-		NodeType:     node.NodeType,
-		ObjRef:       DeepCopyObjectRef(node.ObjRef),
-		ParentObjRef: DeepCopyObjectRef(node.ParentObjRef),
-		ScanSnapshot: DeepCopySnapshot(node.ScanSnapshot),
-		OriginViews:  append([]string(nil), node.OriginViews...),
-		DirectView:   node.DirectView,
+		NodeType:       node.NodeType,
+		PartitionNames: slices.Clone(node.PartitionNames),
+		NotCacheable:   node.NotCacheable,
+		ObjRef:         DeepCopyObjectRef(node.ObjRef),
+		ParentObjRef:   DeepCopyObjectRef(node.ParentObjRef),
+		ScanSnapshot:   DeepCopySnapshot(node.ScanSnapshot),
+		OriginViews:    append([]string(nil), node.OriginViews...),
+		DirectView:     node.DirectView,
 	}
 	if node.TableDef != nil {
 		// Authorization and view validation need table type and temporary
@@ -936,9 +938,10 @@ func windowValidationPrivilegeCarrier(node *plan.Node) *plan.Node {
 // table-class authorization contexts while coalescing repeated references to
 // one relation.
 func windowValidationPrivilegeCarrierKey(node *plan.Node) string {
-	return fmt.Sprintf("%d/%v/%v/%v/%s/%s/%s/%t/%s", node.NodeType, node.ObjRef,
+	return fmt.Sprintf("%d/%v/%v/%v/%s/%s/%s/%t/%s/%q/%t", node.NodeType, node.ObjRef,
 		node.ParentObjRef, node.ScanSnapshot, strings.Join(node.OriginViews, "\x00"), node.DirectView,
-		node.GetTableDef().GetTableType(), node.GetTableDef().GetIsTemporary(), node.GetTableDef().GetTblFunc().GetName())
+		node.GetTableDef().GetTableType(), node.GetTableDef().GetIsTemporary(), node.GetTableDef().GetTblFunc().GetName(),
+		node.PartitionNames, node.NotCacheable)
 }
 
 // mergeWindowValidationDependencies retains the catalog closure discovered

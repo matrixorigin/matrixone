@@ -1290,6 +1290,10 @@ func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
 	case *tree.CreatePitr, *tree.DropDatabase, *tree.CloneTable:
 		return true
 	case *tree.AlterTable:
+		// In-place partition DDL can replace child IDs without changing the parent version.
+		if ddl.PartitionOption != nil {
+			return true
+		}
 		for _, opt := range ddl.Options {
 			if rename, ok := opt.(*tree.AlterOptionTableName); ok && rename.Name != nil && rename.Name.GetDBName() != "" {
 				return true

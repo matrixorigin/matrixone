@@ -224,6 +224,7 @@ func TestPartitionDDLR2Wire(t *testing.T) {
 					require.NoError(t, err)
 					defer reader.Close()
 					exec(reader, "create database subscribed from sys publication partition_source", "use subscribed")
+					require.Equal(t, []int{1}, rows(reader, p0))
 					require.Empty(t, rows(reader, p0+" limit 0"))
 					_, err = reader.ExecContext(ctx, "select id from t partition(missing) limit 0")
 					var me *mysql.MySQLError

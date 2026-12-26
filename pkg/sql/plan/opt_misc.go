@@ -683,6 +683,10 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 // already pushed into a scan. Do not assume other operators are discardable.
 func (builder *QueryBuilder) canDiscardJoinInput(nodeID int32) bool {
 	node := builder.qry.Nodes[nodeID]
+	// A named scan must still validate the layout on subsequent executions.
+	if len(node.PartitionNames) != 0 {
+		return false
+	}
 	if node.NodeType != plan.Node_TABLE_SCAN && node.NodeType != plan.Node_JOIN {
 		return false
 	}

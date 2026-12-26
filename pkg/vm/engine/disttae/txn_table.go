@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -50,6 +51,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -151,24 +153,39 @@ func newTxnTable(
 	item cache.TableItem,
 ) (engine.Relation, error) {
 	txn := db.getTxn()
-	process := txn.proc
-	eng := txn.engine
+	origin := newTxnTableWithItem(db, item, txn.proc, txn.engine)
+	return openTxnTable(ctx, origin, txn.proc, item.IsPartitionTable(), item.IsIndexTable())
+}
 
-	tbl := &txnTableDelegate{
-		origin: newTxnTableWithItem(
-			db,
-			item,
-			process,
-			eng,
-		),
+// tableOps owns the raw relation used by CREATE. Build a fresh delegate
+// on open and Reset so a subsequent ADD/DROP/TRUNCATE cannot leave old
+// children attached to that transaction-local object.
+func openCreatedTable(ctx context.Context, origin *txnTable, proc *process.Process) (engine.Relation, error) {
+	origin.proc.Store(proc)
+	flags := origin.extraInfo.GetFeatureFlag()
+	partitioned, index := features.IsPartitioned(flags), features.IsIndexTable(flags)
+	if !partitioned && !index {
+		return origin, nil
 	}
+	id := origin.tableId
+	if index {
+		id = origin.extraInfo.ParentTableID
+	}
+	if !partitionservice.PartitionCreated(origin.db.op, id) {
+		return origin, nil
+	}
+	return openTxnTable(ctx, origin, proc, partitioned, index)
+}
 
+func openTxnTable(ctx context.Context, origin *txnTable, process *process.Process, partitioned, index bool) (engine.Relation, error) {
+	db := origin.db
+	tbl := &txnTableDelegate{origin: origin}
 	ps := process.GetPartitionService()
-	if ps.Enabled() && item.IsIndexTable() {
-		_, _, r, err := eng.GetRelationById(
+	if ps.Enabled() && index {
+		_, _, r, err := origin.eng.GetRelationById(
 			ctx,
 			db.op,
-			item.ExtraInfo.ParentTableID,
+			origin.extraInfo.ParentTableID,
 		)
 		if err != nil && !strings.Contains(err.Error(), "can not find table by id") {
 			return nil, err
@@ -179,13 +196,11 @@ func newTxnTable(
 	tbl.isLocal = tbl.isLocalFunc
 
 	if db.databaseId != catalog.MO_CATALOG_ID {
-		if ps.Enabled() && (item.IsPartitionTable() || tbl.IsPartitionIndexTable()) {
-			proc := tbl.origin.proc.Load()
-
+		if ps.Enabled() && (partitioned || tbl.IsPartitionIndexTable()) {
 			var combined *combinedTxnTable
-			id := item.Id
-			if !item.IsPartitionTable() {
-				id = item.ExtraInfo.ParentTableID
+			id := origin.tableId
+			if !partitioned {
+				id = origin.extraInfo.ParentTableID
 			}
 			metadata, err := ps.GetPartitionMetadata(ctx, id, db.op)
 			if err != nil {
@@ -194,12 +209,12 @@ func newTxnTable(
 			if len(metadata.Partitions) > 0 {
 				tbl.combined.layout = &metadata.Partitions[0]
 			}
-			if item.IsPartitionTable() {
+			if partitioned {
 				combined = newCombinedTxnTable(
 					tbl.origin,
-					getPartitionTableFunc(proc, metadata, db),
-					getPruneTablesFunc(proc, metadata, db, tbl.origin),
-					getPartitionPrunePKFunc(proc, metadata, db),
+					getPartitionTableFunc(process, metadata, db),
+					getPruneTablesFunc(process, metadata, db, tbl.origin),
+					getPartitionPrunePKFunc(process, metadata, db),
 				)
 			} else {
 				relations, err := tbl.getPartitionIndexesTables(process, metadata)
@@ -222,7 +237,7 @@ func newTxnTable(
 		tbl.shard.is = false
 
 		if tbl.shard.service.Config().Enable {
-			tableID, policy, is, err := tbl.shard.service.GetShardInfo(item.Id)
+			tableID, policy, is, err := tbl.shard.service.GetShardInfo(origin.tableId)
 			if err != nil {
 				return nil, err
 			}

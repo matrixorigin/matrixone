@@ -233,6 +233,11 @@ func (p *PartitionBinder) constructRangeExpression(
 		if _, prevIsMax := condition2.(*tree.MaxValue); prevIsMax {
 			return nil, moerr.NewErrPartitionMaxvalue(ctx)
 		}
+		// The predecessor may have been retained across DROP without
+		// rebinding. Older catalogs could persist a column as a bound.
+		if err := p.validatePartitionConstant(ctx, condition2); err != nil {
+			return nil, err
+		}
 		if !isMaxValue {
 			// check strictly increasing: condition2 < condition1
 			lt := tree.NewComparisonExpr(tree.LESS_THAN, condition2, condition1)
@@ -245,8 +250,8 @@ func (p *PartitionBinder) constructRangeExpression(
 			if err != nil {
 				return nil, err
 			}
-			vec, err := exec.Eval(p.builder.compCtx.GetProcess(), []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			defer exec.Free()
+			vec, err := exec.Eval(p.builder.compCtx.GetProcess(), []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -316,8 +321,8 @@ func (p *PartitionBinder) constructListExpression(
 		if err != nil {
 			return false, err
 		}
-		vec, err := exec.Eval(p.builder.compCtx.GetProcess(), []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 		defer exec.Free()
+		vec, err := exec.Eval(p.builder.compCtx.GetProcess(), []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 		if err != nil {
 			return false, err
 		}

@@ -1267,8 +1267,12 @@ func (tbl *txnTableDelegate) Reset(op client.TxnOperator) error {
 			)
 		}
 		if created := txn.tableOps.existAndActive(key); created != nil {
-			created.proc.Store(txn.proc)
-			return tbl.bindRelation(created)
+			ctx := defines.AttachAccountId(txn.proc.Ctx, created.accountId)
+			rel, err := openCreatedTable(ctx, created, txn.proc)
+			if err != nil {
+				return err
+			}
+			return tbl.bindRelation(rel)
 		}
 	}
 	if txn.tableCache != nil {
