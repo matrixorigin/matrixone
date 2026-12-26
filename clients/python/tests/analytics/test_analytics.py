@@ -193,6 +193,31 @@ def test_wide_median_decimal_protocol_to_arrow(length, expected):
     assert batch.column(0).to_pylist() == [Decimal("1.5")]
 
 
+@pytest.mark.parametrize(
+    "source_type,target_type,value",
+    [
+        (pa.decimal128(10, 0), pa.float32(), "16777217"),
+        (pa.decimal128(30, 0), pa.float64(), "-9007199254740993"),
+        (pa.decimal128(10, 1), pa.float64(), "0.1"),
+        (pa.decimal256(40, 0), pa.float32(), "1E+39"),
+    ],
+)
+def test_decimal_result_rejects_inexact_float(source_type, target_type, value):
+    source = pa.schema([("amount", source_type)])
+    target = pa.schema([("amount", target_type)])
+    with pytest.raises(ValueError, match="Lossy decimal-to-float conversion in result column amount"):
+        _rows_to_batch([(None,), (Decimal("1"),), (Decimal(value),)], source, target)
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_decimal_result_preserves_exact_float_and_null(dtype):
+    source = pa.schema([("amount", pa.decimal128(12, 2))])
+    target = pa.schema([("amount", dtype)])
+    batch = _rows_to_batch([(Decimal("-1.25"),), (None,), (Decimal("0.00"),)], source, target)
+    assert batch.schema == target
+    assert batch.column(0).to_pylist() == [-1.25, None, 0.0]
+
+
 def test_wide_median_arrow_query(analytics):
     from pymysql.constants import FIELD_TYPE, FLAG
 
