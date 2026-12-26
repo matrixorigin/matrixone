@@ -30,6 +30,20 @@ PRE_INSERT checks constraints and builds keys by target column position.
 The optimizer must retain the projection that puts the input in target order,
 even when an input assertion sits between the projection and PRE_INSERT.
 Rebinding the assertion alone would leave PRE_INSERT reading source order.
+After CHECK, publish the entire assigned row and its ordinal under a fresh
+binding tag. The shared input sink must retain columns that the constraint
+itself never reads.
+
+A displaced input can delete a stored row even if no partition would accept
+the input. For a keyed LIST or RANGE batch, PRE_INSERT checks the assigned
+images on the transaction coordinator before arbitration. It loads the
+partition predicates at execution, so a prepared statement sees ADD and
+DROP PARTITION. The check uses the writer's physical row selection,
+including its treatment of NULL. It keeps one bit per input row in the
+current batch and releases each predicate executor before the next one.
+A single VALUES row or an input without conflict keys always reaches the
+writer. HASH and KEY cover their full domains. These paths need no extra
+validation.
 
 * A new row survives if it is the last input on every key in which it
   participates. The first later equal key either removes it or finds that
@@ -145,6 +159,13 @@ or UNIQUE key fixes every routing input. A nullable UNIQUE key is safe
 here because a NULL key cannot select a stored row. A prefix match or a
 lossy comparison cannot prove that the routing values are identical.
 Keep both phases in those cases.
+
+Within this two-phase path, identical routing vectors at execution can
+share the same partition batches across the two phases. Compare every
+routing column. Different vectors need identical fixed-width types, flat
+encoding, no NULLs and byte-for-byte equality. If that proof fails,
+partition each image separately. In either case finish all deletes before
+starting inserts and keep distinct writer state for the two phases.
 
 The PK validation scan can capture raw stored columns directly. Prefixes,
 collation weights and serialized keys have their own projection slots.

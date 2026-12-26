@@ -323,27 +323,7 @@ func (op *PartitionMultiUpdate) writeTarget(
 		return op.writePartitionKeyUpdate(proc, target, filtered)
 	}
 
-	contexts := clonePartitionTargetContexts(target.contexts)
-	route := target.routes[0]
-	res, err := partitionprune.Prune(proc, filtered, route.meta, route.column)
-	if err != nil {
-		return err
-	}
-	defer res.Close()
-	if res.Empty() {
-		panic("Prune result is empty")
-	}
-
-	res.Iter(func(p partition.Partition, bat *batch.Batch) bool {
-		partitionContexts, resolveErr := op.resolvePartitionContexts(proc, target, contexts, p)
-		if resolveErr != nil {
-			err = resolveErr
-			return false
-		}
-		err = op.callRawTarget(proc, target, partitionContexts, p.PartitionID, bat)
-		return err == nil
-	})
-	return err
+	return op.writePartitionPhases(proc, target, target.routes[0], filtered, clonePartitionTargetContexts(target.contexts))
 }
 
 func (op *PartitionMultiUpdate) selectPartitionTargetRows(
@@ -424,18 +404,41 @@ func (op *PartitionMultiUpdate) writePartitionKeyUpdate(
 	hasDeletes := slices.ContainsFunc(target.contexts, func(ctx *MultiUpdateCtx) bool {
 		return len(ctx.DeleteCols) > 0 && !input.Vecs[ctx.DeleteCols[0]].AllNull()
 	})
+	inserts := clonePartitionPhaseContexts(target.contexts, false)
 	if hasDeletes {
-		deleteContexts := clonePartitionPhaseContexts(target.contexts, true)
-		if err := op.writePartitionPhase(
-			proc, target, deleteContexts, target.routes[0], input,
-		); err != nil {
+		deletes := clonePartitionPhaseContexts(target.contexts, true)
+		// REPLACE consumes the routed rows read-only. Keep both writer
+		// phases and their order, even when they can share one split.
+		if op.raw.CountDeleteAffectRows && identicalPartitionKeys(input, target.contexts[0].PartitionCols) {
+			return op.writePartitionPhases(proc, target, target.routes[0], input, deletes, inserts)
+		}
+		if err := op.writePartitionPhases(proc, target, target.routes[0], input, deletes); err != nil {
 			return err
 		}
 	}
-	insertContexts := clonePartitionPhaseContexts(target.contexts, false)
-	return op.writePartitionPhase(
-		proc, target, insertContexts, target.routes[1], input,
-	)
+	return op.writePartitionPhases(proc, target, target.routes[1], input, inserts)
+}
+
+// The first half holds the stored routing columns, the second the assigned
+// ones. Compare physical fixed-width values only. A single changed value,
+// NULL or unsupported encoding leaves the two independent routes intact.
+func identicalPartitionKeys(input *batch.Batch, cols []int) bool {
+	n := len(cols) / 2
+	if n == 0 || n*2 != len(cols) {
+		return false
+	}
+	for i, old := range cols[:n] {
+		a, b := input.Vecs[old], input.Vecs[cols[i+n]]
+		if a == b {
+			continue
+		}
+		if *a.GetType() != *b.GetType() || a.GetType().IsVarlen() || a.IsDict() || b.IsDict() ||
+			a.IsConst() || b.IsConst() || a.HasNull() || b.HasNull() ||
+			!bytes.Equal(a.UnsafeGetRawData(), b.UnsafeGetRawData()) {
+			return false
+		}
+	}
+	return true
 }
 
 func clonePartitionTargetContexts(contexts []*MultiUpdateCtx) []*MultiUpdateCtx {
@@ -460,17 +463,8 @@ func clonePartitionPhaseContexts(
 	contexts []*MultiUpdateCtx,
 	deletePhase bool,
 ) []*MultiUpdateCtx {
-	cloned := make([]*MultiUpdateCtx, len(contexts))
-	for i, ctx := range contexts {
-		cloned[i] = ctx.clone()
-		// Partition-key moves share the selection result across delete and
-		// insert phases, so neither phase may count semantic selectors again.
-		cloned[i].DedupByTargetRowID = false
-		cloned[i].SuppressPhysicalAffectedRows = len(cloned[i].AffectedRowsCols) > 0 ||
-			cloned[i].AffectedRowsWeightCol != nil
-		cloned[i].AffectedRowsCols = nil
-		cloned[i].AffectedRowsWeightCol = nil
-		cloned[i].PhysicalChangedRowsCol = nil
+	cloned := clonePartitionTargetContexts(contexts)
+	for i := range cloned {
 		if deletePhase {
 			cloned[i].InsertCols = nil
 		} else {
@@ -480,32 +474,32 @@ func clonePartitionPhaseContexts(
 	return cloned
 }
 
-func (op *PartitionMultiUpdate) writePartitionPhase(
+func (op *PartitionMultiUpdate) writePartitionPhases(
 	proc *process.Process,
 	target *partitionUpdateTarget,
-	contexts []*MultiUpdateCtx,
 	route partitionRoute,
 	input *batch.Batch,
+	phases ...[]*MultiUpdateCtx,
 ) error {
 	res, err := partitionprune.Prune(proc, input, route.meta, route.column)
 	if err != nil {
 		return err
 	}
 	defer res.Close()
-	if res.Empty() {
-		return nil
-	}
-
-	res.Iter(func(p partition.Partition, bat *batch.Batch) bool {
-		partitionContexts, resolveErr := op.resolvePartitionContexts(proc, target, contexts, p)
-		if resolveErr != nil {
-			err = resolveErr
-			return false
+	for _, contexts := range phases {
+		res.Iter(func(p partition.Partition, bat *batch.Batch) bool {
+			var resolved []*MultiUpdateCtx
+			resolved, err = op.resolvePartitionContexts(proc, target, contexts, p)
+			if err == nil {
+				err = op.callRawTarget(proc, target, resolved, p.PartitionID, bat)
+			}
+			return err == nil
+		})
+		if err != nil {
+			return err
 		}
-		err = op.callRawTarget(proc, target, partitionContexts, p.PartitionID, bat)
-		return err == nil
-	})
-	return err
+	}
+	return nil
 }
 
 func (op *PartitionMultiUpdate) callRawTarget(

@@ -644,3 +644,19 @@ func TestMultiUpdateCtxClonePartitionCols(t *testing.T) {
 	cloned.ObjRef.ObjName = "modified"
 	require.Equal(t, "t1", original.ObjRef.ObjName, "original ObjRef should be unchanged")
 }
+
+func TestIdenticalPartitionKeys(t *testing.T) {
+	mp := testutil.NewProcess(t).Mp()
+	b := batch.NewWithSize(6)
+	defer b.Clean(mp)
+	for i := range 4 {
+		b.Vecs[i] = testutil.NewInt32Vector(3, types.T_int32.ToType(), mp, false, nil, []int32{0, 1, 2})
+	}
+	b.Vecs[4] = testutil.NewInt32Vector(3, types.T_int32.ToType(), mp, false, nil, []int32{0, 1, 3})
+	b.Vecs[5] = testutil.NewInt32Vector(3, types.T_int32.ToType(), mp, false, []bool{true, false, false}, []int32{0, 1, 2})
+	b.SetRowCount(3)
+	require.True(t, identicalPartitionKeys(b, []int{0, 2}))
+	require.True(t, identicalPartitionKeys(b, []int{0, 1, 2, 3}))
+	require.False(t, identicalPartitionKeys(b, []int{0, 1, 2, 4}))
+	require.False(t, identicalPartitionKeys(b, []int{0, 5}))
+}
