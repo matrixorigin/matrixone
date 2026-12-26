@@ -592,7 +592,39 @@ const (
 )
 
 func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
-	return b.resolveColRef(astExpr, depth, isRoot, nil)
+	ref, err := b.resolveColRef(astExpr, depth, isRoot, nil)
+	if err != nil || depth != 0 || ref == nil || !types.T(ref.Typ.Id).IsDecimal() {
+		return ref, err
+	}
+
+	// The parent resolves the name. Only the consuming binder knows if
+	// this reference needs working precision or the visible SQL value.
+	var binding *Binding
+	var pos int32
+	if col := ref.GetCol(); col != nil {
+		binding, pos = b.ctx.bindingByTag[col.RelPos], col.ColPos
+	} else if corr := ref.GetCorr(); corr != nil {
+		for scope := b.ctx.parent; scope != nil; scope = scope.parent {
+			if binding = scope.bindingByTag[corr.RelPos]; binding != nil {
+				pos = corr.ColPos
+				break
+			}
+		}
+	}
+	if binding == nil {
+		return ref, nil
+	}
+	display, ok := binding.quotients.columns[pos]
+	if !ok {
+		return ref, nil
+	}
+	if corr, hidden := ref.GetCorr(), display.digits.GetCol(); corr != nil && hidden != nil {
+		display.digits = &Expr{Typ: display.digits.Typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{
+			RelPos: corr.RelPos, ColPos: hidden.ColPos, Depth: corr.Depth,
+		}}}
+	}
+	_, filter := b.impl.(*WhereBinder)
+	return b.divisionReference(ref, display, filter || !binding.quotients.filterOnly)
 }
 
 // A subquery in an aggregate argument runs before grouping. Its outer
@@ -734,18 +766,6 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 					ColPos: colPos,
 					Depth:  depth,
 				},
-			}
-		}
-		if binding != nil && binding.quotients.display != nil {
-			if display, ok := binding.quotients.display[colPos]; ok {
-				_, filter := b.impl.(*WhereBinder)
-				scale := binding.quotients.scales[colPos]
-				if hidden := scale.digits.GetCol(); hidden != nil && depth > 0 {
-					scale.digits = &Expr{Typ: scale.digits.Typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{
-						RelPos: relPos, ColPos: hidden.ColPos, Depth: depth,
-					}}}
-				}
-				return b.divisionReference(expr, display, scale, filter || !binding.quotients.filterOnly)
 			}
 		}
 		// Preserve the column's correlation depth inside its display wrapper.
@@ -914,8 +934,13 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		returnExpr.GetSub().Typ = plan.SubqueryRef_EXISTS
 	} else if rowSize == 1 {
 		returnExpr.Typ = subCtx.results[0].Typ
-		if display, ok := subCtx.quotients.display[0]; ok && subCtx.division.working {
-			b.division.remember(returnExpr, divisionDisplay{typ: display})
+		if display, ok := subCtx.quotients.columns[0]; ok && subCtx.division.working {
+			// A selector can depend on the outer row. Local inputs already
+			// travel in this scalar's projection, never a second subquery.
+			if display.digits != nil && hasCorrCol(display.digits) {
+				display.digits, _ = decreaseDepth(DeepCopyExpr(display.digits))
+			}
+			b.division.remember(returnExpr, display)
 		}
 	}
 
@@ -3215,10 +3240,91 @@ func (b *baseBinder) bindAggregateCall(name string, call *tree.FuncExpr, depth i
 	} else {
 		result, err = b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	}
-	if display, ok := b.division.display[result]; ok && b.ctx != nil {
-		b.ctx.division.remember(result, divisionDisplay{typ: display.typ})
+	display, ok := b.division.display[result]
+	if !ok || b.ctx == nil || err != nil {
+		return result, err
 	}
-	return result, err
+	if working && call.WindowSpec == nil && (name == "min" || name == "max" || name == "sum") {
+		value := result.GetF().Args[0]
+		if arg := b.division.display[value]; arg.inputs != nil || arg.digits != nil {
+			op, err := b.prepareDivisionOperand(value)
+			if err != nil {
+				return nil, err
+			}
+			// A materialized group combines inputs at their declared scale.
+			// A primary-key group cannot combine multiple source rows.
+			if op.digits != nil && len(b.ctx.groups) > 0 &&
+				!(len(b.ctx.bindings) == 1 && b.builder.groupByIncludesPrimaryKey(b.ctx, b.ctx.bindings[0])) {
+				stored, err := b.declaredDivision(value)
+				if err != nil {
+					return nil, err
+				}
+				return b.bindFunction(name, []*Expr{stored})
+			}
+			// Preserve the working input even when all arms use the same
+			// scale. In that case there is no companion aggregate.
+			if op.value != value {
+				result, err = b.bindFunction(name, []*Expr{op.value})
+				if err != nil {
+					return nil, err
+				}
+			}
+			display.selectedScale = op.selectedScale
+		}
+	}
+	b.ctx.division.remember(result, display)
+	return result, nil
+}
+
+// A nested division needs the winning row's scale for MIN/MAX and the
+// greatest contributing scale for SUM. Allocate the companion only once,
+// in the same group and only when an operand actually consumes it.
+func (b *baseBinder) aggregateScale(pos int32) (selectedScale, error) {
+	source := b.ctx.aggregates[pos]
+	display := b.ctx.division.display[source]
+	if col := display.digits.GetCol(); col != nil && col.RelPos == b.ctx.aggregateTag {
+		return display.selectedScale, nil
+	}
+	f := source.GetF()
+	digits, key := DeepCopyExpr(display.digits), DeepCopyExpr(f.Args[0])
+	var agg *Expr
+	var err error
+	switch f.Func.ObjName {
+	case "sum":
+		present, err := b.bindFunction("isnotnull", []*Expr{key})
+		if err != nil {
+			return selectedScale{}, err
+		}
+		scale, err := b.bindFunction("if", []*Expr{present, digits, makePlan2Int64ConstExprWithType(0)})
+		if err != nil {
+			return selectedScale{}, err
+		}
+		agg, err = b.bindFunction("max", []*Expr{scale})
+		if err != nil {
+			return selectedScale{}, err
+		}
+	default:
+		if f.Func.ObjName == "min" {
+			key, err = b.bindFunction("unary_minus", []*Expr{key})
+			if err != nil {
+				return selectedScale{}, err
+			}
+		}
+		// Equal extrema can arrive in any order. Keep the finer scale.
+		agg, err = b.bindFunction("max_by", []*Expr{digits, key, DeepCopyExpr(digits)})
+		if err != nil {
+			return selectedScale{}, err
+		}
+	}
+	// As for a scalar selector, never execute a volatile companion.
+	// Only exactQuotient knows whether this precision is actually needed.
+	if scalarResultMayChangeWhenRepeated(agg) {
+		return selectedScale{digits: agg, minimum: display.minimum}, nil
+	}
+	display.digits = GetColExpr(agg.Typ, b.ctx.aggregateTag, int32(len(b.ctx.aggregates)))
+	b.ctx.aggregates = append(b.ctx.aggregates, agg)
+	b.ctx.division.remember(source, display)
+	return display.selectedScale, nil
 }
 
 func (d *divisionContext) remember(expr *Expr, display divisionDisplay) {
@@ -3242,17 +3348,17 @@ func (b *baseBinder) resultColumn(ref *Expr, err error) (*Expr, error) {
 		source = b.ctx.windows[col.ColPos].GetW().WindowFunc
 	}
 	if display, ok := b.ctx.division.display[source]; ok {
-		return b.divisionReference(ref, display.typ, selectedScale{}, true)
+		return b.divisionReference(ref, display, true)
 	}
 	return ref, nil
 }
 
-func (b *baseBinder) divisionReference(ref *Expr, display Type, scale selectedScale, transparent bool) (*Expr, error) {
-	display.NotNullable = ref.Typ.NotNullable
+func (b *baseBinder) divisionReference(ref *Expr, display divisionDisplay, transparent bool) (*Expr, error) {
+	display.typ.NotNullable = ref.Typ.NotNullable
 	if !transparent || !b.division.working {
-		return appendCastBeforeExpr(b.GetContext(), ref, display)
+		return appendCastBeforeExpr(b.GetContext(), ref, display.typ)
 	}
-	b.division.remember(ref, divisionDisplay{typ: display, selectedScale: scale})
+	b.division.remember(ref, display)
 	return ref, nil
 }
 
@@ -3519,6 +3625,11 @@ func (b *baseBinder) prepareDivisionOperand(arg *Expr) (divisionOperand, error) 
 	}
 	op.display = d.typ.Scale
 	if d.digits != nil {
+		if col := arg.GetCol(); col != nil && b.ctx != nil && col.RelPos == b.ctx.aggregateTag {
+			var err error
+			op.selectedScale, err = b.aggregateScale(col.ColPos)
+			return op, err
+		}
 		op.selectedScale = d.selectedScale
 	}
 	if d.inputs == nil {

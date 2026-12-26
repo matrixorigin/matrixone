@@ -8196,7 +8196,7 @@ func (builder *QueryBuilder) singleInputRow(ctx *BindContext, aggregate bool) bo
 // A membership predicate needs only a match. Other DISTINCT consumers
 // compare stored values unless the projection is already unique.
 func (builder *QueryBuilder) distinctStoresQuotients(ctx *BindContext) bool {
-	if !ctx.isDistinct || len(ctx.quotients.display) == 0 || ctx.memberConsumer == quantifiedMember ||
+	if !ctx.isDistinct || len(ctx.quotients.columns) == 0 || ctx.memberConsumer == quantifiedMember ||
 		builder.singleInputRow(ctx, len(ctx.aggregates) > 0) {
 		return false
 	}
@@ -8232,13 +8232,13 @@ func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
 	if builder.distinctStoresQuotients(ctx) {
 		// A constant cannot distinguish two rows. Keep its working value
 		// for HAVING or assignment even when other keys need grouping.
-		for pos, display := range ctx.quotients.display {
+		for pos, display := range ctx.quotients.columns {
 			if !function.IsRuntimeConstant(ctx.projects[pos]) {
-				ctx.projects[pos], err = appendCastBeforeExpr(builder.GetContext(), ctx.projects[pos], display)
+				ctx.projects[pos], err = appendCastBeforeExpr(builder.GetContext(), ctx.projects[pos], display.typ)
 				if err != nil {
 					return
 				}
-				delete(ctx.quotients.display, pos)
+				delete(ctx.quotients.columns, pos)
 			}
 		}
 	}
@@ -10250,26 +10250,43 @@ func (builder *QueryBuilder) flattenProjectionSubqueries(ctx *BindContext, nodeI
 	return nodeID, nil
 }
 
-// Carry row-dependent precision beside a merged derived column, without
-// adding a heading or making it part of a DISTINCT key. Unused slots are
-// pruned with the other hidden projections. Never evaluate a volatile
-// selector twice: retain it only for the consumer's repeatability check.
-func (q projectedQuotients) projectScales(projects []*Expr, tag int32) []*Expr {
-	if len(q.scales) == 0 {
-		return projects
+// Physical scale slots follow the selected row through the same projection
+// and sort as the value. Keep them out of the logical result (in particular,
+// a scalar subquery must still return exactly one column).
+func (builder *QueryBuilder) projectScales(ctx *BindContext, node *plan.Node) {
+	if len(ctx.quotients.columns) == 0 {
+		return
 	}
-	for i := range projects {
+	tag := node.BindingTags[0]
+	for i := range node.ProjectList {
 		pos := int32(i)
-		scale, ok := q.scales[pos]
-		if !ok || scalarResultMayChangeWhenRepeated(scale.digits) {
+		d, ok := ctx.quotients.columns[pos]
+		if !ok || d.digits == nil || scalarResultMayChangeWhenRepeated(d.digits) {
 			continue
 		}
-		ref := GetColExpr(scale.digits.Typ, tag, int32(len(projects)))
-		projects = append(projects, DeepCopyExpr(scale.digits))
-		scale.digits = ref
-		q.scales[pos] = scale
+		if ctx.memberConsumer == scalarMember {
+			// Constants and outer references need no inner slot. For
+			// mixed expressions pull up only the local inputs.
+			if !exprHasColRef(d.digits) {
+				continue
+			}
+			if hasCorrCol(node.ProjectList[i]) && !hasCorrCol(d.digits) {
+				// Its value is lifted by scalar decorrelation. Keep the
+				// same evaluation boundary for the matching selector.
+				lift := scalarLeafLifter(func(e *Expr) *Expr {
+					return builder.pullupThroughProj(ctx, node, tag, e)
+				})
+				d.digits = lift(d.digits)
+			} else {
+				d.digits = builder.pullupThroughProj(ctx, node, tag, DeepCopyExpr(d.digits))
+			}
+		} else {
+			ref := GetColExpr(d.digits.Typ, tag, int32(len(node.ProjectList)))
+			node.ProjectList = append(node.ProjectList, DeepCopyExpr(d.digits))
+			d.digits = ref
+		}
+		ctx.quotients.columns[pos] = d
 	}
-	return projects
 }
 
 func (builder *QueryBuilder) appendProjectionNode(
@@ -10284,17 +10301,15 @@ func (builder *QueryBuilder) appendProjectionNode(
 		return
 	}
 
-	ctx.projects = ctx.quotients.projectScales(ctx.projects, ctx.projectTag)
-	nodeID = builder.appendNode(&plan.Node{
+	project := &plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  ctx.projects,
 		Children:     []int32{nodeID},
 		BindingTags:  []int32{ctx.projectTag},
 		NotCacheable: notCacheable,
-	}, ctx)
-
-	newNodeID = nodeID
-	return
+	}
+	builder.projectScales(ctx, project)
+	return builder.appendNode(project, ctx), nil
 }
 
 func (builder *QueryBuilder) appendGroupingSetDistinctProjectionNode(
@@ -10495,9 +10510,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
-		if display, ok := ctx.quotients.display[pos]; ok && !ctx.division.working {
+		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {
 			var err error
-			ref, err = appendCastBeforeExpr(builder.GetContext(), ref, display)
+			ref, err = appendCastBeforeExpr(builder.GetContext(), ref, display.typ)
 			if err != nil {
 				return 0, err
 			}
@@ -10506,13 +10521,14 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
-	ctx.results = ctx.quotients.projectScales(ctx.results, ctx.resultTag)
-	return builder.appendNode(&plan.Node{
+	project := &plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		ProjectList: ctx.results,
 		Children:    []int32{nodeID},
 		BindingTags: []int32{ctx.resultTag},
-	}, ctx), nil
+	}
+	builder.projectScales(ctx, project)
+	return builder.appendNode(project, ctx), nil
 }
 
 type helpFunc struct {
@@ -10841,23 +10857,21 @@ func bindProjectionExprWithNumericTarget(
 	}
 	if display, ok := projectionBinder.division.display[expr]; ok &&
 		(testsAlias || ctx.isDistinct || ctx.memberConsumer == scalarMember || ctx.memberConsumer == derivedMember) {
-		if ctx.quotients.display == nil {
-			ctx.quotients.display = make(map[int32]Type)
-		}
-		ctx.quotients.display[int32(projectIdx)] = display.typ
-		if ctx.memberConsumer == derivedMember && ctx.division.working && (display.inputs != nil || display.digits != nil) {
+		column := divisionDisplay{typ: display.typ}
+		if ctx.division.working && (ctx.memberConsumer == derivedMember || ctx.memberConsumer == scalarMember) &&
+			(display.inputs != nil || display.digits != nil) {
 			op, err := projectionBinder.prepareDivisionOperand(expr)
 			if err != nil {
 				return nil, err
 			}
-			if op.digits != nil {
-				if ctx.quotients.scales == nil {
-					ctx.quotients.scales = make(map[int32]selectedScale)
-				}
-				ctx.quotients.scales[int32(projectIdx)] = op.selectedScale
-				expr = op.value
-			}
+			// A fixed scale needs no hidden column, but the value can
+			// still need more digits than its standalone overload keeps.
+			expr, column.selectedScale = op.value, op.selectedScale
 		}
+		if ctx.quotients.columns == nil {
+			ctx.quotients.columns = make(map[int32]divisionDisplay)
+		}
+		ctx.quotients.columns[int32(projectIdx)] = column
 	}
 	return expr, err
 }

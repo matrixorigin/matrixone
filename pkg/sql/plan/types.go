@@ -797,11 +797,10 @@ type selectedScale struct {
 	minimum int32
 }
 
-// A derived binding shares the projection's sparse type map. Slot numbers
-// are stable even when flattening rewrites a subquery into a column.
+// Keep display and working precision together across query blocks.
+// Positions survive flattening, unlike the original expression pointers.
 type projectedQuotients struct {
-	display    map[int32]Type
-	scales     map[int32]selectedScale
+	columns    map[int32]divisionDisplay
 	filterOnly bool
 }
 
