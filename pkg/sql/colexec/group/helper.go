@@ -1684,7 +1684,14 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	if used < 0 {
 		return false, process.ErrExecutionResourceInvalid
 	}
-	limit, err := ctr.memoryGrowthParticipant.RetainedLimit(uint64(used))
+	// Leave room for the first spill allocation only when the resident
+	// state can be merged on reload. A single-stage UDA cannot recover
+	// from an early spill request, so keep its ordinary growth share.
+	var margin uint64
+	if ctr.canSpill() {
+		margin = uint64(used) / 8
+	}
+	limit, err := ctr.memoryGrowthParticipant.RetainedLimitWithSpillMargin(uint64(used), margin)
 	if err != nil {
 		ctr.adaptiveLimit = 0
 		return false, err
