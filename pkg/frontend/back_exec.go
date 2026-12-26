@@ -1481,6 +1481,9 @@ func (backSes *backSession) GetShareTxnBackgroundExec(ctx context.Context, newRa
 }
 
 func (backSes *backSession) GetUserDefinedVar(name string) (*UserDefinedVar, error) {
+	if variable := backSes.procedure.output(name); variable != nil {
+		return variable, nil
+	}
 	if backSes.upstream == nil {
 		return nil, moerr.NewInternalError(context.Background(), "do not support user defined var in background exec")
 	}
@@ -1488,6 +1491,9 @@ func (backSes *backSession) GetUserDefinedVar(name string) (*UserDefinedVar, err
 }
 
 func (backSes *backSession) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	if variable := backSes.procedure.output(name); variable != nil {
+		return variable, nil
+	}
 	if backSes.upstream == nil {
 		return nil, moerr.NewInternalErrorNoCtx("do not support user defined var in background exec")
 	}

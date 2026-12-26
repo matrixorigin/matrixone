@@ -176,20 +176,42 @@ func NewProcedureArgDecl(f InOutArgType, n *UnresolvedName, t ResolvableTypeRefe
 	}
 }
 
+// RoutineDefiner stores decoded account components. Their escaping is
+// determined by the SQL mode of the output, not that of the input.
+type RoutineDefiner struct {
+	Username    string
+	Hostname    string
+	CurrentUser bool
+}
+
+func routineFmtCtx(ctx *FmtCtx) *FmtCtx {
+	routine := *ctx
+	routine.quoteSpecialIdentifiers = true
+	if routine.identifierNeedsQuotes == nil {
+		routine.identifierNeedsQuotes = mysqlIdentifierNeedsQuotes
+	}
+	return &routine
+}
+
 // RoutineCharacteristics are declarations, not permission grants or
 // instructions to evaluate a routine outside the caller's session.
 type RoutineCharacteristics struct {
-	Comment     *string
-	Language    string
-	Determinism string
-	DataAccess  string
-	Security    string
+	Comment        *string
+	Language       string
+	LanguageQuoted bool
+	Determinism    string
+	DataAccess     string
+	Security       string
 }
 
 func (c RoutineCharacteristics) Format(ctx *FmtCtx) {
 	if c.Language != "" {
 		ctx.WriteString(" language ")
-		ctx.WriteString(c.Language)
+		if c.LanguageQuoted || mysqlIdentifierNeedsQuotes(c.Language) {
+			ctx.WriteString(sqlquote.StringWithMode(c.Language, ctx.NoBackslashEscape()))
+		} else {
+			ctx.WriteString(c.Language)
+		}
 	}
 	if c.Determinism != "" {
 		ctx.WriteByte(' ')
@@ -209,14 +231,20 @@ func (c RoutineCharacteristics) Format(ctx *FmtCtx) {
 	}
 }
 
-func formatRoutinePrefix(ctx *FmtCtx, replace bool, definer, kind string, ifNotExists bool) {
+func formatRoutinePrefix(ctx *FmtCtx, replace bool, definer *RoutineDefiner, kind string, ifNotExists bool) {
 	ctx.WriteString("create ")
 	if replace {
 		ctx.WriteString("or replace ")
 	}
-	if definer != "" {
+	if definer != nil {
 		ctx.WriteString("definer = ")
-		ctx.WriteString(definer)
+		if definer.CurrentUser {
+			ctx.WriteString("current_user")
+		} else {
+			ctx.WriteString(sqlquote.StringWithMode(definer.Username, ctx.NoBackslashEscape()))
+			ctx.WriteByte('@')
+			ctx.WriteString(sqlquote.StringWithMode(definer.Hostname, ctx.NoBackslashEscape()))
+		}
 		ctx.WriteByte(' ')
 	}
 	ctx.WriteString(kind)
@@ -228,7 +256,7 @@ func formatRoutinePrefix(ctx *FmtCtx, replace bool, definer, kind string, ifNotE
 
 type CreateProcedure struct {
 	IfNotExists     bool
-	Definer         string
+	Definer         *RoutineDefiner
 	Characteristics RoutineCharacteristics
 	Compound        bool
 	statementImpl
@@ -250,9 +278,7 @@ func NewCreateProcedure(replace bool, n *ProcedureName, a ProcedureArgs, lang st
 }
 
 func (node *CreateProcedure) Format(ctx *FmtCtx) {
-	routineCtx := *ctx
-	routineCtx.quoteSpecialIdentifiers = true
-	ctx = &routineCtx
+	ctx = routineFmtCtx(ctx)
 	formatRoutinePrefix(ctx, node.Replace, node.Definer, "procedure", node.IfNotExists)
 
 	node.Name.Format(ctx)
@@ -322,6 +348,7 @@ func (node *DropProcedure) reset() {
 }
 
 func (node *DropProcedure) Format(ctx *FmtCtx) {
+	ctx = routineFmtCtx(ctx)
 	ctx.WriteString("drop procedure ")
 	if node.IfExists {
 		ctx.WriteString("if exists ")
@@ -347,6 +374,7 @@ type CallStmt struct {
 }
 
 func (node *CallStmt) Format(ctx *FmtCtx) {
+	ctx = routineFmtCtx(ctx)
 	ctx.WriteString("call ")
 	node.Name.Format(ctx)
 	ctx.WriteString("(")

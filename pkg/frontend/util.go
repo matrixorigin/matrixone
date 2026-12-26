@@ -459,10 +459,10 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
-	return evalSimplePlanExpr(ctx, planExpr, feSes, targetType)
+	return evalSimplePlanExpr(ctx, planExpr, feSes, targetType, nil)
 }
 
-func evalSimplePlanExpr(ctx context.Context, planExpr *plan.Expr, feSes FeSession, targetType *plan.Type) (interface{}, error) {
+func evalSimplePlanExpr(ctx context.Context, planExpr *plan.Expr, feSes FeSession, targetType *plan.Type, input *batch.Batch) (interface{}, error) {
 	if targetType != nil {
 		var err error
 		planExpr, err = plan2.MakePlan2AssignmentCastExpr(ctx, planExpr, *targetType)
@@ -482,14 +482,40 @@ func evalSimplePlanExpr(ctx context.Context, planExpr *plan.Expr, feSes FeSessio
 			defines.EngineKey{},
 			feSes.GetTxnHandler().GetStorage()))
 
-	vec, free, err := colexec.GetReadonlyResultFromNoColumnExpression(txnCompileCtx.GetProcess(), planExpr)
+	var (
+		vec  *vector.Vector
+		free func()
+		err  error
+	)
+	if input == nil {
+		vec, free, err = colexec.GetReadonlyResultFromNoColumnExpression(txnCompileCtx.GetProcess(), planExpr)
+	} else {
+		vec, free, err = colexec.GetReadonlyResultFromExpression(txnCompileCtx.GetProcess(), planExpr, []*batch.Batch{input})
+	}
 	if err != nil {
 		return nil, err
 	}
-
-	value, err := getValueFromVector(ctx, vec, effectiveSetTimeZone(txnCompileCtx.execCtx, feSes))
-	free()
-	return value, err
+	defer free()
+	// A stored procedure rebinds values through their declared SQL types.
+	// Retain fractional seconds and use the target ENUM label for local and
+	// output variables, independent of the physical ordinal in the vector.
+	if targetType != nil && !vec.IsNull(0) {
+		switch vec.GetType().Oid {
+		case types.T_time:
+			return vector.GetFixedAtNoTypeCheck[types.Time](vec, 0).String2(targetType.Scale), nil
+		case types.T_datetime:
+			return vector.GetFixedAtNoTypeCheck[types.Datetime](vec, 0).String2(targetType.Scale), nil
+		case types.T_enum:
+			if targetType.Enumvalues != "" {
+				members, err := types.DecodeEnumMembers(targetType.Enumvalues, targetType.EnumEncoding)
+				if err != nil {
+					return nil, err
+				}
+				return members.Value(vector.GetFixedAtNoTypeCheck[types.Enum](vec, 0))
+			}
+		}
+	}
+	return getValueFromVector(ctx, vec, effectiveSetTimeZone(txnCompileCtx.execCtx, feSes))
 }
 
 func storedProcedureVariableExists(ctx context.Context, name string) bool {

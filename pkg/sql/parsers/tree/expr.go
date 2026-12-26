@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -1002,6 +1003,9 @@ func HasKnownBuiltinExecutionEffect(name string) bool {
 // function call expression
 type FuncExpr struct {
 	exprImpl
+	// Schema explicitly selects a stored function, even for a built-in name.
+	Schema   string
+	Quoted   bool
 	Func     ResolvableFunctionReference
 	FuncName *CStr
 	Type     FuncType
@@ -1016,6 +1020,26 @@ type FuncExpr struct {
 }
 
 func (node *FuncExpr) Format(ctx *FmtCtx) {
+	// A schema-qualified or quoted name uses ordinary argument syntax even
+	// when a built-in of that name has special formatting (e.g. TRIM).
+	if node.Schema != "" || node.Quoted {
+		name := node.FuncName.Origin()
+		if ctx.normalizeExprNames {
+			name = node.FuncName.Compare()
+		}
+		if node.Schema != "" {
+			names := routineFmtCtx(ctx)
+			names.WriteIdentifier(Identifier(node.Schema))
+			names.WriteByte('.')
+			names.WriteIdentifier(Identifier(name))
+		} else {
+			ctx.WriteString(sqlquote.Ident(name))
+		}
+		ctx.WriteByte('(')
+		node.Exprs.Format(ctx)
+		ctx.WriteByte(')')
+		return
+	}
 	// Preserve the CHAR USING syntax when stored SQL is rendered and reparsed.
 	// The third argument only identifies the planner's internal overload.
 	if node.FuncName != nil && strings.EqualFold(node.FuncName.Origin(), "convert") && len(node.Exprs) == 3 {
@@ -1353,14 +1377,14 @@ func writeWindowName(ctx *FmtCtx, name *CStr, inParenBase bool) {
 }
 
 func windowNameNeedsQuotes(name string, inParenBase bool) bool {
+	return inParenBase && strings.EqualFold(name, "range") || mysqlIdentifierNeedsQuotes(name)
+}
+
+func mysqlIdentifierNeedsQuotes(name string) bool {
 	if requiresIdentifierQuotes(Identifier(name)) {
 		return true
 	}
-	lower := strings.ToLower(name)
-	if inParenBase && lower == "range" {
-		return true
-	}
-	_, reserved := reservedWindowNameKeywords[lower]
+	_, reserved := reservedWindowNameKeywords[strings.ToLower(name)]
 	return reserved
 }
 

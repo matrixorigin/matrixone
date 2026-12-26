@@ -40,6 +40,7 @@ type FmtCtx struct {
 	// as hex-to-varchar casts so the SQL reparses identically with or without
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
+	routineBody                   bool
 	quoteSpecialIdentifiers       bool
 	identifierNeedsQuotes         func(string) bool
 	replayableComparisonOps       bool

@@ -29,6 +29,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// The SQL comment keeps the catalog expression executable by older readers.
+// Only routines created through this compiler have the call-by-value contract.
+// Legacy LANGUAGE SQL AS expressions retain their original binding rules.
+const sqlRoutinePrefix = "/*mo_scalar_routine_v1*/ "
+
+// Check the bound expression, including calls expanded from legacy UDFs.
+// Some volatile overloads are stable for a statement and therefore absent
+// from the optimizer's evaluation-count checks. Stay conservative here.
+func unsafeRoutineOperand(arg *Expr) bool {
+	if evaluationCountMatters(arg) {
+		return true
+	}
+	volatile := false
+	_ = visitPlanExprTree(arg, func(e *Expr) error {
+		if fn := e.GetF(); fn != nil && function.GetFunctionIsVolatileOrRealTimeRelatedByName(fn.Func.GetObjName()) {
+			volatile = true
+		}
+		return nil
+	})
+	return volatile
+}
+
 // CompileSQLRoutine lowers a scalar routine to the SQL expression understood
 // by the existing UDF catalog and binder. The caller's values never become
 // SQL text: $n is bound to a plan expression, including for column arguments.
@@ -51,12 +73,16 @@ func CompileSQLRoutine(ctx context.Context, cf *tree.CreateFunction, mode string
 			return "", err
 		}
 	}
-	c.ret = tree.StringWithOpts(cf.ReturnType, dialect.MYSQL, c.opts...)
+	c.ret = c.castType(cf.ReturnType.Type)
 	body := []tree.Statement{cf.Routine}
 	if block, ok := cf.Routine.(*tree.CompoundStmt); ok {
 		body = block.Stmts
 	}
-	return c.compile(scope, body, 0)
+	sql, err := c.compile(scope, body, 0)
+	if err != nil {
+		return "", err
+	}
+	return sqlRoutinePrefix + sql, nil
 }
 
 type routineValue struct {
@@ -74,6 +100,20 @@ type routineCompiler struct {
 	remaining int
 }
 
+// CHAR and BINARY have width 1 in a declaration. In a CAST the omitted
+// width has a different meaning, so make the declaration width explicit.
+func (c *routineCompiler) castType(typ tree.ResolvableTypeReference) string {
+	if t, ok := typ.(*tree.T); ok && t.InternalType.DisplayWith == -1 {
+		switch strings.ToLower(t.InternalType.FamilyString) {
+		case "char", "binary":
+			copyType := *t
+			copyType.InternalType.DisplayWith = 1
+			typ = &copyType
+		}
+	}
+	return tree.StringWithOpts(tree.NewReturnType(typ), dialect.MYSQL, c.opts...)
+}
+
 func (c *routineCompiler) declare(scope routineScope, name string, typ tree.ResolvableTypeReference, value string) error {
 	name = sqlcompat.ToLower(name)
 	if _, exists := scope[name]; exists {
@@ -82,7 +122,7 @@ func (c *routineCompiler) declare(scope routineScope, name string, typ tree.Reso
 	if _, err := getTypeFromAst(c.ctx, typ); err != nil {
 		return err
 	}
-	scope[name] = routineValue{typ: tree.StringWithOpts(tree.NewReturnType(typ), dialect.MYSQL, c.opts...)}
+	scope[name] = routineValue{typ: c.castType(typ)}
 	return c.assign(scope, name, value)
 }
 
@@ -108,15 +148,32 @@ func (c *routineCompiler) charge(n int) error {
 // Substitute only name nodes, never text inside a string, a function name or
 // a qualified column. A free name outside a SELECT must not capture a column
 // from the query that eventually calls the function.
-func (c *routineCompiler) expression(scope routineScope, expr tree.Expr) (string, error) {
+func (c *routineCompiler) expression(scope routineScope, expr tree.Expr, stored bool) (string, error) {
 	var err error
 	_, query := expr.(*tree.Subquery)
 	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
 		switch n := node.(type) {
 		case *tree.ParamExpr, *tree.VarExpr:
 			err = moerr.NewInvalidInput(c.ctx, "external variables and parameter markers are not allowed in SQL routines")
+		case *tree.CastExpr:
+			if stored && useExplicitCastOverload(c.ctx, n.Type) {
+				err = moerr.NewNotSupported(c.ctx, "diagnostic cast in a stored routine value")
+			}
 		case *tree.FuncExpr:
-			if n.WindowSpec != nil || !query && n.FuncName != nil && function.GetFunctionIsAggregateByName(n.FuncName.Compare()) {
+			if n.FuncName == nil || n.WindowSpec != nil {
+				err = moerr.NewInvalidInput(c.ctx, "expected a scalar routine expression")
+				return false
+			}
+			name := strings.ToLower(n.FuncName.Compare())
+			var builtin, safe bool
+			if n.Schema == "" && !n.Quoted {
+				builtin, safe = function.RoutineBuiltinSafety(name)
+			}
+			// A local may vanish entirely before binding. Never rely on the
+			// current definition of a replaceable function to establish purity.
+			if stored && !builtin || builtin && !safe {
+				err = moerr.NewNotSupportedf(c.ctx, "volatile or unverified routine expression: %s", name)
+			} else if !query && builtin && function.GetFunctionIsAggregateByName(name) {
 				err = moerr.NewInvalidInput(c.ctx, "expected a scalar routine expression")
 			}
 		case *tree.Subquery:
@@ -166,7 +223,7 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 		}
 		switch s := stmt.(type) {
 		case *tree.Declare:
-			value, err := c.expression(scope, s.DefaultVal)
+			value, err := c.expression(scope, s.DefaultVal, true)
 			if err != nil {
 				return "", err
 			}
@@ -177,10 +234,10 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 			}
 		case *tree.SetVar:
 			for _, a := range s.Assignments {
-				if !a.System || a.Global || a.Unqualified || a.SetNames {
+				if !a.System || a.Global || a.Unqualified || a.SetNames || a.ExplicitScope != "" {
 					return "", moerr.NewInvalidInput(c.ctx, "SET requires a local routine variable")
 				}
-				value, err := c.expression(scope, a.Value)
+				value, err := c.expression(scope, a.Value, true)
 				if err != nil {
 					return "", err
 				}
@@ -202,7 +259,7 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 			sel, source := *s, *clause
 			source.IntoLocals = nil
 			sel.Select = &source
-			value, err := c.expression(scope, tree.NewSubquery(&sel, false))
+			value, err := c.expression(scope, tree.NewSubquery(&sel, false), true)
 			if err != nil {
 				return "", err
 			}
@@ -210,7 +267,7 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 				return "", err
 			}
 		case *tree.ReturnStmt:
-			value, err := c.expression(scope, s.Expr)
+			value, err := c.expression(scope, s.Expr, false)
 			if err != nil {
 				return "", err
 			}
@@ -223,7 +280,7 @@ func (c *routineCompiler) compile(scope routineScope, body []tree.Statement, dep
 			result.WriteString("case")
 			arms := []*tree.ElseIfStmt{{Cond: s.Cond, Body: s.Body}}
 			for _, arm := range append(arms, s.Elifs...) {
-				cond, err := c.expression(scope, arm.Cond)
+				cond, err := c.expression(scope, arm.Cond, false)
 				if err != nil {
 					return "", err
 				}
@@ -250,7 +307,7 @@ func routineSingleRow(s *tree.Select, clause *tree.SelectClause) bool {
 	if s.Limit != nil || clause.GroupBy != nil || clause.Having != nil {
 		return false
 	}
-	if fn, ok := clause.Exprs[0].Expr.(*tree.FuncExpr); ok && fn.FuncName != nil &&
+	if fn, ok := clause.Exprs[0].Expr.(*tree.FuncExpr); ok && fn.FuncName != nil && fn.Schema == "" && !fn.Quoted &&
 		function.GetFunctionIsAggregateByName(fn.FuncName.Compare()) {
 		return true
 	}

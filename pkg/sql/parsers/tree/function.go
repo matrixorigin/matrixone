@@ -185,7 +185,7 @@ func (node *ReturnStmt) GetQueryType() string     { return QueryTypeOth }
 
 type CreateFunction struct {
 	IfNotExists     bool
-	Definer         string
+	Definer         *RoutineDefiner
 	Characteristics RoutineCharacteristics
 	Routine         Statement
 	statementImpl
@@ -228,9 +228,7 @@ func (node *CreateFunction) Valid() error {
 }
 
 func (node *CreateFunction) Format(ctx *FmtCtx) {
-	routineCtx := *ctx
-	routineCtx.quoteSpecialIdentifiers = true
-	ctx = &routineCtx
+	ctx = routineFmtCtx(ctx)
 	formatRoutinePrefix(ctx, node.Replace, node.Definer, "function", node.IfNotExists)
 
 	// func_name (args)
@@ -255,6 +253,7 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 		// Routine literals must round-trip even with the default format context.
 		bodyCtx := *ctx
+		bodyCtx.routineBody = true
 		bodyCtx.singleQuoteString = true
 		bodyCtx.quoteString = false
 		bodyCtx.replayableComparisonOps = true
@@ -318,6 +317,7 @@ func (node *DropFunction) reset() {
 }
 
 func (node *DropFunction) Format(ctx *FmtCtx) {
+	ctx = routineFmtCtx(ctx)
 	ctx.WriteString("drop function ")
 	if node.IfExists {
 		ctx.WriteString("if exists ")

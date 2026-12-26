@@ -2517,7 +2517,7 @@ func doPrepareVarInSession(owner *Session, executionSes FeSession, execCtx *Exec
 		Name: st.Name,
 		Sql:  st.Var,
 	}
-	prepareSQL, err := prepareSQLFromUserVar(owner, st.Var)
+	prepareSQL, err := prepareSQLFromUserVar(executionSes, st.Var)
 	if err != nil {
 		return nil, err
 	}

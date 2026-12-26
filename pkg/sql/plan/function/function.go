@@ -117,6 +117,22 @@ func GetFunctionIsVolatileOrRealTimeRelatedByName(name string) bool {
 	return false
 }
 
+// RoutineBuiltinSafety classifies a call before overload resolution. A stored
+// local can be substituted zero or many times, so every overload must permit
+// that substitution. An unknown name may resolve to a UDF at execution time.
+func RoutineBuiltinSafety(name string) (builtin, safe bool) {
+	id, ok := getFunctionIdByNameWithoutErr(name)
+	if !ok {
+		return false, false
+	}
+	for i, ov := range allSupportedFunctions[id].Overloads {
+		if ov.volatile || ov.IsRealTimeRelated() || EvaluationCountMatters(encodeOverloadID(id, int32(i))) {
+			return true, false
+		}
+	}
+	return true, true
+}
+
 // IsRowLocalDataBuiltin recognizes built-ins whose overloads only transform
 // their arguments. Foldability alone does not prove the absence of side effects.
 func IsRowLocalDataBuiltin(name string) bool {

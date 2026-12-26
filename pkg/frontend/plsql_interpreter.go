@@ -21,15 +21,18 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
 type SpStatus int
@@ -48,6 +51,25 @@ type procedureExecutionScope struct {
 	sqlMode     string
 	diagnostics *Session
 	foundRows   uint64
+
+	// Nested SQL calls borrow the outermost CALL's transaction. Its pending
+	// outputs are visible to subsequent statements but private to this CALL.
+	outputs *setVariableOverlay
+}
+
+func (scope *procedureExecutionScope) output(name string) *UserDefinedVar {
+	if scope == nil || scope.outputs == nil {
+		return nil
+	}
+	return scope.outputs.user[sqlcompat.ToLower(name)]
+}
+
+// An explicit SET or DO is a session write even if the procedure rolls back.
+// On success it supersedes any earlier nested OUT to the same variable.
+func (scope *procedureExecutionScope) supersedeOutput(name string) {
+	if scope != nil && scope.outputs != nil {
+		delete(scope.outputs.user, sqlcompat.ToLower(name))
+	}
 }
 
 type procedureSQLModeKey struct{}
@@ -59,6 +81,7 @@ type Interpreter struct {
 	varScope     *[]map[string]interface{}
 	varTypeScope *[]map[string]plan.Type
 	fmtctx       *tree.FmtCtx
+	replayMode   string
 	result       []ExecResult
 	argsOrder    []string                     // declaration order, including aliased OUT arguments
 	argsAttr     map[string]tree.InOutArgType // used for IN, OUT, IN/OUT check
@@ -229,22 +252,36 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-// Formatted procedure ASTs use the default parser mode; raw SQL retains the
-// mode saved with the procedure.
+// Format and reparse each statement with the procedure's creation mode.
+// Rebinding a fresh AST on each iteration avoids sharing planner mutations.
+func (interpreter *Interpreter) setReplayMode(mode string) {
+	opts := []tree.FmtCtxOption{
+		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals(),
+	}
+	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	interpreter.fmtctx = tree.NewFmtCtx(dialect.MYSQL, opts...)
+	interpreter.replayMode = mode
+}
+
 func (interpreter *Interpreter) execFormattedSQL(sql string) error {
-	if interpreter.procedure != nil {
-		return interpreter.bh.ExecWithSQLMode(interpreter.ctx, sql, "")
+	if interpreter.procedure != nil || interpreter.replayMode != "" {
+		return interpreter.bh.ExecWithSQLMode(interpreter.ctx, sql, interpreter.replayMode)
 	}
 	return interpreter.bh.Exec(interpreter.ctx, sql)
 }
 
-// A local INTO consumes at most one row across all output batches. Keep typed
-// constants, not a reference to the pipeline's vectors or a client result set.
+// A local INTO owns at most one row across all output batches. Preserve
+// physical types (including binary JSON and wide decimals) through assignment.
 type procedureInto struct {
-	ctx     context.Context
-	columns int
-	mu      sync.Mutex
-	row     []*plan.Expr
+	ctx        context.Context
+	columns    int
+	mp         *mpool.MPool
+	projection []*plan.ColDef
+	mu         sync.Mutex
+	row        *batch.Batch
 }
 
 func (dst *procedureInto) capture(bat *batch.Batch, _ *perfcounter.CounterSet) error {
@@ -259,15 +296,17 @@ func (dst *procedureInto) capture(bat *batch.Batch, _ *perfcounter.CounterSet) e
 	if dst.row != nil || bat.RowCount() > 1 {
 		return moerr.NewSelectIntoRows(dst.ctx)
 	}
-	dst.row = make([]*plan.Expr, dst.columns)
-	for i, vec := range bat.Vecs {
-		lit := rule.GetConstantValue(vec, true, 0)
-		if lit == nil {
+	for _, vec := range bat.Vecs {
+		switch vec.GetType().Oid {
+		case types.T_TS, types.T_Rowid, types.T_Blockid, types.T_Objectid, types.T_tuple:
 			return moerr.NewInvalidArg(dst.ctx, "SELECT INTO source type", vec.GetType().Oid)
 		}
-		dst.row[i] = &plan.Expr{Typ: plan2.MakePlan2Type(vec.GetType()), Expr: &plan.Expr_Lit{Lit: lit}}
 	}
-	return nil
+	// The runner owns the source and its allocation account. Assignment
+	// happens only after the runner has returned and cardinality is known.
+	var err error
+	dst.row, err = bat.DupWithoutAllocationAccount(dst.mp)
+	return err
 }
 
 func (interpreter *Interpreter) selectInto(stmt *tree.Select, clause *tree.SelectClause) error {
@@ -290,9 +329,14 @@ func (interpreter *Interpreter) selectInto(stmt *tree.Select, clause *tree.Selec
 	if !ok || back.backSes == nil {
 		return moerr.NewInternalError(interpreter.ctx, "missing SELECT INTO executor")
 	}
-	dst := &procedureInto{ctx: interpreter.ctx, columns: len(names)}
+	dst := &procedureInto{ctx: interpreter.ctx, columns: len(names), mp: interpreter.ses.GetTxnCompileCtx().GetProcess().Mp()}
 	back.backSes.procedureInto = dst
-	defer func() { back.backSes.procedureInto = nil }()
+	defer func() {
+		back.backSes.procedureInto = nil
+		if dst.row != nil {
+			dst.row.Clean(dst.mp)
+		}
+	}()
 	if err := interpreter.execFormattedSQL(interpreter.GetStatementString(&query)); err != nil {
 		return err
 	}
@@ -310,8 +354,18 @@ func (interpreter *Interpreter) selectInto(stmt *tree.Select, clause *tree.Selec
 	// Publish only after every conversion has succeeded, using the same
 	// assignment coercion as SET. NULL is a value, unlike a missing row.
 	values := make([]any, len(names))
-	for i, expr := range dst.row {
-		value, err := evalSimplePlanExpr(interpreter.ctx, expr, interpreter.ses, &targets[i])
+	for i, vec := range dst.row.Vecs {
+		if vec.IsNull(0) {
+			continue
+		}
+		source := plan2.MakePlan2Type(vec.GetType())
+		// Physical vectors lack the ENUM/SET member list. The resolved
+		// projection carries it when the query returns a stored ordinal.
+		if i < len(dst.projection) && dst.projection[i].Typ.Id == source.Id && dst.projection[i].Typ.Enumvalues != "" {
+			source = dst.projection[i].Typ
+		}
+		expr := plan2.GetColExpr(source, 0, int32(i))
+		value, err := evalSimplePlanExpr(interpreter.ctx, expr, interpreter.ses, &targets[i], dst.row)
 		if err != nil {
 			return err
 		}
@@ -407,15 +461,28 @@ func (interpreter *Interpreter) SetSpVar(name string, value interface{}) error {
 	return moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
 }
 
+// Both SQL and Starlark children borrow the SQL parent's transaction.
+// Only that parent can publish the accumulated OUT values after COMMIT.
+func (interpreter *Interpreter) inheritProcedureOutputs() {
+	if caller, ok := interpreter.ses.(*backSession); ok && caller.procedure != nil {
+		interpreter.procedure.outputs = caller.procedure.outputs
+	}
+}
+
+func (interpreter *Interpreter) assignOutput(name string, value any) error {
+	if scope := interpreter.procedure; scope != nil && scope.outputs != nil {
+		owner := scope.diagnostics
+		return scope.outputs.stageUser(owner, name, value, "", owner.userDefinedVarType(value, false))
+	}
+	return interpreter.ses.SetUserDefinedVar(name, value, "")
+}
+
 func (interpreter *Interpreter) FlushParam() error {
 	for _, k := range interpreter.argsOrder {
 		v := (*interpreter.varScope)[0][k]
 		if _, ok := interpreter.argsMap[k]; ok && (interpreter.argsAttr[k] == tree.TYPE_INOUT || interpreter.argsAttr[k] == tree.TYPE_OUT) {
-			// save INOUT at session
-			interpreter.bh.ClearExecResultSet()
-			// system setvar execution
-			err := interpreter.ses.SetUserDefinedVar(interpreter.argsMap[k].(*tree.VarExpr).Name, v, "")
-			if err != nil {
+			name := interpreter.argsMap[k].(*tree.VarExpr).Name
+			if err := interpreter.assignOutput(name, v); err != nil {
 				return err
 			}
 		}
@@ -527,11 +594,45 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 }
 
 func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg bool) error {
-	// Publish OUT/INOUT only after both the body and its commit succeed.
-	if err := interpreter.executeSpBody(stmt, dbName, bg); err != nil {
+	return interpreter.withProcedureOutputs(bg, func() error {
+		if err := interpreter.executeSpBody(stmt, dbName, bg); err != nil {
+			return err
+		}
+		return interpreter.FlushParam()
+	})
+}
+
+// Nested CALLs share one output overlay. Each invocation stages its own
+// outputs in declaration order, and the transaction owner publishes the
+// final values only after its body and deferred finishTxn both succeed.
+func (interpreter *Interpreter) withProcedureOutputs(bg bool, execute func() error) error {
+	if interpreter.argsOrder == nil {
+		// Direct users of the interpreter may provide only an argument map.
+		for name := range interpreter.argsMap {
+			interpreter.argsOrder = append(interpreter.argsOrder, name)
+		}
+	}
+	scope := interpreter.procedure
+	if scope != nil {
+		if !bg && scope.diagnostics != nil {
+			scope.outputs = &setVariableOverlay{user: make(map[string]*UserDefinedVar)}
+		} else if bg {
+			interpreter.inheritProcedureOutputs()
+		}
+		defer func() { scope.outputs = nil }()
+	}
+
+	if err := execute(); err != nil {
 		return err
 	}
-	return interpreter.FlushParam()
+	if !bg && scope != nil && scope.outputs != nil {
+		for name, v := range scope.outputs.user {
+			if err := scope.diagnostics.setUserDefinedVarWithType(name, v.Value, v.Sql, v.Type); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (interpreter *Interpreter) executeSpBody(stmt tree.Statement, dbName string, bg bool) (err error) {
@@ -570,12 +671,6 @@ func (interpreter *Interpreter) executeSpBody(stmt tree.Statement, dbName string
 	*interpreter.varScope = append(*interpreter.varScope, curScope)
 	*interpreter.varTypeScope = append(*interpreter.varTypeScope, curTypeScope)
 	interpreter.ctx = interpreter.storedProcedureContext()
-	if interpreter.argsOrder == nil {
-		// Direct users of the interpreter may provide only an argument map.
-		for name := range interpreter.argsMap {
-			interpreter.argsOrder = append(interpreter.argsOrder, name)
-		}
-	}
 	for _, name := range interpreter.argsOrder {
 		v := interpreter.argsMap[name]
 		argType, hasArgType := interpreter.argsType[name]
@@ -807,7 +902,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 			condVal, err := interpreter.EvalCond(interpreter.GetExprString(equalityExpr))
 			if err != nil {
-				return SpNotOk, nil
+				return SpNotOk, err
 			}
 			if condVal == 1 {
 				// we use this branch
@@ -863,6 +958,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 				if err := interpreter.ses.SetUserDefinedVar(item.Target.Name, value, interpreter.GetStatementString(st)); err != nil {
 					return SpNotOk, err
 				}
+				interpreter.procedure.supersedeOutput(item.Target.Name)
 			}
 		}
 		interpreter.setAffectedRows(0)
@@ -913,12 +1009,18 @@ func (interpreter *Interpreter) setVariables(assignments []*tree.VarAssignmentEx
 					return err
 				}
 				sql := "set @" + name + " = " + interpreter.GetExprString(assign.Value)
+				if staged.user[name] == nil {
+					staged.user[name] = interpreter.procedure.output(name)
+				}
 				if err := staged.stageUser(owner, name, value, sql, owner.userDefinedVarType(value, false)); err != nil {
 					return err
 				}
 				continue
 			}
 
+			if assign.ExplicitScope != "" || assign.Global || assign.Unqualified || assign.SetNames {
+				return moerr.NewNotSupported(interpreter.ctx, "SET of system variables in a stored procedure")
+			}
 			declaredType, ok := interpreter.GetSpVarType(name)
 			if !ok {
 				return moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
@@ -943,6 +1045,7 @@ func (interpreter *Interpreter) setVariables(assignments []*tree.VarAssignmentEx
 		if err := owner.setUserDefinedVarWithType(name, variable.Value, variable.Sql, variable.Type); err != nil {
 			return err
 		}
+		interpreter.procedure.supersedeOutput(name)
 	}
 	if len(staged.user) != 0 {
 		interpreter.setAffectedRows(0)

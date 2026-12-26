@@ -211,6 +211,15 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			typeScopes, _ := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
 			if typeScopes != nil && i < len(*typeScopes) {
 				if target, found := (*typeScopes)[i][name]; found {
+					if isEnumPlanType(&target) {
+						// Procedure locals hold labels. Rebuild the ordinal using
+						// the declared domain before applying column display rules.
+						stored, err := makePlan2AssignmentCastExpr(b.GetContext(), expr, target)
+						if err != nil || b.bindRawMySQLSpecialType || exprImpl.StoredValue {
+							return stored, err
+						}
+						return makeEnumOrSetDisplayValue(b.GetContext(), stored)
+					}
 					return appendCastBeforeExpr(b.GetContext(), expr, target)
 				}
 			}
@@ -492,7 +501,16 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 	return param, nil
 }
 
+// ProcedureUserVariablePrefix preserves the explicit @ namespace in VarRef
+// when a procedure local shadows a user variable. The NUL separator cannot
+// occur in a SQL identifier. Bare locals keep their declared names.
+const ProcedureUserVariablePrefix = "\x00@"
+
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+	name := astExpr.Name
+	if !astExpr.System && b.sysCtx != nil && b.sysCtx.Value(defines.InSp{}) == true {
+		name = ProcedureUserVariablePrefix + name
+	}
 	typ := types.T_text.ToType()
 	// Diagnostic counts have a fixed unsigned type, including in prepared
 	// expressions. Their values are resolved at statement execution.
@@ -507,7 +525,7 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 		if resolver, ok := b.builder.compCtx.(interface {
 			ResolveUserVariableValueType(string) (types.Type, vector.PrepareParamKind, uint8, bool, bool, error)
 		}); ok {
-			resolved, kind, collation, tracked, isFrozen, resolveErr := resolver.ResolveUserVariableValueType(astExpr.Name)
+			resolved, kind, collation, tracked, isFrozen, resolveErr := resolver.ResolveUserVariableValueType(name)
 			if !tracked {
 				b.builder.hasUntrackedSessionDependency = true
 			}
@@ -527,7 +545,7 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 	result := &Expr{
 		Typ: makePlan2Type(&typ),
 		Expr: &plan.Expr_V{
-			V: &plan.VarRef{Name: astExpr.Name, System: astExpr.System, Global: astExpr.Global,
+			V: &plan.VarRef{Name: name, System: astExpr.System, Global: astExpr.Global,
 				ValueKind: uint32(boundKind), ValueKindBound: frozen},
 		},
 	}
@@ -597,6 +615,21 @@ const (
 	TimeWindowStart = "_wstart"
 	TimeWindowEnd   = "_wend"
 )
+
+// A GROUP BY or LIMIT context can have no binder of its own. Check the
+// lexical boundary before skipping such a context. Explicit marker bindings
+// take their own path in bindSQLUdfArgument.
+func (bc *BindContext) columnParent() *BindContext {
+	for p := bc.parent; p != nil; p = p.parent {
+		if p.sqlUdfArgs != nil {
+			return nil
+		}
+		if p.binder != nil {
+			return p
+		}
+	}
+	return nil
+}
 
 func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
 	ref, err := b.resolveColRef(astExpr, depth, isRoot, nil)
@@ -789,14 +822,8 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		return
 	}
 
-	parent := b.ctx.parent
-	for parent != nil && parent.binder == nil {
-		parent = parent.parent
-	}
-
-	// Do not resolve misspelled columns in a stored query against the
-	// caller. Explicit $n arguments follow bindSQLUdfArgument instead.
-	if parent == nil || parent.sqlUdfArgs != nil {
+	parent := b.ctx.columnParent()
+	if parent == nil {
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
 		}
@@ -2134,6 +2161,9 @@ func resolveNumericScalarColumn(
 }
 
 func numericAstFunctionName(astExpr *tree.FuncExpr) string {
+	if astExpr.Schema != "" || astExpr.Quoted {
+		return ""
+	}
 	funcRef, ok := astExpr.Func.FunctionReference.(*tree.UnresolvedName)
 	if !ok {
 		return ""
@@ -2317,10 +2347,7 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		if typ, found, stop := b.numericColumnTypeInContext(ctx, astExpr); found || stop {
 			return typ, found
 		}
-		ctx = ctx.parent
-		for ctx != nil && ctx.binder == nil {
-			ctx = ctx.parent
-		}
+		ctx = ctx.columnParent()
 	}
 	return Type{}, false
 }
@@ -3105,6 +3132,11 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	funcRef, ok := astExpr.Func.FunctionReference.(*tree.UnresolvedName)
 	if !ok {
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
+	}
+	// Only bare names have built-in argument syntax. Resolve explicit
+	// stored calls before dispatching any special built-in cases.
+	if astExpr.Schema != "" || astExpr.Quoted {
+		return b.bindCall(&astExpr.Schema, funcRef.ColName(), astExpr.Exprs, depth, false, false, nil)
 	}
 	funcName := funcRef.ColName()
 	if strings.EqualFold(funcName, "default") {
@@ -3975,15 +4007,25 @@ func (b *baseBinder) allowInternalIndexBinaryPrefix() bool {
 
 func (b *baseBinder) bindFuncWithArgs(
 	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
+) (*plan.Expr, error) {
+	return b.bindCall(nil, name, astArgs, depth, repeatedLeft, repeatedRight, args)
+}
+
+func (b *baseBinder) bindCall(
+	schema *string, callName string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
+	// A qualified or quoted call names a stored function. It shares
+	// argument binding and dependency checks but no builtin-specific rewrites.
+	name := callName
+	if schema != nil {
+		name = ""
+	}
 	if strings.EqualFold(name, indexBinaryPrefixFuncName) && !b.allowInternalIndexBinaryPrefix() {
 		return nil, moerr.NewNotSupported(b.GetContext(), indexBinaryPrefixFuncName)
 	}
-	zeroScalarRewriteGeneration := uint64(0)
-	zeroScalarRetentionGeneration := uint64(0)
+	var before callBindingState
 	if b.builder != nil {
-		zeroScalarRewriteGeneration = b.builder.zeroScalarRewriteGeneration
-		zeroScalarRetentionGeneration = b.builder.zeroScalarRetentionGeneration
+		before = callBindingState{b.builder.zeroScalarRewriteGeneration, b.builder.zeroScalarRetentionGeneration, b.builder.unsafeUdfOperands}
 	}
 	var requiredZeroScalarRoots map[int32]struct{}
 	builtinResult := false
@@ -4200,6 +4242,9 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
+	if schema != nil {
+		return b.bindCatalogFunction(*schema, callName, astArgs, args, depth, before)
+	}
 	// An all-NULL conditional has a string result in MySQL. Without a type
 	// witness overload resolution otherwise picks the first numeric overload.
 	valueIndexes := controlFlowValueIndexes(name, len(args))
@@ -4280,7 +4325,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		if len(astArgs) == 2 {
 			//interval expr like 'interval 5 day'
 			if _, ok := astArgs[1].(*tree.TimeUnitExpr); ok {
-				if b.builder != nil && b.builder.zeroScalarRewriteGeneration != zeroScalarRewriteGeneration {
+				if b.builder != nil && b.builder.zeroScalarRewriteGeneration != before.rewrites {
 					return nil, moerr.NewNYI(b.GetContext(), "function with a nested correlated scalar LIMIT 0 argument may discard its table dependency")
 				}
 				// rewrite interval function to ListExpr, and return directly
@@ -4404,8 +4449,19 @@ func (b *baseBinder) bindFuncWithArgs(
 		}
 	}
 
-	// not a builtin func, look to resolve udf
-	if b.builder == nil || b.builder.roleRuleRowLocalWrite {
+	return b.bindCatalogFunction("", name, astArgs, args, depth, before)
+}
+
+type callBindingState struct {
+	rewrites, retained, unsafeOperands uint64
+}
+
+type qualifiedUdfResolver interface {
+	ResolveUdfInDatabase(db, name string, args []*plan.Expr) (*function.Udf, error)
+}
+
+func (b *baseBinder) bindCatalogFunction(schema, name string, astArgs []tree.Expr, args []*Expr, depth int32, before callBindingState) (*plan.Expr, error) {
+	if b.builder == nil || b.builder.roleRuleRowLocalWrite || b.builder.queryPublication != nil {
 		return nil, moerr.NewInvalidInputf(
 			b.GetContext(),
 			"function '%s' is not allowed in this expression",
@@ -4413,12 +4469,37 @@ func (b *baseBinder) bindFuncWithArgs(
 		)
 	}
 	cmpCtx := b.builder.compCtx
-	udf, err := cmpCtx.ResolveUdf(name, args)
+	var udf *function.Udf
+	var err error
+	if schema == "" && b.ctx != nil {
+		schema = b.ctx.sqlRoutineDB
+	}
+	if schema == "" {
+		udf, err = cmpCtx.ResolveUdf(name, args)
+	} else if resolver, ok := cmpCtx.(qualifiedUdfResolver); ok {
+		udf, err = resolver.ResolveUdfInDatabase(schema, name, args)
+	} else {
+		return nil, moerr.NewNotSupported(b.GetContext(), "qualified stored function in this context")
+	}
 	if err != nil {
 		return nil, err
 	}
-	if (b.builder.zeroScalarRewriteGeneration != zeroScalarRewriteGeneration ||
-		b.builder.zeroScalarRetentionGeneration != zeroScalarRetentionGeneration) && !isIdentitySQLUDF(udf, len(args)) {
+	if udf != nil && udf.Language == string(tree.SQL) {
+		// Legacy expression UDFs can discard an operand before the enclosing
+		// routine sees the bound expression. Keep a generation across those
+		// expansions without changing standalone legacy calls.
+		for _, arg := range args {
+			if unsafeRoutineOperand(arg) {
+				b.builder.unsafeUdfOperands++
+				break
+			}
+		}
+		if before.unsafeOperands != b.builder.unsafeUdfOperands && strings.HasPrefix(udf.Body, sqlRoutinePrefix) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "volatile argument in a scalar SQL routine")
+		}
+	}
+	if (b.builder.zeroScalarRewriteGeneration != before.rewrites ||
+		b.builder.zeroScalarRetentionGeneration != before.retained) && !isIdentitySQLUDF(udf, len(args)) {
 		// This branch cannot reliably prove which sources survive SQL UDF
 		// expansion across independent set-operation bind contexts, so keep
 		// every such call fail-closed rather than risk dropping an auth source.
@@ -4704,7 +4785,15 @@ func bindFuncExprImplUdf(
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
 		}
-		sql, udfArgs := b.expandSQLUdfArguments(udf.Body, boundArgs, parserSQLMode)
+		body, routine := strings.CutPrefix(udf.Body, sqlRoutinePrefix)
+		if routine && b.ctx != nil {
+			// Resolve unqualified tables and nested calls in the defining
+			// database. Leave the session and sibling expressions untouched.
+			savedDB, savedRoutineDB := b.ctx.defaultDatabase, b.ctx.sqlRoutineDB
+			b.ctx.defaultDatabase, b.ctx.sqlRoutineDB = udf.Db, udf.Db
+			defer func() { b.ctx.defaultDatabase, b.ctx.sqlRoutineDB = savedDB, savedRoutineDB }()
+		}
+		sql, udfArgs := b.expandSQLUdfArguments(body, boundArgs, parserSQLMode)
 		restoreUdfArgs := b.pushSQLUdfArguments(udfArgs)
 		defer restoreUdfArgs()
 		// A SQL UDF body may be either a SELECT statement or an expression.

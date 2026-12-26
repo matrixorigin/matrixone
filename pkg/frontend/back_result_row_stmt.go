@@ -50,6 +50,9 @@ func executeResultRowStmtInBack(backSes *backSession,
 	}
 
 	backSes.rs = &plan.ResultColDef{ResultCols: plan2.GetResultColumnsFromPlan(execCtx.cw.Plan())}
+	if dst := backSes.procedureInto; dst != nil {
+		dst.projection = backSes.rs.ResultCols
+	}
 
 	fPrintTxnOp := execCtx.ses.GetTxnHandler().GetTxn()
 

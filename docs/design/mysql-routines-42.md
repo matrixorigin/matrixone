@@ -1,0 +1,114 @@
+# MySQL compound routines in 4.2
+
+Send each definition as a single statement. In a client that splits statements at
+semicolons, use the client's delimiter command around the definitions.
+
+```sql
+CREATE PROCEDURE p_basic(IN p_min INT, OUT p_cnt INT)
+BEGIN
+  SELECT COUNT(*) INTO p_cnt FROM t_routine WHERE id >= p_min;
+  SELECT id, v FROM t_routine WHERE id >= p_min ORDER BY id;
+END;
+
+CREATE FUNCTION f_add(x INT, y INT) RETURNS INT DETERMINISTIC NO SQL
+BEGIN
+  RETURN x + y;
+END;
+
+CALL p_basic(2, @cnt);
+SELECT @cnt, f_add(2, 3);
+```
+
+## DDL and compatibility
+
+The grammar accepts an optional definer, a qualified name, an optional
+`IF NOT EXISTS` and characteristics in any order. `OR REPLACE` and
+`IF NOT EXISTS` exclude each other. A signature-free `DROP FUNCTION`
+requires an unambiguous name, even with `IF EXISTS`. The existing signature
+syntax can select one of several overloads. On an upgraded catalog with
+several same-name legacy rows, CREATE OR REPLACE and IF NOT EXISTS compare
+the declared argument types. A single existing row retains name-based
+replacement semantics, including changes to the signature.
+
+Use a schema qualifier to call a stored function whose name matches a
+built-in. Ordinary unqualified calls retain built-in precedence. Backticks
+also identify stored calls and can delimit names containing punctuation or
+spaces. The four routine words `RETURN`, `DETERMINISTIC`, `READS` and
+`MODIFIES` remain valid identifiers. The AST stores the definer as separate
+account fields and preserves quoted languages and explicit assignment scopes
+when a definition is formatted.
+
+`COMMENT` and `SQL SECURITY` use the existing catalog fields. The authenticated
+creator remains the stored owner. A supplied `DEFINER` cannot grant privileges
+or switch the execution principal. Data access and determinism clauses are
+declarations. They do not change access checks, transaction rules or optimizer
+decisions. The original quoted procedure, `AS BEGIN` and `LANGUAGE SQL AS`
+function forms remain available.
+
+## CALL
+
+The parser saves the original compound text. CALL reparses it with the stored
+SQL mode and uses the existing procedure interpreter. Regenerated SELECTs
+and conditions use the same mode, SQL string literals, byte-exact binary
+literals and replayable comparison operators such as REGEXP. The local form of
+`SELECT ... INTO` runs in the procedure transaction. The output callback
+copies one typed row across batches and passes no result set to the client.
+The interpreter holds the copy through assignment, then frees it on every
+exit. Physical vectors keep binary JSON, fractional temporal precision, UUID,
+YEAR and wide decimals intact. ENUM conversion uses the projection's member
+list and the declared target domain.
+Projection width and target types are checked before assigning values. NULL
+is a value. An empty result preserves existing values and issues a warning.
+More than one row is an error. Ordinary SELECTs retain their result boundaries.
+
+OUT starts as NULL even for an undefined caller variable. INOUT reads the
+caller value first. Nested CALLs share pending outputs for the duration of
+the outer transaction. Later statements can read those values. The owner
+publishes them after successful commit, with later assignments to an alias
+taking precedence. A failed statement or commit discards pending outputs.
+Explicit session writes such as SET @x remain session writes, supersede an
+earlier pending output of the same name and survive rollback.
+
+## Scalar SQL functions
+
+The scalar compiler lowers a direct RETURN or an expression-oriented compound
+body into the existing SQL UDF expression format. Parameters use positional
+markers. Locals carry their declared casts. IF branches become CASE arms,
+with independent continuations for early RETURN. Every reachable path needs
+a return value. The binder resolves actual arguments before expansion, so a
+column retains its identity in the caller. The same vectorized expression can
+run in a projection or predicate. Unqualified table and nested function
+references resolve in the defining database. A stored query cannot capture
+caller columns or CTEs, including through a GROUP BY or LIMIT context that
+has no binder. Prepared statements referencing SQL UDFs rebind on execution
+so DROP and replacement take effect across sessions.
+
+The supported statements are DECLARE, SET of local names, IF with optional
+ELSEIF and ELSE, single-target SELECT INTO, and RETURN. A SELECT must be a
+single projection without a table or an ungrouped aggregate guaranteed to
+produce one row. This avoids changing zero-row assignment semantics. Result
+sets, loops and writes belong in procedures. Only a bare local or parameter
+name can be assigned. SET SESSION, SET LOCAL, @@ and @ targets are rejected.
+Omitted CHAR and BINARY widths mean one character or byte for parameters,
+locals and returns.
+
+Inlining can duplicate or discard an expression. This implementation accepts
+a conservative subset of expressions. The compiler rejects volatile built-ins
+in the body. Locals also reject calls to replaceable stored functions and
+explicit casts that can emit diagnostics. At bind time, every actual operand
+is checked for evaluation-count sensitivity, even for an unused parameter.
+For example, `f_add(RAND(), 1)` and `f_add(NEXTVAL('s'), 1)` fail before
+execution. Assign a volatile result to a session variable first when the
+application needs one evaluation. A versioned SQL comment in the catalog
+body identifies compiled routines. Legacy LANGUAGE SQL AS expressions retain
+their original evaluation rules when called independently.
+
+The compiler bounds expansion work and branching depth. The binder tracks
+active signatures, bounds copied argument trees and unwinds on errors. This
+uses the existing function and procedure catalogs without a migration,
+a new execution opcode or a table-returning function format.
+
+The regression suite is named `TestMySQLRoutine`. Wire tests run two
+pinned MySQL connections against a shared embedded cluster. The R2 tests
+use the prefix `TestMySQLRoutineR2` and include typed output, rollback,
+scope isolation, catalog lookup, formatting and prepared execution.

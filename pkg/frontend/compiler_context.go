@@ -836,7 +836,13 @@ func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
 	return obj, tableDef, nil
 }
 
-func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (udf *function.Udf, err error) {
+func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (*function.Udf, error) {
+	return tcc.ResolveUdfInDatabase(tcc.DefaultDatabase(), name, args)
+}
+
+// ResolveUdfInDatabase keeps both identifiers separate. Dots and quotes in a
+// delimited identifier are data, even when the caller has no current database.
+func (tcc *TxnCompilerContext) ResolveUdfInDatabase(db, name string, args []*plan.Expr) (udf *function.Udf, err error) {
 	var matchNum int
 	var argstr string
 	var argTypeStr string
@@ -849,11 +855,6 @@ func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (udf *
 	}()
 	ses := tcc.GetSession()
 	ctx := tcc.execCtx.reqCtx
-
-	err = inputNameIsInvalid(ctx, name)
-	if err != nil {
-		return nil, err
-	}
 
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
@@ -873,7 +874,8 @@ func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (udf *
 		return nil, err
 	}
 
-	sql = fmt.Sprintf(`select args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s";`, name, tcc.DefaultDatabase())
+	sql = fmt.Sprintf(`select args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s";`,
+		escapeSQLStringForDoubleQuotes(name), escapeSQLStringForDoubleQuotes(db))
 	bh.ClearExecResultSet()
 	err = bh.Exec(ctx, sql)
 	if err != nil {
@@ -1083,9 +1085,18 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 }
 
 func (tcc *TxnCompilerContext) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	name = strings.TrimPrefix(name, plan2.ProcedureUserVariablePrefix)
 	if staged := tcc.execCtx.setVariables; staged != nil {
 		if value := staged.user[sqlcompat.ToLower(name)]; value != nil {
 			return value, nil
+		}
+	}
+	// SET, DECLARE and DO inside the outer procedure are evaluated on the
+	// client compiler context. Earlier assignments in this SET take priority.
+	if ctx := tcc.execCtx.reqCtx; ctx != nil {
+		scope, _ := ctx.Value(procedureSQLModeKey{}).(*procedureExecutionScope)
+		if variable := scope.output(name); variable != nil {
+			return variable, nil
 		}
 	}
 	return tcc.GetSession().lookupUserDefinedVar(name)
@@ -1116,6 +1127,7 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 		kind := prepareParamKindFromValue(value)
 		return kind, 0, userVariableValueType(value, kind, false, types.Type{}), false, false, nil
 	}
+	name = strings.TrimPrefix(name, plan2.ProcedureUserVariablePrefix)
 	if tcc.execCtx != nil {
 		if staged := tcc.execCtx.setVariables; staged != nil {
 			if variable := staged.user[sqlcompat.ToLower(name)]; variable != nil {
@@ -1212,7 +1224,7 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 
 func resolveStoredProcedureVariable(ctx context.Context, varName string) (interface{}, bool) {
 	inSp, _ := ctx.Value(defines.InSp{}).(bool)
-	if !inSp {
+	if !inSp || strings.HasPrefix(varName, plan2.ProcedureUserVariablePrefix) {
 		return nil, false
 	}
 	tmpScope, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})

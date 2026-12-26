@@ -841,10 +841,7 @@ func (bc *BindContext) mysqlSpecialNumericTypeForExpr(expr *plan.Expr) *plan.Typ
 	}
 	owner := bc
 	for depth := int32(0); depth < corr.Depth; depth++ {
-		owner = owner.parent
-		for owner != nil && owner.binder == nil {
-			owner = owner.parent
-		}
+		owner = owner.columnParent()
 		if owner == nil {
 			return nil
 		}

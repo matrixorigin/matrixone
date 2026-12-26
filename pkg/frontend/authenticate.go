@@ -1711,7 +1711,7 @@ func getSqlForCheckStage(ctx context.Context, stageName string) (string, error) 
 }
 
 func getSqlForCheckUdfWithDb(dbName string) string {
-	return fmt.Sprintf(checkUdfWithDb, dbName)
+	return fmt.Sprintf(checkUdfWithDb, escapeSQLStringForDoubleQuotes(dbName))
 }
 
 func getSqlForInsertIntoMoStages(ctx context.Context, stageName, url, credentials, status, createdTime, comment string) (string, error) {
@@ -4819,9 +4819,10 @@ func doAlterRole(ctx context.Context, ses *Session, ar *tree.AlterRole) (err err
 type rmPkg func(path string) error
 
 // lookupFunction resolves a single catalog identity in the DDL transaction.
-// MySQL routines use the database and name. Legacy MO signatures compare the
-// decoded argument types, independent of JSON whitespace and array formatting.
-func lookupFunction(ctx context.Context, bh BackgroundExec, name, db string, signature []string, byName bool) (ExecResult, uint64, error) {
+// CREATE of a MySQL routine uses its name for a unique row, and its declared
+// signature if a legacy catalog has overloads. DROP without parentheses has
+// no such signature and must reject ambiguity, even with IF EXISTS.
+func lookupFunction(ctx context.Context, bh BackgroundExec, name, db string, signature []string, routineDDL bool) (ExecResult, uint64, error) {
 	bh.ClearExecResultSet()
 	query := fmt.Sprintf(checkUdfArgs, escapeSQLStringForDoubleQuotes(name), escapeSQLStringForDoubleQuotes(db))
 	if err := bh.Exec(ctx, query); err != nil {
@@ -4832,6 +4833,7 @@ func lookupFunction(ctx context.Context, bh BackgroundExec, name, db string, sig
 		return nil, 0, err
 	}
 	rows := results[0]
+	byName := signature == nil || (routineDDL && rows.GetRowCount() == 1)
 	var match ExecResult
 	var index uint64
 	for i := uint64(0); i < rows.GetRowCount(); i++ {
@@ -4899,7 +4901,10 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 		return moerr.NewBadDB(ctx, dbName)
 	}
 
-	signature := make([]string, len(df.Args))
+	var signature []string
+	if !df.NoSignature {
+		signature = make([]string, len(df.Args))
+	}
 	for i, arg := range df.Args {
 		signature[i], err = plan2.GetFunctionArgTypeStrFromAst(arg)
 		if err != nil {
@@ -4907,7 +4912,7 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 		}
 	}
 	name := string(df.Name.Name.ObjectName)
-	match, index, err := lookupFunction(ctx, bh, name, dbName, signature, df.NoSignature)
+	match, index, err := lookupFunction(ctx, bh, name, dbName, signature, false)
 	if err != nil {
 		return err
 	}
@@ -5031,7 +5036,7 @@ func doDropProcedureWithDB(ctx context.Context, ses *Session, stmt tree.Statemen
 	}
 
 	bh.ClearExecResultSet()
-	sql := fmt.Sprintf(deleteProcedureUsingDB, dbName)
+	sql := fmt.Sprintf(deleteProcedureUsingDB, sqlquote.EscapeString(dbName))
 	err = bh.Exec(ctx, sql)
 	if err != nil {
 		return err
@@ -6598,7 +6603,8 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		writeDatabaseAndTableDirectly = true
-		writeDatabaseTargets = append(writeDatabaseTargets, writeFunctionNameDatabaseName(st.Name))
+		dbName = writeFunctionNameDatabaseName(st.Name)
+		writeDatabaseTargets = append(writeDatabaseTargets, dbName)
 
 	case *tree.AlterTable:
 		objType = objectTypeDatabase
@@ -6632,7 +6638,8 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		writeDatabaseAndTableDirectly = true
-		writeDatabaseTargets = append(writeDatabaseTargets, writeProcedureNameDatabaseName(st.Name))
+		dbName = writeProcedureNameDatabaseName(st.Name)
+		writeDatabaseTargets = append(writeDatabaseTargets, dbName)
 	case *tree.CallStmt: // TODO: redesign privilege for calling a procedure
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
@@ -6669,12 +6676,14 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		writeDatabaseAndTableDirectly = true
-		writeDatabaseTargets = append(writeDatabaseTargets, writeFunctionNameDatabaseName(st.Name))
+		dbName = writeFunctionNameDatabaseName(st.Name)
+		writeDatabaseTargets = append(writeDatabaseTargets, dbName)
 	case *tree.DropProcedure:
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		writeDatabaseAndTableDirectly = true
-		writeDatabaseTargets = append(writeDatabaseTargets, writeProcedureNameDatabaseName(st.Name))
+		dbName = writeProcedureNameDatabaseName(st.Name)
+		writeDatabaseTargets = append(writeDatabaseTargets, dbName)
 	case *tree.Select:
 		objType = objectTypeTable
 		typs = append(typs, PrivilegeTypeSelect, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
@@ -12188,11 +12197,6 @@ func doInterpretCall(
 		return nil, moerr.NewNoUDFNoCtx(string(call.Name.Name.ObjectName))
 	}
 
-	formatOptions := []tree.FmtCtxOption{tree.WithQuoteString(true)}
-	if scope != nil {
-		formatOptions = append(formatOptions, tree.WithQuoteIdentifier())
-	}
-	fmtctx := tree.NewFmtCtx(dialect.MYSQL, formatOptions...)
 	argsAttr = make(map[string]tree.InOutArgType)
 	argsMap = make(map[string]tree.Expr) // map arg to param
 	argsType = make(map[string]plan.Type)
@@ -12212,7 +12216,7 @@ func doInterpretCall(
 		argsType[name] = argType
 	}
 	interpreter.ctx = ctx
-	interpreter.fmtctx = fmtctx
+	interpreter.setReplayMode(spSQLMode)
 	interpreter.ses = ses
 	interpreter.varScope = &varScope
 	interpreter.varTypeScope = &varTypeScope

@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -100,20 +101,23 @@ func TestSerialNestedInsideAggregateAndSerialExtract(t *testing.T) {
 	require.IsType(t, &tree.SerialExtractExpr{}, f.Exprs[0])
 }
 
-// TestSerialFunctionBoundaryParity keeps the boundaries of the fix honest:
-// untouched spellings behave exactly as before the keyword existed and no new
-// call syntax is introduced by this repair.
+// TestSerialFunctionBoundaryParity distinguishes the built-in and column
+// alias from a quoted stored routine with the same spelling.
 func TestSerialFunctionBoundaryParity(t *testing.T) {
 	// serial_full never was the SERIAL lexical item; plain generic call.
 	f := headFuncCall(t, "select serial_full(a, b)")
 	require.Equal(t, "serial_full", f.FuncName.Origin())
 	require.Len(t, f.Exprs, 2)
 
-	// Quoted `serial`(a,b) did not parse before the keyword either
-	// (function_call_generic only admits bare names); this must stay so the
-	// repair does not silently broaden quoted-call syntax.
-	_, err := ParseOne(context.Background(), "select `serial`(a, b)", 1)
-	require.Error(t, err)
+	// #25409 allows quoted stored functions. Preserve the distinction
+	// through formatting so a quoted call cannot become the built-in.
+	builtin := headFuncCall(t, "select serial(a, b)")
+	require.False(t, builtin.Quoted)
+	stored := headFuncCall(t, "select `serial`(a, b)")
+	require.True(t, stored.Quoted)
+	require.Equal(t, "serial", stored.FuncName.Origin())
+	require.Len(t, stored.Exprs, 2)
+	require.Equal(t, "`serial`(a, b)", tree.String(stored, dialect.MYSQL))
 
 	// `serial` remains usable as table and column identifier.
 	stmt, err := ParseOne(context.Background(), "create table serial (a int)", 1)

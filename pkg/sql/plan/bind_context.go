@@ -145,14 +145,17 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.publishedView = parent.publishedView
 		bc.viewSubscription = parent.viewSubscription
 		bc.defaultDatabase = parent.defaultDatabase
-		bc.cteName = parent.cteName
-		if parent.bindingCte() {
-			bc.cteByName = parent.cteByName
-			bc.cteState = parent.cteState
+		bc.sqlRoutineDB = parent.sqlRoutineDB
+		if parent.sqlUdfArgs == nil {
+			bc.cteName = parent.cteName
+			bc.numericCteByName = parent.numericCteByName
+			if parent.bindingCte() {
+				bc.cteByName = parent.cteByName
+				bc.cteState = parent.cteState
+			}
 		}
 		bc.snapshot = parent.snapshot
 		bc.remapOption = parent.remapOption
-		bc.numericCteByName = parent.numericCteByName
 		if len(parent.viewChain) > 0 {
 			bc.viewChain = append([]string{}, parent.viewChain...)
 		}
@@ -220,7 +223,7 @@ func (bc *BindContext) findCTE(name string) *CTERef {
 	}
 
 	parent := bc.parent
-	for parent != nil {
+	for parent != nil && parent.sqlUdfArgs == nil {
 		// the cte is masked already, we don't go further
 		if parent.cteState.masked(name) {
 			break

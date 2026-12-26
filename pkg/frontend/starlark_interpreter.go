@@ -20,6 +20,7 @@ import (
 	"reflect"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/monlp/llm"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -101,10 +102,16 @@ func convertFromStarlarkValue(ctx context.Context, v starlark.Value) (any, error
 }
 
 func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg bool) error {
+	return interpreter.withProcedureOutputs(bg, func() error {
+		return interpreter.executeStarlarkBody(spBody, dbName, bg)
+	})
+}
+
+func (interpreter *Interpreter) executeStarlarkBody(spBody string, dbName string, bg bool) error {
 	// preamble
 	interpreter.bh.ClearExecResultSet()
 	// use current database
-	err := interpreter.bh.Exec(interpreter.ctx, "use "+dbName)
+	err := interpreter.bh.Exec(interpreter.ctx, "use "+sqlquote.Ident(dbName))
 	if err != nil {
 		return err
 	}
@@ -187,7 +194,11 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 	}
 
 	// bind out variables
-	for k := range interpreter.outParamMap {
+	for _, param := range interpreter.argsOrder {
+		k := "out_" + param
+		if _, ok := interpreter.outParamMap[k]; !ok {
+			continue
+		}
 		gv := globals[k]
 		if gv != nil {
 			av, err := convertFromStarlarkValue(interpreter.ctx, gv)
@@ -196,7 +207,7 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 			}
 
 			varName := interpreter.outParamMap[k].(string)
-			err = interpreter.ses.SetUserDefinedVar(varName, av, "")
+			err = interpreter.assignOutput(varName, av)
 			if err != nil {
 				return err
 			}
@@ -414,6 +425,7 @@ func (si *starlarkInterpreter) moSetVar(thread *starlark.Thread, b *starlark.Bui
 		ret[1] = si.failed(err)
 		return starlark.NewList(ret), nil
 	}
+	si.interp.procedure.supersedeOutput(name)
 	return starlark.NewList(ret), nil
 }
 

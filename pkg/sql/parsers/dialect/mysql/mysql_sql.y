@@ -18,7 +18,6 @@ package mysql
 import (
     "fmt"
     "strings"
-    "github.com/matrixorigin/matrixone/pkg/common/sqlquote"
     "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -28,7 +27,7 @@ import (
 
 type routinePrefix struct {
     replace bool
-    definer string
+    definer *tree.RoutineDefiner
 }
 
 func sqlTaskNodeString(node tree.NodeFormatter) string {
@@ -168,6 +167,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcReturn *tree.ReturnType
 
     routinePrefix routinePrefix
+    routineDefiner *tree.RoutineDefiner
     characteristics tree.RoutineCharacteristics
     procHead *tree.CreateProcedure
     funcHead *tree.CreateFunction
@@ -902,7 +902,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> database_or_schema
 %type <indexType> using_opt
 %type <routinePrefix> routine_prefix
-%type <str> routine_definer routine_data_access routine_determinism
+%type <routineDefiner> routine_definer
+%type <str> routine_data_access routine_determinism
 %type <characteristics> routine_characteristics
 %type <procHead> proc_head
 %type <funcHead> func_head
@@ -1076,7 +1077,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // Routine words remain non-reserved in identifier positions.
 %token <str> DETERMINISTIC READS MODIFIES RETURN
 %token INTO_OUTFILE
-%type <str> routine_role_name
+%type <str> routine_word
 
 %start start_command
 
@@ -3098,6 +3099,7 @@ var_assignment:
         $$ = &tree.VarAssignmentExpr{
             System: true,
             Global: true,
+            ExplicitScope: "global",
             Name: $2,
             Value: $4,
         }
@@ -3107,6 +3109,7 @@ var_assignment:
         $$ = &tree.VarAssignmentExpr{
             System: true,
             Global: true,
+            ExplicitScope: "persist",
             Name: $2,
             Value: $4,
         }
@@ -3115,6 +3118,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            ExplicitScope: "session",
             Name: $2,
             Value: $4,
         }
@@ -3123,6 +3127,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            ExplicitScope: "local",
             Name: $2,
             Value: $4,
         }
@@ -3146,26 +3151,24 @@ var_assignment:
         $$ = &tree.VarAssignmentExpr{
             System: false,
             Global: isGlobal,
+            ExplicitScope: "@" + strings.TrimSuffix($1, r),
             Name: r,
             Value: $3,
         }
     }
 |   AT_AT_ID equal_or_assignment set_expr
     {
-        v := strings.ToLower($1)
-		isGlobal := strings.HasPrefix(v, "global.")
-		if isGlobal {
-			v = strings.TrimPrefix(v, "global.")
-		} else if strings.HasPrefix(v, "session.") {
-			v = strings.TrimPrefix(v, "session.")
-		} else if strings.HasPrefix(v, "local.") {
-			v = strings.TrimPrefix(v, "local.")
-		}
+        full := strings.ToLower($1)
+        scope, name, qualified := strings.Cut(full, ".")
+        if !qualified || (scope != "global" && scope != "session" && scope != "local") {
+            name = full
+        }
         $$ = &tree.VarAssignmentExpr{
             System: true,
-            Unqualified: !strings.Contains($1, "."),
-            Global: isGlobal,
-            Name: v,
+            Unqualified: !qualified,
+            ExplicitScope: "@@" + strings.TrimSuffix(full, name),
+            Global: qualified && scope == "global",
+            Name: name,
             Value: $3,
         }
     }
@@ -8342,12 +8345,11 @@ routine_prefix:
 routine_definer:
     DEFINER '=' user_name
     {
-        noEscape := yylex.(*Lexer).HasSQLMode(SQLModeNoBackslashEscapes)
-        $$ = sqlquote.StringWithMode($3.Username, noEscape) + "@" + sqlquote.StringWithMode($3.Hostname, noEscape)
+        $$ = &tree.RoutineDefiner{Username: $3.Username, Hostname: $3.Hostname}
     }
 |   DEFINER '=' CURRENT_USER braces_opt
     {
-        $$ = "current_user"
+        $$ = &tree.RoutineDefiner{CurrentUser: true}
     }
 
 routine_characteristics:
@@ -8365,11 +8367,13 @@ routine_characteristics:
     {
         $$ = $1
         $$.Language = $3
+        $$.LanguageQuoted = false
     }
 |   routine_characteristics LANGUAGE STRING
     {
         $$ = $1
         $$.Language = $3
+        $$.LanguageQuoted = true
     }
 |   routine_characteristics routine_determinism
     {
@@ -9544,7 +9548,7 @@ role_spec:
     }
 
 role_name:
-    routine_role_name
+    routine_word
     {
         $$ = tree.NewCStr($1, 1)
     }
@@ -9581,7 +9585,7 @@ role_name:
         $$ = tree.NewCStr("nth_value", 1)
     }
 
-routine_role_name:
+routine_word:
     DETERMINISTIC
 |   READS
 |   MODIFIES
@@ -13803,6 +13807,7 @@ std_dev_pop:
 generic_function_name:
     ID
 |   MEMBER
+|   routine_word
 
 function_call_generic:
     generic_function_name '(' expression_list_opt ')'
@@ -13812,6 +13817,24 @@ function_call_generic:
             Func: tree.FuncName2ResolvableFunctionReference(name),
             FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
+        }
+    }
+|   QUOTE_ID '(' expression_list_opt ')'
+    {
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName($1)),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
+            Quoted: true,
+            Exprs: $3,
+        }
+    }
+|   ident '.' ident '(' expression_list_opt ')'
+    {
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedName($3)),
+            FuncName: $3,
+            Schema: yylex.(*Lexer).GetDbOrTblName($1.Origin()),
+            Exprs: $5,
         }
     }
 |   SERIAL '(' expression_list_opt ')'
@@ -16206,10 +16229,7 @@ non_reserved_keyword:
 |   UNCOMMITTED
 |   UNSIGNED
 |   UNUSED
-|   DETERMINISTIC
-|   READS
-|   MODIFIES
-|   RETURN
+|   routine_word
 |   UNLOCK
 |   USER
 |   VARBINARY

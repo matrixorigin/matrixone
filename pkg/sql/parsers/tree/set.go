@@ -17,6 +17,8 @@ package tree
 import (
 	"fmt"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
 
 type SetVar struct {
@@ -58,6 +60,9 @@ type VarAssignmentExpr struct {
 	System   bool
 	Global   bool
 	SetNames bool
+	// ExplicitScope distinguishes local routine targets from explicit SET
+	// SESSION/LOCAL/GLOBAL/PERSIST, @ and @@ assignments with the same Name.
+	ExplicitScope string
 	// Unqualified records an @@ assignment without a scope qualifier.
 	Unqualified bool
 	Name        string
@@ -65,7 +70,32 @@ type VarAssignmentExpr struct {
 	Reserved    Expr
 }
 
-func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
+func (node *VarAssignmentExpr) formatTarget(ctx *FmtCtx) {
+	if ctx.routineBody {
+		// Never turn a user or system variable into a local on replay. After
+		// @ or @@ the scanner reads the whole dotted target as one token.
+		if strings.HasPrefix(node.ExplicitScope, "@") {
+			sigil := "@"
+			if node.System {
+				sigil = "@@"
+			}
+			name := strings.TrimPrefix(node.ExplicitScope, sigil) + node.Name
+			ctx.WriteString(sigil)
+			if ctx.quoteIdentifier || requiresIdentifierQuotes(Identifier(node.Name)) {
+				ctx.WriteString(sqlquote.Ident(name))
+			} else {
+				ctx.WriteString(name)
+			}
+			return
+		}
+		if node.ExplicitScope != "" {
+			ctx.WriteString(node.ExplicitScope)
+			ctx.WriteByte(' ')
+		}
+		ctx.WriteIdentifier(Identifier(node.Name))
+		return
+	}
+
 	if node.Global {
 		ctx.WriteString("global ")
 	} else if node.SetsNextTransactionReadOnly() {
@@ -78,6 +108,10 @@ func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 	} else {
 		ctx.WriteString(node.Name)
 	}
+}
+
+func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
+	node.formatTarget(ctx)
 	ctx.WriteString(" =")
 	if node.Value != nil {
 		ctx.WriteByte(' ')

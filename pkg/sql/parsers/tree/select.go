@@ -454,7 +454,6 @@ func (node *Select) AssignmentTarget() string {
 type SelectClause struct {
 	AssignmentTarget string
 	IntoVars         []*VarExpr
-	IntoLocals       []string // SELECT ... INTO procedure parameters or local variables
 	SelectStatement
 	Distinct bool
 	Exprs    SelectExprs
@@ -464,6 +463,9 @@ type SelectClause struct {
 	Having   *Where
 	Windows  WindowDefinitions
 	Option   uint64
+	// IntoLocals holds procedure targets for SELECT ... INTO. They are
+	// resolved against local scopes, separately from user variables.
+	IntoLocals []string
 	// InternalIndexBackfillSourceID is set only on a generated index statement.
 	// It is not represented in SQL and applies only to this SELECT clause.
 	InternalIndexBackfillSourceID uint64
