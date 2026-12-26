@@ -718,7 +718,8 @@ func LoadColumnsData2(
 	}
 	name := location.Name()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
-	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(), cols, typs, nil, fs, policy); err != nil {
+	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(),
+		cols, typs, nil, fs, policy, objectio.BindTransientColumns); err != nil {
 		return
 	}
 	vectors = make([]*vector.Vector, len(cols))
@@ -745,35 +746,27 @@ func LoadColumnsData2(
 			objectio.ReleaseIOVector(&ioVectors)
 		}
 	}()
-	var obj any
 	for i := range cols {
-		obj, err = objectio.DecodeCached(ioVectors.Entries[i].CachedData, m)
+		data := ioVectors.Entries[i].CachedData
+		if needCopy {
+			vectors[i], err = objectio.CloneCachedVector(data, vPool)
+		} else {
+			var v vector.Vector
+			if err = objectio.MustVectorToCached(&v, data, m); err == nil {
+				vectors[i] = &v
+				dicts = appendCachedDict(dicts, &v)
+			}
+		}
 		if err != nil {
-			for _, col := range vectors {
-				if col != nil {
+			// Borrowed dictionaries are released with the IOVector above.
+			if needCopy {
+				for _, col := range vectors[:i] {
 					vector.ReleaseVector(col)
 				}
 			}
 			vectors = nil
 			return
 		}
-
-		dicts = appendCachedDict(dicts, obj.(*vector.Vector))
-		var vec *vector.Vector
-		if needCopy {
-			if vec, err = vPool.Clone(obj.(*vector.Vector)); err != nil {
-				for _, col := range vectors {
-					if col != nil {
-						vector.ReleaseVector(col)
-					}
-				}
-				vectors = nil
-				return
-			}
-		} else {
-			vec = obj.(*vector.Vector)
-		}
-		vectors[i] = vec
 	}
 	return
 }
@@ -810,8 +803,9 @@ func LoadColumns(
 	return
 }
 
-// LoadColumns2 load columns data from file service for TN
-// need to copy data from vPool to avoid releasing cache
+// LoadColumns2 returns read-only columns valid until the caller calls release.
+// With needCopy, the caller owns the clones from vPool and must return them
+// with vector.ReleaseVector. In that case release is nil.
 func LoadColumns2(
 	ctx context.Context,
 	cols []uint16,
