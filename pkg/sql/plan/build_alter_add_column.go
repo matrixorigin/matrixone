@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -315,7 +314,7 @@ func checkUniqueKeyPartType(ctx context.Context, colType plan.Type, columnName s
 
 func checkAddColumWithUniqueKey(ctx context.Context, tableDef *TableDef, uniKey *tree.UniqueIndex) (*plan.IndexDef, error) {
 	indexName := uniKey.GetIndexName()
-	if strings.EqualFold(indexName, PrimaryKeyName) {
+	if sameIndexName(indexName, PrimaryKeyName) {
 		return nil, moerr.NewErrWrongNameForIndex(ctx, indexName)
 	}
 
@@ -498,7 +497,7 @@ func dropIndexColumnPart(index *IndexDef, colName string) error {
 				return err
 			}
 			for name := range prefixes {
-				if sqlcompat.EqualFold(name, colName) {
+				if SameColumnName(name, colName) {
 					delete(prefixes, name)
 				}
 			}
@@ -783,7 +782,7 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if e.Col != nil && e.Col.RelPos == 0 && e.Col.ColPos >= 0 && int(e.Col.ColPos) < len(cols) {
-			return sameColumnName(cols[e.Col.ColPos].Name, colName)
+			return SameColumnName(cols[e.Col.ColPos].Name, colName)
 		}
 	case *plan.Expr_F:
 		for _, arg := range e.F.Args {
@@ -820,7 +819,7 @@ func checkCycleHelper(ctx context.Context, tableDef *TableDef, targetColName str
 		pos := int(e.Col.ColPos)
 		if pos < len(tableDef.Cols) {
 			refColName := tableDef.Cols[pos].Name
-			if sqlcompat.EqualFold(refColName, targetColName) {
+			if SameColumnName(refColName, targetColName) {
 				return moerr.NewInvalidInputf(ctx, "generated column '%s' has a circular dependency", targetColName)
 			}
 			if !visited[refColName] {

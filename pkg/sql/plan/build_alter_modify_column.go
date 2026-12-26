@@ -20,7 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -123,7 +122,7 @@ func modifyColPosition(
 	oldCols := tableDef.Cols
 	oldPos := -1
 	for i, col := range oldCols {
-		if col == oCol || (col.ColId == oCol.ColId && sqlcompat.EqualFold(col.Name, oCol.Name)) {
+		if col == oCol || (col.ColId == oCol.ColId && SameColumnName(col.Name, oCol.Name)) {
 			if oldPos != -1 {
 				return moerr.NewInternalErrorf(ctx, "duplicate slot for column %s", oCol.Name)
 			}

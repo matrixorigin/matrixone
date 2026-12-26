@@ -41,6 +41,27 @@ func TestRenameIndexLowerWire(t *testing.T) {
 		s.exec(t, "create database rename_lower")
 		defer s.exec(t, "drop database rename_lower")
 		s.exec(t, "use rename_lower")
+		t.Run("prefix", func(t *testing.T) {
+			s.exec(t, "create table pref(id int primary key, s varchar(24), a varchar(24), unique key uq(s,a(2)), key lx ((lower(a))))")
+			s.exec(t, "insert into pref values (1,'x','ab1')")
+			s.exec(t, "alter table pref rename index uq to ux, rename column a to `ſ`, drop column s, algorithm=copy")
+			const insert = "insert into pref(id,`ſ`) values(2,'ab2')"
+			_, err := conn.ExecContext(ctx, insert)
+			requireMySQLCode(t, err, 1062, insert)
+			assertSubPartMetadata(t, ctx, conn, "pref", "ux", "ſ", 2)
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from pref force index(lx) where lower(`ſ`)='ab1'"))
+		})
+		t.Run("snapshot", func(t *testing.T) {
+			s.exec(t, "create table snap_cols(id int primary key, s int, v int, key ix(s))")
+			s.exec(t, "insert into snap_cols values(1,2,3)")
+			s.exec(t, "create snapshot rename_cols_snap for database rename_lower")
+			defer s.exec(t, "drop snapshot rename_cols_snap")
+			_, err := conn.ExecContext(ctx, "alter table snap_cols rename index ix to iy, drop column v, add column `ſ` int default 13, algorithm=copy")
+			require.ErrorContains(t, err, "data-branch lineage cannot drop and add column 'ſ'")
+			require.Equal(t, []int{3}, queryIntList(t, ctx, conn, "select v from snap_cols force index(ix) where s=2"))
+			s.exec(t, "alter table snap_cols rename index ix to iy, add column `ſ` int default 13, algorithm=copy")
+			require.Equal(t, []int{13}, queryIntList(t, ctx, conn, "select `ſ` from snap_cols force index(iy) where s=2"))
+		})
 		t.Run("column identity", s.lowerColumnIdentity)
 		const schema = "(id int primary key, label varchar(24), k int, key s ((lower(label))))"
 		t.Run("chain", func(t *testing.T) {

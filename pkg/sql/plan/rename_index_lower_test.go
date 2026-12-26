@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -127,5 +128,54 @@ func TestRenameIndexLowerColumnIdentity(t *testing.T) {
 	t.Run("duplicate", func(t *testing.T) {
 		_, err := buildSingleStmt(mock, t, prefix+"s to `ſ`")
 		require.ErrorContains(t, err, "Duplicate column name")
+	})
+}
+
+func TestRenameIndexCopyColumnIdentity(t *testing.T) {
+	copyTable := func(t *testing.T, schema, changes string) (Optimizer, *plan.AlterTable) {
+		t.Helper()
+		mock := NewMockOptimizer(false)
+		src, err := buildTestCreateTableStmt(mock, "create table copy_cols("+schema+")")
+		require.NoError(t, err)
+		for i, col := range src.Cols {
+			col.ColId, col.Seqnum = uint64(i+1), uint32(i)
+		}
+		mock.ctxt.tables[src.Name] = src
+		mock.ctxt.objects[src.Name] = &ObjectRef{ObjName: src.Name, SchemaName: mock.ctxt.DefaultDatabase()}
+		p, err := buildSingleStmt(mock, t, "alter table copy_cols "+changes+", algorithm=copy")
+		require.NoError(t, err)
+		return mock, p.GetDdl().GetAlterTable()
+	}
+	// A colon selects the lossless prefix encoding instead of the legacy list.
+	for _, suffix := range []string{"", ":x"} {
+		drop, keep := "`s"+suffix+"`", "ſ"+suffix
+		for _, cols := range []string{drop + " varchar(24), a varchar(24)", "a varchar(24), " + drop + " varchar(24)"} {
+			t.Run(cols, func(t *testing.T) {
+				mock, a := copyTable(t, "id int primary key, "+cols+", unique key uq("+drop+",a(2)), key lx ((lower(a)))",
+					"rename index uq to ux, rename column a to `"+keep+"`, drop column "+drop)
+				replay, err := buildTestCreateTableStmt(mock, a.CreateTmpTableSql)
+				require.NoError(t, err)
+				for _, def := range []*TableDef{a.CopyTableDef, replay} {
+					require.Len(t, def.Indexes, 2)
+					idx := def.Indexes[0]
+					require.Equal(t, "ux", idx.IndexName)
+					require.True(t, idx.Unique)
+					require.Equal(t, []string{keep}, idx.Parts)
+					prefix, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
+					require.NoError(t, err)
+					require.Equal(t, map[string]int{keep: 2}, prefix)
+				}
+			})
+		}
+	}
+	t.Run("generated dependency", func(t *testing.T) {
+		_, a := copyTable(t, "s int, `ſ` int as (s+1) stored, key ix(s)", "rename key ix to iy")
+		require.NotNil(t, a.CopyTableDef.Cols[1].GeneratedCol)
+	})
+	t.Run("unassigned column IDs", func(t *testing.T) {
+		_, a := copyTable(t, "id int primary key", "add s int, add `ſ` int, modify `ſ` bigint")
+		require.Equal(t, "s", a.CopyTableDef.Cols[1].Name)
+		require.Equal(t, "ſ", a.CopyTableDef.Cols[2].Name)
+		require.NotEqual(t, a.CopyTableDef.Cols[1].Typ.Id, a.CopyTableDef.Cols[2].Typ.Id)
 	})
 }

@@ -2737,7 +2737,7 @@ func replayBoundSchemaExpr(ctx context.Context, bound *plan.Expr, source, target
 		if col.Hidden || col.Name == catalog.Row_ID {
 			continue
 		}
-		if dest == len(target) || !sqlcompat.EqualFold(col.Name, target[dest].Name) {
+		if dest == len(target) || !SameColumnName(col.Name, target[dest].Name) {
 			return nil, moerr.NewInternalError(ctx, "schema reconstruction changed the column order")
 		}
 		positions[i] = int32(dest)

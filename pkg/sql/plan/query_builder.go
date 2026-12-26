@@ -6581,7 +6581,7 @@ func seedNumericColumnTarget(sources []numericProjectionSourceInfo, name *tree.U
 			continue
 		}
 		for pos, outputName := range sources[i].outputNames {
-			if !sqlcompat.EqualFold(outputName, name.ColName()) {
+			if !SameColumnName(outputName, name.ColName()) {
 				continue
 			}
 			if matchedSource >= 0 {
@@ -8150,7 +8150,7 @@ func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultCo
 		*origin = plan.ResultColumnOrigin{Schema: binding.db, Table: table.Name, Alias: binding.table,
 			Column: source.GetOriginCaseName(), TypeId: source.Typ.Id, EnumCollation: source.Typ.EnumCollation}
 		for _, index := range table.Indexes {
-			if len(index.Parts) > 0 && strings.EqualFold(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
+			if len(index.Parts) > 0 && SameColumnName(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
 				origin.MultipleKey = true
 				break
 			}
@@ -8746,7 +8746,7 @@ func groupingSetOrderMatchesSelectExpr(
 			if name, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName); ok && name.NumParts == 1 {
 				for _, selectExpr := range selectList {
 					if selectExpr.As == nil || selectExpr.As.Empty() ||
-						!strings.EqualFold(selectExpr.As.Compare(), name.ColName()) {
+						!SameColumnName(selectExpr.As.Compare(), name.ColName()) {
 						continue
 					}
 					if orderExprEqual(qualifiedOrder, selectExpr.Expr) {

@@ -33,7 +33,7 @@ func alterCopySourceColumn(old, target *TableDef, ctx *AlterTableContext, name s
 		return nil
 	}
 	mapped := ctx.changColDefMap[src.ColId]
-	if mapped == nil || !sameColumnName(mapped.Name, dst.Name) {
+	if mapped == nil || !SameColumnName(mapped.Name, dst.Name) {
 		return nil
 	}
 	for _, col := range old.Cols {
@@ -64,7 +64,7 @@ func alterCopyPrimaryKeyUnchanged(old, target *TableDef, ctx *AlterTableContext,
 	}
 	for i, name := range newParts {
 		src := alterCopySourceColumn(old, target, ctx, name, preserved)
-		if src == nil || !sameColumnName(src.Name, oldParts[i]) {
+		if src == nil || !SameColumnName(src.Name, oldParts[i]) {
 			return false
 		}
 	}
@@ -133,7 +133,7 @@ func alterCopyCloneIndexes(old, target *TableDef, ctx *AlterTableContext, preser
 					continue
 				}
 				src := alterCopySourceColumn(old, target, ctx, name, preserved)
-				if src == nil || !sameColumnName(src.Name, name) {
+				if src == nil || !SameColumnName(src.Name, name) {
 					valid = false
 					break
 				}

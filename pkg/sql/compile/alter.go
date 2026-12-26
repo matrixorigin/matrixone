@@ -1316,7 +1316,7 @@ func getAlterCopyPkPrecheck(qry *plan.AlterTable) (pkCols []string, checkNotNull
 			return nil, false
 		}
 		mapped := qry.ChangeTblColIdMap[oldCol.ColId]
-		if mapped == nil || !sqlcompat.EqualFold(mapped.Name, newCol.Name) {
+		if mapped == nil || !plan2.SameColumnName(mapped.Name, newCol.Name) {
 			return nil, false
 		}
 		// Floating-point key identity is bit-preserving, unlike SQL GROUP BY.
@@ -1366,7 +1366,7 @@ func alterCopySameStatementColumnReplacement(qry *plan.AlterTable) (string, bool
 		}
 		inherited := false
 		for _, mappedCol := range qry.ChangeTblColIdMap {
-			if mappedCol != nil && sqlcompat.EqualFold(mappedCol.Name, newCol.Name) {
+			if mappedCol != nil && plan2.SameColumnName(mappedCol.Name, newCol.Name) {
 				inherited = true
 				break
 			}

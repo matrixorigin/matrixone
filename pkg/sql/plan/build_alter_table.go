@@ -126,7 +126,7 @@ func alterCopyKeyPartsValueUnchanged(
 		// (or generated) value instead of reading the old column. Dedup can only be
 		// skipped when the planner's source mapping proves this exact target key is
 		// copied from the corresponding old key column.
-		if !ok || source.sexprType != exprColumnName || !sameColumnName(source.sexprStr, name) {
+		if !ok || source.sexprType != exprColumnName || !SameColumnName(source.sexprStr, name) {
 			return false
 		}
 		oldCol := FindColumn(old.Cols, name)
@@ -292,7 +292,7 @@ func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index
 	for _, existing := range target.Indexes {
 		names[sqlcompat.ToLower(existing.IndexName)] = true
 	}
-	if strings.EqualFold(idx.Name, PrimaryKeyName) {
+	if sameIndexName(idx.Name, PrimaryKeyName) {
 		return moerr.NewErrWrongNameForIndex(ctx.GetContext(), idx.Name)
 	}
 	if err := checkDuplicateConstraint(names, idx.Name, false, ctx.GetContext()); err != nil {
