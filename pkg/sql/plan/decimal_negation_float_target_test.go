@@ -69,6 +69,16 @@ func TestDecimalLiteralNegationToFloatTarget(t *testing.T) {
 		require.True(t, math.Signbit(folded.GetLit().GetDval()))
 		require.Equal(t, -0.5, folded.GetLit().GetDval())
 	})
+
+	t.Run("double target preserves IEEE exponent negative zero", func(t *testing.T) {
+		expr := bindDecimalLiteralForFloatTest(t, "select -0e0", types.T_float64)
+		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
+		require.NoError(t, err)
+		require.NotNil(t, folded.GetLit())
+		require.Equal(t, int32(types.T_float64), folded.Typ.Id)
+		require.True(t, math.Signbit(folded.GetLit().GetDval()))
+		require.Equal(t, float64(0), folded.GetLit().GetDval())
+	})
 }
 
 func bindDecimalLiteralForFloatTest(t *testing.T, sql string, target types.T) *Expr {

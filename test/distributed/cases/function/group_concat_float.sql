@@ -11,7 +11,7 @@ insert into float_values values
     (2, 1e20, 1e20),
     (3, 1e-7, 1e-7),
     (4, 1e-14, 1e-14),
-    (5, -0.0, -0.0),
+    (5, -0e0, -0e0),
     (6, null, null);
 
 select group_concat(f order by id separator '|') from float_values;
