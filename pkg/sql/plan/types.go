@@ -775,7 +775,7 @@ type Binder interface {
 }
 
 // A standalone quotient has its declared scale. Inside an expression the
-// binder tracks guard digits and quotients that can require wider arithmetic.
+// binder retains guard digits and tracks only the types that differ.
 type divisionContext struct {
 	working bool
 	display map[*Expr]divisionDisplay

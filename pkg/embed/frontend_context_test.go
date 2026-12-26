@@ -463,6 +463,15 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 2, count)
 		})
 		t.Run("addition and subtraction align division operands", func(t *testing.T) {
+			// A complete group of nine has no hidden digits. The integer
+			// coefficient still needs room to grow when the scales align.
+			exec(t, "set session div_precision_increment=9")
+			var aligned string
+			const whole = "999999999999999999999999999999"
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select cast('"+whole+"' as decimal(38,0)) + 1/2").Scan(&aligned))
+			require.Equal(t, whole+".500000000", aligned)
+
 			for _, scale := range []int{27, 30} {
 				exec(t, fmt.Sprintf("set session div_precision_increment=%d", scale))
 				var sum, reverseSum, diff, reverseDiff, small string
@@ -487,13 +496,18 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "200.500000000000000000000000000000", explicit)
 			require.Equal(t, "100000000.500000000000000000000000000000", large)
 
-			stmt, err := conn.PrepareContext(ctx, "select id * 100 + 1/2, 1/2 - id * 100 from src")
+			// Markers must not expose the six working digits. At scale 36
+			// 170 fits on its own but the sum with 0.5 overflows DECIMAL128.
+			stmt, err := conn.PrepareContext(ctx, `select id * 100 + 1/2, 1/2 - ?,
+ ? + 1/2, ? + 1/3 + 1/3 from src`)
 			require.NoError(t, err)
 			defer stmt.Close()
-			var positive, negative string
-			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&positive, &negative))
+			var positive, negative, carry, chained string
+			require.NoError(t, stmt.QueryRowContext(ctx, 700, 170, 200).Scan(&positive, &negative, &carry, &chained))
 			require.Equal(t, "700.500000000000000000000000000000", positive)
 			require.Equal(t, "-699.500000000000000000000000000000", negative)
+			require.Equal(t, "170.500000000000000000000000000000", carry)
+			require.Equal(t, rounded, chained)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

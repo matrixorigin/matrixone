@@ -198,6 +198,35 @@ func arithmeticTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
 	return cast, left, right
 }
 
+// Addition and subtraction align coefficients before computing the result.
+// Size the intermediate for both the alignment and a carry, using the source
+// domains rather than the widths of synthesized casts. The kernels still
+// take each operand at its own scale. Equal-scale arithmetic is unchanged.
+func addSubTypeCastRule(s1, s2 types.Type) (bool, types.Type, types.Type) {
+	cast, left, right := arithmeticTypeCastRule1(s1, s2)
+	if left.Scale == right.Scale || left.Oid != right.Oid ||
+		(left.Oid != types.T_decimal64 && left.Oid != types.T_decimal128) {
+		return cast, left, right
+	}
+	d1, ok1 := exactIntegralWidth(enumNumericType(s1))
+	d2, ok2 := exactIntegralWidth(enumNumericType(s2))
+	if !ok1 || !ok2 {
+		return cast, left, right
+	}
+	width := max(d1, d2) + max(left.Scale, right.Scale)
+	// Only equally wide operands can carry past the signed storage limit.
+	// Otherwise the smaller contributes less than 10% of the power-of-ten
+	// bound, and both 1.1e18 and 1.1e38 fit their respective signed types.
+	if d1 == d2 {
+		width++
+	}
+	oid, ok := decimalTypeForRequiredWidth(left.Oid, width)
+	if !ok || oid == left.Oid {
+		return cast, left, right
+	}
+	return true, types.New(oid, width, left.Scale), types.New(oid, width, right.Scale)
+}
+
 // Arithmetic operands need an executable common physical decimal type, but
 // retain their individual scales (unlike comparison coefficient alignment).
 // Only widen an integer's insufficient synthesized target; declared assignment
@@ -581,44 +610,29 @@ func setMaxScaleFromSource(t *types.Type, source []types.Type) {
 	}
 }
 
+func exactIntegralWidth(t types.Type) (int32, bool) {
+	if t.Oid.IsDecimal() {
+		return max(0, t.Width-t.Scale), true
+	}
+	return IntegerDecimalDigits(t)
+}
+
 func setSafeDecimalWidthAndScaleFromSource(t *types.Type, source []types.Type) bool {
 	if !t.Oid.IsDecimal() {
 		return true
 	}
-	hasDecimalOrInteger := false
-	maxScale := int32(0)
-	maxIntegralWidth := int32(0)
-
-	for i := range source {
-		if source[i].Oid.IsDecimal() {
-			if !hasDecimalOrInteger {
-				maxScale = source[i].Scale
-				maxIntegralWidth = source[i].Width - source[i].Scale
-				if maxIntegralWidth < 0 {
-					maxIntegralWidth = 0
-				}
-				hasDecimalOrInteger = true
-			}
-			if source[i].Scale > maxScale {
-				maxScale = source[i].Scale
-			}
-			integralWidth := source[i].Width - source[i].Scale
-			if integralWidth > maxIntegralWidth {
-				maxIntegralWidth = integralWidth
-			}
-			continue
-		}
-
-		// Integer -> DECIMAL casts enforce the target width (#34559), so an
-		// integer or BIT operand needs its whole declared domain here.
-		if integralWidth, ok := IntegerDecimalDigits(source[i]); ok {
-			hasDecimalOrInteger = true
-			if integralWidth > maxIntegralWidth {
-				maxIntegralWidth = integralWidth
+	var maxIntegralWidth, maxScale int32
+	found := false
+	for _, operand := range source {
+		if digits, ok := exactIntegralWidth(operand); ok {
+			found = true
+			maxIntegralWidth = max(maxIntegralWidth, digits)
+			if operand.Oid.IsDecimal() {
+				maxScale = max(maxScale, operand.Scale)
 			}
 		}
 	}
-	if !hasDecimalOrInteger {
+	if !found {
 		return true
 	}
 
