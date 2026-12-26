@@ -1288,15 +1288,75 @@ func TestJSONLineBinaryWideBlob(t *testing.T) {
 }
 
 func TestOptionalExportEscapes(t *testing.T) {
-	fields := &tree.Fields{Optionally: true}
-	ep := &ExportConfig{userConfig: &tree.ExportParam{Fields: fields}}
-	require.Equal(t, []byte("a\\\"b\\\\c\\0"), ep.escapeField([]byte("a\"b\\c\x00"), '"'))
-	ep.userConfig.Lines = &tree.Lines{TerminatedBy: &tree.Terminated{Value: "\n"}}
-	require.Equal(t, []byte("row\\\n2"), ep.escapeField([]byte("row\n2"), '"'))
-	ep.userConfig.Lines.TerminatedBy.Value = "||"
-	require.Equal(t, []byte("a\\|b\nc"), ep.escapeField([]byte("a|b\nc"), '"'))
-	fields.Optionally = false
+	newExport := func(fields *tree.Fields, lines string) *ExportConfig {
+		return &ExportConfig{userConfig: &tree.ExportParam{
+			Fields: fields,
+			Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: lines}},
+		}}
+	}
+
+	// With a non-empty enclosure, field separators remain protected by the
+	// quotes, while line separators, enclosure bytes, backslashes and NUL use
+	// MySQL's default backslash escape.
+	ep := newExport(&tree.Fields{
+		Optionally: true,
+		Terminated: &tree.Terminated{Value: ","},
+		EnclosedBy: &tree.EnclosedBy{Value: '"'},
+	}, "\n")
+	require.Equal(t, []byte("a,b\\\nc\\\"d\\\\e\\0"), ep.escapeField([]byte("a,b\nc\"d\\e\x00"), '"'))
+
+	// With OPTIONALLY ENCLOSED BY '', separators cannot be protected by
+	// quoting and must be escaped. MySQL uses the first byte of a multi-byte
+	// separator, not the complete separator string.
+	ep = newExport(&tree.Fields{
+		Optionally: true,
+		Terminated: &tree.Terminated{Value: "||"},
+		EnclosedBy: &tree.EnclosedBy{Value: 0},
+	}, "::")
+	require.Equal(t, []byte("a\\|b\\:c"), ep.escapeField([]byte("a|b:c"), 0))
+	require.Equal(t, []byte("a\\|b\\:\\:c"), ep.escapeField([]byte("a|b::c"), 0))
+
+	// The ordinary MO CSV path keeps its historical doubled-enclosure behavior.
+	ep.userConfig.Fields.Optionally = false
 	require.Equal(t, []byte("a\"\"b"), ep.escapeField([]byte("a\"b"), '"'))
+}
+
+func TestOptionalOutfileResultSet(t *testing.T) {
+	clock := types.TimeFromClock(false, 12, 34, 56, 0)
+	for _, tc := range []struct {
+		name, field, line string
+		quote             byte
+		want              string
+	}{
+		{"empty enclosure", ":", "\n", 0, "a\\:b:12\\:34\\:56:-7:\\N\n"},
+		{"protected separator", ":", "\n", '"', "\"a:b\":\"12:34:56\":-7:\\N\n"},
+		{"line inside quotes", ",", ":", '"', "\"a\\:b\",\"12\\:34\\:56\",-7,\\N:"},
+		{"empty line terminator", ":", "", 0, "a\\:b:12\\:34\\:56:-7:\\N:"},
+		{"numeric field terminator", "-", "\n", 0, "a:b-12:34:56--7-\\N\n"},
+		{"distinct numeric line terminator", "+", "-", 0, "a:b+12:34:56+\\-7+\\N-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := &ExportConfig{ctx: t.Context(), mrs: &MysqlResultSet{}, userConfig: &tree.ExportParam{
+				Fields: &tree.Fields{Optionally: true, Terminated: &tree.Terminated{Value: tc.field}, EnclosedBy: &tree.EnclosedBy{Value: tc.quote}},
+				Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: tc.line}},
+			}}
+			for _, typ := range []defines.MysqlType{defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_VARCHAR} {
+				col := new(MysqlColumn)
+				col.SetColumnType(typ)
+				ep.mrs.AddColumn(col)
+			}
+			ep.mrs.AddRow([]any{[]byte("a:b"), clock, -7, nil})
+			initExportFileParam(ep, ep.mrs)
+			var got string
+			stub := gostub.Stub(&writeDataToCSVFile, func(_ *ExportConfig, row []byte) error {
+				got = string(row)
+				return nil
+			})
+			defer stub.Reset()
+			require.NoError(t, exportDataFromResultSetToCSVFile(ep))
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestExistingOutfileWireCode(t *testing.T) {
