@@ -3401,6 +3401,7 @@ func TestInitInfileOrStageParamRetainsStageDependency(t *testing.T) {
 			}, ExParam: tree.ExParam{Ctx: ctx}}
 			require.NoError(t, InitInfileOrStageParam(param, proc))
 			require.Equal(t, "stage://binding_stage/input.csv", param.StageFilepath)
+			require.Equal(t, backing.Scheme == stage.S3_PROTOCOL, IsSharedETLSource(param, param.Filepath))
 			require.NotEqual(t, param.StageFilepath, param.Filepath)
 
 			param.Ctx = nil // Binding drops the execution context before serialization.

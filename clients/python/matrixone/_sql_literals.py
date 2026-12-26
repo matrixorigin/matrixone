@@ -9,12 +9,13 @@ complete SQL string, so substitutions must respect SQL lexical boundaries.
 
 import json
 import math
+import operator
 import re
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
-from typing import cast
+from typing import Optional, cast
 
 import numpy as np
 from sqlalchemy.dialects.mysql.base import MySQLIdentifierPreparer
@@ -28,6 +29,21 @@ _DOLLAR_TAG = re.compile(r'\$[A-Za-z0-9_\u0080-\uffff]*\$')
 # Decimal points and signed exponents end numeric tokens before identifiers.
 # Native integer/unsigned-exponent tokens can instead promote to identifiers.
 _NUMBER = re.compile(r'(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE](?:[+-][0-9]*|[0-9]+))?|[0-9]+[eE][+-][0-9]*')
+# Jump between potential bind/quote/comment starts, copying untouched spans.
+# With dollar strings we also need whole tokens: name$tag$ is an identifier.
+_SQL_TOKEN = re.compile(r"""[?%:'"`#/-]""")
+_SQL_TOKEN_WITH_DOLLARS = re.compile('|'.join((_SQL_TOKEN.pattern, _NUMBER.pattern, _WORD.pattern)))
+
+
+def integer_or_none(value) -> Optional[int]:
+    """Return a plain SQL integer for indexable values, excluding booleans."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        # Before Python 3.10 index() could retain a subclass's display format.
+        return int.__int__(operator.index(value))
+    except TypeError:
+        return None
 
 
 def _json_scalar(value):
@@ -322,33 +338,30 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
     """Render data once; qmark-only builders retain raw SQL modulo expressions."""
     if params is None:
         return sql
-    render_parameters = params is not None
     named = isinstance(params, dict)
-    if render_parameters and not named and not isinstance(params, (tuple, list)):
+    if not named and not isinstance(params, (tuple, list)):
         raise TypeError('SQL parameters must be a mapping, tuple or list')
-    values = iter(params) if render_parameters and not named else None
+    # Even without binds, dollar strings and executable comments need validation.
+    if not params and not any(marker in sql for marker in ('?', '%s', ':', '$', '/*!')):
+        return sql
+    tokens = _SQL_TOKEN_WITH_DOLLARS if '$' in sql else _SQL_TOKEN
+    values = None if named else iter(params)
     used = set()
     modes = {mode.strip().upper() for mode in sql_mode.split(',')}
     output = []
-    i = 0
-    while i < len(sql):
+    i = start = 0
+    while token := tokens.search(sql, i):
+        i = token.start()
         char = sql[i]
-        end = _quoted_or_comment_end(sql, i, modes)
-        if end is not None:
-            output.append(sql[i:end])
-            i = end
-            continue
-        if char == '/' and sql.startswith('/*!', i):
-            # MatrixOne executes MySQL version-comment bodies. Preserve the
-            # delimiter/version bytes, but scan their SQL like the outer SQL.
-            output.append('/*!')
-            i += 3
-            if i < len(sql) and '0' <= sql[i] <= '9':
-                version = sql[i : i + 5]
-                if len(version) != 5 or any(ch < '0' or ch > '9' for ch in version):
-                    raise ValueError('Invalid SQL executable-comment version')
-                output.append(version)
-                i += 5
+        if not named and (char == '?' or (not qmark_only and char == '%' and sql.startswith('%s', i))):
+            try:
+                value = next(values)
+            except StopIteration as error:
+                raise ValueError('Not enough SQL parameters') from error
+            output.append(sql[start:i])
+            output.append(sql_literal(value))
+            i += 1 if char == '?' else 2
+            start = i
             continue
         if named and char == ':' and (i == 0 or sql[i - 1] != ':'):
             match = _NAME.match(sql, i + 1)
@@ -356,40 +369,29 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
                 key = match.group()
                 if key not in params:
                     raise ValueError('Missing named SQL parameter: %s' % key)
+                output.append(sql[start:i])
                 output.append(sql_literal(params[key]))
                 used.add(key)
-                i = match.end()
+                start = i = match.end()
                 continue
-        if (
-            render_parameters
-            and not named
-            and (char == '?' or (not qmark_only and char == '%' and sql.startswith('%s', i)))
-        ):
-            try:
-                value = next(values)
-            except StopIteration as error:
-                raise ValueError('Not enough SQL parameters') from error
-            output.append(sql_literal(value))
-            i += 1 if char == '?' else 2
+        end = _quoted_or_comment_end(sql, i, modes)
+        if end is not None:
+            i = end
             continue
-        if char == '.' or '0' <= char <= '9':
-            number = _NUMBER.match(sql, i)
-            if number:
-                output.append(number.group())
-                i = number.end()
-                continue
-        # Consume identifiers as tokens, so name$tag$ never starts a string.
-        word = _WORD.match(sql, i)
-        if word:
-            output.append(word.group())
-            i = word.end()
+        if sql.startswith('/*!', i):
+            i += 3
+            if i < len(sql) and '0' <= sql[i] <= '9':
+                version = sql[i : i + 5]
+                if len(version) != 5 or any(ch < '0' or ch > '9' for ch in version):
+                    raise ValueError('Invalid SQL executable-comment version')
+                i += 5
             continue
-        output.append(char)
-        i += 1
+        i = token.end()
+    output.append(sql[start:])
     if named:
         if set(params) != used:
             raise ValueError('Unused named SQL parameters: %s' % sorted(set(params) - used))
-    elif render_parameters:
+    else:
         try:
             next(values)
         except StopIteration:

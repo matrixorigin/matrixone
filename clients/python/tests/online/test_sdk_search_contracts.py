@@ -26,7 +26,7 @@ async def test_vector_metric_filters_and_live_schema(client, async_client, kind,
     client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY,price INT,v VECF32(2),other VECF32(2))')
     try:
         client.execute(
-            f"INSERT INTO {table} VALUES(1,50,'[10,0]','[10,0]'),(2,150,'[1,1]','[1,1]'),(3,550,'[0,1]','[0,1]')"
+            f"INSERT INTO {table} VALUES(1,50,'[10,0]','[10,0]'),(2,150,'[1,1]','[1,1]'),(3,550,'[-1,0]','[0,1]')"
         )
         client.execute(f"CREATE INDEX idx_v USING ivfflat ON {table}(v) LISTS 1 op_type 'vector_{metric}_ops'")
         client.execute(f"CREATE INDEX idx_other USING ivfflat ON {table}(other) LISTS 1 op_type 'vector_l2_ops'")
@@ -35,7 +35,9 @@ async def test_vector_metric_filters_and_live_schema(client, async_client, kind,
         result = await resolve(query([1, 0], top_k=3, include_metadata=False))
         native = client.execute(f"SELECT id,{function}(v,'[1,0]') FROM {table} ORDER BY {function}(v,'[1,0]')").rows
         assert [m.id for m in result.matches] == [str(r[0]) for r in native]
-        assert [m.score for m in result.matches] == pytest.approx([r[1] for r in native], abs=1e-6)
+        # Native distances determine order. The public API returns similarities.
+        scores = [1, 2**-0.5, -1] if metric == 'cosine' else [10, 1, -1]
+        assert [m.score for m in result.matches] == pytest.approx(scores, abs=1e-6)
         result = await resolve(query([1, 0], top_k=3, filter={'price': {'$gte': 100, '$lt': 500}}))
         assert [m.id for m in result.matches] == ['2']
         other = c.get_pinecone_index(table, vector_column='other')

@@ -1236,12 +1236,6 @@ func allowEnumSetAdjustment(proc *process.Process) bool {
 	return proc != nil && proc.Base != nil && (statementIgnore(proc) || !isStrictSqlMode(proc))
 }
 
-// WrongEnumSetIsError reports whether the SQL mode of the running statement makes
-// a value that an ENUM or SET column does not have an error, as for INSERT.
-func WrongEnumSetIsError(proc *process.Process) bool {
-	return !allowEnumSetAdjustment(proc)
-}
-
 func recordEnumSetTruncation(proc *process.Process, warnings *process.WarningAccumulator, allowAdjustment bool, typ string, value any) error {
 	if allowAdjustment {
 		if warnings.Total == 0 {

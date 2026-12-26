@@ -642,6 +642,10 @@ func TestSessionPlanDependenciesInvalidatePreparedAndCachedPlans(t *testing.T) {
 		{"agg_spill_mem", int64(0), int64(100000)},
 		{"agg_spill_mem", int64(100000), int64(100001)},
 		{"sort_spill_mem", int64(0), int64(1)},
+		// max_dop is copied into Query.MaxDop, which caps the number of
+		// threads the compiled plan uses.
+		{"max_dop", int64(0), int64(1)},
+		{"max_dop", int64(1), int64(10)},
 	} {
 		t.Run(fmt.Sprintf("%s/%v", tc.name, tc.b), func(t *testing.T) {
 			ses := NewSession(ctx, "", &testMysqlWriter{}, nil)

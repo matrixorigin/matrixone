@@ -3371,6 +3371,12 @@ func etlPathWithType(param *tree.ExternParam, prefix string) (string, error) {
 	return fileservice.JoinPath(buf.String(), prefix), nil
 }
 
+// IsSharedETLSource classifies the resolved source without opening it.
+func IsSharedETLSource(param *tree.ExternParam, file string) bool {
+	target, err := etlPathWithType(param, file)
+	return err == nil && fileservice.IsSharedETLPath(param.FileService, target)
+}
+
 func GetForETLWithType(param *tree.ExternParam, prefix string) (res fileservice.ETLFileService, readPath string, err error) {
 	target, err := etlPathWithType(param, prefix)
 	if err != nil {

@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -35,26 +36,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// bindTestFunction builds a typed test plan through the production registry.
-// It owns no executor state and does not calculate expected results.
 func bindTestFunction(t testing.TB, proc *process.Process, name string, args ...*plan.Expr) *plan.Expr {
 	t.Helper()
-	argTypes := make([]types.Type, len(args))
-	var err error
-	for i, arg := range args {
-		argTypes[i], err = types.TypeFromPlan(arg.Typ)
-		require.NoError(t, err)
-		argTypes[i].SetNotNull(arg.Typ.NotNullable)
-	}
-	resolved, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
-	require.NoError(t, err)
-	typ := resolved.GetReturnType()
-	planType := typ.PlanType()
-	planType.NotNullable = typ.GetNotNull()
-	return &plan.Expr{
-		Typ:  planType,
-		Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: resolved.GetEncodedOverloadID(), ObjName: name}, Args: args}},
-	}
+	// Executor tests supply physical operands, including deliberately
+	// uncoerced inputs for decimal errors and lazy evaluation.
+	expr, _ := testexpr.Resolve(t, proc.Ctx, name, args...)
+	return expr
 }
 
 // bindTestCast retains the requested registered identity, including private casts.

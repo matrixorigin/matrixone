@@ -328,6 +328,9 @@ func legacyIntegerDivCheck(inputs []types.Type) checkResult {
 			}
 			return newCheckResultWithCast(0, []types.Type{t1, t2})
 		}
+		if t1, t2, ok := integerDivStringTypes(inputs[0], inputs[1]); ok {
+			return newCheckResultWithCast(0, []types.Type{t1, t2})
+		}
 		// Then check with type casting
 		has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
 		if has && integerDivOperatorSupports(t1, t2) {
