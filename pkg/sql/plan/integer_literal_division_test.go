@@ -126,6 +126,23 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 	}
 }
 
+func TestDivisionResultColumns(t *testing.T) {
+	// A comparison needs the guard digits, but neither the outer query nor
+	// a second reference through an alias should expose them as metadata.
+	for _, stmt := range []string{
+		"select x, y from (select n_nationkey, 1/32 x, cast(1/32 as decimal(12,6)) y from nation) d where x=1/32",
+		"with d as (select 1/32 x, cast(1/32 as decimal(12,6)) y from nation) select x as quotient, y from d having quotient",
+	} {
+		p, err := buildSingleStmt(NewMockOptimizer(true), t, stmt)
+		require.NoError(t, err, stmt)
+		cols := GetResultColumnsFromPlan(p)
+		require.Len(t, cols, 2)
+		require.Equal(t, int32(types.T_decimal128), cols[0].Typ.Id)
+		require.Equal(t, int32(4), cols[0].Typ.Scale)
+		require.Equal(t, int32(6), cols[1].Typ.Scale)
+	}
+}
+
 func bindAndFoldDivision(t *testing.T, sql string, scale int32) (*plan.Expr, *plan.Expr) {
 	t.Helper()
 	ctx := NewMockCompilerContext(true)

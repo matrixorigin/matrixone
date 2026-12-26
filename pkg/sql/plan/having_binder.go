@@ -218,6 +218,10 @@ func validateCountArgs(ctx context.Context, funcName string, astExpr *tree.FuncE
 	return nil
 }
 
+func aggregateUsesDistinct(name string, call *tree.FuncExpr) bool {
+	return call.Type == tree.FUNC_TYPE_DISTINCT && name != "max" && name != "min" && name != "any_value"
+}
+
 func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	if b.insideAgg {
 		return nil, moerr.NewSyntaxErrorf(b.GetContext(), "aggregate function %s calls cannot be nested", funcName)
@@ -235,7 +239,7 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	}
 
 	b.insideAgg = true
-	expr, err := b.bindPreparedNumericAggregateFuncExpr(funcName, astExpr.Exprs, depth)
+	expr, err := b.bindAggregateCall(funcName, astExpr, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -273,10 +277,8 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 		}
 	}
 
-	if astExpr.Type == tree.FUNC_TYPE_DISTINCT {
-		if funcName != "max" && funcName != "min" && funcName != "any_value" {
-			expr.GetF().Func.Obj = int64(uint64(expr.GetF().Func.Obj) | function.Distinct)
-		}
+	if aggregateUsesDistinct(funcName, astExpr) {
+		f.Func.Obj = int64(uint64(f.Func.Obj) | function.Distinct)
 	}
 	if funcName == NameGroupConcat {
 		if err := b.bindGroupConcatOrderBy(astExpr, expr, depth, isRoot); err != nil {

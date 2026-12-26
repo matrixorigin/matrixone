@@ -312,10 +312,103 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, row.Scan(&display, &converted, &scalar, &empty))
 			require.Equal(t, "0.5000", display)
 			require.Equal(t, []int{0, 0, 1}, []int{converted, scalar, empty})
-			row = conn.QueryRowContext(ctx, "select cast(max(16383/32768) over () as signed), max(16383/32768) over () from src")
-			require.NoError(t, row.Scan(&converted, &display))
-			require.Zero(t, converted)
+			// A window over a table scan reads a materialized input, unlike
+			// a scalar aggregate or a window without a FROM clause.
+			for _, tc := range []struct {
+				from string
+				want int
+			}{{" from src", 1}, {"", 0}} {
+				row = conn.QueryRowContext(ctx, "select cast(max(16383/32768) over () as signed), max(16383/32768) over ()"+tc.from)
+				require.NoError(t, row.Scan(&converted, &display))
+				require.Equal(t, tc.want, converted)
+				require.Equal(t, "0.5000", display)
+			}
+		})
+		exec(t, "set session div_precision_increment=4")
+		exec(t, "create table members(id int primary key, v int)")
+		exec(t, "insert into members values (1,1),(2,0),(3,null)")
+		t.Run("aggregate keys and window inputs", func(t *testing.T) {
+			var distinct, ordinary, materialized int
+			var text string
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(distinct if(id=1,1/40000,0/40000)),
+ sum(1/40000)>0, sum(distinct 1/40000)>0, group_concat(1/32)
+ from members where 1/32 = any(select 1/32 union all select null)`).Scan(&distinct, &ordinary, &materialized, &text))
+			require.Equal(t, []int{1, 1, 0}, []int{distinct, ordinary, materialized})
+			require.Equal(t, "0.0313,0.0313,0.0313", text)
+			var first, last, n int
+			require.NoError(t, conn.QueryRowContext(ctx, `select cast(min(19999/40000) over () as signed),
+ count(*), cast(max(19999/40000) over () as signed) from members`).Scan(&first, &n, &last))
+			require.Equal(t, []int{0, 3, 0}, []int{first, n, last})
+		})
+		t.Run("DISTINCT determines keys before assignment", func(t *testing.T) {
+			exec(t, "create table keys_out(x decimal(12,9))")
+			const keys = "select distinct if(id=1,1/40000,1/50000) from members"
+			exec(t, "insert into keys_out "+keys)
+			var count, positive int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),max(x)>0 from keys_out").Scan(&count, &positive))
+			require.Equal(t, []int{1, 0}, []int{count, positive})
+			require.NoError(t, conn.QueryRowContext(ctx, "select ("+keys+")>0").Scan(&positive))
+			require.Zero(t, positive)
+			// Neither a membership test nor an already unique projection
+			// needs to round the value for duplicate elimination.
+			require.NoError(t, conn.QueryRowContext(ctx, "select 1/40000 in ("+keys+")").Scan(&positive))
+			require.Equal(t, 1, positive)
+			var id int
+			var display string
+			row := conn.QueryRowContext(ctx, "select distinct id,if(id=1,1/40000,0) p from members having p")
+			require.NoError(t, row.Scan(&id, &display))
+			require.Equal(t, 1, id)
+			require.Equal(t, "0.0000", display)
+		})
+		t.Run("pagination survives HAVING pushdown", func(t *testing.T) {
+			for _, tc := range []struct {
+				query string
+				want  int
+			}{
+				{"select id as p from members having p limit 0", 0},
+				{"select 1/40000 as p from members having p limit 1 offset 1", 1},
+				{"select v as p from members having p limit 1 offset 1", 0},
+			} {
+				var n int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+tc.query+") d").Scan(&n), tc.query)
+				require.Equal(t, tc.want, n, tc.query)
+			}
+		})
+		t.Run("membership must not change the write set", func(t *testing.T) {
+			exec(t, "update members set v=99 where 0 in (select 1/40000)")
+			exec(t, "delete from members where 1/40000 not in (select 1/40000)")
+			var ids, values string
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id),
+ group_concat(coalesce(v,-1) order by id) from members`).Scan(&ids, &values))
+			require.Equal(t, "1,2,3", ids)
+			require.Equal(t, "1,0,-1", values)
+			// NULL must stay unknown when no arm matches, including nested
+			// set operations and binary protocol execution.
+			stmt, err := conn.PrepareContext(ctx, `select 1/32 in (select 0 union all (select 1/32 union all select 1)),
+ 0 not in (select 1/40000 union all select null)`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			var match bool
+			var unknown sql.NullBool
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&match, &unknown))
+			require.True(t, match)
+			require.False(t, unknown.Valid)
+		})
+		t.Run("numeric consumers and materialized columns", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var id, rounded int
+			var display string
+			row := conn.QueryRowContext(ctx, `with d as (select id, 19999/40000 x from src)
+ select id, x, cast(x as signed) from d where x<0.5`)
+			require.NoError(t, row.Scan(&id, &display, &rounded))
+			require.Equal(t, 7, id)
 			require.Equal(t, "0.5000", display)
+			require.Zero(t, rounded)
+			require.NoError(t, conn.QueryRowContext(ctx, `select cast(x as signed)
+ from (select 19999/40000 x from src limit 1) d`).Scan(&rounded))
+			require.Equal(t, 1, rounded)
+			require.NoError(t, conn.QueryRowContext(ctx, "select 1/40000 as p having p").Scan(&display))
+			require.Equal(t, "0.0000", display)
 		})
 		t.Run("assignment preserves the quotient", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=4")

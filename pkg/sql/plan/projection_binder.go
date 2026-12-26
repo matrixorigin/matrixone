@@ -106,7 +106,9 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 			defer func() { b.numericSubqueryTarget = previousSubqueryTarget }()
 			return b.baseBindExpr(astExpr, depth, isRoot)
 		}
-		return b.bindNumericExprWithContext(astExpr, depth, target)
+		// The SELECT block owns assignment precision. A type hint also
+		// reaches UNION arms for parameter inference, not for rounding.
+		return b.bindNumericExprWithContextMode(astExpr, depth, target, true)
 	}
 
 	return b.baseBindExpr(astExpr, depth, isRoot)

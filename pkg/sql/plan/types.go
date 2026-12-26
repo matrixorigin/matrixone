@@ -552,10 +552,12 @@ const (
 )
 
 type BindContext struct {
-	// Writes and scalar subqueries consume unrounded projections. Aggregate
-	// and scalar results also carry their declared scale to the caller.
-	division    divisionContext
-	insertAlias *insertRowAlias
+	// Working projections retain their declared scale for consumers that
+	// materialize a value, including text conversion and client output.
+	division           divisionContext
+	quotients          projectedQuotients
+	materializedWindow bool
+	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
 	queryPublication bool
@@ -778,6 +780,13 @@ type divisionContext struct {
 	display map[*Expr]Type
 }
 
+// A derived binding shares the projection's sparse type map. Slot numbers
+// are stable even when flattening rewrites a subquery into a column.
+type projectedQuotients struct {
+	display    map[int32]Type
+	filterOnly bool
+}
+
 type baseBinder struct {
 	sysCtx                           context.Context
 	builder                          *QueryBuilder
@@ -919,6 +928,7 @@ type Binding struct {
 	// the string column is a pure display of the recorded ENUM/SET storage
 	// type, and may therefore use definition-order semantics when ordered.
 	mysqlSpecialOrderTypes []*plan.Type
+	quotients              projectedQuotients
 	refCnts                []uint
 	// lower case
 	colIdByName    map[string]int32

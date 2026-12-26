@@ -732,6 +732,12 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				},
 			}
 		}
+		if binding != nil && binding.quotients.display != nil {
+			if display, ok := binding.quotients.display[colPos]; ok {
+				_, filter := b.impl.(*WhereBinder)
+				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
+			}
+		}
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
@@ -803,7 +809,9 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
 	subCtx.existenceOnly = astExpr.Exists
-	subCtx.division.working = b.division.working && !astExpr.Exists && b.quantifiedRight != astExpr
+	// Scalar and quantified comparisons must bind both operands at the
+	// same precision. EXISTS does not consume any projected value.
+	subCtx.division.working = b.division.working && !astExpr.Exists
 	subCtx.memberConsumer = scalarMember
 	if b.quantifiedRight == astExpr {
 		subCtx.memberConsumer = quantifiedMember
@@ -896,10 +904,8 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		returnExpr.GetSub().Typ = plan.SubqueryRef_EXISTS
 	} else if rowSize == 1 {
 		returnExpr.Typ = subCtx.results[0].Typ
-		if subCtx.division.working && len(subCtx.projects) > 0 {
-			if display, ok := subCtx.division.display[subCtx.projects[0]]; ok {
-				b.division.remember(returnExpr, display)
-			}
+		if display, ok := subCtx.quotients.display[0]; ok && subCtx.division.working {
+			b.division.remember(returnExpr, display)
 		}
 	}
 
@@ -3128,30 +3134,26 @@ func isPreparedNumericAggregate(name string, argCount int) bool {
 	return argCount == 1 && (strings.EqualFold(name, "sum") || strings.EqualFold(name, "avg"))
 }
 
-// bindPreparedNumericAggregateFuncExpr gives prepared SUM/AVG arguments the
-// same static numeric context as prepared arithmetic. ParamRef remains TEXT for
-// transport and an explicit cast materializes the inferred computation type.
-// Non-parameter expressions stay on their original binding path, so ordinary
-// SUM/AVG over string columns continues to be rejected by aggregate overload
-// resolution.
-func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
-	name string,
-	astArgs []tree.Expr,
-	depth int32,
-) (*plan.Expr, error) {
+func (b *baseBinder) bindAggregateCall(name string, call *tree.FuncExpr, depth int32) (*plan.Expr, error) {
+	astArgs := call.Exprs
 	// Only SELECT needs an expression-driven batch. For a write, even
 	// inside a scalar subquery, the executing statement controls collection.
 	if name == NameGroupConcat && b.builder != nil && b.builder.collectSelectWarnings {
 		b.builder.qry.WarningExpressionCount++
 	}
-	// An aggregate/window slot must contain the function itself. Apply its
-	// output conversion to references, never to the registered function.
+	// Format text and build distinct keys from the declared value. The
+	// aggregate slot itself must remain a function, not a cast of one.
+	// Window MIN/MAX select a stored value. SUM/AVG accumulate the
+	// original expression even when the window is buffered.
+	storedValue := call.WindowSpec != nil && (name == "min" || name == "max") && b.ctx.materializedWindow
+	working := name != NameGroupConcat && !aggregateUsesDistinct(name, call) && !storedValue
 	outer := b.division
-	b.division = divisionContext{working: true}
+	b.division = divisionContext{working: working}
 	defer func() { b.division = outer }()
 	var result *Expr
 	var err error
 	if b.builder != nil && b.builder.isPrepareStatement && isPreparedNumericAggregate(name, len(astArgs)) {
+		// Infer prepared SUM/AVG parameters without changing their wire type.
 		arg, bindErr := b.bindNumericExprWithContext(astArgs[0], depth, nil)
 		if bindErr != nil {
 			return nil, bindErr
@@ -3187,11 +3189,17 @@ func (b *baseBinder) resultColumn(ref *Expr, err error) (*Expr, error) {
 		source = b.ctx.windows[col.ColPos].GetW().WindowFunc
 	}
 	if display, ok := b.ctx.division.display[source]; ok {
-		if !b.division.working {
-			return appendCastBeforeExpr(b.GetContext(), ref, display)
-		}
-		b.division.remember(ref, display)
+		return b.divisionReference(ref, display, true)
 	}
+	return ref, nil
+}
+
+func (b *baseBinder) divisionReference(ref *Expr, display Type, transparent bool) (*Expr, error) {
+	display.NotNullable = ref.Typ.NotNullable
+	if !transparent || !b.division.working {
+		return appendCastBeforeExpr(b.GetContext(), ref, display)
+	}
+	b.division.remember(ref, display)
 	return ref, nil
 }
 

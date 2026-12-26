@@ -3651,6 +3651,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
 		subCtx.existenceOnly = existenceOnly
+		// A membership test compares each arm. A derived UNION instead
+		// materializes the declared column types.
+		if ctx.memberConsumer == quantifiedMember {
+			subCtx.memberConsumer = quantifiedMember
+			subCtx.division.working = ctx.division.working
+		}
 		subCtx.numericProjectionTypes = setProjectionTypes
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		savedIsForUpdate := builder.isForUpdate
@@ -3773,17 +3779,15 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 	}
 
-	// reset all select's return Projection(type cast up)
-	// we use coalesce function's type check&type cast rule
+	// Use COALESCE coercion for each output column. In a comparison
+	// domain a bare NULL must not turn numeric keys into text.
+	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
 		var tmpArgsType []types.Type
 		for i, typ := range argsType {
-			// In a correlated set a bare NULL contributes no comparison
-			// domain. Its fallback display type must not coerce an integer
-			// key to text. Preserve standalone UNION result metadata.
-			if typ.Oid != types.T_any && !(ctx.isCorrelated && setBranchPureNull[i][columnIdx]) {
+			if typ.Oid != types.T_any && !(comparison && setBranchPureNull[i][columnIdx]) {
 				tmpArgsType = append(tmpArgsType, typ)
 			}
 		}
@@ -5097,8 +5101,9 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	switch selectClause := stmt.Select.(type) {
 	case *tree.SelectClause:
-		if err = validateQueryBlockWindowCount(builder.GetContext(), selectClause, astOrderBy); err != nil {
-			return 0, err
+		block, inspectErr := inspectBlockFunctions(builder.GetContext(), selectClause, astOrderBy)
+		if inspectErr != nil {
+			return 0, inspectErr
 		}
 		selectClause, astOrderBy, err = expandNamedWindowReferences(builder.GetContext(), selectClause, astOrderBy)
 		if err != nil {
@@ -5280,6 +5285,17 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		if selectClause.Having != nil {
 			rollupFilter = selectClause.Having.RollupHaving
 		}
+		if block.window {
+			ctx.materializedWindow = !builder.singleInputRow(ctx, block.aggregate)
+		}
+		// A merged table exposes its input expression. For a non-merged
+		// block only an eligible outer filter can see the unrounded value.
+		// Never push working digits through row selection or duplicate keys.
+		if ctx.memberConsumer == derivedMember && !block.aggregate && !block.window &&
+			!ctx.isDistinct && !ctx.isGroupingSet && astLimit == nil && astRankOption == nil && astTimeWindow == nil {
+			ctx.division.working = true
+			ctx.quotients.filterOnly = len(ctx.bindings) == 0 || len(ctx.groups) != 0 || selectClause.Having != nil
+		}
 	case *tree.UnionClause:
 		return builder.buildUnion(selectClause, astOrderBy, astLimit, astRankOption, ctx, isRoot)
 	case *tree.ValuesClause:
@@ -5290,7 +5306,6 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		return 0, moerr.NewNYIf(builder.GetContext(), "statement '%s'", tree.String(stmt, dialect.MYSQL))
 	}
 
-	// bind SELECT clause (Projection List)
 	projectionBinder = NewProjectionBinder(builder, ctx, havingBinder)
 	if resultLen, notCacheable, err = builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, branchOrders); err != nil {
 		return
@@ -6922,7 +6937,7 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 
 	switch e := expr.(type) {
 	case *tree.FuncExpr:
-		if rollupWindowFuncMustBeMaterialized(e) {
+		if requiresGrouping(e) {
 			if rollupWindowExprContainsWindow(e) {
 				return nil, false
 			}
@@ -7140,7 +7155,7 @@ func rewriteRollupWindowExprWithNameAliases(
 	return rewritten, ok
 }
 
-func rollupWindowFuncMustBeMaterialized(expr *tree.FuncExpr) bool {
+func requiresGrouping(expr *tree.FuncExpr) bool {
 	if expr.WindowSpec != nil {
 		return false
 	}
@@ -8071,7 +8086,7 @@ func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.Se
 			case *tree.Subquery:
 				eligible = false
 			case *tree.FuncExpr:
-				if v.WindowSpec != nil || rollupWindowFuncMustBeMaterialized(v) {
+				if v.WindowSpec != nil || requiresGrouping(v) {
 					eligible = false
 				}
 			}
@@ -8159,6 +8174,46 @@ type groupingSetBranchOrders struct {
 	bind        func(*ProjectionBinder, int) (map[int32]int32, error)
 }
 
+// Window buffering and DISTINCT only need a row representation when
+// multiple rows are possible. Never infer this from cardinality estimates.
+func (builder *QueryBuilder) singleInputRow(ctx *BindContext, aggregate bool) bool {
+	if len(ctx.groups) != 0 {
+		return false
+	}
+	if aggregate || (len(ctx.bindings) == 0 && ctx.hasSingleRow) {
+		return true
+	}
+	if len(ctx.bindings) != 1 || len(ctx.whereFilters) == 0 {
+		return false
+	}
+	scan := builder.qry.Nodes[ctx.bindings[0].nodeId]
+	return scan.NodeType == plan.Node_TABLE_SCAN && singletonPKScan(scan, ctx.whereFilters, false)
+}
+
+// A membership predicate needs only a match. Other DISTINCT consumers
+// compare stored values unless the projection is already unique.
+func (builder *QueryBuilder) distinctStoresQuotients(ctx *BindContext) bool {
+	if !ctx.isDistinct || len(ctx.quotients.display) == 0 || ctx.memberConsumer == quantifiedMember ||
+		builder.singleInputRow(ctx, len(ctx.aggregates) > 0) {
+		return false
+	}
+	if len(ctx.bindings) != 1 || len(ctx.groups) != 0 {
+		return true
+	}
+	binding := ctx.bindings[0]
+	scan := builder.qry.Nodes[binding.nodeId]
+	if scan.NodeType != plan.Node_TABLE_SCAN {
+		return true
+	}
+	key, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(scan.TableDef)
+	for _, pos := range key {
+		if !slices.ContainsFunc(ctx.projects, func(e *Expr) bool { return exprIsCol(e, binding.tag, pos) }) {
+			return true
+		}
+	}
+	return !ok
+}
+
 func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
 	ctx *BindContext,
 	projectionBinder *ProjectionBinder,
@@ -8171,6 +8226,19 @@ func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
 	}
 
 	resultLen = len(ctx.projects)
+	if builder.distinctStoresQuotients(ctx) {
+		// A constant cannot distinguish two rows. Keep its working value
+		// for HAVING or assignment even when other keys need grouping.
+		for pos, display := range ctx.quotients.display {
+			if !function.IsRuntimeConstant(ctx.projects[pos]) {
+				ctx.projects[pos], err = appendCastBeforeExpr(builder.GetContext(), ctx.projects[pos], display)
+				if err != nil {
+					return
+				}
+				delete(ctx.quotients.display, pos)
+			}
+		}
+	}
 	for i, proj := range ctx.projects {
 		exprKey, keyErr := projectExprKey(proj)
 		if keyErr != nil {
@@ -10389,7 +10457,17 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
-		ctx.results = append(ctx.results, GetColExpr(ctx.projects[pos].Typ, sourceTag, pos))
+		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
+		// HAVING read the shared, unrounded slot. Apply its visible type in
+		// the existing result projection without re-evaluating the alias.
+		if display, ok := ctx.quotients.display[pos]; ok && !ctx.division.working {
+			var err error
+			ref, err = appendCastBeforeExpr(builder.GetContext(), ref, display)
+			if err != nil {
+				return 0, err
+			}
+		}
+		ctx.results = append(ctx.results, ref)
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
@@ -10711,17 +10789,26 @@ func bindProjectionExprWithNumericTarget(
 			defer func() { projectionBinder.numericTargetType = nil }()
 		}
 	}
-	// A write consumes the value before its assignment conversion. A scalar
-	// SELECT also passes its declared scale back to the enclosing expression.
-	if !ctx.division.working {
+	// A bare HAVING alias is evaluated once, in its projected slot. Its
+	// truth value is needed before the result is rounded for display.
+	having := projectionBinder.havingBinder
+	testsAlias := having != nil && having.rowAlias != nil && int(having.rowAlias.idx) == projectIdx
+	if !ctx.division.working && !testsAlias {
 		return projectionBinder.BindExpr(astExpr, 0, true)
 	}
 	outer := projectionBinder.division
 	projectionBinder.division = divisionContext{working: true}
 	defer func() { projectionBinder.division = outer }()
 	expr, err := projectionBinder.BindExpr(astExpr, 0, true)
-	if display, ok := projectionBinder.division.display[expr]; ok && projectIdx == 0 {
-		ctx.division.remember(expr, display)
+	if err != nil {
+		return nil, err
+	}
+	if display, ok := projectionBinder.division.display[expr]; ok &&
+		(testsAlias || ctx.isDistinct || ctx.memberConsumer == scalarMember || ctx.memberConsumer == derivedMember) {
+		if ctx.quotients.display == nil {
+			ctx.quotients.display = make(map[int32]Type)
+		}
+		ctx.quotients.display[int32(projectIdx)] = display
 	}
 	return expr, err
 }
@@ -12327,6 +12414,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding = NewBinding(tag, nodeID, subCtx.cteDatabase, table, 0, cols, colIsHidden, types, false, defaultVals)
 		binding.originCols = originCols
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
+		if subCtx.division.working {
+			binding.quotients = subCtx.quotients
+		}
 	}
 
 	// resolve() routes through the subscriber alias. Names inside a stored
