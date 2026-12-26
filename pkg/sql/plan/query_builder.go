@@ -5307,9 +5307,12 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	}
 
 	projectionBinder = NewProjectionBinder(builder, ctx, havingBinder)
+	projectionBinder.clientProjection = isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT &&
+		!ctx.isDistinct && !ctx.isGroupingSet && !ctx.materializedWindow && !builder.bindingSetExpression
 	if resultLen, notCacheable, err = builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, branchOrders); err != nil {
 		return
 	}
+	projectionBinder.clientProjection = false
 	// Simple IN/ANY/ALL can ignore duplicate inputs. When grouping or
 	// limiting affects the answer, membership sees the materialized rows.
 	if ctx.memberConsumer == quantifiedMember && (len(boundHavingList) > 0 ||
@@ -9636,7 +9639,7 @@ func (builder *QueryBuilder) bindOrderBy(
 	return
 }
 
-// rewriteMySQLSpecialOrderByExpr materializes a numeric ENUM/SET ordering key
+// rewriteMySQLSpecialOrderByExpr materializes a numeric ordering key
 // as a hidden projection. In the originating query block the raw storage value
 // is still available. Across a CTE/derived/set-operation boundary only a pure
 // display ColRef carries provenance, so the visible value is safely converted
@@ -9671,7 +9674,10 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 		}
 	}
 	var orderKeyExpr *plan.Expr
-	if isEnumOrSetDisplayValueExpr(projectExpr) {
+	if key := ctx.decimalOrderKeys[projectExpr]; key != nil {
+		// Ordering consumes the common decimal, before per-arm formatting.
+		orderKeyExpr = DeepCopyExpr(key)
+	} else if isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
 		if !validMySQLSpecialDisplayCall(fn) || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
 			return expr, nil
@@ -10808,7 +10814,7 @@ func bindProjectionExprWithNumericTarget(
 		if ctx.quotients.display == nil {
 			ctx.quotients.display = make(map[int32]Type)
 		}
-		ctx.quotients.display[int32(projectIdx)] = display
+		ctx.quotients.display[int32(projectIdx)] = display.typ
 	}
 	return expr, err
 }

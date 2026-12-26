@@ -237,7 +237,8 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// division operand before the explicit conversion.
 		previous := b.division
 		numeric := makeTypeByPlan2Type(typ).IsNumeric()
-		b.division = divisionContext{working: numeric}
+		text := types.T(typ.Id).IsMySQLString()
+		b.division = divisionContext{working: numeric || text}
 		defer func() { b.division = previous }()
 		div := decimalLiteralDivision(exprImpl.Expr)
 		if div != nil && types.T(typ.Id).IsDecimal() {
@@ -288,8 +289,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 				return
 			}
 		}
-		if types.T(typ.Id).IsMySQLString() {
-			expr = userVariableTextRead(expr)
+		if text {
+			expr, err = b.visibleDivision(userVariableTextRead(expr), true)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			castCtx := b.GetContext()
@@ -3168,16 +3172,16 @@ func (b *baseBinder) bindAggregateCall(name string, call *tree.FuncExpr, depth i
 		result, err = b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	}
 	if display, ok := b.division.display[result]; ok && b.ctx != nil {
-		b.ctx.division.remember(result, display)
+		b.ctx.division.remember(result, display.typ)
 	}
 	return result, err
 }
 
-func (d *divisionContext) remember(expr *Expr, display Type) {
+func (d *divisionContext) remember(expr *Expr, display Type, arms ...*Expr) {
 	if d.display == nil {
-		d.display = make(map[*Expr]Type)
+		d.display = make(map[*Expr]divisionDisplay)
 	}
-	d.display[expr] = display
+	d.display[expr] = divisionDisplay{typ: display, arms: arms}
 }
 
 // A single aggregate may be both displayed and consumed by another expression.
@@ -3194,7 +3198,7 @@ func (b *baseBinder) resultColumn(ref *Expr, err error) (*Expr, error) {
 		source = b.ctx.windows[col.ColPos].GetW().WindowFunc
 	}
 	if display, ok := b.ctx.division.display[source]; ok {
-		return b.divisionReference(ref, display, true)
+		return b.divisionReference(ref, display.typ, true)
 	}
 	return ref, nil
 }
@@ -3288,10 +3292,93 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	b.division.working = true
 	defer func() { b.division = divisionContext{} }()
 	result, err := b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
-	if display, ok := b.division.display[result]; err == nil && ok {
-		return appendCastBeforeExpr(b.GetContext(), result, display)
+	if err != nil || len(b.division.display) == 0 {
+		return result, err
 	}
-	return result, err
+	declared, err := b.declaredDivision(result)
+	// Only the outer SELECT list displays an arm directly. If a sort also
+	// needs this value, its hidden numeric key must be safe to repeat.
+	p, ok := b.impl.(*ProjectionBinder)
+	if err != nil || !ok || !p.clientProjection || b.division.display[result].arms == nil || scalarResultMayChangeWhenRepeated(declared) {
+		return declared, err
+	}
+	output, err := b.visibleDivision(result, false)
+	if err != nil {
+		return nil, err
+	}
+	if output == result {
+		return declared, nil
+	}
+	if p.ctx.decimalOrderKeys == nil {
+		p.ctx.decimalOrderKeys = make(map[*Expr]*Expr)
+	}
+	p.ctx.decimalOrderKeys[output] = declared
+	return output, nil
+}
+
+func (b *baseBinder) declaredDivision(expr *Expr) (*Expr, error) {
+	if d, ok := b.division.display[expr]; ok && (d.typ.Scale != expr.Typ.Scale || d.typ.Id != expr.Typ.Id) {
+		return appendCastBeforeExpr(b.GetContext(), expr, d.typ)
+	}
+	return expr, nil
+}
+
+// Detect differences before the conditional coerces its arms to one type.
+func (b *baseBinder) mixedDecimalScales(args []*Expr, indexes []int) bool {
+	scale := int32(-1)
+	mixed := false
+	for _, i := range indexes {
+		t := &args[i].Typ
+		if d, ok := b.division.display[args[i]]; ok {
+			t = &d.typ
+			mixed = mixed || d.arms != nil
+		}
+		oid := types.T(t.Id)
+		if oid == types.T_any {
+			continue
+		}
+		if !oid.IsDecimal() && !oid.IsInteger() {
+			return false
+		}
+		mixed = mixed || (scale >= 0 && scale != t.Scale)
+		scale = t.Scale
+	}
+	return mixed
+}
+
+// Numeric consumers use the working expression. When rendering IF or CASE,
+// round each selected value at its own scale before combining the arms.
+// DISTINCT materializes a common decimal key instead.
+func (b *baseBinder) visibleDivision(expr *Expr, text bool) (*Expr, error) {
+	arms := b.division.display[expr].arms
+	if arms == nil {
+		return b.declaredDivision(expr)
+	}
+	name := expr.GetF().Func.ObjName
+	var args []*Expr
+	for _, i := range controlFlowValueIndexes(name, len(arms)) {
+		value, err := b.visibleDivision(arms[i], text)
+		if err != nil {
+			return nil, err
+		}
+		if text && !types.T(value.Typ.Id).IsMySQLString() {
+			width := controlFlowStringWidth(value, makeTypeByPlan2Expr(value))
+			value, err = appendCastBeforeExpr(b.GetContext(), value, Type{Id: int32(types.T_varchar), Width: width})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if value != arms[i] {
+			if args == nil {
+				args = slices.Clone(arms)
+			}
+			args[i] = value
+		}
+	}
+	if args == nil {
+		return expr, nil
+	}
+	return b.bindFunction(name, args)
 }
 
 // Resolve the ordinary overload only when a quotient has hidden digits.
@@ -3303,14 +3390,14 @@ func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error
 	}
 	var visible []types.Type
 	for i, arg := range args {
-		if typ, ok := b.division.display[arg]; ok {
+		if d, ok := b.division.display[arg]; ok {
 			if visible == nil {
 				visible = make([]types.Type, len(args))
 				for j, a := range args {
 					visible[j] = makeTypeByPlan2Expr(a)
 				}
 			}
-			visible[i] = makeTypeByPlan2Type(typ)
+			visible[i] = makeTypeByPlan2Type(d.typ)
 		}
 	}
 	if visible == nil {
@@ -3327,11 +3414,13 @@ func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error
 			if i >= len(args) || target.IsNumeric() || target.IsBoolean() || target.Oid == types.T_any {
 				continue
 			}
-			if display, ok := b.division.display[args[i]]; ok {
-				args[i], err = appendCastBeforeExpr(b.GetContext(), args[i], display)
-				if err != nil {
-					return Type{}, err
-				}
+			if target.Oid.IsMySQLString() {
+				args[i], err = b.visibleDivision(args[i], true)
+			} else {
+				args[i], err = b.declaredDivision(args[i])
+			}
+			if err != nil {
+				return Type{}, err
 			}
 		}
 	}
@@ -3687,12 +3776,18 @@ func (b *baseBinder) bindFuncWithArgs(
 		if err != nil {
 			return nil, err
 		}
+		// IFNULL is lowered to CASE but exposes its common scale, like COALESCE.
+		var arms []*Expr
+		if !isIfNull && (name == "if" || name == "iff" || name == "case") && b.mixedDecimalScales(args, valueIndexes) {
+			arms = slices.Clone(args)
+		}
 		e, err := b.bindFunction(name, args)
 		if err == nil {
 			// Do not expose the quotient's guard digits when the requested
 			// precision exceeds its declared scale.
 			if (name == "round" || name == "truncate") && len(args) > 0 && types.T(e.Typ.Id).IsDecimal() {
-				if typ, ok := b.division.display[args[0]]; ok {
+				if saved, ok := b.division.display[args[0]]; ok {
+					typ := saved.typ
 					if len(astArgs) == 1 {
 						typ.Scale = 0
 					} else if len(astArgs) == 2 {
@@ -3710,8 +3805,15 @@ func (b *baseBinder) bindFuncWithArgs(
 					}
 				}
 			}
-			if types.T(display.Id).IsDecimal() && types.T(e.Typ.Id).IsDecimal() && e.Typ.Scale > display.Scale {
-				b.division.remember(e, display)
+			if types.T(e.Typ.Id).IsDecimal() {
+				if arms != nil && e.GetF().GetFunc().GetObjName() == name {
+					if display.Id == 0 {
+						display = e.Typ
+					}
+					b.division.remember(e, display, arms...)
+				} else if types.T(display.Id).IsDecimal() && e.Typ.Scale > display.Scale {
+					b.division.remember(e, display)
+				}
 			}
 			if isIfNull {
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable

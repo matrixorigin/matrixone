@@ -327,6 +327,45 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 		exec(t, "set session div_precision_increment=4")
 		exec(t, "create table members(id int primary key, v int)")
 		exec(t, "insert into members values (1,1),(2,0),(3,null)")
+		t.Run("conditional decimal text and ordering", func(t *testing.T) {
+			// The first arm displays as 0.5000 but sorts below 0.499980.
+			stmt, err := conn.PrepareContext(ctx, `select id, if(id=1,16383/32768,0.499980) p,
+ cast(case when id=1 then 16383/32768 else 0.499980 end as char),
+ cast(if(id=1,16383/32768,0.499980) as signed)
+ from members order by p,id limit 1`)
+			require.NoError(t, err)
+			defer stmt.Close()
+			var id, integer int
+			var display float64
+			var text string
+			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&id, &display, &text, &integer))
+			require.Equal(t, 1, id)
+			require.Equal(t, 0.5, display)
+			require.Equal(t, "0.5000", text)
+			require.Zero(t, integer)
+
+			// A buffered window materializes the common scale.
+			var total int
+			row := conn.QueryRowContext(ctx, `select if(id=1,16383/32768,0.499980),sum(id) over()
+ from members order by id limit 1`)
+			require.NoError(t, row.Scan(&display, &total))
+			require.Equal(t, 0.499969, display)
+			require.Equal(t, 6, total)
+
+			// A text predicate reads the chosen branch. GROUP_CONCAT stores
+			// a common-scale value before formatting it.
+			tx, err := conn.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, `delete from members
+ where concat('v=',if(id=1,1/40000,0.123456))='v=0.0000'`)
+			require.NoError(t, err)
+			var ids string
+			require.NoError(t, tx.QueryRowContext(ctx, `select group_concat(id order by id),
+ group_concat(if(id=2,1/40000,0.123456) order by id) from members`).Scan(&ids, &text))
+			require.Equal(t, "2,3", ids)
+			require.Equal(t, "0.000025,0.123456", text)
+		})
 		t.Run("aggregate keys and window inputs", func(t *testing.T) {
 			var distinct, ordinary, materialized int
 			var text string

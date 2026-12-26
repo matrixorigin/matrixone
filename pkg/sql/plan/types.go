@@ -556,6 +556,7 @@ type BindContext struct {
 	// materialize a value, including text conversion and client output.
 	division           divisionContext
 	quotients          projectedQuotients
+	decimalOrderKeys   map[*Expr]*Expr
 	materializedWindow bool
 	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
@@ -777,7 +778,14 @@ type Binder interface {
 // binder retains guard digits and tracks only the types that differ.
 type divisionContext struct {
 	working bool
-	display map[*Expr]Type
+	display map[*Expr]divisionDisplay
+}
+
+type divisionDisplay struct {
+	typ Type
+	// Only IF and CASE expose the selected arm's own scale to a string
+	// consumer. Keep their bound operands before common-type coercion.
+	arms []*Expr
 }
 
 // A derived binding shares the projection's sparse type map. Slot numbers
@@ -867,6 +875,7 @@ type HavingBinder struct {
 
 type ProjectionBinder struct {
 	baseBinder
+	clientProjection  bool
 	orderAggregates   map[*tree.FuncExpr]int32
 	havingBinder      *HavingBinder
 	numericTargetType *Type
