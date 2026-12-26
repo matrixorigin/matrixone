@@ -971,7 +971,9 @@ func clearSpillFiles(ctx context.Context, fs fileservice.FileService) error {
 		if listErr != nil {
 			return listErr
 		}
-		_ = spillFS.Delete(ctx, entry.Name)
+		if err := spillFS.Delete(ctx, entry.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logutil.Warn("cannot delete stale spill file", zap.String("file", entry.Name), zap.Error(err))
+		}
 	}
 	return nil
 }

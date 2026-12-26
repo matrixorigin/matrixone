@@ -624,12 +624,12 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 
 		// Handle spilled build side
 		if ctr.mp.IsSpilled() {
-			payload, budget, takeErr := spillutil.TakeSpillBuildPayload(proc, ctr.mp)
+			payload, budget, takeErr := ctr.spillCleanup.TakeSpillBuildPayload(proc, ctr.mp)
 			if takeErr != nil {
 				return takeErr
 			}
 			if hashJoin.allocationAccount == nil {
-				_ = payload.Close()
+				ctr.spillCleanup.CleanupPayload(payload)
 				ctr.mp.Free()
 				ctr.mp = nil
 				return mpool.ErrAllocationAccountInvalid
@@ -656,7 +656,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				Budget:                  budget,
 			}, hashJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				_ = payload.Close()
+				ctr.spillCleanup.CleanupPayload(payload)
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEqCondExecutors()
@@ -690,8 +690,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				engine.Cleanup(proc)
-				ctr.spillEngine = nil
+				ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 				return err
 			}
 			if ctr.naRightOuter && hashJoin.Facts != nil && !ctr.naFactsDone {

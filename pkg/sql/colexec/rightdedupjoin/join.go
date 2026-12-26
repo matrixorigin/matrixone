@@ -216,12 +216,12 @@ func (rightDedupJoin *RightDedupJoin) build(analyzer process.Analyzer, proc *pro
 	} else {
 		// Handle spilled build side.
 		if ctr.mp.IsSpilled() {
-			payload, budget, takeErr := spillutil.TakeSpillBuildPayload(proc, ctr.mp)
+			payload, budget, takeErr := ctr.spillCleanup.TakeSpillBuildPayload(proc, ctr.mp)
 			if takeErr != nil {
 				return takeErr
 			}
 			if rightDedupJoin.allocationAccount == nil {
-				_ = payload.Close()
+				ctr.spillCleanup.CleanupPayload(payload)
 				ctr.mp.Free()
 				ctr.mp = nil
 				return mpool.ErrAllocationAccountInvalid
@@ -236,7 +236,7 @@ func (rightDedupJoin *RightDedupJoin) build(analyzer process.Analyzer, proc *pro
 				Budget:                  budget,
 			}, rightDedupJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				_ = payload.Close()
+				ctr.spillCleanup.CleanupPayload(payload)
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEvalVectors()
@@ -259,8 +259,7 @@ func (rightDedupJoin *RightDedupJoin) build(analyzer process.Analyzer, proc *pro
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				engine.Cleanup(proc)
-				ctr.spillEngine = nil
+				ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 				return err
 			}
 			ctr.mp.Free()

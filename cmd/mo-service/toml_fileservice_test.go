@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"iter"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -389,6 +390,30 @@ func requireSpillFileMissing(t *testing.T, local *fileservice.LocalFS, name stri
 	}
 	err := spill.Read(context.Background(), &vector)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "got %v", err)
+}
+
+// Directory iteration order varies by filesystem. Force the failed delete to
+// precede the stale file so returning early cannot pass the test.
+type blockedFirstSpillFS struct {
+	fileservice.FileService
+}
+
+func (blockedFirstSpillFS) List(context.Context, string) iter.Seq2[*fileservice.DirEntry, error] {
+	return func(yield func(*fileservice.DirEntry, error) bool) {
+		if yield(&fileservice.DirEntry{Name: "blocked", IsDir: true}, nil) {
+			yield(&fileservice.DirEntry{Name: "stale"}, nil)
+		}
+	}
+}
+
+func TestClearSpillFilesContinuesAfterDeleteError(t *testing.T) {
+	local, _, _ := newLaunchTestLocalFS(t, "cn", t.TempDir())
+	// Removing a non-empty directory fails even when the test runs as root.
+	writeSpillFile(t, local, "blocked/file", []byte("spill"))
+	writeSpillFile(t, local, "stale", []byte("spill"))
+	require.NoError(t, clearSpillFiles(t.Context(), blockedFirstSpillFS{local}))
+	requireSpillFile(t, local, "blocked/file", []byte("spill"))
+	requireSpillFileMissing(t, local, "stale")
 }
 
 func TestClearSpillFilesPreservesPeerCNLocalRoot(t *testing.T) {

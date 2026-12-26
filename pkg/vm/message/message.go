@@ -78,6 +78,7 @@ type MessageBoard struct {
 	reset         bool // for debug purpose
 	closed        atomic.Bool
 	drained       bool
+	pendingSpill  []*SpillFile // failed deletes only, protected by rwMutex
 	multiCN       bool
 	stmtId        uuid.UUID
 	messageCenter *MessageCenter
@@ -168,6 +169,7 @@ func (m *MessageBoard) Reset() *MessageBoard {
 	m.rwMutex.Lock()
 	defer m.rwMutex.Unlock()
 	if m.closed.Load() {
+		m.retrySpillLocked()
 		return NewMessageBoard()
 	}
 	m.cleanupQueuedMessagesLocked()
@@ -238,6 +240,7 @@ func (m *MessageBoard) close(drain bool) bool {
 		return firstClose
 	}
 	if m.drained {
+		m.retrySpillLocked()
 		return false
 	}
 	m.drained = true
@@ -254,13 +257,36 @@ func (m *MessageBoard) cleanupQueuedMessages() {
 	m.cleanupQueuedMessagesLocked()
 }
 
+func (m *MessageBoard) retrySpillLocked() {
+	keep := m.pendingSpill[:0]
+	for _, file := range m.pendingSpill {
+		if retry, _ := file.CloseAndReportPending(); retry {
+			keep = append(keep, file)
+		}
+	}
+	clear(m.pendingSpill[len(keep):])
+	m.pendingSpill = keep
+	if len(keep) == 0 {
+		m.pendingSpill = nil
+	}
+}
+
 func (m *MessageBoard) cleanupQueuedMessagesLocked() {
+	m.retrySpillLocked()
 	for i := range m.messages {
 		if m.messages[i] == nil {
 			continue
 		}
 		message := *m.messages[i]
-		message.Destroy()
+		if jm, ok := message.(interface{ destroyWithPending() []*SpillFile }); ok {
+			for _, file := range jm.destroyWithPending() {
+				if file != nil {
+					m.pendingSpill = append(m.pendingSpill, file)
+				}
+			}
+		} else {
+			message.Destroy()
+		}
 		m.messages[i] = nil
 	}
 	m.messages = m.messages[:0]
@@ -285,12 +311,18 @@ func NewMessageReceiver(tags []int32, addr MessageAddress, mb *MessageBoard) *Me
 }
 
 func SendMessage(m Message, mb *MessageBoard) {
+	if !trySendMessage(m, mb) {
+		m.Destroy()
+	}
+}
+
+// trySendMessage transfers ownership only when enqueue succeeds under the board lock.
+func trySendMessage(m Message, mb *MessageBoard) bool {
 	if m.GetReceiverAddr().CnAddr == CURRENTCN { // message for current CN
 		mb.rwMutex.Lock()
 		if mb.closed.Load() {
 			mb.rwMutex.Unlock()
-			m.Destroy()
-			return
+			return false
 		}
 		mb.messages = append(mb.messages, &m)
 		if m.NeedBlock() {
@@ -302,6 +334,7 @@ func SendMessage(m Message, mb *MessageBoard) {
 			}
 		}
 		mb.rwMutex.Unlock()
+		return true
 	} else {
 		//todo: send message to other CN, need to lookup cnlist
 		panic("unsupported message yet!")

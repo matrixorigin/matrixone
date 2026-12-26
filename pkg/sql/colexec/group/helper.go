@@ -607,6 +607,7 @@ func (ctr *container) openSpillBucket(
 	}
 	bkt.file = file
 	bkt.fileFS = spillfs
+	bkt.pendingDeletes = &ctr.pendingSpillDeletes
 	bkt.fdToken = fdToken
 	bkt.diskToken = diskToken
 	bkt.writer, err = newGroupSpillWriter(ctr, file, proc.Ctx, diskToken)

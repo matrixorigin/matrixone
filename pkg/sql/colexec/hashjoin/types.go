@@ -218,6 +218,7 @@ type container struct {
 
 	// spill support
 	spillEngine       *spillutil.SpillEngine
+	spillCleanup      spillutil.PendingSpillCleanup
 	spillThreshold    int64
 	autoSpill         bool
 	probeBucketActive bool // true while reading probe batches from a bucket
@@ -678,10 +679,7 @@ func (ctr *container) freeRightRowsMatched(proc *process.Process) {
 
 func (ctr *container) cleanBucketBatches(proc *process.Process) {
 	ctr.probeBucketActive = false
-	if ctr.spillEngine != nil {
-		ctr.spillEngine.Cleanup(proc)
-		ctr.spillEngine = nil
-	}
+	ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 }
 
 func (ctr *container) cleanHashMap() {

@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
@@ -85,6 +86,7 @@ func checkSpillCanceled(proc *process.Process) error {
 // bufio.Peek, so all data-scaled decode storage is owned by accounted vectors
 // instead of an untracked Go-heap buffer.
 type BucketReader struct {
+	cleanup       *PendingSpillCleanup
 	fd            *os.File
 	fdReservation *process.ExecutionSpillFDReservation
 	reader        *AccountedFileReader
@@ -331,18 +333,18 @@ func (r *BucketReader) ResetForSpillFile(
 		return nil
 	}
 	if err := file.Validate(); err != nil {
-		_ = file.Close()
+		r.cleanup.closeFile(file)
 		return err
 	}
 	if file.NeedsOpen() {
 		if budget == nil {
-			_ = file.Close()
+			r.cleanup.closeFile(file)
 			return process.ErrExecutionResourceInvalid
 		}
 		var err error
 		r.fdReservation, err = budget.ReserveSpillFD(1)
 		if err != nil {
-			_ = file.Close()
+			r.cleanup.closeFile(file)
 			return err
 		}
 	}
@@ -352,14 +354,14 @@ func (r *BucketReader) ResetForSpillFile(
 			r.fdReservation.Release()
 			r.fdReservation = nil
 		}
-		_ = file.Close()
+		r.cleanup.closeFile(file)
 		return err
 	}
 	r.spillFile = file
 	r.fd = fd
 	if r.reader != nil {
 		if err := r.reader.Reset(r.fd); err != nil {
-			_ = file.Close()
+			r.cleanup.closeFile(file)
 			r.spillFile = nil
 			r.fd = nil
 			if r.fdReservation != nil {
@@ -379,7 +381,7 @@ func (r *BucketReader) closeCurrentFile() {
 	r.spillFile = nil
 	spillio.DropReadCache(r.fd)
 	if spill != nil {
-		_ = spill.Close()
+		r.cleanup.closeFile(spill)
 		r.fd = nil
 	}
 	if r.fd != nil {
@@ -450,14 +452,16 @@ func (w *BucketWriter) Created() bool { return w.created }
 
 func (w *BucketWriter) Close() {
 	if w.created && w.fileFS != nil && w.Name != "" {
-		_ = w.fileFS.RemoveFile(context.Background(), w.Name)
+		err := message.RemoveSpillFile(func() error { return w.fileFS.RemoveFile(context.Background(), w.Name) })
+		if err != nil {
+			logutil.Errorf("remove JOIN spill file %q: %v; retaining disk charge", w.Name, err)
+			return
+		}
 	}
 	w.created = false
 	w.fileFS = nil
-	if w.diskReservation != nil {
-		w.diskReservation.Release()
-		w.diskReservation = nil
-	}
+	w.diskReservation.Release()
+	w.diskReservation = nil
 }
 
 func (w *BucketWriter) handOffSpillFile(
@@ -1514,6 +1518,7 @@ type SpillEngine struct {
 	spillFS      spillFileServiceCache
 	allocation   *SpillAllocationAccount
 	allocationMP *mpool.MPool
+	cleanup      PendingSpillCleanup
 
 	// Current bucket state
 	buildReader      BucketReader
@@ -1585,6 +1590,8 @@ func newSpillEngine(
 	}
 	engine.buildReader.allocation = allocation
 	engine.probeReader.allocation = allocation
+	engine.buildReader.cleanup = &engine.cleanup
+	engine.probeReader.cleanup = &engine.cleanup
 	return engine, nil
 }
 
@@ -1601,6 +1608,16 @@ func (e *SpillEngine) makeBucketWriters(prefix string) []BucketWriter {
 // from a single-consumer JoinMap and resolves its budget generation. Any
 // validation failure closes the moved files before returning.
 func TakeSpillBuildPayload(
+	proc *process.Process,
+	jm *message.JoinMap,
+) (message.SpillBuildPayload, *process.ExecutionResourceGeneration, error) {
+	var pending PendingSpillCleanup
+	return pending.TakeSpillBuildPayload(proc, jm)
+}
+
+// TakeSpillBuildPayload takes the build payload and preserves failed removals
+// on the receiving operator if validation rejects the handoff.
+func (p *PendingSpillCleanup) TakeSpillBuildPayload(
 	proc *process.Process,
 	jm *message.JoinMap,
 ) (message.SpillBuildPayload, *process.ExecutionResourceGeneration, error) {
@@ -1629,7 +1646,7 @@ func TakeSpillBuildPayload(
 		actualRows += rows
 	}
 	if !validRows || actualRows != expectedRows {
-		_ = payload.Close()
+		p.CleanupPayload(payload)
 		return message.SpillBuildPayload{}, nil, spillRowCountMismatch(
 			proc,
 			"build payload",
@@ -1642,14 +1659,14 @@ func TakeSpillBuildPayload(
 			continue
 		}
 		if err := file.Validate(); err != nil {
-			_ = payload.Close()
+			p.CleanupPayload(payload)
 			return message.SpillBuildPayload{}, nil, err
 		}
 	}
 
 	budget, ok := payload.BudgetRef.(*process.ExecutionResourceGeneration)
 	if !ok || budget == nil {
-		_ = payload.Close()
+		p.CleanupPayload(payload)
 		return message.SpillBuildPayload{}, nil, moerr.NewInternalError(
 			proc.Ctx,
 			"spilled join map is missing its producer budget generation",
@@ -1723,7 +1740,7 @@ func (e *SpillEngine) ScatterProbeTable(
 	defer func() {
 		e.discardScatterBuffers()
 		for i := range writers {
-			writers[i].Close()
+			e.cleanup.closeWriter(&writers[i])
 		}
 	}()
 	defer e.releaseScatterScratch()
@@ -1780,7 +1797,7 @@ func (e *SpillEngine) ScatterProbeTable(
 		if err != nil {
 			for _, handedOff := range probeFiles {
 				if handedOff != nil {
-					handedOff.Close()
+					e.cleanup.closeFile(handedOff)
 				}
 			}
 			return err
@@ -1932,7 +1949,7 @@ func (e *SpillEngine) RebuildHashmap(proc *process.Process, analyzer process.Ana
 		e.buckets[0].BuildFd = nil
 		e.buckets = e.buckets[1:]
 		if bucket.BuildFd != nil {
-			_ = bucket.BuildFd.Close()
+			e.cleanup.closeFile(bucket.BuildFd)
 		}
 		return nil, BucketSkip, nil
 	}
@@ -1950,7 +1967,7 @@ func (e *SpillEngine) RebuildHashmap(proc *process.Process, analyzer process.Ana
 			return nil, BucketEmptyBuild, nil
 		}
 		if bucket.ProbeFd != nil {
-			bucket.ProbeFd.Close()
+			e.cleanup.closeFile(bucket.ProbeFd)
 		}
 		return nil, BucketSkip, nil
 	}
@@ -1994,10 +2011,10 @@ func (e *SpillEngine) RebuildHashmap(proc *process.Process, analyzer process.Ana
 		memoryGrowthParticipant = nil
 	}
 
+	e.buckets[0].BuildFd = nil // the reader owns it even if opening fails
 	if err := e.buildReader.ResetForSpillFile(proc, e.cfg.Budget, bucket.BuildFd); err != nil {
 		return nil, BucketSkip, err
 	}
-	e.buckets[0].BuildFd = nil // prevent Cleanup double-close on error
 	defer e.buildReader.closeCurrentFile()
 	if e.buildReadBatch == nil {
 		e.buildReadBatch = newSpillBatch(0)
@@ -2176,7 +2193,7 @@ func (e *SpillEngine) RebuildHashmap(proc *process.Process, analyzer process.Ana
 			return nil, BucketEmptyBuild, nil
 		}
 		if bucket.ProbeFd != nil {
-			bucket.ProbeFd.Close()
+			e.cleanup.closeFile(bucket.ProbeFd)
 		}
 		return nil, BucketSkip, nil
 	}
@@ -2218,21 +2235,22 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 			e.discardScatterBuffers()
 		}
 		for i := range buildWriters {
-			buildWriters[i].Close()
+			e.cleanup.closeWriter(&buildWriters[i])
 		}
 		for i := range probeWriters {
-			probeWriters[i].Close()
+			e.cleanup.closeWriter(&probeWriters[i])
 		}
 		if !probeFdConsumed && bucket.ProbeFd != nil {
-			bucket.ProbeFd.Close()
+			e.buckets[0].ProbeFd = nil
+			e.cleanup.closeFile(bucket.ProbeFd)
 		}
 		if !committed {
 			for i := range subBuckets {
 				if subBuckets[i].BuildFd != nil {
-					_ = subBuckets[i].BuildFd.Close()
+					e.cleanup.closeFile(subBuckets[i].BuildFd)
 				}
 				if subBuckets[i].ProbeFd != nil {
-					_ = subBuckets[i].ProbeFd.Close()
+					e.cleanup.closeFile(subBuckets[i].ProbeFd)
 				}
 			}
 		}
@@ -2361,10 +2379,11 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 
 	var probeRows int64
 	if bucket.ProbeFd != nil {
+		probeFdConsumed = true
+		e.buckets[0].ProbeFd = nil // the reader owns it even if opening fails
 		if err := reader.ResetForSpillFile(proc, e.cfg.Budget, bucket.ProbeFd); err != nil {
 			return nil, err
 		}
-		probeFdConsumed = true
 		// Disable probe writers for empty sub-build buckets (unless outer join).
 		if !e.cfg.NeedsProbeForEmptyBuild {
 			for i := range probeWriters {
@@ -2431,7 +2450,7 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 			probeFile, err := probeWriters[i].handOffSpillFile(proc.Ctx)
 			if err != nil {
 				if buildFile != nil {
-					buildFile.Close()
+					e.cleanup.closeFile(buildFile)
 				}
 				return nil, err
 			}
@@ -2457,25 +2476,9 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 	// set after closing the parent; no child progress is required because the
 	// entire bucket is semantically unreachable.
 	if bucket.ProbeFd == nil && !e.cfg.NeedsBuildForEmptyProbe && !e.cfg.NeedsProbeForEmptyBuild {
-		for i := range subBuckets {
-			if subBuckets[i].BuildFd != nil {
-				_ = subBuckets[i].BuildFd.Close()
-			}
-			if subBuckets[i].ProbeFd != nil {
-				_ = subBuckets[i].ProbeFd.Close()
-			}
-		}
 		return nil, nil
 	}
 	if childBuildRows != buildRows {
-		for i := range subBuckets {
-			if subBuckets[i].BuildFd != nil {
-				subBuckets[i].BuildFd.Close()
-			}
-			if subBuckets[i].ProbeFd != nil {
-				subBuckets[i].ProbeFd.Close()
-			}
-		}
 		return nil, moerr.NewInternalErrorf(
 			proc.Ctx,
 			"join spill build-row conservation failed at depth %d (source=%d, children=%d)",
@@ -2497,14 +2500,6 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 		(childProbeRows > bucket.ProbeRows ||
 			(e.cfg.NeedsProbeForEmptyBuild && childProbeRows != bucket.ProbeRows))
 	if probeConservationFailed {
-		for i := range subBuckets {
-			if subBuckets[i].BuildFd != nil {
-				subBuckets[i].BuildFd.Close()
-			}
-			if subBuckets[i].ProbeFd != nil {
-				subBuckets[i].ProbeFd.Close()
-			}
-		}
 		return nil, moerr.NewInternalErrorf(
 			proc.Ctx,
 			"join spill probe-row conservation failed at depth %d (source=%d, children=%d, exact=%t)",
@@ -2606,10 +2601,10 @@ func (e *SpillEngine) Cleanup(proc *process.Process) {
 	e.dropKeyFilter()
 	for i := range e.buckets {
 		if e.buckets[i].BuildFd != nil {
-			_ = e.buckets[i].BuildFd.Close()
+			e.cleanup.closeFile(e.buckets[i].BuildFd)
 		}
 		if e.buckets[i].ProbeFd != nil {
-			_ = e.buckets[i].ProbeFd.Close()
+			e.cleanup.closeFile(e.buckets[i].ProbeFd)
 		}
 	}
 	e.buckets = nil
@@ -2627,6 +2622,7 @@ func (e *SpillEngine) Cleanup(proc *process.Process) {
 	e.probePool.Release(proc)
 	e.freeKeyExecs()
 	e.releaseScatterScratch()
+	e.probeKeyEval = nil
 }
 
 // cleanSpillBatch frees a spill read or scatter batch. Its vectors are created
