@@ -34,6 +34,11 @@ func TestShowCreateDatabasePreservesDeclaredCharsetCollation(t *testing.T) {
 		wantDDL   string
 	}{
 		{
+			name:      "dollar quoted collation",
+			createSQL: "CREATE DATABASE test_p6_ddl COLLATE $$utf8mb4_bin$$",
+			wantDDL:   "CREATE DATABASE `test_p6_ddl` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin */",
+		},
+		{
 			name:      "explicit utf8mb4_0900_ai_ci",
 			createSQL: "CREATE DATABASE test_p6_ddl DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
 			wantDDL:   "CREATE DATABASE `test_p6_ddl` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */",

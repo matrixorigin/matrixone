@@ -2,6 +2,7 @@
 drop database if exists schemata_coll_default;
 drop database if exists schemata_coll_ci;
 drop database if exists schemata_coll_bin;
+drop database if exists schemata_coll_dollar;
 drop database if exists schemata_coll_charset;
 drop database if exists schemata_coll_charset_only;
 drop database if exists schemata_coll_charset_pair;
@@ -22,6 +23,7 @@ drop database if exists `collate`;
 create database schemata_coll_default;
 create database schemata_coll_ci default character set utf8mb4 collate utf8mb4_general_ci;
 create database schemata_coll_bin collate = 'UTF8MB4_BIN';
+create database schemata_coll_dollar collate $$utf8mb4_bin$$;
 create database schemata_coll_charset default charset = utf8;
 create database schemata_coll_charset_only char set utf8;
 create database schemata_coll_charset_pair char set utf8 collate utf8mb4_bin;
@@ -43,17 +45,19 @@ create database schemata_coll_unsupported charset latin1;
 create database `collate` charset utf8mb4;
 select schema_name, default_character_set_name, default_collation_name
 from information_schema.schemata
-where schema_name in ('schemata_coll_default', 'schemata_coll_ci', 'schemata_coll_bin', 'schemata_coll_charset', 'schemata_coll_charset_only', 'schemata_coll_charset_pair', 'schemata_coll_intro',
+where schema_name in ('schemata_coll_default', 'schemata_coll_ci', 'schemata_coll_bin', 'schemata_coll_dollar', 'schemata_coll_charset', 'schemata_coll_charset_only', 'schemata_coll_charset_pair', 'schemata_coll_intro',
 'schemata_coll_dump', 'schemata_coll_comment', 'schemata_coll_comment_only', 'schemata_coll_slash', 'schemata_coll_dump_hash', 'schemata_coll_dump_nested', 'schemata_coll_binary', 'schemata_coll_utf8', 'schemata_coll_mismatch', 'schemata_coll_pad', 'schemata_coll_suffix',
 'schemata_coll_unsupported', 'collate')
 order by schema_name;
 select default_collation_name from information_schema.schemata where schema_name = 'mo_catalog';
 show create database schemata_coll_bin;
+show create database schemata_coll_dollar;
 show create database schemata_coll_comment;
 desc information_schema.schemata;
 drop database schemata_coll_default;
 drop database schemata_coll_ci;
 drop database schemata_coll_bin;
+drop database schemata_coll_dollar;
 drop database schemata_coll_charset;
 drop database schemata_coll_charset_only;
 drop database schemata_coll_charset_pair;

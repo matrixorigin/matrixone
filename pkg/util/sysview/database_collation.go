@@ -69,7 +69,11 @@ const (
 // later option overrides an earlier one in the parser. POSIX classes keep
 // backslashes out of the stored view text.
 const (
-	schemataQuotedPattern      = "(`(?:[^`]|``)*`|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")"
+	// The scanner verifies matching tags before storing the DDL. A dollar
+	// string ends at the next dollar sign, including for a nonempty tag.
+	schemataDollarDelimiter    = "[$][[:alnum:]_]*[$]"
+	schemataDollarString       = schemataDollarDelimiter + "[^$]*" + schemataDollarDelimiter
+	schemataQuotedPattern      = "(`(?:[^`]|``)*`|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|" + schemataDollarString + ")"
 	schemataLineCommentPattern = "#.*|//.*|--(?:[[:blank:]].*|(?m:$))"
 	schemataCommentPattern     = schemataQuotedPattern +
 		// The scanner consumes the _utf8mb4 introducer before returning
@@ -88,14 +92,16 @@ const (
 	schemataOptionPrefix = "^(?:" + schemataQuotedPattern + "|[^`'\"])*[[:space:]]"
 	// SHOW ignores blank declarations. Keep every other value in full, even
 	// when an unsupported suffix follows a known charset or collation.
-	schemataValuePattern = "(?:'[[:space:]]*(?:[^'[:space:]]|'')(?:[^']|'')*'|" +
+	schemataValuePattern = "(?:" + schemataDollarDelimiter + "[[:space:]]*[^$[:space:]][^$]*" + schemataDollarDelimiter +
+		"|'[[:space:]]*(?:[^'[:space:]]|'')(?:[^']|'')*'|" +
 		"\"[[:space:]]*(?:[^\"[:space:]]|\"\")(?:[^\"]|\"\")*\"|" +
-		"`[[:space:]]*(?:[^`[:space:]]|``)(?:[^`]|``)*`|[^`'\";[:space:]=]+)"
+		"`[[:space:]]*(?:[^`[:space:]]|``)(?:[^`]|``)*`|[^$`'\";[:space:]=][^`'\";[:space:]=]*)"
 	schemataOptionValue         = "(?:[[:space:]]*=[[:space:]]*|[[:space:]]+)" + schemataValuePattern
 	schemataLastCollatePattern  = schemataOptionPrefix + "collate" + schemataOptionValue
 	schemataLastCharsetPattern  = schemataOptionPrefix + "(charset|char(?:acter)?[[:space:]]+set)" + schemataOptionValue
 	schemataTrailingNamePattern = schemataValuePattern + "$"
-	schemataUnquotePattern      = "^[`'\"][[:space:]]*|[[:space:]]*[`'\"]$"
+	schemataQuoteDelimiter      = "(?:[`'\"]|" + schemataDollarDelimiter + ")"
+	schemataUnquotePattern      = "(?s)^" + schemataQuoteDelimiter + "[[:space:]]*(.*?)[[:space:]]*" + schemataQuoteDelimiter + "$"
 )
 
 var (
@@ -108,7 +114,7 @@ var (
 
 func schemataOptionSQL(pattern string) string {
 	return "regexp_replace(regexp_substr(regexp_substr(opts, " + sqlquote.String(pattern) +
-		"), " + sqlquote.String(schemataTrailingNamePattern) + "), " + sqlquote.String(schemataUnquotePattern) + ", '')"
+		"), " + sqlquote.String(schemataTrailingNamePattern) + "), " + sqlquote.String(schemataUnquotePattern) + ", '$1')"
 }
 
 // schemataDefaultsSQL follows extractDeclaredDatabaseCharsetCollation in

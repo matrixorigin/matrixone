@@ -328,6 +328,15 @@ func TestRetireKafkaSinkDaemonTasks(t *testing.T) {
 }
 
 func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
+	// An existing tenant may have current metadata views except for SCHEMATA.
+	const previousSchemata = "CREATE VIEW information_schema.SCHEMATA AS SELECT " +
+		"'def' AS CATALOG_NAME," +
+		"datname AS SCHEMA_NAME," +
+		"'utf8mb4' AS DEFAULT_CHARACTER_SET_NAME," +
+		"'utf8mb4_0900_ai_ci' AS DEFAULT_COLLATION_NAME," +
+		"if(true, NULL, '') AS SQL_PATH," +
+		"cast('NO' as varchar(3)) AS DEFAULT_ENCRYPTION " +
+		"FROM mo_catalog.mo_database where account_id = current_account_id() or (account_id = 0 and datname in ('mo_catalog'))"
 	views := map[string]string{
 		"columns":     sysview.InformationSchemaColumnsUTF8MB4DDL(),
 		"statistics":  sysview.InformationSchemaStatisticsDDL,
@@ -416,6 +425,15 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		"DROP VIEW IF EXISTS information_schema.schemata",
 		sysview.InformationSchemaSchemataDDL,
 	}, mutations)
+
+	// Replay with all prior tenant entries up to date except the old view.
+	views["schemata"] = previousSchemata
+	mutations = nil
+	for _, entry := range entries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Equal(t, []string{"DROP VIEW IF EXISTS information_schema.schemata", sysview.InformationSchemaSchemataDDL}, mutations)
+	require.Equal(t, sysview.InformationSchemaSchemataDDL, views["schemata"])
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
 	mutations = nil
