@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -1671,7 +1672,7 @@ func TestJsonArrayAppend(t *testing.T) {
 
 	t.Run("prepared scalar types", func(t *testing.T) {
 		path := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$"}, nil)
-		amount := NewFunctionTestConstInput(types.T_text.ToType(), []string{"9007199254740993.00"}, nil)
+		amount := NewFunctionTestConstInput(types.T_text.ToType(), []string{"009007199254740993.00"}, nil)
 		tc := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{"[]"}, nil),
 			path, amount,
@@ -1687,12 +1688,28 @@ func TestJsonArrayAppend(t *testing.T) {
 		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
 		require.NoError(t, tc.fn(tc.parameters, tc.result, proc, tc.fnLength, nil))
 		vec := tc.GetResultVectorDirectly()
-		require.Equal(t, `[9007199254740993.00, -7, "9007199254740993.00", 12]`, jsonVectorRowString(t, vec, 0))
+		doc := jsonVectorRowString(t, vec, 0)
+		require.True(t, json.Valid([]byte(doc)), "%s", doc)
+		require.Equal(t, `[9007199254740993.00, -7, "009007199254740993.00", 12]`, doc)
 		arr := types.DecodeJson(vec.GetBytesAt(0))
 		require.Equal(t, bytejson.TpCodeDecimal, arr.GetArrayElem(0).Type)
 		require.Equal(t, bytejson.TpCodeInt64, arr.GetArrayElem(1).Type)
 		require.Equal(t, bytejson.TpCodeString, arr.GetArrayElem(2).Type)
 		require.Equal(t, bytejson.TpCodeFloat64, arr.GetArrayElem(3).Type)
+	})
+
+	t.Run("prepared decimal spellings", func(t *testing.T) {
+		v := vector.NewVec(types.T_text.ToType())
+		defer v.Free(proc.Mp())
+		require.NoError(t, vector.AppendStringList(v, []string{"0012.30", "+.50", "-000.00", "12.", "+01.e-2", "0"}, nil, proc.Mp()))
+		v.SetPrepareParamKind(vector.PrepareParamDecimal)
+		op := newOpBuiltInJsonSet()
+		for row, want := range []string{"12.30", "0.50", "-0.00", "12", "1e-2", "0"} {
+			value, err := op.buildJsonModifyValue(proc, v, row, bytejson.JsonModifyArrayAppend)
+			require.NoError(t, err)
+			require.Equal(t, bytejson.TpCodeDecimal, value.Type)
+			require.Equal(t, want, value.String())
+		}
 	})
 
 	t.Run("non-finite prepared double", func(t *testing.T) {

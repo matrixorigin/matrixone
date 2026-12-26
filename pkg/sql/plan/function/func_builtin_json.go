@@ -1880,7 +1880,7 @@ func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functi
 		if !validDecimalParameter(value) {
 			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid decimal parameter for %s", functionName)
 		}
-		return newTypedByteJson(bytejson.TpCodeDecimal, value), true, nil
+		return newTypedByteJson(bytejson.TpCodeDecimal, jsonDecimalText(value)), true, nil
 	case vector.PrepareParamFloat32, vector.PrepareParamFloat:
 		value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
 		if err != nil {
@@ -1902,6 +1902,26 @@ func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functi
 		return out, true, err
 	}
 	return bytejson.Null, false, nil
+}
+
+// jsonDecimalText converts a validated SQL decimal to a JSON number. Decimal
+// payloads are emitted verbatim, so keep the fraction and exponent exact.
+func jsonDecimalText(value string) string {
+	var sign, exponent string
+	if value[0] == '-' || value[0] == '+' {
+		if value[0] == '-' {
+			sign = "-"
+		}
+		value = value[1:]
+	}
+	if i := strings.IndexAny(value, "eE"); i >= 0 {
+		value, exponent = value[:i], value[i:]
+	}
+	value = strings.TrimSuffix(strings.TrimLeft(value, "0"), ".")
+	if value == "" || value[0] == '.' {
+		return sign + "0" + value + exponent
+	}
+	return sign + value + exponent
 }
 
 type opBuiltInJsonArray struct{}
