@@ -113,6 +113,13 @@ func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
 		{"create database d charset `utf8$extra`", "utf8mb4", "utf8mb4_0900_ai_ci"},
 		{"create database d charset utf8$extra", "utf8mb4", "utf8mb4_0900_ai_ci"},
 		{"create database d collate 'x collate utf8_bin'", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d char set utf8", "utf8", "utf8_general_ci"},
+		{"create database d char set utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d default char set = _utf8mb4'utf8'", "utf8", "utf8_general_ci"},
+		{"create database d collate _utf8mb4'utf8mb4_bin'", "utf8mb4", "utf8mb4_bin"},
+		{"create database d collate _utf8mb4 ' utf8mb4_bin '", "utf8mb4", "utf8mb4_bin"},
+		{"create database d collate utf8mb4_bin collate _utf8mb4'utf8_bin-extra'", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate utf8mb4_bin collate _utf8mb4' '", "utf8mb4", "utf8mb4_bin"},
 		// Executable comments are SQL text.
 		{"create database d /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */", "utf8mb4", "utf8mb4_unicode_ci"},
 		{"CREATE DATABASE /*!32312 IF NOT EXISTS*/ `d` /*!40100 DEFAULT CHARACTER SET utf8 */", "utf8", "utf8_general_ci"},

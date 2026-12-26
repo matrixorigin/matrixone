@@ -72,11 +72,14 @@ const (
 	schemataQuotedPattern      = "(`(?:[^`]|``)*`|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")"
 	schemataLineCommentPattern = "#.*|//.*|--(?:[[:blank:]].*|(?m:$))"
 	schemataCommentPattern     = schemataQuotedPattern +
+		// The scanner consumes the _utf8mb4 introducer before returning
+		// the single-quoted string. Keep that string as one token.
+		"|_utf8mb4[[:space:]]*('(?:[^']|'')*')" +
 		"|/[*]!(?:[0-9]{5})?|[*]/" +
 		"|/[*](?s:.*?)[*]/" +
 		"|" + schemataLineCommentPattern
 	// Only quoted tokens are retained.
-	schemataCommentReplacement = " $1 "
+	schemataCommentReplacement = " $1$2 "
 	schemataNamePattern        = "^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
 		"(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(`([^`]|``)*`|[^[:space:]/]+)"
 
@@ -90,7 +93,7 @@ const (
 		"`[[:space:]]*(?:[^`[:space:]]|``)(?:[^`]|``)*`|[^`'\";[:space:]=]+)"
 	schemataOptionValue         = "(?:[[:space:]]*=[[:space:]]*|[[:space:]]+)" + schemataValuePattern
 	schemataLastCollatePattern  = schemataOptionPrefix + "collate" + schemataOptionValue
-	schemataLastCharsetPattern  = schemataOptionPrefix + "(charset|character[[:space:]]+set)" + schemataOptionValue
+	schemataLastCharsetPattern  = schemataOptionPrefix + "(charset|char(?:acter)?[[:space:]]+set)" + schemataOptionValue
 	schemataTrailingNamePattern = schemataValuePattern + "$"
 	schemataUnquotePattern      = "^[`'\"][[:space:]]*|[[:space:]]*[`'\"]$"
 )
