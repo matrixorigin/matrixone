@@ -545,6 +545,16 @@ delete from fk_origin where id in (5, 6);
 select id from fk_origin where id in (5, 6) order by id;
 select pid, g from fk_single where fallback in (15, 16) order by g;
 select id, x, y from fk_leaf order by id;
+-- A child without generated columns still needs the other parent check.
+create table fk_direct(
+    x int, y int,
+    foreign key(x) references fk_single(g) on update cascade,
+    foreign key(x, y) references fk_pairs(u, v)
+);
+insert into fk_direct values (5, 6);
+delete from fk_origin where id = 5;
+select x, y from fk_direct;
+delete from fk_direct;
 -- The valid final key (15,16) needs no intermediate (15,6).
 delete from fk_origin where id = 5;
 select id, x, y from fk_leaf order by id;
