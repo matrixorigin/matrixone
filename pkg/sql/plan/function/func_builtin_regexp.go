@@ -1135,24 +1135,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			case c0 == '%' && c1 == '%':
 				// Rule 4.6 %foobarzoo%, now it is contains
 				substr := functionUtil.RemoveEscapeChar(pat[1:n-1], DefaultEscapeChar)
-				ascii, asciiOK := asciiSegments([][]byte{substr}, fold)
-				for i := uint64(0); i < uint64(length); i++ {
-					if likeBatchCanceled(ctx, i) {
-						return true, ctx.Err()
-					}
-					v1, null1 := p1.GetStrValue(i)
-					var matched, decided bool
-					if asciiOK && isASCII(v1) {
-						matched, decided = matchASCIISegments(v1, ascii)
-					}
-					if !decided {
-						matched = bytes.Contains(specialFnForV(v1), substr)
-					}
-					if err := rs.Append(matched, null1); err != nil {
-						return true, err
-					}
-				}
-				return true, nil
+				return true, likeSegmentRows(ctx, p1, rs, length, [][]byte{substr}, fold, specialFnForV)
 
 			case c0 == '%' && c1 == '_':
 				// Rule 4.7 %foobarzoo_,
@@ -1198,38 +1181,54 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				pat0 = pat0[idx+1:]
 			}
 
-			ascii, asciiOK := asciiSegments(subpats, fold)
-		outer:
-			for i := uint64(0); i < uint64(length); i++ {
-				if likeBatchCanceled(ctx, i) {
-					return true, ctx.Err()
-				}
-				v1, null1 := p1.GetStrValue(i)
-				if null1 {
-					rs.AppendMustNull()
-					continue
-				}
-				if asciiOK && isASCII(v1) {
-					if matched, decided := matchASCIISegments(v1, ascii); decided {
-						rs.AppendMustValue(matched)
-						continue
-					}
-				}
-				v1 = specialFnForV(v1)
-				for _, sp := range subpats {
-					idx := bytes.Index(v1, sp)
-					if idx == -1 {
-						rs.AppendMustValue(false)
-						continue outer
-					}
-					v1 = v1[idx+len(sp):]
-				}
-				rs.AppendMustValue(true)
-			}
-			return true, nil
+			return true, likeSegmentRows(ctx, p1, rs, length, subpats, fold, specialFnForV)
 		}
 	}
 	return optimizeAnchoredLikeSegments(ctx, p1, rs, pat, length, specialFnForV)
+}
+
+// likeSegmentRows answers LIKE '%segment%...%' for length rows. The segments
+// are folded and hold no wildcard; foldRow folds a row.
+func likeSegmentRows(ctx context.Context, p1 vector.FunctionParameterWrapper[types.Varlena], rs *vector.FunctionResult[bool],
+	length int, segments [][]byte, fold likeFoldMode, foldRow func([]byte) []byte) error {
+	ascii, asciiOK := asciiSegments(segments, fold)
+	answered := 0
+	if asciiOK && length >= likeSweepMinRows {
+		// The sweep gets copies: what it is given is allocated on the heap, which
+		// small batches must not pay for.
+		var err error
+		if answered, err = likeSweepRows(ctx, p1, rs, length, ascii, slices.Clone(segments), likeRowFolder(fold)); err != nil {
+			return err
+		}
+	}
+outer:
+	for i := uint64(answered); i < uint64(length); i++ {
+		if likeBatchCanceled(ctx, i) {
+			return ctx.Err()
+		}
+		row, null := p1.GetStrValue(i)
+		if null {
+			rs.AppendMustNull()
+			continue
+		}
+		if asciiOK && isASCII(row) {
+			if matched, decided := matchASCIISegments(row, ascii); decided {
+				rs.AppendMustValue(matched)
+				continue
+			}
+		}
+		row = foldRow(row)
+		for _, segment := range segments {
+			at := bytes.Index(row, segment)
+			if at == -1 {
+				rs.AppendMustValue(false)
+				continue outer
+			}
+			row = row[at+len(segment):]
+		}
+		rs.AppendMustValue(true)
+	}
+	return nil
 }
 
 func optimizeAnchoredLikeSegments(ctx context.Context, p1 vector.FunctionParameterWrapper[types.Varlena], rs *vector.FunctionResult[bool], pat []byte, length int, specialFnForV func([]byte) []byte) (bool, error) {
