@@ -122,17 +122,12 @@ type ctxKeyConnsProfileSample struct{}
 var CtxKeyConnsProfileSample ctxKeyConnsProfileSample
 
 func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Context().Value(httpTraceKey{}) != nil {
+	ctx := req.Context()
+	if ctx.Value(httpTraceKey{}) != nil {
 		// Hooks may run concurrently and after RoundTrip returns. Each actual
 		// request owns its trace; callback/context references keep it alive.
-		req = req.WithContext(httptrace.WithClientTrace(req.Context(), newTraceInfo().trace))
+		ctx = httptrace.WithClientTrace(ctx, newTraceInfo().trace)
 	}
-	req = req.WithContext(
-		context.WithValue(
-			req.Context(),
-			CtxKeyConnsProfileSample,
-			connectionsProfiler.Sample(1, 1),
-		),
-	)
-	return p.upstream.RoundTrip(req)
+	ctx = context.WithValue(ctx, CtxKeyConnsProfileSample, connectionsProfiler.Sample(1, 1))
+	return p.upstream.RoundTrip(req.WithContext(ctx))
 }

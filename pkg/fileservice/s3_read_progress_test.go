@@ -133,11 +133,73 @@ func TestS3FSReadMoreStreamsThanConnections(t *testing.T) {
 	require.Zero(t, fs.sparseReads.pool.active.Load())
 }
 
-// Hold real storage permits on a peer without opening a hundred sockets.
-// Its requests share the transport, but not the two local storage slots.
+// The last GET is a stream even though the final entry is buffered. The
+// first GET already covers that entry. A replay would require scratch space.
+func TestS3FSLastGETRemainsLive(t *testing.T) {
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("abcdef"))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
+		Concurrency: 1, MaxConnsPerHost: 1,
+	}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	t.Setenv("TMPDIR", t.TempDir()+"/missing")
+	var stream io.ReadCloser
+	v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 2},
+		{Offset: 4, Size: -1, ReadCloserForRead: &stream},
+		{Offset: 2, Size: 2},
+	}}
+	if err := fs.Read(ctx, &v); err != nil {
+		v.ReleaseReadResultOnError()
+		t.Fatal(err)
+	}
+	defer v.Release()
+	defer stream.Close()
+	require.EqualValues(t, 2, gets.Load())
+	require.Len(t, fs.storageSlots.semaphore, 1)
+	require.Equal(t, "ab", string(v.Entries[0].Data))
+	require.Equal(t, "cd", string(v.Entries[2].Data))
+	body, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, "ef", string(body))
+}
+
+// Use the actual SDK transport with a small limit. A peer can hold a
+// connection without acquiring a storage permit, as signed HTTP reads do.
 func TestS3FSSharedStreamPressure(t *testing.T) {
-	fs := sparseBudgetFS(t, 0, 2)
-	peer := sparseBudgetFS(t, 0, int64(maxConnsPerHost))
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("abcdef"))
+	})
+	srv, other := httptest.NewServer(serve), httptest.NewServer(serve)
+	defer srv.Close()
+	defer other.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
+		Concurrency: 3, MaxConnsPerHost: 2,
+	}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	client := fs.rawStorage.(*AwsSDKv2).client.Options().HTTPClient
+	hold := func(endpoint string) io.ReadCloser {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		return resp.Body
+	}
 	check := func(wantLive int) {
 		t.Helper()
 		var a, b io.ReadCloser
@@ -145,7 +207,7 @@ func TestS3FSSharedStreamPressure(t *testing.T) {
 			{Size: 1, ReadCloserForRead: &a},
 			{Offset: 1, Size: 1, ReadCloserForRead: &b},
 		}}
-		if err := fs.Read(t.Context(), &v); err != nil {
+		if err := fs.Read(ctx, &v); err != nil {
 			v.ReleaseReadResultOnError()
 			t.Fatal(err)
 		}
@@ -153,16 +215,27 @@ func TestS3FSSharedStreamPressure(t *testing.T) {
 		defer a.Close()
 		defer b.Close()
 		require.Len(t, fs.storageSlots.semaphore, wantLive)
-	}
-	for i := 1; i < maxConnsPerHost; i++ {
-		r, err := peer.storage.Read(t.Context(), "peer", ptrTo[int64](0), ptrTo[int64](1))
-		require.NoError(t, err)
-		defer r.Close()
-		if i == 1 {
-			check(2) // Local concurrency is not a global connection limit.
+		for i, r := range []io.Reader{b, a} {
+			data, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, []string{"b", "a"}[i], string(data))
 		}
 	}
-	check(1) // Replay the first stream and leave the last one live.
+	foreign := hold(other.URL)
+	defer foreign.Close()
+	check(2) // An unrelated origin has its own connection limit.
+	peer := hold(srv.URL)
+	defer peer.Close()
+	check(1) // One connection left on this origin.
+	_, err = io.Copy(io.Discard, peer)
+	require.NoError(t, err)
+	check(2) // EOF returns the connection before Close.
+	require.NoError(t, peer.Close())
+	next := hold(srv.URL)
+	defer next.Close()
+	check(1) // Closing an already drained body did not release twice.
+	require.NoError(t, next.Close())
+	check(2) // Early Close also returns capacity.
 }
 
 func TestS3FSStreamPressurePreservesSourceErrors(t *testing.T) {

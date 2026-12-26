@@ -176,7 +176,7 @@ func init() {
 	}()
 }
 
-var httpRoundTripper = wrapRoundTripper(httpTransport)
+var httpRoundTripper = newHTTPTransport(httpTransport)
 
 var caPool = func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()
@@ -225,7 +225,7 @@ func newHTTPClient(args ObjectStorageArguments) *http.Client {
 			},
 			Proxy: http.ProxyFromEnvironment,
 		}
-		transport = wrapRoundTripper(customTransport)
+		transport = newHTTPTransport(customTransport)
 	}
 
 	// client
