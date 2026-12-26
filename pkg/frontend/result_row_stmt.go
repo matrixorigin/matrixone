@@ -491,13 +491,15 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 		status := checkMoreResultSet(ses.getStatusAfterTxnIsEnded(), execCtx.isLastStmt)
 		if execCtx.cursor != nil {
 			status |= SERVER_STATUS_CURSOR_EXISTS
-			execCtx.cursor.open = true
 		}
 		err2 := resper.mysqlRrWr.WriteEOFOrOK(ses.statementWarningCount(), status)
 		if err2 != nil {
 			err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
 			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)
 			return
+		}
+		if execCtx.cursor != nil {
+			execCtx.cursor.open = true
 		}
 
 	case *tree.ExplainAnalyze:

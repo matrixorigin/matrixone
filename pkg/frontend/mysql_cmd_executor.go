@@ -6525,20 +6525,15 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			markRowCountFailed(ses, ses.GetProc())
 			return NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(), err), nil
 		}
-		if query, ok := prepareStmt.PrepareStmt.(*tree.Select); ok && req.GetData().([]byte)[4] == 1 && query.Ep == nil && !query.IsPerform {
-			cursor := &readOnlyCursor{ses: ses}
-			execCtx.cursor = cursor
-			defer func() {
-				execCtx.cursor = nil
-				if cursor.open && err == nil {
-					prepareStmt.cursor = cursor
-				} else {
-					cursor.release()
-				}
-			}()
-		}
 		execCtx.prepareColDef = prepareStmt.ColDefData
-		err = doComQuery(ses, execCtx, &UserInput{sql: sql, stmtName: prepareStmt.Name, stmt: prepareStmt.PrepareStmt, preparePlan: prepareStmt.PreparePlan, isBinaryProtExecute: true, remapDb: prepareStmt.remapDb})
+		execute := func() error {
+			return doComQuery(ses, execCtx, &UserInput{sql: sql, stmtName: prepareStmt.Name, stmt: prepareStmt.PrepareStmt, preparePlan: prepareStmt.PreparePlan, isBinaryProtExecute: true, remapDb: prepareStmt.remapDb})
+		}
+		if query, ok := prepareStmt.PrepareStmt.(*tree.Select); ok && req.GetData().([]byte)[4] == 1 && query.Ep == nil && !query.IsPerform {
+			err = prepareStmt.executeWithCursor(ses, execCtx, execute)
+		} else {
+			err = execute()
+		}
 		if err != nil {
 			markRowCountFailed(ses, ses.GetProc())
 			resp = NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(), err)

@@ -22,8 +22,10 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -32,6 +34,7 @@ type cursorProtocolRecorder struct {
 	returningProtocolRecorder
 	rows   []int64
 	status uint16
+	endErr error
 }
 
 func (r *cursorProtocolRecorder) Write(_ *ExecCtx, _ *perfcounter.CounterSet, b *batch.Batch) error {
@@ -44,7 +47,7 @@ func (r *cursorProtocolRecorder) Write(_ *ExecCtx, _ *perfcounter.CounterSet, b 
 
 func (r *cursorProtocolRecorder) WriteEOFOrOK(_ uint16, status uint16) error {
 	r.status = status
-	return nil
+	return r.endErr
 }
 
 func TestReadOnlyCursorFetchWindows(t *testing.T) {
@@ -144,4 +147,78 @@ func TestReadOnlyCursorBudgetAndCleanup(t *testing.T) {
 	stmt.Close()
 	require.Nil(t, stmt.cursor)
 	require.Zero(t, ses.cursorBytes.Load())
+}
+
+func TestReadOnlyCursorExecuteFailure(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	rec := &cursorProtocolRecorder{endErr: errors.New("opening terminator failed")}
+	resp := NewMysqlResp(rec)
+	original := ses.ReplaceResponser(resp)
+	defer ses.ReplaceResponser(original)
+	stmt := &PrepareStmt{}
+	ec := &ExecCtx{reqCtx: t.Context(), ses: ses, proc: ses.GetProc(), stmt: &tree.Select{}, isLastStmt: true}
+	b := returningTestBatch(t, ses, 8)
+	defer b.Clean(ses.GetMemPool())
+	execute := func() error {
+		require.NoError(t, resp.RespResult(ec, nil, b))
+		return resp.respStreamResultRow(ses, ec)
+	}
+	err := stmt.executeWithCursor(ses, ec, execute)
+	require.ErrorContains(t, err, "opening terminator failed")
+	require.Nil(t, stmt.cursor)
+	require.Nil(t, ec.cursor)
+	require.Zero(t, ses.cursorBytes.Load())
+
+	// Writing the terminator alone is insufficient if the statement later fails.
+	rec.endErr = nil
+	lateErr := errors.New("query completion failed")
+	err = stmt.executeWithCursor(ses, ec, func() error {
+		require.NoError(t, execute())
+		require.True(t, ec.cursor.open)
+		return lateErr
+	})
+	require.ErrorIs(t, err, lateErr)
+	require.Nil(t, stmt.cursor)
+	require.Nil(t, ec.cursor)
+	require.Zero(t, ses.cursorBytes.Load())
+}
+
+func TestReadOnlyCursorMigrationAfterFetch(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	rec := &cursorProtocolRecorder{}
+	resp := NewMysqlResp(rec)
+	original := ses.ReplaceResponser(resp)
+	defer ses.ReplaceResponser(original)
+	stmt := &PrepareStmt{
+		Name: getPrepareStmtName(7), Sql: "select 1 union all select 2",
+		PrepareStmt: &tree.Select{},
+		PreparePlan: &plan.Plan{Plan: &plan.Plan_Dcl{Dcl: &plan.DataControl{Control: &plan.DataControl_Prepare{Prepare: &plan.Prepare{}}}}},
+		roleRules:   &roleRuleCache{}, defaultDatabase: ses.GetDatabaseName(),
+		schedulingSQLMode: sessionSQLModeForParser(ses), NativeMode: ses.sqlModeHasMatrixOneNative(),
+		tempTableVersion: ses.tempTableVersion,
+	}
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), stmt.Name, stmt))
+	before, err := exportMigrationPrepares(ses)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	b := returningTestBatch(t, ses, 1, 2)
+	defer b.Clean(ses.GetMemPool())
+	ec := &ExecCtx{reqCtx: t.Context(), ses: ses, proc: ses.GetProc(), stmt: stmt.PrepareStmt, isLastStmt: true}
+	require.NoError(t, stmt.executeWithCursor(ses, ec, func() error {
+		require.NoError(t, resp.RespResult(ec, nil, b))
+		return resp.respStreamResultRow(ses, ec)
+	}))
+	require.Nil(t, ec.cursor)
+	packet := []byte{7, 0, 0, 0, 1, 0, 0, 0}
+	require.NoError(t, fetchPreparedRows(ses, ec, packet))
+	require.Equal(t, []int64{1}, rec.rows)
+	_, err = exportMigrationPrepares(ses)
+	require.ErrorIs(t, err, moerr.GetOkExpectedMigrationPreparedState())
+	require.NoError(t, fetchPreparedRows(ses, ec, packet))
+	require.Equal(t, []int64{1, 2}, rec.rows)
+	after, err := exportMigrationPrepares(ses)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }
