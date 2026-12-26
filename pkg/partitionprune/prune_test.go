@@ -518,3 +518,27 @@ func TestRemapPartitionColumnsPreservesCatalogPredicate(t *testing.T) {
 	_, err = RemapPartitionColumns(t.Context(), meta, map[int32]int32{2: 2})
 	require.ErrorContains(t, err, "missing partition routing column")
 }
+
+func TestValidatePartitionInput(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+	b := batch.NewWithSize(1)
+	b.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	defer b.Clean(mp)
+	for _, v := range []int64{0, 1, 3} {
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], v, v == 0, mp))
+	}
+	b.SetRowCount(3)
+	two := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}
+	left := partition.Partition{Expr: bindPartitionTestExpr(t, "<", partitionTestColumn(0), two)}
+	right := partition.Partition{Expr: bindPartitionTestExpr(t, ">=", partitionTestColumn(0), two)}
+	// The writer routes NULL to the first range. A SQL OR of the two
+	// predicates would produce UNKNOWN instead.
+	before := mp.CurrNB()
+	require.NoError(t, Validate(proc, b, []partition.Partition{left, right}))
+	require.ErrorContains(t, Validate(proc, b, []partition.Partition{left}), "no partition")
+	require.ErrorContains(t, Validate(proc, b, []partition.Partition{right, right, left}), "multiple partitions")
+	require.Equal(t, before, mp.CurrNB())
+	require.Equal(t, 3, b.RowCount())
+}

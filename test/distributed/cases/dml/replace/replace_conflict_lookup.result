@@ -211,6 +211,11 @@ g    i    u
 4    4    null
 create table pruned (g int,i int primary key,u int unique,v int) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
 insert into pruned values (1,1,1,9);
+replace into pruned values (7,2,1,11),(4,2,2,12);
+invalid input: Table has no partition for value from column_list
+select * from pruned;
+g    i    u    v
+1    1    1    9
 replace into pruned values (3,1,null,11),(4,1,null,12);
 select row_count();
 row_count()
@@ -255,4 +260,25 @@ g    v
 1    13
 1    14
 4    42
+create table checked_keys (i int primary key, u int unique, constraint positive check (i>0));
+replace into checked_keys values (1,10),(2,10),(2,20);
+select row_count();
+row_count()
+1
+replace into checked_keys values (-1,20),(3,20);
+constraint violation: Check constraint 'positive' is violated
+select * from checked_keys;
+i    u
+2    20
+create table ranged (i int primary key,g int) partition by range columns(g) (partition pa values less than (2),partition pb values less than (5));
+prepare repl from 'replace into ranged values (1,?),(1,null)';
+set @g=7;
+execute repl using @g;
+invalid input: Table has no partition for value from column_list
+alter table ranged add partition (partition pc values less than (9));
+execute repl using @g;
+select * from ranged;
+i    g
+1    null
+deallocate prepare repl;
 drop database replace_conflict_lookup_27141;

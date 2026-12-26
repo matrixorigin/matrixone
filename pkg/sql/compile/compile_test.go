@@ -4906,8 +4906,16 @@ func TestNewCompileTxnOffsetForInternalSql(t *testing.T) {
 }
 
 func TestCompileODKUPreInsertSingleInputStream(t *testing.T) {
-	for _, tracked := range []bool{false, true} {
-		t.Run(fmt.Sprint(tracked), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tracked bool
+		options string
+	}{
+		{name: "ordinary"},
+		{name: "ordered ODKU", tracked: true},
+		{name: "REPLACE partition validation", options: plan2.ValidatePartitionOption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			c := NewMockCompile(t)
 			c.addr = "local-cn:6001"
 			c.anal = &AnalyzeModule{qry: &plan.Query{}}
@@ -4919,12 +4927,12 @@ func TestCompileODKUPreInsertSingleInputStream(t *testing.T) {
 				input.setRootOperator(projection.NewArgument())
 				inputs = append(inputs, input)
 			}
-			node := &plan.Node{PreInsertCtx: &plan.PreInsertCtx{
-				Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{}, TrackOdkuResult: tracked}}
+			node := &plan.Node{ExtraOptions: tc.options, PreInsertCtx: &plan.PreInsertCtx{
+				Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{}, TrackOdkuResult: tc.tracked}}
 			out, err := c.compilePreInsert(nil, node, inputs)
 			require.NoError(t, err)
 			t.Cleanup(func() { ReleaseScopes(out) })
-			if tracked {
+			if tc.tracked || tc.options != "" {
 				require.Len(t, out, 1)
 				require.Equal(t, 1, out[0].NodeInfo.Mcpu)
 				require.Len(t, out[0].PreScopes, 2)

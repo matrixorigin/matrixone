@@ -18,6 +18,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -145,21 +146,12 @@ func PrunePartitionByExpr(
 		mustReplaceColPos(expr, partitionIndex)
 	}
 
-	// Create an expression executor to evaluate the partition expression
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
+	chosen, executor, err := partitionMatches(proc, bat, expr)
 	if err != nil {
+		res.Clean(proc.Mp())
 		return nil, err
 	}
 	defer executor.Free()
-
-	// Evaluate the expression against the input batch
-	vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	// Get the boolean results indicating which rows match the partition criteria
-	chosen := vector.MustFixedColNoTypeCheck[bool](vec)
 
 	// Copy matching rows to the result batch
 	for i, c := range chosen {
@@ -176,4 +168,52 @@ func PrunePartitionByExpr(
 	// Set the row count of the result batch
 	res.SetRowCount(res.Vecs[0].Length())
 	return res, nil
+}
+
+// partitionMatches returns the writer's physical selection, including its
+// treatment of nullable partition keys. Free the executor after the last use.
+func partitionMatches(proc *process.Process, bat *batch.Batch, expr *plan.Expr) ([]bool, colexec.ExpressionExecutor, error) {
+	executor, err := colexec.NewExpressionExecutor(proc, expr)
+	if err != nil {
+		return nil, nil, err
+	}
+	vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
+	if err != nil {
+		executor.Free()
+		return nil, nil, err
+	}
+	return vector.MustFixedColNoTypeCheck[bool](vec), executor, nil
+}
+
+// Validate checks a batch in target-column order without copying its rows.
+// Each input must have one destination, even if a later key displaces it.
+func Validate(proc *process.Process, bat *batch.Batch, parts []partition.Partition) error {
+	if bat.RowCount() == 0 {
+		return nil
+	}
+	var matched bitmap.Bitmap
+	if err := matched.InitWithSize(int64(bat.RowCount()), proc.Mp()); err != nil {
+		return err
+	}
+	defer matched.Free()
+	for _, part := range parts {
+		chosen, executor, err := partitionMatches(proc, bat, part.Expr)
+		if err != nil {
+			return err
+		}
+		for i, ok := range chosen {
+			if ok {
+				if matched.Contains(uint64(i)) {
+					executor.Free()
+					return moerr.NewInvalidInput(proc.Ctx, "row matches multiple partitions")
+				}
+				matched.Add(uint64(i))
+			}
+		}
+		executor.Free()
+	}
+	if matched.Count() != bat.RowCount() {
+		return moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
+	}
+	return nil
 }

@@ -164,6 +164,9 @@ select * from moving order by i;
 -- and reuse the released unique key after both forms of NULL.
 create table pruned (g int,i int primary key,u int unique,v int) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
 insert into pruned values (1,1,1,9);
+-- The losing row still claims the stored u=1. Reject it before deleting anything.
+replace into pruned values (7,2,1,11),(4,2,2,12);
+select * from pruned;
 replace into pruned values (3,1,null,11),(4,1,null,12);
 select row_count();
 select * from pruned where g=4;
@@ -188,5 +191,22 @@ replace into keyed_heap values (1,1,11),(1,1,12),(1,null,13),(1,null,14),(4,2,42
 select row_count();
 select * from keyed_heap where g=1 order by v;
 select g,v from keyed_heap force index(ix) where v>0 order by v;
+
+-- CHECK must preserve distinct key and input ordinal slots in the shared sink.
+create table checked_keys (i int primary key, u int unique, constraint positive check (i>0));
+replace into checked_keys values (1,10),(2,10),(2,20);
+select row_count();
+replace into checked_keys values (-1,20),(3,20);
+select * from checked_keys;
+
+-- Keep the writer's treatment of NULL, even for a prepared statement.
+create table ranged (i int primary key,g int) partition by range columns(g) (partition pa values less than (2),partition pb values less than (5));
+prepare repl from 'replace into ranged values (1,?),(1,null)';
+set @g=7;
+execute repl using @g;
+alter table ranged add partition (partition pc values less than (9));
+execute repl using @g;
+select * from ranged;
+deallocate prepare repl;
 
 drop database replace_conflict_lookup_27141;

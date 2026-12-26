@@ -9445,7 +9445,9 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	// deduplication. VALUES keeps its row-list order; ORDER BY has already
 	// produced a globally ordered stream. Unordered SELECT has no SQL-defined
 	// order. Merge streams batches with existing backpressure, not a row cache.
-	if node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult && !c.scopesRunOnCoordinator(ss) {
+	// Partition validation needs the same transaction catalog as the writer.
+	local := node.ExtraOptions == plan2.ValidatePartitionOption || (node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult)
+	if local && !c.scopesRunOnCoordinator(ss) {
 		ss = []*Scope{c.newMergeScope(ss)}
 		ss[0].NodeInfo.Mcpu = 1
 	}

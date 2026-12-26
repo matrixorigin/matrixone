@@ -285,3 +285,33 @@ func expressionContainsFunction(expr *planpb.Expr, name string) bool {
 	}
 	return false
 }
+
+func TestReplaceCheckedInputKeepsKeysAndOrdinal(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	addPositiveCheck(t, mock, "dept", "deptno")
+	p, err := runOneStmt(mock, t, "replace into dept values (1,'a','x'),(2,'a','y'),(2,'b','z')")
+	require.NoError(t, err)
+	q := p.GetQuery()
+	var checked bool
+	for _, n := range q.Nodes {
+		if n.NodeType != planpb.Node_SINK {
+			continue
+		}
+		child := q.Nodes[n.Children[0]]
+		for child.NodeType == planpb.Node_PROJECT {
+			child = q.Nodes[child.Children[0]]
+		}
+		if child.NodeType != planpb.Node_ASSERT {
+			continue
+		}
+		checked = true
+		// The assertion reads just deptno. The sink still has to publish
+		// three columns, the encoded key and the ordinal independently.
+		require.Len(t, n.ProjectList, 5)
+		for i, e := range n.ProjectList {
+			require.NotNil(t, e.GetCol())
+			require.Equal(t, int32(i), e.GetCol().ColPos)
+		}
+	}
+	require.True(t, checked)
+}

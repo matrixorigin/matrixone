@@ -24,7 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
@@ -254,7 +256,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	// conflicting old rows. appendNodesForReplaceStmt has already applied defaults,
 	// assignment casts, generated columns, and PRE_INSERT processing, so CHECK sees
 	// the same values that MULTI_UPDATE would write.
-	lastNodeID, err = appendCheckConstraintPlan(
+	checked, err := appendCheckConstraintPlan(
 		builder,
 		bindCtx,
 		tableDef,
@@ -265,6 +267,13 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	)
 	if err != nil {
 		return 0, err
+	}
+	if checked != lastNodeID {
+		// ASSERT has no binding tag. Publish the complete input under a fresh
+		// tag so the shared sink retains all keys and the input ordinal.
+		image := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
+		lastNodeID = builder.replaceProject(bindCtx, checked, image)
+		selectTag = builder.qry.Nodes[lastNodeID].BindingTags[0]
 	}
 	selectNode = builder.qry.Nodes[lastNodeID]
 
@@ -1103,6 +1112,33 @@ func ensureName2ColIndexForReplace(tableDef *TableDef) {
 	}
 }
 
+// ValidatePartitionOption requires PRE_INSERT to check every assigned input
+// before key arbitration. Only the partition method is stable across ADD/DROP
+// PARTITION. The operator reads the predicates in the executing transaction.
+const ValidatePartitionOption = "validate_partition"
+
+func (builder *QueryBuilder) replaceNeedsPartitionCheck(
+	table *TableDef, input int32, cols map[string]int32, skip []bool,
+) (bool, error) {
+	if !features.IsPartitioned(table.FeatureFlag) || builder.replaceSingleValue(input) {
+		return false, nil
+	}
+	keys, err := builder.replaceConflictKeys(table, cols, skip)
+	if err != nil || len(keys) == 0 {
+		return false, err
+	}
+	proc := builder.compCtx.GetProcess()
+	meta, err := proc.GetPartitionService().GetPartitionMetadata(builder.GetContext(), table.TblId, proc.GetTxnOperator())
+	if err != nil {
+		return false, err
+	}
+	if len(meta.Partitions) == 0 {
+		return false, moerr.NewInternalErrorf(builder.GetContext(), "missing partition metadata for %s", table.Name)
+	}
+	// HASH and KEY cover the entire input domain.
+	return meta.Method == partition.PartitionMethod_List || meta.Method == partition.PartitionMethod_Range, nil
+}
+
 func (builder *QueryBuilder) appendNodesForReplaceStmt(
 	bindCtx *BindContext,
 	lastNodeID int32,
@@ -1401,7 +1437,11 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 		}
 	}
 
-	if hasAutoCol || compPkeyExpr != nil || clusterByExpr != nil {
+	validatePartition, err := builder.replaceNeedsPartitionCheck(tableDef, lastNodeID, colName2Idx, skipUniqueIdx)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if hasAutoCol || compPkeyExpr != nil || clusterByExpr != nil || validatePartition {
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PRE_INSERT,
 			Children: []int32{lastNodeID},
@@ -1414,6 +1454,9 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 			},
 			BindingTags: []int32{preInsertTag},
 		}, tmpCtx)
+		if validatePartition {
+			builder.qry.Nodes[lastNodeID].ExtraOptions = ValidatePartitionOption
+		}
 	}
 
 	lastNodeID = builder.appendNode(&plan.Node{

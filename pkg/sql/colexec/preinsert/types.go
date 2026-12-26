@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -29,6 +30,7 @@ var _ vm.Operator = new(PreInsert)
 type proc = process.Process
 
 type container struct {
+	partitions    []partition.Partition
 	buf           *batch.Batch
 	canFreeVecIdx map[int]bool //auto incr & expand constant vecotr.need free
 	// ownedVecSlots records which buf slots currently hold storage this
@@ -62,11 +64,12 @@ type container struct {
 type PreInsert struct {
 	ctr container
 
-	HasAutoCol  bool
-	IsOldUpdate bool
-	IsNewUpdate bool
-	SchemaName  string
-	TableDef    *plan.TableDef
+	ValidatePartition bool
+	HasAutoCol        bool
+	IsOldUpdate       bool
+	IsNewUpdate       bool
+	SchemaName        string
+	TableDef          *plan.TableDef
 	// letter case: origin
 	Attrs []string
 
@@ -126,6 +129,7 @@ func (preInsert *PreInsert) Release() {
 }
 
 func (preInsert *PreInsert) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	preInsert.ctr.partitions = nil
 	// The next run may use another process pool.
 	preInsert.ctr.selected.Free()
 	preInsert.ctr.autoIncrementGenerated = nil
@@ -139,6 +143,7 @@ func (preInsert *PreInsert) Reset(proc *process.Process, pipelineFailed bool, er
 }
 
 func (preInsert *PreInsert) Free(proc *process.Process, pipelineFailed bool, err error) {
+	preInsert.ctr.partitions = nil
 	preInsert.ctr.autoIncrementGenerated = nil
 	preInsert.ctr.odkuOrdinals = nil
 	if preInsert.ctr.compPkExecutor != nil {
