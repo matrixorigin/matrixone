@@ -1152,3 +1152,56 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestShowGrantsIncludesDirectAndRolePrivileges(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec("create database grant_inventory")
+		defer exec("drop database grant_inventory")
+		exec("create table grant_inventory.t (id int primary key)")
+		exec("create role inventory_role")
+		defer exec("drop role inventory_role")
+		exec("create user inventory_user identified by 'InventoryPass123!'")
+		defer exec("drop user inventory_user")
+		exec("grant inventory_role to inventory_user")
+		exec("grant insert on table grant_inventory.t to inventory_role")
+
+		grants := func() []string {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, "show grants for 'inventory_user'@'%'")
+			require.NoError(t, err)
+			defer rows.Close()
+			var result []string
+			for rows.Next() {
+				var row string
+				require.NoError(t, rows.Scan(&row))
+				result = append(result, row)
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+		const target = " `inventory_user`@`localhost`"
+		inherited := grants()
+		require.Contains(t, inherited, "GRANT insert ON table d.t"+target)
+		exec("grant select on table grant_inventory.t to 'inventory_user'@'%'")
+		exec("grant update on table grant_inventory.* to inventory_user")
+		tableGrant := "GRANT select ON table d.t" + target
+		databaseGrant := "GRANT update ON table d.*" + target
+		require.ElementsMatch(t, append(inherited, tableGrant, databaseGrant), grants())
+		exec("revoke select on table grant_inventory.t from inventory_user")
+		require.ElementsMatch(t, append(inherited, databaseGrant), grants())
+		exec("revoke update on table grant_inventory.* from 'inventory_user'@'%'")
+		require.ElementsMatch(t, inherited, grants())
+	})
+}

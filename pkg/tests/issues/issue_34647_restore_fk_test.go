@@ -79,6 +79,8 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 				exec := func(statement string) { execSQLRequire(t, ctx, reader, statement) }
 				execRestore := func(statement string) error {
 					t.Helper()
+					// CN1 must see CN0's snapshot or PITR setup before it can restore.
+					syncAuthenticatedClusterCommit(t, ctx, c)
 					_, err := restorer.ExecContext(ctx, statement)
 					if err == nil {
 						// CN0 can still see the old table until it replays CN1's restore.

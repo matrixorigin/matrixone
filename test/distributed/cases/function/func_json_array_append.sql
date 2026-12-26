@@ -23,4 +23,17 @@ UPDATE json_array_append_docs
 SET doc = JSON_ARRAY_APPEND(doc, '$.arr', 3)
 WHERE id = 1;
 SELECT * FROM json_array_append_docs;
+
+-- #36237: each value uses the type bound for the current execution.
+SET @append_amount = CAST(12.30 AS DECIMAL(12,2));
+SET @append_number = 12;
+SET @append_text = '12.30';
+SET @append_null = NULL;
+PREPARE append_values FROM "UPDATE json_array_append_docs SET doc = JSON_ARRAY_APPEND(doc, '$.arr', ?, '$.arr', ?) WHERE id = 1";
+EXECUTE append_values USING @append_amount, @append_number;
+EXECUTE append_values USING @append_text, @append_null;
+DEALLOCATE PREPARE append_values;
+SELECT doc, JSON_TYPE(JSON_EXTRACT(doc, '$.arr[3]')) AS amount_type
+FROM json_array_append_docs
+WHERE JSON_CONTAINS(doc, '12.30', '$.arr') AND 12.30 MEMBER OF(JSON_EXTRACT(doc, '$.arr'));
 DROP TABLE json_array_append_docs;

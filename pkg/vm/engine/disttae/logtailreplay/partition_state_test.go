@@ -16,7 +16,6 @@ package logtailreplay
 
 import (
 	"context"
-	"encoding/binary"
 	"math/rand"
 	"sort"
 	"testing"
@@ -1490,6 +1489,126 @@ func TestCountTombstoneRowsCNCreatedWithAppendable(t *testing.T) {
 	assert.Equal(t, uint64(5), countNoCheck)
 }
 
+func TestMergeIteratorObjectTransitions(t *testing.T) {
+	state := NewPartitionState("", false, 42, false)
+	snapshot := types.BuildTS(10, 0)
+	var rows []types.Rowid
+	for i := byte(1); i <= 4; i++ {
+		id := types.Objectid{i}
+		blk := objectio.NewBlockidWithObjectID(&id, 0)
+		if i%2 == 0 {
+			state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: snapshot})
+		}
+		for j := uint32(0); j < 3; j++ {
+			rows = append(rows, types.NewRowid(&blk, j))
+		}
+	}
+	it := tombstoneBlockIterator{p: state, snapshot: snapshot, rowIds: rows}
+	var got []types.Rowid
+	for it.next() {
+		got = append(got, it.current())
+		it.advance()
+	}
+	require.NoError(t, it.err)
+	require.Equal(t, []types.Rowid{rows[3], rows[4], rows[5], rows[9], rows[10], rows[11]}, got)
+}
+
+func BenchmarkMergeTombstoneVisibility(b *testing.B) {
+	state := NewPartitionState("", false, 42, false)
+	id := types.Objectid{1}
+	blk := objectio.NewBlockidWithObjectID(&id, 0)
+	snapshot := types.BuildTS(10, 0)
+	state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: snapshot})
+	rows := make([]types.Rowid, 8192)
+	for i := range rows {
+		rows[i] = types.NewRowid(&blk, uint32(i))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		it := tombstoneBlockIterator{p: state, snapshot: snapshot, rowIds: rows}
+		for it.next() {
+			it.advance()
+		}
+		if it.rowIdx != len(rows) || it.err != nil {
+			b.Fatal("incomplete scan")
+		}
+	}
+}
+
+func TestMergeUnorderedMemoryDeletes(t *testing.T) {
+	ctx := t.Context()
+	mp := mpool.MustNewZero()
+	fs := testutil.NewSharedFS()
+	state := NewPartitionState("", false, 42, false)
+	dataID, tombID := types.Objectid{1}, types.Objectid{2}
+	dataBlock := objectio.NewBlockidWithObjectID(&dataID, 0)
+	tombBlock := objectio.NewBlockidWithObjectID(&tombID, 0)
+	row := func(n uint32) types.Rowid { return types.NewRowid(&dataBlock, n) }
+	state.rows.Set(&RowEntry{BlockID: dataBlock, RowID: row(0), Time: types.BuildTS(1, 0)})
+
+	// Four sorted runs. The memory iterator will tie the first run at 3.
+	objects := make([]objectio.ObjectEntry, 0, 4)
+	for n := uint32(3); n <= 6; n++ {
+		writer := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs)
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+		bat.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], row(n), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32(n), false, mp))
+		bat.SetRowCount(1)
+		_, err := writer.WriteBatch(bat)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		bat.Clean(mp)
+		stats := writer.GetObjectStats(objectio.WithCNCreated())
+		objects = append(objects, objectio.ObjectEntry{ObjectStats: *stats.Clone(), CreateTime: types.BuildTS(2, 0)})
+	}
+
+	// Use the real replay key: all deletes share a tombstone object, so the
+	// index visits descending timestamps (9, 8, 7), not ascending data RowIDs.
+	packer := types.NewPacker()
+	defer packer.Close()
+	replay := func(offsets []uint32, firstTS int64) {
+		t.Helper()
+		bat := batch.NewWithSize(4)
+		t.Cleanup(func() { bat.Clean(mp) })
+		bat.Attrs = []string{"rowid", "time", "pk", "tombstone_rowid"}
+		bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+		bat.Vecs[1] = vector.NewVec(types.T_TS.ToType())
+		bat.Vecs[2] = vector.NewVec(types.T_int32.ToType())
+		bat.Vecs[3] = vector.NewVec(types.T_Rowid.ToType())
+		for i, n := range offsets {
+			ts := firstTS + int64(i)
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], row(n), false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(ts, 0), false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[2], int32(n), false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[3], types.NewRowid(&tombBlock, uint32(ts)), false, mp))
+		}
+		bat.SetRowCount(len(offsets))
+		input, err := batch.BatchToProtoBatch(bat)
+		require.NoError(t, err)
+		state.HandleRowsDelete(ctx, input, packer, mp)
+	}
+	check := func(ts int64, want uint64) {
+		t.Helper()
+		snapshot := types.BuildTS(ts, 0)
+		distinct, err := state.countTombstoneStatsWithMap(ctx, snapshot, fs, objects, TombstoneStats{})
+		require.NoError(t, err)
+		require.Equal(t, want, distinct.Rows)
+		merged, err := state.countTombstoneStatsWithMerge(ctx, snapshot, fs, objects, TombstoneStats{})
+		require.NoError(t, err)
+		require.Equal(t, distinct.Rows, merged.Rows, "snapshot %d", ts)
+	}
+	replay([]uint32{2, 3, 1}, 7)
+	check(6, 4) // persisted only
+	check(8, 5) // 2 is new, 3 already persisted
+	check(9, 6) // 1, 3, 2 in memory and 3, 4, 5, 6 on disk
+	replay([]uint32{2}, 10)
+	check(10, 6) // nonadjacent versions of the same in-memory delete
+}
+
 func TestCollectTombstoneStats_MergeVsMapConsistency(t *testing.T) {
 	// Test that both merge and map paths produce identical results
 	ctx := context.Background()
@@ -1771,18 +1890,15 @@ func TestCollectTombstoneStats_ComprehensiveAllScenarios(t *testing.T) {
 
 	// Scenario 3: In-memory tombstones
 	// Delete 5 rows from in-memory data (rowid 0-4)
-	// IMPORTANT: PrimaryIndexEntry sorts by Bytes (PK), not RowID
-	// Must set Bytes to ensure correct iteration order matching persisted tombstones
+	// A shared tombstone object and timestamp give descending entry order.
 	for i := 0; i < 5; i++ {
 		blkID := objectio.NewBlockidWithObjectID(&dataObjID1, 0)
 		rowID := types.NewRowid(&blkID, uint32(i))
-		// Encode rowid as bytes for consistent sorting
-		pkBytes := make([]byte, 8)
-		binary.BigEndian.PutUint64(pkBytes, uint64(i))
 		state.inMemTombstoneRowIdIndex.Set(&PrimaryIndexEntry{
-			Bytes: pkBytes,
-			RowID: rowID,
-			Time:  types.BuildTS(2, 0),
+			Bytes:      []byte("tombstone"),
+			RowEntryID: int64(i + 1),
+			RowID:      rowID,
+			Time:       types.BuildTS(2, 0),
 		})
 	}
 
