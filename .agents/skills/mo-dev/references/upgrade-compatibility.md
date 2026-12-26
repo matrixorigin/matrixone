@@ -70,6 +70,9 @@ the actual supported source release.
 - If a necessary 4.2 migration passes the maintenance policy above, use the
   existing catalog target and migration owner where possible. Keep migration
   routes limited to supported release sources.
+- Allocate at most one new offset per release for the same catalog version.
+  4.2.9 shipped `4.0.6` at offset 5. All 4.2.10 cluster and tenant migrations
+  share offset 6, regardless of the number of entries or the PR merge order.
 - Freeze the catalog version, offset, entry ordering and migration effects when
   released. Do not let a published migration change indirectly through mutable
   shared SQL definitions. Subsequent changes belong to the next release's

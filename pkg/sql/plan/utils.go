@@ -384,11 +384,11 @@ func replaceColRefTag(expr *plan.Expr, oldTag, newTag int32) {
 	}
 }
 
-func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext) ([]*plan.Expr, error) {
+func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext) ([]*plan.Expr, error) {
 	conds := splitAstConjunction(astExpr)
 	exprs := make([]*plan.Expr, len(conds))
 	for i, cond := range conds {
-		expr, err := bindCondition(builder, cond, expandAlias, ctx, ctx.binder)
+		expr, err := bindCondition(cond, expandAlias, ctx, ctx.binder)
 		if err != nil {
 			return nil, err
 		}
@@ -398,17 +398,13 @@ func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias
 	return exprs, nil
 }
 
-func bindCondition(builder *QueryBuilder, cond tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext, binder Binder) (*plan.Expr, error) {
+func bindCondition(cond tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext, binder Binder) (*plan.Expr, error) {
 	cond, err := ctx.qualifyColumnNames(cond, expandAlias)
 	if err != nil {
 		return nil, err
 	}
 
-	expr, err := binder.BindExpr(cond, 0, true)
-	if err != nil {
-		return nil, err
-	}
-	expr, err = bindMySQLSpecialTruthOperand(binder.GetContext(), builder, ctx, cond, expr)
+	expr, err := binder.BindPredicate(cond, 0, true)
 	if err != nil {
 		return nil, err
 	}

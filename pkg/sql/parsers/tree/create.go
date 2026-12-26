@@ -1065,7 +1065,7 @@ func InheritedDefaults(table *planpb.TableDef) map[string]*planpb.Default {
 	for _, col := range table.GetCols() {
 		// The reconstructed CREATE omits DEFAULT for AUTO_INCREMENT, even
 		// when ALTER COLUMN SET DEFAULT bound an expression on the target.
-		if col == nil || col.Hidden || col.Typ.AutoIncr || col.Default.GetExpr() == nil {
+		if col == nil || col.Hidden || col.Typ.AutoIncr || (col.Default.GetExpr() == nil && !col.Default.GetDefaultDropped()) {
 			continue
 		}
 		if defaults == nil {
@@ -4600,9 +4600,16 @@ func NewCreateRole(ife bool, r []*Role) *CreateRole {
 type Role struct {
 	NodeFormatter
 	UserName string
+	UserHost *string // explicit account target in an object privilege grant
 }
 
 func (node *Role) Format(ctx *FmtCtx) {
+	if node.UserHost != nil {
+		ctx.WriteString(sqlquote.StringWithMode(node.UserName, ctx.NoBackslashEscape()))
+		ctx.WriteByte('@')
+		ctx.WriteString(sqlquote.StringWithMode(*node.UserHost, ctx.NoBackslashEscape()))
+		return
+	}
 	ctx.WriteString(node.UserName)
 }
 

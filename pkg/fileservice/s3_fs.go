@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // S3FS is a FileService implementation backed by S3
@@ -1160,6 +1161,66 @@ const (
 )
 const errFullObjectFillSkipped = errorStr("full-object fill did not supply requested entries")
 
+const (
+	maxReadBufferPrealloc = int64(16 << 20)
+	// Up to one ordinary I/O buffer, avoid a separate prefix copy.
+	smallReadBuffer = 32 << 10
+	// Limit the size hint relative to bytes actually received on large reads.
+	maxS3ReadAheadFactor = 4
+)
+
+// Limit in-flight preallocation across clients. Completed buffers belong
+// to the caller, and ordinary incremental reads do not need a reservation.
+var s3ReadPreallocBudget = semaphore.NewWeighted(64 << 20)
+
+func readS3Content(src io.Reader, expected int64, budget *semaphore.Weighted) ([]byte, error) {
+	if expected < bytes.MinRead || expected > maxReadBufferPrealloc {
+		return io.ReadAll(src)
+	}
+	// Leave space for ReadFrom's EOF probe. Never wait for memory while
+	// holding a storage connection or stage a prefix on the fallback path.
+	size := expected + bytes.MinRead
+
+	// Small ranges do not need a prefix probe. Avoid an extra copy for this
+	// common case while retaining the same nonblocking budget fallback.
+	if expected <= smallReadBuffer {
+		if !budget.TryAcquire(size) {
+			return io.ReadAll(src)
+		}
+		defer budget.Release(size)
+		buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+		_, err := buf.ReadFrom(src)
+		return buf.Bytes(), err
+	}
+
+	// Let ReadAll grow with the response until enough of the body has
+	// arrived to justify the hint. A denied reservation keeps the same reader and
+	// continues incrementally, so the already-read prefix is never replayed.
+	remaining := (expected + maxS3ReadAheadFactor - 1) / maxS3ReadAheadFactor
+	var reserved bool
+	prefix, err := io.ReadAll(readerFunc(func(p []byte) (int, error) {
+		n, err := src.Read(p)
+		if err != nil || remaining <= 0 {
+			return n, err
+		}
+		remaining -= int64(n)
+		if remaining <= 0 && budget.TryAcquire(size) {
+			reserved = true
+			// Stop ReadAll at this chunk boundary and resume on body below.
+			return n, io.EOF
+		}
+		return n, err
+	}))
+	if !reserved {
+		return prefix, err
+	}
+	defer budget.Release(size)
+	buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+	buf.Write(prefix)
+	_, err = buf.ReadFrom(src)
+	return buf.Bytes(), err
+}
+
 func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, source *cacheRead) (err error) {
 	if vector.allDone() {
 		// all cache hit
@@ -1310,7 +1371,11 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			if cachePrefix != nil {
 				src = io.LimitReader(src, *fetchEnd)
 			}
-			*content, err = io.ReadAll(src)
+			var expected int64
+			if start != nil && fetchEnd != nil && *start >= 0 && *fetchEnd > *start {
+				expected = *fetchEnd - *start
+			}
+			*content, err = readS3Content(src, expected, s3ReadPreallocBudget)
 			bytesRead = int64(len(*content))
 		}
 		LogEvent(readCtx, str_io_readall_end, bytesRead)

@@ -1,0 +1,14 @@
+drop table if exists php_session_compat;
+create table php_session_compat(i int not null default 3);
+insert into php_session_compat values (1);
+select @php_value := 1 + 2 as assigned;
+select @php_value as stored_value;
+select default(i) as declared_value from php_session_compat limit 1;
+select last_insert_id(77) as assigned_id;
+select last_insert_id() as stored_id;
+select last_insert_id(0) as cleared_id;
+select last_insert_id() as stored_id;
+select 1/3 as quotient;
+select i from php_session_compat order by 9;
+select i from php_session_compat group by 9;
+drop table php_session_compat;

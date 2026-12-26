@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/trace"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1512,7 +1513,7 @@ func (p *PartitionState) CollectTombstoneStats(
 	// Threshold considerations:
 	// - Single object: use linear if no in-memory tombstones (O(N) time, O(1) memory)
 	// - Map: ~20.6 bytes/row, fast O(N), but memory grows with row count
-	// - Merge: ~3 KB fixed, slower O(N log K), but memory-safe for concurrent queries
+	// - Merge: stream persisted blocks and sort one pointer per in-memory entry
 	//
 	// Thresholds:
 	// 1. Single object + no in-memory: use linear (no duplicates possible)
@@ -1851,10 +1852,22 @@ type tombstoneBlockIterator struct {
 	fs           fileservice.FileService
 	err          error
 	p            *PartitionState
-	release      func() // Release function for current block
-	isInMemory   bool   // True if this is an in-memory tombstone iterator
-	inMemIter    btree.IterG[*PrimaryIndexEntry]
-	inMemEntry   *PrimaryIndexEntry
+	release      func()         // Release function for current block
+	inMemRows    []*types.Rowid // sorted, snapshot-eligible deletes from the partition index
+	// The iterator's partition and snapshot are fixed. Consecutive row IDs
+	// usually refer to the same object, even across tombstone block boundaries.
+	lastObject types.Objectid
+	haveObject bool
+	visible    bool
+}
+
+func (it *tombstoneBlockIterator) objectVisible(id *types.Objectid) bool {
+	if !it.haveObject || it.lastObject != *id {
+		it.lastObject = *id // do not retain a pointer into a released block
+		it.visible = it.p.IsDataObjectVisible(id, it.snapshot)
+		it.haveObject = true
+	}
+	return it.visible
 }
 
 func (it *tombstoneBlockIterator) loadNextBlock() bool {
@@ -1894,25 +1907,14 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 }
 
 func (it *tombstoneBlockIterator) next() bool {
-	if it.isInMemory {
-		// In-memory tombstone iterator
-		for {
-			if !it.inMemIter.Next() {
-				return false
+	if it.inMemRows != nil {
+		for it.rowIdx < len(it.inMemRows) {
+			if it.objectVisible(it.inMemRows[it.rowIdx].BorrowObjectID()) {
+				return true
 			}
-			it.inMemEntry = it.inMemIter.Item()
-
-			if it.inMemEntry.Time.GT(&it.snapshot) {
-				continue
-			}
-
-			objId := it.inMemEntry.RowID.BorrowObjectID()
-			if !it.p.IsDataObjectVisible(objId, it.snapshot) {
-				continue
-			}
-
-			return true
+			it.rowIdx++
 		}
+		return false
 	}
 
 	// Persisted tombstone iterator
@@ -1929,7 +1931,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			}
 
 			objId := it.rowIds[it.rowIdx].BorrowObjectID()
-			if !it.p.IsDataObjectVisible(objId, it.snapshot) {
+			if !it.objectVisible(objId) {
 				it.rowIdx++
 				continue
 			}
@@ -1944,17 +1946,14 @@ func (it *tombstoneBlockIterator) next() bool {
 }
 
 func (it *tombstoneBlockIterator) current() types.Rowid {
-	if it.isInMemory {
-		return it.inMemEntry.RowID
+	if it.inMemRows != nil {
+		return *it.inMemRows[it.rowIdx]
 	}
 	return it.rowIds[it.rowIdx]
 }
 
 func (it *tombstoneBlockIterator) advance() {
-	if !it.isInMemory {
-		it.rowIdx++
-	}
-	// For in-memory, advance happens in next()
+	it.rowIdx++
 }
 
 // heapItem represents an item in the min-heap for merge-based deduplication
@@ -2047,17 +2046,24 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		}
 	}
 
-	// Add in-memory tombstones as an iterator
-	inMemIter := p.inMemTombstoneRowIdIndex.Iter()
-	defer inMemIter.Release()
-	inMemIt := &tombstoneBlockIterator{
-		isInMemory: true,
-		inMemIter:  inMemIter,
-		snapshot:   snapshot,
-		p:          p,
-	}
-	if inMemIt.next() {
-		iterators = append(iterators, inMemIt)
+	// The heap deduplicates adjacent RowIDs. HandleRowsDelete indexes by
+	// tombstone object and descending version, so sort the memory stream by
+	// deleted RowID first. The partition owns these entries for the entire read.
+	if n := p.inMemTombstoneRowIdIndex.Len(); n != 0 {
+		rows := make([]*types.Rowid, 0, n)
+		idx := p.inMemTombstoneRowIdIndex.Iter()
+		for ok := idx.First(); ok; ok = idx.Next() {
+			entry := idx.Item()
+			if !entry.Time.GT(&snapshot) {
+				rows = append(rows, &entry.RowID)
+			}
+		}
+		idx.Release()
+		slices.SortFunc(rows, (*types.Rowid).Compare)
+		it := &tombstoneBlockIterator{inMemRows: rows, snapshot: snapshot, p: p}
+		if it.next() {
+			iterators = append(iterators, it)
+		}
 	}
 
 	h := make(minHeap, 0, len(iterators))
@@ -2070,7 +2076,7 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 	var lastRowIdSet bool
 
 	for h.Len() > 0 {
-		item := heap.Pop(&h).(heapItem)
+		item := h[0]
 		rowId := item.rowId
 
 		if !lastRowIdSet || !rowId.EQ(&lastRowId) {
@@ -2081,13 +2087,15 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 
 		item.iter.advance()
 		if item.iter.next() {
-			heap.Push(&h, heapItem{rowId: item.iter.current(), iter: item.iter})
-		}
-	}
-
-	for _, it := range iterators {
-		if it.err != nil {
-			return stats, it.err
+			// Replace the minimum in place. Avoid boxing two heap items and
+			// rebalancing twice for every visible row in a large DELETE.
+			h[0].rowId = item.iter.current()
+			heap.Fix(&h, 0)
+		} else {
+			heap.Pop(&h)
+			if item.iter.err != nil {
+				return stats, item.iter.err
+			}
 		}
 	}
 

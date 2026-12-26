@@ -41,9 +41,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
@@ -993,7 +996,53 @@ func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
+// Resolve explicit collations sharing scale zero before inheriting latin1.
+func declaredUTF8Defaults(ddl string) map[string]int64 {
+	if !strings.Contains(strings.ToLower(ddl), "utf8") {
+		return nil
+	}
+	stmt := parsers.ParseCatalogDDL(context.Background(), ddl)
+	if stmt == nil {
+		return nil
+	}
+	defer stmt.Free()
+	ct, ok := stmt.(*tree.CreateTable)
+	if !ok {
+		return nil
+	}
+	cols := make(map[string]int64)
+	for _, def := range ct.Defs {
+		if c, ok := def.(*tree.ColumnTableDef); ok {
+			for _, attr := range c.Attributes {
+				if a, ok := attr.(*tree.AttributeCollate); ok {
+					switch strings.ToLower(a.Collate) {
+					case "utf8_bin", "utf8mb3_bin":
+						cols[strings.ToLower(c.Name.ColName())] = 0
+					case "utf8_general_ci", "utf8mb3_general_ci":
+						cols[strings.ToLower(c.Name.ColName())] = 1003
+					case "utf8_unicode_ci", "utf8mb3_unicode_ci":
+						cols[strings.ToLower(c.Name.ColName())] = 1004
+					case "utf8mb4_0900_ai_ci":
+						cols[strings.ToLower(c.Name.ColName())] = 1002
+					}
+				}
+			}
+		}
+	}
+	return cols
+}
 func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	var extraInfo, ddl, name vector.FunctionParameterWrapper[types.Varlena]
+	var lastDDL string
+	var explicit map[string]int64
+	if len(parameters) >= 2 {
+		extraInfo = vector.GenerateFunctionStrParameter(parameters[1])
+	}
+	if len(parameters) == 4 {
+		ddl = vector.GenerateFunctionStrParameter(parameters[2])
+		name = vector.GenerateFunctionStrParameter(parameters[3])
+	}
+
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1017,7 +1066,32 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 			}
 			if typ.Oid == types.T_varchar || typ.Oid == types.T_char ||
 				typ.Oid == types.T_blob || typ.Oid == types.T_text || typ.Oid == types.T_datalink {
-				if err := rs.Append(int64(typ.Scale), false); err != nil {
+				selector := int64(typ.Scale)
+				if selector == 0 && extraInfo != nil && (typ.Oid == types.T_char || typ.Oid == types.T_varchar || typ.Oid == types.T_text) {
+					raw, isNull := extraInfo.GetStrValue(i)
+					var extra api.SchemaExtra
+					if !isNull && len(raw) > 0 && extra.Unmarshal(raw) == nil && extra.EnumUnsupportedDefault != nil && strings.EqualFold(extra.EnumUnsupportedDefault.Charset, "latin1") {
+						// Only inherit the table charset when the column has no
+						// explicit collation in its stored scale or charset.
+						if typ.Charset == types.CharsetUTF8 {
+							selector = int64(types.CharsetUTF8)
+						} else {
+							selector = 1001
+							if ddl != nil {
+								sql, _ := ddl.GetStrValue(i)
+								if string(sql) != lastDDL {
+									lastDDL = string(sql)
+									explicit = declaredUTF8Defaults(lastDDL)
+								}
+								col, _ := name.GetStrValue(i)
+								if value, found := explicit[strings.ToLower(string(col))]; found {
+									selector = value
+								}
+							}
+						}
+					}
+				}
+				if err := rs.Append(selector, false); err != nil {
 					return err
 				}
 				continue
