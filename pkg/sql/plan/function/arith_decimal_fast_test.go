@@ -2627,6 +2627,33 @@ func TestD256Mul_HighScale(t *testing.T) {
 	}
 }
 
+func TestD256DivBatchIndependence(t *testing.T) {
+	// At scale 27, 0.75 / 10^27 rounds to one unit in the last place.
+	// A companion outside the signed 128-bit range forces the wide kernel.
+	d, err := types.Decimal256FromInt64(1).Scale(27)
+	require.NoError(t, err)
+	one := types.Decimal256FromInt64(1)
+	for _, tc := range []struct{ n, want int64 }{
+		{49, 0}, {50, 1}, {75, 1}, {-75, -1}, {150, 2},
+	} {
+		x, err := types.Decimal256FromInt64(tc.n).Scale(25)
+		require.NoError(t, err)
+		for _, xs := range [][]types.Decimal256{{x}, {x, {B128_191: 1}}} {
+			out := make([]types.Decimal256, len(xs))
+			require.NoError(t, d256Div(xs, []types.Decimal256{d}, out, 27, 0, nulls.NewWithSize(len(xs)), true))
+			require.Equal(t, types.Decimal256FromInt64(tc.want), out[0], "n=%d rows=%d", tc.n, len(xs))
+		}
+	}
+	// The low limb of -2^64 is zero. Its magnitude cannot be passed
+	// to the inline uint64 division kernel.
+	y := (types.Decimal256{B64_127: 1}).Minus()
+	for _, xs := range [][]types.Decimal256{{y}, {y, y}} {
+		out := make([]types.Decimal256, 2)
+		require.NoError(t, d256Div(xs, []types.Decimal256{y, y}, out, 27, 0, nulls.NewWithSize(2), true))
+		require.Equal(t, []types.Decimal256{one, one}, out)
+	}
+}
+
 // TestD256Mod_LargeValues tests D256 Mod with values outside D128 range (generic slow path).
 func TestD256Div(t *testing.T) {
 	t.Run("VecVec", func(t *testing.T) {

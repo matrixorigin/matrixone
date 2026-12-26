@@ -1443,17 +1443,26 @@ func d128AllFitInt64(vs []types.Decimal128, n int) bool {
 	return true
 }
 
-// d128AllAbsFit64 checks whether |v[i]| fits in 64 bits for all elements.
-// True when B64_127 is 0 (positive small) or ^0 (negative small) for every element,
-// excluding the degenerate {B0_63=0, B64_127=^0} = -2^64 whose abs is 2^64 > uint64 max.
+// An absolute value of 2^64 cannot be used by the uint64 division
+// kernel. In particular, -2^64 has a sign-extended upper limb and a zero low limb.
+func absFitsUint64(lo, hi uint64) bool {
+	return hi == 0 || (hi == ^uint64(0) && lo != 0)
+}
+
 func d128AllAbsFit64(vs []types.Decimal128, n int) bool {
 	for i := 0; i < n; i++ {
-		h := vs[i].B64_127
-		if h+1 > 1 {
-			return false // h is neither 0 nor ^0
+		if !absFitsUint64(vs[i].B0_63, vs[i].B64_127) {
+			return false
 		}
-		if h>>63 != 0 && vs[i].B0_63 == 0 {
-			return false // -2^64: abs doesn't fit
+	}
+	return true
+}
+
+// Callers have already checked that all values fit in signed DECIMAL128.
+func narrowedD256AllAbsFit64(vs []types.Decimal256) bool {
+	for i := range vs {
+		if !absFitsUint64(vs[i].B0_63, vs[i].B64_127) {
+			return false
 		}
 	}
 	return true
@@ -3038,17 +3047,8 @@ func d256DivViaD128(v1, v2 []types.Decimal256, rs []types.Decimal256, scaleAdj i
 		scaleFactor = types.Pow10[scaleAdj]
 	}
 
-	// Branchless prescan: check if all D256 divisors (narrowed to D128) fit in 64 bits.
-	d256DivFit64 := func(vs []types.Decimal256) bool {
-		var acc uint64
-		for i := range vs {
-			acc |= vs[i].B64_127 + 1
-		}
-		return acc <= 1
-	}
-
 	if len1 == len2 {
-		if canInline && d256DivFit64(v2) {
+		if canInline && narrowedD256AllAbsFit64(v2) {
 			for i := 0; i < len1; i++ {
 				if hasNull && bmp.Contains(uint64(i)) {
 					continue
@@ -3092,7 +3092,7 @@ func d256DivViaD128(v1, v2 []types.Decimal256, rs []types.Decimal256, scaleAdj i
 		}
 	} else if len1 == 1 {
 		x := d256toD128(v1[0])
-		if canInline && d256DivFit64(v2) {
+		if canInline && narrowedD256AllAbsFit64(v2) {
 			for i := 0; i < len2; i++ {
 				if hasNull && bmp.Contains(uint64(i)) {
 					continue
@@ -3612,19 +3612,6 @@ func d256IntDivViaD128(v1, v2 []types.Decimal256, rs []int64, scale, scaleAdj in
 		scaleFactor = types.Pow10[scaleAdj]
 	}
 
-	// Branchless prescan: check if all D256 divisors (narrowed to D128) fit in 64 bits.
-	d256DivFit64 := func(vs []types.Decimal256, n int) bool {
-		for i := 0; i < n; i++ {
-			if vs[i].B64_127 != 0 && vs[i].B64_127 != ^uint64(0) {
-				return false
-			}
-			if vs[i].B64_127 == ^uint64(0) && vs[i].B0_63 == 0 {
-				return false
-			}
-		}
-		return true
-	}
-
 	divOneFallback := func(x, y types.Decimal128, dst *int64, idx uint64) error {
 		var divResult types.Decimal128
 		if err := d128IntDivOne(x, y, &divResult, scaleAdj, rsnull, idx, shouldError, scale1, scale2); err != nil {
@@ -3636,7 +3623,7 @@ func d256IntDivViaD128(v1, v2 []types.Decimal256, rs []int64, scale, scaleAdj in
 	}
 
 	if len1 == len2 {
-		if canInline && d256DivFit64(v2, len2) {
+		if canInline && narrowedD256AllAbsFit64(v2) {
 			for i := 0; i < len1; i++ {
 				if hasNull && bmp.Contains(uint64(i)) {
 					continue
@@ -3683,7 +3670,7 @@ func d256IntDivViaD128(v1, v2 []types.Decimal256, rs []int64, scale, scaleAdj in
 		}
 	} else if len1 == 1 {
 		x := d256toD128(v1[0])
-		if canInline && d256DivFit64(v2, len2) {
+		if canInline && narrowedD256AllAbsFit64(v2) {
 			for i := 0; i < len2; i++ {
 				if hasNull && bmp.Contains(uint64(i)) {
 					continue
