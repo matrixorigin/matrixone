@@ -3050,6 +3050,35 @@ func TestRefreshStatementDatabase(t *testing.T) {
 	}
 }
 
+func TestDirectTableGrantNamespace(t *testing.T) {
+	require.Equal(t, int64(-1), userPrivilegeID(0))
+	require.Equal(t, int64(math.MinInt32), userPrivilegeID(math.MaxInt32))
+	require.Contains(t, getSqlForDeleteUser(42), fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, userPrivilegeID(42)))
+}
+
+func TestDirectTableGrantEquivalentRevokeLevels(t *testing.T) {
+	user := &verifiedRole{typ: userType, id: userPrivilegeID(7)}
+	role := &verifiedRole{typ: roleType, id: 7}
+	for _, tc := range []struct {
+		target *verifiedRole
+		level  privilegeLevelType
+		want   string
+	}{
+		{user, privilegeLevelTable, `"t","d.t"`},
+		{user, privilegeLevelDatabaseTable, `"d.t","t"`},
+		{user, privilegeLevelStar, `"*","d.*"`},
+		{user, privilegeLevelDatabaseStar, `"d.*","*"`},
+		{user, privilegeLevelStarStar, `"*.*"`},
+		{role, privilegeLevelTable, `"t"`},
+		{role, privilegeLevelDatabaseStar, `"d.*"`},
+	} {
+		sql := getSqlForDeleteRolePrivs(tc.target, objectTypeTable, 91, PrivilegeTypeSelect, tc.level)
+		want := fmt.Sprintf(`delete from mo_catalog.mo_role_privs where role_id = %d and obj_type = "table" and obj_id = 91 and privilege_id = %d and privilege_level in (%s);`,
+			tc.target.id, PrivilegeTypeSelect, tc.want)
+		require.Equal(t, want, strings.Join(strings.Fields(sql), " "))
+	}
+}
+
 func TestRefreshStatementRoleIdentity(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
