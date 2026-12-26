@@ -75,7 +75,7 @@ func newCheckpointFixture(t *testing.T, location string) *checkpointFixture {
 		101: {dbID: 10, state: Subscribed, incarnation: 2},
 	}}}
 	go func() {
-		state, err := f.client.loadAndConsumeLatestCkp(f.ctx, 0, 100, "a", 10, "db")
+		state, err := f.client.loadAndConsumeLatestCkp(f.ctx, 0, 100, "a", 10, "db", f.client.subscribed.m[100])
 		f.result <- checkpointLoadResult{state, err}
 	}()
 	t.Cleanup(func() {
@@ -208,7 +208,7 @@ func TestCheckpointSubscriptionTerminalPaths(t *testing.T) {
 				f.client.SetSubscribeState(10, 100, Unsubscribing)
 				expected = Unsubscribing
 			case "cleared":
-				f.client.subscribed.clearTable(10, 100)
+				f.client.subscribed.clearTable(100, f.client.subscribed.m[100])
 				expected = Unsubscribed
 			case "database-mismatch":
 				f.client.SetSubscribeState(11, 100, SubRspReceived)
@@ -243,13 +243,10 @@ func TestCheckpointSubscriptionQueuedCancelDoesNotMarkReplacement(t *testing.T) 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	queued := &checkpointArrivalContext{Context: ctx, arrivals: make(chan struct{}, 8)}
-	f.client.subscribed.rw.Lock()
-	f.client.subscribed.m[102] = &subEntry{dbID: 10, state: SubRspReceived}
-	f.client.subscribed.rw.Unlock()
-	result := make(chan checkpointLoadResult, 1)
+	f.client.SetSubscribeState(10, 102, SubRspReceived)
+	result := make(chan error, 1)
 	go func() {
-		state, err := f.client.loadAndConsumeLatestCkp(queued, 0, 102, "b", 10, "db")
-		result <- checkpointLoadResult{state, err}
+		result <- f.client.TryToSubscribeTable(queued, 0, 10, 102, "db", "b")
 	}()
 	select {
 	case <-queued.arrivals:
@@ -263,7 +260,7 @@ func TestCheckpointSubscriptionQueuedCancelDoesNotMarkReplacement(t *testing.T) 
 	cancel()
 	select {
 	case outcome := <-result:
-		require.ErrorIs(t, outcome.err, context.Canceled)
+		require.ErrorIs(t, outcome, context.Canceled)
 	case <-time.After(10 * time.Second):
 		t.Fatal("queued replay did not cancel")
 	}
@@ -277,19 +274,19 @@ func TestCheckpointSubscriptionQueuedCancelDoesNotMarkReplacement(t *testing.T) 
 
 func TestCheckpointSubscriptionReplayCapacity(t *testing.T) {
 	f := newCheckpointFixture(t, "1")
+	f.client.SetSubscribeState(10, 102, SubRspReceived)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	queued := &checkpointArrivalContext{Context: ctx, arrivals: make(chan struct{}, 8)}
-	result := make(chan checkpointLoadResult, 1)
+	result := make(chan error, 1)
 	go func() {
-		state, err := f.client.loadAndConsumeLatestCkp(queued, 0, 102, "b", 10, "db")
-		result <- checkpointLoadResult{state, err}
+		result <- f.client.TryToSubscribeTable(queued, 0, 10, 102, "db", "b")
 	}()
 	defer func() {
 		cancel()
 		select {
 		case outcome := <-result:
-			require.ErrorIs(t, outcome.err, context.Canceled)
+			require.ErrorIs(t, outcome, context.Canceled)
 		case <-time.After(10 * time.Second):
 			t.Fatal("queued replay did not cancel")
 		}
@@ -305,4 +302,38 @@ func TestCheckpointSubscriptionReplayCapacity(t *testing.T) {
 	f.client.eng.Unlock()
 	require.False(t, pinned)
 	require.True(t, f.client.subscribed.isSubscribed(10, 101))
+}
+
+func TestCanceledReplayBeforeAdmissionOnlyMarksObservedAttempt(t *testing.T) {
+	const dbID, tableID = uint64(10), uint64(100)
+	for _, tc := range []struct {
+		name    string
+		replace bool
+		state   SubscribeState
+	}{
+		{"original response", false, SubRspReceived},
+		{"new request", true, Subscribing},
+		{"new response", true, SubRspReceived},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c PushClient
+			c.subscribed.m = make(map[uint64]*subEntry)
+			c.SetSubscribeState(dbID, tableID, SubRspReceived)
+			state, attempt, err := c.toSubIfUnsubscribedAttempt(t.Context(), dbID, tableID)
+			require.NoError(t, err)
+			require.Equal(t, SubRspReceived, state)
+
+			// Reconnect between observing the response and joining the replay queue.
+			if tc.replace {
+				c.SetSubscribeState(dbID, tableID, tc.state)
+			}
+			c.checkpointReplay = make(chan struct{}, 1)
+			c.checkpointReplay <- struct{}{}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err = c.loadAndConsumeLatestCkp(ctx, 0, tableID, "t", dbID, "db", attempt)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, !tc.replace, c.subscribed.m[tableID].retrySubscribe)
+		})
+	}
 }
