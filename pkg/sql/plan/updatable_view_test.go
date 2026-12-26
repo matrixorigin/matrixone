@@ -2732,3 +2732,355 @@ func TestUpdatableViewR9IncomingSubqueryODKUOrder(t *testing.T) {
 		require.Equal(t, 0, sorts, "proven singleton ODKU should not allocate a restoration SORT")
 	})
 }
+
+func TestUpdatableViewR10InsertIgnoreSubqueryOrder(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef, indexes []*plan.IndexDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+			Indexes:       indexes,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]}
+		} else {
+			fakeCol := &plan.ColDef{
+				Name:    catalog.FakePrimaryKeyColName,
+				Primary: true,
+				Hidden:  true,
+				Typ:     plan.Type{Id: int32(types.T_uint64), NotNullable: true, AutoIncr: true},
+				Default: &plan.Default{NullAbility: false},
+			}
+			// Place __mo_fake_pk_col immediately before __mo_rowid to match MO catalog layout.
+			if len(td.Cols) > 0 && td.Cols[len(td.Cols)-1].Name == catalog.Row_ID {
+				rowID := td.Cols[len(td.Cols)-1]
+				td.Cols[len(td.Cols)-1] = fakeCol
+				td.Cols = append(td.Cols, rowID)
+			} else {
+				td.Cols = append(td.Cols, fakeCol)
+			}
+			td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+			for i, c := range td.Cols {
+				td.Name2ColIndex[c.Name] = int32(i)
+			}
+			td.Pkey = &plan.PrimaryKeyDef{
+				Names:       []string{catalog.FakePrimaryKeyColName},
+				PkeyColName: catalog.FakePrimaryKeyColName,
+			}
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	// Register unique index table for r10_ig_t (id PK, u UNIQUE, x).
+	registerTable("__mo_index_unique_r10_u", 992099, []*plan.ColDef{
+		intCol(catalog.IndexTableIndexColName, true, false),
+		intCol(catalog.IndexTablePrimaryColName, false, false),
+		rowIDCol,
+	}, nil)
+	registerTable("r10_ig_t", 992001, []*plan.ColDef{
+		intCol("id", true, false), intCol("u", false, false), intCol("x", false, false), rowIDCol,
+	}, []*plan.IndexDef{{
+		IndexName:      "u",
+		TableExist:     true,
+		Unique:         true,
+		Parts:          []string{"u"},
+		IndexTableName: "__mo_index_unique_r10_u",
+	}})
+	registerTable("__mo_index_unique_r10_uk_only", 992098, []*plan.ColDef{
+		intCol(catalog.IndexTableIndexColName, true, false),
+		{Name: catalog.IndexTablePrimaryColName, Typ: plan.Type{Id: int32(types.T_uint64), NotNullable: true}, Default: &plan.Default{NullAbility: false}},
+		rowIDCol,
+	}, nil)
+	registerTable("r10_uk_only_t", 992006, []*plan.ColDef{
+		intCol("u", false, true), intCol("x", false, false), rowIDCol,
+	}, []*plan.IndexDef{{
+		IndexName:      "u",
+		TableExist:     true,
+		Unique:         true,
+		Parts:          []string{"u"},
+		IndexTableName: "__mo_index_unique_r10_uk_only",
+	}})
+	registerTable("r10_pk_t", 992002, []*plan.ColDef{
+		intCol("id", true, false), intCol("x", false, false), rowIDCol,
+	}, nil)
+	registerTable("r10_lut", 992003, []*plan.ColDef{
+		intCol("x", true, false), intCol("ok", false, true), rowIDCol,
+	}, nil)
+	registerTable("r10_allowed", 992004, []*plan.ColDef{
+		intCol("x", true, false), rowIDCol,
+	}, nil)
+	registerTable("r10_src", 992005, []*plan.ColDef{
+		intCol("seq", true, false), intCol("id", false, false), intCol("u", false, false), intCol("x", false, false), rowIDCol,
+	}, nil)
+
+	registerMockUpdatableView(t, baseCtx, db, "r10_ig_v",
+		"create view r10_ig_v as select id, u, x from r10_ig_t where coalesce((select a.ok from r10_lut a where a.x = r10_ig_t.x), 1) = 1 with check option",
+		992101, []string{"id", "u", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r10_uk_only_v",
+		"create view r10_uk_only_v as select u, x from r10_uk_only_t where coalesce((select a.ok from r10_lut a where a.x = r10_uk_only_t.x), 1) = 1 with check option",
+		992107, []string{"u", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r10_pk_v",
+		"create view r10_pk_v as select id, x from r10_pk_t where coalesce((select a.ok from r10_lut a where a.x = r10_pk_t.x), 1) = 1 with check option",
+		992102, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r10_pk_v_in",
+		"create view r10_pk_v_in as select id, x from r10_pk_t where x in (select x from r10_allowed) with check option",
+		992103, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r10_pk_v_plain",
+		"create view r10_pk_v_plain as select id, x from r10_pk_t where x > 0 with check option",
+		992104, []string{"id", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r10_chain1",
+		"create view r10_chain1 as select id, u, x from r10_ig_t where x in (select x from r10_allowed)",
+		992105, []string{"id", "u", "x"})
+	registerMockUpdatableView(t, baseCtx, db, "r10_chain2",
+		"create view r10_chain2 as select id, u, x from r10_chain1 where coalesce((select a.ok from r10_lut a where a.x = r10_chain1.x), 1) = 1 with cascaded check option",
+		992106, []string{"id", "u", "x"})
+
+	hasDescendant := func(q *plan.Query, rootID, targetID int32) bool {
+		seen := make(map[int32]bool)
+		var walk func(int32) bool
+		walk = func(id int32) bool {
+			if id == targetID {
+				return true
+			}
+			if id < 0 || int(id) >= len(q.Nodes) || seen[id] {
+				return false
+			}
+			seen[id] = true
+			n := q.Nodes[id]
+			if n == nil {
+				return false
+			}
+			for _, ch := range n.Children {
+				if walk(ch) {
+					return true
+				}
+			}
+			return false
+		}
+		return walk(rootID)
+	}
+
+	filterHasIgnoreViewAssert := func(n *plan.Node) bool {
+		if n == nil || n.NodeType != plan.Node_FILTER {
+			return false
+		}
+		found := false
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func.GetObjName() == "assert" && len(fn.Args) == 3 {
+					if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == "view_check_failed_ignore" {
+						found = true
+						return
+					}
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+		}
+		for _, f := range n.FilterList {
+			walk(f)
+		}
+		return found
+	}
+
+	t.Run("R9-F1 INSERT IGNORE and ON DUPLICATE KEY IGNORE capture ordinal before subquery check join and restore before UPDATE_UNIQUE", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			sql         string
+			wantKeys    int
+			wantAsserts int
+		}{
+			{
+				name:        "multi-key INSERT IGNORE scalar subquery witness",
+				sql:         "insert ignore into r10_ig_v values (1, 101, 10), (1, 102, 20), (1, 103, 30)",
+				wantKeys:    2,
+				wantAsserts: 1,
+			},
+			{
+				name:        "multi-key ON DUPLICATE KEY IGNORE scalar subquery witness",
+				sql:         "insert into r10_ig_v values (1, 101, 10), (1, 102, 20), (1, 103, 30) on duplicate key ignore",
+				wantKeys:    2,
+				wantAsserts: 1,
+			},
+			{
+				name:        "fake-PK single unique key INSERT IGNORE scalar subquery",
+				sql:         "insert ignore into r10_uk_only_v values (10, 10), (10, 20), (10, 30)",
+				wantKeys:    1,
+				wantAsserts: 1,
+			},
+			{
+				name:        "single-key PK-only INSERT IGNORE scalar subquery",
+				sql:         "insert ignore into r10_pk_v values (1, 10), (1, 20), (1, 30)",
+				wantKeys:    1,
+				wantAsserts: 1,
+			},
+			{
+				name:        "single-key PK-only ON DUPLICATE KEY IGNORE IN subquery",
+				sql:         "insert into r10_pk_v_in values (1, 10), (1, 20) on duplicate key ignore",
+				wantKeys:    1,
+				wantAsserts: 1,
+			},
+			{
+				name:        "ordered INSERT IGNORE SELECT ORDER BY seq",
+				sql:         "insert ignore into r10_ig_v (id, u, x) select id, u, x from r10_src order by seq",
+				wantKeys:    2,
+				wantAsserts: 1,
+			},
+			{
+				name:        "chained CASCADED two-subquery INSERT IGNORE",
+				sql:         "insert ignore into r10_chain2 values (1, 101, 10), (1, 102, 20)",
+				wantKeys:    2,
+				wantAsserts: 2,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
+				require.NoError(t, err, tc.sql)
+				q := p.GetQuery()
+				require.Equal(t, tc.wantAsserts, countViewCheckAssertsByType(q, "view_check_failed_ignore"), tc.sql)
+				require.Equal(t, 0, countViewCheckAssertsByType(q, "view_check_failed"), tc.sql)
+
+				var windowIDs []int32
+				var updateUniqueNode *plan.Node
+				var checkFilters []int32
+				var antiJoins []int32
+				for _, n := range q.Nodes {
+					if n == nil {
+						continue
+					}
+					if n.NodeType == plan.Node_WINDOW {
+						windowIDs = append(windowIDs, n.NodeId)
+					}
+					if n.NodeType == plan.Node_UPDATE_UNIQUE {
+						updateUniqueNode = n
+					}
+					if filterHasIgnoreViewAssert(n) {
+						checkFilters = append(checkFilters, n.NodeId)
+					}
+					if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_ANTI {
+						antiJoins = append(antiJoins, n.NodeId)
+					}
+					require.False(t, n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_DEDUP && n.OnDuplicateAction == plan.Node_IGNORE,
+						"ordered subquery-checked IGNORE must use ANTI+SORT+UPDATE_UNIQUE, not unordered DEDUP in %s", tc.sql)
+				}
+				require.Len(t, windowIDs, 1, "expected exactly 1 source-ordinal WINDOW for %s", tc.sql)
+				windowID := windowIDs[0]
+				require.NotNil(t, updateUniqueNode, "expected UPDATE_UNIQUE first-winner admission node for %s", tc.sql)
+				require.Len(t, updateUniqueNode.GetUpdateUniqueCtx().GetKeys(), tc.wantKeys, tc.sql)
+				require.Len(t, checkFilters, tc.wantAsserts, tc.sql)
+				require.Len(t, antiJoins, tc.wantKeys, tc.sql)
+
+				// Find restoration SORT strictly above windowID and below updateUniqueNode.
+				var restoreSort *plan.Node
+				for _, n := range q.Nodes {
+					if n == nil || n.NodeType != plan.Node_SORT {
+						continue
+					}
+					if hasDescendant(q, updateUniqueNode.NodeId, n.NodeId) && hasDescendant(q, n.NodeId, windowID) {
+						restoreSort = n
+						break
+					}
+				}
+				require.NotNil(t, restoreSort, "expected restoration SORT above WINDOW (node %d) and below UPDATE_UNIQUE (node %d) in %s", windowID, updateUniqueNode.NodeId, tc.sql)
+				require.Len(t, restoreSort.OrderBy, 1, tc.sql)
+				require.Equal(t, int32(types.T_int64), restoreSort.OrderBy[0].Expr.Typ.Id, tc.sql)
+
+				// Every incoming view-check JOIN must sit ABOVE windowID and BELOW restoreSort.
+				for _, filterID := range checkFilters {
+					foundCheckJoin := false
+					for _, n := range q.Nodes {
+						if n == nil || n.NodeType != plan.Node_JOIN {
+							continue
+						}
+						if hasDescendant(q, filterID, n.NodeId) && hasDescendant(q, n.NodeId, windowID) {
+							foundCheckJoin = true
+							break
+						}
+					}
+					require.True(t, foundCheckJoin,
+						"source-ordinal WINDOW (node %d) must precede incoming subquery check JOIN feeding filter (node %d) in %s",
+						windowID, filterID, tc.sql)
+					require.True(t, hasDescendant(q, restoreSort.NodeId, filterID),
+						"restoration SORT (node %d) must sit above incoming check filter (node %d) in %s",
+						restoreSort.NodeId, filterID, tc.sql)
+				}
+				// Every snapshot ANTI join must sit BELOW restoreSort.
+				for _, antiID := range antiJoins {
+					require.True(t, hasDescendant(q, restoreSort.NodeId, antiID),
+						"restoration SORT (node %d) must sit above snapshot ANTI join (node %d) in %s",
+						restoreSort.NodeId, antiID, tc.sql)
+				}
+			})
+		}
+	})
+
+	t.Run("R9-F1 singleton and scalar-only INSERT IGNORE preserve zero-WINDOW fast paths", func(t *testing.T) {
+		for _, sql := range []string{
+			"insert ignore into r10_ig_v values (1, 101, 10)",
+			"insert ignore into r10_pk_v values (1, 10)",
+			"insert ignore into r10_pk_v_plain values (1, 10), (1, 20)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			q := p.GetQuery()
+			windows, sorts, updUniq := 0, 0, 0
+			for _, n := range q.Nodes {
+				if n == nil {
+					continue
+				}
+				switch n.NodeType {
+				case plan.Node_WINDOW:
+					windows++
+				case plan.Node_SORT:
+					sorts++
+				case plan.Node_UPDATE_UNIQUE:
+					updUniq++
+				}
+			}
+			require.Equal(t, 0, windows, "fast path should not allocate WINDOW for %s", sql)
+			require.Equal(t, 0, sorts, "fast path should not allocate SORT for %s", sql)
+			require.Equal(t, 0, updUniq, "fast path should not allocate UPDATE_UNIQUE for %s", sql)
+		}
+	})
+}

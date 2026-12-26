@@ -1481,6 +1481,201 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r9_uk_t order by id"))
 			requireMySQLErr(t, execErr("insert into r9_uk_v values (4, 100, 999999) on duplicate key update x = 40"), 1369, "HY000")
 			require.Equal(t, [][2]int{{1, 30}}, queryIntPairs(t, "select id, x from r9_uk_t order by id"))
+
+			// 6. Prepared multi-tuple ODKU on subquery CHECK OPTION view across sequential executions.
+			exec(t, "delete from r9_t")
+			exec(t, "prepare r9_odku_prep from 'insert into r9_v_in values (1, ?), (1, ?) on duplicate key update x = values(x)'")
+			exec(t, "set @r9_a = 10, @r9_b = 20")
+			exec(t, "execute r9_odku_prep using @r9_a, @r9_b")
+			require.Equal(t, [][2]int{{1, 20}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+			exec(t, "set @r9_a = 20, @r9_b = 10")
+			exec(t, "execute r9_odku_prep using @r9_a, @r9_b")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+			exec(t, "set @r9_a = 30, @r9_b = 999999")
+			requireMySQLErr(t, execErr("execute r9_odku_prep using @r9_a, @r9_b"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+			exec(t, "set @r9_a = 30, @r9_b = 40")
+			exec(t, "execute r9_odku_prep using @r9_a, @r9_b")
+			require.Equal(t, [][2]int{{1, 40}}, queryIntPairs(t, "select id, x from r9_t order by id"))
+			exec(t, "deallocate prepare r9_odku_prep")
+		})
+
+		t.Run("r10_insert_ignore_subquery_check_option_first_survivor_real_wire", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			type warnRow struct {
+				level   string
+				code    int
+				message string
+			}
+			readWarnings := func(t *testing.T) []warnRow {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "show warnings")
+				require.NoError(t, err)
+				defer rows.Close()
+				var out []warnRow
+				for rows.Next() {
+					var w warnRow
+					require.NoError(t, rows.Scan(&w.level, &w.code, &w.message))
+					out = append(out, w)
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+			assertWarnings := func(t *testing.T, wantCount int, wantView string, msg string) {
+				t.Helper()
+				warns := readWarnings(t)
+				wc := queryInt(t, "select @@warning_count")
+				require.Equal(t, wantCount, wc, "%s: @@warning_count mismatch (warnings=%v)", msg, warns)
+				require.Len(t, warns, wantCount, "%s: SHOW WARNINGS len mismatch (warnings=%v)", msg, warns)
+				wantMsg := fmt.Sprintf("CHECK OPTION failed 'uv_db1.%s'", wantView)
+				for _, w := range warns {
+					require.Equal(t, "Warning", w.level, msg)
+					require.Equal(t, 1369, w.code, msg)
+					require.Equal(t, wantMsg, w.message, msg)
+				}
+			}
+			queryIntTriples := func(t *testing.T, q string) [][3]int {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var out [][3]int
+				for rows.Next() {
+					var a, b, c int
+					require.NoError(t, rows.Scan(&a, &b, &c))
+					out = append(out, [3]int{a, b, c})
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+			readExplain := func(t *testing.T, q string) []string {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "explain "+q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var lines []string
+				for rows.Next() {
+					var s string
+					require.NoError(t, rows.Scan(&s))
+					lines = append(lines, s)
+				}
+				require.NoError(t, rows.Err())
+				return lines
+			}
+
+			// Exact R9-F1 concrete witness: lookup table is larger than offered batch (20 rows > 1.2 * 3)
+			// so HashJoin builds on the 3 offers and emits matched (1,102,20) BEFORE unmatched (1,101,10).
+			exec(t, "create table r10_ig_t (id int primary key, u int not null unique, x int not null)")
+			exec(t, "create table r10_ig_lut (x int primary key, ok int null)")
+			exec(t, "insert into r10_ig_lut values (20,1),(30,0),(40,1),(50,1),(60,1),(70,1),(80,1),(90,1),(100,1),(110,1),(120,1),(130,1),(140,1),(150,1),(160,1),(170,1),(180,1),(190,1),(200,1),(210,1)")
+			exec(t, "create view r10_ig_v as select id, u, x from r10_ig_t where coalesce((select a.ok from r10_ig_lut a where a.x = r10_ig_t.x), 1) = 1 with check option")
+
+			// 1. Live EXPLAIN check: source-ordinal Window sits BELOW the incoming check Join and
+			// restoration Sort sits ABOVE both snapshot ANTI joins and the incoming check Join.
+			witnessSQL := "insert ignore into r10_ig_v values (1, 101, 10), (1, 102, 20), (1, 103, 30)"
+			lines := readExplain(t, witnessSQL)
+			sortIdx, checkFilterIdx, checkJoinIdx, windowIdx := -1, -1, -1, -1
+			for idx, line := range lines {
+				if sortIdx < 0 && strings.Contains(line, "->  Sort") {
+					sortIdx = idx
+				}
+				if sortIdx >= 0 && checkFilterIdx < 0 && strings.Contains(line, "view_check_failed_ignore") {
+					checkFilterIdx = idx
+				}
+				if checkFilterIdx >= 0 && checkJoinIdx < 0 && strings.Contains(line, "->  Join") {
+					checkJoinIdx = idx
+				}
+				if sortIdx >= 0 && windowIdx < 0 && strings.Contains(line, "->  Window") {
+					windowIdx = idx
+				}
+			}
+			require.GreaterOrEqual(t, sortIdx, 0, "EXPLAIN missing restoration Sort:\n%s", strings.Join(lines, "\n"))
+			require.Greater(t, checkFilterIdx, sortIdx, "EXPLAIN missing ignore check filter below Sort:\n%s", strings.Join(lines, "\n"))
+			require.Greater(t, checkJoinIdx, checkFilterIdx, "EXPLAIN missing incoming check Join below filter:\n%s", strings.Join(lines, "\n"))
+			if windowIdx <= checkJoinIdx {
+				t.Errorf("EXPLAIN source-ordinal Window (line %d) must sit BELOW incoming check Join (line %d):\n%s",
+					windowIdx, checkJoinIdx, strings.Join(lines, "\n"))
+			}
+
+			// 2. Multi-key INSERT IGNORE witness: (1,101,10) must win, 1 warning 1369 for (1,103,30),
+			// and skipped unique key u=102 must remain available for a subsequent insert!
+			exec(t, witnessSQL)
+			assertWarnings(t, 1, "r10_ig_v", "multi-key INSERT IGNORE R9-F1 witness")
+			require.Equal(t, [][3]int{{1, 101, 10}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+			exec(t, "insert into r10_ig_v values (2, 102, 20)")
+			require.Equal(t, [][3]int{{1, 101, 10}, {2, 102, 20}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			// 3. Same witness with ON DUPLICATE KEY IGNORE spelling.
+			exec(t, "delete from r10_ig_t")
+			exec(t, "insert into r10_ig_v values (1, 101, 10), (1, 102, 20), (1, 103, 30) on duplicate key ignore")
+			assertWarnings(t, 1, "r10_ig_v", "multi-key ON DUPLICATE KEY IGNORE witness")
+			require.Equal(t, [][3]int{{1, 101, 10}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+			exec(t, "insert into r10_ig_v values (2, 102, 20)")
+			require.Equal(t, [][3]int{{1, 101, 10}, {2, 102, 20}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			// 4. Controls on empty target: first+third in both orders, reversed eligible order, existing owner.
+			exec(t, "delete from r10_ig_t")
+			exec(t, "insert ignore into r10_ig_v values (1, 101, 10), (1, 103, 30)")
+			assertWarnings(t, 1, "r10_ig_v", "control first+third")
+			require.Equal(t, [][3]int{{1, 101, 10}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			exec(t, "delete from r10_ig_t")
+			exec(t, "insert ignore into r10_ig_v values (1, 103, 30), (1, 101, 10)")
+			assertWarnings(t, 1, "r10_ig_v", "control third+first")
+			require.Equal(t, [][3]int{{1, 101, 10}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			exec(t, "delete from r10_ig_t")
+			exec(t, "insert ignore into r10_ig_v values (1, 102, 20), (1, 101, 10)")
+			assertWarnings(t, 0, "r10_ig_v", "control reversed eligible order")
+			require.Equal(t, [][3]int{{1, 102, 20}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+			exec(t, "insert into r10_ig_v values (2, 101, 10)")
+			require.Equal(t, [][3]int{{1, 102, 20}, {2, 101, 10}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			exec(t, "delete from r10_ig_t")
+			exec(t, "insert into r10_ig_t values (1, 100, 10)")
+			exec(t, "insert ignore into r10_ig_v values (1, 101, 10), (1, 102, 20), (1, 103, 30)")
+			assertWarnings(t, 1, "r10_ig_v", "control existing owner")
+			require.Equal(t, [][3]int{{1, 100, 10}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+			exec(t, "insert into r10_ig_v values (2, 101, 10), (3, 102, 20)")
+			require.Equal(t, [][3]int{{1, 100, 10}, {2, 101, 10}, {3, 102, 20}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			// 5. Single-key PK-only table with the exact same right-oriented scalar lookup witness.
+			exec(t, "create table r10_pk_t (id int primary key, x int not null)")
+			exec(t, "create view r10_pk_v as select id, x from r10_pk_t where coalesce((select a.ok from r10_ig_lut a where a.x = r10_pk_t.x), 1) = 1 with check option")
+			exec(t, "insert ignore into r10_pk_v values (1, 10), (1, 20), (1, 30)")
+			assertWarnings(t, 1, "r10_pk_v", "single-key PK-only INSERT IGNORE witness")
+			require.Equal(t, [][2]int{{1, 10}}, queryIntPairs(t, "select id, x from r10_pk_t order by id"))
+
+			exec(t, "delete from r10_pk_t")
+			exec(t, "insert into r10_pk_v values (1, 20), (1, 10), (1, 30) on duplicate key ignore")
+			assertWarnings(t, 1, "r10_pk_v", "single-key PK-only reversed ON DUPLICATE KEY IGNORE")
+			require.Equal(t, [][2]int{{1, 20}}, queryIntPairs(t, "select id, x from r10_pk_t order by id"))
+
+			// 6. Ordered INSERT IGNORE ... SELECT ... ORDER BY seq with mixed rejected & accepted offers.
+			exec(t, "create table r10_ig_src (seq int primary key, id int not null, u int not null, x int not null)")
+			exec(t, "insert into r10_ig_src values (1, 1, 201, 30), (2, 1, 202, 10), (3, 1, 203, 20), (4, 2, 204, 20), (5, 2, 205, 10)")
+			exec(t, "delete from r10_ig_t")
+			exec(t, "insert ignore into r10_ig_v (id, u, x) select id, u, x from r10_ig_src order by seq")
+			// seq=1 rejected (x=30 -> ok=0, 1 warning), seq=2 wins id=1 (u=202,x=10), seq=4 wins id=2 (u=204,x=20).
+			assertWarnings(t, 1, "r10_ig_v", "ordered INSERT IGNORE SELECT ORDER BY seq")
+			require.Equal(t, [][3]int{{1, 202, 10}, {2, 204, 20}}, queryIntTriples(t, "select id, u, x from r10_ig_t order by id"))
+
+			// 7. INSERT IGNORE with BOTH subquery view CHECK OPTION AND child->parent FK filter.
+			exec(t, "create table r10_fk_p (pid int primary key)")
+			exec(t, "insert into r10_fk_p values (100)")
+			exec(t, "create table r10_fk_c (id int primary key, pid int, x int not null, foreign key (pid) references r10_fk_p(pid))")
+			exec(t, "create view r10_fk_v as select id, pid, x from r10_fk_c where coalesce((select a.ok from r10_ig_lut a where a.x = r10_fk_c.x), 1) = 1 with check option")
+			// Row 1 fails view check (x=30); Row 2 fails FK (pid=999); Row 3 (1,100,10) is first valid survivor -> wins over Row 4 (1,100,20)!
+			exec(t, "insert ignore into r10_fk_v values (1, 100, 30), (1, 999, 10), (1, 100, 10), (1, 100, 20)")
+			require.Equal(t, [][3]int{{1, 100, 10}}, queryIntTriples(t, "select id, pid, x from r10_fk_c order by id"))
+
+			// 8. Fake-PK table with a single unique key: first surviving row must win, and NULL unique keys remain distinct.
+			exec(t, "create table r10_uk_only_t (u int unique, x int not null)")
+			exec(t, "create view r10_uk_only_v as select u, x from r10_uk_only_t where coalesce((select a.ok from r10_ig_lut a where a.x = r10_uk_only_t.x), 1) = 1 with check option")
+			exec(t, "insert ignore into r10_uk_only_v values (10, 10), (10, 20), (10, 30), (null, 10), (null, 20)")
+			assertWarnings(t, 1, "r10_uk_only_v", "fake-PK single unique key INSERT IGNORE witness")
+			require.Equal(t, [][2]int{{10, 10}}, queryIntPairs(t, "select u, x from r10_uk_only_t where u is not null order by u"))
+			require.Equal(t, 2, queryInt(t, "select count(*) from r10_uk_only_t where u is null"))
 		})
 	})
 }
