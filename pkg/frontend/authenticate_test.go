@@ -8353,6 +8353,71 @@ func Test_doRevokeRole(t *testing.T) {
 	})
 }
 
+func TestDirectTableGrantTargets(t *testing.T) {
+	ctx := t.Context()
+	bh := &backgroundExecTest{}
+	bh.init()
+	name := &tree.Role{UserName: "reporting"}
+	roleSQL, err := getSqlForRoleIdOfRole(ctx, name.UserName)
+	require.NoError(t, err)
+	const userSQL = "select user_id from mo_catalog.mo_user where user_name = 'reporting'"
+	const localSQL = userSQL + " and user_host = 'localhost'"
+	bh.sql2result[roleSQL] = newMrsForRoleIdOfRole([][]interface{}{{int64(4)}})
+	bh.sql2result[userSQL] = newMrsForRoleIdOfRole([][]interface{}{{int64(7)}})
+	bh.sql2result[localSQL] = bh.sql2result[userSQL]
+
+	// An existing role wins for an unqualified principal. An explicit
+	// account with the same name must never use that role's privileges.
+	got, err := resolvePrivilegeTarget(ctx, bh, name, tree.OBJECT_TYPE_TABLE)
+	require.NoError(t, err)
+	require.Equal(t, &verifiedRole{typ: roleType, id: 4, name: "reporting"}, got)
+	host := "%"
+	explicit := &tree.Role{UserName: name.UserName, UserHost: &host}
+	user := &verifiedRole{typ: userType, id: -8, name: "@user:7"}
+	got, err = resolvePrivilegeTarget(ctx, bh, explicit, tree.OBJECT_TYPE_TABLE)
+	require.NoError(t, err)
+	require.Equal(t, user, got)
+
+	bh.sql2result[roleSQL] = newMrsForRoleIdOfRole(nil)
+	got, err = resolvePrivilegeTarget(ctx, bh, name, tree.OBJECT_TYPE_TABLE)
+	require.NoError(t, err)
+	require.Equal(t, user, got)
+	got, err = resolvePrivilegeTarget(ctx, bh, name, tree.OBJECT_TYPE_ACCOUNT)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	host = "elsewhere"
+	bh.sql2result[userSQL+" and user_host = 'elsewhere'"] = newMrsForRoleIdOfRole(nil)
+	got, err = resolvePrivilegeTarget(ctx, bh, explicit, tree.OBJECT_TYPE_TABLE)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	for _, id := range []int64{-1, 1 << 31} {
+		bh.sql2result[userSQL] = newMrsForRoleIdOfRole([][]interface{}{{id}})
+		_, err = resolvePrivilegeTarget(ctx, bh, name, tree.OBJECT_TYPE_TABLE)
+		require.ErrorContains(t, err, "invalid user ID")
+	}
+}
+
+func TestDirectTableGrantUnsupportedOptions(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	ctx := ses.GetTxnHandler().GetTxnCtx()
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result["select user_id from mo_catalog.mo_user where user_name = 'reader' and user_host = 'localhost'"] = newMrsForRoleIdOfRole([][]interface{}{{7}})
+	host := "localhost"
+	grant := &tree.GrantPrivilege{
+		ObjType:     tree.OBJECT_TYPE_TABLE,
+		Roles:       []*tree.Role{{UserName: "reader", UserHost: &host}},
+		Privileges:  []*tree.Privilege{{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT}},
+		GrantOption: true,
+	}
+	require.ErrorContains(t, doGrantPrivilege(ctx, ses, grant, bh), "WITH GRANT OPTION")
+	grant.GrantOption = false
+	grant.Privileges[0].ColumnList = []*tree.UnresolvedName{tree.NewUnresolvedColName("id")}
+	require.ErrorContains(t, doGrantPrivilege(ctx, ses, grant, bh), "column-level direct user grants")
+	revoke := &tree.RevokePrivilege{ObjType: grant.ObjType, Roles: grant.Roles, Privileges: grant.Privileges}
+	require.ErrorContains(t, doRevokePrivilege(ctx, ses, revoke, bh), "column-level direct user revokes")
+}
+
 func Test_doGrantPrivilege(t *testing.T) {
 	convey.Convey("grant account, role succ", t, func() {
 		ctrl := gomock.NewController(t)
