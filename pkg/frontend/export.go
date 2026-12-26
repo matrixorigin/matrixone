@@ -1070,6 +1070,15 @@ func exportAllDataFromBatches(ep *ExportConfig) error {
 
 // finalizeParquetExport closes the parquet writer and writes the complete parquet file
 func finalizeParquetExport(ep *ExportConfig) error {
+	// Empty results may deliver no batches. Close a schema-only writer so
+	// the output still contains a readable Parquet footer.
+	if ep.parquetWriter == nil && ep.FileCnt == 0 {
+		writer, err := NewParquetWriter(ep.ctx, ep.mrs)
+		if err != nil {
+			return err
+		}
+		ep.parquetWriter = writer
+	}
 	return ep.flushParquetFile()
 }
 
@@ -1242,7 +1251,9 @@ func (ec *ExportConfig) flushParquetFile() error {
 	}
 
 	// Close the parquet writer to get the complete parquet data (including footer)
-	parquetData, err := ec.parquetWriter.Close()
+	writer := ec.parquetWriter
+	ec.parquetWriter = nil
+	parquetData, err := writer.Close()
 	if err != nil {
 		return err
 	}
@@ -1252,7 +1263,6 @@ func (ec *ExportConfig) flushParquetFile() error {
 		return err
 	}
 
-	ec.parquetWriter = nil
 	return nil
 }
 
