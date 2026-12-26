@@ -70,12 +70,40 @@ function race_compile_flags() {
     fi
 }
 
+# Only go test can translate GOFLAGS (including go env -w) into test
+# binary arguments. Use the ordinary package groups in that case.
+function configure_race_pool() {
+    local ci_pool=0
+    if [[ "${GITHUB_ACTIONS:-}" == true && "${OSTYPE}" == linux* &&
+          "${UT_PARALLEL}" == 8 && "${HEAVY_RACE_PARALLEL:-}" != 1 ]]; then
+        ci_pool=1
+    fi
+    batch_race=0
+    if [[ "${UT_RACE_BATCHES:-${ci_pool}}" == 1 && -z "$1" && "${MO_CL_CUDA:-0}" != 1 &&
+          "${HEAVY_RACE_PARALLEL:-}" != 1 && "${HEAVY_CLUSTER_SLOTS:-}" != 1 ]] &&
+        command -v python3 >/dev/null; then
+        batch_race=1
+        HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-4}
+        HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-4}
+    elif (( ci_pool )); then
+        HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-3}
+    fi
+    HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-3}
+    HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-1}
+}
+
 # Keep embedded clusters out of the eight-way build and test wave. Start
-# the three longest packages first, then refill each free slot with a
-# complete package. Fixed-port services and first replay stay exclusive.
+# the longest packages first. Fixed-port services and first replay stay
+# exclusive. The long packages have distinct test binary names.
 function partition_race_packages() {
     local module=$1 pkg
     while IFS= read -r pkg; do
+        if [[ "${batch_race:-0}" == 1 ]]; then
+            case "${pkg}" in
+                "${module}"/pkg/vm/engine/test|"${module}"/pkg/tests/dml)
+                    long_heavy+=("${pkg}"); continue ;;
+            esac
+        fi
         if (( HEAVY_CLUSTER_SLOTS > 1 )); then
             case "${pkg}" in
                 "${module}"/pkg/embed|"${module}"/pkg/tests/issues|"${module}"/pkg/tests/issues/isolated)
@@ -101,6 +129,76 @@ function partition_race_packages() {
     done
 }
 
+# Keep each go test command nonempty: an empty argument list would run
+# the current directory. Record failures but still collect all phase reports.
+function run_race_group() {
+    local group=$1 parallel=$2 slots=$3
+    shift 3
+    (( $# > 0 )) || return 0
+    # Start a process only when a cluster slot is available. Some tests
+    # set their context deadlines before requesting admission.
+    if [[ "${group}" == heavy ]] && (( slots > 1 )); then
+        if (( parallel > slots )); then parallel=${slots}; fi
+        local -x GOMAXPROCS=${GOMAXPROCS:-2} GOGC=${GOGC:-50}
+    fi
+    logger "INF" "Run ${group} race-test packages: count=$# parallel=${parallel} cluster-slots=${slots} GOMAXPROCS=${GOMAXPROCS:-default} GOGC=${GOGC:-default}"
+    local TIMEFORMAT="UT ${group} real=%3Rs user=%3Us sys=%3Ss"
+    local -x MO_TEST_CLUSTER_ADMISSION_SLOTS="${slots}"
+    if [[ "${group}" == heavy && -n "${prebuilt}" ]]; then
+        time python3 -B optools/ut_race_batches.py "${module}" "${TAGS}" "${UT_TIMEOUT}" \
+            "${parallel}" "${UT_REPORT}" "${race_gcflags}" "${prebuilt}" "$@" || UT_TEST_STATUS=1
+    else
+        time go test ${GO_MODULE_MODE} ${race_gcflags} -short -v -json -tags "${TAGS}" -count=1 \
+            -p "${parallel}" -timeout "${UT_TIMEOUT}m" -race "$@" >> "${UT_REPORT}" || UT_TEST_STATUS=1
+    fi
+}
+
+function prebuild_race_binaries() {
+    local directory=$1
+    shift
+    local TIMEFORMAT="UT prebuild real=%3Rs user=%3Us sys=%3Ss"
+    time GOMAXPROCS=${GOMAXPROCS:-2} go test ${GO_MODULE_MODE} ${race_gcflags} \
+        -c -ldflags=-w -race -short -tags "${TAGS}" -p 1 -o "${directory}/" "$@"
+}
+
+# Share one private, per-run build directory across the batch and planner
+# drivers. The subshell owns its lifetime and returns the aggregate status.
+function run_race_phases() (
+    local module=$1 plan_package="" prebuilt="" build_pid="" build_dir
+    local -a light=() serial=() long_heavy=() heavy=() binaries=()
+    local UT_TEST_STATUS=0
+    export LD_LIBRARY_PATH CGO_CFLAGS CGO_LDFLAGS
+    partition_race_packages "${module}" || return 1
+    : > "${UT_REPORT}" || return 1
+    run_race_group light "${UT_PARALLEL}" "${LIGHT_CLUSTER_SLOTS}" "${light[@]}"
+
+    # Overlap one linker with the exclusive group. Start no other tests
+    # until that group finishes. Never use a partially successful build.
+    if (( batch_race && ${#long_heavy[@]} )); then
+        binaries=("${long_heavy[@]}")
+        if [[ -n "${plan_package}" ]]; then binaries+=("${plan_package}"); fi
+        build_dir=$(mktemp -d "${G_WKSP}/ut-race-XXXXXXXX") || return 1
+        trap 'rm -rf -- "${build_dir}"' EXIT
+        logger "INF" "Prebuild ${#binaries[@]} race binaries"
+        prebuild_race_binaries "${build_dir}" "${binaries[@]}" &
+        build_pid=$!
+    fi
+    run_race_group exclusive 1 1 "${serial[@]}"
+    if [[ -n "${build_pid}" ]]; then
+        if wait "${build_pid}"; then
+            prebuilt=${build_dir}
+        else
+            logger "WRN" "Race prebuild failed. Running whole packages with go test."
+        fi
+    fi
+
+    run_race_group heavy "${HEAVY_RACE_PARALLEL}" "${HEAVY_CLUSTER_SLOTS}" "${long_heavy[@]}" "${heavy[@]}"
+    if [[ -n "${plan_package}" ]]; then
+        run_plan_race_shards "${plan_package}" "${prebuilt}" || UT_TEST_STATUS=1
+    fi
+    return "${UT_TEST_STATUS}"
+)
+
 function run_plan_race_shards() (
     local plan_package=$1
     local test_list="${G_WKSP}/${G_TS}-plan-race-tests.out"
@@ -118,7 +216,7 @@ function run_plan_race_shards() (
         return 2
     fi
 
-    local plan_dir binary_dir binary go_flags
+    local plan_dir binary_dir=${2:-} binary go_flags
     local parallel=${PLAN_RACE_PARALLEL:-1}
     if [[ -z "${PLAN_RACE_PARALLEL:-}" && "${OSTYPE}" == linux* &&
           "${UT_PARALLEL:-1}" == 8 && "${HEAVY_RACE_PARALLEL:-1}" != 1 ]]; then
@@ -140,10 +238,12 @@ function run_plan_race_shards() (
         # Link once and run each shard in a fresh process.
         plan_dir=$(go list ${GO_MODULE_MODE} -tags "${TAGS}" -race -f '{{.Dir}}' "${plan_package}") || return 1
         [[ -d "${plan_dir}" ]] || return 1
-        binary_dir=$(mktemp -d "${G_WKSP}/plan-race.XXXXXXXX") || return 1
-        trap 'rm -rf -- "${binary_dir}"' EXIT
+        if [[ -z "${binary_dir}" ]]; then
+            binary_dir=$(mktemp -d "${G_WKSP}/plan-race.XXXXXXXX") || return 1
+            trap 'rm -rf -- "${binary_dir}"' EXIT
+            go test ${GO_MODULE_MODE} ${race_gcflags:-} -c -ldflags=-w -race -tags "${TAGS}" -o "${binary_dir}/plan.test" "${plan_package}" || return 1
+        fi
         binary="${binary_dir}/plan.test"
-        go test ${GO_MODULE_MODE} ${race_gcflags:-} -c -ldflags=-w -race -tags "${TAGS}" -o "${binary}" "${plan_package}" || return 1
         # Match go test's package working directory, including for TestMain.
         (cd "${plan_dir}" && "${binary}" -test.short -test.list '^(Test|Fuzz|Example)') > "${test_list}"
     fi

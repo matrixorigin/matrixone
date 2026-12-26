@@ -41,24 +41,11 @@ BUILD_WKSP=$(dirname "$PWD") && cd $BUILD_WKSP
 LOG="$G_TS-$TEST_TYPE.log"
 UT_TIMEOUT=${UT_TIMEOUT:-"15"}
 UT_PARALLEL=${UT_PARALLEL:-"1"}
-HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-"3"}
-# Give cluster owners a separate process budget on the eight-way CI
-# runner. One slot keeps the original local and serial groups.
-LIGHT_CLUSTER_SLOTS=${LIGHT_CLUSTER_SLOTS:-"2"}
-if [[ "${GITHUB_ACTIONS:-}" == true && "${OSTYPE}" == linux* &&
-      "${UT_PARALLEL}" == 8 && "${HEAVY_RACE_PARALLEL}" != 1 ]]; then
-    HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-"3"}
-else
-    HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-"1"}
-fi
+LIGHT_CLUSTER_SLOTS=${LIGHT_CLUSTER_SLOTS:-2}
 PLAN_RACE_SHARDS=${PLAN_RACE_SHARDS:-"8"}
 SCA_REPORT="$G_WKSP/$G_TS-SCA-Report.out"
 UT_REPORT="$G_WKSP/$G_TS-UT-Report.out"
-UT_FILTER="$G_WKSP/$G_TS-UT-Filter.out"
-UT_COUNT="$G_WKSP/$G_TS-UT-Count.out"
 CODE_COVERAGE="$G_WKSP/$G_TS-UT-Coverage.html"
-RAW_COVERAGE="coverage.out"
-IS_BUILD_FAIL=""
 UT_TEST_STATUS=0
 TAGS="matrixone_test"
 GO_MODULE_MODE="-mod=readonly"
@@ -87,8 +74,6 @@ fi
 
 if [[ -f $SCA_REPORT ]]; then rm $SCA_REPORT; fi
 if [[ -f $UT_REPORT ]]; then rm $UT_REPORT; fi
-if [[ -f $UT_FILTER ]]; then rm $UT_FILTER; fi
-if [[ -f $UT_COUNT ]]; then rm $UT_COUNT; fi
 
 
 function logger(){
@@ -112,28 +97,11 @@ function run_vet(){
 
 }
 
-# Keep each go test command nonempty: an empty argument list would run
-# the current directory. Record failures but still collect all phase reports.
-function run_race_group() {
-    local group=$1 parallel=$2 slots=$3
-    shift 3
-    (( $# > 0 )) || return 0
-    # A test's deadline may start before it requests admission. Do not
-    # spawn a fourth cluster owner just to wait behind the first three.
-    if [[ "${group}" == heavy ]] && (( slots > 1 )); then
-        if (( parallel > slots )); then parallel=${slots}; fi
-        local -x GOMAXPROCS=${GOMAXPROCS:-2} GOGC=${GOGC:-50}
-    fi
-    logger "INF" "Run ${group} race-test packages: count=$# parallel=${parallel} cluster-slots=${slots} GOMAXPROCS=${GOMAXPROCS:-default} GOGC=${GOGC:-default}"
-    local TIMEFORMAT="UT ${group} real=%3Rs user=%3Us sys=%3Ss"
-    time MO_TEST_CLUSTER_ADMISSION_SLOTS="${slots}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
-        CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-        go test ${GO_MODULE_MODE} ${race_gcflags} -short -v -json -tags "${TAGS}" -count=1 \
-        -p "${parallel}" -timeout "${UT_TIMEOUT}m" -race "$@" >> "${UT_REPORT}" || UT_TEST_STATUS=1
-}
-
 function run_tests(){
     cd $BUILD_WKSP
+    local go_flags batch_race=0
+    go_flags=$(go env GOFLAGS) || exit 1
+    configure_race_pool "${go_flags}"
     horiz_rule
     echo "#  BUILD WORKSPACE: $BUILD_WKSP"
     echo "#  SKIPPED TEST:    $SKIP_TESTS"
@@ -199,8 +167,7 @@ function run_tests(){
             fi
         done
 
-        local module selected go_flags race_gcflags
-        go_flags=$(go env GOFLAGS) || exit 1
+        local module selected race_gcflags
         race_gcflags=$(race_compile_flags "${go_flags}")
         module=$(go list ${GO_MODULE_MODE} -m) || exit 1
         if [[ "${UT_INCREMENTAL:-auto}" == auto && "${UT_SHARD:-all}" == all &&
@@ -214,16 +181,7 @@ function run_tests(){
             fi
         fi
 
-        local -a light=() serial=() heavy=() long_heavy=()
-        local plan_package=""
-        partition_race_packages "${module}" <<< "${test_scope}" || exit 1
-        : > "${UT_REPORT}" || exit 1
-        run_race_group light "${UT_PARALLEL}" "${LIGHT_CLUSTER_SLOTS}" "${light[@]}"
-        run_race_group exclusive 1 1 "${serial[@]}"
-        run_race_group heavy "${HEAVY_RACE_PARALLEL}" "${HEAVY_CLUSTER_SLOTS}" "${long_heavy[@]}" "${heavy[@]}"
-        if [[ -n "${plan_package}" ]]; then
-            run_plan_race_shards "${plan_package}" || UT_TEST_STATUS=1
-        fi
+        run_race_phases "${module}" <<< "${test_scope}" || UT_TEST_STATUS=1
     fi
 
     # run_ut.sh intentionally does not use errexit because post-processing must
