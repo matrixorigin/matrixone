@@ -107,21 +107,34 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 					require.NoError(t, err)
 					defer stmt.Close()
 
+					// DISTINCT collapses 'one' and 'ONE'. Either label converts
+					// to zero outside the scalar, so neither copy matches (1,2).
 					var left, right bool
-					require.NoError(t, stmt.QueryRowContext(ctx, 3).Scan(&left, &right))
-					require.True(t, left && right)
+					checkSingle := func() {
+						t.Helper()
+						require.NoError(t, stmt.QueryRowContext(ctx, 3).Scan(&left, &right))
+						require.False(t, left)
+						require.False(t, right)
+					}
+					checkSingle()
 					err = stmt.QueryRowContext(ctx, 4).Scan(&left, &right)
 					var mysqlErr *mysql.MySQLError
 					require.ErrorAs(t, err, &mysqlErr)
 					require.Equal(t, uint16(1242), mysqlErr.Number)
-					require.NoError(t, stmt.QueryRowContext(ctx, 3).Scan(&left, &right))
-					require.True(t, left && right)
+					checkSingle()
 				})
 			}
 
-			witness := "(select distinct e from union_inner i where i.k>=o.k and i.k<=2)"
-			var ordinal int
-			require.NoError(t, db.QueryRowContext(ctx, "select "+witness+"+0"+from, 2).Scan(&ordinal))
+			// Only the second member matches. Check its exact spelling and
+			// distinguish arithmetic on the scalar label from arithmetic on e.
+			match := " from union_inner i where i.k>=o.k and i.k<=2)"
+			witness := "(select distinct e" + match
+			query := "select " + witness + "," + witness + "+0,(select e+0" + match + from
+			var label string
+			var numeric, ordinal int
+			require.NoError(t, db.QueryRowContext(ctx, query, 2).Scan(&label, &numeric, &ordinal))
+			require.Equal(t, "ONE", label)
+			require.Zero(t, numeric)
 			require.Equal(t, 2, ordinal)
 		})
 		t.Run("scalar distinct values", func(t *testing.T) {

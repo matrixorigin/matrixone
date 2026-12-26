@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
@@ -89,6 +90,49 @@ func (i *IOEntry) decode(ctx context.Context, r io.Reader, data []byte, allocato
 	return nil
 }
 
+// bytesReadCloser clears the borrowed extent when the caller closes the
+// reader. A small range may otherwise keep a much larger merged S3 response
+// alive for as long as the ReadCloser is retained. Preserve bytes.Reader's
+// WriterTo fast path for io.Copy callers.
+type bytesReadCloser struct {
+	reader atomic.Pointer[bytes.Reader]
+}
+
+var _ io.ReadCloser = (*bytesReadCloser)(nil)
+var _ io.WriterTo = (*bytesReadCloser)(nil)
+
+func (r *bytesReadCloser) Read(data []byte) (int, error) {
+	reader := r.reader.Load()
+	if reader == nil {
+		return 0, io.EOF
+	}
+	return reader.Read(data)
+}
+
+func (r *bytesReadCloser) WriteTo(w io.Writer) (int64, error) {
+	reader := r.reader.Load()
+	if reader == nil {
+		return 0, nil
+	}
+	return reader.WriteTo(w)
+}
+
+func (r *bytesReadCloser) Close() error {
+	r.reader.Store(nil)
+	return nil
+}
+
+func newBytesReadCloser(data []byte) *bytesReadCloser {
+	reader := &bytesReadCloser{}
+	reader.reader.Store(bytes.NewReader(data))
+	return reader
+}
+
+func (i *IOEntry) publishReader(r io.ReadCloser) {
+	i.ownedReader = r
+	*i.ReadCloserForRead = r
+}
+
 // Decode before touching the caller's destination. A bad cached representation
 // can then fall back to storage without writing the same prefix twice.
 func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
@@ -112,9 +156,6 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 			return &readDestinationError{err}
 		}
 	}
-	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
-	}
 	return nil
 }
 
@@ -123,15 +164,23 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
 		return unwrapReadDestinationError(err)
 	}
-	if !i.hasStreamDestination() {
+	i.dataReset = keepData
+	if i.ReadCloserForRead != nil {
+		i.publishReader(newBytesReadCloser(data))
+	} else if i.WriterForRead == nil {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
+			i.dataReset = discardBorrowed
+			if i.Data != nil {
+				i.dataReset = restoreRawRequest
+			}
 			i.Data = data[:len(data):len(data)]
 		}
 	}
 	if i.Size < 0 {
 		i.Size = int64(len(data))
+		i.resolvedReadToEnd = true
 	}
 	return nil
 }
@@ -201,7 +250,7 @@ func newExtentReplay(size int64) (io.Writer, io.ReadCloser, error) {
 // Stream into the writer. A converter consumes the same bytes as they are
 // delivered, including when the requested range extends to EOF.
 func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator CacheDataAllocator, path string) (err error) {
-	if output := i.ReadCloserForRead; output != nil {
+	if i.ReadCloserForRead != nil {
 		sink, replay, openErr := newExtentReplay(i.Size)
 		if openErr != nil {
 			return openErr
@@ -209,7 +258,7 @@ func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator Cache
 		r = io.TeeReader(r, sink)
 		defer func() {
 			if err == nil {
-				*output = replay
+				i.publishReader(replay)
 			} else {
 				_ = replay.Close()
 			}
@@ -311,11 +360,11 @@ func (r *extentReadCloser) Read(p []byte) (int, error) {
 func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, allocator CacheDataAllocator) *extentReadCloser {
 	raw := &extentReadCloser{ReadCloser: source, remaining: i.Size, readAtMost: i.readAtMost}
 	if i.ToCacheData.Decode == nil || i.CachedData != nil {
-		*i.ReadCloserForRead = raw
+		i.publishReader(raw)
 		return raw
 	}
 	capture := &capturedRead{source: raw, buf: new(bytes.Buffer)}
-	*i.ReadCloserForRead = &readCloser{
+	i.publishReader(&readCloser{
 		r: capture,
 		closeFunc: sync.OnceValue(func() error {
 			// Close first so that a blocked source read can return.
@@ -335,7 +384,7 @@ func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, alloc
 			}
 			return i.decode(ctx, bytes.NewReader(data), data, allocator)
 		}),
-	}
+	})
 	return raw
 }
 
@@ -373,13 +422,25 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 		return err
 	}
 
-	// Keep the backing bytes while a caller owns the raw output or its reader.
-	if !keepRaw && i.CachedData != nil && i.ReadCloserForRead == nil && i.releaseData != nil {
-		i.releaseData()
-		i.releaseData = nil
-		i.Data = nil
+	if i.ReadCloserForRead != nil {
+		reader := newBytesReadCloser(i.Data)
+		if i.releaseData != nil {
+			i.publishReader(reader)
+		} else {
+			// A reader over the caller's own disk buffer stays with the caller.
+			*i.ReadCloserForRead = reader
+		}
+	} else if i.releaseData != nil {
+		switch {
+		case !keepRaw && i.CachedData != nil:
+			i.releaseData()
+			i.releaseData = nil
+			i.Data = nil
+		case keepRaw && i.WriterForRead == nil:
+			// Release the replacement on failure, but keep the raw request.
+			i.dataReset = restoreRawRequest
+		}
 	}
-
 	i.done = true
 
 	return nil
@@ -433,9 +494,6 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 			released = true
 			i.Data = callerData
 			i.releaseData = nil
-			if i.ReadCloserForRead != nil {
-				*i.ReadCloserForRead = nil
-			}
 			dec.Deallocate()
 		}
 

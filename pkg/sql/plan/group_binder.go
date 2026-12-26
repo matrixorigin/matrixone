@@ -57,9 +57,11 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 				reusesProjection = true
 				colPos, _ := numVal.Int64()
 				if colPos < 1 || int(colPos) > len(b.selectList) {
-					return nil, moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos)
+					return nil, moerr.WithMySQLDiagnostic(moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos), moerr.ER_BAD_FIELD_ERROR, "42S22")
 				}
 
+				b.groupByOrdinal = true
+				defer func() { b.groupByOrdinal = false }()
 				astExpr = b.selectList[colPos-1].Expr
 				if int(colPos) <= len(b.ctx.numericProjectionTypes) {
 					target := b.ctx.numericProjectionTypes[colPos-1]
@@ -122,15 +124,14 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			b.ctx.groupByParamAst[key] = int32(len(b.ctx.groups))
 		}
 		if _, bare := unwrapParenExpr(astExpr).(*tree.UnresolvedName); bare {
-			raw := enumDisplayColumn(expr)
-			if raw.GetCol() != nil && (enumHasEmptyMember(&raw.Typ) ||
-				(raw.Typ.EnumCollation != types.EnumCollationLegacy && !mysqlSpecialOrderTypeReversible(&raw.Typ))) {
-				// Preserve an actual ordinal when display labels cannot uniquely
-				// identify one. The aggregate chooses its physical equality key.
-				if b.ctx.enumOrdinalGroups == nil {
-					b.ctx.enumOrdinalGroups = make(map[int32]bool)
+			raw := mysqlSpecialDisplayColumn(expr)
+			if raw.GetCol() != nil && !mysqlSpecialOrderTypeReversible(&raw.Typ) {
+				// Preserve an actual ordinal or bitmap when a label cannot identify
+				// one. The aggregate separately chooses its physical equality key.
+				if b.ctx.memberStorageGroups == nil {
+					b.ctx.memberStorageGroups = make(map[int32]bool)
 				}
-				b.ctx.enumOrdinalGroups[int32(len(b.ctx.groups))] = true
+				b.ctx.memberStorageGroups[int32(len(b.ctx.groups))] = true
 				expr = raw
 			}
 		}
@@ -159,7 +160,7 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 // an outer aggregate referenced by a correlated subquery.
 func (b *baseBinder) groupedColumnRef(pos, depth int32) (*plan.Expr, error) {
 	typ := b.ctx.groups[pos].Typ
-	display := b.ctx.enumOrdinalGroups[pos]
+	display := b.ctx.memberStorageGroups[pos]
 	tag := b.ctx.groupTag
 	var ref *plan.Expr
 	if depth == 0 {
@@ -222,7 +223,11 @@ func (b *GroupBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRo
 }
 
 func (b *GroupBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
-	return nil, moerr.NewInvalidInput(b.GetContext(), "GROUP BY clause cannot contain aggregate functions")
+	err := moerr.NewInvalidInput(b.GetContext(), "GROUP BY clause cannot contain aggregate functions")
+	if b.groupByOrdinal {
+		return nil, moerr.WithMySQLDiagnostic(err, moerr.ER_WRONG_GROUP_FIELD, "42000")
+	}
+	return nil, err
 }
 
 func (b *GroupBinder) BindWinFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {

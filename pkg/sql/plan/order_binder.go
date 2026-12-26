@@ -343,7 +343,7 @@ func (b *distinctOrderBinder) sourceProjectPosition(qualified tree.Expr, fields 
 
 func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 	if b.bindRawMySQLSpecialType {
-		raw, ok, err := distinctEnumRawProject(b.ctx, pos)
+		raw, ok, err := retainMemberProject(b.ctx, pos)
 		if err != nil {
 			return nil, err
 		}
@@ -593,7 +593,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				colPos = -colPos
 			}
 			if colPos < 1 || int(colPos) > b.visibleProjects {
-				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
+				return nil, moerr.WithMySQLDiagnostic(moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos), moerr.ER_BAD_FIELD_ERROR, "42S22")
 			}
 
 			return makeProjectColRef(b.ctx, int32(colPos-1)), nil

@@ -541,8 +541,24 @@ type aliasItem struct {
 	astExpr tree.Expr
 }
 
+// memberConsumer determines which representation can leave a SELECT block.
+type memberConsumer uint8
+
+const (
+	projectedMember memberConsumer = iota // includes the original row images used for writes
+	derivedMember                         // the output becomes a table in another query block
+	scalarMember
+	quantifiedMember
+)
+
 type BindContext struct {
-	insertAlias *insertRowAlias
+	// Working projections retain their declared scale for consumers that
+	// materialize a value, including text conversion and client output.
+	division           divisionContext
+	quotients          projectedQuotients
+	decimalOrderKeys   map[*Expr]*Expr
+	materializedWindow bool
+	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
 	queryPublication bool
@@ -577,6 +593,7 @@ type BindContext struct {
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
 	unpagedQuantifiedSingleton   bool
+	memberConsumer               memberConsumer
 	existenceOnly                bool
 	witnessJoin                  bool
 	hasSingleRow                 bool
@@ -616,11 +633,15 @@ type BindContext struct {
 	windows    []*plan.Expr
 	times      []*plan.Expr
 
-	// Positions of bare ENUM group keys whose labels are rendered on read.
-	enumOrdinalGroups map[int32]bool
+	// Positions of bare ENUM/SET group keys whose labels are rendered on read.
+	memberStorageGroups map[int32]bool
 
-	// Visible DISTINCT columns and their representative ENUM storage slots.
+	// Visible member columns and their representative ordinal or bitmap slots.
 	mysqlSpecialRawProjectPositions map[int32]int32
+
+	// A scalar projecting another scalar can forward a member label but
+	// cannot expose its ordinal or bitmap to a relation consumer.
+	projectsScalarMemberLabel bool
 
 	groupByAst      map[string]int32
 	groupAstByPos   map[int32]tree.Expr // registered group expressions by output position
@@ -743,6 +764,7 @@ type BindingTreeNode struct {
 }
 
 type Binder interface {
+	BindPredicate(tree.Expr, int32, bool) (*plan.Expr, error)
 	BindExpr(tree.Expr, int32, bool) (*plan.Expr, error)
 	BindColRef(*tree.UnresolvedName, int32, bool) (*plan.Expr, error)
 	BindAggFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
@@ -750,6 +772,27 @@ type Binder interface {
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	GetContext() context.Context
+}
+
+// A standalone quotient has its declared scale. Inside an expression the
+// binder retains guard digits and the declared result type.
+type divisionContext struct {
+	working bool
+	display map[*Expr]divisionDisplay
+}
+
+type divisionDisplay struct {
+	typ Type
+	// Only IF and CASE expose the selected arm's own scale to a string
+	// consumer. Keep their bound operands before common-type coercion.
+	arms []*Expr
+}
+
+// A derived binding shares the projection's sparse type map. Slot numbers
+// are stable even when flattening rewrites a subquery into a column.
+type projectedQuotients struct {
+	display    map[int32]Type
+	filterOnly bool
 }
 
 type baseBinder struct {
@@ -760,9 +803,11 @@ type baseBinder struct {
 	boundCols                        []boundColumn
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
+	quantifiedRight                  *tree.Subquery
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
+	division                         divisionContext
 }
 
 type boundColumn struct {
@@ -815,6 +860,7 @@ type WhereBinder struct {
 }
 
 type GroupBinder struct {
+	groupByOrdinal bool
 	baseBinder
 	selectList        tree.SelectExprs
 	projectionExprPos int32
@@ -829,6 +875,7 @@ type HavingBinder struct {
 
 type ProjectionBinder struct {
 	baseBinder
+	clientProjection  bool
 	orderAggregates   map[*tree.FuncExpr]int32
 	havingBinder      *HavingBinder
 	numericTargetType *Type
@@ -890,6 +937,7 @@ type Binding struct {
 	// the string column is a pure display of the recorded ENUM/SET storage
 	// type, and may therefore use definition-order semantics when ordered.
 	mysqlSpecialOrderTypes []*plan.Type
+	quotients              projectedQuotients
 	refCnts                []uint
 	// lower case
 	colIdByName    map[string]int32

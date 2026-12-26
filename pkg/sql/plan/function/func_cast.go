@@ -6393,6 +6393,37 @@ func scanDecimalFloatPrefix(s string) (prefix string, negative bool, ok bool) {
 	return s[prefixStart:prefixEnd], negative, true
 }
 
+// decimalPrefixParts returns the unsigned decimal digits and the power
+// of ten multiplying them. Missing numeric prefixes compare as zero.
+func decimalPrefixParts(input string, exponentLimit int64) (string, int64, bool) {
+	prefix, negative, ok := scanDecimalFloatPrefix(input)
+	if !ok {
+		return "", 0, false
+	}
+	mantissa := prefix
+	var exponent int64
+	if i := strings.IndexAny(prefix, "eE"); i >= 0 {
+		mantissa = prefix[:i]
+		exp, err := strconv.ParseInt(prefix[i+1:], 10, 32)
+		if err != nil {
+			if strings.HasPrefix(prefix[i+1:], "-") {
+				exp = -exponentLimit
+			} else {
+				exp = exponentLimit
+			}
+		}
+		exponent = max(-exponentLimit, min(exponentLimit, exp))
+	}
+	mantissa = strings.TrimPrefix(strings.TrimPrefix(mantissa, "+"), "-")
+	fractional := int64(0)
+	if point := strings.IndexByte(mantissa, '.'); point >= 0 {
+		fractional = int64(len(mantissa) - point - 1)
+		mantissa = mantissa[:point] + mantissa[point+1:]
+	}
+	mantissa = strings.TrimLeft(mantissa, "0")
+	return mantissa, exponent - fractional, negative
+}
+
 func skipASCIISpace(s string, i int) int {
 	for i < len(s) {
 		switch s[i] {

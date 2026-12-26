@@ -289,6 +289,18 @@ func TestRestoreAccountPrivileges(t *testing.T) {
 		require.Len(t, bh.executedSQLs, 6)
 		require.Equal(t, deleteSQL, bh.executedSQLs[5])
 	})
+	t.Run("direct grants keep the signed user key and rebind the object", func(t *testing.T) {
+		bh := newExec(t, [][]interface{}{
+			{"-1", "@user:0", "table", "111", "2", "select", "d.t", "3", "2026-09-28 00:00:00", "false"},
+			{"-8", "@user:7", "table", "11", "2", "select", "d.*", "3", "2026-09-28 00:00:00", "false"},
+			row,
+		})
+		require.NoError(t, restoreAccountPrivileges(t.Context(), bh, 42, 10, 20))
+		require.Len(t, bh.executedSQLs, 7)
+		require.Contains(t, bh.executedSQLs[6], "(-1,'@user:0','table',222,2,'select','d.t'")
+		require.Contains(t, bh.executedSQLs[6], "(-8,'@user:7','table',22,2,'select','d.*'")
+		require.Contains(t, bh.executedSQLs[6], "(7,'reader','table',222,2,'select','d.t'")
+	})
 	t.Run("omitted source object does not retain stale ID", func(t *testing.T) {
 		missing := slices.Clone(row)
 		missing[3] = "999"

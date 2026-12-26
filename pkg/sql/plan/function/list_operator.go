@@ -1773,7 +1773,7 @@ var supportedOperators = []FuncNew{
 				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
 					return newCheckResultWithCast(2, integerDomainOperands(inputs))
 				}
-				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := addSubTypeCastRule(inputs[0], inputs[1])
 				if has {
 					if plusOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -1793,31 +1793,8 @@ var supportedOperators = []FuncNew{
 			{
 				overloadId: 0,
 				retType: func(parameters []types.Type) types.Type {
-					// After type conversion, both parameters may be decimal128
-					// Check both parameters to determine result type
-					if parameters[0].Oid == types.T_decimal256 || parameters[1].Oid == types.T_decimal256 {
-						scale1 := parameters[0].Scale
-						scale2 := parameters[1].Scale
-						if scale1 < scale2 {
-							scale1 = scale2
-						}
-						return types.New(types.T_decimal256, 65, scale1)
-					}
-					if parameters[0].Oid == types.T_decimal128 || parameters[1].Oid == types.T_decimal128 {
-						scale1 := parameters[0].Scale
-						scale2 := parameters[1].Scale
-						if scale1 < scale2 {
-							scale1 = scale2
-						}
-						return types.New(types.T_decimal128, 38, scale1)
-					}
-					if parameters[0].Oid == types.T_decimal64 {
-						scale1 := parameters[0].Scale
-						scale2 := parameters[1].Scale
-						if scale1 < scale2 {
-							scale1 = scale2
-						}
-						return types.New(types.T_decimal64, 18, scale1)
+					if parameters[0].Oid.IsDecimal() {
+						return decimalAddSubResultType(parameters[0], parameters[1])
 					}
 					return parameters[0]
 				},
@@ -1862,7 +1839,7 @@ var supportedOperators = []FuncNew{
 				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
 					return newCheckResultWithCast(2, integerDomainOperands(inputs))
 				}
-				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := addSubTypeCastRule(inputs[0], inputs[1])
 				if has {
 					if minusOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -1882,29 +1859,8 @@ var supportedOperators = []FuncNew{
 			{
 				overloadId: 0,
 				retType: func(parameters []types.Type) types.Type {
-					if parameters[0].Oid == types.T_decimal256 || parameters[1].Oid == types.T_decimal256 {
-						scale1 := parameters[0].Scale
-						scale2 := parameters[1].Scale
-						if scale1 < scale2 {
-							scale1 = scale2
-						}
-						return types.New(types.T_decimal256, 65, scale1)
-					}
-					if parameters[0].Oid == types.T_decimal64 {
-						scale1 := parameters[0].Scale
-						scale2 := parameters[1].Scale
-						if scale1 < scale2 {
-							scale1 = scale2
-						}
-						return types.New(types.T_decimal64, 18, scale1)
-					}
-					if parameters[0].Oid == types.T_decimal128 {
-						scale1 := parameters[0].Scale
-						scale2 := parameters[1].Scale
-						if scale1 < scale2 {
-							scale1 = scale2
-						}
-						return types.New(types.T_decimal128, 38, scale1)
+					if parameters[0].Oid.IsDecimal() {
+						return decimalAddSubResultType(parameters[0], parameters[1])
 					}
 					if parameters[0].Oid == types.T_date || parameters[0].Oid == types.T_datetime || parameters[0].Oid == types.T_year {
 						return types.T_int64.ToType()
@@ -2979,6 +2935,11 @@ var supportedOperators = []FuncNew{
 				overloadId: int(ExactDecimalCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				newOp:      func() executeLogicOfOverload { return exactDecimal256To128 },
+			},
+			NumericPrefixCastOverload: {
+				overloadId: int(NumericPrefixCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return numericPrefixComparisonCast },
 			},
 		},
 	},

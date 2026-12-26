@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -1667,6 +1668,97 @@ func TestJsonArrayAppend(t *testing.T) {
 			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
 
 		require.Equal(t, `{"arr": [1, 2]}`, jsonVectorRowString(t, vec, 0))
+	})
+
+	t.Run("prepared scalar types", func(t *testing.T) {
+		path := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$"}, nil)
+		amount := NewFunctionTestConstInput(types.T_text.ToType(), []string{"009007199254740993.00"}, nil)
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"[]"}, nil),
+			path, amount,
+			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"-7"}, nil),
+			path, amount,
+			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"12"}, nil),
+		}, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
+		defer tc.Free()
+		tc.parameters[2].SetPrepareParamKind(vector.PrepareParamDecimal)
+		tc.parameters[4].SetPrepareParamKind(vector.PrepareParamInteger)
+		// The binary protocol transports DOUBLE 12.0 as "12" plus the type.
+		tc.parameters[8].SetPrepareParamKind(vector.PrepareParamFloat)
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		require.NoError(t, tc.fn(tc.parameters, tc.result, proc, tc.fnLength, nil))
+		vec := tc.GetResultVectorDirectly()
+		doc := jsonVectorRowString(t, vec, 0)
+		require.True(t, json.Valid([]byte(doc)), "%s", doc)
+		require.Equal(t, `[9007199254740993.00, -7, "009007199254740993.00", 12]`, doc)
+		arr := types.DecodeJson(vec.GetBytesAt(0))
+		require.Equal(t, bytejson.TpCodeDecimal, arr.GetArrayElem(0).Type)
+		require.Equal(t, bytejson.TpCodeInt64, arr.GetArrayElem(1).Type)
+		require.Equal(t, bytejson.TpCodeString, arr.GetArrayElem(2).Type)
+		require.Equal(t, bytejson.TpCodeFloat64, arr.GetArrayElem(3).Type)
+	})
+
+	t.Run("prepared decimal spellings", func(t *testing.T) {
+		v := vector.NewVec(types.T_text.ToType())
+		defer v.Free(proc.Mp())
+		require.NoError(t, vector.AppendStringList(v, []string{"0012.30", "+.50", "-000.00", "12.", "+01.e-2", "+01.E-2", "0"}, nil, proc.Mp()))
+		v.SetPrepareParamKind(vector.PrepareParamDecimal)
+		op := newOpBuiltInJsonSet()
+		for row, want := range []string{"12.30", "0.50", "-0.00", "12", "1e-2", "1e-2", "0"} {
+			value, err := op.buildJsonModifyValue(proc, v, row, bytejson.JsonModifyArrayAppend)
+			require.NoError(t, err)
+			require.Equal(t, bytejson.TpCodeDecimal, value.Type)
+			require.Equal(t, want, value.String())
+		}
+
+		equalNumber, err := types.ParseStringToByteJson("12.30")
+		require.NoError(t, err)
+		differentNumber, err := types.ParseStringToByteJson("12.31")
+		require.NoError(t, err)
+		for _, spelling := range []string{"1230E-2", "1230e-2"} {
+			param, err := vector.NewConstBytes(types.T_text.ToType(), []byte(spelling), 1, proc.Mp())
+			require.NoError(t, err)
+			defer param.Free(proc.Mp())
+
+			text, err := op.buildJsonModifyValue(proc, param, 0, bytejson.JsonModifyArrayAppend)
+			require.NoError(t, err)
+			require.Equal(t, bytejson.TpCodeString, text.Type)
+			require.False(t, jsonContainsValue(bytejson.MergeToArray([]bytejson.ByteJson{text}), equalNumber))
+
+			param.SetPrepareParamKind(vector.PrepareParamDecimal)
+			value, err := op.buildJsonModifyValue(proc, param, 0, bytejson.JsonModifyArrayAppend)
+			require.NoError(t, err)
+			doc := bytejson.MergeToArray([]bytejson.ByteJson{value})
+			require.Equal(t, bytejson.TpCodeDecimal, doc.GetArrayElem(0).Type)
+			require.True(t, jsonContainsValue(doc, equalNumber), spelling)
+			require.False(t, jsonContainsValue(doc, differentNumber), spelling)
+			require.False(t, jsonContainsValue(doc, text), spelling)
+			require.Equal(t, "1230e-2", value.String(), spelling)
+		}
+	})
+
+	t.Run("non-finite prepared double", func(t *testing.T) {
+		v := vector.NewVec(types.T_text.ToType())
+		defer v.Free(proc.Mp())
+		require.NoError(t, vector.AppendStringList(v, []string{"NaN", "+Inf", "-Inf"}, nil, proc.Mp()))
+		v.SetPrepareParamKind(vector.PrepareParamFloat)
+		op := newOpBuiltInJsonSet()
+		for row := 0; row < v.Length(); row++ {
+			_, err := op.buildJsonModifyValue(proc, v, row, bytejson.JsonModifyArrayAppend)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+		}
+	})
+
+	t.Run("invalid prepared decimal", func(t *testing.T) {
+		v, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1.2junk"), 1, proc.Mp())
+		require.NoError(t, err)
+		defer v.Free(proc.Mp())
+		v.SetPrepareParamKind(vector.PrepareParamDecimal)
+		op := newOpBuiltInJsonSet()
+		_, err = op.buildJsonModifyValue(proc, v, 0, bytejson.JsonModifyArrayAppend)
+		require.ErrorContains(t, err, "invalid decimal parameter for json_array_append")
+		_, err = op.buildJsonModifyValue(proc, v, 0, bytejson.JsonModifyArrayInsert)
+		require.ErrorContains(t, err, "invalid decimal parameter for json_array_insert")
 	})
 
 	t.Run("sql null value and json null document", func(t *testing.T) {

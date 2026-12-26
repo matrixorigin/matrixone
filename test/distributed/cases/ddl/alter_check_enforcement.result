@@ -146,7 +146,7 @@ insert into copy_option_boundaries (a) values (-1);
 constraint violation: Check constraint 'c' is violated
 show create table copy_option_boundaries;
 Table    Create Table
-copy_option_boundaries    CREATE TABLE `copy_option_boundaries` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `a` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `c` CHECK (`a` > 0)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+copy_option_boundaries    CREATE TABLE `copy_option_boundaries` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `a` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `c` CHECK (`a` > 0)\n) AUTO_INCREMENT=20002 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table tiny_signed (id tinyint auto_increment primary key, a int, constraint c check (a > 0));
 alter table tiny_signed alter check c not enforced;
 alter table tiny_signed alter check c enforced;

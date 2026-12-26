@@ -5720,6 +5720,23 @@ func TestShowGrantsCurrentUserUsingRoundTrip(t *testing.T) {
 	require.Equal(t, "r2", grants.Roles[1].UserName)
 }
 
+func TestExplicitPrivilegeTargets(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "GRANT SELECT, UPDATE ON app.* TO 'reader'@'localhost', 'writer'@'%'", 1)
+	require.NoError(t, err)
+	g := stmt.(*tree.Grant).GrantPrivilege
+	require.Equal(t, tree.OBJECT_TYPE_TABLE, g.ObjType)
+	require.Equal(t, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR, g.Level.Level)
+	require.Equal(t, "app", g.Level.DbName)
+	require.Len(t, g.Roles, 2)
+	require.Equal(t, "localhost", *g.Roles[0].UserHost)
+	require.Equal(t, "%", *g.Roles[1].UserHost)
+	stmt, err = ParseOne(t.Context(), "REVOKE SELECT ON TABLE app.t FROM legacy_role, 'reader'@'localhost'", 1)
+	require.NoError(t, err)
+	r := stmt.(*tree.Revoke).RevokePrivilege
+	require.Nil(t, r.Roles[0].UserHost)
+	require.Equal(t, "localhost", *r.Roles[1].UserHost)
+}
+
 func TestShowGrantsForCurrentUser(t *testing.T) {
 	tests := []struct {
 		sql string
@@ -5873,6 +5890,7 @@ func TestDescribeColumnFilter(t *testing.T) {
 		stmt, err := ParseOne(context.Background(), sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
+		require.IsType(t, &tree.ShowColumns{}, stmt, sql)
 		filter := stmt.(*tree.ShowColumns).Like
 		require.NotNil(t, filter)
 		require.Equal(t, tree.ILIKE, filter.Op)
@@ -5923,6 +5941,22 @@ func TestSelectIntoUserVariables(t *testing.T) {
 	require.Len(t, again.(*tree.Select).IntoVariables(), 2)
 	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
 	require.Error(t, err)
+}
+
+func TestProjectionAssignmentRoundTrip(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select @v := 1 + 2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Equal(t, "v", stmt.(*tree.Select).AssignmentTarget())
+	sql := tree.String(stmt, dialect.MYSQL)
+	again, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err, sql)
+	defer again.Free()
+	require.Equal(t, "v", again.(*tree.Select).AssignmentTarget())
+	for _, bad := range []string{"select @v := 1 into @other", "select @v := 1 union select 2", "select @v :="} {
+		_, err := ParseOne(t.Context(), bad, 1)
+		require.Error(t, err, bad)
+	}
 }
 
 func TestLiteralCollateRoundTrip(t *testing.T) {

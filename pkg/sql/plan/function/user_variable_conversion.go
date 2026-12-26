@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -134,42 +133,17 @@ func UserVariableDecimalType(value any, source vector.PrepareParamKind) types.Ty
 // significand and exponent. Removing leading zeroes avoids exhausting the
 // parser's fixed digit budget before it reaches the actual value.
 func userVariableDecimalNumber(input string) (string, int64, int64) {
-	prefix, _, ok := scanDecimalFloatPrefix(input)
-	if !ok {
-		return "0", 1, 0
-	}
-	mantissa := prefix
-	exponent := int64(0)
-	if i := strings.IndexAny(prefix, "eE"); i >= 0 {
-		mantissa = prefix[:i]
-		exp, err := strconv.ParseInt(prefix[i+1:], 10, 32)
-		if err != nil {
-			if strings.HasPrefix(prefix[i+1:], "-") {
-				exp = -1000
-			} else {
-				exp = 1000
-			}
-		}
-		exponent = max(-1000, min(1000, exp))
-	}
-	negative := strings.HasPrefix(mantissa, "-")
-	mantissa = strings.TrimPrefix(strings.TrimPrefix(mantissa, "+"), "-")
-	fractional := int64(0)
-	if point := strings.IndexByte(mantissa, '.'); point >= 0 {
-		fractional = int64(len(mantissa) - point - 1)
-		mantissa = mantissa[:point] + mantissa[point+1:]
-	}
-	mantissa = strings.TrimLeft(mantissa, "0")
-	scale := max(int64(0), fractional-exponent)
+	mantissa, power, negative := decimalPrefixParts(input, 1000)
+	scale := max(int64(0), -power)
 	if mantissa == "" {
 		return "0", max(int64(1), min(int64(76), scale)), min(int64(76), scale)
 	}
 	digits := int64(len(mantissa))
-	if exponent > fractional {
-		digits += exponent - fractional
+	if power > 0 {
+		digits += power
 	}
 	if negative {
 		mantissa = "-" + mantissa
 	}
-	return mantissa + "e" + strconv.FormatInt(exponent-fractional, 10), max(digits, scale), scale
+	return mantissa + "e" + strconv.FormatInt(power, 10), max(digits, scale), scale
 }

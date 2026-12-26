@@ -76,6 +76,72 @@ func noopNotNull(t *testing.T, p *process.Process, column int32, typ plan.Type) 
 	}}}
 }
 
+func TestODKUDirectNotNullActionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		nullRow int
+		want    string
+	}{
+		{"mixed", -1, ""},
+		{"insert", 1, "u"},
+		{"snapshot", 2, "n"},
+		{"repeat", 3, "n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+			c := arg.PreInsertCtx.OdkuActions
+			c.Constraints = c.Constraints[:1]
+			directNoopUpdate(c)
+			assert, err := function.GetFunctionByName(proc.Ctx, "assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()})
+			require.NoError(t, err)
+			for i, name := range []string{"id", "u", "n"} {
+				check := noopNotNull(t, proc, int32(i), c.OldColumns[i].Typ)
+				f := check.GetF()
+				f.Func = &plan.ObjectRef{Obj: assert.GetEncodedOverloadID(), ObjName: "assert"}
+				f.Args[1].GetLit().Value = &plan.Literal_Sval{Sval: name}
+				f.Args = append(f.Args, &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "bad_null"}}}})
+				c.InsertChecks = append(c.InsertChecks, check)
+			}
+			c.UpdateChecks = c.InsertChecks[2:] // Only n is assigned on a duplicate.
+			input := odkuActionInput(t, proc, [][9]int64{
+				{1, 10, 1, 1},
+				{2, 20, 2, 2},
+				{7, 70, 3, 3, 7, 0, 7, 70, 5},
+				{1, 10, 4, 4},
+			})
+			// A NULL u is invalid for an insert but ignored by both updates.
+			input.Vecs[1].GetNulls().Add(2, 3)
+			if tc.nullRow >= 0 {
+				input.Vecs[1].GetNulls().Add(uint64(tc.nullRow))
+				input.Vecs[2].GetNulls().Add(uint64(tc.nullRow))
+			}
+			child.WithBatchs([]*batch.Batch{input})
+			var published []resultutil.ODKURows
+			arg.PublishODKURows = func(n resultutil.ODKURows) error { published = append(published, n); return nil }
+			require.NoError(t, arg.Prepare(proc))
+			require.True(t, arg.ctr.actions.directInsert)
+			require.Equal(t, int32(3), arg.ctr.actions.noopOrdinal)
+			out, err := arg.Call(proc)
+			if tc.want != "" {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError), "%v", err)
+				require.EqualError(t, err, moerr.NewBadNullError(proc.Ctx, tc.want).Error())
+				require.Nil(t, out.Batch)
+				require.Empty(t, published)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, out.Batch)
+			for i, want := range [][]int64{{1, 2, 7}, {10, 20, 70}, {4, 2, 3}, {4, 2, 3}} {
+				require.Equal(t, want, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[i]))
+			}
+			out, err = arg.Call(proc)
+			require.NoError(t, err)
+			require.Nil(t, out.Batch)
+			require.Equal(t, []resultutil.ODKURows{{Records: 4, Changed: 2}}, published)
+		})
+	}
+}
+
 func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
 	for _, keys := range []int{1, 2} {
 		t.Run(fmt.Sprintf("keys=%d", keys), func(t *testing.T) {

@@ -30,8 +30,16 @@ import (
 // only an exact scalar NOT NULL assertion omits an expression executor.
 type Check struct {
 	nonNullColumn int32
+	badNull       bool
 	message       string
 	executor      colexec.ExpressionExecutor
+}
+
+func (check Check) nullError(proc *process.Process) error {
+	if check.badNull {
+		return moerr.NewBadNullError(proc.Ctx, check.message)
+	}
+	return moerr.NewConstraintViolation(proc.Ctx, check.message)
 }
 
 // FreeChecks releases the executors owned by checks. It is safe to call again.
@@ -93,19 +101,34 @@ func validateCheck(e *plan.Expr, leftTypes, rightTypes []types.Type, proc *proce
 
 func directNotNullCheck(e *plan.Expr, leftTypes []types.Type) (Check, bool) {
 	f := e.GetF()
-	if f == nil || f.Func == nil || len(f.Args) != 2 || len(f.AggConfig) != 0 || e.Typ.Id != int32(types.T_bool) {
+	if f == nil || f.Func == nil || len(f.AggConfig) != 0 || e.Typ.Id != int32(types.T_bool) {
 		return Check{}, false
 	}
 	id, index := function.DecodeOverloadID(f.Func.Obj)
-	if id != function.CHECK_CONSTRAINT_ASSERT || index != 0 || f.Func.ObjName != "_check_constraint_assert" {
+	switch id {
+	case function.CHECK_CONSTRAINT_ASSERT:
+		if index != 0 || f.Func.ObjName != "_check_constraint_assert" || len(f.Args) != 2 {
+			return Check{}, false
+		}
+	case function.ASSERT:
+		// odkuActionChecks emits assert(isnotnull(col), name, 'bad_null').
+		// Other diagnostics on the same overload must keep their executor.
+		if index != 2 || f.Func.ObjName != "assert" || len(f.Args) != 3 {
+			return Check{}, false
+		}
+		kind := f.Args[2].GetLit()
+		if kind == nil || kind.Isnull || kind.GetSval() != "bad_null" || f.Args[2].Typ.Id != int32(types.T_varchar) {
+			return Check{}, false
+		}
+	default:
 		return Check{}, false
 	}
 	inner := f.Args[0].GetF()
 	if inner == nil || inner.Func == nil || len(inner.Args) != 1 || len(inner.AggConfig) != 0 || f.Args[0].Typ.Id != int32(types.T_bool) {
 		return Check{}, false
 	}
-	id, index = function.DecodeOverloadID(inner.Func.Obj)
-	if id != function.ISNOTNULL || index != 0 || inner.Func.ObjName != "isnotnull" {
+	innerID, innerIndex := function.DecodeOverloadID(inner.Func.Obj)
+	if innerID != function.ISNOTNULL || innerIndex != 0 || inner.Func.ObjName != "isnotnull" {
 		return Check{}, false
 	}
 	c := inner.Args[0].GetCol()
@@ -125,7 +148,7 @@ func directNotNullCheck(e *plan.Expr, leftTypes []types.Type) (Check, bool) {
 	if !ok {
 		return Check{}, false
 	}
-	return Check{nonNullColumn: c.ColPos, message: message.Sval}, true
+	return Check{nonNullColumn: c.ColPos, badNull: id == function.ASSERT, message: message.Sval}, true
 }
 
 // CompileChecks compiles ordered action checks under the caller's allocation account.
@@ -164,7 +187,7 @@ func EvaluateChecks(checks []Check, image, incoming *batch.Batch, proc *process.
 	for _, check := range checks {
 		if check.nonNullColumn >= 0 {
 			if image.Vecs[check.nonNullColumn].IsNull(0) {
-				return moerr.NewConstraintViolation(proc.Ctx, check.message)
+				return check.nullError(proc)
 			}
 		} else if _, err := check.executor.Eval(proc, []*batch.Batch{image, incoming}, nil); err != nil {
 			return err
@@ -206,7 +229,7 @@ func DirectNotNullChecks(checks []Check, columns []int32) bool {
 func EvaluateDirectNotNullChecksAt(checks []Check, source *batch.Batch, columns []int32, row int, proc *process.Process) error {
 	for _, check := range checks {
 		if source.Vecs[columns[check.nonNullColumn]].IsNull(uint64(row)) {
-			return moerr.NewConstraintViolation(proc.Ctx, check.message)
+			return check.nullError(proc)
 		}
 	}
 	return nil

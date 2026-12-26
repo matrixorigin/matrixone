@@ -52,8 +52,9 @@ CREATE INDEX ix_same ON pairs(same);
 ## 隔离实例复现
 
 在空的 v4.2.9 实例执行 `bash test/upgrade/json_array.sh seed`，各阶段在末尾追加 mysql
-客户端连接参数。停机后用修复版打开同一数据目录，等待目录升级完成，再依次执行同一脚本的
-`upgrade`、`rebuild`、`verify` 阶段。重启修复版后再次执行 `verify`。
+客户端连接参数。停机后用修复版打开同一数据目录，依次执行同一脚本的
+`upgrade`、`rebuild`、`verify` 阶段。每个阶段最多等待 120 秒，确认 4.2.10 的目录升级
+已完成（version=4.0.6，version_offset=6，state=2）。重启修复版后再次执行 `verify`。
 
 两种生成列的旧行 1（`[]` 和 `[2]`）与对照行 2（两个 `[]`）原先都为真。
 升级后仅旧行 1 与实时比较不符，新插入的相同输入行 3 为假。重算后索引与全表扫描

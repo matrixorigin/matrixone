@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -3220,6 +3221,31 @@ func TestBuiltInInternalCharacterSet(t *testing.T) {
 	}
 }
 
+func TestBuiltInInternalCharacterSetTableDefault(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	extra := &api.SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}}
+	data, err := extra.Marshal()
+	require.NoError(t, err)
+	typ := types.T_varchar.ToType()
+	bin := types.New(types.T_varchar, 10, types.UTF8MB4BinColumnScale)
+	ci := typ
+	ci.Charset = types.CharsetUTF8
+	encoded := make([]string, 0, 4)
+	for _, col := range []types.Type{typ, bin, ci, types.T_varbinary.ToType()} {
+		raw, err := col.Marshal()
+		require.NoError(t, err)
+		encoded = append(encoded, string(raw))
+	}
+	check := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), encoded, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{string(data)}, nil),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1001, 1, 3, 0}, []bool{false, false, false, true}),
+		builtInInternalCharacterSet)
+	defer check.Free()
+	ok, diagnostic := check.Run()
+	require.True(t, ok, diagnostic)
+}
+
 func TestCharUsingUTF8Warnings(t *testing.T) {
 	for _, arity := range []int{2, 3} {
 		t.Run(fmt.Sprintf("args%d", arity), func(t *testing.T) {
@@ -3268,4 +3294,26 @@ func TestCharUsingUTF8Warnings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuiltInInternalCharacterSetUnmarkedOverride(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	extra := &api.SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}}
+	data, err := extra.Marshal()
+	require.NoError(t, err)
+	typ := types.T_varchar.ToType()
+	raw, err := typ.Marshal()
+	require.NoError(t, err)
+	ddl := `CREATE TABLE "t" (a VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, c VARCHAR(20) COLLATE utf8_bin,
+		d VARCHAR(20) COLLATE utf8_general_ci, e VARCHAR(20) COLLATE utf8_unicode_ci, f VARCHAR(20) COLLATE utf8mb3_bin,
+		g VARCHAR(20) COLLATE utf8mb3_general_ci, h VARCHAR(20) COLLATE utf8mb3_unicode_ci) DEFAULT CHARSET=latin1`
+	check := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestConstInput(typ, []string{string(raw)}, nil),
+		NewFunctionTestConstInput(typ, []string{string(data)}, nil),
+		NewFunctionTestInput(typ, []string{ddl, ddl, ddl, ddl, ddl, ddl, ddl, ddl, "CREATE TABLE t (b VARCHAR(20)) DEFAULT CHARSET=latin1"}, nil),
+		NewFunctionTestInput(typ, []string{"a", "B", "C", "d", "e", "f", "g", "h", "b"}, nil),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1001, 1002, 0, 1003, 1004, 0, 1003, 1004, 1001}, nil), builtInInternalCharacterSet)
+	defer check.Free()
+	ok, diagnostic := check.Run()
+	require.True(t, ok, diagnostic)
 }
