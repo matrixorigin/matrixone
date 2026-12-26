@@ -16625,10 +16625,13 @@ func appendSelectListWithGroupingOrder(
 					return nil, err
 				}
 			} else {
-				for _, column := range columns {
-					if selectList, err = appendSelectListWithGroupingOrder(builder, ctx, selectList, 0, tree.SelectExpr{Expr: column}); err != nil {
+				recorded := recordedSampleHeadings(&exprs[exprIdx], len(columns))
+				for i, column := range columns {
+					item := []tree.SelectExpr{{Expr: column, ImplicitOutput: recorded[i]}}
+					if selectList, err = appendSelectListWithGroupingOrder(builder, ctx, selectList, 0, item...); err != nil {
 						return nil, err
 					}
+					recorded[i] = item[0].ImplicitOutput
 				}
 			}
 
@@ -16860,6 +16863,21 @@ type selectOutputHeading struct {
 
 func (o *selectOutputHeading) ImplicitHeading() string { return o.heading }
 
+type sampleOutputHeadings struct {
+	columns []tree.ImplicitSelectOutput
+}
+
+func (o *sampleOutputHeadings) ImplicitHeading() string { return "" }
+
+func recordedSampleHeadings(item *tree.SelectExpr, count int) []tree.ImplicitSelectOutput {
+	if recorded, ok := item.ImplicitOutput.(*sampleOutputHeadings); ok && len(recorded.columns) == count {
+		return recorded.columns
+	}
+	recorded := &sampleOutputHeadings{columns: make([]tree.ImplicitSelectOutput, count)}
+	item.ImplicitOutput = recorded
+	return recorded.columns
+}
+
 func stableSelectHeading(item *tree.SelectExpr, expr tree.Expr) (string, headingProvenance) {
 	if recorded, ok := item.ImplicitOutput.(*selectOutputHeading); ok {
 		return recorded.heading, recorded.provenance
@@ -16877,7 +16895,7 @@ func recordSelectHeadings(exprs tree.SelectExprs) {
 			continue
 		}
 		switch exprs[i].Expr.(type) {
-		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal:
+		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal, *tree.SampleExpr:
 			continue
 		}
 		stableSelectHeading(&exprs[i], exprs[i].Expr)
