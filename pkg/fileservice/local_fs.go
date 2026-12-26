@@ -414,7 +414,11 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	return
 }
 
-func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
+func (l *LocalFS) Read(ctx context.Context, vector *IOVector) error {
+	return readWithStreamCleanup(ctx, vector, l.readEntries)
+}
+
+func (l *LocalFS) readEntries(ctx context.Context, vector *IOVector) (err error) {
 	defer vector.releaseSourceRead()
 	defer func() { vector.diskSource = nil }()
 	// Cache updates are deferred below. Keep the merge generation active until
@@ -776,7 +780,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 					return err
 				}
 				entry.Data = data
-				entry.Size = int64(len(data))
+				entry.resolveReadToEnd(len(data))
 
 			} else {
 				if cap(entry.Data) < int(entry.Size) {

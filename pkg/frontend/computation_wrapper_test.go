@@ -307,12 +307,16 @@ func newPreparedExecuteEnvForSQLWithCompilerContext(
 	stmtID uint32,
 	sql string,
 	compilerContext plan2.CompilerContext,
+	beforePrepare ...func(context.Context, *Session),
 ) (*Session, *PrepareStmt, *TxnComputationWrapper, *ExecCtx) {
 	ctx := statistic.ContextWithStatsInfo(context.Background(), statistic.NewStatsInfo())
 	ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
 
 	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	for _, setup := range beforePrepare {
+		setup(ctx, ses)
+	}
 	proc := ses.GetProc()
 	require.NotNil(t, proc)
 	proc.Base.SessionInfo.StorageEngine = &disttae.Engine{}
