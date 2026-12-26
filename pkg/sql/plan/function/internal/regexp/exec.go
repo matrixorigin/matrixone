@@ -132,7 +132,7 @@ func crlfBetween(f lazyFlag) bool {
 	return rune(f>>32) == '\r' && rune(f) == '\n'
 }
 
-func (f lazyFlag) match(op syntax.EmptyOp, mode LineMode) bool {
+func (f lazyFlag) match(op syntax.EmptyOp, mode LineMode, unicodeWordBoundary bool) bool {
 	if mode != UnixLines && op&(syntax.EmptyBeginLine|syntax.EmptyEndLine) != 0 {
 		r1, r2 := rune(f>>32), rune(f)
 		if op&syntax.EmptyBeginLine != 0 {
@@ -183,7 +183,11 @@ func (f lazyFlag) match(op syntax.EmptyOp, mode LineMode) bool {
 	if op == 0 {
 		return true
 	}
-	if syntax.IsWordChar(r1) != syntax.IsWordChar(r2) {
+	wordBefore, wordAfter := syntax.IsWordChar(r1), syntax.IsWordChar(r2)
+	if unicodeWordBoundary {
+		wordBefore, wordAfter = isUnicodeWordChar(r1), isUnicodeWordChar(r2)
+	}
+	if wordBefore != wordAfter {
 		op &^= syntax.EmptyWordBoundary
 	} else {
 		op &^= syntax.EmptyNoWordBoundary
@@ -367,7 +371,7 @@ Again:
 		pc = i.Arg
 		goto Again
 	case syntax.InstEmptyWidth:
-		if cond.match(syntax.EmptyOp(i.Arg), m.re.lineMode) {
+		if cond.match(syntax.EmptyOp(i.Arg), m.re.lineMode, m.re.unicodeWordBoundary) {
 			pc = i.Out
 			goto Again
 		}
@@ -455,7 +459,7 @@ func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap in
 	pc := re.onepass.Start
 	inst := &re.onepass.Inst[pc]
 	// If there is a simple literal prefix, skip over it.
-	if pos == 0 && flag.match(syntax.EmptyOp(inst.Arg), re.lineMode) &&
+	if pos == 0 && flag.match(syntax.EmptyOp(inst.Arg), re.lineMode, re.unicodeWordBoundary) &&
 		len(re.prefix) > 0 && i.canCheckPrefix() {
 		// Match requires literal prefix; fast search for it.
 		if !i.hasPrefix(re) {
@@ -503,7 +507,7 @@ func (re *Regexp) doOnePass(ir io.RuneReader, ib []byte, is string, pos, ncap in
 		case syntax.InstNop:
 			continue
 		case syntax.InstEmptyWidth:
-			if !flag.match(syntax.EmptyOp(inst.Arg), re.lineMode) {
+			if !flag.match(syntax.EmptyOp(inst.Arg), re.lineMode, re.unicodeWordBoundary) {
 				goto Return
 			}
 			continue
