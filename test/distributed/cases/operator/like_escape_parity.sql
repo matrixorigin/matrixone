@@ -37,7 +37,9 @@ set @like_backslash_pattern = null;
 -- 多段常量模式只应删除包含单个反斜杠且后面有 log 的行。
 drop table if exists like_escape_segments;
 create table like_escape_segments (id int, s varchar(64));
-insert into like_escape_segments values (1, 'a\\b log'), (2, 'a\\\\b log'), (3, 'a\\b'), (4, null);
+insert into like_escape_segments values (1, 'a\\b log'), (2, 'a\\\\b log'), (3, 'a\\b'), (4, null), (5, 'a中');
 delete from like_escape_segments where s like '%a\\\\b%log%';
+-- ILIKE 不应把转义后的 AD 当成“中”(E4 B8 AD) 的完整字符。
+delete from like_escape_segments where s ilike unhex('2561255CAD25');
 select id from like_escape_segments order by id;
 drop table like_escape_segments;

@@ -66,6 +66,11 @@ func TestLikePatternPreparation(t *testing.T) {
 		{name: "custom escape", pattern: "a!_%b", yes: "a_XXb", no: "axXXb", escape: "!", explicit: true},
 		{name: "no escape", pattern: `a\_%b`, yes: "a\\xXXb", no: "axXXb", explicit: true},
 		{name: "ILIKE segments", pattern: "A%B%C", yes: "aXXbYYc", no: "xaXXbYYc", insensitive: true},
+		{name: "ILIKE escaped partial rune", pattern: "%a%\\\xad%", yes: "A\xad", no: "a中", insensitive: true},
+		{name: "ILIKE partial rune", pattern: "%\xa9%", yes: "\xa9", no: "é", insensitive: true},
+		{name: "ILIKE split rune", pattern: "%a%\xc3\\\xa9%", yes: "A\ufffd\ufffd", no: "aé", insensitive: true},
+		{name: "ILIKE replacement rune", pattern: "%\ufffd%", yes: "\xff", no: "é", insensitive: true},
+		{name: "ILIKE escaped full rune", pattern: "%a%\\中%", yes: "A中", no: "a\xad", insensitive: true},
 		{name: "ILIKE unicode escape", pattern: "a界_%B", yes: "A_XXb", no: "AxXXb", escape: "界", explicit: true, insensitive: true},
 		{name: "NUL literal", pattern: "a%\x00%b", yes: "aX\x00Yb", no: "aXYb"},
 		{name: "segment limit boundary", pattern: "a%" + strings.Repeat("b", 64) + "%c", yes: "a" + strings.Repeat("b", 64) + "c", no: "abc"},
@@ -383,18 +388,21 @@ func TestLikeFoldedFastPathsAgainstRegexp(t *testing.T) {
 		strings.Repeat("Special Requests ", 8), "special requests",
 	}
 	generalCI := types.NewWithCharset(types.T_varchar, 256, 0, types.CharsetUTF8)
+	bin := types.NewWithCharset(types.T_varchar, 256, 0, types.CharsetUTF8MB4Bin)
 	for _, pattern := range []string{
 		"", "%", "_", "s", "special", "_pecial", "%requests", "special_",
 		"special%", "%special%", "%special_", "_pecial%", "%special%requests%",
-		"special%requests", "%SPÉCIAL%",
+		"special%requests", "%SPÉCIAL%", `%spe\cial%re\quests%`,
 	} {
 		for _, tc := range []struct {
 			name string
+			typ  types.Type
 			fold likeFoldMode
 			fn   func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error
 		}{
-			{"LIKE general_ci", likeFoldGeneralCI, op.likeFn},
-			{"ILIKE", likeFoldILike, op.iLikeFn},
+			{"LIKE general_ci", generalCI, likeFoldGeneralCI, op.likeFn},
+			{"LIKE utf8mb4_bin", bin, likeFoldNone, op.likeFn},
+			{"ILIKE", generalCI, likeFoldILike, op.iLikeFn},
 		} {
 			want := make([]bool, len(values))
 			for row, value := range values {
@@ -404,11 +412,14 @@ func TestLikeFoldedFastPathsAgainstRegexp(t *testing.T) {
 				require.NoError(t, err)
 			}
 			tcc := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(generalCI, values, nil),
-				NewFunctionTestConstInput(generalCI, []string{pattern}, nil),
+				NewFunctionTestInput(tc.typ, values, nil),
+				NewFunctionTestConstInput(tc.typ, []string{pattern}, nil),
 			}, NewFunctionTestResult(types.T_bool.ToType(), false, want, nil), tc.fn)
 			ok, info := tcc.Run()
+			// Decoding may compact a folded copy, never the input vector.
+			after := string(tcc.parameters[1].GetBytesAt(0))
 			tcc.Free()
+			require.Equal(t, pattern, after, tc.name)
 			require.True(t, ok, "%s %q: %s", tc.name, pattern, info)
 		}
 	}

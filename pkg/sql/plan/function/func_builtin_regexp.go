@@ -992,6 +992,13 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
+	// Byte searches must start and end on character boundaries. The regexp
+	// matcher decodes malformed bytes as RuneError, also matching a literal
+	// RuneError. Check before unescaping can join two partial encodings.
+	// general_ci already maps each malformed byte to a complete weight rune.
+	if fold != likeFoldGeneralCI && (!utf8.Valid(pat) || bytes.Contains(pat, []byte("\uFFFD"))) {
+		return false, nil
+	}
 	pat = likeFoldValue(fold, pat)
 	specialFnForV := likeRowFolder(fold)
 
@@ -1170,17 +1177,29 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				return true, nil
 			}
 		} else if c0 == '%' && c1 == '%' && bytes.IndexByte(pat, '_') < 0 {
-			if bytes.IndexByte(pat, DefaultEscapeChar) >= 0 {
-				// A possibly escaped '%' needs the general matcher. Otherwise
-				// every '%' is a separator and we can unescape the literals once.
-				if bytes.Contains(pat, []byte{DefaultEscapeChar, '%'}) {
+			if i := bytes.IndexByte(pat, DefaultEscapeChar); i >= 0 {
+				// Check before decoding. A possibly escaped '%' needs
+				// the general matcher, all other '%' bytes are separators.
+				if bytes.Contains(pat[i:], []byte{DefaultEscapeChar, '%'}) {
 					return false, nil
 				}
-				pat = functionUtil.RemoveEscapeChar(pat, DefaultEscapeChar)
+				// Only these folds own their output. Never modify the
+				// pattern borrowed from the input vector.
+				if fold == likeFoldGeneralCI || fold == likeFoldILike {
+					pat = functionUtil.RemoveEscapeCharInPlace(pat, DefaultEscapeChar)
+				} else {
+					pat = functionUtil.RemoveEscapeChar(pat, DefaultEscapeChar)
+				}
 			}
-			// Consecutive wildcards need no empty search segments.
-			subpats := bytes.FieldsFunc(pat, func(r rune) bool { return r == '%' })
-			return true, likeSegmentRows(ctx, p1, rs, length, subpats, fold, specialFnForV)
+			var segments [][]byte
+			for rest := pat[1:]; len(rest) > 0; {
+				var part []byte
+				part, rest, _ = bytes.Cut(rest, []byte{'%'})
+				if len(part) != 0 {
+					segments = append(segments, part)
+				}
+			}
+			return true, likeSegmentRows(ctx, p1, rs, length, segments, fold, specialFnForV)
 		}
 	}
 	return optimizeAnchoredLikeSegments(ctx, p1, rs, pat, length, specialFnForV)
