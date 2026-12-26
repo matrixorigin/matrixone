@@ -96,6 +96,10 @@ create table cb(id int primary key, aid int, foreign key(aid) references ca(id) 
 alter table ca add constraint ab foreign key(bid) references cb(id) on delete cascade;
 insert into ca values(1,null);
 insert into cb values(1,1);
+-- The old row is covered, but the new reference would lose its parent.
+replace into ca values(1,1);
+select * from ca;
+select * from cb;
 insert into ca values(2,1);
 insert into cb values(2,2);
 insert into ca values(3,2);
@@ -107,6 +111,27 @@ select * from cb order by id;
 -- All matching rows are now covered, including the back edge.
 delete from ca;
 select count(*) from cb;
+
+-- Two different actions reach a parent of the replacement.
+create table rp(id int primary key, rid int, grp int, u int unique);
+create table rq(id int primary key, owner_id int unique, grp int, via int, aux int, unique key ug(grp,id),
+    foreign key(owner_id) references rp(id) on delete set null,
+    foreign key(via) references rp(id) on delete cascade,
+    foreign key(aux) references rp(id) on delete set null);
+alter table rp add constraint owner_ref foreign key(rid) references rq(owner_id);
+alter table rp add constraint grp_ref foreign key(grp) references rq(grp);
+insert into rp values(1,null,null,11),(2,null,null,22),(3,null,null,33);
+insert into rq values(10,1,5,null,null),(20,2,5,1,null),(30,null,6,1,null),(40,3,null,null,1);
+-- SET NULL removes the first reference. CASCADE removes the last witness for group 6.
+replace into rp values(1,1,null,11);
+replace into rp values(1,null,6,11);
+select * from rp order by id;
+select * from rq order by id;
+-- The displaced input only deletes. Row 10 still provides group 5 and row 40
+-- still provides owner 3 even though both rows were updated.
+replace into rp values(1,1,null,11),(4,3,5,11);
+select * from rp order by id;
+select * from rq order by id;
 
 -- Two self edges can alternate. Avoid independent recursive sources.
 create table edge(id int primary key, x int, y int,

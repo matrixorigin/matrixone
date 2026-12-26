@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 10 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 11 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -87,6 +87,30 @@ column, checking each active proposal against it with NULL-safe equality. Equal
 proposals share the slot. Reject conflicts before the write. Publish one update
 source step per table and reuse it for dependents. This plan-level ownership
 avoids a second execution ledger. Remapping must preserve every sink dependency.
+
+### References from the replacement row
+
+REPLACE locks and checks input references against the initial snapshot. A
+cascade can then remove the last parent of a new row. For example, replacing
+P(1) deletes C(10) through C.parent, even if the new P(1) references C(10).
+Coverage of the old P(1) says nothing about the validity of its replacement.
+
+Recheck only references to a table with a deletion stream or an assignment
+to a referenced column. Read the locked input of MULTI_UPDATE. A NULL insert
+PK marks a delete-only row. A NULL reference component satisfies MATCH SIMPLE.
+For a unique key, only references matching an old key of a deleted or rewritten
+row can lose their parent. This needs no additional table scan. For a
+non-unique prefix, scan the parent once and exclude the deleted and rewritten
+row IDs. Any remaining match suffices. In both cases, also accept a match
+against the final key of any rewritten row, using the original slots for
+unchanged components. Report 1452 and roll back the statement if no match
+remains. Self references keep their existing post-execution check.
+
+Use the existing spillable shared source for the locked input and for an
+update stream read as both old and final keys. A slow consumer waiting on
+the cascade must not block the producer needed to finish that cascade.
+
+### Deletion sets and survivor updates
 
 The deletion graph starts with admitted rows. Ordinary DELETE admits all
 selected rows and checks external RESTRICT references against surviving

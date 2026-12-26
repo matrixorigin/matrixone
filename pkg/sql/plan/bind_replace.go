@@ -126,13 +126,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		selectNode = builder.qry.Nodes[lastNodeID]
 	}
 
-	// Enforce child->parent foreign keys on the inserted image with the same
-	// row-scoped per-FK MARK-join assert the modern INSERT path uses. REPLACE always
-	// inserts the new row (after deleting any conflicting row), so asserting the new
-	// row's FKs covers both the insert-only and the conflict-replace cases: a missing
-	// parent fails the statement, a NULL FK column satisfies MATCH SIMPLE, and a
-	// self-referencing FK is left to the post-execution DetectSql in
-	// bindAndOptimizeReplaceQuery.
+	// Lock and check input references against the snapshot. A cascade can
+	// invalidate that proof, so check the final writers again for those keys.
 	if fkEnabled, fkErr := builder.modernInsertFkCheckEnabled(tableDef); fkErr != nil {
 		return 0, fkErr
 	} else if fkEnabled {
@@ -1203,7 +1198,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		builder.keepSinkColumns(actionSinkID)
 		actionStep := builder.appendStep(actionSinkID)
 
-		if err := builder.bindDeleteActions(bindCtx, objRef, tableDef, actionStep, false); err != nil {
+		actions, err := builder.bindDeleteActions(bindCtx, objRef, tableDef, actionStep, false)
+		if err != nil {
+			return 0, err
+		}
+		if err := builder.checkReplaceReferences(bindCtx, tableDef, sharedStep, newPkIdx, actions); err != nil {
 			return 0, err
 		}
 

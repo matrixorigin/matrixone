@@ -636,7 +636,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		if err := builder.recordDeleteIndexMaintenance(step, irregularIndexes, table, ref, colName2Idx[0][table.Pkey.PkeyColName]); err != nil {
 			return 0, err
 		}
-		if err := builder.bindDeleteActions(bindCtx, ref, table, step, unrestricted); err != nil {
+		if _, err := builder.bindDeleteActions(bindCtx, ref, table, step, unrestricted); err != nil {
 			return 0, err
 		}
 		lastNodeID = builder.appendDeleteRowScan(bindCtx, step, tag)

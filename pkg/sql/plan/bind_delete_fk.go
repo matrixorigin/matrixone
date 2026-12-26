@@ -24,7 +24,7 @@ import (
 
 // DELETE and REPLACE both own their root writes in MULTI_UPDATE. Discover
 // permanent victims before planning any writes to surviving child rows.
-func (builder *QueryBuilder) bindDeleteActions(bindCtx *BindContext, objRef *ObjectRef, tableDef *TableDef, actionStep int32, unrestricted bool) error {
+func (builder *QueryBuilder) bindDeleteActions(bindCtx *BindContext, objRef *ObjectRef, tableDef *TableDef, actionStep int32, unrestricted bool) (map[uint64]*deleteActionTarget, error) {
 	delCtx := getDmlPlanCtx()
 	defer putDmlPlanCtx(delCtx)
 	delCtx.objRef = objRef
@@ -32,14 +32,17 @@ func (builder *QueryBuilder) bindDeleteActions(bindCtx *BindContext, objRef *Obj
 	delCtx.sourceStep = actionStep
 	delCtx.rowIdPos = getRowIdPos(tableDef)
 	if delCtx.rowIdPos < 0 {
-		return moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", tableDef.Name)
+		return nil, moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", tableDef.Name)
 	}
 	delCtx.isDeleteWithoutFilters = unrestricted
 	delCtx.deleteActions = make(map[uint64]*deleteActionTarget)
 	if err := builder.bindCascadeSources(bindCtx, delCtx); err != nil {
-		return err
+		return nil, err
 	}
-	return builder.appendDeleteActions(bindCtx, delCtx)
+	if err := builder.appendDeleteActions(bindCtx, delCtx); err != nil {
+		return nil, err
+	}
+	return delCtx.deleteActions, nil
 }
 
 // A child can be reached through different parents of the same cascade.
@@ -57,11 +60,34 @@ type deleteActionTarget struct {
 	step      int32
 }
 
+func (t *deleteActionTarget) rewritesKey(ids []uint64) bool {
+	if t == nil || len(t.matches) == 0 {
+		return false
+	}
+	if t.positions == nil {
+		return true // No column-level proof that the key is stable.
+	}
+	return slices.ContainsFunc(ids, func(id uint64) bool {
+		_, changed := t.positions[id]
+		return changed
+	})
+}
+
 // SET NULL chains require only existence tests. A generated key can
 // produce a non-NULL value, which CASCADE must carry downstream.
 type deleteKeyUpdate struct {
 	pos        int32
 	carryValue bool
+}
+
+// A tracked column is bound to its final slot only after the update is planned.
+func (b *QueryBuilder) updatedKeyColumn(t *deleteActionTarget, scan, tag int32, id uint64) (*Expr, error) {
+	update, ok := t.positions[id]
+	cols := b.qry.Nodes[scan].ProjectList
+	if !ok || update.pos < 0 || int(update.pos) >= len(cols) {
+		return nil, moerr.NewInternalErrorf(b.GetContext(), "missing updated foreign key column for %s", t.table.Name)
+	}
+	return GetColExpr(cols[update.pos].Typ, tag, update.pos), nil
 }
 
 type deleteActionMatch struct {
@@ -284,15 +310,14 @@ func (builder *QueryBuilder) appendDeleteMatch(
 		if m.update == nil || (!distinct && i != m.trigger) {
 			continue
 		}
-		update, ok := m.update.positions[m.fk.ForeignCols[i]]
-		if !ok && i != m.trigger {
+		id := m.fk.ForeignCols[i]
+		if _, ok := m.update.positions[id]; !ok && i != m.trigger {
 			continue // this component cannot change
 		}
-		pos := update.pos
-		if !ok || pos < 0 || int(pos) >= len(builder.qry.Nodes[parent].ProjectList) {
-			return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "missing updated foreign key column for %s", m.parent.Name)
+		col, err := builder.updatedKeyColumn(m.update, parent, parentTag, id)
+		if err != nil {
+			return 0, deleteAssignment{}, err
 		}
-		col := GetColExpr(builder.qry.Nodes[parent].ProjectList[pos].Typ, parentTag, pos)
 		unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(key), col})
 		if err != nil {
 			return 0, deleteAssignment{}, err
@@ -302,7 +327,7 @@ func (builder *QueryBuilder) appendDeleteMatch(
 			return 0, deleteAssignment{}, err
 		}
 		changes = append(changes, changed)
-		if i == m.trigger && m.fk.OnUpdate == plan.ForeignKeyDef_CASCADE && (update.carryValue || distinct) {
+		if i == m.trigger && m.fk.OnUpdate == plan.ForeignKeyDef_CASCADE && (m.update.positions[id].carryValue || distinct) {
 			value = DeepCopyExpr(col)
 			marker = DeepCopyExpr(changed)
 		}
@@ -656,6 +681,12 @@ func (builder *QueryBuilder) appendDeleteCheck(
 	if err != nil {
 		return err
 	}
+	builder.appendFKViolation(bindCtx, node, fail)
+	return nil
+}
+
+// Evaluate the typed assertion only for rows that failed the check.
+func (builder *QueryBuilder) appendFKViolation(bindCtx *BindContext, node int32, fail *Expr) {
 	node = builder.appendNode(&Node{
 		NodeType:    plan.Node_PROJECT,
 		Children:    []int32{node},
@@ -663,5 +694,4 @@ func (builder *QueryBuilder) appendDeleteCheck(
 		BindingTags: []int32{builder.genNewBindTag()},
 	}, bindCtx)
 	builder.appendStep(node)
-	return nil
 }

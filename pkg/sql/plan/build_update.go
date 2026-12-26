@@ -655,19 +655,7 @@ func (up *dmlPlanCtx) canLookupParentKey(builder *QueryBuilder, bindCtx *BindCon
 	if _, deleted := builder.deleteStreams[parent]; deleted {
 		return false, nil
 	}
-	target := up.deleteActions[parent]
-	if target == nil || len(target.matches) == 0 {
-		return true, nil
-	}
-	if target.positions == nil {
-		return false, nil
-	}
-	for _, id := range fk.ForeignCols {
-		if _, changes := target.positions[id]; changes {
-			return false, nil
-		}
-	}
-	return true, nil
+	return !up.deleteActions[parent].rewritesKey(fk.ForeignCols), nil
 }
 
 // An outgoing parent can be checked against the current snapshot only when
@@ -802,11 +790,7 @@ func appendOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext, last, r
 		if err != nil {
 			return -1, rowTag, err
 		}
-		assertions[i], err = BindFuncExprImplByPlanExpr(ctx, "assert", []*Expr{
-			allowed,
-			makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails"),
-			makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
-		})
+		assertions[i], err = builder.assertParentExists(allowed)
 		if err != nil {
 			return -1, rowTag, err
 		}

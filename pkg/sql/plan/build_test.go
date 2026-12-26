@@ -4616,7 +4616,6 @@ func TestDeleteCascadeBackEdge(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	cleanupMockProcess(t, mock.ctxt.GetProcess())
 	parent, child := mock.ctxt.tables["replace_fk_p"], mock.ctxt.tables["replace_fk_c"]
-	child.Fkeys[0].OnDelete = plan.ForeignKeyDef_CASCADE
 	child.RefChildTbls = []uint64{parent.TblId}
 	parent.Fkeys = []*plan.ForeignKeyDef{{
 		Name: "back", Cols: []uint64{parent.Cols[0].ColId},
@@ -4624,16 +4623,36 @@ func TestDeleteCascadeBackEdge(t *testing.T) {
 		OnDelete: plan.ForeignKeyDef_CASCADE,
 	}}
 
-	for _, stmt := range []string{
-		"delete from replace_fk_p where id = 1",
-		"replace into replace_fk_p values (1,'x')",
+	const replace = "replace into replace_fk_p values (1,'x')"
+	for _, tc := range []struct {
+		stmt    string
+		action  plan.ForeignKeyDef_RefAction
+		recheck bool
+	}{
+		{"delete from replace_fk_p where id = 1", plan.ForeignKeyDef_CASCADE, false},
+		{replace, plan.ForeignKeyDef_CASCADE, true},
+		{replace, plan.ForeignKeyDef_SET_NULL, false}, // child.pid changes, child.id survives
 	} {
-		p, err := runOneStmt(mock, t, stmt)
-		require.NoError(t, err, stmt)
+		child.Fkeys[0].OnDelete = tc.action
+		p, err := runOneStmt(mock, t, tc.stmt)
+		require.NoError(t, err, tc.stmt)
 		q := p.GetQuery()
 		requireQueryStepDependenciesAcyclic(t, q)
-		require.True(t, updateFkPlanContainsTypedAssert(q, "fk_action_not_supported"), stmt)
-		require.True(t, hasJoinType(q, plan.Node_ANTI), stmt)
+		if tc.action == plan.ForeignKeyDef_CASCADE {
+			require.True(t, updateFkPlanContainsTypedAssert(q, "fk_action_not_supported"), tc.stmt)
+			require.True(t, hasJoinType(q, plan.Node_ANTI), tc.stmt)
+		}
+		// Admission is a filter earlier in the graph. A final check owns
+		// a violation step and needs no additional scan for a unique key.
+		var recheck bool
+		for _, step := range q.Steps {
+			root := q.Nodes[step]
+			if root.NodeType == plan.Node_PROJECT && fkNodeContainsTypedAssert(root, foreignKeyNoReferencedRowAssert) {
+				recheck = true
+				require.Zero(t, countReachableNodeType(&Query{Steps: []int32{step}, Nodes: q.Nodes}, plan.Node_TABLE_SCAN))
+			}
+		}
+		require.Equal(t, tc.recheck, recheck, "%s (%s)", tc.stmt, tc.action)
 	}
 }
 

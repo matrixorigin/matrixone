@@ -117,6 +117,14 @@ create table cb(id int primary key, aid int, foreign key(aid) references ca(id) 
 alter table ca add constraint ab foreign key(bid) references cb(id) on delete cascade;
 insert into ca values(1,null);
 insert into cb values(1,1);
+replace into ca values(1,1);
+Cannot add or update a child row: a foreign key constraint fails
+select * from ca;
+id    bid
+1    null
+select * from cb;
+id    aid
+1    1
 insert into ca values(2,1);
 insert into cb values(2,2);
 insert into ca values(3,2);
@@ -139,6 +147,40 @@ delete from ca;
 select count(*) from cb;
 count(*)
 0
+create table rp(id int primary key, rid int, grp int, u int unique);
+create table rq(id int primary key, owner_id int unique, grp int, via int, aux int, unique key ug(grp,id),
+foreign key(owner_id) references rp(id) on delete set null,
+foreign key(via) references rp(id) on delete cascade,
+foreign key(aux) references rp(id) on delete set null);
+alter table rp add constraint owner_ref foreign key(rid) references rq(owner_id);
+alter table rp add constraint grp_ref foreign key(grp) references rq(grp);
+insert into rp values(1,null,null,11),(2,null,null,22),(3,null,null,33);
+insert into rq values(10,1,5,null,null),(20,2,5,1,null),(30,null,6,1,null),(40,3,null,null,1);
+replace into rp values(1,1,null,11);
+Cannot add or update a child row: a foreign key constraint fails
+replace into rp values(1,null,6,11);
+Cannot add or update a child row: a foreign key constraint fails
+select * from rp order by id;
+id    rid    grp    u
+1    null    null    11
+2    null    null    22
+3    null    null    33
+select * from rq order by id;
+id    owner_id    grp    via    aux
+10    1    5    null    null
+20    2    5    1    null
+30    null    6    1    null
+40    3    null    null    1
+replace into rp values(1,1,null,11),(4,3,5,11);
+select * from rp order by id;
+id    rid    grp    u
+2    null    null    22
+3    null    null    33
+4    3    5    11
+select * from rq order by id;
+id    owner_id    grp    via    aux
+10    null    5    null    null
+40    3    null    null    null
 create table edge(id int primary key, x int, y int,
 foreign key(x) references edge(id) on delete cascade,
 foreign key(y) references edge(id) on delete cascade);

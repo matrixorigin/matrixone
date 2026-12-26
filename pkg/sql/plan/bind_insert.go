@@ -1709,6 +1709,14 @@ func (builder *QueryBuilder) appendChildFKMatch(
 	return builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
 }
 
+func (builder *QueryBuilder) assertParentExists(ok *Expr) (*Expr, error) {
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+		ok,
+		makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails"),
+		makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
+	})
+}
+
 // buildModernChildFkAssert enforces the modern plain-INSERT child→parent foreign-key
 // check entirely in the data flow: for every row whose foreign key has no matching
 // parent the statement fails. It is binding-tagged (so it survives the full optimizer
@@ -1742,12 +1750,9 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 		return lastNodeID, selectTag, nil // only self-referencing FKs: nothing to assert here
 	}
 
-	errExpr := makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails")
 	assertConds := make([]*plan.Expr, len(oks))
 	for i, ok := range oks {
-		assertConds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*plan.Expr{
-			ok, DeepCopyExpr(errExpr), makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
-		})
+		assertConds[i], err = builder.assertParentExists(ok)
 		if err != nil {
 			return 0, 0, err
 		}
