@@ -1701,29 +1701,40 @@ func TestJsonArrayAppend(t *testing.T) {
 	t.Run("prepared decimal spellings", func(t *testing.T) {
 		v := vector.NewVec(types.T_text.ToType())
 		defer v.Free(proc.Mp())
-		require.NoError(t, vector.AppendStringList(v, []string{"0012.30", "+.50", "-000.00", "12.", "+01.e-2", "+01.E-2", "1230E-2", "0"}, nil, proc.Mp()))
+		require.NoError(t, vector.AppendStringList(v, []string{"0012.30", "+.50", "-000.00", "12.", "+01.e-2", "+01.E-2", "0"}, nil, proc.Mp()))
 		v.SetPrepareParamKind(vector.PrepareParamDecimal)
 		op := newOpBuiltInJsonSet()
-		for row, want := range []string{"12.30", "0.50", "-0.00", "12", "1e-2", "1e-2", "1230e-2", "0"} {
+		for row, want := range []string{"12.30", "0.50", "-0.00", "12", "1e-2", "1e-2", "0"} {
 			value, err := op.buildJsonModifyValue(proc, v, row, bytejson.JsonModifyArrayAppend)
 			require.NoError(t, err)
 			require.Equal(t, bytejson.TpCodeDecimal, value.Type)
 			require.Equal(t, want, value.String())
 		}
 
-		storedValue, err := op.buildJsonModifyValue(proc, v, 6, bytejson.JsonModifyArrayAppend)
-		require.NoError(t, err)
-		doc, err := types.ParseStringToByteJson("[" + storedValue.String() + "]")
-		require.NoError(t, err)
 		equalNumber, err := types.ParseStringToByteJson("12.30")
 		require.NoError(t, err)
 		differentNumber, err := types.ParseStringToByteJson("12.31")
 		require.NoError(t, err)
-		textValue, err := types.ParseStringToByteJson(`"12.30"`)
-		require.NoError(t, err)
-		require.True(t, jsonContainsValue(doc, equalNumber))
-		require.False(t, jsonContainsValue(doc, differentNumber))
-		require.False(t, jsonContainsValue(doc, textValue))
+		for _, spelling := range []string{"1230E-2", "1230e-2"} {
+			param, err := vector.NewConstBytes(types.T_text.ToType(), []byte(spelling), 1, proc.Mp())
+			require.NoError(t, err)
+			defer param.Free(proc.Mp())
+
+			text, err := op.buildJsonModifyValue(proc, param, 0, bytejson.JsonModifyArrayAppend)
+			require.NoError(t, err)
+			require.Equal(t, bytejson.TpCodeString, text.Type)
+			require.False(t, jsonContainsValue(bytejson.MergeToArray([]bytejson.ByteJson{text}), equalNumber))
+
+			param.SetPrepareParamKind(vector.PrepareParamDecimal)
+			value, err := op.buildJsonModifyValue(proc, param, 0, bytejson.JsonModifyArrayAppend)
+			require.NoError(t, err)
+			doc := bytejson.MergeToArray([]bytejson.ByteJson{value})
+			require.Equal(t, bytejson.TpCodeDecimal, doc.GetArrayElem(0).Type)
+			require.True(t, jsonContainsValue(doc, equalNumber), spelling)
+			require.False(t, jsonContainsValue(doc, differentNumber), spelling)
+			require.False(t, jsonContainsValue(doc, text), spelling)
+			require.Equal(t, "1230e-2", value.String(), spelling)
+		}
 	})
 
 	t.Run("non-finite prepared double", func(t *testing.T) {
