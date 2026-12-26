@@ -538,6 +538,16 @@ async def test_joined_base_loads_subtype_state(asynchronous):
             assert (rows[0].salary, rows[2].salary) == (100, 300)
             assert rows[0].marker == 17
 
+            # The subclass already owns the JOIN to its base table. Neither
+            # ordering by its base nor switching to entity output adds a source.
+            query = client.query(sa.func.count()).select(Employee.salary).order_by(Person.id)
+            result = query.all()
+            rows = await result if asynchronous else result
+            assert [row[0] for row in rows] == [100]
+            result = query.select(Employee).all()
+            rows = await result if asynchronous else result
+            assert [(row[0].id, row[0].salary) for row in rows] == [(1, 100)]
+
             for target in (Person, sa.orm.aliased(Person, name="ap")):
                 result = client.query(target).filter("id = ?", 1).first()
                 employee = await result if asynchronous else result

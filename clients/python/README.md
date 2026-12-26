@@ -491,9 +491,9 @@ combine mapped properties from different sources need an explicit JOIN.
 Tables used only inside a nested SELECT stay local to that SELECT.
 
 For bulk UPDATE or DELETE, start from the table or model you intend to change.
-The SDK rejects projections that switch targets, combine sources or contain
-unverified raw SQL expressions. A source inferred only for a read cannot
-authorize a write.
+The SDK checks both the original `query()` arguments and the current projection.
+It rejects projections that switch targets, combine sources or contain unverified
+raw SQL expressions. A source inferred only for a read cannot authorize a write.
 
 **Recommended Practices:**
 - ✅ Use `session()` for multi-statement transactions

@@ -252,9 +252,9 @@ async def test_query_sources_and_write_targets(client, async_client, tables):
         with pytest.raises(ValueError, match='single target'):
             query = c.query(model).select(Link).update(label='wrong')
             query.execute() if c is client else await query.execute()
-        with pytest.raises(ValueError, match='single target'):
-            query = c.query(model, Link)
-            query.delete() if c is client else await query.delete()
+        for query in (c.query(model, Link), c.query(model, Link).select(sa.literal(1))):
+            with pytest.raises(ValueError, match='single target'):
+                query.delete() if c is client else await query.delete()
         with pytest.raises(ValueError, match='single target'):
             query = c.query(model).select(total).update(label='wrong')
             query.execute() if c is client else await query.execute()

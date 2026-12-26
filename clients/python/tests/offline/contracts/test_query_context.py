@@ -163,6 +163,8 @@ async def test_derived_alias_required_default_and_null_binds(rows, owner):
     [
         pytest.param(lambda db: db.query(Parent).select(Child), id='switched'),
         pytest.param(lambda db: db.query(Parent, Child), id='multiple'),
+        pytest.param(lambda db: db.query(Parent, Child).select(Parent.id), id='hidden-entity'),
+        pytest.param(lambda db: db.query(Parent.id + Line.parent).select(literal(1)), id='hidden-property'),
         pytest.param(lambda db: db.query(Parent, Child.id), id='mixed'),
         pytest.param(lambda db: db.query('context_parent').select(Child), id='named-entity'),
         pytest.param(lambda db: db.query('context_parent').select(Child.id), id='named-column'),
@@ -586,6 +588,7 @@ def test_write_projection_keeps_the_original_mapped_entity():
     query = client.query(Parent.id).select(Parent.id)
     expected = client.query(Parent.id).filter(Parent.id == 1).update(id=9).to_sql()
     assert query.filter(Parent.id == 1).update(id=9).to_sql() == expected
+    assert client.query(Parent.id).select(literal(1)).filter(Parent.id == 1).update(id=9).to_sql() == expected
 
 
 @pytest.mark.asyncio

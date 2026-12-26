@@ -204,6 +204,8 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
     if model is not None and len(columns) == 1:
         return query
     query.select(*columns)
+    # Replacing SELECT output cannot erase a second declared write source.
+    query._declared_projection = query._projection
     projection = query._projection.columns
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
@@ -1006,6 +1008,7 @@ class BaseMatrixOneQuery:
         self._snapshot_name = snapshot
         self._table_alias = None  # Add table alias support
         self._projection = Projection()
+        self._declared_projection = None
         self._joins = []
         self._where_conditions = []
         self._where_params = []
@@ -1131,9 +1134,15 @@ class BaseMatrixOneQuery:
         roots = _missing_sources(projected + required, self._joined_selectables)
         if not roots:
             return self
+        if len(roots) > 1:
+            # A joined-inheritance mapping supplies a JOIN and its member
+            # tables. Use the same FROM reduction as a SQLAlchemy SELECT.
+            from sqlalchemy.sql.selectable import SelectState
+
+            roots = SelectState._normalize_froms(roots)
+            if len(roots) != 1:
+                raise ValueError('Ambiguous query sources. Provide an explicit JOIN')
         root = roots.pop()
-        if roots and _missing_sources(roots, [root]):
-            raise ValueError('Ambiguous query sources. Provide an explicit JOIN')
         query = copy(self)
         query._source_selectable = query._root_selectable = root
         if self._table_alias:
@@ -1361,14 +1370,16 @@ class BaseMatrixOneQuery:
         source = self._physical_source()
         if source is not None and not isinstance(source, TableClause):
             raise ValueError('Derived query sources cannot mutate a physical table')
+        if self._declared_projection is not None and self._declared_projection is not self._projection:
+            self._check_write_projection(self._declared_projection)
         if self._projection:
-            self._check_write_projection()
+            self._check_write_projection(self._projection)
 
-    def _check_write_projection(self):
+    def _check_write_projection(self, projection):
         """A replacement projection never retargets an UPDATE or DELETE."""
         error = 'UPDATE/DELETE requires a single target matching the original source'
         expressions = []
-        for _, field in self._projection.result_slots(self._projection.fields):
+        for _, field in projection.result_slots(projection.fields):
             if field.entity:
                 if not self._entity_matches_write_target(field.entity.target):
                     # Preserve the source diagnostic when a replacement also
