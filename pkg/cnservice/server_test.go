@@ -132,14 +132,32 @@ type gcDrainEngine struct {
 func (e gcDrainEngine) CloseGCPool() error { return e.closeGC() }
 
 func TestFailedEngineInitClosesGCPool(t *testing.T) {
-	initErr := errors.New("engine startup failed")
-	s := &service{}
-	require.Same(t, initErr, s.cleanupFailedEngineInit(initErr))
 	poolErr := errors.New("pool drain failed")
-	s.storeEngine = gcDrainEngine{closeGC: func() error { return poolErr }}
-	err := s.cleanupFailedEngineInit(initErr)
-	require.ErrorIs(t, err, initErr)
-	require.ErrorIs(t, err, poolErr)
+	for _, failure := range []error{nil, poolErr} {
+		moruntime.RunTest(t.Name(), func(rt moruntime.Runtime) {
+			locks := mock_lock.NewMockLockService(gomock.NewController(t))
+			locks.EXPECT().Close().Return(nil).Times(2)
+			hk := &gcReaderKeeper{}
+			closed := false
+			// No SQL frontend or pipeline server has been constructed yet.
+			s := &service{cfg: &Config{UUID: t.Name()}, logger: zap.NewNop(), stopper: stopper.NewStopper(t.Name()),
+				lockService:     locks,
+				_hakeeperClient: hk,
+				moCluster:       clusterservice.NewMOCluster(t.Name(), hk, time.Hour, clusterservice.WithDisableRefresh()),
+				storeEngine:     gcDrainEngine{closeGC: func() error { closed = true; return failure }},
+				_txnClient:      &gcReaderTxns{},
+			}
+			s.gcReader.Generation = "registered"
+			require.ErrorIs(t, s.closeService(), failure)
+			require.True(t, closed)
+			if failure != nil {
+				require.Empty(t, hk.updates)
+			} else {
+				require.Len(t, hk.updates, 1)
+				require.Equal(t, s.gcReader, hk.updates[0].Reader)
+			}
+		})
+	}
 }
 
 type statsDrainEngine struct {

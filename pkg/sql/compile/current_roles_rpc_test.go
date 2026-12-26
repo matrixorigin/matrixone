@@ -56,12 +56,12 @@ import (
 // transaction boundary required by real remote execution.
 type roleRPCClient struct{ client.TxnClient }
 
-func (c roleRPCClient) NewWithSnapshot(ctx context.Context, snap txn.CNTxnSnapshot) (client.TxnOperator, error) {
-	op, err := c.TxnClient.NewWithSnapshot(ctx, snap)
+func (c roleRPCClient) NewWithSnapshot(ctx context.Context, snap txn.CNTxnSnapshot) (client.TxnOperator, func(), error) {
+	op, release, err := c.TxnClient.NewWithSnapshot(ctx, snap)
 	if err == nil {
 		op.AddWorkspace(&Ws{})
 	}
-	return op, err
+	return op, release, err
 }
 
 // Exercise identity serialization, rejection and role closure over a real pipeline RPC.

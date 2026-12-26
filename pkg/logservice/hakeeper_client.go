@@ -69,6 +69,8 @@ type ClusterHAKeeperClient interface {
 type CNHAKeeperClient interface {
 	basicHAKeeperClient
 	BRHAKeeperClient
+	// UpdateGCReader waits for a committed process admission or retirement.
+	UpdateGCReader(ctx context.Context, update pb.GCReaderUpdate) error
 	// SendCNHeartbeat sends the specified heartbeat message to the HAKeeper.
 	SendCNHeartbeat(ctx context.Context, hb pb.CNStoreHeartbeat) (pb.CommandBatch, error)
 	// UpdateNonVotingReplicaNum updates the non-voting-replica-num which is stores in HAKeeper.
@@ -80,6 +82,8 @@ type CNHAKeeperClient interface {
 // TNHAKeeperClient is the HAKeeper client used by a TN store.
 type TNHAKeeperClient interface {
 	basicHAKeeperClient
+	// UpdateGCReader commits the remote admission cutoff before reclamation.
+	UpdateGCReader(ctx context.Context, update pb.GCReaderUpdate) error
 	// SendTNHeartbeat sends the specified heartbeat message to the HAKeeper. The
 	// returned CommandBatch contains Schedule Commands to be executed by the local
 	// TN store.
@@ -875,37 +879,59 @@ func (c *managedHAKeeperClient) PatchCNStore(
 	}
 }
 
+// ErrGCReaderRegistryChanged requires a fresh authoritative read before admission.
+var ErrGCReaderRegistryChanged = errors.New("GC reader registry revision changed")
+
+func (c *managedHAKeeperClient) UpdateGCReader(ctx context.Context, update pb.GCReaderUpdate) error {
+	resp, err := c.sendCNUpdate(ctx, pb.Request{Method: pb.UPDATE_GC_READER, GCReaderUpdate: &update})
+	if err != nil {
+		return err
+	}
+	if !resp.GCReaderUpdated {
+		if update.Action == pb.RegisterGCReader || update.Action == pb.AdvanceGCRemoteCutoff {
+			return ErrGCReaderRegistryChanged
+		}
+		return moerr.NewInternalError(ctx, "unconfirmed GC reader retirement")
+	}
+	return nil
+}
+
 // DeleteCNStore implements the ProxyHAKeeperClient interface.
 func (c *managedHAKeeperClient) DeleteCNStore(
 	ctx context.Context, cnStore pb.DeleteCNStore,
 ) error {
+	_, err := c.sendCNUpdate(ctx, pb.Request{Method: pb.DELETE_CN_STORE, DeleteCNStore: &cnStore})
+	return err
+}
+
+func (c *managedHAKeeperClient) sendCNUpdate(ctx context.Context, req pb.Request) (pb.Response, error) {
 	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
+		return pb.Response{}, err
 	}
 	for {
 		client, err := c.getPreparedClient(ctx)
 		if err != nil {
 			if c.isRetryableError(err) {
 				if err := c.waitRetry(ctx, err); err != nil {
-					return err
+					return pb.Response{}, err
 				}
 				continue
 			}
-			return err
+			return pb.Response{}, err
 		}
-		err = client.deleteCNStore(ctx, cnStore)
+		resp, err := client.request(ctx, req)
 		if shouldResetHAKeeperClient(err) {
 			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
+				return pb.Response{}, err
 			}
 		}
 		if c.isRetryableError(err) {
 			if err := c.waitRetry(ctx, err); err != nil {
-				return err
+				return pb.Response{}, err
 			}
 			continue
 		}
-		return err
+		return resp, err
 	}
 }
 
@@ -1518,18 +1544,6 @@ func (c *hakeeperClient) patchCNStore(ctx context.Context, stateLabel pb.CNState
 	req := pb.Request{
 		Method:       pb.PATCH_CN_STORE,
 		CNStateLabel: &stateLabel,
-	}
-	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (c *hakeeperClient) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) error {
-	req := pb.Request{
-		Method:        pb.DELETE_CN_STORE,
-		DeleteCNStore: &cnStore,
 	}
 	_, err := c.request(ctx, req)
 	if err != nil {

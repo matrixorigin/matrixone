@@ -37,6 +37,7 @@ var (
 	CheckpointMethod                      = "CHECKPOINT"
 	GlobalCheckpointMethod                = "GLOBALCHECKPOINT"
 	ForceGCMethod                         = "FORCEGC"
+	GCReadersMethod                       = "GC_READERS"
 	InspectMethod                         = "INSPECT"
 	LabelMethod                           = "LABEL"
 	WorkStateMethod                       = "WORKSTATE"
@@ -84,6 +85,7 @@ var (
 		CheckpointMethod:                      handleCheckpoint(),
 		GlobalCheckpointMethod:                handleGlobalCheckpoint(),
 		ForceGCMethod:                         handleCNGC,
+		GCReadersMethod:                       handleGCReaders,
 		InspectMethod:                         handleInspectTN(),
 		LabelMethod:                           handleSetLabel,
 		WorkStateMethod:                       handleSetWorkState,

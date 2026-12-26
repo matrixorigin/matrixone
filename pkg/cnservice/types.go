@@ -42,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
@@ -677,6 +678,8 @@ type service struct {
 	mo                     frontend.Server
 	initHakeeperClientOnce sync.Once
 	_hakeeperClient        logservice.CNHAKeeperClient
+	gcReader               logservicepb.GCReader
+	initialRemoteCutoff    timestamp.Timestamp
 	hakeeperConnected      chan struct{}
 	initTxnSenderOnce      sync.Once
 	_txnSender             rpc.TxnSender

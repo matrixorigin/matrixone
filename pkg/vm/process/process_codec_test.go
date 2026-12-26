@@ -50,8 +50,8 @@ type fakeCodecTxnClient struct {
 	op client.TxnOperator
 }
 
-func (f fakeCodecTxnClient) NewWithSnapshot(context.Context, txnpb.CNTxnSnapshot) (client.TxnOperator, error) {
-	return f.op, nil
+func (f fakeCodecTxnClient) NewWithSnapshot(context.Context, txnpb.CNTxnSnapshot) (client.TxnOperator, func(), error) {
+	return f.op, func() {}, nil
 }
 
 func newCodecTestProcess(t *testing.T) (*Process, client.TxnOperator) {

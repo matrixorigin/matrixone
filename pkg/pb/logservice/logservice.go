@@ -21,6 +21,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 )
 
@@ -145,6 +147,7 @@ func (s *CNState) Update(hb CNStoreHeartbeat, tick uint64) {
 	storeInfo.Role = hb.Role
 	storeInfo.TaskServiceCreated = hb.TaskServiceCreated
 	storeInfo.QueryAddress = hb.QueryAddress
+	storeInfo.GCGeneration = hb.GCGeneration
 	storeInfo.GossipAddress = hb.GossipAddress
 	storeInfo.GossipJoined = hb.GossipJoined
 	if hb.ConfigData != nil {
@@ -420,4 +423,11 @@ func (l *Locality) Format() string {
 		s += fmt.Sprintf("%s:%s;", k, l.Value[k])
 	}
 	return s[:len(s)-1]
+}
+
+// Valid bounds the per-process footprint of a replicated GC registration.
+func (r GCReader) Valid() bool {
+	id, err := uuid.Parse(r.Generation)
+	return err == nil && id != uuid.Nil && id.String() == r.Generation &&
+		len(r.CNID) > 0 && len(r.CNID) <= 256 && len(r.QueryAddress) > 0 && len(r.QueryAddress) <= 512
 }
