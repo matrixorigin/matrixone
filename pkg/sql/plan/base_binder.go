@@ -3239,7 +3239,7 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 		// consumer's numeric context and reports a display type of its own.
 		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
 		// Approximate numeric functions consume the quotient before display rounding.
-		if supportsGenericNumericFunctionContext(name) {
+		if supportsGenericNumericFunctionContext(name) || function.HasOnlyFloatInputs(name, len(astArgs)) {
 			outer := b.division
 			b.division = divisionContext{consume: true}
 			defer func() { b.division = outer }()

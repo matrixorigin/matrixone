@@ -34,6 +34,15 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		want  string
 	}{
 		{4, "select if(1/32768, 10, 20)", "10"},
+		{4, "select sign(sin(1/32768))", "1"},
+		{4, "select sign(sin(-1/32768))", "-1"},
+		{4, "select sign(sin(2/32768))", "1"},
+		{4, "select sign(sin(0/32768))", "0"},
+		{4, "select sign(atan2(1/32768,1))", "1"},
+		{4, "select sign(tan(1/32768))", "1"},
+		{4, "select sign(sin(cast(1/32768 as decimal(10,4))))", "0"},
+		{4, "select sign(sin(cast(1/32768 as double)))", "1"},
+		{4, "select sign(sin(cast(concat('',1/32768) as double)))", "0"},
 		{4, "select sign(sqrt(1/32768))", "1"},
 		{4, "select sign(sqrt(2/32768))", "1"},
 		{4, "select floor(sqrt(32767/32768))", "0"},
