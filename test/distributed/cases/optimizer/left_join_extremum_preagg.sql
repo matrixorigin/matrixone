@@ -3,17 +3,26 @@ create database left_join_extremum_preagg;
 use left_join_extremum_preagg;
 create table t_8192(k bigint not null primary key);
 insert into t_8192 select g.result from generate_series(1,8192) g;
-create table o_8192(id bigint not null primary key, left_id bigint not null, v bigint null, s varchar(16) null, d decimal(10,2) null);
--- Keys 8191 and 8192 stay unmatched, 16 keys above 8192 are right-only, and
+create table o_8192(id bigint not null primary key, left_id bigint, v bigint null, s varchar(16) null, d decimal(10,2) null);
+-- Keys 8191 and 8192 stay unmatched, NULL fact keys form a separate group, and
 -- every preserved left_id that is a multiple of 11 has only NULL values in v, s and d.
 insert into o_8192
 select g.result,
-  case when mod(g.result-1,8192+14)+1 <= 8192-2 then mod(g.result-1,8192+14)+1 else mod(g.result-1,8192+14)+3 end,
+  case when mod(g.result-1,8192+14)+1 <= 8192-2 then mod(g.result-1,8192+14)+1 else null end,
   case when g.result%11=0 then null else g.result%257 end,
   case when g.result%11=0 or g.result%13=0 then null
     else concat(substring('abcdefghijklmnopqrstuvwxyz', g.result%26+1, 1), cast(g.result%101 as char)) end,
   case when g.result%11=0 or g.result%7=0 then null else cast((g.result%1000-500)/100 as decimal(10,2)) end
 from generate_series(1,4*8192) g;
+-- Verify both inputs before ANALYZE. A first subscription can initialize
+-- its replay watermark after the snapshot of the statement that opened it.
+select count(*), min(k), max(k) from t_8192;
+select count(*), count(left_id), min(left_id), max(left_id) from o_8192;
+-- Block placement and read bytes can vary with background flushes.
+-- @ignore:7,8
+analyze table t_8192(k) fullscan;
+-- @ignore:7,8
+analyze table o_8192(left_id) fullscan;
 -- The MIN is computed per left_id below the LEFT JOIN and no aggregate is
 -- grouped by the preserved key.
 -- @regex("Group Key: l[.]k", false)
@@ -72,7 +81,10 @@ select count(*), count(m), sum(m) from (
 select k, m from (
   select l.k, max(o.id) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
 ) q where k in (1, 8190, 8191, 8192) order by k;
--- A total right-only ON predicate stays below the partial aggregate.
+-- The unfiltered key set cannot predict selectivity after an ON filter.
+-- @regex("Group Key: l[.]k", true)
+-- @regex("Group Key: o[.]left_id", false)
+explain select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id and o.id > 100 group by l.k;
 select count(*), sum(k), count(m), coalesce(sum(m),0) from (
   select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id and o.id > 100 group by l.k
 ) q;
@@ -161,4 +173,39 @@ create table o_edge(id bigint not null primary key, left_id bigint not null, v v
 insert into l_edge values (1),(2),(3),(4);
 insert into o_edge values (1,1,'b'),(2,1,'a'),(3,1,null),(4,2,null),(5,2,null),(6,3,'z'),(7,9,'y');
 select l.k, min(o.v), max(o.v) from l_edge l left join o_edge o on l.k=o.left_id group by l.k order by l.k;
+-- Equal NDV and extrema hide different interior keys. Only two groups match.
+create table sparse_l(k bigint primary key, payload int);
+insert into sparse_l values (1,1),(2,2),(5,5),(8,8);
+create table sparse_r(left_id bigint, v int);
+insert into sparse_r select case g.result%4 when 0 then 1 when 1 then 3 when 2 then 6 else 8 end, g.result from generate_series(1,2048) g;
+select count(*), count(distinct k), min(k), max(k) from sparse_l;
+select count(*), count(distinct left_id), min(left_id), max(left_id) from sparse_r;
+-- @ignore:7,8
+analyze table sparse_l(k) fullscan;
+-- @ignore:7,8
+analyze table sparse_r(left_id) fullscan;
+-- @regex("Group Key: l[.]k", true)
+-- @regex("Group Key: o[.]left_id", false)
+explain select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k;
+select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k order by l.k;
+-- Now every fact key matches. Analyzing only payload cannot establish this.
+insert into sparse_l values (3,3),(6,6);
+-- @ignore:7,8
+analyze table sparse_l(payload) fullscan;
+-- @regex("Group Key: l[.]k", true)
+-- @regex("Group Key: o[.]left_id", false)
+explain select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k;
+-- @ignore:7,8
+analyze table sparse_l(k) fullscan;
+-- @regex("Group Key: l[.]k", false)
+-- @regex("Group Key: o[.]left_id", true)
+explain select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k;
+select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k order by l.k;
+-- Row-only DML leaves table size, key count and extrema unchanged. The
+-- previously published membership is stale even on a session cache hit.
+update sparse_r set left_id=4 where left_id=3;
+-- @regex("Group Key: l[.]k", true)
+-- @regex("Group Key: o[.]left_id", false)
+explain select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k;
+select l.k, max(o.v) from sparse_l l left join sparse_r o on l.k=o.left_id group by l.k order by l.k;
 drop database left_join_extremum_preagg;

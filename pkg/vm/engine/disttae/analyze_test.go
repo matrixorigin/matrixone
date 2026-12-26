@@ -18,7 +18,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"math"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -29,10 +31,133 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	analyzestats "github.com/matrixorigin/matrixone/pkg/statistics/analyze"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestJoinDomainCurrent(t *testing.T) {
+	f := newTemporalNativeFixture(t)
+	txn := f.read.Workspace.(*Transaction)
+	e := txn.engine
+	e.partitions = make(map[[2]uint64]*logtailreplay.Partition)
+	c := e.PushClient()
+	c.eng = e
+	c.subscribed.m = map[uint64]*subEntry{98: {dbID: 10, state: Subscribed}}
+	c.receivedLogTailTime.ready.Store(true)
+	c.receivedLogTailTime.tList = make([]atomic.Value, 1)
+	c.receivedLogTailTime.tList[0].Store(f.read.Snapshot.Prev())
+	analyzed := types.BuildTS(2, 0)
+	require.False(t, txn.JoinDomainCurrent(10, 98, analyzed))
+	part := e.GetOrCreateLatestPart(f.ctx, 7, 10, 98)
+	state, done := part.MutateState()
+	state.UpdateDuration(types.TS{}, types.MaxTs())
+	state.UpdateAppliedTo(types.BuildTS(1, 0))
+	done()
+	require.True(t, txn.JoinDomainCurrent(10, 98, analyzed))
+	require.False(t, txn.JoinDomainCurrent(10, 98, types.TS{}))
+	require.False(t, txn.JoinDomainCurrent(10, 98, types.BuildTS(4, 0)), "future ANALYZE")
+	require.False(t, txn.JoinDomainCurrent(11, 98, analyzed))
+	txn.readOnly.Store(false)
+	require.False(t, txn.JoinDomainCurrent(10, 98, analyzed))
+	txn.readOnly.Store(true)
+	state, done = part.MutateState()
+	state.UpdateAppliedTo(analyzed)
+	done()
+	require.False(t, txn.JoinDomainCurrent(10, 98, analyzed), "commit at exclusive snapshot")
+	require.True(t, txn.JoinDomainCurrent(10, 98, types.BuildTS(2, 1)))
+}
+
+func TestAnalyzeJoinDomains(t *testing.T) {
+	one := analyzestats.MustFraction(1, 1)
+	col := func(name string, seq uint32) *plan.ColDef {
+		return &plan.ColDef{Name: name, Seqnum: seq, Typ: types.T_uint32.ToType().PlanType()}
+	}
+	pk, k, other := col("pk", 4), col("k", 0), col("other", 2)
+	def := &plan.TableDef{Pkey: &plan.PrimaryKeyDef{PkeyColName: "pk", Names: []string{"pk"}}}
+	cols := []*plan.ColDef{other, k, pk}
+	def.Cols = cols
+	require.Empty(t, selectJoinDomains(def, cols, analyzestats.MustFraction(1, 2), 1, 1).columns)
+	require.Empty(t, selectJoinDomains(def, cols, one, 1, 2).columns)
+	require.Equal(t, []*plan.ColDef{k, other}, selectJoinDomains(def, cols[:2], one, 0, 0).columns)
+	domains := selectJoinDomains(def, cols, one, 1, 1)
+	require.Equal(t, []*plan.ColDef{pk, k}, domains.columns)
+	def.Pkey = &plan.PrimaryKeyDef{PkeyColName: "PK"}
+	require.Equal(t, domains.columns, selectJoinDomains(def, cols, one, 1, 1).columns)
+	def.Pkey.Names = []string{"k"}
+	require.Equal(t, []*plan.ColDef{k, other}, selectJoinDomains(def, cols, one, 1, 1).columns)
+	states := make([]analyzeColumnState, len(cols))
+	for i := range states {
+		states[i].typ = types.T_uint32.ToType()
+	}
+	t.Run("parallel pass only charges the active column", func(t *testing.T) {
+		const limit = 8*analyzeFixedBatchBytes + 128<<10
+		budget := process.MustNewExecutionResourceBudget(limit, limit)
+		g, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		pass := []analyzeColumnState{{typ: types.T_uint32.ToType()}}
+		held, err := domains.admit(pass, cols[1:2], 8, g.ReserveTransientMemory)
+		require.NoError(t, err)
+		require.NotNil(t, held)
+		require.NotNil(t, pass[0].domain)
+		held.Release()
+		require.Zero(t, g.Used())
+	})
+	for _, limit := range []uint64{1024, analyzeFixedBatchBytes, 8 << 20} {
+		budget := process.MustNewExecutionResourceBudget(limit, limit)
+		g, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		held, err := domains.admit(states, cols, 1, g.ReserveTransientMemory)
+		require.NoError(t, err)
+		if limit <= analyzeFixedBatchBytes {
+			require.Nil(t, held)
+			require.Nil(t, states[1].domain)
+			require.Zero(t, g.Used())
+			continue
+		}
+		require.NotNil(t, held)
+		require.Nil(t, states[0].domain)
+		for i := 1; i < len(states); i++ {
+			for _, value := range []uint32{1, 65536} {
+				states[i].domain.Observe(types.EncodeUint32(&value), false)
+			}
+		}
+		domains.finishPass(states, cols, 2)
+		held.Release()
+		require.Zero(t, g.Used())
+	}
+	// Both records fit alone. Keep the PK when protobuf overhead makes
+	// their combined size exceed the budget, regardless of pass order.
+	stats := &pbstats.StatsInfo{}
+	domains.attach(stats, 3, 2, types.TS{})
+	require.Nil(t, stats.JoinDistribution)
+	domains.attach(stats, 3, 2, types.BuildTS(2, 0))
+	require.Len(t, stats.JoinDistribution.IntegerDomains, 1)
+	require.Equal(t, "pk", stats.JoinDistribution.IntegerDomains[0].Name)
+	require.LessOrEqual(t, stats.JoinDistribution.ProtoSize(), pbstats.ExactJoinMaxProtoBytes)
+	encoded, err := stats.Marshal()
+	require.NoError(t, err)
+	var decoded pbstats.StatsInfo
+	require.NoError(t, decoded.Unmarshal(encoded))
+	require.Equal(t, stats.JoinDistribution, decoded.JoinDistribution)
+	// All optional domains may be refused without changing existing frequencies.
+	full := &pbstats.ExactJoinDistribution{Version: 1, TableVersion: 3, PopulationRows: 2,
+		Columns: []*pbstats.JoinColumnDistribution{{Name: strings.Repeat("x", 8192)}}}
+	domains.attach(&pbstats.StatsInfo{JoinDistribution: full}, 3, 2, types.BuildTS(2, 0))
+	require.Empty(t, full.IntegerDomains)
+	require.Nil(t, full.IntegerDomainSnapshot)
+	domains.summaries[0] = nil
+	stats.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, TableVersion: 3, PopulationRows: 2,
+		Columns: []*pbstats.JoinColumnDistribution{{Name: "other"}}}
+	domains.attach(stats, 3, 2, types.BuildTS(2, 0))
+	require.Equal(t, "other", stats.JoinDistribution.Columns[0].Name)
+	require.Equal(t, "k", stats.JoinDistribution.IntegerDomains[0].Name)
+	_, err = domains.admit(states, cols, 1, func(uint64) (*process.ExecutionTransientMemoryReservation, error) {
+		return nil, context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+}
 
 func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 	// 4096 slots take 8 MiB; 1024 fit initially (2 MiB) but would
@@ -536,11 +661,14 @@ func TestComposeAnalyzedStatsGenerationKeepsFreshPhysicalDistribution(t *testing
 	collected.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"url": {Version: 1, Values: [][]byte{[]byte("secret")}}}
 	metadata.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 80}
 	collected.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 100,
-		Columns: []*pbstats.JoinColumnDistribution{{Name: "a", Values: []*pbstats.JoinKeyFrequency{{Key: 1, Count: 100}}}}}
+		IntegerDomains: []*pbstats.IntegerDomain{{Name: "a", Bitmap: []byte{1}}},
+		Columns:        []*pbstats.JoinColumnDistribution{{Name: "a", Values: []*pbstats.JoinKeyFrequency{{Key: 1, Count: 100}}}}}
 	published := composeAnalyzedStatsGeneration(metadata, collected)
 	require.NotContains(t, published.ByteRangeMap, "old")
 	collected.ByteRangeMap["url"].Values[0][0] = 'x'
 	require.Equal(t, []byte("secret"), published.ByteRangeMap["url"].Values[0])
+	collected.JoinDistribution.IntegerDomains[0].Bitmap[0] = 0
+	require.Equal(t, byte(1), published.JoinDistribution.IntegerDomains[0].Bitmap[0])
 	collected.JoinDistribution.Columns[0].Values[0].Count = 1
 	require.Equal(t, uint64(100), published.JoinDistribution.Columns[0].Values[0].Count)
 	require.Empty(t, composeAnalyzedStatsGeneration(published, plan2.NewStatsInfo()).ByteRangeMap, "a later partial ANALYZE cannot retain an uncollected distribution")
