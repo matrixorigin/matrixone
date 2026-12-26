@@ -23,8 +23,6 @@ Test suite for MatrixOne-specific version parsing logic.
 import unittest
 import sys
 import os
-import re
-from typing import Optional
 
 # Add the matrixone package to the path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'matrixone'))
@@ -42,6 +40,7 @@ class TestMatrixOneVersionParsing(unittest.TestCase):
         """Test parsing development version strings"""
         test_cases = [
             ("8.0.30-MatrixOne-v", "999.0.0"),
+            ("8.0.30-MatrixOne-v3.0", "3.0.99999"),
             ("10.5.2-MatrixOne-v", "999.0.0"),
             ("1.0.0-MatrixOne-v", "999.0.0"),
         ]
@@ -188,37 +187,12 @@ class TestClientVersionDetection(unittest.TestCase):
 
     def test_parse_matrixone_version_method(self):
         """Test the _parse_matrixone_version method directly"""
-        # This would normally be tested through the client, but we can test the logic
-        import re
+        from matrixone import Client
 
-        def parse_matrixone_version(version_string: str) -> Optional[str]:
-            """Simulate the client's version parsing logic"""
-            if not version_string:
-                return None
-
-            # Pattern 1: Development version "8.0.30-MatrixOne-v" (v后面为空)
-            dev_pattern = r'(\d+\.\d+\.\d+)-MatrixOne-v$'
-            dev_match = re.search(dev_pattern, version_string.strip())
-            if dev_match:
-                return "999.0.0"
-
-            # Pattern 2: Release version "8.0.30-MatrixOne-v3.0.0" (v后面有版本号)
-            release_pattern = r'(\d+\.\d+\.\d+)-MatrixOne-v(\d+\.\d+\.\d+)'
-            release_match = re.search(release_pattern, version_string.strip())
-            if release_match:
-                return release_match.group(2)
-
-            # Pattern 3: Fallback format
-            fallback_pattern = r'(\d+\.\d+\.\d+)'
-            fallback_match = re.search(fallback_pattern, version_string)
-            if fallback_match:
-                return fallback_match.group(1)
-
-            return None
-
-        # Test cases
+        client = Client()
         test_cases = [
             ("8.0.30-MatrixOne-v", "999.0.0"),
+            ("8.0.30-MatrixOne-v3.0", "3.0.99999"),
             ("8.0.30-MatrixOne-v3.0.0", "3.0.0"),
             ("MatrixOne 3.0.1", "3.0.1"),
             ("", None),
@@ -227,7 +201,7 @@ class TestClientVersionDetection(unittest.TestCase):
 
         for version_string, expected in test_cases:
             with self.subTest(version=version_string):
-                result = parse_matrixone_version(version_string)
+                result = client._parse_matrixone_version(version_string)
                 self.assertEqual(result, expected)
 
 

@@ -93,6 +93,7 @@ type container struct {
 	// valid until the next Eval call, so retaining this pointer prevents a split
 	// result batch from evaluating the same condition window again.
 	condVec      *vector.Vector
+	condMatcher  conditionMatcher
 	condProbeIdx int
 	condBatIdx   int
 	condStart    int
@@ -354,6 +355,7 @@ func (ctr *container) clearConditionResult() {
 		ctr.condWindow.FreeWindow()
 	}
 	ctr.condVec = nil
+	ctr.condMatcher = conditionMatcher{}
 	ctr.condProbeIdx = 0
 	ctr.condBatIdx = 0
 	ctr.condStart = 0

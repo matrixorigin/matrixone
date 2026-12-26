@@ -34,6 +34,12 @@ const (
 	GCDetails = "details"
 	GCVerify  = "verify"
 
+	// Backup operations carry a per-invocation UUID. Older TNs reject the
+	// unknown operations instead of silently installing a shared checker.
+	RegisterBackupProtection   = "register_backup_protection"
+	RenewBackupProtection      = "renew_backup_protection"
+	UnregisterBackupProtection = "unregister_backup_protection"
+
 	// Sync protection operations for cross-cluster sync
 	RegisterSyncProtection   = "register_sync_protection"
 	RenewSyncProtection      = "renew_sync_protection"

@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -95,7 +96,7 @@ func TestLimit(t *testing.T) {
 
 func TestLimitDoesNotMutateInputBatch(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	input := colexec.MakeMockBatchs(proc.Mp())
+	input := testbatch.Mixed(proc.Mp())
 	input.ShuffleIDX = 3
 	inputRows := input.RowCount()
 	inputLengths := make([]int, len(input.Vecs))
@@ -118,7 +119,7 @@ func TestLimitDoesNotMutateInputBatch(t *testing.T) {
 	}
 
 	arg.Reset(proc, false, nil)
-	secondInput := colexec.MakeMockBatchs(proc.Mp())
+	secondInput := testbatch.Mixed(proc.Mp())
 	secondInput.ShuffleIDX = 7
 	secondChild := colexec.NewMockOperator().WithBatchs([]*batch.Batch{secondInput})
 	arg.Children = nil
@@ -167,7 +168,7 @@ func TestLimitTerminalBatchCopyBoundary(t *testing.T) {
 			// Reuse the operator to cover the reset path as well as fresh execution.
 			for range 2 {
 				func() {
-					input := colexec.MakeMockBatchs(proc.Mp())
+					input := testbatch.Mixed(proc.Mp())
 					input.ShuffleIDX = 7
 					child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 					defer child.Free(proc, false, nil)
@@ -206,7 +207,7 @@ func TestLimitExactAfterCrossingReset(t *testing.T) {
 	})
 
 	func() {
-		input := colexec.MakeMockPartitionBatchs(1, proc.Mp())
+		input := testbatch.Partition(1, proc.Mp())
 		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 		defer child.Free(proc, false, nil)
 		defer arg.Reset(proc, false, nil)
@@ -222,7 +223,7 @@ func TestLimitExactAfterCrossingReset(t *testing.T) {
 	}()
 
 	func() {
-		input := colexec.MakeMockBatchs(proc.Mp())
+		input := testbatch.Mixed(proc.Mp())
 		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 		defer child.Free(proc, false, nil)
 		defer arg.Reset(proc, false, nil)
@@ -242,8 +243,8 @@ func TestLimitExactAfterCrossingReset(t *testing.T) {
 func TestSQLCalcFoundRowsExactLimitPassesThroughTerminalBatch(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	proc.BeginFoundRowsStatement(true)
-	first := colexec.MakeMockBatchs(proc.Mp())
-	second := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
+	second := testbatch.Mixed(proc.Mp())
 	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(2)).WithFoundRows(true)
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
 	arg.AppendChild(child)
@@ -276,8 +277,8 @@ func TestSQLCalcFoundRowsDrainsInput(t *testing.T) {
 	defer proc.Free()
 	proc.BeginFoundRowsStatement(true)
 
-	first := colexec.MakeMockBatchs(proc.Mp())
-	second := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
+	second := testbatch.Mixed(proc.Mp())
 	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).WithFoundRows(true)
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
 	arg.AppendChild(child)
@@ -306,8 +307,8 @@ func TestNestedLimitDoesNotPublishFoundRows(t *testing.T) {
 	defer proc.Free()
 	proc.BeginFoundRowsStatement(true)
 
-	first := colexec.MakeMockBatchs(proc.Mp())
-	second := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
+	second := testbatch.Mixed(proc.Mp())
 	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1))
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
 	arg.AppendChild(child)
@@ -328,8 +329,8 @@ func TestFoundRowsDrainOnlyConsumesInputWithoutPublishing(t *testing.T) {
 	defer proc.Free()
 	proc.BeginFoundRowsStatement(true)
 
-	first := colexec.MakeMockBatchs(proc.Mp())
-	second := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
+	second := testbatch.Mixed(proc.Mp())
 	arg := NewArgument().
 		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).
 		WithFoundRowsDrain(true)
@@ -362,8 +363,8 @@ func TestSQLCalcFoundRowsZeroLimitStillDrainsInput(t *testing.T) {
 	defer proc.Free()
 	proc.BeginFoundRowsStatement(true)
 
-	first := colexec.MakeMockBatchs(proc.Mp())
-	second := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
+	second := testbatch.Mixed(proc.Mp())
 	arg := NewArgument().
 		WithLimit(plan2.MakePlan2Uint64ConstExprWithType(0)).
 		WithFoundRows(true)
@@ -388,7 +389,7 @@ func TestSQLCalcFoundRowsDrainsEmptyAndLastBatch(t *testing.T) {
 	defer proc.Free()
 	proc.BeginFoundRowsStatement(true)
 
-	first := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
 	last := batch.NewWithSize(0)
 	last.SetLast()
 	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).WithFoundRows(true)
@@ -490,7 +491,7 @@ func BenchmarkLimitTerminalBatch(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithMPool(b, "", mp)
-			input := colexec.MakeMockBatchs(proc.Mp())
+			input := testbatch.Mixed(proc.Mp())
 			arg := &Limit{LimitExpr: plan2.MakePlan2Uint64ConstExprWithType(tc.limit)}
 			b.Cleanup(func() {
 				arg.Free(proc, false, nil)
@@ -516,7 +517,7 @@ func BenchmarkLimitTerminalBatch(b *testing.B) {
 }
 
 func resetChildren(arg *Limit, m *mpool.MPool) *colexec.MockOperator {
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)

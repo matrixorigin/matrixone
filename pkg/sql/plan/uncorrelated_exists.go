@@ -102,6 +102,58 @@ func (builder *QueryBuilder) boundedScalarCountTruth(outerID int32, expr *plan.E
 	}, owner), true
 }
 
+// boundedPlainGroupWitness bounds a plain GROUP BY witness over an unfiltered
+// scan. Grouping by non-empty keys without aggregates or HAVING is non-empty
+// exactly when its input is, so one input row decides the existential
+// consumer. Without a filter the first visible row is a witness. A filtered
+// input keeps its grouping: under a misestimated selective filter the bounded
+// scan runs with one reader instead of in parallel, which is slower when few
+// or no rows qualify.
+func (builder *QueryBuilder) boundedPlainGroupWitness(rootID int32, owner *BindContext) (int32, bool) {
+	project := builder.qry.Nodes[rootID]
+	aggID := project.Children[0]
+	agg := builder.qry.Nodes[aggID]
+	// Without keys the aggregate is scalar and returns a row on empty input.
+	// A plain GROUP BY marks every key active; grouping extensions do not.
+	if owner.hasHaving || owner.isDistinct || owner.isGroupingSet || owner.groupingFuncAllowed ||
+		owner.sortRollup || owner.normalizeGroupingSetDistinct || agg.NodeType != plan.Node_AGG ||
+		builder.ctxByNode[aggID] != owner || !plainUnboundedInputNode(agg) || !scalarAggPlainNode(agg) ||
+		len(agg.Children) != 1 || len(agg.BindingTags) != 2 || len(agg.GroupBy) == 0 ||
+		len(agg.AggList) != 0 || len(agg.GroupingFlag) != len(agg.GroupBy) ||
+		hasInactiveGroupingColumn(agg.GroupingFlag) ||
+		!truncationSafeLocalExpr(project.ProjectList[0], map[int32]bool{agg.BindingTags[0]: true}) {
+		return 0, false
+	}
+
+	scanID := agg.Children[0]
+	if !builder.isPlainOrdinaryScan(scanID, owner) {
+		return 0, false
+	}
+
+	// The grouping keys are no longer evaluated, so they must not hide an error.
+	scanTags := map[int32]bool{builder.qry.Nodes[scanID].BindingTags[0]: true}
+	for _, key := range agg.GroupBy {
+		if !truncationSafeLocalExpr(key, scanTags) {
+			return 0, false
+		}
+	}
+	// Use fresh bindings so a different consumer cannot acquire the limit.
+	input, _ := builder.copyExistentialDisjunctionInput([]int32{scanID})
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{input},
+		BindingTags: []int32{builder.genNewBindTag()},
+		ProjectList: []*plan.Expr{makePlan2Int64ConstExprWithType(1)},
+		Limit:       makePlan2Uint64ConstExprWithType(1),
+	}, owner), true
+}
+
+// truncationSafeLocalExpr proves that an expression reading only tags can
+// stop being evaluated without hiding an error or a parameter-dependent value.
+func truncationSafeLocalExpr(expr *plan.Expr, tags map[int32]bool) bool {
+	return isTruncationSafeRowExpr(expr) && existentialDisjunctionExprIsLocal(expr, tags)
+}
+
 func (builder *QueryBuilder) canOptimizeUncorrelatedExistence() bool {
 	return builder.qry.StmtType == plan.Query_SELECT && builder.qry.Correlation == nil &&
 		!builder.isForUpdate && !builder.sqlCalcFoundRows && builder.persistedViewTarget == "" &&
@@ -110,8 +162,8 @@ func (builder *QueryBuilder) canOptimizeUncorrelatedExistence() bool {
 
 // optimizeUncorrelatedExists runs after correlation has been ruled out and
 // before the positive filter acquires a MARK join. A scalar COUNT(*) over a
-// plain scan always produces one row. A raw scan needs a witness, but its
-// consumer cannot distinguish one witness from many.
+// plain scan always produces one row. A raw scan or a plain GROUP BY needs a
+// witness, but its consumer cannot distinguish one witness from many.
 func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bool) {
 	if !builder.canOptimizeUncorrelatedExistence() {
 		return rootID, false
@@ -128,6 +180,12 @@ func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bo
 	}
 	inputID := project.Children[0]
 	input := builder.qry.Nodes[inputID]
+	if input.NodeType == plan.Node_AGG && len(input.GroupBy) > 0 {
+		if bounded, ok := builder.boundedPlainGroupWitness(rootID, owner); ok {
+			return bounded, false
+		}
+		return rootID, false
+	}
 	isCount := input.NodeType == plan.Node_AGG
 	if isCount {
 		if !plainUnboundedInputNode(input) || !scalarAggPlainNode(input) ||
