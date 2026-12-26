@@ -33,6 +33,8 @@ import (
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/usearchex"
+	usearch "github.com/unum-cloud/usearch/golang"
 )
 
 var runSql = sqlexec.RunSql
@@ -193,8 +195,8 @@ func (s *HnswSearch[T]) searchOnce(
 					return err2
 				}
 
-				for k := range keys {
-					heap.Push(&vectorindex.SearchResult{Id: int64(keys[k]), Distance: float64(distances[k])})
+				if err := subindex[j].mergeCandidates(ctx, heap, query, keys, distances); err != nil {
+					return err
 				}
 			}
 			return
@@ -209,6 +211,7 @@ func (s *HnswSearch[T]) searchOnce(
 	n := heap.Len()
 	reskeys := make([]int64, n)
 	resdistances := make([]float64, n)
+	origMetric := metric.DistFuncNameToMetricType[origFuncName]
 	for i := n - 1; i >= 0; i-- {
 		srif := heap.Pop()
 		sr, ok := srif.(*vectorindex.SearchResult)
@@ -216,8 +219,16 @@ func (s *HnswSearch[T]) searchOnce(
 			return nil, nil, moerr.NewInternalError(sqlproc.GetContext(), "heap return key is not int64")
 		}
 		reskeys[i] = sr.Id
-		sr.Distance = metric.DistanceTransformHnsw(sr.Distance, metric.DistFuncNameToMetricType[origFuncName], s.Idxcfg.Usearch.Metric)
-		resdistances[i] = sr.Distance
+		switch {
+		case s.Idxcfg.Usearch.Metric == usearch.InnerProduct:
+			// Already in negative-dot units for the merge.
+			resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
+		case s.Idxcfg.Usearch.Metric == usearch.L2sq && origMetric == metric.Metric_L2sqDistance:
+			// Like scalar l2_distance_sq, preserve a recovered float64 square.
+			resdistances[i] = sr.Distance
+		default:
+			resdistances[i] = metric.DistanceTransformHnsw(sr.Distance, origMetric, s.Idxcfg.Usearch.Metric)
+		}
 	}
 
 	// usearch returns the distance as float32 (usearch_distance_t), so a float64 base whose distance
@@ -230,6 +241,68 @@ func (s *HnswSearch[T]) searchOnce(
 	}
 
 	return reskeys, resdistances, nil
+}
+
+// mergeCandidates repairs scores before the bounded heap can discard a better
+// candidate from another shard. Read the indexed vector, never the potentially
+// newer source row (#30987). Scratch belongs to this search of this model.
+func (idx *HnswModel[T]) mergeCandidates(ctx context.Context, heap *vectorindex.SearchResultSafeHeap, query []T, keys []usearch.Key, distances []float32) error {
+	cfg := idx.Index.GetConfig()
+	var q32, v32 []float32
+	var v64 []float64
+	for i, key := range keys {
+		d := float64(distances[i])
+		if cfg.Metric == usearch.InnerProduct {
+			// Move the entire shard to -dot units. Adding 1 back to a
+			// recovered dot could cancel it again, even in float64.
+			d -= 1
+		}
+		// A float32 1-dot can round to 1 (#36287). A float64 L2 square
+		// can become subnormal or zero before the square root (#36288).
+		if (cfg.Metric == usearch.InnerProduct && d == 0) ||
+			(cfg.Metric == usearch.L2sq && cfg.Quantization == usearch.F64 && d < 0x1p-126) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var err error
+			if cfg.Quantization == usearch.F64 {
+				q64, ok := any(query).([]float64)
+				if !ok {
+					return moerr.NewInternalErrorNoCtx("hnsw float64 index requires a float64 query")
+				}
+				if v64 == nil {
+					v64 = make([]float64, len(query))
+				}
+				if err := usearchex.GetVector(idx.Index, key, v64); err != nil {
+					return err
+				}
+				if cfg.Metric == usearch.InnerProduct {
+					d, err = metric.InnerProduct(q64, v64)
+				} else {
+					d, err = metric.L2DistanceSq(q64, v64)
+				}
+			} else {
+				if v32 == nil {
+					q32 = storedFloat32(query, cfg.Quantization)
+					v32 = make([]float32, len(query))
+				}
+				if err := usearchex.GetVector(idx.Index, key, v32); err != nil {
+					return err
+				}
+				var ip float32
+				ip, err = metric.InnerProduct(q32, v32)
+				d = float64(ip)
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := metric.CheckFiniteDist(d, "vector index search"); err != nil {
+				return err
+			}
+		}
+		heap.Push(&vectorindex.SearchResult{Id: int64(key), Distance: d})
+	}
+	return nil
 }
 
 // boundedHnswSearchLimits prevents a very large LIMIT from being multiplied by

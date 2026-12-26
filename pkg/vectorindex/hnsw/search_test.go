@@ -797,3 +797,79 @@ func TestHnswSearchMembershipExactThreshold(t *testing.T) {
 	}
 	require.True(t, traversalMissed, "the sparse graph must make the traversal miss neighbors the scan finds")
 }
+
+func scoreTestSearch[T types.ArrayElement](t *testing.T, kind usearch.Quantization, op usearch.Metric, shards ...[][]T) *HnswSearch[T] {
+	t.Helper()
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2)}
+	cfg.Usearch.Metric, cfg.Usearch.Quantization = op, kind
+	s := NewHnswSearch[T](cfg, vectorindex.IndexTableConfig{})
+	var key int64
+	for _, rows := range shards {
+		idx, err := usearch.NewIndex(cfg.Usearch)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, idx.Destroy()) })
+		require.NoError(t, idx.Reserve(uint(len(rows))))
+		model := &HnswModel[T]{Index: idx}
+		for _, row := range rows {
+			key++
+			require.NoError(t, model.Add(key, row))
+		}
+		s.Indexes = append(s.Indexes, model)
+	}
+	return s
+}
+
+func TestHnswSearchNearZeroIP(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	const tiny = 0x1p-26
+	s := scoreTestSearch(t, usearch.F32, usearch.InnerProduct, [][]float32{
+		{tiny, 1}, {-tiny, 1}, {0, 1}, {0.125, 1}, {-0.25, 1},
+	})
+	keys, scores, err := s.Search(proc, []float32{1, 0}, vectorindex.RuntimeConfig{Limit: 5, OrigFuncName: metric.DistFn_InnerProduct})
+	require.NoError(t, err)
+	require.Equal(t, []float64{-0.125, -tiny, 0, tiny, 0.25}, scores)
+	require.Equal(t, []int64{4, 1, 3, 2, 5}, keys)
+}
+
+func TestHnswSearchNearZeroL2(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	s := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{
+		{1e-24, 0}, {1e-25, 0}, {0, 0}, {1e-20, 0},
+	})
+	keys, scores, err := s.Search(proc, []float64{0, 0}, vectorindex.RuntimeConfig{Limit: 4, OrigFuncName: metric.DistFn_L2Distance})
+	require.NoError(t, err)
+	require.Equal(t, []float64{0, float64(float32(1e-25)), float64(float32(1e-24)), float64(float32(1e-20))}, scores)
+	require.Equal(t, []int64{3, 2, 1, 4}, keys)
+
+	_, squares, err := s.Search(proc, []float64{0, 0}, vectorindex.RuntimeConfig{Limit: 4, OrigFuncName: metric.DistFn_L2sqDistance})
+	require.NoError(t, err)
+	want := []float64{0, 1e-25, 1e-24, 1e-20}
+	for i, x := range want {
+		want[i] = x * x
+	}
+	require.Equal(t, want, squares)
+}
+
+// With one candidate per shard, recovering scores after the merge is too late.
+// Both first coordinates round to 1 in float32, so narrowing the indexed
+// vectors before computing the dot product also loses the distinction.
+func TestHnswSearchNearZeroShardMerge(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	const step = 0x1p-40
+	s := scoreTestSearch(t, usearch.F64, usearch.InnerProduct,
+		[][]float64{{1 - step, -1}}, [][]float64{{1 + step, -1}})
+	keys, scores, err := s.Search(proc, []float64{1, 1}, vectorindex.RuntimeConfig{Limit: 1, OrigFuncName: metric.DistFn_InnerProduct})
+	require.NoError(t, err)
+	require.Equal(t, []float64{-step}, scores)
+	require.Equal(t, []int64{2}, keys)
+}
+
+func TestHnswSearchNearZeroQuantizedIP(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	// Both operands round to 2^-13 in half precision.
+	const x = 0x1.001p-13
+	s := scoreTestSearch(t, usearch.F16, usearch.InnerProduct, [][]float32{{x, 0}})
+	_, scores, err := s.Search(proc, []float32{x, 0}, vectorindex.RuntimeConfig{Limit: 1, OrigFuncName: metric.DistFn_InnerProduct})
+	require.NoError(t, err)
+	require.Equal(t, []float64{-0x1p-26}, scores)
+}

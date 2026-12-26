@@ -1,0 +1,27 @@
+drop database if exists hnsw_near_zero;
+create database hnsw_near_zero;
+use hnsw_near_zero;
+set experimental_hnsw_index = 1;
+
+-- #36287: all three keys are candidates. The negative dot product must retain its sign.
+create table ip(id bigint primary key, v vecf32(2));
+insert into ip values (1,'[0.00000001490116119384765625,1]'),(2,'[-0.00000001490116119384765625,1]'),(3,'[0,1]');
+create index i_ip using hnsw on ip(v) op_type 'vector_ip_ops';
+-- @regex("Vector Index Scan on i_ip", true)
+explain select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto';
+select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto';
+select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
+select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=force') a where d < 0;
+
+-- #36288: a positive distance can have a square below the float32 range.
+create table eu(id bigint primary key, v vecf64(2));
+insert into eu values (1,'[1e-24,0]'),(2,'[1e-25,0]'),(3,'[0,0]'),(4,'[1e-20,0]');
+create index i_eu using hnsw on eu(v) op_type 'vector_l2_ops' quantization 'float64';
+-- @regex("Vector Index Scan on i_eu", true)
+explain select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto';
+select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto';
+select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto') a where d = 0 order by id;
+select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=force') a where d = 0 order by id;
+
+set experimental_hnsw_index = 0;
+drop database hnsw_near_zero;
