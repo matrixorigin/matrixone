@@ -75,6 +75,36 @@ func procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int,
 	return "", 0, false
 }
 
+// BindPredicate preserves the value until the truth test, including when
+// the predicate is a bare expression without a comparison operator.
+func (b *baseBinder) BindPredicate(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {
+	expr, err := b.bindTruthOperand(ast, depth, isRoot)
+	if err == nil && types.T(expr.Typ.Id).IsDecimal() {
+		return decimalTruthExpr(b.GetContext(), expr)
+	}
+	return expr, err
+}
+
+func (b *baseBinder) bindTruthOperand(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {
+	expr, err := b.bindWorkingExpr(ast, depth, isRoot)
+	if err != nil {
+		return nil, err
+	}
+	return bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, ast, expr)
+}
+
+func (b *baseBinder) bindWorkingExpr(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {
+	outer := b.division
+	b.division = divisionContext{consume: true}
+	defer func() { b.division = outer }()
+	return b.impl.BindExpr(ast, depth, isRoot)
+}
+
+// DECIMAL has no direct BOOL cast. Compare exactly, preserving NULL.
+func decimalTruthExpr(ctx context.Context, value *Expr) (*Expr, error) {
+	return BindFuncExprImplByPlanExpr(ctx, "!=", []*Expr{value, makePlan2Int64ConstExprWithType(0)})
+}
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	// Numeric consumers read direct ENUM/SET storage values. Nested string
 	// expressions establish their own contracts and still receive labels.
@@ -128,11 +158,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 			expr.GetSub().Typ = plan.SubqueryRef_NOT_EXISTS
 		} else {
-			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
-			if err != nil {
-				return
-			}
-			expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, exprImpl.Expr, expr)
+			expr, err = b.BindPredicate(exprImpl.Expr, depth, false)
 			if err != nil {
 				return
 			}
@@ -2129,7 +2155,7 @@ func supportsGenericNumericFunctionContext(name string) bool {
 func isNumericContextFunction(name string) bool {
 	switch name {
 	case "+", "-", "*", "/", "%", "div", "^", "unary_plus", "unary_minus",
-		"mod", "if", "coalesce", "ifnull", "nullif":
+		"mod", "if", "iff", "coalesce", "ifnull", "nullif":
 		return true
 	default:
 		return false
@@ -2138,20 +2164,6 @@ func isNumericContextFunction(name string) bool {
 
 // controlFlowValueIndexes identifies the arguments that can become the
 // result of a conditional expression. Conditions do not supply its type.
-// isControlFlowCondition reports whether argument idx of a conditional is a
-// predicate rather than a selectable value.
-func isControlFlowCondition(name string, idx, count int) bool {
-	if name != "if" && name != "iff" && name != "case" {
-		return false
-	}
-	for _, value := range controlFlowValueIndexes(name, count) {
-		if value == idx {
-			return false
-		}
-	}
-	return true
-}
-
 func controlFlowValueIndexes(name string, count int) []int {
 	switch name {
 	case "if", "iff":
@@ -2188,7 +2200,7 @@ func numericFunctionResultArgs(name string, argCount int) ([]int, bool) {
 			return nil, false
 		}
 		return []int{0, 1}, true
-	case "if", "coalesce", "ifnull", "nullif":
+	case "if", "iff", "coalesce", "ifnull", "nullif":
 		indexes := controlFlowValueIndexes(name, argCount)
 		return indexes, len(indexes) > 0
 	default:
@@ -2214,7 +2226,7 @@ func numericFunctionArgKeepsContext(name string, idx, argCount int) bool {
 
 func numericFunctionHasSelectiveContext(name string) bool {
 	switch name {
-	case "case", "if", "ifnull", "nullif":
+	case "case", "if", "iff", "ifnull", "nullif":
 		return true
 	default:
 		return false
@@ -3232,18 +3244,10 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	case "between":
 		return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	default:
-		// Text consumers must see the same scale in projections and predicates.
-		// Conditional results pass their selected value to the comparison.
-		// Nested text functions still establish their own display boundary.
-		// A conditional's selected value flows to its consumer, so it keeps the
-		// consumer's numeric context and reports a display type of its own.
+		// Only conditional values inherit their consumer's precision. Other
+		// functions establish their own input domains when binding arguments.
 		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
-		// Approximate numeric functions consume the quotient before display rounding.
-		if supportsGenericNumericFunctionContext(name) || function.HasOnlyFloatInputs(name, len(astArgs)) {
-			outer := b.division
-			b.division = divisionContext{consume: true}
-			defer func() { b.division = outer }()
-		} else if !conditional && (b.division.project || b.division.consume) {
+		if !conditional && (b.division.project || b.division.consume) {
 			outer := b.division
 			b.division = divisionContext{}
 			defer func() { b.division = outer }()
@@ -3508,32 +3512,26 @@ func (b *baseBinder) bindFuncWithArgs(
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 			}
-			// A conditional predicate tests truth at working precision, like a
-			// comparison, independent of whether the result is projected.
-			// Only a predicate gets its own context. Other arguments must keep
-			// writing to the shared context: it lazily creates the display map
-			// that records each operand's display scale.
-			condition := isControlFlowCondition(name, idx, len(astArgs))
-			outerDivision := b.division
-			if condition {
-				b.division = divisionContext{consume: true}
-			}
-			expr, err := b.impl.BindExpr(arg, depth, false)
-			if condition {
-				b.division = outerDivision
+			var expr *Expr
+			var err error
+			switch {
+			case idx == 0 && (name == "if" || name == "iff"):
+				// IF evaluates DECIMAL truth directly, without a comparison vector.
+				expr, err = b.bindTruthOperand(arg, depth, false)
+			case booleanFunctionOperand(name, idx, len(astArgs)):
+				expr, err = b.BindPredicate(arg, depth, false)
+			case !b.division.consume && !b.division.project && function.RequiresFloatInput(name, idx, len(astArgs)):
+				expr, err = b.bindWorkingExpr(arg, depth, false)
+			default:
+				// Arithmetic and selected conditional values share the display
+				// types accumulated by the outer projection.
+				expr, err = b.impl.BindExpr(arg, depth, false)
 			}
 			b.numericParamType = paramType
 			b.numericSubqueryTarget = subqueryTarget
 			if err != nil {
 				return nil, err
 			}
-			if booleanFunctionOperand(name, idx, len(astArgs)) {
-				expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, arg, expr)
-				if err != nil {
-					return nil, err
-				}
-			}
-
 			args[idx] = expr
 			if b.builder != nil && ((idx == 0 && repeatedLeft) || (idx == 1 && repeatedRight)) &&
 				b.builder.expressionHasVaryingScalarSubquery(expr) {
@@ -3738,8 +3736,6 @@ func booleanFunctionOperand(name string, index, count int) bool {
 		return true
 	case "case":
 		return index < count-1 && index%2 == 0
-	case "if", "iff":
-		return index == 0
 	default:
 		return false
 	}

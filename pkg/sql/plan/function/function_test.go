@@ -1180,13 +1180,16 @@ func convertStringToTimeUtcNano(str string) int64 {
 	return ts.UTC().UnixNano()
 }
 
-func TestHasOnlyFloatInputs(t *testing.T) {
+func TestRequiresFloatInput(t *testing.T) {
 	for _, name := range []string{"sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cot", "degrees", "radians"} {
-		require.True(t, HasOnlyFloatInputs(name, 1), name)
+		require.True(t, RequiresFloatInput(name, 0, 1), name)
 	}
-	require.True(t, HasOnlyFloatInputs("atan2", 2))
-	require.False(t, HasOnlyFloatInputs("atan2", 1))
-	require.False(t, HasOnlyFloatInputs("hex", 1)) // has both text and numeric overloads
-	require.False(t, HasOnlyFloatInputs("length", 1))
-	require.False(t, HasOnlyFloatInputs("not_registered", 1))
+	require.True(t, RequiresFloatInput("atan2", 0, 2))
+	require.True(t, RequiresFloatInput("atan2", 1, 2))
+	require.True(t, RequiresFloatInput("st_geohash", 1, 3))
+	require.False(t, RequiresFloatInput("st_geohash", 2, 3))
+	require.False(t, RequiresFloatInput("atan2", 0, 1))
+	require.False(t, RequiresFloatInput("hex", 0, 1)) // has both text and numeric overloads
+	require.False(t, RequiresFloatInput("length", 0, 1))
+	require.False(t, RequiresFloatInput("not_registered", 0, 1))
 }

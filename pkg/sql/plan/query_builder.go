@@ -5526,8 +5526,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// Refer to the projected slot rather than evaluating the alias twice.
 		value := GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
 		if types.T(value.Typ.Id).IsDecimal() {
-			// Preserve small nonzero values without a floating-point conversion.
-			rowFilter, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "!=", []*plan.Expr{value, makePlan2Int64ConstExprWithType(0)})
+			rowFilter, err = decimalTruthExpr(builder.GetContext(), value)
 		} else {
 			rowFilter, err = makePlan2CastExpr(builder.GetContext(), value, plan.Type{Id: int32(types.T_bool)})
 		}
@@ -7534,7 +7533,7 @@ func (builder *QueryBuilder) bindWhere(
 	if allowDeepNotExists {
 		ctx.deepNotExistsCandidates = []deepNotExistsCandidate{}
 	}
-	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
+	whereList, err := splitAndBindCondition(convertedExpr, NoAlias, ctx)
 	candidates := ctx.deepNotExistsCandidates
 	ctx.deepNotExistsCandidates = previous
 	if err != nil {
@@ -8096,7 +8095,7 @@ func (builder *QueryBuilder) bindHaving(
 	}
 	havingBinder.rollupHaving = clause.RollupHaving
 	ctx.binder = havingBinder
-	return splitAndBindCondition(builder, clause.Expr, AliasAfterColumn, ctx)
+	return splitAndBindCondition(clause.Expr, AliasAfterColumn, ctx)
 }
 
 // Capture direct column reads before decorrelation, index selection or
@@ -12041,7 +12040,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				if dbName == catalog.MO_CATALOG && tableName == catalog.MO_DATABASE {
 					modatabaseFilter := util.BuildMoDataBaseFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(builder, modatabaseFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(modatabaseFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -12049,7 +12048,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_SYSTEM_METRICS && (tableName == catalog.MO_METRIC || tableName == catalog.MO_SQL_STMT_CU) {
 					motablesFilter := util.BuildSysMetricFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -12057,7 +12056,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_SYSTEM && tableName == catalog.MO_STATEMENT {
 					motablesFilter := util.BuildSysStatementInfoFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -12065,7 +12064,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_CATALOG && tableName == catalog.MO_TABLES {
 					motablesFilter := util.BuildMoTablesFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -12073,7 +12072,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_CATALOG && tableName == catalog.MO_COLUMNS {
 					moColumnsFilter := util.BuildMoColumnsFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(builder, moColumnsFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(moColumnsFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -12088,7 +12087,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						Left:  left,
 						Right: right,
 					}
-					accountFilterExprs, err := splitAndBindCondition(builder, accountFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(accountFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -12449,7 +12448,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 			return builder.appendNode(node, ctx), nil
 		}
 
-		joinConds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
+		joinConds, err := splitAndBindCondition(cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
 		}

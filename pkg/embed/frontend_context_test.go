@@ -250,14 +250,39 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			row = conn.QueryRowContext(ctx, "select sign(1/32768), sign(coalesce(1/32768,2/32768)), sign(-1/32768), sign(2/32768), sign(1/32768)=1")
 			require.NoError(t, row.Scan(&signDirect, &signConditional, &signNegative, &signControl, &signEqual))
 			require.Equal(t, []int{1, 1, -1, 1, 1}, []int{signDirect, signConditional, signNegative, signControl, signEqual})
-			// A conditional predicate keeps its truth value in projection and comparison.
-			// Numeric CASE WHEN conditions are not coerced to bool by the function
-			// registry (they fail to bind on the 4.2-dev base as well), so only the
-			// implemented IF forms are asserted here.
-			var ifProjected, ifEqual, ifControl, ifZero int
-			row = conn.QueryRowContext(ctx, "select if(1/32768,10,20), if(1/32768,10,20)=10, if(2/32768,10,20), if(0/32768,10,20)")
-			require.NoError(t, row.Scan(&ifProjected, &ifEqual, &ifControl, &ifZero))
-			require.Equal(t, []int{10, 1, 10, 20}, []int{ifProjected, ifEqual, ifControl, ifZero})
+		})
+		t.Run("decimal truth operands", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var selected, compared, control, zero, negated, branch int
+			var unknown sql.NullBool
+			row := conn.QueryRowContext(ctx, `select if(1/32768,10,20), if(1/32768,10,20)=10,
+ if(2/32768,10,20), if(0/32768,10,20), not (1/32768),
+ case when -1/32768 then 1 else 0 end, not cast(null as decimal(10,4))
+ from src where 1/32768 and coalesce(1/32768,0) is true`)
+			require.NoError(t, row.Scan(&selected, &compared, &control, &zero, &negated, &branch, &unknown))
+			require.Equal(t, []int{10, 1, 10, 20, 0, 1}, []int{selected, compared, control, zero, negated, branch})
+			require.False(t, unknown.Valid)
+
+			// A scalar subquery already exposes its result type before flattening.
+			var isZero bool
+			row = conn.QueryRowContext(ctx, `select not (select cast(0 as decimal(10,4)))
+ from src where (select cast(0.01 as decimal(10,4)))`)
+			require.NoError(t, row.Scan(&isZero))
+			require.True(t, isZero)
+		})
+		t.Run("floating inputs preserve working precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var id, negative, positive int
+			var displayed string
+			var sameCell bool
+			// ST_GeoHash has two floating-point inputs and an integer length.
+			row := conn.QueryRowContext(ctx, `select id, sign(sin(-1/32768)), sign(atan2(1/32768,1)), 1/32768,
+ st_geohash(-1/32768,0,11)=st_geohash(-0.000030517,0,11)
+ from src where sin(1/32768)>0`)
+			require.NoError(t, row.Scan(&id, &negative, &positive, &displayed, &sameCell))
+			require.True(t, sameCell)
+			require.Equal(t, []int{7, -1, 1}, []int{id, negative, positive})
+			require.Equal(t, "0.0000", displayed)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

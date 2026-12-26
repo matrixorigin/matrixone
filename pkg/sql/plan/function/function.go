@@ -61,31 +61,30 @@ func initAllSupportedFunctions() {
 	}
 }
 
-// HasOnlyFloatInputs reports whether every scalar overload of this arity
-// takes exclusively floating-point arguments. Before binding arguments we
-// cannot select an overload, so mixed domains must not inherit this rule.
-func HasOnlyFloatInputs(name string, arity int) bool {
+// RequiresFloatInput reports whether a scalar argument must be converted to
+// floating point before evaluation. Binding precedes overload resolution, so
+// all scalar signatures of this arity must agree on the argument's domain.
+func RequiresFloatInput(name string, index, arity int) bool {
 	fid, ok := getFunctionIdByNameWithoutErr(name)
-	if !ok || arity == 0 {
+	if !ok || index < 0 || index >= arity {
 		return false
 	}
-	f := allSupportedFunctions[fid]
+	f := &allSupportedFunctions[fid]
 	if f.isAggregate() || f.isWindow() {
 		return false
 	}
-	matched := false
-	for _, ov := range f.Overloads {
-		if len(ov.args) != arity {
+	found := false
+	for i := range f.Overloads {
+		args := f.Overloads[i].args
+		if len(args) != arity || args[index].IsArrayRelate() {
 			continue
 		}
-		for _, typ := range ov.args {
-			if !typ.IsFloat() {
-				return false
-			}
+		if !args[index].IsFloat() {
+			return false
 		}
-		matched = true
+		found = true
 	}
-	return matched
+	return found
 }
 
 func GetFunctionIsAggregateByName(name string) bool {
