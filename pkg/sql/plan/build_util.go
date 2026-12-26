@@ -1595,6 +1595,66 @@ func getFunctionObjRef(funcID int64, name string) *ObjectRef {
 // 	}, nil
 // }
 
+// DEFAULT(col) asks for the column's declared value, even in a non-strict
+// statement. A dropped default differs from an explicit DEFAULT NULL.
+func namedDefault(ctx context.Context, col *plan.ColDef) (*Expr, error) {
+	if col.GeneratedCol != nil {
+		return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' has no default value", col.Name)
+	}
+	if col.Default == nil || col.Default.GetDefaultDropped() {
+		return nil, moerr.NewNoDefaultForField(ctx, col.Name)
+	}
+	return getDefaultExpr(ctx, col)
+}
+
+// INSERT and REPLACE leave a nullable column NULL in non-strict mode.
+func assignmentDefault(ctx context.Context, col *plan.ColDef, ignore bool) (*Expr, error) {
+	v, err := getDefaultExpr(ctx, col)
+	if err != nil || ignore || !col.Default.GetDefaultDropped() || col.Typ.AutoIncr {
+		return v, err
+	}
+	return checkedDefault(col, v), nil
+}
+
+// UPDATE (including ON DUPLICATE KEY UPDATE) resets a field without a
+// default to its type's zero value when the error is downgraded.
+func updateDefault(ctx context.Context, col *plan.ColDef, ignore bool) (*Expr, error) {
+	if !col.Default.GetDefaultDropped() || col.Typ.AutoIncr {
+		return getDefaultExpr(ctx, col)
+	}
+	var v *Expr
+	oid := types.T(col.Typ.Id)
+	switch {
+	case oid == types.T_date:
+		v = makePlan2DateConstExprWithType(int32(types.ZeroDate))
+	case oid == types.T_datetime:
+		v = makePlan2DateTimeConstExprWithType(int64(types.ZeroDatetime))
+	case oid == types.T_timestamp:
+		v = makePlan2TimestampConstExprWithType(int64(types.ZeroTimestamp))
+	case oid.IsMySQLString():
+		v = makePlan2StringConstExprWithType("")
+	case oid.ToType().IsNumeric() || oid == types.T_bool || oid == types.T_time || oid == types.T_year:
+		v = makePlan2Int64ConstExprWithType(0)
+	default:
+		return assignmentDefault(ctx, col, ignore)
+	}
+	v, err := appendCastBeforeExpr(ctx, v, col.Typ)
+	if err != nil || ignore {
+		return v, err
+	}
+	return checkedDefault(col, v), nil
+}
+
+// SQL mode can change after PREPARE. Defer the check until a row actually
+// needs a default, including empty UPDATE and INSERT ... SELECT inputs.
+func checkedDefault(col *plan.ColDef, fallback *Expr) *Expr {
+	id := function.EncodeOverloadID(function.ASSERT, function.DroppedDefaultOverload)
+	return &Expr{Typ: col.Typ, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: getFunctionObjRef(id, "assert"),
+		Args: []*Expr{makePlan2StringConstExprWithType(col.Name), fallback},
+	}}}
+}
+
 func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 	if !d.Default.NullAbility && d.Default.Expr == nil && !d.Typ.AutoIncr {
 		if isEnumPlanType(&d.Typ) {
