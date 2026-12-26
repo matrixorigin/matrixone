@@ -179,7 +179,7 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 			} else if ndesc.Node.TableDef != nil {
 				buf.WriteString(ndesc.Node.TableDef.GetName())
 			}
-			if ndesc.Node.Stats.ForceOneCN {
+			if ndesc.Node.Stats != nil && ndesc.Node.Stats.ForceOneCN {
 				buf.WriteString(" [ForceOneCN]")
 			}
 		case plan.Node_FUNCTION_SCAN:
@@ -262,7 +262,7 @@ func (ndesc *NodeDescribeImpl) GetTableDef(ctx context.Context, options *Explain
 		}
 		buf.WriteString(")")
 
-		if ndesc.Node.Stats.HashmapStats.Shuffle {
+		if ndesc.Node.Stats != nil && ndesc.Node.Stats.HashmapStats != nil && ndesc.Node.Stats.HashmapStats.Shuffle {
 			shuffleType := ndesc.Node.Stats.HashmapStats.ShuffleType
 			var firstSortColName string
 			if tableDef.ClusterBy != nil {

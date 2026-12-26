@@ -410,17 +410,19 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 	}
 	previousBinding, previousForUpdate := builder.queryPublication, builder.isForUpdate
 	builder.queryPublication, builder.isForUpdate = binding, false
-	previousCompatibility, previousFullGroupByCompat, previousUnsignedSubtraction :=
-		builder.mysqlCompatible, builder.mysqlFullGroupByCompat, builder.noUnsignedSubtraction
+	previousCompatibility, previousFullGroupByCompat, previousUnsignedSubtraction, previousNoBackslashEscapes :=
+		builder.mysqlCompatible, builder.mysqlFullGroupByCompat, builder.noUnsignedSubtraction, builder.noBackslashEscapes
 	onlyFullGroupBy := mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
 	builder.mysqlCompatible = !onlyFullGroupBy
 	builder.mysqlFullGroupByCompat = onlyFullGroupBy && !mysql.HasMatrixOneNativeSQLMode(mode)
 	builder.noUnsignedSubtraction = mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
+	builder.noBackslashEscapes = mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
 	defer func() {
 		builder.queryPublication, builder.isForUpdate = previousBinding, previousForUpdate
 		builder.mysqlCompatible = previousCompatibility
 		builder.mysqlFullGroupByCompat = previousFullGroupByCompat
 		builder.noUnsignedSubtraction = previousUnsignedSubtraction
+		builder.noBackslashEscapes = previousNoBackslashEscapes
 	}()
 	ctx := NewBindContext(builder, nil)
 	ctx.defaultDatabase = meta.DbName

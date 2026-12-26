@@ -74,17 +74,23 @@ func getPreparedResultColumnsFor(stmt tree.Statement, plan *plan.Plan, txnHaveDD
 		var title string
 		switch explainStmt := stmt.(type) {
 		case *tree.ExplainStmt:
-			if explainJSONFormat(explainStmt.Options) {
+			switch explainOptionFormatKind(explainStmt.Options) {
+			case explain.EXPLAIN_FORMAT_TRADITIONAL:
+				return explainTraditionalColDefs()
+			case explain.EXPLAIN_FORMAT_JSON, explain.EXPLAIN_FORMAT_TREE:
 				title = "EXPLAIN"
-			} else {
+			default:
 				title = plan2.GetPlanTitle(query, txnHaveDDL)
 			}
 		case *tree.ExplainAnalyze:
 			title = "EXPLAIN"
 		case *tree.ExplainPhyPlan:
-			if explainJSONFormat(explainStmt.Options) {
+			switch explainOptionFormatKind(explainStmt.Options) {
+			case explain.EXPLAIN_FORMAT_TRADITIONAL:
+				return explainTraditionalColDefs()
+			case explain.EXPLAIN_FORMAT_JSON, explain.EXPLAIN_FORMAT_TREE:
 				title = "EXPLAIN"
-			} else {
+			default:
 				title = plan2.GetPhyPlanTitle(query, txnHaveDDL)
 			}
 		}
@@ -99,15 +105,97 @@ func getPreparedResultColumnsFor(stmt tree.Statement, plan *plan.Plan, txnHaveDD
 	return statementResultColumns(stmt, plan)
 }
 
-func explainJSONFormat(options []tree.OptionElem) bool {
-	for _, option := range options {
-		if !strings.EqualFold(option.Name, tree.FormatOption) {
-			continue
-		}
-		value := strings.Trim(strings.TrimSpace(option.Value), "'\"")
-		return strings.EqualFold(value, "JSON")
+func explainOptionFormatKind(options []tree.OptionElem) explain.ExplainFormat {
+	switch tree.ExplainOptionFormat(options) {
+	case "json":
+		return explain.EXPLAIN_FORMAT_JSON
+	case "tree":
+		return explain.EXPLAIN_FORMAT_TREE
+	case "traditional":
+		return explain.EXPLAIN_FORMAT_TRADITIONAL
+	default:
+		return explain.EXPLAIN_FORMAT_TEXT
 	}
-	return false
+}
+
+func explainTraditionalColDefs() []*plan2.ColDef {
+	return []*plan2.ColDef{
+		{
+			Typ:        plan2.Type{Id: int32(types.T_int64)},
+			Name:       "id",
+			OriginName: "id",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 64},
+			Name:       "select_type",
+			OriginName: "select_type",
+			NotNull:    true,
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 256},
+			Name:       "table",
+			OriginName: "table",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 1024},
+			Name:       "partitions",
+			OriginName: "partitions",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 32},
+			Name:       "type",
+			OriginName: "type",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 4096},
+			Name:       "possible_keys",
+			OriginName: "possible_keys",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 256},
+			Name:       "key",
+			OriginName: "key",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 4096},
+			Name:       "key_len",
+			OriginName: "key_len",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 4096},
+			Name:       "ref",
+			OriginName: "ref",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_int64)},
+			Name:       "rows",
+			OriginName: "rows",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_float64), Width: 5, Scale: 2},
+			Name:       "filtered",
+			OriginName: "filtered",
+		},
+		{
+			Typ:        plan2.Type{Id: int32(types.T_varchar), Width: 4096},
+			Name:       "Extra",
+			OriginName: "Extra",
+		},
+	}
+}
+
+// preparedResultOriginsQuery returns nil for EXPLAIN statements because their
+// synthetic result columns (EXPLAIN / TP QUERY PLAN / 12-column TRADITIONAL)
+// do not originate from the inner explained SELECT's columns.
+func preparedResultOriginsQuery(stmt tree.Statement, preparedPlan *plan2.Plan) *plan2.Query {
+	switch stmt.(type) {
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+		return nil
+	}
+	if preparedPlan == nil || preparedPlan.GetDcl() == nil || preparedPlan.GetDcl().GetPrepare() == nil {
+		return nil
+	}
+	return preparedPlan.GetDcl().GetPrepare().GetPlan().GetQuery()
 }
 
 func sessionTxnHaveDDL(ses FeSession) bool {
@@ -224,8 +312,17 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		}
 
 	case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-		query := execCtx.cw.Plan().GetQuery()
 		var reqCtx = execCtx.reqCtx
+		if exAnalyze, ok := statement.(*tree.ExplainAnalyze); ok {
+			if _, err = getExplainOptionWithMode(reqCtx, exAnalyze.Options, "ANALYZE"); err != nil {
+				return
+			}
+		} else if exPhy, ok := statement.(*tree.ExplainPhyPlan); ok {
+			if _, err = getExplainOptionWithMode(reqCtx, exPhy.Options, "PHYPLAN"); err != nil {
+				return
+			}
+		}
+		query := execCtx.cw.Plan().GetQuery()
 		var txnHaveDDL bool
 		ws := ses.proc.GetTxnOperator().GetWorkspace()
 		if ws != nil {
@@ -416,7 +513,7 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 		// build explain data buffer
 		buffer := explain.NewExplainDataBuffer()
 		var option *explain.ExplainOptions
-		option, err = getExplainOption(execCtx.reqCtx, statement.Options)
+		option, err = getExplainOptionWithMode(execCtx.reqCtx, statement.Options, "ANALYZE")
 		if err != nil {
 			return
 		}
@@ -431,6 +528,8 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 		// execution mode and per-operator counters inside that field.
 		if option.Format == explain.EXPLAIN_FORMAT_TEXT {
 			buffer.Lines = []string{planTitle + "\n" + strings.Join(buffer.Lines, "\n")}
+		} else if option.Format == explain.EXPLAIN_FORMAT_TREE && len(buffer.Lines) > 1 {
+			buffer.Lines = []string{strings.Join(buffer.Lines, "\n")}
 		}
 		err = buildMoExplainQuery(execCtx, "EXPLAIN", buffer, ses, getDataFromPipeline)
 		if err != nil {
@@ -507,7 +606,11 @@ func (resper *MysqlResp) respPrebuildResultRow(ses *Session,
 		warnings = ses.statementWarningCount()
 	}
 	mer := NewMysqlExecutionResult(0, 0, 0, warnings, ses.GetMysqlResultSet())
-	res := ses.SetNewResponse(ResultResponse, 0, int(COM_QUERY), mer, execCtx.isLastStmt)
+	cmd := int(COM_QUERY)
+	if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
+		cmd = int(COM_STMT_EXECUTE)
+	}
+	res := ses.SetNewResponse(ResultResponse, 0, cmd, mer, execCtx.isLastStmt)
 	if err := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err != nil {
 		return moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed, error: %v ", err)
 	}

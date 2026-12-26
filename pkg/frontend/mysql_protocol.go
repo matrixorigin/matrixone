@@ -783,7 +783,11 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	// filter [00]
 	data = append(data, 0)
 	// warning count
-	data = append(data, 0, 0) // TODO support warning count
+	var warningCount uint16
+	if ses := mp.GetSession(); ses != nil {
+		warningCount = ses.statementWarningCount()
+	}
+	data = mp.io.AppendUint16(data, warningCount)
 	if err := mp.appendPacket(data); err != nil {
 		return err
 	}
@@ -811,8 +815,9 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	}
 	if stmt.ColDefData == nil || len(stmt.ColDefData) != numColumns {
 		stmt.ColDefData = nil
+		originQuery := preparedResultOriginsQuery(stmt.PrepareStmt, stmt.PreparePlan)
 		for i := 0; i < numColumns; i++ {
-			column, err := resultMysqlColumn(ctx, columns[i], dcPrepare.Prepare.GetPlan().GetQuery(), i)
+			column, err := resultMysqlColumn(ctx, columns[i], originQuery, i)
 			if err != nil {
 				return err
 			}
@@ -3930,6 +3935,20 @@ func (mp *MysqlProtocolImpl) sendResultSetTextRow(mrs *MysqlResultSet, r uint64)
 	return nil
 }
 
+// the server send every row of the result set as an independent binary packet
+func (mp *MysqlProtocolImpl) sendResultSetBinaryRow(mrs *MysqlResultSet, r uint64) error {
+	var err error
+	if err = mp.appendResultSetBinaryRow(mrs, r); err != nil {
+		//ERR_Packet in case of error
+		err1 := mp.sendErrPacket(moerr.ER_UNKNOWN_ERROR, DefaultMySQLState, err.Error())
+		if err1 != nil {
+			return err1
+		}
+		return err
+	}
+	return nil
+}
+
 // the server send the result set of execution the client
 // the routine follows the article: https://dev.mysql.com/doc/internals/en/com-query-response.html
 func (mp *MysqlProtocolImpl) sendResultSet(ctx context.Context, set ResultSet, cmd int, warnings, status uint16) error {
@@ -3948,10 +3967,17 @@ func (mp *MysqlProtocolImpl) sendResultSet(ctx context.Context, set ResultSet, c
 		return err
 	}
 
-	//One or more ProtocolText::ResultsetRow packets, each containing column_count values
+	//One or more ResultsetRow packets (binary for COM_STMT_EXECUTE, text otherwise).
+	useBinaryRow := cmd == int(COM_STMT_EXECUTE)
 	for i := uint64(0); i < mysqlRS.GetRowCount(); i++ {
-		if err = mp.sendResultSetTextRow(mysqlRS, i); err != nil {
-			return err
+		if useBinaryRow {
+			if err = mp.sendResultSetBinaryRow(mysqlRS, i); err != nil {
+				return err
+			}
+		} else {
+			if err = mp.sendResultSetTextRow(mysqlRS, i); err != nil {
+				return err
+			}
 		}
 	}
 

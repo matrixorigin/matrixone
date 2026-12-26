@@ -260,8 +260,12 @@ func getFunctionByName(ctx context.Context, name string, args []types.Type, lega
 	case failedFunctionParametersWrong:
 		if r.fid == JSON_ARRAY_INSERT && !validJSONModifyArgumentCount(len(args)) {
 			err = moerr.NewWrongParamCountToNativeFctNoCtx(name)
+		} else if r.fid == JSON_SEARCH && len(args) < 3 {
+			err = moerr.NewWrongParamCountToNativeFctNoCtx(name)
 		} else if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
 			err = jsonDepthArgumentError(ctx, args[0], false)
+		} else if r.fid == JSON_SEARCH && check.invalidJSONArgumentIndex != 0 {
+			err = jsonSearchDocumentArgumentError(ctx, args[0], false)
 		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
 		} else if f.isFunction() {
@@ -403,6 +407,9 @@ func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 		return false
 	case DATE_FORMAT:
 		// Empty format masks and invalid/zero dates can produce NULL even for NOT NULL inputs.
+		return false
+	case JSON_SEARCH:
+		// No matching string produces SQL NULL even when every input is NOT NULL.
 		return false
 	case CASE:
 		if caseHasTemporalPromotion(args) {

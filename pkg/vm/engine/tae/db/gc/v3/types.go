@@ -158,7 +158,6 @@ type Cleaner interface {
 	RenewBackupLease(owner types.Uuid) error
 	RemoveBackupLease(owner types.Uuid)
 	SetBackupProtection(protectedTS types.TS) error
-	UpdateBackupProtection(protectedTS types.TS)
 	RemoveBackupProtection()
 	GetBackupProtection() (protectedTS types.TS, lastUpdateTime time.Time, isActive bool)
 
