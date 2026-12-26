@@ -47,6 +47,150 @@ func bindRawTextKeys(table *TableDef) *TableDef {
 	return bound
 }
 
+// The catalog uses the same text selector for general_ci and unicode_ci.
+// Keep this distinction on the binding only. Collation 224 is a comparison
+// identity, not a supported vector encoding (including CREATE AS SELECT).
+// bindRawTextKeys has already excluded unmarked, bytewise keys.
+func (b *Binding) bindUnicodeCIColumns(ctx context.Context, table *TableDef) {
+	var declared map[string]string
+	checked := false
+	for i, col := range table.Cols {
+		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) {
+			continue
+		}
+		// The marker is authoritative even when the original DDL is missing.
+		// A peer in a join may have the same declaration without an index.
+		if !hasUnicodeCIIndex(table, col.Name) {
+			if !checked {
+				checked = true
+				if strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_unicode_ci") {
+					declared, _ = declaredColumnCollations(ctx, table)
+				}
+			}
+			if declared[col.Name] != "utf8mb4_unicode_ci" {
+				continue
+			}
+		}
+		b.markUnicodeCIColumn(i)
+	}
+}
+
+func (b *Binding) markUnicodeCIColumn(pos int) {
+	if b.unicodeCI == nil {
+		b.unicodeCI = make([]bool, len(b.cols))
+	}
+	b.unicodeCI[pos] = true
+}
+
+// Honor explicit overrides on CI columns and their derived text without
+// writing the logical Unicode identity into a vector or a table definition.
+func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
+	if name == "" || bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI || !types.T(expr.Typ.Id).IsMySQLString() {
+		return
+	}
+	unicode := strings.EqualFold(name, "utf8mb4_unicode_ci")
+	id := types.TextCollationForName(name)
+	if unicode || id == types.CharsetUTF8 {
+		bc.rememberUnicodeCI(expr, unicode)
+		id = types.CharsetUTF8
+	}
+	if id != 0 {
+		(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
+	}
+}
+
+func (bc *BindContext) rememberUnicodeCI(expr *Expr, unicode bool) {
+	if bc.unicodeCIOverrides == nil {
+		bc.unicodeCIOverrides = make(map[*Expr]bool)
+	}
+	bc.unicodeCIOverrides[expr] = unicode
+}
+
+func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
+	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI {
+		return false
+	}
+	// The outer operand of IN/ANY/ALL was bound before the inner
+	// comparison. An explicit general_ci (false) must also win here.
+	for scope := bc; scope != nil; scope = scope.parent {
+		if unicode, ok := scope.unicodeCIOverrides[expr]; ok {
+			return unicode
+		}
+	}
+	// Resolve only arguments that determine the returned text. A CASE
+	// condition, for example, must not influence its result's collation.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		domain, ok := inheritedStringCollation(strings.ToLower(fn.Func.ObjName), fn.Args, func(arg *Expr) (stringCollation, bool) {
+			return expressionStringCollationForComparison(arg, bc, 0)
+		})
+		return ok && domain.identity == unicodeCILiteralCollation
+	}
+	var rel, pos int32
+	if col := expr.GetCol(); col != nil {
+		rel, pos = col.RelPos, col.ColPos
+	} else if corr := expr.GetCorr(); corr != nil {
+		rel, pos = corr.RelPos, corr.ColPos
+	} else {
+		return false
+	}
+	// A quantified comparison is bound in the inner scope. Its left operand
+	// may still refer to the outer table, and its right to a projected column.
+	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
+		if b := scope.bindingByTag[rel]; b != nil {
+			return int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+		}
+		// The synthetic result column carries the physical type and rank.
+		// Resolve the original SELECT expression (including LOWER or an
+		// explicit COLLATE) in its own scope, before any sort projection.
+		if (rel == scope.rootTag() || rel == scope.projectTag) && int(pos) < len(scope.projects) {
+			project := scope.projects[pos]
+			if col := project.GetCol(); col == nil || col.RelPos != rel {
+				return scope.unicodeCIResult(project)
+			}
+		}
+	}
+	return false
+}
+
+// Quantified set and tuple comparisons can bind an independent copy of
+// an operand. Preserve its explicit choice without changing the wire type.
+func (bc *BindContext) copyComparisonExpr(expr *Expr) *Expr {
+	clone := DeepCopyExpr(expr)
+	if bc == nil || expr == nil {
+		return clone
+	}
+	preserve := func(src, dst *Expr) {
+		if src.Typ.EnumEncoding == types.EnumCollationGeneralCI && src.Typ.CollationCoercibilitySet && src.Typ.CollationCoercibility == 0 {
+			bc.rememberUnicodeCI(dst, bc.unicodeCIResult(src))
+		}
+	}
+	if items := expr.GetList(); items != nil {
+		for i, item := range items.List {
+			preserve(item, clone.GetList().List[i])
+		}
+	} else {
+		preserve(expr, clone)
+	}
+	return clone
+}
+
+func unicodeCISetOutput(branches []*BindContext, idx int) bool {
+	var selected stringCollation
+	found := false
+	for _, branch := range branches {
+		candidate, ok := expressionStringCollationForComparison(branch.results[idx], branch, 0)
+		if !ok {
+			continue
+		}
+		if !found {
+			selected, found = candidate, true
+		} else {
+			selected = mergeStringCollation(selected, candidate)
+		}
+	}
+	return found && selected.identity == unicodeCILiteralCollation
+}
+
 func hasRawTextKey(table *TableDef, name string) bool {
 	pk := table.Pkey
 	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))
@@ -54,7 +198,7 @@ func hasRawTextKey(table *TableDef, name string) bool {
 		if !idx.Unique || !slices.Contains(idx.Parts, name) {
 			continue
 		}
-		if unicodeCIIndex(idx) {
+		if IsUnicodeCIIndex(idx) {
 			return false
 		}
 		raw = true

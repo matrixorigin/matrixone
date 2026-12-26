@@ -976,6 +976,8 @@ type CreateTable struct {
 	// indexes that must retain pre-bytes_v1 legacy representation during
 	// physical CLONE / snapshot restore and in-place partition operations.
 	InheritedLegacyBinaryPrefixIndexes map[string]bool
+	// InheritedRawUniqueIndexes identifies surviving raw keys during ALTER COPY.
+	InheritedRawUniqueIndexes map[string]bool
 }
 
 // InheritedTableDefault carries the persisted ENUM/SET defaults during replay.

@@ -242,6 +242,9 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 
 func expressionStringCollationForComparison(expr *Expr, bindCtx *BindContext, connection uint32) (stringCollation, bool) {
 	candidate, ok := expressionStringCollation(expr)
+	if ok && candidate.identity == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(expr) {
+		candidate.identity = unicodeCILiteralCollation
+	}
 	if !ok || connection == 0 || candidate.identity != types.EnumCollationLegacy {
 		return candidate, ok
 	}
@@ -264,18 +267,9 @@ func expressionStringCollationForComparison(expr *Expr, bindCtx *BindContext, co
 			candidate.identity = connection
 			return candidate, true
 		}
-		indexes := stringResultValueIndexes(name, len(fn.Args))
-		var merged stringCollation
-		found := false
-		for _, index := range indexes {
-			if value, exists := expressionStringCollationForComparison(fn.Args[index], bindCtx, connection); exists {
-				if found {
-					merged = mergeStringCollation(merged, value)
-				} else {
-					merged, found = value, true
-				}
-			}
-		}
+		merged, found := inheritedStringCollation(name, fn.Args, func(arg *Expr) (stringCollation, bool) {
+			return expressionStringCollationForComparison(arg, bindCtx, connection)
+		})
 		if found {
 			return merged, true
 		}
@@ -581,7 +575,7 @@ func explicitCollationName(id uint32) string {
 
 // An explicit derivation cannot lose a tie to another explicit collation.
 // Check before rewriting either operand into an ordinal or a weight string.
-func checkExplicitCollations(ctx context.Context, name string, args []*Expr) error {
+func checkExplicitCollations(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) error {
 	var first uint32
 	var visit func(*Expr) error
 	visit = func(arg *Expr) error {
@@ -592,11 +586,15 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 				}
 			}
 		} else if arg != nil && arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0 {
-			if first != 0 && first != arg.Typ.EnumEncoding {
-				return moerr.NewIllegalMixOfCollations(ctx, explicitCollationName(first), "EXPLICIT",
-					explicitCollationName(arg.Typ.EnumEncoding), "EXPLICIT", name)
+			id := arg.Typ.EnumEncoding
+			if bindCtx.unicodeCIResult(arg) {
+				id = unicodeCILiteralCollation
 			}
-			first = arg.Typ.EnumEncoding
+			if first != 0 && first != id {
+				return moerr.NewIllegalMixOfCollations(ctx, explicitCollationName(first), "EXPLICIT",
+					explicitCollationName(id), "EXPLICIT", name)
+			}
+			first = id
 		}
 		return nil
 	}
@@ -608,23 +606,31 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 	return nil
 }
 
-func hasExplicitRangeCollation(args []*Expr) bool {
-	explicit := false
+// Both BETWEEN and its negation must resolve a single collation across
+// all three operands. The column can supply it without an explicit COLLATE.
+func hasRangeCollation(args []*Expr) bool {
+	collated := false
 	for _, arg := range args {
 		if !enumTextOperand(arg) || arg.GetList() != nil {
 			return false
 		}
-		explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
+		if arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0 {
+			collated = true
+		}
+		switch arg.Typ.EnumEncoding {
+		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation:
+			collated = true
+		}
 	}
-	return explicit
+	return collated
 }
 
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasExplicitRangeCollation(args) {
+	if len(args) != 3 || !hasRangeCollation(args) {
 		return "between", args, nil
 	}
-	if err := checkExplicitCollations(ctx, name, args); err != nil {
+	if err := checkExplicitCollations(ctx, name, args, bindCtx); err != nil {
 		return "", nil, err
 	}
 	selected, found := enumComparisonCollation(args, bindCtx)
@@ -657,13 +663,13 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
 		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
 		if len(args) >= 2 {
-			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+			if err := checkExplicitCollations(ctx, name, args[:2], bindCtx); err != nil {
 				return nil, err
 			}
 		}
 	default:
 		if isRegexpMatchTypeValueFunc(name, len(args)) {
-			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+			if err := checkExplicitCollations(ctx, name, args[:2], bindCtx); err != nil {
 				return nil, err
 			}
 		}

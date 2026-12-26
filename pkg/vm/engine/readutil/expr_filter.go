@@ -1385,12 +1385,20 @@ func compileFilterExpr(
 				}
 			}
 		case "between":
-			colExpr, vals, ok := mustColConstValueFromBinaryFuncExpr(exprImpl)
+			// This filter treats the first argument as the value being tested.
+			// A column in either bound reverses that interpretation and can
+			// incorrectly prune rows before the residual expression is evaluated.
+			if len(exprImpl.F.Args) != 3 || exprImpl.F.Args[0].GetCol() == nil {
+				canCompile = false
+				return
+			}
+			vals, ok := getConstBytesFromExpr(exprImpl.F.Args[1:])
 			if !ok {
 				canCompile = false
 				return
 			}
-			colDef := getColDefByName(expr, colExpr.Col, tableDef)
+			colRef := exprImpl.F.Args[0].GetCol()
+			colDef := getColDefByName(expr, colRef, tableDef)
 			_, isSorted := isSortedKey(colDef)
 			if isSorted {
 				fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {

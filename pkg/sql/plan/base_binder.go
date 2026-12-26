@@ -145,6 +145,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindNumVal(numVal, b.defaultValueBindType())
 	case *tree.ParenExpr:
 		expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
+		if err == nil {
+			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
+		}
 
 	case *tree.OrExpr:
 		expr, err = b.bindFuncExprImplByAstExpr("or", []tree.Expr{exprImpl.Left, exprImpl.Right}, depth)
@@ -742,6 +745,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
 			}
 		}
+		b.ctx.applyUnicodeCIOverride(expr, astExpr.ExplicitCollation)
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
@@ -999,7 +1003,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasExplicitRangeCollation(args) {
+	if hasRangeCollation(args) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err
@@ -4423,6 +4427,9 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 
 func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
 	validationOnly := builder != nil && builder.odkuValidationParams != nil
+	// A binary or legacy operand can win a collated text range. Remember
+	// that decision before implicit casts replace the annotated operands.
+	bytewiseRange := name == "between" && hasRangeCollation(args)
 	retExpr, err := bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder)
 	if err != nil {
 		return nil, err
@@ -4570,6 +4577,11 @@ func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, na
 	return retExpr, nil
 
 between_fallback:
+	if bytewiseRange {
+		// The string operator handles row and NULL bounds directly. Splitting
+		// the range would duplicate volatile expressions and scalar subqueries.
+		return retExpr, nil
+	}
 	fnArgs := retExpr.GetF().Args
 	leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(fnArgs[0]), fnArgs[1]})
 	if err != nil {
@@ -5431,7 +5443,15 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			}
 		}
 	}
-	var exactConditionalCasts []types.Type
+	var exactCasts []types.Type
+	if err != nil && name == "between" && len(args) == 3 && hasRangeCollation(args) {
+		// The two pairwise coercions can choose different string types for
+		// the same subject. BLOB preserves the resolved byte order without
+		// padding, truncation or splitting the range into two comparisons.
+		blob := types.T_blob.ToType()
+		exactCasts = []types.Type{blob, blob, blob}
+		fGet, err = function.GetFunctionByName(ctx, name, exactCasts)
+	}
 	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {
 		if indexes := exactConditionalValueIndexes(name, len(args)); len(indexes) != 0 {
 			if target, ok := checkedBitValueDomain(args, indexes); ok {
@@ -5441,9 +5461,9 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				}
 				if exact, exactErr := function.GetFunctionByName(ctx, name, casts); exactErr == nil {
 					fGet, err = exact, nil
-					exactConditionalCasts, _ = exact.ShouldDoImplicitTypeCast()
-					if len(exactConditionalCasts) == 0 {
-						exactConditionalCasts = casts
+					exactCasts, _ = exact.ShouldDoImplicitTypeCast()
+					if len(exactCasts) == 0 {
+						exactCasts = casts
 					}
 				}
 			}
@@ -5470,8 +5490,8 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	funcID = fGet.GetEncodedOverloadID()
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
-	if exactConditionalCasts != nil {
-		argsCastType = exactConditionalCasts
+	if exactCasts != nil {
+		argsCastType = exactCasts
 	}
 	if (name == "least" || name == "greatest") && returnType.Oid == types.T_float64 {
 		if target, ok := checkedBitValueDomain(args, nil); ok {

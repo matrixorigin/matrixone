@@ -63,3 +63,37 @@ CREATE TABLE `files_related_mph` (
 alter table `files_related_mph` add index `files_related_mph_oidx`(`order`);
 
 drop table files_related_mph;
+
+-- A failed Unicode backfill must leave both rows and allow a corrected retry.
+DROP TABLE IF EXISTS unicode_uk_copy, unicode_uk;
+CREATE TABLE unicode_uk(id INT PRIMARY KEY, handle VARCHAR(40) COLLATE utf8mb4_unicode_ci);
+-- Unicode expansion makes this pair collide even though a simple case fold does not.
+INSERT INTO unicode_uk VALUES (1,'ß'),(2,'ss');
+CREATE UNIQUE INDEX uk ON unicode_uk(handle);
+SELECT id FROM unicode_uk ORDER BY id;
+DELETE FROM unicode_uk;
+INSERT INTO unicode_uk VALUES (1,'Alice'),(2,'alice');
+ALTER TABLE unicode_uk ADD UNIQUE INDEX uk(handle);
+SELECT id FROM unicode_uk ORDER BY id;
+DELETE FROM unicode_uk WHERE id=2;
+ALTER TABLE unicode_uk ADD UNIQUE INDEX uk(handle);
+SELECT id FROM unicode_uk WHERE handle='alice';
+INSERT INTO unicode_uk VALUES (2,'alice');
+
+-- UPDATE and DELETE must release the same hidden key as backfill and INSERT.
+UPDATE unicode_uk SET handle='Bob' WHERE handle='ALICE';
+INSERT INTO unicode_uk VALUES (2,'Alice');
+DELETE FROM unicode_uk WHERE handle='alice';
+INSERT INTO unicode_uk VALUES (3,'Alice'),(4,NULL),(5,NULL);
+SELECT id FROM unicode_uk ORDER BY id;
+
+-- Recreating the index, copying the schema and adding a column keep the key.
+ALTER TABLE unicode_uk DROP INDEX uk;
+CREATE UNIQUE INDEX uk ON unicode_uk(handle);
+INSERT INTO unicode_uk VALUES (6,'alice');
+CREATE TABLE unicode_uk_copy LIKE unicode_uk;
+INSERT INTO unicode_uk_copy SELECT * FROM unicode_uk;
+ALTER TABLE unicode_uk_copy ADD COLUMN note INT DEFAULT 7, ALGORITHM=COPY;
+SELECT id FROM unicode_uk_copy WHERE handle='alice' AND note=7;
+INSERT INTO unicode_uk_copy(id,handle) VALUES (6,'alice');
+DROP TABLE unicode_uk_copy, unicode_uk;
