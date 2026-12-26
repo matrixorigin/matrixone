@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -13038,35 +13039,79 @@ func prepareTxnModeSwitchWithInflightTxn(
 	return tae, txn, rel, schema.Name
 }
 
+type holdTailClient struct {
+	logservice.Client
+	hold func()
+}
+
+func (c *holdTailClient) Read(ctx context.Context, first, size uint64) ([]logservice.LogRecord, uint64, error) {
+	records, next, err := c.Client.Read(ctx, first, size)
+	if err == nil && next == first {
+		c.hold()
+	}
+	return records, next, err
+}
+
 func TestTxnModeSwitchDrainsWALBeforeMerge(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	opts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(nil))
 	writer := testutil.NewTestEngine(ctx, ModuleName+"-writer", t, opts)
 	defer writer.Close()
 	writer.TxnServer = newTestTxnServer(t)
-	replicaOpts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(opts.WalClientFactory))
+
+	// Hold a completed tail read across the final commit and the promotion request.
+	atTail, resume := make(chan struct{}), make(chan struct{})
+	hold := sync.OnceFunc(func() {
+		close(atTail)
+		<-resume
+	})
+	release := sync.OnceFunc(func() { close(resume) })
+	replicaOpts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(func() (logservice.Client, error) {
+		client, err := opts.WalClientFactory()
+		if err != nil {
+			return nil, err
+		}
+		return &holdTailClient{Client: client, hold: hold}, nil
+	}))
 	replica := testutil.NewReplayTestEngine(ctx, ModuleName+"-replica", t, replicaOpts)
 	defer replica.Close()
+	defer release()
 	replica.TxnServer = newTestTxnServer(t)
-	require.NotNil(t, replica.ReplayCtl)
+	ctl := replica.ReplayCtl
+	require.NotNil(t, ctl)
+	select {
+	case <-atTail:
+	case <-ctx.Done():
+		t.Fatal("replica did not reach the WAL tail")
+	}
 
-	// Commit after the replica has constructed its scheduler. Promotion must
-	// drain the shared WAL before taking the snapshot, even if replay lags.
 	schema := catalog.MockSchema(1, -1)
 	schema.Name = "post_start"
 	txn, _, rel := testutil.CreateRelationNoCommit(t, writer.DB, "promotion", schema, true)
 	id := rel.GetMeta().(*catalog.TableEntry).ID
 	require.NoError(t, txn.Commit(ctx))
 	require.NoError(t, writer.SwitchTxnMode(ctx, 1, "todo"))
-	require.NoError(t, replica.SwitchTxnMode(ctx, 2, "todo"))
+	promoted := make(chan error, 1)
+	go func() { promoted <- replica.SwitchTxnMode(ctx, 2, "todo") }()
+	require.Eventually(t, func() bool {
+		return ctl.GetMode() == driver.ReplayMode_ReplayForWrite
+	}, 5*time.Second, time.Millisecond)
+	release()
+	require.NoError(t, <-promoted)
 	require.True(t, replica.IsWriteMode())
 	require.NoError(t, db.CheckCronJobs(replica.DB, db.DBTxnMode_Write))
 	require.Nil(t, replica.ReplayCtl)
 
-	txn, rel = testutil.GetRelation(t, 0, replica.DB, "promotion", schema.Name)
+	txn, err := replica.StartTxn(nil)
+	require.NoError(t, err)
+	database, err := txn.GetDatabase("promotion")
+	require.NoError(t, err)
+	rel, err = database.GetRelationByName(schema.Name)
+	require.NoError(t, err)
 	entry := rel.GetMeta().(*catalog.TableEntry)
 	require.Equal(t, id, entry.ID)
-	_, err := rel.CreateNonAppendableObject(false, nil)
+	_, err = rel.CreateNonAppendableObject(false, nil)
 	require.NoError(t, err)
 	require.NoError(t, txn.Commit(ctx))
 	ans, err := replica.MergeScheduler.Query(ctx, catalog.ToMergeTable(entry))

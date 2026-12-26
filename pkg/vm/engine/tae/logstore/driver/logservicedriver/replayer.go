@@ -220,7 +220,8 @@ type replayer struct {
 
 	waterMarks struct {
 		// psn to read for the next batch
-		psnToRead uint64
+		psnToRead   uint64
+		lastReadPSN uint64
 
 		truncatedPSN uint64
 
@@ -405,28 +406,30 @@ func (r *replayer) Replay(
 		default:
 		}
 
-		if readDone, err = r.readNextBatch(ctx); err != nil || (readDone && !r.waitMoreRecords()) {
+		// A follower's tail response may predate the old writer's last commit.
+		// Only a read started after promotion was requested can finish replay.
+		following := r.waitMoreRecords()
+		if readDone, err = r.readNextBatch(ctx); err != nil {
 			break
 		}
-
-		if readDone && r.waitMoreRecords() {
-			for err == nil || err != ErrAllRecordsRead {
-				lastScheduled, err = r.tryScheduleApply(
-					ctx, applyC, lastScheduled, ReadState_InLoopDone,
-				)
+		if readDone {
+			var state ReadState = ReadState_AllDone
+			if following {
+				state = ReadState_InLoopDone
 			}
-			if err == ErrAllRecordsRead {
-				err = nil
+			for err == nil {
+				lastScheduled, err = r.tryScheduleApply(ctx, applyC, lastScheduled, state)
 			}
-			if err != nil {
-				errMsg = fmt.Sprintf("read loop schedule apply error: %v", err)
-				close(applyC)
-				return
+			if err != ErrAllRecordsRead {
+				break
 			}
-			time.Sleep(waitTime)
-			waitTime *= 2
-			if waitTime > time.Millisecond*128 {
-				waitTime = time.Millisecond * 128
+			err = nil
+			if !following {
+				break
+			}
+			if r.waitMoreRecords() {
+				time.Sleep(waitTime)
+				waitTime = min(waitTime*2, 128*time.Millisecond)
 			}
 			continue
 		}
@@ -449,22 +452,6 @@ func (r *replayer) Replay(
 
 	if err != nil {
 		errMsg = fmt.Sprintf("read and schedule error in loop: %v", err)
-		close(applyC)
-		return
-	}
-
-	for err == nil || err != ErrAllRecordsRead {
-		lastScheduled, err = r.tryScheduleApply(
-			ctx, applyC, lastScheduled, ReadState_AllDone,
-		)
-	}
-
-	if err == ErrAllRecordsRead {
-		err = nil
-	}
-
-	if err != nil {
-		errMsg = fmt.Sprintf("schedule apply error: %v", err)
 		close(applyC)
 		return
 	}
@@ -768,7 +755,12 @@ func (r *replayer) readNextBatch(
 	)
 
 	r.stats.readDuration += time.Since(t0)
-	for i, record := range records {
+	for _, record := range records {
+		psn := record.Lsn
+		if psn == r.waterMarks.lastReadPSN {
+			continue
+		}
+		r.waterMarks.lastReadPSN = psn
 		if r.onLogRecord != nil {
 			r.onLogRecord(record)
 		}
@@ -776,7 +768,6 @@ func (r *replayer) readNextBatch(
 		if record.GetType() != pb.UserRecord {
 			continue
 		}
-		psn := r.waterMarks.psnToRead + uint64(i)
 		entry := r.logRecordToLogEntry(record)
 		if updated := r.replayedState.readCache.addRecord(
 			psn, entry,
@@ -852,11 +843,11 @@ func (r *replayer) readNextBatch(
 		}
 	}
 
-	if nextPSN <= r.waterMarks.psnToRead {
-		done = true
-	} else {
-		r.waterMarks.psnToRead = nextPSN
-	}
+	// At the tail LogService returns the input cursor even for a nonempty
+	// batch. The next PSN may be out of range, so resume inclusively and
+	// discard the overlapping record before decoding it again.
+	done = nextPSN <= r.waterMarks.psnToRead
+	r.waterMarks.psnToRead = max(r.waterMarks.psnToRead, nextPSN, r.waterMarks.lastReadPSN)
 	return
 }
 

@@ -22,23 +22,18 @@ var ErrRecordNotFound = moerr.NewInternalErrorNoCtx("driver read cache: lsn not 
 var ErrAllRecordsRead = moerr.NewInternalErrorNoCtx("driver read cache: all records are read")
 
 type readCache struct {
-	psns []uint64
 	// PSN -> Record mapping
 	records map[uint64]LogEntry
 }
 
 func newReadCache() readCache {
 	return readCache{
-		psns:    make([]uint64, 0),
 		records: make(map[uint64]LogEntry),
 	}
 }
 
 func (c *readCache) clear() {
-	c.psns = c.psns[:0]
-	for psn := range c.records {
-		delete(c.records, psn)
-	}
+	clear(c.records)
 }
 
 func (c *readCache) removeRecord(psn uint64) {
@@ -53,7 +48,6 @@ func (c *readCache) addRecord(
 	}
 	// logutil.Infof("add record %d:%v", psn, e.addr)
 	c.records[psn] = e
-	c.psns = append(c.psns, psn)
 	updated = true
 	return
 }
