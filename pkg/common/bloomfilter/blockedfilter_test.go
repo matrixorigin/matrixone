@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -475,9 +476,10 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 
 // Striped adds from several writers set exactly the bits serial adds do,
 // whatever the order: in a filter of many blocks per stripe and in one of
-// fewer blocks than stripes, over several chunks of rows with NULLs.
+// fewer blocks than stripes, with both full and partial buffers and NULLs.
 func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	// One type of each key width, and an unsigned one.
 	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint64} {
 		for _, size := range []int64{8 * 5000, 40} {
@@ -489,6 +491,10 @@ func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 				for i := 0; i < perWriter; i++ {
 					// Writers overlap on a third of their keys, and some rows are NULL.
 					key := int64(w*perWriter*2/3 + i)
+					if i < blockedFilterStripeKeys+4 {
+						// Fill a stripe even in the larger, unsaturated filter.
+						key = int64(-1 - w)
+					}
 					require.NoError(t, vector.AppendAny(vecs[w], castTestKey(oid, key), i%97 == 0, mp))
 				}
 				require.True(t, serial.AddVector(vecs[w]))
@@ -512,13 +518,40 @@ func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 	unsupported := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer unsupported.Free(mp)
 	require.False(t, newTestBlockedFilter(t, 40).AddVectorStriped(unsupported, &BlockedFilterLocks{}, new(BlockedFilterScratch)))
+	require.Equal(t, uintptr(BlockedFilterScratchBytes), reflect.TypeFor[BlockedFilterScratch]().Size())
+}
+
+// A writer can fill a stripe across short vectors.
+// Flush must publish the tails once, even after a NULL or invalid input.
+func TestBlockedFilterBufferedAdds(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	// A one-block filter forces every key into the same stripe.
+	f := newTestBlockedFilter(t, 1)
+	var locks BlockedFilterLocks
 	var scratch BlockedFilterScratch
-	require.Equal(t, BlockedFilterScratchBytes, 8*(len(scratch.hashes)+len(scratch.sorted)))
+	first := make([]int64, blockedFilterStripeKeys)
+	first[0] = 77 // ignored NULL
+	v := blockedFilterVector(t, mp, types.T_int64, first, func(i int) bool { return i == 0 })
+	require.True(t, scratch.AddVector(f, v, &locks))
+	require.Zero(t, f.blocks[0], "short inputs stay in the writer's scratch")
+	require.False(t, scratch.AddVector(f, nil, &locks))
+	require.True(t, scratch.AddVector(f, blockedFilterVector(t, mp, types.T_int64, []int64{1, 2}, nil), &locks))
+
+	want := make([][8]uint32, 1)
+	blockedFilterAddScalar(want, []int64{0, 1}, nil)
+	require.Equal(t, want, f.blocks, "a full buffer is added before Flush")
+	scratch.Flush(f, &locks)
+	blockedFilterAddScalar(want, []int64{2}, nil)
+	require.Equal(t, want, f.blocks)
+	clear(f.blocks)
+	scratch.Flush(f, &locks)
+	require.Zero(t, f.blocks[0], "Flush leaves no pending hashes")
 }
 
 // BenchmarkBlockedFilterAddWriters fills a filter of TPC-H Q7's size (10
 // sources of 1.2M orders keys) from 8192-row batches: by one writer, and by 10
-// writers sharing a mutex (AddVector) or the stripe locks (AddVectorStriped).
+// writers sharing a mutex (AddVector) or the stripe locks (buffered adds).
 func BenchmarkBlockedFilterAddWriters(b *testing.B) {
 	const perWriter, batch = 1_200_000, 8192
 	mp := mpool.MustNewZero()
@@ -556,12 +589,15 @@ func BenchmarkBlockedFilterAddWriters(b *testing.B) {
 					wg.Go(func() {
 						for _, vec := range vecs[w] {
 							if c.striped {
-								f.AddVectorStriped(vec, &locks, &scratch[w])
+								scratch[w].AddVector(f, vec, &locks)
 								continue
 							}
 							mu.Lock()
 							f.AddVector(vec)
 							mu.Unlock()
+						}
+						if c.striped {
+							scratch[w].Flush(f, &locks)
 						}
 					})
 				}

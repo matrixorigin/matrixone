@@ -290,8 +290,9 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 
 // endScan completes what depends on the whole scan, after its last rows went out.
 func (tableScan *TableScan) endScan(analyzer process.Analyzer) {
-	for _, source := range tableScan.ctr.domainSources {
-		source.producer.Complete(false)
+	for i := range tableScan.ctr.domainSources {
+		source := &tableScan.ctr.domainSources[i]
+		source.elapsed += source.producer.Complete(false)
 	}
 	if analyzer != nil {
 		opStats := analyzer.GetOpStats()
