@@ -416,54 +416,81 @@ func blockedFilterAddScalar[T blockedFilterInt](blocks [][8]uint32, keys []T, nu
 	}
 }
 
-// blockedFilterProbeChunk is how many rows a probe dedupes and hashes at a
+// blockedFilterProbeChunk is how many rows a probe deduplicates at a
 // time, in scratch on the stack.
 const blockedFilterProbeChunk = 1024
 
 // blockedFilterTest writes each key's membership to result in passes over
 // chunks of rows: a branchless pass keeps one copy of each run of equal keys
 // (a sorted scan repeats a key once per row of its group), a pass hashes the
-// copies, a pass tests their blocks and a last pass copies each answer back
+// copies and tests their blocks, and a last pass copies each answer back
 // over its run. Without a data-dependent branch between them, the block loads
 // of many keys are in flight at once; skipping repeats with a branch per row
 // mispredicts at every run boundary and drains them (measured 6.2 vs 3.6 ns
 // per row against a 32 MiB filter, on 10 threads). Keys that seldom repeat
-// (an unsorted column) do not repay the extra passes, so once a chunk finds
-// more than half of its keys distinct, the rest are tested in one pass.
+// (an unsorted column) do not repay the extra passes. As before, switch to
+// direct probes after compacting a chunk with more runs than repeats.
 //
 // After an edit, check with go tool objdump that the first pass's loop still
 // starts at a multiple of 8 bytes: Apple cores run it 12 to 18% slower if not.
 func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	var hashes [blockedFilterProbeChunk]uint64
+	// Below one 16-row expansion group, probe directly to avoid
+	// initializing the chunk scratch. A constant has one physical key.
+	if len(keys) < 16 {
+		blockedFilterTestKeys(blocks, keys, result)
+		return
+	}
+	var distinct [blockedFilterProbeChunk]T
 	var run [blockedFilterProbeChunk]uint16
 	var found [blockedFilterProbeChunk]uint8
 	result = result[:len(keys)]
 	for len(keys) > 0 {
 		chunk := keys[:min(len(keys), blockedFilterProbeChunk)]
-		out := result[:len(chunk)]
-		n, prev := 0, ^chunk[0]
-		for i, k := range chunk {
-			hashes[n] = uint64(int64(k))
-			next := 0
-			if k != prev {
-				next = 1
-			}
-			n += next
-			run[i] = uint16(n - 1)
+		// Run numbers start at zero. Compare four adjacent pairs at a
+		// time so their loads and comparisons can overlap.
+		r, prev := 0, chunk[0]
+		i := 0
+		for ; i <= len(chunk)-4; i += 4 {
+			a, b, c, d := chunk[i], chunk[i+1], chunk[i+2], chunk[i+3]
+			r0 := blockedFilterRecordRun(&distinct, r, prev, a)
+			r1 := blockedFilterRecordRun(&distinct, r0, a, b)
+			r2 := blockedFilterRecordRun(&distinct, r1, b, c)
+			r = blockedFilterRecordRun(&distinct, r2, c, d)
+			run[i], run[i+1], run[i+2], run[i+3] = uint16(r0), uint16(r1), uint16(r2), uint16(r)
+			prev = d
+		}
+		for ; i < len(chunk); i++ {
+			k := chunk[i]
+			r = blockedFilterRecordRun(&distinct, r, prev, k)
+			run[i] = uint16(r)
 			prev = k
 		}
-		for i, k := range hashes[:n] {
-			hashes[i] = blockedFilterHash(k)
-		}
-		blockedFilterTestHashes(blocks, hashes[:n], found[:n])
-		for i, r := range run[:len(chunk)] {
-			out[i] = found[r]
-		}
+		n := r + 1
+		blockedFilterTestKeys(blocks, distinct[:n], found[:n])
+		blockedFilterExpandRuns(run[:len(chunk)], found[:], result[:len(chunk)])
 		keys, result = keys[len(chunk):], result[len(chunk):]
 		if n*2 > len(chunk) {
 			blockedFilterTestKeys(blocks, keys, result)
 			return
 		}
+	}
+}
+
+// Repeated stores to the same run always write the same key. The index
+// advances at most once per row, so it never exceeds the current row.
+// The power-of-two chunk mask only removes a bounds check.
+func blockedFilterRecordRun[T blockedFilterInt](distinct *[blockedFilterProbeChunk]T, r int, prev, k T) int {
+	if k != prev {
+		r++
+	}
+	distinct[r&(blockedFilterProbeChunk-1)] = k
+	return r
+}
+
+func blockedFilterExpandRunsScalar(run []uint16, found, out []uint8) {
+	out = out[:len(run)]
+	for i, r := range run {
+		out[i] = found[r]
 	}
 }
 
@@ -479,24 +506,19 @@ func blockedFilterTestKeysScalar[T blockedFilterInt](blocks [][8]uint32, keys []
 
 // blockedFilterTestBlockScalar returns 1 if all eight bits of h32 are set in b.
 func blockedFilterTestBlockScalar(b *[8]uint32, h32 uint32) uint8 {
-	var missing uint32
-	for j := range b {
-		missing |= ^b[j] & (1 << ((h32 * blockedFilterSalt[j]) >> 27))
+	// Check the eight words independently so the scalar probe can overlap
+	// their mask calculations with the block loads.
+	miss := func(j int) uint32 {
+		return ^b[j] & (1 << ((h32 * blockedFilterSalt[j]) >> 27))
 	}
+	missing := miss(0) | miss(1) | miss(2) | miss(3) | miss(4) | miss(5) | miss(6) | miss(7)
+	// A single return lets the compiler select the result without a
+	// hard-to-predict branch when about half the keys pass.
+	var hit uint8
 	if missing == 0 {
-		return 1
+		hit = 1
 	}
-	return 0
-}
-
-// blockedFilterTestHashesScalar is the portable block test: found[i] is 1 if
-// every bit of hashes[i] is set in its block.
-func blockedFilterTestHashesScalar(blocks [][8]uint32, hashes []uint64, found []uint8) {
-	mask := uint64(len(blocks) - 1)
-	found = found[:len(hashes)]
-	for i, h := range hashes {
-		found[i] = blockedFilterTestBlockScalar(&blocks[(h>>32)&mask], uint32(h))
-	}
+	return hit
 }
 
 // blockedFilterInput returns the physical keys of v (one for a constant), the
