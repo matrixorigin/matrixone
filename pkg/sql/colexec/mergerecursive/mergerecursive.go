@@ -45,6 +45,9 @@ func (mergeRecursive *MergeRecursive) Prepare(proc *process.Process) error {
 }
 
 func (mergeRecursive *MergeRecursive) Call(proc *process.Process) (vm.CallResult, error) {
+	if err, isCanceled := vm.CancelCheck(proc); isCanceled {
+		return vm.CancelResult, err
+	}
 	analyzer := mergeRecursive.OpAnalyzer
 
 	ctr := &mergeRecursive.ctr
@@ -69,7 +72,16 @@ func (mergeRecursive *MergeRecursive) Call(proc *process.Process) (vm.CallResult
 			return result, err
 		}
 		bat := result.Batch
-		if bat == nil || bat.End() {
+		if bat == nil {
+			if cancelErr, isCanceled := vm.CancelCheck(proc); isCanceled {
+				result.Status = vm.ExecStop
+				return result, cancelErr
+			}
+			result.Batch = nil
+			result.Status = vm.ExecStop
+			return result, nil
+		}
+		if bat.End() {
 			result.Batch = nil
 			result.Status = vm.ExecStop
 			return result, nil
