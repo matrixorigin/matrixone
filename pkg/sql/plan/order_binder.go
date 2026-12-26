@@ -537,9 +537,12 @@ func (b *OrderBinder) usesSubqueryAlias(expr tree.Expr) bool {
 func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 	// Parentheses and outer COLLATE clauses on a bare SELECT alias reuse the
 	// materialized projection slot rather than re-expanding the alias AST.
+	// Under SELECT DISTINCT, wrapped COLLATE expressions stay on the
+	// materialized DISTINCT binder so source-column precedence is preserved.
 	// Only a bare integer denotes a positional ORDER BY below.
 	rootExpr, explicitCollations := unwrapCollateAndParenExpr(astExpr)
-	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 {
+	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 &&
+		(!b.ctx.isDistinct || len(explicitCollations) == 0) {
 		if frequency, ok := b.ctx.aliasFrequency[colRef.ColName()]; ok && frequency > 1 {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
 		}

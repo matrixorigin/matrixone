@@ -8166,7 +8166,9 @@ func remapBranchOrderExprToUnion(
 		}
 		typ := unionCtx.projects[col.ColPos].Typ
 		if e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0 && types.T(typ.Id).IsMySQLString() {
-			typ = e.Typ
+			typ.EnumEncoding = e.Typ.EnumEncoding
+			typ.CollationCoercibility = e.Typ.CollationCoercibility
+			typ.CollationCoercibilitySet = true
 		}
 		*e = *GetColExpr(typ, unionCtx.projectTag, col.ColPos)
 		return nil
@@ -9729,6 +9731,19 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	} else {
 		keyFn := collatedOrderKeyFuncName(expr)
 		if keyFn == "" {
+			if explicitCollate && types.T(expr.Typ.Id).IsMySQLString() {
+				if targetCollation := persistedTextCollation(expr.Typ.EnumEncoding); targetCollation != 0 {
+					// Materialize an executable post-projection sort key with the
+					// consumer's native charset so ORDER/TOP/merge/spill compare
+					// under the requested collation without altering the visible
+					// output column or re-evaluating volatile projections.
+					colTyp := projectExpr.Typ
+					sanitizePlannerCollationType(&colTyp, false)
+					target := makeSimplePlan2Type(types.T_text)
+					(stringCollation{identity: targetCollation, rank: 0}).apply(&target)
+					return appendCastBeforeExpr(builder.GetContext(), GetColExpr(colTyp, col.RelPos, col.ColPos), target)
+				}
+			}
 			return expr, nil
 		}
 		// Compute UCA sort keys from the already-projected column rather than

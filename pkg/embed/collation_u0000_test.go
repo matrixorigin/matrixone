@@ -1571,6 +1571,217 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 					ambErr2 := queryExpectErr(t, "SELECT id, NEXTVAL('r16_s_mix') AS id FROM r16_t ORDER BY id COLLATE utf8mb4_0900_ai_ci")
 					require.Contains(t, ambErr2.Error(), "ambiguous")
 				})
+
+				// R17 regressions: native consumer collation override on string producers
+				// (R16-H1) and DISTINCT source-column shadowing precedence (R16-H2).
+				t.Run("R17_native_order_override_and_distinct_shadowing", func(t *testing.T) {
+					queryStringIntRows := func(subT *testing.T, q string) []string {
+						subT.Helper()
+						rows, qErr := conn.QueryContext(ctx, q)
+						require.NoError(subT, qErr, q)
+						defer rows.Close()
+						var out []string
+						for rows.Next() {
+							var k string
+							var n int
+							require.NoError(subT, rows.Scan(&k, &n), q)
+							out = append(out, k)
+						}
+						require.NoError(subT, rows.Err(), q)
+						return out
+					}
+					queryStringPairRows := func(subT *testing.T, q string) [][2]string {
+						subT.Helper()
+						rows, qErr := conn.QueryContext(ctx, q)
+						require.NoError(subT, qErr, q)
+						defer rows.Close()
+						var out [][2]string
+						for rows.Next() {
+							var a, b sql.NullString
+							require.NoError(subT, rows.Scan(&a, &b), q)
+							va, vb := "<NULL>", "<NULL>"
+							if a.Valid {
+								va = a.String
+							}
+							if b.Valid {
+								vb = b.String
+							}
+							out = append(out, [2]string{va, vb})
+						}
+						require.NoError(subT, rows.Err(), q)
+						return out
+					}
+
+					// R16-H1: native consumer COLLATE on already-collated string producer
+					// must enforce the consumer comparison domain across ORDER/LIMIT/DESC/
+					// DISTINCT/UNION/ENUM while keeping producer values & single NEXTVAL.
+					t.Run("R16_H1_native_consumer_collation", func(t *testing.T) {
+						exec("CREATE TABLE r16_native (c VARCHAR(16))")
+						exec("INSERT INTO r16_native VALUES ('Z'), ('a')")
+
+						// Exact R16-H1 discriminator: bin producer -> general_ci consumer.
+						exec("CREATE SEQUENCE r17_s_bin2gen START WITH 9")
+						got := queryStringIntRows(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k, NEXTVAL('r17_s_bin2gen') AS n FROM r16_native ORDER BY k COLLATE utf8mb4_general_ci")
+						curr := queryInt("SELECT CURRVAL('r17_s_bin2gen')")
+						require.Equal(t, []string{"a", "Z"}, got,
+							"R16-H1 bin->general_ci: got rows=%v CURRVAL=%d, want [a Z] CURRVAL=10", got, curr)
+						require.Equal(t, 10, curr,
+							"R16-H1 bin->general_ci: got CURRVAL=%d, want 10 (rows=%v)", curr, got)
+
+						// LIMIT 1 (TOP operator) and DESC under bin -> general_ci.
+						exec("CREATE SEQUENCE r17_s_bin2gen_lim START WITH 9")
+						gotLim := queryStringIntRows(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k, NEXTVAL('r17_s_bin2gen_lim') AS n FROM r16_native ORDER BY k COLLATE utf8mb4_general_ci LIMIT 1")
+						currLim := queryInt("SELECT CURRVAL('r17_s_bin2gen_lim')")
+						require.Equal(t, []string{"a"}, gotLim,
+							"R16-H1 bin->general_ci LIMIT 1: got rows=%v CURRVAL=%d, want [a] CURRVAL=10", gotLim, currLim)
+						require.Equal(t, 10, currLim)
+
+						gotDesc := queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r16_native ORDER BY k COLLATE utf8mb4_general_ci DESC")
+						require.Equal(t, []string{"Z", "a"}, gotDesc,
+							"R16-H1 bin->general_ci DESC: got %v, want [Z a]", gotDesc)
+
+						// Reverse discriminator: general_ci producer -> utf8mb4_bin consumer + LIMIT 1.
+						exec("CREATE SEQUENCE r17_s_gen2bin START WITH 9")
+						gotRev := queryStringIntRows(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_general_ci AS k, NEXTVAL('r17_s_gen2bin') AS n FROM r16_native ORDER BY k COLLATE utf8mb4_bin")
+						currRev := queryInt("SELECT CURRVAL('r17_s_gen2bin')")
+						require.Equal(t, []string{"Z", "a"}, gotRev,
+							"R16-H1 general_ci->bin: got rows=%v CURRVAL=%d, want [Z a] CURRVAL=10", gotRev, currRev)
+						require.Equal(t, 10, currRev)
+
+						gotRevLim := queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_general_ci AS k FROM r16_native ORDER BY k COLLATE utf8mb4_bin LIMIT 1")
+						require.Equal(t, []string{"Z"}, gotRevLim,
+							"R16-H1 general_ci->bin LIMIT 1: got %v, want [Z]", gotRevLim)
+
+						// PAD SPACE (utf8mb4_bin: 'a\t' < 'a') vs NO PAD (binary: 'a' < 'a\t').
+						exec("CREATE TABLE r17_pad_bin (c VARCHAR(16))")
+						exec("INSERT INTO r17_pad_bin VALUES ('a'), (CONCAT('a', CHAR(9)))")
+						gotPadBin := queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE binary AS k FROM r17_pad_bin ORDER BY k COLLATE utf8mb4_bin")
+						require.Equal(t, []string{"a\t", "a"}, gotPadBin,
+							"R16-H1 binary->utf8mb4_bin PAD SPACE: got %q, want [\"a\\t\" \"a\"]", gotPadBin)
+						gotNoPadBin := queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r17_pad_bin ORDER BY k COLLATE binary")
+						require.Equal(t, []string{"a", "a\t"}, gotNoPadBin,
+							"R16-H1 utf8mb4_bin->binary NO PAD: got %q, want [\"a\" \"a\\t\"]", gotNoPadBin)
+
+						// UCA producers overridden by native consumers and chained outer COLLATE.
+						require.Equal(t, []string{"a", "Z"}, queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_0900_ai_ci AS k FROM r16_native ORDER BY k COLLATE utf8mb4_general_ci"))
+						require.Equal(t, []string{"Z", "a"}, queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_unicode_ci AS k FROM r16_native ORDER BY k COLLATE utf8mb4_bin"))
+						require.Equal(t, []string{"a", "Z"}, queryStringList(t,
+							"SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r16_native ORDER BY ((k) COLLATE utf8mb4_bin) COLLATE utf8mb4_general_ci"))
+
+						// Volatile string producer must still evaluate NEXTVAL once per row.
+						exec("CREATE SEQUENCE r17_s_vol_str START WITH 9")
+						gotVol := queryStringList(t,
+							"SELECT CONCAT(CASE WHEN NEXTVAL('r17_s_vol_str') > 9 THEN 'a' ELSE 'Z' END, '') COLLATE utf8mb4_bin AS k FROM r16_t ORDER BY k COLLATE utf8mb4_general_ci")
+						currVol := queryInt("SELECT CURRVAL('r17_s_vol_str')")
+						require.Equal(t, []string{"a", "Z"}, gotVol,
+							"R16-H1 volatile string producer: got rows=%v CURRVAL=%d, want [a Z] CURRVAL=10", gotVol, currVol)
+						require.Equal(t, 10, currVol,
+							"R16-H1 volatile string producer: got CURRVAL=%d, want 10 (rows=%v)", currVol, gotVol)
+
+						// DISTINCT, UNION ALL + LIMIT 1, base collated column, and ENUM display overrides.
+						require.Equal(t, []string{"a", "Z"}, queryStringList(t,
+							"SELECT DISTINCT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r16_native ORDER BY k COLLATE utf8mb4_general_ci"))
+						require.Equal(t, []string{"a"}, queryStringList(t,
+							"(SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r16_native) UNION ALL (SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r16_native) ORDER BY k COLLATE utf8mb4_general_ci LIMIT 1"))
+
+						exec("CREATE TABLE r17_col_bin (c VARCHAR(16) COLLATE utf8mb4_bin)")
+						exec("INSERT INTO r17_col_bin VALUES ('Z'), ('a')")
+						require.Equal(t, []string{"a", "Z"}, queryStringList(t,
+							"SELECT c AS k FROM r17_col_bin ORDER BY k COLLATE utf8mb4_general_ci"))
+						require.Equal(t, []string{"a", "Z"}, queryStringList(t,
+							"SELECT c FROM r17_col_bin ORDER BY c COLLATE utf8mb4_general_ci"))
+
+						exec("CREATE TABLE r17_enum_case (e ENUM('Z', 'a'))")
+						exec("INSERT INTO r17_enum_case VALUES ('Z'), ('a')")
+						require.Equal(t, []string{"a", "Z"}, queryStringList(t,
+							"SELECT e AS k FROM r17_enum_case ORDER BY k COLLATE utf8mb4_general_ci"))
+						require.Equal(t, []string{"Z", "a"}, queryStringList(t,
+							"SELECT e AS k FROM r17_enum_case ORDER BY k COLLATE utf8mb4_bin"))
+					})
+
+					// R16-H2: SELECT DISTINCT with a source column shadowing a SELECT alias
+					// must bind wrapped COLLATE names source-first via distinctOrderBinder.
+					t.Run("R16_H2_distinct_source_shadowing", func(t *testing.T) {
+						exec("CREATE TABLE r16_shadow (k VARCHAR(16), v VARCHAR(16))")
+						exec("INSERT INTO r16_shadow VALUES ('a', 'z'), ('z', 'a')")
+
+						// Exact R16-H2 discriminator + LIMIT 1 + parenthesized form.
+						gotShadow := queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+						require.Equal(t, [][2]string{{"z", "a"}, {"a", "z"}}, gotShadow,
+							"R16-H2 DISTINCT shadow: got rows=%v, want [(z a) (a z)]", gotShadow)
+
+						gotShadowLim := queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci LIMIT 1")
+						require.Equal(t, [][2]string{{"z", "a"}}, gotShadowLim,
+							"R16-H2 DISTINCT shadow LIMIT 1: got rows=%v, want [(z a)]", gotShadowLim)
+
+						gotShadowParen := queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY (k COLLATE utf8mb4_0900_ai_ci)")
+						require.Equal(t, [][2]string{{"z", "a"}, {"a", "z"}}, gotShadowParen,
+							"R16-H2 DISTINCT shadow paren: got rows=%v, want [(z a) (a z)]", gotShadowParen)
+
+						// Qualified control and bare uncollated root-alias control.
+						require.Equal(t, [][2]string{{"z", "a"}, {"a", "z"}}, queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY r16_shadow.k COLLATE utf8mb4_0900_ai_ci"))
+						require.Equal(t, [][2]string{{"a", "z"}, {"z", "a"}}, queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow ORDER BY k"))
+
+						// Unaliased source column + alias of same name resolves source unambiguously.
+						require.Equal(t, [][2]string{{"a", "z"}, {"z", "a"}}, queryStringPairRows(t,
+							"SELECT DISTINCT k, v AS k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci"))
+
+						// Combined R16-H1 + R16-H2: DISTINCT source shadowing with native general_ci vs bin.
+						exec("CREATE TABLE r17_shadow_case (k VARCHAR(16) COLLATE utf8mb4_bin, v VARCHAR(16) COLLATE utf8mb4_bin)")
+						exec("INSERT INTO r17_shadow_case VALUES ('Z', 'a'), ('a', 'Z')")
+						gotShadowGen := queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r17_shadow_case.k AS source_k FROM r17_shadow_case ORDER BY k COLLATE utf8mb4_general_ci")
+						require.Equal(t, [][2]string{{"Z", "a"}, {"a", "Z"}}, gotShadowGen,
+							"R16-H1+H2 DISTINCT shadow general_ci: got %v, want [(Z a) (a Z)]", gotShadowGen)
+						gotShadowBin := queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r17_shadow_case.k AS source_k FROM r17_shadow_case ORDER BY k COLLATE utf8mb4_bin")
+						require.Equal(t, [][2]string{{"a", "Z"}, {"Z", "a"}}, gotShadowBin,
+							"R16-H1+H2 DISTINCT shadow bin: got %v, want [(a Z) (Z a)]", gotShadowBin)
+
+						// Grouping-set DISTINCT (WITH ROLLUP) preserves source-first shadowing.
+						gotRollup := queryStringPairRows(t,
+							"SELECT DISTINCT v AS k, r16_shadow.k AS source_k FROM r16_shadow GROUP BY v, r16_shadow.k WITH ROLLUP ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+						require.Len(t, gotRollup, 5)
+						// Non-NULL source_k rows must order 'a' before 'z' (i.e. ('z','a') before ('a','z')).
+						nonNull := make([][2]string, 0, 2)
+						for _, row := range gotRollup {
+							if row[1] != "<NULL>" {
+								nonNull = append(nonNull, row)
+							}
+						}
+						require.Equal(t, [][2]string{{"z", "a"}, {"a", "z"}}, nonNull,
+							"R16-H2 DISTINCT ROLLUP shadow: got non-null rows=%v, want [(z a) (a z)] (all=%v)", nonNull, gotRollup)
+
+						// Unprojected shadowed source column MUST be rejected.
+						exec("CREATE SEQUENCE r17_s_shadow START WITH 9")
+						unprojErr := queryExpectErr(t,
+							"SELECT DISTINCT NEXTVAL('r17_s_shadow') AS k FROM r16_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+						require.Contains(t, unprojErr.Error(), "select list")
+
+						// Non-shadowed DISTINCT volatile alias keeps single NEXTVAL evaluation.
+						exec("CREATE SEQUENCE r17_s_dist_ok START WITH 9")
+						gotDistOk := queryIntList(
+							"SELECT DISTINCT NEXTVAL('r17_s_dist_ok') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+						currDistOk := queryInt("SELECT CURRVAL('r17_s_dist_ok')")
+						require.Equal(t, []int{10, 9}, gotDistOk,
+							"R16-H2 non-shadowed DISTINCT control: got rows=%v CURRVAL=%d, want [10 9] CURRVAL=10", gotDistOk, currDistOk)
+						require.Equal(t, 10, currDistOk)
+					})
+				})
 			})
 		})
 	})

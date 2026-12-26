@@ -3122,3 +3122,280 @@ func TestCollationU0000CR6511061640ConsumerCollateAlias(t *testing.T) {
 		})
 	}
 }
+
+func TestCollationU0000R17NativeOrderAndDistinctShadowing(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	register := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := pDDL.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+	register("r17_t", "CREATE TABLE r17_t (id INT, c VARCHAR(16))", 9450)
+	register("r17_col_bin", "CREATE TABLE r17_col_bin (c VARCHAR(16) COLLATE utf8mb4_bin)", 9451)
+	register("r17_enum", "CREATE TABLE r17_enum (e ENUM('Z','a'))", 9452)
+	register("r17_shadow", "CREATE TABLE r17_shadow (k VARCHAR(16), v VARCHAR(16))", 9453)
+
+	// findSortKeyProducer resolves the expression producing the first SORT key.
+	// Depending on whether the optimizer folds the post-projection into SORT,
+	// OrderBy[0].Expr is either the executable expression directly or a ColRef
+	// into the child node's ProjectList.
+	findSortKeyProducer := func(t *testing.T, p *planpb.Plan) (*planpb.Node, *planpb.Expr, *planpb.Expr) {
+		t.Helper()
+		q := p.GetQuery()
+		require.NotNil(t, q)
+		root := q.Nodes[q.Steps[len(q.Steps)-1]]
+		for _, node := range q.Nodes {
+			if node.NodeType != planpb.Node_SORT || len(node.OrderBy) == 0 || len(node.Children) == 0 {
+				continue
+			}
+			orderExpr := node.OrderBy[0].Expr
+			child := q.Nodes[node.Children[0]]
+			if col := orderExpr.GetCol(); col != nil {
+				if int(col.ColPos) < len(child.ProjectList) {
+					return root, orderExpr, child.ProjectList[col.ColPos]
+				}
+				return root, orderExpr, orderExpr
+			}
+			return root, orderExpr, orderExpr
+		}
+		t.Fatalf("no SORT node found in plan")
+		return nil, nil, nil
+	}
+
+	// R16-H1: explicit native consumer COLLATE on string projections must emit an
+	// executable T_text cast with the consumer's target Charset in a post-PROJECT
+	// node while preserving the visible output column's producer type and single
+	// NEXTVAL evaluation.
+	t.Run("R16_H1_native_consumer_cast_key", func(t *testing.T) {
+		for _, tc := range []struct {
+			name               string
+			sql                string
+			wantTargetCharset  uint32
+			wantVisibleCharset uint32
+			wantNextval        int
+		}{
+			{
+				name:               "exact_bin_to_general_ci_with_nextval",
+				sql:                "SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k, NEXTVAL('r17_s') AS n FROM r17_t ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        1,
+			},
+			{
+				name:               "reverse_general_ci_to_bin_with_limit",
+				sql:                "SELECT CONCAT(c, '') COLLATE utf8mb4_general_ci AS k, NEXTVAL('r17_s') AS n FROM r17_t ORDER BY k COLLATE utf8mb4_bin LIMIT 1",
+				wantTargetCharset:  uint32(types.CharsetUTF8MB4Bin),
+				wantVisibleCharset: uint32(types.CharsetUTF8),
+				wantNextval:        1,
+			},
+			{
+				name:               "utf8mb4_bin_to_binary_no_pad",
+				sql:                "SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r17_t ORDER BY k COLLATE binary",
+				wantTargetCharset:  uint32(types.CharsetBinary),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        0,
+			},
+			{
+				name:               "uca0900_to_general_ci",
+				sql:                "SELECT CONCAT(c, '') COLLATE utf8mb4_0900_ai_ci AS k FROM r17_t ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: 0,
+				wantNextval:        0,
+			},
+			{
+				name:               "unicode_ci_to_bin",
+				sql:                "SELECT CONCAT(c, '') COLLATE utf8mb4_unicode_ci AS k FROM r17_t ORDER BY k COLLATE utf8mb4_bin",
+				wantTargetCharset:  uint32(types.CharsetUTF8MB4Bin),
+				wantVisibleCharset: uint32(types.CharsetUTF8),
+				wantNextval:        0,
+			},
+			{
+				name:               "chained_outer_general_ci",
+				sql:                "SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r17_t ORDER BY ((k) COLLATE utf8mb4_bin) COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        0,
+			},
+			{
+				name:               "volatile_string_producer_single_eval",
+				sql:                "SELECT CONCAT(CASE WHEN NEXTVAL('r17_s') > 9 THEN 'a' ELSE 'Z' END, '') COLLATE utf8mb4_bin AS k FROM r17_t ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        1,
+			},
+			{
+				name:               "distinct_bin_to_general_ci",
+				sql:                "SELECT DISTINCT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r17_t ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        0,
+			},
+			{
+				name:               "union_all_bin_to_general_ci",
+				sql:                "(SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r17_t) UNION ALL (SELECT CONCAT(c, '') COLLATE utf8mb4_bin AS k FROM r17_t) ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        0,
+			},
+			{
+				name:               "base_bin_column_to_general_ci",
+				sql:                "SELECT c AS k FROM r17_col_bin ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: 0,
+				wantNextval:        0,
+			},
+			{
+				name:               "enum_display_to_general_ci",
+				sql:                "SELECT e AS k FROM r17_enum ORDER BY k COLLATE utf8mb4_general_ci",
+				wantTargetCharset:  uint32(types.CharsetUTF8),
+				wantVisibleCharset: uint32(types.CharsetUTF8MB4Bin),
+				wantNextval:        0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				require.Equal(t, tc.wantNextval, countReachablePlanFuncOccurrences(p, "nextval"), tc.sql)
+
+				child, orderExpr, keyProducer := findSortKeyProducer(t, p)
+				require.Equal(t, tc.wantTargetCharset, orderExpr.Typ.EnumEncoding,
+					"SORT key charset mismatch: got %d, want %d for %s", orderExpr.Typ.EnumEncoding, tc.wantTargetCharset, tc.sql)
+				fn := keyProducer.GetF()
+				require.NotNil(t, fn, "expected executable CAST producer for native sort key in %s, got %v", tc.sql, keyProducer)
+				require.Equal(t, "cast", fn.Func.GetObjName(), tc.sql)
+				require.Equal(t, int32(types.T_text), keyProducer.Typ.Id, tc.sql)
+				require.Equal(t, tc.wantTargetCharset, keyProducer.Typ.EnumEncoding, tc.sql)
+				require.Equal(t, tc.wantVisibleCharset, child.ProjectList[0].Typ.EnumEncoding,
+					"visible output column charset must stay at producer charset %d, got %d for %s",
+					tc.wantVisibleCharset, child.ProjectList[0].Typ.EnumEncoding, tc.sql)
+			})
+		}
+	})
+
+	// R16-H2: under SELECT DISTINCT, wrapped COLLATE expressions must resolve
+	// nested identifiers source-first via distinctOrderBinder, while keeping
+	// bare root aliases alias-first and non-shadowed DISTINCT aliases single-eval.
+	t.Run("R16_H2_distinct_source_shadowing", func(t *testing.T) {
+		sortSourceColPos := func(t *testing.T, p *planpb.Plan) int32 {
+			t.Helper()
+			_, orderExpr, keyProducer := findSortKeyProducer(t, p)
+			if fn := keyProducer.GetF(); fn != nil {
+				require.NotEmpty(t, fn.Args)
+				arg := fn.Args[0]
+				if innerFn := arg.GetF(); innerFn != nil && innerFn.Func.GetObjName() == "cast" && len(innerFn.Args) > 0 {
+					arg = innerFn.Args[0]
+				}
+				col := arg.GetCol()
+				require.NotNil(t, col, "expected ColRef inside sort key, got %v", arg)
+				return col.ColPos
+			}
+			col := orderExpr.GetCol()
+			require.NotNil(t, col, "expected ColRef or function sort key, got %v", orderExpr)
+			return col.ColPos
+		}
+
+		for _, tc := range []struct {
+			name        string
+			sql         string
+			wantSlot    int32
+			wantKeyFunc string
+		}{
+			{
+				name:        "exact_distinct_shadow_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:        "paren_distinct_shadow_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY (k COLLATE utf8mb4_0900_ai_ci)",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:        "chained_distinct_shadow_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY ((k) COLLATE utf8mb4_general_ci) COLLATE utf8mb4_bin",
+				wantSlot:    1,
+				wantKeyFunc: "cast",
+			},
+			{
+				name:        "qualified_distinct_shadow_control_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY r17_shadow.k COLLATE utf8mb4_0900_ai_ci",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:     "bare_uncollated_distinct_alias_stays_slot0",
+				sql:      "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow ORDER BY k",
+				wantSlot: 0,
+			},
+			{
+				name:        "unaliased_source_and_alias_resolves_source_slot0",
+				sql:         "SELECT DISTINCT k, v AS k FROM r17_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantSlot:    0,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+			{
+				name:        "distinct_rollup_shadow_binds_source_k_slot1",
+				sql:         "SELECT DISTINCT v AS k, r17_shadow.k AS source_k FROM r17_shadow GROUP BY v, r17_shadow.k WITH ROLLUP ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantSlot:    1,
+				wantKeyFunc: "_uca0900_ai_ci_key",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				gotSlot := sortSourceColPos(t, p)
+				require.Equal(t, tc.wantSlot, gotSlot, "got sort source slot=%d, want %d for %s", gotSlot, tc.wantSlot, tc.sql)
+				if tc.wantKeyFunc != "" {
+					_, _, keyProducer := findSortKeyProducer(t, p)
+					require.NotNil(t, keyProducer.GetF(), tc.sql)
+					require.Equal(t, tc.wantKeyFunc, keyProducer.GetF().Func.GetObjName(), tc.sql)
+				}
+			})
+		}
+
+		// Non-shadowed DISTINCT volatile alias keeps single NEXTVAL evaluation.
+		okSQL := "SELECT DISTINCT NEXTVAL('r17_s') AS k FROM r17_t ORDER BY k COLLATE utf8mb4_0900_ai_ci"
+		p, err := buildSingleStmt(mock, t, okSQL)
+		require.NoError(t, err, okSQL)
+		assertNoPlannerOnlyCollationInPlan(t, p)
+		require.Equal(t, 1, countReachablePlanFuncOccurrences(p, "nextval"), okSQL)
+
+		// Negative controls: unprojected shadowed source column & duplicate non-source aliases.
+		for _, tc := range []struct {
+			name    string
+			sql     string
+			wantErr string
+		}{
+			{
+				name:    "distinct_unprojected_shadow_nextval_rejected",
+				sql:     "SELECT DISTINCT NEXTVAL('r17_s') AS k FROM r17_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantErr: "select list",
+			},
+			{
+				name:    "distinct_unprojected_shadow_col_rejected",
+				sql:     "SELECT DISTINCT v AS k FROM r17_shadow ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantErr: "select list",
+			},
+			{
+				name:    "distinct_duplicate_non_source_alias_ambiguous",
+				sql:     "SELECT DISTINCT 1 AS x, 2 AS x FROM r17_t ORDER BY x COLLATE utf8mb4_0900_ai_ci",
+				wantErr: "ambiguous",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildSingleStmt(mock, t, tc.sql)
+				require.Error(t, err, tc.sql)
+				require.Contains(t, err.Error(), tc.wantErr, tc.sql)
+			})
+		}
+	})
+}
