@@ -684,6 +684,10 @@ type QueryBuilder struct {
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
 
+	// Number of physical readers sharing each partitioned REPLACE
+	// validation scan's exact-key filter, including colocated indexes.
+	replaceProbePartitions map[*plan.Node]int32
+
 	// Only the snapshot PK/UNIQUE lookup joins generated for a single
 	// VALUES row. Each lookup can match at most one stored identity.
 	singleRowOnDupProbes       map[int32]bool

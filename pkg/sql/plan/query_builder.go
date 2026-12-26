@@ -1345,7 +1345,7 @@ func isSetOperation(nodeType plan.Node_NodeType) bool {
 }
 
 // These untagged nodes preserve their child's logical output schema before remapping.
-func isSetOperationInputWrapper(node *plan.Node) bool {
+func isSchemaPreservingWrapper(node *plan.Node) bool {
 	if len(node.BindingTags) != 0 || len(node.Children) != 1 {
 		return false
 	}
@@ -1358,7 +1358,7 @@ func isSetOperationInputWrapper(node *plan.Node) bool {
 
 func (builder *QueryBuilder) setOperationInput(nodeID int32) *plan.Node {
 	node := builder.qry.Nodes[nodeID]
-	for isSetOperationInputWrapper(node) {
+	for isSchemaPreservingWrapper(node) {
 		node = builder.qry.Nodes[node.Children[0]]
 	}
 	return node

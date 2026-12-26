@@ -668,6 +668,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.TrackAutoIncrementGenerated = t.TrackAutoIncrementGenerated
 		op.AutoIncrementGeneratedColumn = t.AutoIncrementGeneratedColumn
 		op.TrackODKUResult = t.TrackODKUResult
+		op.ValidatePartition = t.ValidatePartition
 		op.ODKUOrdinalColumn = t.ODKUOrdinalColumn
 		op.ODKUAutoIncrementColumn = t.ODKUAutoIncrementColumn
 		op.HasTargetSelector = t.HasTargetSelector
@@ -1034,6 +1035,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.TrackAutoIncrementGenerated = preCtx.TrackAutoIncrementGenerated
 	op.AutoIncrementGeneratedColumn = preCtx.AutoIncrementGeneratedColumn
 	op.TrackODKUResult = preCtx.TrackOdkuResult
+	op.ValidatePartition = node.ExtraOptions == plan2.ValidatePartitionOption
 	op.ODKUOrdinalColumn = preCtx.OdkuOrdinalColumn
 	op.ODKUAutoIncrementColumn = preCtx.OdkuAutoIncrementColumn
 	op.HasTargetSelector = preCtx.HasTargetSelector

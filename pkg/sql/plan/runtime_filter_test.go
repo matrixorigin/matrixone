@@ -1381,6 +1381,40 @@ func TestSingleJoinStatsUseSemanticPreservedSide(t *testing.T) {
 	})
 }
 
+func TestSemiJoinStatsEncodedPrimaryKey(t *testing.T) {
+	builder := newRuntimeFilterSingleTestBuilder(t, false)
+	stored, keys := configureRuntimeFilterCompositePK(builder)
+	encoded := MakeHiddenColDefByName(catalog.CPrimaryKeyColName)
+	stored.TableDef.Cols[2] = encoded
+	keys.TableDef.Pkey = nil
+	keys.TableDef.Cols[0].Typ = encoded.Typ
+	join := builder.qry.Nodes[2]
+	join.JoinType = planpb.Node_SEMI
+	join.OnList = []*planpb.Expr{makeRuntimeFilterTestEq(encoded.Typ, 1, 2, 2, 0)}
+	estimate := func() float64 {
+		return estimateSemiJoinOutcnt(join, builder, 0, 1, stored.Stats, keys.Stats)
+	}
+	// Even a non-unique stream of candidate PKs can match at most
+	// one stored row per key. Test both orders of the equality.
+	require.Equal(t, keys.Stats.Outcnt, estimate())
+	join.OnList[0] = makeRuntimeFilterTestEq(encoded.Typ, 2, 1, 0, 2)
+	require.Equal(t, keys.Stats.Outcnt, estimate())
+	require.Equal(t, stored.Stats.Outcnt-keys.Stats.Outcnt,
+		estimateAntiJoinOutcnt(join, builder, 0, 1, stored.Stats, keys.Stats))
+
+	unknown := stored.Stats.Outcnt / 2
+	encoded.Hidden = false
+	require.Equal(t, unknown, estimate())
+	encoded.Hidden = true
+	encoded.Typ.Charset = uint32(types.CharsetUTF8)
+	require.Equal(t, unknown, estimate())
+	encoded.Typ.Charset = uint32(types.CharsetBinary)
+	typ := stored.TableDef.Cols[0].Typ
+	keys.TableDef.Cols[0].Typ = typ
+	join.OnList[0] = makeRuntimeFilterTestEq(typ, 1, 2, 0, 0)
+	require.Equal(t, unknown, estimate(), "a prefix can match many stored rows")
+}
+
 func TestSemiJoinStatsUseSemanticPreservedSide(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -1785,14 +1819,21 @@ func TestDisableRightSingleRuntimeFilterHint(t *testing.T) {
 func TestDedupPrimaryKeyRuntimeFilterWithStaleStats(t *testing.T) {
 	setPlanTestGlobalVariable(t, "", "runtime_filter_limit_in", int64(32))
 	for _, tc := range []struct {
-		name   string
-		single bool
-		ndv    float64
-		mutate func(*QueryBuilder)
-		want   bool
+		name      string
+		single    bool
+		ndv       float64
+		mutate    func(*QueryBuilder)
+		wantLimit int32
+		want      bool
 	}{
 		{name: "serialized composite key", ndv: 64, want: true},
 		{name: "single primary key", single: true, ndv: 64, want: true},
+		{name: "partitioned replace bounds total probes", ndv: 64, want: true, wantLimit: 8, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 4}
+		}},
+		{name: "partitioned replace retains point probes", ndv: 64, want: true, wantLimit: 1, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 64}
+		}},
 		{name: "unknown NDV", ndv: -1, want: true},
 		{name: "empty statistics", ndv: 0, want: true},
 		{name: "at exact IN budget", ndv: 64, want: true, mutate: func(b *QueryBuilder) {
@@ -1857,7 +1898,11 @@ func TestDedupPrimaryKeyRuntimeFilterWithStaleStats(t *testing.T) {
 			if tc.want {
 				buildSpec, probeSpec := join.RuntimeFilterBuildList[0], probe.RuntimeFilterProbeList[0]
 				require.Equal(t, buildSpec.Tag, probeSpec.Tag)
-				require.Equal(t, int32(32), buildSpec.UpperLimit)
+				limit := tc.wantLimit
+				if limit == 0 {
+					limit = 32
+				}
+				require.Equal(t, limit, buildSpec.UpperLimit)
 				require.Equal(t, keyPos, probeSpec.Expr.GetCol().ColPos)
 				require.False(t, probeSpec.NotOnPk)
 				require.False(t, probeSpec.MatchPrefix)

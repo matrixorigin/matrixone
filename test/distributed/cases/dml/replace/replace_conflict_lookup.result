@@ -17,51 +17,330 @@ insert into replace_record values
 begin;
 replace into replace_record values (1, 'key-1', 'replaced-same-row', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 2
 replace into replace_record values (2, 'key-3', 'replaced-split-row', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 3
 replace into replace_record values (4, 'key-8', 'replaced-pk-only', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 2
 replace into replace_record values (7, 'key-5', 'replaced-uk-only', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 2
 replace into replace_record values (10, 'key-10', 'replaced-insert-only', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 1
 replace into replace_record values
 (6, 'key-6', 'replaced-batch-conflict', 1),
 (9, 'key-9', 'replaced-batch-insert', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 3
 replace into replace_record values
 (11, 'key-11', 'replaced-duplicate-first', 1),
 (12, 'key-11', 'replaced-duplicate-last', 1);
 select id, payload from replace_record where external_key = 'key-11';
-id    payload
-12    replaced-duplicate-last
+➤ id[-5,64,0]  ¦  payload[12,120,0]  𝄀
+12  ¦  replaced-duplicate-last
 commit;
 select count(*) as total,
 sum(case when revision = 1 then 1 else 0 end) as replaced,
 sum(case when payload like 'replaced-%' then 1 else 0 end) as payload_replaced
 from replace_record;
-total    replaced    payload_replaced
-8    8    8
+➤ total[-5,64,0]  ¦  replaced[3,38,0]  ¦  payload_replaced[3,38,0]  𝄀
+8  ¦  8  ¦  8
 select * from replace_record order by id;
-id    external_key    payload    revision
-1    key-1    replaced-same-row    1
-2    key-3    replaced-split-row    1
-4    key-8    replaced-pk-only    1
-6    key-6    replaced-batch-conflict    1
-7    key-5    replaced-uk-only    1
-9    key-9    replaced-batch-insert    1
-10    key-10    replaced-insert-only    1
-12    key-11    replaced-duplicate-last    1
+➤ id[-5,64,0]  ¦  external_key[12,80,0]  ¦  payload[12,120,0]  ¦  revision[4,32,0]  𝄀
+1  ¦  key-1  ¦  replaced-same-row  ¦  1  𝄀
+2  ¦  key-3  ¦  replaced-split-row  ¦  1  𝄀
+4  ¦  key-8  ¦  replaced-pk-only  ¦  1  𝄀
+6  ¦  key-6  ¦  replaced-batch-conflict  ¦  1  𝄀
+7  ¦  key-5  ¦  replaced-uk-only  ¦  1  𝄀
+9  ¦  key-9  ¦  replaced-batch-insert  ¦  1  𝄀
+10  ¦  key-10  ¦  replaced-insert-only  ¦  1  𝄀
+12  ¦  key-11  ¦  replaced-duplicate-last  ¦  1
+create table chain (id int primary key, u int unique, v int not null, key ix(v));
+insert into chain values (9,10,90),(8,80,80);
+begin;
+replace into chain values (1,10,1),(2,10,2),(2,20,3);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from chain order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  20  ¦  3  𝄀
+8  ¦  80  ¦  80
+insert into chain values (1,10,4);
+select id from chain force index (ix) where v in (1,2,3,4,90) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+rollback;
+replace into chain values (9,11,1),(1,10,2);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+begin;
+replace into chain values (9,10,4),(1,11,5);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select count(*) from chain;
+➤ count(*)[-5,64,0]  𝄀
+3
+select * from chain order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  11  ¦  5  𝄀
+8  ¦  80  ¦  80  𝄀
+9  ¦  10  ¦  4
+rollback;
+replace into chain values (1,10,1),(2,10,null),(2,20,3);
+Column 'v' cannot be null
+select * from chain order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  ¦  2  𝄀
+8  ¦  80  ¦  80  𝄀
+9  ¦  11  ¦  1
+create table forward_keys (a int,b int,c int,unique(a),unique(b,c));
+create table reverse_keys (a int,b int,c int,unique(b,c),unique(a));
+create table src (seq int primary key,a int,b int,c int);
+insert into src values (3,2,20,1),(1,1,10,1),(2,2,10,1),(4,null,20,null),(5,null,20,null);
+replace into forward_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from forward_keys;
+➤ count(*)[-5,64,0]  ¦  sum(a)[3,32,0]  ¦  sum(b)[3,32,0]  ¦  sum(c)[3,32,0]  𝄀
+3  ¦  2  ¦  60  ¦  1
+replace into reverse_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from reverse_keys;
+➤ count(*)[-5,64,0]  ¦  sum(a)[3,32,0]  ¦  sum(b)[3,32,0]  ¦  sum(c)[3,32,0]  𝄀
+3  ¦  2  ¦  60  ¦  1
+create table one_active (a int unique, b int unique, payload int);
+insert into one_active values (99,1,5);
+begin;
+replace into one_active values (null,1,100),(null,1,200);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from one_active;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  payload[4,32,0]  𝄀
+null  ¦  1  ¦  200
+insert into one_active values (99,2,300);
+rollback;
+replace into one_active values (cast(null as signed),1,100),(cast(null as signed),1,200);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from one_active;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  payload[4,32,0]  𝄀
+null  ¦  1  ¦  200
+create table no_active (a int unique, b int, v int, key ix(b,v));
+replace into no_active(b,v) values (1,10),(1,10),(1,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select v,count(*) from no_active force index(ix) where b=1 group by v order by v;
+➤ v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+10  ¦  2  𝄀
+20  ¦  1
+create table old_prefix (i int primary key,a varchar(20),unique key uk(a(2)));
+insert into old_prefix values (1,'ABC');
+replace into old_prefix values (1,null),(1,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+insert into old_prefix values (2,'ABZ');
+select * from old_prefix order by i;
+➤ i[4,32,0]  ¦  a[12,20,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  ABZ
+create table reordered (b int,seq int,a int,primary key(b,seq));
+replace into reordered select b,seq,a from src where seq in (1,4);
+select * from reordered order by seq;
+➤ b[4,32,0]  ¦  seq[4,32,0]  ¦  a[4,32,0]  𝄀
+10  ¦  1  ¦  1  𝄀
+20  ¦  4  ¦  null
+insert into reordered select b,seq,a from src where seq in (1,4) on duplicate key update a=coalesce(values(a),-1);
+select * from reordered order by seq;
+➤ b[4,32,0]  ¦  seq[4,32,0]  ¦  a[4,32,0]  𝄀
+10  ¦  1  ¦  1  𝄀
+20  ¦  4  ¦  -1
+create table routed (g int,i int,u int,primary key(g,i),unique(g,u)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed values (1,9,10),(4,9,10);
+replace into routed values (4,1,10),(4,2,10),(4,2,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+insert into routed values (4,1,10);
+select * from routed order by g,i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  10  𝄀
+4  ¦  1  ¦  10  𝄀
+4  ¦  2  ¦  20
+replace into routed values (1,9,11),(4,3,20),(4,4,40);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+select * from routed order by g,i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  11  𝄀
+4  ¦  1  ¦  10  𝄀
+4  ¦  3  ¦  20  𝄀
+4  ¦  4  ¦  40
+create table moving (g int,i int primary key,u int unique) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into moving values (1,1,10),(2,2,20);
+replace into moving values (3,1,20),(4,3,30);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from moving order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+3  ¦  1  ¦  20  𝄀
+4  ¦  3  ¦  30
+replace into moving values (1,1,null),(2,1,null),(4,4,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from moving order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  1  ¦  null  𝄀
+4  ¦  3  ¦  30  𝄀
+4  ¦  4  ¦  null
+create table pruned (g int,i int primary key,u int unique,v int) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into pruned values (1,1,1,9);
+replace into pruned values (7,2,1,11),(4,2,2,12);
+invalid input: Table has no partition for value from column_list
+select * from pruned;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  1  ¦  9
+create table route_guard_range (g int, i int primary key, u int unique)
+partition by range(g) (partition pa values less than (3), partition pb values less than (5));
+create table route_guard_source (seq int primary key, g int, i int, u int);
+insert into route_guard_range values (3,7,40);
+insert into route_guard_source values (1,8,9,40),(2,1,9,50);
+replace into route_guard_range select g,i,u from route_guard_source order by seq;
+invalid input: Table has no partition for value from column_list
+select * from route_guard_range order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+3  ¦  7  ¦  40
+select count(*) from route_guard_range where u=40;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table route_guard_heap (u int unique, g int)
+partition by list(g) (partition pa values in (1,2), partition pb values in (3,4));
+insert into route_guard_heap values (40,3);
+replace into route_guard_heap values (40,8),(40,1);
+invalid input: Table has no partition for value from column_list
+select * from route_guard_heap order by u;
+➤ u[4,32,0]  ¦  g[4,32,0]  𝄀
+40  ¦  3
+create table route_guard_valid (g int, i int primary key, u int unique)
+partition by list(g) (partition pa values in (1,2), partition pb values in (3,4));
+insert into route_guard_valid values (3,7,40);
+replace into route_guard_valid values (4,8,40),(1,8,41);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from route_guard_valid order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  8  ¦  41
+replace into pruned values (3,1,null,11),(4,1,null,12);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from pruned where g=4;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  1  ¦  null  ¦  12
+insert into pruned values (1,2,1,9);
+replace into pruned values (3,2,cast(null as signed),11),(4,2,cast(null as signed),12);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from pruned where g=4 order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  1  ¦  null  ¦  12  𝄀
+4  ¦  2  ¦  null  ¦  12
+insert into pruned values (1,3,1,9);
+create table routed_heap (id int unique,g int,v int,key ix(g,v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed_heap values (7,1,10);
+replace into routed_heap values (7,2,20),(7,3,30),(8,4,40);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from routed_heap order by id;
+➤ id[4,32,0]  ¦  g[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  3  ¦  30  𝄀
+8  ¦  4  ¦  40
+create table keyed_heap (g int,u int,v int,unique(g,u),key ix(v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into keyed_heap values (1,1,10),(4,2,40);
+replace into keyed_heap values (1,1,11),(1,1,12),(1,null,13),(1,null,14),(4,2,42);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+6
+select * from keyed_heap where g=1 order by v;
+➤ g[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  12  𝄀
+1  ¦  null  ¦  13  𝄀
+1  ¦  null  ¦  14
+select g,v from keyed_heap force index(ix) where v>0 order by v;
+➤ g[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  12  𝄀
+1  ¦  13  𝄀
+1  ¦  14  𝄀
+4  ¦  42
+create table checked_keys (i int primary key, u int unique, constraint positive check (i>0));
+replace into checked_keys values (1,10),(2,10),(2,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+1
+replace into checked_keys values (-1,20),(3,20);
+constraint violation: Check constraint 'positive' is violated
+select * from checked_keys;
+➤ i[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  20
+create table ranged (i int primary key,g int) partition by range columns(g) (partition pa values less than (2),partition pb values less than (5));
+prepare repl from 'replace into ranged values (1,?),(1,null)';
+set @g=7;
+execute repl using @g;
+invalid input: Table has no partition for value from column_list
+alter table ranged add partition (partition pc values less than (9));
+execute repl using @g;
+select * from ranged;
+➤ i[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  null
+deallocate prepare repl;
+set @saved_mode = @@sql_mode;
+set sql_mode = '';
+create table temporal_src (seq int primary key, i int, u int, d date);
+create table temporal_dst (i int primary key, u int unique, d date);
+insert into temporal_dst values (1,99,'2026-01-01');
+insert into temporal_src values (1,1,10,'0000-00-00'),(2,2,10,'2026-02-01'),(3,2,20,'2026-03-01');
+prepare repl from 'replace into temporal_dst select i,u,d from temporal_src order by seq';
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+replace into temporal_dst select i,u,d from temporal_src order by seq;
+truncated type date value 0000-00-00 for column value, 1
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+1  ¦  99  ¦  2026-01-01
+select i from temporal_dst where u=99;
+➤ i[4,32,0]  𝄀
+1
+execute repl;
+truncated type date value 0000-00-00 for column value, 1
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+1  ¦  99  ¦  2026-01-01
+update temporal_src set d='2026-01-01' where seq=1;
+execute repl;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+2  ¦  20  ¦  2026-03-01
+deallocate prepare repl;
+set sql_mode = @saved_mode;
 drop database replace_conflict_lookup_27141;

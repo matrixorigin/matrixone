@@ -819,6 +819,16 @@ set @replace_subquery_min_param = 2;
 execute ps_replace_subquery_multi_values using @replace_subquery_max_param, @replace_subquery_min_param;
 select row_count();
 row_count()
+2
+select id, v, note from t_replace_subquery_target order by id;
+id    v    note
+1    101    prepared-last
+2    404    single-subquery
+3    null    empty-subquery
+insert into t_replace_subquery_target values (4, 0, 'prepared-first');
+execute ps_replace_subquery_multi_values using @replace_subquery_max_param, @replace_subquery_min_param;
+select row_count();
+row_count()
 3
 select id, v, note from t_replace_subquery_target order by id;
 id    v    note

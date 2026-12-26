@@ -617,7 +617,7 @@ func (builder *QueryBuilder) bindMultiInsertGroup(
 		if err = builder.validateMergedAutoIncrColumns(tableDef, insertColumns, branchIDs); err != nil {
 			return err
 		}
-		unionID := builder.appendMultiInsertUnionAll(tCtx, branchIDs)
+		unionID := builder.appendDMLUnionAll(tCtx, branchIDs)
 		unionNode := builder.qry.Nodes[unionID]
 		unionTag := unionNode.BindingTags[0]
 		insertColToExpr := make(map[string]*plan.Expr, len(insertColumns))
@@ -1146,11 +1146,10 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 	return lastNodeID, nil
 }
 
-// appendMultiInsertUnionAll chains the branches of one table into a left-deep
-// UNION ALL. Every branch projects the same column list, already cast to the
-// target column types.
+// appendDMLUnionAll combines identically typed projections without collapsing
+// distinct input rows that happen to have equal values.
 //
-// The union must stay EAGER: every branch is a SINK_SCAN of the shared source
+// In multi-insert, the union must stay EAGER: every branch is a SINK_SCAN of the shared source
 // sink, and the sink's spool lets the producer run at most N batches ahead of
 // the slowest consumer. If the union's scopes were compiled lazily (see
 // LazyPreScopes in compileUnionAll), a later branch would not start consuming
@@ -1158,7 +1157,7 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 // laziness requires a Limit and a PROJECT step root, and a multi-insert step
 // root is always MULTI_UPDATE, so this holds — but it is a real constraint on
 // this plan shape, not an incidental property.
-func (builder *QueryBuilder) appendMultiInsertUnionAll(bindCtx *BindContext, branchIDs []int32) int32 {
+func (builder *QueryBuilder) appendDMLUnionAll(bindCtx *BindContext, branchIDs []int32) int32 {
 	lastNodeID := branchIDs[0]
 	for _, rightID := range branchIDs[1:] {
 		leftNode := builder.qry.Nodes[lastNodeID]

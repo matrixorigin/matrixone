@@ -706,6 +706,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			RuntimeFilterSpec:  t.RuntimeFilterSpec,
 		}
 	case *preinsert.PreInsert:
+		if t.ValidatePartition {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("partition validation must run on the transaction coordinator")
+		}
 		if size := t.TableDef.GetAutoIdCache(); size != 0 {
 			if proc == nil {
 				return ctxId, nil, moerr.NewNotSupportedNoCtx("AUTO_ID_CACHE remote execution requires a process")

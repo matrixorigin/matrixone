@@ -3388,6 +3388,18 @@ func appendSinkNode(builder *QueryBuilder, bindCtx *BindContext, lastNodeId int3
 	return lastNodeId
 }
 
+// appendDMLMaterialization gives dependent readers independent replay positions.
+// A bounded streaming fanout can deadlock when a reader waits for its sibling.
+func (builder *QueryBuilder) appendDMLMaterialization(bindCtx *BindContext, rows, tag int32) int32 {
+	sink := appendSinkNodeWithTag(builder, bindCtx, rows, tag)
+	builder.qry.Nodes[sink].ExtraOptions = materialized.CTESinkOption
+	if builder.preserveSinkProjection == nil {
+		builder.preserveSinkProjection = make(map[int32]struct{})
+	}
+	builder.preserveSinkProjection[sink] = struct{}{}
+	return builder.appendStep(sink)
+}
+
 func appendSinkNodeWithTag(builder *QueryBuilder, bindCtx *BindContext, lastNodeId, tag int32) int32 {
 	sinkProject := getProjectionByLastNodeWithTag(builder, lastNodeId, tag)
 	sinkNode := &Node{

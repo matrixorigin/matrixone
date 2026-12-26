@@ -311,6 +311,9 @@ func (s *Service) GetPartitionMetadata(
 	if s.cfg.Disable {
 		return partition.PartitionMetadata{}, nil
 	}
+	if s.store == nil {
+		return partition.PartitionMetadata{}, moerr.NewInternalError(ctx, "partition metadata storage is unavailable")
+	}
 
 	return s.readMetadata(ctx, tableID, txnOp)
 }

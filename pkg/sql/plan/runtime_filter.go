@@ -940,6 +940,12 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		inLimit := GetInFilterCardLimit(sid)
 		if sortOrder == 0 && !componentFilter {
 			inLimit = GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt)
+			// Every partition probes the same IN list. Budget the total
+			// number of lookups across readers. HashBuild still decides
+			// against the actual distinct keys and publishes PASS on overflow.
+			if parts := builder.replaceProbePartitions[leftChild]; parts > 1 && inLimit > 0 {
+				inLimit = max(1, inLimit/parts)
+			}
 		}
 		if pointLimit > 0 {
 			if inLimit < 1 {

@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionprune"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -55,6 +56,16 @@ func (preInsert *PreInsert) Prepare(proc *process.Process) (err error) {
 		preInsert.OpAnalyzer.Reset()
 	}
 
+	if preInsert.ValidatePartition {
+		meta, err := proc.GetPartitionService().GetPartitionMetadata(proc.Ctx, preInsert.TableDef.TblId, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		if len(meta.Partitions) == 0 {
+			return moerr.NewInternalErrorf(proc.Ctx, "missing partition metadata for %s", preInsert.TableDef.Name)
+		}
+		preInsert.ctr.partitions = meta.Partitions
+	}
 	if preInsert.ctr.canFreeVecIdx == nil {
 		preInsert.ctr.canFreeVecIdx = make(map[int]bool)
 	}
@@ -574,6 +585,11 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 		}
 	}
 
+	if len(preInsert.ctr.partitions) > 0 {
+		if err = partitionprune.Validate(proc, preInsert.ctr.buf, preInsert.ctr.partitions); err != nil {
+			return result, err
+		}
+	}
 	result.Batch = preInsert.ctr.buf
 	return result, nil
 }

@@ -6364,7 +6364,7 @@ func (builder *QueryBuilder) insertSourceSlotMayYieldNull(nodeID int32, slot int
 	}
 }
 
-func (builder *QueryBuilder) appendODKUInputNotNullAssertions(
+func (builder *QueryBuilder) appendInsertInputNotNullAssertions(
 	bindCtx *BindContext,
 	tableDef *plan.TableDef,
 	inputID int32,
@@ -6724,7 +6724,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 		// Validate the assigned input before PRE_INSERT can build composite
 		// keys and before dedup can discard input columns. AUTO_INCREMENT
 		// still consumes its NULL sentinel in PRE_INSERT.
-		lastNodeID, err = builder.appendODKUInputNotNullAssertions(tmpCtx, tableDef, lastNodeID, colIdxToProjPos)
+		lastNodeID, err = builder.appendInsertInputNotNullAssertions(tmpCtx, tableDef, lastNodeID, colIdxToProjPos)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}
