@@ -614,6 +614,9 @@ async def test_typed_projection_infers_mapped_owner_without_hoisting_nested_sele
     late = owner.query(func.count()).select(expression).filter(Line.id == 10)
     assert [tuple(row) for row in await resolve(direct.all())] == [(2,)]
     assert [tuple(row) for row in await resolve(late.all())] == [(2,)]
+    assert [tuple(row) for row in await resolve(owner.query(func.count()).filter(expression == 2).all())] == [(1,)]
+    reverse = func.coalesce(0, Line.parent)
+    assert [tuple(row) for row in await resolve(owner.query(func.count()).filter(reverse == 2).all())] == [(0,)]
 
     standalone = select(func.count(Child.id)).scalar_subquery()
     wrapped = owner.query(func.coalesce(standalone, 0))
@@ -625,6 +628,19 @@ async def test_typed_projection_infers_mapped_owner_without_hoisting_nested_sele
 def test_write_target_validation_is_independent_of_function_operand_order(expression):
     client = Client()
     client.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = client.query(Parent).select(expression)
+    with pytest.raises(ValueError, match='single target'):
+        query.update(id=9).execute()
+    with pytest.raises(ValueError, match='single target'):
+        query.delete()
+    client.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_write_target_validation_keeps_wrapped_scalar_owner(reverse):
+    client = Client()
+    client.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    expression = func.coalesce(0, Line.parent) if reverse else func.coalesce(Line.parent, 0)
     query = client.query(Parent).select(expression)
     with pytest.raises(ValueError, match='single target'):
         query.update(id=9).execute()
