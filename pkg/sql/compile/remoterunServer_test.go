@@ -350,7 +350,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 	txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
 
 	// Setup txnClient to return txnOperator when NewWithSnapshot is called
-	txnClient.EXPECT().NewWithSnapshot(gomock.Any(), gomock.Any()).Return(txnOperator, nil).Times(1)
+	txnClient.EXPECT().NewWithSnapshot(gomock.Any(), gomock.Any()).Return(txnOperator, func() {}, nil).Times(1)
 
 	// Create a valid ProcessInfo
 	proc := testutil.NewProcess(t)
@@ -407,7 +407,7 @@ func TestNewMessageReceiverReturnsSnapshotRestoreError(t *testing.T) {
 	clientSession.EXPECT().SessionCtx().Return(context.Background())
 
 	wantErr := errors.New("wait remote snapshot logtail")
-	txnClient.EXPECT().NewWithSnapshot(gomock.Any(), gomock.Any()).Return(nil, wantErr)
+	txnClient.EXPECT().NewWithSnapshot(gomock.Any(), gomock.Any()).Return(nil, nil, wantErr)
 	procInfo := &pipeline.ProcessInfo{
 		Snapshot: txn.CNTxnSnapshot{
 			Txn: txn.TxnMeta{
@@ -446,10 +446,10 @@ func TestNewMessageReceiverSnapshotWaitObservesConnectionClose(t *testing.T) {
 
 	waitStarted := make(chan struct{})
 	txnClient.EXPECT().NewWithSnapshot(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, _ txn.CNTxnSnapshot) (client.TxnOperator, error) {
+		func(ctx context.Context, _ txn.CNTxnSnapshot) (client.TxnOperator, func(), error) {
 			close(waitStarted)
 			<-ctx.Done()
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		},
 	)
 	procInfo := &pipeline.ProcessInfo{

@@ -360,6 +360,12 @@ func (s *Service) handle(ctx context.Context, req pb.Request,
 		return s.handlePatchCNStore(ctx, req), pb.LogRecordResponse{}
 	case pb.DELETE_CN_STORE:
 		return s.handleDeleteCNStore(ctx, req), pb.LogRecordResponse{}
+	case pb.UPDATE_GC_READER:
+		resp := getResponse(req)
+		updated, err := s.store.updateGCReader(ctx, req.GCReaderUpdate)
+		resp.GCReaderUpdated = updated
+		resp.ErrorCode, resp.ErrorMessage = toErrorCode(err)
+		return resp, pb.LogRecordResponse{}
 	case pb.PROXY_HEARTBEAT:
 		return s.handleProxyHeartbeat(ctx, req), pb.LogRecordResponse{}
 	case pb.UPDATE_NON_VOTING_REPLICA_NUM:

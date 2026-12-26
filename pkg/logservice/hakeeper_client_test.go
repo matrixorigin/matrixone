@@ -476,6 +476,28 @@ func TestHAKeeperClientSendCNHeartbeat(t *testing.T) {
 	runServiceTest(t, true, true, fn)
 }
 
+func TestGCReaderRegistrationRPC(t *testing.T) {
+	runServiceTest(t, true, true, func(t *testing.T, s *Service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		c, err := NewCNHAKeeperClient(ctx, "", HAKeeperClientConfig{ServiceAddresses: []string{s.cfg.LogServiceServiceAddr()}})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, c.Close()) }()
+		details, err := c.GetClusterDetails(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, details.GCReaders)
+		r := pb.GCReader{CNID: s.ID(), Generation: uuid.NewString(), QueryAddress: "query"}
+		reg := pb.GCReaderUpdate{Action: pb.RegisterGCReader, Reader: r, Revision: details.GCReaders.Revision}
+		require.NoError(t, c.UpdateGCReader(ctx, reg))
+		details, err = c.GetClusterDetails(ctx)
+		require.NoError(t, err)
+		require.Equal(t, r, details.GCReaders.Readers[r.Generation])
+		require.NoError(t, c.UpdateGCReader(ctx, pb.GCReaderUpdate{Action: pb.DrainGCReader, Reader: r}))
+		require.ErrorIs(t, c.UpdateGCReader(ctx, reg), ErrGCReaderRegistryChanged)
+		require.Error(t, c.UpdateGCReader(ctx, pb.GCReaderUpdate{}))
+	})
+}
+
 func TestHAKeeperClientSendTNHeartbeat(t *testing.T) {
 	fn := func(t *testing.T, s *Service) {
 		cfg := HAKeeperClientConfig{

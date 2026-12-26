@@ -527,6 +527,8 @@ type BaseProcess struct {
 // one or more pipeline will be generated for one query,
 // and one pipeline has one process instance.
 type Process struct {
+	// Set only for the top-level owner of a decoded remote snapshot.
+	releaseSnapshot func()
 	// BaseProcess is the common part of one process, and it's shared by all its children processes.
 	Base *BaseProcess
 	Reg  Register

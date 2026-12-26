@@ -301,6 +301,14 @@ type txnClient struct {
 	// Use getActiveTxnShard() to get the shard for a given txnID.
 	activeTxns [activeTxnShards]activeTxnShard
 
+	// Multiple remote fragments can use the same transaction ID and snapshot.
+	// Each has its own lifetime, including while waiting for local logtail.
+	mirrors struct {
+		sync.Mutex
+		snapshots map[*timestamp.Timestamp]struct{}
+		cutoff    timestamp.Timestamp
+	}
+
 	lifecycle txnClientLifecycle
 
 	mu struct {
@@ -777,10 +785,21 @@ func (client *txnClient) abortCreatedTxn(
 func (client *txnClient) NewWithSnapshot(
 	ctx context.Context,
 	snapshot txn.CNTxnSnapshot,
-) (TxnOperator, error) {
+) (TxnOperator, func(), error) {
 	if client.isClosed() {
-		return nil, moerr.NewClientClosedNoCtx()
+		return nil, nil, moerr.NewClientClosedNoCtx()
 	}
+	// The coordinator can disappear before a remote worker has unwound.
+	release, err := client.pinMirror(snapshot.Txn.SnapshotTS)
+	if err != nil {
+		return nil, nil, err
+	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			release()
+		}
+	}()
 	// A snapshot transferred from a coordinator can be ahead of this CN's
 	// locally applied logtail. Rebuilding the operator without this barrier can
 	// expose a partially updated catalog or partition state to remote execution.
@@ -788,7 +807,7 @@ func (client *txnClient) NewWithSnapshot(
 	// must be applied locally before the mirror transaction can execute.
 	if !snapshot.Txn.SnapshotTS.IsEmpty() {
 		if _, err := client.WaitLogTailAppliedAt(ctx, snapshot.Txn.SnapshotTS.Prev()); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	// The timestamp waiter may select a successful notification concurrently
@@ -798,7 +817,7 @@ func (client *txnClient) NewWithSnapshot(
 	client.lifecycle.gate.RLock()
 	defer client.lifecycle.gate.RUnlock()
 	if client.isClosed() {
-		return nil, moerr.NewClientClosedNoCtx()
+		return nil, nil, moerr.NewClientClosedNoCtx()
 	}
 	op := newTxnOperatorWithSnapshot(
 		client.logger,
@@ -806,7 +825,39 @@ func (client *txnClient) NewWithSnapshot(
 		snapshot,
 	)
 	op.timestampWaiter = client.timestampWaiter
-	return op, nil
+	admitted = true
+	return op, release, nil
+}
+
+func (client *txnClient) FenceRemoteSnapshots(through timestamp.Timestamp) timestamp.Timestamp {
+	m := &client.mirrors
+	m.Lock()
+	defer m.Unlock()
+	if m.cutoff.Less(through) {
+		m.cutoff = through
+	}
+	return m.cutoff
+}
+
+func (client *txnClient) pinMirror(ts timestamp.Timestamp) (func(), error) {
+	if ts.IsEmpty() {
+		return func() {}, nil
+	}
+	m := &client.mirrors
+	m.Lock()
+	defer m.Unlock()
+	if ts.LessEq(m.cutoff) {
+		return nil, moerr.NewInvalidStateNoCtx("remote snapshot has already passed the GC admission cutoff")
+	}
+	if m.snapshots == nil {
+		m.snapshots = make(map[*timestamp.Timestamp]struct{})
+	}
+	m.snapshots[&ts] = struct{}{}
+	return func() {
+		m.Lock()
+		delete(m.snapshots, &ts)
+		m.Unlock()
+	}, nil
 }
 
 func (client *txnClient) Close() error {
@@ -870,17 +921,25 @@ func (client *txnClient) withCloseContext(ctx context.Context) (context.Context,
 }
 
 func (client *txnClient) MinTimestamp() timestamp.Timestamp {
-	ops := client.collectActiveTxns()
-
-	min := timestamp.Timestamp{}
-	for _, op := range ops {
+	var min timestamp.Timestamp
+	// Pin each generation during its read. A collected pointer could already
+	// be undergoing RestartTxn by the time we read its snapshot.
+	client.forEachActiveTxn(func(op *txnOperator) bool {
 		// openTxn publishes the operator before snapshot admission. An
 		// unassigned snapshot must not erase another reader's minimum.
-		ts := op.SnapshotTS()
+		ts := op.snapshotTSForGC()
 		if !ts.IsEmpty() && (min.IsEmpty() || ts.Less(min)) {
 			min = ts
 		}
+		return true
+	})
+	client.mirrors.Lock()
+	for ts := range client.mirrors.snapshots {
+		if min.IsEmpty() || ts.Less(min) {
+			min = *ts
+		}
 	}
+	client.mirrors.Unlock()
 	return min
 }
 

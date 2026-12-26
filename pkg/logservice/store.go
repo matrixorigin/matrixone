@@ -1082,6 +1082,21 @@ func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) er
 	}
 }
 
+func (l *store) updateGCReader(ctx context.Context, update *pb.GCReaderUpdate) (bool, error) {
+	if update == nil || (update.Action != pb.AdvanceGCRemoteCutoff && !update.Reader.Valid()) {
+		return false, moerr.NewInternalError(ctx, "invalid GC reader update")
+	}
+	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
+	result, err := l.propose(ctx, session, hakeeper.GetGCReaderUpdateCmd(*update))
+	if err != nil {
+		return false, handleNotHAKeeperError(ctx, err)
+	}
+	if len(result.Data) != 0 {
+		return false, moerr.NewInternalError(ctx, string(result.Data))
+	}
+	return result.Value == 1, nil
+}
+
 func (l *store) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) error {
 	state, err := l.getCheckerState()
 	if err != nil {

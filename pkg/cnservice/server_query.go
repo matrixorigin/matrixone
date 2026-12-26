@@ -433,8 +433,16 @@ func (s *service) handleSyncCommit(ctx context.Context, req *query.Request, resp
 }
 
 func (s *service) handleGetMinTimestamp(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
-	resp.MinTimestampResponse = new(query.MinTimestampResponse)
-	resp.MinTimestampResponse.MinTimestamp = s._txnClient.MinTimestamp()
+	report := &query.MinTimestampResponse{CNID: s.gcReader.CNID, GCGeneration: s.gcReader.Generation}
+	if fence := req.GetGCRemoteFence(); fence != nil {
+		if fence.CNID != s.gcReader.CNID || fence.Generation != s.gcReader.Generation || fence.Cutoff.IsEmpty() || fence.Cutoff.PhysicalTime < 0 {
+			return moerr.NewInvalidInput(ctx, "invalid GC reader fence")
+		}
+		applied := s._txnClient.FenceRemoteSnapshots(fence.Cutoff)
+		report.AppliedRemoteCutoff = &applied
+	}
+	report.MinTimestamp = s._txnClient.MinTimestamp()
+	resp.MinTimestampResponse = report
 	return nil
 }
 

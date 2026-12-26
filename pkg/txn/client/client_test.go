@@ -317,7 +317,7 @@ func TestNewWithSnapshotWaitsForLocalLogtail(t *testing.T) {
 				newTestTxnSender(),
 				WithTimestampWaiter(tt.waiter),
 			)
-			op, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
+			op, release, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
 				Txn: txn.TxnMeta{
 					ID:         []byte("remote-txn"),
 					SnapshotTS: tt.snapshotTS,
@@ -331,6 +331,11 @@ func TestNewWithSnapshotWaitsForLocalLogtail(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, op)
 			}
+			if err == nil {
+				require.Equal(t, tt.snapshotTS, c.MinTimestamp())
+				release()
+			}
+			require.True(t, c.MinTimestamp().IsEmpty())
 			require.Equal(t, tt.wantCalls, tt.waiter.called)
 			if tt.wantCalls > 0 {
 				require.Equal(t, tt.snapshotTS.Prev(), tt.waiter.got)
@@ -346,7 +351,7 @@ func TestNewWithSnapshotWithoutTimestampWaiter(t *testing.T) {
 	runtime.SetupServiceBasedRuntime("", rt)
 
 	c := NewTxnClient("", newTestTxnSender())
-	op, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
+	op, release, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
 		Txn: txn.TxnMeta{
 			ID:         []byte("remote-txn"),
 			SnapshotTS: timestamp.Timestamp{PhysicalTime: 100},
@@ -354,6 +359,14 @@ func TestNewWithSnapshotWithoutTimestampWaiter(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, op)
+	ts := op.SnapshotTS()
+	_, other, err := c.NewWithSnapshot(t.Context(), txn.CNTxnSnapshot{Txn: op.Txn()})
+	require.NoError(t, err)
+	release()
+	release()
+	require.Equal(t, ts, c.MinTimestamp())
+	other()
+	require.True(t, c.MinTimestamp().IsEmpty())
 }
 
 func TestNewWithSnapshotPropagatesContextCancellation(t *testing.T) {
@@ -366,7 +379,7 @@ func TestNewWithSnapshotPropagatesContextCancellation(t *testing.T) {
 	c := NewTxnClient("", newTestTxnSender(), WithTimestampWaiter(waiter))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	op, err := c.NewWithSnapshot(ctx, txn.CNTxnSnapshot{
+	op, _, err := c.NewWithSnapshot(ctx, txn.CNTxnSnapshot{
 		Txn: txn.TxnMeta{
 			ID:         []byte("remote-txn"),
 			SnapshotTS: timestamp.Timestamp{PhysicalTime: 100},
@@ -375,6 +388,7 @@ func TestNewWithSnapshotPropagatesContextCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, op)
 	require.Equal(t, 1, waiter.called)
+	require.True(t, c.MinTimestamp().IsEmpty())
 }
 
 func TestNewWithSnapshotRejectsSuccessSelectedBeforeClientClose(t *testing.T) {
@@ -398,7 +412,7 @@ func TestNewWithSnapshotRejectsSuccessSelectedBeforeClientClose(t *testing.T) {
 	}()
 	resultC := make(chan txnCreateResult, 1)
 	go func() {
-		op, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
+		op, _, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
 			Txn: txn.TxnMeta{
 				ID:         []byte("remote-txn"),
 				SnapshotTS: timestamp.Timestamp{PhysicalTime: 100},
@@ -2579,7 +2593,7 @@ func TestClosedClientRejectsNewAndSnapshot(t *testing.T) {
 
 	_, err := c.New(context.Background(), timestamp.Timestamp{})
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrClientClosed))
-	_, err = c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{})
+	_, _, err = c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{})
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrClientClosed))
 }
 
@@ -2854,4 +2868,70 @@ func TestMinTimestampSkipsUnassignedReaders(t *testing.T) {
 		delete(c.activeTxns[i].txns, "reader")
 	}
 	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+func TestMinTimestampDuringSnapshotUpdate(t *testing.T) {
+	waiter := &selectedSuccessTimestampWaiter{
+		entered: make(chan struct{}), notify: make(chan struct{}),
+		selected: make(chan struct{}), release: make(chan struct{}),
+	}
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		initial := timestamp.Timestamp{PhysicalTime: 20, LogicalTime: 7}
+		op, err := c.New(ctx, timestamp.Timestamp{}, WithSkipPushClientReady(), WithSnapshotTS(initial))
+		require.NoError(t, err)
+		release := sync.OnceFunc(func() { close(waiter.release) })
+		defer release()
+		next := initial.Next()
+		updated := make(chan error, 1)
+		go func() { updated <- op.UpdateSnapshot(ctx, next) }()
+		waiter.NotifyLatestCommitTS(next)
+		select {
+		case <-waiter.selected:
+		case <-ctx.Done():
+			t.Fatal("snapshot update did not reach the waiter")
+		}
+		// The waiter holds the operator lock. Polling must return the old
+		// snapshot until UpdateSnapshot installs the new one.
+		minimum := make(chan timestamp.Timestamp, 1)
+		go func() { minimum <- c.MinTimestamp() }()
+		select {
+		case ts := <-minimum:
+			require.Equal(t, initial, ts)
+		case <-ctx.Done():
+			t.Fatal("GC waited for logtail application")
+		}
+		release()
+		require.NoError(t, <-updated)
+		require.Equal(t, next, c.MinTimestamp())
+		require.NoError(t, op.Rollback(ctx))
+		require.True(t, c.MinTimestamp().IsEmpty())
+	}, WithTimestampWaiter(waiter))
+}
+
+func TestGCRemoteCutoffSerializesMirrorAdmission(t *testing.T) {
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ts := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 1}
+		snap := txn.CNTxnSnapshot{Txn: txn.TxnMeta{ID: []byte("remote"), SnapshotTS: ts}}
+		// The caller must retain its pin even though the clock moves forward.
+		_, done, err := c.NewWithSnapshot(t.Context(), snap)
+		require.NoError(t, err)
+		require.Equal(t, ts, c.FenceRemoteSnapshots(ts))
+		require.Equal(t, ts, c.FenceRemoteSnapshots(ts.Prev()))
+		require.Equal(t, ts, c.MinTimestamp())
+		// A delayed fragment of the same transaction cannot open a table.
+		_, release, err := c.NewWithSnapshot(t.Context(), snap)
+		require.ErrorContains(t, err, "GC admission cutoff")
+		require.Nil(t, release)
+		require.Equal(t, ts, c.MinTimestamp())
+		done()
+		require.True(t, c.MinTimestamp().IsEmpty())
+		snap.Txn.SnapshotTS = ts.Next()
+		_, release, err = c.NewWithSnapshot(t.Context(), snap)
+		require.NoError(t, err)
+		require.Equal(t, ts.Next(), c.MinTimestamp())
+		release()
+		require.True(t, c.MinTimestamp().IsEmpty())
+	}, WithTimestampWaiter(&snapshotTimestampWaiter{}))
 }

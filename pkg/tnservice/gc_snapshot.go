@@ -20,48 +20,100 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 )
 
-// minActiveSnapshot returns an empty timestamp only when every CN reports
-// no active snapshots. Include draining CNs, which may still serve readers.
-func (s *store) minActiveSnapshot(ctx context.Context) (types.TS, error) {
+// minActiveSnapshot uses one deadline for the authoritative read and every
+// process probe. A route can expire while its CN still reads shared storage.
+func (s *store) minActiveSnapshot(ctx context.Context, end types.TS) (types.TS, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	details, err := s.hakeeperClient.GetClusterDetails(ctx)
 	if err != nil {
 		return types.TS{}, err
 	}
-	if len(details.CNStores) == 0 {
-		return types.TS{}, moerr.NewInternalError(ctx, "cannot establish GC snapshot minimum without CN membership")
+	if end.IsEmpty() || !end.Valid() {
+		return types.TS{}, moerr.NewInternalError(ctx, "invalid GC checkpoint end")
 	}
-	var minTS types.TS
-	for _, cn := range details.CNStores {
-		if err := ctx.Err(); err != nil {
+	cutoff := end.ToTimestamp()
+	if details.GCReaders.GetRemoteCutoff().Less(cutoff) {
+		// Do not fence a remote dispatch while the originating transaction
+		// can still need it. The first pass only observes readers.
+		minTS, err := s.probeGCReaders(ctx, details, types.TS{})
+		if err != nil || (!minTS.IsEmpty() && minTS.LE(&end)) {
+			return minTS, err
+		}
+		if err = s.hakeeperClient.UpdateGCReader(ctx, pb.GCReaderUpdate{
+			Action: pb.AdvanceGCRemoteCutoff, Revision: details.GCReaders.Revision, RemoteCutoff: cutoff,
+		}); err != nil {
 			return types.TS{}, err
 		}
-		if cn.QueryAddress == "" {
-			return types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC query address for CN %s", cn.UUID)
-		}
-		req := s.queryClient.NewRequest(query.CmdMethod_MinTimestamp)
-		resp, err := s.queryClient.SendMessage(ctx, cn.QueryAddress, req)
+		// An existing worker may have acquired its pin after the first
+		// probe, then outlived a canceled coordinator. Include new CNs.
+		details, err = s.hakeeperClient.GetClusterDetails(ctx)
 		if err != nil {
 			return types.TS{}, err
 		}
-		if resp == nil || resp.MinTimestampResponse == nil {
-			if resp != nil {
-				s.queryClient.Release(resp)
-			}
-			return types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC snapshot response from CN %s", cn.UUID)
+		if details.GCReaders.GetRemoteCutoff().Less(cutoff) {
+			return types.TS{}, moerr.NewInternalError(ctx, "unconfirmed GC remote cutoff")
 		}
-		ts := types.TimestampToTS(resp.MinTimestampResponse.MinTimestamp)
-		s.queryClient.Release(resp)
-		if !ts.Valid() {
-			return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid GC snapshot from CN %s", cn.UUID)
+	}
+	return s.probeGCReaders(ctx, details, end)
+}
+
+func (s *store) probeGCReaders(ctx context.Context, details pb.ClusterDetails, end types.TS) (types.TS, error) {
+	readers := details.GCReaders.GetReaders()
+	if len(readers) == 0 || len(details.CNStores) == 0 {
+		return types.TS{}, moerr.NewInternalError(ctx, "cannot establish GC reader membership")
+	}
+	for _, cn := range details.CNStores {
+		r, ok := readers[cn.GCGeneration]
+		if !ok || r.CNID != cn.UUID || r.QueryAddress != cn.QueryAddress {
+			return types.TS{}, moerr.NewInternalErrorf(ctx, "unregistered GC reader for CN %q", cn.UUID)
+		}
+	}
+	var minTS types.TS
+	for generation, r := range readers {
+		if !r.Valid() || r.Generation != generation {
+			return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid GC reader for CN %q", r.CNID)
+		}
+		ts, err := s.readerSnapshot(ctx, r, end)
+		if err != nil {
+			return types.TS{}, err
 		}
 		if !ts.IsEmpty() && (minTS.IsEmpty() || ts.LT(&minTS)) {
 			minTS = ts
 		}
 	}
 	return minTS, ctx.Err()
+}
+
+func (s *store) readerSnapshot(ctx context.Context, r pb.GCReader, end types.TS) (types.TS, error) {
+	if err := ctx.Err(); err != nil {
+		return types.TS{}, err
+	}
+	req := s.queryClient.NewRequest(query.CmdMethod_MinTimestamp)
+	if !end.IsEmpty() {
+		req.GCRemoteFence = &query.GCRemoteFence{CNID: r.CNID, Generation: r.Generation, Cutoff: end.ToTimestamp()}
+	}
+	resp, err := s.queryClient.SendMessage(ctx, r.QueryAddress, req)
+	if resp != nil {
+		defer s.queryClient.Release(resp)
+	}
+	if err != nil {
+		return types.TS{}, err
+	}
+	report := resp.GetMinTimestampResponse()
+	if report == nil || report.CNID != r.CNID || report.GCGeneration != r.Generation {
+		return types.TS{}, moerr.NewInternalErrorf(ctx, "unconfirmed GC reader for CN %s generation %s at %s", r.CNID, r.Generation, r.QueryAddress)
+	}
+	if !end.IsEmpty() && (report.AppliedRemoteCutoff == nil || report.AppliedRemoteCutoff.Less(end.ToTimestamp())) {
+		return types.TS{}, moerr.NewInternalErrorf(ctx, "CN %s did not confirm GC remote cutoff", r.CNID)
+	}
+	ts := types.TimestampToTS(report.MinTimestamp)
+	if !ts.Valid() {
+		return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid GC snapshot from CN %s", r.CNID)
+	}
+	return ts, nil
 }

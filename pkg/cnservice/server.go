@@ -190,6 +190,9 @@ func NewService(
 	srv.stopper = stopper.NewStopper("cn-service", stopper.WithLogger(srv.logger))
 
 	srv.registerServices()
+	srv.gcReader.CNID = cfg.UUID
+	srv.gcReader.Generation = uuid.NewString()
+	srv.gcReader.QueryAddress = srv.queryServiceServiceAddr()
 
 	pu := config.NewParameterUnit(
 		&cfg.Frontend,
@@ -263,6 +266,10 @@ func NewService(
 	srv._txnClient = pu.TxnClient
 	srv.pu.CNMemoryThrottler = srv.CNMemoryThrottler
 
+	// The engine may start internal transactions before the SQL listener opens.
+	if err = srv.registerGCReader(ctx); err != nil {
+		return nil, err
+	}
 	if err = srv.initMOServer(ctx, pu, srv.aicm); err != nil {
 		return nil, err
 	}
@@ -513,6 +520,12 @@ func (s *service) closeService() error {
 				return nil
 			},
 		)
+		if s._hakeeperClient != nil {
+			if s.closeErr == nil && s.gcReader.Generation != "" {
+				s.closeErr = s.retireGCReader()
+			}
+			s.closeErr = errors.Join(s.closeErr, s._hakeeperClient.Close())
+		}
 	})
 	return s.closeErr
 }
@@ -712,7 +725,6 @@ func (s *service) stopRPCs() error {
 	}
 	if s._hakeeperClient != nil {
 		s.moCluster.Close()
-		err = errors.Join(err, s._hakeeperClient.Close())
 	}
 	if s._txnSender != nil {
 		err = errors.Join(err, s._txnSender.Close())
@@ -1033,6 +1045,7 @@ func (s *service) getTxnClient() (c client.TxnClient, err error) {
 			sender,
 			opts...,
 		)
+		c.FenceRemoteSnapshots(s.initialRemoteCutoff)
 		s._txnClient = c
 	})
 	c = s._txnClient

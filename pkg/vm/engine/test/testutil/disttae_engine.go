@@ -717,6 +717,10 @@ func (ha *testHAKeeperClient) GetBackupData(ctx context.Context) ([]byte, error)
 	return nil, nil
 }
 
+func (*testHAKeeperClient) UpdateGCReader(context.Context, logservice2.GCReaderUpdate) error {
+	return nil
+}
+
 func (ha *testHAKeeperClient) SendCNHeartbeat(ctx context.Context, hb logservice2.CNStoreHeartbeat) (logservice2.CommandBatch, error) {
 	return logservice2.CommandBatch{}, nil
 }

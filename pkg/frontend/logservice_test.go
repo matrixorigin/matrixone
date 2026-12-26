@@ -76,6 +76,8 @@ func (c *mockHAKeeperClient) CheckLogServiceHealth(_ context.Context) error {
 	return nil
 }
 
+func (*mockHAKeeperClient) UpdateGCReader(context.Context, pb.GCReaderUpdate) error { return nil }
+
 func (c *mockHAKeeperClient) SendCNHeartbeat(ctx context.Context, hb pb.CNStoreHeartbeat) (pb.CommandBatch, error) {
 	return pb.CommandBatch{}, nil
 }

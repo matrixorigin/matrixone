@@ -39,7 +39,11 @@ func TestActiveSnapshotDefersScannedWindow(t *testing.T) {
 	var minTS types.TS
 	var probeErr error
 	calls := 0
-	WithMinActiveSnapshot(func(context.Context) (types.TS, error) { calls++; return minTS, probeErr })(c)
+	WithMinActiveSnapshot(func(_ context.Context, candidate types.TS) (types.TS, error) {
+		require.Equal(t, end, candidate)
+		calls++
+		return minTS, probeErr
+	})(c)
 	for _, ts := range []types.TS{end.Prev(), end} {
 		minTS = ts
 		require.NoError(t, c.tryGCLocked(t.Context(), nil))
