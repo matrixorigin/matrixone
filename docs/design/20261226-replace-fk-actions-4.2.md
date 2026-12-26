@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 11 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 12 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -23,6 +23,13 @@ is delete on unique conflict followed by insertion, with the existing MatrixOne
 constraint checks and affected-row accounting.
 
 ## Ownership and lifetime
+
+Every REPLACE input can delete an old row, even if another input later wins.
+Run PRE_INSERT on the assigned rows before conflict resolution, including
+single-key and single-row statements. It applies the current temporal policy
+and checks NOT NULL after assigning auto-increment values. Only the planner
+may introduce a NULL insert PK as a delete-only marker after validation.
+Checking only the writer would allow a displaced invalid row to delete data.
 
 1. The planner supplies the primary and active unique keys. A singleton or a
    single key needs no new winner replay. Otherwise one coordinator owns the

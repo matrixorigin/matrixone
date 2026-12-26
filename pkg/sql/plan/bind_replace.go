@@ -1502,20 +1502,21 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 		BindingTags: []int32{projTag1},
 	}, tmpCtx)
 
-	if hasAutoCol || compPkeyExpr != nil || clusterByExpr != nil {
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType: plan.Node_PRE_INSERT,
-			Children: []int32{lastNodeID},
-			PreInsertCtx: &plan.PreInsertCtx{
-				Ref:           objRef,
-				TableDef:      tableDef,
-				HasAutoCol:    hasAutoCol,
-				CompPkeyExpr:  compPkeyExpr,
-				ClusterByExpr: clusterByExpr,
-			},
-			BindingTags: []int32{preInsertTag},
-		}, tmpCtx)
-	}
+	// Every input can delete a stored row, even if a later input displaces
+	// it. Run the usual column checks after assignment and auto-increment,
+	// before deduplication can drop a row or mask its PK as delete-only.
+	lastNodeID = builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PRE_INSERT,
+		Children: []int32{lastNodeID},
+		PreInsertCtx: &plan.PreInsertCtx{
+			Ref:           objRef,
+			TableDef:      tableDef,
+			HasAutoCol:    hasAutoCol,
+			CompPkeyExpr:  compPkeyExpr,
+			ClusterByExpr: clusterByExpr,
+		},
+		BindingTags: []int32{preInsertTag},
+	}, tmpCtx)
 
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,

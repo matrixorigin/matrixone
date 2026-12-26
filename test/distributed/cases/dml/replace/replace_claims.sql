@@ -4,6 +4,31 @@ drop database if exists replace_claims;
 create database replace_claims;
 use replace_claims;
 
+-- Every conflict claim needs a valid row, even when a later key wins.
+set @save_mode = @@session.sql_mode;
+set session sql_mode = '';
+create table claims_src(seq int primary key, i int, k int, v int, d date);
+insert into claims_src values (1,1,10,null,'0000-00-00'),(2,2,10,20,'2024-01-02'),(3,2,20,30,'2024-01-03');
+set session sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+create table claims_dst(i int primary key, k int unique, v int not null, d date);
+insert into claims_dst values(1,99,7,null);
+replace into claims_dst(i,k,v) select i,k,v from claims_src where seq=1;
+replace into claims_dst(i,k,v) select i,k,v from claims_src order by seq;
+replace into claims_dst select i,k,11,d from claims_src order by seq;
+-- A NULL input PK must never become a delete-only marker.
+replace into claims_dst(i,k,v) select v,99,11 from claims_src where seq=1;
+select i,k,v from claims_dst order by i;
+select i from claims_dst where k=99;
+replace into claims_dst(i,k,v) select i,k,coalesce(v,11) from claims_src order by seq;
+select i,k,v from claims_dst order by i;
+
+-- The single-key DEDUP path needs the same input checks.
+create table only_pk(i int primary key, v int not null);
+insert into only_pk values (1,7);
+replace into only_pk select 1,v from claims_src order by seq;
+select * from only_pk;
+set session sql_mode = @save_mode;
+
 -- A discarded input still displaced its predecessor. Reuse both freed keys.
 create table r(i int primary key, k int unique);
 replace into r values (1,1),(2,1),(2,2);
