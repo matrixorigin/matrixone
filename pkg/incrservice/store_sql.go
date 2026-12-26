@@ -606,6 +606,44 @@ func writeRenamedColumnKeys(ctx context.Context, te executor.TxnExecutor, tableI
 	return nil
 }
 
+// Counter reservations commit independently. In particular an SI DDL
+// snapshot can already be older than its own transaction's last reservation.
+func (s *sqlStore) recordDelete(ctx context.Context, dc deleteCtx, txnOp client.TxnOperator) error {
+	stmt := fmt.Sprintf("insert into mo_catalog.%s (table_id, account_id) values (%d, %d)", catalog.MOAutoIncrGC, dc.tableID, dc.accountID)
+	opts := executor.Options{}.WithTxn(txnOp).WithDisableIncrStatement().WithAccountID(catalog.System_Account)
+	res, err := s.exec.Exec(ctx, stmt, opts)
+	res.Close()
+	return err
+}
+
+func (s *sqlStore) pendingDeletes(ctx context.Context, before uint64) ([]deleteCtx, error) {
+	var filter string
+	if before != 0 {
+		filter = fmt.Sprintf(" where table_id < %d", before)
+	}
+	stmt := fmt.Sprintf("select table_id, account_id from mo_catalog.%s%s order by table_id desc limit %d", catalog.MOAutoIncrGC, filter, deletePageSize)
+	opts := executor.Options{}.WithAccountID(catalog.System_Account).WithDisableWaitPaused().
+		WithStatementOption(executor.StatementOption{}.WithDisableLog())
+	res, err := s.exec.Exec(ctx, stmt, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var pending []deleteCtx
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 0 {
+			return true
+		}
+		ids := executor.GetFixedRows[uint64](cols[0])
+		tenants := executor.GetFixedRows[uint32](cols[1])
+		for i := range rows {
+			pending = append(pending, deleteCtx{tableID: ids[i], accountID: tenants[i]})
+		}
+		return true
+	})
+	return pending, nil
+}
+
 func (s *sqlStore) Delete(ctx context.Context, tableID uint64, commitTS timestamp.Timestamp) (timestamp.Timestamp, error) {
 	if err := ctx.Err(); err != nil {
 		return commitTS, err
@@ -629,35 +667,41 @@ func (s *sqlStore) deleteRows(ctx context.Context, tableID uint64) (timestamp.Ti
 	if err != nil {
 		return empty, err
 	}
-	opts := executor.Options{}.
-		WithDatabase(database).
-		WithEnableTrace().
-		WithDisableWaitPaused()
-	sql := fmt.Sprintf("select account_name from mo_catalog.mo_account where account_id = %d", tenantID)
-	res, err := s.exec.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql,
-		opts.WithStatementOption(executor.StatementOption{}.WithDisableLog()))
-	if err != nil {
-		return empty, err
-	}
-	var exists bool
-	res.ReadRows(func(rows int, _ []*vector.Vector) bool {
-		exists = rows > 0
-		return !exists
-	})
-	res.Close()
-	if !exists {
-		return empty, nil
-	}
-	deleteSQL := fmt.Sprintf("delete from %s where table_id = %d", incrTableName, tableID)
+	// Claim the retirement and delete its counters in one transaction.
+	// If another CN finished first, a stale recovery page is harmless.
+	claim := fmt.Sprintf("delete from mo_catalog.%s where table_id = %d and account_id = %d", catalog.MOAutoIncrGC, tableID, tenantID)
 	var op client.TxnOperator
 	var affected uint64
+	opts := executor.Options{}.WithDatabase(database).WithAccountID(catalog.System_Account).WithEnableTrace().WithDisableWaitPaused()
+	if tenantID != catalog.System_Account {
+		ctx = defines.WithExactCatalogRows(ctx)
+	}
 	err = s.exec.ExecTxn(ctx, func(te executor.TxnExecutor) error {
 		op = te.Txn()
-		res, err := te.Exec(deleteSQL, executor.StatementOption{})
+		if tenantID != catalog.System_Account {
+			// Take the same account key as DROP ACCOUNT, before either
+			// the retirement or counter row. Other cleanups may share it.
+			lock := fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id = %d for share", tenantID)
+			res, err := te.Exec(lock, executor.StatementOption{}.WithDisableLog())
+			res.Close()
+			if err != nil {
+				return err
+			}
+		}
+		res, err := te.Exec(claim, executor.StatementOption{})
 		affected = res.AffectedRows
 		res.Close()
+		if err != nil || affected == 0 {
+			return err
+		}
+
+		// DROP ACCOUNT removes both the tenant's counter table and its
+		// outstanding retirements. Never infer a drop from a catalog miss.
+		deleteSQL := fmt.Sprintf("delete from %s where table_id = %d", incrTableName, tableID)
+		res, err = te.Exec(deleteSQL, executor.StatementOption{}.WithAccountID(tenantID))
+		res.Close()
 		return err
-	}, opts.WithSQL(deleteSQL))
+	}, opts.WithSQL(claim))
 	if err != nil {
 		return empty, err
 	}

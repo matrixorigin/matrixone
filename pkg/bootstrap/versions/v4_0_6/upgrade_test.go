@@ -37,10 +37,12 @@ import (
 
 func TestUpgradeEntries(t *testing.T) {
 	require.Len(t, tenantUpgEntries, 18)
-	require.Len(t, clusterUpgEntries, 2)
+	require.Len(t, clusterUpgEntries, 3)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
 	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[1].UpgType)
+	require.Equal(t, catalog.MOAutoIncrGC, clusterUpgEntries[2].TableName)
+	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[2].UpgType)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
 	require.Equal(t, mongodb.TableMappings, tenantUpgEntries[1].TableName)
 	for _, entry := range tenantUpgEntries[:2] {
