@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 9 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 10 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -88,11 +88,21 @@ proposals share the slot. Reject conflicts before the write. Publish one update
 source step per table and reuse it for dependents. This plan-level ownership
 avoids a second execution ledger. Remapping must preserve every sink dependency.
 
-DELETE IGNORE uses the same direct RESTRICT and NO ACTION filter as the
-legacy planner. Run it after selection and LIMIT and before sharing any
-rows with writers. A filtered source no longer guarantees full-table
-coverage. The downstream checks remain in place for concurrent changes
-and references from later actions.
+The deletion graph starts with admitted rows. Ordinary DELETE admits all
+selected rows and checks external RESTRICT references against surviving
+children. DELETE IGNORE retains the immediate admission rule from
+[#36227](https://github.com/matrixorigin/matrixone/pull/36227). After ORDER BY
+and LIMIT, a direct, non-self RESTRICT or NO ACTION reference protects its
+parent. Skip that parent with warning 1451 before sharing the input. Do not
+refill the limit. A skipped root cannot authorize a cascade. Counting a
+tentative cascade during admission could rely on a second root that is
+itself skipped. Only admitted roots contribute to the common graph and
+its final survivor checks. A filtered input cannot imply full coverage.
+
+Consequently, if the same child both protects a parent and would cascade
+from it, ordinary DELETE can remove both together. DELETE IGNORE leaves
+both in place when there is no other path. The same-row example and an
+unrelated eligible sibling are covered in fk_delete_paths.
 
 With p cascading to both a and b and two reciprocal FKs, a live path
 p → b → a used to fail with 20105 or succeed depending on which table

@@ -172,13 +172,21 @@ select id from left_c order by id;
 select id from right_c order by id;
 select id from tail_c order by id;
 rollback;
--- Filter protected roots once before feeding their descendants.
-create table protected_c(pid int, foreign key(pid) references entry_p(id) on delete restrict);
+-- Ordinary DELETE checks survivors. IGNORE protects roots up front,
+-- even when a child references the same parent through both actions.
+create table protected_c(pid int, did int, foreign key(pid) references entry_p(id) on delete restrict, foreign key(did) references entry_p(id) on delete cascade);
+insert into protected_c values(1,1),(1,1),(null,null);
+insert into entry_p values(3);
 begin;
-insert into protected_c values(1),(1),(null);
+delete from entry_p where id=1;
+select id from entry_p order by id;
+select count(*) from protected_c;
+rollback;
+begin;
 delete ignore from entry_p order by id limit 2;
 show warnings;
-select id from entry_p;
+select id from entry_p order by id;
+select count(*) from protected_c;
 select id from tail_c;
 rollback;
 replace into entry_p values(2);
