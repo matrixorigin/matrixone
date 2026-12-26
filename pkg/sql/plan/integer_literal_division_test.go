@@ -160,10 +160,12 @@ func TestIntegerLiteralDivisionTextConsumersInComparisons(t *testing.T) {
 		{"select if(1/32768, 10, 20) = 10", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-
 			_, folded := bindAndFoldDivision(t, tc.sql, 4)
 			lit := folded.GetLit()
 			require.NotNil(t, lit, "expression was not folded: %v", folded)
+			// GetBval also returns false for NULL and non-boolean literals.
+			require.False(t, lit.GetIsnull())
+			require.IsType(t, &plan.Literal_Bval{}, lit.GetValue())
 			require.Equal(t, tc.want, lit.GetBval())
 		})
 	}
