@@ -5144,8 +5144,8 @@ func resolvePrivilegeTarget(ctx context.Context, bh BackgroundExec, target *tree
 	if user.id < 0 || user.id > 2147483647 {
 		return nil, moerr.NewInternalError(ctx, "invalid user ID for grant")
 	}
+	user.name = fmt.Sprintf("@user:%d", user.id)
 	user.id = userPrivilegeID(user.id)
-	user.name = fmt.Sprintf("@user:%d", -user.id-1)
 	return user, nil
 }
 
@@ -5176,6 +5176,13 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 		vr, err = resolvePrivilegeTarget(ctx, bh, user, rp.ObjType)
 		if err != nil {
 			return err
+		}
+		if vr != nil && vr.typ == userType {
+			for _, priv := range rp.Privileges {
+				if len(priv.ColumnList) > 0 {
+					return moerr.NewNotSupported(ctx, "column-level direct user revokes")
+				}
+			}
 		}
 		verifiedRoles[i] = vr
 		if vr == nil {
@@ -5873,6 +5880,13 @@ func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivileg
 		}
 		if verifiedRoles[i] == nil {
 			return moerr.NewInternalErrorf(ctx, "there is no role %s", role.UserName)
+		}
+		if verifiedRoles[i].typ == userType {
+			for _, priv := range gp.Privileges {
+				if len(priv.ColumnList) > 0 {
+					return moerr.NewNotSupported(ctx, "column-level direct user grants")
+				}
+			}
 		}
 		if verifiedRoles[i].typ == userType && gp.GrantOption {
 			return moerr.NewNotSupported(ctx, "WITH GRANT OPTION on a direct user privilege")

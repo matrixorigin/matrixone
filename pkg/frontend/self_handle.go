@@ -608,7 +608,7 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 	case *tree.UnLockTableStmt:
 		if ses.hasLockedTables.Swap(false) {
 			th := ses.GetTxnHandler()
-			execCtx.txnOpt.byCommit = th == nil || th.explicitLocks
+			execCtx.txnOpt.byCommit = th == nil || th.hasExplicitLocks()
 		}
 	case *tree.BackupStart:
 		ses.EnterFPrint(FPBackupStart)

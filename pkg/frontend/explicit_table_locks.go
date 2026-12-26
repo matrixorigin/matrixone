@@ -87,7 +87,13 @@ func acquireExplicitTableLocks(ses *Session, execCtx *ExecCtx, stmt *tree.LockTa
 	return nil
 }
 
-func (cwft *TxnComputationWrapper) checkReadLockedTables(execCtx *ExecCtx) error {
+func (th *TxnHandler) hasExplicitLocks() bool {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	return th.explicitLocks
+}
+
+func (cwft *TxnComputationWrapper) checkReadLockedTables() error {
 	ses, ok := cwft.ses.(*Session)
 	if !ok || !ses.hasLockedTables.Load() || cwft.plan == nil {
 		return nil

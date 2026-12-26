@@ -8137,3 +8137,22 @@ func TestClientUpdateCountsRequestScope(t *testing.T) {
 	ses.mu.Unlock()
 	require.False(t, compiler.ClientUpdateCounts(), "internal updates must count matched rows even when the session opts in")
 }
+
+func TestLockTablesSessionStateAfterTransactionEnd(t *testing.T) {
+	th := &TxnHandler{explicitLocks: true, readLocked: map[[2]string]bool{{"db", "t"}: true}}
+	ses := &Session{}
+	ses.txnHandler = th
+	ses.hasLockedTables.Store(true)
+	th.invalidateTxnUnsafe()
+	require.Empty(t, th.readLocked)
+	// UNLOCK must not commit a new transaction after the lock owner ended.
+	unlock := &ExecCtx{reqCtx: t.Context(), stmt: &tree.UnLockTableStmt{}}
+	_, err := execInFrontend(ses, unlock)
+	require.NoError(t, err)
+	require.False(t, unlock.txnOpt.byCommit)
+}
+func TestDirectTableGrantNamespace(t *testing.T) {
+	require.Equal(t, int64(-1), userPrivilegeID(0))
+	require.Equal(t, int64(math.MinInt32), userPrivilegeID(math.MaxInt32))
+	require.Contains(t, getSqlForDeleteUser(42), fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, userPrivilegeID(42)))
+}

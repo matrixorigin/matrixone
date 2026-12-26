@@ -6125,3 +6125,20 @@ func TestNamedWindowR2FormatReparseQuotedNames(t *testing.T) {
 		roundTrip(t, "select row_number() over ("+q+" order by a) from t window "+q+" as ()")
 	}
 }
+
+func TestExplicitPrivilegeTargets(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "GRANT SELECT, UPDATE ON app.* TO 'reader'@'localhost', 'writer'@'%'", 1)
+	require.NoError(t, err)
+	g := stmt.(*tree.Grant).GrantPrivilege
+	require.Equal(t, tree.OBJECT_TYPE_TABLE, g.ObjType)
+	require.Equal(t, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR, g.Level.Level)
+	require.Equal(t, "app", g.Level.DbName)
+	require.Len(t, g.Roles, 2)
+	require.Equal(t, "localhost", *g.Roles[0].UserHost)
+	require.Equal(t, "%", *g.Roles[1].UserHost)
+	stmt, err = ParseOne(t.Context(), "REVOKE SELECT ON TABLE app.t FROM legacy_role, 'reader'@'localhost'", 1)
+	require.NoError(t, err)
+	r := stmt.(*tree.Revoke).RevokePrivilege
+	require.Nil(t, r.Roles[0].UserHost)
+	require.Equal(t, "localhost", *r.Roles[1].UserHost)
+}

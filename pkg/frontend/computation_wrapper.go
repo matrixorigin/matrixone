@@ -463,7 +463,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			return nil, nil
 		}
 
-		if err := cwft.checkReadLockedTables(execCtx); err != nil {
+		if err := cwft.checkReadLockedTables(); err != nil {
 			return nil, err
 		}
 		if retComp == nil {
@@ -505,7 +505,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 
 	} else {
-		if err := cwft.checkReadLockedTables(execCtx); err != nil {
+		if err := cwft.checkReadLockedTables(); err != nil {
 			return nil, err
 		}
 		cwft.compile, err = createCompile(
