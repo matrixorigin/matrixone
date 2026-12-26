@@ -38,7 +38,7 @@ func acquireExplicitTableLocks(ses *Session, execCtx *ExecCtx, stmt *tree.LockTa
 		pk   types.Type
 		mode lock.LockMode
 	}
-	var targets []target
+	targets := make([]target, 0, len(stmt.TableLocks))
 	reads := make(map[[2]string]bool)
 	for i := range stmt.TableLocks {
 		t := &stmt.TableLocks[i]

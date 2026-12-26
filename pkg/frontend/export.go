@@ -646,14 +646,25 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 
 // OPTIONALLY ENCLOSED BY uses MySQL backslash escapes, unlike MO CSV's
 // doubled enclosure. A NULL marker is emitted separately by the caller.
-func (ep *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
-	if !ep.userConfig.Fields.Optionally {
+func (ec *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
+	if !ec.userConfig.Fields.Optionally {
 		return addEscapeToString(value, enclosure)
 	}
-	var out []byte
+	needsEscape := func(b byte) bool { return b == 0 || b == '\\' || b == enclosure }
+	extra := 0
+	for _, b := range value {
+		if needsEscape(b) {
+			extra++
+		}
+	}
+	if extra == 0 {
+		return value
+	}
+
+	out := make([]byte, 0, len(value)+extra)
 	start := 0
 	for i, b := range value {
-		if b != 0 && b != '\\' && b != enclosure {
+		if !needsEscape(b) {
 			continue
 		}
 		out = append(out, value[start:i]...)
@@ -662,9 +673,6 @@ func (ep *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
 		}
 		out = append(out, '\\', b)
 		start = i + 1
-	}
-	if start == 0 {
-		return value
 	}
 	return append(out, value[start:]...)
 }

@@ -68,10 +68,11 @@ func (c *readOnlyCursor) release() {
 	c.columns = nil
 	c.open = false
 }
-func (stmt *PrepareStmt) closeCursor() {
-	if stmt.cursor != nil {
-		stmt.cursor.release()
-		stmt.cursor = nil
+
+func (prepareStmt *PrepareStmt) closeCursor() {
+	if prepareStmt.cursor != nil {
+		prepareStmt.cursor.release()
+		prepareStmt.cursor = nil
 	}
 }
 
