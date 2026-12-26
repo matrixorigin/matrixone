@@ -764,9 +764,9 @@ func appendOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext, last, r
 	}
 	firstLookupStep := len(builder.qry.Steps)
 	projection := getProjectionByLastNodeWithTag(builder, last, lookupTag)
-	last, oks, err := builder.appendModernChildFkMarkOks(bindCtx, table, last, lookupTag, func(name string) int32 {
+	last, oks, err := builder.appendChildFKChecks(bindCtx, table, last, lookupTag, func(name string) int32 {
 		return int32(rowPositions[table.Name2ColIndex[name]])
-	})
+	}, fkCheckCascade, projection)
 	if err != nil {
 		return -1, rowTag, err
 	}

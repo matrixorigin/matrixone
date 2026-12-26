@@ -549,14 +549,19 @@ select id, x, y from fk_leaf order by id;
 create table fk_direct(
     x int, y int,
     foreign key(x) references fk_single(g) on update cascade,
-    foreign key(x, y) references fk_pairs(u, v)
+    foreign key(x, y) references fk_pairs(u, v),
+    foreign key(x) references fk_pairs(u)
 );
 insert into fk_direct values (5, 6);
 delete from fk_origin where id = 5;
 select x, y from fk_direct;
 delete from fk_direct;
+-- The two prefix witnesses must not multiply either NULL-exempt heap row.
+insert into fk_pairs values (15, 17);
+insert into fk_direct values (5, null), (5, null);
 -- The valid final key (15,16) needs no intermediate (15,6).
 delete from fk_origin where id = 5;
+select x, y from fk_direct;
 select id, x, y from fk_leaf order by id;
 
 drop database check_constraint_test;

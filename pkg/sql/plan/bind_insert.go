@@ -1319,15 +1319,21 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 	childColPos func(colName string) int32,
 ) (int32, []*plan.Expr, error) {
 	selectNode := builder.updateInputProjectNode(lastNodeID)
-	return builder.appendModernChildFkMarkOksWithInput(bindCtx, tableDef, lastNodeID, selectTag, childColPos, true, selectNode.ProjectList)
+	return builder.appendChildFKChecks(bindCtx, tableDef, lastNodeID, selectTag, childColPos, fkCheckInput, selectNode.ProjectList)
 }
-func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindContext, tableDef *plan.TableDef, lastNodeID, selectTag int32, childColPos func(string) int32, lockRows bool, inputProject []*plan.Expr) (int32, []*plan.Expr, error) {
-	selectNode := &plan.Node{ProjectList: inputProject}
-	inputTypes := make([]plan.Type, len(selectNode.ProjectList))
-	for i, expr := range selectNode.ProjectList {
-		inputTypes[i] = expr.Typ
-	}
 
+type childFKCheckMode uint8
+
+const (
+	fkCheckInput childFKCheckMode = iota
+	fkCheckODKU
+	fkCheckCascade
+)
+
+func (builder *QueryBuilder) appendChildFKChecks(
+	bindCtx *BindContext, tableDef *plan.TableDef, lastNodeID, selectTag int32,
+	childColPos func(string) int32, mode childFKCheckMode, inputProject []*Expr,
+) (int32, []*Expr, error) {
 	id2name := make(map[uint64]string, len(tableDef.Cols))
 	for _, col := range tableDef.Cols {
 		id2name[col.ColId] = col.Name
@@ -1336,16 +1342,19 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 	nonSelfFks := make([]*plan.ForeignKeyDef, 0, len(tableDef.Fkeys))
 	for _, fk := range tableDef.Fkeys {
 		if fk.ForeignTbl != 0 {
+			if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+				return 0, nil, moerr.NewInternalErrorf(builder.GetContext(), "inconsistent foreign key columns for %s", tableDef.Name)
+			}
 			nonSelfFks = append(nonSelfFks, fk)
 		}
 	}
 	if len(nonSelfFks) == 0 {
 		return lastNodeID, nil, nil
 	}
-	lockForeignKeys := lockRows
+	lockForeignKeys := mode != fkCheckODKU
 	if proc := builder.compCtx.GetProcess(); proc != nil {
 		if txnOp := proc.GetTxnOperator(); txnOp != nil {
-			lockForeignKeys = lockRows && txnOp.Txn().IsPessimistic()
+			lockForeignKeys = lockForeignKeys && txnOp.Txn().IsPessimistic()
 		}
 	}
 
@@ -1451,7 +1460,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 			childExprs := make([]*plan.Expr, len(fk.Cols))
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
-				childExpr := &plan.Expr{Typ: inputTypes[pos], Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				childExpr := &plan.Expr{Typ: inputProject[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
 					RelPos: selectTag, ColPos: int32(pos),
 				}}}
 				var parentCol *plan.ColDef
@@ -1590,7 +1599,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 		lockSinkID := appendSinkNodeWithTag(builder, bindCtx, lastNodeID, selectTag)
 		lockStep := builder.appendStep(lockSinkID)
 		lastNodeID = builder.appendTaggedSinkScan(bindCtx, lockStep, selectTag)
-		selectNode = builder.qry.Nodes[lastNodeID]
+		inputProject = builder.qry.Nodes[lastNodeID].ProjectList
 	}
 	oks := make([]*plan.Expr, 0, len(nonSelfFks))
 	for _, fk := range validationFks {
@@ -1622,15 +1631,18 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "unknown FK child column")
 			}
 			childPos := childColPos(childName)
-			if childPos < 0 || int(childPos) >= len(selectNode.ProjectList) {
+			if childPos < 0 || int(childPos) >= len(inputProject) {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "invalid FK input column position")
 			}
-			childTyp := selectNode.ProjectList[childPos].Typ
-			parentPos := parentColId2Pos[fk.ForeignCols[k]]
+			childTyp := inputProject[childPos].Typ
+			parentPos, exists := parentColId2Pos[fk.ForeignCols[k]]
+			if !exists {
+				return 0, nil, moerr.NewInternalErrorf(builder.GetContext(), "foreign-key parent column %d not found", fk.ForeignCols[k])
+			}
 			parentTyp := parentTableDef.Cols[parentPos].Typ
 
-			childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(childPos)}}}
-			parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
+			childExpr := GetColExpr(childTyp, selectTag, childPos)
+			parentExpr := GetColExpr(parentTyp, parentTag, int32(parentPos))
 			cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
 			if err != nil {
 				return 0, nil, err
@@ -1643,15 +1655,13 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 			nullConds = append(nullConds, nullCond)
 		}
 
-		markNodeID, markExpr, err := builder.insertMarkJoin(lastNodeID, parentScanID, joinPreds, nil, false, bindCtx)
+		var ok *Expr
+		lastNodeID, ok, err = builder.appendChildFKMatch(bindCtx, lastNodeID, parentScanID, fk, joinPreds, mode)
 		if err != nil {
 			return 0, nil, err
 		}
-		lastNodeID = markNodeID
 
-		// Row is valid when the parent exists (MARK marker is TRUE) or any FK column is
-		// NULL (constraint not enforced under MATCH SIMPLE).
-		ok := markExpr
+		// MATCH SIMPLE exempts a child with any NULL component.
 		for _, nc := range nullConds {
 			ok, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{ok, nc})
 			if err != nil {
@@ -1662,6 +1672,50 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 	}
 
 	return lastNodeID, oks, nil
+}
+
+func exactFKColumnEqualities(predicates []*Expr) bool {
+	for _, pred := range predicates {
+		fn := pred.GetF()
+		if !repeatableEquality(pred) || fn.Args[0].GetCol() == nil || fn.Args[1].GetCol() == nil ||
+			!exactHashJoinEquality(fn.Args[0], fn.Args[1]) {
+			return false
+		}
+	}
+	return true
+}
+
+// A cascade has already chosen its rows. It can build on those rows and
+// stream the parent, provided each row can have at most one witness.
+// Preserve input order for admission and multiplicity for non-unique keys.
+func (builder *QueryBuilder) appendChildFKMatch(
+	ctx *BindContext, child, parent int32, fk *plan.ForeignKeyDef, predicates []*Expr, mode childFKCheckMode,
+) (int32, *Expr, error) {
+	if mode == fkCheckCascade && exactFKColumnEqualities(predicates) {
+		unique, err := updateParentReferenceIsUnique(builder.GetContext(), builder.qry.Nodes[parent].TableDef, fk.ForeignCols)
+		if err != nil {
+			return 0, nil, err
+		}
+		if unique {
+			join := &Node{
+				NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT,
+				Children: []int32{child, parent}, OnList: predicates, SpillMem: builder.joinSpillMem,
+			}
+			if builder.sinkColRef != nil {
+				// Positional actions are added after join ordering.
+				join.Children[0], join.Children[1] = parent, child
+				join.JoinType, join.IsRightJoin = plan.Node_RIGHT, true
+			}
+			node := builder.appendNode(join, ctx)
+			// Equality rejects NULL. After outer null extension a non-NULL
+			// parent component therefore identifies a complete match.
+			witness := DeepCopyExpr(predicates[0].GetF().Args[1])
+			witness.Typ.NotNullable = false
+			ok, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{witness})
+			return node, ok, err
+		}
+	}
+	return builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
 }
 
 // buildModernChildFkAssert enforces the modern plain-INSERT child→parent foreign-key

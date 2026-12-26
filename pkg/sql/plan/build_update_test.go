@@ -107,6 +107,30 @@ func TestFKParentMustBeOutsideActionClosure(t *testing.T) {
 	}
 }
 
+func TestCascadePreservesUnmatchedRowsAfterJoinOrdering(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_DELETE, ctx, false, false)
+	builder.sinkColRef = make(map[[2]int32]int)
+	bindCtx := NewBindContext(builder, nil)
+	child := ctx.tables["replace_fk_c"]
+	rows := foreignKeyRowProject(child, 0)
+	rows = append(rows, GetColExpr(child.Cols[1].Typ, 0, 3))
+	input := builder.appendNode(&Node{NodeType: plan.Node_VALUE_SCAN, ProjectList: rows}, bindCtx)
+	_, _, err := appendOutgoingFKLookup(builder, bindCtx, input, 0, child, []int{0, 3, 2})
+	require.NoError(t, err)
+	for _, node := range builder.qry.Nodes {
+		if node.NodeType == plan.Node_JOIN {
+			require.Equal(t, plan.Node_RIGHT, node.JoinType)
+			require.True(t, node.IsRightJoin, "a missing parent must reach the FK assertion")
+			require.Equal(t, plan.Node_TABLE_SCAN, builder.qry.Nodes[node.Children[0]].NodeType)
+			require.Len(t, node.OnList, 1)
+			require.GreaterOrEqual(t, HashJoinKeySide(node.OnList[0]), int32(0))
+			return
+		}
+	}
+	t.Fatal("missing parent lookup")
+}
+
 func TestReduceSinkScanKeepsFKMarkJoinInputs(t *testing.T) {
 	q := &Query{
 		Nodes: []*Node{
