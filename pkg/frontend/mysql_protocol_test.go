@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -114,6 +115,80 @@ func TestMysqlProtocolReceiveExtraInfoFragmentedGreeting(t *testing.T) {
 	end := bytes.IndexByte(greeting[1:], 0)
 	require.GreaterOrEqual(t, end, 0)
 	require.Equal(t, info.ConnectionID, binary.LittleEndian.Uint32(greeting[end+2:]))
+}
+
+func TestMysqlProtocolReceiveExtraInfoLateFirstByte(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rm := &RoutineManager{clients: make(map[*Conn]*Routine), routinesByConnID: make(map[uint32]*Routine)}
+		open := func(peer string) (net.Conn, *Conn, *MysqlProtocolImpl) {
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				client.Close()
+				server.Close()
+			})
+			conn := &Conn{conn: server, remoteAddr: peer}
+			ses, _ := newObservedProtocolSession()
+			ses.setRoutineManager(rm)
+			proto := &MysqlProtocolImpl{
+				ctx: context.Background(), ses: ses, tcpConn: conn, connectionID: 42,
+				salt: []byte("01234567890123456789"), io: gIO, SV: &config.FrontendParameters{},
+			}
+			return client, conn, proto
+		}
+		connect := func(peer string, delay time.Duration, id uint32) *Conn {
+			client, conn, proto := open(peer)
+			info := proxy.ExtraInfo{ConnectionID: id, Salt: []byte("12345678901234567890")}
+			wire, err := info.Encode()
+			require.NoError(t, err)
+			// If the CN falls back early, don't leave the delayed writer blocked.
+			require.NoError(t, client.SetWriteDeadline(time.Now().Add(time.Second)))
+			done := make(chan error, 1)
+			go func() {
+				time.Sleep(delay)
+				_, err := client.Write(wire)
+				done <- err
+			}()
+			readErr := proto.receiveExtraInfo(conn)
+			writeErr := <-done
+			require.NoError(t, readErr)
+			greeting, err := proto.makeHandshakeV10Payload()
+			require.NoError(t, err)
+			end := bytes.IndexByte(greeting[1:], 0)
+			require.GreaterOrEqual(t, end, 0)
+			require.Equal(t, id, binary.LittleEndian.Uint32(greeting[end+2:]))
+			require.NoError(t, writeErr)
+			require.True(t, proto.ses.fromProxy)
+			require.Equal(t, info.Salt, proto.GetSalt())
+			rt := NewRoutine(context.Background(), proto, proto.SV)
+			t.Cleanup(rt.releaseRoutineCtx)
+			rt.setSession(proto.ses)
+			rm.setRoutine(conn, id, rt)
+			return conn
+		}
+		direct := func(peer string, wait time.Duration) {
+			_, conn, proto := open(peer)
+			start := time.Now()
+			require.NoError(t, proto.receiveExtraInfo(conn))
+			require.Equal(t, wait, time.Since(start))
+			require.False(t, proto.ses.fromProxy)
+			require.Equal(t, uint32(42), proto.ConnectionID())
+			require.Equal(t, []byte("01234567890123456789"), proto.GetSalt())
+		}
+
+		direct("192.0.2.10:50000", defaultSaltReadTimeout)
+		first := connect("192.0.2.10:50001", 0, 98)
+		second := connect("[::ffff:192.0.2.10]:50002", defaultSaltReadTimeout+50*time.Millisecond, 99)
+		rm.deleteRoutine(first)
+		direct("/tmp/mysql.sock", defaultSaltReadTimeout)
+		direct("192.0.2.11:50003", defaultSaltReadTimeout)
+		direct("192.0.2.10:50004", 500*time.Millisecond)
+		// The same address on another CN has no history.
+		other := &RoutineManager{}
+		require.Equal(t, defaultSaltReadTimeout, other.proxyProbeTimeout(second.proxyPeer))
+		rm.deleteRoutine(second)
+		direct("192.0.2.10:50005", defaultSaltReadTimeout)
+		require.Empty(t, rm.proxyPeers)
+	})
 }
 
 func TestMysqlProtocolReceiveExtraInfoStalledFrame(t *testing.T) {
@@ -208,7 +283,7 @@ func TestMysqlProtocolReceiveExtraInfoSaltValidation(t *testing.T) {
 				wire, err = tc.info.Encode()
 				require.NoError(t, err)
 			}
-			conn := &Conn{conn: &testConn{data: wire}}
+			conn := &Conn{conn: &testConn{data: wire}, remoteAddr: "192.0.2.11:50006"}
 			ses, logs := newObservedProtocolSession()
 			proto := &MysqlProtocolImpl{
 				ctx:          context.Background(),
@@ -221,6 +296,7 @@ func TestMysqlProtocolReceiveExtraInfoSaltValidation(t *testing.T) {
 			}
 
 			err := proto.receiveExtraInfo(conn)
+			require.Equal(t, tc.validSalt, conn.proxyPeer.IsValid())
 			if tc.validSalt {
 				require.NoError(t, err)
 				require.Equal(t, tc.info.Salt, proto.GetSalt())
