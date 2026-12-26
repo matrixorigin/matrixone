@@ -20,7 +20,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -261,6 +263,65 @@ func TestS3FSStreamPressurePreservesSourceErrors(t *testing.T) {
 	v.ReleaseReadResultOnError()
 	require.Equal(t, s.opens.Load(), s.closes.Load())
 	require.Empty(t, sem.semaphore)
+}
+
+func TestS3StreamReplaysShareFile(t *testing.T) {
+	ctx := t.Context()
+	var replays s3StreamReplays
+	save := func(value string, size int64) io.ReadCloser {
+		t.Helper()
+		src := io.NopCloser(strings.NewReader(value))
+		replay, err := replays.save(ctx, src, size)
+		require.NoError(t, err)
+		return replay
+	}
+	a := save("first", -1)
+	file := replays.file
+	b := save("second", rangeReadSmall+1)
+	require.Same(t, file, replays.file)
+
+	// A subsequent partial write must not become part of the prior section.
+	bad := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrClosedPipe))
+	r, err := replays.save(ctx, io.NopCloser(bad), -1)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Nil(t, r)
+	replays.close()
+	require.EqualValues(t, 2, file.refs.Load())
+
+	var wg sync.WaitGroup
+	for reader, want := range map[io.ReadCloser]string{a: "first", b: "second"} {
+		wg.Go(func() {
+			data, err := io.ReadAll(reader)
+			if err != nil || string(data) != want {
+				t.Errorf("read %q, want %q, err %v", data, want, err)
+			}
+			if err := reader.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	require.Zero(t, file.refs.Load())
+	_, err = file.Stat()
+	require.ErrorIs(t, err, os.ErrClosed)
+}
+
+func TestS3StreamReplaySmallRange(t *testing.T) {
+	var replays s3StreamReplays
+	payload := bytes.Repeat([]byte("a"), rangeReadSmall)
+	reader, err := replays.save(t.Context(), io.NopCloser(bytes.NewReader(payload)), rangeReadSmall)
+	require.NoError(t, err)
+	require.Nil(t, replays.file)
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, payload, data)
+	require.NoError(t, reader.Close())
+
+	// Preserve an error returned with the last byte of a bounded source.
+	bad := readerFunc(func(p []byte) (int, error) { return copy(p, "abc"), io.ErrClosedPipe })
+	reader, err = replays.save(t.Context(), io.NopCloser(bad), 3)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Nil(t, reader)
 }
 
 func stalledBody(ctx context.Context) io.Reader {

@@ -279,15 +279,23 @@ func newExtentReplay(size int64) (io.Writer, io.ReadCloser, error) {
 		buf := new(bytes.Buffer)
 		return buf, io.NopCloser(buf), nil
 	}
-	file, err := os.CreateTemp("", "mo-read-*")
+	file, err := newReplayFile()
 	if err != nil {
 		return nil, nil, err
 	}
+	return file, &readCloser{r: io.NewSectionReader(file, 0, math.MaxInt64), closeFunc: sync.OnceValue(file.Close)}, nil
+}
+
+func newReplayFile() (*os.File, error) {
+	file, err := os.CreateTemp("", "mo-read-*")
+	if err != nil {
+		return nil, err
+	}
 	if err := os.Remove(file.Name()); err != nil {
 		_ = file.Close()
-		return nil, nil, err
+		return nil, err
 	}
-	return file, &readCloser{r: io.NewSectionReader(file, 0, math.MaxInt64), closeFunc: sync.OnceValue(file.Close)}, nil
+	return file, nil
 }
 
 // Stream into the writer. A converter consumes the same bytes as they are

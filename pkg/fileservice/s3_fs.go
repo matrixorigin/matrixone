@@ -1302,6 +1302,8 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 		}
 		return errFullObjectFillSkipped
 	}
+	var replays s3StreamReplays
+	defer replays.close()
 	for entries := vector.Entries; len(entries) > 0; {
 		batch := planReadBatch(entries, true)
 		var cachePrefix *cacheRead
@@ -1309,7 +1311,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			batch.probeEOF && len(batch.entries) == len(vector.Entries) {
 			cachePrefix = source
 		}
-		if err := s.readBatch(ctx, path.File, batch, len(batch.entries) < len(entries), getReader, cachePrefix); err != nil {
+		if err := s.readBatch(ctx, path.File, batch, len(batch.entries) < len(entries), getReader, cachePrefix, &replays); err != nil {
 			return err
 		}
 		entries = entries[len(batch.entries):]
@@ -1318,7 +1320,8 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 }
 
 func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch, moreBatches bool,
-	getReader func(context.Context, *int64, *int64, bool) (io.ReadCloser, bool, error), cachePrefix *cacheRead,
+	getReader func(context.Context, *int64, *int64, bool) (io.ReadCloser, bool, error),
+	cachePrefix *cacheRead, replays *s3StreamReplays,
 ) error {
 	entries, min, max := batch.entries, batch.start, batch.end
 	plan := batch.sparsePlan()
@@ -1550,7 +1553,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch, more
 				// Until the vector returns, an unread response can hold both
 				// a storage permit and the HTTP connection needed by the next GET.
 				if (httpFull || s.storageSlots.full()) && (moreBatches || needsGET(entries[i+1:])) {
-					reader, err = replayS3Stream(ctx, reader, entry.Size)
+					reader, err = replays.save(ctx, reader, entry.Size)
 					if err != nil {
 						return err
 					}
@@ -1571,31 +1574,6 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch, more
 	}
 
 	return nil
-}
-
-// Keep the opened version of the object while returning its storage permit.
-// As for dual-output reads, large and unbounded streams use a scratch file.
-func replayS3Stream(ctx context.Context, src io.ReadCloser, size int64) (io.ReadCloser, error) {
-	dst, replay, err := newExtentReplay(size)
-	if err != nil {
-		_ = src.Close()
-		return nil, err
-	}
-	var input io.Reader = readerFunc(func(p []byte) (int, error) {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		return src.Read(p)
-	})
-	if size >= 0 {
-		input = io.LimitReader(input, size)
-	}
-	_, err = io.Copy(dst, input)
-	if err = cmp.Or(err, src.Close(), ctx.Err()); err != nil {
-		_ = replay.Close()
-		return nil, err
-	}
-	return replay, nil
 }
 
 func (s *S3FS) readMergeKey(vector *IOVector) IOMergeKey {
