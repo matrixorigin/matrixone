@@ -1915,7 +1915,7 @@ func jsonDecimalText(value string) string {
 		value = value[1:]
 	}
 	if i := strings.IndexAny(value, "eE"); i >= 0 {
-		value, exponent = value[:i], value[i:]
+		value, exponent = value[:i], "e"+value[i+1:]
 	}
 	value = strings.TrimSuffix(strings.TrimLeft(value, "0"), ".")
 	if value == "" || value[0] == '.' {
