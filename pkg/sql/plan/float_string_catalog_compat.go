@@ -619,6 +619,7 @@ func rebindFloatStringFunction(ctx context.Context, original *planpb.Expr, args 
 			}
 		}
 	}
+	ctx = function.WithBoundTrimBinding(ctx, fn.Func.Obj)
 	bound, err := bindFuncExprImplByPlanExpr(ctx, nil, fn.Func.ObjName, args, true, nil, nil, true, nil)
 	if err != nil {
 		return nil, err
