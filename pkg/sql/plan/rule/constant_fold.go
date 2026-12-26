@@ -705,12 +705,13 @@ func IsConstant(e *plan.Expr, varAndParamIsConst bool) bool {
 	case *plan.Expr_Lit, *plan.Expr_T, *plan.Expr_Vec:
 		return true
 	case *plan.Expr_F:
-		// CASE expressions should always be evaluated at runtime to preserve
-		// branch semantics; treat them as non-constant.
-		if fid, _ := function.DecodeOverloadID(ef.F.Func.GetObj()); fid == function.CASE {
+		overloadID := ef.F.Func.GetObj()
+		// CASE depends on the selected branch. An assertion runs only if
+		// a row reaches it, even when all its arguments are literals.
+		switch fid, _ := function.DecodeOverloadID(overloadID); fid {
+		case function.CASE, function.ASSERT, function.CHECK_CONSTRAINT_ASSERT:
 			return false
 		}
-		overloadID := ef.F.Func.GetObj()
 		f, exists := function.GetFunctionByIdWithoutError(overloadID)
 		if !exists {
 			return false
