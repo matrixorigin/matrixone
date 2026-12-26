@@ -170,17 +170,28 @@ def _projection_entities(statement):
     return list(entities)
 
 
-def _outer_sources(expression):
-    """A nested SELECT owns its FROMs. A mapped scalar can still need an outer row."""
+def _expression_owners(expression):
+    """Find mapped owners exposed by an expression, not by nested SELECTs."""
     if type(expression) is LogicalIn:
         expression = normalize_expression(expression.column)
     if not isinstance(expression, ClauseElement):
         return ()
-    sources = expression._from_objects
-    if not sources and isinstance(expression, Label):
-        owner, mapped = mapped_label(expression)
-        if mapped is not None:
-            return (owner.selectable,)
+    from sqlalchemy import select
+
+    return _projection_entities(select(expression))
+
+
+def _outer_sources(expression):
+    """A nested SELECT owns its FROMs. A mapped scalar can still need an outer row."""
+    if not isinstance(expression, ClauseElement):
+        return ()
+    sources = list(expression._from_objects)
+    # A column_property can compile to a scalar subquery with no outer FROM.
+    # SQLAlchemy records its mapped owner through labels and typed functions.
+    for entity in _expression_owners(expression):
+        source = selectable_of(entity)
+        if source is not None and all(source._deannotate() is not item._deannotate() for item in sources):
+            sources.append(source)
     return sources
 
 
@@ -421,8 +432,10 @@ class Query:
         columns = self._mapped_columns()
         if columns is None and not isinstance(self.model_class, str):
             table = getattr(self.model_class, '__table__', None)
-            columns = {col.name: col.name for col in table.columns} if table is not None else getattr(
-                self.model_class, '_columns', {}
+            columns = (
+                {col.name: col.name for col in table.columns}
+                if table is not None
+                else getattr(self.model_class, '_columns', {})
             )
 
         predicates, values = [], []
@@ -666,8 +679,12 @@ class Query:
         dialect = _result_dialect(self.client, result)
         slots = projection.bind(columns, [table])
         attributes = projection.attributes(
-            columns, self.model_class, mapped, getattr(result, '_matrixone_sources', None),
-            joins=self._join_names, slots=slots,
+            columns,
+            self.model_class,
+            mapped,
+            getattr(result, '_matrixone_sources', None),
+            joins=self._join_names,
+            slots=slots,
             reserved=dialect.identifier_preparer.reserved_words,
         )
         mapper = self.model_class.__mapper__
@@ -1153,13 +1170,15 @@ class BaseMatrixOneQuery:
 
         # Derive a read scope for this build alone. Clearing ORDER BY or
         # replacing a projection must not retain its table or create a DML target.
-        expressions = chain(
-            self._projection.columns,
-            self._where_conditions,
-            self._group_by_columns,
-            self._having_conditions,
-            self._order_by_columns,
-            (onclause for _, onclause, _ in self._joins),
+        expressions = list(
+            chain(
+                self._projection.columns,
+                self._where_conditions,
+                self._group_by_columns,
+                self._having_conditions,
+                self._order_by_columns,
+                (onclause for _, onclause, _ in self._joins),
+            )
         )
         required = [source for expression in expressions for source in _outer_sources(expression)]
         if not required:
@@ -1174,6 +1193,17 @@ class BaseMatrixOneQuery:
         query._source_selectable = query._root_selectable = root
         if self._table_alias:
             query.alias(self._table_alias)
+        if self.model_class is None:
+            owners = set()
+            for expression in expressions:
+                for entity in _expression_owners(expression):
+                    source = selectable_of(entity)
+                    if source is not None and source._deannotate() is root._deannotate():
+                        owners.add(entity)
+            if len(owners) == 1:
+                predicate = _subtype_predicate(next(iter(owners)))
+                if predicate is not None:
+                    query._where_conditions.append(predicate)
         return query
 
     def _select_from(self):
@@ -1207,15 +1237,14 @@ class BaseMatrixOneQuery:
 
         return [render(value) for value in getattr(self, attribute)]
 
-    def _check_sources(self, sources, *, projection=False, join_limit=None):
+    def _check_sources(self, sources, *, projection=False, join_limit=None, root=None):
         if not sources or (len(sources) == 1 and sources[0] is self._source_selectable):
             return
         joins = self._joined_selectables[:join_limit]
-        raw = self._raw_join_names[: joins.count(None)]
-        if None in raw:
-            # An opaque SQL JOIN may expose names the builder cannot infer.
-            return
-        admitted = [self._source_selectable, self._root_selectable, *joins]
+        # Opaque raw JOINs admit no inferred source. Simple raw table names
+        # and aliases remain available through their parsed (schema, name).
+        raw = [name for name in self._raw_join_names[: joins.count(None)] if name is not None]
+        admitted = [self._source_selectable, root if root is not None else self._root_selectable, *joins]
         if projection and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
             admitted.append(selectable_of(self._read_entity))
         for source in _missing_sources(sources, admitted):
@@ -1227,6 +1256,44 @@ class BaseMatrixOneQuery:
                     'UPDATE/DELETE requires a single target. Use an explicit JOIN for a multi-table SELECT'
                 )
             raise ValueError('Expression references an unavailable query source. Provide an explicit JOIN')
+
+    def _projection_uses_only_target(self, field):
+        """Resolve textual projection qualifiers against a single DML target."""
+        if not field.qualifier:
+            return True
+        source = self._physical_source()
+        if source is None:
+            try:
+                parts = identifier_parts(self._table_name, qualified=True)
+            except (ValueError, TypeError):
+                return False
+            table_name = parts[-1]
+            schema_name = parts[0] if len(parts) == 2 else None
+        else:
+            table_name, schema_name = source.name, source.schema
+        tables = {str(table_name).casefold()}
+        schemas = {str(schema_name).casefold()} if schema_name else set()
+        if self._table_alias:
+            tables.add(self._table_alias.casefold())
+        if len(field.qualifier) == 1:
+            return field.qualifier[0].casefold() in tables
+        return field.qualifier[-1].casefold() in tables and field.qualifier[-2].casefold() in schemas
+
+    def _entity_matches_write_target(self, entity):
+        if self._is_sqlalchemy_model:
+            return entity is self._read_entity
+        if not isinstance(self.model_class, str):
+            return False
+        inspected = _entity_info(entity)
+        if inspected is None or inspected.mapper.inherits is not None:
+            return False
+        try:
+            parts = identifier_parts(self._table_name, qualified=True)
+        except (TypeError, ValueError):
+            return False
+        target = parts[-1], parts[0] if len(parts) == 2 else None
+        source = inspected.mapper.local_table
+        return (source.name, source.schema) == target
 
     def _compile(self, expression, params=(), *, projection=False, predicate=False, join_limit=None, dialect=None):
         from sqlalchemy import table
@@ -1266,8 +1333,24 @@ class BaseMatrixOneQuery:
                     contextual_root = table(parts[-1], schema=parts[0] if len(parts) == 2 else None)
                     if self._table_alias:
                         contextual_root = contextual_root.alias(self._table_alias)
+        if contextual_root is None and self._table_name:
+            cte = next(
+                (
+                    item
+                    for item in self._ctes
+                    if sql_identifier(item.name) == self._table_name and getattr(item, '_selectable', None) is not None
+                ),
+                None,
+            )
+            if cte is not None:
+                contextual_root = cte._selectable
+            else:
+                parts = identifier_parts(self._table_name, qualified=True)
+                contextual_root = table(parts[-1], schema=parts[0] if len(parts) == 2 else None)
         if isinstance(expression, ClauseElement) and contextual_root is not None:
-            self._check_sources(_outer_sources(expression), projection=projection, join_limit=join_limit)
+            self._check_sources(
+                _outer_sources(expression), projection=projection, join_limit=join_limit, root=contextual_root
+            )
         if projection and self._table_alias and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
             source = selectable_of(self._read_entity)
             expression = adapt_expression(expression, source, source.alias(self._table_alias))
@@ -1351,11 +1434,18 @@ class BaseMatrixOneQuery:
         error = 'UPDATE/DELETE requires a single target matching the original source'
         expressions = []
         for _, field in self._projection.result_slots(self._projection.fields):
-            if field.entity and self._is_sqlalchemy_model:
-                # The original entity may use a private inheritance join for reads.
-                if field.entity.target is not self._read_entity:
+            if field.entity:
+                if not self._entity_matches_write_target(field.entity.target):
+                    # Preserve the source diagnostic when a replacement also
+                    # references an entity that was never joined.
+                    self._check_sources([selectable_of(field.entity.target)], projection=True)
                     raise ValueError(error)
                 continue
+            if field.star or field.reference:
+                if not self._projection_uses_only_target(field):
+                    raise ValueError(error)
+            elif isinstance(field.expression, str) and not field.reference:
+                raise ValueError(error)
             expression = field.entity.target if field.entity else field.expression
             if expression is not None and not isinstance(expression, str):
                 expressions.append(expression)
@@ -1373,6 +1463,12 @@ class BaseMatrixOneQuery:
             target = parts if len(parts) == 2 else (None, parts[0])
             if any(not isinstance(t, TableClause) or (t.schema, t.name) != target for t in sources):
                 raise ValueError(error)
+        allowed_entities = (self._filter_entity,)
+        if self._is_sqlalchemy_model:
+            allowed_entities += (self._read_entity,)
+        owners = {owner for expression in expressions for owner in _expression_owners(expression)}
+        if any(owner not in allowed_entities and not self._entity_matches_write_target(owner) for owner in owners):
+            raise ValueError(error)
 
     def _physical_source(self):
         from sqlalchemy.sql.selectable import AliasedReturnsRows
@@ -2061,10 +2157,7 @@ class BaseMatrixOneQuery:
             mapper = inspect(self.model_class).mapper
             return [materialize(mapper, attributes, row) for row in rows]
         constructor = self.model_class
-        return [
-            constructor(**{key: value for key, value in zip(attributes, row) if key is not None})
-            for row in rows
-        ]
+        return [constructor(**{key: value for key, value in zip(attributes, row) if key is not None}) for row in rows]
 
 
 class MatrixOneQuery(BaseMatrixOneQuery):

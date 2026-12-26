@@ -53,6 +53,7 @@ def people():
     client.Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO people VALUES (1,'Ann','employee',100,NULL),(2,'Ben','person',NULL,NULL)")
+
         def execute(sql, params=None, **kw):
             if isinstance(sql, str):
                 return conn.exec_driver_sql(sql, tuple(params or ()))
@@ -89,14 +90,35 @@ def test_subclass_projection_keeps_write_scope(people):
     client, person, employee = people
     assert [row[0] for row in client.query(employee.id).all()] == [1]
     assert client.query(sa.func.count(employee.id)).first()[0] == 1
+    assert [row[0] for row in client.query(sa.func.count()).select(employee.id).all()] == [1]
     alias = sa.orm.aliased(employee, name="worker")
     assert [row[0] for row in client.query(alias.id.label("worker_id")).all()] == [1]
+    late_alias = client.query(sa.func.count()).select(alias.id).alias("late_worker")
+    assert [row[0] for row in late_alias.all()] == [1]
     assert [row[0].id for row in client.query(person, employee.salary).all()] == [1]
     joined = client.query(person, alias.id).outerjoin(alias, person.id == alias.id).order_by(person.id)
     assert [(row[0].id, row[1]) for row in joined.all()] == [(1, 1), (2, None)]
     client.query(employee.id).filter(employee.id == 2).update(display_name="wrong").execute()
     client.query(employee.id).filter(employee.id == 2).delete()
     assert client.query(person).filter_by(id=2).first().name == "Ben"
+
+
+def test_column_and_named_roots_cannot_widen_subclass_writes(people):
+    client, person, employee = people
+    original = [(row.id, row.name) for row in client.query(person).order_by(person.id).all()]
+    operations = (
+        lambda query: query.update(display_name='changed').execute(),
+        lambda query: query.delete(),
+    )
+    queries = (
+        client.query(person.id).select(employee),
+        client.query(person.__tablename__).select(employee.id),
+    )
+    for query in queries:
+        for operation in operations:
+            with pytest.raises(ValueError, match='single target'):
+                operation(query)
+            assert [(row.id, row.name) for row in client.query(person).order_by(person.id).all()] == original
 
 
 def test_mapped_inserts_preserve_polymorphic_identity(people):

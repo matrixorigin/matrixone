@@ -49,6 +49,7 @@ _JOIN_NAME = re.compile(
     rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})(?:\s+(?:AS\s+)?({_PROJECTION_NAME}))?',
     re.IGNORECASE,
 )
+_JOIN_ALIAS = re.compile(rf'\bAS\s+({_PROJECTION_NAME})\s*$', re.IGNORECASE)
 _ALIAS = re.compile(rf'\s({_PROJECTION_NAME})$')
 
 
@@ -62,6 +63,9 @@ def join_name(target):
     """Record the visible name of a simple raw JOIN. Complex SQL stays opaque."""
     match = _JOIN_NAME.fullmatch(target.strip()) if isinstance(target, str) else None
     if not match:
+        alias = _JOIN_ALIAS.search(target.strip()) if isinstance(target, str) else None
+        if alias:
+            return None, identifier_parts(alias.group(1))[0]
         return None
     schema, name, alias = match.groups()
     if alias:
@@ -263,7 +267,7 @@ class _Field(NamedTuple):
         if self.qualifier and actual:
             qualified = '.'.join((*self.qualifier, requested))
             if actual.lower() == qualified.lower():
-                actual = actual[-len(requested):]
+                actual = actual[-len(requested) :]
         if not actual or actual.lower() != requested.lower():
             raise ValueError('Cannot map unverified column name. Use an explicit alias.')
         return actual
@@ -277,7 +281,7 @@ def _raw_field(sql, expression):
         suffix = _ALIAS.search(sql)
         if suffix:
             alias = _unquote(suffix[1])
-            source = re.sub(r'(?i)\s+AS$', '', sql[:suffix.start()].rstrip())
+            source = re.sub(r'(?i)\s+AS$', '', sql[: suffix.start()].rstrip())
             match = _COLUMN_REFERENCE.fullmatch(source)
     if match and match['left'].count('(') == match['right'].count(')'):
         qualifier = tuple(_unquote(part) for part in (match['schema'], match['table']) if part)
@@ -481,7 +485,7 @@ class Projection:
                 continue
             columns, opaque = _source_columns(field.qualifier, sources, raw_names)
             width = len(names) - len(self.fields) + 1 if stars == 1 else len(columns)
-            actual = names[len(slots):len(slots) + width]
+            actual = names[len(slots) : len(slots) + width]
             if width < 1 or (stars > 1 and (opaque or list(actual) != [c.name for c in columns])):
                 raise ValueError('Cannot determine wildcard boundaries for query result')
             if dialect is None:

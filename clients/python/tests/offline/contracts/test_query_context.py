@@ -17,7 +17,9 @@ from sqlalchemy import (
     exists,
     func,
     literal,
+    literal_column,
     select,
+    text,
     tuple_,
 )
 from sqlalchemy.exc import CompileError, InvalidRequestError
@@ -547,6 +549,87 @@ def test_write_expressions_cannot_introduce_another_target():
         client.query(Parent).filter(Child.id == 10).delete()
     with pytest.raises(ValueError, match='single target'):
         client.query(Parent).update(id=Child.id).execute()
+    client.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('root', ['mapped-column', 'named-table'])
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize(
+    'projection', ['mapped-entity', 'mapped-column', 'qualified', 'wildcard', 'mixed', 'text', 'literal-column']
+)
+def test_write_projection_cannot_change_or_hide_its_target(root, operation, projection):
+    client = Client()
+    client.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = client.query(Parent.id) if root == 'mapped-column' else client.query('context_parent')
+    projected = {
+        'mapped-entity': Child,
+        'mapped-column': Child.id,
+        'qualified': 'context_detail.id',
+        'wildcard': 'context_detail.*',
+        'mixed': 'context_parent.id, context_detail.id',
+        'text': text('context_detail.id'),
+        'literal-column': literal_column('context_detail.id'),
+    }[projection]
+    query.select(projected)
+    with pytest.raises(ValueError, match='single target'):
+        query.update(id=9).execute() if operation == 'update' else query.delete()
+    client.execute.assert_not_called()
+
+
+def test_write_projection_keeps_the_original_mapped_entity():
+    client = Client()
+    query = client.query(Parent.id).select(Parent.id)
+    expected = client.query(Parent.id).filter(Parent.id == 1).update(id=9).to_sql()
+    assert query.filter(Parent.id == 1).update(id=9).to_sql() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('clause', ['projection', 'predicate', 'unrelated-raw-join'])
+async def test_cte_and_opaque_join_cannot_hide_missing_sources(rows, owner, clause):
+    calls = connect_owner_to_rows(owner, rows)
+    cte = owner.query(Parent).select(Parent.id).cte('context_parents')
+    if clause == 'projection':
+        query = owner.query(cte).select(Child.id)
+    elif clause == 'predicate':
+        query = owner.query(cte).filter(Child.id == 10)
+    else:
+        query = owner.query(Parent).select(Child.id).join('(SELECT 1 AS k) AS x', 'x.k = context_parent.id')
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        await resolve(query.all())
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_rootless_mapped_scalar_filter_infers_its_owner(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    query = owner.query(func.count()).filter(Line.parent == 2)
+    assert [tuple(row) for row in await resolve(query.all())] == [(1,)]
+
+
+@pytest.mark.asyncio
+async def test_typed_projection_infers_mapped_owner_without_hoisting_nested_select(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    expression = func.coalesce(Line.parent, 0)
+    direct = owner.query(expression).filter(Line.id == 10)
+    late = owner.query(func.count()).select(expression).filter(Line.id == 10)
+    assert [tuple(row) for row in await resolve(direct.all())] == [(2,)]
+    assert [tuple(row) for row in await resolve(late.all())] == [(2,)]
+
+    standalone = select(func.count(Child.id)).scalar_subquery()
+    wrapped = owner.query(func.coalesce(standalone, 0))
+    assert wrapped._select_scope()._root_selectable is None
+    assert [tuple(row) for row in await resolve(wrapped.all())] == [(4,)]
+
+
+@pytest.mark.parametrize('expression', [func.coalesce(Child.id, 0), func.coalesce(0, Child.id)])
+def test_write_target_validation_is_independent_of_function_operand_order(expression):
+    client = Client()
+    client.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = client.query(Parent).select(expression)
+    with pytest.raises(ValueError, match='single target'):
+        query.update(id=9).execute()
+    with pytest.raises(ValueError, match='single target'):
+        query.delete()
     client.execute.assert_not_called()
 
 
