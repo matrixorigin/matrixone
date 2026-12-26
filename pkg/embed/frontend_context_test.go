@@ -636,10 +636,37 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from denominators where
  (n+1/4)/cast(d as decimal(20,4)) <> (n+1/4)/if(id=2,1/2,cast(d as decimal(20,4)))`).Scan(&changed))
 			require.Equal(t, 1, changed)
+			// An unused arm must not change the write set after numeric
+			// operations, even when a merged query hides the selector column.
+			exec(t, "begin")
+			exec(t, `update denominators set n=99 where
+ (n+1/4)/abs(d) <> (n+1/4)/abs(if(id=2,1/2,d)+0)`)
+			var ids string
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators where n=99").Scan(&ids))
+			require.Equal(t, "2", ids)
+			exec(t, "rollback")
+			require.NoError(t, conn.QueryRowContext(ctx, `with q as
+ (select id+100 as label,n,d,if(id=2,1/2,d) as v from denominators order by id)
+ select group_concat(label order by label) from q where (n+1/4)/d <> (n+1/4)/(v*1)`).Scan(&ids))
+			require.Equal(t, "102", ids)
+
+			// The fractional scales add in the product. At 9+6 the
+			// selected quotient needs a fourth group, not three.
+			var product string
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ cast((n+1/4)/(if(id=1,7/2,d)*1.000000) as decimal(48,30))
+ from denominators where id=1`).Scan(&product))
+			require.Equal(t, "0.357142857142857142857142857143", product)
+			// The storage width of an arithmetic wrapper must not change
+			// precision when the quotient reaches the coefficient limit.
+			exec(t, "set session div_precision_increment=30")
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id)
+ from denominators where (n+1/4)/d <> (n+1/4)/((if(id=2,1/2,d)+0)*1)`).Scan(&ids))
+			require.Equal(t, "2", ids)
+			exec(t, "set session div_precision_increment=4")
 			_, err = conn.ExecContext(ctx, "delete from denominators where (n+1/4)/if(rand()>0.5,1/2,d)>0")
 			require.ErrorContains(t, err, "volatile condition")
 			exec(t, "delete from denominators where "+different)
-			var ids string
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,3,4", ids)
 

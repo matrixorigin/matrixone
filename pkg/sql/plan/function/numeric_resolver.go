@@ -404,13 +404,12 @@ func decimalAddSubResultType(left, right types.Type) types.Type {
 	}
 }
 
+func decimalMulScale(left, right int32) int32 {
+	return min(left+right, max(12, left, right))
+}
+
 func decimalMulResultType(left, right types.Type) types.Type {
-	scale := int32(12)
-	scale = max32(scale, left.Scale)
-	scale = max32(scale, right.Scale)
-	if left.Scale+right.Scale < scale {
-		scale = left.Scale + right.Scale
-	}
+	scale := decimalMulScale(left.Scale, right.Scale)
 	if left.Oid == types.T_decimal256 || right.Oid == types.T_decimal256 {
 		return types.New(types.T_decimal256, 65, scale)
 	}

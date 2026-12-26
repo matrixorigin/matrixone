@@ -10250,6 +10250,28 @@ func (builder *QueryBuilder) flattenProjectionSubqueries(ctx *BindContext, nodeI
 	return nodeID, nil
 }
 
+// Carry row-dependent precision beside a merged derived column, without
+// adding a heading or making it part of a DISTINCT key. Unused slots are
+// pruned with the other hidden projections. Never evaluate a volatile
+// selector twice: retain it only for the consumer's repeatability check.
+func (q projectedQuotients) projectScales(projects []*Expr, tag int32) []*Expr {
+	if len(q.scales) == 0 {
+		return projects
+	}
+	for i := range projects {
+		pos := int32(i)
+		scale, ok := q.scales[pos]
+		if !ok || scalarResultMayChangeWhenRepeated(scale.digits) {
+			continue
+		}
+		ref := GetColExpr(scale.digits.Typ, tag, int32(len(projects)))
+		projects = append(projects, DeepCopyExpr(scale.digits))
+		scale.digits = ref
+		q.scales[pos] = scale
+	}
+	return projects
+}
+
 func (builder *QueryBuilder) appendProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
@@ -10262,6 +10284,7 @@ func (builder *QueryBuilder) appendProjectionNode(
 		return
 	}
 
+	ctx.projects = ctx.quotients.projectScales(ctx.projects, ctx.projectTag)
 	nodeID = builder.appendNode(&plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  ctx.projects,
@@ -10477,6 +10500,7 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
+	ctx.results = ctx.quotients.projectScales(ctx.results, ctx.resultTag)
 	return builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		ProjectList: ctx.results,
@@ -10815,6 +10839,19 @@ func bindProjectionExprWithNumericTarget(
 			ctx.quotients.display = make(map[int32]Type)
 		}
 		ctx.quotients.display[int32(projectIdx)] = display.typ
+		if ctx.memberConsumer == derivedMember && ctx.division.working && (display.inputs != nil || display.digits != nil) {
+			op, err := projectionBinder.prepareDivisionOperand(expr)
+			if err != nil {
+				return nil, err
+			}
+			if op.digits != nil {
+				if ctx.quotients.scales == nil {
+					ctx.quotients.scales = make(map[int32]selectedScale)
+				}
+				ctx.quotients.scales[int32(projectIdx)] = op.selectedScale
+				expr = op.value
+			}
+		}
 	}
 	return expr, err
 }

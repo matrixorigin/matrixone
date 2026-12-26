@@ -739,7 +739,13 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		if binding != nil && binding.quotients.display != nil {
 			if display, ok := binding.quotients.display[colPos]; ok {
 				_, filter := b.impl.(*WhereBinder)
-				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
+				scale := binding.quotients.scales[colPos]
+				if hidden := scale.digits.GetCol(); hidden != nil && depth > 0 {
+					scale.digits = &Expr{Typ: scale.digits.Typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{
+						RelPos: relPos, ColPos: hidden.ColPos, Depth: depth,
+					}}}
+				}
+				return b.divisionReference(expr, display, scale, filter || !binding.quotients.filterOnly)
 			}
 		}
 		// Preserve the column's correlation depth inside its display wrapper.
@@ -909,7 +915,7 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	} else if rowSize == 1 {
 		returnExpr.Typ = subCtx.results[0].Typ
 		if display, ok := subCtx.quotients.display[0]; ok && subCtx.division.working {
-			b.division.remember(returnExpr, display)
+			b.division.remember(returnExpr, divisionDisplay{typ: display})
 		}
 	}
 
@@ -1224,7 +1230,7 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 			result = MakePlan2Decimal128ExprWithType(quotient, &resultType)
 		}
 		if working {
-			b.division.remember(result, quotientType(displayScale))
+			b.division.remember(result, divisionDisplay{typ: quotientType(displayScale)})
 		}
 		return result, nil
 	}
@@ -2217,17 +2223,21 @@ func controlFlowValueIndexes(name string, count int) []int {
 		}
 		return indexes
 	case "coalesce", "ifnull":
-		indexes := make([]int, count)
-		for i := range indexes {
-			indexes[i] = i
-		}
-		return indexes
+		return allArgumentIndexes(count)
 	case "nullif":
 		if count == 2 {
 			return []int{0}
 		}
 	}
 	return nil
+}
+
+func allArgumentIndexes(count int) []int {
+	indexes := make([]int, count)
+	for i := range indexes {
+		indexes[i] = i
+	}
+	return indexes
 }
 
 func numericFunctionResultArgs(name string, argCount int) ([]int, bool) {
@@ -3206,16 +3216,16 @@ func (b *baseBinder) bindAggregateCall(name string, call *tree.FuncExpr, depth i
 		result, err = b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	}
 	if display, ok := b.division.display[result]; ok && b.ctx != nil {
-		b.ctx.division.remember(result, display.typ)
+		b.ctx.division.remember(result, divisionDisplay{typ: display.typ})
 	}
 	return result, err
 }
 
-func (d *divisionContext) remember(expr *Expr, display Type, arms ...*Expr) {
+func (d *divisionContext) remember(expr *Expr, display divisionDisplay) {
 	if d.display == nil {
 		d.display = make(map[*Expr]divisionDisplay)
 	}
-	d.display[expr] = divisionDisplay{typ: display, arms: arms}
+	d.display[expr] = display
 }
 
 // A single aggregate may be both displayed and consumed by another expression.
@@ -3232,17 +3242,17 @@ func (b *baseBinder) resultColumn(ref *Expr, err error) (*Expr, error) {
 		source = b.ctx.windows[col.ColPos].GetW().WindowFunc
 	}
 	if display, ok := b.ctx.division.display[source]; ok {
-		return b.divisionReference(ref, display.typ, true)
+		return b.divisionReference(ref, display.typ, selectedScale{}, true)
 	}
 	return ref, nil
 }
 
-func (b *baseBinder) divisionReference(ref *Expr, display Type, transparent bool) (*Expr, error) {
+func (b *baseBinder) divisionReference(ref *Expr, display Type, scale selectedScale, transparent bool) (*Expr, error) {
 	display.NotNullable = ref.Typ.NotNullable
 	if !transparent || !b.division.working {
 		return appendCastBeforeExpr(b.GetContext(), ref, display)
 	}
-	b.division.remember(ref, display)
+	b.division.remember(ref, divisionDisplay{typ: display, selectedScale: scale})
 	return ref, nil
 }
 
@@ -3333,7 +3343,7 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	// Only the outer SELECT list displays an arm directly. If a sort also
 	// needs this value, its hidden numeric key must be safe to repeat.
 	p, ok := b.impl.(*ProjectionBinder)
-	if err != nil || !ok || !p.clientProjection || b.division.display[result].arms == nil || scalarResultMayChangeWhenRepeated(declared) {
+	if err != nil || !ok || !p.clientProjection || !b.division.display[result].renderArms || scalarResultMayChangeWhenRepeated(declared) {
 		return declared, err
 	}
 	output, err := b.visibleDivision(result, false)
@@ -3362,6 +3372,28 @@ func ordinaryDecimalDivision(e *Expr) bool {
 	return f != nil && f.Func.Obj == function.EncodeOverloadID(function.DIV, 0) && types.T(e.Typ.Id).IsDecimal()
 }
 
+// Keep the numeric sources before binding inserts common-type casts.
+// Explicit conversions and functions that choose a new scale stop here.
+func (b *baseBinder) divisionInputs(name string, args []*Expr, indexes []int) []*Expr {
+	switch name {
+	case "least", "greatest":
+		indexes = allArgumentIndexes(len(args))
+		fallthrough
+	case "if", "iff", "case", "coalesce":
+		if b.needsDivisionArms(args, indexes) {
+			return slices.Clone(args)
+		}
+	case "abs", "unary_minus", "unary_plus", "+", "-", "*", "%", "mod":
+		for _, arg := range args {
+			d, tracked := b.division.display[arg]
+			if d.inputs != nil || d.digits != nil || (name == "*" && tracked) || ordinaryDecimalDivision(arg) {
+				return slices.Clone(args)
+			}
+		}
+	}
+	return nil
+}
+
 // Preserve pre-coercion operands when a conditional can change the selected
 // scale. Two ordinary divisions can share a standalone type even when a
 // subsequent division needs the original working digits of both.
@@ -3372,7 +3404,7 @@ func (b *baseBinder) needsDivisionArms(args []*Expr, indexes []int) bool {
 		t := &args[i].Typ
 		if d, ok := b.division.display[args[i]]; ok {
 			t = &d.typ
-			mixed = mixed || d.arms != nil || d.digits != nil
+			mixed = mixed || d.inputs != nil || d.digits != nil
 		}
 		oid := types.T(t.Id)
 		if oid == types.T_any {
@@ -3393,8 +3425,9 @@ func (b *baseBinder) needsDivisionArms(args []*Expr, indexes []int) bool {
 // round each selected value at its own scale before combining the arms.
 // DISTINCT materializes a common decimal key instead.
 func (b *baseBinder) visibleDivision(expr *Expr, text bool) (*Expr, error) {
-	arms := b.division.display[expr].arms
-	if arms == nil {
+	d := b.division.display[expr]
+	arms := d.inputs
+	if !d.renderArms {
 		return b.declaredDivision(expr)
 	}
 	name := expr.GetF().Func.ObjName
@@ -3455,7 +3488,7 @@ func (b *baseBinder) bindWorkingDivision(args []*Expr) (*Expr, error) {
 			return nil, nil // approximate or non-numeric operand
 		}
 	}
-	return b.exactQuotient(args[0], args[1], b.divisionIncrement())
+	return b.exactQuotient(args[0], args[1])
 }
 
 // A conditional can select a different working scale in each row. Carry
@@ -3467,12 +3500,12 @@ type divisionOperand struct {
 	selectedScale
 }
 
-func (b *baseBinder) prepareDivisionOperand(arg *Expr, increment int32) (divisionOperand, error) {
+func (b *baseBinder) prepareDivisionOperand(arg *Expr) (divisionOperand, error) {
 	// Restore the working precision of a direct DECIMAL division before
 	// its ordinary overload rounds to the standalone scale. Stop at CAST.
 	if ordinaryDecimalDivision(arg) {
 		f := arg.GetF()
-		v, err := b.exactQuotient(f.Args[0], f.Args[1], increment)
+		v, err := b.exactQuotient(f.Args[0], f.Args[1])
 		if err != nil {
 			return divisionOperand{}, err
 		}
@@ -3488,37 +3521,197 @@ func (b *baseBinder) prepareDivisionOperand(arg *Expr, increment int32) (divisio
 	if d.digits != nil {
 		op.selectedScale = d.selectedScale
 	}
-	if d.arms == nil {
+	if d.inputs == nil {
 		return op, nil
 	}
 	name := arg.GetF().Func.ObjName
-	values, digits := slices.Clone(d.arms), slices.Clone(d.arms)
-	changed := false
-	op.display, op.minimum = 0, function.MaxWorkingScale
-	for _, pos := range controlFlowValueIndexes(name, len(values)) {
-		if types.T(values[pos].Typ.Id) == types.T_any {
-			digits[pos] = makePlan2Int64ConstExprWithType(0)
-			continue
-		}
-		part, err := b.prepareDivisionOperand(values[pos], increment)
+	indexes := controlFlowValueIndexes(name, len(d.inputs))
+	if indexes == nil {
+		indexes = allArgumentIndexes(len(d.inputs))
+	}
+	if d.renderArms {
+		op.display = 0
+	}
+	parts := make([]divisionOperand, len(d.inputs))
+	var values []*Expr
+	for _, pos := range indexes {
+		part, err := b.prepareDivisionOperand(d.inputs[pos])
 		if err != nil {
 			return divisionOperand{}, err
 		}
-		changed = changed || part.value != values[pos]
-		values[pos], digits[pos] = part.value, part.scaleExpr()
-		op.display = max(op.display, part.display)
-		op.minimum = min(op.minimum, part.minimum)
+		parts[pos] = part
+		if d.renderArms {
+			op.display = max(op.display, part.display)
+		}
+		if part.value != d.inputs[pos] {
+			if values == nil {
+				values = slices.Clone(d.inputs)
+			}
+			values[pos] = part.value
+		}
 	}
 	var err error
-	if changed {
+	if values != nil {
 		if op.value, err = b.bindFunction(name, values); err != nil {
 			return divisionOperand{}, err
 		}
 	}
-	if op.minimum < op.value.Typ.Scale {
-		op.digits, err = b.bindFunction(name, digits)
+	if name == "*" {
+		// The standalone product may already have discarded digits needed
+		// by the next division. Keep the full product in the working vector.
+		scale := parts[0].value.Typ.Scale + parts[1].value.Typ.Scale
+		if scale > op.value.Typ.Scale && scale <= op.value.Typ.Width {
+			product := *op.value
+			product.Typ.Scale = scale
+			op.value = &product
+		}
 	}
+	if op.value.Typ.Id == int32(types.T_decimal256) {
+		// A generic DECIMAL256 result reserves 65 digits. Extra storage
+		// must not make a divisor appear wider than its input domain.
+		// Keep this bound through derived columns, just like the scale.
+		whole := operandIntegerDigits(name, parts, indexes)
+		if width := max(1, whole+op.value.Typ.Scale); width < op.value.Typ.Width {
+			v := *op.value
+			v.Typ.Width = width
+			op.value = &v
+		}
+	}
+	op.selectedScale, err = b.operandScale(name, op.value.Typ.Scale, d.inputs, parts, indexes)
 	return op, err
+}
+
+// Bound the integer part before common-type casts. Selectors and unary
+// operations cannot enlarge it. Addition may carry and products combine
+// both domains. An exact zero adds no carry and a unit cannot grow a product.
+func operandIntegerDigits(name string, parts []divisionOperand, indexes []int) int32 {
+	var whole, count int32
+	for _, i := range indexes {
+		v := parts[i].value
+		width, scale := exactDecimalDigits(v.Typ)
+		if lit := v.GetLit(); lit != nil {
+			switch n := lit.Value.(type) {
+			case *plan.Literal_I64Val:
+				if n.I64Val == 0 || name == "*" && (n.I64Val == 1 || n.I64Val == -1) {
+					continue
+				}
+				width = int32(len(strconv.FormatInt(n.I64Val, 10)))
+			default:
+				if c, ok := decimalLiteralCoefficient(v); ok {
+					width = int32(len(c.Format(0)))
+				}
+			}
+		}
+		count++
+		digits := max(0, width-scale)
+		if name == "*" {
+			whole += digits
+		} else {
+			whole = max(whole, digits)
+		}
+	}
+	if count > 1 && (name == "+" || name == "-") {
+		whole++
+	}
+	return whole
+}
+
+// DECIMAL vectors have one physical scale. A subsequent division uses the
+// scale of the selected value, including through arithmetic on that value.
+// Construct the scale expression only for consumers that need it.
+func (b *baseBinder) operandScale(name string, scale int32, inputs []*Expr, parts []divisionOperand, indexes []int) (selectedScale, error) {
+	fixed := selectedScale{minimum: scale}
+	switch name {
+	case "abs", "unary_minus", "unary_plus":
+		return parts[0].selectedScale, nil
+	case "+", "-", "%", "mod", "*":
+		l, r := parts[0], parts[1]
+		minimum, combine := max(l.minimum, r.minimum), "greatest"
+		if name == "*" {
+			minimum, combine = l.minimum+r.minimum, "+"
+		}
+		if minimum >= scale {
+			return fixed, nil
+		}
+		if r.minimum == 0 && r.digits == nil {
+			return l.selectedScale, nil
+		}
+		if l.minimum == 0 && l.digits == nil {
+			return r.selectedScale, nil
+		}
+		digits, err := b.bindFunction(combine, []*Expr{l.scaleExpr(), r.scaleExpr()})
+		return selectedScale{digits: digits, minimum: minimum}, err
+	}
+	minimum := scale
+	for _, i := range indexes {
+		if types.T(inputs[i].Typ.Id) != types.T_any {
+			minimum = min(minimum, parts[i].minimum)
+		}
+	}
+	if minimum >= scale {
+		return fixed, nil
+	}
+	var digits *Expr
+	var err error
+	switch name {
+	case "coalesce":
+		args := make([]*Expr, 0, 2*len(parts)-1)
+		for i, part := range parts {
+			if i+1 < len(parts) {
+				test, err := b.bindFunction("isnotnull", []*Expr{part.value})
+				if err != nil {
+					return selectedScale{}, err
+				}
+				args = append(args, test)
+			}
+			args = append(args, part.scaleExpr())
+		}
+		digits, err = b.bindFunction("case", args)
+	case "least", "greatest":
+		digits, err = b.extremumScale(name, parts)
+	default:
+		args := slices.Clone(inputs)
+		for _, pos := range indexes {
+			args[pos] = parts[pos].scaleExpr()
+		}
+		digits, err = b.bindFunction(name, args)
+	}
+	return selectedScale{digits: digits, minimum: minimum}, err
+}
+
+// Compare balanced halves so a long list does not re-evaluate every
+// preceding prefix. On ties MySQL keeps the first minimum and last maximum.
+func (b *baseBinder) extremumScale(name string, parts []divisionOperand) (*Expr, error) {
+	if len(parts) == 1 {
+		return parts[0].scaleExpr(), nil
+	}
+	mid := len(parts) / 2
+	var values, scales [2]*Expr
+	for i, group := range [][]divisionOperand{parts[:mid], parts[mid:]} {
+		var err error
+		values[i] = group[0].value
+		if len(group) > 1 {
+			args := make([]*Expr, len(group))
+			for j := range group {
+				args[j] = group[j].value
+			}
+			if values[i], err = b.bindFunction(name, args); err != nil {
+				return nil, err
+			}
+		}
+		if scales[i], err = b.extremumScale(name, group); err != nil {
+			return nil, err
+		}
+	}
+	cmp := "<="
+	if name == "greatest" {
+		cmp = ">"
+	}
+	left, err := b.bindFunction(cmp, values[:])
+	if err != nil {
+		return nil, err
+	}
+	return b.bindFunction("if", []*Expr{left, scales[0], scales[1]})
 }
 
 func (op divisionOperand) scaleExpr() *Expr {
@@ -3528,12 +3721,12 @@ func (op divisionOperand) scaleExpr() *Expr {
 	return makePlan2Int64ConstExprWithType(int64(op.minimum))
 }
 
-func (b *baseBinder) exactQuotient(x, y *Expr, increment int32) (*Expr, error) {
-	left, err := b.prepareDivisionOperand(x, increment)
+func (b *baseBinder) exactQuotient(x, y *Expr) (*Expr, error) {
+	left, err := b.prepareDivisionOperand(x)
 	if err != nil {
 		return nil, err
 	}
-	right, err := b.prepareDivisionOperand(y, increment)
+	right, err := b.prepareDivisionOperand(y)
 	if err != nil {
 		return nil, err
 	}
@@ -3548,6 +3741,7 @@ func (b *baseBinder) exactQuotient(x, y *Expr, increment int32) (*Expr, error) {
 		needed = min(needed, ls+coefficientDigits(right.value)-rs)
 	}
 	limit := min(function.MaxWorkingScale, max(uint64Scale, needed))
+	increment := b.divisionIncrement()
 	scale := min(limit, decimalGroupScale(ls+rs+increment))
 	width := max(1, lw-ls+rs+scale)
 	output := Type{Id: int32(types.T_decimal128), Width: min(function.MaxWorkingScale, width), Scale: scale}
@@ -3581,6 +3775,22 @@ func (b *baseBinder) exactQuotient(x, y *Expr, increment int32) (*Expr, error) {
 // Vector counterpart of decimalGroupScale. This expression is needed
 // only while the selected arms can end in different nine-digit groups.
 func (b *baseBinder) quotientScaleExpr(left, right *Expr, increment int32) (*Expr, error) {
+	// The common case is one selector over fixed scales. Resolve its
+	// constant branches once instead of doing four operations per row.
+	if left.GetLit() != nil {
+		left, right = right, left
+	}
+	if f := left.GetF(); f != nil && right.GetLit() != nil {
+		indexes := controlFlowValueIndexes(f.Func.ObjName, len(f.Args))
+		if len(indexes) > 0 && slices.IndexFunc(indexes, func(i int) bool { return f.Args[i].GetLit() == nil }) < 0 {
+			args := slices.Clone(f.Args)
+			for _, i := range indexes {
+				total := int32(args[i].GetLit().GetI64Val()+right.GetLit().GetI64Val()) + increment
+				args[i] = makePlan2Int64ConstExprWithType(int64(decimalGroupScale(total)))
+			}
+			return b.bindFunction(f.Func.ObjName, args)
+		}
+	}
 	total, err := b.bindFunction("+", []*Expr{left, right})
 	if err != nil {
 		return nil, err
@@ -4023,14 +4233,10 @@ func (b *baseBinder) bindFuncWithArgs(
 				return quotient, err
 			}
 		}
+		inputs := b.divisionInputs(name, args, valueIndexes)
 		display, err := b.divisionDisplayType(name, args)
 		if err != nil {
 			return nil, err
-		}
-		// IFNULL is lowered to CASE but exposes its common scale, like COALESCE.
-		var arms []*Expr
-		if !isIfNull && (name == "if" || name == "iff" || name == "case") && b.needsDivisionArms(args, valueIndexes) {
-			arms = slices.Clone(args)
 		}
 		e, err := b.bindFunction(name, args)
 		if err == nil {
@@ -4057,13 +4263,15 @@ func (b *baseBinder) bindFuncWithArgs(
 				}
 			}
 			if types.T(e.Typ.Id).IsDecimal() {
-				if arms != nil && e.GetF().GetFunc().GetObjName() == name {
+				if inputs != nil && e.GetF().GetFunc().GetObjName() == name {
 					if display.Id == 0 {
 						display = e.Typ
 					}
-					b.division.remember(e, display, arms...)
+					// IFNULL is lowered to CASE but renders at its common scale.
+					render := !isIfNull && (name == "if" || name == "iff" || name == "case")
+					b.division.remember(e, divisionDisplay{typ: display, inputs: inputs, renderArms: render})
 				} else if types.T(display.Id).IsDecimal() && e.Typ.Scale >= display.Scale {
-					b.division.remember(e, display)
+					b.division.remember(e, divisionDisplay{typ: display})
 				}
 			}
 			if isIfNull {

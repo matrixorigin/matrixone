@@ -555,17 +555,11 @@ func d128ScaleDownPow10(x *types.Decimal128, pow10a uint64, twoStep bool, pow10b
 }
 
 func d128Mul(v1, v2, rs []types.Decimal128, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	return d128MulAtScale(v1, v2, rs, scale1, scale2, decimalMulScale(scale1, scale2), rsnull)
+}
+
+func d128MulAtScale(v1, v2, rs []types.Decimal128, scale1, scale2, scale int32, rsnull *nulls.Nulls) error {
 	bmp := rsnull.GetBitmap()
-	var scale int32 = 12
-	if scale1 > scale {
-		scale = scale1
-	}
-	if scale2 > scale {
-		scale = scale2
-	}
-	if scale1+scale2 < scale {
-		scale = scale1 + scale2
-	}
 	scaleAdj := scale - scale1 - scale2
 
 	len1, len2 := len(v1), len(v2)
@@ -2639,17 +2633,11 @@ func d256SubDiffScale(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnul
 // Inlines the schoolbook 4×4 Mul256 cross-product to avoid
 // per-element method calls (Mul256 cost 1230 >> inlining budget 80).
 func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	desiredScale := int32(12)
-	if scale1 > desiredScale {
-		desiredScale = scale1
-	}
-	if scale2 > desiredScale {
-		desiredScale = scale2
-	}
-	if scale1+scale2 < desiredScale {
-		desiredScale = scale1 + scale2
-	}
-	scaleAdj := desiredScale - scale1 - scale2
+	return d256MulAtScale(v1, v2, rs, scale1, scale2, decimalMulScale(scale1, scale2), rsnull)
+}
+
+func d256MulAtScale(v1, v2, rs []types.Decimal256, scale1, scale2, scale int32, rsnull *nulls.Nulls) error {
+	scaleAdj := scale - scale1 - scale2
 
 	len1, len2 := len(v1), len(v2)
 	hasNull := !rsnull.IsEmpty()
@@ -4090,18 +4078,12 @@ func d64SubDiffScale(v1, v2, rs []types.Decimal64, scale1, scale2 int32, rsnull 
 // ---- Decimal64 multiply ----
 
 func d64Mul(v1, v2 []types.Decimal64, rs []types.Decimal128, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	return d64MulAtScale(v1, v2, rs, scale1, scale2, decimalMulScale(scale1, scale2), rsnull)
+}
+
+func d64MulAtScale(v1, v2 []types.Decimal64, rs []types.Decimal128, scale1, scale2, scale int32, rsnull *nulls.Nulls) error {
 	bmp := rsnull.GetBitmap()
-	desiredScale := int32(12)
-	if scale1 > desiredScale {
-		desiredScale = scale1
-	}
-	if scale2 > desiredScale {
-		desiredScale = scale2
-	}
-	if scale1+scale2 < desiredScale {
-		desiredScale = scale1 + scale2
-	}
-	scaleAdj := desiredScale - scale1 - scale2
+	scaleAdj := scale - scale1 - scale2
 
 	n := len(rs)
 	if len(v1) == 1 && len(v2) == 1 {

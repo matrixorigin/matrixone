@@ -783,9 +783,10 @@ type divisionContext struct {
 
 type divisionDisplay struct {
 	typ Type
-	// Only IF and CASE expose the selected arm's own scale to a string
-	// consumer. Keep their bound operands before common-type coercion.
-	arms []*Expr
+	// Preserve operands before coercion for scale-sensitive consumers.
+	// Only IF and CASE also render each arm at its own display scale.
+	inputs     []*Expr
+	renderArms bool
 	selectedScale
 }
 
@@ -800,6 +801,7 @@ type selectedScale struct {
 // are stable even when flattening rewrites a subquery into a column.
 type projectedQuotients struct {
 	display    map[int32]Type
+	scales     map[int32]selectedScale
 	filterOnly bool
 }
 
