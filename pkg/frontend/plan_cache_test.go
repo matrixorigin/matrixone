@@ -269,6 +269,13 @@ func TestSessionForeignKeyChecksInvalidatesParentDeletePlans(t *testing.T) {
 		return stmt
 	}
 	preparedParent, preparedPlain := prepare("parent", parent), prepare("plain", plain)
+	modern := prepare("modern", deleteQuery(&plan.Node{
+		NodeType: pbplan.Node_MULTI_UPDATE,
+		UpdateCtxList: []*pbplan.UpdateCtx{{
+			TableDef:   &plan.TableDef{RefChildTbls: []uint64{2}},
+			DeleteCols: []pbplan.ColRef{{ColPos: 1}, {ColPos: 0}},
+		}},
+	}))
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "FOREIGN_KEY_CHECKS", "ON"))
 	require.Error(t, ses.SetSessionSysVar(ctx, "foreign_key_checks", "invalid"))
@@ -281,6 +288,7 @@ func TestSessionForeignKeyChecksInvalidatesParentDeletePlans(t *testing.T) {
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "foreign_key_checks", 0))
 	require.True(t, preparedParent.needsRebuild)
+	require.True(t, modern.needsRebuild)
 	require.False(t, preparedPlain.needsRebuild)
 	require.True(t, ses.planCache.isCached(hash), "the request must not republish its borrowed ASTs")
 	require.True(t, ses.planCache.isCached("plain"))

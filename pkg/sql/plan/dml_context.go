@@ -27,7 +27,6 @@ type DMLContext struct {
 	objRefs              []*plan.ObjectRef
 	tableDefs            []*plan.TableDef
 	aliases              []string
-	isClusterTable       []bool
 	repartitionUnchanged bool
 
 	updateCol2Expr []map[string]tree.Expr // This slice index correspond to tableDefs
@@ -406,7 +405,6 @@ func (dmlCtx *DMLContext) resolveSingleTable(
 		dmlCtx.asyncDatalinkColumns[nowIdx] = columns
 	}
 
-	dmlCtx.isClusterTable = append(dmlCtx.isClusterTable, isClusterTable)
 	dmlCtx.objRefs = append(dmlCtx.objRefs, objRef)
 	dmlCtx.tableDefs = append(dmlCtx.tableDefs, tableDef)
 	//key := dbName + "." + tblName

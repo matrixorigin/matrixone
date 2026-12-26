@@ -23,35 +23,36 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
-func canDeleteRewriteToTruncate(ctx CompilerContext, dmlCtx *DMLContext) (bool, error) {
-	accountId, err := ctx.GetAccountId()
-	if err != nil {
-		return false, err
-	}
-
-	deleteOptToTruncate, err := checkDeleteOptToTruncate(ctx)
-	if err != nil {
-		return false, err
-	}
-
-	if !deleteOptToTruncate {
+// Only an unrestricted single-table DELETE can reach this check. A parent
+// must keep its physical ID even when foreign_key_checks is disabled.
+func canDeleteRewriteToTruncate(ctx CompilerContext, table *TableDef, ref *ObjectRef) (bool, error) {
+	if len(table.RefChildTbls) != 0 || table.IsTemporary || table.ViewSql != nil ||
+		table.Partition != nil || ref.PubInfo != nil {
 		return false, nil
 	}
-
-	for i, tableDef := range dmlCtx.tableDefs {
-		// Truncating a parent replaces its physical ID without updating its children.
-		if len(tableDef.RefChildTbls) > 0 ||
-			tableDef.IsTemporary ||
-			tableDef.ViewSql != nil ||
-			(dmlCtx.isClusterTable[i] && accountId != catalog.System_Account) ||
-			dmlCtx.objRefs[i].PubInfo != nil ||
-			tableDef.Partition != nil {
-			return false, nil
+	if util.TableIsClusterTable(table.GetTableType()) {
+		account, err := ctx.GetAccountId()
+		if err != nil || account != catalog.System_Account {
+			return false, err
 		}
 	}
-	return true, nil
+	value, err := ctx.ResolveVariable("delete_opt_to_truncate", true, false)
+	if err != nil {
+		return false, err
+	}
+	switch v := value.(type) {
+	case nil:
+		return true, nil
+	case int64:
+		return v == 1, nil
+	case int8:
+		return v == 1, nil
+	default:
+		return false, moerr.NewInternalErrorf(ctx.GetContext(), "invalid delete_opt_to_truncate value %v", v)
+	}
 }
 
 // isUnrestrictedDelete reports whether the statement targets every row of one
@@ -211,7 +212,11 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 
 	dmlCtx := NewDMLContext()
 	// CTE writability was checked against the source above, before catalog lookup.
-	err = dmlCtx.ResolveTables(builder.compCtx, stmt.Tables, nil, aliasMap, false)
+	policy := foreignKeyResolveDeferred
+	if stmt.HasReturning() {
+		policy = foreignKeyResolveAlwaysReject
+	}
+	err = dmlCtx.resolveTables(builder.compCtx, stmt.Tables, nil, aliasMap, policy)
 	if err != nil {
 		return 0, err
 	}
@@ -227,15 +232,21 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		}
 	}
 
-	//FIXME: optimize truncate table?
-	if !stmt.HasReturning() && isUnrestrictedDelete(stmt, len(dmlCtx.tableDefs)) {
-		var cantrucate bool
-		cantrucate, err = canDeleteRewriteToTruncate(ctx, dmlCtx)
+	unrestricted := isUnrestrictedDelete(stmt, len(dmlCtx.tableDefs))
+	var parentActions bool
+	if len(dmlCtx.tableDefs[0].RefChildTbls) != 0 {
+		parentActions, err = IsForeignKeyChecksEnabled(ctx)
 		if err != nil {
 			return 0, err
 		}
+	}
 
-		if cantrucate {
+	if !stmt.HasReturning() && unrestricted {
+		canTruncate, err := canDeleteRewriteToTruncate(ctx, dmlCtx.tableDefs[0], dmlCtx.objRefs[0])
+		if err != nil {
+			return 0, err
+		}
+		if canTruncate {
 			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "rewrite to truncate table")
 		}
 	}
@@ -294,11 +305,21 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		return 0, err
 	}
 
-	selectNode := builder.qry.Nodes[lastNodeID]
-	selectNodeTag := selectNode.BindingTags[0]
 	if err = builder.normalizeDeleteOldValueProjection(lastNodeID, dmlCtx.tableDefs, colName2Idx); err != nil {
 		return 0, err
 	}
+	if stmt.Ignore && parentActions {
+		// Filter after ORDER BY/LIMIT and before sharing rows with any writer.
+		// Protected rows can narrow even a DELETE without a WHERE clause.
+		filtered, err := builder.filterReferencedDeletes(selectCtx, lastNodeID, dmlCtx.tableDefs[0], colName2Idx[0])
+		if err != nil {
+			return 0, err
+		}
+		unrestricted = unrestricted && filtered == lastNodeID
+		lastNodeID = filtered
+	}
+	selectNode := builder.qry.Nodes[lastNodeID]
+	selectNodeTag := selectNode.BindingTags[0]
 
 	// When DELETE has joins, duplicate target rows may be produced if the
 	// right side has multiple matches. A DISTINCT node above the select
@@ -309,10 +330,12 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		lastNodeID = builder.appendDistinctNode(selectCtx, lastNodeID)
 	}
 
-	var returningIrregularIndexes []*plan.IndexDef
+	var irregularIndexes []*plan.IndexDef
+	if stmt.HasReturning() || parentActions {
+		irregularIndexes = getIrregularIndexes(dmlCtx.tableDefs[0])
+	}
 	if stmt.HasReturning() {
 		tableDef := dmlCtx.tableDefs[0]
-		returningIrregularIndexes = getIrregularIndexes(tableDef)
 		alias := dmlCtx.aliases[0]
 		colPos := make(map[string]int32, len(tableDef.Cols))
 		for _, col := range tableDef.Cols {
@@ -327,13 +350,13 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		lastNodeID = builder.materializeReturningSource(
 			bindCtx, lastNodeID, selectNodeTag, tableDef, dmlCtx.objRefs[0], tableDef.Name, alias, colPos,
 		)
-		if len(returningIrregularIndexes) > 0 {
+		if len(irregularIndexes) > 0 {
 			pkPos, ok := colPos[sqlcompat.ToLower(tableDef.Pkey.PkeyColName)]
 			if !ok {
 				return 0, moerr.NewInternalError(builder.GetContext(), "DML RETURNING cannot locate delete primary key image")
 			}
-			if err = builder.recordReturningIrregularMaintenance(
-				returningIrregularIndexes, tableDef, dmlCtx.objRefs[0], pkPos, true,
+			if err = builder.recordDeleteIndexMaintenance(
+				builder.returningSourceStep, irregularIndexes, tableDef, dmlCtx.objRefs[0], pkPos,
 			); err != nil {
 				return 0, err
 			}
@@ -361,7 +384,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 
 	for i, tableDef := range dmlCtx.tableDefs {
 		validIndexes, hasIrregularIndex := getValidIndexes(tableDef)
-		if hasIrregularIndex && !stmt.HasReturning() {
+		if hasIrregularIndex && !stmt.HasReturning() && !parentActions {
 			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "have vector index table")
 		}
 		tableDef.Indexes = validIndexes
@@ -605,10 +628,59 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		reCheckifNeedLockWholeTable(builder)
 	}
 
+	if parentActions {
+		// SCANs for child actions must see the same locked rows as the
+		// target and index writers, even with JOIN, ORDER BY or LIMIT.
+		step, tag := builder.materializeDeleteRows(bindCtx, lastNodeID, selectNode, dmlNode.UpdateCtxList)
+		table, ref := dmlCtx.tableDefs[0], dmlCtx.objRefs[0]
+		if err := builder.recordDeleteIndexMaintenance(step, irregularIndexes, table, ref, colName2Idx[0][table.Pkey.PkeyColName]); err != nil {
+			return 0, err
+		}
+		if _, err := builder.bindDeleteActions(bindCtx, ref, table, step, unrestricted); err != nil {
+			return 0, err
+		}
+		lastNodeID = builder.appendDeleteRowScan(bindCtx, step, tag)
+	}
 	dmlNode.Children = append(dmlNode.Children, lastNodeID)
 	lastNodeID = builder.appendNode(dmlNode, bindCtx)
 
 	return lastNodeID, err
+}
+
+// materializeDeleteRows exposes table ordinals during binding. Only columns
+// read by the FK actions or the writers need to survive projection pruning.
+func (builder *QueryBuilder) materializeDeleteRows(bindCtx *BindContext, locked int32, base *Node, targets []*plan.UpdateCtx) (step, tag int32) {
+	tag = builder.genNewBindTag()
+	baseTag := base.BindingTags[0]
+	project := getProjectionByLastNodeWithTag(builder, base.NodeId, baseTag)
+	for _, target := range targets {
+		for i := range target.DeleteCols {
+			col := &target.DeleteCols[i]
+			if col.RelPos != baseTag {
+				project = append(project, GetColExpr(target.TableDef.Cols[col.ColPos].Typ, col.RelPos, col.ColPos))
+				col.ColPos = int32(len(project) - 1)
+			}
+			col.RelPos = tag
+		}
+		for i := range target.PartitionCols {
+			target.PartitionCols[i].RelPos = tag
+		}
+	}
+	projected := builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{locked}, ProjectList: project, BindingTags: []int32{tag}}, bindCtx)
+	// The projection owns the tag. Re-exporting it on the step root would
+	// pin every projected column even when only a few reach the consumers.
+	sink := builder.appendNode(&Node{
+		NodeType: plan.Node_SINK, Children: []int32{projected},
+		ProjectList: getProjectionByLastNodeWithTag(builder, projected, tag),
+	}, bindCtx)
+	return builder.appendStep(sink), tag
+}
+
+// All readers of the locked rows must follow the same compacted layout.
+func (builder *QueryBuilder) appendDeleteRowScan(bindCtx *BindContext, step, tag int32) int32 {
+	scan := builder.appendTaggedSinkScan(bindCtx, step, tag)
+	builder.registerPositionalSinkScan(scan)
+	return scan
 }
 
 func (builder *QueryBuilder) updateLocksOnDemand(nodeID int32) {

@@ -494,28 +494,31 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.Equal(t, original.GroupByHashKey, restored.(*group.MergeGroup).GroupByHashKey)
 	})
 
-	t.Run("SharedTableLock", func(t *testing.T) {
-		original := lockop.NewArgumentByEngine(nil)
-		original.AddLockTargetWithMode(42, nil, lockpb.LockMode_Shared, 0,
-			types.T_int64.ToType(), -1, -1, nil, false)
-		original.LockTableWithMode(42, lockpb.LockMode_Shared, false)
-
-		restored := roundTrip(t, original)
+	t.Run("SameTableDifferentLockTargets", func(t *testing.T) {
+		key := types.T_varchar.ToType()
+		op, err := constructLockOp(&planpb.Node{LockTargets: []*planpb.LockTarget{
+			{TableId: 42, Mode: lockpb.LockMode_Shared, PrimaryColTyp: plan.MakePlan2Type(&key)},
+			{TableId: 42, Mode: lockpb.LockMode_Shared, PrimaryColTyp: plan.MakePlan2Type(&key), PrimaryColIdxInBat: 1, LockTable: true},
+		}}, nil)
+		require.NoError(t, err)
+		defer op.Release()
+		restored := roundTrip(t, op)
 		defer restored.Release()
-		restoredLock, ok := restored.(*lockop.LockOp)
-		require.True(t, ok)
-		targets := restoredLock.CopyToPipelineTarget()
-		require.Len(t, targets, 1)
-		require.True(t, targets[0].LockTable)
-		require.False(t, targets[0].ForShare)
-		require.Equal(t, lockpb.LockMode_Shared, targets[0].Mode)
+		for _, check := range []*lockop.LockOp{op, restored.(*lockop.LockOp)} {
+			targets := check.CopyToPipelineTarget()
+			require.Len(t, targets, 2)
+			require.False(t, targets[0].LockTable)
+			require.True(t, targets[1].LockTable)
+			require.False(t, targets[1].ForShare)
+			require.Equal(t, lockpb.LockMode_Shared, targets[1].Mode)
+		}
 	})
 
 	t.Run("SharedRowLock", func(t *testing.T) {
 		original := lockop.NewArgumentByEngine(nil)
 		original.AddLockTargetWithMode(43, nil, lockpb.LockMode_Shared, 0,
 			types.T_int64.ToType(), -1, -1, nil, false)
-		original.RequireExactRows(43)
+		original.MarkExactRows(0)
 		original.MarkForShare(0)
 
 		restored := roundTrip(t, original)
@@ -546,7 +549,7 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 				op.SkipLocked = tc.skipLocked
 				op.AddLockTargetWithMode(44, nil, lockpb.LockMode_Exclusive, 0,
 					types.T_int64.ToType(), -1, -1, nil, false)
-				op.RequireExactRows(44)
+				op.MarkExactRows(0)
 				_, _, err := convertToPipelineInstruction(op, proc, ctx, 1)
 				require.Error(t, err)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))

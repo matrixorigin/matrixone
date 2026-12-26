@@ -1111,7 +1111,7 @@ func TestRepartitionCopyCheckAdmission(t *testing.T) {
 					builder.appendStep(rootID)
 					query, err = builder.createQuery()
 					require.NoError(t, err)
-					require.NoError(t, builder.finishIrregularIndexMaintenance(query, bindCtx))
+					require.NoError(t, builder.finishIndexMaintenance(query, bindCtx))
 				} else {
 					p, err := buildInsert(stmt.(*tree.Insert), mock.CurrentContext(), false)
 					require.NoError(t, err)

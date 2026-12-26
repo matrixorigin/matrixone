@@ -6244,13 +6244,7 @@ func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, er
 
 func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	if node.PreInsertUkCtx.GetOdkuActions() != nil {
-		if len(ss) == 1 && c.canInlineODKUArbiter(ss[0]) {
-			// Keep concurrent dependency scheduling even though this single
-			// local stream needs no additional merge/connector boundary.
-			c.hasMergeOp = true
-		} else {
-			ss = []*Scope{c.newMergeScope(ss)}
-		}
+		ss = c.keyOwnerScopes(ss)
 	}
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
@@ -6287,12 +6281,11 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 		return nil, err
 	}
 	if len(keys) > 0 || !c.singleLocalMerge(ss) {
-		ss = c.mergeShuffleScopesIfNeeded(ss, false)
-		ss = []*Scope{c.newMergeScope(ss)}
+		ss = c.keyOwnerScopes(c.mergeShuffleScopesIfNeeded(ss, false))
 	}
 	for _, scope := range ss {
 		op := &updateunique.UpdateUnique{
-			RowID: int(ctx.RowId), Active: int(ctx.Active), Keys: keys, Values: values, Checks: checks,
+			RowID: int(ctx.RowId), Active: int(ctx.Active), KeepLast: ctx.KeepLast, MatchStart: int(ctx.MatchStart), Keys: keys, Values: values, Checks: checks,
 			RejectZeroTemporal: rejectZeroTemporal,
 			SpillConfig: materialized.SpillConfig{
 				FileFactory: func(ctx context.Context, name string) (*os.File, error) {
@@ -6312,7 +6305,17 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	return c.compileProjection(node, ss), nil
 }
 
-func (c *Compile) canInlineODKUArbiter(s *Scope) bool {
+// Ordered key arbitration needs one coordinator stream. Reuse it when
+// already present, keeping its input dependencies scheduled concurrently.
+func (c *Compile) keyOwnerScopes(ss []*Scope) []*Scope {
+	if len(ss) == 1 && c.canInlineKeyOwner(ss[0]) {
+		c.hasMergeOp = true
+		return ss
+	}
+	return []*Scope{c.newMergeScope(ss)}
+}
+
+func (c *Compile) canInlineKeyOwner(s *Scope) bool {
 	return s != nil && s.RootOp != nil && s.Proc != nil && s.Proc.Base != nil &&
 		c.proc != nil && c.proc.Base != nil && s.Proc.Base == c.proc.Base &&
 		s.NodeInfo.Addr != "" && c.addr != "" && sameExecutionAddr(s.NodeInfo.Addr, c.addr) &&

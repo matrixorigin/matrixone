@@ -67,7 +67,7 @@ func TestNoWaitSetsFastFailExactRowsAndBypassLocalProxy(t *testing.T) {
 				defer src.Release()
 				src.NoWait = true
 				src.AddLockTargetWithMode(31, nil, tc.mode, 0, types.T_int32.ToType(), -1, -1, nil, false)
-				src.RequireExactRows(31)
+				src.MarkExactRows(0)
 				if tc.forShare {
 					src.MarkForShare(0)
 				}
@@ -137,7 +137,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 			defer arg.Free(proc, false, nil)
 			arg.NoWait = true
 			arg.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-			arg.RequireExactRows(tableID)
+			arg.MarkExactRows(0)
 			arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat2}))
 			require.NoError(t, arg.Prepare(proc))
 			arg.ctr.hasNewVersionInRange = testFunc
@@ -181,7 +181,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 			defer arg.Free(proc, false, nil)
 			arg.NoWait = true
 			arg.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, 1, nil, false)
-			arg.RequireExactRows(tableID)
+			arg.MarkExactRows(0)
 			arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat2}))
 			require.NoError(t, arg.Prepare(proc))
 			arg.ctr.hasNewVersionInRange = testFunc
@@ -223,7 +223,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 			defer arg.Free(proc, false, nil)
 			arg.NoWait = true
 			arg.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-			arg.RequireExactRows(tableID)
+			arg.MarkExactRows(0)
 			arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat2}))
 			require.NoError(t, arg.Prepare(proc))
 			arg.ctr.hasNewVersionInRange = testFunc
@@ -286,7 +286,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 			defer arg.Free(proc, false, nil)
 			arg.NoWait = true
 			arg.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-			arg.RequireExactRows(tableID)
+			arg.MarkExactRows(0)
 			arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{b1, bEmpty, b2}))
 			require.NoError(t, arg.Prepare(proc))
 			arg.ctr.hasNewVersionInRange = testFunc
@@ -367,7 +367,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 			defer arg.Free(proc, false, nil)
 			arg.NoWait = true
 			arg.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-			arg.RequireExactRows(tableID)
+			arg.MarkExactRows(0)
 			arg.AppendChild(&errMockOperator{MockOperator: *colexec.NewMockOperator(), err: wantErr})
 			require.NoError(t, arg.Prepare(proc))
 			_, err := vm.Exec(arg, proc)
@@ -491,7 +491,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 					defer arg1.Free(proc, false, nil)
 					arg1.NoWait = true
 					arg1.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-					arg1.RequireExactRows(tableID)
+					arg1.MarkExactRows(0)
 					arg1.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1}))
 					require.NoError(t, arg1.Prepare(proc))
 					arg1.ctr.hasNewVersionInRange = func(
@@ -531,7 +531,7 @@ func TestNoWaitMultiBatchAtomicNoPartialGrantAndSuccess(t *testing.T) {
 					defer arg2.Free(proc, false, nil)
 					arg2.NoWait = true
 					arg2.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-					arg2.RequireExactRows(tableID)
+					arg2.MarkExactRows(0)
 					arg2.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat2}))
 					require.NoError(t, arg2.Prepare(proc))
 					arg2.ctr.hasNewVersionInRange = testFunc
@@ -749,7 +749,7 @@ func TestNoWaitGuardsAndEmptyInputLockRows(t *testing.T) {
 		defer arg.Release()
 		arg.NoWait = true
 		arg.AddLockTargetWithMode(70, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-		arg.RequireExactRows(70)
+		arg.MarkExactRows(0)
 		require.True(t, moerr.IsMoErrCode(arg.Prepare(proc), moerr.ErrNotSupported))
 		_, err := arg.Call(proc)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
@@ -763,7 +763,7 @@ func TestNoWaitGuardsAndEmptyInputLockRows(t *testing.T) {
 		defer argNoSvc.Release()
 		argNoSvc.NoWait = true
 		argNoSvc.AddLockTargetWithMode(70, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-		argNoSvc.RequireExactRows(70)
+		argNoSvc.MarkExactRows(0)
 		require.True(t, moerr.IsMoErrCode(argNoSvc.Prepare(proc), moerr.ErrNotSupported))
 		_, err = argNoSvc.Call(proc)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
@@ -785,8 +785,8 @@ func TestNoWaitGuardsAndEmptyInputLockRows(t *testing.T) {
 		argMulti.NoWait = true
 		argMulti.AddLockTargetWithMode(70, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
 		argMulti.AddLockTargetWithMode(71, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-		argMulti.RequireExactRows(70)
-		argMulti.RequireExactRows(71)
+		argMulti.MarkExactRows(0)
+		argMulti.MarkExactRows(1)
 		require.True(t, moerr.IsMoErrCode(argMulti.Prepare(proc), moerr.ErrNotSupported))
 	})
 
@@ -822,7 +822,7 @@ func TestNoWaitGuardsAndEmptyInputLockRows(t *testing.T) {
 			defer arg.Free(proc, false, nil)
 			arg.NoWait = true
 			arg.AddLockTargetWithMode(tableID, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, lockRowsExpr, false)
-			arg.RequireExactRows(tableID)
+			arg.MarkExactRows(0)
 			arg.AppendChild(colexec.NewMockOperator().WithBatchs(nil))
 			require.NoError(t, arg.Prepare(proc))
 			arg.ctr.hasNewVersionInRange = testFunc
@@ -859,7 +859,7 @@ func TestNoWaitGuardsAndEmptyInputLockRows(t *testing.T) {
 		defer arg.Free(proc, false, nil)
 		arg.NoWait = true
 		arg.AddLockTargetWithMode(72, nil, lock.LockMode_Exclusive, 0, types.T_int32.ToType(), -1, -1, nil, false)
-		arg.RequireExactRows(72)
+		arg.MarkExactRows(0)
 		arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat}))
 		require.NoError(t, arg.Prepare(proc))
 		_, err := vm.Exec(arg, proc)

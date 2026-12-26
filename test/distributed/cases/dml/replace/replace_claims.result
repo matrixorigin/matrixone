@@ -1,0 +1,267 @@
+drop database if exists replace_claims;
+create database replace_claims;
+use replace_claims;
+set @save_mode = @@session.sql_mode;
+set session sql_mode = '';
+create table claims_src(seq int primary key, i int, k int, v int, d date);
+insert into claims_src values (1,1,10,null,'0000-00-00'),(2,2,10,20,'2024-01-02'),(3,2,20,30,'2024-01-03');
+set session sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+create table claims_dst(i int primary key, k int unique, v int not null, d date);
+insert into claims_dst values(1,99,7,null);
+replace into claims_dst(i,k,v) select i,k,v from claims_src where seq=1;
+Column 'v' cannot be null
+replace into claims_dst(i,k,v) select i,k,v from claims_src order by seq;
+Column 'v' cannot be null
+replace into claims_dst select i,k,11,d from claims_src order by seq;
+Data truncation: Truncated incorrect date value: '0000-00-00'
+replace into claims_dst(i,k,v) select v,99,11 from claims_src where seq=1;
+Column 'i' cannot be null
+select i,k,v from claims_dst order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  99  ¦  7
+select i from claims_dst where k=99;
+➤ i[4,32,0]  𝄀
+1
+replace into claims_dst(i,k,v) select i,k,coalesce(v,11) from claims_src order by seq;
+select i,k,v from claims_dst order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  20  ¦  30
+create table only_pk(i int primary key, v int not null);
+insert into only_pk values (1,7);
+replace into only_pk select 1,v from claims_src order by seq;
+Column 'v' cannot be null
+select * from only_pk;
+➤ i[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7
+set session sql_mode = @save_mode;
+create table r(i int primary key, k int unique);
+replace into r values (1,1),(2,1),(2,2);
+select * from r order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+2  ¦  2
+insert into r values (1,1);
+select * from r order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+truncate table r;
+replace into r values (1,1),(1,2),(2,2);
+select * from r order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+2  ¦  2
+create table victims(i int primary key, k int unique, x int unique, v varchar(12), key sk(v));
+insert into victims values (9,9,77,'old'), (7,8,90,'keep');
+begin;
+replace into victims values (1,1,3,'first'),(2,1,77,'bridge'),(2,2,4,'last');
+select * from victims order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  x[4,32,0]  ¦  v[12,-1,0]  𝄀
+2  ¦  2  ¦  4  ¦  last  𝄀
+7  ¦  8  ¦  90  ¦  keep
+insert into victims values (9,9,77,'again'), (1,1,3,'reused');
+select * from victims order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  x[4,32,0]  ¦  v[12,-1,0]  𝄀
+1  ¦  1  ¦  3  ¦  reused  𝄀
+2  ¦  2  ¦  4  ¦  last  𝄀
+7  ¦  8  ¦  90  ¦  keep  𝄀
+9  ¦  9  ¦  77  ¦  again
+rollback;
+select * from victims order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  x[4,32,0]  ¦  v[12,-1,0]  𝄀
+7  ¦  8  ¦  90  ¦  keep  𝄀
+9  ¦  9  ¦  77  ¦  old
+create table source_rows(pos int primary key, a int, b int);
+insert into source_rows values (3,2,2),(2,2,1),(1,1,1),(4,3,null),(5,4,null);
+create table secondary_keys(a int, b int, unique key ub(b), unique key ua(a));
+replace into secondary_keys select a,b from source_rows order by pos;
+select * from secondary_keys order by a;
+➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
+2  ¦  2  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+create table compound(i int primary key, k double, g int, unique key uk(k,g));
+replace into compound values(1,-0.0,1),(2,0.0,1),(2,2.0,1),(3,2.0,2);
+select i,g from compound order by i;
+➤ i[4,32,0]  ¦  g[4,32,0]  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+create table promoted(i int primary key, k year unique);
+replace into promoted values(1,2020),(2,2020),(2,0);
+select i from promoted where k = 0 order by i;
+➤ i[4,32,0]  𝄀
+2
+insert into promoted values(1,2020);
+select i from promoted where k = 2020 order by i;
+➤ i[4,32,0]  𝄀
+1
+truncate table r;
+insert into r values (9,1),(5,4);
+replace into r values (9,1),(9,1);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+create table c(j int primary key, p int, key ix(p), foreign key(p) references r(i) on delete set null);
+insert into c values (1,9),(2,5),(3,9);
+begin;
+replace into r values (1,1),(2,1);
+select * from c order by j;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  5  𝄀
+3  ¦  null
+rollback;
+select * from c order by j;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  9  𝄀
+2  ¦  5  𝄀
+3  ¦  9
+replace into r values (1,1),(9,2);
+select * from r order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1  𝄀
+5  ¦  4  𝄀
+9  ¦  2
+select * from c order by j;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  5  𝄀
+3  ¦  null
+drop table c;
+create table d(j int primary key, a int, b int, u int unique, foreign key(a) references r(i) on delete cascade, foreign key(b) references r(i) on delete cascade);
+insert into d values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+replace into r values (9,2),(9,2);
+select * from d order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into d values (1,9,5,11),(2,5,9,12),(3,9,9,13);
+drop table d;
+create table mixed(j int primary key, a int, b int, u int unique, foreign key(b) references r(i) on delete set null, foreign key(a) references r(i) on delete cascade);
+insert into mixed values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+replace into r values (9,2),(9,2);
+select * from mixed order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into mixed values (1,9,5,11),(3,9,9,13);
+drop table mixed;
+create table p(i int primary key, k int, key sk(k,i));
+create table single_child(j int primary key, p int, foreign key(p) references p(i) on delete set null);
+insert into p values (9,1);
+insert into single_child values (1,9);
+replace into p values (9,2),(9,3);
+select * from p;
+➤ i[4,32,0]  ¦  k[4,32,0]  𝄀
+9  ¦  3
+select * from single_child;
+➤ j[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null
+create table t(i int primary key, k int unique, ref int, key ix(ref), foreign key(ref) references t(i) on delete set null);
+insert into t values (9,1,null),(5,2,9),(8,8,5),(4,4,9);
+replace into t values (1,1,null),(2,1,null),(2,2,null);
+select * from t order by i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  ref[4,32,0]  𝄀
+2  ¦  2  ¦  null  𝄀
+4  ¦  4  ¦  null  𝄀
+8  ¦  8  ¦  null
+insert into t values (9,1,null),(5,5,null);
+create table branch_b(i int primary key, p int, foreign key(p) references r(i) on delete cascade);
+insert into branch_b values (9,9),(5,5);
+create table branch_a(i int primary key, p int, foreign key(p) references r(i) on delete cascade);
+insert into branch_a values (9,9),(5,5);
+create table nested_a(j int primary key, a int, b int, u int unique, foreign key(a) references branch_a(i) on delete cascade, foreign key(b) references branch_a(i) on delete set null);
+insert into nested_a values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table nested_b(j int primary key, a int, b int, u int unique, foreign key(b) references branch_b(i) on delete set null, foreign key(a) references branch_b(i) on delete cascade);
+insert into nested_b values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table both_paths(j int primary key, a int, b int, u int unique, foreign key(b) references branch_b(i) on delete set null, foreign key(a) references branch_a(i) on delete cascade);
+insert into both_paths values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table both_columns(j int primary key, a int, b int, u int unique, foreign key(a) references branch_a(i) on delete set null, foreign key(b) references branch_b(i) on delete set null);
+insert into both_columns values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table twins(a int, b int, foreign key(a) references branch_a(i) on delete set null, foreign key(b) references branch_b(i) on delete set null);
+insert into twins values (9,9),(9,9),(9,5),(5,9),(5,5);
+begin;
+replace into r values (9,2),(9,2);
+select * from nested_a order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into nested_a values (1,5,5,11),(3,5,5,13);
+select * from nested_b order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into nested_b values (1,5,5,11),(3,5,5,13);
+select * from both_paths order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into both_paths values (1,5,5,11),(3,5,5,13);
+select * from both_columns order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  null  ¦  5  ¦  11  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+3  ¦  null  ¦  null  ¦  13  𝄀
+4  ¦  5  ¦  5  ¦  14
+select * from twins order by a,b;
+➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
+null  ¦  null  𝄀
+null  ¦  null  𝄀
+null  ¦  5  𝄀
+5  ¦  null  𝄀
+5  ¦  5
+rollback;
+select * from nested_b order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  5  ¦  11  𝄀
+2  ¦  5  ¦  9  ¦  12  𝄀
+3  ¦  9  ¦  9  ¦  13  𝄀
+4  ¦  5  ¦  5  ¦  14
+select * from both_columns order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  5  ¦  11  𝄀
+2  ¦  5  ¦  9  ¦  12  𝄀
+3  ¦  9  ¦  9  ¦  13  𝄀
+4  ¦  5  ¦  5  ¦  14
+create table src(i int primary key);
+create table via(i int primary key, p int unique, foreign key(p) references src(i) on delete set null);
+create table dst(j int primary key, a int, b int, u int unique, foreign key(a) references src(i) on delete cascade, foreign key(b) references via(p) on update set null);
+insert into src values (9),(5);
+insert into via values (91,9),(51,5);
+insert into dst values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+create table pair_ref(i int primary key, a int, b int, unique key ab(a,b), foreign key(a) references src(i) on delete set null, foreign key(b) references src(i) on delete set null);
+create table pair_dst(i int primary key, x int, y int, foreign key(x,y) references pair_ref(a,b) on update cascade);
+insert into pair_ref values (1,9,5),(2,5,9),(3,9,9),(4,5,5);
+insert into pair_dst select * from pair_ref;
+begin;
+replace into src values (9),(9);
+select * from dst order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  5  ¦  null  ¦  12  𝄀
+4  ¦  5  ¦  5  ¦  14
+insert into dst values (1,5,5,11),(3,5,5,13);
+select * from pair_dst order by i;
+➤ i[4,32,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+1  ¦  null  ¦  5  𝄀
+2  ¦  5  ¦  null  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  5  ¦  5
+rollback;
+select * from dst order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  5  ¦  11  𝄀
+2  ¦  5  ¦  9  ¦  12  𝄀
+3  ¦  9  ¦  9  ¦  13  𝄀
+4  ¦  5  ¦  5  ¦  14
+create table restrict_dst(i int primary key, x int, foreign key(x) references via(p) on update restrict);
+insert into restrict_dst values (1,9);
+replace into src values (9),(9);
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from via order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+51  ¦  5  𝄀
+91  ¦  9
+select * from dst order by j;
+➤ j[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  5  ¦  11  𝄀
+2  ¦  5  ¦  9  ¦  12  𝄀
+3  ¦  9  ¦  9  ¦  13  𝄀
+4  ¦  5  ¦  5  ¦  14
+drop database replace_claims;

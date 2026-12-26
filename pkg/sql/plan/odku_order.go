@@ -162,13 +162,13 @@ func (builder *QueryBuilder) odkuForeignKeyChecks(t *plan.TableDef, scanTag, sel
 	return checks, flag, nil
 }
 func (builder *QueryBuilder) appendODKUActionFKChecks(ctx *BindContext, t *plan.TableDef, last int32, tag int32, positions map[string]int32, checks []*plan.OdkuForeignKeyCheck, final int32, inputProject []*plan.Expr) (int32, error) {
-	last, oks, err := builder.appendModernChildFkMarkOksWithInput(ctx, t, last, tag, func(name string) int32 {
+	last, oks, err := builder.appendChildFKChecks(ctx, t, last, tag, func(name string) int32 {
 		p, ok := positions[t.Name+"."+name]
 		if !ok {
 			return -1
 		}
 		return p
-	}, false, inputProject)
+	}, fkCheckODKU, inputProject)
 	if err != nil {
 		return 0, err
 	}

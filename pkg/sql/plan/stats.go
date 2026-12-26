@@ -2434,6 +2434,11 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 			// Build on the incoming row even when the stored key has stale empty-table statistics.
 			node.IsRightJoin = true
 		}
+		// A probe cannot feed its own build. Its queue could fill before
+		// the shared producer delivers the build's end of input.
+		if node.IsRightJoin && builder.dependsOnSink(node.Children[0], rightChild) {
+			node.IsRightJoin = false
+		}
 
 	case plan.Node_DEDUP:
 		if node.OnDuplicateAction != plan.Node_FAIL || node.DedupJoinCtx != nil {

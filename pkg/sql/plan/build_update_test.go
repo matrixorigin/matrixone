@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGeneratedOutgoingFKChecksUseSQLEquality(t *testing.T) {
+func TestRestrictedFKChecksUseSQLEquality(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	floatType := Type{Id: int32(types.T_float64)}
@@ -47,7 +47,7 @@ func TestGeneratedOutgoingFKChecksUseSQLEquality(t *testing.T) {
 		},
 		Fkeys: []*plan.ForeignKeyDef{{Cols: []uint64{1, 2}}},
 	}
-	nodeID, err := appendGeneratedOutgoingFKChecks(builder, nil, 0, 0, table, []int{0}, []int{2, 1})
+	nodeID, err := appendRestrictedFKChecks(builder, nil, 0, 0, table, table.Fkeys, []int{2, 1})
 	require.NoError(t, err)
 	filters := builder.qry.Nodes[nodeID].FilterList
 	require.Len(t, filters, 1)
@@ -74,7 +74,37 @@ func TestGeneratedOutgoingFKChecksUseSQLEquality(t *testing.T) {
 	require.Equal(t, []bool{true, false, true, true}, vector.MustFixedColNoTypeCheck[bool](allowed))
 }
 
-func TestGeneratedFKParentMustBeOutsideActionClosure(t *testing.T) {
+func TestCascadeRecomputedKeyUsesMaterializedColumns(t *testing.T) {
+	typ := Type{Id: int32(types.T_int32)}
+	derived := func(pos int32) *plan.GeneratedCol {
+		return &plan.GeneratedCol{IsStored: true, Expr: GetColExpr(typ, 0, pos)}
+	}
+	table := &TableDef{
+		Cols: []*ColDef{
+			{Name: "x", ColId: 10},
+			{Name: "other", ColId: 11},
+			{Name: "g", ColId: 12, GeneratedCol: derived(0)},
+			{Name: "y", ColId: 13, GeneratedCol: derived(2)},
+			{Name: "z", ColId: 14, GeneratedCol: derived(1)},
+		},
+		Name2ColIndex: map[string]int32{"x": 0, "other": 1, "g": 2, "y": 3, "z": 4},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"y"}},
+	}
+	up := &dmlPlanCtx{tableDef: table, updateColPosMap: map[string]int{"x": 5}}
+	require.NoError(t, up.prepareFKGeneratedColumns())
+	fk := &plan.ForeignKeyDef{Cols: []uint64{10, 13}}
+	b := NewQueryBuilder(plan.Query_DELETE, NewMockCompilerContext(true), false, false)
+	require.True(t, up.recomputesFK(b, fk), "a transitive dependency is recomputed")
+	require.False(t, up.recomputesFK(b, &plan.ForeignKeyDef{Cols: []uint64{10, 14}}), "an unrelated generated column keeps its old slot")
+
+	// REPLACE guards changes to a generated primary key instead of assigning it.
+	b.qry.StmtType = plan.Query_INSERT
+	require.False(t, up.recomputesFK(b, fk))
+	table.Pkey = nil
+	require.True(t, up.recomputesFK(b, fk), "a missing primary-key descriptor cannot guard y")
+}
+
+func TestFKParentWithoutActionGraph(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	ctx.id2name = map[uint64]string{2: "outside", 3: "child", 4: "descendant", 5: "cycle_a", 6: "cycle_b"}
 	ctx.tables = map[string]*TableDef{
@@ -100,11 +130,36 @@ func TestGeneratedFKParentMustBeOutsideActionClosure(t *testing.T) {
 		{"missing definition", 1, 7, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stable, err := generatedFKParentIsStable(builder, bindCtx, tc.root, tc.parent)
+			update := dmlPlanCtx{fkActionRoot: tc.root}
+			stable, err := update.canLookupParentKey(builder, bindCtx, &plan.ForeignKeyDef{ForeignTbl: tc.parent})
 			require.NoError(t, err)
 			require.Equal(t, tc.stable, stable)
 		})
 	}
+}
+
+func TestCascadePreservesUnmatchedRowsAfterJoinOrdering(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_DELETE, ctx, false, false)
+	builder.sinkColRef = make(map[[2]int32]int)
+	bindCtx := NewBindContext(builder, nil)
+	child := ctx.tables["replace_fk_c"]
+	rows := foreignKeyRowProject(child, 0)
+	rows = append(rows, GetColExpr(child.Cols[1].Typ, 0, 3))
+	input := builder.appendNode(&Node{NodeType: plan.Node_VALUE_SCAN, ProjectList: rows}, bindCtx)
+	_, _, err := appendOutgoingFKLookup(builder, bindCtx, input, 0, child, []int{0, 3, 2})
+	require.NoError(t, err)
+	for _, node := range builder.qry.Nodes {
+		if node.NodeType == plan.Node_JOIN {
+			require.Equal(t, plan.Node_RIGHT, node.JoinType)
+			require.True(t, node.IsRightJoin, "a missing parent must reach the FK assertion")
+			require.Equal(t, plan.Node_TABLE_SCAN, builder.qry.Nodes[node.Children[0]].NodeType)
+			require.Len(t, node.OnList, 1)
+			require.GreaterOrEqual(t, HashJoinKeySide(node.OnList[0]), int32(0))
+			return
+		}
+	}
+	t.Fatal("missing parent lookup")
 }
 
 func TestReduceSinkScanKeepsFKMarkJoinInputs(t *testing.T) {
@@ -228,4 +283,26 @@ func TestReduceSinkScanMergesChainAndRenumbersRemainingStep(t *testing.T) {
 		require.Equal(t, plan.Node_SINK_SCAN, q.Nodes[nodeID].NodeType)
 		require.Equal(t, []int32{0}, q.Nodes[nodeID].SourceStep)
 	}
+}
+
+func TestReduceSinkScanPreservesRecursiveEdges(t *testing.T) {
+	// Removing the exchange at step zero moves the anchor, recursive input
+	// and feedback edge, including the CTE's second source.
+	q := &Query{
+		Nodes: []*Node{
+			{NodeType: plan.Node_VALUE_SCAN},
+			{NodeType: plan.Node_SINK, Children: []int32{0}},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}},
+			{NodeType: plan.Node_SINK, Children: []int32{2}},
+			{NodeType: plan.Node_RECURSIVE_SCAN, SourceStep: []int32{3}},
+			{NodeType: plan.Node_SINK, Children: []int32{4}},
+			{NodeType: plan.Node_RECURSIVE_CTE, SourceStep: []int32{1, 2}},
+			{NodeType: plan.Node_SINK, Children: []int32{6}, RecursiveSink: true},
+		},
+		Steps: []int32{1, 3, 5, 7},
+	}
+	reduceSinkSinkScanNodes(q)
+	require.Equal(t, []int32{3, 5, 7}, q.Steps)
+	require.Equal(t, []int32{0, 1}, q.Nodes[6].SourceStep)
+	require.Equal(t, []int32{2}, q.Nodes[4].SourceStep)
 }

@@ -38,6 +38,49 @@ type joinVertex struct {
 	joined   bool
 }
 
+// A sink scan consumes its producer through a bounded stream.
+func (builder *QueryBuilder) dependsOnSink(input int32, scan *Node) bool {
+	if scan.NodeType != plan.Node_SINK_SCAN {
+		return false
+	}
+	n := builder.qry.Nodes[input]
+	if len(n.Children) == 0 && len(n.SourceStep) == 0 {
+		return false
+	}
+	deps := builder.dependencyNodes(input)
+	for _, step := range scan.SourceStep {
+		if _, ok := deps[builder.qry.Steps[step]]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// A small exclusion set often leaves most rows alive. Keep a selective
+// semi join at the scan when the exclusion set itself needs that source.
+// This also leaves the positive key eligible for a runtime filter.
+func (builder *QueryBuilder) keepSelectiveSemiJoin(semi *Node, exclusion int32) bool {
+	if semi.JoinType != plan.Node_SEMI || semi.IsRightJoin || len(semi.OnList) != 1 {
+		return false
+	}
+	scan, source := builder.qry.Nodes[semi.Children[0]], builder.qry.Nodes[semi.Children[1]]
+	if scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 || source.NodeType != plan.Node_SINK_SCAN {
+		return false
+	}
+	ok, probe, other := checkStrictJoinPred(semi.OnList[0])
+	if !ok {
+		return false
+	}
+	if probe.RelPos != scan.BindingTags[0] {
+		probe, other = other, probe
+	}
+	if probe.RelPos != scan.BindingTags[0] || other.RelPos == probe.RelPos {
+		return false
+	}
+	return selectiveSetKeys(source.Stats.Outcnt, builder.getColNdv(probe)) &&
+		builder.dependsOnSink(exclusion, source)
+}
+
 func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	if builder.optimizerHints != nil && builder.optimizerHints.pushDownSemiAntiJoins != 0 {
 		return nodeID
@@ -112,6 +155,9 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 
 		if joinSide == JoinSideLeft {
 			if semiAntiStat.Selectivity*ratio > builder.qry.Nodes[joinNode.Children[1]].Stats.Selectivity {
+				break
+			}
+			if node.JoinType == plan.Node_ANTI && builder.keepSelectiveSemiJoin(joinNode, node.Children[1]) {
 				break
 			}
 			targetNode = joinNode

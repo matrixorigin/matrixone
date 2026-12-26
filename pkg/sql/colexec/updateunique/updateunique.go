@@ -51,6 +51,10 @@ type Check struct {
 // For INSERT IGNORE, RowID == -1 identifies an ordered stream with all
 // snapshot conflicts removed. Only Proposed key positions are used.
 //
+// REPLACE needs every input key, even those of a row subsequently
+// replaced on another key. KeepLast marks final owners before snapshot
+// probes. Losing rows still probe storage to delete their old conflicts.
+//
 // For UPDATE, UpdateUnique appends an accepted boolean to each input row. The producer
 // supplies original and current keys for every participant, including rows
 // whose Active flag is false. Only active rows can change key ownership.
@@ -61,6 +65,8 @@ type Check struct {
 // the decision vector and key ledgers are charged to the statement account.
 type UpdateUnique struct {
 	RowID, Active      int
+	KeepLast           bool
+	MatchStart         int
 	Keys               []Key
 	Values             []Value
 	Checks             []Check
@@ -139,13 +145,24 @@ func (op *UpdateUnique) Prepare(proc *process.Process) error {
 	} else {
 		op.OpAnalyzer.Reset()
 	}
+	if op.MatchStart != 0 && (op.MatchStart < 0 || op.RowID >= 0 || op.KeepLast ||
+		len(op.Keys) != 1 || op.Keys[0].Proposed < op.MatchStart || len(op.Values) != 0 || len(op.Checks) != 0) {
+		return moerr.NewInternalErrorNoCtx("invalid match projection")
+	}
+	if op.KeepLast && (op.RowID >= 0 || len(op.Keys) == 0 || len(op.Values) != 0 || len(op.Checks) != 0) {
+		return moerr.NewInternalErrorNoCtx("invalid REPLACE admission context")
+	}
 	if len(op.Keys) == 0 {
 		op.ctr.prepared = true
 		return nil
 	}
 	newLedger := newInsertKeyLedger
-	if op.RowID >= 0 {
+	if op.KeepLast {
+		newLedger = newOwnerKeyLedger
+	} else if op.RowID >= 0 {
 		newLedger = newUpdateKeyLedger
+	}
+	if op.RowID >= 0 || op.KeepLast {
 		op.ctr.source = materialized.NewSource(2)
 		if err := op.ctr.source.Begin(proc.Mp(), op.SpillConfig); err != nil {
 			op.cleanup(proc)
@@ -178,7 +195,7 @@ func (op *UpdateUnique) Call(proc *process.Process) (vm.CallResult, error) {
 	if op.ctr.done {
 		return vm.CallResult{Status: vm.ExecStop}, nil
 	}
-	if len(op.Keys) == 0 || op.RowID < 0 {
+	if op.ctr.source == nil {
 		return op.callStreaming(proc)
 	}
 	if !op.ctr.decided {
@@ -242,6 +259,13 @@ func (op *UpdateUnique) callStreaming(proc *process.Process) (vm.CallResult, err
 	if input.Batch.IsEmpty() {
 		return input, nil
 	}
+	if op.MatchStart != 0 {
+		input.Batch, err = op.uniqueMatches(proc, input.Batch)
+		if err != nil {
+			return vm.CancelResult, err
+		}
+		return input, nil
+	}
 	if op.RowID < 0 {
 		if input.Batch, err = op.admitInserts(proc, input.Batch); err != nil {
 			return vm.CancelResult, err
@@ -289,6 +313,62 @@ func (op *UpdateUnique) callStreaming(proc *process.Process) (vm.CallResult, err
 	}
 	op.ctr.output = bat
 	return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
+}
+
+// Multiple inputs can match the same physical row, even on different
+// constraints. Keep the first match and treat later ones as unmatched
+// outer-join rows. A missing match never reserves a key. Only a batch
+// containing an actual duplicate needs a writable copy.
+func (op *UpdateUnique) uniqueMatches(proc *process.Process, bat *batch.Batch) (*batch.Batch, error) {
+	pos := op.Keys[0].Proposed
+	if pos >= len(bat.Vecs) || bat.Vecs[pos] == nil || bat.Vecs[pos].GetType().Oid != types.T_Rowid || bat.Vecs[pos].Length() != bat.RowCount() {
+		return nil, moerr.NewInternalErrorNoCtx("invalid match row ID")
+	}
+	key := bat.Vecs[pos]
+	if key.AllNull() {
+		return bat, nil
+	}
+	ledger := op.ctr.ledgers[0]
+	out := bat
+	err := ledger.visitGroups(proc.Ctx, key, bat.RowCount(), func(start int, seen uint64, groups []uint64, nonnull []int64) error {
+		if ledger.keys.GroupCount()-seen == uint64(len(groups)) {
+			return nil
+		}
+		for i, group := range groups {
+			if nonnull[i] == 0 || group == 0 {
+				continue
+			}
+			if group > seen {
+				seen = group
+				continue
+			}
+			if out == bat {
+				var err error
+				out, err = op.newOutput(bat)
+				if err != nil {
+					return err
+				}
+				if err = bat.CloneTo(out, proc.Mp()); err != nil {
+					op.ctr.output = nil // CloneTo cleaned the partial batch.
+					return err
+				}
+				for _, col := range out.Vecs[op.MatchStart:] {
+					col.SetSorted(false)
+					if err = col.PreExtendNulls(bat.RowCount(), proc.Mp()); err != nil {
+						return err
+					}
+				}
+			}
+			for _, col := range out.Vecs[op.MatchStart:] {
+				col.SetNull(uint64(start + i))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (op *UpdateUnique) appendSelection(proc *process.Process, bat *batch.Batch, accepted *vector.Vector) error {
@@ -350,36 +430,39 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 		if err = op.validate(input.Batch); err != nil {
 			return err
 		}
-		for row := 0; row < input.Batch.RowCount(); row++ {
-			if row%256 == 0 {
-				if err = context.Cause(proc.Ctx); err != nil {
-					return err
-				}
-			}
-			idVec := input.Batch.Vecs[op.RowID]
-			if idVec.IsNull(uint64(row)) {
-				return moerr.NewInternalErrorNoCtx("null repeated UPDATE participant")
-			}
-			for i, key := range op.Keys {
-				vecs := input.Batch.Vecs
-				counted := vecs[key.SnapshotHit].GetType().Oid == types.T_int64
-				if err = op.ctr.ledgers[i].addParticipant(proc.Mp(), vecs[key.Original], vecs[key.Current], row, counted); err != nil {
-					return err
-				}
-			}
+		if err = op.collectBatch(proc, input.Batch); err != nil {
+			return err
 		}
 		if err = op.ctr.source.Append(proc.Ctx, input.Batch); err != nil {
 			return err
 		}
 	}
+	// The child can observe cancellation and return a clean end of input.
+	// Never replay the partial stream as a completed set of decisions.
+	if err := context.Cause(proc.Ctx); err != nil {
+		return err
+	}
 	op.ctr.source.Finish(nil)
-	for pos := 0; ; pos++ {
-		bat, reservation, end, err := op.ctr.source.Next(proc.Ctx, 0, pos)
-		if err != nil {
+	// REPLACE has already recorded all displacements while collecting.
+	if !op.KeepLast {
+		if err := op.decideUpdates(proc); err != nil {
 			return err
 		}
-		if end {
-			break
+	}
+	op.ctr.source.ReleaseReader(0)
+	for _, ledger := range op.ctr.ledgers {
+		ledger.close(proc.Mp())
+	}
+	op.ctr.ledgers = nil
+	op.ctr.decided = true
+	return nil
+}
+
+func (op *UpdateUnique) decideUpdates(proc *process.Process) error {
+	for pos := 0; ; pos++ {
+		bat, reservation, end, err := op.ctr.source.Next(proc.Ctx, 0, pos)
+		if err != nil || end {
+			return err
 		}
 		err = op.decideBatch(proc, bat)
 		bat.Clean(proc.Mp())
@@ -390,12 +473,40 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 			return err
 		}
 	}
-	op.ctr.source.ReleaseReader(0)
-	for _, ledger := range op.ctr.ledgers {
-		ledger.close(proc.Mp())
+}
+
+func (op *UpdateUnique) collectBatch(proc *process.Process, bat *batch.Batch) error {
+	if op.KeepLast {
+		accepted := op.ctr.decisions
+		offset := accepted.Length()
+		if err := vector.AppendMultiFixed(accepted, true, false, bat.RowCount(), proc.Mp()); err != nil {
+			return err
+		}
+		for i, key := range op.Keys {
+			if err := op.ctr.ledgers[i].replace(proc.Ctx, proc.Mp(), bat.Vecs[key.Proposed], offset, accepted); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	op.ctr.ledgers = nil
-	op.ctr.decided = true
+	for row := 0; row < bat.RowCount(); row++ {
+		if row%256 == 0 {
+			if err := context.Cause(proc.Ctx); err != nil {
+				return err
+			}
+		}
+		idVec := bat.Vecs[op.RowID]
+		if idVec.IsNull(uint64(row)) {
+			return moerr.NewInternalErrorNoCtx("null repeated UPDATE participant")
+		}
+		for i, key := range op.Keys {
+			vecs := bat.Vecs
+			counted := vecs[key.SnapshotHit].GetType().Oid == types.T_int64
+			if err := op.ctr.ledgers[i].addParticipant(proc.Mp(), vecs[key.Original], vecs[key.Current], row, counted); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -463,6 +574,14 @@ func (op *UpdateUnique) validate(bat *batch.Batch) error {
 	check := func(pos int, oid types.T) bool {
 		return pos >= 0 && pos < len(bat.Vecs) && bat.Vecs[pos] != nil &&
 			(oid == types.T_any || bat.Vecs[pos].GetType().Oid == oid) && bat.Vecs[pos].Length() >= bat.RowCount()
+	}
+	if op.KeepLast {
+		for _, key := range op.Keys {
+			if !check(key.Proposed, types.T_any) {
+				return moerr.NewInternalErrorNoCtx("invalid REPLACE key column")
+			}
+		}
+		return nil
 	}
 	if !check(op.RowID, types.T_Rowid) || !check(op.Active, types.T_bool) {
 		return moerr.NewInternalErrorNoCtx("invalid repeated UPDATE participant columns")
@@ -553,6 +672,17 @@ func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*
 	}
 	// A projection can reuse the same vector in multiple slots. Never shrink
 	// the borrowed child batch in place.
+	out, err := op.newOutput(bat)
+	if err != nil {
+		return nil, err
+	}
+	if err := out.Union(bat, sels, proc.Mp()); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (op *UpdateUnique) newOutput(bat *batch.Batch) (*batch.Batch, error) {
 	out := batch.NewWithSize(len(bat.Vecs))
 	op.ctr.output = out
 	out.Attrs = bat.Attrs
@@ -562,9 +692,6 @@ func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*
 			return nil, err
 		}
 		out.Vecs[i] = col
-	}
-	if err := out.Union(bat, sels, proc.Mp()); err != nil {
-		return nil, err
 	}
 	return out, nil
 }

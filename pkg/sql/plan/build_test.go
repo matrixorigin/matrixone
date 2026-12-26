@@ -3985,6 +3985,27 @@ func TestReplacePlanStructure(t *testing.T) {
 	assert.True(t, hasDedupJoin, "REPLACE plan should contain DEDUP JOIN node")
 }
 
+func TestReplaceWriterCardinality(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(true), t,
+		"replace into dept values (1, 'Sales', 'NY'), (2, 'Legal', 'SF'), (3, 'Ops', 'LA')")
+	require.NoError(t, err)
+	nodes := p.GetQuery().Nodes
+	for id := range reachablePlanNodes(p.GetQuery()) {
+		n := nodes[id]
+		if n.NodeType != plan.Node_FILTER {
+			continue
+		}
+		child := nodes[n.Children[0]]
+		if child.NodeType == plan.Node_JOIN && child.JoinType == plan.Node_LEFT {
+			// With distinct input keys every row remains a writer.
+			require.Greater(t, child.Stats.Outcnt, float64(1))
+			require.Equal(t, child.Stats.Outcnt, n.Stats.Outcnt)
+			return
+		}
+	}
+	t.Fatal("missing REPLACE decision after matching stored victims")
+}
+
 func TestInsertOnDupFakePKUsesModernPath(t *testing.T) {
 	mock := NewMockOptimizer(true)
 
@@ -4474,6 +4495,165 @@ func TestReplaceSelfRefPlanStructure(t *testing.T) {
 		}
 	}
 	assert.True(t, hasMultiUpdate, "self-ref FK REPLACE should contain MULTI_UPDATE node")
+}
+
+func TestDeleteForeignKeyPrunesUnusedParentColumns(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_RESTRICT, plan.ForeignKeyDef_RESTRICT)
+	dept := mock.ctxt.tables["dept"]
+	dept.Indexes = dept.Indexes[:1] // Drop the (loc, dname) index, keeping UNIQUE(dname).
+	query, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
+	require.NoError(t, err)
+	// deptno drives the FK check, dname is indexed, and the writer needs
+	// the row ID after the unused loc column.
+	var columns []string
+	for _, n := range query.GetQuery().Nodes {
+		if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef.Name == "dept" {
+			for _, col := range n.TableDef.Cols {
+				columns = append(columns, col.Name)
+			}
+		}
+	}
+	require.ElementsMatch(t, []string{"deptno", "dname", catalog.Row_ID}, columns)
+}
+
+func TestDeleteRestrictExcludesOnlyCascadeVictims(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cascade   bool
+		pidNDV    float64
+		wantProbe bool
+	}{
+		{"restrict only", false, 65536, true},
+		{"selective restriction", true, 65536, true},
+		{"repeated key", true, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			cleanupMockProcess(t, mock.ctxt.GetProcess())
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: &mock.ctxt, statsCache: NewStatsCache()}
+			child := mock.ctxt.tables["replace_fk_c"]
+			parent := mock.ctxt.tables["replace_fk_p"]
+			for _, table := range []*TableDef{parent, child} {
+				stats := NewStatsInfo()
+				stats.TableName, stats.TableCnt, stats.BlockNumber = table.Name, 65536, 8
+				stats.NdvMap["id"] = stats.TableCnt
+				if table == child {
+					stats.NdvMap["pid"] = tc.pidNDV
+				}
+				ctx.statsCache.Set(table.TblId, stats)
+			}
+			// pid restricts deletion. A second FK on id can remove that same child.
+			if tc.cascade {
+				child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
+					Name: "cascade_id", Cols: []uint64{child.Cols[0].ColId},
+					ForeignTbl: parent.TblId, ForeignCols: child.Fkeys[0].ForeignCols,
+					OnDelete: plan.ForeignKeyDef_CASCADE,
+				})
+			}
+			stmt, err := mysql.ParseOne(t.Context(), "delete from replace_fk_p where id = 1", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			requireQueryStepDependenciesAcyclic(t, q)
+			require.True(t, updateFkPlanContainsTypedAssert(q, foreignKeyRowIsReferencedAssert))
+			require.Equal(t, tc.cascade, hasJoinType(q, plan.Node_ANTI))
+			var probed bool
+			for id := range cteReachablePlanNodes(q) {
+				n := q.Nodes[id]
+				if n.NodeType != plan.Node_TABLE_SCAN || n.TableDef.TblId != child.TblId {
+					continue
+				}
+				for _, rf := range n.RuntimeFilterProbeList {
+					probed = probed || rf.Expr.GetCol().GetName() == "pid"
+				}
+			}
+			require.Equal(t, tc.wantProbe, probed)
+		})
+	}
+}
+
+func TestDeleteCascadeComponent(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	cleanupMockProcess(t, mock.ctxt.GetProcess())
+	root := mock.ctxt.tables["replace_fk_p"]
+	a, b := mock.ctxt.tables["replace_fk_c"], mock.ctxt.tables["replace_fk_cc"]
+	root.RefChildTbls = []uint64{a.TblId, b.TblId}
+	for _, pair := range [][2]*TableDef{{a, b}, {b, a}} {
+		child, other := pair[0], pair[1]
+		child.RefChildTbls = []uint64{other.TblId}
+		child.Fkeys[0].ForeignTbl = root.TblId
+		child.Fkeys[0].OnDelete = plan.ForeignKeyDef_CASCADE
+		child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
+			Name: "peer", Cols: []uint64{child.Cols[0].ColId},
+			ForeignTbl: other.TblId, ForeignCols: []uint64{other.Cols[0].ColId},
+			OnDelete: plan.ForeignKeyDef_CASCADE,
+		})
+	}
+	// One edge references a non-unique prefix of (id, pid). Both the
+	// direct edge and the grouped prefix must share the same frontier.
+	b.Pkey.Names = []string{"id", "pid"}
+	for _, sql := range []string{"delete from replace_fk_p where id = 1", "replace into replace_fk_p values (1,'x')"} {
+		p, err := runOneStmt(mock, t, sql)
+		require.NoError(t, err)
+		var closures int
+		for _, n := range p.GetQuery().Nodes {
+			if n.NodeType == plan.Node_RECURSIVE_CTE {
+				require.True(t, n.RecursiveUnionDistinct)
+				require.Len(t, n.ProjectList, 2)
+				closures++
+			}
+		}
+		require.Equal(t, 1, closures, sql)
+		require.True(t, queryDeletesTable(p.GetQuery(), a.Name))
+		require.True(t, queryDeletesTable(p.GetQuery(), b.Name))
+	}
+}
+
+func TestDeleteCascadeBackEdge(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	cleanupMockProcess(t, mock.ctxt.GetProcess())
+	parent, child := mock.ctxt.tables["replace_fk_p"], mock.ctxt.tables["replace_fk_c"]
+	child.RefChildTbls = []uint64{parent.TblId}
+	parent.Fkeys = []*plan.ForeignKeyDef{{
+		Name: "back", Cols: []uint64{parent.Cols[0].ColId},
+		ForeignTbl: child.TblId, ForeignCols: []uint64{child.Cols[0].ColId},
+		OnDelete: plan.ForeignKeyDef_CASCADE,
+	}}
+
+	const replace = "replace into replace_fk_p values (1,'x')"
+	for _, tc := range []struct {
+		stmt    string
+		action  plan.ForeignKeyDef_RefAction
+		recheck bool
+	}{
+		{"delete from replace_fk_p where id = 1", plan.ForeignKeyDef_CASCADE, false},
+		{replace, plan.ForeignKeyDef_CASCADE, true},
+		{replace, plan.ForeignKeyDef_SET_NULL, false}, // child.pid changes, child.id survives
+	} {
+		child.Fkeys[0].OnDelete = tc.action
+		p, err := runOneStmt(mock, t, tc.stmt)
+		require.NoError(t, err, tc.stmt)
+		q := p.GetQuery()
+		requireQueryStepDependenciesAcyclic(t, q)
+		if tc.action == plan.ForeignKeyDef_CASCADE {
+			require.True(t, updateFkPlanContainsTypedAssert(q, "fk_action_not_supported"), tc.stmt)
+			require.True(t, hasJoinType(q, plan.Node_ANTI), tc.stmt)
+		}
+		// Admission is a filter earlier in the graph. A final check owns
+		// a violation step and needs no additional scan for a unique key.
+		var recheck bool
+		for _, step := range q.Steps {
+			root := q.Nodes[step]
+			if root.NodeType == plan.Node_PROJECT && fkNodeContainsTypedAssert(root, foreignKeyNoReferencedRowAssert) {
+				recheck = true
+				require.Zero(t, countReachableNodeType(&Query{Steps: []int32{step}, Nodes: q.Nodes}, plan.Node_TABLE_SCAN))
+			}
+		}
+		require.Equal(t, tc.recheck, recheck, "%s (%s)", tc.stmt, tc.action)
+	}
 }
 
 func TestDeleteSelfCascadeChecksReferences(t *testing.T) {
@@ -5030,10 +5210,21 @@ func TestReplaceSelfReferSetNullExcludesMainOldRow(t *testing.T) {
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	assert.True(t, queryUpdatesTable(query, "self_ref_cascade"))
+	assertExcludesDeletedChild(t, query)
+}
+
+func assertExcludesDeletedChild(t *testing.T, query *plan.Query) {
+	t.Helper()
 	assert.True(t, slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
-		return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_INNER && len(node.OnList) > 1
+		if node.NodeType != plan.Node_JOIN || (node.JoinType != plan.Node_MARK && node.JoinType != plan.Node_ANTI) {
+			return false
+		}
+		return slices.ContainsFunc(node.OnList, func(cond *plan.Expr) bool {
+			args := cond.GetF().GetArgs()
+			return len(args) == 2 && args[0].Typ.Id == int32(types.T_Rowid) && args[1].Typ.Id == int32(types.T_Rowid)
+		})
 	}),
-		"self-referencing SET NULL must exclude the old row owned by the main REPLACE")
+		"SET NULL must exclude deleted rows by physical identity")
 }
 
 func TestReplaceCascadeWinsOverSetNullForSameChildRow(t *testing.T) {
@@ -5065,10 +5256,7 @@ func TestReplaceCascadeWinsOverSetNullForSameChildRow(t *testing.T) {
 	query := logicPlan.GetQuery()
 	assert.True(t, queryUpdatesTable(query, "replace_fk_sc"))
 	assert.True(t, queryDeletesTable(query, "replace_fk_sc"))
-	assert.True(t, slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
-		return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_ANTI
-	}),
-		"SET NULL source must anti-join CASCADE-owned child rows")
+	assertExcludesDeletedChild(t, query)
 }
 
 func TestReplaceParentSideFKCombinesSetNullActions(t *testing.T) {
@@ -5097,23 +5285,19 @@ func TestReplaceParentSideFKCombinesSetNullActions(t *testing.T) {
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_sp VALUES (1, 'p1_new')")
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
-	updates := 0
-	foundPhysicalRowGrouping := false
+	// The same child row may match both constraints. Read it once and apply
+	// all changes before writing it back, even when both parents match.
+	scans, updates := 0, 0
 	for _, node := range query.Nodes {
-		if node.NodeType == plan.Node_AGG {
-			for _, groupExpr := range node.GroupBy {
-				if groupExpr.Typ.Id == int32(types.T_Rowid) {
-					foundPhysicalRowGrouping = true
-				}
-			}
+		if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef.GetName() == child.Name {
+			scans++
 		}
 		if node.NodeType == plan.Node_INSERT && node.InsertCtx != nil &&
-			node.InsertCtx.TableDef != nil && node.InsertCtx.TableDef.Name == "replace_fk_sc" {
+			node.InsertCtx.TableDef.GetName() == child.Name {
 			updates++
 		}
 	}
-	assert.True(t, foundPhysicalRowGrouping,
-		"combined SET NULL actions must group by Row_ID so physically distinct duplicate rows remain distinct")
+	require.Equal(t, 1, scans, "SET NULL actions on the same child should share one scan")
 	require.Equal(t, 1, updates,
 		"all SET NULL columns for one child row must be emitted by one base-table update")
 }
@@ -6917,16 +7101,18 @@ func Test_limitUint64(t *testing.T) {
 	}
 }
 
-// test canDeleteRewriteToTruncate
-func Test_bind_delete(t *testing.T) {
-	ctx := context.TODO()
-	ctrl := gomock.NewController(t)
-	compileCtx := NewMockCompilerContext2(ctrl)
-	compileCtx.EXPECT().ResolveVariable(gomock.Any(), gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
-	compileCtx.EXPECT().GetAccountId().Return(catalog.System_Account, moerr.NewInternalError(ctx, "no account id in context")).AnyTimes()
-	dmlCtx := &DMLContext{}
-	_, err := canDeleteRewriteToTruncate(compileCtx, dmlCtx)
-	assert.Error(t, err)
+func TestDeleteTruncateLookupErrors(t *testing.T) {
+	ctx := NewMockCompilerContext2(gomock.NewController(t))
+	failure := moerr.NewInternalError(t.Context(), "lookup failed")
+	ctx.EXPECT().GetAccountId().Return(uint32(0), failure)
+	allowed, err := canDeleteRewriteToTruncate(ctx, &TableDef{TableType: catalog.SystemClusterRel}, &ObjectRef{})
+	require.ErrorIs(t, err, failure)
+	require.False(t, allowed)
+
+	ctx.EXPECT().ResolveVariable("delete_opt_to_truncate", true, false).Return(nil, failure)
+	allowed, err = canDeleteRewriteToTruncate(ctx, &TableDef{}, &ObjectRef{})
+	require.ErrorIs(t, err, failure)
+	require.False(t, allowed)
 }
 
 // findDedupJoinCaptureList walks the plan looking for the DEDUP JOIN whose

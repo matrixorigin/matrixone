@@ -120,7 +120,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 	}
 }
 
-func TestUnrestrictedDeleteKeepsReferencedTableIdentity(t *testing.T) {
+func TestDeleteTruncateEligibility(t *testing.T) {
 	for _, route := range []struct {
 		name  string
 		build func(CompilerContext, *tree.Delete) (*Plan, error)
@@ -133,18 +133,33 @@ func TestUnrestrictedDeleteKeepsReferencedTableIdentity(t *testing.T) {
 		}},
 	} {
 		for _, tc := range []struct {
-			name        string
-			referenced  bool
-			canTruncate bool
+			name                                          string
+			referenced, temporary, checksOff, canTruncate bool
 		}{
-			{name: "referenced", referenced: true},
-			{name: "unreferenced", canTruncate: true},
+			{name: "referenced with checks off", referenced: true, checksOff: true},
+			{name: "unreferenced with checks off", checksOff: true, canTruncate: true},
+			{name: "temporary", temporary: true},
+			{name: "permanent", canTruncate: true},
 		} {
 			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
 				mock := NewMockOptimizer(true)
-				mock.ctxt.ctx = context.WithValue(mock.ctxt.ctx, defines.DisableFkCheck{}, true)
+				table := mock.ctxt.tables["nation"]
+				table.IsTemporary = tc.temporary
+				if tc.checksOff {
+					mock.ctxt.ctx = context.WithValue(mock.ctxt.ctx, defines.DisableFkCheck{}, true)
+				}
 				if tc.referenced {
-					mock.ctxt.tables["nation"].RefChildTbls = []uint64{mock.ctxt.tables["region"].TblId}
+					table.RefChildTbls = []uint64{mock.ctxt.tables["region"].TblId}
+				}
+				// A row-only target must not depend on the truncate setting.
+				if !tc.canTruncate {
+					vars := mock.ctxt
+					mock.ctxt.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+						if name == "delete_opt_to_truncate" {
+							return nil, moerr.NewInternalError(t.Context(), "unexpected truncate setting lookup")
+						}
+						return vars.ResolveVariable(name, system, global)
+					}
 				}
 				stmt, err := mysql.ParseOne(t.Context(), "delete from nation", 1)
 				require.NoError(t, err)

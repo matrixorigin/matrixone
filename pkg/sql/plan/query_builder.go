@@ -168,7 +168,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2NodeID:                       make(map[int32]int32),
 		isPrepareStatement:               isPrepareStatement,
 		bindingSetExpression:             bindingSetExpression,
-		deleteNode:                       make(map[uint64]int32),
+		deleteStreams:                    make(map[uint64]deleteStream),
 		skipStats:                        skipStats,
 		optimizationHistory:              make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -3159,6 +3159,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
 		exprs := node.ProjectList
+		if node.UpdateUniqueCtx.GetKeepLast() {
+			// The final ownership flag is produced by UPDATE_UNIQUE itself.
+			// Only the preceding key and payload columns belong to the child.
+			exprs = exprs[:len(exprs)-1]
+		}
 		if node.NodeType == plan.Node_PRE_INSERT_UK {
 			actions := node.PreInsertUkCtx.GetOdkuActions()
 			if actions == nil {

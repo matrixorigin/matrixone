@@ -295,7 +295,7 @@ func (builder *QueryBuilder) appendIrregularMaintSource(
 ) int32 {
 	// forceMaterialize materializes the image even with no irregular indexes, so
 	// DML RETURNING can read the same final new-row image (irregularMaintIndexes is
-	// empty, so finishIrregularIndexMaintenance stays a no-op).
+	// empty, so finishIndexMaintenance stays a no-op).
 	if len(irregularIndexes) == 0 && !forceMaterialize {
 		return newRowImageID
 	}
@@ -303,7 +303,7 @@ func (builder *QueryBuilder) appendIrregularMaintSource(
 	sinkTag := builder.genNewBindTag()
 	sinkID := appendSinkNodeWithTag(builder, bindCtx, newRowImageID, sinkTag)
 	if forceMaterialize {
-		builder.preserveReturningSinkProjection(sinkID)
+		builder.keepSinkColumns(sinkID)
 	}
 	maintStep := builder.appendStep(sinkID)
 
@@ -441,6 +441,36 @@ func (builder *QueryBuilder) appendResolvedIrregularMaintSource(
 	builder.irregularMaintObjRef = objRef
 
 	return builder.appendTaggedSinkScan(bindCtx, joinStep, finalProjTag), nil
+}
+
+func (builder *QueryBuilder) recordDeleteIndexMaintenance(
+	step int32,
+	indexes []*plan.IndexDef,
+	tableDef *plan.TableDef,
+	objRef *plan.ObjectRef,
+	pkPos int32,
+) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	if tableDef.Pkey == nil {
+		return moerr.NewInternalError(builder.GetContext(), "DELETE irregular maintenance requires a primary key")
+	}
+	pkColIdx, ok := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
+	if !ok || pkColIdx < 0 || int(pkColIdx) >= len(tableDef.Cols) {
+		return moerr.NewInternalError(builder.GetContext(), "DELETE cannot locate irregular maintenance primary key")
+	}
+	maintTableDef := *tableDef
+	maintTableDef.Indexes = indexes
+	builder.irregularMaintSourceStep = step
+	if err := builder.recordIrregularDeleteKey(step, pkPos); err != nil {
+		return err
+	}
+	builder.irregularMaintIndexes = indexes
+	builder.irregularMaintTableDef = &maintTableDef
+	builder.irregularMaintObjRef = objRef
+	builder.irregularMaintSkipInsert = true
+	return nil
 }
 
 func (builder *QueryBuilder) recordIrregularDeleteKey(step, pkPos int32) error {
@@ -905,13 +935,28 @@ func (builder *QueryBuilder) buildIrregularMasterDeleteByPk(bindCtx *BindContext
 	return nil
 }
 
-// finishIrregularIndexMaintenance appends the irregular-index maintenance
-// sub-plans after createQuery and runs the same post-processing the legacy insert
-// path uses (reduceSinkSinkScanNodes + tempOptimizeForDML). It is a no-op when the
-// table has no irregular indexes. Shared by the modern INSERT and LOAD paths.
-func (builder *QueryBuilder) finishIrregularIndexMaintenance(query *plan.Query, bindCtx *BindContext) error {
-	if len(builder.irregularMaintIndexes) == 0 {
+// finishIndexMaintenance binds positional readers to the physical action
+// rows after createQuery, then optimizes the completed DML graph once.
+func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *BindContext) error {
+	if len(builder.irregularMaintIndexes) == 0 && len(builder.fkWriters) == 0 {
+		// Cascade discovery materializes potential fan-outs. Once all FK
+		// readers are known, fold single-reader exchanges even when there
+		// are no secondary indexes to maintain.
+		if query.HasForeignKeyAction && query.StmtType == plan.Query_DELETE {
+			reduceSinkSinkScanNodes(query)
+		}
 		return nil
+	}
+	for i := range builder.fkWriters {
+		action := &builder.fkWriters[i]
+		if err := buildDeleteIndexPlans(builder.compCtx, builder, bindCtx, action, false); err != nil {
+			return err
+		}
+		if action.updateColLength > 0 {
+			if err := buildUpdateInsertPlan(builder.compCtx, builder, bindCtx, action, false); err != nil {
+				return err
+			}
+		}
 	}
 	if len(builder.irregularMaintIndexes) > 0 {
 		if err := builder.buildIrregularIndexMaintenance(bindCtx); err != nil {
@@ -1265,15 +1310,21 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 	childColPos func(colName string) int32,
 ) (int32, []*plan.Expr, error) {
 	selectNode := builder.updateInputProjectNode(lastNodeID)
-	return builder.appendModernChildFkMarkOksWithInput(bindCtx, tableDef, lastNodeID, selectTag, childColPos, true, selectNode.ProjectList)
+	return builder.appendChildFKChecks(bindCtx, tableDef, lastNodeID, selectTag, childColPos, fkCheckInput, selectNode.ProjectList)
 }
-func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindContext, tableDef *plan.TableDef, lastNodeID, selectTag int32, childColPos func(string) int32, lockRows bool, inputProject []*plan.Expr) (int32, []*plan.Expr, error) {
-	selectNode := &plan.Node{ProjectList: inputProject}
-	inputTypes := make([]plan.Type, len(selectNode.ProjectList))
-	for i, expr := range selectNode.ProjectList {
-		inputTypes[i] = expr.Typ
-	}
 
+type childFKCheckMode uint8
+
+const (
+	fkCheckInput childFKCheckMode = iota
+	fkCheckODKU
+	fkCheckCascade
+)
+
+func (builder *QueryBuilder) appendChildFKChecks(
+	bindCtx *BindContext, tableDef *plan.TableDef, lastNodeID, selectTag int32,
+	childColPos func(string) int32, mode childFKCheckMode, inputProject []*Expr,
+) (int32, []*Expr, error) {
 	id2name := make(map[uint64]string, len(tableDef.Cols))
 	for _, col := range tableDef.Cols {
 		id2name[col.ColId] = col.Name
@@ -1282,16 +1333,19 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 	nonSelfFks := make([]*plan.ForeignKeyDef, 0, len(tableDef.Fkeys))
 	for _, fk := range tableDef.Fkeys {
 		if fk.ForeignTbl != 0 {
+			if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+				return 0, nil, moerr.NewInternalErrorf(builder.GetContext(), "inconsistent foreign key columns for %s", tableDef.Name)
+			}
 			nonSelfFks = append(nonSelfFks, fk)
 		}
 	}
 	if len(nonSelfFks) == 0 {
 		return lastNodeID, nil, nil
 	}
-	lockForeignKeys := lockRows
+	lockForeignKeys := mode != fkCheckODKU
 	if proc := builder.compCtx.GetProcess(); proc != nil {
 		if txnOp := proc.GetTxnOperator(); txnOp != nil {
-			lockForeignKeys = lockRows && txnOp.Txn().IsPessimistic()
+			lockForeignKeys = lockForeignKeys && txnOp.Txn().IsPessimistic()
 		}
 	}
 
@@ -1397,7 +1451,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 			childExprs := make([]*plan.Expr, len(fk.Cols))
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
-				childExpr := &plan.Expr{Typ: inputTypes[pos], Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				childExpr := &plan.Expr{Typ: inputProject[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
 					RelPos: selectTag, ColPos: int32(pos),
 				}}}
 				var parentCol *plan.ColDef
@@ -1536,7 +1590,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 		lockSinkID := appendSinkNodeWithTag(builder, bindCtx, lastNodeID, selectTag)
 		lockStep := builder.appendStep(lockSinkID)
 		lastNodeID = builder.appendTaggedSinkScan(bindCtx, lockStep, selectTag)
-		selectNode = builder.qry.Nodes[lastNodeID]
+		inputProject = builder.qry.Nodes[lastNodeID].ProjectList
 	}
 	oks := make([]*plan.Expr, 0, len(nonSelfFks))
 	for _, fk := range validationFks {
@@ -1568,15 +1622,18 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "unknown FK child column")
 			}
 			childPos := childColPos(childName)
-			if childPos < 0 || int(childPos) >= len(selectNode.ProjectList) {
+			if childPos < 0 || int(childPos) >= len(inputProject) {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "invalid FK input column position")
 			}
-			childTyp := selectNode.ProjectList[childPos].Typ
-			parentPos := parentColId2Pos[fk.ForeignCols[k]]
+			childTyp := inputProject[childPos].Typ
+			parentPos, exists := parentColId2Pos[fk.ForeignCols[k]]
+			if !exists {
+				return 0, nil, moerr.NewInternalErrorf(builder.GetContext(), "foreign-key parent column %d not found", fk.ForeignCols[k])
+			}
 			parentTyp := parentTableDef.Cols[parentPos].Typ
 
-			childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(childPos)}}}
-			parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
+			childExpr := GetColExpr(childTyp, selectTag, childPos)
+			parentExpr := GetColExpr(parentTyp, parentTag, int32(parentPos))
 			cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
 			if err != nil {
 				return 0, nil, err
@@ -1589,15 +1646,13 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 			nullConds = append(nullConds, nullCond)
 		}
 
-		markNodeID, markExpr, err := builder.insertMarkJoin(lastNodeID, parentScanID, joinPreds, nil, false, bindCtx)
+		var ok *Expr
+		lastNodeID, ok, err = builder.appendChildFKMatch(bindCtx, lastNodeID, parentScanID, fk, joinPreds, mode)
 		if err != nil {
 			return 0, nil, err
 		}
-		lastNodeID = markNodeID
 
-		// Row is valid when the parent exists (MARK marker is TRUE) or any FK column is
-		// NULL (constraint not enforced under MATCH SIMPLE).
-		ok := markExpr
+		// MATCH SIMPLE exempts a child with any NULL component.
 		for _, nc := range nullConds {
 			ok, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{ok, nc})
 			if err != nil {
@@ -1608,6 +1663,58 @@ func (builder *QueryBuilder) appendModernChildFkMarkOksWithInput(bindCtx *BindCo
 	}
 
 	return lastNodeID, oks, nil
+}
+
+func exactFKColumnEqualities(predicates []*Expr) bool {
+	for _, pred := range predicates {
+		fn := pred.GetF()
+		if !repeatableEquality(pred) || fn.Args[0].GetCol() == nil || fn.Args[1].GetCol() == nil ||
+			!exactHashJoinEquality(fn.Args[0], fn.Args[1]) {
+			return false
+		}
+	}
+	return true
+}
+
+// A cascade has already chosen its rows. It can build on those rows and
+// stream the parent, provided each row can have at most one witness.
+// Preserve input order for admission and multiplicity for non-unique keys.
+func (builder *QueryBuilder) appendChildFKMatch(
+	ctx *BindContext, child, parent int32, fk *plan.ForeignKeyDef, predicates []*Expr, mode childFKCheckMode,
+) (int32, *Expr, error) {
+	if mode == fkCheckCascade && exactFKColumnEqualities(predicates) {
+		unique, err := updateParentReferenceIsUnique(builder.GetContext(), builder.qry.Nodes[parent].TableDef, fk.ForeignCols)
+		if err != nil {
+			return 0, nil, err
+		}
+		if unique {
+			join := &Node{
+				NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT,
+				Children: []int32{child, parent}, OnList: predicates, SpillMem: builder.joinSpillMem,
+			}
+			if builder.sinkColRef != nil {
+				// Positional actions are added after join ordering.
+				join.Children[0], join.Children[1] = parent, child
+				join.JoinType, join.IsRightJoin = plan.Node_RIGHT, true
+			}
+			node := builder.appendNode(join, ctx)
+			// Equality rejects NULL. After outer null extension a non-NULL
+			// parent component therefore identifies a complete match.
+			witness := DeepCopyExpr(predicates[0].GetF().Args[1])
+			witness.Typ.NotNullable = false
+			ok, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{witness})
+			return node, ok, err
+		}
+	}
+	return builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
+}
+
+func (builder *QueryBuilder) assertParentExists(ok *Expr) (*Expr, error) {
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+		ok,
+		makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails"),
+		makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
+	})
 }
 
 // buildModernChildFkAssert enforces the modern plain-INSERT child→parent foreign-key
@@ -1643,12 +1750,9 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 		return lastNodeID, selectTag, nil // only self-referencing FKs: nothing to assert here
 	}
 
-	errExpr := makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails")
 	assertConds := make([]*plan.Expr, len(oks))
 	for i, ok := range oks {
-		assertConds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*plan.Expr{
-			ok, DeepCopyExpr(errExpr), makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
-		})
+		assertConds[i], err = builder.assertParentExists(ok)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -2934,7 +3038,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			newProjList = append(newProjList, deferredKeep)
 		}
 		selectTag = finalProjTag
-		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys)
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, &plan.UpdateUniqueCtx{})
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
@@ -2943,7 +3047,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// The FK check runs over this final image (the statement's own rows), not a
 		// whole-table DetectSql, so it never false-positives on unrelated orphan rows
 		// (e.g. inserted earlier under FOREIGN_KEY_CHECKS=0) and its cost does not
-		// scale with table size. It is deferred to finishIrregularIndexMaintenance
+		// scale with table size. It is deferred to finishIndexMaintenance
 		// (post-createQuery) like the plain-INSERT FK check.
 		odkuNeedFkCheck, err := builder.modernInsertFkCheckEnabled(tableDef)
 		if err != nil {
@@ -4127,7 +4231,7 @@ func (builder *QueryBuilder) restoreDMLOrder(bindCtx *BindContext, lastNodeID in
 
 // projectInsertRows keeps writer slots stable. Reuse projected columns for
 // plain keys and add private input slots only for computed comparison keys.
-func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr) int32 {
+func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, cols, keys []*plan.Expr, admission *plan.UpdateUniqueCtx) int32 {
 	project := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{id},
 		BindingTags: []int32{tag}, ProjectList: cols}
 	if len(keys) == 0 {
@@ -4146,14 +4250,22 @@ func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, 
 		}
 		if pos < 0 {
 			pos = len(project.ProjectList)
-			project.ProjectList = append(project.ProjectList, key)
+			// Normalization can wrap a column already in the projection.
+			// Each occurrence is remapped in place and must own its reference.
+			project.ProjectList = append(project.ProjectList, DeepCopyExpr(key))
 		}
 		positions[i].Proposed = int32(pos)
 	}
 	id = builder.appendNode(project, ctx)
+	output := getProjectionByLastNodeWithTag(builder, id, inputTag)
+	admission.RowId, admission.Active, admission.Keys = -1, -1, positions
+	if admission.KeepLast {
+		// REPLACE still needs every input row for matching stored victims.
+		output = append(output, GetColExpr(constTrue.Typ, 0, int32(len(output))))
+	}
 	return builder.appendNode(&plan.Node{
 		NodeType: plan.Node_UPDATE_UNIQUE, Children: []int32{id}, BindingTags: []int32{tag},
-		ProjectList:     getProjectionByLastNodeWithTag(builder, id, inputTag),
-		UpdateUniqueCtx: &plan.UpdateUniqueCtx{RowId: -1, Active: -1, Keys: positions},
+		ProjectList:     output,
+		UpdateUniqueCtx: admission,
 	}, ctx)
 }

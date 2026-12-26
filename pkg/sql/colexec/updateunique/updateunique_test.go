@@ -236,8 +236,16 @@ func (child *lateFailure) Call(proc *process.Process) (vm.CallResult, error) {
 }
 
 func TestAdmissionLateErrorAndReuse(t *testing.T) {
+	t.Run("update", func(t *testing.T) { testAdmissionLateErrorAndReuse(t, false) })
+	t.Run("replace", func(t *testing.T) { testAdmissionLateErrorAndReuse(t, true) })
+}
+
+func testAdmissionLateErrorAndReuse(t *testing.T, replace bool) {
 	proc := testutil.NewProcess(t)
 	op, _, account := admissionOperator(t, proc)
+	if replace {
+		op.RowID, op.Active, op.KeepLast = -1, -1, true
+	}
 	input := admissionBatch(t, proc.Mp(), admissionRow{id: 1, active: true, oldU: 10, newU: 11, oldV: 100, newV: 101})
 	child := &lateFailure{MockOperator: colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}), err: moerr.NewTxnNeedRetry(proc.Ctx)}
 	t.Cleanup(func() { child.Free(proc, false, nil) })
@@ -260,19 +268,28 @@ func TestAdmissionLateErrorAndReuse(t *testing.T) {
 	require.True(t, vector.GetFixedAtNoTypeCheck[bool](result.Batch.Vecs[10], 0))
 }
 
-func TestAdmissionCancelledBeforeInput(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	ctx, cancel := context.WithCancel(proc.Ctx)
-	proc.Ctx = ctx
-	op, _, account := admissionOperator(t, proc)
-	child := colexec.NewMockOperator()
-	op.AppendChild(child)
-	require.NoError(t, op.Prepare(proc))
-	cancel()
-	result, err := op.Call(proc)
-	require.Nil(t, result.Batch)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, account.Snapshot().Used)
+func TestAdmissionCancellation(t *testing.T) {
+	for _, atEnd := range []bool{false, true} {
+		proc := testutil.NewProcess(t)
+		ctx, cancel := context.WithCancel(proc.Ctx)
+		proc.Ctx = ctx
+		op, _, account := admissionOperator(t, proc)
+		child := colexec.NewMockOperator()
+		t.Cleanup(func() { child.Free(proc, false, nil) })
+		if atEnd {
+			op.RowID, op.Active, op.KeepLast = -1, -1, true
+			input := admissionBatch(t, proc.Mp(), admissionRow{id: 1, newU: 10, newV: 20})
+			child.WithBatchs([]*batch.Batch{input}).WithEndOfDataCallback(cancel)
+		} else {
+			cancel()
+		}
+		op.AppendChild(child)
+		require.NoError(t, op.Prepare(proc))
+		result, err := op.Call(proc)
+		require.Nil(t, result.Batch)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, account.Snapshot().Used)
+	}
 }
 
 func TestInsertIgnoreReservesOnlySurvivingRowsAcrossBatches(t *testing.T) {
@@ -301,4 +318,87 @@ func TestInsertIgnoreReservesOnlySurvivingRowsAcrossBatches(t *testing.T) {
 	result, err = op.Call(proc)
 	require.NoError(t, err)
 	require.Nil(t, result.Batch)
+}
+
+// All rows still participate in snapshot deletion. A later batch must
+// invalidate a victim without reviving its predecessor on the other key.
+func TestReplaceClaimsAcrossBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op, _, account := admissionOperator(t, proc)
+	op.RowID, op.Active, op.KeepLast = -1, -1, true
+	first := admissionBatch(t, proc.Mp(),
+		admissionRow{id: 1, newU: 1, newV: 10},
+		admissionRow{id: 2, newU: 2, newV: 20})
+	// Row 3 replaces row 2 on V, then loses to row 4 on U.
+	second := admissionBatch(t, proc.Mp(),
+		admissionRow{id: 3, newU: 3, newV: 20},
+		admissionRow{id: 4, newU: 3, newV: 30})
+	// The first batch's unmodified owner must still be found.
+	third := admissionBatch(t, proc.Mp(),
+		admissionRow{id: 5, newU: 1, newV: 40},
+		admissionRow{id: 6, newU: 4, newV: 50})
+	// A borrowed vector may extend past the logical end of the batch.
+	require.NoError(t, vector.AppendFixed(third.Vecs[4], int32(4), false, proc.Mp()))
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second, third})
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	for i, expected := range [][]bool{{false, false}, {false, true}, {true, true}} {
+		result, err := op.Call(proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.Equal(t, 2, result.Batch.RowCount())
+		for row, accepted := range expected {
+			require.Equal(t, updateLedgerRow(uint32(2*i+row+1)), vector.GetFixedAtNoTypeCheck[types.Rowid](result.Batch.Vecs[0], row))
+			require.Equal(t, accepted, vector.GetFixedAtNoTypeCheck[bool](result.Batch.Vecs[10], row))
+		}
+	}
+	result, err := op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecStop, result.Status)
+	require.Zero(t, account.Snapshot().Used)
+}
+
+// A later input may be a different new row with the same snapshot match.
+// The incoming values must survive even when the entire old image is cleared.
+func TestReplaceMatchesAcrossBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op, _, account := admissionOperator(t, proc)
+	op.RowID, op.Active, op.MatchStart = -1, -1, 1
+	op.Keys = []Key{{Proposed: 1}}
+	input := func(ids ...uint32) *batch.Batch {
+		b := batch.NewWithSize(3)
+		b.Vecs[0] = vector.NewVec(types.T_uint32.ToType())
+		b.Vecs[1] = vector.NewVec(types.T_Rowid.ToType())
+		b.Vecs[2] = vector.NewVec(types.T_varchar.ToType())
+		for i, id := range ids {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], uint32(i), false, proc.Mp()))
+			require.NoError(t, vector.AppendFixed(b.Vecs[1], updateLedgerRow(id), id == 0, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(b.Vecs[2], []byte("old key"), id == 0, proc.Mp()))
+		}
+		b.SetRowCount(len(ids))
+		return b
+	}
+	miss, first, second := input(0, 0), input(7), input(7, 9, 0, 9)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{miss, first, second})
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	out, err := op.Call(proc)
+	require.NoError(t, err)
+	require.Same(t, miss, out.Batch)
+	require.Zero(t, account.Snapshot().Used, "unmatched rows need no hash table")
+	out, err = op.Call(proc)
+	require.NoError(t, err)
+	require.False(t, out.Batch.Vecs[1].IsNull(0))
+	out, err = op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, 4, out.Batch.RowCount())
+	require.Equal(t, []uint32{0, 1, 2, 3}, vector.MustFixedColNoTypeCheck[uint32](out.Batch.Vecs[0]))
+	for row, missing := range []bool{true, false, true, true} {
+		for _, col := range out.Batch.Vecs[1:] {
+			require.Equal(t, missing, col.IsNull(uint64(row)))
+		}
+	}
+	require.False(t, second.Vecs[1].IsNull(0), "must not mutate the borrowed input")
 }

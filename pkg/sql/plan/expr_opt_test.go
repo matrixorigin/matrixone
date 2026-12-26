@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -29,9 +30,33 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConstantFoldDefersRowAssertions(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, tc := range []struct {
+		name string
+		code uint16
+	}{
+		{"assert", moerr.ErrFKRowIsReferenced},
+		{"_check_constraint_assert", moerr.ErrConstraintViolation},
+	} {
+		args := []*Expr{makePlan2BoolConstExprWithType(false), makePlan2StringConstExprWithType("constraint failed")}
+		if tc.name == "assert" {
+			args = append(args, makePlan2StringConstExprWithType(foreignKeyRowIsReferencedAssert))
+		}
+		expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.name, args)
+		require.NoError(t, err)
+		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
+		require.NoError(t, err)
+		_, _, err = colexec.GetReadonlyResultFromNoColumnExpression(proc, folded)
+		require.True(t, moerr.IsMoErrCode(err, tc.code), "%s: %v", tc.name, err)
+	}
+}
 
 func TestDoMergeFiltersOnCompositeKeyKeepsNonSortKeyRanges(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
