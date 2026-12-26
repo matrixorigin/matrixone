@@ -567,8 +567,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 		})
 		t.Run("quotient predicate is independent of other rows", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=27")
-			exec(t, "create table quotient_batch (id int, n bigint, d decimal(28,0))")
-			exec(t, "insert into quotient_batch values (1, 0, '1000000000000000000000000000')")
+			exec(t, "create table quotient_batch (id int, n bigint, d decimal(28,0), hits int default 0)")
+			exec(t, "insert into quotient_batch(id,n,d) values (1, 0, '1000000000000000000000000000')")
 			check := func() {
 				t.Helper()
 				var id, positive int
@@ -578,10 +578,14 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.Equal(t, 1, id)
 				require.Equal(t, "0."+strings.Repeat("0", 26)+"1", value)
 				require.Equal(t, 1, positive)
+				exec(t, "update quotient_batch set hits=hits+1 where (n+3/4)/d > 0")
 			}
 			check()
-			exec(t, "insert into quotient_batch values (2, 1000000000000, '1000000000000000000000000000')")
+			exec(t, "insert into quotient_batch(id,n,d) values (2, 1000000000000, '1000000000000000000000000000')")
 			check()
+			var hits int
+			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
+			require.Equal(t, 2, hits)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

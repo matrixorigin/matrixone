@@ -532,7 +532,7 @@ func TestDecimal128OverDiv(t *testing.T) {
 	}
 }
 
-func TestDecimal128Div128TruncLargeCoefficients(t *testing.T) {
+func TestDecimal128DivisionLargeCoefficients(t *testing.T) {
 	fromBig := func(value *big.Int) Decimal128 {
 		t.Helper()
 		if value.Sign() < 0 || value.BitLen() > 128 {
@@ -553,8 +553,12 @@ func TestDecimal128Div128TruncLargeCoefficients(t *testing.T) {
 		t.Helper()
 		got, err := fromBig(x).Div128Trunc(fromBig(y))
 		require.NoError(t, err)
-		want := new(big.Int).Quo(new(big.Int).Set(x), y)
+		want, rem := new(big.Int), new(big.Int)
+		want.QuoRem(x, y, rem)
 		require.Equal(t, want.String(), toBig(got).String())
+		mod, err := fromBig(x).Mod128(fromBig(y))
+		require.NoError(t, err)
+		require.Equal(t, rem.String(), toBig(mod).String())
 		// Rounded division and its in-place form must also handle a
 		// nonzero remainder when the unrounded quotient is zero.
 		want.Add(x, new(big.Int).Rsh(new(big.Int).Set(y), 1))
@@ -565,15 +569,18 @@ func TestDecimal128Div128TruncLargeCoefficients(t *testing.T) {
 		require.Equal(t, want.String(), toBig(got).String())
 		require.NoError(t, n.Div128InPlace(&d))
 		require.Equal(t, got, n)
+		require.Equal(t, fromBig(y), d)
 	}
 
-	for _, odd := range []int64{0, 1} {
-		d := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 90), big.NewInt(odd))
-		for _, offset := range []int64{-1, 0, 1} {
-			x := new(big.Int).Rsh(new(big.Int).Set(d), 1)
-			x.Add(x, big.NewInt(offset))
-			check(x, d)
-			check(new(big.Int).Add(x, d), d)
+	for _, shift := range []uint{63, 64, 90, 127} {
+		for _, delta := range []int64{-1, 0, 1} {
+			d := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), shift), big.NewInt(delta))
+			for _, offset := range []int64{-1, 0, 1} {
+				x := new(big.Int).Rsh(new(big.Int).Set(d), 1)
+				x.Add(x, big.NewInt(offset))
+				check(x, d)
+				check(new(big.Int).Add(x, d), d)
+			}
 		}
 	}
 	divisor := new(big.Int).SetUint64(10000000000000000001)
