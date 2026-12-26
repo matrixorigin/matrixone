@@ -177,7 +177,7 @@ func InformationSchemaColumnDataTypeSQL(encodedType, members string) string {
 	return "case when " + normal + " = 'BOOL' then 'tinyint' else lower(split_part(split_part(" + declared + ", '(', 1), ' ', 1)) end"
 }
 
-// InformationSchemaColumnsDataTypeDDL is the offset 13 COLUMNS definition.
+// InformationSchemaColumnsDataTypeDDL exposes lowercase base types in COLUMNS.
 // Preserve the earlier migration definitions when refreshing DATA_TYPE.
 func InformationSchemaColumnsDataTypeDDL() string {
 	return strings.Replace(InformationSchemaColumnsDeclaredMetadataDDL(),

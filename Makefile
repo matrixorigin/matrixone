@@ -401,12 +401,14 @@ build-typecheck: build
 # packages and reporting. Keep individual package timeouts independent.
 UT_HARD_TIMEOUT ?= 120m
 .PHONY: ut
-ut: config cgo thirdparties
+# The shared workflow has just run make config on this checkout. Local
+# callers still verify the module graph. cgo already depends on thirdparties.
+ut: $(if $(filter 1,$(UT_CONFIGURED)),,config) cgo
 	$(info [Unit testing])
 ifeq ($(UNAME_S),darwin)
-	@cd optools && ./run_ut.sh UT $(SKIP_TEST)
+	@cd optools && UT_NATIVE_READY=1 ./run_ut.sh UT $(SKIP_TEST)
 else
-	@cd optools && timeout --signal=TERM --kill-after=120s $(UT_HARD_TIMEOUT) ./run_ut.sh UT $(SKIP_TEST)
+	@cd optools && UT_NATIVE_READY=1 timeout --signal=TERM --kill-after=120s $(UT_HARD_TIMEOUT) ./run_ut.sh UT $(SKIP_TEST)
 endif
 
 ###############################################################################

@@ -210,6 +210,7 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 			require.NotNil(t, reader)
 			require.False(t, vector.Entries[1].done)
 			require.Equal(t, ownedBuffers+1, firstRead.calls)
+			firstReader := reader.(*bytesReadCloser)
 
 			vector.ReleaseReadResultOnError()
 			require.False(t, entry.done)
@@ -218,9 +219,12 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 			if tc.data == nil {
 				require.Nil(t, entry.Data)
 				require.Nil(t, reader)
+				require.Nil(t, firstReader.reader.Load(), "detach before freeing the disk buffer")
 			} else {
 				require.Same(t, &tc.data[0], &entry.Data[0])
-				require.NotNil(t, reader)
+				require.Same(t, firstReader, reader)
+				require.NotNil(t, firstReader.reader.Load())
+				require.NoError(t, reader.Close())
 			}
 
 			retry := &limitedReadAllocator{successes: ownedBuffers + 1}
@@ -386,4 +390,152 @@ func TestStreamConversionOnClose(t *testing.T) {
 		require.ErrorIs(t, <-done, io.ErrClosedPipe)
 		require.Nil(t, e.CachedData)
 	})
+}
+
+func TestIOEntryRawOutputAfterFailedBatch(t *testing.T) {
+	// The first disk hit owns a replacement buffer. The second read falls
+	// short after allocating its own. Neither may lose the raw destination.
+	a := &limitedReadAllocator{successes: 4}
+	ctx := context.WithValue(t.Context(), ioEntryAllocatorKey{}, a)
+	v := IOVector{Entries: []IOEntry{
+		{Size: 2, Data: []byte{}, ToCacheData: CacheOriginalData},
+		{Size: 2, Data: []byte("?"), ToCacheData: CacheOriginalData},
+	}}
+	defer v.Release()
+	read := func(index int, data string) error {
+		return v.Entries[index].readFrom(ctx, strings.NewReader(data), DefaultCacheDataAllocator())
+	}
+	require.NoError(t, read(0, "ab"))
+	require.ErrorIs(t, read(1, "c"), io.ErrUnexpectedEOF)
+	v.ReleaseReadResultOnError()
+	require.Equal(t, 2, a.releases)
+	require.Equal(t, []byte{}, v.Entries[0].Data)
+	require.Zero(t, cap(v.Entries[0].Data))
+	require.Equal(t, []byte("?"), v.Entries[1].Data)
+
+	for idx, want := range []string{"ef", "gh"} {
+		require.NoError(t, read(idx, want))
+		require.Equal(t, []byte(want), v.Entries[idx].Data)
+		require.Equal(t, []byte(want), v.Entries[idx].CachedData.Bytes())
+	}
+}
+
+// A retry can switch from a borrowed range to an allocated disk hit.
+// Only the value-only entry may be satisfied by the memory cache.
+func TestS3FSRawOutputAcrossCacheRetries(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+	}, CacheConfig{
+		MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
+		DiskPath:       ptrTo(t.TempDir()),
+		DiskCapacity:   ptrTo[toml.ByteSize](1 << 20),
+	}, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "obj", Policy: SkipAllCache,
+		Entries: []IOEntry{{Size: 9, Data: []byte("abcdefghi")}},
+	}))
+	request := func() IOVector {
+		return IOVector{FilePath: "obj", Policy: SkipFullFilePreloads, Entries: []IOEntry{
+			{Size: 4, Data: make([]byte, 1), ToCacheData: CacheOriginalData},
+			{Offset: 4, Size: 4, ToCacheData: CacheOriginalData},
+		}}
+	}
+	v := request()
+	defer v.Release()
+	fault := errors.New("writer failed")
+	var calls int
+	v.Entries = append(v.Entries, IOEntry{Offset: 8, Size: 1, WriterForRead: writerFunc(func(p []byte) (int, error) {
+		calls++
+		if calls <= 2 {
+			return 0, fault
+		}
+		return len(p), nil
+	})})
+
+	require.ErrorIs(t, fs.Read(ctx, &v), fault)
+	require.Equal(t, []byte("abcd"), v.Entries[0].Data)
+	v.ReleaseReadResultOnError()
+	require.NotNil(t, v.Entries[0].Data)
+	require.Nil(t, v.Entries[1].Data)
+
+	warm := request()
+	require.NoError(t, fs.Read(ctx, &warm))
+	warm.Release()
+	fs.diskCache.Flush(ctx)
+	require.ErrorIs(t, fs.Read(ctx, &v), fault)
+	require.Same(t, fs.diskCache, v.Entries[0].fromCache)
+	require.NotNil(t, v.Entries[0].releaseData)
+	require.Same(t, fs.memCache, v.Entries[1].fromCache)
+	v.ReleaseReadResultOnError()
+
+	require.NoError(t, fs.Read(ctx, &v))
+	require.Equal(t, []byte("abcd"), v.Entries[0].Data)
+	require.Equal(t, []byte("abcd"), v.Entries[0].CachedData.Bytes())
+	require.Nil(t, v.Entries[1].Data)
+	require.Equal(t, []byte("efgh"), v.Entries[1].CachedData.Bytes())
+}
+
+func TestFailedReadReleasesStreamAndConversion(t *testing.T) {
+	var stream io.ReadCloser
+	previous := &readCloser{closeFunc: func() error {
+		t.Error("closed a stream not installed by this read")
+		return nil
+	}}
+	var untouched io.ReadCloser = previous
+	v := IOVector{Entries: []IOEntry{
+		{Size: 3, ReadCloserForRead: &stream, ToCacheData: CacheOriginalData},
+		{Size: 1, ReadCloserForRead: &untouched},
+	}}
+	closes := 0
+	v.Entries[0].setReadCloser(t.Context(), &readCloser{
+		r: strings.NewReader("abc"),
+		closeFunc: func() error {
+			closes++
+			return nil
+		},
+	}, DefaultCacheDataAllocator())
+	// The caller consumed the first entry before cleaning up the failed
+	// batch. Closing the stream now completes its pending conversion.
+	data, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, []byte("abc"), data)
+	v.ReleaseReadResultOnError()
+	require.Nil(t, stream)
+	require.Nil(t, v.Entries[0].CachedData)
+	require.Same(t, previous, untouched)
+	v.ReleaseReadResultOnError()
+	require.Equal(t, 1, closes)
+}
+
+func TestFailedDiskReadOwnsOnlyItsPublishedReader(t *testing.T) {
+	allocator := &limitedReadAllocator{successes: 2}
+	ctx := context.WithValue(t.Context(), ioEntryAllocatorKey{}, allocator)
+	var out io.ReadCloser
+	v := IOVector{Entries: []IOEntry{{Size: 3, ReadCloserForRead: &out}}}
+	entry := &v.Entries[0]
+	require.NoError(t, entry.readFrom(ctx, strings.NewReader("abc"), nil))
+	original := out.(*bytesReadCloser)
+	replacement := newBytesReadCloser([]byte("xyz"))
+	defer replacement.Close()
+	out = replacement
+
+	// Even when the slot changes, detach the original reader before
+	// deallocating its backing buffer. Leave the new reader alone.
+	v.ReleaseReadResultOnError()
+	v.ReleaseReadResultOnError()
+	require.Nil(t, original.reader.Load())
+	require.Same(t, replacement, out)
+	require.Equal(t, 1, allocator.releases)
+
+	// A short read fails before publishing any reader.
+	require.ErrorIs(t, entry.readFrom(ctx, strings.NewReader("a"), nil), io.ErrUnexpectedEOF)
+	v.ReleaseReadResultOnError()
+	require.Same(t, replacement, out)
+	require.Equal(t, 2, allocator.releases)
+	got, err := io.ReadAll(out)
+	require.NoError(t, err)
+	require.Equal(t, "xyz", string(got))
 }
