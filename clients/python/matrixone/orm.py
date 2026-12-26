@@ -49,10 +49,11 @@ from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substi
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from functools import cached_property
+from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
 from sqlalchemy import Column
-from sqlalchemy.sql.elements import Label
+from sqlalchemy.sql.elements import ClauseElement, Label
 from sqlalchemy.sql.selectable import CTE as NativeCTE, TableClause
 from sqlalchemy.orm import ColumnProperty, InstrumentedAttribute
 
@@ -169,6 +170,28 @@ def _projection_entities(statement):
     return list(entities)
 
 
+def _outer_sources(expression):
+    """A nested SELECT owns its FROMs. A mapped scalar can still need an outer row."""
+    if type(expression) is LogicalIn:
+        expression = normalize_expression(expression.column)
+    if not isinstance(expression, ClauseElement):
+        return ()
+    sources = expression._from_objects
+    if not sources and isinstance(expression, Label):
+        owner, mapped = mapped_label(expression)
+        if mapped is not None:
+            return (owner.selectable,)
+    return sources
+
+
+def _missing_sources(required, visible):
+    from sqlalchemy.sql.base import _cloned_difference
+
+    # A JOIN exposes its members, an alias hides the underlying table.
+    known = [part._deannotate() for source in visible if source is not None for part in source._from_objects]
+    return _cloned_difference([source._deannotate() for source in required], known)
+
+
 def _projection_scope(entities, source, model=None):
     """Only constrain the root here. Joined subtypes belong in their ON clause."""
     for entity in entities:
@@ -201,7 +224,7 @@ def _project_columns(columns, query):
 
 
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
-    """Resolve projection and FROM once for every buffered query entry point."""
+    """Preserve the declared query source independently of later projections."""
     from sqlalchemy.sql import select
 
     if not columns:
@@ -232,7 +255,6 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
         if sources:
             query._source_selectable = query._root_selectable = sources[0]
             query._table_name = getattr(sources[0], 'name', None)
-            query._check_projection_sources = True
             if len(sources) == 1 and len(entities) == 1:
                 query._filter_entity = entities[0]
             # Retain the original source scope even if select() later replaces the output.
@@ -1027,7 +1049,6 @@ class BaseMatrixOneQuery:
         self._root_selectable = self._source_selectable
         self._joined_selectables = []
         self._raw_join_names = []
-        self._check_projection_sources = False
         self._filter_entity = None
         self._having_conditions = []
         self._having_params = []
@@ -1125,7 +1146,40 @@ class BaseMatrixOneQuery:
     def _read_columns(self):
         return entity_columns(self.model_class, _entity_info(self._read_entity), self._columns)
 
+    def _select_scope(self):
+        """Only SELECT can infer a missing FROM from a later clause."""
+        if self._root_selectable is not None or self._table_name is not None:
+            return self
+
+        # Derive a read scope for this build alone. Clearing ORDER BY or
+        # replacing a projection must not retain its table or create a DML target.
+        expressions = chain(
+            self._projection.columns,
+            self._where_conditions,
+            self._group_by_columns,
+            self._having_conditions,
+            self._order_by_columns,
+            (onclause for _, onclause, _ in self._joins),
+        )
+        required = [source for expression in expressions for source in _outer_sources(expression)]
+        if not required:
+            return self
+        roots = _missing_sources(required, self._joined_selectables)
+        if not roots:
+            return self
+        root = roots.pop()
+        if roots and _missing_sources(roots, [root]):
+            raise ValueError('Ambiguous query sources. Provide an explicit JOIN')
+        query = copy(self)
+        query._source_selectable = query._root_selectable = root
+        if self._table_alias:
+            query.alias(self._table_alias)
+        return query
+
     def _select_from(self):
+        if self._root_selectable is None and self._table_name is None and not self._joins and not self._table_alias:
+            if self._projection and not any(field.star for field in self._projection.fields):
+                return None
         # Scalar projections and mutations keep their original physical source.
         if not self._is_sqlalchemy_model or self._read_entity is self.model_class:
             return self._table_target()
@@ -1144,25 +1198,43 @@ class BaseMatrixOneQuery:
             return table
         return f"{table} AS {sql_identifier(self._table_alias)}" if self._table_alias else table
 
-    def _append_clause(self, attribute, render):
-        # One source of truth. SQLAlchemy expressions are compiled only when
-        # their enclosing statement and all its sources are known.
-        getattr(self, attribute).append(render)
+    def _clauses(self, attribute, *, predicate=False):
+        # Retain expressions until the final alias, JOIN and correlation scope is known.
+        def render(value):
+            if hasattr(value, 'compile'):
+                return self._compile(value, predicate=predicate)
+            return value() if callable(value) else value
 
-    def _clauses(self, attribute):
-        return [value() if callable(value) else value for value in getattr(self, attribute)]
+        return [render(value) for value in getattr(self, attribute)]
+
+    def _check_sources(self, sources, *, projection=False, join_limit=None):
+        if not sources or (len(sources) == 1 and sources[0] is self._source_selectable):
+            return
+        joins = self._joined_selectables[:join_limit]
+        raw = self._raw_join_names[: joins.count(None)]
+        if None in raw:
+            # An opaque SQL JOIN may expose names the builder cannot infer.
+            return
+        admitted = [self._source_selectable, self._root_selectable, *joins]
+        if projection and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
+            admitted.append(selectable_of(self._read_entity))
+        for source in _missing_sources(sources, admitted):
+            schema, name = getattr(source, 'schema', None), getattr(source, 'name', None)
+            if sum(n == name and (schema is None or db == schema) for db, n in raw) == 1:
+                continue
+            if self._query_type in ('UPDATE', 'DELETE'):
+                raise ValueError(
+                    'UPDATE/DELETE requires a single target. Use an explicit JOIN for a multi-table SELECT'
+                )
+            raise ValueError('Expression references an unavailable query source. Provide an explicit JOIN')
 
     def _compile(self, expression, params=(), *, projection=False, predicate=False, join_limit=None, dialect=None):
         from sqlalchemy import table
         from sqlalchemy.sql import visitors
-        from sqlalchemy.sql.elements import ClauseElement
-        from sqlalchemy.sql.selectable import FromClause, ScalarSelect, Select, TableClause
+        from sqlalchemy.sql.selectable import FromClause, ScalarSelect, Select
 
         if not (predicate and hasattr(expression, 'compile_for_query')):
             expression = normalize_expression(expression)
-        if projection and self._table_alias and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
-            source = selectable_of(self._read_entity)
-            expression = adapt_expression(expression, source, source.alias(self._table_alias))
         contextual_root = self._root_selectable
         if isinstance(self.model_class, str):
             nodes = list(visitors.iterate(expression)) if isinstance(expression, ClauseElement) else []
@@ -1194,6 +1266,11 @@ class BaseMatrixOneQuery:
                     contextual_root = table(parts[-1], schema=parts[0] if len(parts) == 2 else None)
                     if self._table_alias:
                         contextual_root = contextual_root.alias(self._table_alias)
+        if isinstance(expression, ClauseElement) and contextual_root is not None:
+            self._check_sources(_outer_sources(expression), projection=projection, join_limit=join_limit)
+        if projection and self._table_alias and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
+            source = selectable_of(self._read_entity)
+            expression = adapt_expression(expression, source, source.alias(self._table_alias))
         visible = ([] if contextual_root is None else [contextual_root]) + [
             source for source in self._joined_selectables[:join_limit] if source is not None
         ]
@@ -1246,10 +1323,10 @@ class BaseMatrixOneQuery:
     def _validate_discarded_projection(self):
         # Normal SELECTs validate fields during compilation. When only the
         # inferred FROM survives, check its inputs without evaluating binds.
-        if not self._check_projection_sources:
+        if self.model_class is not None or self._source_selectable is None:
             return
         from sqlalchemy.sql import visitors
-        from sqlalchemy.sql.elements import ClauseElement, ColumnClause
+        from sqlalchemy.sql.elements import ColumnClause
 
         for column in self._projection.columns:
             if not isinstance(column, ClauseElement):
@@ -1259,13 +1336,43 @@ class BaseMatrixOneQuery:
                     validate_alias_field(node)
 
     def _check_mutation_source(self):
-        from sqlalchemy.sql.selectable import TableClause
-
         _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions, self._ctes)
         self._validate_discarded_projection()
         source = self._physical_source()
         if source is not None and not isinstance(source, TableClause):
             raise ValueError('Derived query sources cannot mutate a physical table')
+        if self._projection:
+            self._check_write_projection()
+
+    def _check_write_projection(self):
+        """A replacement projection never retargets an UPDATE or DELETE."""
+        from sqlalchemy import select
+
+        error = 'UPDATE/DELETE requires a single target matching the original source'
+        expressions = []
+        for _, field in self._projection.result_slots(self._projection.fields):
+            if field.entity and self._is_sqlalchemy_model:
+                # The original entity may use a private inheritance join for reads.
+                if field.entity.target is not self._read_entity:
+                    raise ValueError(error)
+                continue
+            expression = field.entity.target if field.entity else field.expression
+            if expression is not None and not isinstance(expression, str):
+                expressions.append(expression)
+        if not expressions:
+            return
+
+        statement = select(*expressions)
+        sources = list(statement.get_final_froms())
+        # Mapped scalar subqueries have an owner even without an outer FROM.
+        sources.extend(selectable_of(entity) for entity in _projection_entities(statement))
+        if self._source_selectable is not None:
+            self._check_sources(sources)
+        elif sources and isinstance(self.model_class, str):
+            parts = identifier_parts(self._table_name, qualified=True)
+            target = parts if len(parts) == 2 else (None, parts[0])
+            if any(not isinstance(t, TableClause) or (t.schema, t.name) != target for t in sources):
+                raise ValueError(error)
 
     def _physical_source(self):
         from sqlalchemy.sql.selectable import AliasedReturnsRows
@@ -1443,62 +1550,67 @@ class BaseMatrixOneQuery:
         right = target._selectable if isinstance(target, CTE) else selectable_of(target)
         index = len(self._joined_selectables)
 
-        def inferred_condition():
-            from sqlalchemy import inspect
-            from sqlalchemy.sql.util import join_condition
-            from sqlalchemy.exc import NoForeignKeysError, AmbiguousForeignKeysError
-
-            root = self._root_selectable
-            root_info = inspect(self.model_class, raiseerr=False)
-            target_info = inspect(target, raiseerr=False)
-            if (
-                root_info is not None
-                and target_info is not None
-                and getattr(root_info, 'mapper', None) is getattr(target_info, 'mapper', None)
-                and getattr(root_info, 'mapper', None) is not None
-            ):
-                raise ValueError('Self JOIN inference requires an explicit ON clause')
-            if root is None or right is None:
-                raise ValueError('JOIN requires an explicit ON clause without mapped foreign keys')
-            sources = [root] + [source for source in self._joined_selectables[:index] if source is not None]
-            if any(right is source for source in sources):
-                raise ValueError('Self JOIN inference requires distinct selectables and an explicit ON clause')
-            candidates = []
-            for left in sources:
-                try:
-                    candidates.append(join_condition(left, right))
-                except NoForeignKeysError:
-                    continue
-                except AmbiguousForeignKeysError as error:
-                    raise ValueError('JOIN has ambiguous foreign keys; provide ON explicitly') from error
-            if len(candidates) != 1:
-                raise ValueError('JOIN requires one unambiguous foreign key relationship; provide ON explicitly')
-            return candidates[0]
-
         if onclause is None:
-            inferred_condition()  # Reject invalid admission before changing the query.
-
-        def render():
-            if isinstance(target, CTE):
-                source = sql_identifier(target.name)
-            elif right is not None:
-                source = compile_from(right)
-            else:
-                name = getattr(target, '_table_name', str(target))
-                source = name if isinstance(target, str) else sql_identifier(name, qualified=True)
-            clause = f'{kind} {source}'
-            condition = inferred_condition() if onclause is None else onclause
-            predicates = [self._compile(condition, predicate=True, join_limit=index + 1)]
-            subtype = _subtype_predicate(target)
-            if subtype is not None:
-                predicates.append(self._compile(subtype, predicate=True, join_limit=index + 1))
-            return clause + ' ON ' + conjoin_conditions(predicates)
-
-        self._append_clause('_joins', render)
+            # Reject invalid admission before changing the query.
+            self._select_scope()._infer_join(target, right, index)
+        self._joins.append((target, onclause, kind))
         self._joined_selectables.append(right)
         if right is None:
             self._raw_join_names.append(join_name(target))
+        if self._is_sqlalchemy_model:
+            # A mapped query follows its last JOIN. Column-only projections
+            # retain their inferred namespace and restricted alias fields.
+            self._filter_entity = target if _entity_info(target) is not None else self.model_class
         return self
+
+    def _infer_join(self, target, right, index):
+        from sqlalchemy import inspect
+        from sqlalchemy.sql.util import join_condition
+        from sqlalchemy.exc import NoForeignKeysError, AmbiguousForeignKeysError
+
+        root = self._root_selectable
+        root_info = inspect(self.model_class, raiseerr=False)
+        target_info = inspect(target, raiseerr=False)
+        if (
+            root_info is not None
+            and target_info is not None
+            and getattr(root_info, 'mapper', None) is getattr(target_info, 'mapper', None)
+            and getattr(root_info, 'mapper', None) is not None
+        ):
+            raise ValueError('Self JOIN inference requires an explicit ON clause')
+        if root is None or right is None:
+            raise ValueError('JOIN requires an explicit ON clause without mapped foreign keys')
+        sources = [root] + [source for source in self._joined_selectables[:index] if source is not None]
+        if any(right is source for source in sources):
+            raise ValueError('Self JOIN inference requires distinct selectables and an explicit ON clause')
+        candidates = []
+        for left in sources:
+            try:
+                candidates.append(join_condition(left, right))
+            except NoForeignKeysError:
+                continue
+            except AmbiguousForeignKeysError as error:
+                raise ValueError('JOIN has ambiguous foreign keys; provide ON explicitly') from error
+        if len(candidates) != 1:
+            raise ValueError('JOIN requires one unambiguous foreign key relationship; provide ON explicitly')
+        return candidates[0]
+
+    def _render_join(self, index, target, onclause, kind):
+        right = self._joined_selectables[index]
+        if isinstance(target, CTE):
+            source = sql_identifier(target.name)
+        elif right is not None:
+            source = compile_from(right)
+        else:
+            name = getattr(target, '_table_name', str(target))
+            source = name if isinstance(target, str) else sql_identifier(name, qualified=True)
+        clause = f'{kind} {source}'
+        condition = self._infer_join(target, right, index) if onclause is None else onclause
+        predicates = [self._compile(condition, predicate=True, join_limit=index + 1)]
+        subtype = _subtype_predicate(target)
+        if subtype is not None:
+            predicates.append(self._compile(subtype, predicate=True, join_limit=index + 1))
+        return clause + ' ON ' + conjoin_conditions(predicates)
 
     def innerjoin(self, target, onclause=None) -> "BaseMatrixOneQuery":
         """Add INNER JOIN clause - SQLAlchemy style (alias for join with isouter=False)"""
@@ -1526,10 +1638,7 @@ class BaseMatrixOneQuery:
             return self
         for column in columns:
             column = normalize_expression(column)
-            if hasattr(column, 'compile'):
-                self._append_clause('_group_by_columns', lambda c=column: self._compile(c))
-            else:
-                self._group_by_columns.append(str(column))
+            self._group_by_columns.append(column if hasattr(column, 'compile') else str(column))
         return self
 
     def having(self, condition, *params):
@@ -1537,7 +1646,9 @@ class BaseMatrixOneQuery:
         if not hasattr(condition, 'compile_for_query'):
             condition = normalize_expression(condition)
         if hasattr(condition, 'compile'):
-            self._append_clause('_having_conditions', lambda: self._compile(condition, params, predicate=True))
+            if params:
+                raise ValueError('SQLAlchemy expressions carry their own parameters')
+            self._having_conditions.append(condition)
         else:
             self._having_conditions.append(compile_predicate(condition, params))
         return self
@@ -1577,14 +1688,13 @@ class BaseMatrixOneQuery:
                 conditions.append(other)
             # Validate the whole call before publishing any additional clause.
             # Rendering stays deferred until aliases and joins are known.
-            for item in conditions:
-                self._append_clause('_where_conditions', lambda c=item: self._compile(c, predicate=True))
+            self._where_conditions.extend(conditions)
         else:
             self._where_conditions.append(compile_predicate(condition, params))
         return self
 
     def filter_by(self, **kwargs):
-        """Filter named columns; unknown model fields cannot broaden a query."""
+        """Filter model queries by the latest JOIN target, or the root for an unmapped JOIN."""
         entity = self._filter_entity
         if entity is not None:
             info = _entity_info(entity)
@@ -1614,8 +1724,7 @@ class BaseMatrixOneQuery:
                 return column + suffix
 
             renders.append(render)
-        for render in renders:
-            self._append_clause('_where_conditions', render)
+        self._where_conditions.extend(renders)
         return self
 
     def where(self, condition: str, *params) -> "BaseMatrixOneQuery":
@@ -1631,10 +1740,7 @@ class BaseMatrixOneQuery:
             return self
         for column in columns:
             column = normalize_expression(column)
-            if hasattr(column, 'compile'):
-                self._append_clause('_order_by_columns', lambda c=column: self._compile(c))
-            else:
-                self._order_by_columns.append(str(column))
+            self._order_by_columns.append(column if hasattr(column, 'compile') else str(column))
         return self
 
     def limit(self, count: int) -> "BaseMatrixOneQuery":
@@ -1648,7 +1754,7 @@ class BaseMatrixOneQuery:
         return self
 
     def _where_sql(self):
-        clauses = self._clauses('_where_conditions')
+        clauses = self._clauses('_where_conditions', predicate=True)
         if self._projection and self._is_sqlalchemy_model and self.model_class.__mapper__.polymorphic_on is not None:
             from sqlalchemy import select
 
@@ -1659,25 +1765,15 @@ class BaseMatrixOneQuery:
                 clauses.append(self._compile(predicate, predicate=True))
         return clauses
 
-    def _validate_projection_sources(self):
-        if self._check_projection_sources:
-            from sqlalchemy.sql import select
-
-            expressions = [normalize_expression(col) for col in self._projection.columns if not isinstance(col, str)]
-            sources = select(*expressions).get_final_froms() if expressions else []
-            admitted = [self._source_selectable] + self._joined_selectables
-            known = {id(source._deannotate()) for source in admitted if source is not None}
-            if any(id(source._deannotate()) not in known for source in sources):
-                raise ValueError('Ambiguous query sources; provide an explicit JOIN')
-
     @statement_compilation
     def _build_sql(self) -> tuple[str, List[Any]]:
-        """Build SQL query using unified SQL builder"""
+        """Build SQL in the final read scope without changing the original query."""
+        return self._select_scope()._render_select()
+
+    def _render_select(self):
         from .sql_builder import MatrixOneSQLBuilder
 
-        self._validate_projection_sources()
         builder = MatrixOneSQLBuilder()
-
         definitions = collect_native_ctes((self._root_selectable, *self._joined_selectables))
         for cte in self._ctes:
             cte_sql, cte_params = cte.as_sql()
@@ -1701,7 +1797,7 @@ class BaseMatrixOneQuery:
         builder._from_snapshot = None
 
         # Add JOIN clauses
-        builder._joins = self._clauses('_joins')
+        builder._joins = [self._render_join(i, *join) for i, join in enumerate(self._joins)]
 
         # Add WHERE conditions and parameters
         builder._where_conditions = self._where_sql()
@@ -1712,7 +1808,7 @@ class BaseMatrixOneQuery:
             builder.group_by(*self._clauses('_group_by_columns'))
 
         # Add HAVING conditions and parameters
-        builder._having_conditions = self._clauses('_having_conditions')
+        builder._having_conditions = self._clauses('_having_conditions', predicate=True)
         builder._having_params = self._having_params.copy()
 
         # Add ORDER BY columns
@@ -1834,7 +1930,6 @@ class BaseMatrixOneQuery:
         """
         if self._snapshot_name:
             raise ValueError('Snapshot queries are read-only')
-        self._validate_projection_sources()
         self._check_mutation_source()
         if not self._update_set_columns:
             raise ValueError("No SET clauses provided for UPDATE")
@@ -1865,7 +1960,6 @@ class BaseMatrixOneQuery:
         """Build DELETE SQL query using unified SQL builder"""
         if self._snapshot_name:
             raise ValueError('Snapshot queries are read-only')
-        self._validate_projection_sources()
         self._check_mutation_source()
         from .sql_builder import build_delete_query
 

@@ -454,46 +454,38 @@ finally:
 
 ### SQLAlchemy ORM Integration
 
-The SDK provides seamless SQLAlchemy integration with ORM-style operations:
+Use SQLAlchemy models with `client.query()` or `session.query()`. The same
+source rules apply to the async API.
 
 ```python
-from matrixone import Client
-from matrixone.orm import Base, Column, Integer, String, select, insert, update, delete
+from sqlalchemy import Column, Integer, String, func, literal
+from sqlalchemy.orm import declarative_base
 
-# Define ORM models
+Base = declarative_base()
+
 class User(Base):
     __tablename__ = 'users'
     id = Column(Integer, primary_key=True)
     name = Column(String(100))
-    email = Column(String(255))
     age = Column(Integer)
 
-client = Client()
-client.connect(database='test')
-
-# Create table from model
-client.create_table(User)
-
-# ORM-style INSERT
-stmt = insert(User).values(name='John', email='john@example.com', age=30)
-client.execute(stmt)
-
-# ORM-style SELECT
-stmt = select(User).where(User.age > 25)
-result = client.execute(stmt)
-for user in result.scalars():
-    print(f"User: {user.name}, Age: {user.age}")
-
-# ORM-style UPDATE
-stmt = update(User).where(User.id == 1).values(email='newemail@example.com')
-client.execute(stmt)
-
-# ORM-style DELETE
-stmt = delete(User).where(User.age < 18)
-client.execute(stmt)
-
-client.disconnect()
+# With a connected client and an existing users table
+users = client.query(User).filter(User.age > 25).all()
+count = client.query(func.count()).filter(User.age > 25).one()[0]
+one = client.query(literal(1)).one()[0]
 ```
+
+A scalar expression can run without a table. A typed predicate can supply
+one missing read source. For multiple sources, specify the JOIN explicitly.
+For example, given an `Order` model with a `user_id` column,
+`client.query(User).join(Order, User.id == Order.user_id).filter_by(id=10)`
+filters on the order ID. Use `.filter(User.id == 10)` to match the user ID.
+Filters already added keep their original meaning. A column-only query
+retains its inferred model for named filters.
+
+`select()` changes the result columns. For bulk UPDATE or DELETE, start from
+the table or model you intend to change. A projection from a different source,
+a multi-table query or a source inferred only from a filter cannot authorize a write.
 
 **Recommended Practices:**
 - ✅ Use `session()` for multi-statement transactions
@@ -672,7 +664,10 @@ results = client.query(
 Load data from external sources using stages. Use `session()` for atomic multi-file loading:
 
 ```python
-from matrixone.orm import Base, Column, Integer, String
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
 
 # Define ORM model
 class User(Base):
@@ -1359,8 +1354,13 @@ client.stage.drop('my_data_stage')
 
 ### PITR (Point-in-Time Recovery)
 
+Use `client.pitr` outside a transaction to manage retention policies.
+The manager returns policy metadata and does not run restore jobs.
+
 ```python
-# Create PITR for cluster
+policy = client.pitr.create_database_pitr("daily_history", "my_database", 7, "d")
+print(policy.name, policy.range_value, policy.range_unit)
+```
 
 
 ## Configuration

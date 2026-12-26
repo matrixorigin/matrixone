@@ -7,7 +7,19 @@ from inspect import isawaitable, signature
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import Column, ForeignKey, Integer, String, bindparam, create_engine, exists, func, select, tuple_
+from sqlalchemy import (
+    Column,
+    ForeignKey,
+    Integer,
+    String,
+    bindparam,
+    create_engine,
+    exists,
+    func,
+    literal,
+    select,
+    tuple_,
+)
 from sqlalchemy.exc import CompileError, InvalidRequestError
 from sqlalchemy.orm import aliased, column_property, declarative_base
 
@@ -140,6 +152,45 @@ async def test_derived_alias_required_default_and_null_binds(rows, owner):
         query = owner.query(parent).order_by(parent.id)
         assert [row.id for row in await resolve(query.all())] == expected
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize(
+    'build',
+    [
+        pytest.param(lambda db: db.query(Parent).select(Child), id='switched'),
+        pytest.param(lambda db: db.query(Parent, Child), id='multiple'),
+        pytest.param(lambda db: db.query(Parent, Child.id), id='mixed'),
+        pytest.param(lambda db: db.query('context_parent').select(Child), id='named-entity'),
+        pytest.param(lambda db: db.query('context_parent').select(Child.id), id='named-column'),
+        pytest.param(lambda db: db.query(Parent).select(Parent.id, Line.parent), id='computed'),
+    ],
+)
+async def test_mutation_rejects_foreign_projection_before_dispatch(owner, operation, build):
+    owner.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = build(owner)
+    with pytest.raises(ValueError, match='single target'):
+        await resolve(query.update(id=9).execute() if operation == 'update' else query.delete())
+    owner.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mutation_rechecks_projection_at_compilation(owner):
+    owner.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = owner.query(Parent).update(id=9).select(Child.id)
+    with pytest.raises(ValueError, match='single target'):
+        await resolve(query.explain_analyze())
+    owner.execute.assert_not_called()
+
+
+def test_mutation_accepts_original_entity_and_its_columns():
+    client = Client()
+    for root in (Parent, 'context_parent'):
+        expected = client.query(root).filter_by(id=1).update(id=9).to_sql()
+        for projection in [(Parent,), (Parent.id,), (Parent, Parent.id)]:
+            assert client.query(root).select(*projection).filter_by(id=1).update(id=9).to_sql() == expected
+    assert client.query(Line).select(Line.parent).update(id=9).to_sql() == client.query(Line).update(id=9).to_sql()
 
 
 @pytest.mark.asyncio
@@ -415,6 +466,30 @@ def test_alias_root_target_chain_and_realias_share_one_identity(rows, owner):
     assert execute(rows, root) == [(2,)]
 
 
+@pytest.mark.asyncio
+async def test_filter_by_uses_the_current_mapped_join_target(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    query = owner.query(Parent).join(Child, Parent.id == Child.parent_id).filter_by(id=10)
+    assert [parent.id for parent in await resolve(query.all())] == [1]
+
+    # Each filter keeps the namespace active when it was added.
+    child = aliased(Child)
+    chain = owner.query(Parent).filter_by(id=1).leftjoin(child).filter_by(id=10).join(Detail).filter_by(id=100)
+    assert [parent.id for parent in await resolve(chain.all())] == [1]
+
+
+def test_joined_filter_by_rejects_root_only_fields_without_partial_predicates(rows):
+    query = Client().query(Child).join(Parent)
+    with pytest.raises(ValueError, match='amount'):
+        query.filter_by(id=2, amount=3)
+    assert execute(rows, query.select(Child.id).filter_by(id=1).order_by(Child.id)) == [(10,), (11,)]
+
+
+def test_filter_by_after_raw_join_does_not_keep_the_previous_mapped_target(rows):
+    query = Client().query(Parent).join(Child).join('context_detail AS d', 'd.child_id = context_child.id')
+    assert execute(rows, query.select(Parent.id).filter_by(id=1)) == [(1,)]
+
+
 def test_scalar_exists_and_explicit_correlation_controls(rows, owner):
     parent = aliased(Parent, name='p')
     for correlation in ('auto', 'explicit', 'except', 'none'):
@@ -435,6 +510,113 @@ def test_scalar_exists_and_explicit_correlation_controls(rows, owner):
     predicate = exists(select(Child.id).where(Child.parent_id == Parent.id, Child.amount > 0))
     assert execute(rows, owner.query(Parent).select(Parent.id).filter(predicate)) == [(1,)]
     assert execute(rows, owner.query(Parent).select(Parent.id).filter(~predicate).order_by(Parent.id)) == [(2,), (3,)]
+
+
+@pytest.mark.asyncio
+async def test_expression_select_uses_only_its_outer_sources(rows, owner):
+    calls = connect_owner_to_rows(owner, rows)
+    assert [tuple(row) for row in await resolve(owner.query(literal(1)).all())] == [(1,)]
+    count = owner.query(func.count()).filter(Parent.id > 1)
+    assert [tuple(row) for row in await resolve(count.all())] == [(2,)]
+    nested = select(func.count(Child.id)).where(Child.parent_id == Parent.id).scalar_subquery()
+    assert [tuple(row) for row in await resolve(owner.query(nested).filter(Parent.id == 1).all())] == [(2,)]
+    assert len(calls) == 3
+
+
+def test_inferred_select_uses_join_left_side_and_current_alias(rows):
+    # The first column in the filter belongs to the JOIN target, not the FROM root.
+    count = Client().query(func.count()).filter(Child.id <= 11).join(Child, Child.parent_id == Parent.id)
+    assert execute(rows, count.alias('p')) == [(2,)]
+    assert execute(rows, Client().query(func.count()).filter(Parent.id == 1).join(Child)) == [(2,)]
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        Client().query(Parent).join(Child, Detail.child_id == Child.id).join(Detail).to_sql()
+
+
+def test_mapped_scalar_keeps_its_owner_but_plain_subqueries_stay_local(rows):
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        Client().query(Parent).select(Line.parent).to_sql()
+    standalone = select(func.count(Child.id)).scalar_subquery().label('n')
+    assert execute(rows, Client().query(standalone)) == [(4,)]
+    assert execute(rows, Client().query(Parent).select(standalone)) == [(4,), (4,), (4,)]
+
+
+def test_write_expressions_cannot_introduce_another_target():
+    client = Client()
+    client.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    with pytest.raises(ValueError, match='single target'):
+        client.query(Parent).filter(Child.id == 10).delete()
+    with pytest.raises(ValueError, match='single target'):
+        client.query(Parent).update(id=Child.id).execute()
+    client.execute.assert_not_called()
+
+
+def test_expression_sources_are_local_to_one_statement(rows):
+    root = aliased(Parent)
+    query = Client().query(literal(1)).order_by(root.id)
+    assert execute(rows, query) == [(1,), (1,), (1,)]
+    assert execute(rows, query.order_by(None)) == [(1,)]
+    assert execute(rows, query.group_by(Child.parent_id)) == [(1,), (1,), (1,)]
+    query.group_by(None).filter(Child.id == Parent.id)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        query.to_sql()
+
+
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+def test_filter_alone_never_supplies_a_write_target(operation):
+    client = Client()
+    client.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = client.query(literal(1)).filter(Parent.id == 1)
+    with pytest.raises(ValueError, match='target|Table name'):
+        query.update(id=9).execute() if operation == 'update' else query.delete()
+    client.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('clause', ['projection', 'predicate', 'inferred'])
+async def test_missing_mapped_source_rejects_before_dispatch_and_can_be_joined(rows, owner, clause):
+    calls = connect_owner_to_rows(owner, rows)
+    if clause == 'projection':
+        query = owner.query(Parent).select(Child.amount)
+    elif clause == 'predicate':
+        query = owner.query(Parent).select(Parent.id).filter(Child.amount == 2)
+    else:
+        query = owner.query(Parent.id).filter(Child.amount == 2)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        await resolve(query.all())
+    assert calls == []
+
+    query.join(Child, Parent.id == Child.parent_id).order_by(Child.id)
+    expected = [(2,), (3,), (None,)] if clause == 'projection' else [(1,)]
+    assert [tuple(row) for row in await resolve(query.all())] == expected
+
+
+def test_outer_source_check_distinguishes_aliases_and_nested_selects(rows):
+    client = Client()
+    child = aliased(Child, name='c')
+    query = client.query(Parent).join(child).filter(Child.id == 10)
+    with pytest.raises(ValueError, match='explicit JOIN'):
+        query.to_sql()
+
+    count = select(func.count(Detail.id)).where(Detail.child_id == child.id).scalar_subquery()
+    joined = client.query(Parent).select(child.id, count).join(child).order_by(child.id)
+    assert execute(rows, joined) == [(10, 1), (11, 0), (12, 0)]
+    raw = client.query(Parent).select(child.id).join('context_child AS c', 'c.parent_id=context_parent.id')
+    assert execute(rows, raw.filter(child.amount == 2)) == [(10,)]
+
+
+@pytest.mark.parametrize('target', ['main.context_child', '(SELECT * FROM context_child) AS context_child'])
+def test_outer_source_check_preserves_explicit_raw_sources(rows, target):
+    query = Client().query(Parent).select(Child.id).join(target, Parent.id == Child.parent_id)
+    assert execute(rows, query.order_by(Child.id)) == [(10,), (11,), (12,)]
+
+
+def test_outer_source_check_accepts_a_cloned_join_reference(rows):
+    from sqlalchemy.sql.visitors import cloned_traverse
+
+    source = select(Child.id, Child.parent_id).where(Child.id <= 11).subquery('children')
+    condition = cloned_traverse(source, {}, {}).c.id == 11
+    query = Client().query(Parent).select(source.c.id).join(source).filter(condition)
+    assert execute(rows, query) == [(11,)]
 
 
 def test_filter_before_join_and_normalized_string_sources(rows):

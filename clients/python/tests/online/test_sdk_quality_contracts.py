@@ -209,6 +209,40 @@ def tables(client):
         client.execute('DROP TABLE ' + root)
 
 
+@pytest.mark.asyncio
+async def test_query_sources_and_write_targets(client, async_client, tables):
+    model, other = tables
+    base = declarative_base()
+
+    class Link(base):
+        __tablename__ = other
+        id = sa.Column(sa.Integer, primary_key=True)
+        ref = sa.Column(sa.Integer)
+
+    def contents():
+        return [native_execute(client, f'SELECT * FROM {name} ORDER BY id') for name in (model.__tablename__, other)]
+
+    before = contents()
+    for c in (client, async_client):
+        for query, expected in (
+            (c.query(sa.literal(1)), [(1,)]),
+            (c.query(sa.func.count()).filter(model.v > 0), [(2,)]),
+            (c.query(model).select(model.id).join(Link, model.id == Link.ref).filter_by(id=10), [(1,)]),
+        ):
+            rows = query.all() if c is client else await query.all()
+            assert [tuple(row) for row in rows] == expected
+        with pytest.raises(ValueError, match='explicit JOIN'):
+            query = c.query(model).filter(Link.id == 10)
+            query.all() if c is client else await query.all()
+        with pytest.raises(ValueError, match='single target'):
+            query = c.query(model).select(Link).update(label='wrong')
+            query.execute() if c is client else await query.execute()
+        with pytest.raises(ValueError, match='single target'):
+            query = c.query(model, Link)
+            query.delete() if c is client else await query.delete()
+        assert contents() == before
+
+
 def test_public_query_contracts(client, tables):
     model, other = tables
     assert [r.id for r in client.query(model).filter_by(v=Decimal('2')).filter('id=?', 1).all()] == [1]
