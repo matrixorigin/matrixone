@@ -310,7 +310,7 @@ func (re *Regexp) tryBacktrack(b *bitState, i input, pc uint32, pos int) bool {
 
 		case syntax.InstEmptyWidth:
 			flag := i.context(pos)
-			if !flag.match(syntax.EmptyOp(inst.Arg), re.lineMode) {
+			if !flag.match(syntax.EmptyOp(inst.Arg), re.lineMode, re.unicodeWordBoundary) {
 				continue
 			}
 			pc = inst.Out

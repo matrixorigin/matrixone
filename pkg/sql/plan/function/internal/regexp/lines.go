@@ -49,11 +49,15 @@ func CompileWithLineMode(expr string, mode LineMode) (*Regexp, error) {
 	if err != nil {
 		return nil, err
 	}
+	re.setLineMode(expr, mode)
+	return re, nil
+}
+
+func (re *Regexp) setLineMode(source string, mode LineMode) {
 	re.lineMode = mode
 	if mode != UnixLines {
-		re.lineMask = regexpclass.Classify(expr, regexpclass.DialectRE2).SuppressCRLFInterior()
+		re.lineMask = regexpclass.Classify(source, regexpclass.DialectRE2).SuppressCRLFInterior()
 	}
-	return re, nil
 }
 
 // FindStringIndexAt searches from a byte offset without slicing away context.

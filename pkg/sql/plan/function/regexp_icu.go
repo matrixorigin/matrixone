@@ -16,12 +16,14 @@ package function
 
 import (
 	"fmt"
+	stdregexpsyntax "regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
@@ -146,6 +148,7 @@ func requiresRegexp2Pattern(pattern string) bool {
 	quoted := false
 	class := false
 	classFirst := false
+	classNegation := false
 	freeSpacing := false
 	freeSpacingStack := make([]bool, 0, 8)
 	for i := 0; i < len(pattern); {
@@ -163,13 +166,22 @@ func requiresRegexp2Pattern(pattern string) bool {
 			continue
 		}
 		if class {
-			if classFirst && pattern[i] == '^' {
-				classFirst = false
+			if classFirst && !classNegation && pattern[i] == '^' {
+				// Keep the first-member state so a following ] is literal.
+				// Only this one caret is negation; a second caret is a member.
+				classNegation = true
 				i++
 				continue
 			}
+			if pattern[i] == '[' {
+				if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok {
+					classFirst = false
+					i = tokenEnd
+					continue
+				}
+			}
 			if pattern[i] == '\\' && i+1 < len(pattern) {
-				if pattern[i+1] == 'U' || pattern[i+1] == 'c' {
+				if pattern[i+1] == 'U' || pattern[i+1] == 'c' || regexpRequiresUnicodeProperty(pattern[i:]) {
 					return true
 				}
 				classFirst = false
@@ -233,6 +245,9 @@ func requiresRegexp2Pattern(pattern string) bool {
 				i++
 				continue
 			}
+			if regexpRequiresUnicodeProperty(pattern[i:]) {
+				return true
+			}
 			switch pattern[i+1] {
 			case 'Q':
 				quoted = true
@@ -247,6 +262,7 @@ func requiresRegexp2Pattern(pattern string) bool {
 		case '[':
 			class = true
 			classFirst = true
+			classNegation = false
 			i++
 			continue
 		case '(':
@@ -381,6 +397,13 @@ func regexpEscapeTokenLen(pattern string, start int) int {
 				return close + 4
 			}
 		}
+		if pattern[start+1] != 'x' && start+2 < len(pattern) && pattern[start+2] != '{' {
+			_, size := utf8.DecodeRuneInString(pattern[start+2:])
+			if size < 1 {
+				size = 1
+			}
+			return 2 + size
+		}
 		if pattern[start+1] == 'x' && start+4 <= len(pattern) &&
 			isHexDigit(pattern[start+2]) && isHexDigit(pattern[start+3]) {
 			return 4
@@ -442,12 +465,53 @@ func isHexDigit(ch byte) bool {
 	return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F'
 }
 
-// regexpCaptureNamesInOrder returns the user-visible capture order. regexp2
-// assigns unnamed slots before named slots, while ICU numbers every capturing
-// parenthesis from left to right. Keeping this mapping explicit is necessary
-// for mixed named/unnamed groups and for numeric backreferences.
-func regexpCaptureNamesInOrder(pattern string) []string {
-	var names []string
+// Keep the byte span of each name so renaming a duplicate cannot alter
+// literals, comments, or backreferences with the same spelling.
+type regexpCaptureHeader struct {
+	name               string
+	nameStart, nameEnd int
+}
+
+// regexpNamedBackreferenceNameAndEnd recognizes an actual named backreference
+// token. The caller handles quoted text, classes, comments and escaped slashes
+// before invoking it, so literal "\\k<name>" text is never mistaken for syntax.
+func regexpNamedBackreferenceNameAndEnd(pattern string, start int) (name string, end int, ok bool) {
+	if start < 0 || start+2 >= len(pattern) || pattern[start] != '\\' {
+		return "", 0, false
+	}
+	nameStart := start + 2
+	open := pattern[start+1]
+	switch open {
+	case 'k', 'g':
+		nameStart = start + 3
+		open = pattern[start+2]
+	case '<', '\'':
+	default:
+		return "", 0, false
+	}
+	close := byte('>')
+	if open == '{' {
+		close = '}'
+	} else if open == '\'' {
+		close = '\''
+	} else if open != '<' {
+		return "", 0, false
+	}
+	if nameStart > len(pattern) {
+		return "", 0, false
+	}
+	closeRelative := strings.IndexByte(pattern[nameStart:], close)
+	if closeRelative < 0 {
+		return "", 0, false
+	}
+	return pattern[nameStart : nameStart+closeRelative], nameStart + closeRelative + 1, true
+}
+
+// regexp2 assigns unnamed slots before named slots. The SQL interface
+// numbers every capturing parenthesis from left to right.
+func regexpCaptureHeadersInOrder(pattern string) ([]regexpCaptureHeader, map[string]bool) {
+	var captures []regexpCaptureHeader
+	namedBackrefs := make(map[string]bool)
 	quoted := false
 	freeSpacing := false
 	freeSpacingStack := make([]bool, 0, 8)
@@ -478,6 +542,11 @@ func regexpCaptureNamesInOrder(pattern string) []string {
 			}
 		}
 		if pattern[i] == '\\' {
+			if name, end, ok := regexpNamedBackreferenceNameAndEnd(pattern, i); ok {
+				namedBackrefs[name] = true
+				i = end
+				continue
+			}
 			if i+1 < len(pattern) && pattern[i+1] == 'Q' {
 				quoted = true
 			}
@@ -521,13 +590,13 @@ func regexpCaptureNamesInOrder(pattern string) []string {
 		freeSpacingStack = append(freeSpacingStack, freeSpacing)
 
 		if i+1 >= len(pattern) || pattern[i+1] != '?' {
-			names = append(names, "")
+			captures = append(captures, regexpCaptureHeader{})
 			i++
 			continue
 		}
 		if i+3 < len(pattern) && pattern[i+2] == 'P' && pattern[i+3] == '<' {
 			if close := strings.IndexByte(pattern[i+4:], '>'); close >= 0 {
-				names = append(names, pattern[i+4:i+4+close])
+				captures = append(captures, regexpCaptureHeader{name: pattern[i+4 : i+4+close], nameStart: i + 4, nameEnd: i + 4 + close})
 				i += close + 5
 				continue
 			}
@@ -538,110 +607,189 @@ func regexpCaptureNamesInOrder(pattern string) []string {
 				continue
 			}
 			if close := strings.IndexByte(pattern[i+3:], '>'); close >= 0 {
-				names = append(names, pattern[i+3:i+3+close])
+				captures = append(captures, regexpCaptureHeader{name: pattern[i+3 : i+3+close], nameStart: i + 3, nameEnd: i + 3 + close})
 				i += close + 4
 				continue
 			}
 		}
 		if i+2 < len(pattern) && pattern[i+2] == '\'' {
 			if close := strings.IndexByte(pattern[i+3:], '\''); close >= 0 {
-				names = append(names, pattern[i+3:i+3+close])
+				captures = append(captures, regexpCaptureHeader{name: pattern[i+3 : i+3+close], nameStart: i + 3, nameEnd: i + 3 + close})
 				i += close + 4
 				continue
 			}
 		}
 		i++
 	}
-	return names
+	return captures, namedBackrefs
+}
+
+// regexp2DisambiguateRepeatedCaptureNames preserves user-visible capture
+// numbering while giving later repeated names distinct regexp2 slots. RE2
+// numbers every capturing group and resolves a replacement name to its first
+// declaration; regexp2 otherwise merges repeated names into one slot.
+func regexp2DisambiguateRepeatedCaptureNames(pattern string) (string, []string, error) {
+	captures, namedBackrefs := regexpCaptureHeadersInOrder(pattern)
+	engineNames := make([]string, len(captures))
+	counts := make(map[string]int)
+	used := make(map[string]bool)
+	for i, capture := range captures {
+		engineNames[i] = capture.name
+		if capture.name != "" {
+			counts[capture.name]++
+			used[capture.name] = true
+		}
+	}
+	// Synthetic names must not satisfy otherwise-undefined references or
+	// collide with user-declared groups. All names come from the same scan.
+	for name := range namedBackrefs {
+		used[name] = true
+	}
+	seen := make(map[string]int)
+	changed := false
+	for i, capture := range captures {
+		name := capture.name
+		if name == "" || counts[name] < 2 {
+			continue
+		}
+		seen[name]++
+		// An actual named backreference needs regexp2's shared slot.
+		if seen[name] == 1 || namedBackrefs[name] {
+			continue
+		}
+		baseName := "MoDup" + strconv.Itoa(i+1)
+		engineName := baseName
+		for suffix := 1; used[engineName]; suffix++ {
+			engineName = baseName + "X" + strconv.Itoa(suffix)
+		}
+		used[engineName] = true
+		engineNames[i] = engineName
+		changed = true
+	}
+	if !changed {
+		return pattern, engineNames, nil
+	}
+	var out strings.Builder
+	previous := 0
+	for i, capture := range captures {
+		if engineNames[i] == capture.name {
+			continue
+		}
+		if err := appendRegexpTranslatedPart(&out, pattern[previous:capture.nameStart]); err != nil {
+			return "", nil, err
+		}
+		if err := appendRegexpTranslatedPart(&out, engineNames[i]); err != nil {
+			return "", nil, err
+		}
+		previous = capture.nameEnd
+	}
+	if err := appendRegexpTranslatedPart(&out, pattern[previous:]); err != nil {
+		return "", nil, err
+	}
+	return out.String(), engineNames, nil
 }
 
 func isRegexpPatternWhitespace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f'
 }
 
-// regexpInlineFreeSpacing recognizes regexp2's complete inline option header.
-// Only the x option affects this scanner, but all cimsx/u/d/e options must be
-// consumed together so forms such as (?ix:...) do not make a comment scanner
-// lose synchronization. enabled is the x state after applying the header.
-func regexpInlineFreeSpacing(pattern string, start int, current bool) (end int, enabled, scoped, ok bool) {
-	return regexpInlineOption(pattern, start, current, 'x')
+type regexpInlineFlags struct {
+	freeSpacing, ungreedy, caseInsensitive bool
 }
 
-// regexpInlineOption reads one flag's state while consuming the complete
-// existing inline-option grammar. Other flags must not split the header.
-func regexpInlineOption(pattern string, start int, current bool, option byte) (end int, enabled, scoped, ok bool) {
+// Scanners only need x to know when whitespace and comments are literal.
+func regexpInlineFreeSpacing(pattern string, start int, current bool) (end int, enabled, scoped, ok bool) {
+	end, flags, scoped, ok := parseRegexpInlineFlags(pattern, start, regexpInlineFlags{freeSpacing: current})
+	return end, flags.freeSpacing, scoped, ok
+}
+
+// Consume the whole header once so mixed flags and scoped resets stay together.
+func parseRegexpInlineFlags(pattern string, start int, flags regexpInlineFlags) (end int, next regexpInlineFlags, scoped, ok bool) {
 	if start+2 >= len(pattern) || pattern[start] != '(' || pattern[start+1] != '?' {
-		return 0, false, false, false
+		return 0, flags, false, false
 	}
-	i := start + 2
-	enabled = current
-	off := false
-	seenOption := false
-	for i < len(pattern) {
+	enabled, seen := true, false
+	next = flags
+	for i := start + 2; i < len(pattern); i++ {
 		switch pattern[i] {
 		case ')', ':':
-			if !seenOption {
-				return 0, false, false, false
+			if !seen {
+				return 0, flags, false, false
 			}
-			return i + 1, enabled, pattern[i] == ':', true
-		case '-':
-			off = true
-		case '+':
-			off = false
-		case 'c', 'C', 'd', 'D', 'e', 'E', 'i', 'I', 'm', 'M', 'n', 'N', 's', 'S', 'u', 'U', 'x', 'X':
-			if pattern[i] == option || pattern[i] == option-('a'-'A') {
-				enabled = !off
-			}
-			seenOption = true
+			return i + 1, next, pattern[i] == ':', true
+		case '-', '+':
+			enabled = pattern[i] == '+'
+			continue
+		case 'x', 'X':
+			next.freeSpacing = enabled
+		case 'i', 'I':
+			next.caseInsensitive = enabled
+		case 'U':
+			next.ungreedy = enabled
+		case 'c', 'C', 'd', 'D', 'e', 'E', 'm', 'M', 'n', 'N', 's', 'S', 'u':
+			// The engine handles the remaining options.
 		default:
-			return 0, false, false, false
+			return 0, flags, false, false
 		}
-		i++
+		seen = true
 	}
-	return 0, false, false, false
+	return 0, flags, false, false
 }
 
-func regexp2CaptureMapping(pattern string, tree *regexp2syntax.RegexTree) ([]int, map[string]int, error) {
-	names := regexpCaptureNamesInOrder(pattern)
+// regexp2 assigns U a different meaning. Apply it to quantifiers and retain
+// the other options, including the noncapturing group for an empty scope.
+func regexp2OptionHeader(header string) string {
+	if !strings.Contains(header, "U") {
+		return header
+	}
+	options := strings.TrimSuffix(strings.ReplaceAll(header[2:len(header)-1], "U", ""), "-")
+	if options == "" && header[len(header)-1] == ')' {
+		return ""
+	}
+	return "(?" + options + header[len(header)-1:]
+}
+
+func regexp2CaptureMapping(pattern string, engineNames []string, tree *regexp2syntax.RegexTree) ([]int, map[string]int, error) {
+	captures, _ := regexpCaptureHeadersInOrder(pattern)
+	if len(captures) != len(engineNames) {
+		return nil, nil, regexp2InternalErrorf("regexp capture group names are inconsistent")
+	}
 	if len(tree.Capnames) == 0 {
-		userToEngine := make([]int, len(names)+1)
+		userToEngine := make([]int, len(captures)+1)
 		for i := range userToEngine {
 			userToEngine[i] = i
 		}
 		return userToEngine, make(map[string]int), nil
 	}
-	allSlots := make([]int, 0, len(tree.Capnames))
+	unnamedSlots := make([]int, 0, len(tree.Capnames))
 	namedSlots := make(map[int]bool)
-	for name, slot := range tree.Capnames {
-		if slot > 0 {
-			allSlots = append(allSlots, slot)
-		}
-		for _, captureName := range names {
-			if captureName != "" && captureName == name {
-				namedSlots[slot] = true
-			}
+	for _, name := range engineNames {
+		if name != "" {
+			namedSlots[tree.Capnames[name]] = true
 		}
 	}
-	sort.Ints(allSlots)
-	unnamedSlots := make([]int, 0, len(allSlots))
-	for _, slot := range allSlots {
-		if !namedSlots[slot] {
+	for _, slot := range tree.Capnames {
+		if slot > 0 && !namedSlots[slot] {
 			unnamedSlots = append(unnamedSlots, slot)
 		}
 	}
-	userToEngine := make([]int, len(names)+1)
+	sort.Ints(unnamedSlots)
+	userToEngine := make([]int, len(captures)+1)
 	userToEngine[0] = 0
 	groupName := make(map[string]int)
 	unnamedIndex := 0
-	for userIndex, name := range names {
-		userIndex++
+	for i, capture := range captures {
+		userIndex, name := i+1, capture.name
 		if name != "" {
-			slot, ok := tree.Capnames[name]
+			engineName := engineNames[i]
+			slot, ok := tree.Capnames[engineName]
 			if !ok || slot <= 0 {
 				return nil, nil, regexp2InternalErrorf("regexp capture group %q is not addressable", name)
 			}
 			userToEngine[userIndex] = slot
-			groupName[name] = userIndex
+			if _, exists := groupName[name]; !exists {
+				groupName[name] = userIndex
+			}
 			continue
 		}
 		if unnamedIndex >= len(unnamedSlots) {
@@ -745,7 +893,7 @@ func regexp2GraphemePatternForSubject(subject string) (string, error) {
 	runeOffsets[totalRunes] = len(subject)
 	var out strings.Builder
 	out.Grow(min(regexp2MaxTranslatedPatternBytes, len(subject)*16+64))
-	if err := appendRegexp2TranslatedPart(&out, "(?>(?:"); err != nil {
+	if err := appendRegexpTranslatedPart(&out, "(?>(?:"); err != nil {
 		return "", err
 	}
 	first := true
@@ -762,30 +910,30 @@ func regexp2GraphemePatternForSubject(subject string) (string, error) {
 			// the existing boundary instead of re-pairing with the third RI.
 			clusterSuffix := subject[runeOffsets[startRune]:clusterEndByte]
 			if !first {
-				if err := appendRegexp2TranslatedPart(&out, "|"); err != nil {
+				if err := appendRegexpTranslatedPart(&out, "|"); err != nil {
 					return "", err
 				}
 			}
 			if startRune == 0 {
-				if err := appendRegexp2TranslatedPart(&out, `\A`); err != nil {
+				if err := appendRegexpTranslatedPart(&out, `\A`); err != nil {
 					return "", err
 				}
 			} else {
 				prefix := fmt.Sprintf(`(?<=\A(?s:.{%d}))`, startRune)
-				if err := appendRegexp2TranslatedPart(&out, prefix); err != nil {
+				if err := appendRegexpTranslatedPart(&out, prefix); err != nil {
 					return "", err
 				}
 			}
-			if err := appendRegexp2TranslatedPart(&out, regexp2QuoteLiteral(clusterSuffix, false)); err != nil {
+			if err := appendRegexpTranslatedPart(&out, regexp2QuoteLiteral(clusterSuffix, false)); err != nil {
 				return "", err
 			}
 			if clusterEndRune == totalRunes {
-				if err := appendRegexp2TranslatedPart(&out, `\z`); err != nil {
+				if err := appendRegexpTranslatedPart(&out, `\z`); err != nil {
 					return "", err
 				}
 			} else {
 				suffix := fmt.Sprintf(`(?=(?s:.{%d})\z)`, totalRunes-clusterEndRune)
-				if err := appendRegexp2TranslatedPart(&out, suffix); err != nil {
+				if err := appendRegexpTranslatedPart(&out, suffix); err != nil {
 					return "", err
 				}
 			}
@@ -796,17 +944,17 @@ func regexp2GraphemePatternForSubject(subject string) (string, error) {
 	if first {
 		// A \\X cannot match an empty subject. Keep a valid no-match atom so
 		// callers can still compile a pattern containing it.
-		if err := appendRegexp2TranslatedPart(&out, `(?s:.)`); err != nil {
+		if err := appendRegexpTranslatedPart(&out, `(?s:.)`); err != nil {
 			return "", err
 		}
 	}
-	if err := appendRegexp2TranslatedPart(&out, "))"); err != nil {
+	if err := appendRegexpTranslatedPart(&out, "))"); err != nil {
 		return "", err
 	}
 	return out.String(), nil
 }
 
-func appendRegexp2TranslatedPart(out *strings.Builder, value string) error {
+func appendRegexpTranslatedPart(out *strings.Builder, value string) error {
 	if len(value) > regexp2MaxTranslatedPatternBytes ||
 		out.Len() > regexp2MaxTranslatedPatternBytes-len(value) {
 		return regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
@@ -855,7 +1003,7 @@ func translateRegexp2PatternWithGrapheme(
 	graphemePattern string,
 ) (string, error) {
 	// The translated-size bound is enforced exactly: every potentially
-	// large write goes through appendRegexp2TranslatedPart, and the loop
+	// large write goes through appendRegexpTranslatedPart, and the loop
 	// rechecks the accumulated size at every token. A conservative
 	// bytes-per-source-byte estimate would reject patterns whose actual
 	// translation fits the bound — for example the case-fold expansion of
@@ -863,16 +1011,22 @@ func translateRegexp2PatternWithGrapheme(
 	// byte per source byte (issue #31175 design, resource contract).
 	var out strings.Builder
 	out.Grow(min(regexp2MaxTranslatedPatternBytes, len(pattern)+32))
-	groupStarts := make([]int, 0, 8)
-	freeSpacing := false
-	freeSpacingStack := make([]bool, 0, 8)
+	type group struct {
+		start int
+		flags regexpInlineFlags
+	}
+	groups := make([]group, 0, 8)
+	var flags regexpInlineFlags
 	lastAtomStart := -1
+	groupIntroducer := false
 
 	for i := 0; i < len(pattern); {
 		if out.Len() > regexp2MaxTranslatedPatternBytes {
 			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
-		if freeSpacing {
+		questionIntroducesGroup := groupIntroducer && pattern[i] == '?'
+		groupIntroducer = false
+		if flags.freeSpacing {
 			if isRegexpPatternWhitespace(pattern[i]) {
 				out.WriteByte(pattern[i])
 				i++
@@ -883,41 +1037,41 @@ func translateRegexp2PatternWithGrapheme(
 				for i < len(pattern) && pattern[i] != '\n' {
 					i++
 				}
-				if err := appendRegexp2TranslatedPart(&out, pattern[start:i]); err != nil {
+				if err := appendRegexpTranslatedPart(&out, pattern[start:i]); err != nil {
 					return "", err
 				}
 				continue
 			}
 		}
 		if pattern[i] == '(' {
-			if end, enabled, scoped, ok := regexpInlineFreeSpacing(pattern, i, freeSpacing); ok {
-				start := out.Len()
-				out.WriteString(pattern[i:end])
-				if scoped {
-					groupStarts = append(groupStarts, start)
-					freeSpacingStack = append(freeSpacingStack, freeSpacing)
-					freeSpacing = enabled
-					lastAtomStart = start
-				} else {
-					freeSpacing = enabled
+			start := out.Len()
+			if end, next, scoped, ok := parseRegexpInlineFlags(pattern, i, flags); ok {
+				header := pattern[i:end]
+				if !binary {
+					header = regexp2OptionHeader(header)
 				}
+				out.WriteString(header)
+				if scoped {
+					groups = append(groups, group{start, flags})
+					lastAtomStart = start
+				}
+				flags = next
 				i = end
 				continue
 			}
-			freeSpacingStack = append(freeSpacingStack, freeSpacing)
+			groups = append(groups, group{start, flags})
+			groupIntroducer = true
+			out.WriteByte('(')
+			lastAtomStart = start
+			i++
+			continue
 		}
 		if pattern[i] == ')' {
-			start := out.Len()
-			out.WriteByte(pattern[i])
-			if n := len(groupStarts); n > 0 {
-				lastAtomStart = groupStarts[n-1]
-				groupStarts = groupStarts[:n-1]
-			} else {
-				lastAtomStart = start
-			}
-			if n := len(freeSpacingStack); n > 0 {
-				freeSpacing = freeSpacingStack[n-1]
-				freeSpacingStack = freeSpacingStack[:n-1]
+			lastAtomStart = out.Len()
+			out.WriteByte(')')
+			if n := len(groups); n > 0 {
+				lastAtomStart, flags = groups[n-1].start, groups[n-1].flags
+				groups = groups[:n-1]
 			}
 			i++
 			continue
@@ -937,7 +1091,7 @@ func translateRegexp2PatternWithGrapheme(
 					literalEnd = i + 2 + end
 				}
 				hasLiteral := literalEnd > i+2
-				if err := appendRegexp2TranslatedPart(&out, regexp2QuoteLiteral(pattern[i+2:literalEnd], binary)); err != nil {
+				if err := appendRegexpTranslatedPart(&out, regexp2QuoteLiteral(pattern[i+2:literalEnd], binary)); err != nil {
 					return "", err
 				}
 				if end >= 0 {
@@ -954,7 +1108,7 @@ func translateRegexp2PatternWithGrapheme(
 				if binary {
 					out.WriteString(`(?s:.)`)
 				} else if graphemePattern != "" {
-					if err := appendRegexp2TranslatedPart(&out, graphemePattern); err != nil {
+					if err := appendRegexpTranslatedPart(&out, graphemePattern); err != nil {
 						return "", err
 					}
 					i += 2
@@ -1000,12 +1154,12 @@ func translateRegexp2PatternWithGrapheme(
 
 		if pattern[i] == '[' {
 			start := out.Len()
-			end := regexpCharClassEnd(pattern, i)
-			classPattern, err := translateRegexp2CharClass(pattern, i, end, binary)
+			end, closed := regexpCharClassEndWithStatus(pattern, i)
+			classPattern, err := translateRegexp2CharClass(pattern, i, end, binary, closed, flags.caseInsensitive)
 			if err != nil {
 				return "", err
 			}
-			if err := appendRegexp2TranslatedPart(&out, classPattern); err != nil {
+			if err := appendRegexpTranslatedPart(&out, classPattern); err != nil {
 				return "", err
 			}
 			i = end
@@ -1039,36 +1193,24 @@ func translateRegexp2PatternWithGrapheme(
 				lastAtomStart = len(prefix)
 				continue
 			}
-			out.WriteString(pattern[i:quantifierEnd])
+			if !binary && flags.ungreedy && !questionIntroducesGroup {
+				if quantifierEnd-i > 1 && pattern[quantifierEnd-1] == '?' {
+					out.WriteString(pattern[i : quantifierEnd-1])
+				} else {
+					out.WriteString(pattern[i:quantifierEnd])
+					out.WriteByte('?')
+				}
+			} else {
+				out.WriteString(pattern[i:quantifierEnd])
+			}
 			i = quantifierEnd
 			continue
 		}
 
-		start := out.Len()
-		switch pattern[i] {
-		case '(':
-			groupStarts = append(groupStarts, start)
-			out.WriteByte(pattern[i])
-			lastAtomStart = start
-		case ')':
-			out.WriteByte(pattern[i])
-			if n := len(groupStarts); n > 0 {
-				lastAtomStart = groupStarts[n-1]
-				groupStarts = groupStarts[:n-1]
-			} else {
-				lastAtomStart = start
-			}
-		default:
-			_, size := utf8.DecodeRuneInString(pattern[i:])
-			if size < 1 {
-				size = 1
-			}
-			out.WriteString(pattern[i : i+size])
-			lastAtomStart = start
-			i += size
-			continue
-		}
-		i++
+		lastAtomStart = out.Len()
+		_, size := utf8.DecodeRuneInString(pattern[i:])
+		out.WriteString(pattern[i : i+size])
+		i += size
 	}
 
 	if out.Len() > regexp2MaxTranslatedPatternBytes {
@@ -1077,29 +1219,209 @@ func translateRegexp2PatternWithGrapheme(
 	return out.String(), nil
 }
 
-func translateRegexp2CharClass(pattern string, start, end int, binary bool) (string, error) {
-	var out strings.Builder
-	out.Grow(end - start)
+func regexp2ClassHasCaseToken(pattern string, start, end int) bool {
 	for i := start; i < end; {
-		if pattern[i] != '\\' || i+1 >= end {
-			out.WriteByte(pattern[i])
+		if pattern[i] == '\\' {
+			length := regexpEscapeTokenLen(pattern, i)
+			if i+length > end {
+				length = end - i
+			}
+			i += length
+			continue
+		}
+		if pattern[i] == '[' {
+			if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok && tokenEnd <= end {
+				token := pattern[i:tokenEnd]
+				switch token {
+				case `[:upper:]`, `[:lower:]`, `[:alnum:]`, `[:word:]`, `[:ascii:]`, `[:graph:]`, `[:print:]`,
+					`[:^upper:]`, `[:^lower:]`, `[:^alnum:]`, `[:^word:]`, `[:^ascii:]`, `[:^graph:]`, `[:^print:]`:
+					return true
+				}
+
+				i = tokenEnd
+				continue
+			}
+		}
+		i++
+	}
+	return false
+}
+
+func translateRegexp2CharClass(pattern string, start, end int, binary, closed, caseInsensitive bool) (string, error) {
+	bodyStart := start + 1
+	outerNegated := false
+	if bodyStart < end && pattern[bodyStart] == '^' {
+		outerNegated = true
+		bodyStart++
+	}
+	bodyEnd := end
+	if closed {
+		bodyEnd--
+	}
+	foldCaseClass := !binary && caseInsensitive && closed && regexp2ClassHasCaseToken(pattern, bodyStart, bodyEnd)
+	negatedAlpha := false
+	var body strings.Builder
+	body.Grow(end - start + 64)
+	for i := bodyStart; i < bodyEnd; {
+		if foldCaseClass && body.Len() > regexp2MaxTranslatedPatternBytes {
+			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+		}
+		if !binary && pattern[i] == '[' {
+			if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
+				token := pattern[i:tokenEnd]
+				member, _ := regexpPOSIXMember(token)
+				if !foldCaseClass {
+					// Keep the compact property notation when compiling a class
+					// directly in regexp2. Folded classes first pass through RE2.
+					switch token {
+					case "[:alpha:]":
+						member = regexp2AlphabeticProperty
+					case "[:^alpha:]":
+						// A neutral member keeps neighboring ^ and - in place.
+						// Nd is disjoint from Alphabetic.
+						negatedAlpha = true
+						member = `\p{Nd}`
+					case "[:space:]", "[:^space:]":
+						member = token
+					}
+				}
+				if err := appendRegexpTranslatedPart(&body, member); err != nil {
+					return "", err
+				}
+				i = tokenEnd
+				continue
+			}
+		}
+		if pattern[i] != '\\' || i+1 >= bodyEnd {
+			body.WriteByte(pattern[i])
 			i++
 			continue
 		}
 		length := regexpEscapeTokenLen(pattern, i)
-		if i+length > end {
-			length = end - i
+		if i+length > bodyEnd {
+			length = bodyEnd - i
 		}
-		if !binary && pattern[i+1] == 'U' && length == 10 {
-			out.WriteString("\\x{")
-			out.WriteString(pattern[i+2 : i+10])
-			out.WriteByte('}')
+		if foldCaseClass && length == 6 && pattern[i+1] == 'u' {
+			body.WriteString(`\x{`)
+			body.WriteString(pattern[i+2 : i+6])
+			body.WriteByte('}')
+		} else if foldCaseClass && length == 2 && pattern[i+1] == 'b' {
+			body.WriteString(`\x{8}`)
+		} else if foldCaseClass && length == 2 && pattern[i+1] == 'e' {
+			body.WriteString(`\x{1B}`)
+		} else if foldCaseClass && length == 3 && pattern[i+1] == 'c' &&
+			((pattern[i+2] >= 'A' && pattern[i+2] <= 'Z') || (pattern[i+2] >= 'a' && pattern[i+2] <= 'z')) {
+			control := pattern[i+2]
+			if control >= 'a' {
+				control -= 'a' - 'A'
+			}
+			fmt.Fprintf(&body, `\x{%X}`, control-'@')
+		} else if !binary && pattern[i+1] == 'U' && length == 10 {
+			body.WriteString("\\x{")
+			body.WriteString(pattern[i+2 : i+10])
+			body.WriteByte('}')
 		} else {
-			out.WriteString(pattern[i : i+length])
+			body.WriteString(pattern[i : i+length])
 		}
 		i += length
 	}
+
+	if foldCaseClass && body.Len() > regexp2MaxTranslatedPatternBytes {
+		return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+	}
+	if foldCaseClass {
+		return foldRegexp2CharClass(body.String(), outerNegated)
+	}
+	if negatedAlpha && closed {
+		// Keep regexp2 subtraction compact even for repeated complements.
+		// For other members O, the outer negation is Alphabetic minus O.
+		onlyLetters := `[` + regexp2AlphabeticProperty + `-[` + body.String() + `]]`
+		if outerNegated {
+			return onlyLetters, nil
+		}
+		return `[\s\S-` + onlyLetters + `]`, nil
+	}
+	return pattern[start:bodyStart] + body.String() + pattern[bodyEnd:end], nil
+}
+
+// foldRegexp2CharClass resolves the complete class with
+// RE2's fold-then-complement rules and emits an explicit set under disabled
+// case folding. This covers outer negation and unions without asking regexp2
+// to reinterpret any complemented member. The existing output-size limit
+// bounds the rendered ranges.
+func foldRegexp2CharClass(body string, outerNegated bool) (string, error) {
+	var class strings.Builder
+	class.WriteByte('[')
+	if outerNegated {
+		class.WriteByte('^')
+	}
+	class.WriteString(body)
+	class.WriteByte(']')
+	expr, err := stdregexpsyntax.Parse(class.String(), stdregexpsyntax.Perl|stdregexpsyntax.FoldCase)
+	if err != nil {
+		return "", err
+	}
+	ranges := regexpRE2ClassRanges(expr)
+	if ranges == nil && expr.Op != stdregexpsyntax.OpCharClass {
+		return "", regexp2InvalidInputf("invalid regular expression character class")
+	}
+	var out strings.Builder
+	out.WriteString(`(?-i:[`)
+	if len(ranges) == 0 {
+		out.WriteString(`^\s\S`)
+	} else {
+		appendRegexpRE2ClassRanges(&out, ranges)
+	}
+	out.WriteString(`])`)
 	return out.String(), nil
+}
+
+func appendRegexpRE2ClassRanges(out *strings.Builder, ranges []rune) {
+	for i := 0; i < len(ranges); i += 2 {
+		fmt.Fprintf(out, `\x{%X}`, ranges[i])
+		if ranges[i] != ranges[i+1] {
+			fmt.Fprintf(out, `-\x{%X}`, ranges[i+1])
+		}
+	}
+}
+
+func regexpRE2ClassRanges(expr *stdregexpsyntax.Regexp) []rune {
+	switch expr.Op {
+	case stdregexpsyntax.OpCharClass:
+		return expr.Rune
+	case stdregexpsyntax.OpLiteral:
+		values := make([]rune, 0, len(expr.Rune)*2)
+		for _, r := range expr.Rune {
+			values = append(values, r)
+			if expr.Flags&stdregexpsyntax.FoldCase != 0 {
+				for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+					values = append(values, folded)
+				}
+			}
+		}
+		sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+		ranges := make([]rune, 0, len(values)*2)
+		for _, r := range values {
+			if len(ranges) > 0 {
+				hi := ranges[len(ranges)-1]
+				if r <= hi {
+					continue
+				}
+				if r == hi+1 {
+					ranges[len(ranges)-1] = r
+					continue
+				}
+			}
+			ranges = append(ranges, r, r)
+		}
+		return ranges
+	case stdregexpsyntax.OpAnyChar:
+		return []rune{0, utf8.MaxRune}
+	case stdregexpsyntax.OpAnyCharNotNL:
+		return []rune{0, '\n' - 1, '\n' + 1, utf8.MaxRune}
+	default:
+		return nil
+	}
 }
 
 func regexpNamedBackreferenceEnd(pattern string, start int) (int, bool) {
@@ -1123,6 +1445,11 @@ func regexpNamedBackreferenceEnd(pattern string, start int) (int, bool) {
 }
 
 func regexpCharClassEnd(pattern string, start int) int {
+	end, _ := regexpCharClassEndWithStatus(pattern, start)
+	return end
+}
+
+func regexpCharClassEndWithStatus(pattern string, start int) (int, bool) {
 	i := start + 1
 	if i < len(pattern) && pattern[i] == '^' {
 		i++
@@ -1134,25 +1461,18 @@ func regexpCharClassEnd(pattern string, start int) int {
 			first = false
 			continue
 		}
-		// POSIX classes contain a closing ] in [[:alpha:]].
-		if pattern[i] == '[' && i+1 < len(pattern) &&
-			(pattern[i+1] == ':' || pattern[i+1] == '.' || pattern[i+1] == '=') {
-			terminator := string([]byte{pattern[i+1], ']'})
-			if close := strings.Index(pattern[i+2:], terminator); close >= 0 {
-				i += close + 4
-			} else {
-				return len(pattern)
-			}
+		if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok {
+			i = tokenEnd
 			first = false
 			continue
 		}
 		if pattern[i] == ']' && !first {
-			return i + 1
+			return i + 1, true
 		}
 		first = false
 		i++
 	}
-	return len(pattern)
+	return len(pattern), false
 }
 
 func regexpQuantifierEnd(pattern string, start int) (int, bool) {
@@ -1431,7 +1751,11 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	if binary {
 		classDialect = regexpclass.DialectRegexp2Binary
 	}
-	expression, err := translateRegexp2Pattern(rule, binary)
+	engineRule, engineCaptureNames, err := regexp2DisambiguateRepeatedCaptureNames(rule)
+	if err != nil {
+		return nil, expanded, err
+	}
+	expression, err := translateRegexp2Pattern(engineRule, binary)
 	if err != nil {
 		return nil, expanded, err
 	}
@@ -1447,7 +1771,7 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 			return nil, expanded, regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
 	}
-	estimatedBytes := regexp2EstimatedMatcherBytes(len(rule), len(expression))
+	estimatedBytes := regexp2EstimatedMatcherBytes(len(engineRule), len(expression))
 	if estimatedBytes > regexp2MaxCachedBytes {
 		return nil, expanded, regexp2InvalidInputf("compiled regular expression exceeds the maximum supported cache size of %d bytes", regexp2MaxCachedBytes)
 	}
@@ -1461,10 +1785,12 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	defer release()
 	// The cheap size verdicts and the engine's own parse gate ran above, so
 	// classification (which never fails) executes only for admitted
-	// patterns and inside the reserved compilation budget.
+	// patterns and inside the reserved compilation budget. Keep classifying
+	// the original rule: POSIX translation changes membership, not the
+	// multiline start policy.
 	lineMask := lineMode != regexp2.UnixLines &&
 		regexpclass.Classify(rule, classDialect).SuppressCRLFInterior()
-	userGroupToEngine, groupName, err := regexp2CaptureMapping(pat, tree)
+	userGroupToEngine, groupName, err := regexp2CaptureMapping(pat, engineCaptureNames, tree)
 	if err != nil {
 		return nil, expanded, err
 	}
@@ -1476,7 +1802,7 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	matcher := &regexp2Matcher{
 		re:                nil,
 		expression:        expression,
-		rule:              rule,
+		rule:              engineRule,
 		binary:            binary,
 		hasGrapheme:       !binary && regexp2PatternHasGrapheme(pat),
 		lineMode:          lineMode,

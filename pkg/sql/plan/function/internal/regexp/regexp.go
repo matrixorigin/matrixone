@@ -77,23 +77,24 @@ import (
 // A Regexp is safe for concurrent use by multiple goroutines,
 // except for configuration methods, such as [Regexp.Longest].
 type Regexp struct {
-	lineMode       LineMode     // immutable MatrixOne line-assertion policy
-	lineMask       bool         // suppress match starts at a CRLF interior (line-anchored, non-exempt)
-	expr           string       // as passed to Compile
-	prog           *syntax.Prog // compiled program
-	onepass        *onePassProg // onepass program or nil
-	numSubexp      int
-	maxBitStateLen int
-	subexpNames    []string
-	prefix         string         // required prefix in unanchored matches
-	prefixBytes    []byte         // prefix, as a []byte
-	prefixRune     rune           // first rune in prefix
-	prefixEnd      uint32         // pc for last rune in prefix
-	mpool          int            // pool for machines
-	matchcap       int            // size of recorded match lengths
-	prefixComplete bool           // prefix is the entire regexp
-	cond           syntax.EmptyOp // empty-width conditions required at start of match
-	minInputLen    int            // minimum length of the input in bytes
+	lineMode            LineMode     // immutable MatrixOne line-assertion policy
+	lineMask            bool         // suppress match starts at a CRLF interior (line-anchored, non-exempt)
+	unicodeWordBoundary bool         // use the compatibility engine's Unicode word classification
+	expr                string       // as passed to Compile
+	prog                *syntax.Prog // compiled program
+	onepass             *onePassProg // onepass program or nil
+	numSubexp           int
+	maxBitStateLen      int
+	subexpNames         []string
+	prefix              string         // required prefix in unanchored matches
+	prefixBytes         []byte         // prefix, as a []byte
+	prefixRune          rune           // first rune in prefix
+	prefixEnd           uint32         // pc for last rune in prefix
+	mpool               int            // pool for machines
+	matchcap            int            // size of recorded match lengths
+	prefixComplete      bool           // prefix is the entire regexp
+	cond                syntax.EmptyOp // empty-width conditions required at start of match
+	minInputLen         int            // minimum length of the input in bytes
 
 	// This field can be modified by the Longest method,
 	// but it is otherwise read-only.
