@@ -42,11 +42,12 @@ LOG="$G_TS-$TEST_TYPE.log"
 UT_TIMEOUT=${UT_TIMEOUT:-"15"}
 UT_PARALLEL=${UT_PARALLEL:-"1"}
 HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-"3"}
-# The Linux 8-task runner can host two independent cluster owners.
-# A single heavy slot restores the separate issues phase.
+# Give cluster owners a separate process budget on the eight-way CI
+# runner. One slot keeps the original local and serial groups.
 LIGHT_CLUSTER_SLOTS=${LIGHT_CLUSTER_SLOTS:-"2"}
-if [[ "${OSTYPE}" == linux* && "${UT_PARALLEL}" == 8 && "${HEAVY_RACE_PARALLEL}" != 1 ]]; then
-    HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-"2"}
+if [[ "${GITHUB_ACTIONS:-}" == true && "${OSTYPE}" == linux* &&
+      "${UT_PARALLEL}" == 8 && "${HEAVY_RACE_PARALLEL}" != 1 ]]; then
+    HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-"3"}
 else
     HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-"1"}
 fi
@@ -117,8 +118,15 @@ function run_race_group() {
     local group=$1 parallel=$2 slots=$3
     shift 3
     (( $# > 0 )) || return 0
-    logger "INF" "Run ${group} race-test packages: count=$# parallel=${parallel} cluster-slots=${slots}"
-    MO_TEST_CLUSTER_ADMISSION_SLOTS="${slots}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+    # A test's deadline may start before it requests admission. Do not
+    # spawn a fourth cluster owner just to wait behind the first three.
+    if [[ "${group}" == heavy ]] && (( slots > 1 )); then
+        if (( parallel > slots )); then parallel=${slots}; fi
+        local -x GOMAXPROCS=${GOMAXPROCS:-2} GOGC=${GOGC:-50}
+    fi
+    logger "INF" "Run ${group} race-test packages: count=$# parallel=${parallel} cluster-slots=${slots} GOMAXPROCS=${GOMAXPROCS:-default} GOGC=${GOGC:-default}"
+    local TIMEFORMAT="UT ${group} real=%3Rs user=%3Us sys=%3Ss"
+    time MO_TEST_CLUSTER_ADMISSION_SLOTS="${slots}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
         CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
         go test ${GO_MODULE_MODE} ${race_gcflags} -short -v -json -tags "${TAGS}" -count=1 \
         -p "${parallel}" -timeout "${UT_TIMEOUT}m" -race "$@" >> "${UT_REPORT}" || UT_TEST_STATUS=1
@@ -206,13 +214,13 @@ function run_tests(){
             fi
         fi
 
-        local -a long_light=() light=() serial=() heavy=()
+        local -a light=() serial=() heavy=() long_heavy=()
         local plan_package=""
         partition_race_packages "${module}" <<< "${test_scope}" || exit 1
         : > "${UT_REPORT}" || exit 1
-        run_race_group light "${UT_PARALLEL}" "${LIGHT_CLUSTER_SLOTS}" "${long_light[@]}" "${light[@]}"
+        run_race_group light "${UT_PARALLEL}" "${LIGHT_CLUSTER_SLOTS}" "${light[@]}"
         run_race_group exclusive 1 1 "${serial[@]}"
-        run_race_group heavy "${HEAVY_RACE_PARALLEL}" "${HEAVY_CLUSTER_SLOTS}" "${heavy[@]}"
+        run_race_group heavy "${HEAVY_RACE_PARALLEL}" "${HEAVY_CLUSTER_SLOTS}" "${long_heavy[@]}" "${heavy[@]}"
         if [[ -n "${plan_package}" ]]; then
             run_plan_race_shards "${plan_package}" || UT_TEST_STATUS=1
         fi

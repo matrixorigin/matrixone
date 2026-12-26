@@ -275,20 +275,24 @@ func TestPartitionRacePackages(t *testing.T) {
 		want  string
 	}{
 		{"full", "2", "misc embed/clonecommit tests/dml tests/issues/isolated tests/issues sql/plan logservice embed tests/issues/isolated/other",
-			"light: tests/issues/isolated embed misc tests/issues/isolated/other\nserial: embed/clonecommit logservice\nheavy: tests/issues tests/dml\nplan: sql/plan"},
+			"light: misc\nserial: logservice\nheavy: tests/issues/isolated tests/issues embed embed/clonecommit tests/dml tests/issues/isolated/other\nplan: sql/plan"},
 		{"one slot", "1", "tests/issues tests/shard",
 			"light:\nserial: tests/issues\nheavy: tests/shard\nplan:"},
+		{"cluster pool", "3", "tests/issues/isolated/ivfpost embed/firstreplay tests/issues proxy tests/txnexecutor embed tests/issues/isolated util/test",
+			"light:\nserial: embed/firstreplay\nheavy: tests/issues embed tests/issues/isolated tests/issues/isolated/ivfpost proxy tests/txnexecutor util/test\nplan:"},
+		{"serial restore", "1", "tests/issues/isolated/ivfpost embed/firstreplay tests/issues proxy tests/txnexecutor embed tests/issues/isolated util/test",
+			"light: tests/issues/isolated/ivfpost proxy embed tests/issues/isolated util/test\nserial: embed/firstreplay tests/issues tests/txnexecutor\nheavy:\nplan:"},
 		{"only plan", "2", "sql/plan", "light:\nserial:\nheavy:\nplan: sql/plan"},
-		{"only isolated child", "2", "tests/issues/isolated/child", "light: tests/issues/isolated/child\nserial:\nheavy:\nplan:"},
+		{"only isolated child", "2", "tests/issues/isolated/child", "light:\nserial:\nheavy: tests/issues/isolated/child\nplan:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command("bash", "-eu", "-c", `
 source ./ut_tools.bash
-long_light=() light=() serial=() heavy=() plan_package=
+light=() serial=() heavy=() long_heavy=() plan_package=
 partition_race_packages example.org/m
-echo "light:" ${long_light[@]} ${light[@]}
+echo "light:" ${light[@]}
 echo "serial:" ${serial[@]}
-echo "heavy:" ${heavy[@]}
+echo "heavy:" ${long_heavy[@]} ${heavy[@]}
 echo "plan:" $plan_package`)
 			cmd.Env = append(os.Environ(), "HEAVY_CLUSTER_SLOTS="+tc.slots)
 			pkgs := strings.Fields(tc.scope)

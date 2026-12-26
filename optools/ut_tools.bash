@@ -70,34 +70,31 @@ function race_compile_flags() {
     fi
 }
 
-# Partition the selected inventory once. Preserve the exclusive runner
-# boundary for fixed ports and clone/replay recovery.
-# The two long-running light packages each hold a cluster slot for much
-# of the wave. Start them before the alphabetical tail of short jobs.
+# Keep embedded clusters out of the eight-way build and test wave. Start
+# the three longest packages first, then refill each free slot with a
+# complete package. Fixed-port services and first replay stay exclusive.
 function partition_race_packages() {
     local module=$1 pkg
     while IFS= read -r pkg; do
+        if (( HEAVY_CLUSTER_SLOTS > 1 )); then
+            case "${pkg}" in
+                "${module}"/pkg/embed|"${module}"/pkg/tests/issues|"${module}"/pkg/tests/issues/isolated)
+                    long_heavy+=("${pkg}"); continue ;;
+                "${module}"/pkg/embed/clonecommit|"${module}"/pkg/tests/*|\
+                "${module}"/pkg/proxy|"${module}"/pkg/util/test)
+                    heavy+=("${pkg}"); continue ;;
+            esac
+        fi
         case "${pkg}" in
             "${module}"/pkg/sql/plan) plan_package=${pkg} ;;
             "${module}"/pkg/embed/clonecommit|"${module}"/pkg/embed/firstreplay|\
             "${module}"/pkg/logservice|"${module}"/pkg/vm/engine/tae/logstore|\
             "${module}"/pkg/vm/engine/tae/logstore/driver/logservicedriver|\
-            "${module}"/pkg/tests/txnexecutor)
+            "${module}"/pkg/tests/issues|"${module}"/pkg/tests/txnexecutor)
                 serial+=("${pkg}") ;;
-            "${module}"/pkg/tests/issues)
-                # Issues uses leased embedded ports. Start it at the front
-                # of the heavy wave so the other slot can drain DML, shard
-                # and partition tests while its shared fixture is live.
-                if (( HEAVY_CLUSTER_SLOTS > 1 )); then
-                    heavy=("${pkg}" "${heavy[@]}")
-                else
-                    serial+=("${pkg}")
-                fi ;;
             "${module}"/pkg/sql/plan/function|"${module}"/pkg/tests/dml|\
             "${module}"/pkg/tests/shard|"${module}"/pkg/tests/partition)
                 heavy+=("${pkg}") ;;
-            "${module}"/pkg/embed|"${module}"/pkg/tests/issues/isolated)
-                long_light+=("${pkg}") ;;
             "${module}"|"${module}"/*) light+=("${pkg}") ;;
             *) logger "ERR" "Unexpected UT package: ${pkg}"; return 1 ;;
         esac
