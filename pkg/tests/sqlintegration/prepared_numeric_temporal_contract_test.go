@@ -210,33 +210,37 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 			exec(t, "insert into bit_history values(0)")
 			// The prepared session pins conn. Publish from another session on
 			// the same CN without changing the rows or schema.
-			analyze := func() {
+			analyze := func(t *testing.T) {
 				t.Helper()
 				_, err := db.ExecContext(ctx, "analyze table "+schema+".bit_history(k) fullscan")
 				require.NoError(t, err)
 			}
-			analyze()
-			const query = "select k + bit_count(?) from bit_history"
-			stmt, err := conn.PrepareContext(ctx, query)
-			require.NoError(t, err)
-			defer stmt.Close()
-			exec(t, "prepare bit_history_sql from '"+query+"'")
-			defer exec(t, "deallocate prepare bit_history_sql")
-			exec(t, "set @bit_number=127, @bit_text='64'")
-			check := func(arg any, variable, want string) {
-				t.Helper()
-				var got string
-				require.NoError(t, stmt.QueryRowContext(ctx, arg).Scan(&got))
-				require.Equal(t, want, got)
-				require.Equal(t, want, scalar(t, "execute bit_history_sql using "+variable))
+			analyze(t)
+			for _, expr := range []string{"bit_count(?)", "k + bit_count(?)"} {
+				t.Run(expr, func(t *testing.T) {
+					query := "select " + expr + " from bit_history"
+					stmt, err := conn.PrepareContext(ctx, query)
+					require.NoError(t, err)
+					defer stmt.Close()
+					exec(t, "prepare bit_history_sql from '"+query+"'")
+					defer exec(t, "deallocate prepare bit_history_sql")
+					exec(t, "set @bit_number=127, @bit_text='64'")
+					check := func(arg any, variable, want string) {
+						t.Helper()
+						var got string
+						require.NoError(t, stmt.QueryRowContext(ctx, arg).Scan(&got))
+						require.Equal(t, want, got)
+						require.Equal(t, want, scalar(t, "execute bit_history_sql using "+variable))
+					}
+					check(int64(127), "@bit_number", "7")
+					check("64", "@bit_text", "1")
+					analyze(t)
+					check("64", "@bit_text", "1")
+					// A fresh handle has never seen a number. Count the bits in the
+					// bytes 0x36 and 0x34 instead.
+					require.Equal(t, "7", scalar(t, query, "64"))
+				})
 			}
-			check(int64(127), "@bit_number", "7")
-			check("64", "@bit_text", "1")
-			analyze()
-			check("64", "@bit_text", "1")
-			// A fresh handle has never seen a number. Count the bits in the
-			// bytes 0x36 and 0x34 instead.
-			require.Equal(t, "7", scalar(t, query, "64"))
 		})
 
 		t.Run("NULL assignment history does not change SQL EXECUTE conversion", func(t *testing.T) {

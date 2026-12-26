@@ -24,7 +24,6 @@ import (
 	"path"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1137,10 +1136,18 @@ func PreparedPlanHasDeferredNumericFunction(preparePlan *Plan) bool {
 // decoded. In particular, this avoids scanning/deep-copying the entire plan
 // on every ordinary execution.
 func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
-	if preparePlan == nil || preparePlan.GetQuery() == nil {
-		return nil
+	numeric, _ := PreparedPlanNumericMarkers(preparePlan)
+	return numeric
+}
+
+// PreparedPlanNumericMarkers collects ordinary numeric conversions and the
+// independently evolving BIT_COUNT markers in one walk at PREPARE or rebind.
+func PreparedPlanNumericMarkers(preparePlan *Plan) (numeric, bitCount []int32) {
+	if preparePlan.GetQuery() == nil {
+		return nil, nil
 	}
 	positions := make(map[int32]struct{})
+	bitPositions := make(map[int32]struct{})
 	query := preparePlan.GetQuery()
 	for nodeID, node := range query.Nodes {
 		if node == nil {
@@ -1153,8 +1160,11 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 				if nestedFn != nil && nestedFn.Func != nil &&
 					strings.EqualFold(nestedFn.Func.GetObjName(), "bit_count") &&
 					len(nestedFn.Args) == 1 && isPreparedNumericFallbackExpr(nestedFn.Args[0]) {
-					// BIT_COUNT's dedicated collector owns this fallback marker.
-					// Other consumers of the marker are still visited separately.
+					// A BIT_COUNT inside another expression has the same marker
+					// contract as a direct projection. Explicit casts have no fallback.
+					for pos := range preparedNumericValueParamPositions(nestedFn.Args[0]) {
+						bitPositions[pos] = struct{}{}
+					}
 					return nil
 				}
 				for _, source := range integerArgumentSources(nested) {
@@ -1177,6 +1187,10 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 			return nil
 		})
 	}
+	return sortedParamPositions(positions), sortedParamPositions(bitPositions)
+}
+
+func sortedParamPositions(positions map[int32]struct{}) []int32 {
 	if len(positions) == 0 {
 		return nil
 	}
@@ -1184,7 +1198,7 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 	for pos := range positions {
 		result = append(result, pos)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	slices.Sort(result)
 	return result
 }
 
@@ -1447,7 +1461,8 @@ func preparedComparisonUsesResultMarker(positions map[int32]struct{}, result *pl
 // marker positions whose prepare-time binary-string default must be rebound
 // only when execution supplies a numeric domain.
 func PreparedPlanBitCountFallbackParamPositions(preparePlan *Plan) []int32 {
-	return preparedPlanFunctionFallbackParamPositions(preparePlan, "bit_count")
+	_, positions := PreparedPlanNumericMarkers(preparePlan)
+	return positions
 }
 
 // PreparedPlanConversionParamPositions returns the marker positions used as
@@ -1520,35 +1535,6 @@ func PreparedPlanInetNtoaParamPositions(preparePlan *Plan) []int32 {
 		result = append(result, position)
 	}
 	slices.Sort(result)
-	return result
-}
-
-func preparedPlanFunctionFallbackParamPositions(preparePlan *Plan, functionName string) []int32 {
-	if preparePlan == nil || preparePlan.GetQuery() == nil {
-		return nil
-	}
-	positions := make(map[int32]struct{})
-	_ = plan.VisitExpressionsInOwner(preparePlan, func(expr *plan.Expr) error {
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.GetObjName(), functionName) || len(fn.Args) != 1 {
-			return nil
-		}
-		if !isPreparedNumericFallbackExpr(fn.Args[0]) {
-			return nil
-		}
-		for pos := range preparedNumericValueParamPositions(fn.Args[0]) {
-			positions[pos] = struct{}{}
-		}
-		return nil
-	})
-	if len(positions) == 0 {
-		return nil
-	}
-	result := make([]int32, 0, len(positions))
-	for pos := range positions {
-		result = append(result, pos)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
 	return result
 }
 

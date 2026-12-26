@@ -3421,6 +3421,7 @@ func createPrepareStmtInSession(
 
 	fixedIntegerParamPositions, hasPaginationParams, hasLagLeadParams :=
 		preparedFixedIntegerParamPositions(prepareControl.Plan)
+	numericMarkers, bitCountMarkers := plan2.PreparedPlanNumericMarkers(prepareControl.Plan)
 	prepareStmt := &PrepareStmt{
 		groupConcatMaxLenFloor:   groupConcatFloor,
 		Name:                     preparePlan.GetDcl().GetPrepare().GetName(),
@@ -3444,10 +3445,9 @@ func createPrepareStmtInSession(
 		ddlVersion:               owner.getDDLVersion(),
 		cloneSQL:                 cloneSQL,
 		protocolVersion:          protocolVersion,
-		numericOverloadParamPositions: plan2.PreparedPlanNumericFallbackParamPositions(
-			prepareControl.Plan),
-		bitCountOverloadParamPositions: plan2.PreparedPlanBitCountFallbackParamPositions(
-			prepareControl.Plan),
+
+		numericOverloadParamPositions:  numericMarkers,
+		bitCountOverloadParamPositions: bitCountMarkers,
 		conversionParamPositions: plan2.PreparedPlanConversionParamPositions(
 			prepareControl.Plan),
 		inetNtoaParamPositions: plan2.PreparedPlanInetNtoaParamPositions(

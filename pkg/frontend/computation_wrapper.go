@@ -1689,9 +1689,9 @@ func initExecuteStmtParamWithResolverInSession(
 			plan2.PreparedJSONComparisonParamPositions(executionPlan)
 		prepareStmt.jsonMemberOfParamPositions =
 			plan2.PreparedJSONMemberOfParamPositions(executionPlan)
-		prepareStmt.numericOverloadParamPositions = plan2.PreparedPlanNumericFallbackParamPositions(
-			newPreparePlan.Plan)
-		prepareStmt.refreshBitCountMarkers(plan2.PreparedPlanBitCountFallbackParamPositions(executionPlan), bindingChanged)
+		numericMarkers, bitCountMarkers := plan2.PreparedPlanNumericMarkers(executionPlan)
+		prepareStmt.numericOverloadParamPositions = numericMarkers
+		prepareStmt.refreshBitCountMarkers(bitCountMarkers, bindingChanged)
 		prepareStmt.refreshGenerateSeriesParamMetadata(newPreparePlan.Plan)
 		prepareStmt.conversionParamPositions = plan2.PreparedPlanConversionParamPositions(
 			newPreparePlan.Plan)

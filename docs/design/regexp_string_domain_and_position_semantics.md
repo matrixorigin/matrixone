@@ -188,9 +188,10 @@ own execution nor clears the recorded type. Multiple markers evolve independentl
 participates in the current specialization key and becomes visible to later
 executions only after binding and result metadata construction succeed.
 Reoptimization after `ANALYZE` or a change in join-key coverage preserves
-unchanged markers. Rebinding to changed table or routine declarations, native
-mode or protocol clears their history. A marker that leaves the fallback set
-loses its own category. Explicit casts remain fixed type boundaries.
+unchanged markers in both projections and nested expressions. Rebinding to
+changed table or routine declarations, native mode or protocol clears their
+history. A marker that leaves the fallback set loses its own category.
+Explicit casts remain fixed type boundaries.
 
 ## Binary matching representation
 
