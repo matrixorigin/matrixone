@@ -24,7 +24,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -424,4 +427,50 @@ func TestCuvsCdcWriter_SatisfiesIndexSqlWriter(t *testing.T) {
 	w, err := NewCuvsCdcWriter("cagra", "db", "tbl", "idx", td, newTestCuvsIndexDefs(td))
 	require.NoError(t, err)
 	var _ IndexSqlWriter = w
+}
+
+type testCuvsOutput struct {
+	CuvsSync
+	savedWith client.TxnOperator
+	destroyed bool
+}
+
+func (s *testCuvsOutput) Save(proc *sqlexec.SqlProcess) error {
+	s.savedWith = proc.SqlCtx.Txn()
+	return nil
+}
+
+func (s *testCuvsOutput) Destroy() { s.destroyed = true }
+
+func TestRunCuvsTailRollsBackMissedWatermark(t *testing.T) {
+	ctx := t.Context()
+	// The factory uses the ordinary SQL transaction. Only the final save
+	// should share the guarded transaction with the watermark.
+	factoryTxn := stubIndexConsumerTxnRunner()
+	defer factoryTxn.Reset()
+	txnClient := newIndexTailTestClient()
+	c := &IndexConsumer{
+		cnEngine:     catalogWriteTestEngine{},
+		cnTxnClient:  txnClient,
+		sqlBufSendCh: make(chan []byte),
+	}
+	close(c.sqlBufSendCh)
+	r := NewDataRetriever(ctx, 7, 8, "job", 9, &JobStatus{}, 11, ISCPDataType_Tail)
+	defer r.Close()
+	output := &testCuvsOutput{}
+	original := ExecWithResult
+	defer func() { ExecWithResult = original }()
+	ExecWithResult = func(_ context.Context, sql, _ string, op client.TxnOperator) (executor.Result, error) {
+		require.Same(t, txnClient.op, op)
+		require.Same(t, output.savedWith, op)
+		require.Contains(t, sql, "UPDATE mo_catalog.mo_iscp_log")
+		return executor.Result{}, nil
+	}
+	errch := make(chan error, 1)
+	RunCuvs(c, ctx, errch, r, func(*sqlexec.SqlProcess) (CuvsSync, error) { return output, nil })
+	close(errch)
+	require.ErrorContains(t, <-errch, "affected 0 rows")
+	require.True(t, output.destroyed)
+	require.Equal(t, 1, txnClient.op.rollbackCount)
+	require.Zero(t, txnClient.commits)
 }
