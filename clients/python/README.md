@@ -475,8 +475,10 @@ count = client.query(func.count()).filter(User.age > 25).one()[0]
 one = client.query(literal(1)).one()[0]
 ```
 
-A scalar expression can run without a table. A typed predicate can supply
-one missing read source. For multiple sources, specify the JOIN explicitly.
+A scalar expression can run without a table. When the selected columns supply
+no table, a typed filter can establish the source, including a mapped subtype.
+Ordering and grouping can supply a missing table but never add a subtype filter.
+For multiple sources, specify the JOIN explicitly.
 For example, given an `Order` model with a `user_id` column,
 `client.query(User).join(Order, User.id == Order.user_id).filter_by(id=10)`
 filters on the order ID. Use `.filter(User.id == 10)` to match the user ID.

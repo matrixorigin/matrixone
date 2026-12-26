@@ -242,6 +242,10 @@ async def test_query_sources_and_write_targets(client, async_client, tables):
             (c.query(sa.func.count()).filter(model.v > 0), [(2,)]),
             (c.query(model).select(model.id).join(Link, model.id == Link.ref).filter_by(id=10), [(1,)]),
             (c.query(sa.func.count()).select(Red.id).order_by(Item.id), [(1,)]),
+            (
+                c.query(sa.literal(1)).select(Item.__table__.c.id).filter(Item.id > 0).order_by(Red.id.desc()),
+                [(3,), (2,), (1,)],
+            ),
             (c.query(model).select(total).join(Link, model.id == Link.ref), [(2,)]),
         ):
             rows = query.all() if c is client else await query.all()

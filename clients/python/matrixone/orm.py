@@ -49,7 +49,6 @@ from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substi
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from functools import cached_property
-from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
 from sqlalchemy import Column
@@ -161,6 +160,10 @@ def _missing_sources(required, visible):
     # A JOIN exposes its members, an alias hides the underlying table.
     known = [part._deannotate() for source in visible if source is not None for part in source._from_objects]
     return _cloned_difference([source._deannotate() for source in required], known)
+
+
+def _clause_scope(clauses):
+    return outer_scope(normalize_expression(expr.column) if type(expr) is LogicalIn else expr for expr in clauses)
 
 
 def _project_columns(columns, query):
@@ -1113,6 +1116,23 @@ class BaseMatrixOneQuery:
     def _read_columns(self):
         return entity_columns(self.model_class, _entity_info(self._read_entity), self._columns)
 
+    def _select_sources(self):
+        """Consider only the first clause that supplies a missing FROM."""
+        # The projection already contributes its mapped owners in _where_sql.
+        projected, _ = self._projection.scope
+        yield projected, ()
+        if self._where_conditions:
+            yield _clause_scope(self._where_conditions)
+
+        # These clauses can require a table, but never select a subtype.
+        if self._joins:
+            sources, _ = _clause_scope(onclause for _, onclause, _ in self._joins)
+            yield sources, ()
+        for clauses in (self._group_by_columns, self._having_conditions, self._order_by_columns):
+            if clauses:
+                sources, _ = _clause_scope(clauses)
+                yield sources, ()
+
     def _select_scope(self):
         """Only SELECT can infer a missing FROM from a later clause."""
         if self._root_selectable is not None or self._table_name is not None:
@@ -1120,19 +1140,12 @@ class BaseMatrixOneQuery:
 
         # Derive a read scope for this build alone. Clearing ORDER BY or
         # replacing a projection must not retain its table or create a DML target.
-        projected, entities = self._projection.scope
-        clauses = chain(
-            self._where_conditions,
-            self._group_by_columns,
-            self._having_conditions,
-            self._order_by_columns,
-            (onclause for _, onclause, _ in self._joins),
-        )
-        required, clause_entities = outer_scope(
-            normalize_expression(expr.column) if type(expr) is LogicalIn else expr for expr in clauses
-        )
-        roots = _missing_sources(projected + required, self._joined_selectables)
-        if not roots:
+        # Later expressions are checked against this root in _compile. They
+        # cannot replace it with a narrower inheritance JOIN or discriminator.
+        for sources, owners in self._select_sources():
+            if sources and (roots := _missing_sources(sources, self._joined_selectables)):
+                break
+        else:
             return self
         if len(roots) > 1:
             # A joined-inheritance mapping supplies a JOIN and its member
@@ -1145,12 +1158,9 @@ class BaseMatrixOneQuery:
         root = roots.pop()
         query = copy(self)
         query._source_selectable = query._root_selectable = root
+        query._source_entities = owners
         if self._table_alias:
             query.alias(self._table_alias)
-        # Sorting and filtering can supply a missing FROM, but cannot change
-        # the subtype selected from it.
-        if not any(selectable_of(entity)._deannotate() is root for entity in entities):
-            query._source_entities = clause_entities
         return query
 
     def _select_from(self):
