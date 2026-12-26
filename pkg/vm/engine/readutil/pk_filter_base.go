@@ -436,8 +436,13 @@ func constructBasePKFilter(
 			filter.Oid = oid
 
 		case "between":
+			// evalValue finds a column in any position. A PK range is valid
+			// only for a PK subject followed by two constant bounds.
+			if len(exprImpl.F.Args) != 3 || exprImpl.F.Args[0].GetCol() == nil {
+				return
+			}
 			ok, oid, vals := evalValue(expr, exprImpl, tblDef, false, tblDef.Pkey.PkeyColName)
-			if !ok {
+			if !ok || len(vals) != 2 {
 				return
 			}
 			filter.Valid = true

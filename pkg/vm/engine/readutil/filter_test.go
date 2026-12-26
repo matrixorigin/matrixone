@@ -4227,13 +4227,18 @@ func TestCompileFilterExpr_Between(t *testing.T) {
 	t.Run("column as bound", func(t *testing.T) {
 		col, lo, hi := expr.GetF().Args[0], expr.GetF().Args[1], expr.GetF().Args[2]
 		for _, args := range [][]*plan.Expr{
-			{lo, col, hi}, // 10 BETWEEN id AND 20
-			{hi, lo, col}, // 20 BETWEEN 10 AND id
+			{lo, col, hi},  // 10 BETWEEN id AND 20
+			{hi, lo, col},  // 20 BETWEEN 10 AND id
+			{col, col, hi}, // id BETWEEN id AND 20
+			{col, lo, col}, // id BETWEEN 10 AND id
 		} {
 			reversed := MakeFunctionExprForTest("between", args)
 			_, _, _, block, _, compiled, _ := CompileFilterExpr(reversed, tableDef, nil)
 			require.False(t, compiled)
 			require.Nil(t, block)
+			pk, err := ConstructBasePKFilter(reversed, tableDef, m)
+			require.NoError(t, err)
+			require.False(t, pk.Valid)
 		}
 	})
 

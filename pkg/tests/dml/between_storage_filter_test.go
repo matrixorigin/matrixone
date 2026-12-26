@@ -53,5 +53,19 @@ func TestBetweenColumnBoundDoesNotPruneQualifyingRows(t *testing.T) {
 		err := db.QueryRowContext(ctx, "select count(*) from "+table+" where lo between 'a' and 'z'").Scan(&count)
 		require.NoError(t, err)
 		require.Equal(t, 1, count)
+
+		// A Unicode key can be either bound without being the range subject.
+		weighted := schema + ".weighted"
+		exec("create table " + weighted + " (k varchar(8) collate utf8mb4_unicode_ci primary key, mark int default 0, unique key uk(k))")
+		exec("insert into " + weighted + " (k) values ('a'),('b'),('y')")
+		exec("select mo_ctl('dn','flush','" + weighted + "')")
+		const lower = "'b' between k and cast('z' as binary(1))"
+		const upper = "'b' between cast('a' as binary(1)) and k"
+		keys := "select k from " + weighted + " where "
+		require.Equal(t, [][]string{{"a"}, {"b"}}, queryStringRows(t, ctx, db, keys+lower+" order by k"))
+		require.Equal(t, [][]string{{"b"}, {"y"}}, queryStringRows(t, ctx, db, keys+upper+" order by k"))
+		exec("update " + weighted + " set mark=1 where " + lower)
+		require.Equal(t, [][]string{{"a", "1"}, {"b", "1"}, {"y", "0"}},
+			queryStringRows(t, ctx, db, "select k,mark from "+weighted+" order by k"))
 	})
 }
