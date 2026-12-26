@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -107,6 +108,65 @@ func TestReadOnlyCursorFetchWindows(t *testing.T) {
 	reply := fetch(1)
 	require.NotNil(t, reply)
 	require.Equal(t, ErrorResponse, reply.category)
+}
+
+func TestReadOnlyCursorFetchAfterShowTableStatus(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	wire := &prepareResponseCaptureConn{}
+	conn, err := NewIOSession(wire, getPu(""), "")
+	require.NoError(t, err)
+	defer conn.Close()
+	proto := NewMysqlClientProtocol("", 42, conn, 1024, getPu("").SV)
+	proto.SetSession(ses)
+	proto.capability = CLIENT_PROTOCOL_41
+	original := ses.ReplaceResponser(NewMysqlResp(proto))
+	defer ses.ReplaceResponser(original)
+
+	col := &MysqlColumn{}
+	col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	c := &readOnlyCursor{ses: ses, columns: []Column{col}, open: true}
+	stmt := &PrepareStmt{Name: getPrepareStmtName(7), cursor: c}
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), stmt.Name, stmt))
+	defer stmt.closeCursor()
+	b := returningTestBatch(t, ses, 1, 2, 3, 4, 5)
+	defer b.Clean(ses.GetMemPool())
+	require.NoError(t, c.append(b))
+	ec := &ExecCtx{reqCtx: t.Context(), ses: ses, proc: ses.GetProc()}
+	fetch := func(status uint16, ids ...uint64) {
+		t.Helper()
+		wire.writes = nil
+		payload := binary.LittleEndian.AppendUint32(nil, 7)
+		payload = binary.LittleEndian.AppendUint32(payload, uint32(len(ids)))
+		reply, err := ExecRequest(ses, ec, &Request{cmd: COM_STMT_FETCH, data: payload})
+		require.NoError(t, err)
+		require.Nil(t, reply)
+		packets := splitProtocolPackets(t, wire.writes)
+		require.Len(t, packets, len(ids)+1)
+		for i, id := range ids {
+			require.Equal(t, binary.LittleEndian.AppendUint64([]byte{0, 0}, id), packets[i])
+		}
+		eof := packets[len(ids)]
+		require.Len(t, eof, 5)
+		require.Equal(t, byte(0xfe), eof[0])
+		require.Equal(t, status, binary.LittleEndian.Uint16(eof[3:])&(SERVER_STATUS_CURSOR_EXISTS|SERVER_STATUS_LAST_ROW_SENT))
+	}
+	fetch(SERVER_STATUS_CURSOR_EXISTS, 1, 2)
+
+	// SHOW consumes its buffered rows but leaves the session mode set.
+	ses.SetCmd(COM_QUERY)
+	ses.SetShowStmtType(ShowTableStatus)
+	ses.SetMysqlResultSet(&MysqlResultSet{Columns: []Column{col}})
+	show := returningTestBatch(t, ses, 99)
+	defer show.Clean(ses.GetMemPool())
+	require.NoError(t, proto.Write(ec, nil, show))
+	require.Len(t, ses.GetData(), 1)
+	ses.SetData(nil)
+
+	fetch(SERVER_STATUS_LAST_ROW_SENT, 3, 4, 5)
+	require.Empty(t, ses.GetData())
+	require.Nil(t, stmt.cursor)
+	require.Zero(t, ses.cursorBytes.Load())
 }
 
 func TestReadOnlyCursorBudgetAndCleanup(t *testing.T) {

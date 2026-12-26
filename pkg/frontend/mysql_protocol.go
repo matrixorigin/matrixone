@@ -384,7 +384,8 @@ func (mp *MysqlProtocolImpl) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet
 	}
 
 	ses := execCtx.ses.(*Session)
-	isShowTableStatus := ses.GetShowStmtType() == ShowTableStatus
+	// FETCH bypasses query setup, so the session may still describe a previous SHOW.
+	isShowTableStatus := execCtx.cursor == nil && ses.GetShowStmtType() == ShowTableStatus
 
 	//group row - allocate space for rows in the batch
 	//Note: mrs.Data is primarily used for show table status (which only uses mrs.Data[0]),
