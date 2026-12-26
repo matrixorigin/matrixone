@@ -43,4 +43,51 @@ select * from txn_lock_table order by id;
 2  ¦  write  𝄀
 3  ¦  before_lock  𝄀
 4  ¦  before_unlock
+set autocommit = 1;
+lock tables txn_lock_table write;
+update txn_lock_table set note = 'committed' where id = 1;
+rollback;
+select note from txn_lock_table where id = 1;
+➤ note[12,-1,0]  𝄀
+committed
+unlock tables;
+set autocommit = 0;
+lock tables txn_lock_table write;
+update txn_lock_table set note = 'rolled back' where id = 1;
+rollback;
+select note from txn_lock_table where id = 1;
+➤ note[12,-1,0]  𝄀
+committed
+unlock tables;
+set autocommit = 1;
+lock tables txn_lock_table read;
+truncate table txn_lock_table;
+Table 'txn_lock_table' was locked with a READ lock and can't be updated
+select * from txn_lock_table for update;
+Table 'txn_lock_table' was locked with a READ lock and can't be updated
+select note from txn_lock_table where id = 1;
+➤ note[12,-1,0]  𝄀
+committed
+unlock tables;
+lock tables txn_lock_table write;
+alter table txn_lock_table add column extra int default 0;
+update txn_lock_table set extra = 10 where id = 1;
+unlock tables;
+select id from txn_lock_table where extra = 10;
+➤ id[4,32,0]  𝄀
+1
+create table without_pk(v int);
+create table with_pk(v int primary key);
+lock tables without_pk write;
+not supported: LOCK TABLES requires an explicit primary key
+use issue_23129;
+insert into without_pk values(7);
+unlock tables;
+lock tables with_pk write;
+use issue_23129;
+set session lock_wait_timeout=1;
+insert into with_pk values(7);
+Lock wait timeout exceeded; try restarting transaction
+unlock tables;
+insert into with_pk values(7);
 drop database issue_23129;

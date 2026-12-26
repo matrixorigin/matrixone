@@ -55,11 +55,13 @@ type ExportConfig struct {
 	userConfig *tree.ExportParam
 
 	// curFileSize
-	CurFileSize uint64
-	Rows        uint64
-	FileCnt     uint
-	ColumnFlag  []bool
-	Symbol      [][]byte
+	CurFileSize        uint64
+	Rows               uint64
+	FileCnt            uint
+	ColumnFlag         []bool
+	Symbol             [][]byte
+	ambiguousFieldTerm bool
+	numericLineStart   byte
 	// default flush size
 	DefaultBufSize int64
 
@@ -87,11 +89,12 @@ type ExportConfig struct {
 }
 
 type writeParam struct {
-	First      bool
-	Index      atomic.Int32
-	WriteIndex atomic.Int32
-	ByteChan   chan *BatchByte
-	BatchMap   map[int32][]byte
+	First        bool
+	Index        atomic.Int32
+	exportedRows atomic.Uint64
+	WriteIndex   atomic.Int32
+	ByteChan     chan *BatchByte
+	BatchMap     map[int32][]byte
 }
 
 type BatchByte struct {
@@ -125,6 +128,51 @@ func (ec *ExportConfig) needExportToFile() bool {
 	return ec != nil && ec.userConfig != nil && ec.userConfig.Outfile
 }
 
+// MySQL uses the field terminator for records too when LINES TERMINATED BY
+// is explicitly empty. Keep the original settings for ordinary MO exports.
+func (ec *ExportConfig) lineTerminator() string {
+	if lines := ec.userConfig.Lines; lines != nil && lines.TerminatedBy != nil {
+		line := lines.TerminatedBy.Value
+		if line == "" && ec.userConfig.Fields != nil && ec.userConfig.Fields.Optionally && ec.userConfig.Fields.Terminated != nil {
+			return ec.userConfig.Fields.Terminated.Value
+		}
+		return line
+	}
+	return ""
+}
+
+// MySQL OUTFILE treats escape letters and characters in numeric output
+// specially when deciding whether a separator is safe to escape.
+const (
+	outfileEscapeChars  = "ntrb0ZN"
+	outfileNumericChars = ".0123456789e+-"
+)
+
+// MySQL leaves ambiguous field terminators unescaped in unenclosed data.
+// A numeric separator is ambiguous only if the projection includes numbers.
+func ambiguousFieldTerminator(fields *tree.Fields, columns []Column) bool {
+	if fields == nil || !fields.Optionally || fields.Terminated == nil || fields.Terminated.Value == "" {
+		return false
+	}
+	first := fields.Terminated.Value[0]
+	if (fields.EnclosedBy == nil || fields.EnclosedBy.Value == 0) && strings.IndexByte(outfileEscapeChars, first) >= 0 {
+		return true
+	}
+	if strings.IndexByte(outfileNumericChars, first) < 0 {
+		return false
+	}
+	for _, col := range columns {
+		switch col.ColumnType() {
+		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24,
+			defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_YEAR,
+			defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE, defines.MYSQL_TYPE_DECIMAL,
+			defines.MYSQL_TYPE_NEWDECIMAL, defines.MYSQL_TYPE_BOOL, defines.MYSQL_TYPE_BIT:
+			return true
+		}
+	}
+	return false
+}
+
 func initExportFileParam(ep *ExportConfig, mrs *MysqlResultSet) {
 	ep.DefaultBufSize *= 1024 * 1024
 	n := (int)(mrs.GetColumnCount())
@@ -135,12 +183,33 @@ func initExportFileParam(ep *ExportConfig, mrs *MysqlResultSet) {
 	for i := 0; i < n-1; i++ {
 		ep.Symbol[i] = []byte(ep.userConfig.Fields.Terminated.Value)
 	}
-	ep.Symbol[n-1] = []byte(ep.userConfig.Lines.TerminatedBy.Value)
+	ep.Symbol[n-1] = []byte(ep.lineTerminator())
+	fields := ep.userConfig.Fields
+	ep.ambiguousFieldTerm = ambiguousFieldTerminator(fields, mrs.Columns)
+	// Numbers are normally written verbatim. With a numeric separator,
+	// MySQL also escapes a distinct line terminator inside a number.
+	ep.numericLineStart = 0
+	if ep.ambiguousFieldTerm && len(ep.Symbol[n-1]) > 0 {
+		sep, line := fields.Terminated.Value[0], ep.Symbol[n-1][0]
+		if fields.EnclosedBy != nil && fields.EnclosedBy.Value != 0 {
+			sep = fields.EnclosedBy.Value
+		}
+		if line != fields.Terminated.Value[0] && strings.IndexByte(outfileNumericChars, sep) >= 0 && strings.IndexByte(outfileNumericChars, line) >= 0 {
+			ep.numericLineStart = line
+		}
+	}
 	columnsSet := make(map[string]int)
 	for i := 0; i < len(mrs.Columns); i++ {
 		columnsSet[mrs.Columns[i].Name()] = i
 	}
 	ep.ColumnFlag = make([]bool, len(mrs.Columns))
+	// With no field separator, even adjacent numbers need enclosures.
+	// ColumnFlag is shared by the vector and result-set writers.
+	if fields.Optionally && fields.Terminated.Value == "" && fields.EnclosedBy != nil && fields.EnclosedBy.Value != 0 {
+		for i := range ep.ColumnFlag {
+			ep.ColumnFlag[i] = true
+		}
+	}
 	for i := 0; i < len(ep.userConfig.ForceQuote); i++ {
 		col, ok := columnsSet[ep.userConfig.ForceQuote[i]]
 		if ok {
@@ -225,7 +294,7 @@ var openNewFile = func(ctx context.Context, ep *ExportConfig, mrs *MysqlResultSe
 		for i := 0; i < n-1; i++ {
 			header += mrs.Columns[i].Name() + ep.userConfig.Fields.Terminated.Value
 		}
-		header += mrs.Columns[n-1].Name() + ep.userConfig.Lines.TerminatedBy.Value
+		header += mrs.Columns[n-1].Name() + ep.lineTerminator()
 		maxSize := getEffectiveMaxFileSize(ep)
 		if maxSize != 0 && uint64(len(header)) >= maxSize {
 			return moerr.NewInternalError(ctx, "the header line size is over the maxFileSize/splitSize")
@@ -258,6 +327,9 @@ func getExportFilePath(filename string, fileCnt uint) string {
 }
 
 var formatOutputString = func(oq *ExportConfig, tmp, symbol []byte, enclosed byte, flag bool, buffer *bytes.Buffer) error {
+	if c := oq.numericLineStart; !flag && c != 0 && bytes.IndexByte(tmp, c) >= 0 {
+		tmp = bytes.ReplaceAll(tmp, []byte{c}, []byte{'\\', c})
+	}
 	var err error
 	if flag && enclosed != 0 {
 		if _, err = buffer.Write([]byte{enclosed}); err != nil {
@@ -462,13 +534,13 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 		}
 		for j, vec := range bat.Vecs {
 			if vec.GetNulls().Contains(uint64(i)) {
-				formatOutputString(ep, []byte("\\N"), symbol[j], closeby, flag[j], buffer)
+				formatOutputString(ep, []byte("\\N"), symbol[j], closeby, flag[j] && !ep.userConfig.Fields.Optionally, buffer)
 				continue
 			}
 			switch vec.GetType().Oid { //get col
 			case types.T_json:
 				val := types.DecodeJson(vec.GetBytesAt(i))
-				value := addEscapeToString([]byte(val.String()), closeby)
+				value := ep.escapeField([]byte(val.String()), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_bool:
 				val := vector.GetFixedAtNoTypeCheck[bool](vec, i)
@@ -523,7 +595,7 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 					formatOutputString(ep, []byte(strconv.FormatFloat(float64(val), 'f', int(vec.GetType().Scale), 64)), symbol[j], closeby, flag[j], buffer)
 				}
 			case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-				value := addEscapeToString(vec.GetBytesAt(i), closeby)
+				value := ep.escapeField(vec.GetBytesAt(i), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_geometry, types.T_geometry32:
 				text, err := planfunction.GeometryPayloadToText(vec.GetBytesAt(i))
@@ -531,45 +603,45 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 					sendExportBatchByte(ctx, ByteChan, &BatchByte{err: err})
 					return
 				}
-				value := addEscapeToString([]byte(text), closeby)
+				value := ep.escapeField([]byte(text), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_float32:
 				arrStr := types.BytesToArrayToString[float32](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_float64:
 				arrStr := types.BytesToArrayToString[float64](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_bf16:
 				arrStr := types.BytesToArrayToString[types.BF16](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_float16:
 				arrStr := types.BytesToArrayToString[types.Float16](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_int8:
 				arrStr := types.BytesToArrayToString[int8](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_array_uint8:
 				// []uint8 aliases []byte; BytesToArrayToString[uint8] renders the values
 				// as an array string ("[1, 2, 3]"), not the raw bytes as a string.
 				arrStr := types.BytesToArrayToString[uint8](vec.GetBytesAt(i))
-				value := addEscapeToString(util2.UnsafeStringToBytes(arrStr), closeby)
+				value := ep.escapeField(util2.UnsafeStringToBytes(arrStr), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_date:
 				val := vector.GetFixedAtNoTypeCheck[types.Date](vec, i)
-				formatOutputString(ep, []byte(val.String()), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val.String()), symbol[j], closeby, flag[j], buffer)
 			case types.T_datetime:
 				scale := vec.GetType().Scale
 				val := vector.GetFixedAtNoTypeCheck[types.Datetime](vec, i).String2(scale)
-				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val), symbol[j], closeby, flag[j], buffer)
 			case types.T_time:
 				scale := vec.GetType().Scale
 				val := vector.GetFixedAtNoTypeCheck[types.Time](vec, i).String2(scale)
-				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val), symbol[j], closeby, flag[j], buffer)
 			case types.T_timestamp:
 				var timeZone *time.Location
 				if ss != nil {
@@ -579,7 +651,7 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 				}
 				scale := vec.GetType().Scale
 				val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i).String2(timeZone, scale)
-				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val), symbol[j], closeby, flag[j], buffer)
 			case types.T_year:
 				val := vector.GetFixedAtNoTypeCheck[types.MoYear](vec, i).String()
 				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
@@ -597,16 +669,16 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
 			case types.T_uuid:
 				val := vector.GetFixedAtNoTypeCheck[types.Uuid](vec, i).String()
-				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val), symbol[j], closeby, flag[j], buffer)
 			case types.T_Rowid:
 				val := vector.GetFixedAtNoTypeCheck[types.Rowid](vec, i)
-				formatOutputString(ep, []byte(val.String()), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val.String()), symbol[j], closeby, flag[j], buffer)
 			case types.T_Blockid:
 				val := vector.GetFixedAtNoTypeCheck[types.Blockid](vec, i)
-				formatOutputString(ep, []byte(val.String()), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val.String()), symbol[j], closeby, flag[j], buffer)
 			case types.T_enum:
 				val := vector.GetFixedAtNoTypeCheck[types.Enum](vec, i).String()
-				formatOutputString(ep, []byte(val), symbol[j], closeby, flag[j], buffer)
+				ep.formatText([]byte(val), symbol[j], closeby, flag[j], buffer)
 			default:
 				if ss != nil {
 					ss.Error(ctx,
@@ -641,6 +713,67 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 		return
 	}
 
+}
+
+// Temporal values and other textual results use string quoting in MySQL
+// OUTFILE. The ordinary MO CSV writer retains its per-column quote flag.
+func (ec *ExportConfig) formatText(value, symbol []byte, enclosure byte, quote bool, buffer *bytes.Buffer) error {
+	if ec.userConfig.Fields.Optionally {
+		value = ec.escapeField(value, enclosure)
+		quote = true
+	}
+	return formatOutputString(ec, value, symbol, enclosure, quote, buffer)
+}
+
+// MySQL tests the first byte of a terminator even for multi-byte delimiters.
+// A quoted field is protected by its enclosure, but still escapes line breaks.
+func (ec *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
+	fields := ec.userConfig.Fields
+	if !fields.Optionally {
+		return addEscapeToString(value, enclosure)
+	}
+	var fieldStart, lineStart byte
+	if enclosure == 0 && fields.Terminated != nil && fields.Terminated.Value != "" {
+		fieldStart = fields.Terminated.Value[0]
+	}
+	if line := ec.lineTerminator(); line != "" {
+		lineStart = line[0]
+	}
+	needsEscape := func(b byte) bool {
+		if b == fieldStart && b != 0 {
+			return !ec.ambiguousFieldTerm
+		}
+		return b == 0 || b == '\\' || b == enclosure || b == lineStart
+	}
+
+	extra := 0
+	for _, b := range value {
+		if needsEscape(b) {
+			extra++
+		}
+	}
+	if extra == 0 {
+		return value
+	}
+
+	out := make([]byte, 0, len(value)+extra)
+	start := 0
+	for i, b := range value {
+		if !needsEscape(b) {
+			continue
+		}
+		out = append(out, value[start:i]...)
+		escape := byte('\\')
+		if b == enclosure && b != 0 && strings.IndexByte(outfileEscapeChars, b) >= 0 {
+			escape = b
+		}
+		if b == 0 {
+			b = '0'
+		}
+		out = append(out, escape, b)
+		start = i + 1
+	}
+	return append(out, value[start:]...)
 }
 
 func addEscapeToString(s []byte, escape byte) []byte {
@@ -765,31 +898,30 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if _, ok := value.([]byte); ok {
-				value = addEscapeToString(value.([]byte), closeby)
-			} else if arr, ok := value.([]float32); ok {
-				// this is for T_array_float32 type
-				value = []byte(types.ArrayToString[float32](arr))
-			} else if arr, ok := value.([]float64); ok {
-				// this is for T_array_float64 type
-				value = []byte(types.ArrayToString[float64](arr))
-			} else if arr, ok := value.([]types.BF16); ok {
-				// this is for T_array_bf16 type
-				value = []byte(types.ArrayToString[types.BF16](arr))
-			} else if arr, ok := value.([]types.Float16); ok {
-				// this is for T_array_float16 type
-				value = []byte(types.ArrayToString[types.Float16](arr))
-			} else if arr, ok := value.([]int8); ok {
-				// this is for T_array_int8 type
-				value = []byte(types.ArrayToString[int8](arr))
-			} else if s, ok := value.(string); ok {
-				// this is for T_array_uint8 (stored as its display string in
-				// extractRowFromVector, since []uint8 is indistinguishable from
-				// raw []byte) and any other string-valued varchar column
-				value = []byte(s)
+			var text []byte
+			switch v := value.(type) {
+			case []byte:
+				text = v
+				if !oq.userConfig.Fields.Optionally {
+					text = addEscapeToString(text, closeby)
+				}
+			case []float32:
+				text = []byte(types.ArrayToString(v))
+			case []float64:
+				text = []byte(types.ArrayToString(v))
+			case []types.BF16:
+				text = []byte(types.ArrayToString(v))
+			case []types.Float16:
+				text = []byte(types.ArrayToString(v))
+			case []int8:
+				text = []byte(types.ArrayToString(v))
+			case string:
+				// Includes the display string for uint8 vectors.
+				text = []byte(v)
+			default:
+				return moerr.NewInternalErrorf(oq.ctx, "unsupported export value %T", value)
 			}
-
-			if err = formatOutputString(oq, value.([]byte), symbol[i], closeby, true, buffer); err != nil {
+			if err = oq.formatText(text, symbol[i], closeby, true, buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_DATE:
@@ -797,7 +929,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if err = formatOutputString(oq, []byte(value.(types.Date).String()), symbol[i], closeby, flag[i], buffer); err != nil {
+			if err = oq.formatText([]byte(value.(types.Date).String()), symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_TIME:
@@ -805,7 +937,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if err = formatOutputString(oq, []byte(value.(types.Time).String()), symbol[i], closeby, flag[i], buffer); err != nil {
+			if err = oq.formatText([]byte(value.(types.Time).String()), symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_DATETIME:
@@ -813,7 +945,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if err = formatOutputString(oq, []byte(value.(string)), symbol[i], closeby, flag[i], buffer); err != nil {
+			if err = oq.formatText([]byte(value.(string)), symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_TIMESTAMP:
@@ -821,7 +953,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if err = formatOutputString(oq, []byte(value), symbol[i], closeby, flag[i], buffer); err != nil {
+			if err = oq.formatText([]byte(value), symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_JSON:
@@ -829,8 +961,8 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			jsonStr := value.(bytejson.ByteJson).String()
-			if err = formatOutputString(oq, []byte(jsonStr), symbol[i], closeby, flag[i], buffer); err != nil {
+			jsonText := []byte(value.(bytejson.ByteJson).String())
+			if err = oq.formatText(jsonText, symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_UUID:
@@ -838,7 +970,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if err = formatOutputString(oq, []byte(value), symbol[i], closeby, flag[i], buffer); err != nil {
+			if err = oq.formatText([]byte(value), symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_ENUM:
@@ -846,7 +978,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 			if err != nil {
 				return err
 			}
-			if err = formatOutputString(oq, []byte(value), symbol[i], closeby, flag[i], buffer); err != nil {
+			if err = oq.formatText([]byte(value), symbol[i], closeby, flag[i], buffer); err != nil {
 				return err
 			}
 		default:
@@ -995,6 +1127,7 @@ func (ec *ExportConfig) init() {
 	ec.ctx, ec.cancel = context.WithCancel(ctx)
 	ec.ByteChan = make(chan *BatchByte, 10)
 	ec.BatchMap = make(map[int32][]byte)
+	ec.exportedRows.Store(0)
 	ec.Index.Store(0)
 	ec.WriteIndex.Store(0)
 }
@@ -1011,6 +1144,7 @@ func (ec *ExportConfig) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat
 		return err
 	}
 
+	ec.exportedRows.Add(uint64(copied.RowCount()))
 	idx := ec.Index.Add(1)
 	// Parquet is synchronous; CSV/JSON copies belong to joined conversion workers.
 	convert := func(fn func(context.Context, FeSession, *batch.Batch, int32, chan *BatchByte, *ExportConfig)) {

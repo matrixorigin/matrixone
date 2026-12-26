@@ -127,6 +127,9 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 			"Cannot add or update a child row: a foreign key constraint fails",
 		)
 		errTypeExpr := makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert)
+		if ignore {
+			errTypeExpr = makePlan2StringConstExprWithType("fk_ignore_no_referenced_row")
+		}
 		for j, fk := range validatedFks {
 			unchanged, buildErr := builder.buildUpdateFkUnchangedExpr(
 				tableDef,
