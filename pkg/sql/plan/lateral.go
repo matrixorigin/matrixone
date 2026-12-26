@@ -291,7 +291,6 @@ func (d *derivedDomain) repeatableGrouping(n *plan.Node) bool {
 		switch id {
 		case function.COUNT, function.STARCOUNT,
 			function.BIT_AND, function.BIT_OR, function.BIT_XOR,
-			function.BITMAP_CONSTRUCT_AGG, function.BITMAP_OR_AGG,
 			function.HLL_ADD_AGG, function.HLL_MERGE_AGG,
 			function.APPROX_COUNT, function.APPROX_COUNT_DISTINCT:
 			repeatable = true

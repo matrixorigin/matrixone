@@ -228,6 +228,7 @@ const (
 	lateralClauseTableRef
 	lateralClauseJoinOn
 	lateralClauseUpdateMod
+	lateralClauseFuncFrom
 )
 
 type selectLockModifier uint8
@@ -446,8 +447,12 @@ func (l *Lexer) Lex(lval *yySymType) int {
 // Check the table-factor position before looking through nested parentheses.
 func (l *Lexer) lateralTablePos() bool {
 	switch l.lastToken {
-	case FROM, JOIN, STRAIGHT_JOIN, APPLY, USING:
+	case FROM:
+		return l.lateralClause != lateralClauseFuncFrom
+	case USING:
 		return true
+	case JOIN, STRAIGHT_JOIN, APPLY:
+		return l.lateralClause == lateralClauseTableRef && l.previousToken != FOR
 	case UPDATE, LOW_PRIORITY, HIGH_PRIORITY, DELAYED, IGNORE:
 		return l.lateralClause == lateralClauseUpdateMod
 	case ',', '(':
@@ -481,7 +486,8 @@ func (l *Lexer) lateralTableAhead() bool {
 
 // advanceLateralContext tracks table-reference clauses vs expression clauses
 // across nested parentheses so ',' and '(' admit LATERAL only inside a
-// table-reference clause and UPDATE modifiers are recognized before LATERAL.
+// table-reference clause, function FROM and SELECT options stay expressions,
+// index-hint FOR ORDER/GROUP BY preserves FROM, and UPDATE modifiers work.
 func (l *Lexer) advanceLateralContext(typ int) {
 	switch typ {
 	case ';', 0:
@@ -491,6 +497,11 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		next := lateralClauseExpr
 		if l.lateralTablePos() {
 			next = lateralClauseTableRef
+		} else {
+			switch l.lastToken {
+			case SUBSTRING, SUBSTR, MID, TRIM, EXTRACT:
+				next = lateralClauseFuncFrom
+			}
 		}
 		outer := l.lateralClause
 		if outer == lateralClauseUpdateMod {
@@ -503,11 +514,21 @@ func (l *Lexer) advanceLateralContext(typ int) {
 			l.lateralClause = l.lateralClauseStack[n-1]
 			l.lateralClauseStack = l.lateralClauseStack[:n-1]
 		}
-	case FROM, JOIN, STRAIGHT_JOIN, APPLY, USING:
+	case FROM:
+		if l.lateralClause != lateralClauseFuncFrom {
+			l.lateralClause = lateralClauseTableRef
+		}
+	case USING:
 		l.lateralClause = lateralClauseTableRef
+	case JOIN, STRAIGHT_JOIN, APPLY:
+		if l.lateralClause != lateralClauseExpr {
+			l.lateralClause = lateralClauseTableRef
+		}
 	case UPDATE:
 		if l.lastToken != FOR && l.lastToken != KEY && l.lastToken != ON {
 			l.lateralClause = lateralClauseUpdateMod
+		} else if l.lastToken == KEY {
+			l.lateralClause = lateralClauseExpr
 		}
 	case LOW_PRIORITY, HIGH_PRIORITY, DELAYED, IGNORE:
 	case ON:
@@ -518,8 +539,12 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		if l.lateralClause == lateralClauseJoinOn {
 			l.lateralClause = lateralClauseTableRef
 		}
-	case SELECT, WITH, WHERE, GROUP, HAVING, ORDER, LIMIT, SET, VALUES, INTO,
-		WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
+	case ORDER, GROUP:
+		if l.lastToken != FOR {
+			l.lateralClause = lateralClauseExpr
+		}
+	case SELECT, WITH, WHERE, HAVING, LIMIT, SET, VALUES, INTO, INTO_USER_VARIABLE,
+		RETURNING, WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
 		l.lateralClause = lateralClauseExpr
 	default:
 		if l.lateralClause == lateralClauseUpdateMod {

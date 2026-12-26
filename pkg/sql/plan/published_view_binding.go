@@ -535,7 +535,7 @@ func (a publishedViewAdmission) tableAllowed(from tree.TableExpr) bool {
 			publishedViewCaseInvariant(schema) && publishedViewCaseInvariant(name) &&
 			(a.ctx == nil || isImplicitValueSource(schema, name) || a.physicalSourceAllowed(schema, name))
 	case *tree.AliasedTableExpr:
-		return len(t.IndexHints) == 0 && publishedViewCaseInvariant(string(t.As.Alias)) && a.tableAllowed(t.Expr)
+		return !t.Lateral && len(t.IndexHints) == 0 && publishedViewCaseInvariant(string(t.As.Alias)) && a.tableAllowed(t.Expr)
 	case *tree.ParenTableExpr:
 		return a.tableAllowed(t.Expr)
 	case *tree.Select:

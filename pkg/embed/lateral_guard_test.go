@@ -56,6 +56,14 @@ func TestLateralGuardMySQL(t *testing.T) {
 		exec("insert into dv values(1,100000000),(2,1),(3,1)")
 		exec("create table wsrc(id int primary key, v int)")
 		exec("insert into wsrc values(1,10),(2,10),(3,20)")
+		exec("create table bmp_t(id int primary key, b varbinary(64))")
+		exec("insert into bmp_t select id, bitmap_construct_agg(cast(id as bigint unsigned)) from dv group by id")
+		exec("create table qc(id int primary key, v varchar(30) collate utf8mb4_0900_ai_ci, w varchar(30) collate utf8mb4_0900_as_cs, pat varchar(30))")
+		exec("insert into qc values(1,'A','A','a'),(2,'a!b','a!b','A!!%'),(3,null,'A',null)")
+		exec("create table qd(id int primary key, v varchar(30)) default collate = utf8mb4_0900_ai_ci")
+		exec("insert into qd values(1,'A')")
+		exec("create table pidx(k int, index ix(k))")
+		exec("insert into pidx values(10),(20)")
 		exec("create function lateral(x int) returns int language sql as '$1'")
 
 		query := func(t *testing.T, q string) ([]string, error) {
@@ -104,6 +112,24 @@ func TestLateralGuardMySQL(t *testing.T) {
 			{"allow_single_row_var_pop", "select a.id, a.s, x.z from (select id, var_pop(v) s from dv group by id) a join lateral (select a.s z) x on true order by a.id", []string{"1,0.000000,0.000000", "2,0.000000,0.000000", "3,0.000000,0.000000"}},
 			{"cte_window_variant1", "with w as (select id, v, row_number() over (order by v) rn from wsrc) select b.id, y.z from w b join (select a.id, x.z from w a join lateral (select a.rn z) x on true) y on b.id = y.id order by b.id", []string{"1,1", "2,2", "3,3"}},
 			{"cte_window_variant2", "with w as (select s.v, row_number() over (order by s.v) rn from (select v from wsrc) s) select b.rn, y.z from w b join (select a.rn, x.z from w a join lateral (select a.rn z) x on true) y on b.rn = y.rn order by b.rn", []string{"1,1", "2,2", "3,3"}},
+			{"allow_single_row_bitmap_construct_agg", "select a.id, hex(a.s) = hex(x.z) from (select id, bitmap_construct_agg(cast(id as bigint unsigned)) s from dv group by id) a join lateral (select a.s z) x on true order by a.id", []string{"1,1", "2,1", "3,1"}},
+			{"allow_single_row_bitmap_or_agg", "select a.id, hex(a.s) = hex(x.z) from (select id, bitmap_or_agg(b) s from bmp_t group by id) a join lateral (select a.s z) x on true order by a.id", []string{"1,1", "2,1", "3,1"}},
+			{"like_0900_direct", "select id, v like 'a', w like 'a' from qc where id = 1", []string{"1,1,0"}},
+			{"like_0900_lateral", "select q.id, x.m1, x.m2 from qc q join lateral (select q.v like 'a' m1, q.w like 'a' m2) x on true where q.id = 1", []string{"1,1,0"}},
+			{"like_0900_not_like", "select q.id, x.m1, x.m2 from qc q join lateral (select q.v not like 'a' m1, q.w not like 'a' m2) x on true where q.id = 1", []string{"1,0,1"}},
+			{"like_0900_escape", "select q.id, x.m1 from qc q join lateral (select q.v like 'A!!%' escape '!' m1) x on true where q.id = 2", []string{"2,1"}},
+			{"like_0900_pattern_col", "select q.id, x.m1, x.m2 from qc q join lateral (select q.v like q.pat m1, q.w like q.pat m2) x on true where q.id = 1", []string{"1,1,0"}},
+			{"like_0900_null", "select q.id, x.m1 from qc q join lateral (select q.v like 'a' m1) x on true where q.id = 3", []string{"3,NULL"}},
+			{"like_0900_table_default", "select q.id, x.m1 from qd q join lateral (select q.v like 'a' m1) x on true", []string{"1,1"}},
+			{"like_0900_comma_prefix", "select q.id, x.m1 from p, qc q join lateral (select q.v like 'a' m1) x on true where p.id = 1 and q.id = 1", []string{"1,1"}},
+			{"like_0900_nested_subquery", "select q.id, x.m1 from qc q join lateral (select (select q.v like 'a') m1) x on true where q.id = 1", []string{"1,1"}},
+			{"like_0900_explicit_override", "select q.id, x.m1 from qc q join lateral (select q.v like ('a' collate utf8mb4_0900_as_cs) m1) x on true where q.id = 1", []string{"1,0"}},
+			{"substring_from_udf", "select substring('abcdef' from lateral((select 2)))", []string{"bcdef"}},
+			{"straight_join_select_udf", "select straight_join 0, lateral((select 7))", []string{"0,7"}},
+			{"index_hint_order_by_lateral", "select pidx.k, x.z from pidx use index for order by (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
+			{"index_hint_group_by_lateral", "select pidx.k, x.z from pidx force index for group by (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
+			{"index_hint_join_lateral", "select pidx.k, x.z from pidx use index for join (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
+			{"substring_from_lateral_subquery", "select substring('abcdef' from (select x.k from q, lateral (select q.k + 1 k) x limit 1))", []string{"bcdef"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := query(t, tc.sql)
@@ -120,11 +146,31 @@ func TestLateralGuardMySQL(t *testing.T) {
 			require.Equal(t, []string{"0,7"}, got)
 		})
 
+		t.Run("legacy_view_substring_from_udf", func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "create view vl_sub_from as select substring('abcdef' from lateral((select 2))) as s")
+			require.NoError(t, err)
+			got, err := query(t, "select s from vl_sub_from")
+			require.NoError(t, err)
+			require.Equal(t, []string{"bcdef"}, got)
+		})
+
+		t.Run("like_0900_prepared_param", func(t *testing.T) {
+			exec("prepare lat_like from 'select q.id, x.m1 from qc q join lateral (select q.v like ? m1) x on true where q.id = 1'")
+			defer exec("deallocate prepare lat_like")
+			exec("set @pat = 'a'")
+			got, err := query(t, "execute lat_like using @pat")
+			require.NoError(t, err)
+			require.Equal(t, []string{"1,1"}, got)
+		})
+
 		for _, tc := range []struct{ name, sql, msg string }{
 			{"var_pop_decimal", "select a.s, x.z from (select var_pop(v) s from dv) a join lateral (select a.s z) x on true", "repeatable left input"},
 			{"stddev_pop_decimal", "select a.s, x.z from (select stddev_pop(v) s from dv) a join lateral (select a.s z) x on true", "repeatable left input"},
 			{"approx_percentile_decimal", "select a.s, x.z from (select approx_percentile(v, 0.5) s from dv) a join lateral (select a.s z) x on true", "repeatable left input"},
 			{"avg_tw_cache_double", "select a.s, x.z from (select avg_tw_cache(cast(v as double)) s from dv) a join lateral (select a.s z) x on true", "repeatable left input"},
+			{"bitmap_construct_agg", "select a.s, x.z from (select bitmap_construct_agg(cast(id as bigint unsigned)) s from dv) a join lateral (select a.s z) x on true", "repeatable left input"},
+			{"bitmap_or_agg", "select a.s, x.z from (select bitmap_or_agg(b) s from bmp_t) a join lateral (select a.s z) x on true", "repeatable left input"},
+			{"like_0900_explicit_conflict", "select q.id, x.m1 from qc q join lateral (select (q.v collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs) m1) x on true", "Illegal mix of collations"},
 		} {
 			t.Run("reject_"+tc.name, func(t *testing.T) {
 				_, err := query(t, tc.sql)

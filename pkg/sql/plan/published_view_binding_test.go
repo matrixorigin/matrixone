@@ -807,3 +807,18 @@ func TestPublishedViewBindingScopeAndPublicControls(t *testing.T) {
 		require.Equal(t, []string{"v->inner_v", "inner_v->base"}, f.private)
 	})
 }
+
+func TestPublishedViewBindingRejectsLateral(t *testing.T) {
+	f := newPublishedViewBindingFixture(t)
+	const viewSQL = "create view src.v as select x.k from base a join lateral (select a.k) x on true"
+	stmt, err := mysql.ParseOne(f.GetContext(), viewSQL, f.lower)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.False(t, (publishedViewAdmission{}).walkSelect(stmt.(*tree.CreateView).AsSource))
+
+	f.view("v", 41, "src", viewSQL, "k")
+	p, err := f.build("select * from sub.v", true)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+	require.Nil(t, p)
+	require.Empty(t, f.private)
+}

@@ -1,9 +1,9 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 4, 2026-12-27.
+Issues #25376 and #23099. Revision 5, 2026-12-27.
 
-The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464 and
-ca4d1010df. The
+The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464,
+ca4d1010df and c91d50b79d. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -122,11 +122,11 @@ left join lateral (
 * Replace the aggregate blacklist in `repeatableGrouping` with an explicit
   allowlist of proven commutative, associative, representation-canonical
   aggregates: `COUNT`, `STARCOUNT`, non-float `SUM`/`AVG`/`MIN`/`MAX`/`MEDIAN`,
-  `BIT_AND`/`BIT_OR`/`BIT_XOR`, `BITMAP_CONSTRUCT_AGG`/`BITMAP_OR_AGG`,
-  `HLL_ADD_AGG`/`HLL_MERGE_AGG`/`APPROX_COUNT`/`APPROX_COUNT_DISTINCT`. All
-  other aggregates (including `VAR_POP`/`STDDEV_POP`/`VAR_SAMP`/`STDDEV_SAMP`,
-  `APPROX_PERCENTILE`, `AVG_TW_CACHE`, and serialized map-backed sketches)
-  default to requiring a single-row-per-group proof.
+  `BIT_AND`/`BIT_OR`/`BIT_XOR`, `HLL_ADD_AGG`/`HLL_MERGE_AGG`/`APPROX_COUNT`/
+  `APPROX_COUNT_DISTINCT`. All other aggregates (including
+  `BITMAP_CONSTRUCT_AGG`/`BITMAP_OR_AGG`, `VAR_POP`/`STDDEV_POP`/`VAR_SAMP`/
+  `STDDEV_SAMP`, `APPROX_PERCENTILE`, `AVG_TW_CACHE`, and serialized
+  map-backed sketches) default to requiring a single-row-per-group proof.
 * Track table-reference clause vs expression context across nested parentheses
   in the MySQL lexer (`FROM`, `UPDATE [LOW_PRIORITY|HIGH_PRIORITY|DELAYED]
   [IGNORE]`, `USING`, `JOIN`, `STRAIGHT_JOIN`, `APPLY`, `{ OJ ... }` vs
@@ -134,6 +134,25 @@ left join lateral (
   `ORDER`, `LIMIT`, `SET`, `VALUES`, `INTO`, `;`). Admit `,` and `(` before
   `LATERAL` only inside table-reference clauses, and restore table-reference
   context when a top-level `,` closes an `ON` expression.
+
+## Revision 5 decisions
+
+* Remove `BITMAP_CONSTRUCT_AGG` and `BITMAP_OR_AGG` from the unconditional
+  `repeatableGrouping` allowlist because Roaring container merge order can
+  serialize identical sets with different container encodings (run vs bitmap).
+  Both now require the existing single-row-per-group proof.
+* Resolve declared `utf8mb4_0900_*` column and table-default collations for
+  correlated `*plan.Expr_Corr` `LIKE` subjects by walking enclosing scopes and
+  `TableBinder` prefixes in `like0900Collation`, preserving explicit `COLLATE`
+  precedence and illegal-mix errors.
+* Refine lexer clause disambiguation so `FROM` inside `SUBSTRING`/`SUBSTR`/
+  `MID`/`TRIM`/`EXTRACT` stays in expression mode, `SELECT STRAIGHT_JOIN` does
+  not enter table-reference mode, index hints `FOR ORDER BY`/`FOR GROUP BY`
+  preserve `FROM`, and `RETURNING`, `INTO_USER_VARIABLE` and `ON DUPLICATE KEY
+  UPDATE` reset back to expression mode.
+* Reject `AliasedTableExpr.Lateral` in `publishedViewAdmission.tableAllowed`
+  so published views using `LATERAL` return `ErrNotSupported` cleanly rather
+  than failing inside draft binding.
 
 ## Cost and limits
 

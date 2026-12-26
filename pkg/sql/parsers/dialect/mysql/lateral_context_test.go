@@ -55,6 +55,22 @@ func TestLateralContextExpressions(t *testing.T) {
 		"insert ignore into lateral (select 1)",
 		"select * from p lateral",
 		"select k lateral from p",
+		"select * from p, lateral(1)",
+		"select substring('abcdef' from lateral((select 2)))",
+		"select substr('abcdef' from lateral((select 2)))",
+		"select mid('abcdef' from lateral((select 2)))",
+		"select trim(leading 'a' from lateral((select 'abc')))",
+		"select substring('abcdef' from (lateral((select 2))))",
+		"create view vl_sub_from as select substring('abcdef' from lateral((select 2))) as s",
+		"select straight_join 0, lateral((select 7))",
+		"select straight_join lateral((select 7))",
+		"delete from t returning 1, lateral((select 7))",
+		"update u set u.k = 1 returning 1, lateral((select 7))",
+		"merge into t using s on t.k = s.k when matched then update set t.k = s.k returning 1, lateral((select 7))",
+		"insert into t select * from p on duplicate key update k = 1, m = (lateral((select 7)))",
+		"select * from p order by 1, lateral((select 7))",
+		"select * from p group by 1, lateral((select 7))",
+		"select 1 into @a from p",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := ParseOne(t.Context(), sql, 1)
@@ -67,6 +83,20 @@ func TestLateralContextExpressions(t *testing.T) {
 			require.Equal(t, s, tree.String(again, dialect.MYSQL))
 		})
 	}
+
+	t.Run("extract_from_lateral_udf", func(t *testing.T) {
+		const sql = "select extract(year from lateral((select '2026-01-01')))"
+		stmt, err := ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
+		ext, ok := sc.Exprs[0].Expr.(*tree.FuncExpr)
+		require.True(t, ok)
+		require.Len(t, ext.Exprs, 2)
+		call, ok := ext.Exprs[1].(*tree.FuncExpr)
+		require.True(t, ok)
+		require.Equal(t, "lateral", call.FuncName.Compare())
+	})
 
 	t.Run("multi_statement_reset", func(t *testing.T) {
 		stmts, err := Parse(t.Context(), "select * from p; select 1, lateral((select 7))", 1)
@@ -130,6 +160,11 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		"select * from ((lateral (select 1) x))",
 		"select * from p join q on p.k = q.k, lateral (select p.k) x",
 		"select * from {oj lateral (select 1) x}",
+		"select * from p use index for order by (ix), lateral (select p.k) x",
+		"select * from p force index for group by (ix), lateral (select p.k) x",
+		"select * from p use index for join (ix), lateral (select p.k) x",
+		"select * from p use index for order by (ix) join lateral (select p.k) x on true",
+		"select * from p join q on p.k = q.k straight_join lateral (select p.k) x on true",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := ParseOne(t.Context(), sql, 1)
@@ -154,4 +189,27 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 			require.Equal(t, s, tree.String(again, dialect.MYSQL))
 		})
 	}
+
+	t.Run("substring_from_subquery_with_lateral", func(t *testing.T) {
+		const sql = "select substring('abcdef' from (select 2 from p, lateral (select p.k) x limit 1))"
+		stmt, err := ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
+		fn := sc.Exprs[0].Expr.(*tree.FuncExpr)
+		sub := fn.Exprs[1].(*tree.Subquery).Select.(*tree.ParenSelect).Select.Select.(*tree.SelectClause)
+		hasLat := false
+		for _, tbl := range sub.From.Tables {
+			if tableExprHasLateral(tbl) {
+				hasLat = true
+				break
+			}
+		}
+		require.True(t, hasLat, "expected Lateral derived table inside SUBSTRING subquery")
+		s := tree.String(stmt, dialect.MYSQL)
+		again, err := ParseOne(t.Context(), s, 1)
+		require.NoError(t, err, s)
+		defer again.Free()
+		require.Equal(t, s, tree.String(again, dialect.MYSQL))
+	})
 }

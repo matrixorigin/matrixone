@@ -137,6 +137,8 @@ func TestLateralGuardAggregates(t *testing.T) {
 		{"median_float", "select a.s, x.z from (select median(n_regionkey) s from nation) a join lateral (select a.s z) x on true"},
 		{"union_float", "select a.v, x.z from (select cast(n_regionkey as double) v from nation union select cast(r_regionkey as double) v from region) a join lateral (select a.v z) x on true"},
 		{"groupby_float", "select a.k, x.z from (select cast(n_regionkey as double) k, count(*) c from nation group by cast(n_regionkey as double)) a join lateral (select a.k z) x on true"},
+		{"bitmap_construct_agg", "select a.s, x.z from (select bitmap_construct_agg(cast(n_regionkey as bigint unsigned)) s from nation) a join lateral (select a.s z) x on true"},
+		{"bitmap_or_agg", "select a.s, x.z from (select bitmap_or_agg(cast(n_name as varbinary)) s from nation) a join lateral (select a.s z) x on true"},
 	} {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
 			_, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
@@ -151,8 +153,8 @@ func TestLateralGuardAggregates(t *testing.T) {
 		{"min_max_decimal", "select a.lo, a.hi, x.z from (select min(l_extendedprice) lo, max(l_extendedprice) hi from lineitem) a join lateral (select a.lo + a.hi z) x on true"},
 		{"median_decimal", "select a.s, x.z from (select median(l_extendedprice) s from lineitem) a join lateral (select a.s z) x on true"},
 		{"bit_aggs", "select a.b1, a.b2, a.b3, x.z from (select bit_and(n_regionkey) b1, bit_or(n_regionkey) b2, bit_xor(n_regionkey) b3 from nation) a join lateral (select a.b1 + a.b2 + a.b3 z) x on true"},
-		{"bitmap_construct_agg", "select a.s, x.z from (select bitmap_construct_agg(cast(n_regionkey as bigint unsigned)) s from nation) a join lateral (select a.s z) x on true"},
-		{"bitmap_or_agg", "select a.s, x.z from (select bitmap_or_agg(cast(n_name as varbinary)) s from nation) a join lateral (select a.s z) x on true"},
+		{"single_row_bitmap_construct_agg", "select a.k, a.s, x.z from (select n_nationkey k, bitmap_construct_agg(cast(n_regionkey as bigint unsigned)) s from nation group by n_nationkey) a join lateral (select a.s z) x on true"},
+		{"single_row_bitmap_or_agg", "select a.k, a.s, x.z from (select n_nationkey k, bitmap_or_agg(cast(n_name as varbinary)) s from nation group by n_nationkey) a join lateral (select a.s z) x on true"},
 		{"hll_add_agg", "select a.s, x.z from (select hll_add_agg(n_regionkey) s from nation) a join lateral (select a.s z) x on true"},
 		{"hll_merge_agg", "select a.s, x.z from (select hll_merge_agg(cast(n_name as varbinary)) s from nation) a join lateral (select a.s z) x on true"},
 		{"approx_count", "select a.s, a.d, x.z from (select approx_count(n_regionkey) s, approx_count_distinct(n_regionkey) d from nation) a join lateral (select a.s + a.d z) x on true"},
@@ -164,4 +166,115 @@ func TestLateralGuardAggregates(t *testing.T) {
 			require.NoError(t, err, tc.sql)
 		})
 	}
+}
+
+func collectLikeCalls(p *plan.Plan) []*plan.Function {
+	nodes := p.GetQuery().GetNodes()
+	seen := make(map[int32]bool)
+	var out []*plan.Function
+	var visit func(int32)
+	visit = func(id int32) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		n := nodes[id]
+		visitDerivedExprs(n, func(e *Expr) {
+			if f := e.GetF(); f != nil {
+				name := f.GetFunc().GetObjName()
+				if name == "like" || name == "_unicode_ci_like" {
+					out = append(out, f)
+				}
+			}
+		})
+		for _, child := range n.Children {
+			visit(child)
+		}
+	}
+	for _, step := range p.GetQuery().GetSteps() {
+		visit(step)
+	}
+	return out
+}
+
+func TestLateralGuardLike0900Collation(t *testing.T) {
+	newMock := func() *MockOptimizer {
+		mock := NewMockOptimizer(true)
+		mock.ctxt.tables["nation"].Createsql = "create table nation (n_nationkey int primary key, n_name varchar(25) collate utf8mb4_0900_ai_ci, n_regionkey int, n_comment varchar(152) collate utf8mb4_0900_as_cs)"
+		mock.ctxt.tables["region"].Createsql = "create table region (r_regionkey int primary key, r_name varchar(25), r_comment varchar(152)) default collate = utf8mb4_0900_ai_ci"
+		return mock
+	}
+	type wantLike struct {
+		fnName string
+		cs     bool
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []wantLike
+	}{
+		{
+			name: "direct_column",
+			sql:  "select n_name like 'a', n_comment like 'a' from nation",
+			want: []wantLike{{"_unicode_ci_like", false}, {"_unicode_ci_like", true}},
+		},
+		{
+			name: "lateral_column",
+			sql:  "select x.m1, x.m2 from nation q join lateral (select q.n_name like 'a' m1, q.n_comment like 'a' m2) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}, {"_unicode_ci_like", true}},
+		},
+		{
+			name: "lateral_not_like_and_escape",
+			sql:  "select x.m1, x.m2 from nation q join lateral (select q.n_name not like 'a' m1, q.n_comment like 'a!' escape '!' m2) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}, {"_unicode_ci_like", true}},
+		},
+		{
+			name: "lateral_table_default",
+			sql:  "select x.m1 from region q join lateral (select q.r_name like 'a' m1) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "lateral_comma_prefix",
+			sql:  "select x.m1 from region r, nation q join lateral (select q.n_name like 'a' m1) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "lateral_nested_subquery",
+			sql:  "select x.m1 from nation q join lateral (select (select q.n_name like 'a') m1) x on true",
+			want: []wantLike{{"_unicode_ci_like", false}},
+		},
+		{
+			name: "lateral_explicit_pattern_override",
+			sql:  "select x.m1 from nation q join lateral (select q.n_name like ('a' collate utf8mb4_0900_as_cs) m1) x on true",
+			want: []wantLike{{"_unicode_ci_like", true}},
+		},
+		{
+			name: "lateral_computed_subject_ordinary",
+			sql:  "select x.m1 from nation q join lateral (select concat(q.n_name, '') like 'a' m1) x on true",
+			want: []wantLike{{"like", false}},
+		},
+		{
+			name: "having_agg_not_in_binding",
+			sql:  "select max(n_name) s from nation having s like 'a'",
+			want: []wantLike{{"like", false}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(newMock(), t, tc.sql)
+			require.NoError(t, err, tc.sql)
+			calls := collectLikeCalls(p)
+			require.Len(t, calls, len(tc.want), tc.sql)
+			for i, w := range tc.want {
+				require.Equal(t, w.fnName, calls[i].GetFunc().GetObjName())
+				if w.fnName == "_unicode_ci_like" {
+					require.Len(t, calls[i].Args, 4)
+					require.Equal(t, w.cs, calls[i].Args[3].GetLit().GetBval())
+				}
+			}
+		})
+	}
+	t.Run("lateral_explicit_conflict", func(t *testing.T) {
+		_, err := runOneStmt(newMock(), t, "select x.m1 from nation q join lateral (select (q.n_name collate utf8mb4_0900_ai_ci) like ('a' collate utf8mb4_0900_as_cs) m1) x on true")
+		require.ErrorContains(t, err, "Illegal mix of collations")
+	})
 }

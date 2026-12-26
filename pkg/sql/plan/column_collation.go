@@ -205,21 +205,39 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 
 	// For existing 4.2 tables the column declaration is retained in the
 	// CREATE SQL, not the storage selector.
-	if subject == nil {
+	if subject == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
 		return "", nil
 	}
-	col := subject.GetCol()
-	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
+	var relPos, colPos int32
+	if col := subject.GetCol(); col != nil {
+		relPos, colPos = col.RelPos, col.ColPos
+	} else if corr := subject.GetCorr(); corr != nil {
+		relPos, colPos = corr.RelPos, corr.ColPos
+	} else {
 		return "", nil
 	}
-	binding := b.ctx.bindingByTag[col.RelPos]
+	binding := b.findLikeSubjectBinding(relPos)
 	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
 		return "", nil
 	}
 	table := b.builder.qry.Nodes[binding.nodeId].TableDef
-	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
+	if table == nil || colPos < 0 || int(colPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
 		return "", nil
 	}
 	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
-	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
+	return effectiveColumnCollation(columns, tableDefault, table.Cols[colPos].Name), nil
+}
+
+func (b *baseBinder) findLikeSubjectBinding(tag int32) *Binding {
+	for scope := b.ctx; scope != nil; scope = scope.parent {
+		if binding := scope.bindingByTag[tag]; binding != nil {
+			return binding
+		}
+		if tb, ok := scope.binder.(*TableBinder); ok && tb.ctx != nil {
+			if binding := tb.ctx.bindingByTag[tag]; binding != nil {
+				return binding
+			}
+		}
+	}
+	return nil
 }
