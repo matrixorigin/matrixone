@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"cmp"
 	"container/heap"
 	"context"
@@ -868,7 +869,7 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 	case rr.file != nil:
 		n, err = readIntoFile(body, rr)
 	default:
-		data, err = io.ReadAll(body)
+		data, err = readRangeContent(ctx, body, rr)
 		n = int64(len(data))
 	}
 	if n == 0 && emptyObject(rr, err) {
@@ -881,6 +882,68 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		rangeReadCosts.observe(n, time.Since(t0))
 	}
 	return data, n, err
+}
+
+const (
+	maxRangePrealloc             = int64(16 << 20)
+	rangePreallocProcessLimit    = int64(64 << 20)
+	rangePreallocPrefixThreshold = 32 << 10
+)
+
+// Like upload part buffers, speculative range buffers share a process cap
+// in addition to each server's foreground and background memory limits.
+var rangePreallocBytes atomic.Int64
+
+func readRangeContent(ctx context.Context, body io.Reader, rr rangeRead) ([]byte, error) {
+	if rr.start < 0 || rr.end <= rr.start || rr.firstPart || rr.rest {
+		return io.ReadAll(body)
+	}
+	expected := rr.end - rr.start
+	if expected < bytes.MinRead || expected > maxRangePrealloc {
+		return io.ReadAll(body)
+	}
+	room, _ := ctx.Value(requestKey{}).(*requestRoom)
+	if room == nil {
+		return io.ReadAll(body)
+	}
+	// Never wait for memory while holding a request slot. Leave enough
+	// room for ReadFrom to probe EOF without growing an exact-size result.
+	size := expected + bytes.MinRead
+	if rangePreallocBytes.Add(size) > rangePreallocProcessLimit {
+		rangePreallocBytes.Add(-size)
+		return io.ReadAll(body)
+	}
+	room.mu.Lock()
+	class := room.class
+	room.mu.Unlock()
+	if !room.g.takeMemory(size, class) {
+		rangePreallocBytes.Add(-size)
+		return io.ReadAll(body)
+	}
+	defer rangePreallocBytes.Add(-size)
+	defer room.g.freeMemory(size, class)
+
+	var prefix []byte
+	if expected > rangePreallocPrefixThreshold {
+		// Grow with the response until the hint is within 8x of observed
+		// progress. Preserve an EOF arriving with the last prefix byte,
+		// which ReadAll alone cannot distinguish from LimitReader's EOF.
+		var eof bool
+		r := readerFunc(func(p []byte) (int, error) {
+			n, err := body.Read(p)
+			eof = err == io.EOF
+			return n, err
+		})
+		var err error
+		prefix, err = io.ReadAll(io.LimitReader(r, expected/8))
+		if err != nil || eof {
+			return prefix, err
+		}
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+	buf.Write(prefix)
+	_, err := buf.ReadFrom(body)
+	return buf.Bytes(), err
 }
 
 // emptyObject reports whether err answers rr as a read of no bytes past its start: "range
