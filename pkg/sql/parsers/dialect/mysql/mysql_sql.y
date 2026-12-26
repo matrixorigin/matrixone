@@ -947,7 +947,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %type <lengthOpt> length_opt length_option_opt length timestamp_option_opt
 %type <lengthScaleOpt> float_length_opt decimal_length_opt
-%type <unsignedOpt> unsigned_opt header_opt parallel_opt strict_opt
+%type <unsignedOpt> unsigned_opt parallel_opt strict_opt
 %type <zeroFillOpt> zero_fill_opt
 %type <boolVal> global_scope exists_opt temporary_opt cycle_opt drop_table_opt rollup_opt
 %type <item> pwd_expire clear_pwd_opt
@@ -962,7 +962,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %type <boolVal> local_opt
 %type <duplicateKey> duplicate_opt
-%type <fields> load_fields field_item export_fields
+%type <fields> load_fields field_item export_fields field_enclosure
 %type <fieldsList> field_item_list
 %type <str> field_terminator starting_opt lines_terminated_opt starting lines_terminated
 %type <lines> load_lines export_lines_opt
@@ -997,7 +997,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> utility_option_name utility_option_arg
 %type <str> explain_option_key
 %type <str> explain_format_value trim_direction
-%type <str> priority_opt priority quick_opt ignore_opt wild_opt
+%type <str> header_opt priority_opt priority quick_opt ignore_opt wild_opt
 
 %type <str> account_name account_role_name
 %type <expr> account_name_or_param account_admin_name
@@ -1979,7 +1979,7 @@ mo_dump_stmt:
 		FilePath :  $5,
 		Fields:     $6,
 		Lines:      $7,
-		Header:     $8,
+		Header:     $8 != "false",
 		MaxFileSize:uint64($9)*1024,
 		ForceQuote: $10,
 	}
@@ -2334,7 +2334,32 @@ field_item:
             },
         }
     }
-|   OPTIONALLY ENCLOSED BY field_terminator
+|   field_enclosure
+    {
+        $$ = $1
+    }
+|   ESCAPED BY field_terminator
+    {
+        str := $3
+        if str != "\\" && len(str) > 1 {
+            yylex.Error("error field terminator")
+            goto ret1
+        }
+        var b byte
+        if len(str) != 0 {
+           b = byte(str[0])
+        } else {
+           b = 0
+        }
+        $$ = &tree.Fields{
+            EscapedBy: &tree.EscapedBy{
+                Value: b,
+            },
+        }
+    }
+
+field_enclosure:
+    OPTIONALLY ENCLOSED BY field_terminator
     {
         str := $4
         if str != "\\" && len(str) > 1 {
@@ -2369,25 +2394,6 @@ field_item:
         }
         $$ = &tree.Fields{
             EnclosedBy: &tree.EnclosedBy{
-                Value: b,
-            },
-        }
-    }
-|   ESCAPED BY field_terminator
-    {
-        str := $3
-        if str != "\\" && len(str) > 1 {
-            yylex.Error("error field terminator")
-            goto ret1
-        }
-        var b byte
-        if len(str) != 0 {
-           b = byte(str[0])
-        } else {
-           b = 0
-        }
-        $$ = &tree.Fields{
-            EscapedBy: &tree.EscapedBy{
                 Value: b,
             },
         }
@@ -6530,7 +6536,7 @@ export_data_param_opt:
             SplitSize:    $5,
             Fields:       $6,
             Lines:        $7,
-            Header:       $8,
+            Header:       $8 == "true" || ($8 == "" && !$6.Optionally),
             MaxFileSize:  uint64($9)*1024,
             ForceQuote:   $10,
         }
@@ -6586,49 +6592,19 @@ export_fields:
             },
         }
     }
-|   FIELDS TERMINATED BY STRING ENCLOSED BY field_terminator
+|   FIELDS TERMINATED BY STRING field_enclosure
     {
-        str := $7
-        if str != "\\" && len(str) > 1 {
-            yylex.Error("export1 error field terminator")
-            goto ret1
-        }
-        var b byte
-        if len(str) != 0 {
-           b = byte(str[0])
-        } else {
-           b = 0
-        }
-        $$ = &tree.Fields{
-            Terminated: &tree.Terminated{
-                Value: $4,
-            },
-            EnclosedBy:  &tree.EnclosedBy{
-                Value: b,
-            },
-        }
+        $$ = $5
+        $$.Terminated = &tree.Terminated{Value: $4}
     }
-|   FIELDS ENCLOSED BY field_terminator
+|   FIELDS field_enclosure
     {
-        str := $4
-        if str != "\\" && len(str) > 1 {
-            yylex.Error("export2 error field terminator")
-            goto ret1
+        $$ = $2
+        delimiter := ","
+        if $$.Optionally {
+            delimiter = "\t"
         }
-        var b byte
-        if len(str) != 0 {
-           b = byte(str[0])
-        } else {
-           b = 0
-        }
-        $$ = &tree.Fields{
-            Terminated: &tree.Terminated{
-                Value: ",",
-            },
-            EnclosedBy:  &tree.EnclosedBy{
-                Value: b,
-            },
-        }
+        $$.Terminated = &tree.Terminated{Value: delimiter}
     }
 
 export_lines_opt:
@@ -6650,16 +6626,12 @@ export_lines_opt:
 
 header_opt:
     {
-        $$ = true
+        $$ = ""
     }
 |   HEADER STRING
     {
-        str := strings.ToLower($2)
-        if str == "true" {
-            $$ = true
-        } else if str == "false" {
-            $$ = false
-        } else {
+        $$ = strings.ToLower($2)
+        if $$ != "true" && $$ != "false" {
             yylex.Error("error header flag")
             goto ret1
         }

@@ -523,7 +523,7 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 					formatOutputString(ep, []byte(strconv.FormatFloat(float64(val), 'f', int(vec.GetType().Scale), 64)), symbol[j], closeby, flag[j], buffer)
 				}
 			case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-				value := addEscapeToString(vec.GetBytesAt(i), closeby)
+				value := ep.escapeField(vec.GetBytesAt(i), closeby)
 				formatOutputString(ep, value, symbol[j], closeby, true, buffer)
 			case types.T_geometry, types.T_geometry32:
 				text, err := planfunction.GeometryPayloadToText(vec.GetBytesAt(i))
@@ -641,6 +641,31 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 		return
 	}
 
+}
+
+// OPTIONALLY ENCLOSED BY uses MySQL backslash escapes, unlike MO CSV's
+// doubled enclosure. A NULL marker is emitted separately by the caller.
+func (ep *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
+	if !ep.userConfig.Fields.Optionally {
+		return addEscapeToString(value, enclosure)
+	}
+	var out []byte
+	start := 0
+	for i, b := range value {
+		if b != 0 && b != '\\' && b != enclosure {
+			continue
+		}
+		out = append(out, value[start:i]...)
+		if b == 0 {
+			b = '0'
+		}
+		out = append(out, '\\', b)
+		start = i + 1
+	}
+	if start == 0 {
+		return value
+	}
+	return append(out, value[start:]...)
 }
 
 func addEscapeToString(s []byte, escape byte) []byte {
@@ -766,7 +791,7 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 				return err
 			}
 			if _, ok := value.([]byte); ok {
-				value = addEscapeToString(value.([]byte), closeby)
+				value = oq.escapeField(value.([]byte), closeby)
 			} else if arr, ok := value.([]float32); ok {
 				// this is for T_array_float32 type
 				value = []byte(types.ArrayToString[float32](arr))
@@ -787,6 +812,9 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 				// extractRowFromVector, since []uint8 is indistinguishable from
 				// raw []byte) and any other string-valued varchar column
 				value = []byte(s)
+				if oq.userConfig.Fields.Optionally {
+					value = oq.escapeField(value.([]byte), closeby)
+				}
 			}
 
 			if err = formatOutputString(oq, value.([]byte), symbol[i], closeby, true, buffer); err != nil {

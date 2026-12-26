@@ -1286,3 +1286,11 @@ func TestJSONLineBinaryWideBlob(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &tag))
 	require.Equal(t, raw, string(tag.Bytes))
 }
+
+func TestOptionalExportEscapes(t *testing.T) {
+	fields := &tree.Fields{Optionally: true}
+	ep := &ExportConfig{userConfig: &tree.ExportParam{Fields: fields}}
+	require.Equal(t, []byte("a\\\"b\\\\c\\0"), ep.escapeField([]byte("a\"b\\c\x00"), '"'))
+	fields.Optionally = false
+	require.Equal(t, []byte("a\"\"b"), ep.escapeField([]byte("a\"b"), '"'))
+}
