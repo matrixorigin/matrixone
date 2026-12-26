@@ -543,6 +543,16 @@ type aliasItem struct {
 	astExpr tree.Expr
 }
 
+// memberConsumer determines which representation can leave a SELECT block.
+type memberConsumer uint8
+
+const (
+	projectedMember memberConsumer = iota // includes the original row images used for writes
+	derivedMember                         // the output becomes a table in another query block
+	scalarMember
+	quantifiedMember
+)
+
 type BindContext struct {
 	insertAlias *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
@@ -579,6 +589,7 @@ type BindContext struct {
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
 	unpagedQuantifiedSingleton   bool
+	memberConsumer               memberConsumer
 	existenceOnly                bool
 	witnessJoin                  bool
 	hasSingleRow                 bool
@@ -618,11 +629,15 @@ type BindContext struct {
 	windows    []*plan.Expr
 	times      []*plan.Expr
 
-	// Positions of bare ENUM group keys whose labels are rendered on read.
-	enumOrdinalGroups map[int32]bool
+	// Positions of bare ENUM/SET group keys whose labels are rendered on read.
+	memberStorageGroups map[int32]bool
 
-	// Visible DISTINCT columns and their representative ENUM storage slots.
+	// Visible member columns and their representative ordinal or bitmap slots.
 	mysqlSpecialRawProjectPositions map[int32]int32
+
+	// A scalar projecting another scalar can forward a member label but
+	// cannot expose its ordinal or bitmap to a relation consumer.
+	projectsScalarMemberLabel bool
 
 	groupByAst      map[string]int32
 	groupAstByPos   map[int32]tree.Expr // registered group expressions by output position
@@ -762,6 +777,7 @@ type baseBinder struct {
 	boundCols                        []boundColumn
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
+	quantifiedRight                  *tree.Subquery
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
@@ -839,7 +855,7 @@ type ProjectionBinder struct {
 type OrderBinder struct {
 	*ProjectionBinder
 	selectList      tree.SelectExprs
-	distinctBinder  *distinctOrderBinder
+	materialized    *distinctOrderBinder
 	visibleProjects int
 }
 

@@ -25,14 +25,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// distinctOrderBinder binds an ORDER BY expression against the output of a
-// materialized projection. It exposes only select-list aliases, directly
-// selected columns and supported directly selected aggregate operands.
+// A materialized ORDER BY reads projected slots. Only ordinary SELECT can
+// add hidden inputs. DISTINCT and grouping-set outputs are already fixed.
 type distinctOrderBinder struct {
 	baseBinder
 	projectColBySource         map[[2]int32][]SelectField
 	projectMergedUsingBySource map[string][]SelectField
 	sourceProjects             []*plan.Expr
+	hiddenInputs               *ProjectionBinder
 	aliasFirst                 bool
 	groupingOrder              bool
 }
@@ -40,10 +40,6 @@ type distinctOrderBinder struct {
 var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER BY expression is not available from the projection")
 
 var _ Binder = (*distinctOrderBinder)(nil)
-
-func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBinder {
-	return newMaterializedOrderBinder(projectionBinder, false)
-}
 
 func newMaterializedOrderBinder(projectionBinder *ProjectionBinder, aliasFirst bool) *distinctOrderBinder {
 	b := &distinctOrderBinder{aliasFirst: aliasFirst}
@@ -187,7 +183,49 @@ func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bo
 }
 
 func (b *distinctOrderBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
+	if depth > 0 && b.hiddenInputs != nil {
+		// Resolve names and grouping in the original scope. Only references
+		// to this block cross the projection; leave deeper ancestors alone.
+		expr, err := b.hiddenInputs.BindColRef(astExpr, depth, isRoot)
+		if err != nil {
+			return nil, err
+		}
+		err = visitExecutablePlanExprTree(expr, func(e *Expr) error {
+			ref := e.GetCorr()
+			if ref == nil || ref.Depth != depth || ref.RelPos == b.ctx.projectTag {
+				return nil
+			}
+			pos, err := appendOrderByProjectExpr(b.ctx, GetColExpr(e.Typ, ref.RelPos, ref.ColPos))
+			if err != nil {
+				return err
+			}
+			ref.RelPos, ref.ColPos = b.ctx.projectTag, pos
+			return nil
+		})
+		return expr, err
+	}
 	pos, err := b.projectColPosition(astExpr, isRoot)
+	if err == errDistinctOrderNotProjected && b.hiddenInputs != nil {
+		return b.bindHiddenInput(astExpr, depth, isRoot)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return b.projectColRef(pos)
+}
+
+// Bind only the missing ORDER BY operand. Expanding the whole sort expression
+// here would give a sibling subquery alias a second, independent binding.
+func (b *distinctOrderBinder) bindHiddenInput(ast tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
+	qualified, err := b.ctx.qualifyColumnNames(ast, AliasBeforeColumn)
+	if err != nil {
+		return nil, err
+	}
+	input, err := b.hiddenInputs.BindExpr(qualified, depth, isRoot)
+	if err != nil {
+		return nil, err
+	}
+	pos, err := appendOrderByProjectExpr(b.ctx, input)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +343,7 @@ func (b *distinctOrderBinder) sourceProjectPosition(qualified tree.Expr, fields 
 
 func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 	if b.bindRawMySQLSpecialType {
-		raw, ok, err := distinctEnumRawProject(b.ctx, pos)
+		raw, ok, err := retainMemberProject(b.ctx, pos)
 		if err != nil {
 			return nil, err
 		}
@@ -356,7 +394,10 @@ func (b *distinctOrderBinder) directGroupingOrderOperandPosition(astExpr *tree.F
 	return 0, errDistinctOrderNotProjected
 }
 
-func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _ int32, _ bool) (*plan.Expr, error) {
+func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if b.hiddenInputs != nil && len(b.ctx.groups) != 0 && b.ctx.timeTag == 0 {
+		return b.bindHiddenInput(astExpr, depth, isRoot)
+	}
 	if (b.ctx.normalizeGroupingSetDistinct && (name == NameGroupConcat || b.groupingOrder)) ||
 		(b.groupingOrder && name != NameGroupConcat) {
 		pos, err := b.directGroupingOrderOperandPosition(astExpr)
@@ -369,12 +410,23 @@ func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _
 	return nil, errDistinctOrderNotProjected
 }
 
-func (b *distinctOrderBinder) BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error) {
+func (b *distinctOrderBinder) BindWinFunc(_ string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if b.hiddenInputs != nil {
+		return b.bindHiddenInput(astExpr, depth, isRoot)
+	}
 	return nil, errDistinctOrderNotProjected
 }
 
-func (b *distinctOrderBinder) BindSubquery(*tree.Subquery, bool) (*plan.Expr, error) {
-	return nil, errDistinctOrderNotProjected
+func (b *distinctOrderBinder) BindSubquery(ast *tree.Subquery, isRoot bool) (*plan.Expr, error) {
+	if b.hiddenInputs == nil {
+		return nil, errDistinctOrderNotProjected
+	}
+	// The sort subquery runs on the projected row, so bind references
+	// back to this block through the same slots used by the sort key.
+	parent := b.ctx.binder
+	b.ctx.binder = b
+	defer func() { b.ctx.binder = parent }()
+	return b.baseBindSubquery(ast, isRoot)
 }
 
 func (b *distinctOrderBinder) BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error) {
@@ -461,11 +513,31 @@ func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectEx
 	}
 }
 
-func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
-	rootExpr := astExpr
-	if b.ctx.isDistinct {
-		rootExpr = unwrapParenExpr(rootExpr)
+// An alias naming a subquery must read the selected result. Expanding its
+// AST would bind a second subquery with a different identity.
+func (b *OrderBinder) usesSubqueryAlias(expr tree.Expr) bool {
+	if len(b.ctx.aliasMap) == 0 || !b.builder.hasCorrelatedSet {
+		return false
 	}
+	found := false
+	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
+		if _, sub := node.(*tree.Subquery); sub {
+			return false
+		}
+		if name, ok := node.(*tree.UnresolvedName); ok && name.NumParts == 1 {
+			if item := b.ctx.aliasMap[name.ColName()]; item != nil && b.builder.hasDeferredSetSubquery(b.ctx.projects[item.idx]) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
+	// Parentheses do not change name resolution. Only a bare integer
+	// denotes a positional ORDER BY below.
+	rootExpr := unwrapParenExpr(astExpr)
 	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 {
 		if frequency, ok := b.ctx.aliasFrequency[colRef.ColName()]; ok && frequency > 1 {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
@@ -481,15 +553,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				}
 			}
 
-			return &plan.Expr{
-				Typ: b.ctx.projects[selectItem.idx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.projectTag,
-						ColPos: selectItem.idx,
-					},
-				},
-			}, nil
+			return makeProjectColRef(b.ctx, selectItem.idx), nil
 		} else {
 			// SelectField index used to record matches
 			matchedFields := make(map[string]int)
@@ -504,15 +568,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 					field := tree.String(selectField.ast, dialect.MYSQL)
 					matchedFields[field] += 1
 					// Save matching expr
-					matchedExpr = &plan.Expr{
-						Typ: b.ctx.projects[selectField.pos].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: b.ctx.projectTag,
-								ColPos: selectField.pos,
-							},
-						},
-					}
+					matchedExpr = makeProjectColRef(b.ctx, selectField.pos)
 					continue
 				}
 			}
@@ -540,32 +596,23 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
 			}
 
-			colPos = colPos - 1
-			return &plan.Expr{
-				Typ: b.ctx.projects[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.projectTag,
-						ColPos: int32(colPos),
-					},
-				},
-			}, nil
+			return makeProjectColRef(b.ctx, int32(colPos-1)), nil
 
 		default:
 			return nil, moerr.NewSyntaxError(b.GetContext(), "non-integer constant in ORDER BY")
 		}
 	}
 
-	if b.ctx.isDistinct {
-		if b.distinctBinder == nil {
-			b.distinctBinder = newDistinctOrderBinder(b.ProjectionBinder)
+	if b.ctx.isDistinct || b.usesSubqueryAlias(astExpr) {
+		if b.materialized == nil {
+			b.materialized = newMaterializedOrderBinder(b.ProjectionBinder, !b.ctx.isDistinct)
+			if !b.ctx.isDistinct {
+				b.materialized.hiddenInputs = b.ProjectionBinder
+			}
 		}
-		distinctExpr, distinctErr := b.distinctBinder.BindExpr(astExpr, 0, true)
-		if distinctErr == nil {
-			return distinctExpr, nil
-		}
-		if distinctErr != errDistinctOrderNotProjected {
-			return nil, distinctErr
+		expr, err := b.materialized.BindExpr(astExpr, 0, true)
+		if err != errDistinctOrderNotProjected {
+			return expr, err
 		}
 	}
 
@@ -633,33 +680,45 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		appendJSONMergeWarningsInExpr(b.GetContext(), originalOrderExpr)
 	}
 
-	var colPos int32
-	var ok bool
-
-	exprKey, err := projectExprKey(expr)
+	if b.ctx.isDistinct {
+		key, err := projectExprKey(expr)
+		if err != nil {
+			return nil, err
+		}
+		pos, ok := b.ctx.projectByExpr[key]
+		if !ok {
+			return nil, moerr.NewSyntaxError(b.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+		}
+		return makeProjectColRef(b.ctx, pos), nil
+	}
+	pos, err := appendOrderByProjectExpr(b.ctx, expr)
 	if err != nil {
 		return nil, err
 	}
+	return makeProjectColRef(b.ctx, pos), nil
+}
 
-	if colPos, ok = b.ctx.projectByExpr[exprKey]; !ok {
-		if b.ctx.isDistinct {
-			return nil, moerr.NewSyntaxError(b.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+// A conditional reference alone cannot force a scalar before pagination.
+func (builder *QueryBuilder) requiredSortProjects(ctx *BindContext, orders []*plan.OrderBySpec) []bool {
+	keys := make([]bool, len(ctx.projects))
+	mark := func(tag, pos int32) {
+		if tag == ctx.projectTag && pos >= 0 && int(pos) < len(keys) {
+			keys[pos] = true
 		}
-
-		colPos = int32(len(b.ctx.projects))
-		b.ctx.projectByExpr[exprKey] = colPos
-		b.ctx.projects = append(b.ctx.projects, expr)
 	}
-
-	expr = &plan.Expr{
-		Typ: b.ctx.projects[colPos].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: b.ctx.projectTag,
-				ColPos: colPos,
-			},
-		},
+	for _, order := range orders {
+		expr := order.GetExpr()
+		if col := expr.GetCol(); col != nil {
+			mark(col.RelPos, col.ColPos)
+			continue
+		}
+		refs := make(map[[2]int32]int)
+		if !collectScalarDemand(expr, refs, builder) {
+			continue
+		}
+		for ref := range refs {
+			mark(ref[0], ref[1])
+		}
 	}
-
-	return expr, err
+	return keys
 }

@@ -344,9 +344,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 				require.Equal(t, tc.want, prepared)
 			}
 		})
+		exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
+		exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
 		t.Run("special type numeric source", func(t *testing.T) {
-			exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
-			exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
 			exec(t, "update year_source set ye=e,ys=s where id=1")
 			var ye, ys string
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
@@ -379,7 +379,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 				{"group position", "select e from year_source group by 1", []string{"2002"}},
 				{"group set", "select s from year_source group by s", []string{"2002"}},
 				{"string expression", "select concat(e,'') from year_source", []string{"2003"}},
-				{"scalar subquery", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"scalar enum", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"scalar distinct set", "select (select distinct s from year_source)", []string{"2003"}},
+				{"scalar text", "select (select cast(e as char) from year_source)", []string{"2003"}},
 				{"union", "select e from (select e from year_source union all select e from year_source) q", []string{"2003", "2003"}},
 				{"mixed union", "select e from (select e from year_source union all select '3') q", []string{"2003", "2003"}},
 			} {

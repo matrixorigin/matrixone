@@ -116,9 +116,9 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 
 	if hashJoin.NonEqCond != nil && len(ctr.joinBats) == 0 {
 		ctr.joinBats = make([]*batch.Batch, 2)
-		// Only regular outer joins visit every candidate pair.
-		if hashJoin.IsLeftOuter() || hashJoin.IsRightOuter() {
-			ctr.pairCols, ctr.batchPairs = plan2.BatchPairFilterColumns(hashJoin.NonEqCond)
+		single := hashJoin.IsLeftSingle() && hashJoin.SingleDistinctKey == 0
+		if single || hashJoin.IsLeftOuter() || hashJoin.IsRightOuter() {
+			ctr.pairCols, ctr.batchPairs = plan2.BatchPairFilterColumns(hashJoin.NonEqCond, single)
 		}
 	}
 
@@ -576,9 +576,10 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	resRowCnt := 0
 	outputLimit := ctr.maxOutputRows()
 	distinctKey := int(hashJoin.SingleDistinctKey) - 1
-	// Keep one distinct-mode check in the ordinary multi-match loop.
-	checkDistinct := distinctKey >= 0 || (hashJoin.DistinctProbe && hashJoin.IsInner() &&
-		!hashJoin.IsRightJoin && hashJoin.NonEqCond == nil)
+	// Resolve an ambiguous SINGLE group before emitting its only output.
+	checkGroup := distinctKey >= 0 || ctr.probeLeftSingle && residual ||
+		(hashJoin.DistinctProbe && hashJoin.IsInner() &&
+			!hashJoin.IsRightJoin && hashJoin.NonEqCond == nil)
 	probeColumnsCopied, err := ctr.copyUniqueLeftProbeColumns(hashJoin, proc, outputLimit)
 	if err != nil {
 		return err
@@ -591,7 +592,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	var next, count int
 	matches := func(row, idx1, idx2 int64) (bool, error) {
 		if !batchPairs {
-			return ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+			return ctr.evalNonEqCondition(row, proc, idx1, idx2)
 		}
 		if next == count {
 			if err := ctr.gatherPairs(row, idx1, idx2, outputLimit-resRowCnt, proc.Mp()); err != nil {
@@ -760,9 +761,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.sels = ctr.mp.GetSels(uint64(idx))
 				ctr.leftRowMatched = false
 
-				if checkDistinct {
-					if distinctKey >= 0 {
-						match, err := ctr.singleDistinctMatch(hashJoin, proc, row, distinctKey)
+				if checkGroup && len(ctr.sels) > 1 {
+					if ctr.probeLeftSingle {
+						match, err := ctr.singleMatch(hashJoin, proc, row, distinctKey)
 						if err != nil {
 							return err
 						}
@@ -770,7 +771,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 						if err = emit(match); err != nil {
 							return err
 						}
-					} else if len(ctr.sels) > 1 && ctr.duplicateProbeRow(v, int(row)) {
+					} else if ctr.duplicateProbeRow(v, int(row)) {
 						ctr.sels = nil
 					}
 				} else if !residual {
@@ -866,10 +867,6 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 							}
 
 							ctr.rightRowsMatched.Add(uint64(sel))
-						} else {
-							if ctr.probeSingle && ctr.leftRowMatched {
-								return moerr.NewErrSubqueryNo1Row(proc.Ctx)
-							}
 						}
 
 						ctr.leftRowMatched = true
@@ -914,7 +911,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 
 // Complete the cardinality check before publishing a row. An enclosing LIMIT
 // may stop the pipeline as soon as it receives that row.
-func (ctr *container) singleDistinctMatch(join *HashJoin, proc *process.Process, row int64, key int) (outputRow, error) {
+func (ctr *container) singleMatch(join *HashJoin, proc *process.Process, row int64, key int) (outputRow, error) {
 	match := outputRow{left: ctr.leftBat, leftRow: row}
 	var firstKey keycodec.GroupValue
 	for i, sel := range ctr.sels {
@@ -925,7 +922,7 @@ func (ctr *container) singleDistinctMatch(join *HashJoin, proc *process.Process,
 		}
 		batchIndex, buildRow := ctr.locateBuildRow(int64(sel))
 		if join.NonEqCond != nil {
-			ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, batchIndex, buildRow)
+			ok, err := ctr.evalNonEqCondition(row, proc, batchIndex, buildRow)
 			if err != nil {
 				return outputRow{}, err
 			}
@@ -936,8 +933,10 @@ func (ctr *container) singleDistinctMatch(join *HashJoin, proc *process.Process,
 		build := ctr.rightBats[batchIndex]
 		if match.right == nil {
 			match.right, match.rightRow = build, buildRow
-			firstKey = keycodec.ReadGroupValue(build.Vecs[key], int(buildRow))
-		} else if !firstKey.Equal(build.Vecs[key], int(buildRow)) {
+			if key >= 0 {
+				firstKey = keycodec.ReadGroupValue(build.Vecs[key], int(buildRow))
+			}
+		} else if key < 0 || !firstKey.Equal(build.Vecs[key], int(buildRow)) {
 			return outputRow{}, moerr.NewErrSubqueryNo1Row(proc.Ctx)
 		}
 	}
@@ -1251,6 +1250,11 @@ func (ctr *container) gatherPairs(row, block, offset int64, capacity int, mp *mp
 			}
 		} else {
 			sels = ctr.mp.GetSels(ctr.vs[i] - 1)
+			// singleMatch owns the whole group. A later conversion
+			// must not run ahead of its cardinality check.
+			if ctr.probeLeftSingle && len(sels) > 1 {
+				break
+			}
 		}
 	}
 	ctr.joinBats[0].SetRowCount(n)
@@ -1258,15 +1262,20 @@ func (ctr *container) gatherPairs(row, block, offset int64, capacity int, mp *mp
 	return nil
 }
 
-func (ctr *container) evalNonEqCondition(bat *batch.Batch, row int64, proc *process.Process, idx1, idx2 int64) (bool, error) {
-	err := colexec.SetJoinBatchValues(ctr.joinBats[0], bat, row, 1, ctr.cfs1)
-	if err != nil {
-		return false, err
-	}
-
-	err = colexec.SetJoinBatchValues(ctr.joinBats[1], ctr.rightBats[idx1], idx2, 1, ctr.cfs2)
-	if err != nil {
-		return false, err
+func (ctr *container) evalNonEqCondition(row int64, proc *process.Process, idx1, idx2 int64) (bool, error) {
+	if ctr.batchPairs {
+		// A one-pair check must also reset the flat vectors' NULL masks.
+		// Constant setters assume the vectors have always been constants.
+		if err := ctr.gatherPairs(row, idx1, idx2, 1, proc.Mp()); err != nil {
+			return false, err
+		}
+	} else {
+		if err := colexec.SetJoinBatchValues(ctr.joinBats[0], ctr.leftBat, row, 1, ctr.cfs1); err != nil {
+			return false, err
+		}
+		if err := colexec.SetJoinBatchValues(ctr.joinBats[1], ctr.rightBats[idx1], idx2, 1, ctr.cfs2); err != nil {
+			return false, err
+		}
 	}
 
 	vec, err := ctr.nonEqCondExec.Eval(proc, ctr.joinBats, nil)

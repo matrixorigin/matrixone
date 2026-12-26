@@ -68,6 +68,12 @@ func TestGroupedMySQLSpecialNumericContexts(t *testing.T) {
 		{"numeric not in null", "select s not in (1,null) from enum_order_t group by s", moSetCastValueToIndexFun, true},
 		{"numeric no-FROM enum scalar", "select (select e)+0 from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"numeric no-FROM set scalar", "select (select s)+0 from enum_order_t group by s", moSetCastValueToIndexFun, true},
+		{"distinct singleton enum", "select (select distinct e)+0 from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"distinct singleton set", "select (select distinct s)+0 from enum_order_t group by s", moSetCastValueToIndexFun, true},
+		{"implicit row", "select (select e from dual)+0 from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"positive limit", "select (select s limit 1)+0 from enum_order_t group by s", moSetCastValueToIndexFun, true},
+		{"one-row derived table", "select (select e from (select 1) t)+0 from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"filtered scalar", "select (select e where id>1)+0 from enum_order_t group by id,e", moEnumDisplayToIndexFun, false},
 		{"cast no-FROM enum scalar", "select cast((select e) as signed) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"lexical no-FROM enum scalar", "select concat((select e), '') from enum_order_t group by e", moEnumDisplayToIndexFun, false},
 		{"correlated enum", "select (select e+0) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
@@ -135,6 +141,79 @@ func TestGroupByEnumWithEmptyMemberUsesOneOrdinalKey(t *testing.T) {
 		// The text result keeps its visible value and groups by a PAD SPACE key.
 		_, key = groupKey("select concat(e,''),count(*) from enum_order_t group by concat(e,'')", 2)
 		require.True(t, types.T(key.Typ.Id).IsMySQLString())
+	}
+}
+
+func TestScalarMemberResultTypes(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  types.T
+	}{
+		{"select (select distinct e from enum_order_t)", types.T_varchar},
+		{"select (select distinct s from enum_order_t)", types.T_varchar},
+		{"select (select e from enum_order_t) + 0", types.T_float64},
+		{"select (select distinct s from enum_order_t) + 0", types.T_float64},
+		{"select (select e from enum_order_t) + (select s from enum_order_t)", types.T_float64},
+		{"select (select (select e from enum_order_t)) + 0", types.T_float64},
+		{"select case when (select s from enum_order_t) then 1 else 0 end", types.T_int64},
+		{"select not (select distinct s from enum_order_t)", types.T_bool},
+		{"select not (select 0)", types.T_bool},
+		{"select not exists (select e from enum_order_t)", types.T_bool},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(p)
+			require.Len(t, cols, 1)
+			require.Equal(t, tc.want, types.T(cols[0].Typ.Id))
+			require.Empty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
+			require.Empty(t, groupedNumericFunctions(p, moSetCastValueToIndexFun))
+		})
+	}
+}
+
+func TestSingletonMemberFilter(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true), false, true)
+	one := makePlan2Int64ConstExprWithType(1)
+	predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{one, DeepCopyExpr(one)})
+	require.NoError(t, err)
+	require.True(t, builder.singletonFilterTrue(predicate))
+	require.NotNil(t, predicate.GetF(), "probing a predicate must not fold the original plan")
+
+	// A cached value may differ when the prepared statement is executed again.
+	predicate.GetF().Args[0].GetLit().Src = &Expr{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+	require.False(t, builder.singletonFilterTrue(predicate))
+	require.False(t, builder.singletonFilterTrue(makePlan2NullConstExprWithType()))
+	require.False(t, builder.singletonFilterTrue(makePlan2BoolConstExprWithType(false)))
+}
+
+func TestScalarMemberComparisonDomain(t *testing.T) {
+	for _, tc := range []struct {
+		predicate string
+		exact     bool
+	}{
+		{"id=(select e from enum_order_t)", true},
+		{"(select distinct s from enum_order_t)<=>id", true},
+		{"id>=(select e from enum_order_t)", true},
+		{"id=(select (select e from enum_order_t))", true},
+		{"id=(select e from enum_order_t)+0", false},
+		{"v=(select e from enum_order_t)", false},
+		{"id in (select e from enum_order_t)", false},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, "select id from enum_order_t where "+tc.predicate)
+			require.NoError(t, err)
+			var exact int
+			for _, cast := range groupedNumericFunctions(p, "cast") {
+				if cast.GetF().Func.Obj == planfunction.EncodeOverloadID(planfunction.CAST, planfunction.NumericPrefixCastOverload) {
+					exact++
+				}
+				if tc.exact {
+					require.NotEqual(t, types.T_float64, types.T(cast.Typ.Id))
+				}
+			}
+			require.Equal(t, tc.exact, exact > 0)
+		})
 	}
 }
 

@@ -1554,6 +1554,11 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 		result.Typ.NotNullable = false
 		return result, true, nil
 	}
+	// A result projection may already expose the typed SET value. Its
+	// bitmap slot has no display wrapper to follow or reconstruct.
+	if expr.GetCol() != nil && isSetPlanType(&expr.Typ) {
+		return setStorageBitmap(expr), true, nil
+	}
 	if storage, ok := storedMySQLSpecialTypeExpr(expr); ok {
 		return storage, true, nil
 	}

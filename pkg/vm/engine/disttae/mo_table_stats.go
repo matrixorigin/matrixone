@@ -3086,11 +3086,9 @@ func getChangedTableList(
 		Type: typ,
 	}
 
-	var (
-		nullTSAcc []uint64
-		nullTSDB  []uint64
-		nullTSTbl []uint64
-	)
+	// Keep input positions for tables that bypass TN and resolve them at
+	// the same snapshot as the response, preserving order and duplicates.
+	var nullTSRows []int
 
 	whichTN := func(string) ([]uint64, error) { return nil, nil }
 	payload := func(tnShardID uint64, parameter string, proc *process.Process) ([]byte, error) {
@@ -3100,10 +3098,7 @@ func getChangedTableList(
 		} else {
 			for i := range tbls {
 				if ts[i].IsEmpty() {
-					// no need to query tn
-					nullTSAcc = append(nullTSAcc, accs[i])
-					nullTSDB = append(nullTSDB, dbs[i])
-					nullTSTbl = append(nullTSTbl, tbls[i])
+					nullTSRows = append(nullTSRows, i)
 				} else {
 					req.AccIds = append(req.AccIds, accs[i])
 					req.DatabaseIds = append(req.DatabaseIds, dbs[i])
@@ -3176,59 +3171,26 @@ func getChangedTableList(
 		resp = response.(*cmd_util.GetChangedTableListResp)
 	}
 
-	//if resp.Newest == nil {
-	//	*to = types.BuildTS(time.Now().UnixNano(), 0)
-	//} else {
-	//	*to = types.TimestampToTS(*resp.Newest)
-	//}
 	*to = types.TimestampToTS(txnOperator.SnapshotTS())
 	if resp.Oldest != nil {
 		*minTS = types.TimestampToTS(*resp.Oldest)
 	}
 
-	if err = correctAccountForCatalogTables(ctx, eng.(*Engine), resp); err != nil {
+	if err = correctAccountForCatalogTables(ctx, de, resp); err != nil {
 		return
 	}
 
-	var (
-		tp tablePair
-		ok bool
-	)
-
-	for i := range nullTSAcc {
-		if tp, ok = buildTablePairFromCache(de,
-			nullTSAcc[i], nullTSDB[i], nullTSTbl[i], *to, false); !ok {
-			continue
+	appendTable := func(acc, db, id uint64) {
+		if tp, ok := buildTablePairFromCache(de, acc, db, id, *to, false); ok {
+			*pairs = append(*pairs, tp)
 		}
-		*pairs = append(*pairs, tp)
 	}
-
-	// a table in the response means there exists updates,
-	// need calculate the size/rows...
+	for _, i := range nullTSRows {
+		appendTable(accs[i], dbs[i], tbls[i])
+	}
 	for i := range resp.AccIds {
-		if tp, ok = buildTablePairFromCache(de,
-			resp.AccIds[i], resp.DatabaseIds[i], resp.TableIds[i], *to, false); !ok {
-			continue
-		}
-
-		*pairs = append(*pairs, tp)
+		appendTable(resp.AccIds[i], resp.DatabaseIds[i], resp.TableIds[i])
 	}
-
-	// for the CheckChanged type, a table not in the response
-	// means no update yet, update it's ts only.
-	//for i := range tbls {
-	//	if idx := slices.Index(resp.TableIds, tbls[i]); idx != -1 {
-	//		// need calculate, already in it
-	//		continue
-	//	}
-	//
-	//	if tp, ok = buildTablePairFromCache(
-	//		de, accs[i], dbs[i], tbls[i], *to, true); !ok {
-	//		continue
-	//	}
-	//	*pairs = append(*pairs, tp)
-	//}
-
 	return
 }
 
