@@ -3515,6 +3515,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 
 		subCtx := NewBindContext(builder, bindCtx)
 		selectBindCtx = subCtx
+		subCtx.division.working = true
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
@@ -3527,6 +3528,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 
 		subCtx := NewBindContext(builder, bindCtx)
 		selectBindCtx = subCtx
+		subCtx.division.working = true
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
@@ -3947,29 +3949,16 @@ func (builder *QueryBuilder) buildValueScan(
 				}
 			}
 		} else {
-			var binder, funcBinder Binder
-			if colRefAsDefault {
-				// REPLACE ... SET col = expr: an RHS reference to a target-table
-				// column is evaluated as DEFAULT(col), including inside functions.
-				replaceBinder := NewReplaceValueBinder(builder.GetContext(), builder, nil, col.Typ, tableDef)
-				binder = replaceBinder
-
-				funcReplaceBinder := NewReplaceValueBinder(builder.GetContext(), builder, nil, plan.Type{}, tableDef)
-				funcBinder = funcReplaceBinder
-			} else {
-				defaultBinder := NewDefaultBinder(builder.GetContext(), nil, nil, col.Typ, nil)
-				defaultBinder.builder = builder
-				binder = defaultBinder
-
-				// Non-numeric destinations need a target-free function binder. The
-				// DefaultBinder would otherwise push GEOMETRY into st_point's float
-				// arguments and break overload resolution. Numeric destinations use
-				// the target-aware binder below, which resolves each function argument
-				// from overload metadata before the final assignment cast.
-				defaultFuncBinder := NewDefaultBinder(builder.GetContext(), nil, nil, plan.Type{}, nil)
-				defaultFuncBinder.builder = builder
-				funcBinder = defaultFuncBinder
+			// The target-free binder lets a function choose its own input
+			// types. Both variants retain their concrete BindExpr via impl.
+			newBinder := func(typ Type) *baseBinder {
+				if colRefAsDefault {
+					return &NewReplaceValueBinder(builder.GetContext(), builder, nil, typ, tableDef).baseBinder
+				}
+				return &NewDefaultBinder(builder.GetContext(), builder, nil, typ, nil).baseBinder
 			}
+			binder, funcBinder := newBinder(col.Typ), newBinder(Type{})
+			numeric := isNumericAssignmentTarget(col.Typ)
 			for _, r := range stmt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
 					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
@@ -4011,57 +4000,27 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				} else {
 					valueBinder := binder
-					if isSetPlanType(&col.Typ) {
-						// A SET accepts both numeric bitmaps and member names; do not
-						// coerce its input to the physical uint64 type while binding.
+					specialParam := builder.isPreparedSpecialAssignmentParam(col.Typ, r[i])
+					if specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
 						valueBinder = funcBinder
 					}
-					boundWithNumericContext := false
-					if builder.isPreparedSpecialAssignmentParam(col.Typ, r[i]) {
-						valueBinder = funcBinder
-					} else if isNumericAssignmentTarget(col.Typ) {
-						if builder.isPrepareStatement {
-							// Analyze prepared functions with the target-free binder. The
-							// explicit numeric context below supplies the assignment domain only
-							// to compatible numeric arguments.
-							var scan numericAstTypeScan
-							switch numericBinder := funcBinder.(type) {
-							case *DefaultBinder:
-								scan, err = numericBinder.numericAstTypesInternal(r[i], 0, numericBinder.numericAstColumnResolver())
-							case *ReplaceValueBinder:
-								scan, err = numericBinder.numericAstTypesInternal(r[i], 0, numericBinder.numericAstColumnResolver())
-							}
-							if err != nil {
-								return 0, err
-							}
-							if scan.hasParam {
-								switch numericBinder := funcBinder.(type) {
-								case *DefaultBinder:
-									defExpr, err = numericBinder.bindNumericExprWithContext(r[i], 0, &col.Typ)
-								case *ReplaceValueBinder:
-									defExpr, err = numericBinder.bindNumericExprWithContext(r[i], 0, &col.Typ)
-								}
-								if err != nil {
-									return 0, err
-								}
-								boundWithNumericContext = defExpr != nil
-							}
+					// Only dynamic parameters need the target column for inference.
+					// Keep ordinary function arguments independent of the destination.
+					var hasParam bool
+					if numeric && builder.isPrepareStatement {
+						scan, scanErr := funcBinder.numericAstTypesInternal(r[i], 0, funcBinder.numericAstColumnResolver())
+						if scanErr != nil {
+							return 0, scanErr
 						}
-						// A function without dynamic parameters must retain its normal
-						// argument domain (for example LENGTH(100000.5)).
-						if !boundWithNumericContext && valuesExprIsFuncCall(r[i]) {
-							valueBinder = funcBinder
-						}
-					} else if valuesExprIsFuncCall(r[i]) {
-						// Geometry and other non-numeric functions need their
-						// arguments to bind independently of the destination type.
-						valueBinder = funcBinder
+						hasParam = scan.hasParam
 					}
-					if !boundWithNumericContext {
-						defExpr, err = valueBinder.BindExpr(r[i], 0, true)
-						if err != nil {
-							return 0, err
-						}
+					if hasParam {
+						defExpr, err = funcBinder.bindNumericExprWithContext(r[i], 0, &col.Typ)
+					} else {
+						defExpr, err = valueBinder.bindWorkingExpr(r[i], 0, true)
+					}
+					if err != nil {
+						return 0, err
 					}
 					if isGeometryPlanType(&col.Typ) {
 						defExpr, err = funcCastForGeometryType(builder.GetContext(), defExpr, col.Typ)

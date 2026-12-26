@@ -552,6 +552,9 @@ const (
 )
 
 type BindContext struct {
+	// Writes and scalar subqueries consume unrounded projections. Aggregate
+	// and scalar results also carry their declared scale to the caller.
+	division    divisionContext
 	insertAlias *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
@@ -768,12 +771,10 @@ type Binder interface {
 	GetContext() context.Context
 }
 
-// The zero value is a standalone result. Comparisons and explicit decimal
-// casts consume working precision directly; arithmetic also needs the visible
-// result type when it leaves the outermost numeric expression.
+// A standalone quotient has its declared scale. Inside an expression the
+// binder retains guard digits and tracks only the types that differ.
 type divisionContext struct {
-	consume bool
-	project bool
+	working bool
 	display map[*Expr]Type
 }
 

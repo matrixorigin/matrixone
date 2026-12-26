@@ -65,28 +65,12 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 	if found {
 		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-		return &plan.Expr{
-			Typ: b.ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return b.resultColumn(GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, colPos), nil)
 	}
 
 	if colPos, ok := b.ctx.windowByAst[astStr]; ok {
 		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-		return &plan.Expr{
-			Typ: b.ctx.windows[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.windowTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return b.resultColumn(GetColExpr(b.ctx.windows[colPos].Typ, b.ctx.windowTag, colPos), nil)
 	}
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {

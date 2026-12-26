@@ -284,6 +284,52 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, []int{7, -1, 1}, []int{id, negative, positive})
 			require.Equal(t, "0.0000", displayed)
 		})
+		t.Run("integer consumers round only at the destination", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			// The displayed operands are 0.5000 and 1.0000. Using either
+			// displayed value in the filter would incorrectly lose this row.
+			row := conn.QueryRowContext(ctx, `select id, cast(-16383/32768 as signed),
+ cast(16383/32768 as unsigned), cast(16385/32768 as signed),
+ cast(cast(16383/32768 as decimal(12,4)) as signed), 1 div (32769/32768),
+ (1/32768) div (1/32768), cast(16383/32768 as char)
+ from src where cast(16383/32768 as signed)=0 and (32767/32768) div (32768/32768)=0`)
+			var id, neg, unsigned, above, explicit, denominator, tiny int
+			var text string
+			require.NoError(t, row.Scan(&id, &neg, &unsigned, &above, &explicit, &denominator, &tiny, &text))
+			require.Equal(t, []int{7, 0, 0, 1, 1, 0, 1}, []int{id, neg, unsigned, above, explicit, denominator, tiny})
+			require.Equal(t, "0.5000", text)
+		})
+		t.Run("division across query boundaries", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			// The same aggregate is both displayed and consumed at working
+			// precision. The registered aggregate itself must remain callable.
+			var display string
+			var converted, scalar, empty int
+			row := conn.QueryRowContext(ctx, `select min(16383/32768),
+ cast(min(16383/32768) as signed), (select 32767/32768) div 1,
+ cast((select 1/32768 from src where id=0) as signed) is null
+ from src having min(16383/32768)<0.5`)
+			require.NoError(t, row.Scan(&display, &converted, &scalar, &empty))
+			require.Equal(t, "0.5000", display)
+			require.Equal(t, []int{0, 0, 1}, []int{converted, scalar, empty})
+			row = conn.QueryRowContext(ctx, "select cast(max(16383/32768) over () as signed), max(16383/32768) over () from src")
+			require.NoError(t, row.Scan(&converted, &display))
+			require.Zero(t, converted)
+			require.Equal(t, "0.5000", display)
+		})
+		t.Run("assignment preserves the quotient", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			exec(t, "create table quotients(i bigint, f double, d decimal(12,9), s varchar(32))")
+			exec(t, "insert into quotients values (16383/32768, 1/32768, 16383/32768, 1/32)")
+			exec(t, "insert into quotients select -16383/32768, 1/32768, 16383/32768, 1/32 from src")
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from quotients
+ where i=0 and f>0 and d=0.499969482 and s='0.031250000'`).Scan(&count))
+			require.Equal(t, 2, count)
+			exec(t, "update quotients set i=if(f>0,16383/32768,1), f=-1/32768, s=cast(1/32 as char) where d<0.5")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from quotients where i=0 and f<0 and s='0.0313'").Scan(&count))
+			require.Equal(t, 2, count)
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// The first coefficient reaches 10^38; the second exceeds 128 bits.

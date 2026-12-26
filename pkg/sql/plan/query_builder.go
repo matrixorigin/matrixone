@@ -10711,7 +10711,19 @@ func bindProjectionExprWithNumericTarget(
 			defer func() { projectionBinder.numericTargetType = nil }()
 		}
 	}
-	return projectionBinder.BindExpr(astExpr, 0, true)
+	// A write consumes the value before its assignment conversion. A scalar
+	// SELECT also passes its declared scale back to the enclosing expression.
+	if !ctx.division.working {
+		return projectionBinder.BindExpr(astExpr, 0, true)
+	}
+	outer := projectionBinder.division
+	projectionBinder.division = divisionContext{working: true}
+	defer func() { projectionBinder.division = outer }()
+	expr, err := projectionBinder.BindExpr(astExpr, 0, true)
+	if display, ok := projectionBinder.division.display[expr]; ok && projectIdx == 0 {
+		ctx.division.remember(expr, display)
+	}
+	return expr, err
 }
 
 func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
