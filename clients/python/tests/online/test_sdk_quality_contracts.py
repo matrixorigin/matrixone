@@ -209,6 +209,62 @@ def tables(client):
         client.execute('DROP TABLE ' + root)
 
 
+@pytest.mark.asyncio
+async def test_query_sources_and_write_targets(client, async_client, tables):
+    model, other = tables
+    base = declarative_base()
+
+    class Link(base):
+        __tablename__ = other
+        id = sa.Column(sa.Integer, primary_key=True)
+        ref = sa.Column(sa.Integer)
+        matched = sa.orm.column_property(
+            sa.select(model.id).where(model.id == ref).correlate_except(model).scalar_subquery()
+        )
+
+    class Item(base):
+        __tablename__ = model.__tablename__
+        id = sa.Column(sa.Integer, primary_key=True)
+        label = sa.Column(sa.String(100))
+        __mapper_args__ = {'polymorphic_on': label}
+
+    class Red(Item):
+        __mapper_args__ = {'polymorphic_identity': 'red'}
+
+    def contents():
+        return [native_execute(client, f'SELECT * FROM {name} ORDER BY id') for name in (model.__tablename__, other)]
+
+    before = contents()
+    for c in (client, async_client):
+        total = model.id + sa.func.coalesce(Link.matched, 0)
+        for query, expected in (
+            (c.query(sa.literal(1)), [(1,)]),
+            (c.query(sa.func.count()).filter(model.v > 0), [(2,)]),
+            (c.query(model).select(model.id).join(Link, model.id == Link.ref).filter_by(id=10), [(1,)]),
+            (c.query(sa.func.count()).select(Red.id).order_by(Item.id), [(1,)]),
+            (
+                c.query(sa.literal(1)).select(Item.__table__.c.id).filter(Item.id > 0).order_by(Red.id.desc()),
+                [(3,), (2,), (1,)],
+            ),
+            (c.query(model).select(total).join(Link, model.id == Link.ref), [(2,)]),
+        ):
+            rows = query.all() if c is client else await query.all()
+            assert [tuple(row) for row in rows] == expected
+        with pytest.raises(ValueError, match='explicit JOIN'):
+            query = c.query(model).filter(Link.id == 10)
+            query.all() if c is client else await query.all()
+        with pytest.raises(ValueError, match='single target'):
+            query = c.query(model).select(Link).update(label='wrong')
+            query.execute() if c is client else await query.execute()
+        for query in (c.query(model, Link), c.query(model, Link).select(sa.literal(1))):
+            with pytest.raises(ValueError, match='single target'):
+                query.delete() if c is client else await query.delete()
+        with pytest.raises(ValueError, match='single target'):
+            query = c.query(model).select(total).update(label='wrong')
+            query.execute() if c is client else await query.execute()
+        assert contents() == before
+
+
 def test_public_query_contracts(client, tables):
     model, other = tables
     assert [r.id for r in client.query(model).filter_by(v=Decimal('2')).filter('id=?', 1).all()] == [1]
@@ -682,8 +738,12 @@ async def test_projection_identity_with_colliding_names(client, async_client):
                 row = await row
             assert (getattr(row, "a b"), row.a_b, row.score) == (1, 4, 111)
             for star in (
-                'SQL_NO_CACHE *', 'HIGH_PRIORITY SQL_SMALL_RESULT *', '/*! SQL_CALC_FOUND_ROWS */ *',
-                f'{database}.{table}.*', f'{table}.*', '*',
+                'SQL_NO_CACHE *',
+                'HIGH_PRIORITY SQL_SMALL_RESULT *',
+                '/*! SQL_CALC_FOUND_ROWS */ *',
+                f'{database}.{table}.*',
+                f'{table}.*',
+                '*',
             ):
                 row = owner.query(Left).select(star, score).first()
                 if inspect.isawaitable(row):
