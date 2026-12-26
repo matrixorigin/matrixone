@@ -123,7 +123,7 @@ type dmlPlanCtx struct {
 	// MULTI_UPDATE owns the root delete. Its descendants share
 	// pending updates until all cascade sources are known.
 	deleteActions                  map[uint64]*deleteActionTarget
-	selfCascadeExpanded            bool
+	cascadeParent                  *dmlPlanCtx // active DELETE path, never retained by a plan
 	preserveUpdateSourceProjection bool
 	logicalAffectedRows            bool
 	countChanges                   bool
@@ -1144,22 +1144,29 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						// allow leaves and reject referenced rows at execution time.
 						refAction = plan.ForeignKeyDef_RESTRICT
 					}
-					if sharedActions {
-						// Only CASCADE discovers more victims. Bind checks and
-						// rewrites after every incoming delete path is known.
-						if refAction != plan.ForeignKeyDef_CASCADE {
-							m := deleteActionMatch{parent: delCtx.tableDef, fk: fk, root: skipTargetDelete}
-							if refAction == plan.ForeignKeyDef_SET_NULL {
-								m.columns = fk.Cols
-							}
-							if err := builder.collectDeleteAction(bindCtx, delCtx.deleteActions, childObjRef, childTableDef, m); err != nil {
-								return err
-							}
-							continue
+					// A sibling contributes more victims. A back edge instead
+					// needs proof that the final set already covers its matches.
+					checkCoverage := false
+					if !isUpdate && refAction == plan.ForeignKeyDef_CASCADE {
+						if fkSelfReferCond && delCtx.cascadeParent != nil && delCtx.cascadeParent.tableDef.TblId == childTableDef.TblId {
+							continue // already expanded by the recursive CTE
 						}
-						if fkSelfReferCond && delCtx.selfCascadeExpanded {
-							continue // The recursive CTE already includes all descendants.
+						checkCoverage = delCtx.needsCascadeCheck(fk, childTableDef)
+						if checkCoverage && !sharedActions {
+							return moerr.NewNotSupported(ctx.GetContext(), "cyclic ON DELETE CASCADE without a shared deletion set")
 						}
+					}
+					if sharedActions && (refAction != plan.ForeignKeyDef_CASCADE || checkCoverage) {
+						m := deleteActionMatch{
+							parent: delCtx.tableDef, fk: fk, root: skipTargetDelete, checkCoverage: checkCoverage,
+						}
+						if refAction == plan.ForeignKeyDef_SET_NULL {
+							m.columns = fk.Cols
+						}
+						if err := builder.collectDeleteAction(bindCtx, delCtx.deleteActions, childObjRef, childTableDef, m); err != nil {
+							return err
+						}
+						continue
 					}
 					if isUpdate && delCtx.checkMode == filterUpdateCheck {
 						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
@@ -1507,7 +1514,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								upPlanCtx.rowIdPos = childRowIdPos
 								upPlanCtx.sourceStep = newSourceStep
 								upPlanCtx.sourceTag = childActionTag
-								upPlanCtx.selfCascadeExpanded = fkSelfReferCond && sharedActions
+								upPlanCtx.cascadeParent = delCtx
 								upPlanCtx.beginIdx = 0
 								upPlanCtx.allDelTableIDs = allDelTableIDs
 								upPlanCtx.isFkRecursionCall = true

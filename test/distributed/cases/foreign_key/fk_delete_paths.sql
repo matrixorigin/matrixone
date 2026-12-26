@@ -88,4 +88,66 @@ deallocate prepare d;
 select * from g order by id;
 select * from a2 order by id;
 select aid,bid,count(*) as n from twins group by aid,bid order by bid;
+
+-- A valid row chain can traverse the same two tables twice. Neither
+-- statement may commit a survivor that needs another cascade round.
+create table ca(id int primary key, bid int);
+create table cb(id int primary key, aid int, foreign key(aid) references ca(id) on delete cascade);
+alter table ca add constraint ab foreign key(bid) references cb(id) on delete cascade;
+insert into ca values(1,null);
+insert into cb values(1,1);
+insert into ca values(2,1);
+insert into cb values(2,2);
+insert into ca values(3,2);
+delete from ca where id=1;
+replace into ca values(1,null);
+delete ca,z from ca join z on ca.id=z.pid where ca.id=1;
+select * from ca order by id;
+select * from cb order by id;
+-- All matching rows are now covered, including the back edge.
+delete from ca;
+select count(*) from cb;
+
+-- Two self edges can alternate. Avoid independent recursive sources.
+create table edge(id int primary key, x int, y int,
+    foreign key(x) references edge(id) on delete cascade,
+    foreign key(y) references edge(id) on delete cascade);
+insert into edge values(1,null,null);
+insert into edge values(2,1,null);
+insert into edge values(3,null,2);
+replace into edge values(1,null,null);
+select * from edge order by id;
+replace into edge values(1,null,null),(2,null,null),(3,null,null);
+select * from edge order by id;
+
+-- A prefix can have several parent witnesses. All proposed components
+-- must come from the same mapping, even if only one changes per parent.
+create table root(id int primary key);
+create table src(id int primary key, i int, j int, s int, r int,
+    g int generated always as (ifnull(i,s)) stored,
+    h int generated always as (ifnull(j,r)) stored, unique key ug(g,h,id),
+    foreign key(i) references root(id) on delete set null,
+    foreign key(j) references root(id) on delete set null);
+create table leaf(id int primary key,x int,y int,rid int,
+    foreign key(rid) references root(id) on delete cascade,
+    foreign key(x,y) references src(g,h) on update cascade);
+insert into root values(1),(2);
+insert into src(id,i,j,s,r) values(1,1,null,9,2),(2,null,2,1,10);
+insert into leaf values(100,1,2,null),(101,1,2,1);
+delete from root;
+select * from root order by id;
+select * from leaf order by id;
+-- The ambiguity is irrelevant when the only matching child will be deleted.
+delete from leaf where id=100;
+begin;
+delete from root;
+select count(*) as n from leaf;
+rollback;
+delete from leaf;
+delete from src;
+insert into src(id,i,j,s,r) values(1,1,2,9,10),(2,1,2,9,10);
+insert into leaf values(100,1,2,null),(101,1,2,1);
+delete from root;
+select id,g,h from src order by id;
+select * from leaf order by id;
 drop database fk_delete_paths;

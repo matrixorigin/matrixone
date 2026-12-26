@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 4 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 7 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -88,6 +88,26 @@ proposals share the slot. Reject conflicts before the write. Publish one update
 source step per table and reuse it for dependents. This plan-level ownership
 avoids a second execution ledger. Remapping must preserve every sink dependency.
 
+Discover CASCADE edges depth first. The root owns its locked input. For
+each other table, merge incoming victim streams by physical row ID and
+redirect their consumers, including downstream cascades, to the union.
+A second sibling contributes rows even if its destination was visited
+earlier. Only edges to active ancestors would feed a source back into
+itself. Cut those edges and record a check. Freeze the resulting acyclic
+deletion plan before binding survivor checks and rewrites. For each cut
+edge, subtract the final child victims from the children matching final
+parent victims. An empty difference proves closure. Otherwise abort the
+statement with 20105 before commit. A legacy DELETE with independent
+writers has no shared victim set to check. Reject a cyclic cascade there
+at planning time with 20105. Never truncate at a chosen depth.
+
+REPLACE uses one recursive source for a single self-cascade. With several
+self edges, build **no** recursive source. Check coverage on every such
+edge instead. This avoids mutually waiting readers and preserves operations
+with no additional victims. These are ordinary statement checks with the
+same cancellation and cleanup as RESTRICT. Filtered DELETE keeps its
+immediate self-reference rule.
+
 Match the complete old key. SET NULL clears the referencing tuple. UPDATE CASCADE
 copies changed components. Reject incompatible assignments or lossy conversions.
 Recompute generated columns before locking the new key and validating other
@@ -100,6 +120,17 @@ of sibling discovery cannot decide the result. A direct self-reference retains
 the existing immediate check on the old row, including a row referencing
 itself. A check alone does not make a DELETE plan uncacheable. Respect
 foreign_key_checks on plan reuse.
+
+For each surviving physical child row, match the full old key to all
+parent rows where any referenced component changed. This same set must
+yield at most one distinct new tuple. Equivalently, every changed column
+must have at most one distinct value over that set, counting NULL as one
+value. Apply SINGLE DISTINCT per proposed column with the same parent
+filter. Filtering independently per column could combine (9,2) and (1,10)
+into (9,10). Only after checking agreement apply the changed components.
+Conflicts abort with the existing cardinality error. No separate grouping
+operator or protocol field is needed. A declared unique reference does
+not need the distinct check.
 
 Invalidate cached DELETE plans on a foreign_key_checks change for both legacy
 DELETE targets and MULTI_UPDATE deletion targets with referencing children,
@@ -152,8 +183,7 @@ rewrite. This is table-level even for disjoint predicates. Reject a back edge to
 an in-progress update source. All three return 20105 before DML execution.
 For DELETE, a filtered self-cascade uses RESTRICT. Only an unrestricted scan
 without row policies or cluster-table filtering can assume it covers descendants.
-REPLACE retains recursive self-cascade expansion. Existing transaction, tenant,
-privilege and index ownership apply. There is no new persistent user format.
+Existing transaction, tenant, privilege and index ownership apply. There is no new persistent user format.
 
 Use a stopped upgrade. Drain writers and stop all nodes. Back up and check for
 duplicate physical rows, orphaned non-NULL references and inconsistent hidden
@@ -170,7 +200,9 @@ data repair.
 Verify displacement chains, duplicate row IDs across batches, cancellation at EOF,
 spill and allocation cleanup in operator tests. Use SQL with both sibling orders,
 mixed deletes and rewrites, missing final keys, partial NULL parents and duplicate
-witnesses. Check exact row multiplicity and indexes after success, failure and
+witnesses. Exercise A→B→A with both closed and incomplete deletion sets,
+alternating self edges, a deleted child with conflicting proposals, and
+equal, conflicting and NULL composite mappings. Check exact row multiplicity and indexes after success, failure and
 restart. Block the intermediate and final keys separately to verify lock scope.
 Compare swapped server roles at one and 2,048 rows, check results before rollback,
 and inspect the physical join. Test remote execution separately from one-CN runs.

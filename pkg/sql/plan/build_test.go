@@ -4575,6 +4575,31 @@ func TestDeleteRestrictExcludesOnlyCascadeVictims(t *testing.T) {
 	}
 }
 
+func TestDeleteCascadeBackEdge(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	cleanupMockProcess(t, mock.ctxt.GetProcess())
+	parent, child := mock.ctxt.tables["replace_fk_p"], mock.ctxt.tables["replace_fk_c"]
+	child.Fkeys[0].OnDelete = plan.ForeignKeyDef_CASCADE
+	child.RefChildTbls = []uint64{parent.TblId}
+	parent.Fkeys = []*plan.ForeignKeyDef{{
+		Name: "back", Cols: []uint64{parent.Cols[0].ColId},
+		ForeignTbl: child.TblId, ForeignCols: []uint64{child.Cols[0].ColId},
+		OnDelete: plan.ForeignKeyDef_CASCADE,
+	}}
+
+	for _, stmt := range []string{
+		"delete from replace_fk_p where id = 1",
+		"replace into replace_fk_p values (1,'x')",
+	} {
+		p, err := runOneStmt(mock, t, stmt)
+		require.NoError(t, err, stmt)
+		q := p.GetQuery()
+		requireQueryStepDependenciesAcyclic(t, q)
+		require.True(t, updateFkPlanContainsTypedAssert(q, "fk_action_not_supported"), stmt)
+		require.True(t, hasJoinType(q, plan.Node_ANTI), stmt)
+	}
+}
+
 func TestDeleteSelfCascadeChecksReferences(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	fk := mock.ctxt.tables["self_ref_cascade"].Fkeys[0]
