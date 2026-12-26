@@ -340,6 +340,7 @@ func (r *replayer) initReadWatermarks(ctx context.Context) (err error) {
 	}
 	r.waterMarks.truncatedPSN = psn
 	r.waterMarks.psnToRead = psn + 1
+	r.waterMarks.lastReadPSN = psn
 	return
 }
 
@@ -890,8 +891,9 @@ func (r *replayer) AppendSkipCmd(
 
 	entry := SkipMapToLogEntry(skipMap)
 
-	_, err = client.Append(
-		ctx, entry, moerr.CauseAppendSkipCmd,
-	)
+	psn, err := client.Append(ctx, entry, moerr.CauseAppendSkipCmd)
+	if err == nil {
+		r.waterMarks.lastReadPSN = psn
+	}
 	return
 }

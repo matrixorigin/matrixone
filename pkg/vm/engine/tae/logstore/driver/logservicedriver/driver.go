@@ -16,6 +16,7 @@ package logservicedriver
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 )
@@ -35,10 +37,11 @@ const (
 )
 
 type replayState struct {
-	mode   driver.ReplayMode
-	done   bool
-	err    error
-	waitCh chan struct{}
+	mode    driver.ReplayMode
+	done    bool
+	err     error
+	waitCh  chan struct{}
+	lastPSN uint64
 }
 
 func newReplayState(
@@ -157,16 +160,6 @@ func (d *LogServiceDriver) Replay(
 		return moerr.NewInternalErrorNoCtx("concurrent replay")
 	}
 
-	defer func() {
-		doneState := newReplayState(true, err, mode, replayState.waitCh)
-		d.replayState.Store(doneState)
-		close(doneState.waitCh)
-	}()
-
-	onLogRecord := func(r logservice.LogRecord) {
-		// TODO: handle the config change log record
-	}
-
 	onWaitMore := func() bool {
 		mode = modeGetter()
 		return mode == driver.ReplayMode_ReplayForever
@@ -183,7 +176,6 @@ func (d *LogServiceDriver) Replay(
 		},
 	))
 	opts = append(opts, WithReplayerWaitMore(onWaitMore))
-	opts = append(opts, WithReplayerOnLogRecord(onLogRecord))
 	// driver is mangaging the psn to dsn mapping
 	// here the replayer is responsible to provide the all the existing psn to dsn
 	// info to the driver
@@ -218,7 +210,66 @@ func (d *LogServiceDriver) Replay(
 	)
 
 	err = replayer.Replay(ctx)
+	doneState := newReplayState(true, err, mode, replayState.waitCh)
+	doneState.lastPSN = replayer.waterMarks.lastReadPSN
+	d.replayState.Store(doneState)
+	close(doneState.waitCh)
 	return
+}
+
+// CheckWriteTail runs only when promotion cannot rely on a fresh drain.
+// LogService reads are inclusive and may contain lease and Raft records.
+// A completed driver cannot safely replay a second time into a live catalog.
+func (d *LogServiceDriver) CheckWriteTail(ctx context.Context) error {
+	if !d.canWrite() {
+		return ErrNeedReplayForWrite
+	}
+	covered := d.replayState.Load().lastPSN
+	d.sequence.mu.RLock()
+	if !d.sequence.psns.IsEmpty() {
+		covered = max(covered, d.sequence.psns.Maximum())
+	}
+	d.sequence.mu.RUnlock()
+
+	client, err := d.clientPool.Get()
+	if err != nil {
+		return err
+	}
+	defer client.Putback()
+	ctx, cancel := context.WithTimeout(ctx, DefaultOneTryTimeout)
+	defer cancel()
+	truncated, err := client.wrapped.GetTruncatedLsn(ctx)
+	if err != nil {
+		return fmt.Errorf("check WAL truncation before promotion: %w", err)
+	}
+	if truncated > covered {
+		return moerr.NewInternalErrorNoCtxf("WAL truncated through %d beyond local position %d, reopen the replica before promotion", truncated, covered)
+	}
+	for first := max(covered, truncated+1); ; {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		records, next, err := client.wrapped.Read(ctx, first, DefaultRecordSize)
+		if err != nil {
+			return fmt.Errorf("check WAL tail before promotion: %w", err)
+		}
+		// An untruncated anchor must still be present in an inclusive read.
+		if first == covered && (len(records) == 0 || records[0].Lsn != covered) {
+			return moerr.NewInternalErrorNoCtxf("WAL position %d is missing, reopen the replica before promotion", covered)
+		}
+		for _, record := range records {
+			if record.Lsn > covered && record.Type == pb.UserRecord {
+				return moerr.NewInternalErrorNoCtxf("WAL advanced to %d beyond local position %d, reopen the replica before promotion", record.Lsn, covered)
+			}
+		}
+		if next < first {
+			return moerr.NewInternalErrorNoCtxf("WAL cursor moved backwards from %d to %d before promotion", first, next)
+		}
+		if next == first {
+			return context.Cause(ctx)
+		}
+		first = next
+	}
 }
 
 func (d *LogServiceDriver) readFromBackend(

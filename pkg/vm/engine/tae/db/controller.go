@@ -424,17 +424,9 @@ func (c *Controller) handleToWriteCmd(cmd *controlCmd) {
 		cmd.finishModeSwitch("DB-SwitchToWrite", start, err, rollbackSteps)
 	}()
 
-	// The caller must have fenced the previous writer. Drain its WAL before
-	// taking the catalog snapshot or admitting any local writes.
-	// A former writer can also be promoted with no replay loop attached.
-	if err = context.Cause(ctx); err != nil {
+	// The caller must fence the previous writer before each promotion.
+	if err = c.db.drainWALForWrite(ctx); err != nil {
 		return
-	}
-	if ctl := c.db.ReplayCtl; ctl != nil {
-		if err = ctl.StopForWrite(ctx); err != nil {
-			return
-		}
-		c.db.ReplayCtl = nil
 	}
 	if err = c.db.MergeScheduler.ReconcileAfterReplay(c.db.Catalog.InitSource()); err != nil {
 		return

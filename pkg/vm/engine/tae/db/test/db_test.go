@@ -13052,14 +13052,8 @@ func (c *holdTailClient) Read(ctx context.Context, first, size uint64) ([]logser
 	return records, next, err
 }
 
-func TestTxnModeSwitchDrainsWALBeforeMerge(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	opts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(nil))
-	writer := testutil.NewTestEngine(ctx, ModuleName+"-writer", t, opts)
-	defer writer.Close()
-	writer.TxnServer = newTestTxnServer(t)
-
+func holdReplicaAtTail(ctx context.Context, t *testing.T, opts *options.Options) (*testutil.TestEngine, func()) {
+	t.Helper()
 	// Hold a completed tail read across the final commit and the promotion request.
 	atTail, resume := make(chan struct{}), make(chan struct{})
 	hold := sync.OnceFunc(func() {
@@ -13075,16 +13069,41 @@ func TestTxnModeSwitchDrainsWALBeforeMerge(t *testing.T) {
 		return &holdTailClient{Client: client, hold: hold}, nil
 	}))
 	replica := testutil.NewReplayTestEngine(ctx, ModuleName+"-replica", t, replicaOpts)
-	defer replica.Close()
-	defer release()
 	replica.TxnServer = newTestTxnServer(t)
-	ctl := replica.ReplayCtl
-	require.NotNil(t, ctl)
 	select {
 	case <-atTail:
 	case <-ctx.Done():
+		release()
+		replica.Close()
 		t.Fatal("replica did not reach the WAL tail")
 	}
+
+	return replica, release
+}
+
+func startPromotion(t *testing.T, ctx context.Context, replica *testutil.TestEngine) <-chan error {
+	t.Helper()
+	ctl := replica.ReplayCtl
+	require.NotNil(t, ctl)
+	promoted := make(chan error, 1)
+	go func() { promoted <- replica.SwitchTxnMode(ctx, 2, "todo") }()
+	require.Eventually(t, func() bool {
+		return ctl.GetMode() == driver.ReplayMode_ReplayForWrite
+	}, 5*time.Second, time.Millisecond)
+	return promoted
+}
+
+func TestTxnModeSwitchDrainsWALBeforeMerge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	opts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(nil))
+	writer := testutil.NewTestEngine(ctx, ModuleName+"-writer", t, opts)
+	defer writer.Close()
+	writer.TxnServer = newTestTxnServer(t)
+
+	replica, release := holdReplicaAtTail(ctx, t, opts)
+	defer replica.Close()
+	defer release()
 
 	schema := catalog.MockSchema(1, -1)
 	schema.Name = "post_start"
@@ -13092,22 +13111,23 @@ func TestTxnModeSwitchDrainsWALBeforeMerge(t *testing.T) {
 	id := rel.GetMeta().(*catalog.TableEntry).ID
 	require.NoError(t, txn.Commit(ctx))
 	require.NoError(t, writer.SwitchTxnMode(ctx, 1, "todo"))
-	promoted := make(chan error, 1)
-	go func() { promoted <- replica.SwitchTxnMode(ctx, 2, "todo") }()
-	require.Eventually(t, func() bool {
-		return ctl.GetMode() == driver.ReplayMode_ReplayForWrite
-	}, 5*time.Second, time.Millisecond)
+	promoted := startPromotion(t, ctx, replica)
 	release()
 	require.NoError(t, <-promoted)
+	requirePromotedTable(t, ctx, replica, "promotion", schema.Name, id)
+}
+
+func requirePromotedTable(t *testing.T, ctx context.Context, replica *testutil.TestEngine, dbName, tableName string, id uint64) {
+	t.Helper()
 	require.True(t, replica.IsWriteMode())
 	require.NoError(t, db.CheckCronJobs(replica.DB, db.DBTxnMode_Write))
 	require.Nil(t, replica.ReplayCtl)
 
 	txn, err := replica.StartTxn(nil)
 	require.NoError(t, err)
-	database, err := txn.GetDatabase("promotion")
+	database, err := txn.GetDatabase(dbName)
 	require.NoError(t, err)
-	rel, err = database.GetRelationByName(schema.Name)
+	rel, err := database.GetRelationByName(tableName)
 	require.NoError(t, err)
 	entry := rel.GetMeta().(*catalog.TableEntry)
 	require.Equal(t, id, entry.ID)
@@ -13126,6 +13146,65 @@ type rejectLocalTxnServer struct {
 
 func (s rejectLocalTxnServer) SwitchTxnHandleStateTo(int, ...rpc.ServerOption) error {
 	return s.err
+}
+
+func TestPromotionRetryAfterWriterReturns(t *testing.T) {
+	for _, failAt := range []string{"cancel", "rollback"} {
+		t.Run(failAt, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			opts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(nil))
+			writer := testutil.NewTestEngine(ctx, ModuleName+"-writer", t, opts)
+			defer writer.Close()
+			writer.TxnServer = newTestTxnServer(t)
+			replica, release := holdReplicaAtTail(ctx, t, opts)
+			defer replica.Close()
+			defer release()
+			ctl := replica.ReplayCtl
+			require.NoError(t, writer.SwitchTxnMode(ctx, 1, "todo"))
+
+			if failAt == "cancel" {
+				attempt, stop := context.WithCancel(ctx)
+				defer stop()
+				done := startPromotion(t, attempt, replica)
+				stop()
+				require.ErrorIs(t, <-done, context.Canceled)
+				release()
+				require.NoError(t, ctl.Wait())
+			} else {
+				server := replica.TxnServer
+				rejected := errors.New("local handling rejected")
+				replica.TxnServer = rejectLocalTxnServer{TxnServer: server, err: rejected}
+				done := startPromotion(t, ctx, replica)
+				release()
+				require.ErrorIs(t, <-done, rejected)
+				replica.TxnServer = server
+			}
+			require.True(t, replica.IsReplayMode())
+			require.True(t, replica.TxnMgr.IsReplayMode())
+
+			// The former writer regains ownership between attempts. Fence it
+			// again before retrying promotion on the same replica.
+			require.NoError(t, writer.SwitchTxnMode(ctx, 2, "todo"))
+			schema := catalog.MockSchema(1, -1)
+			txn, _, rel := testutil.CreateRelationNoCommit(t, writer.DB, "resumed", schema, true)
+			id := rel.GetMeta().(*catalog.TableEntry).ID
+			require.NoError(t, txn.Commit(ctx))
+			require.NoError(t, writer.SwitchTxnMode(ctx, 1, "todo"))
+
+			require.ErrorContains(t, replica.SwitchTxnMode(ctx, 2, "todo"), "reopen")
+			require.True(t, replica.IsReplayMode())
+			require.True(t, replica.TxnMgr.IsReplayMode())
+			require.NoError(t, db.CheckCronJobs(replica.DB, db.DBTxnMode_Replay))
+
+			freshOpts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(opts.WalClientFactory))
+			fresh := testutil.NewReplayTestEngine(ctx, ModuleName+"-fresh", t, freshOpts)
+			defer fresh.Close()
+			fresh.TxnServer = newTestTxnServer(t)
+			require.NoError(t, fresh.SwitchTxnMode(ctx, 2, "todo"))
+			requirePromotedTable(t, ctx, fresh, "resumed", schema.Name, id)
+		})
+	}
 }
 
 func TestTxnModeSwitchPromotionRollback(t *testing.T) {

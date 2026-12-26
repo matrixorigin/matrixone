@@ -531,6 +531,43 @@ func TestReplayPromotionAtLogTail(t *testing.T) {
 	}
 }
 
+func TestCheckWriteTail(t *testing.T) {
+	ctx := t.Context()
+	anchor := pb.LogRecord{Type: pb.Internal, Lsn: 3}
+	page := []pb.LogRecord{anchor}
+	var readErr error
+	backend := tailBackend{NewMockBackend(), func(first uint64) ([]pb.LogRecord, uint64, error) {
+		if first == 3 && len(page) > 1 {
+			return page[:1], 4, nil
+		}
+		if first == 4 {
+			return page[1:], first, readErr
+		}
+		return page, first, nil
+	}}
+	cfg := NewConfig("", WithConfigMockClient(backend), WithConfigOptMaxClient(2))
+	d := NewLogServiceDriver(&cfg)
+	defer d.Close()
+	require.ErrorIs(t, d.CheckWriteTail(ctx), ErrNeedReplayForWrite)
+	require.NoError(t, d.Replay(ctx, mockHandleFactory(1, nil), func() storeDriver.ReplayMode {
+		return storeDriver.ReplayMode_ReplayForWrite
+	}, nil))
+
+	// Metadata can span multiple pages. A failed probe must not advance
+	// the local position, even after a later successful probe.
+	page = append(page, pb.LogRecord{Type: pb.LeaseUpdate, Lsn: 4})
+	readErr = moerr.NewInternalErrorNoCtx("tail unavailable")
+	require.ErrorIs(t, d.CheckWriteTail(ctx), readErr)
+	readErr = nil
+	require.NoError(t, d.CheckWriteTail(ctx))
+	page = append(page, pb.LogRecord{Type: pb.UserRecord, Lsn: 5})
+	require.ErrorContains(t, d.CheckWriteTail(ctx), "advanced")
+	page = nil
+	require.ErrorContains(t, d.CheckWriteTail(ctx), "missing")
+	require.NoError(t, backend.Truncate(ctx, 4))
+	require.ErrorContains(t, d.CheckWriteTail(ctx), "truncated")
+}
+
 func TestReplayStopsOnSkipWriteError(t *testing.T) {
 	d := newMockDriver(0, [][5]uint64{
 		{uint64(Cmd_Normal), 1, 1, 1, 0},
