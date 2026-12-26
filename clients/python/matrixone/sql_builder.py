@@ -157,7 +157,7 @@ class MatrixOneSQLBuilder:
 
         from .base_client import insert_row_values
 
-        values_row = insert_row_values(kwargs, self._insert_columns)
+        values_row = insert_row_values(kwargs, self._insert_columns, allow_missing=True)
 
         self._insert_values.append(values_row)
         return self
@@ -206,9 +206,15 @@ class MatrixOneSQLBuilder:
         if self._query_type != "UPDATE":
             raise ValueError("set() can only be used with UPDATE operations")
 
+        from sqlalchemy.sql.elements import ClauseElement
+        from ._query_compilation import compile_expression
+
         for key, value in kwargs.items():
-            self._update_set_columns.append(f"{key} = ?")
-            self._update_set_values.append(value)
+            if isinstance(value, ClauseElement):
+                self._update_set_columns.append(f"{key} = {compile_expression(value)}")
+            else:
+                self._update_set_columns.append(f"{key} = ?")
+                self._update_set_values.append(value)
         return self
 
     # DELETE methods
@@ -469,7 +475,7 @@ class MatrixOneSQLBuilder:
         else:  # SELECT
             return self._build_select()
 
-    def _build_select(self) -> Tuple[str, List[Any]]:
+    def _build_select(self, native_with: str = "") -> Tuple[str, List[Any]]:
         """Build SELECT query"""
         sql_parts = []
         all_params = []
@@ -480,8 +486,17 @@ class MatrixOneSQLBuilder:
             for cte in self._ctes:
                 with_parts.append(f"{sql_identifier(cte['name'])} AS ({cte['sql']})")
                 all_params.extend(cte["params"])
-            prefix = "WITH RECURSIVE " if any(cte.get("recursive", False) for cte in self._ctes) else "WITH "
+            recursive = any(cte.get("recursive", False) for cte in self._ctes)
+            if native_with:
+                # SDK definitions precede native references in the same WITH.
+                is_recursive = native_with.startswith("WITH RECURSIVE ")
+                prefix = "WITH RECURSIVE " if is_recursive else "WITH "
+                with_parts.append(native_with[len(prefix) :])
+                recursive |= is_recursive
+            prefix = "WITH RECURSIVE " if recursive else "WITH "
             sql_parts.append(prefix + ", ".join(with_parts))
+        elif native_with:
+            sql_parts.append(native_with)
 
         # Build SELECT clause
         if self._select_columns:

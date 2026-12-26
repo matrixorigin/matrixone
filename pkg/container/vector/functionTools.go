@@ -850,7 +850,10 @@ func (fr *FunctionResult[T]) AppendBytes(val []byte, isnull bool) error {
 // If any row needs scalar handling, leave the destination untouched.
 func (fr *FunctionResult[T]) TryAppendInlineBytes(src *Vector, n, maxBytes int) (bool, error) {
 	dst := fr.vec
-	if !fr.isVarlena || n < 2 || maxBytes < 0 || !src.typ.Eq(dst.typ) ||
+	varchar := dst.typ.Oid == types.T_varchar && (src.typ.Oid == types.T_char || src.typ.Oid == types.T_varchar) &&
+		src.typ.Charset == dst.typ.Charset && src.typ.CollationVersion == dst.typ.CollationVersion &&
+		types.IsTextCollation(dst.typ.Charset)
+	if !fr.isVarlena || n < 2 || maxBytes < 0 || (!src.typ.Eq(dst.typ) && !varchar) || src.IsDict() ||
 		(dst.typ.Oid != types.T_char && dst.typ.Oid != types.T_varchar && dst.typ.Oid != types.T_text) ||
 		types.IsUnicodeCollation(dst.typ.Charset) ||
 		src.IsConst() || src.length != n || len(src.area) != 0 ||
@@ -860,7 +863,10 @@ func (fr *FunctionResult[T]) TryAppendInlineBytes(src *Vector, n, maxBytes int) 
 	values := MustFixedColNoTypeCheck[types.Varlena](src)
 	limit := min(maxBytes, types.VarlenaInlineSize)
 	for i := range values {
-		if int(values[i][0]) > limit {
+		size := int(values[i][0])
+		// VARCHAR equality casts can drop trailing spaces. Leave the entire
+		// batch to the scalar path if copying might retain any of them.
+		if size > limit || dst.typ.Oid == types.T_varchar && size > 0 && values[i][size] == ' ' {
 			return false, nil
 		}
 	}
@@ -912,6 +918,17 @@ func (fr *FunctionResult[T]) AppendByteJsonEncoded(enc bytejson.ByteJsonDataEnco
 		return AppendByteJsonEncoded(fr.vec, enc, fr.mp)
 	}
 	return SetConstByteJsonEncoded(fr.vec, enc, fr.vec.Length(), fr.mp)
+}
+
+// MustNextValues returns the values of the next n rows of a fixed-width result.
+// The caller sets them and appends rows with MustAppendNextValues.
+func (fr *FunctionResult[T]) MustNextValues(n int) []T {
+	return fr.cols[fr.length : fr.length+uint64(n)]
+}
+
+// MustAppendNextValues appends n rows whose values are already set.
+func (fr *FunctionResult[T]) MustAppendNextValues(n int) {
+	fr.length += uint64(n)
 }
 
 func (fr *FunctionResult[T]) AppendMustValue(val T) {

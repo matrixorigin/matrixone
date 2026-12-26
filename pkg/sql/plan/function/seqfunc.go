@@ -139,6 +139,21 @@ func sequenceTableName(db, table string) string {
 	return "`" + strings.ReplaceAll(db, "`", "``") + "`.`" + strings.ReplaceAll(table, "`", "``") + "`"
 }
 
+// SequenceSessionKey returns the stable identity under which session-local
+// sequence history is kept. ALTER SEQUENCE replaces the physical relation
+// while preserving LogicalId; allocation and retry identities remain physical.
+func SequenceSessionKey(ctx context.Context, rel engine.Relation) uint64 {
+	if def := rel.GetTableDef(ctx); def != nil {
+		if def.LogicalId != 0 {
+			return def.LogicalId
+		}
+		if def.TblId != 0 {
+			return def.TblId
+		}
+	}
+	return rel.GetTableID(ctx)
+}
+
 // requireSequence verifies the catalog-owned relation kind before a sequence
 // function reads or writes the relation's sequence-shaped row. The property
 // list is metadata, not an API with a fixed order, so inspect the relkind key
@@ -386,7 +401,9 @@ func resolveNextval(tblname, db string, proc *process.Process, e engine.Engine, 
 
 func makePosIncr[T constraints.Integer](incr int64) T {
 	if incr < 0 {
-		return T(-incr)
+		// -(MinInt64 + 1) is representable; the final +1 then produces the
+		// unsigned 2^63 magnitude without negating MinInt64 directly.
+		return T(uint64(-(incr + 1)) + 1)
 	}
 	return T(incr)
 }
@@ -530,7 +547,7 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 			if err != nil {
 				return
 			}
-			tblId := rel.GetTableID(proc.Ctx)
+			tblId := SequenceSessionKey(proc.Ctx, rel)
 			// Get cur values here.
 			ss, exists := proc.GetSessionInfo().SeqCurValues[tblId]
 			// If nextval called before this currval.Check add values

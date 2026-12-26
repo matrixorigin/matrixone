@@ -405,6 +405,42 @@ func TestGenInsertIndexTableSqlRejectsInvalidPrefixParams(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestGenInsertIndexTableSqlExemptsAliasPKSuffixFromPrefixLength(t *testing.T) {
+	originTableDef := &planpb.TableDef{
+		Name: "t",
+		Pkey: &planpb.PrimaryKeyDef{
+			PkeyColName: "id",
+			Names:       []string{"id"},
+		},
+	}
+	v1Idx := &planpb.IndexDef{
+		IndexTableName:  "__mo_index_secondary_v1",
+		Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+		Unique:          false,
+		KeyFormat:       collation.KeyFormatV1,
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+	}
+	sqlV1, err := genInsertIndexTableSql(originTableDef, v1Idx, "test", false)
+	require.NoError(t, err)
+	require.Equal(t,
+		"insert into  `test`.`__mo_index_secondary_v1` select physical_serial_full(substring(`id`, 1, 2),`n`,`id`), `id` from `test`.`t`;",
+		sqlV1,
+	)
+
+	legacyIdx := &planpb.IndexDef{
+		IndexTableName:  "__mo_index_secondary_legacy",
+		Parts:           []string{"id", catalog.CreateAlias("id")},
+		Unique:          false,
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+	}
+	sqlLegacy, err := genInsertIndexTableSql(originTableDef, legacyIdx, "test", false)
+	require.NoError(t, err)
+	require.Equal(t,
+		"insert into  `test`.`__mo_index_secondary_legacy` select serial_full(substring(`id`, 1, 2),`id`), `id` from `test`.`t`;",
+		sqlLegacy,
+	)
+}
+
 func TestPrecheckAndInsertUniqueIndexTableUsesSkipDedupAndPipelineFlush(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	topCtx := defines.AttachAccountId(context.Background(), catalog.System_Account)

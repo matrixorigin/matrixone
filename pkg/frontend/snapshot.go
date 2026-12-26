@@ -921,12 +921,63 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
+func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, at int64, verifiedPolicy string) error {
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	verify := func(sql string) (map[string]bool, error) {
+		rows, err := historicalLineageQuery(sysCtx, bh, sql)
+		if err != nil || !execResultArrayHasData(rows) {
+			return nil, err
+		}
+		versions := make(map[string]map[uint64]bool)
+		sources := make(map[string]restorePolicySource)
+		for _, result := range rows {
+			for i := uint64(0); i < result.GetRowCount(); i++ {
+				policy, err := result.GetString(sysCtx, i, 0)
+				if err != nil {
+					return nil, err
+				}
+				id, err := result.GetUint64(sysCtx, i, 1)
+				if err != nil {
+					return nil, err
+				}
+				logical, err := result.GetUint64(sysCtx, i, 2)
+				if err != nil {
+					return nil, err
+				}
+				account, err := result.GetUint64(sysCtx, i, 3)
+				if err != nil {
+					return nil, err
+				}
+				db, err := result.GetString(sysCtx, i, 4)
+				if err != nil {
+					return nil, err
+				}
+				table, err := result.GetString(sysCtx, i, 5)
+				if err != nil {
+					return nil, err
+				}
+				sources[policy] = restorePolicySource{recoveryTableName{uint32(account), db, table}, id, logical}
+				versions[policy] = make(map[uint64]bool)
+			}
+		}
+		end := backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime - 1
+		if err := collectPitrVersions(sysCtx, ses, bh, at, end, versions); err != nil {
+			return nil, err
+		}
+		return verifyRestoreSources(sysCtx, ses, bh, at, end, sources, versions)
+	}
+	return compile.RebindRestoredPitrs(ctx, verifiedPolicy, at, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), verify, func(sql string) error {
+		bh.ClearExecResultSet()
+		return bh.Exec(sysCtx, sql)
+	})
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	opts := &BackgroundExecOption{forcePessimisticRC: true}
-	if stmt.Level != tree.RESTORELEVELTABLE {
-		// Publication replay can acquire admission in this restore transaction.
-		opts.txnUnlockWait = publicationTxnUnlockWait
+	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	opts := &BackgroundExecOption{
+		forcePessimisticRC: true,
+		txnUnlockWait:      publicationTxnUnlockWait,
 	}
 	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
@@ -941,6 +992,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	tblName := string(stmt.TableName)
 	snapshotName := string(stmt.SnapShotName)
 
+	var snapshot *snapshotRecord
 	var restoreAccount uint32
 	var toAccountId uint32
 	var retiredMongoDBAccountIDs []uint32
@@ -951,6 +1003,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	defer func() {
 		if err == nil {
 			err = flushRestoredBranchOrigins(ctx, bh)
+		}
+		if err == nil {
+			err = rebindRestoredPitrs(ctx, ses, bh, snapshot.ts, "")
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
@@ -968,8 +1023,13 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
-	// check snapshot
-	snapshot, err := getSnapshotByName(ctx, bh, snapshotName)
+	// Only an account restore may consume a snapshot held by sys on the
+	// tenant's behalf. Keep local names authoritative, including on errors.
+	var target *TenantInfo
+	if stmt.Level == tree.RESTORELEVELACCOUNT && !ses.GetTenantInfo().IsSysTenant() {
+		target = ses.GetTenantInfo()
+	}
+	snapshot, err = lookupSnapshotByName(ctx, bh, snapshotName, target)
 	if err != nil {
 		return stats, err
 	}
@@ -981,6 +1041,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	// check restore priv
 	if err = checkRestorePriv(ctx, ses, snapshot, stmt); err != nil {
 		return stats, err
+	}
+	if target != nil && snapshot.level == tree.SNAPSHOTLEVELACCOUNT.String() {
+		// Nested SHOW, clone and view planning resolve the same name again.
+		// Pin the admitted record without changing the caller's account.
+		ctx = context.WithValue(ctx, restoreAccountSnapshotKey{}, snapshot)
 	}
 	// Validate every database identity before resolving the target account.
 	// Target resolution may create a dropped account, and account restore later
@@ -994,10 +1059,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	if err != nil {
 		return stats, err
 	}
+	if err = ensureRestoreObjectTxn(ctx, bh, stmt.Level); err != nil {
+		return stats, err
+	}
 	if stmt.Level == tree.RESTORELEVELTABLE {
 		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
 			return stats, err
 		}
+	}
+	if restoreAccount == toAccountId {
+		ctx = compile.WithPitrRestore(ctx)
 	}
 	if ctx, err = withRestoreBranchHistory(ctx, bh, snapshot.ts); err != nil {
 		return stats, err
@@ -1025,6 +1096,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err = restoreToCluster(ctx, ses, bh, snapshotName, snapshot.ts, &retiredMongoDBAccountIDs); err != nil {
 			return
 		}
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+			return stats, err
+		}
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s]restore cluster success", snapshotName))
 		return
 	}
@@ -1035,6 +1109,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 
 		err = restoreToAccountUsingCluster(ctx, ses, bh, stmt, *snapshot)
 		if err != nil {
+			return stats, err
+		}
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
 			return stats, err
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
@@ -1218,9 +1295,18 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 
 	// A successful worker may deliberately skip a database (e.g. external
 	// foreign keys). Its live publications were not removed and must not replay.
+	pubReplayCtx := ctx
+	if evoBatch.HasEvolvedTables() {
+		pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+	}
 	if databaseRecreated {
 		if err = recreatePublicationsAfterDbRestoreTS(
-			ctx, ses.GetService(), bh, stmt.Level, dbName, restoreAccount, toAccountId, snapshot.ts, publicationOmittedViews(viewMap)); err != nil {
+			pubReplayCtx, ses.GetService(), bh, stmt.Level, dbName, restoreAccount, toAccountId, snapshot.ts, publicationOmittedViews(viewMap)); err != nil {
+			return stats, err
+		}
+	}
+	if stmt.Level == tree.RESTORELEVELTABLE {
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
 			return stats, err
 		}
 	}
@@ -1229,9 +1315,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
-		if err = createPubs(ctx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+		if err = createPubs(pubReplayCtx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
 			return stats, err
 		}
+	}
+	if stmt.Level != tree.RESTORELEVELTABLE {
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+			return stats, err
+		}
+	}
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = restoreSystemCatalogsAfterObjects(ctx, ses.GetService(), bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}
@@ -1259,6 +1352,15 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	return
 }
 
+// A missing target can be recreated by restore. Only an explicit clone to
+// a different account may write to an existing, different identity.
+func checkRestoreAccountIdentity(ctx context.Context, source, target string, objectID uint64, targetID uint32, exists bool) error {
+	if exists && source == target && objectID != uint64(targetID) {
+		return moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", target)
+	}
+	return nil
+}
+
 func preflightRestoreSnapshotEntry(
 	ctx context.Context,
 	ses *Session,
@@ -1272,7 +1374,8 @@ func preflightRestoreSnapshotEntry(
 		// the first account mutation.
 		return nil
 	case tree.RESTORELEVELACCOUNT:
-		sourceAccount := uint32(snapshot.objId)
+		// A cluster snapshot has no account obj_id. Resolve its source at the snapshot timestamp.
+		sourceID := snapshot.objId
 		if snapshot.level == tree.RESTORELEVELCLUSTER.String() {
 			account, err := getAccountRecordByTs(
 				ctx, ses, bh, snapshot.snapshotName, snapshot.ts, string(stmt.AccountName),
@@ -1280,14 +1383,18 @@ func preflightRestoreSnapshotEntry(
 			if err != nil {
 				return err
 			}
-			sourceAccount = uint32(account.accountId)
+			sourceID = account.accountId
 		}
+		sourceAccount := uint32(sourceID)
 		targetName := string(stmt.ToAccountName)
 		if targetName == "" {
 			targetName = string(stmt.AccountName)
 		}
 		targetAccount, targetExists, err := restoreTargetAccountID(ctx, bh, targetName)
 		if err != nil {
+			return err
+		}
+		if err = checkRestoreAccountIdentity(ctx, string(stmt.AccountName), targetName, sourceID, targetAccount, targetExists); err != nil {
 			return err
 		}
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, string(stmt.AccountName), targetName, sourceAccount, targetAccount, targetExists, snapshot.ts); err != nil {
@@ -1326,6 +1433,22 @@ func preflightRestoreSnapshotEntry(
 
 func restoreReplacesLineageOwnerCatalogs(level tree.RestoreLevel) bool {
 	return level == tree.RESTORELEVELCLUSTER || level == tree.RESTORELEVELACCOUNT
+}
+
+// Account creation commits independently. Re-enter the restore lifecycle
+// before any object mutations when the background transaction was closed.
+func ensureRestoreObjectTxn(ctx context.Context, bh BackgroundExec, level tree.RestoreLevel) error {
+	back, ok := bh.(*backExec)
+	if !ok || back.backSes.GetTxnHandler().GetTxn() != nil {
+		return nil
+	}
+	if err := bh.Exec(ctx, "begin;"); err != nil {
+		return err
+	}
+	if err := lockRestoreLineageOwnerLifecycle(ctx, bh, level); err != nil {
+		return err
+	}
+	return lockViewMetadataLifecycle(ctx, bh)
 }
 
 func lockRestoreLineageOwnerLifecycle(
@@ -2018,7 +2141,9 @@ func dropClusterTable(
 	for _, tblInfo := range tableInfos {
 		if toAccountId == 0 && tblInfo.typ == clusterTable {
 			if tblInfo.tblName == catalog.MO_VIEW_DEPENDENCIES || tblInfo.tblName == catalog.MO_VIEW_REFRESH {
-				if err = bh.Exec(ctx, fmt.Sprintf("delete from %s.%s", moCatalog, tblInfo.tblName)); err != nil {
+				// Keep these catalogs in place. Rewriting DELETE to TRUNCATE
+				// would leave branch snapshots behind on each cluster restore.
+				if err = bh.Exec(ctx, fmt.Sprintf("delete from %s.%s where true", moCatalog, tblInfo.tblName)); err != nil {
 					return
 				}
 				continue
@@ -2358,10 +2483,11 @@ func recreateTable(
 		return err
 	}
 	if isSequence(tblInfo) {
-		curAccountID, accountErr := defines.GetAccountId(ctx)
-		if accountErr != nil {
+		if _, accountErr := defines.GetAccountId(ctx); accountErr != nil {
 			return accountErr
 		}
+		// The historical source is not necessarily the SQL invoker: sys can
+		// restore a tenant snapshot in place or into another account.
 		return restoreSequence(
 			ctx,
 			bh,
@@ -2371,7 +2497,7 @@ func recreateTable(
 			tblInfo.dbName,
 			tblInfo.tblName,
 			timestamp.Timestamp{PhysicalTime: snapshotTs},
-			curAccountID,
+			tblInfo.sourceAccount,
 			toAccountId,
 		)
 	}
@@ -2657,6 +2783,10 @@ func getSnapshotRecords(ctx context.Context, bh BackgroundExec, sql string) ([]*
 }
 
 func getSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName string) (*snapshotRecord, error) {
+	return lookupSnapshotByName(ctx, bh, snapshotName, nil)
+}
+
+func lookupSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName string, target *TenantInfo) (*snapshotRecord, error) {
 	if err := inputNameIsInvalid(ctx, snapshotName); err != nil {
 		return nil, err
 	}
@@ -2665,6 +2795,16 @@ func getSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName stri
 	records, err := getSnapshotRecords(ctx, bh, sql)
 	if err != nil {
 		return nil, err
+	}
+	if len(records) == 0 && target != nil && target.GetTenantID() != sysAccountID {
+		// Match the physical owner checks used by snapshotQuotaUsage. A
+		// dropped and recreated account has the same name but a new ID.
+		sql = fmt.Sprintf("%s where sname = %s and level = 'account' and obj_id = %d and account_name = %s and kind != '%s' and sname not like 'ccpr_%%'",
+			getSnapshotFormat, sqlquote.String(snapshotName), target.GetTenantID(), sqlquote.String(target.GetTenant()), branchSnapshotKind)
+		records, err = getSnapshotRecords(defines.AttachAccountId(ctx, sysAccountID), bh, sql)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(records) != 1 {
 		return nil, moerr.NewInternalErrorf(ctx, "find %v snapshot records by name(%v), expect only 1", len(records), snapshotName)
@@ -2682,12 +2822,23 @@ func getSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName stri
 	return records[0], nil
 }
 
+type restoreAccountSnapshotKey struct{}
+
+func resolveSnapshotRecord(ctx context.Context, bh BackgroundExec, name string) (*snapshotRecord, error) {
+	if pinned, ok := ctx.Value(restoreAccountSnapshotKey{}).(*snapshotRecord); ok && pinned.snapshotName == name {
+		if id, err := defines.GetAccountId(ctx); err == nil && uint64(id) == pinned.objId {
+			return pinned, nil
+		}
+	}
+	return getSnapshotByName(ctx, bh, name)
+}
+
 func doResolveSnapshotWithSnapshotName(ctx context.Context, ses FeSession, snapshotName string) (snapshot *pbplan.Snapshot, err error) {
 	bh := ses.GetShareTxnBackgroundExec(ctx, false)
 	defer bh.Close()
 
 	var record *snapshotRecord
-	if record, err = getSnapshotByName(ctx, bh, snapshotName); err != nil {
+	if record, err = resolveSnapshotRecord(ctx, bh, snapshotName); err != nil {
 		return
 	}
 
@@ -3748,6 +3899,27 @@ func restoreToCluster(ctx context.Context,
 		markMongoDBAccountForRetirement(retiredMongoDBAccountIDs, uint32(account.accountId))
 	}
 
+	// Account creation owns and commits its transaction. Finish all account
+	// creation before restoring any objects so deferred admission records never
+	// outlive the database locks that establish their private catalog contents.
+	// restore droped accounts
+
+	for _, account := range dropedAccounts {
+		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] cluster restore start to restore droped account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
+
+		// create dropped account
+		err = createDroppedAccount(ctx, ses, bh, snapshotName, account)
+		if err != nil {
+			return err
+		}
+		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] create account %v  success", snapshotName, account.accountName))
+
+	}
+
+	if err = ensureRestoreObjectTxn(ctx, bh, tree.RESTORELEVELCLUSTER); err != nil {
+		return err
+	}
+
 	// get restore accounts exists in snapshot
 	// restore to each account
 	for _, account := range toRestoreAccount {
@@ -3773,18 +3945,8 @@ func restoreToCluster(ctx context.Context,
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] restore account: %v, account id: %d success", snapshotName, account.accountName, account.accountId))
 	}
 
-	// restore droped accounts
-
+	// Restore the newly created accounts in the same object transaction.
 	for _, account := range dropedAccounts {
-		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] cluster restore start to restore droped account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
-
-		// create dropped account
-		err = createDroppedAccount(ctx, ses, bh, snapshotName, account)
-		if err != nil {
-			return err
-		}
-		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] create account %v  success", snapshotName, account.accountName))
-
 		// restore to account
 		// 1.0 get new create Account id
 		var newAccountId uint32
@@ -3811,10 +3973,30 @@ func restoreToCluster(ctx context.Context,
 	// phase: a subscription can only be created after its publication exists.
 	// Identity-bearing catalogs must run after this phase so their source object
 	// IDs can be rebound to every restored target object, including subscriptions.
+	// The restored subscription databases depend on publication catalog rows,
+	// but their database-name locks must be acquired before publication admission.
+	subDBs := make([]*subDbRestoreRecord, 0, len(subDbToRestore))
+	for _, subDB := range subDbToRestore {
+		subDBs = append(subDBs, subDB)
+	}
+	slices.SortFunc(subDBs, func(a, b *subDbRestoreRecord) int {
+		if a.targetAccount < b.targetAccount {
+			return -1
+		}
+		if a.targetAccount > b.targetAccount {
+			return 1
+		}
+		return strings.Compare(a.dbName, b.dbName)
+	})
+	for _, subDB := range subDBs {
+		if err = lockDatabaseCatalogRow(ctx, ses, bh, subDB.targetAccount, subDB.dbName, lock.LockMode_Exclusive); err != nil {
+			return err
+		}
+	}
 	if err = restorePubsWithSnapshotName(ctx, ses.GetService(), bh, snapshotName, snapshotTs); err != nil {
 		return err
 	}
-	for _, subDb := range subDbToRestore {
+	for _, subDb := range subDBs {
 		if err = restoreToSubDb(ctx, ses.GetService(), bh, snapshotName, subDb); err != nil {
 			return err
 		}
@@ -4138,6 +4320,12 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	isNeedToCleanToDatabase bool,
 ) (err error) {
 
+	// Creating a missing account commits its own transaction. Restore objects
+	// and the deferred admission checks in a single new transaction afterwards.
+	if err = ensureRestoreObjectTxn(ctx, bh, tree.RESTORELEVELACCOUNT); err != nil {
+		return err
+	}
+
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore dropped account: %v, account id: %d to new account id: %d, restore timestamp: %d", snapshotName, account.accountName, account.accountId, toAccountId, snapshotTs))
 	fromAccount := account.accountId
 	ownershipCtx, err := prepareRestoreOwnership(ctx, bh, snapshotTs, uint32(fromAccount), uint32(toAccountId), "", "", nil)
@@ -4255,7 +4443,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 
 	if !isRestoreCluster {
-		if err = createPubs(ctx, ses.GetService(), bh, snapshotName, snapshotTs, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+		pubReplayCtx := ctx
+		if batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx); batch != nil && batch.HasEvolvedTables() {
+			pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+		}
+		if err = createPubs(pubReplayCtx, ses.GetService(), bh, snapshotName, snapshotTs, accountPubs, publicationOmittedViews(viewMap)); err != nil {
 			return err
 		}
 		if err = restoreSystemCatalogsAfterObjects(
@@ -4427,7 +4619,7 @@ func getPastExistsAccounts(
 
 func getSnapshotPlanWithSharedBh(ctx context.Context, bh BackgroundExec, fromAccountId uint32, snapshotName string) (snapshot *pbplan.Snapshot, err error) {
 	var record *snapshotRecord
-	if record, err = getSnapshotByName(ctx, bh, snapshotName); err != nil {
+	if record, err = resolveSnapshotRecord(ctx, bh, snapshotName); err != nil {
 		return
 	}
 
@@ -4545,6 +4737,9 @@ func restorePubsWithSnapshotName(
 		}
 	}
 
+	if batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx); batch != nil && batch.HasEvolvedTables() {
+		ctx = withSchemaEvolutionExclusiveAdmission(ctx)
+	}
 	return createPubs(ctx, sid, bh, snapshotName, restoreTs, pubInfos, nil)
 }
 

@@ -37,6 +37,12 @@ type Connector struct {
 
 	cleanupSpool      *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
+
+	// PreserveQueuedPrefixOnError keeps queued FIFO batches in the spool on
+	// producer cancellation/error when the query itself has not failed.
+	PreserveQueuedPrefixOnError bool
+	// WaitForConsumer prevents speculative reads past a lazy branch's demand.
+	WaitForConsumer bool
 	vm.OperatorBase
 }
 
@@ -152,10 +158,7 @@ func (connector *Connector) DrainAllocationAccount(account *mpool.AllocationAcco
 	if connector.ctr.sp != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	if connector.cleanupSpool != nil {
-		connector.cleanupSpool.FinalizeAfterConsumersQuiesced()
-		connector.cleanupSpool = nil
-	}
+	connector.FinalizeDeferredSpool()
 	return nil
 }
 
@@ -181,6 +184,11 @@ func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, er
 		sp := connector.ctr.sp
 
 		if terminalSignal.EventType == process.EventEnd && published && effective.EventType == process.EventEnd {
+			connector.cleanupSpool = sp
+		} else if connector.PreserveQueuedPrefixOnError &&
+			terminalSignal.EventType == process.EventError &&
+			published &&
+			(proc == nil || proc.GetQueryContextError() == nil) {
 			connector.cleanupSpool = sp
 		} else {
 			abortErr := terminalErr
@@ -224,20 +232,27 @@ func (connector *Connector) publishTerminalWithLog(proc *process.Process, signal
 	return process.PipelineSignal{}, false
 }
 
-// CleanupDeferredSpool frees the spool's cached batches after the paired Merge
-// cleanup has returned on a normal End path. With an allocation account the
-// spool is kept until the account is drained, so FinalizeAfterConsumersQuiesced
-// can release slots whose GetFromSpool signals were bypassed by a typed
-// terminal signal.
+// Release the cache as soon as the sender is done. A recursive sender can
+// still have pending slots behind a terminal signal. Retain the same spool
+// until every receiver has joined, just as for allocation-account draining.
 func (connector *Connector) CleanupDeferredSpool() {
 	if connector.cleanupSpool == nil {
 		return
 	}
 	connector.cleanupSpool.ReleaseCache()
-	if connector.allocationAccount != nil {
+	if connector.allocationAccount != nil || connector.PreserveQueuedPrefixOnError {
 		return
 	}
 	connector.cleanupSpool = nil
+}
+
+// FinalizeDeferredSpool releases any retained spool batches after all
+// pipeline goroutines have quiesced.
+func (connector *Connector) FinalizeDeferredSpool() {
+	if connector.cleanupSpool != nil {
+		connector.cleanupSpool.FinalizeAfterConsumersQuiesced()
+		connector.cleanupSpool = nil
+	}
 }
 
 func (connector *Connector) Free(proc *process.Process, pipelineFailed bool, err error) {

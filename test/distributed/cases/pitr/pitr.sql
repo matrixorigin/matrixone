@@ -91,6 +91,8 @@ create pitr `$%^#` for table test01  t1 range 1 'y';
 select * from t1;
 show create table t1;
 truncate t1;
+alter pitr `$%^#` range 1 'y';
+drop table t1;
 -- @ignore:1,2
 show pitr;
 -- @ignore:0,2,3,4,6,7,10
@@ -101,7 +103,6 @@ drop pitr `$%^#`;
 show pitr;
 -- @ignore:0,2,3,4,6,7,10
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';
-drop table t1;
 drop database test01;
 -- @session
 
@@ -254,7 +255,7 @@ drop pitr p11;
 -- @session
 
 
--- authority: nonsys creates pitr, verify nonsys only can view and manage own pitr
+-- authority: a tenant can see its own and sys-managed account policies but only manage its own
 -- @session:id=1&user=acc01:test_account&password=111
 drop pitr if exists p11;
 create pitr p11 for account range 1 'd';
@@ -289,6 +290,6 @@ drop pitr if exists p20;
 create pitr for account sys range 1 'y';
 -- @session
 
-drop account acc01;
 drop pitr pitr01;
+drop account acc01;
 show pitr;

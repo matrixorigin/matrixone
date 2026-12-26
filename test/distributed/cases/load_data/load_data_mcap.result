@@ -1,0 +1,189 @@
+drop database if exists mcap_load_34576;
+create database mcap_load_34576;
+use mcap_load_34576;
+create external table direct_speed(speed int,mcap_sequence int unsigned,mcap_log_time bigint unsigned,mcap_publish_time bigint unsigned,pose json,s varchar(10),nullable int,missing int) infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap','topic'='/speed'};
+show create table direct_speed;
+-- @regex("CREATE EXTERNAL TABLE `direct_speed`", true)
+-- @regex("'FILEPATH'='[^']*load_data/mcap/direct[.]mcap'", true)
+-- @regex("'COMPRESSION'='none','FORMAT'='mcap','TOPIC'='/speed'", true)
+➤ Table[12,12,0]  ¦  Create Table[12,554,0]  𝄀
+direct_speed  ¦  CREATE EXTERNAL TABLE `direct_speed` (
+  `speed` int DEFAULT NULL,
+  `mcap_sequence` int unsigned DEFAULT NULL,
+  `mcap_log_time` bigint unsigned DEFAULT NULL,
+  `mcap_publish_time` bigint unsigned DEFAULT NULL,
+  `pose` json DEFAULT NULL,
+  `s` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `nullable` int DEFAULT NULL,
+  `missing` int DEFAULT NULL
+) INFILE{'FILEPATH'='$resources/load_data/mcap/direct.mcap','COMPRESSION'='none','FORMAT'='mcap','TOPIC'='/speed'}
+select mcap_sequence,mcap_log_time,mcap_publish_time,speed,pose,hex(s) as s_hex,nullable,missing from direct_speed order by speed;
+➤ mcap_sequence[4,32,0]  ¦  mcap_log_time[-5,64,0]  ¦  mcap_publish_time[-5,64,0]  ¦  speed[4,32,0]  ¦  pose[-1,2147483647,0]  ¦  s_hex[12,80,0]  ¦  nullable[4,32,0]  ¦  missing[4,32,0]  𝄀
+4294967295  ¦  9007199254740993  ¦  9007199254741093  ¦  17  ¦  {"x": [1, true]}  ¦  5C4E  ¦  null  ¦  null  𝄀
+0  ¦  9007199254740994  ¦  9007199254741193  ¦  18  ¦  null  ¦    ¦  null  ¦  null
+create external table speeds(speed int,mcap_sequence int unsigned,mcap_log_time bigint unsigned,mcap_publish_time bigint unsigned,pose json,s varchar(10),nullable int,missing int) infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap','topic'='/speed'};
+select mcap_log_time,mcap_publish_time,mcap_sequence,speed,pose,hex(s) as s_hex,nullable,missing from speeds order by mcap_log_time,speed;
+➤ mcap_log_time[-5,64,0]  ¦  mcap_publish_time[-5,64,0]  ¦  mcap_sequence[4,32,0]  ¦  speed[4,32,0]  ¦  pose[-1,2147483647,0]  ¦  s_hex[12,80,0]  ¦  nullable[4,32,0]  ¦  missing[4,32,0]  𝄀
+9007199254740993  ¦  9007199254741093  ¦  4294967295  ¦  17  ¦  {"x": [1, true]}  ¦  5C4E  ¦  null  ¦  null  𝄀
+9007199254740994  ¦  9007199254741094  ¦  4294967295  ¦  17  ¦  {"x": [1, true]}  ¦  5C4E  ¦  null  ¦  null  𝄀
+9007199254740994  ¦  9007199254741193  ¦  0  ¦  18  ¦  null  ¦    ¦  null  ¦  null  𝄀
+9007199254740995  ¦  9007199254741095  ¦  4294967295  ¦  17  ¦  {"x": [1, true]}  ¦  5C4E  ¦  null  ¦  null  𝄀
+9007199254740995  ¦  9007199254741194  ¦  0  ¦  18  ¦  null  ¦    ¦  null  ¦  null  𝄀
+9007199254740996  ¦  9007199254741096  ¦  4294967295  ¦  17  ¦  {"x": [1, true]}  ¦  5C4E  ¦  null  ¦  null  𝄀
+9007199254740996  ¦  9007199254741195  ¦  0  ¦  18  ¦  null  ¦    ¦  null  ¦  null  𝄀
+9007199254740997  ¦  9007199254741196  ¦  0  ¦  18  ¦  null  ¦    ¦  null  ¦  null
+select speed,count(*) as rows_per_speed from speeds group by speed order by speed;
+➤ speed[4,32,0]  ¦  rows_per_speed[-5,64,0]  𝄀
+17  ¦  4  𝄀
+18  ¦  4
+create external table camera(mcap_data varbinary(3)) infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap','topic'='/camera'};
+select hex(mcap_data) as bytes,length(mcap_data) as n,count(*) as copies from camera group by bytes,n order by n;
+➤ bytes[12,6,0]  ¦  n[-5,64,0]  ¦  copies[-5,64,0]  𝄀
+  ¦  0  ¦  4  𝄀
+00FF30  ¦  3  ¦  4
+create external table empty_stream(speed int) infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap','topic'='/absent'};
+select count(*) from empty_stream;
+➤ count(*)[-5,64,0]  𝄀
+0
+create external table invalid_scalar(s int) infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap','topic'='/speed'};
+select s from invalid_scalar;
+invalid input: MCAP file 1 record 8: column "s"
+create external table narrow(mcap_data varbinary(2)) infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap','topic'='/camera'};
+select hex(mcap_data) from narrow;
+invalid input: MCAP file 1 record 10: column "mcap_data"
+create external table no_topic(speed int) infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap'};
+invalid configuration: MCAP external tables require a valid topic; allow_missing is LOAD-only
+create external table dup_topic(speed int) infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap','topic'='/speed','topic'='/camera'};
+invalid configuration: duplicate MCAP source option
+create table dst_speed(id bigint auto_increment primary key,speed int not null,k int default 7,g int generated always as (speed+1) stored,index idx_g(g));
+create table dst_camera(mcap_data blob);
+create table dst_empty(speed int);
+create table one_speed(speed int);
+create table one_camera(mcap_data blob);
+load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table dst_speed from '/speed' (speed), into table dst_camera from '/camera' (mcap_data), into table dst_empty from '/empty';
+select row_count() as affected_rows;
+➤ affected_rows[-5,64,0]  𝄀
+16
+select speed,k,g,count(*) as copies from dst_speed group by speed,k,g order by speed;
+➤ speed[4,32,0]  ¦  k[4,32,0]  ¦  g[4,32,0]  ¦  copies[-5,64,0]  𝄀
+17  ¦  7  ¦  18  ¦  4  𝄀
+18  ¦  7  ¦  19  ¦  4
+select count(*) from dst_speed where g=18;
+➤ count(*)[-5,64,0]  𝄀
+4
+select hex(mcap_data) as bytes,length(mcap_data) as n,count(*) as copies from dst_camera group by bytes,n order by n;
+➤ bytes[-1,16383,0]  ¦  n[-5,64,0]  ¦  copies[-5,64,0]  𝄀
+  ¦  0  ¦  4  𝄀
+00FF30  ¦  3  ¦  4
+select count(*) from dst_empty;
+➤ count(*)[-5,64,0]  𝄀
+0
+load data infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap'} into table one_speed from '/speed', into table one_camera from '/camera';
+select row_count() as affected_rows;
+➤ affected_rows[-5,64,0]  𝄀
+4
+select speed from one_speed order by speed;
+➤ speed[4,32,0]  𝄀
+17  𝄀
+18
+select hex(mcap_data) as bytes,length(mcap_data) as n from one_camera order by n;
+➤ bytes[-1,16383,0]  ¦  n[-5,64,0]  𝄀
+  ¦  0  𝄀
+00FF30  ¦  3
+truncate table one_speed;
+truncate table one_camera;
+load data infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap'} into table one_speed from '/speed';
+load data infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap'} into table one_camera from '/camera';
+select speed from one_speed order by speed;
+➤ speed[4,32,0]  𝄀
+17  𝄀
+18
+select hex(mcap_data) as bytes,length(mcap_data) as n from one_camera order by n;
+➤ bytes[-1,16383,0]  ¦  n[-5,64,0]  𝄀
+  ¦  0  𝄀
+00FF30  ¦  3
+truncate table one_speed;
+truncate table one_camera;
+load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table one_speed from '/speed';
+load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table one_camera from '/camera';
+select speed,count(*) as copies from one_speed group by speed order by speed;
+➤ speed[4,32,0]  ¦  copies[-5,64,0]  𝄀
+17  ¦  4  𝄀
+18  ¦  4
+select hex(mcap_data) as bytes,length(mcap_data) as n,count(*) as copies from one_camera group by bytes,n order by n;
+➤ bytes[-1,16383,0]  ¦  n[-5,64,0]  ¦  copies[-5,64,0]  𝄀
+  ¦  0  ¦  4  𝄀
+00FF30  ¦  3  ¦  4
+load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table dst_speed from '/speed' (speed), into table dst_empty from '/absent';
+-- @regex("^invalid input: MCAP file 4 record [1-9][0-9]*: missing topic \"/absent\"$", true)
+invalid input: MCAP file 4 record 24: missing topic "/absent"
+select count(*) from dst_speed;
+➤ count(*)[-5,64,0]  𝄀
+8
+select count(*) from dst_empty;
+➤ count(*)[-5,64,0]  𝄀
+0
+load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap','allow_missing'='true'} into table dst_speed from '/speed' (speed), into table dst_empty from '/absent';
+select count(*) from dst_speed;
+➤ count(*)[-5,64,0]  𝄀
+16
+select count(*) from dst_empty;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table reject_rows(speed int, constraint chk_speed check(speed<17));
+load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table dst_camera from '/camera' (mcap_data), into table reject_rows from '/speed';
+constraint violation: Check constraint 'chk_speed' is violated
+select count(*) from dst_camera;
+➤ count(*)[-5,64,0]  𝄀
+8
+select count(*) from reject_rows;
+➤ count(*)[-5,64,0]  𝄀
+0
+load data infile {'filepath'='$resources/load_data/mcap/absent*.mcap','format'='mcap','allow_missing'='true'} into table dst_empty from '/empty';
+invalid input: the file does not exist in load flow
+begin;
+load data infile {'filepath'='$resources/load_data/mcap/direct.mcap','format'='mcap'} into table dst_empty from '/speed';
+select count(*) from dst_empty;
+➤ count(*)[-5,64,0]  𝄀
+2
+rollback;
+select count(*) from dst_empty;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table route_a(x decimal(10,2) unsigned);
+create table route_b(x varchar(10));
+create table route_empty(x int);
+create table matched_only(x int);
+load data infile {'filepath'='$resources/load_data/mcap/routing/*.mcap','format'='mcap'} into table route_a from '/a', into table route_b from '/b', into table route_empty from '/empty';
+select row_count() as affected_rows;
+➤ affected_rows[-5,64,0]  𝄀
+2
+select x from route_a;
+➤ x[3,10,2]  𝄀
+5.00
+select x from route_b;
+➤ x[12,10,0]  𝄀
+five
+select count(*) from route_empty;
+➤ count(*)[-5,64,0]  𝄀
+0
+load data infile {'filepath'='$resources/load_data/mcap/routing/matched/*.mcap','format'='mcap'} into table matched_only from '/a';
+select x from matched_only;
+➤ x[4,32,0]  𝄀
+5
+load data infile {'filepath'='$resources/load_data/mcap/routing/*.mcap','format'='mcap'} into table route_a from '/a', into table route_b from '/b', into table matched_only from '/absent';
+-- @regex("^invalid input: MCAP file 3 record [1-9][0-9]*: missing topic \"/absent\"$", true)
+invalid input: MCAP file 3 record 12: missing topic "/absent"
+select count(*) from route_a;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from route_b;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from matched_only;
+➤ count(*)[-5,64,0]  𝄀
+1
+drop database mcap_load_34576;
+select count(*) as residue from information_schema.schemata where schema_name='mcap_load_34576';
+➤ residue[-5,64,0]  𝄀
+0

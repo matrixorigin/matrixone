@@ -267,7 +267,7 @@ type GlobalStats struct {
 
 	updatingMu struct {
 		sync.Mutex
-		updating map[pb.StatsInfoKey]*updateRecord
+		updating statsByTable[*updateRecord]
 	}
 
 	// Explicit ANALYZE refreshes and automatic logtail refreshes share this
@@ -284,7 +284,7 @@ type GlobalStats struct {
 		cond *sync.Cond
 
 		// statsInfoMap contains the published statistics.
-		statsInfoMap map[pb.StatsInfoKey]*pb.StatsInfo
+		statsInfoMap statsByTable[*pb.StatsInfo]
 
 		// tableDefVersions is present only for statistics that contain a
 		// table-wide observation bound to one schema definition. It has the
@@ -362,8 +362,8 @@ func NewGlobalStats(
 			s.Close()
 		}
 	}()
-	s.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
-	s.mu.statsInfoMap = make(map[pb.StatsInfoKey]*pb.StatsInfo)
+	s.updatingMu.updating = make(statsByTable[*updateRecord])
+	s.mu.statsInfoMap = make(statsByTable[*pb.StatsInfo])
 	s.mu.tableDefVersions = make(map[pb.StatsInfoKey]uint32)
 	s.mu.cond = sync.NewCond(&s.mu)
 	// One lifecycle callback wakes every current waiter when update workers
@@ -553,18 +553,15 @@ func (gs *GlobalStats) RemoveTid(tableID uint64) {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
 	gs.observationMu.Lock()
-	for key := range gs.mu.statsInfoMap {
-		if key.TableID == tableID {
-			delete(gs.mu.statsInfoMap, key)
+	if bucket, ok := gs.mu.statsInfoMap[tableID]; ok {
+		delete(gs.mu.tableDefVersions, bucket.key)
+		for key := range bucket.others {
 			delete(gs.mu.tableDefVersions, key)
 		}
+		delete(gs.mu.statsInfoMap, tableID)
 	}
 	gs.observationMu.Unlock()
-	for key := range gs.updatingMu.updating {
-		if key.TableID == tableID {
-			delete(gs.updatingMu.updating, key)
-		}
-	}
+	delete(gs.updatingMu.updating, tableID)
 	if gs.mu.cond != nil {
 		gs.mu.cond.Broadcast()
 	}
@@ -592,10 +589,10 @@ func (gs *GlobalStats) PrefetchTableMeta(ctx context.Context, key pb.StatsInfoKe
 func (gs *GlobalStats) currentOrCreateUpdateRecord(key pb.StatsInfoKey) *updateRecord {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec := gs.updatingMu.updating[key]
+	rec := gs.updatingMu.updating.get(key)
 	if rec == nil {
 		rec = &updateRecord{}
-		gs.updatingMu.updating[key] = rec
+		gs.updatingMu.updating.set(key, rec)
 	}
 	return rec
 }
@@ -686,7 +683,7 @@ func (gs *GlobalStats) cacheRemoteInfoIfSubscribed(
 	}
 
 	gs.observationMu.Lock()
-	gs.mu.statsInfoMap[key] = remoteInfo
+	gs.mu.statsInfoMap.set(key, remoteInfo)
 	delete(gs.mu.tableDefVersions, key)
 	gs.observationMu.Unlock()
 	if gs.mu.cond != nil {
@@ -727,7 +724,7 @@ func (gs *GlobalStats) statsInfoForTableVersionLocked(
 	tableDefVersion *uint32,
 	rejectBoundWithoutVersion bool,
 ) (info *pb.StatsInfo, complete bool, incompatible bool) {
-	info, complete = gs.mu.statsInfoMap[key]
+	info, complete = gs.mu.statsInfoMap.lookup(key)
 	if !complete {
 		return nil, false, false
 	}
@@ -1084,7 +1081,7 @@ func (gs *GlobalStats) unregisterStatsUpdateJob(
 	if generation.queued > 0 {
 		generation.queued--
 	}
-	current, ok := gs.updatingMu.updating[key]
+	current, ok := gs.updatingMu.updating.lookup(key)
 	return ok && current == generation && generation.queued == 0 && !generation.inProgress
 }
 
@@ -1152,7 +1149,7 @@ func (gs *GlobalStats) shouldEnqueueExistingStatsUpdateGeneration(
 ) (*updateRecord, bool) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
-	if _, ok := gs.mu.statsInfoMap[key]; !ok {
+	if _, ok := gs.mu.statsInfoMap.lookup(key); !ok {
 		return nil, false
 	}
 	gs.updatingMu.Lock()
@@ -1165,13 +1162,13 @@ func (gs *GlobalStats) shouldEnqueueUpdateGenerationLocked(
 	metaChanges int,
 	hasCheckpoint bool,
 ) (*updateRecord, bool) {
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	if !ok {
 		// First time: create record and enqueue
 		rec = &updateRecord{
 			pendingChanges: metaChanges,
 		}
-		gs.updatingMu.updating[key] = rec
+		gs.updatingMu.updating.set(key, rec)
 		return rec, true
 	}
 
@@ -1228,7 +1225,7 @@ func (gs *GlobalStats) startAutomaticUpdateJob(
 	if started {
 		return generation, true, false
 	}
-	current, ok := gs.updatingMu.updating[job.wrapKey.Key]
+	current, ok := gs.updatingMu.updating.lookup(job.wrapKey.Key)
 	noProducer := ok && current == job.expectedRecord &&
 		job.expectedRecord.queued == 0 && !job.expectedRecord.inProgress
 	return nil, false, noProducer
@@ -1238,7 +1235,7 @@ func (gs *GlobalStats) startAutomaticUpdateLocked(
 	key pb.StatsInfoKey,
 	expectedRecord *updateRecord,
 ) (*updateRecord, bool) {
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	if !ok || rec != expectedRecord {
 		return nil, false
 	}
@@ -1255,14 +1252,14 @@ func (gs *GlobalStats) startAutomaticUpdateLocked(
 func (gs *GlobalStats) statsUpdateGenerationActive(key pb.StatsInfoKey, generation *updateRecord) bool {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	return ok && rec == generation
 }
 
 func (gs *GlobalStats) statsUpdateProducerActive(key pb.StatsInfoKey, generation *updateRecord) bool {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	return ok && rec == generation && (rec.queued > 0 || rec.inProgress)
 }
 
@@ -1277,7 +1274,7 @@ func (gs *GlobalStats) markExplicitUpdateComplete(
 ) {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	if !ok || rec != generation {
 		return
 	}
@@ -1300,7 +1297,7 @@ func (gs *GlobalStats) markAutomaticUpdateComplete(
 ) {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	if !ok || rec != generation {
 		return
 	}
@@ -1323,7 +1320,7 @@ func completeUpdateRecord(rec *updateRecord, updated bool, actualObjectCount int
 func (gs *GlobalStats) GetSamplingRatio(key pb.StatsInfoKey) float64 {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	if !ok {
 		return 0
 	}
@@ -1333,7 +1330,7 @@ func (gs *GlobalStats) GetSamplingRatio(key pb.StatsInfoKey) float64 {
 func (gs *GlobalStats) GetBaseObjectCnt(key pb.StatsInfoKey) int64 {
 	gs.updatingMu.Lock()
 	defer gs.updatingMu.Unlock()
-	rec, ok := gs.updatingMu.updating[key]
+	rec, ok := gs.updatingMu.updating.lookup(key)
 	if !ok {
 		return 0
 	}
@@ -1385,7 +1382,7 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 	gs.observationMu.Lock()
 	defer gs.observationMu.Unlock()
 
-	stats := gs.mu.statsInfoMap[key]
+	stats := gs.mu.statsInfoMap.get(key)
 	if stats == nil {
 		stats = plan2.NewStatsInfo()
 	} else if len(stats.ByteRangeMap) > 0 || stats.JoinDistribution != nil || len(patch.ShuffleRangeMap) > 0 {
@@ -1468,7 +1465,7 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 			sr.StringResult = nil
 		}
 	}
-	gs.mu.statsInfoMap[key] = stats
+	gs.mu.statsInfoMap.set(key, stats)
 }
 
 // broadcastStats send the table stats key to gossip manager.
@@ -1482,7 +1479,7 @@ func (gs *GlobalStats) broadcastStats(key pb.StatsInfoKey) {
 	func() {
 		gs.updatingMu.Lock()
 		defer gs.updatingMu.Unlock()
-		rec, ok := gs.updatingMu.updating[key]
+		rec, ok := gs.updatingMu.updating.lookup(key)
 		if !ok {
 			return
 		}
@@ -1538,7 +1535,7 @@ func (gs *GlobalStats) completeAutomaticStatsCacheUpdate(
 	}
 	committed := func() bool {
 		if !updated {
-			if _, exists := gs.mu.statsInfoMap[key]; exists {
+			if _, exists := gs.mu.statsInfoMap.lookup(key); exists {
 				return false
 			}
 		}
@@ -1549,10 +1546,10 @@ func (gs *GlobalStats) completeAutomaticStatsCacheUpdate(
 			return false
 		}
 		if updated {
-			gs.mu.statsInfoMap[key] = stats
+			gs.mu.statsInfoMap.set(key, stats)
 			delete(gs.mu.tableDefVersions, key)
 		} else {
-			gs.mu.statsInfoMap[key] = nil
+			gs.mu.statsInfoMap.set(key, nil)
 		}
 		return true
 	}()
@@ -2105,7 +2102,7 @@ func (gs *GlobalStats) publishStatsForGenerationLocked(
 	if cause := gs.statsRefreshCancellationCause(ctx); cause != nil {
 		return false, cause
 	}
-	gs.mu.statsInfoMap[key] = stats
+	gs.mu.statsInfoMap.set(key, stats)
 	if tableDefVersion == nil {
 		delete(gs.mu.tableDefVersions, key)
 	} else {
@@ -2266,6 +2263,20 @@ func calcSamplingThreshold(ratio float64) uint64 {
 	return uint64(ratio * float64(math.MaxUint64))
 }
 
+// autoSamplingRatio samples a table only when more objects than the sampling
+// threshold are visible. The approximate count also holds the objects that a
+// merge has replaced, so a freshly merged small table could look large and miss
+// its smallest or largest keys in the sample (#35733).
+func autoSamplingRatio(req *updateStatsRequest) float64 {
+	ratio := calcSamplingRatio(req.approxObjectNum)
+	if ratio < 1.0 && req.partitionState != nil {
+		if few, err := req.partitionState.VisibleDataObjectsAtMost(req.ts, SamplingThreshold); err == nil && few {
+			return 1.0
+		}
+	}
+	return ratio
+}
+
 // calcSamplingRatio calculates the sampling ratio based on object count.
 // Sample count = clamp(sqrt(objectCount), MinSampleObjects, MaxSampleObjects)
 func calcSamplingRatio(approxObjectNum int64) float64 {
@@ -2314,7 +2325,7 @@ func collectTableStats(
 		samplingRatio = 1.0
 	default:
 		// "auto" or empty: use default logic
-		samplingRatio = calcSamplingRatio(req.approxObjectNum)
+		samplingRatio = autoSamplingRatio(req)
 	}
 
 	isSampling := samplingRatio < 1.0

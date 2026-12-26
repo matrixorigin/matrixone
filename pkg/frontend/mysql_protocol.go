@@ -2445,6 +2445,9 @@ func setColFlag(column *MysqlColumn, col *planPb.ColDef) {
 	if col.Unique {
 		column.flag |= uint16(defines.UNIQUE_KEY_FLAG)
 	}
+	if col.MultipleKey {
+		column.flag |= uint16(defines.MULTIPLE_KEY_FLAG)
+	}
 	if column.auto_incr {
 		column.flag |= uint16(defines.AUTO_INCREMENT_FLAG)
 	}
@@ -4214,33 +4217,39 @@ func (mp *MysqlProtocolImpl) MakeEOFPayload(warnings, status uint16) []byte {
 }
 
 // receiveExtraInfo tries to receive salt and labels read from proxy module.
-func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) {
-	// TODO(volgariver6): when proxy is stable, remove this deadline setting.
+func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) error {
+	// Direct clients wait for our greeting. Only probe for the first byte.
+	reader := bufio.NewReader(rs.RawConn())
 	if err := rs.RawConn().SetReadDeadline(time.Now().Add(defaultSaltReadTimeout)); err != nil {
 		mp.ses.Debugf(mp.ctx, "failed to set deadline for salt updating: %v", err)
-		return
+		return err
 	}
 	defer func() {
 		if err := rs.RawConn().SetReadDeadline(time.Time{}); err != nil {
 			mp.ses.Debugf(mp.ctx, "failed to clear deadline for salt updating: %v", err)
 		}
 	}()
-	var i proxy.ExtraInfo
-	reader := bufio.NewReader(rs.RawConn())
-	if err := i.Decode(reader); err != nil {
-		// If the error is timeout, we treat it as normal case and do not update extra info.
+	if _, err := reader.Peek(1); err != nil {
 		if err, ok := err.(net.Error); ok && err.Timeout() {
 			mp.ses.Debug(mp.ctx, "cannot get salt, maybe not use proxy",
 				zap.Error(err))
-		} else {
-			mp.ses.Error(mp.ctx, "failed to get extra info",
-				zap.Error(err))
+			return nil
 		}
-		return
+		return err
+	}
+	// A fragmented proxy frame must not fall back to a greeting with the
+	// CN-local ID. Bound the whole remaining frame, not each read.
+	if err := rs.RawConn().SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
+	var i proxy.ExtraInfo
+	if err := i.Decode(reader); err != nil {
+		mp.ses.Error(mp.ctx, "failed to get extra info", zap.Error(err))
+		return err
 	}
 	if len(i.Salt) != 20 {
 		mp.ses.Error(mp.ctx, "invalid proxy salt length", zap.Int("length", len(i.Salt)))
-		return
+		return moerr.NewInternalErrorNoCtx("invalid proxy salt length")
 	}
 
 	// must from proxy if extraInfo is received
@@ -4256,6 +4265,7 @@ func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) {
 	}
 	ses.clientAddr = i.ClientAddr
 	ses.proxyAddr = mp.Peer()
+	return nil
 }
 
 func generate_salt(n int) []byte {

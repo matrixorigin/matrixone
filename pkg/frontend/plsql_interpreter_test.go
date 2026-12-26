@@ -714,3 +714,118 @@ func (e *nullCondResult) ColumnIsNull(context.Context, uint64, uint64) (bool, er
 func (e *nullCondResult) GetInt64(ctx context.Context, rindex, cindex uint64) (int64, error) {
 	return 0, moerr.NewInternalErrorf(ctx, "unsupported type %d ", interface{}(nil))
 }
+
+func TestInterpreterPreservesAlterIndexAlgoAndCloneRoutine(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Stored-procedure executeSQL must serialize ALTER TABLE ADD INDEX/UNIQUE
+	//    and typed PREPARE ... FROM ALTER TABLE with WithPreserveIndexType() so
+	//    every execution parses a fresh mutable AST (safe in loops) without losing
+	//    trailing USING or UNIQUE TYPE/USING algorithms.
+	for _, tc := range []struct {
+		name      string
+		body      string
+		isPrepare bool
+		want      tree.IndexType
+	}{
+		{
+			name: "trailing_using_master",
+			body: "begin alter table t add index ix(v) using master; end",
+			want: tree.INDEX_TYPE_MASTER,
+		},
+		{
+			name: "unique_type_rtree",
+			body: "begin alter table t add unique index uk type rtree (v); end",
+			want: tree.INDEX_TYPE_RTREE,
+		},
+		{
+			name:      "typed_prepare_trailing_using_master",
+			body:      "begin prepare s from alter table t add index ix(v) using master; end",
+			isPrepare: true,
+			want:      tree.INDEX_TYPE_MASTER,
+		},
+		{
+			name:      "typed_prepare_unique_type_rtree",
+			body:      "begin prepare s from alter table t add unique index uk type rtree (v); end",
+			isPrepare: true,
+			want:      tree.INDEX_TYPE_RTREE,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.body, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			back := &backgroundExecTest{}
+			back.init()
+			back.beforeExec = func(string) {
+				back.resultSets = []interface{}{newMrsForStoredProcedure([][]interface{}{})}
+			}
+			valueScopes := []map[string]interface{}{{}}
+			typeScopes := []map[string]plan.Type{{}}
+			interpreter := &Interpreter{
+				ctx:          ctx,
+				bh:           back,
+				varScope:     &valueScopes,
+				varTypeScope: &typeScopes,
+				fmtctx:       tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true)),
+			}
+
+			status, err := interpreter.interpret(stmt.(*tree.CompoundStmt).Stmts[0])
+			require.NoError(t, err)
+			require.Equal(t, SpOk, status.status)
+			require.Len(t, back.executedSQLs, 1, "procedure statement must execute via re-parsed fresh SQL")
+			require.NotContains(t, back.executedSQLs[0], "using none")
+
+			reparsed, err := parsers.ParseOne(ctx, dialect.MYSQL, back.executedSQLs[0], 1)
+			require.NoError(t, err, "emitted procedure SQL must re-parse cleanly: %s", back.executedSQLs[0])
+			defer reparsed.Free()
+			var at *tree.AlterTable
+			if tc.isPrepare {
+				ps, ok := reparsed.(*tree.PrepareStmt)
+				require.True(t, ok)
+				at, ok = ps.Stmt.(*tree.AlterTable)
+				require.True(t, ok)
+			} else {
+				var ok bool
+				at, ok = reparsed.(*tree.AlterTable)
+				require.True(t, ok)
+			}
+			add := at.Options[0].(*tree.AlterOptionAdd)
+			switch def := add.Def.(type) {
+			case *tree.Index:
+				require.Equal(t, tc.want, def.TrailingKeyType)
+			case *tree.UniqueIndex:
+				require.Equal(t, tc.want, def.KeyType)
+			default:
+				t.Fatalf("unexpected add def %T", add.Def)
+			}
+		})
+	}
+
+	// 2. CLONE DATABASE routine remapping must preserve trailing USING and UNIQUE
+	//    TYPE/USING index algorithms when rewriting database-qualified ALTER TABLE.
+	for _, body := range []string{
+		"begin alter table src_db.t add index ix(v) using master; end",
+		"begin alter table src_db.t add unique index uk type rtree (v); end",
+	} {
+		rewritten, err := rewriteCloneSQLRoutineBody(ctx, body, "", "src_db", "dst_db", 1, false)
+		require.NoError(t, err)
+		require.Contains(t, rewritten, "dst_db")
+		require.NotContains(t, rewritten, "using none")
+
+		reparsed, err := parsers.ParseOne(ctx, dialect.MYSQL, rewritten, 1)
+		require.NoError(t, err)
+		at := reparsed.(*tree.CompoundStmt).Stmts[0].(*tree.AlterTable)
+		add := at.Options[0].(*tree.AlterOptionAdd)
+		switch def := add.Def.(type) {
+		case *tree.Index:
+			require.Equal(t, tree.INDEX_TYPE_MASTER, def.TrailingKeyType)
+		case *tree.UniqueIndex:
+			require.Equal(t, tree.INDEX_TYPE_RTREE, def.KeyType)
+		default:
+			t.Fatalf("unexpected add def %T", add.Def)
+		}
+		reparsed.Free()
+	}
+}

@@ -845,6 +845,22 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 }
 
 func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[int32]int) int32 {
+	return builder.removeEffectlessLeftJoinsInStep(nodeID, tagCnt, -1)
+}
+
+// removeEffectlessLeftJoinsInStep runs the pass on the root of Steps[step].
+// The step index lets the ownership check use rootID when Steps[step] is stale.
+func (builder *QueryBuilder) removeEffectlessLeftJoinsInStep(rootID int32, tagCnt map[int32]int, step int) int32 {
+	return builder.removeEffectlessLeftJoinsImpl(rootID, tagCnt, false, builder.newLeftJoinOwnership(rootID, step))
+}
+
+// dupInsensitive reports that every consumer between this node and the
+// nearest duplicate-insensitive Aggregate observes only the set of its output
+// tuples, so a LEFT JOIN here may repeat left rows without a visible effect.
+// ownership keeps that context on exclusively owned nodes: the rewrite
+// edits nodes in place, and another consumer may count their rows.
+func (builder *QueryBuilder) removeEffectlessLeftJoinsImpl(nodeID int32, tagCnt map[int32]int, dupInsensitive bool,
+	ownership *leftJoinOwnership) int32 {
 	if builder.optimizerHints != nil && builder.optimizerHints.removeEffectLessLeftJoins != 0 {
 		return nodeID
 	}
@@ -852,6 +868,7 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 	if len(node.Children) == 0 {
 		return nodeID
 	}
+	var hashOnPK bool
 
 	increaseTagCntForExprList(node.ProjectList, 1, tagCnt)
 	increaseTagCntForExprList(node.OnList, 1, tagCnt)
@@ -895,8 +912,10 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		increaseTagCntForColRefList(updateCtx.AffectedRowsCols, 2, tagCnt)
 	}
 
+	dupChild := builder.duplicateInsensitiveChild(node, dupInsensitive)
 	for i, childID := range node.Children {
-		node.Children[i] = builder.removeEffectlessLeftJoins(childID, tagCnt)
+		childDup := i == dupChild && ownership.singleConsumer(childID)
+		node.Children[i] = builder.removeEffectlessLeftJoinsImpl(childID, tagCnt, childDup, ownership)
 	}
 	increaseTagCntForExprList(node.OnList, -1, tagCnt)
 
@@ -911,8 +930,10 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		}
 	}
 
-	//reuse hash on primary key logic
-	if !node.Stats.HashmapStats.HashOnPK {
+	// HashOnPK proves the output multiset equals the left input. Without it,
+	// only a duplicate-insensitive consumer may ignore the repeated left rows.
+	hashOnPK = leftJoinHashOnPK(node)
+	if !hashOnPK && !dupInsensitive {
 		goto END
 	}
 	for _, expr := range node.OnList {
@@ -920,7 +941,7 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 			goto END
 		}
 	}
-	// HashOnPK proves cardinality only. Dropping the right input also
+	// Neither proof covers evaluation. Dropping the right input also
 	// discards evaluations such as NEXTVAL in a pushed-down scan filter.
 	if builder.planSubtreeContainsVolatile(node.Children[1], nil) {
 		goto END
@@ -928,8 +949,14 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END
 	}
+	// Without a cardinality proof the dropped ON list and right subtree must
+	// also be total: the rewrite stops evaluating them on every row.
+	if !hashOnPK && !builder.unobservedLeftJoinIsEffectClosed(node) {
+		goto END
+	}
 
 	nodeID = node.Children[0]
+	ownership.rewired(nodeID)
 
 END:
 	increaseTagCntForExprList(node.ProjectList, -1, tagCnt)
@@ -2671,6 +2698,8 @@ func handleOptimizerHints(str string, builder *QueryBuilder) {
 		builder.optimizerHints.disableRightJoin = value
 	case "disableRightSingleRF":
 		builder.optimizerHints.disableRightSingleRF = value
+	case "lateGroupFetch":
+		builder.optimizerHints.lateGroupFetch = value
 	case "sharedComputation":
 		builder.optimizerHints.sharedComputation = value
 	case "subqueryPredicatePlanning":

@@ -40,7 +40,8 @@ type TxnClientCreateOption func(*txnClient)
 
 // TxnTimestampAware transaction timestamp aware
 type TxnTimestampAware interface {
-	// Minimum Active Transaction Timestamp
+	// MinTimestamp returns the earliest assigned active snapshot, or zero
+	// if there is none. It does not wait for logtail application.
 	MinTimestamp() timestamp.Timestamp
 	// WaitLogTailAppliedAt wait log tail applied at ts
 	WaitLogTailAppliedAt(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error)
@@ -225,6 +226,13 @@ type RunSQLAdmissionOperator interface {
 	TryEnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql string) (uint64, error)
 }
 
+// RunSQLCauseAdmissionOperator is the cause-aware form used by production SQL
+// execution. It is additive so existing TxnOperator implementations remain
+// source compatible.
+type RunSQLCauseAdmissionOperator interface {
+	TryEnterRunSqlWithTokenAndSQLCause(cancel context.CancelCauseFunc, sql string) (uint64, error)
+}
+
 // DeferredTxnRollback seals a doomed operator immediately and uses its existing
 // SQL-drain owner for cleanup. Nested execution must not wait on its own token.
 type DeferredTxnRollback interface {
@@ -287,6 +295,21 @@ func TryEnterRunSqlWithTokenAndSQL(
 	// Preserve its token verbatim; only RunSQLAdmissionOperator may reject an
 	// admission explicitly.
 	return op.EnterRunSqlWithTokenAndSQL(cancel, sql), nil
+}
+
+func TryEnterRunSqlWithTokenAndSQLCause(
+	op TxnOperator,
+	cancel context.CancelCauseFunc,
+	sql string,
+) (uint64, error) {
+	if admission, ok := op.(RunSQLCauseAdmissionOperator); ok {
+		return admission.TryEnterRunSqlWithTokenAndSQLCause(cancel, sql)
+	}
+	return TryEnterRunSqlWithTokenAndSQL(op, func() {
+		if cancel != nil {
+			cancel(context.Canceled)
+		}
+	}, sql)
 }
 
 // TxnIDGenerator txn id generator
@@ -446,9 +469,10 @@ type Lock struct {
 }
 
 type TxnEvent struct {
-	Event EventType
-	Txn   txn.TxnMeta
-	Err   error
+	Event          EventType
+	Txn            txn.TxnMeta
+	Err            error
+	LocallyAborted bool
 	// CostEvent identifies the completion phase of commit/rollback callbacks.
 	CostEvent bool
 }

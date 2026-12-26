@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -630,6 +631,12 @@ func validateTableDumpSchema(def *plan.TableDef) error {
 	}
 	if len(def.Fkeys) != 0 || len(def.RefChildTbls) != 0 {
 		return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with foreign key constraints")
+	}
+	if features.IsSchemaEvolved(def.FeatureFlag) {
+		return moerr.NewNotSupportedNoCtxf(
+			"DUMP TABLE and LOAD TABLE with schema-evolved table %q; run ALTER TABLE %s ALGORITHM=COPY first",
+			def.Name, quoteIdentifierForSQL(def.Name),
+		)
 	}
 	return nil
 }
@@ -1351,6 +1358,14 @@ func dumpTableRelationObjects(
 }
 
 func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) error {
+	dbName, tableName, rel, err := getTableForDump(ctx, ses, stmt.Table)
+	if err != nil {
+		return err
+	}
+	def := rel.GetTableDef(ctx)
+	if err = validateTableDumpSchema(def); err != nil {
+		return err
+	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
 	if err != nil {
 		return err
@@ -1365,14 +1380,6 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		} else if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 			return err
 		}
-	}
-	dbName, tableName, rel, err := getTableForDump(ctx, ses, stmt.Table)
-	if err != nil {
-		return err
-	}
-	def := rel.GetTableDef(ctx)
-	if err = validateTableDumpSchema(def); err != nil {
-		return err
 	}
 	if len(def.GetIndexes()) != 0 {
 		def, err = sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), def)
@@ -3107,6 +3114,13 @@ func createTableDumpTargetWithStorage(
 				if err != nil {
 					return "", false, err
 				}
+			}
+		}
+		if match.hash != "" && !verifiedRelease && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
+			// Run the same bounded recovery analysis before CREATE so an unknown-era
+			// binding cannot leave a new target or install any physical objects.
+			if _, _, recoverErr := sqlplan.RecoverTableDumpV1BindingsForEra(&compiler, def, match.randomBytesEra); recoverErr != nil {
+				return "", false, recoverErr
 			}
 		}
 		if match.hash != "" {

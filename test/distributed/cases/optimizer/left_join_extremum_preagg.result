@@ -1,0 +1,298 @@
+drop database if exists left_join_extremum_preagg;
+create database left_join_extremum_preagg;
+use left_join_extremum_preagg;
+create table t_8192(k bigint not null primary key);
+insert into t_8192 select g.result from generate_series(1,8192) g;
+create table o_8192(id bigint not null primary key, left_id bigint not null, v bigint null, s varchar(16) null, d decimal(10,2) null);
+insert into o_8192
+select g.result,
+case when mod(g.result-1,8192+14)+1 <= 8192-2 then mod(g.result-1,8192+14)+1 else mod(g.result-1,8192+14)+3 end,
+case when g.result%11=0 then null else g.result%257 end,
+case when g.result%11=0 or g.result%13=0 then null
+else concat(substring('abcdefghijklmnopqrstuvwxyz', g.result%26+1, 1), cast(g.result%101 as char)) end,
+case when g.result%11=0 or g.result%7=0 then null else cast((g.result%1000-500)/100 as decimal(10,2)) end
+from generate_series(1,4*8192) g;
+explain select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k;
+-- @regex("Group Key: l[.]k", false)
+-- @regex("Group Key: o[.]left_id", true)
+-- @regex("Aggregate Functions: min[(]o[.]v[)]", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: LEFT  𝄀
+        Join Cond: (l.k = #[1,0])  𝄀
+        ->  Table Scan on left_join_extremum_preagg.t_8192  𝄀
+        ->  Aggregate  𝄀
+              Group Key: o.left_id  𝄀
+              Aggregate Functions: min(o.v)  𝄀
+              ->  Table Scan on left_join_extremum_preagg.o_8192
+select count(*), sum(k), count(m), coalesce(sum(m),0) from (
+select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  count(m)[-5,64,0]  ¦  coalesce(sum(m), 0)[3,38,0]  𝄀
+8192  ¦  33558528  ¦  7446  ¦  604776
+select count(*), sum(k), count(m), coalesce(sum(m),0) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, min(o.v) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  count(m)[-5,64,0]  ¦  coalesce(sum(m), 0)[3,38,0]  𝄀
+8192  ¦  33558528  ¦  7446  ¦  604776
+select count(*) as mismatches from (
+select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) a join (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, min(o.v) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) b on a.k=b.k
+where a.m <> b.m or (a.m is null) <> (b.m is null);
+➤ mismatches[-5,64,0]  𝄀
+0
+select k, m from (
+select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q where k in (1, 2, 11, 22, 8190, 8191, 8192) order by k;
+➤ k[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+11  ¦  null  𝄀
+22  ¦  null  𝄀
+8190  ¦  187  𝄀
+8191  ¦  null  𝄀
+8192  ¦  null
+explain select l.k, max(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k;
+-- @regex("Group Key: l[.]k", false)
+-- @regex("Group Key: o[.]left_id", true)
+-- @regex("Aggregate Functions: max[(]o[.]v[)]", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: LEFT  𝄀
+        Join Cond: (l.k = #[1,0])  𝄀
+        ->  Table Scan on left_join_extremum_preagg.t_8192  𝄀
+        ->  Aggregate  𝄀
+              Group Key: o.left_id  𝄀
+              Aggregate Functions: max(o.v)  𝄀
+              ->  Table Scan on left_join_extremum_preagg.o_8192
+select count(*), sum(k), count(m), coalesce(sum(m),0) from (
+select l.k, max(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  count(m)[-5,64,0]  ¦  coalesce(sum(m), 0)[3,38,0]  𝄀
+8192  ¦  33558528  ¦  7446  ¦  1296847
+select count(*), sum(k), count(m), coalesce(sum(m),0) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, max(o.v) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  count(m)[-5,64,0]  ¦  coalesce(sum(m), 0)[3,38,0]  𝄀
+8192  ¦  33558528  ¦  7446  ¦  1296847
+select count(*) as mismatches from (
+select l.k, max(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) a join (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, max(o.v) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) b on a.k=b.k
+where a.m <> b.m or (a.m is null) <> (b.m is null);
+➤ mismatches[-5,64,0]  𝄀
+0
+select k, m from (
+select l.k, max(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q where k in (1, 2, 11, 22, 8190, 8191, 8192) order by k;
+➤ k[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  240  𝄀
+2  ¦  241  𝄀
+11  ¦  null  𝄀
+22  ¦  null  𝄀
+8190  ¦  223  𝄀
+8191  ¦  null  𝄀
+8192  ¦  null
+select count(*), count(m), sum(m) from (
+select l.k, min(o.id) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,38,0]  𝄀
+8192  ¦  8190  ¦  33542145
+select count(*), count(m), sum(m) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, min(o.id) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,38,0]  𝄀
+8192  ¦  8190  ¦  33542145
+select k, m from (
+select l.k, max(o.id) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q where k in (1, 8190, 8191, 8192) order by k;
+➤ k[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  24619  𝄀
+8190  ¦  24602  𝄀
+8191  ¦  null  𝄀
+8192  ¦  null
+select count(*), sum(k), count(m), coalesce(sum(m),0) from (
+select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id and o.id > 100 group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  count(m)[-5,64,0]  ¦  coalesce(sum(m), 0)[3,38,0]  𝄀
+8192  ¦  33558528  ¦  7446  ¦  608024
+select count(*), sum(k), count(m), coalesce(sum(m),0) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, min(o.v) as m from o_8192 o where o.id > 100 group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  count(m)[-5,64,0]  ¦  coalesce(sum(m), 0)[3,38,0]  𝄀
+8192  ¦  33558528  ¦  7446  ¦  608024
+explain select l.k, min(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k;
+-- @regex("Group Key: l[.]k", false)
+-- @regex("Group Key: o[.]left_id", true)
+-- @regex("Aggregate Functions: min[(]o[.]s[)]", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: LEFT  𝄀
+        Join Cond: (l.k = #[1,0])  𝄀
+        ->  Table Scan on left_join_extremum_preagg.t_8192  𝄀
+        ->  Aggregate  𝄀
+              Group Key: o.left_id  𝄀
+              Aggregate Functions: min(o.s)  𝄀
+              ->  Table Scan on left_join_extremum_preagg.o_8192
+select count(*), count(m), sum(length(m)), min(m), max(m) from (
+select l.k, min(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(length(m))[3,38,0]  ¦  min(m)[12,16,0]  ¦  max(m)[12,16,0]  𝄀
+8192  ¦  7446  ¦  21671  ¦  b0  ¦  k99
+select count(*), count(m), sum(length(m)), min(m), max(m) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, min(o.s) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(length(m))[3,38,0]  ¦  min(m)[12,16,0]  ¦  max(m)[12,16,0]  𝄀
+8192  ¦  7446  ¦  21671  ¦  b0  ¦  k99
+select count(*) as mismatches from (
+select l.k, min(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) a join (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, min(o.s) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) b on a.k=b.k
+where a.m <> b.m or (a.m is null) <> (b.m is null);
+➤ mismatches[-5,64,0]  𝄀
+0
+explain select l.k, max(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k;
+-- @regex("Group Key: l[.]k", false)
+-- @regex("Group Key: o[.]left_id", true)
+-- @regex("Aggregate Functions: max[(]o[.]s[)]", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: LEFT  𝄀
+        Join Cond: (l.k = #[1,0])  𝄀
+        ->  Table Scan on left_join_extremum_preagg.t_8192  𝄀
+        ->  Aggregate  𝄀
+              Group Key: o.left_id  𝄀
+              Aggregate Functions: max(o.s)  𝄀
+              ->  Table Scan on left_join_extremum_preagg.o_8192
+select count(*), count(m), sum(length(m)), min(m), max(m) from (
+select l.k, max(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(length(m))[3,38,0]  ¦  min(m)[12,16,0]  ¦  max(m)[12,16,0]  𝄀
+8192  ¦  7446  ¦  21673  ¦  q0  ¦  z99
+select count(*), count(m), sum(length(m)), min(m), max(m) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, max(o.s) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(length(m))[3,38,0]  ¦  min(m)[12,16,0]  ¦  max(m)[12,16,0]  𝄀
+8192  ¦  7446  ¦  21673  ¦  q0  ¦  z99
+select count(*) as mismatches from (
+select l.k, max(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) a join (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, max(o.s) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) b on a.k=b.k
+where a.m <> b.m or (a.m is null) <> (b.m is null);
+➤ mismatches[-5,64,0]  𝄀
+0
+select k, m from (
+select l.k, max(o.s) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q where k in (1, 2, 11, 13, 8190, 8191, 8192) order by k;
+➤ k[-5,64,0]  ¦  m[12,16,0]  𝄀
+1  ¦  x76  𝄀
+2  ¦  y77  𝄀
+11  ¦  null  𝄀
+13  ¦  t63  𝄀
+8190  ¦  q34  𝄀
+8191  ¦  null  𝄀
+8192  ¦  null
+explain select l.k, max(o.d) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k;
+-- @regex("Group Key: l[.]k", false)
+-- @regex("Group Key: o[.]left_id", true)
+-- @regex("Aggregate Functions: max[(]o[.]d[)]", true)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: LEFT  𝄀
+        Join Cond: (l.k = #[1,0])  𝄀
+        ->  Table Scan on left_join_extremum_preagg.t_8192  𝄀
+        ->  Aggregate  𝄀
+              Group Key: o.left_id  𝄀
+              Aggregate Functions: max(o.d)  𝄀
+              ->  Table Scan on left_join_extremum_preagg.o_8192
+select count(*), count(m), sum(m), min(m), max(m) from (
+select l.k, max(o.d) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,32,2]  ¦  min(m)[3,10,2]  ¦  max(m)[3,10,2]  𝄀
+8192  ¦  7446  ¦  24078.53  ¦  -1.36  ¦  4.99
+select count(*), count(m), sum(m), min(m), max(m) from (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, max(o.d) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) q;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,32,2]  ¦  min(m)[3,10,2]  ¦  max(m)[3,10,2]  𝄀
+8192  ¦  7446  ¦  24078.53  ¦  -1.36  ¦  4.99
+select count(*) as mismatches from (
+select l.k, max(o.d) as m from t_8192 l left join o_8192 o on l.k=o.left_id group by l.k
+) a join (
+select l.k, p.m from t_8192 l
+left join (select o.left_id, max(o.d) as m from o_8192 o group by o.left_id) p on l.k=p.left_id
+) b on a.k=b.k
+where a.m <> b.m or (a.m is null) <> (b.m is null);
+➤ mismatches[-5,64,0]  𝄀
+0
+explain select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id where l.k in (5, 11, 8191) group by l.k;
+-- @regex("Group Key: l[.]k", true)
+-- @regex("Group Key: o[.]left_id", false)
+-- @regex("Join Type: (LEFT|RIGHT)", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: l.k  𝄀
+        Aggregate Functions: min(o.v)  𝄀
+        ->  Join  𝄀
+              Join Type: RIGHT   hashOnPK  𝄀
+              Join Cond: (o.left_id = l.k)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on left_join_extremum_preagg.o_8192 [ForceOneCN]  𝄀
+                    Filter Cond: o.left_id in ([5 11 8191])  𝄀
+                    Block Filter Cond: o.left_id in ([5 11 8191])  𝄀
+                    Runtime Filter Probe: o.left_id  𝄀
+              ->  Table Scan on left_join_extremum_preagg.t_8192 [ForceOneCN]  𝄀
+                    Filter Cond: l.k in ([5 11 8191])  𝄀
+                    Block Filter Cond: l.k in ([5 11 8191])
+select k, m from (
+select l.k, min(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id where l.k in (5, 11, 8191) group by l.k
+) q order by k;
+➤ k[-5,64,0]  ¦  m[-5,64,0]  𝄀
+5  ¦  5  𝄀
+11  ¦  null  𝄀
+8191  ¦  null
+select k, m from (
+select l.k, max(o.v) as m from t_8192 l left join o_8192 o on l.k=o.left_id where l.k % 2048 = 0 group by l.k
+) q order by k;
+➤ k[-5,64,0]  ¦  m[-5,64,0]  𝄀
+2048  ¦  249  𝄀
+4096  ¦  241  𝄀
+6144  ¦  233  𝄀
+8192  ¦  null
+create table l_edge(k bigint not null primary key);
+create table o_edge(id bigint not null primary key, left_id bigint not null, v varchar(10));
+insert into l_edge values (1),(2),(3),(4);
+insert into o_edge values (1,1,'b'),(2,1,'a'),(3,1,null),(4,2,null),(5,2,null),(6,3,'z'),(7,9,'y');
+select l.k, min(o.v), max(o.v) from l_edge l left join o_edge o on l.k=o.left_id group by l.k order by l.k;
+➤ k[-5,64,0]  ¦  min(o.v)[12,10,0]  ¦  max(o.v)[12,10,0]  𝄀
+1  ¦  a  ¦  b  𝄀
+2  ¦  null  ¦  null  𝄀
+3  ¦  z  ¦  z  𝄀
+4  ¦  null  ¦  null
+drop database left_join_extremum_preagg;

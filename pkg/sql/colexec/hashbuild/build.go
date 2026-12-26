@@ -116,6 +116,7 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	hashBuild.ctr.hashmapBuilder.DedupKeyExprs = hashBuild.DedupKeyExprs
 	hashBuild.ctr.hashmapBuilder.AuxiliaryRowIdColIdx = hashBuild.AuxiliaryRowIdColIdx
 	hashBuild.ctr.hashmapBuilder.TrackNullKeys = hashBuild.TrackNullKeys
+	hashBuild.ctr.hashmapBuilder.RecordNullKeyRows = hashBuild.NullAwareOuter
 	hashBuild.ctr.hashmapBuilder.joinDiagnostic = hashBuild.JoinDiagnostic
 	if hashBuild.JoinDiagnostic != nil {
 		hashBuild.JoinDiagnostic.Prepare(proc)
@@ -209,6 +210,10 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 			err := builder.BuildHashmap(hashBuild.HashOnPK, hashBuild.NeedAllocateSels, false, proc)
 			return err == nil, err
 		}
+		if input.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
+			continue
+		}
 		if input.Batch.IsEmpty() {
 			continue
 		}
@@ -224,6 +229,39 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 		hashBuild.ctr.hashmapBuilder.InputBatchRowCount += input.Batch.RowCount()
 		analyzer.Alloc(int64(input.Batch.Size()))
 	}
+}
+
+func evaluateMarkWitness(
+	proc *process.Process,
+	exec colexec.ExpressionExecutor,
+	bat *batch.Batch,
+) (bool, error) {
+	if exec == nil || bat == nil || bat.RowCount() == 0 {
+		return false, nil
+	}
+	vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+	if err != nil {
+		return false, err
+	}
+	if vec == nil || vec.GetType().Oid != types.T_bool {
+		return false, nil
+	}
+	if vec.IsConst() {
+		if vec.IsConstNull() {
+			return false, nil
+		}
+		vals := vector.MustFixedColNoTypeCheck[bool](vec)
+		return len(vals) > 0 && vals[0], nil
+	}
+	vals := vector.MustFixedColNoTypeCheck[bool](vec)
+	nsp := vec.GetNulls()
+	n := min(bat.RowCount(), len(vals))
+	for i := 0; i < n; i++ {
+		if !nsp.Contains(uint64(i)) && vals[i] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // sendJoinMap serializes terminal publication with Reset and Free. The defer
@@ -313,6 +351,7 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 		return moerr.NewQueryInterrupted(proc.Ctx)
 	}
 	joinMapOwned = false
+	hashBuild.offerLocalDomainTable(jm, spillMode)
 	return nil
 }
 
@@ -505,6 +544,22 @@ func (hashBuild *HashBuild) build(
 	if err := hashBuild.startMembershipKeys(proc); err != nil {
 		return err
 	}
+	// A MARK predicate is ordinarily evaluated by LoopJoin, and only if a
+	// probe row exists. Borrow the execution context but keep speculative
+	// warnings private. Both the executor and its sink live for one build.
+	var witness colexec.ExpressionExecutor
+	var witnessProc *process.Process
+	if hashBuild.MarkWitnessCond != nil {
+		witnessProc = proc.NewNoContextChildProc(0)
+		witnessProc.Ctx = proc.Ctx
+		witnessProc.WarningSink = &process.WarningProbe{}
+		var err error
+		witness, err = colexec.NewExpressionExecutor(witnessProc, hashBuild.MarkWitnessCond)
+		if err != nil {
+			return err
+		}
+		defer witness.Free()
+	}
 	for {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -520,6 +575,9 @@ func (hashBuild *HashBuild) build(
 		}
 		if result.Batch == nil {
 			break
+		}
+		if result.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
 		}
 		if result.Batch.IsEmpty() {
 			continue
@@ -600,6 +658,18 @@ func (hashBuild *HashBuild) build(
 				if err := startSpill(); err != nil {
 					return err
 				}
+			}
+		}
+		if witness != nil {
+			found, evalErr := evaluateMarkWitness(witnessProc, witness, result.Batch)
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
+			if evalErr != nil {
+				// Only LoopJoin can decide whether an evaluation error is observable.
+				witness = nil
+			} else if found {
+				break
 			}
 		}
 	}

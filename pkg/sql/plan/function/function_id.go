@@ -987,8 +987,7 @@ const (
 	// Shared with the corresponding 4.2-dev prefix_in correction.
 	PREFIX_IN_ROW = 655
 
-	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-
+	// IDs 656..658 are allocated on 4.2-dev.
 	MO_LOGTAIL_APPLIED_TIME = 659
 	// STARLARK_UDF evaluates a CREATE FUNCTION ... LANGUAGE starlark call.
 	STARLARK_UDF = 660
@@ -997,8 +996,18 @@ const (
 	// UDA runs a CREATE AGGREGATE aggregate; see UdaFunctionName.
 	UDA = 662
 	// NATIVE_UDF evaluates a CREATE FUNCTION ... LANGUAGE C or LIB call.
-	NATIVE_UDF          = 663
-	FUNCTION_END_NUMBER = 664
+	NATIVE_UDF = 663
+	// MO_ENUM_IGNORE_FILL returns a stored ENUM value, or the fill value
+	// where it is NULL. Plan-internal: it has no SQL name, so it cannot be
+	// called from SQL or shadow a user function; only the INSERT IGNORE fill
+	// rewrite builds it, through EnumIgnoreFillOverloadID.
+	MO_ENUM_IGNORE_FILL = 664
+
+	STATEMENT_DIGEST_TEXT = 665
+	STATEMENT_DIGEST      = 666
+
+	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
+	FUNCTION_END_NUMBER = 667
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1322,7 +1331,9 @@ var functionIdRegister = map[string]int32{
 	"json_object":                    JSON_OBJECT,
 	"json_arrayagg":                  JSON_ARRAYAGG,
 	"array_agg":                      JSON_ARRAYAGG,
+	"json_group_array":               JSON_ARRAYAGG,
 	"json_objectagg":                 JSON_OBJECTAGG,
+	"json_group_object":              JSON_OBJECTAGG,
 	"json_quote":                     JSON_QUOTE,
 	"json_unquote":                   JSON_UNQUOTE,
 	"json_row":                       JSON_ROW,
@@ -1348,6 +1359,7 @@ var functionIdRegister = map[string]int32{
 	"json_merge_preserve":            JSON_MERGE_PRESERVE,
 	"json_overlaps":                  JSON_OVERLAPS,
 	"member of":                      INTERNAL_JSON_MEMBER_OF,
+	"json_member_of":                 INTERNAL_JSON_MEMBER_OF,
 	"onnx_run":                       ONNX_RUN,
 	"json_keys":                      JSON_KEYS,
 	"json_pretty":                    JSON_PRETTY,
@@ -1696,15 +1708,17 @@ var functionIdRegister = map[string]int32{
 	"date_trunc": DATE_TRUNC,
 
 	// technical-indicator window functions (issue #29949)
-	"sma":               SMA,
-	"wma":               WMA,
-	"trima":             TRIMA,
-	"ema":               EMA,
-	"wilder":            WILDER,
-	"kama":              KAMA,
-	"dema":              DEMA,
-	"tema":              TEMA,
-	"t3":                T3,
-	"mmaxdrawdown":      MMAXDRAWDOWN,
-	"cumpositivestreak": CUMPOSITIVESTREAK,
+	"sma":                   SMA,
+	"wma":                   WMA,
+	"trima":                 TRIMA,
+	"ema":                   EMA,
+	"wilder":                WILDER,
+	"kama":                  KAMA,
+	"dema":                  DEMA,
+	"tema":                  TEMA,
+	"t3":                    T3,
+	"mmaxdrawdown":          MMAXDRAWDOWN,
+	"cumpositivestreak":     CUMPOSITIVESTREAK,
+	"statement_digest_text": STATEMENT_DIGEST_TEXT,
+	"statement_digest":      STATEMENT_DIGEST,
 }

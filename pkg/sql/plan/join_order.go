@@ -69,10 +69,17 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	semiAntiSelectivity := semiAntiStat.Selectivity
 	if activeSelectivity, ok := builder.getJoinActiveDomainSelectivity(node.NodeId); ok {
 		semiAntiSelectivity = activeSelectivity
+	} else if keep, ok := builder.semiJoinKeepFraction(node); ok {
+		semiAntiSelectivity = min(semiAntiSelectivity, keep)
 	}
 
 	for {
 		if joinNode.NodeType != plan.Node_JOIN || builder.joinOwnsConstantDiagnostic(joinNode) {
+			break
+		}
+		// A MARK join outputs a column that neither of its inputs has. A
+		// condition that reads it can only be evaluated above that join.
+		if exprsReadTags(node.OnList, joinNode.BindingTags) {
 			break
 		}
 
@@ -97,7 +104,7 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 			ratio = 1.0
 		}
 
-		if joinSide == JoinSideLeft {
+		if joinSide == JoinSideLeft && filtersCommuteWithLeftInput(joinNode.JoinType) {
 			siblingSelectivity := builder.qry.Nodes[joinNode.Children[1]].Stats.Selectivity
 			if activeSelectivity, ok := builder.getJoinActiveDomainSelectivity(joinNode.NodeId); ok {
 				siblingSelectivity = activeSelectivity
@@ -131,6 +138,76 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	}
 
 	return nodeID
+}
+
+// exprsReadTags reports whether any of exprs reads a column of one of tags.
+func exprsReadTags(exprs []*plan.Expr, tags []int32) bool {
+	if len(tags) == 0 {
+		return false
+	}
+	var reads func(*plan.Expr) bool
+	reads = func(expr *plan.Expr) bool {
+		switch e := expr.Expr.(type) {
+		case *plan.Expr_Col:
+			return slices.Contains(tags, e.Col.RelPos)
+		case *plan.Expr_F:
+			return slices.ContainsFunc(e.F.Args, reads)
+		case *plan.Expr_List:
+			return slices.ContainsFunc(e.List.List, reads)
+		}
+		return false
+	}
+	return slices.ContainsFunc(exprs, reads)
+}
+
+// filtersCommuteWithLeftInput reports whether filtering the left input of a
+// join of this type gives the same rows as filtering its output on left
+// columns. Every output row must come from a left row. A FULL OUTER or RIGHT
+// join also outputs the right rows without a match: removing left rows below it
+// adds such rows, and the filter is no longer above the join to reject them.
+// Join types not listed are refused.
+func filtersCommuteWithLeftInput(joinType plan.Node_JoinType) bool {
+	switch joinType {
+	case plan.Node_INNER, plan.Node_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK,
+		plan.Node_ASOF, plan.Node_ASOF_LEFT:
+		return true
+	default:
+		return false
+	}
+}
+
+// semiJoinKeepFraction estimates the share of its left input a SEMI join
+// keeps when its right input is not a single table: at most one row per
+// distinct key of the right input, so the right input's rows over the NDV of
+// the left key. The build input's own selectivity, which a UNION or a join
+// reports as 1, says nothing about this. Unknown NDVs or rows give false.
+func (builder *QueryBuilder) semiJoinKeepFraction(node *plan.Node) (float64, bool) {
+	if node.JoinType != plan.Node_SEMI || len(node.Children) != 2 {
+		return 0, false
+	}
+	build := builder.qry.Nodes[node.Children[1]].Stats
+	if build == nil || !(build.Outcnt > 0) || math.IsInf(build.Outcnt, 0) {
+		return 0, false
+	}
+	leftTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[0]) {
+		leftTags[tag] = true
+	}
+	rightTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[1]) {
+		rightTags[tag] = true
+	}
+	keep, found := 1.0, false
+	for _, cond := range node.OnList {
+		cond = DeepCopyExpr(cond) // isEquiCond orders the arguments in place
+		if !isEquiCond(cond, leftTags, rightTags) {
+			continue
+		}
+		if ndv := getExprNdv(cond.GetF().Args[0], builder); ndv >= 1 && !math.IsInf(ndv, 0) {
+			keep, found = min(keep, build.Outcnt/ndv), true
+		}
+	}
+	return keep, found
 }
 
 func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
@@ -269,8 +346,10 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 		fmt.Sprintf("determineJoinOrder:middle (nodeID: %d, leaves: %d, conds: %d)", nodeID, len(leaves), len(conds)))
 	newConds := deduceNewOnList(conds)
 	conds = append(conds, newConds...)
+	conds = append(conds, deduceInequalityTransitivity(conds)...)
 	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
+	builder.attachUniqueDerivedDimensions(vertices, conds)
 	builder.deferUnselectiveDimensions(vertices, conds)
 
 	subTrees := make([]*plan.Node, 0, len(leaves))

@@ -60,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/stage"
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
@@ -2915,7 +2916,24 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 // NullMap this payload keeps, so the statement keeps its expressions and the
 // property strips them on a copy.
 func marshalExternalTableParam(param *tree.ExternParam) (string, error) {
+	if err := ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+		return "", err
+	}
 	copied := *param
+	if param.HasMCAPOptions() {
+		// Persist the user source, never a resolved Stage or execution handle.
+		copied.Filepath = GetFilePathFromParam(param)
+		if strings.HasPrefix(copied.Filepath, stage.STAGE_PROTOCOL+"://") {
+			copied.ScanType = tree.INFILE
+		}
+		copied.StageFilepath = ""
+		copied.S3Param = nil
+		copied.FileService = nil
+		copied.Ctx = nil
+		copied.FileSize = 0
+		copied.FileStartOff = 0
+		copied.Format = tree.MCAP
+	}
 	if copied.HiveStageAccountID != nil {
 		// Old coordinators and readers reject the unknown option rather than
 		// rebinding a publisher's Stage in another account.
@@ -3148,6 +3166,11 @@ func buildCreateTable(
 			}
 			if partitionLike {
 				if err := alignPartitionIndexTables(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes); err != nil {
+					return nil, err
+				}
+			}
+			if (cloneStmt != nil || partitionLike) && features.IsSchemaEvolved(tableDef.FeatureFlag) {
+				if err := preserveEvolvedCloneLayout(ctx.GetContext(), p.GetDdl().GetCreateTable().TableDef, tableDef, tblName); err != nil {
 					return nil, err
 				}
 			}
@@ -3430,9 +3453,23 @@ func buildCreateTable(
 			},
 		})
 	} else if stmt.Param != nil {
+		if err := ValidateExternalMCAPOptions(ctx.GetContext(), stmt.Param); err != nil {
+			return nil, err
+		}
+		if stmt.Param.HasMCAPOptions() {
+			stmt.Param.Format = tree.MCAP
+			for _, col := range createTable.TableDef.Cols {
+				if col.Hidden {
+					continue
+				}
+				if err := ValidateMCAPColumn(ctx.GetContext(), strings.ToLower(col.Name), col.Typ); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for i := 0; i < len(stmt.Param.Option); i += 2 {
 			switch strings.ToLower(stmt.Param.Option[i]) {
-			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
+			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", "topic", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
 			default:
 				return nil, moerr.NewBadConfigf(ctx.GetContext(), "the keyword '%s' is not support", strings.ToLower(stmt.Param.Option[i]))
 			}
@@ -3892,6 +3929,13 @@ func createsExternalTable(stmt *tree.CreateTable) bool {
 		stmt.DataStreamParam != nil || stmt.ForeignParam != nil || stmt.KafkaParam != nil
 }
 
+// PRIMARY KEY implies NOT NULL for each part, including columns without
+// an explicit NOT NULL attribute. DEFAULT(col) reads the Default metadata.
+func markPrimaryKeyNotNull(col *ColDef) {
+	col.NotNull = true
+	col.Default.NullAbility = false
+}
+
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	columnLimit := TableColumnCountLimit
 	columnLimit = max(columnLimit, defines.AlterCopyColumnLimit(ctx.GetContext(), createTable.Database, string(stmt.Table.ObjectName)))
@@ -4011,6 +4055,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 	// a copied expression stays bound to the source's column types
 	typeChanges := replay.typeChanges(allColDefs)
+
+	type pendingGenColDef struct {
+		idx           int
+		def           *tree.ColumnTableDef
+		colType       plan.Type
+		colName       string
+		colNameOrigin string
+		preserved     *replayedColumnExpressions
+		changedResult *plan.Type
+	}
+	var pendingGenCols []pendingGenColDef
 
 	genColIdx := 0 // tracks the current column's position in allColDefs
 	// The legacy implicit-TIMESTAMP exception belongs to the first TIMESTAMP
@@ -4143,36 +4198,26 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 
 			if isGenerated {
-				// Build generated column expression using the full column list
-				// so that base columns defined later can be referenced (forward reference).
-				if preserved != nil && preserved.generated != nil {
-					generatedCol = proto.Clone(preserved.generated).(*plan.GeneratedCol)
-					if generatedCol.Expr, err = adaptReplayedExpr(ctx.GetContext(), generatedCol.Expr, typeChanges, changedResult); err != nil {
-						return err
-					}
-				} else {
-					if replay != nil && replay.target != nil &&
-						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
-						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
-					}
-					bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
-					source := crc32CopyColumn(replay, colName)
-					generatedCol, err = buildGeneratedExpr(bindCtx, def, colType, allColDefs, ctx.GetProcess(), source)
-					if err == nil {
-						err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), generatedCol)
+				var isStored bool
+				for _, attr := range def.Attributes {
+					if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+						isStored = ga.Stored
+						break
 					}
 				}
-				if err != nil {
-					return err
-				}
-				// Self-reference is still invalid even though base-column forward references are allowed.
-				if exprReferencesColumn(generatedCol.Expr, colName, allColDefs) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", colNameOrigin)
-				}
-				// Validate: no forward reference to generated columns defined later
-				if err := validateNoForwardGenRef(ctx.GetContext(), generatedCol.Expr, genColIdx, allColDefs, isGeneratedCol); err != nil {
-					return err
-				}
+				// Placeholder keeps GeneratedCol != nil and IsStored accurate while
+				// deferring expression binding until every non-generated column's
+				// Default has been populated in allColDefs (for forward DEFAULT(col)).
+				generatedCol = &plan.GeneratedCol{IsStored: isStored}
+				pendingGenCols = append(pendingGenCols, pendingGenColDef{
+					idx:           genColIdx,
+					def:           def,
+					colType:       colType,
+					colName:       colName,
+					colNameOrigin: colNameOrigin,
+					preserved:     preserved,
+					changedResult: changedResult,
+				})
 				// Generated columns preserve declared nullability but use no default expr for storage layer compatibility
 				defaultValue = &plan.Default{
 					NullAbility:  getColumnNullAbility(def),
@@ -4186,6 +4231,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				} else {
+					if replay != nil && replay.target != nil &&
+						retainedDefaultBinary(FindColumn(replay.target.Cols, colName)) {
+						return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					}
 					explicitOnUpdate := false
 					for _, attr := range def.Attributes {
 						if _, ok := attr.(*tree.AttributeOnUpdate); ok {
@@ -4510,7 +4559,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	if stmt.IsAsSelect {
-		// add as select cols
+		// Explicit CTAS columns can replace SELECT slots. Register them
+		// before resolving key names, but remap expressions after binding.
 		for _, col := range asSelectCols {
 			if err := validateCreateColumnName(ctx.GetContext(), col.Name, col.GetOriginCaseName()); err != nil {
 				return err
@@ -4518,6 +4568,54 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			colMap[col.Name] = col
 			createTable.TableDef.Cols = append(createTable.TableDef.Cols, col)
 		}
+	}
+
+	// Generated expressions can fold DEFAULT(col) to a constant. Apply the
+	// key constraint before that happens, even for forward references.
+	for _, name := range primaryKeys {
+		if col := colMap[name]; col != nil {
+			markPrimaryKeyNotNull(col)
+		}
+	}
+
+	for _, pg := range pendingGenCols {
+		var boundGenCol *plan.GeneratedCol
+		var err error
+		if pg.preserved != nil && pg.preserved.generated != nil {
+			boundGenCol = proto.Clone(pg.preserved.generated).(*plan.GeneratedCol)
+			if boundGenCol.Expr, err = adaptReplayedExpr(ctx.GetContext(), boundGenCol.Expr, typeChanges, pg.changedResult); err != nil {
+				return err
+			}
+		} else {
+			if replay != nil && replay.target != nil {
+				targetCol := FindColumn(replay.target.Cols, pg.colName)
+				if retainedGeneratedBinary(targetCol) {
+					return retainedGeneratedBinaryReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+				if retainedGeneratedPower(targetCol) {
+					return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+			}
+			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
+			source := crc32CopyColumn(replay, pg.colName)
+			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
+			if err == nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if exprReferencesColumn(boundGenCol.Expr, pg.colName, allColDefs) {
+			return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", pg.colNameOrigin)
+		}
+		if err := validateNoForwardGenRef(ctx.GetContext(), boundGenCol.Expr, pg.idx, allColDefs, isGeneratedCol); err != nil {
+			return err
+		}
+		allColDefs[pg.idx].GeneratedCol = boundGenCol
+	}
+
+	if stmt.IsAsSelect {
 		remapCTASColumnExprsToTableOrder(
 			createTable.TableDef.Cols,
 			allColDefs,
@@ -4770,10 +4868,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			createTable.TableDef.Pkey = pkeyDef
 		}
-		for _, primaryKey := range primaryKeys {
-			colMap[primaryKey].Default.NullAbility = false
-			colMap[primaryKey].NotNull = true
-		}
 	} else {
 		// If table does not have a explicit primary key in the ddl statement, a new hidden primary key column will be add,
 		// which will not be sorted or used for any other purpose, but will only be used to add
@@ -4891,10 +4985,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				"native Unicode unique indexes require ordinary persistent tables",
 			)
 		}
-		if len(secondaryIndexInfos) != 0 || len(fullTextIndexInfos) != 0 {
+		if len(fullTextIndexInfos) != 0 || hasUnsupportedNativeUnicodeSecondaryIndex(secondaryIndexInfos) {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
-				"native Unicode unique indexes cannot be combined with secondary or fulltext indexes yet",
+				"native Unicode unique indexes can only be combined with regular B-tree secondary indexes",
 			)
 		}
 		if err := RequirePersistedProtocolVersionForAuthoring(
@@ -5032,6 +5126,27 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	return nil
+}
+
+func hasUnsupportedNativeUnicodeSecondaryIndex(indexInfos []*tree.Index) bool {
+	for _, indexInfo := range indexInfos {
+		if indexInfo == nil {
+			return true
+		}
+		switch indexInfo.KeyType {
+		case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+		default:
+			return true
+		}
+		if indexInfo.IndexOption != nil {
+			switch indexInfo.IndexOption.IType {
+			case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+			default:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // trustedForeignKeyLayoutRebuild reports whether the current CREATE physically
@@ -5320,16 +5435,8 @@ func bindCheckDef(
 // (including a SET member list) is unchanged. Every other root, including an
 // explicitly authored conversion, is returned untouched.
 func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colNames []string, colTypes []plan.Type) (*plan.Expr, bool) {
-	name := astRoot
-	for {
-		paren, isParen := name.(*tree.ParenExpr)
-		if !isParen {
-			break
-		}
-		name = paren.Expr
-	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
+	col := mysqlSpecialSourceColumn(astRoot)
+	if col == nil || col.NumParts > 1 {
 		return bound, false
 	}
 	index := -1
@@ -5346,50 +5453,20 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 	if !validMySQLSpecialDisplayCall(fn) {
 		return bound, false
 	}
-	if fn.Args[1].Typ.Enumvalues != colTypes[index].Enumvalues ||
-		fn.Args[1].Typ.Charset != colTypes[index].Charset || fn.Args[1].Typ.EnumCollation != colTypes[index].EnumCollation {
+	if !mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, &colTypes[index]) {
 		return bound, false
 	}
-	colRef := fn.Args[1].GetCol()
-	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
-		return bound, false
+	if _, ok := unwrapParenExpr(astRoot).(*tree.DefaultFunc); ok {
+		if fn.Args[1].GetLit() == nil {
+			return bound, false
+		}
+	} else {
+		colRef := fn.Args[1].GetCol()
+		if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+			return bound, false
+		}
 	}
 	return DeepCopyExpr(fn.Args[1]), true
-}
-
-// bareEnumSetSourceSharesDeclaration reports whether the bare generated
-// expression root references the owning column with exactly the generated
-// target's ENUM/SET declaration. The raw stored reference then carries the
-// target's semantics directly, preserving bitmaps 0 and 1 unchanged; a
-// differing declaration keeps the displayed label so member mapping stays
-// explicit.
-func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, colNames []string, colTypes []plan.Type) bool {
-	if !isEnumOrSetPlanType(&target) {
-		return false
-	}
-	name := astRoot
-	for {
-		paren, isParen := name.(*tree.ParenExpr)
-		if !isParen {
-			break
-		}
-		name = paren.Expr
-	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
-		return false
-	}
-	colMatch := col.ColName()
-	for i, c := range colNames {
-		if c != colMatch {
-			continue
-		}
-		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
-			return false
-		}
-		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
-	}
-	return false
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {
@@ -5756,7 +5833,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			nameOrigin := keyPart.ColName.ColNameOrigin()
 			name := keyPart.ColName.ColName()
 			if _, ok := colMap[name]; !ok {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", nameOrigin)
+				return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), nameOrigin)
 			}
 			if err := checkIndexColumnSupportabilityWithKeyFormat(
 				ctx.GetContext(), colMap[name], keyPart, "unique", tableDef.KeyFormat,
@@ -6138,10 +6215,11 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	indexParts := make([]string, 0)
 
 	isPkAlreadyPresentInIndexParts := false
+	hasPrefixedPkInIndexParts := false
 	for _, keyPart := range indexInfo.KeyParts {
 		name := keyPart.ColName.ColName()
 		if _, ok := colMap[name]; !ok {
-			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", keyPart.ColName.ColNameOrigin())
+			return nil, nil, moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), keyPart.ColName.ColNameOrigin())
 		}
 		indexKind := "secondary"
 		if indexInfo.KeyType == tree.INDEX_TYPE_RTREE {
@@ -6152,12 +6230,21 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		}
 
 		if strings.Compare(name, pkeyName) == 0 || catalog.IsAlias(name) {
-			isPkAlreadyPresentInIndexParts = true
+			if keyFormat == collation.KeyFormatV1 && keyPart.Length > 0 && !catalog.IsAlias(name) {
+				hasPrefixedPkInIndexParts = true
+			} else {
+				isPkAlreadyPresentInIndexParts = true
+			}
 		}
 		indexParts = append(indexParts, name)
 	}
 
-	if !isPkAlreadyPresentInIndexParts {
+	// On V1 tables, a prefixed primary-key column truncates base-row identity,
+	// and prefix lengths in IndexAlgoParams apply by logical column name across
+	// non-alias parts. Append the unprefixed PK alias so hidden secondary rows
+	// remain uniquely keyed by the full primary key. Keep legacy KeyFormat == 0
+	// metadata unchanged for rolling-upgrade compatibility.
+	if !isPkAlreadyPresentInIndexParts || hasPrefixedPkInIndexParts {
 		indexParts = append(indexParts, catalog.CreateAlias(pkeyName))
 	}
 
@@ -7054,6 +7141,9 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 	if obj.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot create index in subscription database")
 	}
+	if err := checkSchemaEvolvedCreateIndexStmt(ctx.GetContext(), tableDef, stmt); err != nil {
+		return nil, err
+	}
 	// check index
 	indexName := string(stmt.Name)
 	if _, found := resolveIndexName(tableDef.Indexes, indexName); found {
@@ -7207,6 +7297,9 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 		}
 		createIndex.TableExist = true
 	}
+	if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
+		return nil, err
+	}
 	finalTableDef := *tableDef
 	finalTableDef.Indexes = slices.Concat(tableDef.Indexes, indexInfo.TableDef.Indexes)
 	if err := validateAutoIncrementKeys(ctx.GetContext(), &finalTableDef, autoIncrementTailColumns(tableDef)); err != nil {
@@ -7290,6 +7383,212 @@ func alterNativeIndexOption(option *tree.IndexOption) *tree.IndexOption {
 		return nil
 	}
 	return option
+}
+
+// preserveEvolvedCloneLayout retains A1-Keep lineage for cloned/restored
+// schema-evolved tables: SchemaEvolved feature bit, column Seqnums, and
+// source physical column order (so hidden PK columns keep their exact
+// position and Seqnum alongside newly appended tail columns).
+func preserveEvolvedCloneLayout(ctx context.Context, dstDef, srcDef *TableDef, srcTableName string) error {
+	if dstDef == nil || srcDef == nil || !features.IsSchemaEvolved(srcDef.FeatureFlag) {
+		return nil
+	}
+	if features.IsPartitioned(srcDef.FeatureFlag) || srcDef.Partition != nil {
+		if srcTableName == "" {
+			srcTableName = srcDef.Name
+		}
+		quoted := "`" + strings.ReplaceAll(srcTableName, "`", "``") + "`"
+		return moerr.NewNotSupportedf(
+			ctx,
+			"cloning or partitioning schema-evolved partitioned table %q in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+			srcTableName, quoted,
+		)
+	}
+	dstByName := make(map[string]*ColDef, len(dstDef.Cols))
+	var dstRowID *ColDef
+	dstNonRowIDCount := 0
+	for _, col := range dstDef.Cols {
+		if col.Name == catalog.Row_ID {
+			dstRowID = col
+			continue
+		}
+		dstByName[strings.ToLower(col.Name)] = col
+		dstNonRowIDCount++
+	}
+	ordered := make([]*ColDef, 0, len(dstDef.Cols))
+	matched := make(map[string]struct{}, dstNonRowIDCount)
+	for _, srcCol := range srcDef.Cols {
+		if srcCol.Name == catalog.Row_ID {
+			continue
+		}
+		key := strings.ToLower(srcCol.Name)
+		dstCol, ok := dstByName[key]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "cloned evolved table %q missing source column %q", dstDef.Name, srcCol.Name)
+		}
+		dstCol.Seqnum = srcCol.Seqnum
+		ordered = append(ordered, dstCol)
+		matched[key] = struct{}{}
+	}
+	if len(matched) != dstNonRowIDCount {
+		return moerr.NewInternalErrorf(ctx, "cloned evolved table %q column count mismatch with source %q", dstDef.Name, srcDef.Name)
+	}
+	if dstRowID != nil {
+		ordered = append(ordered, dstRowID)
+	}
+	dstDef.Cols = ordered
+	dstDef.Name2ColIndex = make(map[string]int32, len(ordered))
+	for i, col := range ordered {
+		dstDef.Name2ColIndex[col.Name] = int32(i)
+	}
+	if dstDef.Pkey != nil && dstDef.Pkey.CompPkeyCol != nil &&
+		srcDef.Pkey != nil && srcDef.Pkey.CompPkeyCol != nil {
+		dstDef.Pkey.CompPkeyCol.Seqnum = srcDef.Pkey.CompPkeyCol.Seqnum
+	}
+	dstDef.FeatureFlag |= features.SchemaEvolved
+	return nil
+}
+
+// CheckSchemaEvolvedAddIndexAllowed enforces the v1 post-evolution index
+// whitelist across both CREATE INDEX and in-place ALTER TABLE ADD INDEX:
+// only Default/BTREE secondary indexes and UNIQUE (default/BTREE) indexes are
+// permitted without a COPY rewrite. RTREE, MASTER, FULLTEXT/FULLTEXT2, and
+// vector indexes are explicitly rejected.
+func CheckSchemaEvolvedAddIndexAllowed(ctx context.Context, tableDef *TableDef, indexes []*IndexDef) error {
+	if tableDef == nil || !features.IsSchemaEvolved(tableDef.FeatureFlag) {
+		return nil
+	}
+	for _, idx := range indexes {
+		if idx == nil || isSchemaEvolvedAllowedIndexDef(idx) {
+			continue
+		}
+		algo := idx.IndexAlgo
+		if algo == "" {
+			algo = "unknown"
+		}
+		return moerr.NewNotSupportedf(
+			ctx,
+			"adding %s index %q on schema-evolved table %q; only default/BTREE and UNIQUE indexes are supported in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+			algo, idx.IndexName, tableDef.Name, tableDef.Name,
+		)
+	}
+	return nil
+}
+
+func isSchemaEvolvedAllowedIndexDef(idx *IndexDef) bool {
+	// Do NOT reuse catalog.IsRegularIndexAlgo: it includes RTREE.
+	algo := catalog.ToLower(strings.TrimSpace(idx.IndexAlgo))
+	return algo == "" || algo == catalog.MoIndexBTreeAlgo.ToString()
+}
+
+func isSchemaEvolvedAllowedIndexType(indexType tree.IndexType) bool {
+	return indexType == tree.INDEX_TYPE_INVALID || indexType == tree.INDEX_TYPE_BTREE
+}
+
+func schemaEvolvedAddIndexNotSupported(ctx context.Context, algo, indexName, tableName string) error {
+	if algo == "" {
+		algo = "unknown"
+	}
+	if indexName == "" {
+		return moerr.NewNotSupportedf(
+			ctx,
+			"adding %s index on schema-evolved table %q; only default/BTREE and UNIQUE indexes are supported in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+			algo, tableName, tableName,
+		)
+	}
+	return moerr.NewNotSupportedf(
+		ctx,
+		"adding %s index %q on schema-evolved table %q; only default/BTREE and UNIQUE indexes are supported in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+		algo, indexName, tableName, tableName,
+	)
+}
+
+// checkSchemaEvolvedCreateIndexStmt enforces the v1 post-evolution index
+// whitelist on the raw CREATE INDEX AST before downstream builders discard
+// explicit USING algorithms (e.g. CREATE UNIQUE INDEX ... USING MASTER/HASH).
+func checkSchemaEvolvedCreateIndexStmt(ctx context.Context, tableDef *TableDef, stmt *tree.CreateIndex) error {
+	if tableDef == nil || stmt == nil || !features.IsSchemaEvolved(tableDef.FeatureFlag) {
+		return nil
+	}
+	indexName := string(stmt.Name)
+	switch stmt.IndexCat {
+	case tree.INDEX_CATEGORY_NONE, tree.INDEX_CATEGORY_UNIQUE:
+		if stmt.IndexOption != nil && !isSchemaEvolvedAllowedIndexType(stmt.IndexOption.IType) {
+			return schemaEvolvedAddIndexNotSupported(ctx, stmt.IndexOption.IType.ToString(), indexName, tableDef.Name)
+		}
+		return nil
+	case tree.INDEX_CATEGORY_SPATIAL:
+		return schemaEvolvedAddIndexNotSupported(ctx, catalog.MoIndexRTreeAlgo.ToString(), indexName, tableDef.Name)
+	case tree.INDEX_CATEGORY_FULLTEXT:
+		return schemaEvolvedAddIndexNotSupported(ctx, catalog.MOIndexFullTextAlgo.ToString(), indexName, tableDef.Name)
+	case tree.INDEX_CATEGORY_FULLTEXT2:
+		return schemaEvolvedAddIndexNotSupported(ctx, "fulltext2", indexName, tableDef.Name)
+	default:
+		return schemaEvolvedAddIndexNotSupported(ctx, "unsupported", indexName, tableDef.Name)
+	}
+}
+
+func hasExplicitAlterAlgorithmCopy(options []tree.AlterTableOption) bool {
+	explicit := plan.AlterTable_DEFAULT
+	for _, opt := range options {
+		if alg, ok := opt.(*tree.AlterOptionAlgorithm); ok && alg != nil {
+			if resolved := resolveAlgorithmHint(alg.Type); resolved != plan.AlterTable_DEFAULT {
+				explicit = resolved
+			}
+		}
+	}
+	return explicit == plan.AlterTable_COPY
+}
+
+// checkSchemaEvolvedAlterAddIndexes enforces the v1 index whitelist on every
+// ADD INDEX / UNIQUE / FULLTEXT clause of an ALTER TABLE statement BEFORE
+// algorithm selection (closing multi-action COPY bypasses while preserving
+// functional indexes and explicit ALGORITHM=COPY). Because the MySQL parser
+// preserves prefix/suffix USING and TYPE algorithms on Index.KeyType,
+// Index.TrailingKeyType, and UniqueIndex.KeyType without mutating IndexOption,
+// every clause is checked directly from its own AST without re-scanning raw
+// session SQL or changing non-evolved table behavior.
+func checkSchemaEvolvedAlterAddIndexes(ctx CompilerContext, tableDef *TableDef, options []tree.AlterTableOption) error {
+	if tableDef == nil || !features.IsSchemaEvolved(tableDef.FeatureFlag) || hasExplicitAlterAlgorithmCopy(options) {
+		return nil
+	}
+	for _, opt := range options {
+		add, ok := opt.(*tree.AlterOptionAdd)
+		if !ok || add == nil {
+			continue
+		}
+		switch def := add.Def.(type) {
+		case *tree.FullTextIndex:
+			algo := catalog.MOIndexFullTextAlgo.ToString()
+			if def.IsV2 {
+				algo = "fulltext2"
+			}
+			return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), algo, def.Name, tableDef.Name)
+		case *tree.Index:
+			if !isSchemaEvolvedAllowedIndexType(def.KeyType) {
+				return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), def.KeyType.ToString(), def.Name, tableDef.Name)
+			}
+			if !isSchemaEvolvedAllowedIndexType(def.TrailingKeyType) {
+				return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), def.TrailingKeyType.ToString(), def.Name, tableDef.Name)
+			}
+			if def.IndexOption != nil && !isSchemaEvolvedAllowedIndexType(def.IndexOption.IType) {
+				return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), def.IndexOption.IType.ToString(), def.Name, tableDef.Name)
+			}
+		case *tree.UniqueIndex:
+			if !isSchemaEvolvedAllowedIndexType(def.KeyType) {
+				return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), def.KeyType.ToString(), def.GetIndexName(), tableDef.Name)
+			}
+			if def.IndexOption != nil && !isSchemaEvolvedAllowedIndexType(def.IndexOption.IType) {
+				return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), def.IndexOption.IType.ToString(), def.GetIndexName(), tableDef.Name)
+			}
+			if !def.Empty && def.KeyType == tree.INDEX_TYPE_INVALID && (def.IndexOption == nil || def.IndexOption.IType == tree.INDEX_TYPE_INVALID) {
+				// Defensive fail-closed guard if a caller constructs a synthetic
+				// UniqueIndex AST marking a non-empty algorithm without KeyType/IType.
+				return schemaEvolvedAddIndexNotSupported(ctx.GetContext(), "non-btree", def.GetIndexName(), tableDef.Name)
+			}
+		}
+	}
+	return nil
 }
 
 func checkCreateIndexTableType(ctx context.Context, tableDef *TableDef) error {
@@ -8240,6 +8539,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				); err != nil {
 					return nil, err
 				}
+				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
+					return nil, err
+				}
 				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
 
 				alterTable.Actions[i] = &plan.AlterTable_Action{
@@ -8289,6 +8591,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					oriPriKeyName,
 					ctx,
 				); err != nil {
+					return nil, err
+				}
+				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
 					return nil, err
 				}
 				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
@@ -8342,6 +8647,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					oriPriKeyName,
 					ctx,
 				); err != nil {
+					return nil, err
+				}
+				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
 					return nil, err
 				}
 				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
@@ -8638,6 +8946,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			updateSqls = append(updateSqls,
 				getSqlForRenameColumn(tableDef.DbName,
 					alterTable.TableDef.Name,
+					oldColName,
 					oldColNameOrigin,
 					newColNameOrigin)...)
 
@@ -8655,6 +8964,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					},
 				},
 			)
+
+		case *tree.AlterTableAlterColumnClause:
+			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
+				return nil, err
+			}
+			if alterTable.CopyTableDef == nil {
+				alterTable.CopyTableDef = currentTableDef
+			}
+			if _, err := AlterColumn(ctx, alterTable, opt, &AlterTableContext{}); err != nil {
+				return nil, err
+			}
+			alterTable.Actions[i] = nil
 
 		default:
 			return nil, moerr.NewInvalidInputf(
@@ -8714,6 +9035,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	}
 
 	if alterTable.CopyTableDef != nil {
+		if err := validateDefaultColumnDependencies(ctx.GetContext(), alterTable.CopyTableDef.Cols); err != nil {
+			return nil, err
+		}
 		alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
 			Action: &plan.AlterTable_Action_AlterReplaceDef{
 				AlterReplaceDef: &plan.AlterReplaceDef{},
@@ -9551,7 +9875,8 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// Only trusted reconstruction of an existing FK layout is exempt.
 	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
-		if colDef, has := name2ColDef[fkDef.Col]; has {
+		// Deferred catalog rows retain display spelling; table definitions use normalized column identity.
+		if colDef, has := name2ColDef[strings.ToLower(fkDef.Col)]; has {
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
 			}
@@ -9572,9 +9897,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for i, def := range fkDefs {
 		fkData.ColsReferred.Cols[i] = def.ReferCol
 	}
+	// Validate with normalized parent identity while retaining display spelling; Def remains shared for the selected IDs/index.
+	validationData := fkData
+	validationData.ColsReferred = &plan.FkColName{Cols: make([]string, len(fkDefs))}
+	for i, def := range fkDefs {
+		validationData.ColsReferred.Cols[i] = strings.ToLower(def.ReferCol)
+	}
 
 	// 3. check fk valid or not
-	if err := checkForeignKeyColumns(ctx, &fkData, parentTableDef); err != nil {
+	if err := checkForeignKeyColumns(ctx, &validationData, parentTableDef); err != nil {
 		return nil, err
 	}
 	// #30282 forward-binding parity: an unresolved declaration admitted under

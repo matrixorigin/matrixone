@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -32,6 +33,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"go.uber.org/zap"
+	"go.uber.org/zap/buffer"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -246,4 +250,58 @@ func TestTransferTargetsRequireWorkspaceIntent(t *testing.T) {
 			require.Equal(t, rowID, vector.MustFixedColWithTypeCheck[types.Rowid](bat.Vecs[0])[0])
 		})
 	}
+}
+
+// Every table with tombstone objects is visited each time a transaction
+// advances its snapshot. Logging the visits in which no object changed wrote
+// hundreds of lines a second in CI. One in which any did is still logged.
+func TestTransferTombstoneObjectsLogsOnlyChanges(t *testing.T) {
+	ctx := t.Context()
+	tbl, proc := newViewPathTxnTable(t)
+	tbl.proc.Store(proc)
+	tbl.relKind = catalog.SystemViewRel // reads the partition below, without a subscription
+	txn := tbl.getTxn()
+	txn.tableOps = newTableOps()
+	txn.proc = proc
+
+	id := types.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, true, false)
+	require.NoError(t, objectio.SetObjectStatsSize(stats, 1024))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 1))
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+	part := txn.engine.GetOrCreateLatestPart(ctx, uint64(tbl.accountId), tbl.db.databaseId, tbl.tableId)
+	state, done := part.MutateState()
+	require.NoError(t, state.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
+		ObjectStats: *stats, CreateTime: types.BuildTS(5, 0), DeleteTime: types.BuildTS(15, 0),
+	}, false))
+	done()
+
+	const event = "CN-TRANSFER-TOMBSTONE-OBJ"
+	core, logs := observer.New(zap.InfoLevel)
+	previous := logutil.GetReportZapFunc()
+	logutil.SetLogReporter(&logutil.TraceReporter{
+		ReportZap: func(enc zapcore.Encoder, entry zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
+			if entry.Message == event {
+				_ = core.Write(entry, fields)
+			}
+			return previous(enc, entry, fields)
+		},
+	})
+	t.Cleanup(func() { logutil.SetLogReporter(&logutil.TraceReporter{ReportZap: previous}) })
+	restore := logutil.SetupMOLoggerForTest(&logutil.LogConfig{Level: "info", DisableLog: true})
+	t.Cleanup(func() { require.True(t, restore(), "logger configuration changed during test") })
+
+	tables := map[tombstoneTransferKey]tombstoneTransferTable{
+		{tableId: tbl.tableId}: {table: tbl, hasDeletes: [2]bool{false, true}, writeNames: [2]string{"", "t"}},
+	}
+	transfer := func(start, end int64) []observer.LoggedEntry {
+		txn.Lock()
+		defer txn.Unlock()
+		require.NoError(t, transferTombstoneObjects(ctx, txn, tables, types.BuildTS(start, 0), types.BuildTS(end, 0)))
+		return logs.TakeAll()
+	}
+	require.Empty(t, transfer(6, 10), "no object changed")
+	changed := transfer(10, 20)
+	require.Len(t, changed, 1, "an object was deleted")
+	require.Equal(t, map[string]any{"newDataObjects": int64(0), "deletedObjects": int64(1)}, changed[0].ContextMap())
 }

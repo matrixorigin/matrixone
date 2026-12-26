@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
@@ -3400,6 +3401,7 @@ func TestInitInfileOrStageParamRetainsStageDependency(t *testing.T) {
 			}, ExParam: tree.ExParam{Ctx: ctx}}
 			require.NoError(t, InitInfileOrStageParam(param, proc))
 			require.Equal(t, "stage://binding_stage/input.csv", param.StageFilepath)
+			require.Equal(t, backing.Scheme == stage.S3_PROTOCOL, IsSharedETLSource(param, param.Filepath))
 			require.NotEqual(t, param.StageFilepath, param.Filepath)
 
 			param.Ctx = nil // Binding drops the execution context before serialization.
@@ -3749,4 +3751,46 @@ func TestNormalizePrepareParamRefsNormalizesStringDomainSource(t *testing.T) {
 	require.Equal(t, int32(0), aliased.GetP().Pos, "aliased reference is decremented once")
 	require.Equal(t, int32(2), executable.GetP().Pos)
 	require.Equal(t, int32(2), witnessCopy.GetP().Pos, "witness copy must use the same zero-based ordinal as the executable tree")
+}
+
+// Filters derived from a DNF with equal costs keep the order they are derived
+// in, so planning the same query again must derive them in the same order.
+func TestDNFDerivedFilterOrderIsStable(t *testing.T) {
+	const query = `select sum(l_extendedprice) from lineitem, part
+where (p_partkey = l_partkey and p_brand = 'Brand#12' and p_container = 'SM CASE' and p_size = 1
+       and l_quantity = 1 and l_shipmode = 'AIR' and l_shipinstruct = 'NONE')
+   or (p_partkey = l_partkey and p_brand = 'Brand#23' and p_container = 'MED BAG' and p_size = 2
+       and l_quantity = 2 and l_shipmode = 'RAIL' and l_shipinstruct = 'COLLECT COD')`
+	scanFilters := func() map[string][]string {
+		stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+		require.NoError(t, err)
+		filters := make(map[string][]string)
+		for _, node := range stmt.GetQuery().Nodes {
+			if node.NodeType == plan.Node_TABLE_SCAN {
+				for _, filter := range node.FilterList {
+					filters[node.TableDef.Name] = append(filters[node.TableDef.Name], filter.String())
+				}
+			}
+		}
+		return filters
+	}
+	want := scanFilters()
+	require.Len(t, want["part"], 3)
+	require.Len(t, want["lineitem"], 3)
+	for range 20 {
+		require.Equal(t, want, scanFilters())
+	}
+}
+
+func TestPrepareDoExpressionParameters(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "prepare p from 'do @answer := cast(? as signed), abs(?)'", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+
+	p, err := BuildPlan(NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil)
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.GetParamTypes(), 2)
+	require.Empty(t, GetResultColumnsFromPlan(prepared.GetPlan()))
 }

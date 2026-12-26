@@ -100,6 +100,8 @@ type LocalDomain struct {
 	buildRows atomic.Int64
 	buildTime atomic.Int64 // nanoseconds
 	done      chan struct{}
+	// bitmap replaces bloom while probes run, if the planner asked for it.
+	bitmap localDomainBitmap
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -154,7 +156,7 @@ func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes in
 		return nil, 0
 	}
 	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, filterKeys: filterKeys, maxProbeNDV: maxProbeNDV, maxSources: sources,
-		maxPass: ScanDomainMaxPass, done: make(chan struct{})}, peak
+		maxPass: ScanDomainMaxPass, done: make(chan struct{}), bitmap: localDomainBitmap{workers: probes}}, peak
 }
 
 // ScanDomainMaxPass bounds a scan-sourced domain: its probe scan would

@@ -649,6 +649,7 @@ message ColDef {
   // Result publication only: the declared ENUM/SET domain of a label field.
   // typ remains the executable string type; this is not a schema attribute.
   Type enum_set_result_type = 25;
+  bool multiple_key = 26;
 }
 
 message Default {
@@ -1044,6 +1045,8 @@ message DedupJoinCtx {
   repeated Expr update_row_checks = 18;
   // A primary-key group with no stored target admits its first FK-valid input.
   bool check_insert_fk = 19;
+  // A number without a label in an ENUM or SET column is an error. Not set with IGNORE.
+  bool check_labels = 20;
 }
 
 message UpdateCtx {
@@ -1591,10 +1594,23 @@ message Node {
   // other columns hold. Empty compares the whole row.
   repeated int32 recursive_dedup_key = 101;
 
+  // TABLE_SCAN only: the second scan of a late group fetch. It reads the
+  // columns of the top N groups after ORDER BY ... LIMIT; they stand for group
+  // outputs, so result metadata does not trace them to the table.
+  bool late_group_fetch = 102;
+
   reserved "query_publication_output";
 
   // One-based index into Query.query_publication_references.
   uint32 query_publication_ref = 200;
+
+  // ANTI only, set for NOT IN and <op> ALL: the outer (left) operand of the
+  // comparison is not proven NOT NULL. A null-aware ANTI join counts an
+  // UNKNOWN comparison as a match, so an outer row stays only when the
+  // comparison is FALSE for every row of the list. Both false: a plain ANTI.
+  bool null_aware_outer = 103;
+  // The same for the list's (right) operand.
+  bool null_aware_list = 104;
 }
 
 message SnapshotExtraInfo {
@@ -3013,6 +3029,10 @@ message LocalRuntimeFilterDomain {
   // larger than the join's hashmap size: an estimate the planner keeps for
   // capacity. Zero means the hashmap size.
   double build_rows = 5;
+  // Set for a join-build domain whose keys come from a narrow integer column
+  // and whose probe scan is large and read to its end: once the scan has read
+  // enough rows, an exact bitmap of the keys takes the bloom filter's place.
+  bool key_bitmap = 6;
 }
 
 // A table default that the 4.2 ENUM implementation could not inherit.

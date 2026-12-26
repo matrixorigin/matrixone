@@ -92,6 +92,7 @@ show recovery_window for table db2 t1;
 RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
 table    sys    db2    t1    [{'timestamp':'2025-07-21 05:14:29.050539 +0000 UTC', 'source':'snapshot', 'source_name':'sys_sp1'}, {'timestamp':'2025-07-21 05:14:29.060552 +0000 UTC', 'source':'snapshot', 'source_name':'sys_sp3'}, {'timestamp':'2025-07-21 05:14:29.07514 +0000 UTC', 'source':'snapshot', 'source_name':'sys_sp5'}, {'start_time':'2025-07-20 22:14:29.088147', 'end_time':'2025-07-20 22:14:29.131785', 'source':'pitr', 'source_name':'sys_pitr1'}, {'start_time':'2025-07-20 22:14:29.101012', 'end_time':'2025-07-20 22:14:29.132054', 'source':'pitr', 'source_name':'sys_pitr3'}, {'start_time':'2025-07-20 22:14:29.114562', 'end_time':'2025-07-20 22:14:29.132291', 'source':'pitr', 'source_name':'sys_pitr5'}, ]
 drop account acc1;
+internal error: cannot drop account acc1: drop account-level snapshots and PITR policies first
 show recovery_window for account acc1;
 RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
 account    acc1    test2    t1    [{'timestamp':'2025-07-21 05:14:29.040106 +0000 UTC', 'source':'snapshot', 'source_name':'sys_sp0'}, {'start_time':'2025-07-20 22:14:29.081029', 'end_time':'2025-07-20 22:14:29.132287', 'source':'pitr', 'source_name':'sys_pitr0'}, ]
@@ -109,6 +110,7 @@ drop snapshot sys_sp2;
 drop snapshot sys_sp3;
 drop snapshot sys_sp4;
 drop pitr sys_pitr0;
+drop account acc1;
 drop pitr sys_pitr1;
 drop pitr sys_pitr2;
 drop pitr sys_pitr3;

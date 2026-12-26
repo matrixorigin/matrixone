@@ -1113,6 +1113,11 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 						if !builder.subqueryPredicatePlanningDisabled() {
 							node.OnList = unwrapIsTrueFromMarkJoinEqualities(node.OnList, leftTags, rightTags, markTag)
 						}
+						// NOT EXISTS reads the mark through IS TRUE, where UNKNOWN
+						// is no match; NOT IN and <op> ALL read the bare mark.
+						if isMarkColumn(fExpr.Args[0], node.BindingTags[0]) {
+							builder.markNullAwareAnti(node, leftTags, rightTags)
+						}
 						node.BindingTags = nil
 						break
 					}
@@ -1424,6 +1429,50 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			fmt.Sprintf("pushdownFilters:after (nodeID: %d, no change, cantPushdown: %d)", nodeID, len(cantPushdown)))
 	}
 	return nodeID, cantPushdown
+}
+
+// markNullAwareAnti marks an ANTI join made from the bare mark of NOT IN or
+// <op> ALL as null-aware: NOT mark is TRUE only when the comparison is FALSE
+// for every row of the list, so an UNKNOWN comparison must count as a match,
+// where a plain ANTI join counts it as no match. Only uncorrelated joins with
+// one condition are marked; correlated forms, whose correlation must stay
+// "UNKNOWN is no match", keep the plain ANTI join for now. A comparison that
+// reads only the list is pushed into it before the join runs and keeps
+// main's answer (#35955).
+//
+// <op> ALL (a condition without an equality) runs as a loop join with or
+// without the mark and reuses its UNKNOWN tracking, so both operands are
+// taken as possibly NULL. NOT IN (one equality, a hash join) records which
+// operand is not proven NOT NULL (nullAwareOperandProven): the outer one
+// needs "the list has a row", the list one "the list has a NULL key". With
+// both proven the join stays main's plain ANTI join.
+func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node, leftTags, rightTags map[int32]bool) {
+	if len(node.OnList) != 1 || len(node.Children) != 2 {
+		return
+	}
+	fn := node.OnList[0].GetF()
+	if fn == nil || !IsEqualFunc(fn.Func.GetObj()) {
+		node.NullAwareOuter, node.NullAwareList = true, true
+		return
+	}
+	if len(fn.Args) != 2 || builder.quantifiedSubqueries > 1 {
+		// With a second IN, ANY or ALL subquery in the statement, a NULL this
+		// join now returns correctly could reach a join that still handles
+		// it as main does and turn into a wrong row where main's two wrongs
+		// gave the right one: all of them keep main's join.
+		return
+	}
+	outer, list := fn.Args[0], fn.Args[1]
+	if getJoinSide(outer, leftTags, rightTags, 0) == JoinSideRight {
+		outer, list = list, outer
+	}
+	if getJoinSide(outer, leftTags, rightTags, 0) != JoinSideLeft ||
+		getJoinSide(list, leftTags, rightTags, 0) != JoinSideRight {
+		// Not one key from each side: keep main's join.
+		return
+	}
+	node.NullAwareOuter = !builder.nullAwareOperandProven(outer, node.Children[0])
+	node.NullAwareList = !builder.nullAwareOperandProven(list, node.Children[1])
 }
 
 func isMarkColumn(expr *plan.Expr, markTag int32) bool {
@@ -1867,6 +1916,11 @@ func (builder *QueryBuilder) pushdownTopThroughLeftJoin(nodeID int32) {
 		}
 	}
 
+	// The outer SORT retains its LIMIT. Copying a volatile LIMIT would create
+	// a second execution owner and evaluate it more than once.
+	if ContainsVolatileFunction(node.Limit) {
+		goto END
+	}
 	nodePushDown = DeepCopyNode(node)
 
 	if nodePushDown.Offset != nil {

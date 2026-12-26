@@ -391,6 +391,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 	if s.DataSource == nil {
 		s.ScopeAnalyzer.Stop()
 		p = pipeline.NewMerge(s.RootOp)
+		p.SkipGlobalMarkFailed = s.recursiveProducer != nil
 		_, err = p.Run(s.Proc)
 	} else {
 		id := uint64(0)
@@ -401,6 +402,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 			id = uint64(s.DataSource.node.GetObjRef().GetObj())
 		}
 		p = pipeline.New(id, s.DataSource.Attributes, s.RootOp)
+		p.SkipGlobalMarkFailed = s.recursiveProducer != nil
 		if s.DataSource.isConst {
 			s.ScopeAnalyzer.Stop()
 			_, err = p.Run(s.Proc)
@@ -606,6 +608,16 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	startedPreScopeCount := 0
 	probeErrs := newProbeErrors(s, c.addr)
 	defer probeErrs.release()
+	// Which scopes read a running sink is read here, before any of them runs:
+	// a running scope changes its own topology, so it must not be walked later.
+	readsSink := readsLiveSink(s)
+	var branchReadsSink []bool
+	if s.LazyPreScopes {
+		branchReadsSink = make([]bool, len(s.PreScopes))
+		for i, branch := range s.PreScopes {
+			branchReadsSink[i] = readsLiveSink(branch)
+		}
+	}
 	var buildFailed atomic.Bool
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
@@ -639,7 +651,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			// the unsubmitted scope through the ordinary start-failure cleanup so
 			// that receiver has a terminal signal to drain.
 			claimedPreScopes[i] = true
-			cause = cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
+			cause = cleanUnstartedScopeTree(scope, cause, c.isPrepare, &wg)
 			if completions != nil {
 				completions[i].finish(newScopeRunResult(cause, scope))
 			}
@@ -654,7 +666,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// initialization here would rebuild DOP clones' filters concurrently.
 		if initErr := s.initLazyPreScope(scope, c); initErr != nil {
 			initErr = cleanScopeTreeWithStartFail(scope, initErr, c.isPrepare)
-			s.cancelMergeSiblingsOnError(initErr)
+			s.cancelStepsOnError(c, readsSink, initErr)
 			publishPreScopeResult(i, newScopeRunResult(initErr, scope))
 			return initErr
 		}
@@ -680,7 +692,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					buildFailed.Store(true)
 				}
 				if !probeErrs.hold(scope, err) {
-					s.cancelMergeSiblingsOnError(err)
+					s.handlePreScopeError(c, scope, readsSink, err)
 				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
@@ -689,13 +701,14 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		if submitPreScope != nil {
 			wg.Done() // this is necessary, because the submitPreScope may panic.
 			submitPreScope = cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
-			s.cancelMergeSiblingsOnError(submitPreScope)
+			s.handlePreScopeError(c, scope, readsSink, submitPreScope)
 			publishPreScopeResult(i, newScopeRunResult(submitPreScope, scope))
 		}
 		return submitPreScope
 	}
 
 	// step 1.
+	retireUnstarted := func() {}
 	if s.LazyPreScopes {
 		if len(s.PreScopes) < 2 || len(s.RemoteReceivRegInfos) != 0 {
 			err = moerr.NewInternalErrorNoCtx("invalid lazy union all scope topology")
@@ -708,21 +721,27 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			return installErr
 		}
 		defer clearStarter()
-		defer func() {
+		retireUnstarted = func() {
 			cause := context.Cause(s.Proc.Ctx)
 			if cause == nil {
 				cause = context.Canceled
 			}
+			readers := &wg
+			if err != nil && !process.IsPipelineCancellationError(err) {
+				readers = nil // a branch failed after the stop
+			}
+			defer wg.Wait()
 			for i := range claimedPreScopes {
 				if !claimedPreScopes[i] {
 					claimedPreScopes[i] = true
-					cleanupErr := cleanScopeTreeWithStartFail(s.PreScopes[i], cause, c.isPrepare)
+					cleanupErr := cleanUnstartedScopeTree(s.PreScopes[i], cause, c.isPrepare, readers)
 					if err == nil && cleanupErr != nil && !process.IsPipelineCancellationError(cleanupErr) {
 						err = cleanupErr
 					}
 				}
 			}
-		}()
+		}
+		defer retireUnstarted()
 		// Submission failures are delivered through the first branch receiver,
 		// matching the ordinary MergeRun start-failure protocol.
 		if !deferFirst {
@@ -777,12 +796,24 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 
 	err = s.ParallelRun(c)
 	if err != nil {
-		return s.cancelMergeSiblingsOnError(err)
+		return s.cancelStepsOnError(c, readsSink, err)
 	}
 	// Lazy UNION ALL may activate more branches while ParallelRun consumes its
 	// input. Count only scopes actually submitted in this execution generation;
 	// later branches intentionally remain absent after an early LIMIT stop.
 	preScopeCount := startedPreScopeCount
+	if s.LazyPreScopes {
+		// A started branch that reads a sink returns when the producer ends, which
+		// sends to the unstarted branches too. Without such a branch they are
+		// retired last: a started one may still fail, and then the producer must
+		// not have run on.
+		for i := range claimedPreScopes {
+			if claimedPreScopes[i] && branchReadsSink[i] {
+				retireUnstarted()
+				break
+			}
+		}
+	}
 
 	// receive and check error from pre-scopes and remote scopes.
 	if remoteScopeCount == 0 {
@@ -800,14 +831,14 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		case result := <-preScopeResultReceiveChan:
 			err := probeErrs.resolve(result).err
 			if err != nil {
-				return s.cancelMergeSiblingsOnError(err)
+				return s.cancelStepsOnError(c, readsSink, err)
 			}
 			preScopeCount--
 
 		case result := <-notifyMessageResultReceiveChan:
 			result.clean(s.Proc, cleanupContext())
 			if result.err != nil {
-				return s.cancelMergeSiblingsOnError(result.err)
+				return s.cancelStepsOnError(c, readsSink, result.err)
 			}
 			remoteScopeCount--
 		}
@@ -845,9 +876,52 @@ func (c *Compile) collectMergeRunResults(
 // run before MergeRun waits for those siblings to exit.
 func (s *Scope) cancelMergeSiblingsOnError(err error) error {
 	if err != nil && s != nil && s.Proc != nil && s.Proc.Cancel != nil {
+		s.Proc.MarkFailed(err)
 		s.Proc.Cancel(err)
 	}
 	return err
+}
+
+func (s *Scope) handlePreScopeError(c *Compile, child *Scope, readsSink bool, err error) {
+	if err != nil && child != nil && child.preserveParentPrefixOnError {
+		if !process.IsPipelineCancellationError(err) {
+			child.cancelProducerOnError(err)
+		}
+		return
+	}
+	s.cancelStepsOnError(c, readsSink, err)
+}
+
+// cancelStepsOnError is cancelMergeSiblingsOnError for a scope that may read what
+// another step sends. A reader that was stopped without a failure receives until
+// that step ends, and s waits for its readers before it returns err. So the steps
+// are canceled here already, and not only when Compile.runOnce gets err: the
+// query must not wait for a step, or report its later error instead. Such an err
+// always fails the query, because probeErrors holds none next to a running sink.
+// readsSink is readsLiveSink(s), read before s started.
+func (s *Scope) cancelStepsOnError(c *Compile, readsSink bool, err error) error {
+	if err != nil && s.recursiveProducer != nil {
+		if !process.IsPipelineCancellationError(err) {
+			s.cancelProducerOnError(err)
+		} else if s.Proc != nil && s.Proc.Cancel != nil {
+			s.Proc.Cancel(err)
+		}
+		return err
+	}
+	if err != nil && !process.IsPipelineCancellationError(err) && readsSink {
+		for _, root := range c.scopes {
+			if root.Proc != nil && root.Proc.Cancel != nil {
+				root.Proc.Cancel(err)
+			}
+		}
+	}
+	return s.cancelMergeSiblingsOnError(err)
+}
+
+// readsRunningSink reports whether m receives what another step of the query
+// sends while it runs. Nothing is sent to a reader of a materialized sink.
+func readsRunningSink(m *merge.Merge) bool {
+	return m.SinkScan && m.MaterializedSource == nil
 }
 
 func assignLazyRemoteGeneration(scope *Scope, rootAddress string) {
@@ -877,6 +951,18 @@ func assignLazyRemoteGeneration(scope *Scope, rootAddress string) {
 // exist. Disable input waits, but still reset every operator to release owned
 // resources and publish the actual outcome to the containing scope's consumers.
 func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
+	return cleanUnstartedScopeTree(sp, fail, isPrepare, nil)
+}
+
+// cleanUnstartedScopeTree is cleanScopeTreeWithStartFail for a tree that may have
+// been stopped without a failure. A sink scan in it, such as a reader of a
+// recursive CTE, has a producer that exists and is not stopped with the tree: it
+// runs in another step of the query and would block for good on an edge that
+// nobody reads. So after such a stop the scan's scope is cleaned like one that
+// had started, which receives until the producer ends. That runs in readers,
+// because readers of one producer have to receive at the same time. After a
+// failure the query cancels the producer, and nothing is received.
+func cleanUnstartedScopeTree(sp *Scope, fail error, isPrepare bool, readers *sync.WaitGroup) error {
 	if sp == nil {
 		return fail
 	}
@@ -888,14 +974,19 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 	}
 	result := fail
 	for _, preScope := range sp.PreScopes {
-		childErr := cleanScopeTreeWithStartFail(preScope, fail, isPrepare)
+		childErr := cleanUnstartedScopeTree(preScope, fail, isPrepare, readers)
 		if result == nil && childErr != nil && !process.IsPipelineCancellationError(childErr) {
 			result = childErr
 		}
 	}
 	fail = resolveSenderPipelineError(sp, result)
+	receives := false
 	_ = vm.HandleAllOp(sp.RootOp, func(_ vm.Operator, op vm.Operator) error {
 		if m, ok := op.(*merge.Merge); ok {
+			if readers != nil && fail == nil && readsRunningSink(m) {
+				receives = true
+				return m.Prepare(sp.Proc)
+			}
 			m.DisableReceiverWaitForStartFailure(sp.Proc)
 		}
 		return nil
@@ -904,7 +995,12 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 		sp.publishUnstartedOutputEnds()
 	}
 	p := pipeline.New(0, nil, sp.RootOp)
-	p.Cleanup(sp.Proc, fail != nil, isPrepare, fail)
+	p.SkipGlobalMarkFailed = sp.recursiveProducer != nil
+	if receives {
+		readers.Go(func() { p.Cleanup(sp.Proc, false, isPrepare, nil) })
+	} else {
+		p.Cleanup(sp.Proc, fail != nil, isPrepare, fail)
+	}
 	return fail
 }
 
@@ -1152,7 +1248,9 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 			if err == nil {
 				s.publishUnstartedOutputEnds()
 			}
-			pipeline.NewMerge(s.RootOp).Cleanup(s.Proc, err != nil, c.isPrepare, err)
+			p := pipeline.NewMerge(s.RootOp)
+			p.SkipGlobalMarkFailed = s.recursiveProducer != nil
+			p.Cleanup(s.Proc, err != nil, c.isPrepare, err)
 		}
 	}()
 
@@ -1328,7 +1426,8 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			ctx,
 			blockExprList,
 			engine.Policy_CollectAllData,
-			rsp)
+			rsp,
+			s.DataSource.markKeyRuns)
 		if err != nil {
 			return err
 		}
@@ -1373,6 +1472,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			blockExprList,
 			policyForLocal,
 			rsp,
+			s.DataSource.markKeyRuns,
 		)
 		return err
 	}
@@ -1387,6 +1487,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 		blockExprList,
 		policyForRemote,
 		rsp,
+		false,
 	)
 
 	if err == nil {
@@ -1612,6 +1713,7 @@ func newParallelScope(s *Scope) (*Scope, []*Scope) {
 	// fake scope is used to merge parallel scopes, and do nothing itself
 	rs := newScope(Normal)
 	rs.Proc = s.Proc.NewContextChildProc(0)
+	rs.recursiveProducer = s.recursiveProducer
 
 	parallelScopes := make([]*Scope, s.NodeInfo.Mcpu)
 	dupCtx := newOperatorDupContext()
@@ -1621,6 +1723,7 @@ func newParallelScope(s *Scope) (*Scope, []*Scope) {
 		parallelScopes[i].NodeInfo.Mcpu = 1
 		parallelScopes[i].Proc = rs.Proc.NewContextChildProc(0)
 		parallelScopes[i].TxnOffset = s.TxnOffset
+		parallelScopes[i].recursiveProducer = s.recursiveProducer
 		parallelScopes[i].setRootOperator(dupOperatorRecursivelyWithContext(s.RootOp, i, s.NodeInfo.Mcpu, dupCtx))
 	}
 
@@ -1681,6 +1784,7 @@ func newOrderedTopParallelScope(s *Scope) (*Scope, []*Scope, bool) {
 	gather.NodeInfo.Mcpu = 1
 	gather.Proc = s.Proc.NewContextChildProc(workerCount)
 	gather.TxnOffset = s.TxnOffset
+	gather.recursiveProducer = s.recursiveProducer
 
 	workers := make([]*Scope, workerCount)
 	dupCtx := newOperatorDupContext()
@@ -1693,6 +1797,7 @@ func newOrderedTopParallelScope(s *Scope) (*Scope, []*Scope, bool) {
 		worker.NodeInfo.Mcpu = 1
 		worker.Proc = gather.Proc.NewContextChildProc(0)
 		worker.TxnOffset = s.TxnOffset
+		worker.recursiveProducer = s.recursiveProducer
 		workerRoot := dupOperatorRecursivelyWithContext(
 			sourceRoot, i, workerCount, dupCtx)
 		conn := connector.NewArgument().WithReg(reg)
@@ -1708,6 +1813,7 @@ func newOrderedTopParallelScope(s *Scope) (*Scope, []*Scope, bool) {
 		gather.setRootOperator(gatherTop)
 	} else {
 		out := connector.NewArgument().WithReg(externalReg)
+		out.PreserveQueuedPrefixOnError = externalOp.PreserveQueuedPrefixOnError
 		out.SetAnalyzeControl(externalOp.GetIdx(), false)
 		out.AppendChild(gatherTop)
 		gather.setRootOperator(out)
@@ -2067,6 +2173,20 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 	return nil
 }
 
+// isPartialScanScope reports whether this scope only owns a distributed CN
+// subset of a larger scan, rather than the scan's complete block set.
+func (s *Scope) isPartialScanScope() bool {
+	return s != nil && (s.NodeInfo.CNCNT > 1 || (s.IsRemote && s.NodeInfo.CNCNT != 1))
+}
+
+func (s *Scope) readerBuildContext(c *Compile) context.Context {
+	ctx := s.readerContext(c)
+	if s.isPartialScanScope() {
+		ctx = readutil.WithPartialScanScope(ctx)
+	}
+	return ctx
+}
+
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
 	if s.skipSelectiveInBackfill(c) {
 		s.NodeInfo.Data = nil
@@ -2117,6 +2237,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 	if err != nil {
 		return
 	}
+	s.addLocalDomainProbeRows()
 	// Classify the actual ranges before readers take ownership and Data is
 	// cleared. Unknown and composite implementations have no proven ordering
 	// contract; calling their GetType can itself be unsupported.
@@ -2133,7 +2254,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 	// state, so it must use the relation reader below.
 	case s.IsRemote && (s.NodeInfo.CNCNT != 1 || s.DataSource.Rel == nil):
 		// this cannot use c.proc.Ctx directly, please refer to `default case`.
-		ctx := s.readerContext(c)
+		ctx := s.readerBuildContext(c)
 		if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 			ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 		}
@@ -2166,7 +2287,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		}
 	// Reader can be generated from the relation on the executing CN.
 	case s.DataSource.Rel != nil:
-		ctx := s.readerContext(c)
+		ctx := s.readerBuildContext(c)
 		if s.IsRemote {
 			if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 				ctx = defines.AttachAccountId(ctx, catalog.System_Account)
@@ -2228,7 +2349,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		// This cannot modify the c.proc.Ctx here, but I don't know why.
 		// Maybe there are some account related things stores in the context (using the context.WithValue),
 		// and modify action will change the account.
-		ctx := s.readerContext(c)
+		ctx := s.readerBuildContext(c)
 
 		if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 			ctx = defines.AttachAccountId(ctx, catalog.System_Account)

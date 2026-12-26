@@ -347,6 +347,7 @@ func (a *MinioSDK) List(
 				if !yield(&DirEntry{
 					Name: obj.Key,
 					Size: obj.Size,
+					etag: obj.ETag,
 				}, nil) {
 					break loop1
 				}

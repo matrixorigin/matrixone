@@ -185,7 +185,13 @@ class MatrixOneConfig:
                 elif param == "connect_timeout":
                     config[param] = int(env_value)
                 elif param == "autocommit":
-                    config[param] = env_value.lower() in ("true", "1", "yes", "on")
+                    value = env_value.strip().lower()
+                    if value in ("true", "1", "yes", "on"):
+                        config[param] = True
+                    elif value in ("false", "0", "no", "off"):
+                        config[param] = False
+                    else:
+                        raise ValueError(f"{env_var} must be a boolean")
                 else:
                     config[param] = env_value
 

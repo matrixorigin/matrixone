@@ -79,8 +79,10 @@ Both are optional (don't filter documents) but affect ranking differently.
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 
 from .._sql_literals import string_grammar_token
+from ._ordering import pagination, sort_direction
 from .._query_compilation import render_limit_clause
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -307,6 +309,13 @@ class FulltextGroup:
             self.elements.append(FulltextElement(term, "", "<"))
         return self
 
+    def _snapshot(self, group_type: str, *, tilde: bool = False) -> "FulltextGroup":
+        # A builder owns its nested terms and its choice of outer operator.
+        group = deepcopy(self)
+        group.group_type = group_type
+        group.is_tilde = tilde
+        return group
+
     def add_group(self, *groups: "FulltextGroup") -> "FulltextGroup":
         """Add nested groups."""
         for group in groups:
@@ -315,8 +324,7 @@ class FulltextGroup:
 
     def add_tilde_group(self, group: "FulltextGroup") -> "FulltextGroup":
         """Add a group with tilde weight (~group)."""
-        group.is_tilde = True
-        self.groups.append(group)
+        self.groups.append(group._snapshot("or", tilde=True))
         return self
 
     def build(self) -> str:
@@ -427,8 +435,7 @@ class FulltextQueryBuilder:
         for item in items:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
-                item.group_type = "and"  # Force group to be required
-                self.main_group.add_group(item)
+                self.main_group.add_group(item._snapshot("and"))
             else:
                 self.main_group.must(item)
         return self
@@ -470,8 +477,7 @@ class FulltextQueryBuilder:
         for item in items:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
-                item.group_type = "not"  # Force group to be excluded
-                self.main_group.add_group(item)
+                self.main_group.add_group(item._snapshot("not"))
             else:
                 self.main_group.must_not(item)
         return self
@@ -517,8 +523,7 @@ class FulltextQueryBuilder:
         for item in items:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
-                item.group_type = "or"  # Force group to be optional
-                self.main_group.add_group(item)
+                self.main_group.add_group(item._snapshot("or"))
             else:
                 self.main_group.encourage(item)
         return self
@@ -1563,7 +1568,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self._order_by = f"{column} {direction}"
+        self._order_by = f"{column} {sort_direction(direction)}"
         return self
 
     def limit(self, count: int) -> "FulltextSearchBuilder":
@@ -1578,7 +1583,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self._limit_value = count
+        self._limit_value = pagination(count)
         return self
 
     def offset(self, count: int) -> "FulltextSearchBuilder":
@@ -1593,7 +1598,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self._offset_value = count
+        self._offset_value = pagination(count)
         return self
 
     def _build_sql(self) -> str:

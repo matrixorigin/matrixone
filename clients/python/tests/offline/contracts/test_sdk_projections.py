@@ -161,7 +161,8 @@ def test_computed_key_can_match_a_different_physical_column(client):
         for query in (client.query(model).select(*fields), client.query(*fields)):
             projected = query.one()
             assert (projected.id, projected.value, projected.n) == tuple(projected) == (1, 4, 8)
-        assert client.query(model.value).one().n == 4
+        row = client.query(model.value).one()
+        assert row.value == 4 and not hasattr(row, 'n')
 
 
 def test_join_wildcards_use_their_own_column_types(client):
@@ -391,7 +392,7 @@ def test_implicit_labels_resolve_the_whole_rename_chain(client):
                 row = query.first()
                 assert (row.other, row.id, row.n) == (1, 4, 8)
                 assert tuple(row) == tuple(getattr(row, col.key) for col in fields)
-        assert client.query(model.id).first().n == 4
+        assert client.query(model.id).first().id == 4
 
 
 def test_legacy_unverified_double_quotes_cannot_replace_model_keys(client):
@@ -452,6 +453,9 @@ def test_row_space_aliases_never_replace_exact_labels(client):
     label = Item.id.label('user id')
     row = read(label)
     assert getattr(row, 'user id') == row.user_id == row[0] == 1
+    row = read(label, Item.n.label('user id'))
+    assert tuple(row) == (1, 4)
+    assert getattr(row, 'user id') == row.user_id == 1
     for fields in [(label, Item.n.label('user_id')), (Item.n.label('user_id'), label)]:
         row = read(*fields)
         assert (getattr(row, 'user id'), row.user_id) == (1, 4)
@@ -477,3 +481,20 @@ def test_legacy_case_variant_requires_an_unambiguous_root(client, target):
     query._execute = lambda *args: SimpleNamespace(columns=['id'], rows=[(2,)], _matrixone_sources=[('items', 'id')])
     with pytest.raises(ValueError, match='JOIN'):
         query.one()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_declared_projection_names_and_explicit_aliases(client, asynchronous):
+    async def execute(*args, **kwargs):
+        return client.execute(*args, **kwargs)
+
+    owner = client
+    if asynchronous:
+        owner = AsyncClient()
+        owner.execute = execute
+    for model in (Partial, sa.orm.aliased(Partial)):
+        query = owner.query(model.key, model.label, model.label.label('alias'))
+        row = await query.first() if asynchronous else query.first()
+        assert (row.key, row.label, row.alias) == (1, 'red', 'red')
+        assert not hasattr(row, 'id') and not hasattr(row, 'text')

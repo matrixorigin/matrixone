@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
 )
@@ -188,7 +189,24 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 		propDef = &PropertiesDef{Properties: make([]Property, 0)}
 		exeDefs = append(exeDefs, propDef)
 	}
+	var nextColSeqnum uint32
+	if features.IsSchemaEvolved(tableDef.FeatureFlag) {
+		var nonRowIDCols uint32
+		for _, col := range tableDef.Cols {
+			if col.Name == "__mo_rowid" || col.Seqnum == uint32(objectio.SEQNUM_ROWID) {
+				continue
+			}
+			nonRowIDCols++
+			if col.Seqnum+1 > nextColSeqnum {
+				nextColSeqnum = col.Seqnum + 1
+			}
+		}
+		if nonRowIDCols > nextColSeqnum {
+			nextColSeqnum = nonRowIDCols
+		}
+	}
 	extra := &api.SchemaExtra{
+		NextColSeqnum:          nextColSeqnum,
 		FeatureFlag:            tableDef.FeatureFlag,
 		AutoIncrOffset:         tableDef.AutoIncrOffset,
 		AutoIncrEpoch:          tableDef.AutoIncrEpoch,
@@ -1087,6 +1105,9 @@ type RangesParam struct {
 	Policy             DataCollectPolicy
 	Rsp                *RangesShuffleParam
 	DontSupportRelData bool
+	// MarkKeyRuns asks for the marks that KeyRunReader reports. The table's
+	// primary key must have several columns, the first one an integer.
+	MarkKeyRuns bool
 }
 
 var DefaultRangesParam RangesParam = RangesParam{
@@ -1284,6 +1305,15 @@ type Reader interface {
 	//SetScanType()
 }
 
+// KeyRunReader is an optional Reader capability. LastReadHasKeyRuns reports
+// that the last batch holds rows of exactly one stored block, and that no row
+// visible to the scan outside this batch has a leading primary key value
+// strictly between the first and the last one of the batch, provided that the
+// batch is in key order. The caller must check the order.
+type KeyRunReader interface {
+	LastReadHasKeyRuns() bool
+}
+
 // ExplainDiagnosticReader is an optional Reader capability for execution
 // details that must reach EXPLAIN ANALYZE. TakeExplainDiagnostics transfers
 // ownership to the caller and must not return the same diagnostic twice.
@@ -1431,7 +1461,10 @@ type ReaderFilterRequest struct {
 	// a vector Top-N or a Select return the row id column instead.
 	SelectedRows func(info *objectio.BlockInfo, rows *bitmap.Bitmap, bat *batch.Batch) error
 	Exact        *objectio.ExactScanState
-	Observe      func(objectio.ExactScanStats)
+	// ExactWholeBlocks limits Exact to blocks whose rows are all live and
+	// asked for. Other blocks are read as without Exact.
+	ExactWholeBlocks bool
+	Observe          func(objectio.ExactScanStats)
 }
 
 // ReaderMembershipFilter is allocated only by a scan with an admitted ready

@@ -19,18 +19,26 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,7 +117,8 @@ func TestBackupProtectionCheckpointProtection(t *testing.T) {
 
 	// Set backup protection via HandleDiskCleaner
 	cleaner := db.DiskCleaner.GetCleaner()
-	cleaner.SetBackupProtection(backupTS)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(backupTS))
 
 	// Verify protection is set
 	protectedTS, lastUpdateTime, isActive := cleaner.GetBackupProtection()
@@ -293,7 +302,8 @@ func TestBackupProtectionExpiration(t *testing.T) {
 	backupTS := types.BuildTS(now.UnixNano(), 0)
 
 	// Set backup protection
-	cleaner.SetBackupProtection(backupTS)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(backupTS))
 	var lastUpdateTime time.Time
 	protectedTS, _, isActive := cleaner.GetBackupProtection()
 	assert.True(t, isActive)
@@ -335,7 +345,8 @@ func TestBackupProtectionUpdate(t *testing.T) {
 	ts2 := types.BuildTS(now.Add(time.Minute).UnixNano(), 0)
 
 	// Set initial protection
-	cleaner.SetBackupProtection(ts1)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(ts1))
 	protectedTS, lastUpdateTime1, isActive := cleaner.GetBackupProtection()
 	assert.True(t, isActive)
 	assert.True(t, protectedTS.EQ(&ts1))
@@ -406,7 +417,8 @@ func TestBackupProtectionCheckpointFiltering(t *testing.T) {
 
 	// Set backup protection
 	cleaner := db.DiskCleaner.GetCleaner()
-	cleaner.SetBackupProtection(backupTS)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(backupTS))
 
 	// Verify protection is active
 	_, _, isActive := cleaner.GetBackupProtection()
@@ -575,7 +587,6 @@ func TestCopyFileWithRetry(t *testing.T) {
 	assert.True(t, found, "File should exist in dstFs")
 }
 
-// TestCopyFileAndGetMetaFilesWithFiltering tests copyFileAndGetMetaFiles filtering logic
 func TestCopyFileAndGetMetaFilesWithFiltering(t *testing.T) {
 
 	ctx := context.Background()
@@ -619,14 +630,9 @@ func TestCopyFileAndGetMetaFilesWithFiltering(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Test copyFileAndGetMetaFiles with filtering
-	decoder := func(name string) ioutil.TSRangeFile {
-		return ioutil.DecodeTSRangeFile(name)
-	}
-
-	taeFiles, metaFiles, dirEntries, err := (backupFileCopier{}).copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, "", backupTS, decoder, true,
-	)
+	metaFiles, dirEntries, err := listBackupMetaFiles(ctx, srcFs, "", backupTS)
+	require.NoError(t, err)
+	taeFiles, _, err := CopyCheckpointDir(ctx, srcFs, dstFs, "", backupTS)
 	require.NoError(t, err)
 
 	// Should only copy file1 (before backup), not file2 (after backup)
@@ -695,89 +701,7 @@ func TestExecBackupWithProtectionUpdate(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, nil, backupFileCopier{})
-		_ = err
-	}()
-}
-
-// TestBackupProtectionManager tests backupProtectionManager lifecycle
-func TestBackupProtectionManager(t *testing.T) {
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Create a mock SQL executor
-	mockExec := &mockSQLExecutor{
-		execFunc: func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
-			return executor.Result{}, nil
-		},
-	}
-
-	// Create protection manager
-	opts := executor.Options{}
-	mgr := newBackupProtectionManager(ctx, mockExec, opts)
-
-	// Test start
-	ts := types.BuildTS(time.Now().UnixNano(), 0)
-	mgr.start(ts)
-
-	// Wait a bit to let ticker run
-	time.Sleep(100 * time.Millisecond)
-
-	// Test cleanup
-	mgr.cleanup()
-}
-
-// TestExecBackupWithProtectionMgr tests execBackup with protection manager
-func TestExecBackupWithProtectionMgr(t *testing.T) {
-
-	ctx := context.Background()
-	srcFs, err := fileservice.NewMemoryFS("src", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	dstFs, err := fileservice.NewMemoryFS("dst", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-
-	// Create a minimal checkpoint file
-	now := time.Now()
-	ts := types.BuildTS(now.UnixNano(), 0)
-	ckpName := "meta_" + ioutil.EncodeCKPMetadataName(ts, ts)
-	ckpContent := []byte("checkpoint content")
-	err = srcFs.Write(ctx, fileservice.IOVector{
-		FilePath: ckpName,
-		Entries: []fileservice.IOEntry{
-			{
-				ReaderForWrite: bytes.NewReader(ckpContent),
-				Size:           int64(len(ckpContent)),
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	// Create names array for execBackup with start TS
-	names := []string{
-		"backup_time",
-		"cnLoc|1|" + ts.ToString() + "|tnLoc|" + ts.ToString(),
-		ckpName,
-	}
-
-	// Create mock executor and protection manager
-	mockExec := &mockSQLExecutor{
-		execFunc: func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
-			return executor.Result{}, nil
-		},
-	}
-	opts := executor.Options{}
-	protectionMgr := newBackupProtectionManager(ctx, mockExec, opts)
-	defer protectionMgr.cleanup()
-
-	// Run execBackup with protection manager
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Logf("Expected panic in execBackup: %v", r)
-			}
-		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, protectionMgr, nil, backupFileCopier{})
+		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }
@@ -821,7 +745,7 @@ func TestExecBackupWithBaseTS(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, nil, backupFileCopier{})
+		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }
@@ -866,7 +790,7 @@ func TestExecBackupWithEmptyBaseTS(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, emptyTS, "full", nil, nil, nil, backupFileCopier{})
+		err = execBackup(ctx, "", srcFs, dstFs, names, 1, emptyTS, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }
@@ -915,14 +839,9 @@ func TestCopyFileAndGetMetaFilesWithStartGEBackup(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Test copyFileAndGetMetaFiles with filtering
-	decoder := func(name string) ioutil.TSRangeFile {
-		return ioutil.DecodeTSRangeFile(name)
-	}
-
-	taeFiles, metaFiles, _, err := (backupFileCopier{}).copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, "", backupTS, decoder, true,
-	)
+	metaFiles, _, err := listBackupMetaFiles(ctx, srcFs, "", backupTS)
+	require.NoError(t, err)
+	taeFiles, _, err := CopyCheckpointDir(ctx, srcFs, dstFs, "", backupTS)
 	require.NoError(t, err)
 
 	// Should skip files with start >= backup
@@ -930,21 +849,6 @@ func TestCopyFileAndGetMetaFilesWithStartGEBackup(t *testing.T) {
 	// file2 should be skipped by start check (start == backup)
 	assert.Len(t, taeFiles, 0, "Should skip files with start >= backup or end > backup")
 	assert.Len(t, metaFiles, 0, "Should skip files with start >= backup or end > backup")
-}
-
-// TestBackupProtectionSQLBuilders tests SQL builder functions
-func TestBackupProtectionSQLBuilders(t *testing.T) {
-
-	ts := types.BuildTS(time.Now().UnixNano(), 0)
-
-	// Test buildBackupProtectionSQL
-	sql := buildBackupProtectionSQL(ts)
-	assert.Contains(t, sql, "add_checker.backup.")
-	assert.Contains(t, sql, ts.ToString())
-
-	// Test buildRemoveBackupProtectionSQL
-	removeSQL := buildRemoveBackupProtectionSQL()
-	assert.Contains(t, removeSQL, "remove_checker.backup.")
 }
 
 // mockSQLExecutor is a mock implementation of SQLExecutor for testing
@@ -961,4 +865,108 @@ func (m *mockSQLExecutor) Exec(ctx context.Context, sql string, opts executor.Op
 
 func (m *mockSQLExecutor) ExecTxn(ctx context.Context, execFunc func(executor.TxnExecutor) error, opts executor.Options) error {
 	return nil
+}
+
+// Exercise the backup lifecycle through the real control parser, TN handler and
+// checkpoint cleaner. Only the SQL transport is replaced.
+func TestBackupProtectionOverlap(t *testing.T) {
+	ctx := t.Context()
+	ioutil.Start("")
+	opts := config.WithLongScanAndCKPOptsAndQuickGC(nil)
+	// Drive GC synchronously at each interleaving, without a competing timer.
+	opts.GCCfg.ScanGCInterval = time.Hour
+	h, err := rpc.NewTAEHandle(ctx, t.TempDir(), nil, opts)
+	require.NoError(t, err)
+	defer opts.Fs.Close(ctx)
+	defer h.HandleClose(ctx)
+	db := h.GetDB()
+	cleaner := db.DiskCleaner.GetCleaner()
+	require.True(t, cleaner.GCEnabled())
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	exec := &mockSQLExecutor{execFunc: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
+		param := strings.TrimSuffix(strings.TrimPrefix(sql, "select mo_ctl('dn','DiskCleaner','"), "')")
+		req, err := ctl.IsValidArg(param, &process.Process{Ctx: ctx})
+		if err != nil {
+			return executor.Result{}, err
+		}
+		var resp api.TNStringResponse
+		if _, err = h.HandleDiskCleaner(ctx, txn.TxnMeta{}, req, &resp); err != nil {
+			return executor.Result{}, err
+		}
+		if resp.ReturnStr != "OK" {
+			return executor.Result{}, fmt.Errorf("unexpected TN response %q", resp.ReturnStr)
+		}
+		return protectionResponse(mp, protectionOK)
+	}}
+	files := make(map[string]struct{})
+	for i := range 2 {
+		tx, err := db.StartTxn(nil)
+		require.NoError(t, err)
+		database, err := testutil.CreateDatabase2(ctx, tx, fmt.Sprintf("point%d", i))
+		require.NoError(t, err)
+		schema := catalog.MockSchemaAll(2, 0)
+		rel, err := testutil.CreateRelation2(ctx, tx, database, schema)
+		require.NoError(t, err)
+		rows := testutils.MockSchemaBatch(schema, 10)
+		defer rows.Close()
+		require.NoError(t, rel.Append(ctx, rows))
+		require.NoError(t, tx.Commit(ctx))
+		forceBackupProtectionCheckpoint(t, &testutil.TestEngine{DB: db, T: t})
+		cp := db.BGCheckpointRunner.MaxIncrementalCheckpoint()
+		objects, _, err := logtail.LoadCheckpointEntriesFromKey(ctx, "", opts.Fs, cp.GetLocation(), cp.GetVersion(), nil, &types.TS{})
+		require.NoError(t, err)
+		require.NotEmpty(t, objects)
+		for _, object := range objects {
+			files[object.Location.Name().String()] = struct{}{}
+		}
+	}
+	require.NoError(t, db.DiskCleaner.FlushQueue(ctx))
+	checkGC := func(t *testing.T) {
+		t.Helper()
+		require.NoError(t, cleaner.Process(ctx, nil))
+		for name := range files {
+			_, err := opts.Fs.StatFile(ctx, name)
+			require.NoError(t, err, name)
+		}
+	}
+	for first := range 2 {
+		t.Run(fmt.Sprintf("cancel_%d_first", first), func(t *testing.T) {
+			var cancel [2]context.CancelFunc
+			var done [2]chan error
+			for i := range 2 {
+				job, stop := context.WithCancel(t.Context())
+				cancel[i] = stop
+				done[i] = make(chan error, 1)
+				ready := make(chan struct{})
+				go func() {
+					done[i] <- withBackupProtection(job, exec, executor.Options{}, func(ctx context.Context) error {
+						close(ready)
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					close(done[i])
+				}()
+				defer func() {
+					stop()
+					<-done[i]
+				}()
+				select {
+				case <-ready:
+				case err := <-done[i]:
+					t.Fatalf("registration failed: %v", err)
+				}
+			}
+			checkGC(t)
+			cancel[first]()
+			require.ErrorIs(t, <-done[first], context.Canceled)
+			_, _, active := cleaner.GetBackupProtection()
+			require.True(t, active, "cleanup removed the other backup's protection")
+			checkGC(t)
+			cancel[1-first]()
+			require.ErrorIs(t, <-done[1-first], context.Canceled)
+			_, _, active = cleaner.GetBackupProtection()
+			require.False(t, active)
+		})
+	}
 }

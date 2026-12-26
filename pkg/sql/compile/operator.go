@@ -136,6 +136,7 @@ func mergeReceiverChannelBufferSize(s *Scope) int {
 type operatorDupContext struct {
 	shufflePools       map[*shuffle.Shuffle]*shuffle.ShufflePool
 	hashJoinMailboxes  map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox
+	hashJoinFacts      map[*hashjoin.HashJoin]*hashjoin.ListFacts
 	loopJoinMailboxes  map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox
 	dedupJoinMailboxes map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox
 	windowTotals       map[*window.Window]*window.TotalExchange
@@ -145,6 +146,7 @@ func newOperatorDupContext() *operatorDupContext {
 	return &operatorDupContext{
 		shufflePools:       make(map[*shuffle.Shuffle]*shuffle.ShufflePool),
 		hashJoinMailboxes:  make(map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox),
+		hashJoinFacts:      make(map[*hashjoin.HashJoin]*hashjoin.ListFacts),
 		loopJoinMailboxes:  make(map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox),
 		dedupJoinMailboxes: make(map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox),
 		windowTotals:       make(map[*window.Window]*window.TotalExchange),
@@ -192,6 +194,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.JoinDiagnostic = t.JoinDiagnostic
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinMapRefCnt = t.JoinMapRefCnt
+		op.NullAwareOuter = t.NullAwareOuter
 		if t.IsShuffle && t.ShuffleIdx == -1 {
 			op.ShuffleIdx = int32(index)
 		} else {
@@ -214,6 +217,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		op.TrackNullKeys = t.TrackNullKeys
 		op.LocalDomain, op.LocalDomainID, op.LocalDomainSources = t.LocalDomain, t.LocalDomainID, t.LocalDomainSources
+		op.MarkWitnessCond = t.MarkWitnessCond
 		op.SetInfo(&info)
 		return op
 
@@ -243,6 +247,8 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ExistenceOnly = t.ExistenceOnly
 		op.JoinType = t.JoinType
 		op.IsRightJoin = t.IsRightJoin
+		op.NullAwareOuter = t.NullAwareOuter
+		op.NullAwareList = t.NullAwareList
 		op.NonEqCond = t.NonEqCond
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinDiagnostic = t.JoinDiagnostic
@@ -271,6 +277,18 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		if t.ShuffleIdx == -1 {
 			op.ShuffleIdx = int32(index)
 		}
+		if t.IsShuffle && t.NullAwareOuter && t.ShuffleIdx == -1 {
+			// The copies are the buckets of one local shuffle join: they share
+			// "the list has a row".
+			facts := dupCtx.hashJoinFacts[t]
+			if facts == nil {
+				facts = hashjoin.NewListFacts(maxParallel)
+				dupCtx.hashJoinFacts[t] = facts
+			}
+			op.Facts = facts
+		} else if t.Facts != nil {
+			op.Facts = t.Facts // a bucket of the layout that crosses pipelines
+		}
 		op.SpillThreshold = t.SpillThreshold
 		op.SetInfo(&info)
 		return op
@@ -285,6 +303,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
+		op.NullAware = t.NullAware
 		if t.JoinType == plan.Node_OUTER && maxParallel > 1 {
 			mailbox := dupCtx.loopJoinMailboxes[t]
 			if mailbox == nil {
@@ -532,9 +551,12 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SetInfo(&info)
 		return op
 	case vm.Connector:
+		srcConn := sourceOp.(*connector.Connector)
 		op := connector.NewArgument()
-		op.Reg = sourceOp.(*connector.Connector).Reg
-		op.MergeSmallBatches = sourceOp.(*connector.Connector).MergeSmallBatches
+		op.Reg = srcConn.Reg
+		op.MergeSmallBatches = srcConn.MergeSmallBatches
+		op.PreserveQueuedPrefixOnError = srcConn.PreserveQueuedPrefixOnError
+		op.WaitForConsumer = srcConn.WaitForConsumer
 		op.SetInfo(&info)
 		return op
 	case vm.Shuffle:
@@ -561,6 +583,8 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(sourceArg.RuntimeFilterSpec)
 		op.CurrentShuffleIdx = int32(index)
 		op.DrainAllBuckets = sourceArg.DrainAllBuckets
+		op.CopyNullKey = sourceArg.CopyNullKey
+		op.SendRowMark = sourceArg.SendRowMark
 		op.OwnedOutput = sourceArg.OwnedOutput
 		op.OwnedColumnCount = sourceArg.OwnedColumnCount
 		op.StringHashKey = sourceArg.StringHashKey
@@ -580,6 +604,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.FuncId = sourceArg.FuncId
 		op.MaterializedSource = sourceArg.MaterializedSource
 		op.KeyFilterSpecs = sourceArg.KeyFilterSpecs
+		op.PreserveQueuedPrefixOnError = sourceArg.PreserveQueuedPrefixOnError
 		op.LocalRegs = make([]*process.WaitRegister, len(sourceArg.LocalRegs))
 		op.RemoteRegs = make([]colexec.ReceiveInfo, len(sourceArg.RemoteRegs))
 		for j := range op.LocalRegs {
@@ -690,6 +715,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ReadPolicy = t.ReadPolicy
 		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.DictOutput = t.DictOutput
+		op.GroupHaving = t.GroupHaving
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -1632,6 +1658,33 @@ func constructTop(node *plan.Node, topN *plan.Expr) *top.Top {
 	return arg
 }
 
+// For a matched INNER row, both sides of a direct same-type integer
+// equality have the same representation. Project it from the probe batch
+// so the build need not retain or gather a key-only payload. Never apply
+// this to matched strings (collation, padding) or an unmatched row.
+func projectMatchedIntegerKeys(arg *hashjoin.HashJoin) {
+	if !arg.IsInner() || !arg.HashOnPK || arg.NonEqCond != nil || arg.OwnsConstantFilterDiagnostics || arg.JoinDiagnostic != nil || arg.IsRightJoin || len(arg.EqConds) != 2 {
+		return
+	}
+	for i, l := range arg.EqConds[0] {
+		r := arg.EqConds[1][i]
+		lc, rc := l.GetCol(), r.GetCol()
+		if lc == nil || rc == nil || lc.RelPos != 0 || rc.RelPos != 1 || l.Typ.Id != r.Typ.Id || !types.T(l.Typ.Id).IsInteger() || lc.ColPos < 0 || rc.ColPos < 0 ||
+			int(lc.ColPos) >= len(arg.LeftTypes) || int(rc.ColPos) >= len(arg.RightTypes) {
+			continue
+		}
+		left, right := arg.LeftTypes[lc.ColPos], arg.RightTypes[rc.ColPos]
+		if left.Oid != types.T(l.Typ.Id) || !left.Eq(right) {
+			continue
+		}
+		for j, col := range arg.ResultCols {
+			if col.Rel == 1 && col.Pos == rc.ColPos {
+				arg.ResultCols[j] = colexec.NewResultPos(0, lc.ColPos)
+			}
+		}
+	}
+}
+
 func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Type, proc *process.Process) *hashjoin.HashJoin {
 	result := make([]colexec.ResultPos, len(node.ProjectList))
 	for i, expr := range node.ProjectList {
@@ -1646,6 +1699,9 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg := hashjoin.NewArgument()
 	arg.JoinType = node.JoinType
 	arg.IsRightJoin = node.IsRightJoin
+	if isNullAwareAnti(node) {
+		arg.NullAwareOuter, arg.NullAwareList = node.NullAwareOuter, node.NullAwareList
+	}
 	arg.LeftTypes = left_types
 	arg.RightTypes = right_types
 	arg.ResultCols = result
@@ -1657,6 +1713,7 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.EqConds = constructJoinConditions(eqConds, proc)
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
+	projectMatchedIntegerKeys(arg)
 	// ASOF groups rows by equality keys only.  A table primary key may also
 	// contain the temporal column, so it does not prove that an equality-key
 	// group contains a single row.
@@ -1727,7 +1784,53 @@ func constructBroadcastHashMarkJoin(
 	return arg
 }
 
-func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc *process.Process) *dedupjoin.DedupJoin {
+// labelAssignments gives each assignment to an ENUM or SET column the labels of
+// the column, by which the dedup join checks the number. The type of the
+// expression itself can lack them, or can have those of the column that it reads.
+// Without check they get no labels, so that nothing is checked, also on another CN.
+func labelAssignments(exprs []*plan.Expr, cols []int32, targets []*plan.Expr, check bool) []*plan.Expr {
+	labeled := exprs
+	for i, col := range cols {
+		if i >= len(exprs) || int(col) >= len(targets) {
+			break // reported by DedupJoin.Prepare
+		}
+		target := targets[col].Typ
+		if !check {
+			target.Enumvalues = ""
+		}
+		oid := types.T(target.Id)
+		if oid != types.T_uint64 && oid != types.T_enum ||
+			exprs[i].Typ.Enumvalues == target.Enumvalues && exprs[i].Typ.GetEnumEncoding() == target.GetEnumEncoding() {
+			continue
+		}
+		if &labeled[0] == &exprs[0] {
+			labeled = slices.Clone(exprs)
+		}
+		expr := *exprs[i]
+		expr.Typ.Enumvalues = target.Enumvalues
+		if oid == types.T_enum {
+			expr.Typ.Charset = target.Charset // the encoding of the labels
+		}
+		labeled[i] = &expr
+	}
+	return labeled
+}
+
+// unknownLabelError is the error of a statement whose ON DUPLICATE KEY UPDATE
+// clause left a number without a label in an ENUM or SET column. Keep the summary
+// out of Run: with it on the stack there, half of the processes ran some upserts slower.
+func (c *Compile) unknownLabelError(ctx context.Context) error {
+	summary := c.proc.GetODKUResultSummary()
+	if summary.UnknownEnumNumber != 0 {
+		return moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for ENUM value: '%d'", summary.UnknownEnumNumber))
+	}
+	if summary.UnknownSetNumber != 0 {
+		return moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for SET value: '%d'", summary.UnknownSetNumber))
+	}
+	return nil
+}
+
+func constructDedupJoin(node, left *plan.Node, leftTypes, rightTypes []types.Type, proc *process.Process) *dedupjoin.DedupJoin {
 	result := make([]colexec.ResultPos, len(node.ProjectList))
 	for i, expr := range node.ProjectList {
 		result[i].Rel, result[i].Pos = constructJoinResult(expr, proc)
@@ -1757,7 +1860,8 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 		arg.UpdateRowChecks = node.DedupJoinCtx.UpdateRowChecks
 		arg.CheckInsertFK = node.DedupJoinCtx.CheckInsertFk
 		arg.UpdateColIdxList = node.DedupJoinCtx.UpdateColIdxList
-		arg.UpdateColExprList = node.DedupJoinCtx.UpdateColExprList
+		arg.UpdateColExprList = labelAssignments(
+			node.DedupJoinCtx.UpdateColExprList, node.DedupJoinCtx.UpdateColIdxList, left.ProjectList, node.DedupJoinCtx.CheckLabels)
 		if node.DedupJoinCtx.AuxiliaryRowIdCol != nil {
 			arg.AuxiliaryRowIdColIdx = node.DedupJoinCtx.AuxiliaryRowIdCol.ColPos + 1
 		}
@@ -3018,8 +3122,16 @@ func constructDispatchLocalAndRemote(idx int, target []*Scope, source *Scope) (b
 	return hasRemote, arg
 }
 
+// isNullAwareListShuffle reports whether the shuffle of one input of a join
+// carries the list of a null-aware ANTI join: the right input, or the left
+// one after the planner made the join a RIGHT ANTI join.
+func isNullAwareListShuffle(node *plan.Node, left bool) bool {
+	return isNullAwareAnti(node) && left == node.IsRightJoin
+}
+
 func constructShuffleOperatorForJoin(bucketNum int32, node *plan.Node, left bool) *shuffle.Shuffle {
 	arg := shuffle.NewArgument()
+	arg.CopyNullKey = node.NullAwareList && isNullAwareListShuffle(node, left)
 	var expr *plan.Expr
 	cond := node.OnList[node.Stats.HashmapStats.ShuffleColIdx]
 	switch condImpl := cond.Expr.(type) {
@@ -3223,6 +3335,7 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.OwnsConstantFilterDiagnostics = containsStatementInvariantDiagnosticInList(proc, node.OnList)
 	arg.JoinType = node.JoinType
+	arg.NullAware = isNullAwareAnti(node)
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag
@@ -3232,6 +3345,12 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 		panic("wrong joinmap tag!")
 	}
 	return arg
+}
+
+// isNullAwareAnti reports an ANTI join that counts an UNKNOWN condition as a
+// match. Only LoopJoin implements it, so such a join never takes a hash path.
+func isNullAwareAnti(node *plan.Node) bool {
+	return node.JoinType == plan.Node_ANTI && (node.NullAwareOuter || node.NullAwareList)
 }
 
 func constructJoinBuildOperator(
@@ -3313,7 +3432,9 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
 			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
 			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
-		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
+		// A null-aware ANTI join tracks NULL keys of its list build.
+		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly || arg.NullAwareList && !arg.IsRightJoin
+		ret.NullAwareOuter = arg.NullAwareOuter && arg.IsRightJoin
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
 		}
@@ -3404,7 +3525,8 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
-		ret.TrackNullKeys = arg.IsMark()
+		ret.TrackNullKeys = arg.IsMark() || arg.NullAwareList && !arg.IsRightJoin
+		ret.NullAwareOuter = arg.NullAwareOuter && arg.IsRightJoin
 		if len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(arg.RuntimeFilterSpecs[0])
 		}

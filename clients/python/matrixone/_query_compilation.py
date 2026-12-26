@@ -12,11 +12,11 @@ from typing import cast
 
 from sqlalchemy.sql import visitors
 from sqlalchemy import inspect, select
-from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.exc import CompileError, InvalidRequestError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement
-from sqlalchemy.sql.selectable import FromClause, SelectBase
-from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnClause, ColumnElement, Label, _anonymous_label
+from sqlalchemy.sql.selectable import CTE, FromClause, Select, SelectBase
+from sqlalchemy.sql.compiler import SQLCompiler, prefix_anon_map
 
 from ._sql_literals import substitute_parameters
 from ._telemetry import phase
@@ -37,47 +37,54 @@ def _same_value(left, right):
 class _StatementBindings:
     def __init__(self):
         self.active = True
-        self.values, self.definitions, self.ctes = {}, {}, {}
+        self.definitions, self.ctes = {}, {}
+        self.position = 0
+        self.native_ctes = None
+        self.anon_map = prefix_anon_map()
+        self.dialect = None
 
-    def wrap(self, bind):
-        if bind.callable is None or hasattr(bind, '_matrixone_original_bind'):
+    def prepare(self, bind, params):
+        # Check each occurrence before SQLAlchemy collapses same-name binds
+        # into one parameter. Only the value is shared, never the operator
+        # (e.g. the empty-set expansion differs for IN and NOT IN).
+        if hasattr(bind, '_matrixone_original_bind'):
             return bind
-        original = bind.callable
-        key = bind.key, id(original)
+        if params and bind.key in params:
+            bind = bind._with_value(params[bind.key], maintain_key=True, required=False)
+        if bind.required:
+            return bind  # Let SQLAlchemy report the missing public key.
+        previous = self.definitions.get(bind.key)
+        if previous is not None:
+            original = previous._matrixone_original_bind
+            if original is not bind and not self._compatible(original, bind):
+                raise InvalidRequestError(
+                    'Conflicting definitions for bind %r across query fragments; use unique names, '
+                    'reuse one bind, or execute a full SQLAlchemy statement' % bind.key
+                )
 
-        def value():
-            if key not in self.values:
-                self.values[key] = original()
-            return self.values[key]
+        # Private positional keys cannot collide with escaped user names
+        # or the numbered suffixes SQLAlchemy generates for IN lists.
+        prepared = bind._clone(maintain_key=True)
+        prepared.key = f'p{self.position}'
+        self.position += 1
+        prepared._matrixone_original_bind = bind
+        if bind.callable is not None:
+            prepared.callable = previous.callable if previous is not None else lru_cache(maxsize=1)(bind.callable)
+        self.definitions[bind.key] = prepared
+        return prepared
 
-        clone = bind._clone(maintain_key=True)
-        clone.callable = value
-        clone._matrixone_original_bind = bind
-        return clone
-
-    def register(self, definitions):
-        for bind, value in definitions:
-            original = getattr(bind, '_matrixone_original_bind', bind)
-            previous = self.definitions.get(original.key)
-            if previous is not None:
-                other, old_value = previous
-                same_type = original.type is other.type
-                if not same_type:
-                    left, right = original.type._static_cache_key, other.type._static_cache_key
-                    same_type = isinstance(left, tuple) and isinstance(right, tuple) and _same_value(left, right)
-                if not (
-                    same_type
-                    and original.callable is other.callable
-                    and original.required == other.required
-                    and original.expanding == other.expanding
-                    and original.literal_execute == other.literal_execute
-                    and _same_value(value, old_value)
-                ):
-                    raise InvalidRequestError(
-                        'Conflicting definitions for bind %r across query fragments; use unique names, '
-                        'reuse one bind, or execute a full SQLAlchemy statement' % original.key
-                    )
-            self.definitions[original.key] = original, value
+    @staticmethod
+    def _compatible(left, right):
+        if left.type is not right.type:
+            a, b = left.type._static_cache_key, right.type._static_cache_key
+            if not (isinstance(a, tuple) and isinstance(b, tuple) and _same_value(a, b)):
+                return False
+        return (
+            left.callable is right.callable
+            and left.expanding == right.expanding
+            and left.literal_execute == right.literal_execute
+            and _same_value(left.value, right.value)
+        )
 
 
 def statement_compilation(function):
@@ -87,16 +94,21 @@ def statement_compilation(function):
     def run(*args, **kwargs):
         current = _compilation.get()
         if current is not None and current.active:
-            return function(*args, **kwargs)
+            # Nested SDK queries share bind values but own their WITH lists.
+            previous, current.native_ctes = current.native_ctes, None
+            try:
+                return function(*args, **kwargs)
+            finally:
+                current.native_ctes = previous
         current = _StatementBindings()
         token = _compilation.set(current)
         try:
             return function(*args, **kwargs)
         finally:
             current.active = False
-            current.values.clear()
             current.definitions.clear()
             current.ctes.clear()
+            current.native_ctes = current.anon_map = current.dialect = None
             _compilation.reset(token)
 
     return run
@@ -171,10 +183,155 @@ def selectable_of(source):
     return source if isinstance(source, FromClause) else None
 
 
+def _cte_definition(source):
+    while source._cte_alias is not None:
+        source = source._cte_alias
+    return source
+
+
+def _cte_name(source, anon_map):
+    name = source.name
+    return name.apply_map(anon_map) if isinstance(name, _anonymous_label) else name
+
+
+class _NativeWith(ClauseElement):
+    """One ordered set of SQLAlchemy definitions for an SDK SELECT."""
+
+    inherit_cache = False
+
+    def __init__(self, sources):
+        self.sources = dict.fromkeys(_cte_definition(s) for s in sources if isinstance(s, CTE))
+
+    def add(self, source, params):
+        if params:
+            # SQLAlchemy compares shared CTEs by their definitions. Materialize
+            # only their own overrides, including those of shared dependencies.
+            consumed = {}
+
+            def apply_value(bind):
+                if bind.key in params:
+                    bind.value = consumed[bind.key] = params[bind.key]
+                    bind.required = False
+                    bind.callable = None
+
+            clone = visitors.cloned_traverse(source, {'maintain_key': True}, {'bindparam': apply_value})
+            if consumed:
+                # Preserve outer precedence over nested statement.params().
+                clone.element = clone.element.params(consumed)
+                source = clone
+        self.sources[source] = None
+
+
+@compiles(_NativeWith)
+def _compile_native_with(clause, compiler, **kwargs):
+    # Supply the outer SELECT scope without compiling the SDK's SELECT body.
+    # SQLAlchemy resolves shared dependencies, recursion and bind order once.
+    compiler.stack.append(compiler._default_stack_entry)
+    try:
+        for source in clause.sources:
+            compiler.visit_cte(source)
+        return compiler._render_cte_clause()
+    finally:
+        compiler.stack.pop()
+
+
+def collect_native_ctes(sources):
+    scope = _compilation.get()
+    scope.native_ctes = _NativeWith(sources)
+    return scope.native_ctes
+
+
+def _cte_from(source, anon_map):
+    from ._sql_literals import sql_identifier
+
+    definition = _cte_definition(source)
+    name = sql_identifier(_cte_name(definition, anon_map))
+    if definition is not source:
+        return f'{name} AS {sql_identifier(_cte_name(source, anon_map))}'
+    return name
+
+
 def compile_from(source):
     """FROM binds use the same processors and literal owner as expressions."""
     selectable = selectable_of(source)
+    if isinstance(selectable, CTE):
+        scope = _compilation.get()
+        return _cte_from(selectable, scope.anon_map if scope is not None else prefix_anon_map())
     return compile_expression(source if selectable is None else selectable, asfrom=True)
+
+
+def _invalid_alias_dependency(expression, owner):
+    # Inspect the mapped expression before adaptation. A missing column may
+    # resolve to any intermediate alias, not just the mapper's physical table.
+    tables = owner.mapper.tables
+    allowed = owner.selectable._from_objects
+    adapter = owner._adapter
+    pending = [(expression, None)]
+    while pending:
+        node, scope = pending.pop()
+        if isinstance(node, ColumnClause):
+            if node.table is None:
+                continue
+            target = adapter.columns[node]
+            if node.table not in tables:
+                # A name match alone cannot move a lookup column to the owner.
+                if target.table in allowed and not target.shares_lineage(node):
+                    return True
+                continue
+            if scope is not None and not scope._auto_correlate:
+                if scope._correlate_except is not None:
+                    if node.table in scope._correlate_except:
+                        continue
+                elif node.table not in scope._correlate:
+                    continue
+                elif adapter.columns[node.table] not in allowed:
+                    # Explicit correlation adapts the FROM separately from its columns.
+                    return True
+            if target.table not in allowed:
+                return True
+        elif isinstance(node, Select):
+            # Correlation is local to each SELECT. An inner SELECT can
+            # explicitly reference an ancestor past a local correlate(None).
+            pending.extend((child, node) for child in node.get_children())
+        elif not isinstance(node, FromClause) or isinstance(node, ColumnElement):
+            pending.extend((child, scope) for child in node.get_children())
+    return False
+
+
+def mapped_label(field):
+    """Resolve a mapped property even when an explicit label dropped its ORM key."""
+    owner = field._annotations.get('parententity')
+    if owner is None:
+        owner = field._propagate_attrs.get('plugin_subject')
+    if not hasattr(owner, 'mapper'):
+        return None, None
+    columns = owner.mapper.columns
+    mapped = columns.get(field._annotations.get('proxy_key'))
+    if mapped is None:
+        mapped = columns.corresponding_column(field)
+    return owner, mapped
+
+
+def validate_alias_field(field):
+    if isinstance(field, Label):
+        owner, mapped = mapped_label(field)
+        column = field.element
+    else:
+        owner = field._annotations.get('parententity')
+        mapped = column = field
+    if mapped is None or not getattr(owner, 'is_aliased_class', False):
+        return
+
+    if isinstance(column, ColumnClause):
+        # Materialized outputs need no original inputs, even after a CTE rename.
+        if column.table is None or column.table in owner.selectable._from_objects:
+            return
+        if isinstance(field, Label) and owner.selectable.corresponding_column(column) is not None:
+            return
+    elif not _invalid_alias_dependency(mapped, owner):
+        return
+    name = field._annotations.get('proxy_key', field.name)
+    raise ValueError(f'{name} is unavailable on the query source')
 
 
 def adapt_expression(expression, source, target):
@@ -189,8 +346,15 @@ def adapt_expression(expression, source, target):
         # Explicit correlate/correlate_except also contain annotated FROMs.
         if isinstance(element, FromClause) and element._deannotate() is original:
             return target
+        if isinstance(element, CTE):
+            # A separate WITH definition owns its sources and identity.
+            return element
+        if isinstance(element, Label):
+            validate_alias_field(element)
         table = getattr(element, 'table', None)
         if table is not None and table._deannotate() is original:
+            # Replacement columns no longer carry the original ORM owner.
+            validate_alias_field(element)
             return target.corresponding_column(element)
         return None
 
@@ -213,7 +377,7 @@ def _capture_expression(element, compiler, **kwargs):
     compiler._matrixone_capture_active = True
     try:
         # Do not inherit the wrapper label's within_label_clause flag.
-        sql = compiler.process(element.fragment, within_columns_clause=element.projection, render_postcompile=True)
+        sql = compiler.process(element.fragment, within_columns_clause=element.projection)
         return element.start + sql + element.end
     finally:
         compiler._matrixone_capture_active = False
@@ -230,55 +394,126 @@ class _ExpressionCompilerMixin:
     def __init__(self, *args, _matrixone_bindings=None, _matrixone_capture_active=True, **kwargs):
         self._matrixone_bindings = _matrixone_bindings
         self._matrixone_capture_active = _matrixone_capture_active
-        self._matrixone_definitions = None
-        self._matrixone_expanded_state = None
+        self._matrixone_ctes = (
+            _matrixone_bindings.native_ctes
+            if not _matrixone_capture_active and _matrixone_bindings is not None
+            else None
+        )
         super().__init__(*args, **kwargs)
 
-    def _process_parameters_for_postcompile(self, *args, **kwargs):
-        state = super()._process_parameters_for_postcompile(*args, **kwargs)
-        # 1.4's debug render_postcompile mutates bind_names incorrectly
-        # for tuple IN; retain the actual execution expansion result.
-        self._matrixone_expanded_state = state
-        return state
+    def process(self, obj, **kwargs):
+        # SQLAlchemy creates a new name allocator for each fragment compiler.
+        # Projection, FROM and ON must agree on names for the same aliases.
+        bindings = self._matrixone_bindings
+        if bindings is not None:
+            self.anon_map = bindings.anon_map
+        return super().process(obj, **kwargs)
+
+    def visit_cte(self, cte, asfrom=False, **kwargs):
+        if self._matrixone_ctes is None:
+            return super().visit_cte(cte, asfrom=asfrom, **kwargs)
+
+        # An alias names a FROM reference, never a new WITH definition.
+        source = _cte_definition(cte)
+        if self._local_cte(source, kwargs.get('cte_opts')):
+            super().visit_cte(source, **kwargs)
+        else:
+            self._matrixone_ctes.add(source, getattr(self, '_collected_params', None))
+        return _cte_from(cte, self.anon_map) if asfrom else None
+
+    def _local_cte(self, source, options):
+        # SQLAlchemy owns nested scopes. nest_here is supplied only on the
+        # declaration; subsequent references inherit the compiler's binding.
+        if self.ctes is not None and source._get_reference_cte() in self.level_name_by_cte:
+            return True
+        if options is not None and options.nesting:
+            return True
+        return source.nesting and source not in self._matrixone_ctes.sources
+
+    def visit_label(self, label, **kwargs):
+        if isinstance(label, Label):
+            validate_alias_field(label)
+        return super().visit_label(label, **kwargs)
+
+    def visit_column(self, column, **kwargs):
+        validate_alias_field(column)
+        return super().visit_column(column, **kwargs)
 
     def visit_bindparam(self, bindparam, **kwargs):
         if not self._matrixone_capture_active:
-            # Synthetic FROMs establish scope, not executable parameters.
             return 'NULL'
         if self._matrixone_bindings is not None and self._matrixone_bindings.active:
-            bindparam = self._matrixone_bindings.wrap(bindparam)
+            bindparam = self._matrixone_bindings.prepare(bindparam, getattr(self, '_collected_params', None))
         return super().visit_bindparam(bindparam, **kwargs)
 
-    def construct_params(self, *args, **kwargs):
-        # SQLAlchemy also owns statement-level params() (2.1+) and
-        # callable/default values. Validate without evaluating them twice.
-        kwargs['_check'] = True
-        parameters = super().construct_params(*args, **kwargs)
-        if self._matrixone_definitions is None:
-            # Capture before 1.4 rewrites expanding binds; this is the
-            # effective parameter map, including 2.1 statement overrides.
-            self._matrixone_definitions = [
-                (
-                    self.binds.get(name, bind),
-                    parameters.get(self.escaped_bind_names.get(name, name), parameters.get(name)),
-                )
-                for bind, name in self.bind_names.items()
-            ]
-        return parameters
-
     def visit_select(self, select_stmt, **kwargs):
-        if not self._matrixone_capture_active and getattr(select_stmt, '_params', None):
-            # Synthetic FROMs must not publish their statement-level
-            # parameter overrides into the captured expression either.
-            select_stmt = select_stmt._generate()
-            select_stmt._params = None
+        if (
+            self._matrixone_ctes is not None
+            and self.stack
+            and self.positiontup is not None
+            and 'visiting_cte' not in kwargs
+        ):
+            # SQLAlchemy 1.4 places WITH binds by nesting depth, which cannot
+            # distinguish sibling SELECTs. Collect each body after its own WITH.
+            previous, self.positiontup = self.positiontup, []
+            body = []
+            target = kwargs.pop('positional_names', previous)
+            try:
+                sql = super().visit_select(select_stmt, positional_names=body, **kwargs)
+                target.extend(self.positiontup)
+                target.extend(body)
+                return sql
+            finally:
+                self.positiontup = previous
         return super().visit_select(select_stmt, **kwargs)
+
+
+def _scope_params(visit):
+    """Limit SQLAlchemy 2.1 statement overrides to their own subtree."""
+
+    @wraps(visit)
+    def scoped(self, statement, *args, **kwargs):
+        if self._matrixone_bindings is None or not getattr(statement, '_params', None):
+            return visit(self, statement, *args, **kwargs)
+        previous = self._collected_params
+        try:
+            return visit(self, statement, *args, **kwargs)
+        finally:
+            self._collected_params = previous
+
+    return scoped
 
 
 @lru_cache(maxsize=16)
 def _expression_compiler(base):
     # Cache immutable backend adapters only, never a query, engine or bindings.
-    return type('MatrixOneExpression_' + base.__name__, (_ExpressionCompilerMixin, base), {})
+    cls = type('MatrixOneExpression_' + base.__name__, (_ExpressionCompilerMixin, base), {})
+    if hasattr(base, '_add_to_params'):
+        for kind in ('select', 'compound_select', 'textual_select', 'textclause', 'function', 'tstring'):
+            name = 'visit_' + kind
+            setattr(cls, name, _scope_params(getattr(cls, name)))
+    return cls
+
+
+def _fragment_dialect(dialect, bindings):
+    # One default dialect per statement keeps SQLAlchemy's processor cache
+    # local to the statement and avoids rebuilding it for each fragment.
+    if dialect is None:
+        if bindings is not None and bindings.dialect is not None:
+            return bindings.dialect
+        from .sqlalchemy_ext.dialect import MatrixOneDialect
+
+        dialect = MatrixOneDialect(paramstyle='qmark')
+        if bindings is not None:
+            bindings.dialect = dialect
+    else:
+        # Preserve caller-supplied types without changing the engine dialect.
+        dialect = copy.copy(dialect)
+        dialect.paramstyle = 'qmark'
+        dialect.positional = True
+        dialect.identifier_preparer = dialect.preparer(dialect)
+    dialect.statement_compiler = _expression_compiler(dialect.statement_compiler)
+    return dialect
 
 
 @_compiler_boundary
@@ -303,54 +538,46 @@ def compile_expression(
     if target is None and alias and source is not None:
         target = source.alias(alias)
     expression = adapt_expression(expression, source, target)
-    from .sqlalchemy_ext.dialect import MatrixOneDialect
-
-    if compiler_dialect is None:
-        compiler_dialect = MatrixOneDialect(paramstyle='qmark')
-    else:
-        # A string-producing API owns literal substitution, not DBAPI percent
-        # expansion. Preserve the supplied dialect's types without mutating it.
-        compiler_dialect = copy.copy(compiler_dialect)
-        compiler_dialect.paramstyle = 'qmark'
-        compiler_dialect.positional = True
-        compiler_dialect.identifier_preparer = compiler_dialect.preparer(compiler_dialect)
+    compiler_dialect = _fragment_dialect(compiler_dialect, _bindings)
     contextual = outer_froms and any(isinstance(node, SelectBase) for node in visitors.iterate(expression))
+    # Only a top-level label can emit AS. Propagating this flag through
+    # arithmetic or function arguments would label their operands as well.
+    projection = projection and isinstance(expression, Label)
     capture = _ExpressionCapture(expression, projection) if contextual else None
-
-    compiler_dialect = copy.copy(compiler_dialect)
-    compiler_dialect.statement_compiler = _expression_compiler(compiler_dialect.statement_compiler)
     statement = select(capture).select_from(*outer_froms) if capture is not None else expression
     compiled = cast(
         SQLCompiler,
         ClauseElement.compile(
             statement,
             dialect=compiler_dialect,
-            compile_kwargs={'render_postcompile': True, 'within_columns_clause': projection, 'asfrom': asfrom},
+            compile_kwargs={'within_columns_clause': projection, 'asfrom': asfrom},
             _matrixone_bindings=_bindings,
             _matrixone_capture_active=capture is None,
         ),
     )
-    # SQLAlchemy owns expression syntax; our shared renderer owns value quoting.
-    expanded = compiled._matrixone_expanded_state
-    parameters = getattr(expanded, 'parameters', getattr(expanded, 'additional_parameters', None))
-    if parameters is None:
-        parameters = compiled.params
-    if _bindings is not None and _bindings.active:
-        _bindings.register(compiled._matrixone_definitions or ())
-    processors = dict(compiled._bind_processors)
-    if expanded is not None:
-        processors.update(expanded.processors)
+    if capture is not None and compiled.ctes:
+        # Dropping a WITH from the wrapper can redirect a mutation to a
+        # physical table with the same name.
+        raise ValueError('Cannot discard a CTE definition outside the captured expression')
+    # Use the execution expansion result directly. Debug rendering rewrites
+    # compiler state and can lose callable or tuple values on SQLAlchemy 1.4.
+    parameters = compiled.construct_params(escape_names=False)
+    processors = compiled._bind_processors
+    sql, positions = str(compiled), compiled.positiontup
+    if compiled.post_compile_params or compiled.literal_execute_params:
+        expanded = compiled._process_parameters_for_postcompile(parameters)
+        sql, positions = expanded.statement, expanded.positiontup
+        processors = {**processors, **expanded.processors}
     values = []
-    for key in compiled.positiontup or ():
-        parameter_key = key if expanded is not None else compiled.escaped_bind_names.get(key, key)
-        value = parameters[parameter_key]
+    for key in positions or ():
+        value = parameters[key]
         processor = processors.get(key)
         if processor is not None:
             if not callable(processor):
                 raise ValueError('Unexpanded composite SQL parameter')
             value = processor(value)
         values.append(value)
-    sql = substitute_parameters(str(compiled), values)
+    sql = substitute_parameters(sql, values)
     if capture is not None:
         if sql.count(capture.start) != 1 or sql.count(capture.end) != 1:
             raise ValueError('Ambiguous contextual SQL expression capture')

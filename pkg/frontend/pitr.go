@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -569,10 +570,9 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 		}
 		getTableIdFunc := func(dbName, tblName string) (tblId uint64, rtnErr error) {
 			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabaseTable(ctx, dbName, tblName)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
+			// PITR, like INTERNAL CREATE, protects the physical generation.
+			sql = fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = %s and reldatabase = %s and account_id = %d;",
+				escapeSQLString(tblName), escapeSQLString(dbName), createAcc)
 			bh.ClearExecResultSet()
 			rtnErr = bh.Exec(ctx, sql)
 			if rtnErr != nil {
@@ -965,10 +965,10 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	opts := &BackgroundExecOption{forcePessimisticRC: true}
-	if stmt.Level != tree.RESTORELEVELTABLE {
-		// Publication replay can acquire admission in this restore transaction.
-		opts.txnUnlockWait = publicationTxnUnlockWait
+	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	opts := &BackgroundExecOption{
+		forcePessimisticRC: true,
+		txnUnlockWait:      publicationTxnUnlockWait,
 	}
 	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
@@ -981,6 +981,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	var (
 		restoreLevel             tree.RestoreLevel
 		ts                       int64
+		verifiedPolicy           string
 		pitrExist                bool
 		sortedFkTbls             []string
 		fkTableMap               map[string]*tableInfo
@@ -988,7 +989,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		retiredMongoDBAccountIDs []uint32
 	)
 	// resolve timestamp
-	ts, err = doResolveTimeStampInLocation(stmt.TimeStamp, ses.GetTimeZone())
+	ts, err = resolvePitrRestoreTimestamp(ctx, stmt.TimeStamp, ses.GetTimeZone())
 	if err != nil {
 		return stats, err
 	}
@@ -1009,6 +1010,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	defer func() {
 		if err == nil {
 			err = flushRestoredBranchOrigins(ctx, bh)
+		}
+		if err == nil {
+			err = rebindRestoredPitrs(ctx, ses, bh, ts, verifiedPolicy)
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
@@ -1047,8 +1051,43 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	// check the ts is valid or not
-	if err = checkPitrInValidDurtion(ts, pitr); err != nil {
+	if err = checkPitrInValidDurtion(ts, pitr, ses.GetTimeZone(), time.Now()); err != nil {
 		return stats, err
+	}
+	// At SHOW's first valid instant CREATE may not have committed yet.
+	// In that gap require a binding from the UUID's change history.
+	if pitr.hasStatus && (pitr.level == "database" || pitr.level == "table") {
+		source, id, logical := compile.PitrRestoreSource(pitr.level == "database", ts)
+		sysCtx := defines.AttachAccountId(ctx, sysAccountID)
+		rows, err := historicalLineageQuery(sysCtx, bh, fmt.Sprintf(
+			"select if(h.obj_id is null,ifnull(%s,0),0), ifnull(%s,0) from mo_catalog.mo_pitr p %s"+
+				"where p.create_account = %d and p.pitr_id = '%s' and (p.pitr_status = 1 or p.pitr_status_changed_time >= %d) "+
+				"and (%s is null or h.obj_id is null or h.obj_id in (%s,%s))",
+			id, logical, source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id, logical))
+		if err != nil {
+			return stats, err
+		}
+		if !execResultArrayHasData(rows) {
+			return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+		}
+		sourceID, err := rows[0].GetUint64(sysCtx, 0, 0)
+		if err != nil {
+			return stats, err
+		}
+		if sourceID != 0 && sourceID != pitr.objId {
+			logicalID, err := rows[0].GetUint64(sysCtx, 0, 1)
+			if err != nil {
+				return stats, err
+			}
+			versions := map[uint64]bool{pitr.objId: true}
+			if err = collectPitrVersions(sysCtx, ses, bh, ts, backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime-1, map[string]map[uint64]bool{pitr.pitrId: versions}); err != nil {
+				return stats, err
+			}
+			if !versions[sourceID] && !versions[logicalID] {
+				return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+			}
+			verifiedPolicy = pitr.pitrId
+		}
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT && len(accountName) > 0 {
@@ -1069,11 +1108,22 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return stats, err
 		}
+		// A name lookup after reuse can resolve the new account even at the
+		// requested timestamp. The policy must still describe the source.
+		if pitr.level == tree.PITRLEVELACCOUNT.String() && pitr.objId != accountRecord.accountId {
+			return stats, moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", fromAccount)
+		}
+		if err = checkRestoreAccountIdentity(ctx, fromAccount, accountName, accountRecord.accountId, targetAccount, targetExists); err != nil {
+			return stats, err
+		}
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), targetAccount, targetExists, ts); err != nil {
 			return stats, err
 		}
 		if err = preflightIcebergAccountRestore(ctx, bh, ts, uint32(accountRecord.accountId), targetAccount, targetExists); err != nil {
 			return stats, err
+		}
+		if targetExists && targetAccount == uint32(accountRecord.accountId) {
+			ctx = compile.WithPitrRestore(ctx)
 		}
 		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 			return stats, err
@@ -1125,6 +1175,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			if rtnErr != nil {
 				return rtnErr
 			}
+			if rtnErr = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); rtnErr != nil {
+				return rtnErr
+			}
 			if rtnErr = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); rtnErr != nil {
 				return rtnErr
 			}
@@ -1143,6 +1196,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 
+	ctx = compile.WithPitrRestore(ctx)
 	restoreLevel = stmt.Level
 
 	// restore self account
@@ -1340,8 +1394,17 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	pubReplayCtx := ctx
+	if evoBatch.HasEvolvedTables() {
+		pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+	}
 	if queryPublicationRestoreState(ctx).pitrReplayDB {
-		if err = createPubByPitr(ctx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID, ts, publicationOmittedViews(viewMap)); err != nil {
+		if err = createPubByPitr(pubReplayCtx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID, ts, publicationOmittedViews(viewMap)); err != nil {
+			return stats, err
+		}
+	}
+	if restoreLevel == tree.RESTORELEVELTABLE {
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
 			return stats, err
 		}
 	}
@@ -1350,9 +1413,16 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
-		if err = createPubs(ctx, ses.GetService(), bh, pitrName, ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+		if err = createPubs(pubReplayCtx, ses.GetService(), bh, pitrName, ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
 			return stats, err
 		}
+	}
+	if restoreLevel != tree.RESTORELEVELTABLE {
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+			return stats, err
+		}
+	}
+	if restoreLevel == tree.RESTORELEVELACCOUNT {
 		// Account PITR recreates databases and relations just like snapshot
 		// restore. Run the same catalog-owner phase only after FK tables and
 		// views exist, so every physical or logical source ID has a final target
@@ -2313,35 +2383,21 @@ func getPitrByName(ctx context.Context, bh BackgroundExec, pitrName string, acco
 	}
 }
 
+func resolvePitrRestoreTimestamp(ctx context.Context, timeStamp string, loc *time.Location) (int64, error) {
+	ts, err := doResolveTimeStampInLocation(timeStamp, loc)
+	if err != nil {
+		return 0, moerr.NewInvalidInputf(ctx, "PITR timestamp (default session time zone, optional Z or ±HH:MM): %v", err)
+	}
+	return ts, nil
+}
+
 // change string timeStamp which is local time to utc timeStamp
 func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 	return doResolveTimeStampInLocation(timeStamp, time.Local)
 }
 
-func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
-	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
-	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
-		utc := t.UTC()
-		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-			err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
-			return
-		}
-		return utc.UnixNano(), nil
-	}
-	if loc == nil {
-		loc = time.Local
-	}
-	t, err := time.ParseInLocation("2006-01-02 15:04:05", timeStamp, loc)
-	if err != nil {
-		return
-	}
-	utc := t.UTC()
-	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-		err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
-		return
-	}
-	ts = utc.UnixNano()
-	return
+func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (int64, error) {
+	return plan.ParseTimeTravelTimestamp(timeStamp, loc)
 }
 
 // convert utc nano time to Local format string
@@ -2352,61 +2408,29 @@ func nanoTimeFormat(ts int64) string {
 	return t.Format("2006-01-02 15:04:05")
 }
 
-// check the ts is valid or not
-// @param ts: the timestamp
-// @param pitrRecord: the pitr record
-// if the ts less than the duration of the pitr
-// then return an error
-// if the ts bigger than now(), then return an error
-func checkPitrInValidDurtion(ts int64, pitrRecord *pitrRecord) (err error) {
-	// if the timestamp time less than the pitrRecord create time, then return error
-	// create time is utc time string, ts is coverted to utc too
-	if ts <= pitrRecord.createTime {
-		return moerr.NewInternalErrorNoCtxf(
-			"input timestamp %v is less than the pitr valid time %v",
-			nanoTimeFormat(ts), nanoTimeFormat(pitrRecord.createTime),
-		)
-	}
-
-	// use utc time now sub pitr during time get the minest time
-	// is ts time less than the minest time, then return error
-	pitrValue := pitrRecord.pitrValue
-	pitrUnit := pitrRecord.pitrUnit
-
-	minTs, err := addTimeSpan(time.Time{}, int(pitrValue), pitrUnit)
+// The creation instant is excluded, while the retention lower bound and now
+// are both inclusive. Use the same clock sample for validation and diagnostics.
+func checkPitrInValidDurtion(ts int64, record *pitrRecord, loc *time.Location, now time.Time) error {
+	lower, err := databranchutils.PitrRetentionLowerBound(now, int(record.pitrValue), record.pitrUnit)
 	if err != nil {
 		return err
 	}
-
-	if ts < minTs.UnixNano() {
-		return moerr.NewInternalErrorNoCtxf("input timestamp %v is less than the pitr range minest timestamp %v", nanoTimeFormat(ts), nanoTimeFormat(minTs.UnixNano()))
+	if ts > record.createTime && ts >= lower && ts <= now.UnixNano() {
+		return nil
 	}
-
-	// if the ts bigger than now(), then return an error
-	if ts > time.Now().UTC().UnixNano() {
-		return moerr.NewInternalErrorNoCtxf("input timestamp %v is bigger than now timestamp %v", nanoTimeFormat(ts), nanoTimeFormat(time.Now().UTC().UnixNano()))
+	left := "["
+	if record.createTime >= lower {
+		lower = record.createTime
+		left = "("
 	}
-
-	return
-}
-
-// get pitr time span
-func addTimeSpan(pivot time.Time, length int, unit string) (time.Time, error) {
-	var (
-		now time.Time
-	)
-
-	if !pivot.IsZero() {
-		now = pivot.UTC()
-	} else {
-		now = time.Now().UTC()
+	if loc == nil {
+		loc = time.Local
 	}
-
-	lower, err := databranchutils.PitrRetentionLowerBound(now, length, unit)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return time.Unix(0, lower).UTC(), nil
+	instant := time.Unix(0, ts)
+	return moerr.NewInternalErrorNoCtxf(
+		"input timestamp %s (default session time zone %s) outside PITR valid window %s%s, %s]",
+		instant.UTC().Format(time.RFC3339Nano), instant.In(loc).Format("-07:00"),
+		left, time.Unix(0, lower).UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano))
 }
 
 func checkPitrValidOrNot(pitrRecord *pitrRecord, stmt *tree.RestorePitr, tenantInfo *TenantInfo) (err error) {
@@ -2429,7 +2453,8 @@ func checkPitrValidOrNot(pitrRecord *pitrRecord, stmt *tree.RestorePitr, tenantI
 			if pitrRecord.level == tree.PITRLEVELDATABASE.String() || pitrRecord.level == tree.PITRLEVELTABLE.String() || pitrRecord.level == tree.PITRLEVELCLUSTER.String() {
 				return moerr.NewInternalErrorNoCtxf("restore level %v is not allowed for account restore", pitrRecord.level)
 			}
-			if pitrRecord.level == tree.PITRLEVELACCOUNT.String() && pitrRecord.accountId != uint64(tenantInfo.TenantID) {
+			if pitrRecord.level == tree.PITRLEVELACCOUNT.String() &&
+				(pitrRecord.accountId != uint64(tenantInfo.TenantID) || pitrRecord.objId != uint64(tenantInfo.TenantID)) {
 				return moerr.NewInternalErrorNoCtxf("pitr %s is not allowed to restore account %v", pitrRecord.pitrName, tenantInfo.GetTenant())
 			}
 		} else {

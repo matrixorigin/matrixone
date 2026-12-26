@@ -99,6 +99,9 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 				return 250e6
 			})
 			require.Len(t, plan2.LocalDomainDisplaced(q, q.LocalRuntimeFilterDomains), 1, "the planner prefers the join build for scan 0")
+			for _, d := range q.LocalRuntimeFilterDomains {
+				d.KeyBitmap = true // only a join-build domain uses it
+			}
 
 			proc := testutil.NewProcess(t)
 			proc.SetMessageBoard(message.NewMessageBoard())
@@ -174,6 +177,7 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 				require.Same(t, build.LocalDomain, probeOp.LocalDomainProbes[0].Unless)
 				require.Same(t, build.LocalDomain, probeOp.LocalDomainProbes[1].Domain)
 				require.Nil(t, probeOp.LocalDomainProbes[1].Unless)
+				require.False(t, build.LocalDomain.WantsProbeRows(), "a filter with a fallback stays a bloom filter")
 				domains++
 			} else {
 				require.Nil(t, build.LocalDomain)

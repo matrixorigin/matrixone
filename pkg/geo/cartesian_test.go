@@ -15,6 +15,8 @@
 package geo
 
 import (
+	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -135,4 +137,162 @@ func TestLineIsSimple(t *testing.T) {
 	require.True(t, LineIsSimple([]Coord{{0, 0}, {1, 0}, {1, 1}, {0, 1}, {0, 0}})) // closed ring
 	require.False(t, LineIsSimple([]Coord{{0, 0}, {2, 2}, {2, 0}, {0, 2}}))        // self-crossing
 	require.False(t, LineIsSimple([]Coord{{0, 0}, {2, 0}, {1, 0}, {3, 0}}))        // collinear backtrack
+}
+
+func TestCartesianAreaAndCentroidTranslatedRings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset float64
+	}{{"origin", 0}, {"positive", 1e8}, {"negative", -1e8}, {"far", 1e9}} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := tc.offset
+			square := func(start, size float64) []Coord {
+				lo, hi := o+start, o+start+size
+				return []Coord{{lo, lo}, {hi, lo}, {hi, hi}, {lo, hi}, {lo, lo}}
+			}
+			reverse := func(r []Coord) []Coord {
+				p := append([]Coord(nil), r...)
+				for i, j := 0, len(p)-1; i < j; i, j = i+1, j-1 {
+					p[i], p[j] = p[j], p[i]
+				}
+				return p
+			}
+			unit := square(0, 1)
+			for _, shape := range []struct {
+				name         string
+				rings        [][]Coord
+				area, center float64
+			}{
+				{"unit", [][]Coord{unit}, 1, o + 0.5},
+				{"unit reversed", [][]Coord{reverse(unit)}, 1, o + 0.5},
+				{"hole", [][]Coord{square(0, 4), reverse(square(1, 2))}, 12, o + 2},
+			} {
+				t.Run(shape.name, func(t *testing.T) {
+					g := Polygon{Rings: shape.rings}
+					require.InDelta(t, shape.area, CartesianArea(g), delta)
+					got, ok := Centroid(g)
+					require.True(t, ok)
+					require.InDelta(t, shape.center, got.X, delta)
+					require.InDelta(t, shape.center, got.Y, delta)
+				})
+			}
+		})
+	}
+}
+
+func TestSegmentDistanceAcrossScales(t *testing.T) {
+	for _, tc := range []struct {
+		a, b, c Coord
+		want    float64
+	}{
+		{Coord{1e16, 0}, Coord{1, 0}, Coord{0.25, 0}, 0.75},
+		{Coord{}, Coord{1e120, 0}, Coord{5e119, 1e200}, 1e200},
+		{Coord{}, Coord{1e160, 0}, Coord{5e159, 2}, 2},
+		{Coord{}, Coord{1e-200, 0}, Coord{5e-201, 1e-201}, 1e-201},
+		{Coord{-1e16, -1e16}, Coord{1e16, 1e16}, Coord{0, 1}, 0.7071067811865476},
+		{Coord{-1e308, -1e308}, Coord{1e308, 1e308}, Coord{0, 1}, 0.7071067811865476},
+		{Coord{-1e308, 0}, Coord{1e308, 0}, Coord{0, 2}, 2},
+	} {
+		for _, ends := range [][]Coord{{tc.a, tc.b}, {tc.b, tc.a}} {
+			d, ok := CartesianDistance(Point{X: tc.c.X, Y: tc.c.Y}, LineString{Points: ends})
+			require.True(t, ok)
+			require.InEpsilon(t, tc.want, d, 1e-14)
+			line := LineString{Points: []Coord{ends[0], tc.c, ends[1]}}
+			require.Equal(t, line, Simplify(line, tc.want/2))
+		}
+	}
+}
+
+func TestParallelSegmentsWithOverflowingSpan(t *testing.T) {
+	a := LineString{Points: []Coord{{-1e308, 0}, {1e308, 0}}}
+	b := LineString{Points: []Coord{{-1e308, 2}, {1e308, 2}}}
+	d, ok := CartesianDistance(a, b)
+	require.True(t, ok)
+	require.Equal(t, 2.0, d)
+}
+
+func TestRingMeasureStartAndWinding(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vertices []Coord
+		area     float64
+		center   Coord
+	}{
+		{"lost unit", []Coord{{1e16, 1}, {0, 0}, {1, 0}}, .5, Coord{1e16 / 3., 1. / 3}},
+		{"nonzero rounding", []Coord{{1e16, 1}, {0, 0}, {3, 0}}, 1.5, Coord{(1e16 + 3) / 3., 1. / 3}},
+		{"first moment cancellation", []Coord{{-1e16, 0}, {1e16, 0}, {1, 3}}, 3e16, Coord{1. / 3, 1}},
+		{"overflowing difference", []Coord{{-1e308, 0}, {1e308, 0}, {0, 1e-308}}, 1, Coord{0, 1e-308 / 3.}},
+		{"underflowing moments", []Coord{{0, 0}, {3e-150, 0}, {0, 2e-150}}, 3e-300, Coord{1e-150, 2e-150 / 3.}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for start := range tc.vertices {
+				for _, step := range []int{1, -1} {
+					var r []Coord
+					for i := range tc.vertices {
+						r = append(r, tc.vertices[(start+i*step+3)%3])
+					}
+					for _, ring := range [][]Coord{r, append(r, r[0])} {
+						g := Polygon{Rings: [][]Coord{ring}}
+						require.InEpsilon(t, tc.area*float64(step), ringSignedArea(ring), 1e-14)
+						require.InEpsilon(t, tc.area, CartesianArea(g), 1e-14)
+						c, ok := Centroid(g)
+						require.True(t, ok)
+						require.InDelta(t, tc.center.X, c.X, math.Abs(tc.center.X)*1e-14)
+						require.InDelta(t, tc.center.Y, c.Y, math.Abs(tc.center.Y)*1e-14)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRingMeasuresThinShell(t *testing.T) {
+	// The two large areas nearly cancel. Subtract before rounding.
+	const n = 1 << 30
+	outer := []Coord{{0, 0}, {n, 0}, {n, n}, {0, n}}
+	hole := []Coord{{1, 1}, {n - 1, 1}, {n - 1, n - 1}, {1, n - 1}}
+	g := Polygon{Rings: [][]Coord{outer, hole}}
+	require.Equal(t, float64(4*n-4), CartesianArea(g))
+	c, ok := Centroid(g)
+	require.True(t, ok)
+	require.Equal(t, Coord{n / 2, n / 2}, c)
+}
+
+// The squared scale estimates can overflow or underflow even though all
+// determinants and first moments are ordinary finite numbers.
+func TestRingScaleRange(t *testing.T) {
+	for _, size := range []float64{1e-100, 1e-78, 1e-76, 1e-52, 1e-50, 1e50, 1e52, 1e76, 1e78, 1e100} {
+		ring := []Coord{{0, 0}, {size, 0}, {0, size}, {0, 0}}
+		var g Geometry = Polygon{Rings: [][]Coord{ring}}
+		require.InEpsilon(t, size*size/2, CartesianArea(g), 1e-14)
+		c, ok := Centroid(g)
+		require.True(t, ok)
+		require.InEpsilon(t, size/3, c.X, 1e-14)
+		require.InEpsilon(t, size/3, c.Y, 1e-14)
+		require.Zero(t, testing.AllocsPerRun(10, func() { CartesianArea(g); Centroid(g) }))
+	}
+}
+
+func BenchmarkCartesianRingMeasures(b *testing.B) {
+	for _, n := range []int{4, 32, 1024, 16384} {
+		r := make([]Coord, n+1)
+		for i := range n {
+			sin, cos := math.Sincos(2 * math.Pi * float64(i) / float64(n))
+			r[i] = Coord{1e8 + cos, 1e8 + sin}
+		}
+		r[n] = r[0]
+		var g Geometry = Polygon{Rings: [][]Coord{r}}
+		b.Run(fmt.Sprintf("area/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				CartesianArea(g)
+			}
+		})
+		b.Run(fmt.Sprintf("centroid/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				Centroid(g)
+			}
+		})
+	}
 }

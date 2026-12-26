@@ -31,8 +31,8 @@ const (
 	// the reader's table before most of their bytes are read.
 	NarrowRead
 	// ColumnPrefetch marks a read whose prefetches download only the columns it reads,
-	// and which reads exactly its entries, not prefetch ranges around them. It skips
-	// full-file preloads.
+	// and which reads exactly its entries unless BoundedColumnPrefetch is also set. It
+	// skips full-file preloads.
 	ColumnPrefetch
 	// ExactRead marks a read that reads exactly its entries, not prefetch ranges around
 	// them.
@@ -44,6 +44,11 @@ const (
 	// for its disk cache whether or not it is set; ReaderForWrite remains a one-shot
 	// stream.
 	ReplayDataForDiskCache
+	// BoundedColumnPrefetch marks a ColumnPrefetch read (such as a confirmed single-block
+	// point scan that skipped object-level column prefetch) whose disk-cache misses may
+	// fetch a bounded column-relative tile within IOEntry.PrefetchBounds. It has no
+	// effect without ColumnPrefetch or when ExactRead is set.
+	BoundedColumnPrefetch
 )
 
 const (

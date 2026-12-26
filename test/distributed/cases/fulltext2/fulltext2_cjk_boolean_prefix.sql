@@ -41,6 +41,9 @@ select id from ftm where match(body) against('alpha 中国') order by id;
 -- positive: the Latin tail prefix-matches hello/helloworld while the CJK head pins 苹果香蕉. Expect 1,5.
 select id from ftm where match(body) against('苹果香蕉hell*' in boolean mode) order by id;
 select id from ftm where match(body) against('+苹果香蕉hell*' in boolean mode) order by id;
+-- #35406: positional prefix with exclusion, then bounded ranking with a Latin tail.
+select id from ftm where match(body) against('+"alpha 中国" -中国香蕉' in boolean mode) order by id;
+select id from (select id from ftm where match(body) against('+苹果香蕉hell*' in boolean mode) order by match(body) against('+苹果香蕉hell*' in boolean mode) desc limit 2) ranked order by id;
 -- divergent CJK head (香瓜) is still excluded even though its tail prefix-matches: same prefix on the
 -- divergent head selects only doc 2.
 select id from ftm where match(body) against('苹果香瓜hell*' in boolean mode) order by id;

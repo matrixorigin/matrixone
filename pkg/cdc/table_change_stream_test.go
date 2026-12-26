@@ -443,8 +443,7 @@ func TestTableChangeStream_Run_DuplicateReader(t *testing.T) {
 	})
 
 	ar1 := h1.NewActiveRoutine()
-	errCh1, done1 := h1.RunStreamAsync(ar1)
-	defer done1()
+	errCh1 := h1.RunStreamAsync(ar1)
 
 	// Registration precedes watermark initialization. Wait for the collector
 	// to block so cancellation exercises an active reader, not startup timing.
@@ -471,7 +470,7 @@ func TestTableChangeStream_Run_DuplicateReader(t *testing.T) {
 	require.True(t, ok, "running reader entry should remain owned by first stream")
 	require.Equal(t, h1.Stream(), stored, "duplicate reader must not replace existing entry")
 
-	done1()
+	h1.Cancel()
 
 	var runErr error
 	select {
@@ -636,7 +635,7 @@ func TestTableChangeStream_CommitFailure_EnsureCleanup_ThenRecover(t *testing.T)
 	h2.SetCollectHandleSequence(ph)
 
 	ar2 := h2.NewActiveRoutine()
-	errCh, _ := h2.RunStreamAsync(ar2)
+	errCh := h2.RunStreamAsync(ar2)
 	// Trigger stop signals then unblock collector to finish the round
 	h2.Cancel()
 	close(proceed)
@@ -681,7 +680,7 @@ func TestTableChangeStream_Recovery_BeginCommit(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	// Wait for begin and commit operations to occur
 	require.Eventually(t, func() bool {
@@ -701,7 +700,6 @@ func TestTableChangeStream_Recovery_BeginCommit(t *testing.T) {
 
 	// Cancel to exit gracefully
 	h.Cancel()
-	done()
 
 	var runErr error
 	select {
@@ -874,7 +872,7 @@ func TestTableChangeStream_StaleRead_Retry(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	require.Eventually(t, func() bool {
 		return len(h.CollectCallsSnapshot()) >= 2
@@ -890,7 +888,7 @@ func TestTableChangeStream_StaleRead_Retry(t *testing.T) {
 		return false
 	}, 2*time.Second, 10*time.Millisecond, "stream should process data successfully after stale read recovery")
 
-	done()
+	h.Cancel()
 
 	var runErr error
 	select {
@@ -940,7 +938,7 @@ func TestTableChangeStream_SinkerResetRecovery(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	require.Eventually(t, func() bool {
 		return collectCalls.Load() >= 2
@@ -961,7 +959,7 @@ func TestTableChangeStream_SinkerResetRecovery(t *testing.T) {
 		return hasBegin && hasCommit
 	}, 2*time.Second, 10*time.Millisecond, "stream should process data successfully after reset")
 
-	done()
+	h.Cancel()
 
 	var runErr error
 	select {
@@ -1090,13 +1088,13 @@ func TestTableChangeStream_StaleReadRetry_MultipleAttempts(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	require.Eventually(t, func() bool {
 		return collectCount.Load() >= 4
 	}, 2*time.Second, 10*time.Millisecond, "expected multiple stale read retries before success")
 
-	done()
+	h.Cancel()
 
 	var runErr error
 	select {
@@ -1114,8 +1112,19 @@ func TestTableChangeStream_StaleReadRetry_MultipleAttempts(t *testing.T) {
 	require.Equal(t, 3, h.Sinker().ResetCountSnapshot(), "sinker should reset for each stale read")
 }
 
-// Test end-to-end with real change processing
-// Test context cancellation
+func TestTableStreamHarnessCloseJoinsAsyncRun(t *testing.T) {
+	h := newTableStreamHarness(t)
+	result := h.RunStreamAsync(h.NewActiveRoutine())
+	h.Close()
+
+	select {
+	case _, ok := <-result:
+		require.True(t, ok, "cleanup must preserve the caller's result")
+	default:
+		t.Fatal("Close returned before the stream published its result")
+	}
+}
+
 func TestTableChangeStream_Run_ContextCancel(t *testing.T) {
 	h := newTableStreamHarness(t)
 	defer h.Close()
@@ -1126,7 +1135,7 @@ func TestTableChangeStream_Run_ContextCancel(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	select {
 	case <-ready:
@@ -1136,7 +1145,6 @@ func TestTableChangeStream_Run_ContextCancel(t *testing.T) {
 	require.Empty(t, h.Sinker().opsSnapshot(), "blocked collector should not produce sink operations")
 
 	h.Cancel()
-	done()
 
 	var runErr error
 	select {
@@ -1153,42 +1161,28 @@ func TestTableChangeStream_Run_ContextCancel(t *testing.T) {
 	require.Empty(t, h.Sinker().opsSnapshot(), "cancel should not produce sink or cleanup operations")
 }
 
-// Test ActiveRoutine Pause
 func TestTableChangeStream_Run_Pause(t *testing.T) {
-	h := newTableStreamHarness(t)
-	defer h.Close()
+	updater := newWatermarkUpdaterStub()
+	h := newTableStreamHarness(t, withHarnessWatermarkUpdater(updater))
+	ar := h.NewActiveRoutine()
 
-	ready := make(chan struct{})
-	h.SetCollectFactory(func(fromTs, toTs types.TS) (engine.ChangesHandle, error) {
-		return &blockingChangesHandle{ready: ready}, nil
+	// Deliver pause inside Next, after the loop's first check and before
+	// the empty result can advance the watermark.
+	h.SetCollectHandleSequence(&beforeNextChangesHandle{
+		ChangesHandle: newImmediateChangesHandle(nil),
+		before:        ar.ClosePause,
 	})
 
-	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
-
 	select {
-	case <-ready:
+	case err := <-h.RunStreamAsync(ar):
+		require.ErrorContains(t, err, "paused")
 	case <-time.After(2 * time.Second):
-		t.Fatal("collector did not block as expected")
+		t.Fatal("stream did not stop after pause")
 	}
 
-	ar.ClosePause()
-	done()
-
-	var runErr error
-	select {
-	case runErr = <-errCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stream did not stop after pause")
-	}
-
-	require.Error(t, runErr)
-	if !errors.Is(runErr, context.Canceled) {
-		require.Contains(t, runErr.Error(), "paused")
-	}
-
-	require.False(t, h.Stream().GetRetryable(), "pause should not mark stream retryable")
-	require.Empty(t, h.Sinker().opsSnapshot(), "pause should abort before any sink operations")
+	require.False(t, h.Stream().GetRetryable())
+	require.Empty(t, h.Sinker().opsSnapshot())
+	require.Zero(t, updater.updateCalls.Load(), "pause must prevent watermark advancement")
 }
 
 func TestTableChangeStream_ConcurrentStopSignalsCleanup(t *testing.T) {
@@ -1212,7 +1206,7 @@ func TestTableChangeStream_ConcurrentStopSignalsCleanup(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	select {
 	case <-blockReady:
@@ -1228,7 +1222,6 @@ func TestTableChangeStream_ConcurrentStopSignalsCleanup(t *testing.T) {
 
 	// Unblock collector so Run can exit.
 	close(proceed)
-	done()
 
 	var runErr error
 	select {
@@ -1263,7 +1256,7 @@ func TestTableChangeStream_ConcurrentStopSignalsCleanup(t *testing.T) {
 	})
 
 	ar2 := h2.NewActiveRoutine()
-	errCh2, done2 := h2.RunStreamAsync(ar2)
+	errCh2 := h2.RunStreamAsync(ar2)
 
 	select {
 	case <-blockReady2:
@@ -1273,7 +1266,6 @@ func TestTableChangeStream_ConcurrentStopSignalsCleanup(t *testing.T) {
 
 	h2.Cancel()
 	close(proceed2)
-	done2()
 
 	var runErr2 error
 	select {
@@ -1330,8 +1322,7 @@ func TestTableChangeStream_EnsureCleanupOnCollectorError(t *testing.T) {
 	h.SetCollectError(collectErr)
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
-	defer done()
+	errCh := h.RunStreamAsync(ar)
 
 	var runErr error
 	select {
@@ -1366,7 +1357,7 @@ func TestTableChangeStream_TailDoneUpdatesTransactionToTs(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	require.Eventually(t, func() bool {
 		ops := h.Sinker().opsSnapshot()
@@ -1378,7 +1369,7 @@ func TestTableChangeStream_TailDoneUpdatesTransactionToTs(t *testing.T) {
 		return false
 	}, 2*time.Second, 10*time.Millisecond, "expected sinker to observe commit for tail-done batches")
 
-	done()
+	h.Cancel()
 
 	var runErr error
 	select {
@@ -1432,8 +1423,7 @@ func TestTableChangeStream_CommitFailureTriggersEnsureCleanup(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
-	defer done()
+	errCh := h.RunStreamAsync(ar)
 
 	var runErr error
 	select {
@@ -1552,8 +1542,7 @@ func TestTableChangeStream_EnsureCleanup_WatermarkMismatch(t *testing.T) {
 
 	// Run stream - commit will fail, and EnsureCleanup should detect watermark mismatch
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
-	defer done()
+	errCh := h.RunStreamAsync(ar)
 
 	var runErr error
 	select {
@@ -1634,8 +1623,7 @@ func TestTableChangeStream_EnsureCleanup_GetFromCacheFails(t *testing.T) {
 
 	// Run stream - commit will fail, and EnsureCleanup should handle GetFromCache failure
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
-	defer done()
+	errCh := h.RunStreamAsync(ar)
 
 	var runErr error
 	select {
@@ -1690,8 +1678,7 @@ func TestTableChangeStream_RollbackFailure(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
-	defer done()
+	errCh := h.RunStreamAsync(ar)
 
 	var runErr error
 	select {
@@ -1782,8 +1769,7 @@ func TestTableChangeStream_StaleReadThenCommitAndRollbackFailure(t *testing.T) {
 	h.Sinker().setCommitError(commitErr)
 	h.Sinker().setRollbackError(rollbackErr)
 
-	errCh, done := h.RunStreamAsync(h.NewActiveRoutine())
-	defer done()
+	errCh := h.RunStreamAsync(h.NewActiveRoutine())
 	select {
 	case runErr := <-errCh:
 		require.ErrorIs(t, runErr, commitErr)
@@ -2073,6 +2059,7 @@ type tableStreamHarness struct {
 	stream *TableChangeStream
 
 	stubs     []*gostub.Stubs
+	async     sync.WaitGroup
 	closeOnce sync.Once
 
 	getTxnOp       func(context.Context, engine.Engine, client.TxnClient, string) (client.TxnOperator, error)
@@ -2173,6 +2160,8 @@ func newTableStreamHarness(t *testing.T, opts ...tableStreamHarnessOption) *tabl
 		stream:     stream,
 	}
 
+	t.Cleanup(h.Close)
+
 	zero := types.TS{}
 	_, err := updater.GetOrAddCommitted(ctx, stream.watermarkKey, &zero)
 	require.NoError(t, err)
@@ -2200,7 +2189,6 @@ func newTableStreamHarness(t *testing.T, opts ...tableStreamHarnessOption) *tabl
 	}
 
 	h.installStubs()
-	t.Cleanup(h.Close)
 	return h
 }
 
@@ -2242,8 +2230,10 @@ func (h *tableStreamHarness) addStub(stub *gostub.Stubs) {
 func (h *tableStreamHarness) Close() {
 	h.closeOnce.Do(func() {
 		h.cancel()
+		// Setup may fail before Run. Join only work launched by this harness;
+		// TableChangeStream.Wait also waits for Run to start.
+		h.async.Wait()
 		h.stream.Close()
-		h.stream.Wait()
 		h.sinker.releaseOutputs()
 		for _, stub := range h.stubs {
 			stub.Reset()
@@ -2280,18 +2270,13 @@ func (h *tableStreamHarness) RunStream(ar *ActiveRoutine) error {
 	return h.stream.lastError
 }
 
-func (h *tableStreamHarness) RunStreamAsync(ar *ActiveRoutine) (<-chan error, func()) {
+func (h *tableStreamHarness) RunStreamAsync(ar *ActiveRoutine) <-chan error {
 	errCh := make(chan error, 1)
-	done := func() {
-		h.Cancel()
-		h.stream.Close()
-	}
-	go func() {
-		h.stream.Run(h.ctx, ar)
-		errCh <- h.stream.lastError
+	h.async.Go(func() {
+		errCh <- h.RunStream(ar)
 		close(errCh)
-	}()
-	return errCh, done
+	})
+	return errCh
 }
 
 func (h *tableStreamHarness) SetGetTxnOp(fn func(context.Context, engine.Engine, client.TxnClient, string) (client.TxnOperator, error)) {
@@ -2354,7 +2339,6 @@ func TestTableChangeStream_StableInitialSnapshotEpochAndTailBoundary(t *testing.
 		withHarnessInitialSnapshotEpoch(epoch),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done() // The test invokes processOneRound directly, not Run.
 
 	var current atomic.Int64
 	current.Store(100)
@@ -2380,7 +2364,7 @@ func TestTableChangeStream_StableSnapshotRecordsTransferredRows(t *testing.T) {
 		withHarnessInitSnapshotSplitTxn(true),
 		withHarnessInitialSnapshotEpoch(types.BuildTS(80, 0)),
 	)
-	h.Stream().start.Done() // The test invokes processOneRound directly, not Run.
+
 	h.SetCollectFactory(func(_, to types.TS) (engine.ChangesHandle, error) {
 		return newImmediateChangesHandle([]changeBatch{{
 			insert: createTestBatch(t, h.MP(), to, []int32{1, 2, 3}),
@@ -2398,7 +2382,6 @@ func TestTableChangeStream_SnapshotRotationFailureCleansIncomingBatch(t *testing
 		withHarnessInitSnapshotSplitTxn(true),
 		withHarnessInitialSnapshotEpoch(types.BuildTS(80, 0)),
 	)
-	h.Stream().start.Done() // The test invokes processOneRound directly, not Run.
 
 	commitErr := moerr.NewInternalErrorNoCtx("target commit failed")
 	h.SetCollectFactory(func(_, to types.TS) (engine.ChangesHandle, error) {
@@ -2438,7 +2421,6 @@ func TestTableChangeStream_RecreatedGenerationStartsFromEmptyPosition(t *testing
 		withHarnessInitialSnapshotPending(true),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done()
 
 	require.NoError(t, h.Stream().processOneRound(h.Context(), h.NewActiveRoutine()))
 	calls := h.CollectCallsSnapshot()
@@ -2495,7 +2477,6 @@ func TestTableChangeStream_StableInitialSnapshotEpochHonorsEndTs(t *testing.T) {
 		withHarnessEndTs(end),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done() // The test invokes processOneRound directly, not Run.
 
 	require.NoError(t, h.Stream().processOneRound(h.Context(), h.NewActiveRoutine()))
 	calls := h.CollectCallsSnapshot()
@@ -2510,7 +2491,6 @@ func TestTableChangeStream_LegacySplitTaskFallsBackToAtomicCurrentSnapshot(t *te
 		withHarnessInitSnapshotSplitTxn(true),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done() // The test invokes processOneRound directly, not Run.
 
 	assert.False(t, h.Stream().initSnapshotSplitTxn)
 	assert.False(t, h.Stream().dataProcessor.initSnapshotSplitTxn)
@@ -2546,7 +2526,7 @@ func TestTableChangeStream_StableEpochRequiresAnInitialSnapshot(t *testing.T) {
 			}
 			opts = append(opts, tc.options...)
 			h := newTableStreamHarness(t, opts...)
-			h.Stream().start.Done() // The test does not invoke Run.
+
 			assert.False(t, h.Stream().initSnapshotSplitTxn)
 			assert.False(t, h.Stream().dataProcessor.initSnapshotSplitTxn)
 		})
@@ -2561,7 +2541,7 @@ func TestTableChangeStream_WaitsForStableEpochVisibility(t *testing.T) {
 		withHarnessInitialSnapshotEpoch(types.BuildTS(120, 0)),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done() // The test invokes processOneRound directly, not Run.
+
 	h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp {
 		return timestamp.Timestamp{PhysicalTime: 100}
 	})
@@ -2579,7 +2559,7 @@ func TestTableChangeStreamPreservesLogicalStartBoundary(t *testing.T) {
 		withHarnessStartTs(start),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done() // invoke processOneRound directly
+
 	require.NoError(t, updater.RemoveCachedWM(h.Context(), h.Stream().watermarkKey, WatermarkCleanupAll))
 	_, err := updater.GetOrAddCommitted(h.Context(), h.Stream().watermarkKey, &start)
 	require.NoError(t, err)
@@ -2609,7 +2589,6 @@ func TestTableChangeStreamReplayAfterSinkCommitBeforeWatermark(t *testing.T) {
 		withHarnessNoFull(true),
 		withHarnessWatermarkUpdater(updater),
 	)
-	h.Stream().start.Done() // Drive two complete CDC rounds without scheduler timing.
 
 	old := types.BuildTS(10, 0)
 	require.NoError(t, updater.UpdateWatermarkOnly(h.Context(), h.Stream().watermarkKey, &old))
@@ -2755,11 +2734,11 @@ func TestTableChangeStreamNoFullAdmissionBoundaryLifecycle(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, stop := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 	select {
 	case <-admissionEntered:
 	case <-time.After(time.Second):
-		stop()
+		h.Cancel()
 		t.Fatal("CDC executor did not reach admission gate")
 	}
 	// This represents the CREATE-returned / executor-not-yet-admitted window.
@@ -2769,7 +2748,7 @@ func TestTableChangeStreamNoFullAdmissionBoundaryLifecycle(t *testing.T) {
 		return len(h.CollectCallsSnapshot()) == 1 &&
 			h.Stream().progressTracker.totalRowsProcessed.Load() == 1
 	}, time.Second, time.Millisecond)
-	stop()
+	h.Cancel()
 	select {
 	case <-errCh:
 	case <-time.After(time.Second):
@@ -2789,7 +2768,6 @@ func TestTableChangeStream_StableSnapshotStaleReadFailsClosed(t *testing.T) {
 		withHarnessInitSnapshotSplitTxn(true),
 		withHarnessInitialSnapshotEpoch(epoch),
 	)
-	h.Stream().start.Done() // The test invokes handleStaleRead directly, not Run.
 
 	err := h.Stream().handleStaleRead(h.Context(), newNoopTxnOperator())
 	require.Error(t, err)
@@ -2999,14 +2977,13 @@ func TestTableChangeStream_GetRelationByIdFailure(t *testing.T) {
 	})
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	require.Eventually(t, func() bool {
 		return h.Stream().GetRetryable()
 	}, 2*time.Second, 10*time.Millisecond, "stream should be marked retryable on relation error")
 
 	h.Cancel()
-	done()
 
 	var runErr error
 	select {
@@ -3031,7 +3008,7 @@ func TestTableChangeStream_ReachedEndTs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTableStreamHarness(t, withHarnessEndTs(types.BuildTS(100, 0)))
-			h.Stream().start.Done() // Invoke processOneRound directly, not Run.
+
 			from := types.BuildTS(tc.from, 0)
 			require.NoError(t, h.Stream().watermarkUpdater.UpdateWatermarkOnly(h.Context(), h.Stream().watermarkKey, &from))
 			require.NoError(t, h.Stream().processOneRound(h.Context(), h.NewActiveRoutine()))
@@ -3059,7 +3036,7 @@ func TestTableChangeStream_CalculateInitialDelay_CacheFallback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			updater := newWatermarkUpdaterStub()
 			h := newTableStreamHarness(t, withHarnessWatermarkUpdater(updater))
-			h.Stream().start.Done() // Invoke startup and processing directly, not Run.
+
 			cacheErr := errors.New("cache unavailable")
 			updater.setGetFromCacheHook(func() error { return cacheErr })
 			if failCommitted {
@@ -3184,7 +3161,7 @@ func TestTableChangeStream_TableNotFoundError_Integration(t *testing.T) {
 	h.SetCollectError(tableNotFoundErr)
 
 	ar := h.NewActiveRoutine()
-	errCh, done := h.RunStreamAsync(ar)
+	errCh := h.RunStreamAsync(ar)
 
 	// Wait for stream to process the error and mark as retryable
 	require.Eventually(t, func() bool {
@@ -3192,7 +3169,6 @@ func TestTableChangeStream_TableNotFoundError_Integration(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "stream should be marked retryable on table not found error")
 
 	h.Cancel()
-	done()
 
 	var runErr error
 	select {

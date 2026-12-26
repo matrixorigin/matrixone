@@ -15,6 +15,7 @@
 package bitmap
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,4 +51,28 @@ func TestInitReadOnlyWords(t *testing.T) {
 
 	n.Free()
 	require.Equal(t, []uint64{1<<0 | 1<<63, 1<<1 | 1<<40, ^uint64(0)}, words, "Free leaves the words alone")
+}
+
+// TestDirectWords: words are handed out only where word i is Word(i) for
+// every row, and never past the words the bitmap has.
+func TestDirectWords(t *testing.T) {
+	words := []uint64{0b1010, 0b11, 1 << 40}
+	view := func(start, end int64) *Bitmap {
+		var whole, v Bitmap
+		whole.InitReadOnlyWords(words, 192)
+		v.InitView(&whole, start, end)
+		return &v
+	}
+	require.Equal(t, words[:2], view(0, 128).DirectWords())
+	require.Equal(t, words[:2], view(0, 66).DirectWords())
+	require.Equal(t, words[1:2], view(64, 128).DirectWords())
+	require.Nil(t, view(0, 65).DirectWords(), "row 65 is set and beyond the length")
+	require.Nil(t, view(1, 128).DirectWords(), "starts inside a word")
+
+	// Views without words, of any length.
+	for _, n := range []int64{0, 1, 64, math.MaxInt64 - 63, math.MaxInt64 - 62, math.MaxInt64} {
+		var v Bitmap
+		v.InitView(nil, 0, n)
+		require.Empty(t, v.DirectWords(), n)
+	}
 }

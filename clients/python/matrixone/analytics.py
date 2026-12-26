@@ -857,21 +857,18 @@ def _plan_files(
     for path in files:
         _check_cancelled(cancelled)
         try:
-            source_schema = (
-                schema
-                if schema is not None
-                else _infer_schema(path, format, delimiter, filesystem, header, column_names)
-            )
+            observed = _infer_schema(path, format, delimiter, filesystem, header, column_names)
+            source_schema = schema if schema is not None else observed
             _validate_schema(source_schema)
             _validate_scan_precision(source_schema)
             if schema is not None or format == "csv":
-                _validate_source_columns(path, format, delimiter, filesystem, source_schema, header)
+                _validate_source_columns(path, format, delimiter, filesystem, source_schema, header, observed)
             part = _hive_values(path) if hive_partitioning else {}
             if set(k.casefold() for k in part) & set(n.casefold() for n in source_schema.names):
                 raise ValueError("Hive key overlaps a physical column")
             logical_schema = pa.schema(list(source_schema) + [pa.field(k, pa.string()) for k in part])
             _validate_schema(logical_schema)
-            schemas.append((source_schema, logical_schema))
+            schemas.append((source_schema, logical_schema, observed))
             partitions.append(part)
         except Exception as exc:
             raise ValueError("Schema inference for %s failed: %s" % (path, exc)) from exc
@@ -880,19 +877,17 @@ def _plan_files(
     merged = _merge_schemas([s[1] for s in schemas])
     _validate_schema(merged)
     checks = []
-    for path, (physical, _) in zip(files, schemas):
-        expected = _infer_schema(path, format, delimiter, filesystem, header, column_names)
-
+    for path, (_, _, expected) in zip(files, schemas):
         def check(path=path, expected=expected):
             actual = _infer_schema(path, format, delimiter, filesystem, header, column_names)
             if not actual.equals(expected, check_metadata=False):
                 raise ValueError("Source schema changed after relation creation: %s" % path)
             if format == "csv":
-                _validate_source_columns(path, format, delimiter, filesystem, expected, header)
+                _validate_source_columns(path, format, delimiter, filesystem, expected, header, actual)
 
         checks.append(check)
     scans = []
-    for server_path, (physical, logical), part in zip(server_paths, schemas, partitions):
+    for server_path, (physical, logical, _), part in zip(server_paths, schemas, partitions):
         options = "'filepath'=%s, 'format'=%s"
         params = [os.fspath(server_path), format]
         if format == "jsonline":
@@ -1305,7 +1300,7 @@ def _infer_schema(path, format, delimiter, filesystem, header=True, column_names
         return json.read_json(pa.BufferReader(sample)).schema
 
 
-def _validate_source_columns(path, format, delimiter, filesystem, schema, header=True):
+def _validate_source_columns(path, format, delimiter, filesystem, schema, header, observed):
     """Explicit schema changes types, not positional CSV header meaning."""
     if format == "csv":
         import pyarrow.csv as csv
@@ -1325,9 +1320,8 @@ def _validate_source_columns(path, format, delimiter, filesystem, schema, header
                 for _ in reader:
                     pass
     elif format == "parquet":
-        actual = _infer_schema(path, format, delimiter, filesystem)
-        _validate_scan_precision(actual)
-        if actual.names != schema.names:
+        _validate_scan_precision(observed)
+        if observed.names != schema.names:
             raise ValueError("Explicit schema names/order differ from Parquet fields")
 
 

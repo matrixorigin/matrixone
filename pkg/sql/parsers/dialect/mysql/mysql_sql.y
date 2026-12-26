@@ -93,6 +93,53 @@ func makeCharsetCastCharType(width int32, charsetName string) *tree.T {
 	}}
 }
 
+func parseIndexTypeString(raw string) (tree.IndexType, bool) {
+	switch strings.ToLower(raw) {
+	case "":
+		return tree.INDEX_TYPE_INVALID, true
+	case "btree":
+		return tree.INDEX_TYPE_BTREE, true
+	case "ivfflat":
+		return tree.INDEX_TYPE_IVFFLAT, true
+	case "master":
+		return tree.INDEX_TYPE_MASTER, true
+	case "hash":
+		return tree.INDEX_TYPE_HASH, true
+	case "rtree":
+		return tree.INDEX_TYPE_RTREE, true
+	case "zonemap":
+		return tree.INDEX_TYPE_ZONEMAP, true
+	case "bsi":
+		return tree.INDEX_TYPE_BSI, true
+	case "hnsw":
+		return tree.INDEX_TYPE_HNSW, true
+	case "cagra":
+		return tree.INDEX_TYPE_CAGRA, true
+	case "ivfpq":
+		return tree.INDEX_TYPE_IVFPQ, true
+	case "bm25":
+		return tree.INDEX_TYPE_FULLTEXT2, true
+	default:
+		return tree.INDEX_TYPE_INVALID, false
+	}
+}
+
+func mergeParsedIndexType(cur tree.IndexType, raw string) (tree.IndexType, bool) {
+	typ, ok := parseIndexTypeString(raw)
+	if !ok {
+		return cur, false
+	}
+	if typ == tree.INDEX_TYPE_INVALID {
+		return cur, true
+	}
+	// If an earlier clause already recorded a non-BTREE algorithm (e.g.
+	// prefix TYPE MASTER + suffix USING BTREE), do not let BTREE mask it.
+	if cur == tree.INDEX_TYPE_INVALID || cur == tree.INDEX_TYPE_BTREE || typ != tree.INDEX_TYPE_BTREE {
+		return typ, true
+	}
+	return cur, true
+}
+
 func mergeIndexOption(left, right *tree.IndexOption) *tree.IndexOption {
     if left == nil {
         return right
@@ -199,6 +246,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 }
 
 %union {
+    doExpr tree.DoExpr
+    doExprs []tree.DoExpr
+    doParamStart int
     graphLabelDecls []tree.GraphLabelDeclaration
     graphLabelDecl tree.GraphLabelDeclaration
     graphLabelNames []*tree.CStr
@@ -333,6 +383,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
     insert *tree.Insert
     insertRowAlias *tree.AliasClause
+    mcapMapping tree.MCAPMapping
+    mcapMappings []tree.MCAPMapping
     multiInsertTarget *tree.MultiInsertTarget
     multiInsertTargets []*tree.MultiInsertTarget
     multiInsertWhen *tree.MultiInsertWhen
@@ -826,11 +878,16 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> set_stmt set_variable_stmt set_password_stmt set_role_stmt set_default_role_stmt set_transaction_stmt set_connection_id_stmt set_logservice_non_voting_replica_num
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
+%type <mcapMapping> mcap_load_mapping
+%type <mcapMappings> mcap_load_mappings
 %type <statement> load_data_stmt load_table_stmt dump_table_stmt
 %type <statement> analyze_stmt check_table_stmt show_profile_stmt
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt flush_privileges_stmt
 %type <statement> replace_stmt
 %type <statement> do_stmt perform_stmt
+%type <doParamStart> do_param_start
+%type <doExpr> do_expression
+%type <doExprs> do_expression_list
 %type <statement> declare_stmt
 %type <statement> values_stmt
 %type <statement> call_stmt
@@ -1901,8 +1958,8 @@ restore_snapshot_name:
     {
         $$ = $4.Compare()
     }
-|   '{' SNAPSHOT '=' STRING '}'
-    {
+|   '{' SNAPSHOT '=' STRING '}' {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         $$ = strings.ToLower($4)
     }
 
@@ -2240,6 +2297,36 @@ load_data_stmt:
 		setLoadParallelOption($$.(*tree.Load).Param, $10)
         $$.(*tree.Load).Param.Strict = $11
     }
+|   LOAD DATA local_opt load_param_opt duplicate_opt mcap_load_mappings parallel_opt strict_opt
+    {
+        $$ = &tree.Load{
+            Local: $3,
+            Param: $4,
+            DuplicateHandling: $5,
+            Table: $6[0].Table,
+            MCAPMappings: $6,
+        }
+        $4.Tail = &tree.TailParameter{}
+        setLoadParallelOption($4, $7)
+        $4.Strict = $8
+    }
+
+mcap_load_mappings:
+    mcap_load_mapping
+    {
+        $$ = []tree.MCAPMapping{$1}
+    }
+|   mcap_load_mappings ',' mcap_load_mapping
+    {
+        $$ = append($1, $3)
+    }
+
+mcap_load_mapping:
+    INTO TABLE table_name FROM STRING column_list_opt
+    {
+        $$ = tree.MCAPMapping{Table: $3, Topic: $5, Columns: $6}
+    }
+
 
 dump_table_stmt:
     DUMP TABLE table_name TO STRING
@@ -2353,8 +2440,8 @@ normal_ident:
         tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
         $$ = tree.NewUnresolvedName(dbNameCStr, tblNameCStr, $5)
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewUnresolvedName(tree.NewCStr($1, 1))
     }
 
@@ -3715,8 +3802,8 @@ update_stmt:
     }
 
 update_no_with_stmt:
-    UPDATE priority_opt ignore_opt table_reference SET update_list where_expression_opt order_by_opt limit_opt returning_clause_opt
-    {
+    UPDATE priority_opt ignore_opt table_reference SET update_list where_expression_opt order_by_opt limit_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Single-table syntax
         $$ = &tree.Update{
             Tables: tree.TableExprs{$4},
@@ -3729,8 +3816,8 @@ update_no_with_stmt:
             Returning: $10,
         }
     }
-|    UPDATE priority_opt ignore_opt table_references SET update_list where_expression_opt returning_clause_opt
-    {
+|    UPDATE priority_opt ignore_opt table_references SET update_list where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Multiple-table syntax
         $$ = &tree.Update{
             Tables: tree.TableExprs{$4},
@@ -3742,8 +3829,8 @@ update_no_with_stmt:
             MultiTable: true,
         }
     }
-|    UPDATE priority_opt ignore_opt table_reference SET update_list FROM table_references where_expression_opt returning_clause_opt
-    {
+|    UPDATE priority_opt ignore_opt table_reference SET update_list FROM table_references where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // PostgreSQL-style UPDATE target SET ... FROM source_tables WHERE ...
         // The target table is kept in Tables; FROM-clause sources are stored
         // separately in From so the binder/planner can treat them as read-only
@@ -3774,8 +3861,8 @@ update_value:
     {
         $$ = &tree.UpdateExpr{Names: []*tree.UnresolvedName{$1}, Expr: $3}
     }
-|   END '=' expr_or_default
-    {
+|   END '=' expr_or_default {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = &tree.UpdateExpr{
             Names: []*tree.UnresolvedName{
                 tree.NewUnresolvedName(tree.NewCStr($1, 1)),
@@ -3849,6 +3936,7 @@ prepareable_stmt:
     {
 		$$ = &tree.SetVar{Assignments: $2}
     }
+|   do_stmt
 |   perform_stmt
 |   analyze_stmt
 |   branch_stmt
@@ -4965,8 +5053,8 @@ ident_or_end:
     {
         $$ = $1
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewCStr($1, 1)
     }
 
@@ -5596,8 +5684,8 @@ show_mongodb_connections_stmt:
     }
 
 iceberg_namespace_value:
-    iceberg_option_value
-    {
+    iceberg_option_value {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -6059,9 +6147,9 @@ show_subscriptions_stmt:
     }
 
 show_ccpr_subscriptions_stmt:
-    SHOW CCPR SUBSCRIPTION STRING
-    {
-	    $$ = &tree.ShowCcprSubscriptions{TaskId: $4}
+    SHOW CCPR SUBSCRIPTION STRING {
+        yylex.(*Lexer).markDigestNames($<pos>4)
+        $$ = &tree.ShowCcprSubscriptions{TaskId: $4}
     }
 |   SHOW CCPR SUBSCRIPTIONS
     {
@@ -6440,8 +6528,8 @@ delete_stmt:
     }
 
 delete_without_using_stmt:
-    DELETE priority_opt quick_opt ignore_opt FROM table_name partition_clause_opt as_opt_id where_expression_opt order_by_opt limit_opt returning_clause_opt
-    {
+    DELETE priority_opt quick_opt ignore_opt FROM table_name partition_clause_opt as_opt_id where_expression_opt order_by_opt limit_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Single-Table Syntax
         t := &tree.AliasedTableExpr {
             Expr: $6,
@@ -6461,8 +6549,8 @@ delete_without_using_stmt:
             Returning: $12,
         }
     }
-|    DELETE priority_opt quick_opt ignore_opt table_name_wild_list FROM table_references where_expression_opt returning_clause_opt
-    {
+|    DELETE priority_opt quick_opt ignore_opt table_name_wild_list FROM table_references where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Multiple-Table Syntax
         $$ = &tree.Delete{
             Tables: $5,
@@ -6476,8 +6564,8 @@ delete_without_using_stmt:
     }
 
 delete_with_using_stmt:
-    DELETE priority_opt quick_opt ignore_opt FROM table_name_wild_list USING table_references where_expression_opt returning_clause_opt
-    {
+    DELETE priority_opt quick_opt ignore_opt FROM table_name_wild_list USING table_references where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Multiple-Table Syntax
         $$ = &tree.Delete{
             Tables: $6,
@@ -6552,8 +6640,8 @@ replace_priority_opt:
 |    DELAYED
 
 replace_stmt:
-    REPLACE replace_priority_opt into_table_name partition_clause_opt replace_data returning_clause_opt
-    {
+    REPLACE replace_priority_opt into_table_name partition_clause_opt replace_data returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         rep := $5
         if intoErr := tree.ValidateSelectIntoNotAllowed(rep.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -6651,24 +6739,24 @@ insert_stmt:
 // '(' unless the preceding INTO clause carries a column list, because the
 // grammar cannot tell a parenthesized subquery from an INTO column list.
 multi_insert_stmt:
-    INSERT ALL multi_insert_into_list select_stmt
-    {
+    INSERT ALL multi_insert_into_list select_stmt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         if intoErr := tree.ValidateSelectIntoNotAllowed($4); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
         }
         $$ = &tree.MultiInsert{Targets: $3, Source: $4}
     }
-|   INSERT ALL multi_insert_when_list multi_insert_else_opt select_stmt
-    {
+|   INSERT ALL multi_insert_when_list multi_insert_else_opt select_stmt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         if intoErr := tree.ValidateSelectIntoNotAllowed($5); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
         }
         $$ = &tree.MultiInsert{Whens: $3, Else: $4, Source: $5}
     }
-|   INSERT FIRST multi_insert_when_list multi_insert_else_opt select_stmt
-    {
+|   INSERT FIRST multi_insert_when_list multi_insert_else_opt select_stmt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         if intoErr := tree.ValidateSelectIntoNotAllowed($5); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
@@ -6730,8 +6818,8 @@ multi_insert_into:
     }
 
 insert_no_with_stmt:
-    INSERT into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update_opt returning_clause_opt
-    {
+    INSERT into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $4
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -6753,8 +6841,8 @@ insert_no_with_stmt:
         ins.Returning = $6
         $$ = ins
     }
-|   INSERT OVERWRITE into_table_name insert_partition_clause_opt insert_data returning_clause_opt
-    {
+|   INSERT OVERWRITE into_table_name insert_partition_clause_opt insert_data returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $5
         if ins.RowAlias != nil {
             yylex.Error("INSERT OVERWRITE does not support a row alias")
@@ -6776,8 +6864,8 @@ insert_no_with_stmt:
         ins.Returning = $6
         $$ = ins
     }
-|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data returning_clause_opt
-    {
+|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $5
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -6796,8 +6884,8 @@ insert_no_with_stmt:
         ins.Returning = $6
         $$ = ins
     }
-|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update returning_clause_opt
-    {
+|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $5
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -7124,8 +7212,8 @@ insert_target_column:
     {
         $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()))
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1))
     }
 |   ident '.' ident
@@ -7193,8 +7281,8 @@ values_list_with_row:
     }
 
 row_value:
-    '(' data_opt ')'
-    {
+    '(' data_opt ')' {
+        yylex.(*Lexer).markDigestList($<pos>1, $<pos>3, $2, digestRow)
         $$ = $2
     }
 
@@ -7455,8 +7543,8 @@ force_quote_list:
 // simple_select so TABLE query terms can be composed with UNION without
 // introducing reduce/reduce conflicts.
 table_stmt:
-    table_query_expr order_by_opt query_limit_opt
-    {
+    table_query_expr order_by_opt query_limit_opt {
+        yylex.(*Lexer).markDigestOrderBy($2)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7499,14 +7587,14 @@ ctas_select_stmt:
     {
         $$ = $1
     }
-|   VALUES row_constructor_list order_by_opt query_limit_opt
-    {
+|   VALUES row_constructor_list order_by_opt query_limit_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         $$ = tree.NewSelect(&tree.ValuesClause{Rows: $2, RowWord: true}, $3, $4)
     }
 
 select_no_parens:
-    simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt
-    {
+    simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7522,8 +7610,8 @@ select_no_parens:
             return 1
         }
     }
-|   select_with_parens time_window_opt order_by_clause select_into_param_opt
-    {
+|   select_with_parens time_window_opt order_by_clause select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7539,8 +7627,8 @@ select_no_parens:
             return 1
         }
     }
-|   select_with_parens time_window_opt order_by_opt limit_clause rank_opt select_into_param_opt
-    {
+|   select_with_parens time_window_opt order_by_opt limit_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7590,8 +7678,8 @@ select_no_parens:
             return 1
         }
     }
-|   select_with_parens time_window_opt order_by_clause offset_clause rank_opt select_into_param_opt
-    {
+|   select_with_parens time_window_opt order_by_clause offset_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7607,8 +7695,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt
-    {
+|   with_clause simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt {
+        yylex.(*Lexer).markDigestOrderBy($4)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7624,8 +7712,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause select_with_parens order_by_clause select_into_param_opt
-    {
+|   with_clause select_with_parens order_by_clause select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7641,8 +7729,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause select_with_parens order_by_opt limit_clause rank_opt select_into_param_opt
-    {
+|   with_clause select_with_parens order_by_opt limit_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7675,8 +7763,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause select_with_parens order_by_clause offset_clause rank_opt select_into_param_opt
-    {
+|   with_clause select_with_parens order_by_clause offset_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -8123,8 +8211,8 @@ simple_select:
 // simple-select path, and preserve top-level VALUES as the existing
 // ValuesStatement AST.
 table_query_subquery:
-    '(' table_query_expr order_by_opt query_limit_opt ')'
-    {
+    '(' table_query_expr order_by_opt query_limit_opt ')' {
+        yylex.(*Lexer).markDigestOrderBy($3)
         $$ = &tree.ParenSelect{Select: tree.NewSelect($2, $3, $4)}
     }
 
@@ -8162,8 +8250,8 @@ table_query_term:
     }
 
 values_query_subquery:
-    '(' values_query_expr order_by_opt query_limit_opt ')'
-    {
+    '(' values_query_expr order_by_opt query_limit_opt ')' {
+        yylex.(*Lexer).markDigestOrderBy($3)
         $$ = &tree.ParenSelect{Select: tree.NewSelect($2, $3, $4)}
     }
 
@@ -8301,8 +8389,8 @@ union_op:
     }
 
 simple_select_clause:
-    SELECT select_options_opt select_expression_list select_into_param_opt from_opt where_expression_opt group_by_opt having_opt window_clause_opt
-    {
+    SELECT select_options_opt select_expression_list select_into_param_opt from_opt where_expression_opt group_by_opt having_opt window_clause_opt {
+        yylex.(*Lexer).markDigestSelect($<pos>1, $7)
         $$ = &tree.SelectClause{
             Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
             Exprs: $3,
@@ -8732,8 +8820,8 @@ tolerance_opt:
     }
 
 values_stmt:
-    VALUES row_constructor_list order_by_opt query_limit_opt
-    {
+    VALUES row_constructor_list order_by_opt query_limit_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         stmt := &tree.ValuesStatement{
             Rows: $2,
             OrderBy: $3,
@@ -8757,8 +8845,8 @@ row_constructor_list:
     }
 
 row_constructor:
-    ROW '(' data_values ')'
-    {
+    ROW '(' data_values ')' {
+        yylex.(*Lexer).markDigestList($<pos>2, $<pos>4, $3, digestRow)
         $$ = $3
     }
 
@@ -9225,12 +9313,12 @@ index_name_list:
 	{
 		$$ = append($1, $3.Compare())
 	}
-|	PRIMARY
-	{
+|	PRIMARY {
+		yylex.(*Lexer).markDigestToken($<pos>1, ID)
 		$$ = []string{$1}
 	}
-|	index_name_list ',' PRIMARY
-	{
+|	index_name_list ',' PRIMARY {
+		yylex.(*Lexer).markDigestToken($<pos>3, ID)
 		$$ = append($1, $3)
 	}
 
@@ -9253,8 +9341,8 @@ table_alias:
     {
 	    $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
 	    $$ = yylex.(*Lexer).GetDbOrTblName($1)
     }
 
@@ -9271,12 +9359,12 @@ as_name_opt:
     {
         $$ = $2
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewCStr($1, 1)
     }
-|   AS STRING
-    {
+|   AS STRING {
+        yylex.(*Lexer).markDigestToken($<pos>2, ID)
         $$ = tree.NewCStr($2, 1)
     }
 
@@ -9844,9 +9932,9 @@ aggregate_init_value:
     {
         $$ = $1
     }
-|   '-' literal
-    {
+|   '-' literal {
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
+        yylex.(*Lexer).markDigestSign($<pos>1, $$, $2)
     }
 
 func_name:
@@ -10180,8 +10268,8 @@ account_auth_option:
     }
 
 account_admin_name:
-    STRING
-    {
+    STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         var str = $1
         $$ = tree.NewNumVal(str, str, false, tree.P_char)
     }
@@ -10586,23 +10674,23 @@ drop_publication_stmt:
     }
 
 drop_ccpr_subscription_stmt:
-    DROP CCPR SUBSCRIPTION exists_opt STRING
-    {
+    DROP CCPR SUBSCRIPTION exists_opt STRING {
+        yylex.(*Lexer).markDigestNames($<pos>5)
         var ifExists = $4
         var taskID = $5
         $$ = tree.NewDropCcprSubscription(ifExists, taskID)
     }
 
 resume_ccpr_subscription_stmt:
-    RESUME CCPR SUBSCRIPTION STRING
-    {
+    RESUME CCPR SUBSCRIPTION STRING {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         var taskID = $4
         $$ = tree.NewResumeCcprSubscription(taskID)
     }
 
 pause_ccpr_subscription_stmt:
-    PAUSE CCPR SUBSCRIPTION STRING
-    {
+    PAUSE CCPR SUBSCRIPTION STRING {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         var taskID = $4
         $$ = tree.NewPauseCcprSubscription(taskID)
     }
@@ -10822,8 +10910,7 @@ user_spec_list:
     }
 
 user_spec:
-    user_name user_identified_opt
-    {
+    user_name user_identified_opt {
         var Username = $1.Username
         var Hostname = $1.Hostname
         var AuthOption = $2
@@ -10845,6 +10932,7 @@ user_name:
     }
 |   name_string AT_ID
     {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestUserHost)
         $$ = &tree.UsernameRecord{Username: $1, Hostname: $2}
     }
 
@@ -10898,11 +10986,11 @@ user_identified:
     }
 
 name_string:
-    ident
-    {
-    	$$ = $1.Compare()
+    ident { $$ = $1.Compare() }
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
+        $$ = $1
     }
-|   STRING
 
 create_role_stmt:
     CREATE ROLE not_exists_opt role_spec_list
@@ -10959,40 +11047,40 @@ id_only_bare_name:
 |   BITMAP_OR_AGG
 
 role_name:
-    id_only_bare_name
-	{
+    id_only_bare_name {
+        yylex.(*Lexer).markDigestNames($<pos>1)
 		$$ = tree.NewCStr($1, 1)
     }
-|   FLUSH
-    {
+|   FLUSH {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr($1, 1)
     }
 |   QUOTE_ID
 	{
 		$$ = tree.NewCStr($1, 1)
     }
-|   STRING
-	{
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
     	$$ = tree.NewCStr($1, 1)
     }
-|   LAG
-        {
+|   LAG {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("lag", 1)
     }
-|   LEAD
-        {
+|   LEAD {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("lead", 1)
     }
-|   FIRST_VALUE
-        {
+|   FIRST_VALUE {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("first_value", 1)
     }
-|   LAST_VALUE
-        {
+|   LAST_VALUE {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("last_value", 1)
     }
-|   NTH_VALUE
-        {
+|   NTH_VALUE {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("nth_value", 1)
     }
 
@@ -11422,8 +11510,8 @@ index_column:
             Expr,
         )
     }
-|   END length_opt asc_desc_opt
-    {
+|   END length_opt asc_desc_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         // A bare END column name is already accepted at declaration sites
         // (column_def) and by inline primary keys; extend the same name
         // resolution to the unambiguous table-level key position. END stays a block terminator everywhere else.
@@ -11763,8 +11851,8 @@ branch_stmt:
     	t.ConflictOpt = $12
     	$$ = t
     }
-|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING conflict_opt
-    {
+|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING conflict_opt {
+        yylex.(*Lexer).markDigestNames($<pos>9, $<pos>11)
     	t := tree.NewDataBranchPick()
     	t.SrcTable = *$4
     	t.DstTable = *$6
@@ -11784,8 +11872,8 @@ branch_stmt:
     	t.ConflictOpt = $13
     	$$ = t
     }
-|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING pick_keys_clause conflict_opt
-    {
+|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING pick_keys_clause conflict_opt {
+        yylex.(*Lexer).markDigestNames($<pos>9, $<pos>11)
     	t := tree.NewDataBranchPick()
     	t.SrcTable = *$4
     	t.DstTable = *$6
@@ -12319,28 +12407,28 @@ sequence_option:
     {
         $$ = &sequenceOptions{incrementBy: &tree.IncrementByOption{Minus: false, Num: $2}}
     }
-|   INCREMENT BY '-' INTEGRAL
-    {
+|   INCREMENT BY '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &sequenceOptions{incrementBy: &tree.IncrementByOption{Minus: true, Num: $4}}
     }
-|   INCREMENT '-' INTEGRAL
-    {
+|   INCREMENT '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{incrementBy: &tree.IncrementByOption{Minus: true, Num: $3}}
     }
 |   MINVALUE INTEGRAL
     {
         $$ = &sequenceOptions{minValue: &tree.MinValueOption{Minus: false, Num: $2}}
     }
-|   MINVALUE '-' INTEGRAL
-    {
+|   MINVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{minValue: &tree.MinValueOption{Minus: true, Num: $3}}
     }
 |   MAXVALUE INTEGRAL
     {
         $$ = &sequenceOptions{maxValue: &tree.MaxValueOption{Minus: false, Num: $2}}
     }
-|   MAXVALUE '-' INTEGRAL
-    {
+|   MAXVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{maxValue: &tree.MaxValueOption{Minus: true, Num: $3}}
     }
 |   START WITH INTEGRAL
@@ -12351,12 +12439,12 @@ sequence_option:
     {
         $$ = &sequenceOptions{startWith: &tree.StartWithOption{Minus: false, Num: $2}}
     }
-|   START WITH '-' INTEGRAL
-    {
+|   START WITH '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &sequenceOptions{startWith: &tree.StartWithOption{Minus: true, Num: $4}}
     }
-|   START '-' INTEGRAL
-    {
+|   START '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{startWith: &tree.StartWithOption{Minus: true, Num: $3}}
     }
 |   NO CYCLE
@@ -12413,15 +12501,15 @@ increment_by_opt:
             Num: $2,
         }
     }
-|   INCREMENT BY '-' INTEGRAL
-    {
+|   INCREMENT BY '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &tree.IncrementByOption{
             Minus: true,
             Num: $4,
         }
     }
-|   INCREMENT '-' INTEGRAL
-    {
+|   INCREMENT '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.IncrementByOption {
             Minus: true,
             Num: $3,
@@ -12438,8 +12526,8 @@ min_value_opt:
             Num: $2,
         }
     }
-|   MINVALUE '-' INTEGRAL
-    {
+|   MINVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.MinValueOption{
             Minus: true,
             Num: $3,
@@ -12456,8 +12544,8 @@ max_value_opt:
             Num: $2,
         }
     }
-|   MAXVALUE '-' INTEGRAL
-    {
+|   MAXVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.MaxValueOption{
             Minus: true,
             Num: $3,
@@ -12497,15 +12585,15 @@ start_with_opt:
             Num: $2,
         }
     }
-|   START WITH '-' INTEGRAL
-    {
+|   START WITH '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &tree.StartWithOption{
             Minus: true,
             Num: $4,
         }
     }
-|   START '-' INTEGRAL
-    {
+|   START '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.StartWithOption{
             Minus: true,
             Num: $3,
@@ -12911,8 +12999,8 @@ iceberg_option_key:
     {
         $$ = $1.Compare()
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -12962,8 +13050,8 @@ mongodb_option_key:
     {
         $$ = $1.Compare()
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -13085,8 +13173,8 @@ datastream_option_key:
     {
         $$ = $1.Compare()
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -13348,7 +13436,7 @@ row_format_options:
 
 charset_name:
     name_string { $$ = yylex.(*Lexer).rewriteMergeName($1) }
-|   BINARY
+|   BINARY { yylex.(*Lexer).markDigestNames($<pos>1); $$ = $1 }
 
 // table_charset_name captures the authored charset/collate name together
 // with the grammar alternative that produced it: the CREATE-side table
@@ -13357,20 +13445,20 @@ charset_name:
 // exactly as before, backtick identifiers re-quoted, string literals
 // escaped - instead of a bare token the parser cannot consume back.
 table_charset_name:
-      table_charset_bare_ident
-    {
+      table_charset_bare_ident {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: $1}
     }
 |   QUOTE_ID
     {
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBacktick, Value: yylex.(*Lexer).rewriteMergeName(tree.NewCStr($1, 1).Compare())}
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameString, Value: yylex.(*Lexer).rewriteMergeName($1)}
     }
-|   BINARY
-    {
+|   BINARY {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: $1}
     }
 
@@ -13390,7 +13478,7 @@ table_charset_bare_ident:
 
 collate_name:
     name_string { $$ = yylex.(*Lexer).rewriteMergeName($1) }
-|   BINARY
+|   BINARY { yylex.(*Lexer).markDigestNames($<pos>1); $$ = $1 }
 
 table_name_list:
     table_name
@@ -13449,20 +13537,20 @@ iceberg_ref_opt:
     }
 
 iceberg_ref_name:
-    id_only_bare_name
-    {
+    id_only_bare_name {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
-|   FLUSH
-    {
+|   FLUSH {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 |   QUOTE_ID
     {
         $$ = $1
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -13486,8 +13574,8 @@ table_snapshot_opt:
             Expr: tree.NewNumVal(str, str, false, tree.P_char),
         }
     }
-|   '{' SNAPSHOT '=' STRING '}'
-    {
+|   '{' SNAPSHOT '=' STRING '}' {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         $$ = &tree.AtTimeStamp{
            Type: tree.ATTIMESTAMPSNAPSHOT,
            SnapshotName: $4,
@@ -13672,13 +13760,20 @@ index_def:
         var Name = $3[0]
         var KeyType = keyTyp
         var IndexOption = $9
-        $$ = tree.NewIndex(
+        trailingKeyTyp, ok := parseIndexTypeString($8)
+        if !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        idx := tree.NewIndex(
             IfNotExists,
             KeyParts,
             Name,
             KeyType,
             IndexOption,
         )
+        idx.TrailingKeyType = trailingKeyTyp
+        $$ = idx
     }
 constaint_def:
     constraint_keyword constraint_elem
@@ -13734,12 +13829,19 @@ constraint_elem:
         var Name = $3[0]
         var Empty = $3[1] == ""
         var IndexOption = $7
-        $$ = tree.NewUniqueIndex(
+        keyTyp, ok := mergeParsedIndexType(tree.INDEX_TYPE_INVALID, $3[1])
+        if !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        ui := tree.NewUniqueIndex(
             KeyParts,
             Name,
             Empty,
             IndexOption,
         )
+        ui.KeyType = keyTyp
+        $$ = ui
     }
 |   UNIQUE key_or_index_opt index_name_and_type_opt '(' index_column_list ')' USING index_type index_option_list
     {
@@ -13747,12 +13849,23 @@ constraint_elem:
         var Name = $3[0]
         var Empty = $3[1] == ""
         var IndexOption = $9
-        $$ = tree.NewUniqueIndex(
+        keyTyp, ok := mergeParsedIndexType(tree.INDEX_TYPE_INVALID, $3[1])
+        if !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        if keyTyp, ok = mergeParsedIndexType(keyTyp, $8); !ok {
+            yylex.Error("Invalid type of index")
+            goto ret1
+        }
+        ui := tree.NewUniqueIndex(
             KeyParts,
             Name,
             Empty,
             IndexOption,
         )
+        ui.KeyType = keyTyp
+        $$ = ui
     }
 |   FOREIGN KEY not_exists_opt index_name '(' index_column_list ')' references_def
     {
@@ -13884,8 +13997,8 @@ column_decl_name:
     {
         $$ = $1
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewUnresolvedName(tree.NewCStr($1, 1))
     }
 
@@ -13915,12 +14028,12 @@ ident:
 	{
     	$$ = tree.NewCStr($1, 1)
     }
-|   not_keyword
-	{
+|   not_keyword {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
 		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
     }
-|   non_reserved_keyword
-	{
+|   non_reserved_keyword {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
 		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
     }
 
@@ -14423,13 +14536,13 @@ simple_expr:
     {
         $$ = tree.NewTuple(append($3, $5))
     }
-|   '+'  simple_expr %prec UNARY
-    {
+|   '+'  simple_expr %prec UNARY {
         $$ = tree.NewUnaryExpr(tree.UNARY_PLUS, $2)
+        yylex.(*Lexer).markDigestSign($<pos>1, $$, $2)
     }
-|   '-'  simple_expr %prec UNARY
-    {
+|   '-'  simple_expr %prec UNARY {
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
+        yylex.(*Lexer).markDigestSign($<pos>1, $$, $2)
     }
 |   '~'  simple_expr
     {
@@ -14593,14 +14706,14 @@ simple_expr:
     {
         $$ = $1
     }
-|   function_call_generic '.' INTEGRAL
-    {
+|   function_call_generic '.' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestOrdinal)
         index, ok := signedIntegral(yylex, $3)
         if !ok { goto ret1 }
         $$ = tree.NewValueOfIndex($1, index)
     }
-|   function_call_generic FLOAT
-    {
+|   function_call_generic FLOAT {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestOrdinal)
         index, ok := valueIndexFromFloatToken(yylex, $<str>2)
         if !ok { goto ret1 }
         $$ = tree.NewValueOfIndex($1, index)
@@ -14636,6 +14749,10 @@ simple_expr:
 |   simple_expr COLLATE collate_name
     {
         $$ = &tree.CollateExpr{Expr: $1, Collation: $3}
+    }
+|   DEFAULT '(' column_name_unresolved ')'
+    {
+        $$ = tree.NewDefaultFunc($3)
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {
@@ -15447,8 +15564,7 @@ window_definition:
     }
 
 function_call_aggregate:
-    GROUP_CONCAT '(' func_type_opt expression_list order_by_opt separator_opt ')' within_group_opt window_spec_opt
-	    {
+    GROUP_CONCAT '(' func_type_opt expression_list order_by_opt separator_opt ')' within_group_opt window_spec_opt {
 	        functionName := $1
 	        arguments := $4
 	        separator := tree.Expr(tree.NewNumVal($6, $6, false, tree.P_char))
@@ -15479,6 +15595,7 @@ function_call_aggregate:
 	        if $8 != nil {
 	            orderBy = $8
 	        }
+	        yylex.(*Lexer).markDigestOrderBy(orderBy)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
             FuncName: tree.NewCStr($1, 1),
@@ -15885,8 +16002,8 @@ function_call_generic:
             WindowSpec: $5,
         }
     }
-|   generic_function_name '(' expression_list order_by_clause ')'
-    {
+|   generic_function_name '(' expression_list order_by_clause ')' {
+        yylex.(*Lexer).markDigestOrderBy($4)
         // An aggregate's ORDER BY: the binder takes it for a user-defined
         // aggregate and refuses it elsewhere.
         name := tree.NewUnresolvedColName($1)
@@ -16094,8 +16211,8 @@ function_call_generic:
             Exprs: tree.Exprs{$3},
         }
     }
-|   VALUES '(' END ')'
-    {
+|   VALUES '(' END ')' {
+        yylex.(*Lexer).markDigestToken($<pos>3, ID)
         // Syntax: VALUES(<column>) in INSERT ... ON DUPLICATE KEY UPDATE
         // resolves the conflicting row's column value. The ON DUPLICATE KEY
         // UPDATE binder owns this accessor, and the bare END keyword resolves
@@ -16309,8 +16426,7 @@ function_call_keyword:
             Exprs: tree.Exprs{charExpr, charset},
         }
     }
-|   DATE STRING
-    {
+|   DATE STRING {
         val := tree.NewNumVal($2, $2, false, tree.P_char)
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -16318,9 +16434,9 @@ function_call_keyword:
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{val},
         }
+        yylex.(*Lexer).markDigestLiteral($$, digestValue)
     }
-|   TIME STRING
-    {
+|   TIME STRING {
         val := tree.NewNumVal($2, $2, false, tree.P_char)
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -16328,6 +16444,7 @@ function_call_keyword:
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{val},
         }
+        yylex.(*Lexer).markDigestLiteral($$, digestValue)
     }
 |   INSERT '(' expression_list_opt ')'
     {
@@ -16358,8 +16475,7 @@ function_call_keyword:
             Exprs: $3,
         }
     }
-|   TIMESTAMP STRING
-    {
+|   TIMESTAMP STRING {
         val := tree.NewNumVal($2, $2, false, tree.P_char)
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -16367,6 +16483,7 @@ function_call_keyword:
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{val},
         }
+        yylex.(*Lexer).markDigestLiteral($$, digestValue)
     }
 |   BITMAP_BIT_POSITION '(' expression_list_opt ')'
     {
@@ -16501,8 +16618,8 @@ func_type_opt:
     }
 
 tuple_expression:
-    '(' expression_list ')'
-    {
+    '(' expression_list ')' {
+        yylex.(*Lexer).markDigestList($<pos>1, $<pos>3, $2, digestInList)
         $$ = tree.NewTuple($2)
     }
 
@@ -16823,8 +16940,7 @@ literal:
     {
         $$ = tree.NewNumVal($1, $1, false, tree.P_char)
     }
-|   INTEGRAL
-    {
+|   INTEGRAL {
         str := $<str>1
         switch v := $1.(type) {
         case uint64:
@@ -16835,6 +16951,7 @@ literal:
             yylex.Error("parse integral fail")
             goto ret1
         }
+        yylex.(*Lexer).markDigestInteger($<pos>1, $$)
     }
 |   FLOAT
     {
@@ -16849,8 +16966,8 @@ literal:
     {
         $$ = tree.NewNumVal(false, "false", false, tree.P_bool)
     }
-|   NULL
-    {
+|   NULL {
+        yylex.(*Lexer).markDigestToken($<pos>1, STRING)
         $$ = tree.NewNumVal("null", "null", false, tree.P_null)
     }
 |   HEXNUM
@@ -17794,16 +17911,43 @@ char_type:
 }
 
 do_stmt:
-    DO expression_list
+    do_param_start do_expression_list
     {
-        $$ = &tree.Do {
-            Exprs: $2,
+        $$ = &tree.Do{
+            Exprs:               $2,
+            HasParameterMarkers: yylex.(*Lexer).paramIndex > $1,
         }
     }
 
-perform_stmt:
-    PERFORM perform_select
+do_param_start:
+    DO
     {
+        $$ = yylex.(*Lexer).paramIndex
+    }
+
+do_expression_list:
+    do_expression
+    {
+        $$ = []tree.DoExpr{$1}
+    }
+|   do_expression_list ',' do_expression
+    {
+        $$ = append($1, $3)
+    }
+
+do_expression:
+    expression
+    {
+        $$ = tree.DoExpr{Expr: $1}
+    }
+|   user_variable ASSIGNMENT expression
+    {
+        $$ = tree.DoExpr{Target: $1, Expr: $3}
+    }
+
+perform_stmt:
+    PERFORM perform_select {
+        yylex.(*Lexer).markDigestOrderBy($2.OrderBy)
         $2.IsPerform = true
         if intoErr := tree.ValidatePerformSelectIntoPlacement($2); intoErr != "" {
             yylex.Error(intoErr)

@@ -190,6 +190,51 @@ func TestCountSortKeepsReleasedDiagnosticLeftJoin(t *testing.T) {
 	require.NotEmpty(t, join.OnList, "the failing ON predicate must stay evaluable")
 }
 
+// A LEFT JOIN right branch holding a join whose operator can fail by itself
+// (SINGLE raises on a second match) or is not proven error-free is not
+// effect-closed, even though every expression in it is total.
+func TestLeftJoinPruneRejectsFallibleJoinInRightBranch(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	eq := func(l, r int32) *planpb.Expr {
+		expr, err := BindFuncExprImplByPlanExpr(newPlanTestProcess(t).Ctx, "=",
+			[]*planpb.Expr{GetColExpr(typ, l, 0), GetColExpr(typ, r, 0)})
+		require.NoError(t, err)
+		return expr
+	}
+	for _, tt := range []struct {
+		joinType planpb.Node_JoinType
+		closed   bool
+	}{
+		{planpb.Node_INNER, true},
+		{planpb.Node_LEFT, true},
+		{planpb.Node_RIGHT, true},
+		{planpb.Node_OUTER, true},
+		{planpb.Node_SEMI, true},
+		{planpb.Node_ANTI, true},
+		{planpb.Node_MARK, true},
+		{planpb.Node_SINGLE, false},
+		{planpb.Node_INDEX, false},
+		{planpb.Node_L2, false},
+		{planpb.Node_DEDUP, false},
+		{planpb.Node_ASOF, false},
+		{planpb.Node_ASOF_LEFT, false},
+		{planpb.Node_JoinType(99), false},
+	} {
+		t.Run(tt.joinType.String(), func(t *testing.T) {
+			builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{
+				{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{1}},
+				{NodeId: 1, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{2}},
+				{NodeId: 2, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{3}},
+				{NodeId: 3, NodeType: planpb.Node_JOIN, JoinType: tt.joinType, Children: []int32{1, 2},
+					OnList: []*planpb.Expr{eq(2, 3)}},
+				{NodeId: 4, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT, Children: []int32{0, 3},
+					OnList: []*planpb.Expr{eq(1, 2)}},
+			}}}
+			require.Equal(t, tt.closed, builder.leftJoinPruneIsEffectClosed(builder.qry.Nodes[4]))
+		})
+	}
+}
+
 func TestCountSortEliminationPreservesOuterOrder(t *testing.T) {
 	for _, tt := range []struct {
 		name string

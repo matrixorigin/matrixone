@@ -45,12 +45,26 @@ func (mergeRecursive *MergeRecursive) Prepare(proc *process.Process) error {
 }
 
 func (mergeRecursive *MergeRecursive) Call(proc *process.Process) (vm.CallResult, error) {
+	if err, isCanceled := vm.CancelCheck(proc); isCanceled {
+		return vm.CancelResult, err
+	}
 	analyzer := mergeRecursive.OpAnalyzer
 
 	ctr := &mergeRecursive.ctr
 
 	result := vm.NewCallResult()
 	var err error
+	if !ctr.last {
+		// A new round starts. The parent calls again only after it is done
+		// with the batch it got last, here the previous round's marker, so
+		// nobody reads that round's batches any more. Free them, and copy
+		// this round anew as before: the operator holds one round, never
+		// more than it held when it kept every round until the query ended.
+		if err = ctr.releaseRound(proc); err != nil {
+			result.Status = vm.ExecStop
+			return result, err
+		}
+	}
 	for !ctr.last {
 		//result, err = mergeRecursive.GetChildren(0).Call(proc)
 		result, err = vm.ChildrenCall(mergeRecursive.GetChildren(0), proc, analyzer)
@@ -58,7 +72,16 @@ func (mergeRecursive *MergeRecursive) Call(proc *process.Process) (vm.CallResult
 			return result, err
 		}
 		bat := result.Batch
-		if bat == nil || bat.End() {
+		if bat == nil {
+			if cancelErr, isCanceled := vm.CancelCheck(proc); isCanceled {
+				result.Status = vm.ExecStop
+				return result, cancelErr
+			}
+			result.Batch = nil
+			result.Status = vm.ExecStop
+			return result, nil
+		}
+		if bat.End() {
 			result.Batch = nil
 			result.Status = vm.ExecStop
 			return result, nil
@@ -99,6 +122,26 @@ func (ctr *container) cacheBatch(proc *process.Process, analyzer process.Analyze
 	}
 	ctr.i++
 	return appBat, nil
+}
+
+// releaseRound frees the cached batches of the previous round and their
+// charge.
+func (ctr *container) releaseRound(proc *process.Process) error {
+	for j, bat := range ctr.freeBats {
+		if bat == nil {
+			continue
+		}
+		release, err := ctr.memory.BeginReplacement(proc.Ctx, bat, nil)
+		if err != nil {
+			return err
+		}
+		bat.Clean(proc.Mp())
+		ctr.freeBats[j] = nil
+		release.Discard()
+	}
+	ctr.freeBats = ctr.freeBats[:0]
+	ctr.i = 0
+	return nil
 }
 
 func (ctr *container) bindMemory(proc *process.Process) error {

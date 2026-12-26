@@ -46,6 +46,7 @@ type container struct {
 	filterExecutors           []colexec.ExpressionExecutor
 	runtimeFilterExecutors    []colexec.ExpressionExecutor
 	allFilterExecutors        []colexec.ExpressionExecutor // runtime + static; elements owned by above slices
+	filterRetry               colexec.FilterRetry
 	earlyColumns              []int
 	lateColumns               []int
 	filterReadMetrics         bool
@@ -56,6 +57,7 @@ type container struct {
 	domainOnlyReader          bool // readerFilter exists only to test the domains of a scan without filters
 	readerFilter              *engine.ReaderFilterRequest
 	parkedExact               *objectio.ExactScanState // exact program held back while a reader membership is live
+	between                   *objectio.ExactScanState // the filter, one BETWEEN, for selecting rows of an ordinary read
 	columnUses                []engine.ReaderColumnUse
 	columnUsesReady           bool
 	metricView                *batch.Batch
@@ -68,6 +70,8 @@ type container struct {
 	domainEmpty               bool
 	// selection is the scan's selected-output machinery (selection.go).
 	selection selectionState
+	having    groupHavingState
+	collect   collectState
 }
 
 type TableScan struct {
@@ -92,6 +96,8 @@ type TableScan struct {
 	// DictOutput keeps dictionary-coded columns coded in the batches the
 	// scan returns: set when its consumer reads DICT vectors natively.
 	DictOutput bool
+	// GroupHaving drops the rows of groups that fail the HAVING above.
+	GroupHaving *GroupHaving
 
 	vm.OperatorBase
 	colexec.Projection
@@ -228,6 +234,7 @@ func (tableScan *TableScan) Release() {
 func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	tableScan.ctr.readerStartupMeasured = false
 	tableScan.releaseLocalDomains()
+	tableScan.resetGroupHaving()
 	allocSize := int64(0)
 	allocSize += int64(tableScan.ctr.maxAllocSize)
 	if tableScan.ProjectList != nil {
@@ -275,6 +282,10 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 		tableScan.ctr.buf.FreeSelection()
 	}
 	tableScan.ctr.selection.reset()
+	if n := tableScan.ctr.collect.collected; n > 0 && tableScan.OpAnalyzer != nil {
+		tableScan.OpAnalyzer.GetOpStats().AddExtraStat("ScanCollectedBatches", n)
+	}
+	tableScan.ctr.collect.reset()
 	if tableScan.allocationAccount != nil {
 		tableScan.Free(proc, pipelineFailed, err)
 	}
@@ -286,7 +297,9 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.columnUsesReady = false
 
 	tableScan.releaseLocalDomains()
+	tableScan.ctr.having.freeKeys()
 	tableScan.ctr.selection.free(tableScan.mp(proc))
+	tableScan.ctr.collect.free()
 	if tableScan.ctr.buf != nil {
 		// The output vectors were created with the scan's output pool.
 		tableScan.ctr.buf.Clean(tableScan.mp(proc))

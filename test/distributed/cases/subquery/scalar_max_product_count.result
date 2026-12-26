@@ -1,0 +1,77 @@
+drop database if exists scalar_max_product_count;
+create database scalar_max_product_count;
+use scalar_max_product_count;
+create table l (k bigint);
+create table r (k bigint);
+insert into l values (1), (1), (2);
+insert into r values (1), (2), (null);
+select count(*) as c from l cross join (select max(k) as ignored from r where k > 0) s where l.k > 0;
+➤ c[-5,64,0]  𝄀
+3
+select count(*) as c from l where k > 0;
+➤ c[-5,64,0]  𝄀
+3
+select count(*) as c from l cross join (select max(k) as ignored from r where k > 0) s where l.k < 0;
+➤ c[-5,64,0]  𝄀
+0
+select count(*) from l cross join (select max(k) as ignored from r group by k) s;
+➤ count(*)[-5,64,0]  𝄀
+9
+delete from r;
+select count(*) from l cross join (select max(k) as ignored from r) s;
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(s.ignored) from l cross join (select max(k) as ignored from r) s;
+➤ count(s.ignored)[-5,64,0]  𝄀
+0
+select count(*) from l cross join (select max(k) as ignored from r having count(*) > 0) s;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from l cross join (select max(k) as ignored from r limit 0) s;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into r values (null), (null);
+select count(*) from l cross join (select max(k) as ignored from r) s;
+➤ count(*)[-5,64,0]  𝄀
+3
+create role scalar_max_product_count_left;
+create user scalar_max_product_count_reader identified by '111' default role scalar_max_product_count_left;
+grant connect on account * to scalar_max_product_count_left;
+grant select on table scalar_max_product_count.l to scalar_max_product_count_left;
+select count(*) from scalar_max_product_count.l;
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from scalar_max_product_count.l cross join (
+select max(k) as ignored from scalar_max_product_count.r
+) s;
+internal error: do not have privilege to execute the statement
+drop user scalar_max_product_count_reader;
+drop role scalar_max_product_count_left;
+insert into r values (1);
+prepare count_filtered_left from 'select count(*) from l cross join (select max(k) as ignored from r where k > 0) s where l.k > ?';
+prepare count_filtered_both from 'select count(*) from l cross join (select max(k) as ignored from r where k > ?) s where l.k > ?';
+set @lower = 0, @upper = 1;
+execute count_filtered_left using @lower;
+➤ count(*)[-5,64,0]  𝄀
+3
+execute count_filtered_both using @upper, @upper;
+➤ count(*)[-5,64,0]  𝄀
+1
+execute count_filtered_left using @upper;
+➤ count(*)[-5,64,0]  𝄀
+1
+execute count_filtered_both using @lower, @lower;
+➤ count(*)[-5,64,0]  𝄀
+3
+deallocate prepare count_filtered_left;
+deallocate prepare count_filtered_both;
+prepare count_previous_schema from 'select count(*) from l cross join (select max(k) as ignored from r) s';
+execute count_previous_schema;
+➤ count(*)[-5,64,0]  𝄀
+3
+alter table r add column payload int;
+alter table r drop column k;
+execute count_previous_schema;
+invalid input: column 'r.k' does not exist
+deallocate prepare count_previous_schema;
+drop database scalar_max_product_count;

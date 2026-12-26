@@ -1,0 +1,46 @@
+DROP TABLE IF EXISTS cte_35744_t;
+DROP TABLE IF EXISTS cte_35744_s;
+CREATE TABLE cte_35744_t(id INT PRIMARY KEY, v INT, pad VARCHAR(100));
+INSERT INTO cte_35744_t SELECT result, result % 7, REPEAT('p', 50) FROM generate_series(1, 30000) g;
+CREATE TABLE cte_35744_s(id INT PRIMARY KEY, v INT);
+INSERT INTO cte_35744_s VALUES (1, 3), (2, 5), (3, 9);
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t UNION ALL SELECT x.id, x.k + 1 FROM x JOIN cte_35744_s s ON x.k < s.v WHERE x.k < 4) SELECT COUNT(*), SUM(id), SUM(k), MAX(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  ¦  MAX(k)[-5,64,0]  𝄀
+930000  ¦  13950465000  ¦  3180000  ¦  4
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t UNION ALL SELECT x.id, x.k + 1 FROM cte_35744_s s JOIN x ON s.v > x.k WHERE x.k < 4) SELECT COUNT(*), SUM(id), SUM(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  𝄀
+930000  ¦  13950465000  ¦  3180000
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t UNION ALL SELECT x.id, x.k + 1 FROM x, cte_35744_s s WHERE x.k < 3 AND s.id <= 2) SELECT COUNT(*), SUM(id), SUM(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  𝄀
+210000  ¦  3150105000  ¦  510000
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t UNION ALL SELECT x.id, x.k + 1 FROM cte_35744_s s JOIN x ON s.v = x.id % 7 WHERE x.k < 5) SELECT COUNT(*), SUM(id), SUM(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  𝄀
+64288  ¦  964386432  ¦  150008
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t UNION ALL SELECT x.id, x.k + 1 FROM x JOIN cte_35744_t t ON t.id = x.id + 1 WHERE x.k < 5) SELECT COUNT(*), SUM(id), SUM(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  𝄀
+149996  ¦  2249955000  ¦  449986
+WITH RECURSIVE x(id, k, pad) AS (SELECT id, 1, pad FROM cte_35744_t UNION ALL SELECT id, k + 1, pad FROM x WHERE k < 60 AND id <= 3) SELECT COUNT(*), SUM(id), SUM(k), MAX(k), MAX(pad) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  ¦  MAX(k)[-5,64,0]  ¦  MAX(pad)[12,100,0]  𝄀
+30177  ¦  450015354  ¦  35487  ¦  60  ¦  pppppppppppppppppppppppppppppppppppppppppppppppppp
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t UNION ALL SELECT id, k + 1 FROM x WHERE k < 12 AND (k % 3 = 0 OR id <= 100)) SELECT COUNT(*), SUM(id), SUM(k), MAX(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  ¦  MAX(k)[-5,64,0]  𝄀
+31100  ¦  450070550  ¦  37700  ¦  12
+WITH RECURSIVE x(id, k, pad) AS (SELECT id, 1, pad FROM cte_35744_t UNION ALL SELECT id, k + 1, pad FROM x WHERE k < 8 AND id % 3 = 0 UNION ALL SELECT id, k + 1, pad FROM x WHERE k < 8 AND id % 3 = 1 UNION ALL SELECT id, k + 2, pad FROM x WHERE k < 8 AND id % 3 = 2) SELECT COUNT(*), SUM(id), SUM(k), MAX(k) FROM x;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(id)[3,32,0]  ¦  SUM(k)[3,38,0]  ¦  MAX(k)[-5,64,0]  𝄀
+210000  ¦  3150105000  ¦  970000  ¦  9
+WITH RECURSIVE x(id, k) AS (SELECT id, 1 FROM cte_35744_t WHERE id <= 2000 UNION ALL SELECT x.id, x.k + 1 FROM x JOIN cte_35744_s s ON x.k < s.v WHERE x.k < 3) SELECT id, k, COUNT(*) FROM x GROUP BY id, k ORDER BY id, k LIMIT 12 OFFSET 3000;
+➤ id[4,32,0]  ¦  k[-5,64,0]  ¦  COUNT(*)[-5,64,0]  𝄀
+1001  ¦  1  ¦  1  𝄀
+1001  ¦  2  ¦  3  𝄀
+1001  ¦  3  ¦  9  𝄀
+1002  ¦  1  ¦  1  𝄀
+1002  ¦  2  ¦  3  𝄀
+1002  ¦  3  ¦  9  𝄀
+1003  ¦  1  ¦  1  𝄀
+1003  ¦  2  ¦  3  𝄀
+1003  ¦  3  ¦  9  𝄀
+1004  ¦  1  ¦  1  𝄀
+1004  ¦  2  ¦  3  𝄀
+1004  ¦  3  ¦  9
+DROP TABLE cte_35744_t;
+DROP TABLE cte_35744_s;

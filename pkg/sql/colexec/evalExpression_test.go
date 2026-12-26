@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -35,26 +36,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// bindTestFunction builds a typed test plan through the production registry.
-// It owns no executor state and does not calculate expected results.
 func bindTestFunction(t testing.TB, proc *process.Process, name string, args ...*plan.Expr) *plan.Expr {
 	t.Helper()
-	argTypes := make([]types.Type, len(args))
-	var err error
-	for i, arg := range args {
-		argTypes[i], err = types.TypeFromPlan(arg.Typ)
-		require.NoError(t, err)
-		argTypes[i].SetNotNull(arg.Typ.NotNullable)
-	}
-	resolved, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
-	require.NoError(t, err)
-	typ := resolved.GetReturnType()
-	planType := typ.PlanType()
-	planType.NotNullable = typ.GetNotNull()
-	return &plan.Expr{
-		Typ:  planType,
-		Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: resolved.GetEncodedOverloadID(), ObjName: name}, Args: args}},
-	}
+	// Executor tests supply physical operands, including deliberately
+	// uncoerced inputs for decimal errors and lazy evaluation.
+	expr, _ := testexpr.Resolve(t, proc.Ctx, name, args...)
+	return expr
 }
 
 // bindTestCast retains the requested registered identity, including private casts.
@@ -876,6 +863,32 @@ func TestFlowControlBranchPreparation(t *testing.T) {
 
 func TestFlowControlFolding(t *testing.T) {
 	proc := testutil.NewProcess(t, testutil.WithFileService(nil))
+	t.Run("JSON CASE selects only the first true arm", func(t *testing.T) {
+		checkExpressionStorageAfterCleanup(t, proc)
+		condition := func(text string) *plan.Expr {
+			return bindTestCast(t, proc, 1, dictEvalStr(text), types.T_json.ToType())
+		}
+		invalid := bindTestFunction(t, proc, "abs", makePlan2Int64ConstExprWithType(math.MinInt64))
+		bound := bindTestFunction(t, proc, "case",
+			condition("false"), invalid,
+			condition(`"2tail"`), makePlan2Int64ConstExprWithType(42),
+			condition("invalid"), makePlan2Int64ConstExprWithType(0))
+		executor, err := NewExpressionExecutor(proc, bound)
+		require.NoError(t, err)
+		defer executor.Free()
+		result, err := executor.Eval(proc, nil, nil)
+		require.NoError(t, err)
+		require.True(t, executor.(*FunctionExpressionExecutor).folded.canFold)
+		require.False(t, result.IsNull(0))
+		require.Equal(t, int64(42), vector.GetFixedAtNoTypeCheck[int64](result, 0))
+
+		executor.ResetForNextQuery()
+		proc.GetSessionInfo().MatrixOneNativeMode = true
+		defer func() { proc.GetSessionInfo().MatrixOneNativeMode = false }()
+		_, err = executor.Eval(proc, nil, nil)
+		require.ErrorContains(t, err, "MySQL conditional boolean contracts")
+	})
+
 	t.Run("inactive registered argument", func(t *testing.T) {
 		checkExpressionStorageAfterCleanup(t, proc)
 		invalid := bindTestFunction(t, proc, "abs", makePlan2Int64ConstExprWithType(math.MinInt64))

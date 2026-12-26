@@ -81,10 +81,12 @@ type remoteODKUResultSummary struct {
 	HasSuccessfulAction   bool   `json:"has_successful_action"`
 	LastSuccessfulOrdinal uint64 `json:"last_successful_ordinal"`
 	LastSuccessfulID      uint64 `json:"last_successful_id"`
+	UnknownSetNumber      uint64 `json:"unknown_set_number,omitempty"`
+	UnknownEnumNumber     uint64 `json:"unknown_enum_number,omitempty"`
 }
 
 func remoteODKUResultFromProcess(summary process.ODKUResultSummary) *remoteODKUResultSummary {
-	if !summary.HasGenerated && !summary.HasAction && !summary.HasSuccessfulAction {
+	if summary == (process.ODKUResultSummary{}) {
 		return nil
 	}
 	return &remoteODKUResultSummary{
@@ -97,6 +99,8 @@ func remoteODKUResultFromProcess(summary process.ODKUResultSummary) *remoteODKUR
 		HasSuccessfulAction:   summary.HasSuccessfulAction,
 		LastSuccessfulOrdinal: summary.LastSuccessfulOrdinal,
 		LastSuccessfulID:      summary.LastSuccessfulID,
+		UnknownSetNumber:      summary.UnknownSetNumber,
+		UnknownEnumNumber:     summary.UnknownEnumNumber,
 	}
 }
 

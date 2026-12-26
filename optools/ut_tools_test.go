@@ -177,6 +177,7 @@ func TestInstallGoUTAnalysisChecksCachedVersion(t *testing.T) {
 }
 
 func TestUTSummaryUsesInstalledAnalyzer(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		useGOPATH      bool
@@ -304,6 +305,7 @@ ut_process_group_alive 42 || status=$?
 }
 
 func TestUTProcessGroupsEscalateAfterTerm(t *testing.T) {
+	t.Parallel()
 	processPath, err := filepath.Abs("ut_process.bash")
 	if err != nil {
 		t.Fatal(err)
@@ -862,6 +864,8 @@ go 1.24
 `,
 		"pkg/embed/embed.go": `package embed
 
+import _ "example.com/cluster-scope/pkg/service"
+
 const Enabled = true
 `,
 		"pkg/embed/embed_test.go": `package embed
@@ -869,6 +873,14 @@ const Enabled = true
 import "testing"
 
 func TestEmbed(t *testing.T) {}
+`,
+		// This forces Go to recompile embed for service.test. Its dependency
+		// name now contains a test suffix instead of the bare import path.
+		"pkg/service/service.go":      "package service",
+		"pkg/service/service_test.go": "package service",
+		"pkg/service/external_test.go": `package service_test
+
+import _ "example.com/cluster-scope/pkg/embed"
 `,
 		"pkg/helper/helper.go": `package helper
 
@@ -901,7 +913,7 @@ func TestLight(t *testing.T) {}
 	}
 
 	cmd := exec.Command("bash", "-c",
-		`source "$1"; list_embedded_cluster_test_packages ./...`,
+		`source "$1"; discover_ut_packages "" ./... && echo "$cluster_test_scope"`,
 		"bash", toolsPath)
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(),
@@ -916,13 +928,14 @@ func TestLight(t *testing.T) {}
 	expected := strings.Join([]string{
 		"example.com/cluster-scope/pkg/embed",
 		"example.com/cluster-scope/pkg/owner",
+		"example.com/cluster-scope/pkg/service",
 	}, "\n")
 	if actual := strings.TrimSpace(string(output)); actual != expected {
 		t.Fatalf("unexpected embedded cluster packages:\n%s\nexpected:\n%s", actual, expected)
 	}
 
 	cmd = exec.Command("bash", "-c",
-		`source "$1"; list_embedded_cluster_test_packages ./pkg/owner ./pkg/light`,
+		`source "$1"; discover_ut_packages "" ./pkg/owner ./pkg/light && echo "$cluster_test_scope"`,
 		"bash", toolsPath)
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(),
@@ -936,6 +949,16 @@ func TestLight(t *testing.T) {}
 	if actual := strings.TrimSpace(string(output)); actual != "example.com/cluster-scope/pkg/owner" {
 		t.Fatalf("partial scope included an unrequested package: %s", actual)
 	}
+
+	// Resolving test imports is mandatory even when the first query
+	// successfully loads every production package in the scope.
+	writeScopeFixture(t, root, "pkg/helper/helper.go", "package helper\nimport _ \"example.com/cluster-scope/missing\"")
+	cmd = exec.Command("bash", "-c", `source "$1"; discover_ut_packages "" ./pkg/owner`, "bash", toolsPath)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	if output, err = cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "cluster-scope/missing") {
+		t.Fatalf("missing test dependency was not reported: %v\n%s", err, output)
+	}
 }
 
 func TestListEmbeddedClusterTestPackagesPreservesGoListFailure(t *testing.T) {
@@ -947,7 +970,7 @@ func TestListEmbeddedClusterTestPackagesPreservesGoListFailure(t *testing.T) {
 	arguments := filepath.Join(t.TempDir(), "arguments")
 	mockGoDir := writeMockGo(t)
 	cmd := exec.Command("bash", "-c",
-		`source "$1"; list_embedded_cluster_test_packages ./...`,
+		`source "$1"; discover_ut_packages "" ./... && echo "$cluster_test_scope"`,
 		"bash", toolsPath)
 	cmd.Env = append(os.Environ(),
 		"PATH="+mockGoDir+string(os.PathListSeparator)+os.Getenv("PATH"),

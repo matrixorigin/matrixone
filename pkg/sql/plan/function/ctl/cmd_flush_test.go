@@ -23,10 +23,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -319,4 +322,93 @@ func TestHandleFlushBoundsLongTargetEcho(t *testing.T) {
 	var ft cmd_util.FlushTable
 	require.NoError(t, types.Decode(captured[0].Payload, &ft))
 	assert.Equal(t, uint64(42), ft.TableID)
+}
+
+// flushBarrierEngine records when the read barrier is taken.
+type flushBarrierEngine struct {
+	mockFlushEngine
+	events *[]string
+	err    error
+}
+
+func (e *flushBarrierEngine) AcquireLogtailReadBarrier(context.Context) (timestamp.Timestamp, error) {
+	*e.events = append(*e.events, "barrier")
+	return timestamp.Timestamp{PhysicalTime: 1}, e.err
+}
+
+// initFlushRuntime is initTestRuntime with a cleanup: it closes the cluster it makes and
+// restores the runtime from before.
+func initFlushRuntime(t *testing.T, shardIDs ...uint64) {
+	before := runtime.ServiceRuntime("")
+	initTestRuntime(shardIDs...)
+	cluster := clusterservice.GetMOCluster("")
+	t.Cleanup(func() {
+		cluster.Close()
+		runtime.SetupServiceBasedRuntime("", before)
+	})
+}
+
+// A flush returns after this CN sees its result: the read barrier follows the TN's answer.
+func TestHandleFlushWaitsUntilVisible(t *testing.T) {
+	failed := moerr.NewInternalErrorNoCtx("failed")
+	for _, tc := range []struct {
+		name                string
+		entire              bool
+		sendErr, barrierErr error
+		events              []string
+	}{
+		{name: "visible", events: []string{"send", "barrier"}},
+		{name: "wrapped engine", entire: true, events: []string{"send", "barrier"}},
+		{name: "flush fails", sendErr: failed, events: []string{"send"}},
+		{name: "barrier fails", barrierErr: failed, events: []string{"send", "barrier"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initFlushRuntime(t, 1)
+			var events []string
+			var eng engine.Engine = &flushBarrierEngine{events: &events, err: tc.barrierErr}
+			if tc.entire {
+				eng = &engine.EntireEngine{Engine: eng}
+			}
+			var captured []txn.CNOpRequest
+			answer := flushCaptureSender(&captured)
+			send := func(ctx context.Context, proc *process.Process, cr []txn.CNOpRequest) ([]txn.CNOpResponse, error) {
+				events = append(events, "send")
+				if tc.sendErr != nil {
+					return nil, tc.sendErr
+				}
+				return answer(ctx, proc, cr)
+			}
+			result, err := handleFlush()(newFlushTestProc(eng, true), tn, "42", send)
+			require.Equal(t, tc.events, events)
+			if tc.sendErr != nil || tc.barrierErr != nil {
+				require.ErrorIs(t, err, failed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "Flush", result.Method)
+			require.Len(t, result.Data, 1)
+		})
+	}
+}
+
+// Without a TN shard nothing is flushed, so there is nothing to wait for.
+func TestHandleFlushNoTNShardDoesNotWait(t *testing.T) {
+	initFlushRuntime(t)
+	var events []string
+	eng := &flushBarrierEngine{events: &events, err: moerr.NewInternalErrorNoCtx("failed")}
+	captured, err, result := flushRun(newFlushTestProc(eng, true), "42")
+	require.NoError(t, err)
+	require.Empty(t, captured)
+	require.Empty(t, result.Data)
+	require.Empty(t, events)
+}
+
+// An engine without a read barrier still flushes.
+func TestHandleFlushWithoutReadBarrier(t *testing.T) {
+	initFlushRuntime(t, 1)
+	for _, eng := range []engine.Engine{nil, &mockFlushEngine{}, &engine.EntireEngine{Engine: &mockFlushEngine{}}} {
+		captured, err, _ := flushRun(newFlushTestProc(eng, true), "42")
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+	}
 }

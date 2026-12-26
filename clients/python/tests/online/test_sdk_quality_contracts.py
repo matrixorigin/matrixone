@@ -41,7 +41,7 @@ async def test_export_preserves_dollar_literal_before_outfile(client, async_clie
             await result
         if format == 'csv':
             with local_path.open(newline='') as output:
-                assert list(csv.reader(output)) == [['value'], [value]]
+                assert list(csv.reader(output)) == [[value]]
         else:
             assert [json.loads(line) for line in local_path.read_text().splitlines()] == [{'value': value}]
     finally:
@@ -111,7 +111,7 @@ async def test_export_quoted_path_and_line_terminator(client, async_client, kind
     exporter = async_client.export if kind == 'async' else client.export
     try:
         method = getattr(exporter, 'to_' + format)
-        kwargs = {'lineterminator': terminator} if format == 'csv' else {}
+        kwargs = {'header': True, 'lineterminator': terminator} if format == 'csv' else {}
         result = method(server_path, 'SELECT 1 AS id', **kwargs)
         if kind == 'async':
             await result
@@ -162,10 +162,12 @@ def client(server):
     c = Client(sql_log_mode='off')
     c.connect(**server)
     try:
+        assert c.get_login_info() is not None
         yield c
     finally:
         assert c._engine.pool.checkedout() == 0
         c.disconnect()
+        assert c.get_login_info() is None
 
 
 @pytest_asyncio.fixture
@@ -173,10 +175,12 @@ async def async_client(server):
     c = AsyncClient(sql_log_mode='off')
     await c.connect(**server)
     try:
+        assert c.get_login_info() is not None
         yield c
     finally:
         assert c._engine.pool.checkedout() == 0
         await c.disconnect()
+        assert c.get_login_info() is None
 
 
 @pytest.fixture
@@ -482,7 +486,7 @@ async def test_async_public_export(client, async_client, tables, format):
             rows = [json.loads(line) for line in local_path.read_text().splitlines()]
             assert rows == [{'id': 1, 'label': 'red'}, {'id': 2, 'label': 'blue'}, {'id': 3, 'label': None}]
         else:
-            await async_client.export.to_csv(server_path, query)
+            await async_client.export.to_csv(server_path, query, header=True)
             assert list(csv.reader(local_path.read_text().splitlines())) == [
                 ['id', 'label'],
                 ['1', 'red'],
@@ -514,9 +518,9 @@ async def test_csv_separator_and_quotechar_round_trip(client, async_client, tabl
     query = f'SELECT id,label FROM {model.__tablename__} ORDER BY id'
     try:
         if kind == 'async':
-            await async_client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar)
+            await async_client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar, header=True)
         else:
-            client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar)
+            client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar, header=True)
         with local_path.open(newline='') as exported:
             assert list(csv.reader(exported, delimiter=sep, quotechar=quotechar)) == [
                 ['id', 'label'],
@@ -644,7 +648,9 @@ async def test_projection_identity_with_colliding_names(client, async_client):
     try:
         client.execute(f'INSERT INTO {table} VALUES (1, 4)')
         legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
-        assert (legacy.key, legacy.value) == (1, 4)
+        # The physical column maps to Left.value even under its attribute alias.
+        assert (legacy.key, legacy.value) == (1, 104)
+        assert Query(Left, client).select('id AS value').one().value == 1
         typed = Query(Right, client).select(Right.id, Right.value, Right.n).one()
         assert (typed.id, typed.value, typed.n) == (1, 4, 8)
         database = client.execute('SELECT DATABASE()').rows[0][0]
@@ -803,3 +809,57 @@ def test_legacy_requires_column_evidence_for_bare_names(client):
                     assert [(row.key, row.val) for row in rows] == [(1, 10), (2, 20)]
     finally:
         client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+async def test_session_timeout_releases_single_connection(server, client, tables):
+    import asyncio
+
+    model, _ = tables
+    table = model.__tablename__
+    single = AsyncClient(query_timeout=1, pool_size=1, max_overflow=0)
+    await single.connect(**server)
+    try:
+        with client.session() as holder:
+            holder.execute(f'UPDATE {table} SET label=? WHERE id=1', ('held',))
+
+            async def blocked_write():
+                async with single.session() as session:
+                    await session.execute(f'UPDATE {table} SET label=? WHERE id=1', ('blocked',))
+
+            # Distinguish the SDK deadline from the outer test guard.
+            started = asyncio.get_running_loop().time()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(blocked_write(), timeout=8)
+            assert 0.8 <= asyncio.get_running_loop().time() - started < 6
+        async with single.session() as session:
+            obj = await session.query(model).filter_by(id=1).first()
+            assert obj.label == 'held'
+            obj.label = 'persisted'
+        assert client.execute(f'SELECT label FROM {table} WHERE id=1').scalar() == 'persisted'
+    finally:
+        await single.disconnect()
+
+
+def test_query_preserves_mapped_aliases_and_correlation(client, tables):
+    model, other = tables
+    left, right = sa.orm.aliased(model), sa.orm.aliased(model)
+    joined = client.query(left.id.label('a'), right.id.label('b')).join(right, left.v == right.id)
+    assert [tuple(row) for row in joined.order_by(left.id).all()] == [(1, 2), (2, 1)]
+    assert client.query(left.label).filter_by(id=2).one()[0] == 'blue'
+    duplicate = client.query(model.id.label('dup'), model.v.label('dup')).filter_by(id=1).one()
+    assert tuple(duplicate) == (1, 2) and duplicate.dup == 1
+    ref = sa.table(other, sa.column('id'), sa.column('ref'))
+    # Only outer row 2 can see ref 1. An independent subquery would admit row 1.
+    sub = sa.select(ref.c.ref).where(ref.c.id == model.id * 5)
+    assert client.query(model.id).logical_in(model.id, sub).all() == []
+    assert client.query(model.id).logical_in(model.id, sub.correlate(None)).one()[0] == 1
+
+    from enum import Enum
+
+    class Color(Enum):
+        red = 1
+        blue = 2
+
+    typed = sa.type_coerce(model.label, sa.Enum(Color))
+    assert client.query(model.id).logical_in(typed, [Color.blue]).one()[0] == 2
