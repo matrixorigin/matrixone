@@ -1,6 +1,6 @@
 -- @suit
 -- @case
--- @desc:LIKE 尾部通配符前的反斜杠转义
+-- @desc:LIKE 单段和多段模式中的反斜杠转义
 -- @label:bvt
 
 -- 尾部通配符前连续反斜杠的奇偶数决定是否转义。
@@ -33,3 +33,11 @@ execute like_backslash_stmt using @like_backslash_value, @like_backslash_pattern
 deallocate prepare like_backslash_stmt;
 set @like_backslash_value = null;
 set @like_backslash_pattern = null;
+
+-- 多段常量模式只应删除包含单个反斜杠且后面有 log 的行。
+drop table if exists like_escape_segments;
+create table like_escape_segments (id int, s varchar(64));
+insert into like_escape_segments values (1, 'a\\b log'), (2, 'a\\\\b log'), (3, 'a\\b'), (4, null);
+delete from like_escape_segments where s like '%a\\\\b%log%';
+select id from like_escape_segments order by id;
+drop table like_escape_segments;

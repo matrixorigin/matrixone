@@ -57,3 +57,13 @@ execute like_backslash_stmt using @like_backslash_value, @like_backslash_pattern
 deallocate prepare like_backslash_stmt;
 set @like_backslash_value = null;
 set @like_backslash_pattern = null;
+drop table if exists like_escape_segments;
+create table like_escape_segments (id int, s varchar(64));
+insert into like_escape_segments values (1, 'a\\b log'), (2, 'a\\\\b log'), (3, 'a\\b'), (4, null);
+delete from like_escape_segments where s like '%a\\\\b%log%';
+select id from like_escape_segments order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+4
+drop table like_escape_segments;

@@ -2262,6 +2262,18 @@ func Test_BuiltIn_LikeTrailingEscapeParity(t *testing.T) {
 			expected: []bool{true, true, false, false},
 		},
 		{
+			name:     "escaped backslash in first segment",
+			pattern:  `%a\\b%c%`,
+			values:   []string{`a\b c`, `a\\b c`, `a\b`, `ca\b`},
+			expected: []bool{true, false, false, false},
+		},
+		{
+			name:     "escaped ordinary character in later segment",
+			pattern:  `%%a%%%b\c%%`,
+			values:   []string{`a bc`, `a b\c`, `bc a`, `a b`},
+			expected: []bool{true, false, false, false},
+		},
+		{
 			name:     "escaped middle underscore uses general matcher",
 			pattern:  `%a\_b\\%`,
 			values:   []string{`path a_b\ here`, `a_b\`, `path aXb\ here`, `a_bX`},

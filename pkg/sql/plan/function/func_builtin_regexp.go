@@ -1169,18 +1169,17 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				}
 				return true, nil
 			}
-		} else if c0 == '%' && c1 == '%' && !bytes.Contains(pat[1:len(pat)-1], []byte{'_'}) && !bytes.Contains(pat, []byte{'\\', '%'}) {
-			pat0 := pat[1:]
-			var subpats [][]byte
-			for {
-				idx := bytes.IndexByte(pat0, '%')
-				if idx == -1 {
-					break
+		} else if c0 == '%' && c1 == '%' && bytes.IndexByte(pat, '_') < 0 {
+			if bytes.IndexByte(pat, DefaultEscapeChar) >= 0 {
+				// A possibly escaped '%' needs the general matcher. Otherwise
+				// every '%' is a separator and we can unescape the literals once.
+				if bytes.Contains(pat, []byte{DefaultEscapeChar, '%'}) {
+					return false, nil
 				}
-				subpats = append(subpats, pat0[:idx])
-				pat0 = pat0[idx+1:]
+				pat = functionUtil.RemoveEscapeChar(pat, DefaultEscapeChar)
 			}
-
+			// Consecutive wildcards need no empty search segments.
+			subpats := bytes.FieldsFunc(pat, func(r rune) bool { return r == '%' })
 			return true, likeSegmentRows(ctx, p1, rs, length, subpats, fold, specialFnForV)
 		}
 	}
