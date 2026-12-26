@@ -77,6 +77,15 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 				cleanup()
 				defer cleanup()
 				exec := func(statement string) { execSQLRequire(t, ctx, reader, statement) }
+				execRestore := func(statement string) error {
+					t.Helper()
+					_, err := restorer.ExecContext(ctx, statement)
+					if err == nil {
+						// CN0 can still see the old table until it replays CN1's restore.
+						syncAuthenticatedClusterCommit(t, ctx, c)
+					}
+					return err
+				}
 				value := func(statement string) string {
 					t.Helper()
 					var got string
@@ -142,7 +151,7 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 						restore = "restore table restore_fk_parent.audit_w {snapshot='restore_fk_point'}"
 					}
 				}
-				_, err := restorer.ExecContext(ctx, restore)
+				err := execRestore(restore)
 
 				parentRows, auditValue, childRows := "1:before", "before", "1:1"
 				switch {
@@ -191,11 +200,9 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 					}
 				}
 				if tc.table && tc.pitr {
-					_, err := restorer.ExecContext(ctx, "restore database restore_fk_parent table audit_w"+pitrSuffix)
-					require.NoError(t, err)
+					require.NoError(t, execRestore("restore database restore_fk_parent table audit_w"+pitrSuffix))
 					require.Equal(t, "before", value("select v from restore_fk_parent.audit_w"))
-					_, err = restorer.ExecContext(ctx, "restore database restore_fk_parent"+pitrSuffix)
-					require.NoError(t, err)
+					require.NoError(t, execRestore("restore database restore_fk_parent"+pitrSuffix))
 					require.Equal(t, "before", value("select v from restore_fk_parent.p where id = 1"))
 				}
 			})
