@@ -822,9 +822,10 @@ type GroupBinder struct {
 
 type HavingBinder struct {
 	baseBinder
-	rowAlias     *aliasItem
-	insideAgg    bool
-	rollupHaving bool
+	rowAlias           *aliasItem
+	rowAliasCollations []string
+	insideAgg          bool
+	rollupHaving       bool
 }
 
 type ProjectionBinder struct {

@@ -1402,6 +1402,176 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 						"SELECT DISTINCT e, id AS keep_row FROM r12_having_enum HAVING keep_row"))
 				})
 			})
+
+			// CR 6511061640: consumer-side COLLATE on a SELECT alias must reuse the
+			// materialized visible projection slot without evaluating volatile aliases twice.
+			t.Run("R16_CR6511061640_consumer_collate_alias", func(t *testing.T) {
+				queryStringList := func(subT *testing.T, q string) []string {
+					subT.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					require.NoError(subT, qErr, q)
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						require.NoError(subT, rows.Scan(&v), q)
+						out = append(out, v)
+					}
+					require.NoError(subT, rows.Err(), q)
+					return out
+				}
+				queryExpectErr := func(subT *testing.T, q string) error {
+					subT.Helper()
+					rows, qErr := conn.QueryContext(ctx, q)
+					if qErr == nil {
+						defer rows.Close()
+						for rows.Next() {
+						}
+						qErr = rows.Err()
+					}
+					require.Error(subT, qErr, q)
+					return qErr
+				}
+
+				exec("CREATE TABLE r16_t (id INT)")
+				exec("INSERT INTO r16_t VALUES (1), (2)")
+
+				// Exact CR 6511061640 reproduction: visible values sort lexicographically
+				// ('10' < '9') while consuming only 2 sequence draws (CURRVAL = 10).
+				t.Run("exact_cr6511061640_order_by", func(t *testing.T) {
+					exec("CREATE SEQUENCE r16_s_exact START WITH 9")
+					gotRows := queryIntList(
+						"SELECT NEXTVAL('r16_s_exact') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+					gotCurr := queryInt("SELECT CURRVAL('r16_s_exact')")
+					require.Equal(t, []int{10, 9}, gotRows,
+						"exact CR 6511061640: got rows=%v CURRVAL=%d, want [10 9] CURRVAL=10", gotRows, gotCurr)
+					require.Equal(t, 10, gotCurr,
+						"exact CR 6511061640: got CURRVAL=%d, want 10 (rows=%v)", gotCurr, gotRows)
+
+					// DESC, LIMIT 1, unicode_ci, general_ci, utf8mb4_bin, chained COLLATE.
+					for _, tc := range []struct {
+						seq      string
+						sql      string
+						wantRows []int
+					}{
+						{
+							seq:      "r16_s_desc",
+							sql:      "SELECT NEXTVAL('r16_s_desc') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci DESC",
+							wantRows: []int{9, 10},
+						},
+						{
+							seq:      "r16_s_lim",
+							sql:      "SELECT NEXTVAL('r16_s_lim') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+							wantRows: []int{10},
+						},
+						{
+							seq:      "r16_s_uni",
+							sql:      "SELECT NEXTVAL('r16_s_uni') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_unicode_ci",
+							wantRows: []int{10, 9},
+						},
+						{
+							seq:      "r16_s_gen",
+							sql:      "SELECT NEXTVAL('r16_s_gen') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_general_ci",
+							wantRows: []int{10, 9},
+						},
+						{
+							seq:      "r16_s_bin",
+							sql:      "SELECT NEXTVAL('r16_s_bin') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_bin",
+							wantRows: []int{10, 9},
+						},
+						{
+							seq:      "r16_s_chain",
+							sql:      "SELECT NEXTVAL('r16_s_chain') AS k FROM r16_t ORDER BY ((k) COLLATE utf8mb4_unicode_ci) COLLATE utf8mb4_0900_ai_ci",
+							wantRows: []int{10, 9},
+						},
+						{
+							seq:      "r16_s_dist",
+							sql:      "SELECT DISTINCT NEXTVAL('r16_s_dist') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+							wantRows: []int{10, 9},
+						},
+						{
+							seq:      "r16_s_union",
+							sql:      "(SELECT NEXTVAL('r16_s_union') AS k FROM r16_t WHERE id = 1) UNION ALL (SELECT NEXTVAL('r16_s_union') AS k FROM r16_t WHERE id = 2) ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+							wantRows: []int{10, 9},
+						},
+					} {
+						exec("CREATE SEQUENCE " + tc.seq + " START WITH 9")
+						rows := queryIntList(tc.sql)
+						curr := queryInt("SELECT CURRVAL('" + tc.seq + "')")
+						require.Equal(t, tc.wantRows, rows, "%s: got rows=%v CURRVAL=%d, want %v CURRVAL=10", tc.seq, rows, curr, tc.wantRows)
+						require.Equal(t, 10, curr, "%s: got CURRVAL=%d, want 10 (rows=%v)", tc.seq, curr, rows)
+					}
+
+					// Already-collated producer overridden by consumer COLLATE.
+					exec("CREATE SEQUENCE r16_s_override START WITH 9")
+					gotStrRows := queryStringList(t,
+						"SELECT NEXTVAL('r16_s_override') COLLATE utf8mb4_unicode_ci AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+					gotOverrideCurr := queryInt("SELECT CURRVAL('r16_s_override')")
+					require.Equal(t, []string{"10", "9"}, gotStrRows,
+						"override: got rows=%v CURRVAL=%d, want [10 9] CURRVAL=10", gotStrRows, gotOverrideCurr)
+					require.Equal(t, 10, gotOverrideCurr)
+				})
+
+				// ENUM display-string sort, VARBINARY UTF-8 validation, bare HAVING alias COLLATE,
+				// ambiguity, and independent NEXTVAL controls.
+				t.Run("types_having_and_controls", func(t *testing.T) {
+					exec("CREATE TABLE r16_enum (e ENUM('z', 'a'))")
+					exec("INSERT INTO r16_enum VALUES ('z'), ('a')")
+					require.Equal(t, []string{"a", "z"}, queryStringList(t,
+						"SELECT e AS k FROM r16_enum ORDER BY k COLLATE utf8mb4_0900_ai_ci"))
+					require.Equal(t, []string{"a", "z"}, queryStringList(t,
+						"SELECT e AS k FROM r16_enum ORDER BY k COLLATE utf8mb4_bin"))
+					require.Equal(t, []string{"a", "z"}, queryStringList(t,
+						"SELECT k FROM (SELECT e AS k FROM r16_enum ORDER BY k COLLATE utf8mb4_0900_ai_ci LIMIT 10) sub"))
+
+					exec("CREATE TABLE r16_bin_bad (b VARBINARY(16))")
+					exec("INSERT INTO r16_bin_bad VALUES (0xff)")
+					queryExpectErr(t, "SELECT b AS k FROM r16_bin_bad ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+
+					exec("CREATE TABLE r16_bin_ok (b VARBINARY(16))")
+					exec("INSERT INTO r16_bin_ok VALUES ('b'), ('a')")
+					require.Equal(t, []string{"a", "b"}, queryStringList(t,
+						"SELECT b AS k FROM r16_bin_ok ORDER BY k COLLATE utf8mb4_0900_ai_ci"))
+
+					// Consumer COLLATE overrides producer collation (NO PAD vs PAD SPACE + U+0000).
+					exec("CREATE TABLE r16_pad (id INT, c VARCHAR(16) COLLATE utf8mb4_unicode_ci)")
+					exec("INSERT INTO r16_pad VALUES (1, 'a '), (2, 'a'), (3, 'b')")
+					require.Equal(t, []string{"a", "a ", "b"}, queryStringList(t,
+						"SELECT c AS k FROM r16_pad ORDER BY k COLLATE utf8mb4_0900_ai_ci"))
+
+					// Bare HAVING k COLLATE ... reuses materialized projection slot.
+					exec("CREATE SEQUENCE r16_s_hav START WITH 9")
+					gotHav := queryStringList(t,
+						"SELECT CASE WHEN NEXTVAL('r16_s_hav') > 9 THEN '1' ELSE '0' END AS k FROM r16_t HAVING k COLLATE utf8mb4_0900_ai_ci")
+					gotHavCurr := queryInt("SELECT CURRVAL('r16_s_hav')")
+					require.Equal(t, []string{"1"}, gotHav,
+						"bare HAVING alias COLLATE: got rows=%v CURRVAL=%d, want [1] CURRVAL=10", gotHav, gotHavCurr)
+					require.Equal(t, 10, gotHavCurr,
+						"bare HAVING alias COLLATE: got CURRVAL=%d, want 10 (rows=%v)", gotHavCurr, gotHav)
+
+					// Independently written volatile calls MUST NOT be merged.
+					exec("CREATE SEQUENCE r16_s_ind START WITH 9")
+					gotInd := queryIntList(
+						"SELECT NEXTVAL('r16_s_ind') AS k FROM r16_t ORDER BY NEXTVAL('r16_s_ind') COLLATE utf8mb4_0900_ai_ci")
+					gotIndCurr := queryInt("SELECT CURRVAL('r16_s_ind')")
+					require.Equal(t, 12, gotIndCurr,
+						"independent NEXTVAL control: got CURRVAL=%d, want 12 (rows=%v)", gotIndCurr, gotInd)
+
+					exec("CREATE SEQUENCE r16_s_mix START WITH 9")
+					gotMix := queryIntList(
+						"SELECT NEXTVAL('r16_s_mix') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci, NEXTVAL('r16_s_mix') COLLATE utf8mb4_0900_ai_ci")
+					gotMixCurr := queryInt("SELECT CURRVAL('r16_s_mix')")
+					require.Equal(t, []int{10, 9}, gotMix)
+					require.Equal(t, 12, gotMixCurr,
+						"mixed alias + independent NEXTVAL: got CURRVAL=%d, want 12 (rows=%v)", gotMixCurr, gotMix)
+
+					// Ambiguous alias/column errors preserved.
+					ambErr1 := queryExpectErr(t, "SELECT 1 AS k, 2 AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci")
+					require.Contains(t, ambErr1.Error(), "ambiguous")
+					ambErr2 := queryExpectErr(t, "SELECT id, NEXTVAL('r16_s_mix') AS id FROM r16_t ORDER BY id COLLATE utf8mb4_0900_ai_ci")
+					require.Contains(t, ambErr2.Error(), "ambiguous")
+				})
+			})
 		})
 	})
 }

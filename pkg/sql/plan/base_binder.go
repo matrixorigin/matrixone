@@ -6412,12 +6412,26 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 	}
 }
 
-func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*Expr, error) {
-	expr, err := b.impl.BindExpr(astExpr.Expr, depth, false)
-	if err != nil {
-		return nil, err
+func unwrapCollateAndParenExpr(expr tree.Expr) (tree.Expr, []string) {
+	var collations []string
+	for {
+		switch e := expr.(type) {
+		case *tree.ParenExpr:
+			expr = e.Expr
+		case *tree.CollateExpr:
+			collations = append(collations, e.Collation)
+			expr = e.Expr
+		default:
+			if len(collations) > 1 {
+				slices.Reverse(collations)
+			}
+			return expr, collations
+		}
 	}
-	id, ok := explicitCollationIdentity(astExpr.Collation)
+}
+
+func applyExplicitCollation(ctx context.Context, expr *Expr, collation string) (*Expr, error) {
+	id, ok := explicitCollationIdentity(collation)
 	if !ok {
 		return expr, nil
 	}
@@ -6425,7 +6439,7 @@ func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*E
 	needsCast := expr.GetP() != nil || expr.GetV() != nil ||
 		(expr.GetLit() != nil && expr.GetLit().IsBin) ||
 		oid == types.T_binary || oid == types.T_varbinary || oid == types.T_blob ||
-		(!oid.IsMySQLString() && !isNullLiteralExpr(expr))
+		(!oid.IsMySQLString() && oid != types.T_any && !isNullLiteralExpr(expr))
 	if needsCast {
 		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 		castID := id
@@ -6433,7 +6447,8 @@ func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*E
 			castID = uint32(types.CharsetUTF8)
 		}
 		(stringCollation{identity: castID, rank: 0}).apply(&target)
-		expr, err = appendCastBeforeExpr(b.GetContext(), expr, target)
+		var err error
+		expr, err = appendCastBeforeExpr(ctx, expr, target)
 		if err != nil {
 			return nil, err
 		}
@@ -6442,6 +6457,25 @@ func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*E
 	}
 	(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
 	return expr, nil
+}
+
+func applyExplicitCollationChain(ctx context.Context, expr *Expr, collations []string) (*Expr, error) {
+	var err error
+	for _, collation := range collations {
+		expr, err = applyExplicitCollation(ctx, expr, collation)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return expr, nil
+}
+
+func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*Expr, error) {
+	expr, err := b.impl.BindExpr(astExpr.Expr, depth, false)
+	if err != nil {
+		return nil, err
+	}
+	return applyExplicitCollation(b.GetContext(), expr, astExpr.Collation)
 }
 
 func isInternalCollationFunction(name string) bool {

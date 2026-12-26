@@ -2848,3 +2848,277 @@ func TestCollationU0000R12DistinctWithHavingAlias(t *testing.T) {
 		require.Empty(t, agg.GroupByHashKey, sql)
 	})
 }
+
+func countReachablePlanFuncOccurrences(p *planpb.Plan, name string) int {
+	q := p.GetQuery()
+	if q == nil {
+		return 0
+	}
+	visited := make(map[int32]bool)
+	var walkNode func(id int32)
+	count := 0
+	walkExpr := func(expr *planpb.Expr) {
+		if expr == nil {
+			return
+		}
+		_ = visitPlanExprTree(expr, func(e *planpb.Expr) error {
+			if fn := e.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, name) {
+				count++
+			}
+			return nil
+		})
+	}
+	walkNode = func(id int32) {
+		if visited[id] || id < 0 || int(id) >= len(q.Nodes) {
+			return
+		}
+		visited[id] = true
+		n := q.Nodes[id]
+		if n == nil {
+			return
+		}
+		for _, e := range n.ProjectList {
+			walkExpr(e)
+		}
+		for _, e := range n.FilterList {
+			walkExpr(e)
+		}
+		for _, e := range n.OnList {
+			walkExpr(e)
+		}
+		for _, e := range n.GroupBy {
+			walkExpr(e)
+		}
+		for _, e := range n.AggList {
+			walkExpr(e)
+		}
+		for _, ob := range n.OrderBy {
+			if ob != nil {
+				walkExpr(ob.Expr)
+			}
+		}
+		for _, ch := range n.Children {
+			walkNode(ch)
+		}
+	}
+	for _, step := range q.Steps {
+		walkNode(step)
+	}
+	return count
+}
+
+func TestCollationU0000CR6511061640ConsumerCollateAlias(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	register := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := pDDL.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+	register("r16_t", "CREATE TABLE r16_t (id INT, c VARCHAR(16))", 9440)
+	register("r16_enum", "CREATE TABLE r16_enum (e ENUM('z','a'))", 9441)
+	register("r16_bin", "CREATE TABLE r16_bin (b VARBINARY(16))", 9442)
+
+	// Single-evaluation consumer-side COLLATE on SELECT aliases.
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		wantNextval int
+		wantKey     string
+	}{
+		{
+			name:        "exact_cr6511061640_order_by_0900",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "order_by_0900_desc_limit",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci DESC LIMIT 1",
+			wantNextval: 1,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "order_by_unicode_ci",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_unicode_ci",
+			wantNextval: 1,
+			wantKey:     "_unicode_ci_order_key",
+		},
+		{
+			name:        "order_by_general_ci",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_general_ci",
+			wantNextval: 1,
+		},
+		{
+			name:        "order_by_utf8mb4_bin",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_bin",
+			wantNextval: 1,
+		},
+		{
+			name:        "order_by_paren_chained_collate",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY ((k) COLLATE utf8mb4_unicode_ci) COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "order_by_already_collated_producer_override",
+			sql:         "SELECT NEXTVAL('r16_s') COLLATE utf8mb4_unicode_ci AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "distinct_order_by_0900",
+			sql:         "SELECT DISTINCT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "union_all_order_by_0900",
+			sql:         "(SELECT NEXTVAL('r16_s') AS k FROM r16_t) UNION ALL (SELECT NEXTVAL('r16_s') AS k FROM r16_t) ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 2,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "unknown_collation_fallback_single_eval",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE unknown_coll",
+			wantNextval: 1,
+		},
+		{
+			name:        "bare_having_alias_collate_0900",
+			sql:         "SELECT CASE WHEN NEXTVAL('r16_s') > 9 THEN '1' ELSE '0' END AS k FROM r16_t HAVING k COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+		},
+		{
+			name:        "bare_having_alias_chained_collate",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t HAVING (k COLLATE utf8mb4_unicode_ci) COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+		},
+		{
+			name:        "independent_order_by_nextval_not_merged",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY NEXTVAL('r16_s') COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 2,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "mixed_alias_and_independent_nextval",
+			sql:         "SELECT NEXTVAL('r16_s') AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci, NEXTVAL('r16_s') COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 2,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "qualified_base_column_not_aliased",
+			sql:         "SELECT NEXTVAL('r16_s') AS id FROM r16_t ORDER BY r16_t.id COLLATE utf8mb4_0900_ai_ci",
+			wantNextval: 1,
+			wantKey:     "_uca0900_ai_ci_key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, err, tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			gotNextval := countReachablePlanFuncOccurrences(p, "nextval")
+			require.Equal(t, tc.wantNextval, gotNextval, "got nextval=%d, want %d for %s", gotNextval, tc.wantNextval, tc.sql)
+			if tc.wantKey != "" {
+				require.GreaterOrEqual(t, countReachablePlanFuncOccurrences(p, tc.wantKey), 1, "expected %s in plan for %s", tc.wantKey, tc.sql)
+			}
+		})
+	}
+
+	// Non-sequence alias types, GROUP_CONCAT reuse, ROLLUP/DISTINCT remapping, and NULL alias.
+	t.Run("enum_varbinary_null_group_concat_and_rollup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			sql     string
+			wantKey string
+		}{
+			{
+				name:    "enum_root_display_0900",
+				sql:     "SELECT e AS k FROM r16_enum ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantKey: "_uca0900_ai_ci_key",
+			},
+			{
+				name: "enum_root_display_bin",
+				sql:  "SELECT e AS k FROM r16_enum ORDER BY k COLLATE utf8mb4_bin",
+			},
+			{
+				name:    "enum_subquery_display_0900",
+				sql:     "SELECT * FROM (SELECT e AS k FROM r16_enum ORDER BY k COLLATE utf8mb4_0900_ai_ci LIMIT 10) sub",
+				wantKey: "_uca0900_ai_ci_key",
+			},
+			{
+				name:    "varbinary_utf8_cast_0900",
+				sql:     "SELECT b AS k FROM r16_bin ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantKey: "_uca0900_ai_ci_key",
+			},
+			{
+				name: "null_alias_0900",
+				sql:  "SELECT NULL AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+			},
+			{
+				name:    "distinct_rollup_alias_0900",
+				sql:     "SELECT DISTINCT c AS k FROM r16_t GROUP BY c WITH ROLLUP ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantKey: "_uca0900_ai_ci_key",
+			},
+			{
+				name:    "rollup_bind_visible_alias_0900",
+				sql:     "SELECT id AS k, id COLLATE utf8mb4_0900_ai_ci FROM r16_t GROUP BY id WITH ROLLUP ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+				wantKey: "_uca0900_ai_ci_key",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				if tc.wantKey != "" {
+					require.GreaterOrEqual(t, countPlanFuncOccurrences(p, tc.wantKey), 1, tc.sql)
+				}
+			})
+		}
+
+		// GROUP_CONCAT alias reused once without duplicate aggregate.
+		gcSQL := "SELECT GROUP_CONCAT(id ORDER BY id) AS gc FROM r16_t ORDER BY gc COLLATE utf8mb4_0900_ai_ci"
+		p, err := buildSingleStmt(mock, t, gcSQL)
+		require.NoError(t, err, gcSQL)
+		assertNoPlannerOnlyCollationInPlan(t, p)
+		require.Equal(t, 1, countPlanFuncOccurrences(p, "group_concat"), gcSQL)
+		require.GreaterOrEqual(t, countPlanFuncOccurrences(p, "_uca0900_ai_ci_key"), 1, gcSQL)
+	})
+
+	// Ambiguity, DISTINCT visibility, and aggregate-HAVING negative controls.
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantErr string
+	}{
+		{
+			name:    "duplicate_alias_ambiguous",
+			sql:     "SELECT 1 AS k, 2 AS k FROM r16_t ORDER BY k COLLATE utf8mb4_0900_ai_ci",
+			wantErr: "ambiguous",
+		},
+		{
+			name:    "base_column_and_alias_ambiguous",
+			sql:     "SELECT id, NEXTVAL('r16_s') AS id FROM r16_t ORDER BY id COLLATE utf8mb4_0900_ai_ci",
+			wantErr: "ambiguous",
+		},
+		{
+			name:    "distinct_unselected_column_rejected",
+			sql:     "SELECT DISTINCT id FROM r16_t ORDER BY c COLLATE utf8mb4_0900_ai_ci",
+			wantErr: "select list",
+		},
+		{
+			name:    "having_collate_alias_with_aggregate_rejected",
+			sql:     "SELECT COUNT(*) AS cnt, id AS k FROM r16_t HAVING k COLLATE utf8mb4_0900_ai_ci",
+			wantErr: "GROUP BY",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildSingleStmt(mock, t, tc.sql)
+			require.Error(t, err, tc.sql)
+			require.Contains(t, err.Error(), tc.wantErr, tc.sql)
+		})
+	}
+}

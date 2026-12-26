@@ -4251,20 +4251,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if bindErr != nil {
 					return 0, bindErr
 				}
-				branchCol := branchExpr.GetCol()
-				if branchCol == nil || branchCol.RelPos != branchCtx.projectTag ||
-					branchCol.ColPos < 0 || int(branchCol.ColPos) >= resultLen {
-					return 0, moerr.NewInternalError(
-						builder.GetContext(),
-						"visible grouping order expression did not resolve to a visible projection",
-					)
+				if err = remapBranchOrderExprToUnion(builder.GetContext(), branchExpr, branchCtx.projectTag, resultLen, ctx); err != nil {
+					return 0, err
 				}
 				appendJSONMergeWarningsInExpr(builder.GetContext(), order.Expr)
-				expr = GetColExpr(
-					ctx.projects[branchCol.ColPos].Typ,
-					ctx.projectTag,
-					branchCol.ColPos,
-				)
+				expr = branchExpr
 			case groupingOrderResolve != nil && oi < len(groupingOrderResolve.bindDistinct) && groupingOrderResolve.bindDistinct[oi]:
 				// Bind against the first generated grouping-set branch, where
 				// table bindings and grouping-column identities are available,
@@ -4333,18 +4324,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					return 0, err
 				}
 				// The bound expression reads materialized branch projections.
-				// Keep scalar operations intact and redirect only those references
-				// to the corresponding visible UNION outputs.
-				err = visitPlanExprTree(expr, func(e *plan.Expr) error {
-					if col := e.GetCol(); col != nil {
-						if col.RelPos != branchCtx.projectTag || col.ColPos < 0 || int(col.ColPos) >= resultLen+hiddenResultLen {
-							return moerr.NewInternalError(builder.GetContext(), "DISTINCT grouping order expression escaped visible projection")
-						}
-						*e = *GetColExpr(ctx.projects[col.ColPos].Typ, ctx.projectTag, col.ColPos)
-					}
-					return nil
-				})
-				if err != nil {
+				// Keep scalar operations and explicit collations intact and
+				// redirect only those references to the visible UNION outputs.
+				if err = remapBranchOrderExprToUnion(builder.GetContext(), expr, branchCtx.projectTag, resultLen+hiddenResultLen, ctx); err != nil {
 					return 0, err
 				}
 			default:
@@ -5573,6 +5555,12 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 		// Refer to the projected slot rather than evaluating the alias twice.
 		value := GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
+		if len(havingBinder.rowAliasCollations) > 0 {
+			value, err = applyExplicitCollationChain(builder.GetContext(), value, havingBinder.rowAliasCollations)
+			if err != nil {
+				return
+			}
+		}
 		if types.T(value.Typ.Id).IsDecimal() {
 			// Preserve small nonzero values without a floating-point conversion.
 			rowFilter, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "!=", []*plan.Expr{value, makePlan2Int64ConstExprWithType(0)})
@@ -7568,8 +7556,9 @@ func (builder *QueryBuilder) bindSelectClause(
 	ctx.fullGroupByInputReady = true
 	havingBinder = NewHavingBinder(builder, ctx)
 	if clause.Having != nil {
-		if alias := rowHavingAlias(ctx, clause, selectList, astTimeWindow != nil); alias != nil {
+		if alias, collations := rowHavingAlias(ctx, clause, selectList, astTimeWindow != nil); alias != nil {
 			havingBinder.rowAlias = alias
+			havingBinder.rowAliasCollations = collations
 		} else if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
 			return
 		}
@@ -8106,24 +8095,25 @@ func (builder *QueryBuilder) bindGroupBy(
 	return
 }
 
-// A bare HAVING alias in a non-aggregate SELECT refers to the projected
-// value. Keep source-column precedence and leave grouping and window
-// validation to the usual HAVING binder.
-func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.SelectExprs, timeWindow bool) *aliasItem {
+// A bare HAVING alias (optionally wrapped in outer parentheses or COLLATE) in
+// a non-aggregate SELECT refers to the projected value. Keep source-column
+// precedence and leave grouping and window validation to the usual HAVING binder.
+func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.SelectExprs, timeWindow bool) (*aliasItem, []string) {
 	if clause.GroupBy != nil || timeWindow || ctx.bindingRecurStmt() || ctx.queryPublication || ctx.existenceOnly || clause.Having.RollupHaving {
-		return nil
+		return nil, nil
 	}
-	name, ok := unwrapParenExpr(clause.Having.Expr).(*tree.UnresolvedName)
+	inner, collations := unwrapCollateAndParenExpr(clause.Having.Expr)
+	name, ok := inner.(*tree.UnresolvedName)
 	if !ok || name.NumParts != 1 || name.Star {
-		return nil
+		return nil, nil
 	}
 	key := name.ColName()
 	if _, source := ctx.bindingByCol[key]; source || ctx.aliasFrequency[key] != 1 {
-		return nil
+		return nil, nil
 	}
 	alias := ctx.aliasMap[key]
 	if alias == nil || alias.astExpr == nil {
-		return nil
+		return nil, nil
 	}
 	for _, item := range selects {
 		eligible := true
@@ -8139,10 +8129,34 @@ func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.Se
 			return eligible
 		})
 		if !eligible {
-			return nil
+			return nil, nil
 		}
 	}
-	return alias
+	return alias, collations
+}
+
+func remapBranchOrderExprToUnion(
+	sysCtx context.Context,
+	expr *plan.Expr,
+	branchProjectTag int32,
+	maxCols int,
+	unionCtx *BindContext,
+) error {
+	return visitPlanExprTree(expr, func(e *plan.Expr) error {
+		col := e.GetCol()
+		if col == nil {
+			return nil
+		}
+		if col.RelPos != branchProjectTag || col.ColPos < 0 || int(col.ColPos) >= maxCols {
+			return moerr.NewInternalError(sysCtx, "grouping order expression escaped visible projection")
+		}
+		typ := unionCtx.projects[col.ColPos].Typ
+		if e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0 && types.T(typ.Id).IsMySQLString() {
+			typ = e.Typ
+		}
+		*e = *GetColExpr(typ, unionCtx.projectTag, col.ColPos)
+		return nil
+	})
 }
 
 func (builder *QueryBuilder) bindHaving(

@@ -535,9 +535,10 @@ func (b *OrderBinder) usesSubqueryAlias(expr tree.Expr) bool {
 }
 
 func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
-	// Parentheses do not change name resolution. Only a bare integer
-	// denotes a positional ORDER BY below.
-	rootExpr := unwrapParenExpr(astExpr)
+	// Parentheses and outer COLLATE clauses on a bare SELECT alias reuse the
+	// materialized projection slot rather than re-expanding the alias AST.
+	// Only a bare integer denotes a positional ORDER BY below.
+	rootExpr, explicitCollations := unwrapCollateAndParenExpr(astExpr)
 	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 {
 		if frequency, ok := b.ctx.aliasFrequency[colRef.ColName()]; ok && frequency > 1 {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
@@ -553,8 +554,12 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				}
 			}
 
-			return makeProjectColRef(b.ctx, selectItem.idx), nil
-		} else {
+			expr := makeProjectColRef(b.ctx, selectItem.idx)
+			if len(explicitCollations) > 0 {
+				return applyExplicitCollationChain(b.GetContext(), expr, explicitCollations)
+			}
+			return expr, nil
+		} else if len(explicitCollations) == 0 {
 			// SelectField index used to record matches
 			matchedFields := make(map[string]int)
 			var matchedExpr *plan.Expr // Used to save matched expr
