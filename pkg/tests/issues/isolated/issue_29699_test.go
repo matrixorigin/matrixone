@@ -36,6 +36,9 @@ func TestIssue29699DropImmediatelyAfterAsyncIndexCreate(t *testing.T) {
 		if op.ServiceType() == metadata.ServiceType_CN {
 			op.Adjust(func(cfg *embed.ServiceConfig) {
 				cfg.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", cfg.CN.Frontend.Port)
+				// A missed daemon claim during startup otherwise costs another
+				// ten-second poll interval on both CNs. Keep real task assignment.
+				cfg.CN.TaskRunner.FetchInterval.Duration = time.Second
 				// The test uses TCP. An existing path suppresses the Unix
 				// listener, whose socket path under t.TempDir can be too long.
 				cfg.CN.Frontend.UnixSocketAddress = os.DevNull
@@ -46,8 +49,6 @@ func TestIssue29699DropImmediatelyAfterAsyncIndexCreate(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
 
 	var cns [2]embed.ServiceOperator
 	for i := range cns {
@@ -69,6 +70,8 @@ func TestIssue29699DropImmediatelyAfterAsyncIndexCreate(t *testing.T) {
 	// Pause drains and unregisters the runtime while keeping the daemon-task
 	// assignment. This recreates the registry state of the startup gap.
 	require.NoError(t, runtime.Pause())
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
 	writerDB, runnerID := openSnapshotLockSQL(t, cluster, runnerIndex)
 	dropperIndex := 1 - runnerIndex
 	dropper, dropperID := openSnapshotLockSQL(t, cluster, dropperIndex)
