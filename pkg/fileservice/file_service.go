@@ -163,6 +163,9 @@ type IOEntry struct {
 	// when the caller reaches EOF. With ToCacheData, consume the range
 	// and close the reader before using CachedData or releasing the vector.
 	ReadCloserForRead *io.ReadCloser
+	// The reader to close if the batch fails. The caller may reuse the
+	// output variable before cleaning up this vector.
+	ownedReader io.ReadCloser
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
 	// number of bytes to be read is specified by Size field
@@ -198,9 +201,6 @@ type IOEntry struct {
 	// request before retrying against a different response.
 	resolvedReadToEnd bool
 	dataReset         dataReset
-	// Failed reads must close streams backed by storage or an owned read
-	// buffer. A disk reader over the caller's own buffer stays with the caller.
-	readResultOwned bool
 
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache

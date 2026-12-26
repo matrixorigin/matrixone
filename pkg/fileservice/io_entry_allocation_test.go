@@ -509,3 +509,33 @@ func TestFailedReadReleasesStreamAndConversion(t *testing.T) {
 	v.ReleaseReadResultOnError()
 	require.Equal(t, 1, closes)
 }
+
+func TestFailedDiskReadOwnsOnlyItsPublishedReader(t *testing.T) {
+	allocator := &limitedReadAllocator{successes: 2}
+	ctx := context.WithValue(t.Context(), ioEntryAllocatorKey{}, allocator)
+	var out io.ReadCloser
+	v := IOVector{Entries: []IOEntry{{Size: 3, ReadCloserForRead: &out}}}
+	entry := &v.Entries[0]
+	require.NoError(t, entry.readFrom(ctx, strings.NewReader("abc"), nil))
+	original := out.(*bytesReadCloser)
+	replacement := newBytesReadCloser([]byte("xyz"))
+	defer replacement.Close()
+	out = replacement
+
+	// Even when the slot changes, detach the original reader before
+	// deallocating its backing buffer. Leave the new reader alone.
+	v.ReleaseReadResultOnError()
+	v.ReleaseReadResultOnError()
+	require.Nil(t, original.reader.Load())
+	require.Same(t, replacement, out)
+	require.Equal(t, 1, allocator.releases)
+
+	// A short read fails before publishing any reader.
+	require.ErrorIs(t, entry.readFrom(ctx, strings.NewReader("a"), nil), io.ErrUnexpectedEOF)
+	v.ReleaseReadResultOnError()
+	require.Same(t, replacement, out)
+	require.Equal(t, 2, allocator.releases)
+	got, err := io.ReadAll(out)
+	require.NoError(t, err)
+	require.Equal(t, "xyz", string(got))
+}
