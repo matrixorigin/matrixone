@@ -800,7 +800,7 @@ func TestHnswSearchMembershipExactThreshold(t *testing.T) {
 
 func scoreTestSearch[T types.ArrayElement](t *testing.T, kind usearch.Quantization, op usearch.Metric, shards ...[][]T) *HnswSearch[T] {
 	t.Helper()
-	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2)}
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(uint(len(shards[0][0])))}
 	cfg.Usearch.Metric, cfg.Usearch.Quantization = op, kind
 	s := NewHnswSearch[T](cfg, vectorindex.IndexTableConfig{})
 	var key int64
@@ -810,6 +810,12 @@ func scoreTestSearch[T types.ArrayElement](t *testing.T, kind usearch.Quantizati
 		t.Cleanup(func() { require.NoError(t, idx.Destroy()) })
 		require.NoError(t, idx.Reserve(uint(len(rows))))
 		model := &HnswModel[T]{Index: idx}
+		switch kind {
+		case usearch.I8:
+			model.Bounds = BaseBounds(int32(types.T_array_int8))
+		case usearch.U8:
+			model.Bounds = BaseBounds(int32(types.T_array_uint8))
+		}
 		for _, row := range rows {
 			key++
 			require.NoError(t, model.Add(key, row))
@@ -829,6 +835,41 @@ func TestHnswSearchNearZeroIP(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []float64{-0.125, -tiny, 0, tiny, 0.25}, scores)
 	require.Equal(t, []int64{4, 1, 3, 2, 5}, keys)
+}
+
+func TestHnswSearchIntegerIP(t *testing.T) {
+	m := mpool.MustNewZero()
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", m))
+	// The first vector is orthogonal to [1,1,1]. Reading it as float32
+	// scales each component by 1/127 and can break the exact cancellation.
+	s := scoreTestSearch(t, usearch.I8, usearch.InnerProduct,
+		[][]int8{{3, 11, -14}, {-1, 0, 0}}, [][]int8{{1, 0, 0}})
+	members := vector.NewVec(types.T_int64.ToType(), m)
+	defer members.Free(m)
+	for _, key := range []int64{1, 2, 3} {
+		require.NoError(t, vector.AppendFixed(members, key, false, m))
+	}
+	membership, err := docfilter.NewForC(members, nil)
+	require.NoError(t, err)
+	defer membership.Free()
+
+	for _, rt := range []vectorindex.RuntimeConfig{
+		{},
+		{Membership: membership, MembershipCount: 3, ExactThreshold: 3},
+		{Membership: membership, MembershipCount: 3, Iterative: true},
+	} {
+		rt.Limit, rt.ResultLimit, rt.OrigFuncName = 3, 3, metric.DistFn_InnerProduct
+		keys, scores, err := s.Search(proc, []int8{1, 1, 1}, rt)
+		require.NoError(t, err)
+		require.Equal(t, []int64{3, 1, 2}, keys)
+		require.Equal(t, []float64{-1, 0, 1}, scores)
+	}
+
+	u := scoreTestSearch(t, usearch.U8, usearch.InnerProduct, [][]uint8{{0, 255}, {2, 0}})
+	keys, scores, err := u.Search(proc, []uint8{1, 0}, vectorindex.RuntimeConfig{Limit: 2, OrigFuncName: metric.DistFn_InnerProduct})
+	require.NoError(t, err)
+	require.Equal(t, []int64{2, 1}, keys)
+	require.Equal(t, []float64{-2, 0}, scores)
 }
 
 func TestHnswSearchNearZeroL2(t *testing.T) {
@@ -866,10 +907,12 @@ func TestHnswSearchNearZeroShardMerge(t *testing.T) {
 
 func TestHnswSearchNearZeroQuantizedIP(t *testing.T) {
 	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
-	// Both operands round to 2^-13 in half precision.
+	// Both operands round to 2^-13 in both 16-bit formats.
 	const x = 0x1.001p-13
-	s := scoreTestSearch(t, usearch.F16, usearch.InnerProduct, [][]float32{{x, 0}})
-	_, scores, err := s.Search(proc, []float32{x, 0}, vectorindex.RuntimeConfig{Limit: 1, OrigFuncName: metric.DistFn_InnerProduct})
-	require.NoError(t, err)
-	require.Equal(t, []float64{-0x1p-26}, scores)
+	for _, kind := range []usearch.Quantization{usearch.F16, usearch.BF16} {
+		s := scoreTestSearch(t, kind, usearch.InnerProduct, [][]float32{{x, 0}})
+		_, scores, err := s.Search(proc, []float32{x, 0}, vectorindex.RuntimeConfig{Limit: 1, OrigFuncName: metric.DistFn_InnerProduct})
+		require.NoError(t, err)
+		require.Equal(t, []float64{-0x1p-26}, scores)
+	}
 }

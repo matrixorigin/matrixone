@@ -248,6 +248,10 @@ func (s *HnswSearch[T]) searchOnce(
 // newer source row (#30987). Scratch belongs to this search of this model.
 func (idx *HnswModel[T]) mergeCandidates(ctx context.Context, heap *vectorindex.SearchResultSafeHeap, query []T, keys []usearch.Key, distances []float32) error {
 	cfg := idx.Index.GetConfig()
+	// Integer dot products cannot lose a fractional part at the offset.
+	// Reading I8 back as float32 scales by 1/127 and can turn zero into noise.
+	floatIP := cfg.Metric == usearch.InnerProduct && (cfg.Quantization == usearch.F16 ||
+		cfg.Quantization == usearch.BF16 || cfg.Quantization == usearch.F32 || cfg.Quantization == usearch.F64)
 	var q32, v32 []float32
 	var v64 []float64
 	for i, key := range keys {
@@ -259,7 +263,7 @@ func (idx *HnswModel[T]) mergeCandidates(ctx context.Context, heap *vectorindex.
 		}
 		// A float32 1-dot can round to 1 (#36287). A float64 L2 square
 		// can become subnormal or zero before the square root (#36288).
-		if (cfg.Metric == usearch.InnerProduct && d == 0) ||
+		if (floatIP && d == 0) ||
 			(cfg.Metric == usearch.L2sq && cfg.Quantization == usearch.F64 && d < 0x1p-126) {
 			if err := ctx.Err(); err != nil {
 				return err

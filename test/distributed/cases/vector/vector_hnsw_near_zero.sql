@@ -13,6 +13,19 @@ select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with
 select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
 select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=force') a where d < 0;
 
+-- Native integer dot products must keep exact zeros through ranking and outer filters.
+create table intip(id bigint primary key, v vecint8(3));
+insert into intip values (1,'[1,0,0]'),(2,'[-1,0,0]'),(3,'[3,11,-14]');
+create index i_intip using hnsw on intip(v) op_type 'vector_ip_ops';
+-- @regex("Vector Index Scan on i_intip", true)
+explain select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto';
+select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto';
+select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force';
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force') a where d < 0;
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto') a where d = 0;
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force') a where d = 0;
+
 -- #36288: a positive distance can have a square below the float32 range.
 create table eu(id bigint primary key, v vecf64(2));
 insert into eu values (1,'[1e-24,0]'),(2,'[1e-25,0]'),(3,'[0,0]'),(4,'[1e-20,0]');

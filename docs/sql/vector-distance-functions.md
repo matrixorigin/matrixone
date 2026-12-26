@@ -211,8 +211,9 @@ returned score.
 Notes:
 
 - **Precision.** HNSW and CAGRA generally return their own float32 scores. Before merging
-  candidates, HNSW recomputes a dot product when `1 - dot` rounds to 1 and a float64
-  index's squared L2 distance when it rounds to zero or a subnormal float32. It uses the
+  candidates, HNSW recomputes the dot product for floating-point indexes when `1 - dot`
+  rounds to 1. Integer indexes keep the original score minus 1. For float64 indexes,
+  HNSW also recomputes squared L2 when it rounds to zero or a subnormal float32. It uses the
   indexed vector and the query at index precision. This preserves near-zero scores among
   retrieved candidates without changing which candidates the graph search retrieves.
   Scores can still differ from the scalar function. In one test HNSW returned

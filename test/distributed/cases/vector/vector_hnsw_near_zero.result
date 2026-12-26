@@ -31,6 +31,46 @@ select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limi
 select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=force') a where d < 0;
 ➤ id[-5,64,0]  𝄀
 1
+create table intip(id bigint primary key, v vecint8(3));
+insert into intip values (1,'[1,0,0]'),(2,'[-1,0,0]'),(3,'[3,11,-14]');
+create index i_intip using hnsw on intip(v) op_type 'vector_ip_ops';
+explain select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto';
+-- @regex("Vector Index Scan on i_intip", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (intip.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_near_zero.intip  𝄀
+                    Runtime Filter Probe: intip.id  𝄀
+              ->  Vector Index Scan on i_intip [inner_product]  𝄀
+                    Vector Index: i_intip, Metric: inner_product, Candidate Limit: 3
+select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto';
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+1  ¦  -1.0  𝄀
+3  ¦  0.0  𝄀
+2  ¦  1.0
+select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+1  ¦  -1.0  𝄀
+3  ¦  0.0  𝄀
+2  ¦  1.0
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto') a where d = 0;
+➤ id[-5,64,0]  𝄀
+3
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force') a where d = 0;
+➤ id[-5,64,0]  𝄀
+3
 create table eu(id bigint primary key, v vecf64(2));
 insert into eu values (1,'[1e-24,0]'),(2,'[1e-25,0]'),(3,'[0,0]'),(4,'[1e-20,0]');
 create index i_eu using hnsw on eu(v) op_type 'vector_l2_ops' quantization 'float64';
