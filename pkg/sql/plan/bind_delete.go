@@ -23,35 +23,36 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
-func canDeleteRewriteToTruncate(ctx CompilerContext, dmlCtx *DMLContext) (bool, error) {
-	accountId, err := ctx.GetAccountId()
-	if err != nil {
-		return false, err
-	}
-
-	deleteOptToTruncate, err := checkDeleteOptToTruncate(ctx)
-	if err != nil {
-		return false, err
-	}
-
-	if !deleteOptToTruncate {
+// Only an unrestricted single-table DELETE can reach this check. A parent
+// must keep its physical ID even when foreign_key_checks is disabled.
+func canDeleteRewriteToTruncate(ctx CompilerContext, table *TableDef, ref *ObjectRef) (bool, error) {
+	if len(table.RefChildTbls) != 0 || table.IsTemporary || table.ViewSql != nil ||
+		table.Partition != nil || ref.PubInfo != nil {
 		return false, nil
 	}
-
-	for i, tableDef := range dmlCtx.tableDefs {
-		// Truncating a parent replaces its physical ID without updating its children.
-		if len(tableDef.RefChildTbls) > 0 ||
-			tableDef.IsTemporary ||
-			tableDef.ViewSql != nil ||
-			(dmlCtx.isClusterTable[i] && accountId != catalog.System_Account) ||
-			dmlCtx.objRefs[i].PubInfo != nil ||
-			tableDef.Partition != nil {
-			return false, nil
+	if util.TableIsClusterTable(table.GetTableType()) {
+		account, err := ctx.GetAccountId()
+		if err != nil || account != catalog.System_Account {
+			return false, err
 		}
 	}
-	return true, nil
+	value, err := ctx.ResolveVariable("delete_opt_to_truncate", true, false)
+	if err != nil {
+		return false, err
+	}
+	switch v := value.(type) {
+	case nil:
+		return true, nil
+	case int64:
+		return v == 1, nil
+	case int8:
+		return v == 1, nil
+	default:
+		return false, moerr.NewInternalErrorf(ctx.GetContext(), "invalid delete_opt_to_truncate value %v", v)
+	}
 }
 
 // isUnrestrictedDelete reports whether the statement targets every row of one
@@ -240,15 +241,12 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		}
 	}
 
-	//FIXME: optimize truncate table?
 	if !stmt.HasReturning() && unrestricted {
-		var cantrucate bool
-		cantrucate, err = canDeleteRewriteToTruncate(ctx, dmlCtx)
+		canTruncate, err := canDeleteRewriteToTruncate(ctx, dmlCtx.tableDefs[0], dmlCtx.objRefs[0])
 		if err != nil {
 			return 0, err
 		}
-
-		if cantrucate {
+		if canTruncate {
 			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "rewrite to truncate table")
 		}
 	}

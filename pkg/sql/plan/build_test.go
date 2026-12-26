@@ -7082,16 +7082,18 @@ func Test_limitUint64(t *testing.T) {
 	}
 }
 
-// test canDeleteRewriteToTruncate
-func Test_bind_delete(t *testing.T) {
-	ctx := context.TODO()
-	ctrl := gomock.NewController(t)
-	compileCtx := NewMockCompilerContext2(ctrl)
-	compileCtx.EXPECT().ResolveVariable(gomock.Any(), gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
-	compileCtx.EXPECT().GetAccountId().Return(catalog.System_Account, moerr.NewInternalError(ctx, "no account id in context")).AnyTimes()
-	dmlCtx := &DMLContext{}
-	_, err := canDeleteRewriteToTruncate(compileCtx, dmlCtx)
-	assert.Error(t, err)
+func TestDeleteTruncateLookupErrors(t *testing.T) {
+	ctx := NewMockCompilerContext2(gomock.NewController(t))
+	failure := moerr.NewInternalError(t.Context(), "lookup failed")
+	ctx.EXPECT().GetAccountId().Return(uint32(0), failure)
+	allowed, err := canDeleteRewriteToTruncate(ctx, &TableDef{TableType: catalog.SystemClusterRel}, &ObjectRef{})
+	require.ErrorIs(t, err, failure)
+	require.False(t, allowed)
+
+	ctx.EXPECT().ResolveVariable("delete_opt_to_truncate", true, false).Return(nil, failure)
+	allowed, err = canDeleteRewriteToTruncate(ctx, &TableDef{}, &ObjectRef{})
+	require.ErrorIs(t, err, failure)
+	require.False(t, allowed)
 }
 
 // findDedupJoinCaptureList walks the plan looking for the DEDUP JOIN whose

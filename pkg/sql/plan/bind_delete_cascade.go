@@ -208,7 +208,7 @@ func (b *QueryBuilder) bindCascadeWriter(ctx *BindContext, root *dmlPlanCtx, t *
 	defer putDmlPlanCtx(d)
 	d.tableDef, d.objRef, d.rowIdPos = t.table, t.ref, t.rowID
 	d.sourceStep, d.sourceTag = b.appendStep(sink), tag
-	d.isFkRecursionCall, d.fkActionRoot, d.deleteActions = true, root.tableDef.TblId, root.deleteActions
+	d.isFkRecursionCall, d.deleteActions = true, root.deleteActions
 	if err := buildDeletePlans(b.compCtx, b, ctx, d); err != nil {
 		return err
 	}

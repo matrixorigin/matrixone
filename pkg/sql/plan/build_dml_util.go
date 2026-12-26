@@ -412,25 +412,6 @@ func (builder *QueryBuilder) dependencyNodes(root int32) map[int32]struct{} {
 	return nodes
 }
 
-func checkDeleteOptToTruncate(ctx CompilerContext) (bool, error) {
-	value, err := ctx.ResolveVariable("delete_opt_to_truncate", true, false)
-	if err != nil {
-		return false, err
-	}
-
-	if value == nil {
-		return true, nil
-	}
-
-	if v, ok := value.(int64); ok {
-		return v == 1, nil
-	} else if v1, ok := value.(int8); ok {
-		return v1 == 1, nil
-	} else {
-		return false, moerr.NewInternalErrorf(ctx.GetContext(), "invalid  %v ", value)
-	}
-}
-
 func appendRecursiveCascadeLockNode(
 	builder *QueryBuilder,
 	bindCtx *BindContext,
@@ -638,27 +619,54 @@ func appendRecursiveCascadeLockNode(
 	return lockedNodeID, nil
 }
 
-// buildDeletePlans  build preinsert plan.
-/*
-	[o1]sink_scan -> join[u1] -> sink
-		[u1]sink_scan -> lock -> delete -> [mergedelete] ...  // if it's delete stmt. do delete u1
-		[u1]sink_scan -> preinsert_uk -> sink ...  // if it's update stmt. do update u1
-	[o1]sink_scan -> join[u2] -> sink
-		[u2]sink_scan -> lock -> delete -> [mergedelete] ...  // if it's delete stmt. do delete u2
-		[u2]sink_scan -> preinsert_uk -> sink ...  // if it's update stmt. do update u2
-	[o1]sink_scan -> predelete[get partition] -> lock -> delete -> [mergedelete]
+// Independent DELETE or UPDATE targets may reach the same table. Merge
+// their old rows without redirecting readers that feed the new source.
+func (builder *QueryBuilder) mergeDeleteSources(bindCtx *BindContext, delCtx *dmlPlanCtx, prev deleteStream) error {
+	// Combining deletes cannot revoke a separate UPDATE writer.
+	rewrite := prev.rewrite || delCtx.updateColLength > 0
+	if builder.qry.StmtType == plan.Query_DELETE && rewrite {
+		return moerr.NewNotSupported(builder.GetContext(), "multi-table DELETE with overlapping foreign key updates")
+	}
 
-	[o1]sink_scan -> join[f1 semi join c1 on c1.fid=f1.id, get f1.id] -> filter(assert(isempty(id)))   // if have refChild table with no action
-	[o1]sink_scan -> join[f1 inner join c2 on f1.id = c2.fid, 取c2.*, null] -> sink ...(like update)   // if have refChild table with set null
-	[o1]sink_scan -> join[f1 inner join c4 on f1.id = c4.fid, get c3.*] -> sink ...(like delete)   // delete stmt: if have refChild table with cascade
-	[o1]sink_scan -> join[f1 inner join c4 on f1.id = c4.fid, get c3.*, update cols] -> sink ...(like update)   // update stmt: if have refChild table with cascade
-*/
+	// UPDATE appends new values to its input. Only the old row is shared.
+	sink := builder.qry.Steps[prev.step]
+	cols := getProjectionByLastNode(builder, sink)
+	width := len(delCtx.tableDef.Cols)
+	if len(cols) < width {
+		return moerr.NewInternalErrorf(builder.GetContext(),
+			"delete source for table %s has %d columns, expected at least %d", delCtx.tableDef.Name, len(cols), width)
+	}
+
+	readers := builder.qry.Nodes
+	deps := builder.dependencyNodes(builder.qry.Steps[delCtx.sourceStep])
+	oldRows := appendSinkScanNode(builder, bindCtx, prev.step)
+	newRows := appendSinkScanNode(builder, bindCtx, delCtx.sourceStep)
+	union := builder.appendNode(&Node{
+		NodeType:    plan.Node_UNION,
+		Children:    []int32{oldRows, newRows},
+		ProjectList: cols[:width],
+	}, bindCtx)
+	merged := appendSinkNode(builder, bindCtx, union)
+	step := builder.appendStep(merged)
+	for i, node := range readers {
+		if node.NodeType == plan.Node_SINK_SCAN && node.SourceStep[0] == prev.step {
+			if _, depends := deps[int32(i)]; !depends {
+				node.SourceStep[0] = step
+			}
+		}
+	}
+	if _, keep := builder.preserveSinkProjection[sink]; keep {
+		builder.keepSinkColumns(merged)
+	}
+	builder.deleteStreams[delCtx.tableDef.TblId] = deleteStream{step: step, rewrite: rewrite}
+	return nil
+}
+
+// buildDeletePlans attaches the base-table delete to the locked row source.
+// Shared FK actions already have their final source and defer positional
+// writers until createQuery has remapped their columns.
 func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindContext, delCtx *dmlPlanCtx) error {
 	sharedActions := delCtx.deleteActions != nil
-	fkActionRoot := delCtx.fkActionRoot
-	if !delCtx.isFkRecursionCall && !delCtx.isMulti && len(delCtx.allDelTableIDs) <= 1 {
-		fkActionRoot = delCtx.tableDef.TblId
-	}
 	appendDeleteSourceScan := func() int32 {
 		var nodeID int32
 		if delCtx.sourceTag != 0 {
@@ -696,89 +704,23 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		delCtx.sourceStep = builder.appendStep(lockedSinkID)
 	}
 	isUpdate := delCtx.updateColLength > 0
-	// Only legacy writers can encounter an earlier stream for the same
-	// table. Shared actions already have one complete deletion source.
 	if !sharedActions {
 		id := delCtx.tableDef.TblId
 		if prev, ok := builder.deleteStreams[id]; ok {
-			// Legacy multi-target DELETE plans each target independently.
-			// Merging their old rows cannot revoke a separate UPDATE writer.
-			if builder.qry.StmtType == plan.Query_DELETE && (prev.rewrite || isUpdate) {
-				return moerr.NewNotSupported(builder.GetContext(), "multi-table DELETE with overlapping foreign key updates")
-			}
-			step := prev.step
-			sinkNodeId := builder.qry.Steps[step]
-			newSourceDependencies := builder.dependencyNodes(builder.qry.Steps[delCtx.sourceStep])
-
-			oldDelPlanSinkScanNodeId := appendSinkScanNode(builder, bindCtx, step)
-			thisDelPlanSinkScanNodeId := appendSinkScanNode(builder, bindCtx, delCtx.sourceStep)
-			unionProjection := getProjectionByLastNode(builder, sinkNodeId)
-			baseColumnCount := len(delCtx.tableDef.Cols)
-			if len(unionProjection) < baseColumnCount {
-				return moerr.NewInternalErrorf(
-					builder.GetContext(),
-					"delete source for table %s has %d columns, expected at least %d",
-					delCtx.tableDef.Name,
-					len(unionProjection),
-					baseColumnCount,
-				)
-			}
-			// UPDATE-driven deletes append their new values after the old base
-			// row. Those temporary values belong only to that FK action and must
-			// not widen the shared delete-ownership stream when another action
-			// reaches the same table.
-			unionProjection = unionProjection[:baseColumnCount]
-			unionNode := &plan.Node{
-				NodeType:    plan.Node_UNION,
-				Children:    []int32{oldDelPlanSinkScanNodeId, thisDelPlanSinkScanNodeId},
-				ProjectList: unionProjection,
-			}
-			unionNodeId := builder.appendNode(unionNode, bindCtx)
-			newSinkNodeId := appendSinkNode(builder, bindCtx, unionNodeId)
-			endStep := builder.appendStep(newSinkNodeId)
-			for i, n := range builder.qry.Nodes {
-				_, feedsNewSource := newSourceDependencies[int32(i)]
-				if n.NodeType == plan.Node_SINK_SCAN && n.SourceStep[0] == step &&
-					i != int(oldDelPlanSinkScanNodeId) && !feedsNewSource {
-					n.SourceStep[0] = endStep
-				}
-			}
-			if _, keep := builder.preserveSinkProjection[sinkNodeId]; keep {
-				builder.keepSinkColumns(newSinkNodeId)
-			}
-			builder.deleteStreams[id] = deleteStream{step: endStep, rewrite: prev.rewrite || isUpdate}
-			return nil
+			return builder.mergeDeleteSources(bindCtx, delCtx, prev)
 		}
 		builder.deleteStreams[id] = deleteStream{step: delCtx.sourceStep, rewrite: isUpdate}
 	}
-	// delete unique/secondary index table
-	// Refer to this PR:https://github.com/matrixorigin/matrixone/pull/12093
-	// we have build SK using UK code path. So we might see UK in function signature even thought it could be for
-	// both UK and SK. To handle SK case, we will have flags to indicate if it's UK or SK.
-	// Temporary DELETE is transactional row DML. Lowering it to TRUNCATE would
-	// execute under its private physical name instead of its session alias.
-	canTruncate := delCtx.isDeleteWithoutFilters && !delCtx.tableDef.GetIsTemporary()
-
-	accountId, err := ctx.GetAccountId()
-	if err != nil {
-		return err
-	}
-	deleteOptToTruncate, err := checkDeleteOptToTruncate(ctx)
-	if err != nil {
-		return err
-	}
-	// Disabling FK checks skips row validation, but children still reference this table ID.
-	if len(delCtx.tableDef.RefChildTbls) > 0 ||
-		delCtx.tableDef.ViewSql != nil ||
-		(util.TableIsClusterTable(delCtx.tableDef.GetTableType()) && accountId != catalog.System_Account) ||
-		delCtx.objRef.PubInfo != nil || !deleteOptToTruncate ||
-		delCtx.tableDef.Partition != nil {
-		canTruncate = false
+	var canTruncate bool
+	var err error
+	if delCtx.isDeleteWithoutFilters {
+		canTruncate, err = canDeleteRewriteToTruncate(ctx, delCtx.tableDef, delCtx.objRef)
+		if err != nil {
+			return err
+		}
 	}
 
 	lastNodeId := appendDeleteSourceScan()
-	// Index and update writers use physical positions. Bind them after
-	// createQuery has remapped the shared FK graph.
 	if sharedActions && (isUpdate || len(delCtx.tableDef.Indexes) > 0) {
 		source := builder.qry.Steps[delCtx.sourceStep]
 		builder.keepSinkColumns(source)
@@ -798,7 +740,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 	builder.appendStep(lastNodeId)
 
-	// Shared actions are discovered before any cascade writer is bound.
 	if sharedActions {
 		return nil
 	}
@@ -807,6 +748,10 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		return err
 	}
 	if enabled && !delCtx.skipForeignKeyChecks && len(delCtx.tableDef.RefChildTbls) > 0 {
+		fkActionRoot := delCtx.fkActionRoot
+		if !delCtx.isFkRecursionCall && !delCtx.isMulti && len(delCtx.allDelTableIDs) <= 1 {
+			fkActionRoot = delCtx.tableDef.TblId
+		}
 		nameTypMap := make(map[string]*plan.Type)
 		idNameMap := make(map[uint64]string)
 		nameIdxMap := make(map[string]int32)

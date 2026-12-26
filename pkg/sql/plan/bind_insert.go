@@ -948,16 +948,7 @@ func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *
 		return nil
 	}
 	for i := range builder.fkWriters {
-		// Multiple FK paths can merge their original sources into a UNION.
-		// Follow the same final action stream as the base-table delete.
 		action := &builder.fkWriters[i]
-		if action.updateColLength == 0 {
-			source, ok := builder.deleteStreams[action.tableDef.TblId]
-			if !ok {
-				return moerr.NewInternalErrorf(builder.GetContext(), "missing FK delete source for %s", action.tableDef.Name)
-			}
-			action.sourceStep = source.step
-		}
 		if err := buildDeleteIndexPlans(builder.compCtx, builder, bindCtx, action, false); err != nil {
 			return err
 		}
