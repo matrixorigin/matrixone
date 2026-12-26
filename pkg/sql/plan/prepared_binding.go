@@ -619,6 +619,9 @@ func specializePreparedDatetimeRange(proc *process.Process, state *preparedSourc
 		proc == nil || proc.Base == nil || proc.GetPrepareParams() == nil || int(param.Pos) >= proc.GetPrepareParams().Length() {
 		return nil
 	}
+	// A warning-free zero date keeps the cast. Caching that fallback by
+	// type would skip specialization for a later valid range on this handle.
+	state.valueDependent = true
 	vec, free, warned, err := rule.EvaluateConstantExpression(proc, bound, batch.EmptyForConstFoldBatch)
 	if free != nil {
 		defer free()
@@ -631,8 +634,6 @@ func specializePreparedDatetimeRange(proc *process.Process, state *preparedSourc
 	}
 	lit := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(bound, proc))
 	if lit != nil && !lit.Isnull && types.Datetime(lit.GetDatetimeval()) != types.ZeroDatetime {
-		// This literal belongs to one EXECUTE, never the reusable template.
-		state.valueDependent = true
 		bound.Expr = &plan.Expr_Lit{Lit: lit}
 	}
 	return nil
