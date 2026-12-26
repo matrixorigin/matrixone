@@ -3293,6 +3293,73 @@ func TestUpdatableViewR10cLikeCollationPreservation(t *testing.T) {
 	})
 
 	t.Run("implicit declared 0900 collation survives scalar and subquery CHECK OPTION on INSERT and UPDATE", func(t *testing.T) {
+		collectLikeFlagsInExpr := func(root *plan.Expr) []bool {
+			var out []bool
+			var walk func(*plan.Expr)
+			walk = func(e *plan.Expr) {
+				if e == nil {
+					return
+				}
+				if fn := e.GetF(); fn != nil {
+					if fn.Func.GetObjName() == "_unicode_ci_like" && len(fn.Args) == 4 {
+						if lit := fn.Args[3].GetLit(); lit != nil {
+							out = append(out, lit.GetBval())
+						}
+					}
+					for _, a := range fn.Args {
+						walk(a)
+					}
+				}
+			}
+			walk(root)
+			return out
+		}
+		findViewCheckOnlyLikeFlags := func(q *plan.Query) []bool {
+			var out []bool
+			var walkForAssert func(*plan.Expr)
+			walkForAssert = func(e *plan.Expr) {
+				if e == nil {
+					return
+				}
+				if fn := e.GetF(); fn != nil {
+					if fn.Func.GetObjName() == "assert" && len(fn.Args) == 3 {
+						if lit := fn.Args[2].GetLit(); lit != nil &&
+							(lit.GetSval() == viewCheckFailedAssertType || lit.GetSval() == viewCheckFailedIgnoreAssertType) {
+							out = append(out, collectLikeFlagsInExpr(fn.Args[0])...)
+							return
+						}
+					}
+					for _, a := range fn.Args {
+						walkForAssert(a)
+					}
+				}
+			}
+			for _, n := range q.Nodes {
+				if n == nil {
+					continue
+				}
+				for _, f := range n.FilterList {
+					walkForAssert(f)
+				}
+				for _, p := range n.ProjectList {
+					walkForAssert(p)
+				}
+				if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK {
+					for _, o := range n.OnList {
+						out = append(out, collectLikeFlagsInExpr(o)...)
+					}
+					if len(n.Children) == 2 {
+						right := n.Children[1]
+						if right >= 0 && int(right) < len(q.Nodes) && q.Nodes[right] != nil {
+							for _, f := range q.Nodes[right].FilterList {
+								out = append(out, collectLikeFlagsInExpr(f)...)
+							}
+						}
+					}
+				}
+			}
+			return out
+		}
 		for _, tc := range []struct {
 			name   string
 			sql    string
@@ -3312,12 +3379,271 @@ func TestUpdatableViewR10cLikeCollationPreservation(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				p, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
 				require.NoError(t, err, tc.sql)
-				flags := findUnicodeCILikeFlags(p.GetQuery())
-				require.NotEmpty(t, flags, "expected _unicode_ci_like(4-arg) with 0900 collation for %s", tc.sql)
+				flags := findViewCheckOnlyLikeFlags(p.GetQuery())
+				require.NotEmpty(t, flags, "expected _unicode_ci_like(4-arg) directly inside CHECK OPTION predicate for %s", tc.sql)
 				for _, f := range flags {
-					require.Equal(t, tc.wantCS, f, "wrong case-sensitivity flag for %s", tc.sql)
+					require.Equal(t, tc.wantCS, f, "wrong case-sensitivity flag in CHECK OPTION predicate for %s", tc.sql)
 				}
 			})
 		}
+	})
+}
+
+func TestUpdatableViewR10dRepeatedUpdateCapturedLikeCollation(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: pk},
+			Primary: pk,
+			Default: &plan.Default{NullAbility: !pk},
+		}
+	}
+	varcharCol := func(name string) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Typ:     plan.Type{Id: int32(types.T_varchar), Width: 8},
+			Default: &plan.Default{NullAbility: true},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Typ:    plan.Type{Id: int32(types.T_Rowid), NotNullable: true},
+		Hidden: true,
+	}
+
+	registerTable := func(name string, id uint64, createSQL string, cols []*plan.ColDef) {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, col := range cols {
+			name2Idx[col.Name] = int32(i)
+			if col.Primary {
+				pkNames = append(pkNames, col.Name)
+			}
+		}
+		var pkey *plan.PrimaryKeyDef
+		if len(pkNames) > 0 {
+			pkey = &plan.PrimaryKeyDef{PkeyColName: pkNames[0], Names: pkNames}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+			Pkey:          pkey,
+			Createsql:     createSQL,
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	registerTable("rc_t", 994001,
+		"CREATE TABLE rc_t (id INT PRIMARY KEY, s_ci VARCHAR(8) COLLATE utf8mb4_0900_ai_ci, s_cs VARCHAR(8) COLLATE utf8mb4_0900_as_cs, pat VARCHAR(8) COLLATE utf8mb4_0900_ai_ci, hit INT)",
+		[]*plan.ColDef{intCol("id", true), varcharCol("s_ci"), varcharCol("s_cs"), varcharCol("pat"), intCol("hit", false), rowIDCol})
+	registerTable("rc_p", 994002,
+		"CREATE TABLE rc_p (pat VARCHAR(8) COLLATE utf8mb4_0900_ai_ci)",
+		[]*plan.ColDef{varcharCol("pat"), rowIDCol})
+
+	registerMockUpdatableView(t, baseCtx, db, "rc_v",
+		"create view rc_v as select id, s_ci as vci, s_cs as vcs, pat, hit from rc_t where hit = 9 or (id = 1 and hit = if(s_ci like pat, 1, 0)) or (id = 2 and hit = if(s_cs like pat, 1, 0)) with check option",
+		994101, []string{"id", "vci", "vcs", "pat", "hit"})
+	registerMockUpdatableView(t, baseCtx, db, "rc_v_perm",
+		"create view rc_v_perm as select id, s_ci as vci, s_cs as vcs, pat, hit from rc_t where id > 0 with check option",
+		994102, []string{"id", "vci", "vcs", "pat", "hit"})
+	registerMockUpdatableView(t, baseCtx, db, "rc_v_base",
+		"create view rc_v_base as select id, s_ci as vci, s_cs as vcs, pat, hit from rc_t where hit = 9 or (id = 1 and hit = if(s_ci like pat, 1, 0)) or (id = 2 and hit = if(s_cs like pat, 1, 0))",
+		994103, []string{"id", "vci", "vcs", "pat", "hit"})
+	registerMockUpdatableView(t, baseCtx, db, "rc_v_casc",
+		"create view rc_v_casc as select id, vci, vcs, pat, hit from rc_v_base where id > 0 with cascaded check option",
+		994104, []string{"id", "vci", "vcs", "pat", "hit"})
+
+	// Inspect ONLY assignment MARK join predicates whose right subtree scans rc_p,
+	// completely independent from rc_t scan filters and CHECK OPTION assertions.
+	findAssignmentMarkLikeFlags := func(q *plan.Query) [][]bool {
+		var subtreeScansTable func(nodeID int32, tbl string) bool
+		subtreeScansTable = func(nodeID int32, tbl string) bool {
+			if nodeID < 0 || int(nodeID) >= len(q.Nodes) || q.Nodes[nodeID] == nil {
+				return false
+			}
+			n := q.Nodes[nodeID]
+			if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.Name == tbl {
+				return true
+			}
+			for _, c := range n.Children {
+				if subtreeScansTable(c, tbl) {
+					return true
+				}
+			}
+			return false
+		}
+		collectExpr := func(e *plan.Expr) []bool {
+			var out []bool
+			var walk func(*plan.Expr)
+			walk = func(cur *plan.Expr) {
+				if cur == nil {
+					return
+				}
+				if fn := cur.GetF(); fn != nil {
+					if fn.Func.GetObjName() == "_unicode_ci_like" && len(fn.Args) == 4 {
+						if lit := fn.Args[3].GetLit(); lit != nil {
+							out = append(out, lit.GetBval())
+						}
+					}
+					for _, a := range fn.Args {
+						walk(a)
+					}
+				}
+			}
+			walk(e)
+			return out
+		}
+		var perMark [][]bool
+		for _, n := range q.Nodes {
+			if n == nil || n.NodeType != plan.Node_JOIN || n.JoinType != plan.Node_MARK || len(n.Children) != 2 {
+				continue
+			}
+			if !subtreeScansTable(n.Children[1], "rc_p") {
+				continue
+			}
+			var flags []bool
+			for _, o := range n.OnList {
+				flags = append(flags, collectExpr(o)...)
+			}
+			right := q.Nodes[n.Children[1]]
+			if right != nil {
+				for _, f := range right.FilterList {
+					flags = append(flags, collectExpr(f)...)
+				}
+			}
+			perMark = append(perMark, flags)
+		}
+		return perMark
+	}
+
+	t.Run("dual-alias repeated UPDATE assignment MARK joins preserve opposite 0900 flags", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			sql      string
+			wantPair [2]bool
+		}{
+			{
+				name:     "exact R10c-F1 strict view",
+				sql:      "update rc_v a join rc_v b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0) where a.id = 1",
+				wantPair: [2]bool{false, true},
+			},
+			{
+				name:     "permissive view",
+				sql:      "update rc_v_perm a join rc_v_perm b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0) where a.id = 1",
+				wantPair: [2]bool{false, true},
+			},
+			{
+				name:     "chained CASCADED view",
+				sql:      "update rc_v_casc a join rc_v_casc b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0) where a.id = 1",
+				wantPair: [2]bool{false, true},
+			},
+			{
+				name:     "cross-alias outer references inside assignment subqueries",
+				sql:      "update rc_v_perm a join rc_v_perm b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0) where a.id = 1",
+				wantPair: [2]bool{true, false},
+			},
+			{
+				name:     "reversed plain-text literal LIKE captured outer column",
+				sql:      "update rc_v_perm a join rc_v_perm b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where 'A' like a.vci), 1, 0), b.hit = if(exists(select 1 from rc_p r where 'A' like b.vcs), 1, 0) where a.id = 1",
+				wantPair: [2]bool{false, true},
+			},
+			{
+				name:     "NOT LIKE inside assignment subqueries",
+				sql:      "update rc_v_perm a join rc_v_perm b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where a.vci not like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where b.vcs not like r.pat), 1, 0) where a.id = 1",
+				wantPair: [2]bool{false, true},
+			},
+			{
+				name:     "explicit COLLATE overrides beat declared column collations",
+				sql:      "update rc_v_perm a join rc_v_perm b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where (a.vci collate utf8mb4_0900_as_cs) like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where (b.vcs collate utf8mb4_0900_ai_ci) like r.pat), 1, 0) where a.id = 1",
+				wantPair: [2]bool{true, false},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
+				require.NoError(t, err, tc.sql)
+				marks := findAssignmentMarkLikeFlags(p.GetQuery())
+				require.Len(t, marks, 2, "expected 2 assignment MARK joins for %s", tc.sql)
+				require.Equal(t, []bool{tc.wantPair[0]}, marks[0], "role A assignment MARK join mismatch for %s", tc.sql)
+				require.Equal(t, []bool{tc.wantPair[1]}, marks[1], "role B assignment MARK join mismatch for %s", tc.sql)
+			})
+		}
+	})
+
+	t.Run("UPDATE IGNORE assignment MARK joins and explicit 1267 conflict", func(t *testing.T) {
+		p, err := buildMockPlanForSQL(t, ctx,
+			"update ignore rc_v a join rc_v b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0), b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 0, 1) where a.id = 1",
+			false)
+		require.NoError(t, err)
+		marks := findAssignmentMarkLikeFlags(p.GetQuery())
+		require.Len(t, marks, 2)
+		require.Equal(t, []bool{false}, marks[0])
+		require.Equal(t, []bool{true}, marks[1])
+
+		_, err = buildMockPlanForSQL(t, ctx,
+			"update rc_v_perm a join rc_v_perm b on b.id = a.id + 1 set a.hit = if(exists(select 1 from rc_p r where (a.vci collate utf8mb4_0900_ai_ci) like (r.pat collate utf8mb4_0900_as_cs)), 1, 0), b.hit = 0 where a.id = 1",
+			false)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Illegal mix of collations")
+	})
+
+	t.Run("captured role slot bounds and provenance safety via declared0900ColumnCollation", func(t *testing.T) {
+		builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+		rcT := baseCtx.tables["rc_t"]
+		scanID := builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_TABLE_SCAN,
+			TableDef:    rcT,
+			BindingTags: []int32{11},
+		}, nil)
+		outerCtx := NewBindContext(builder, nil)
+		outerCtx.bindingByTag[11] = &Binding{tag: 11, nodeId: scanID, table: "rc_t"}
+
+		src := newRepeatedUpdateSource(&plan.Node{
+			ProjectList: []*plan.Expr{
+				makePlan2Int32ConstExprWithType(1),
+				GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 11, 2), // s_cs (utf8mb4_0900_as_cs)
+				nil,
+			},
+		})
+		role := src.newRole(71, 3)
+		role.inputs = []int{0, 1, 99, 2}
+		outerCtx.repeatedUpdateRole = role
+
+		innerCtx := NewBindContext(builder, outerCtx)
+		binder := &baseBinder{builder: builder, ctx: innerCtx, sysCtx: t.Context()}
+		corr := func(tag, pos int32) *plan.Expr {
+			return &plan.Expr{Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: tag, ColPos: pos, Depth: 1}}}
+		}
+
+		require.Equal(t, "", binder.declared0900ColumnCollation(corr(72, 4)))                   // mismatched role tag
+		require.Equal(t, "", binder.declared0900ColumnCollation(corr(71, 2)))                   // colPos < oldWidth
+		require.Equal(t, "", binder.declared0900ColumnCollation(corr(71, 3)))                   // non-Col project expr
+		require.Equal(t, "utf8mb4_0900_as_cs", binder.declared0900ColumnCollation(corr(71, 4))) // valid captured direct Col
+		require.Equal(t, "", binder.declared0900ColumnCollation(corr(71, 5)))                   // sourcePos out of range
+		require.Equal(t, "", binder.declared0900ColumnCollation(corr(71, 6)))                   // nil project expr
+
+		// Depth-2 nested subquery context resolves captured role on grandparent context.
+		deepCtx := NewBindContext(builder, innerCtx)
+		deepBinder := &baseBinder{builder: builder, ctx: deepCtx, sysCtx: t.Context()}
+		require.Equal(t, "utf8mb4_0900_as_cs", deepBinder.declared0900ColumnCollation(corr(71, 4)))
+
+		// Nil role source safety.
+		outerCtx.repeatedUpdateRole = &repeatedUpdateRole{tag: 71, oldWidth: 3}
+		require.Equal(t, "", binder.declared0900ColumnCollation(corr(71, 4)))
 	})
 }

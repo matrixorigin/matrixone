@@ -1866,5 +1866,144 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			require.Error(t, retErr)
 			require.Contains(t, retErr.Error(), "DML RETURNING does not support view")
 		})
+
+		t.Run("r10d_repeated_update_captured_like_collation_real_wire", func(t *testing.T) {
+			type warnRow struct {
+				level   string
+				code    int
+				message string
+			}
+			readWarnings := func(t *testing.T) []warnRow {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "show warnings")
+				require.NoError(t, err)
+				defer rows.Close()
+				var out []warnRow
+				for rows.Next() {
+					var w warnRow
+					require.NoError(t, rows.Scan(&w.level, &w.code, &w.message))
+					out = append(out, w)
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+			assertWarnings := func(t *testing.T, wantCount int, wantView string, msg string) {
+				t.Helper()
+				warns := readWarnings(t)
+				wc := queryInt(t, "select @@warning_count")
+				require.Equal(t, wantCount, wc, "%s: @@warning_count mismatch (warnings=%v)", msg, warns)
+				require.Len(t, warns, wantCount, "%s: SHOW WARNINGS len mismatch (warnings=%v)", msg, warns)
+				wantMsg := fmt.Sprintf("CHECK OPTION failed 'uv_db1.%s'", wantView)
+				for _, w := range warns {
+					require.Equal(t, "Warning", w.level, msg)
+					require.Equal(t, 1369, w.code, msg)
+					require.Equal(t, wantMsg, w.message, msg)
+				}
+			}
+			queryIDHit := func(t *testing.T) [][2]int {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "select id, hit from rc_t order by id")
+				require.NoError(t, err)
+				defer rows.Close()
+				var out [][2]int
+				for rows.Next() {
+					var id, hit int
+					require.NoError(t, rows.Scan(&id, &hit))
+					out = append(out, [2]int{id, hit})
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+
+			// 1. Exact R10c-F1 reproducer: dual-alias repeated UPDATE over WITH CHECK OPTION view.
+			exec(t, `create table rc_t (
+				id int primary key,
+				s_ci varchar(8) collate utf8mb4_0900_ai_ci,
+				s_cs varchar(8) collate utf8mb4_0900_as_cs,
+				pat varchar(8) collate utf8mb4_0900_ai_ci,
+				hit int
+			)`)
+			exec(t, "create table rc_p (pat varchar(8) collate utf8mb4_0900_ai_ci)")
+			exec(t, "insert into rc_p values ('a')")
+			exec(t, "insert into rc_t values (1, 'A', 'A', 'a', 9), (2, 'A', 'A', 'a', 9)")
+			exec(t, `create view rc_v as select id, s_ci as vci, s_cs as vcs, pat, hit from rc_t
+				where hit = 9 or (id = 1 and hit = if(s_ci like pat, 1, 0))
+				              or (id = 2 and hit = if(s_cs like pat, 1, 0))
+				with check option`)
+
+			exec(t, `update rc_v a join rc_v b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 1}, {2, 0}}, queryIDHit(t))
+
+			// 2. Permissive view (WHERE id > 0 WITH CHECK OPTION) must also write (1,1),(2,0), not equal values.
+			exec(t, "create view rc_v_perm as select id, s_ci as vci, s_cs as vcs, pat, hit from rc_t where id > 0 with check option")
+			exec(t, "update rc_t set hit = 9")
+			exec(t, `update rc_v_perm a join rc_v_perm b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 1}, {2, 0}}, queryIDHit(t))
+
+			// 3. UPDATE IGNORE over strict CHECK OPTION view: role A passes (hit=1), role B fails check (hit=1 != 0) with 1 warning 1369.
+			exec(t, "update rc_t set hit = 9")
+			exec(t, `update ignore rc_v a join rc_v b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 0, 1)
+				where a.id = 1`)
+			assertWarnings(t, 1, "rc_v", "UPDATE IGNORE repeated-target captured LIKE check failure on role B")
+			require.Equal(t, [][2]int{{1, 1}, {2, 9}}, queryIDHit(t))
+
+			// 4. Cross-alias outer references inside assignment subqueries: a reads b.vcs (0), b reads a.vci (1).
+			exec(t, "update rc_t set hit = 9")
+			exec(t, `update rc_v_perm a join rc_v_perm b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 0}, {2, 1}}, queryIDHit(t))
+
+			// 5. NOT LIKE inside assignment subqueries: a.vci not like 'a' -> 0 (ai_ci), b.vcs not like 'a' -> 1 (as_cs).
+			exec(t, "update rc_t set hit = 9")
+			exec(t, `update rc_v_perm a join rc_v_perm b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where a.vci not like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where b.vcs not like r.pat), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 0}, {2, 1}}, queryIDHit(t))
+
+			// 6. Explicit COLLATE overrides flip both roles; conflicting explicit COLLATE raises 1267.
+			exec(t, "update rc_t set hit = 9")
+			exec(t, `update rc_v_perm a join rc_v_perm b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where (a.vci collate utf8mb4_0900_as_cs) like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where (b.vcs collate utf8mb4_0900_ai_ci) like r.pat), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 0}, {2, 1}}, queryIDHit(t))
+
+			requireMySQLErr(t, execErr(`update rc_v_perm a join rc_v_perm b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where (a.vci collate utf8mb4_0900_ai_ci) like (r.pat collate utf8mb4_0900_as_cs)), 1, 0),
+				    b.hit = 0
+				where a.id = 1`), 1267, "HY000")
+			require.Equal(t, [][2]int{{1, 0}, {2, 1}}, queryIDHit(t))
+
+			// 7. Reversed plain-text literal LIKE captured outer pattern column ('A' like 'a' under ai_ci=1, as_cs=0).
+			exec(t, "update rc_t set s_ci = 'a', s_cs = 'a', hit = 9")
+			exec(t, `update rc_v_perm a join rc_v_perm b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where 'A' like a.vci), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where 'A' like b.vcs), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 1}, {2, 0}}, queryIDHit(t))
+
+			// 8. Chained CASCADED CHECK OPTION view over repeated-target UPDATE with captured LIKE.
+			exec(t, "update rc_t set s_ci = 'A', s_cs = 'A', hit = 9")
+			exec(t, `create view rc_v_base as select id, s_ci as vci, s_cs as vcs, pat, hit from rc_t
+				where hit = 9 or (id = 1 and hit = if(s_ci like pat, 1, 0))
+				              or (id = 2 and hit = if(s_cs like pat, 1, 0))`)
+			exec(t, "create view rc_v_casc as select id, vci, vcs, pat, hit from rc_v_base where id > 0 with cascaded check option")
+			exec(t, `update rc_v_casc a join rc_v_casc b on b.id = a.id + 1
+				set a.hit = if(exists(select 1 from rc_p r where a.vci like r.pat), 1, 0),
+				    b.hit = if(exists(select 1 from rc_p r where b.vcs like r.pat), 1, 0)
+				where a.id = 1`)
+			require.Equal(t, [][2]int{{1, 1}, {2, 0}}, queryIDHit(t))
+		})
 	})
 }

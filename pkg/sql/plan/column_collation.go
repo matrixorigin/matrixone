@@ -224,6 +224,11 @@ func (b *baseBinder) declared0900ColumnCollation(expr *Expr) string {
 	}
 	var binding *Binding
 	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
+		if ctx.repeatedUpdateRole != nil {
+			if origRel, origCol, ok := ctx.repeatedUpdateRole.capturedColRef(relPos, colPos); ok {
+				relPos, colPos = origRel, origCol
+			}
+		}
 		if found := ctx.bindingByTag[relPos]; found != nil {
 			binding = found
 			break

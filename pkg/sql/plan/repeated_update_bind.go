@@ -299,3 +299,27 @@ func (role *repeatedUpdateRole) capture(rel, col int32, typ planpb.Type) (int32,
 	role.columns[key] = pos
 	return role.tag, pos
 }
+
+// capturedColRef recovers the original direct (relPos, colPos) reference for a
+// captured role slot, returning false if out of bounds or not a direct column.
+func (role *repeatedUpdateRole) capturedColRef(relPos, colPos int32) (int32, int32, bool) {
+	if role == nil || relPos != role.tag || role.source == nil || role.source.project == nil {
+		return 0, 0, false
+	}
+	idx := int(colPos) - role.oldWidth
+	if idx < 0 || idx >= len(role.inputs) {
+		return 0, 0, false
+	}
+	sourcePos := role.inputs[idx]
+	if sourcePos < 0 || sourcePos >= len(role.source.project.ProjectList) {
+		return 0, 0, false
+	}
+	orig := role.source.project.ProjectList[sourcePos]
+	if orig == nil {
+		return 0, 0, false
+	}
+	if col := orig.GetCol(); col != nil {
+		return col.RelPos, col.ColPos, true
+	}
+	return 0, 0, false
+}
