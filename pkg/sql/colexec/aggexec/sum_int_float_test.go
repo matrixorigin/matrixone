@@ -487,8 +487,8 @@ func TestSumLocal64MatchesSumRuns(t *testing.T) {
 		seed = seed*6364136223846793005 + 1442695040888963407
 		return seed >> 33
 	}
-	for _, groupsN := range []int{1, 4, 16} {
-		for _, rows := range []int{1, 3, 4, 7, 256, 1001} {
+	for _, groupsN := range []int{1, 4, 7, 8, 16} {
+		for _, rows := range []int{1, 3, 4, 7, 8, 10, 11, 256, 1001} {
 			for _, runs := range []bool{false, true} {
 				groups := make([]uint64, rows)
 				vals := make([]int64, rows)
