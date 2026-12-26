@@ -1,0 +1,105 @@
+drop database if exists hnsw_near_zero;
+create database hnsw_near_zero;
+use hnsw_near_zero;
+set experimental_hnsw_index = 1;
+create table ip(id bigint primary key, v vecf32(2));
+insert into ip values (1,'[0.00000001490116119384765625,1]'),(2,'[-0.00000001490116119384765625,1]'),(3,'[0,1]');
+create index i_ip using hnsw on ip(v) op_type 'vector_ip_ops';
+explain select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto';
+-- @regex("Vector Index Scan on i_ip", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (ip.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_near_zero.ip  𝄀
+                    Runtime Filter Probe: ip.id  𝄀
+              ->  Vector Index Scan on i_ip [inner_product]  𝄀
+                    Vector Index: i_ip, Metric: inner_product, Candidate Limit: 3
+select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto';
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+1  ¦  -1.4901161193847656E-8  𝄀
+3  ¦  0.0  𝄀
+2  ¦  1.4901161193847656E-8
+select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=force') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+create table intip(id bigint primary key, v vecint8(3));
+insert into intip values (1,'[1,0,0]'),(2,'[-1,0,0]'),(3,'[3,11,-14]');
+create index i_intip using hnsw on intip(v) op_type 'vector_ip_ops';
+explain select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto';
+-- @regex("Vector Index Scan on i_intip", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (intip.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_near_zero.intip  𝄀
+                    Runtime Filter Probe: intip.id  𝄀
+              ->  Vector Index Scan on i_intip [inner_product]  𝄀
+                    Vector Index: i_intip, Metric: inner_product, Candidate Limit: 3
+select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto';
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+1  ¦  -1.0  𝄀
+3  ¦  0.0  𝄀
+2  ¦  1.0
+select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+1  ¦  -1.0  𝄀
+3  ¦  0.0  𝄀
+2  ¦  1.0
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=auto') a where d = 0;
+➤ id[-5,64,0]  𝄀
+3
+select id from (select id, inner_product(v,'[1,1,1]') as d from intip order by d limit 3 by rank with option 'mode=force') a where d = 0;
+➤ id[-5,64,0]  𝄀
+3
+create table eu(id bigint primary key, v vecf64(2));
+insert into eu values (1,'[1e-24,0]'),(2,'[1e-25,0]'),(3,'[0,0]'),(4,'[1e-20,0]');
+create index i_eu using hnsw on eu(v) op_type 'vector_l2_ops' quantization 'float64';
+explain select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto';
+-- @regex("Vector Index Scan on i_eu", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 4  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (eu.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_near_zero.eu  𝄀
+                    Runtime Filter Probe: eu.id  𝄀
+              ->  Vector Index Scan on i_eu [l2_distance]  𝄀
+                    Vector Index: i_eu, Metric: l2_distance, Candidate Limit: 4
+select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto';
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+3  ¦  0.0  𝄀
+2  ¦  1.0000000195414814E-25  𝄀
+1  ¦  1.0000000195414814E-24  𝄀
+4  ¦  9.999999682655225E-21
+select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto') a where d = 0 order by id;
+➤ id[-5,64,0]  𝄀
+3
+select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=force') a where d = 0 order by id;
+➤ id[-5,64,0]  𝄀
+3
+set experimental_hnsw_index = 0;
+drop database hnsw_near_zero;

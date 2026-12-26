@@ -204,15 +204,20 @@ returned score.
 | Index | `op_type`s | Internal metric | Value returned to SQL |
 |---|---|---|---|
 | IVF-FLAT | `l2`, `l2sq`, `ip`, `cosine`, `l1` | Ranks the probed entries with the SQL distance functions: `l2_distance_sq` for `l2`/`l2sq`, `inner_product`, `cosine_distance`, `l1_distance` (`ivfflat/search.go`) | Without `QUANTIZATION`, the scalar function's value in the float32 domain; for `l2_distance`, the square root of the squared L2. With `QUANTIZATION`, the distance between the quantized entry and the quantized query (see Notes) |
-| HNSW (usearch) | `l2`, `l2sq`, `ip`, `cosine` | usearch `L2sq`, `InnerProduct`, `Cosine` (`OpTypeToUsearchMetric`) | Squared L2, or its square root for `l2_distance`; for `ip`, usearch's score minus 1, which is `-dot` (`DistanceTransformHnsw`); cosine distance |
+| HNSW (usearch) | `l2`, `l2sq`, `ip`, `cosine` | usearch `L2sq`, `InnerProduct`, `Cosine` (`OpTypeToUsearchMetric`) | Squared L2, or its square root for `l2_distance`; for `ip`, usearch's score minus 1, which is `-dot`; cosine distance (see Precision below) |
 | CAGRA (cuVS, GPU) | `l2`, `l2sq`, `ip`, `cosine` | cuVS `L2Expanded`, `InnerProduct`, `CosineExpanded` (`metric/gpu.go`); the inner-product score is negated in `cgo/cuvs` (`transform_distance`) | Squared L2, or its square root for `l2_distance`; `-dot`; cosine distance |
 | IVF-PQ (cuVS, GPU) | `l2`, `l2sq`, `ip`, `cosine` | As CAGRA, on product-quantized codes | cuVS's distance from the compressed codes, transformed as for CAGRA and not re-ranked with the exact vectors (`ivfpq/search_gpu.go`): an **approximate** distance, which can differ from the scalar function, and so can the order |
 
 Notes:
 
-- **Precision.** HNSW and CAGRA return their own float32 score rather than recomputing the
-  scalar function. It agrees with the scalar function in the float32 domain but not always
-  bitwise: in one test HNSW returned `1.940000057220459` where `l2_distance_sq` returns
+- **Precision.** HNSW and CAGRA generally return their own float32 scores. Before merging
+  candidates, HNSW recomputes the dot product for floating-point indexes when `1 - dot`
+  rounds to 1. Integer indexes keep the original score minus 1. For float64 indexes,
+  HNSW also recomputes squared L2 when it rounds to zero or a subnormal float32. It uses the
+  indexed vector and the query at index precision. This preserves near-zero scores among
+  retrieved candidates without changing which candidates the graph search retrieves.
+  Scores can still differ from the scalar function. In one test HNSW returned
+  `1.940000057220459` where `l2_distance_sq` returns
   `1.9399999380111694`. A CAGRA cosine distance near 0 carries float32 rounding, so it can
   be slightly below 0 (one test returned `-1.1920928955078125e-7` for two vectors with the
   same direction).
