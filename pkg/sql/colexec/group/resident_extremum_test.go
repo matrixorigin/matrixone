@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -32,13 +33,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResidentExtremumJoin(t *testing.T) {
-	t.Run("final", func(t *testing.T) { testResidentExtremumJoin(t, true, 0) })
-	t.Run("partial", func(t *testing.T) { testResidentExtremumJoin(t, false, 0) })
-	t.Run("flush after third group", func(t *testing.T) { testResidentExtremumJoin(t, false, 3) })
+type rejectExtremumUnit struct {
+	aggexec.GroupAggFuncExec
+	rejected bool
 }
 
-func testResidentExtremumJoin(t *testing.T, final bool, spillMem int64) {
+func (a *rejectExtremumUnit) PreflightBatchFill(offset int, ids []uint64, args []*vector.Vector) error {
+	if offset == hashmap.UnitLimit && !a.rejected {
+		a.rejected = true
+		return mpool.ErrAllocationAccountCapacity
+	}
+	return a.GroupAggFuncExec.PreflightBatchFill(offset, ids, args)
+}
+
+func TestResidentExtremumJoin(t *testing.T) {
+	t.Run("final", func(t *testing.T) { testResidentExtremumJoin(t, true, 0, false) })
+	t.Run("partial", func(t *testing.T) { testResidentExtremumJoin(t, false, 0, false) })
+	t.Run("flush after third group", func(t *testing.T) { testResidentExtremumJoin(t, false, 3, false) })
+	t.Run("capacity retry", func(t *testing.T) { testResidentExtremumJoin(t, true, 0, true) })
+}
+
+func testResidentExtremumJoin(t *testing.T, final bool, spillMem int64, retry bool) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
 	proc.SetMessageBoard(message.NewMessageBoard())
@@ -112,6 +127,11 @@ func testResidentExtremumJoin(t *testing.T, final bool, spillMem int64) {
 	require.NoError(t, j.Prepare(proc))
 	require.NoError(t, build.Prepare(proc))
 	require.NoError(t, g.Prepare(proc))
+	var rejection *rejectExtremumUnit
+	if retry {
+		rejection = &rejectExtremumUnit{GroupAggFuncExec: g.ctr.aggList[0]}
+		g.ctr.aggList[0] = rejection
+	}
 	if !final {
 		// Reproduce the state between EXECUTEs, before the new first batch.
 		h, err := hashmap.NewIntHashMap(false, proc.Mp())
@@ -130,25 +150,38 @@ func testResidentExtremumJoin(t *testing.T, final bool, spillMem int64) {
 		require.NoError(t, merge.Prepare(proc))
 		root = merge
 	}
-	r, err := vm.Exec(root, proc)
-	require.NoError(t, err)
-	require.NotNil(t, r.Batch)
-	require.Equal(t, 6, r.Batch.RowCount())
 	got := map[int32]int32{}
-	for i, k := range vector.MustFixedColWithTypeCheck[int32](r.Batch.Vecs[0]) {
-		require.Equal(t, k == 3, r.Batch.Vecs[1].IsNull(uint64(i)))
-		if k != 3 {
-			got[k] = vector.GetFixedAtNoTypeCheck[int32](r.Batch.Vecs[1], i)
+	count := 0
+	for {
+		r, err := vm.Exec(root, proc)
+		require.NoError(t, err)
+		if r.Batch == nil {
+			break
+		}
+		if r.Batch.IsEmpty() {
+			continue
+		}
+		count += r.Batch.RowCount()
+		for i, k := range vector.MustFixedColWithTypeCheck[int32](r.Batch.Vecs[0]) {
+			require.Equal(t, k == 3, r.Batch.Vecs[1].IsNull(uint64(i)))
+			if k != 3 {
+				got[k] = vector.GetFixedAtNoTypeCheck[int32](r.Batch.Vecs[1], i)
+			}
 		}
 	}
+	require.Equal(t, 6, count)
 	require.Equal(t, map[int32]int32{0: 5, 1: 2, 2: 4, 5: 1, 6: 2}, got)
-	// A partial flush discards the proof. All three tail matches must
-	// go through the join again even though they previously had groups.
-	folded := hashmap.UnitLimit - 1
-	if spillMem == 0 {
-		folded += 3
+	// The first long input, both repeated-key batches and their late
+	// misses must all flow through the same admission logic.
+	expected := hashmap.UnitLimit + 2*len(runs) - 1
+	if retry {
+		require.True(t, rejection.rejected)
+		require.Positive(t, g.OpAnalyzer.GetOpStats().ExtraStats["GroupSpillRecords"])
+		// The rest of the current input is verified after spill. Further
+		// batches now use the regular join while spill buckets exist.
+		expected = hashmap.UnitLimit
 	}
-	require.EqualValues(t, folded, g.OpAnalyzer.GetOpStats().ExtraStats["GroupResidentExtremumRows"])
+	require.EqualValues(t, expected, g.OpAnalyzer.GetOpStats().ExtraStats["GroupMatchedExtremumRows"])
 	require.EqualValues(t, 2+hashmap.UnitLimit+3+2*len(runs)-1+1, g.OpAnalyzer.GetOpStats().InputRows)
 	require.Equal(t, j.OpAnalyzer.GetOpStats().OutputRows, g.OpAnalyzer.GetOpStats().InputRows)
 }

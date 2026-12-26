@@ -643,54 +643,169 @@ func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
 
 }
 
-// Match a nonzero window, with the real zero key, a NULL and an absent
-// negative key. A single new build match invalidates the entire window.
-func TestFindInIntSubset(t *testing.T) {
+// A preview is speculative until commit. An absent proposed group may occur
+// more than once and precede the next accepted key. Its ID must never leak
+// into the dense mapping, even if the same unit is retried.
+func TestPreviewMatchedIntGroups(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(map[bool]string{false: "hash", true: "direct"}[direct], func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer func() { require.Zero(t, mp.CurrNB()) }()
+			g, err := NewIntHashMap(false, mp)
+			require.NoError(t, err)
+			defer g.Free()
+			if direct {
+				require.NoError(t, g.EnableDirectIndex())
+			}
+			b, err := NewIntHashMap(false, mp)
+			require.NoError(t, err)
+			defer b.Free()
+			vec := vector.NewVec(types.T_int64.ToType(), mp)
+			defer vec.Free(mp)
+			for _, k := range []int64{7, 0, 9, 5, -11, 0, 7, -11, 9, 0, 4, 5, 7, 4, -11, 9, 7} {
+				require.NoError(t, vector.AppendFixed(vec, k, false, mp))
+			}
+			v := []*vector.Vector{vec}
+			group, build := g.NewTransactionalIterator(), b.NewIterator()
+			_, _, err = build.Insert(0, 4, v)
+			require.NoError(t, err)
+			_, _, err = group.Insert(0, 1, v)
+			require.NoError(t, err)
+			var plan InsertPlan
+			for range 2 {
+				matched, missed, err := PreviewMatchedIntGroups(group, build, 4, 9, v, g.GroupCount(), &plan)
+				require.NoError(t, err)
+				require.Equal(t, 3, missed)
+				require.Equal(t, []uint64{2, 3, 2, 4}, matched)
+				require.Equal(t, uint64(1), g.GroupCount())
+				require.Equal(t, uint64(3), plan.NewGroups())
+				require.True(t, plan.complete, "space is available for all verified proposals")
+				require.Equal(t, []uint64{0, 2, 1, 0, 3, 2, 0, 4, 1}, plan.Values())
+				require.Equal(t, []uint8{0, 1, 0, 0, 1, 0, 0, 1, 0}, plan.Inserted())
+			}
+			ids, _, err := group.CommitPreview(&plan)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{0, 2, 1, 0, 3, 2, 0, 4, 1}, ids)
+			require.Equal(t, uint64(4), g.GroupCount())
+			for _, tc := range []struct {
+				start, missed int
+				want          []uint64
+			}{{13, 2, []uint64{0, 0}}, {15, 0, []uint64{3, 1}}, {0, 0, []uint64{1, 2, 3, 4}}} {
+				_, missed, err := PreviewMatchedIntGroups(group, build, tc.start, len(tc.want), v, g.GroupCount(), &plan)
+				require.NoError(t, err)
+				require.Equal(t, tc.missed, missed)
+				require.Zero(t, plan.NewGroups())
+				ids, _, err = group.CommitPreview(&plan)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, ids)
+				require.Equal(t, uint64(4), g.GroupCount())
+			}
+		})
+	}
+}
+
+func TestPreviewMatchedIntGroupsDirectMigration(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
-	subset, err := NewIntHashMap(false, mp)
+	g, err := NewIntHashMap(false, mp)
 	require.NoError(t, err)
-	defer subset.Free()
-	require.NoError(t, subset.EnableDirectIndex())
+	defer g.Free()
+	require.NoError(t, g.EnableDirectIndex())
+	b, err := NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer b.Free()
+	k := vector.NewVec(types.T_uint64.ToType(), mp)
+	defer k.Free(mp)
+	require.NoError(t, vector.AppendFixedList(k, []uint64{0, 1 << 61, 42, 42, 42, 42, 0, 0, 1 << 61, 42, 0, 0, 42, 42}, nil, mp))
+	vecs := []*vector.Vector{k}
+	group, build := g.NewTransactionalIterator(), b.NewIterator()
+	_, _, err = build.Insert(0, 2, vecs)
+	require.NoError(t, err)
+	var plan InsertPlan
+	_, missed, err := PreviewMatchedIntGroups(group, build, 2, 12, vecs, 0, &plan)
+	require.NoError(t, err)
+	require.Equal(t, 7, missed)
+	require.Equal(t, []uint64{0, 0, 0, 0, 1, 1, 2, 0, 1, 1, 0, 0}, plan.Values())
+	require.Equal(t, []uint8{0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0}, plan.Inserted())
+	ids, _, err := group.CommitPreview(&plan)
+	require.NoError(t, err)
+	require.False(t, g.DirectIndexed())
+	require.Equal(t, []uint64{0, 0, 0, 0, 1, 1, 2, 0, 1, 1, 0, 0}, ids)
+	ids, _, err = group.Find(0, 3, vecs)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1, 2, 0}, ids)
+}
+
+// The group table grows independently of the already-built index. The
+// selection includes repeated rejected rows, collisions and arbitrary order.
+func TestPreviewMatchedIntGroupsResize(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	group, err := NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer group.Free()
 	build, err := NewIntHashMap(false, mp)
 	require.NoError(t, err)
 	defer build.Free()
-	v := vector.NewVec(types.T_int16.ToType(), mp)
+	g, b := group.NewTransactionalIterator(), build.NewIterator()
+	v := vector.NewVec(types.T_int64.ToType(), mp)
 	defer v.Free(mp)
-	for i, k := range []int16{0, 5, -10, 5, 0, -11, 0, 5, -10} {
-		require.NoError(t, vector.AppendFixed(v, k, i == 4, mp))
+	vecs := []*vector.Vector{v}
+	const keys = 32 * UnitLimit
+	for i := 0; i < keys; i++ {
+		require.NoError(t, vector.AppendFixed(v, int64(keys-1-i), false, mp))
 	}
-	keys := []*vector.Vector{v}
-	groups, whole := subset.NewTransactionalIterator(), build.NewIterator()
-	_, _, err = groups.Insert(0, 2, keys)
-	require.NoError(t, err)
-	_, _, err = whole.Insert(0, 3, keys)
-	require.NoError(t, err)
-	ids, hits, err := FindInIntSubset(groups, whole, 3, 5, 3, keys)
-	require.NoError(t, err)
-	require.Equal(t, []uint64{2, 0, 0, 1, 2}, ids)
-	require.Equal(t, 3, hits)
-	for _, c := range []struct{ count, minHits int }{{6, 3}, {5, 4}} {
-		ids, _, err = FindInIntSubset(groups, whole, 3, c.count, c.minHits, keys)
+	for i := 0; i < keys; i += UnitLimit {
+		_, _, err = b.Insert(i, UnitLimit, vecs)
 		require.NoError(t, err)
-		require.Nil(t, ids)
 	}
-	// A subsequent full-width Find must not see scratch from the compact lookup.
-	ids, _, err = whole.Find(3, 6, keys)
-	require.NoError(t, err)
-	require.Equal(t, []uint64{0, 1, 2, 3}, ids[2:])
-	require.EqualValues(t, 2, subset.GroupCount())
-	require.EqualValues(t, 3, build.GroupCount())
-
-	// A reusable iterator can outlive its owner between executions.
-	for _, pair := range []struct {
-		it    Iterator
-		owner HashMap
-	}{{groups, subset}, {whole, build}} {
-		IteratorClearOwner(pair.it)
-		ids, _, err = FindInIntSubset(groups, whole, 3, 5, 3, keys)
+	want := make(map[int64]uint64)
+	var plan InsertPlan
+	for start := 0; start < 2*keys; start += UnitLimit {
+		out := make([]uint64, UnitLimit)
+		missing := 0
+		for j := range out {
+			key := int64((start + j) * 1009 % (keys + keys/2))
+			if j%11 == 0 {
+				key = 1
+			}
+			if j%13 == 0 {
+				key = -1
+			}
+			// Alternate scattered units and unequal runs. The runs start
+			// with a resident key and mix new keys with repeated misses.
+			if start/UnitLimit%2 == 1 && j < UnitLimit/2 {
+				switch {
+				case j < 17:
+					key = 1
+				case j < 43:
+					key = -1
+				case j < 68:
+					key = int64(start / UnitLimit)
+				case j < 93:
+					key = -2
+				default:
+					key = int64(start / UnitLimit)
+				}
+			}
+			require.NoError(t, vector.AppendFixed(v, key, false, mp))
+			if key < 0 || key >= keys {
+				missing++
+				continue
+			}
+			if want[key] == 0 {
+				want[key] = uint64(len(want) + 1)
+			}
+			out[j] = want[key]
+		}
+		_, missed, err := PreviewMatchedIntGroups(g, b, keys+start, UnitLimit, vecs, group.GroupCount(), &plan)
 		require.NoError(t, err)
-		require.Nil(t, ids)
-		IteratorChangeOwner(pair.it, pair.owner)
+		require.Equal(t, missing, missed)
+		require.Equal(t, out, plan.Values())
+		require.NoError(t, group.PreAlloc(plan.NewGroups()))
+		got, _, err := g.CommitPreview(&plan)
+		require.NoError(t, err)
+		require.Equal(t, out, got)
+		require.EqualValues(t, len(want), group.GroupCount())
 	}
 }

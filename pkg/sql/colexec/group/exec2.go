@@ -440,28 +440,22 @@ func GetKeyWidth(id types.T, width0 int32, nullable bool) (width int) {
 	return width
 }
 
-// A repeated match can use a resident group only while the child is
-// probing this same build. Recheck the resident state after every flush.
-func (group *Group) nextInput(proc *process.Process) (vm.CallResult, int, error) {
+// Only a directly consuming MIN/MAX can admit probe keys in its own
+// insert preview. Recheck eligibility after each flush.
+func (group *Group) nextInput(proc *process.Process) (vm.CallResult, *hashjoin.ExtremumProbe, error) {
 	child := group.GetChildren(0)
 	if j, ok := child.(*hashjoin.HashJoin); ok && group.ctr.mtyp == H8 && !group.ctr.keyNullable &&
 		!group.ctr.isSpilling() && len(group.ctr.spillBkts) == 0 &&
 		group.membership == nil && len(group.GroupBy) == 1 &&
-		len(group.GroupByHashKey) == 0 && !group.ProducesGroupingSets() && len(group.Aggs) == 1 && len(group.ctr.aggList) == 1 {
+		len(group.GroupByHashKey) == 0 && !group.ProducesGroupingSets() && len(group.Aggs) == 1 {
 		a := &group.Aggs[0]
 		if (a.GetAggID() == aggexec.AggIdOfMin || a.GetAggID() == aggexec.AggIdOfMax) && !a.IsDistinct() &&
 			len(a.GetExtraConfig()) == 0 && len(a.GetArgExpressions()) == 1 {
-			// Reset retains the iterator but detaches its hash table.
-			// Lend it only once this execution owns a resident map.
-			var groups hashmap.Iterator
-			if !group.ctr.hr.IsEmpty() {
-				groups = group.ctr.hr.TxnItr
-			}
-			return j.CallWithExtremum(proc, group.OpAnalyzer, group.GroupBy[0], a.GetArgExpressions()[0], groups, group.ctr.aggList[0])
+			return j.CallForExtremum(proc, group.OpAnalyzer, group.GroupBy[0], a.GetArgExpressions()[0])
 		}
 	}
 	r, err := vm.ChildrenCall(child, proc, group.OpAnalyzer)
-	return r, 0, err
+	return r, nil, err
 }
 
 // main entry of the group operator.
@@ -493,12 +487,16 @@ func (group *Group) Call(
 
 		// receive all data, loop till exhuasted.
 		for !group.ctr.inputDone {
-			r, folded, err := group.nextInput(proc)
+			r, probe, err := group.nextInput(proc)
 			if err != nil {
 				return vm.CancelResult, err
 			}
 			if r.Status == vm.ExecYield {
 				return r, nil
+			}
+
+			if probe != nil {
+				r.Batch = probe.Input
 			}
 
 			// all handled, going to eval mode.
@@ -515,7 +513,7 @@ func (group *Group) Call(
 				group.ctr.inputDone = true
 			}
 
-			if r.Batch == nil || r.Batch.IsEmpty() && folded == 0 {
+			if r.Batch == nil || r.Batch.IsEmpty() {
 				continue
 			}
 
@@ -540,7 +538,7 @@ func (group *Group) Call(
 					continue
 				}
 			}
-			needSpill, err = group.buildWithPrefix(proc, input, uint64(folded))
+			needSpill, err = group.buildInput(proc, input, probe)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -685,18 +683,10 @@ func (ctr *container) previewGroups(start, count int, keys []*vector.Vector, has
 }
 
 func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool, error) {
-	return group.buildWithPrefix(proc, bat, 0)
+	return group.buildInput(proc, bat, nil)
 }
 
-// The prefix has already updated existing groups. Count it with the
-// materialized tail for the same spill boundary, even when the tail is empty.
-func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, folded uint64) (bool, error) {
-	if folded > 0 {
-		stats := group.OpAnalyzer.GetOpStats()
-		stats.InputRows += int64(folded)
-		stats.AddExtraStat("GroupResidentExtremumRows", int64(folded))
-		group.GetChildren(0).GetOperatorBase().OpAnalyzer.GetOpStats().OutputRows += int64(folded)
-	}
+func (group *Group) buildInput(proc *process.Process, bat *batch.Batch, probe *hashjoin.ExtremumProbe) (bool, error) {
 	var err error
 	inputRowBase := group.ctr.inputRowCount
 	if group.hasGroupConcat() && bat != nil && bat.RowCount() > 0 {
@@ -777,6 +767,7 @@ func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, fol
 		// here is a strange loop.   our hash table exposed something called
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
 		count := bat.RowCount()
+		accepted := count
 		var hashes []uint64
 		if group.NumChildren() == 1 {
 			if child, ok := group.GetChildren(0).(*shuffle.Shuffle); ok {
@@ -819,6 +810,7 @@ func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, fol
 						hashBytesBefore = group.ctr.hr.Hash.Size()
 					}
 				}
+				missed := 0
 				if err == nil {
 					hashKeyVecs := group.ctr.hashKeyVectors(
 						group.ctr.groupByEvaluate.Vec)
@@ -827,7 +819,12 @@ func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, fol
 						preview, compact, err = group.ctr.previewCompactGroups(hashKeyVecs, i, n)
 					}
 					if err == nil && !compact {
-						err = group.ctr.previewGroups(i, n, hashKeyVecs, hashes)
+						if probe != nil {
+							hr := &group.ctr.hr
+							missed, err = probe.Preview(hr.TxnItr, i, n, hashKeyVecs, hr.Hash.GroupCount(), &hr.insertPlan)
+						} else {
+							err = group.ctr.previewGroups(i, n, hashKeyVecs, hashes)
+						}
 						if err == nil {
 							preview.values = group.ctr.hr.insertPlan.Values()
 							preview.inserted = group.ctr.hr.insertPlan.Inserted()
@@ -931,6 +928,7 @@ func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, fol
 						if group.membership != nil {
 							group.observeMembership(i, aggregateGroups)
 						}
+						accepted -= missed
 						if preview.existingOnly {
 							compactHitRows += int64(n)
 						} else {
@@ -981,7 +979,15 @@ func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, fol
 		// Spill replay may split one logical batch into dozens of tiny
 		// records. Use the existing chunk check between normal-sized input
 		// boundaries: growth and the hard ledger still check every allocation.
-		rows := folded + uint64(bat.RowCount())
+		// The child returned an empty batch to the VM. Account only rows
+		// actually admitted, once, after all retries and commits.
+		if probe != nil {
+			stats := group.OpAnalyzer.GetOpStats()
+			stats.InputRows += int64(accepted)
+			stats.AddExtraStat("GroupMatchedExtremumRows", int64(accepted))
+			group.GetChildren(0).GetOperatorBase().OpAnalyzer.GetOpStats().OutputRows += int64(accepted)
+		}
+		rows := uint64(accepted)
 		refresh := rows >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
 		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh, group.NeedEval)
 		if err != nil {

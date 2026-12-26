@@ -15,43 +15,62 @@
 package hashjoin
 
 import (
-	"bytes"
-
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// Borrowed from a directly consuming Group for one synchronous ChildrenCall.
-type residentExtremum struct {
-	groups hashmap.Iterator
-	agg    aggexec.GroupAggFuncExec
-	value  int32
-	rows   int
+// ExtremumProbe is a read-only candidate batch, not a join result. The
+// directly consuming Group must finish verifying it before its next call.
+type ExtremumProbe struct {
+	Input   *batch.Batch
+	value   int32
+	build   hashmap.Iterator
+	matched *bitmap.Bitmap
 }
 
-// CallWithExtremum may feed repeated matches straight to the caller's MIN/MAX.
-// Only real build matches may reach Group, including on first occurrence.
-func (hashJoin *HashJoin) CallWithExtremum(proc *process.Process, analyzer process.Analyzer, key, arg *plan.Expr, groups hashmap.Iterator, agg aggexec.GroupAggFuncExec) (vm.CallResult, int, error) {
-	if value, ok := hashJoin.extremumColumn(key, arg); ok {
-		hashJoin.extremum = residentExtremum{groups: groups, agg: agg, value: value}
-		defer func() { hashJoin.extremum = residentExtremum{} }()
+// CallForExtremum can defer verification of new keys to Group's transactional
+// preview. An ordinary child call never sees the unverified probe rows.
+func (hashJoin *HashJoin) CallForExtremum(proc *process.Process, analyzer process.Analyzer, key, arg *plan.Expr) (vm.CallResult, *ExtremumProbe, error) {
+	value, ok := hashJoin.extremumColumn(key, arg)
+	if !ok {
+		r, err := vm.ChildrenCall(hashJoin, proc, analyzer)
+		return r, nil, err
 	}
-	result, err := vm.ChildrenCall(hashJoin, proc, analyzer)
-	return result, hashJoin.extremum.rows, err
+	probe := &ExtremumProbe{value: value}
+	hashJoin.extremum = probe
+	defer func() { hashJoin.extremum = nil }()
+	r, err := vm.ChildrenCall(hashJoin, proc, analyzer)
+	if err != nil || r.Status == vm.ExecYield || probe.Input == nil {
+		return r, nil, err
+	}
+	return r, probe, nil
+}
+
+// Preview checks only newly proposed groups. A committed group was admitted
+// by the same immutable build and its bit was already set. Marks are idempotent
+// across capacity retries. Finalize still owns unmatched preserved keys.
+func (p *ExtremumProbe) Preview(groups hashmap.TransactionalIterator, start, count int, keys []*vector.Vector, base uint64, plan *hashmap.InsertPlan) (int, error) {
+	ids, misses, err := hashmap.PreviewMatchedIntGroups(groups, p.build, start, count, keys, base, plan)
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		p.matched.Add(id - 1)
+	}
+	return misses, nil
 }
 
 func (hashJoin *HashJoin) extremumColumn(key, arg *plan.Expr) (int32, bool) {
 	if !hashJoin.IsRightOuter() || !hashJoin.IsRightJoin || !hashJoin.HashOnPK || hashJoin.NonEqCond != nil || hashJoin.IsShuffle || hashJoin.recursiveProbe ||
 		hashJoin.JoinDiagnostic != nil || hashJoin.OwnsConstantFilterDiagnostics || hashJoin.CanSkipProbe ||
-		len(hashJoin.EqConds) != 2 || len(hashJoin.EqConds[0]) != 1 || len(hashJoin.EqConds[1]) != 1 ||
+		len(hashJoin.ResultCols) != 2 || len(hashJoin.EqConds) != 2 || len(hashJoin.EqConds[0]) != 1 || len(hashJoin.EqConds[1]) != 1 ||
 		key.GetCol() == nil || arg.GetCol() == nil || !types.T(key.Typ.Id).IsInteger() {
 		return 0, false
 	}
@@ -65,131 +84,52 @@ func (hashJoin *HashJoin) extremumColumn(key, arg *plan.Expr) (int32, bool) {
 		hashJoin.ResultCols[k] == colexec.NewResultPos(1, build.GetCol().ColPos) && value.Rel == 0 && value.Pos >= 0
 }
 
-// During probe, a group in this worker can only have come from a prior
-// match on this build. Its match bit is already set. Finalization has not
-// emitted any null-extended rows. Never carry this proof across partitions.
-func (hashJoin *HashJoin) probeExtremum(result *vm.CallResult) error {
-	ctr, e := &hashJoin.ctr, &hashJoin.extremum
-	if ctr.spillEngine != nil || ctr.itr == nil || !ctr.probeHashOnPK || ctr.lastIdx != 0 || ctr.probeState != psNextBatch ||
-		ctr.leftBat.HasSelection() || int(e.value) >= len(ctr.leftBat.Vecs) || len(ctr.eqCondVecs) != 1 {
+func (hashJoin *HashJoin) offerExtremum(result *vm.CallResult) error {
+	ctr, probe := &hashJoin.ctr, hashJoin.extremum
+	if ctr.spillEngine != nil || !ctr.probeHashOnPK || !ctr.probeTrackBuildMatches || ctr.rightRowsMatched == nil ||
+		ctr.lastIdx != 0 || ctr.probeState != psNextBatch || ctr.checkProbeArea || ctr.checkBuildArea ||
+		ctr.leftBat.HasSelection() || int(probe.value) >= len(ctr.leftBat.Vecs) || len(ctr.eqCondVecs) != 1 ||
+		!hashmap.SupportsIntKeyLookup(ctr.itr) {
 		return nil
 	}
-	key := ctr.eqCondVecs[0]
-	args := ctr.leftBat.Vecs[e.value : e.value+1]
-	if key.IsDict() || key.IsConstNull() || args[0].IsDict() {
-		return nil
-	}
+	key, value := ctr.eqCondVecs[0], ctr.leftBat.Vecs[probe.value]
 	n := ctr.leftBat.RowCount()
-	if n > colexec.DefaultBatchSize || key.Length() != n || args[0].Length() != n {
+	if n <= hashmap.UnitLimit || n > colexec.DefaultBatchSize || n > ctr.maxOutputRows() ||
+		key.IsDict() || key.IsConst() || key.HasNull() || value.IsDict() || key.Length() != n || value.Length() != n {
 		return nil
 	}
-	for e.groups != nil && ctr.lastIdx < n {
-		offset := ctr.lastIdx
-		size := min(hashmap.UnitLimit, n-offset)
-		// Each hit avoids materializing a key and a measure. Each hole
-		// can require another key probe. Stop when the latter outnumber
-		// or tie the saved values, or when the join finds any new group.
-		minHits := size/3 + 1 // 2 * hits > size - hits
-		ids, hits, err := hashmap.FindInIntSubset(e.groups, ctr.itr, offset, size, minHits, ctr.eqCondVecs)
-		if err != nil {
-			return err
-		}
-		if ids == nil {
-			break
-		}
-		if err = e.agg.PreflightBatchFill(offset, ids, args); err != nil {
-			if mpool.IsRetryableAllocationCapacity(err) {
-				return nil
-			}
-			return err
-		}
-		if err = e.agg.BatchFill(offset, ids, args); err != nil {
-			return err
-		}
-		e.rows += hits
-		ctr.lastIdx += size
-	}
-	if ctr.lastIdx == 0 && n > hashmap.UnitLimit && n <= ctr.maxOutputRows() && len(hashJoin.ResultCols) == 2 &&
-		ctr.probeTrackBuildMatches && ctr.rightRowsMatched != nil && !ctr.checkProbeArea && !ctr.checkBuildArea && !key.IsConst() && !key.HasNull() {
-		return hashJoin.projectMatchingRuns(result, key, args[0])
-	}
-	return nil
-}
-
-// A new key need not force a copy when the whole projection is equal to
-// the probe. Verify one row per run using the real join map. Only after all
-// runs match can we publish the bitmap and lend both vectors to Group
-// until the next child call. The probe input retains ownership.
-// Unmatched build rows still go through SyncBitmap and Finalize.
-func (hashJoin *HashJoin) projectMatchingRuns(result *vm.CallResult, key, value *vector.Vector) error {
-	ctr := &hashJoin.ctr
-	// Reuse the join's selection scratch as a flat, read-only key vector
-	// for a single Find. No input vector is modified.
-	buf := types.EncodeSlice(hashJoin.uniqueLeftRows[:])
-	var runs *vector.Vector
-	switch key.GetType().TypeSize() {
-	case 1:
-		runs = integerRuns[uint8](buf, key)
-	case 2:
-		runs = integerRuns[uint16](buf, key)
-	case 4:
-		runs = integerRuns[uint32](buf, key)
-	case 8:
-		runs = integerRuns[uint64](buf, key)
-	}
-	if runs == nil {
-		return nil
-	}
-	ids, valid, err := ctr.itr.Find(0, runs.Length(), []*vector.Vector{runs})
+	// A selective join should prune before grouping. Use the first lookup
+	// only to choose the path. It never proves membership of later rows.
+	ids, valid, err := ctr.itr.Find(0, hashmap.UnitLimit, ctr.eqCondVecs)
 	if err != nil {
 		return err
 	}
+	hits := 0
 	for i, id := range ids {
-		if valid[i] == 0 || id == 0 {
-			return nil
+		if valid[i] != 0 && id != 0 {
+			hits++
 		}
 	}
-	for _, id := range ids {
-		ctr.rightRowsMatched.Add(id - 1)
+	// A hit avoids materializing both key and measure. A miss adds one
+	// lookup. Stay with the join if the saved copies cannot pay for it.
+	if 2*hits <= len(ids)-hits {
+		// Continue normal probing with this very lookup.
+		ctr.vs, ctr.zvs, ctr.vsIdx = ids, valid, 0
+		ctr.uniqueResidual.valid = false
+		ctr.probeState = psBatchRow
+		return nil
 	}
-	out := batch.NewWithSize(2)
+	probe.Input = batch.NewWithSize(2)
 	for i, col := range hashJoin.ResultCols {
 		if col.Rel == 1 {
-			out.Vecs[i] = key
+			probe.Input.Vecs[i] = key
 		} else {
-			out.Vecs[i] = value
+			probe.Input.Vecs[i] = value
 		}
 	}
-	out.SetRowCount(ctr.leftBat.RowCount())
-	result.Batch = out
+	probe.Input.SetRowCount(n)
+	probe.build, probe.matched = ctr.itr, ctr.rightRowsMatched
 	ctr.leftBat = nil
+	result.Batch = ctr.resBat
 	return nil
-}
-
-func integerRuns[T uint8 | uint16 | uint32 | uint64](buf []byte, key *vector.Vector) *vector.Vector {
-	values := vector.MustFixedColNoTypeCheck[T](key)
-	dst := types.DecodeSlice[T](buf)[:hashmap.UnitLimit]
-	// A full batch fits the scratch only if its average run is at least
-	// this long. Compare adjacent keys in bulk for constant stretches.
-	const stride = colexec.DefaultBatchSize / hashmap.UnitLimit
-	n := 0
-	for len(values) > 0 {
-		size := min(stride, len(values))
-		block := values[:size]
-		values = values[size:]
-		if block[0] == block[size-1] && bytes.Equal(types.EncodeSlice(block[1:]), types.EncodeSlice(block[:size-1])) {
-			block = block[:1]
-		}
-		for _, v := range block {
-			if n > 0 && v == dst[n-1] {
-				continue
-			}
-			if n == len(dst) {
-				return nil
-			}
-			dst[n] = v
-			n++
-		}
-	}
-	return vector.NewVecWithData(*key.GetType(), n, types.EncodeSlice(dst[:n]), nil, nil)
 }
