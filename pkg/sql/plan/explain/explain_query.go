@@ -140,7 +140,8 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 	if buffer == nil {
 		return moerr.NewInvalidInput(ctx, "explain data buffer is nil")
 	}
-	if options.Format == EXPLAIN_FORMAT_JSON {
+	switch options.Format {
+	case EXPLAIN_FORMAT_JSON:
 		if options.Analyze {
 			return moerr.NewNotSupported(ctx, "EXPLAIN ANALYZE FORMAT=JSON is not supported")
 		}
@@ -155,6 +156,37 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 		buffer.End = 0
 		buffer.CurrentLine = 0
 		buffer.Lines = []string{string(data)}
+		return nil
+	case EXPLAIN_FORMAT_TREE:
+		if len(options.CheckExpr) > 0 {
+			return moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=TREE does not support CHECK")
+		}
+		treeText, err := BuildSQLTreePlan(ctx, e.QueryPlan, options)
+		if err != nil {
+			return err
+		}
+		buffer.Start = 0
+		buffer.End = 0
+		buffer.CurrentLine = 0
+		buffer.Lines = []string{treeText}
+		return nil
+	case EXPLAIN_FORMAT_TRADITIONAL:
+		if options.Analyze {
+			return moerr.NewNotSupported(ctx, "EXPLAIN ANALYZE FORMAT=TRADITIONAL is not supported")
+		}
+		if len(options.CheckExpr) > 0 {
+			return moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=TRADITIONAL does not support CHECK")
+		}
+		rows, err := BuildSQLTraditionalPlan(ctx, e.QueryPlan)
+		if err != nil {
+			return err
+		}
+		lines := formatTraditionalLines(rows)
+		buffer.Start = 0
+		buffer.End = len(lines) - 1
+		buffer.CurrentLine = len(lines) - 1
+		buffer.Lines = lines
+		buffer.TraditionalRows = rows
 		return nil
 	}
 	err := explainPlanTree(e.QueryPlan, ctx, buffer, options)
@@ -271,7 +303,7 @@ func backgroundQuerySQL(qry *plan.Query) string {
 		return ""
 	}
 	for _, rootID := range qry.Steps {
-		if int(rootID) >= len(qry.Nodes) || qry.Nodes[rootID] == nil {
+		if rootID < 0 || int(rootID) >= len(qry.Nodes) || qry.Nodes[rootID] == nil {
 			continue
 		}
 		if qry.Nodes[rootID].Stats != nil {
@@ -331,7 +363,7 @@ func queryOutputRows(qry *plan.Query) int64 {
 		return 0
 	}
 	for _, rootID := range qry.Steps {
-		if int(rootID) >= len(qry.Nodes) || qry.Nodes[rootID] == nil {
+		if rootID < 0 || int(rootID) >= len(qry.Nodes) || qry.Nodes[rootID] == nil {
 			continue
 		}
 		if analyze := qry.Nodes[rootID].AnalyzeInfo; analyze != nil {
@@ -375,6 +407,9 @@ func explainSinglePlan(qry *plan.Query, ctx context.Context, buffer *ExplainData
 	}
 
 	for index, rootNodeID := range qry.Steps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		logutil.Debugf("------------------------------------Query Plan-%v ---------------------------------------------", index)
 		settings := FormatSettings{
 			buffer: buffer,
@@ -388,6 +423,9 @@ func explainSinglePlan(qry *plan.Query, ctx context.Context, buffer *ExplainData
 			settings.buffer.PushPlanTitle(title)
 		}
 
+		if rootNodeID < 0 || int(rootNodeID) >= len(nodes) || nodes[rootNodeID] == nil {
+			return moerr.NewInvalidInputf(ctx, "invalid plan step root %d", rootNodeID)
+		}
 		err := traversalPlan(ctx, nodes[rootNodeID], nodes, &settings, options)
 		if err != nil {
 			return err
@@ -587,6 +625,9 @@ func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, setti
 					plan.Node_FUZZY_BUILD_SIDE_TABLE ||
 					(step.FuzzyBuildSide ==
 						plan.Node_FUZZY_BUILD_SIDE_UNSPECIFIED &&
+						tableScan != nil && sinkScan != nil &&
+						tableScan.Stats != nil && sinkScan.Stats != nil &&
+						sinkScan.Stats.Cost > 0 &&
 						(tableScan.Stats.Cost/sinkScan.Stats.Cost) < 0.3)
 				if buildOnTable {
 					buf.WriteString("TableScan")
@@ -631,6 +672,9 @@ func traversalPlan(ctx context.Context, node *plan.Node, Nodes []*plan.Node, set
 	if node == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err1 := explainStep(ctx, node, Nodes, settings, options)
 	if err1 != nil {
 		return err1
@@ -656,7 +700,7 @@ func traversalPlan(ctx context.Context, node *plan.Node, Nodes []*plan.Node, set
 // serach target node's index in Nodes slice
 func serachNodeIndex(ctx context.Context, nodeID int32, Nodes []*plan.Node) (int32, error) {
 	for i, node := range Nodes {
-		if node.NodeId == nodeID {
+		if node != nil && node.NodeId == nodeID {
 			return int32(i), nil
 		}
 	}

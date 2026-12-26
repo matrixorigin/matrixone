@@ -889,6 +889,7 @@ func initExecuteStmtParamWithResolverInSession(
 	preparePlan := prepareStmt.PreparePlan.GetDcl().GetPrepare()
 	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(sqlMode)
 	currentOnlyFullGroupBy := mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY")
+	currentNoBackslashEscapes := mysql.HasSQLMode(sqlMode, "NO_BACKSLASH_ESCAPES")
 	currentOptimizerHintsValue, err := owner.GetSessionSysVar("optimizer_hints")
 	if err != nil {
 		return nil, nil, nil, "", false, err
@@ -977,7 +978,8 @@ func initExecuteStmtParamWithResolverInSession(
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
 		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
-		prepareStmt.onlyFullGroupBySet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy
+		prepareStmt.onlyFullGroupBySet && prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy ||
+		prepareStmt.noBackslashEscapesSet && prepareStmt.NoBackslashEscapes != currentNoBackslashEscapes
 	currentTimeZone := executionSes.GetTimeZone()
 	timeZoneChanged := prepareStmt.timeZone != nil && prepareStmt.timeZone != currentTimeZone
 	protocolVersion := currentProtocolVersion(cwft.proc)
@@ -1042,7 +1044,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, newPreparePlan.GetPlan().GetQuery())
+		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, newPlan))
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
@@ -1060,6 +1062,8 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
 		prepareStmt.OnlyFullGroupBy = currentOnlyFullGroupBy
 		prepareStmt.onlyFullGroupBySet = true
+		prepareStmt.NoBackslashEscapes = currentNoBackslashEscapes
+		prepareStmt.noBackslashEscapesSet = true
 		prepareStmt.timeZone = currentTimeZone
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion

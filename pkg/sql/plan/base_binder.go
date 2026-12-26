@@ -3929,7 +3929,7 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 
 func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
 	validationOnly := builder != nil && builder.odkuValidationParams != nil
-	retExpr, err := bindFuncExprImplByPlanExpr(ctx, name, args, builder)
+	retExpr, err := bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder)
 	if err != nil {
 		return nil, err
 	}
@@ -4372,6 +4372,14 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 }
 
 func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
+	var proc *process.Process
+	if builder != nil && builder.compCtx != nil {
+		proc = builder.compCtx.GetProcess()
+	}
+	return bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder)
+}
+
+func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
 	var err error
 	if name == "prefix_in" {
 		if expr, ok, err := bindPrefixInRowList(ctx, args); ok || err != nil {
@@ -5337,6 +5345,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		_, slot := function.DecodeOverloadID(funcID)
 		if slot == 6 || slot == 7 || args[1].GetLit() == nil {
 			return bindFormattedUnixTime(ctx, args)
+		}
+	}
+
+	if name == "json_search" {
+		args, err = resolveJSONSearchEscapeArgs(ctx, proc, builder, args)
+		if err != nil {
+			return nil, err
 		}
 	}
 

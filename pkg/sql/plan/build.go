@@ -615,43 +615,8 @@ func buildExplainPhyPlan(ctx CompilerContext, stmt *tree.ExplainPhyPlan, isPrepa
 }
 
 func validateExplainOptions(ctx context.Context, options []tree.OptionElem, mode string) error {
-	seen := make(map[string]struct{}, len(options))
-	formatJSON := false
-	analyze := false
-	phyplan := false
-	check := false
-	for _, option := range options {
-		name := strings.ToLower(strings.TrimSpace(option.Name))
-		if _, exists := seen[name]; exists {
-			return moerr.NewInvalidInputf(ctx, "duplicate explain option '%s'", option.Name)
-		}
-		seen[name] = struct{}{}
-
-		value := strings.Trim(strings.TrimSpace(option.Value), "'\"")
-		switch name {
-		case tree.FormatOption:
-			formatJSON = strings.EqualFold(value, "JSON")
-		case tree.AnalyzeOption:
-			analyze = strings.EqualFold(value, "NULL") || strings.EqualFold(value, "TRUE")
-		case tree.PhyPlanOption:
-			phyplan = strings.EqualFold(value, "NULL") || strings.EqualFold(value, "TRUE")
-		case tree.CheckOption:
-			check = true
-		}
-	}
-	if !formatJSON {
-		return nil
-	}
-	if mode == "ANALYZE" || analyze {
-		return moerr.NewNotSupported(ctx, "EXPLAIN ANALYZE FORMAT=JSON is not supported")
-	}
-	if mode == "PHYPLAN" || phyplan {
-		return moerr.NewNotSupported(ctx, "EXPLAIN PHYPLAN FORMAT=JSON is not supported")
-	}
-	if check {
-		return moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=JSON does not support CHECK")
-	}
-	return nil
+	_, err := tree.ParseExplainOptions(ctx, options, mode)
+	return err
 }
 
 func selectHasExportParam(stmt tree.SelectStatement) bool {
