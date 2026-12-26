@@ -580,6 +580,62 @@ func (builder *QueryBuilder) bindPreparedPredicateDiagnostics() error {
 	builder.preparedBindingProof = &safe
 	state.diagnosticFree = state.diagnosticFree && safe
 	state.diagnosticCandidates = append(state.diagnosticCandidates, candidates...)
+	if safe && state.selectStatement {
+		for _, node := range builder.qry.Nodes {
+			for _, filter := range node.GetFilterList() {
+				if err := specializePreparedDatetimeRange(builder.compCtx.GetProcess(), state, filter); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// A text-to-DATETIME cast normally cannot be copied into block filters:
+// evaluating it there could publish a second warning. After the predicate
+// proof, specialize only direct bounds, using the actual cast and its scale.
+func specializePreparedDatetimeRange(proc *process.Process, state *preparedSourceBindingState, expr *Expr) error {
+	fn := expr.GetF()
+	if !hasNonNilFunctionArgs(fn, 2) {
+		return nil
+	}
+	id, _ := planfunction.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case planfunction.GREAT_THAN, planfunction.GREAT_EQUAL, planfunction.LESS_THAN, planfunction.LESS_EQUAL:
+	default:
+		return nil
+	}
+	col, bound := fn.Args[0], fn.Args[1]
+	if col.GetCol() == nil {
+		col, bound = bound, col
+	}
+	if col.GetCol() == nil || types.T(col.Typ.Id) != types.T_datetime ||
+		types.T(bound.Typ.Id) != types.T_datetime || !planfunction.IsTemporalTextDiagnosticCall(bound) {
+		return nil
+	}
+	param := bound.GetF().Args[0].GetP()
+	if param == nil || param.Pos < 0 || int(param.Pos) >= len(state.values) ||
+		proc == nil || proc.Base == nil || proc.GetPrepareParams() == nil || int(param.Pos) >= proc.GetPrepareParams().Length() {
+		return nil
+	}
+	// A warning-free zero date keeps the cast. Caching that fallback by
+	// type would skip specialization for a later valid range on this handle.
+	state.valueDependent = true
+	vec, free, warned, err := rule.EvaluateConstantExpression(proc, bound, batch.EmptyForConstFoldBatch)
+	if free != nil {
+		defer free()
+	}
+	if err != nil && !isStatementConversionError(err) {
+		return err
+	}
+	if err != nil || warned || vec == nil || vec.Length() == 0 {
+		return nil
+	}
+	lit := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(bound, proc))
+	if lit != nil && !lit.Isnull && types.Datetime(lit.GetDatetimeval()) != types.ZeroDatetime {
+		bound.Expr = &plan.Expr_Lit{Lit: lit}
+	}
 	return nil
 }
 

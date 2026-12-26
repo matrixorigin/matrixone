@@ -184,12 +184,14 @@ precision are deliberately not retained, because they must not constrain a
 later string after reprepare. NULL neither requires a specialized plan for its
 own execution nor clears the recorded type. Multiple markers evolve independently.
 
-The state is owned by `PrepareStmt`, bounded by the statement parameter count,
-and cleared when metadata rebuilds the prepared-plan generation. It is not part
-of the reusable plan: execute-time rebinding still copies the immutable prepared
-plan and restores typed runtime literals to parameter references before caching
-the specialized compile. Explicit casts remain fixed type boundaries and do not
-participate in this evolution.
+`PrepareStmt` owns at most one category per parameter. A new numeric category
+participates in the current specialization key and becomes visible to later
+executions only after binding and result metadata construction succeed.
+Reoptimization after `ANALYZE` or a change in join-key coverage preserves
+unchanged markers in both projections and nested expressions. Rebinding to
+changed table or routine declarations, native mode or protocol clears their
+history. A marker that leaves the fallback set loses its own category.
+Explicit casts remain fixed type boundaries.
 
 ## Binary matching representation
 

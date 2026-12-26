@@ -2394,7 +2394,7 @@ func (ses *Session) IsBackgroundSession() bool {
 func (ses *Session) cachePlan(sql string, stmts []tree.Statement, plans []*plan.Plan, versions ...int64) {
 	ses.cachePlanWithSnapshotsAndStatsVersions(
 		sql, stmts, plans, make([]timestamp.Timestamp, len(plans)),
-		make([]map[optimizerStatsTableKey]uint64, len(plans)), versions...)
+		make([]planStatsDependencies, len(plans)), versions...)
 }
 
 func (ses *Session) cachePlanWithStatsVersions(
@@ -2418,7 +2418,7 @@ func (ses *Session) cachePlanWithSnapshots(
 ) {
 	ses.cachePlanWithSnapshotsAndStatsVersions(
 		sql, stmts, plans, planSnapshotTS,
-		make([]map[optimizerStatsTableKey]uint64, len(plans)), versions...)
+		make([]planStatsDependencies, len(plans)), versions...)
 }
 
 func (ses *Session) cachePlanWithSnapshotsAndStatsVersions(
@@ -2426,7 +2426,7 @@ func (ses *Session) cachePlanWithSnapshotsAndStatsVersions(
 	stmts []tree.Statement,
 	plans []*plan.Plan,
 	planSnapshotTS []timestamp.Timestamp,
-	planStatsVersions []map[optimizerStatsTableKey]uint64,
+	planStatsVersions []planStatsDependencies,
 	versions ...int64,
 ) {
 	if len(sql) == 0 {
@@ -2526,7 +2526,7 @@ func (ses *Session) updateCachedPlanGeneration(
 	expectedPlan *plan.Plan,
 	newPlan *plan.Plan,
 	planSnapshotTS timestamp.Timestamp,
-	statsVersions map[optimizerStatsTableKey]uint64,
+	dependencies planStatsDependencies,
 ) bool {
 	if len(sql) == 0 {
 		return false
@@ -2537,7 +2537,7 @@ func (ses *Session) updateCachedPlanGeneration(
 		return false
 	}
 	return ses.planCache.updatePlanGeneration(
-		sql, index, expectedPlan, newPlan, planSnapshotTS, statsVersions)
+		sql, index, expectedPlan, newPlan, planSnapshotTS, dependencies)
 }
 
 func (ses *Session) invalidateCachedPlanGeneration(

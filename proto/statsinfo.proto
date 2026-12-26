@@ -103,12 +103,30 @@ message JoinPairDistribution {
   repeated JoinPairFrequency Values = 3;
 }
 
+// Exact membership of every visible non-NULL integer in one analyzed column.
+// Base is the minimum after flipping the type's sign bit for signed keys.
+// Bit i (least significant first) represents Base + i.
+message IntegerDomain {
+  string Name = 1;
+  uint32 Seqnum = 2;
+  uint32 TypeId = 3;
+  fixed64 Base = 4;
+  uint32 Span = 5;
+  bytes Bitmap = 6;
+  uint64 NullRows = 7;
+  uint64 NonNullRows = 8;
+}
+
 message ExactJoinDistribution {
   uint32 Version = 1;
   uint32 TableVersion = 2;
   uint64 PopulationRows = 3;
   repeated JoinColumnDistribution Columns = 4;
   repeated JoinPairDistribution Pairs = 5;
+  // Exclusive ANALYZE snapshot (types.TS), only for integer membership.
+  bytes IntegerDomainSnapshot = 6;
+  // Independent of frequency admission and ordinary row sampling.
+  repeated IntegerDomain IntegerDomains = 7;
 }
 
 message StatsInfo {

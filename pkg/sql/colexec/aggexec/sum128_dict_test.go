@@ -121,3 +121,28 @@ func checkSum128Dict(t *testing.T, r *rand.Rand, typ types.Type, groupCount int,
 	dict.Free(mp)
 	require.Zero(t, mp.CurrNB())
 }
+
+// Check both sides of the small table limit against a scalar sum. The
+// first eight rows can suggest the opposite order from the remaining rows.
+func TestSumLocalDictGroupOrder(t *testing.T) {
+	entries := []int64{-13, 7, 0, 1<<sumRuns64Bits - 1}
+	codes := []uint8{2, 1, 0, 3, 1, 0, 3, 1, 3, 1, 1, 0, 3, 2, 0}
+	for _, n := range []int{7, 8} {
+		last := uint64(n)
+		for _, groups := range [][]uint64{
+			{last, 1, 0, 2, 1, last, 3, 1, last, last, last, last, last, last, last},
+			{1, 1, 1, 1, last, last, last, last, 1, 0, last, 1, last, 0, last},
+		} {
+			got := make([]types.Decimal128, n)
+			got[n-1] = widen128(int64(-1))
+			want := append([]types.Decimal128(nil), got...)
+			for i, g := range groups {
+				if g != GroupNotMatched {
+					want[g-1] = want[g-1].Add128Unchecked(widen128(entries[codes[i]]))
+				}
+			}
+			sumLocalDict(got, groups, codes, entries)
+			require.Equal(t, want, got, "groups %v", groups)
+		}
+	}
+}
