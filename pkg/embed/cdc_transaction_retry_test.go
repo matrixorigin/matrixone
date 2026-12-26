@@ -171,6 +171,33 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 // the lifetime of the process. Both CDC task tests must keep that CN alive.
 var cdcClusterState SharedTestCluster
 
+// CREATE can publish "running" before the daemon is dispatched. The first
+// watermark row (even 0-0) means the detector found this table and started
+// building its pipeline. Only then start the snapshot deadline.
+const cdcDispatchTimeout = 90 * time.Second
+
+func waitForCDCTable(t *testing.T, ctx context.Context, db *sql.DB, task, source string) string {
+	t.Helper()
+	wait, cancel := context.WithTimeout(ctx, cdcDispatchTimeout)
+	defer cancel()
+	for {
+		var id, state, watermark string
+		err := db.QueryRowContext(wait, `SELECT t.task_id, t.state, coalesce(w.watermark, '')
+			FROM mo_catalog.mo_cdc_task t LEFT JOIN mo_catalog.mo_cdc_watermark w
+			ON w.account_id=t.account_id AND w.task_id=t.task_id AND w.db_name=? AND w.table_name='t'
+			WHERE t.account_id=0 AND t.task_name=?`, source, task).Scan(&id, &state, &watermark)
+		require.NotEqual(t, cdc.CDCState_Failed, state, "CDC task %s failed during discovery", task)
+		if err == nil && state == cdc.CDCState_Running && watermark != "" {
+			return id
+		}
+		select {
+		case <-wait.Done():
+			t.Fatalf("CDC discovery for %s: %v (state=%q watermark=%q query error=%v)", task, wait.Err(), state, watermark, err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 	// The hotfix shared fixture replaces the CN ParameterUnit. Start a cluster
 	// that keeps the CN's own task service and wait for its publication.
@@ -184,7 +211,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 			return ok && service != nil
 		}, 90*time.Second, 100*time.Millisecond, "CN task service did not become available")
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), cdcDispatchTimeout+90*time.Second)
 		defer cancel()
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
@@ -241,6 +268,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		})
 		defer cancel() // Release either protocol barrier before dropping the task.
 		exec(fmt.Sprintf("CREATE CDC cdc_begin_busy 'mysql://sys#dump:111@127.0.0.1:%d' 'matrixone' 'mysql://sys#dump:111@127.0.0.1:%d' 'cdc_busy_src.t:cdc_busy_dst.t' {'Level'='table'}", port, proxyPort))
+		taskID := waitForCDCTable(t, ctx, db, "cdc_begin_busy", "cdc_busy_src")
 
 		rows := func(table string) ([][2]int, error) {
 			result, err := db.QueryContext(ctx, "SELECT id,v FROM "+table+" ORDER BY id")
@@ -259,18 +287,24 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 			return got, result.Err()
 		}
 		status := func() (watermark, state string, err error) {
-			err = db.QueryRowContext(ctx, "SELECT w.watermark, t.state FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON w.account_id=t.account_id AND w.task_id=t.task_id WHERE t.task_name='cdc_begin_busy' AND w.db_name='cdc_busy_src' AND w.table_name='t'").Scan(&watermark, &state)
+			err = db.QueryRowContext(ctx, "SELECT w.watermark, t.state FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON w.account_id=t.account_id AND w.task_id=t.task_id WHERE t.task_id=? AND w.db_name='cdc_busy_src' AND w.table_name='t'", taskID).Scan(&watermark, &state)
 			return
 		}
 		initial := [][2]int{{1, 10}, {2, 20}}
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			watermark, state, err := status()
+			if !assert.NoError(c, err) || !assert.NotEmpty(c, watermark) {
+				return
+			}
+			assert.Equal(c, "running", state)
+			// A visible snapshot can still have its initial 0-0 checkpoint.
+			checkpoint := types.StringToTS(watermark)
+			if !assert.False(c, checkpoint.IsEmpty(), "initial checkpoint is still %s", watermark) {
+				return
+			}
 			got, err := rows("cdc_busy_dst.t")
 			assert.NoError(c, err)
 			assert.Equal(c, initial, got)
-			watermark, state, err := status()
-			assert.NoError(c, err)
-			assert.NotEmpty(c, watermark)
-			assert.Equal(c, "running", state)
 		}, 30*time.Second, 50*time.Millisecond)
 
 		// The running task has installed the updater. Flush already buffered
@@ -413,7 +447,9 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
 		defer db.Close()
-		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		// CREATE and RESUME each dispatch asynchronously. Keep a separate
+		// allowance for the four 40s progress waits and the pending insert.
+		ctx, cancel := context.WithTimeout(t.Context(), 2*cdcDispatchTimeout+3*time.Minute)
 		defer cancel()
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
@@ -435,8 +471,7 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", port)
 		exec(fmt.Sprintf("CREATE CDC replay_gap '%s' 'matrixone' '%s' 'replay_src.t:replay_dst.t' {'Level'='table'}", uri, uri))
 
-		var taskID string
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name='replay_gap'").Scan(&taskID))
+		taskID := waitForCDCTable(t, ctx, db, "replay_gap", "replay_src")
 		status := func() (state, wm string, err error) {
 			err = db.QueryRowContext(ctx, `SELECT t.state, w.watermark
 				FROM mo_catalog.mo_cdc_task t JOIN mo_catalog.mo_cdc_watermark w
@@ -492,7 +527,15 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		exec("INSERT INTO replay_src.t VALUES (4),(5)")
 		target := types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
 		require.False(t, target.IsEmpty())
+		// RESUME reuses the previous watermark row and publishes "running"
+		// before dispatch. Observe the detector's unregister/register cycle
+		// before timing replay against the new source commit.
+		detector := cdc.GetTableDetector(cn.ServiceID())
+		require.False(t, detector.IsTaskRegistered(taskID), "paused CDC task is still registered")
 		exec("RESUME CDC TASK replay_gap")
+		require.Eventually(t, func() bool {
+			return detector.IsTaskRegistered(taskID)
+		}, cdcDispatchTimeout, 200*time.Millisecond, "CDC task %s did not register after RESUME", taskID)
 		wait("running", target)
 		// Once progress is durable, a stale key is divergence, not lag.
 		require.Equal(t, "1,4,5", keys("SELECT group_concat(id ORDER BY id) FROM replay_src.t"))

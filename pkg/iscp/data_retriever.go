@@ -108,12 +108,12 @@ type DataRetrieverImpl struct {
 	jobID     uint64
 	lsn       uint64
 
-	typ          int8
-	atomicOutput bool
-	insertDataCh chan *ISCPData
-	ctx          context.Context
-	cancel       context.CancelFunc
-	err          error
+	typ             int8
+	publishSnapshot bool
+	insertDataCh    chan *ISCPData
+	ctx             context.Context
+	cancel          context.CancelFunc
+	err             error
 
 	mu sync.Mutex
 }
@@ -167,21 +167,17 @@ func (r *DataRetrieverImpl) UpdateWatermark(ctx context.Context,
 	ctxWithSysAccount, cancel := context.WithTimeout(ctxWithSysAccount, time.Minute*5)
 	defer cancel()
 
-	if r.typ == ISCPDataType_Snapshot && !r.atomicOutput {
+	if r.typ == ISCPDataType_Snapshot && !r.publishSnapshot {
 		return nil
+	}
+	if txn == nil {
+		return moerr.NewInternalError(ctx, "iscp atomic output requires a transaction")
 	}
 	r.status.LSN = r.lsn
 	status := *r.status
-	if r.atomicOutput {
-		if txn == nil {
-			return moerr.NewInternalError(ctx, "iscp atomic output requires a transaction")
-		}
-		return FlushStatus(ctxWithSysAccount, cnUUID, txn, r.accountID, r.tableID, r.jobName, r.jobID,
-			&status, status.To, ISCPJobState_Completed, r.lsn)
-	}
-	// The other consumers retain their existing publication path.
-	return updateJobStatus(ctxWithSysAccount, cnUUID, txn, r.accountID, r.tableID, r.jobName, r.jobID,
-		&status, status.To, ISCPJobState_Completed, r.lsn, false)
+	// A missed Running generation must roll back the index writes too.
+	return FlushStatus(ctxWithSysAccount, cnUUID, txn, r.accountID, r.tableID, r.jobName, r.jobID,
+		&status, status.To, ISCPJobState_Completed, r.lsn)
 }
 
 func (r *DataRetrieverImpl) GetDataType() int8 {

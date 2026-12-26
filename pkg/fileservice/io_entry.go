@@ -88,6 +88,34 @@ func (i *IOEntry) decode(ctx context.Context, r io.Reader, data []byte, allocato
 	return nil
 }
 
+// bytesReadCloser clears the borrowed extent when the caller closes the
+// reader. A small range may otherwise keep a much larger merged S3 response
+// alive for as long as the ReadCloser is retained. Preserve bytes.Reader's
+// WriterTo fast path for io.Copy callers.
+type bytesReadCloser struct {
+	reader *bytes.Reader
+}
+
+var _ io.ReadCloser = (*bytesReadCloser)(nil)
+var _ io.WriterTo = (*bytesReadCloser)(nil)
+
+func (r *bytesReadCloser) Read(data []byte) (int, error) {
+	return r.reader.Read(data)
+}
+
+func (r *bytesReadCloser) WriteTo(w io.Writer) (int64, error) {
+	return r.reader.WriteTo(w)
+}
+
+func (r *bytesReadCloser) Close() error {
+	r.reader.Reset(nil)
+	return nil
+}
+
+func closeBytesReadCloser(data []byte) io.ReadCloser {
+	return &bytesReadCloser{reader: bytes.NewReader(data)}
+}
+
 // Decode before touching the caller's destination. A bad cached representation
 // can then fall back to storage without writing the same prefix twice.
 func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
@@ -112,7 +140,7 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 		}
 	}
 	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
+		*i.ReadCloserForRead = closeBytesReadCloser(data)
 	}
 	return nil
 }
@@ -122,10 +150,15 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
 		return unwrapReadDestinationError(err)
 	}
+	i.dataBorrow = noDataBorrow
 	if !i.hasStreamDestination() {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
+			i.dataBorrow = borrowedExtent
+			if i.Data != nil {
+				i.dataBorrow = borrowedForRawOutput
+			}
 			i.Data = data[:len(data):len(data)]
 		}
 	}

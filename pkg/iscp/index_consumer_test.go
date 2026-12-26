@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -522,24 +524,13 @@ func TestRunIndexBeforeExecCtxFaultReturnsContextError(t *testing.T) {
 			require.NoError(t, fault.AddFaultPoint(ctx, key, ":::", "wait", 0, "", false))
 			require.NoError(t, fault.AddFaultPoint(ctx, waitersKey, ":::", "getwaiters", 0, key, false))
 
-			stubRunTxn := gostub.Stub(&runTxnWithSqlContext, func(
-				ctx context.Context,
-				_ engine.Engine,
-				_ client.TxnClient,
-				cnUUID string,
-				accountID uint32,
-				_ time.Duration,
-				resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
-				cbdata any,
-				f func(sqlproc *sqlexec.SqlProcess, data any) error,
-			) error {
-				sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, cnUUID, nil, accountID, resolveVariableFunc))
-				return f(sqlproc, cbdata)
-			})
+			stubRunTxn := stubIndexConsumerTxnRunner()
 			defer stubRunTxn.Reset()
 
 			consumer := &IndexConsumer{
 				info:         info,
+				cnEngine:     catalogWriteTestEngine{},
+				cnTxnClient:  newIndexTailTestClient(),
 				sqlBufSendCh: make(chan []byte),
 			}
 			retriever := &MockRetriever{dtype: dtype}
@@ -733,16 +724,16 @@ func TestIndexConsumerTailFinalizationUsesParentContext(t *testing.T) {
 	defer cancel()
 
 	tblDef := newTestIvfTableDef("pk", types.T_int64, "vec", types.T_array_float32, 2)
-	txnStub := stubIndexConsumerTxnRunner()
-	defer txnStub.Reset()
 	consumer := &IndexConsumer{
-		cnUUID:    "a-b-c-d",
-		info:      newTestIvfConsumerInfo(),
-		tableDef:  tblDef,
-		sqlWriter: &flushEveryRowWriter{},
-		rowdata:   make([]any, len(tblDef.Cols)),
-		rowdelete: make([]any, 1),
-		algo:      testDeadlockAlgo,
+		cnUUID:      "a-b-c-d",
+		cnEngine:    catalogWriteTestEngine{},
+		cnTxnClient: newIndexTailTestClient(),
+		info:        newTestIvfConsumerInfo(),
+		tableDef:    tblDef,
+		sqlWriter:   &flushEveryRowWriter{},
+		rowdata:     make([]any, len(tblDef.Cols)),
+		rowdelete:   make([]any, 1),
+		algo:        testDeadlockAlgo,
 	}
 
 	insertAtomicBat := &AtomicBatch{
@@ -841,11 +832,13 @@ func TestDataRetrieverUpdateWatermarkTailUsesExecWithResult(t *testing.T) {
 		execSQL = sql
 		require.Equal(t, "cn", cnUUID)
 		require.Equal(t, catalog.System_Account, execCtx.Value(defines.TenantIDKey{}))
-		return executor.Result{}, nil
+		return executor.Result{AffectedRows: 1}, nil
 	})
 	defer stubExec.Reset()
 
-	require.NoError(t, retriever.UpdateWatermark(ctx, "cn", nil))
+	require.ErrorContains(t, retriever.UpdateWatermark(ctx, "cn", nil), "requires a transaction")
+	require.Empty(t, execSQL)
+	require.NoError(t, retriever.UpdateWatermark(ctx, "cn", &catalogWriteTestTxn{}))
 	require.Equal(t, uint64(11), status.LSN)
 	require.Contains(t, execSQL, "UPDATE mo_catalog.mo_iscp_log")
 	require.Contains(t, execSQL, "job")
@@ -859,7 +852,7 @@ func TestDataRetrieverUpdateWatermarkTailExecError(t *testing.T) {
 	})
 	defer stubExec.Reset()
 
-	require.ErrorIs(t, retriever.UpdateWatermark(context.Background(), "cn", nil), expected)
+	require.ErrorIs(t, retriever.UpdateWatermark(context.Background(), "cn", &catalogWriteTestTxn{}), expected)
 }
 
 func TestISCPDataCloseReleasesBothBatches(t *testing.T) {
@@ -966,7 +959,7 @@ func TestIndexConsumerTailProducerErrorRollsBackPartialSQL(t *testing.T) {
 
 	sqls := make([]string, 0, 1)
 	watermarkAdvanced := false
-	var callbackErr error
+	txnClient := newIndexTailTestClient()
 
 	stubExec := gostub.Stub(&ExecWithResult, func(_ context.Context, sql string, _ string, _ client.TxnOperator) (executor.Result, error) {
 		sqls = append(sqls, sql)
@@ -974,32 +967,17 @@ func TestIndexConsumerTailProducerErrorRollsBackPartialSQL(t *testing.T) {
 	})
 	defer stubExec.Reset()
 
-	stubRunTxn := gostub.Stub(&runTxnWithSqlContext, func(
-		ctx context.Context,
-		_ engine.Engine,
-		_ client.TxnClient,
-		cnUUID string,
-		accountID uint32,
-		_ time.Duration,
-		resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
-		cbdata any,
-		f func(sqlproc *sqlexec.SqlProcess, data any) error,
-	) error {
-		sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, cnUUID, nil, accountID, resolveVariableFunc))
-		callbackErr = f(sqlproc, cbdata)
-		return callbackErr
-	})
-	defer stubRunTxn.Reset()
-
 	tblDef := newTestIvfTableDef("pk", types.T_int64, "vec", types.T_array_float32, 2)
 	consumer := &IndexConsumer{
-		cnUUID:    "a-b-c-d",
-		info:      newTestIvfConsumerInfo(),
-		tableDef:  tblDef,
-		sqlWriter: &flushEveryRowWriter{toSqlErr: nil, failAtSeq: 2},
-		rowdata:   make([]any, len(tblDef.Cols)),
-		rowdelete: make([]any, 1),
-		algo:      testDeadlockAlgo,
+		cnUUID:      "a-b-c-d",
+		cnEngine:    catalogWriteTestEngine{},
+		cnTxnClient: txnClient,
+		info:        newTestIvfConsumerInfo(),
+		tableDef:    tblDef,
+		sqlWriter:   &flushEveryRowWriter{toSqlErr: nil, failAtSeq: 2},
+		rowdata:     make([]any, len(tblDef.Cols)),
+		rowdelete:   make([]any, 1),
+		algo:        testDeadlockAlgo,
 	}
 
 	bat := testutil.NewBatchWithVectors(
@@ -1034,7 +1012,8 @@ func TestIndexConsumerTailProducerErrorRollsBackPartialSQL(t *testing.T) {
 	err := consumer.Consume(ctx, output)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "flush failure at sql-2")
-	require.ErrorContains(t, callbackErr, "flush failure at sql-2")
+	require.Equal(t, 1, txnClient.op.rollbackCount)
+	require.Zero(t, txnClient.commits)
 	require.Equal(t, []string{"sql-1"}, sqls)
 	require.False(t, watermarkAdvanced, "tail producer failure must not advance watermark")
 }
@@ -1123,6 +1102,132 @@ func TestIvfSnapshot(t *testing.T) {
 	})
 }
 
+type indexTailTestClient struct {
+	client.TxnClient
+	latest, minimum timestamp.Timestamp
+	op              *catalogWriteTestTxn
+	commits         int
+	commitErr       error
+}
+
+func newIndexTailTestClient() *indexTailTestClient {
+	// The local Running commit is ahead of the applied logtail.
+	c := &indexTailTestClient{latest: timestamp.Timestamp{PhysicalTime: 10}}
+	c.op = &catalogWriteTestTxn{commit: func() error {
+		c.commits++
+		return c.commitErr
+	}}
+	return c
+}
+
+func (c *indexTailTestClient) GetLatestCommitTS() timestamp.Timestamp {
+	return c.latest
+}
+
+func (c *indexTailTestClient) New(_ context.Context, minTS timestamp.Timestamp, _ ...client.TxnOption) (client.TxnOperator, error) {
+	c.minimum = minTS
+	return c.op, nil
+}
+
+func TestIndexTailPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rows      uint64
+		commitErr error
+	}{
+		{name: "stale generation", rows: 0},
+		{name: "running generation", rows: 1},
+		{name: "multiple matches", rows: 2},
+		{name: "conflict at commit", rows: 1, commitErr: errors.New("write conflict")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			txnClient := newIndexTailTestClient()
+			txnClient.commitErr = tc.commitErr
+			c := &IndexConsumer{
+				cnUUID:       "cn",
+				cnEngine:     catalogWriteTestEngine{},
+				cnTxnClient:  txnClient,
+				sqlBufSendCh: make(chan []byte, 1),
+			}
+			c.sqlBufSendCh <- []byte("INSERT INTO hidden_index VALUES (7)")
+			close(c.sqlBufSendCh)
+			r := NewDataRetriever(ctx, 7, 8, "ivf", 9, &JobStatus{To: types.BuildTS(20, 0)}, 11, ISCPDataType_Tail)
+			defer r.Close()
+			var statements []string
+			stub := gostub.Stub(&ExecWithResult, func(execCtx context.Context, sql, service string, txn client.TxnOperator) (executor.Result, error) {
+				require.Same(t, txnClient.op, txn)
+				require.Equal(t, "cn", service)
+				statements = append(statements, sql)
+				if len(statements) == 1 {
+					require.Equal(t, uint32(7), execCtx.Value(defines.TenantIDKey{}))
+					return executor.Result{AffectedRows: 1}, nil
+				}
+				require.Equal(t, catalog.System_Account, execCtx.Value(defines.TenantIDKey{}))
+				return executor.Result{AffectedRows: tc.rows}, nil
+			})
+			defer stub.Reset()
+			errch := make(chan error, 1)
+			runIndex(c, ctx, errch, r)
+			close(errch)
+			err := <-errch
+			if tc.rows == 1 {
+				require.ErrorIs(t, err, tc.commitErr)
+				require.Equal(t, 1, txnClient.commits)
+				require.Zero(t, txnClient.op.rollbackCount)
+			} else {
+				require.ErrorContains(t, err, fmt.Sprintf("affected %d rows", tc.rows))
+				require.Zero(t, txnClient.commits)
+				require.Equal(t, 1, txnClient.op.rollbackCount)
+			}
+			require.Equal(t, txnClient.latest, txnClient.minimum)
+			require.Len(t, statements, 2)
+			require.Contains(t, statements[0], "INSERT INTO hidden_index")
+			require.Contains(t, statements[1], "UPDATE mo_catalog.mo_iscp_log")
+			require.Contains(t, statements[1], "JSON_EXTRACT(job_status, '$.LSN') = '11'")
+			require.Contains(t, statements[1], fmt.Sprintf("AND job_state = %d", ISCPJobState_Running))
+		})
+	}
+}
+
+func TestIndexTailRetriesMissedWatermark(t *testing.T) {
+	f := newSnapshotFixture(t, "fulltext")
+	from, to := types.BuildTS(100, 1), types.BuildTS(200, 0)
+	run := func(lsn uint64) error {
+		iter := fixtureIteration(8, lsn)
+		iter.fromTS, iter.toTS = from, to
+		return ExecuteIterationWithRuntime(t.Context(), f.runtime, fixtureCN, f.runtime.txnEngine, f.runtime.cnTxnClient, iter, f.mp)
+	}
+
+	// Miss only the consumer's first completion. The iteration must put the
+	// job back into the runnable state without skipping the failed range.
+	exec := ExecWithResult
+	var missed client.TxnOperator
+	ExecWithResult = func(ctx context.Context, sql, cn string, op client.TxnOperator) (executor.Result, error) {
+		if missed == nil && strings.Contains(sql, "watermark = '"+to.ToString()+"'") {
+			missed = op
+			return executor.Result{}, nil
+		}
+		return exec(ctx, sql, cn, op)
+	}
+	require.NoError(t, run(11))
+	require.NotNil(t, missed)
+	require.Equal(t, 1, missed.(*fixtureOutputTxn).rollbackCount)
+	job := f.jobs[8]
+	require.Equal(t, ISCPJobState_Completed, job.state)
+	require.Equal(t, from.Prev().ToString(), job.cursor)
+	require.NotZero(t, job.status.ErrorCode)
+	require.Contains(t, job.status.ErrorMsg, "affected 0 rows")
+	require.False(t, job.status.PermanentlyFailed())
+
+	require.NoError(t, run(12))
+	job = f.jobs[8]
+	require.Equal(t, ISCPJobState_Completed, job.state)
+	require.Equal(t, to.ToString(), job.cursor)
+	require.Equal(t, uint64(12), job.status.LSN)
+	require.Zero(t, job.status.ErrorCode)
+}
+
 func TestIvfTail(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
@@ -1141,10 +1246,7 @@ func TestIvfTail(t *testing.T) {
 	cnUUID := "a-b-c-d"
 	info := newTestIvfConsumerInfo()
 	job := newTestJobID()
-	txnStub := stubIndexConsumerTxnRunner()
-	defer txnStub.Reset()
-
-	consumer, err := NewConsumer(cnUUID, nil, nil, tblDef, job, info)
+	consumer, err := NewConsumer(cnUUID, catalogWriteTestEngine{}, newIndexTailTestClient(), tblDef, job, info)
 	require.NoError(t, err)
 
 	bat := testutil.NewBatchWithVectors(
