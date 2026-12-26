@@ -31,7 +31,7 @@ including when the former expression would fail on reevaluation.
 
 ### Generated values and keys during shutdown upgrade
 
-The `4.0.6` tenant upgrade at offset 9 checks both STORED and VIRTUAL
+The 4.2.10 tenant upgrade checks both STORED and VIRTUAL
 materializations whose bound coercions or flagged binary-literal conversions
 changed. For example, a released `CAST(0x01 AS DECIMAL(4,2))` or
 `CAST(0b1 AS DECIMAL(4,2))` materialized `0.01`. The repaired conversion
@@ -58,11 +58,11 @@ Before production upgrade, stop v4.2.9 and back up the entire data directory
 **before the first target start**. Rehearse on a copy of that backup. COPY
 changes the table ID, so account for ID-dependent CDC/ISCP tasks, publication
 consumers and DATA BRANCH lineage. Keep applications disconnected until
-`mo_catalog.mo_version` reports offset 9 in state 2. Equal-version accounts
-can otherwise admit connections ahead of the asynchronous tenant pass, and a
-write can introduce a conflicting key. An interrupted offset 9 must finish
-with an offset-9 binary or be rolled back to the stopped backup. A binary
-with a different offset for `4.0.6` exits fatally while 9 is incomplete.
+`mo_catalog.mo_version` reports version `4.0.6`, offset 6, in state 2.
+Equal-version accounts can otherwise admit connections ahead of the asynchronous
+tenant pass, and a write can introduce a conflicting key. Resume an interrupted
+upgrade with the same target binary or restore the stopped backup. A binary
+targeting a different offset exits fatally while the upgrade is incomplete.
 
 For a reported table, check the assignments and group the proposed values
 by affected primary and unique keys to identify collisions, accounting for
