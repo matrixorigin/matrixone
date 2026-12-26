@@ -162,14 +162,15 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
 		return unwrapReadDestinationError(err)
 	}
-	i.dataBorrow = noDataBorrow
+	i.readResultOwned = i.ReadCloserForRead != nil
+	i.dataReset = keepData
 	if !i.hasStreamDestination() {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
-			i.dataBorrow = borrowedExtent
+			i.dataReset = discardBorrowed
 			if i.Data != nil {
-				i.dataBorrow = borrowedForRawOutput
+				i.dataReset = restoreRawRequest
 			}
 			i.Data = data[:len(data):len(data)]
 		}
@@ -255,6 +256,7 @@ func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator Cache
 		defer func() {
 			if err == nil {
 				*output = replay
+				i.readResultOwned = true
 			} else {
 				_ = replay.Close()
 			}
@@ -357,6 +359,7 @@ func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, alloc
 	raw := &extentReadCloser{ReadCloser: source, remaining: i.Size, readAtMost: i.readAtMost}
 	if i.ToCacheData.Decode == nil || i.CachedData != nil {
 		*i.ReadCloserForRead = raw
+		i.readResultOwned = true
 		return raw
 	}
 	capture := &capturedRead{source: raw, buf: new(bytes.Buffer)}
@@ -381,6 +384,7 @@ func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, alloc
 			return i.decode(ctx, bytes.NewReader(data), data, allocator)
 		}),
 	}
+	i.readResultOwned = true
 	return raw
 }
 
@@ -418,13 +422,20 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 		return err
 	}
 
-	// Keep the backing bytes while a caller owns the raw output or its reader.
-	if !keepRaw && i.CachedData != nil && i.ReadCloserForRead == nil && i.releaseData != nil {
-		i.releaseData()
-		i.releaseData = nil
-		i.Data = nil
+	if i.releaseData != nil {
+		switch {
+		case i.ReadCloserForRead != nil:
+			// Detach the reader before returning its backing to the allocator.
+			i.readResultOwned = true
+		case !keepRaw && i.CachedData != nil:
+			i.releaseData()
+			i.releaseData = nil
+			i.Data = nil
+		case keepRaw && i.WriterForRead == nil:
+			// Release the replacement on failure, but keep the raw request.
+			i.dataReset = restoreRawRequest
+		}
 	}
-
 	i.done = true
 
 	return nil

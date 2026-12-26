@@ -269,10 +269,11 @@ func TestS3ReadFailedBatchReaderCloseReleasesRange(t *testing.T) {
 	n, err := reader.Read(read)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
-	require.NoError(t, reader.Close())
-	require.Nil(t, borrowedReader.reader.Load(), "Close must clear the backing byte slice")
 	v.ReleaseReadResultOnError()
-	_, err = reader.Read(read)
+	require.Nil(t, reader)
+	require.Nil(t, borrowedReader.reader.Load(), "failed batch cleanup must clear the backing byte slice")
+	require.NoError(t, borrowedReader.Close())
+	_, err = borrowedReader.Read(read)
 	require.ErrorIs(t, err, io.EOF)
 }
 

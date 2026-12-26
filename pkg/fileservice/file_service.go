@@ -130,14 +130,14 @@ type CacheDataConstructor struct {
 	Validate CacheDataValidator
 }
 
-// A raw extent can alias a much larger storage response. Remember whether
-// the caller explicitly requested raw bytes if we have to discard that alias.
-type dataBorrow uint8
+// A failed batch must detach borrowed extents and preserve explicit raw
+// requests, including those that needed a larger disk read buffer.
+type dataReset uint8
 
 const (
-	noDataBorrow dataBorrow = iota
-	borrowedExtent
-	borrowedForRawOutput
+	keepData dataReset = iota
+	discardBorrowed
+	restoreRawRequest
 )
 
 type IOEntry struct {
@@ -197,7 +197,10 @@ type IOEntry struct {
 	// read-to-end response. A failed batch must restore the caller's -1
 	// request before retrying against a different response.
 	resolvedReadToEnd bool
-	dataBorrow        dataBorrow
+	dataReset         dataReset
+	// Failed reads must close streams backed by storage or an owned read
+	// buffer. A disk reader over the caller's own buffer stays with the caller.
+	readResultOwned bool
 
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache
