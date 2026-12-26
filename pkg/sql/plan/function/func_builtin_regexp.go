@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"regexp/syntax"
 	"slices"
 	"strconv"
@@ -32,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -994,6 +992,23 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 	}
 	pat = likeFoldValue(fold, pat)
 	specialFnForV := likeRowFolder(fold)
+	// Only wildcard and escaped patterns risk matching inside a character
+	// or joining encodings. general_ci already supplies complete weights.
+	if fold != likeFoldGeneralCI && !utf8.Valid(pat) && bytes.ContainsAny(pat, "\\%_") {
+		if bytes.IndexByte(pat, '_') >= 0 {
+			return false, nil
+		}
+		pat = tagLikeRuneErrors(&bytes.Buffer{}, pat, false)
+		foldRow := specialFnForV
+		var buf bytes.Buffer
+		specialFnForV = func(value []byte) []byte {
+			if utf8.Valid(value) {
+				// This pattern requires at least one malformed literal.
+				return nil
+			}
+			return tagLikeRuneErrors(&buf, foldRow(value), false)
+		}
+	}
 
 	n := len(pat)
 	// opt rule #1: if expr is empty string, only empty string like empty string.
@@ -1169,19 +1184,30 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				}
 				return true, nil
 			}
-		} else if c0 == '%' && c1 == '%' && !bytes.Contains(pat[1:len(pat)-1], []byte{'_'}) && !bytes.Contains(pat, []byte{'\\', '%'}) {
-			pat0 := pat[1:]
-			var subpats [][]byte
-			for {
-				idx := bytes.IndexByte(pat0, '%')
-				if idx == -1 {
-					break
+		} else if c0 == '%' && c1 == '%' && bytes.IndexByte(pat, '_') < 0 {
+			if i := bytes.IndexByte(pat, DefaultEscapeChar); i >= 0 {
+				// Check before decoding. A possibly escaped '%' needs
+				// the general matcher, all other '%' bytes are separators.
+				if bytes.Contains(pat[i:], []byte{DefaultEscapeChar, '%'}) {
+					return false, nil
 				}
-				subpats = append(subpats, pat0[:idx])
-				pat0 = pat0[idx+1:]
+				// Only these folds own their output. Never modify the
+				// pattern borrowed from the input vector.
+				if fold == likeFoldGeneralCI || fold == likeFoldILike {
+					pat = functionUtil.RemoveEscapeCharInPlace(pat, DefaultEscapeChar)
+				} else {
+					pat = functionUtil.RemoveEscapeChar(pat, DefaultEscapeChar)
+				}
 			}
-
-			return true, likeSegmentRows(ctx, p1, rs, length, subpats, fold, specialFnForV)
+			var segments [][]byte
+			for rest := pat[1:]; len(rest) > 0; {
+				var part []byte
+				part, rest, _ = bytes.Cut(rest, []byte{'%'})
+				if len(part) != 0 {
+					segments = append(segments, part)
+				}
+			}
+			return true, likeSegmentRows(ctx, p1, rs, length, segments, fold, specialFnForV)
 		}
 	}
 	return optimizeAnchoredLikeSegments(ctx, p1, rs, pat, length, specialFnForV)
@@ -2471,23 +2497,52 @@ func (rs *regexpSet) regularMatchWithPureMatchType(pat, str string, binary bool,
 	return regexpMatchCompiled(reg, str, binary, binary && strings.ContainsRune(pureMatchType, 'i')), nil
 }
 
-func (rs *regexpSet) regularMatchForLikeOp(pat []byte, str []byte) (match bool, err error) {
-	return rs.regularMatchForLikeOpWithEscape(pat, str, DefaultEscapeChar, true, likeFoldNone)
+// Regexps decode every malformed byte as U+FFFD. When a pattern can
+// distinguish them, represent each such character as a pair: U+FFFD and
+// either the byte's value (0x80..0xff) or zero for a real U+FFFD. The
+// wildcard atom consumes the entire pair, so no tag can match on its own.
+const likeTaggedChar = "(?:[^\uFFFD]|\uFFFD.)"
+
+func writeLikeRuneError(buf *bytes.Buffer, first byte, size int) {
+	buf.WriteRune(utf8.RuneError)
+	if size == 1 {
+		buf.WriteRune(rune(first))
+	} else {
+		buf.WriteByte(0)
+	}
 }
 
-func (rs *regexpSet) regularMatchForLikeOpWithEscape(
-	pat []byte,
-	str []byte,
-	escape rune,
-	escapeEnabled bool,
-	fold likeFoldMode,
-) (match bool, err error) {
-	reg, err := rs.prepareLikeRegexp(pat, escape, escapeEnabled, fold)
-	if err != nil {
-		return false, nil
+// The regexp needs valid runes. Byte searches instead need a unique
+// start byte, so encode malformed bytes as an impossible UTF-8 lead and
+// two continuations. No literal can start in the middle of that sequence.
+func tagLikeRuneErrors(buf *bytes.Buffer, value []byte, forRegexp bool) []byte {
+	buf.Reset()
+	start := 0
+	for i := 0; i < len(value); {
+		if value[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(value[i:])
+		if r == utf8.RuneError && (forRegexp || size == 1) {
+			buf.Write(value[start:i])
+			b := value[i]
+			if forRegexp {
+				writeLikeRuneError(buf, b, size)
+			} else {
+				buf.WriteByte(0xff)
+				buf.WriteByte(0x80 | b>>6)
+				buf.WriteByte(0x80 | b&0x3f)
+			}
+			start = i + size
+		}
+		i += size
 	}
-	str = likeFoldValue(fold, str)
-	return reg.Match(str), nil
+	if start == 0 {
+		return value
+	}
+	buf.Write(value[start:])
+	return buf.Bytes()
 }
 
 // A constant pattern is prepared lazily, once per vector evaluation. The
@@ -2495,7 +2550,8 @@ func (rs *regexpSet) regularMatchForLikeOpWithEscape(
 // rows never prepare a pattern. No state survives into the next batch.
 func (rs *regexpSet) likeMatchFn(ctx context.Context, constantPattern bool, escape rune, escapeEnabled bool, fold likeFoldMode) func([]byte, []byte) (bool, error) {
 	var reg *regexp.Regexp
-	ready := false
+	var tagged bytes.Buffer
+	var ready, malformed, tagErrors bool
 	foldRow := likeRowFolder(fold)
 	return func(value, pattern []byte) (bool, error) {
 		select {
@@ -2503,85 +2559,77 @@ func (rs *regexpSet) likeMatchFn(ctx context.Context, constantPattern bool, esca
 			return false, ctx.Err()
 		default:
 		}
-		if !constantPattern {
-			return rs.regularMatchForLikeOpWithEscape(pattern, value, escape, escapeEnabled, fold)
-		}
-		if !ready {
-			reg, _ = rs.prepareLikeRegexp(pattern, escape, escapeEnabled, fold)
+		if !constantPattern || !ready {
+			// general_ci has its own shared weight for malformed bytes.
+			if fold != likeFoldGeneralCI {
+				malformed = !utf8.Valid(pattern)
+				tagErrors = malformed || bytes.Contains(pattern, []byte("\uFFFD"))
+			}
+			reg, _ = rs.prepareLikeRegexp(pattern, escape, escapeEnabled, fold, tagErrors)
 			ready = true
 		}
 		// Preserve the generic LIKE path's false result on regexp compile failure.
-		if reg == nil {
+		// A malformed byte is always a literal, including after ESCAPE.
+		if reg == nil || (malformed && utf8.Valid(value)) {
 			return false, nil
 		}
-		return reg.Match(foldRow(value)), nil
+		value = foldRow(value)
+		if tagErrors {
+			value = tagLikeRuneErrors(&tagged, value, true)
+		}
+		return reg.Match(value), nil
 	}
 }
 
-func (rs *regexpSet) prepareLikeRegexp(pat []byte, escape rune, escapeEnabled bool, fold likeFoldMode) (*regexp.Regexp, error) {
-	replace := func(s string) string {
-		isRegexMeta := func(r rune) bool {
-			switch r {
-			case '.', '+', '*', '?', '^', '$', '(', ')', '[', ']', '{', '}', '|', '\\':
-				return true
-			default:
-				return false
-			}
-		}
-		appendLiteral := func(buf *bytes.Buffer, r rune, size int) {
-			switch fold {
-			case likeFoldGeneralCI:
-				// Compare the collation's per-character weights; each is a
-				// single canonical rune. A malformed byte folds to the same
-				// shared weight rune the subject fold produces, mirroring
-				// the U+FFFD decoding of the raw regex matcher (issue
-				// #31175).
-				if r == utf8.RuneError && size == 1 {
-					r = rune(collation.LikeMalformedByteWeight)
-				} else {
-					r = rune(collation.GeneralCIWeightRune(r))
-				}
-			case likeFoldILike:
-				r = ilikeFoldRune(r)
-			}
-			if isRegexMeta(r) {
-				buf.WriteByte('\\')
-			}
-			buf.WriteRune(r)
-		}
-
-		var escaped bool
-		var buf bytes.Buffer
-		buf.Grow(len(s) * 2)
-		for len(s) > 0 {
-			r, size := utf8.DecodeRuneInString(s)
-			s = s[size:]
-			if escaped {
-				appendLiteral(&buf, r, size)
-				escaped = false
-				continue
-			}
-			switch {
-			case escapeEnabled && r == escape:
-				escaped = true
-			case r == '_':
-				buf.WriteByte('.')
-			case r == '%':
-				buf.WriteString(".*")
-			default:
-				appendLiteral(&buf, r, size)
-			}
-		}
-		if escaped {
-			appendLiteral(&buf, escape, utf8.RuneLen(escape))
-		}
-		return buf.String()
+func (rs *regexpSet) prepareLikeRegexp(pat []byte, escape rune, escapeEnabled bool, fold likeFoldMode, tagErrors bool) (*regexp.Regexp, error) {
+	one := "."
+	if tagErrors {
+		one = likeTaggedChar
 	}
-	convert := func(expr []byte) string {
-		return fmt.Sprintf("^(?s:%s)$", replace(util.UnsafeBytesToString(expr)))
+	var buf bytes.Buffer
+	buf.Grow(len(pat) + len("^(?s:)$"))
+	buf.WriteString("^(?s:")
+	for len(pat) > 0 {
+		r, size := utf8.DecodeRune(pat)
+		switch {
+		case escapeEnabled && r == escape && (r != utf8.RuneError || size > 1):
+			// A trailing escape quotes itself. Decode the next character
+			// independently so removing its escape cannot join two bytes.
+			if len(pat) > size {
+				pat = pat[size:]
+				r, size = utf8.DecodeRune(pat)
+			}
+		case r == '_', r == '%':
+			buf.WriteString(one)
+			if r == '%' {
+				buf.WriteByte('*')
+			}
+			pat = pat[size:]
+			continue
+		}
+		switch {
+		case tagErrors && r == utf8.RuneError:
+			writeLikeRuneError(&buf, pat[0], size)
+			pat = pat[size:]
+			continue
+		case fold == likeFoldGeneralCI:
+			if r == utf8.RuneError && size == 1 {
+				r = rune(collation.LikeMalformedByteWeight)
+			} else {
+				r = rune(collation.GeneralCIWeightRune(r))
+			}
+		case fold == likeFoldILike:
+			r = ilikeFoldRune(r)
+		}
+		switch r {
+		case '.', '+', '*', '?', '^', '$', '(', ')', '[', ']', '{', '}', '|', '\\':
+			buf.WriteByte('\\')
+		}
+		buf.WriteRune(r)
+		pat = pat[size:]
 	}
-
-	return rs.getRegularMatcher(convert(pat))
+	buf.WriteString(")$")
+	return rs.getRegularMatcher(buf.String())
 }
 
 // if str[pos:] matched pat.
