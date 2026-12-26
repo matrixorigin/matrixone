@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jonboulle/clockwork"
@@ -698,6 +699,51 @@ func TestManualMergeRetrySurvivesTablePause(t *testing.T) {
 	sched.handleSwitch(MMsgSwitch{Table: table, On: false})
 	require.Equal(t, 24*time.Hour, supp.todo.readyAt.Sub(clock.Now()),
 		"a paused table without manual work retains the ordinary long delay")
+}
+
+func TestManualMergeSurvivesTableResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stat := newTestObjectStats(t, 1, 2, 16*common.Const1MBytes, 8192, 1, nil, 0)
+		table := &reservationProbeTable{MergeTable: reservationProbeBaseTable(8925), stats: []*objectio.ObjectStats{stat}}
+		clock := newFakeClock()
+		delayed := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+		executor := &reservationProbeExecutor{delayed: delayed, rejectAt: 1}
+		source := &dummyCatalogSource{initTables: []catalog.MergeTable{table}}
+		sched := NewMergeScheduler(5*time.Second, source, executor, clock)
+		sched.PatchTestRscController(newSimRscController(common.Const1GBytes))
+		sched.Start()
+		defer sched.Stop()
+
+		// PauseAll holds admission while table commands are still processed.
+		resume := func() {
+			t.Helper()
+			sched.ResumeTable(table)
+			synctest.Wait()
+			require.Empty(t, delayed.tasks)
+			sched.ResumeAll()
+			synctest.Wait()
+		}
+		sched.PauseAll()
+		sched.PauseTable(table)
+		require.NoError(t, sched.SendTrigger(NewMMsgTaskTrigger(table).WithByUser(true).
+			WithAssignedTasks(NewMergeTaskFromSpecObjects(table.stats, 1))))
+		resume()
+		require.Equal(t, 1, executor.attempts, "the first attempt was already due")
+		require.NotEmpty(t, requireQuery(t, sched, table).Triggers)
+
+		// The executor rejected the first attempt. Deferring the final check
+		// by the normal one-second resume delay would now expire the request.
+		sched.PauseAll()
+		sched.PauseTable(table)
+		synctest.Wait()
+		clock.Advance(manualMergeRetryWindow + manualMergeRetryGrace - 500*time.Millisecond)
+		resume()
+		require.Len(t, delayed.tasks, 1)
+		task := <-delayed.tasks
+		task.doneCB.OnExecDone(nil)
+		require.Equal(t, table.stats, task.objs)
+		require.Empty(t, requireQuery(t, sched, table).Triggers)
+	})
 }
 
 func TestManualMergeRetriesAreFairAcrossRequests(t *testing.T) {

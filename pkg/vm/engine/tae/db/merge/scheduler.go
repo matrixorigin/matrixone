@@ -1326,38 +1326,35 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 			logutil.Info("MergeExecutorEvent-PauseAll")
 			a.allPaused = true
 		}
-	} else {
-		supp := a.syncTableSchedule(msg.Table.ID())
-		if supp == nil {
-			return
-		}
-		if msg.On && supp.paused {
-			logutil.Info(
-				"MergeExecutorEvent-ResumeTable",
-				zap.String("table", msg.Table.GetNameDesc()),
-			)
-			supp.paused = false
-			a.pq.Update(supp.todo, a.clock.Now().Add(time.Second*1))
-		} else if !msg.On && !supp.paused {
-			logutil.Info(
-				"MergeExecutorEvent-PauseTable",
-				zap.String("table", msg.Table.GetNameDesc()),
-			)
-			supp.paused = true
-			now := a.clock.Now()
-			due := now.Add(time.Hour * 24)
-			retryDue, retrying := a.nextManualRetryDue(supp, now)
-			if retrying {
-				due = retryDue
-			}
-			// Pause suppresses automatic merges, not a user's first attempt.
-			// The trigger may already have consumed later object notifications.
-			if supp.todo.readyAt.Before(due) && (retrying || supp.hasFreshUserOneShot()) {
-				due = supp.todo.readyAt
-			}
-			a.pq.Update(supp.todo, due)
-		}
+		return
 	}
+
+	supp := a.syncTableSchedule(msg.Table.ID())
+	paused := !msg.On
+	if supp == nil || supp.paused == paused {
+		return
+	}
+	supp.paused = paused
+	delay := time.Second
+	if paused {
+		logutil.Info("MergeExecutorEvent-PauseTable", zap.String("table", msg.Table.GetNameDesc()))
+		delay = 24 * time.Hour
+	} else {
+		logutil.Info("MergeExecutorEvent-ResumeTable", zap.String("table", msg.Table.GetNameDesc()))
+	}
+
+	// Both switches change the automatic schedule. Keep an earlier manual
+	// check, including the last opportunity to retry a rejected request.
+	now := a.clock.Now()
+	due := now.Add(delay)
+	retryDue, retrying := a.nextManualRetryDue(supp, now)
+	if retrying && retryDue.Before(due) {
+		due = retryDue
+	}
+	if supp.todo.readyAt.Before(due) && (retrying || supp.hasFreshUserOneShot()) {
+		due = supp.todo.readyAt
+	}
+	a.pq.Update(supp.todo, due)
 }
 
 func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
