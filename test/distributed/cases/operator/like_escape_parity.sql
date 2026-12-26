@@ -37,9 +37,20 @@ set @like_backslash_pattern = null;
 -- 多段常量模式只应删除包含单个反斜杠且后面有 log 的行。
 drop table if exists like_escape_segments;
 create table like_escape_segments (id int, s varchar(64));
-insert into like_escape_segments values (1, 'a\\b log'), (2, 'a\\\\b log'), (3, 'a\\b'), (4, null), (5, 'a中');
+insert into like_escape_segments values (1, 'a\\b log'), (2, 'a\\\\b log'), (3, 'a\\b'), (4, null), (5, 'a中'), (6, 'a�'), (7, 'aé');
 delete from like_escape_segments where s like '%a\\\\b%log%';
 -- ILIKE 不应把转义后的 AD 当成“中”(E4 B8 AD) 的完整字符。
 delete from like_escape_segments where s ilike unhex('2561255CAD25');
+-- 去掉转义符不能把残缺字节 C3 和 A9 合并成 é。
+delete from like_escape_segments where s ilike unhex('256125C35CA925');
 select id from like_escape_segments order by id;
 drop table like_escape_segments;
+
+-- ILIKE 只删除 FF，保留 FE 和合法的替换字符。
+drop table if exists like_byte_identity;
+create table like_byte_identity (id int primary key, s varbinary(8), t varchar(8) collate utf8mb4_bin);
+insert into like_byte_identity values (1, unhex('FF'), unhex('FF')), (2, unhex('FE'), unhex('FE')), (3, unhex('EFBFBD'), unhex('EFBFBD'));
+select id from like_byte_identity where t like '�' order by id;
+delete from like_byte_identity where s ilike unhex('FF');
+select id from like_byte_identity order by id;
+drop table like_byte_identity;

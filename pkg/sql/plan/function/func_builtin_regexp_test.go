@@ -3281,3 +3281,11 @@ func Test_BuiltIn_LikeAllocationMeasurement(t *testing.T) {
 	})
 	t.Logf("unicode_ci LIKE constant-pattern match: %.1f allocations/row for a %d-byte subject", unicodeAllocs, len(unicodeSubject))
 }
+
+func (rs *regexpSet) regularMatchForLikeOp(pat, str []byte) (bool, error) {
+	return rs.regularMatchForLikeOpWithEscape(pat, str, DefaultEscapeChar, true, likeFoldNone)
+}
+
+func (rs *regexpSet) regularMatchForLikeOpWithEscape(pat, str []byte, escape rune, escapeEnabled bool, fold likeFoldMode) (bool, error) {
+	return rs.likeMatchFn(context.Background(), false, escape, escapeEnabled, fold)(str, pat)
+}
