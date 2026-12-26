@@ -1161,6 +1161,69 @@ func TestBuildDropViewRejectsBaseTableWithoutIfExists(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
 }
 
+func newDropViewTestContext(t *testing.T) *MockCompilerContext {
+	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	for _, name := range []string{"v1", "v2"} {
+		ctx.tables[name] = &plan.TableDef{
+			Name:    name,
+			ViewSql: &plan.ViewDef{View: `{"Stmt":"create view ` + name + ` as select 1","DefaultDatabase":"tpch"}`},
+		}
+		ctx.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name}
+	}
+	return ctx
+}
+
+func TestBuildDropMultipleViews(t *testing.T) {
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "drop view v1, v2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	p, err := BuildPlan(newDropViewTestContext(t), stmt, false, nil)
+	require.NoError(t, err)
+	drop := p.GetDdl().GetDropTable()
+	require.True(t, drop.GetIsView())
+	require.Len(t, drop.GetTables(), 2)
+	for i, name := range []string{"v1", "v2"} {
+		entry := drop.GetTables()[i]
+		require.Equal(t, "tpch", entry.GetDatabase())
+		require.Equal(t, name, entry.GetTable())
+		require.True(t, entry.GetIsView())
+	}
+}
+
+func TestBuildDropMultipleViewsResolvesEachName(t *testing.T) {
+	ctx := newDropViewTestContext(t)
+	view := ctx.tables["v2"]
+	ctx.tables["v2"] = ctx.tables["nation"]
+	delete(ctx.objects, "v2")
+	require.NotNil(t, view)
+
+	// Without IF EXISTS, a base table in the list fails the whole statement.
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "drop view v1, v2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	_, err = BuildPlan(ctx, stmt, false, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+
+	// With IF EXISTS, the base table entry becomes an executor no-op while
+	// the real view entry is still dropped.
+	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL, "drop view if exists v1, v2, missing", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	entries := p.GetDdl().GetDropTable().GetTables()
+	require.Len(t, entries, 3)
+	require.Equal(t, "v1", entries[0].GetTable())
+	require.True(t, entries[0].GetIsView())
+	require.Empty(t, entries[1].GetTable())
+	require.True(t, entries[1].GetIsView())
+	require.True(t, entries[1].GetIfExists())
+	require.Equal(t, "missing", entries[2].GetTable())
+	require.True(t, entries[2].GetIfExists())
+	require.True(t, entries[2].GetIsView())
+}
+
 func TestBuildTruncateTemporaryTable(t *testing.T) {
 	for _, prepare := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prepare=%t", prepare), func(t *testing.T) {

@@ -1542,6 +1542,9 @@ func (b *baseBinder) bindUnaryExpr(astExpr *tree.UnaryExpr, depth int32, isRoot 
 func (b *baseBinder) bindUnaryExprWithCurrentContext(astExpr *tree.UnaryExpr, depth int32) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.UNARY_MINUS:
+		if expr, ok, err := b.bindDecimalLiteralNegationForFloatTarget(astExpr, depth); ok || err != nil {
+			return expr, err
+		}
 		return b.bindFuncExprImplByAstExpr("unary_minus", []tree.Expr{astExpr.Expr}, depth)
 	case tree.UNARY_PLUS:
 		return b.bindFuncExprImplByAstExpr("unary_plus", []tree.Expr{astExpr.Expr}, depth)
@@ -1551,6 +1554,42 @@ func (b *baseBinder) bindUnaryExprWithCurrentContext(astExpr *tree.UnaryExpr, de
 		return b.bindFuncExprImplByAstExpr("unary_mark", []tree.Expr{astExpr.Expr}, depth)
 	}
 	return nil, moerr.NewNYIf(b.GetContext(), "'%v'", astExpr)
+}
+
+// bindDecimalLiteralNegationForFloatTarget keeps negation of a plain DECIMAL
+// literal in the DECIMAL domain before assigning it to a FLOAT/DOUBLE target.
+// Converting the positive literal to the approximate target first and applying
+// unary minus there would turn DECIMAL -0.0 into IEEE -0.0 (displayed as "-0"),
+// while DECIMAL has no negative zero. MySQL stores +0 for such an assignment.
+func (b *baseBinder) bindDecimalLiteralNegationForFloatTarget(astExpr *tree.UnaryExpr, depth int32) (*Expr, bool, error) {
+	target := b.defaultValueBindType()
+	if !types.T(target.Id).IsFloat() {
+		return nil, false, nil
+	}
+	numVal, ok := unwrapParenExpr(astExpr.Expr).(*tree.NumVal)
+	if !ok || !isPlainDecimalLiteral(numVal.String()) {
+		return nil, false, nil
+	}
+	switch numVal.ValType {
+	case tree.P_decimal, tree.P_float64:
+	default:
+		return nil, false, nil
+	}
+	previousSuppress := b.suppressDefaultValueBindType
+	b.suppressDefaultValueBindType = true
+	expr, err := b.bindFuncExprImplByAstExpr("unary_minus", []tree.Expr{astExpr.Expr}, depth)
+	b.suppressDefaultValueBindType = previousSuppress
+	if err != nil {
+		return nil, false, err
+	}
+	if !types.T(expr.Typ.Id).IsDecimal() {
+		return nil, false, nil
+	}
+	casted, err := appendCastBeforeExpr(b.GetContext(), expr, target)
+	if err != nil {
+		return nil, false, err
+	}
+	return casted, true, nil
 }
 
 func (b *baseBinder) bindBinaryExpr(astExpr *tree.BinaryExpr, depth int32, isRoot bool) (*Expr, error) {

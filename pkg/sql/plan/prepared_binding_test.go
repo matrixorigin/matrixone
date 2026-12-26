@@ -813,6 +813,40 @@ func TestPreparedSQLPresentationKeepsDerivedNumericConsumer(t *testing.T) {
 	}
 }
 
+func TestPreparedSQLPresentationKeepsBooleanSQLExecuteParam(t *testing.T) {
+	const query = "select ?"
+	boolType := types.T_bool.ToType()
+	for _, value := range []string{"true", "false"} {
+		t.Run(value, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			proc := mock.ctxt.GetProcess()
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
+			require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
+			proc.SetPrepareParams(params)
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, query, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			param := ParamValue{
+				Value:         value,
+				SourceType:    boolType,
+				HasSourceType: true,
+			}
+			bound, err := BuildPreparedExecutionPlan(
+				&mock.ctxt,
+				stmt,
+				[]PreparedSourceBinding{{Position: 0, Type: boolType}},
+				[]any{param},
+			)
+			require.NoError(t, err)
+			q := bound.Plan.GetQuery()
+			root := q.Nodes[q.Steps[q.MainOutputStep()]]
+			require.Equal(t, int32(types.T_bool), root.ProjectList[0].Typ.Id,
+				"a SQL EXECUTE boolean parameter must keep its numeric BOOL result domain")
+		})
+	}
+}
+
 func TestPreparedSQLPresentationKeepsDependentProgramTypes(t *testing.T) {
 	const query = `SELECT ?, (o.N_NATIONKEY,(SELECT ?)) <=>
 		(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY)

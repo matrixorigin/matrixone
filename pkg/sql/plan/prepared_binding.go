@@ -708,9 +708,15 @@ func presentPreparedSQLResults(ctx context.Context, query *plan.Query) {
 		if !ok || param.IsBinaryProtocol {
 			continue
 		}
+		// SQL EXECUTE transports a BOOL user variable as the text "true"/"false".
+		// Keep its semantic BOOL result domain so execution casts it to 1/0,
+		// matching a direct SELECT of the same variable.
+		if param.HasSourceType && param.SourceType.Oid == types.T_bool {
+			continue
+		}
 		// SQL EXECUTE already transports the original spelling as TEXT.
 		// Reuse that source for presentation instead of formatting a
-		// semantic BOOL/DECIMAL value back into a different string.
+		// semantic DECIMAL value back into a different string.
 		root.ProjectList[i] = &Expr{
 			Typ:  makePlan2Type(&textType),
 			Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}},
