@@ -890,6 +890,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	if ctr.itr == nil && membership == nil {
 		ctr.itr = ctr.mp.NewIterator()
 	}
+	if hashJoin.extremum.agg != nil {
+		if err := hashJoin.probeExtremum(result); err != nil || ctr.leftBat == nil {
+			return err
+		}
+	}
 	if hashJoin.gathersInnerPayload() && !ctr.checkBuildArea {
 		return ctr.probeInnerPayload(hashJoin, proc, result)
 	}

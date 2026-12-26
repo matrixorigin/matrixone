@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -439,6 +440,30 @@ func GetKeyWidth(id types.T, width0 int32, nullable bool) (width int) {
 	return width
 }
 
+// A repeated match can use a resident group only while the child is
+// probing this same build. Recheck the resident state after every flush.
+func (group *Group) nextInput(proc *process.Process) (vm.CallResult, int, error) {
+	child := group.GetChildren(0)
+	if j, ok := child.(*hashjoin.HashJoin); ok && group.ctr.mtyp == H8 && !group.ctr.keyNullable &&
+		!group.ctr.isSpilling() && len(group.ctr.spillBkts) == 0 &&
+		group.membership == nil && len(group.GroupBy) == 1 &&
+		len(group.GroupByHashKey) == 0 && !group.ProducesGroupingSets() && len(group.Aggs) == 1 && len(group.ctr.aggList) == 1 {
+		a := &group.Aggs[0]
+		if (a.GetAggID() == aggexec.AggIdOfMin || a.GetAggID() == aggexec.AggIdOfMax) && !a.IsDistinct() &&
+			len(a.GetExtraConfig()) == 0 && len(a.GetArgExpressions()) == 1 {
+			// Reset retains the iterator but detaches its hash table.
+			// Lend it only once this execution owns a resident map.
+			var groups hashmap.Iterator
+			if !group.ctr.hr.IsEmpty() {
+				groups = group.ctr.hr.TxnItr
+			}
+			return j.CallWithExtremum(proc, group.OpAnalyzer, group.GroupBy[0], a.GetArgExpressions()[0], groups, group.ctr.aggList[0])
+		}
+	}
+	r, err := vm.ChildrenCall(child, proc, group.OpAnalyzer)
+	return r, 0, err
+}
+
 // main entry of the group operator.
 func (group *Group) Call(
 	proc *process.Process,
@@ -468,8 +493,7 @@ func (group *Group) Call(
 
 		// receive all data, loop till exhuasted.
 		for !group.ctr.inputDone {
-			var r vm.CallResult
-			r, err = vm.ChildrenCall(group.GetChildren(0), proc, group.OpAnalyzer)
+			r, folded, err := group.nextInput(proc)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -491,8 +515,7 @@ func (group *Group) Call(
 				group.ctr.inputDone = true
 			}
 
-			// empty batch, skip.
-			if r.Batch == nil || r.Batch.IsEmpty() {
+			if r.Batch == nil || r.Batch.IsEmpty() && folded == 0 {
 				continue
 			}
 
@@ -517,7 +540,7 @@ func (group *Group) Call(
 					continue
 				}
 			}
-			needSpill, err = group.buildOneBatch(proc, input)
+			needSpill, err = group.buildWithPrefix(proc, input, uint64(folded))
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -662,6 +685,18 @@ func (ctr *container) previewGroups(start, count int, keys []*vector.Vector, has
 }
 
 func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool, error) {
+	return group.buildWithPrefix(proc, bat, 0)
+}
+
+// The prefix has already updated existing groups. Count it with the
+// materialized tail for the same spill boundary, even when the tail is empty.
+func (group *Group) buildWithPrefix(proc *process.Process, bat *batch.Batch, folded uint64) (bool, error) {
+	if folded > 0 {
+		stats := group.OpAnalyzer.GetOpStats()
+		stats.InputRows += int64(folded)
+		stats.AddExtraStat("GroupResidentExtremumRows", int64(folded))
+		group.GetChildren(0).GetOperatorBase().OpAnalyzer.GetOpStats().OutputRows += int64(folded)
+	}
 	var err error
 	inputRowBase := group.ctr.inputRowCount
 	if group.hasGroupConcat() && bat != nil && bat.RowCount() > 0 {
@@ -946,7 +981,8 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// Spill replay may split one logical batch into dozens of tiny
 		// records. Use the existing chunk check between normal-sized input
 		// boundaries: growth and the hard ledger still check every allocation.
-		refresh := uint64(bat.RowCount()) >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
+		rows := folded + uint64(bat.RowCount())
+		refresh := rows >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
 		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh, group.NeedEval)
 		if err != nil {
 			return false, err
@@ -967,7 +1003,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 				}
 			}
 		}
-		group.ctr.inputRowCount += uint64(bat.RowCount())
+		group.ctr.inputRowCount += rows
 		return needSpill, nil
 	}
 }

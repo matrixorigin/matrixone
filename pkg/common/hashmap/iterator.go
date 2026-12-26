@@ -831,6 +831,65 @@ func (itr *transactionalIntIterator) Find(
 	return itr.intHashMapIterator.Find(start, count, vecs)
 }
 
+// FindInIntSubset looks up one integer column in a subset of a build map.
+// Both maps must use the same non-null encoding and the caller must establish
+// containment. A nil result declines the shortcut when too few rows hit, a
+// missing key is in the build, or the iterators cannot share encoded keys.
+// Returned ids belong to the subset iterator. Zero denotes a miss or SQL NULL.
+func FindInIntSubset(subset, build Iterator, start, count, minHits int, vecs []*vector.Vector) ([]uint64, int, error) {
+	src, ok := subset.(*transactionalIntIterator)
+	dst, compatible := build.(*intHashMapIterator)
+	if !ok || !compatible || src == nil || src.intHashMapIterator == nil || dst == nil ||
+		src.mp == nil || dst.mp == nil || src.mp.hasNull || dst.mp.hasNull || src.intHashMapIterator == dst ||
+		len(vecs) != 1 || vecs[0] == nil || vecs[0].IsDict() || !vecs[0].GetType().Oid.IsInteger() {
+		return nil, 0, nil
+	}
+	ids, valid, err := src.Find(start, count, vecs)
+	if err != nil {
+		return nil, 0, err
+	}
+	if vecs[0].HasNull() {
+		// An integer NULL may have the same encoded key as a real zero.
+		for i, w := range valid {
+			if w == 0 {
+				ids[i] = 0
+			}
+		}
+	}
+	hits := 0
+	for _, id := range ids {
+		if id != 0 {
+			hits++
+		}
+	}
+	if hits < minHits {
+		return nil, 0, nil
+	}
+	if hits == count {
+		return ids, hits, nil
+	}
+
+	// Reuse the encoded keys from this Find. Probe only holes, not a
+	// second full batch for every partially covered lookup.
+	dst.ensureCapacity(count)
+	missing := 0
+	for i, id := range ids {
+		if id == 0 && valid[i] != 0 {
+			dst.keys[missing] = src.keys[i]
+			missing++
+		}
+	}
+	if missing > 0 {
+		dst.findEncodedKeys(missing)
+		for _, id := range dst.values[:missing] {
+			if id != 0 {
+				return nil, 0, nil
+			}
+		}
+	}
+	return ids, hits, nil
+}
+
 func (itr *transactionalIntIterator) Preflight(
 	start, count int,
 	vecs []*vector.Vector,

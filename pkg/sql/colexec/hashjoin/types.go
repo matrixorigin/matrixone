@@ -325,6 +325,8 @@ type HashJoin struct {
 
 	vm.OperatorBase
 
+	extremum residentExtremum
+
 	// Fixed scratch for one Find chunk; every selected slot is overwritten.
 	// Keep it last to preserve the locality of existing hot state/config fields.
 	// Operator ownership avoids per-chunk heap escapes through Vector.Union.

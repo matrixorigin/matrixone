@@ -642,3 +642,55 @@ func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
 	})
 
 }
+
+// Match a nonzero window, with the real zero key, a NULL and an absent
+// negative key. A single new build match invalidates the entire window.
+func TestFindInIntSubset(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	subset, err := NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer subset.Free()
+	require.NoError(t, subset.EnableDirectIndex())
+	build, err := NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer build.Free()
+	v := vector.NewVec(types.T_int16.ToType(), mp)
+	defer v.Free(mp)
+	for i, k := range []int16{0, 5, -10, 5, 0, -11, 0, 5, -10} {
+		require.NoError(t, vector.AppendFixed(v, k, i == 4, mp))
+	}
+	keys := []*vector.Vector{v}
+	groups, whole := subset.NewTransactionalIterator(), build.NewIterator()
+	_, _, err = groups.Insert(0, 2, keys)
+	require.NoError(t, err)
+	_, _, err = whole.Insert(0, 3, keys)
+	require.NoError(t, err)
+	ids, hits, err := FindInIntSubset(groups, whole, 3, 5, 3, keys)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2, 0, 0, 1, 2}, ids)
+	require.Equal(t, 3, hits)
+	for _, c := range []struct{ count, minHits int }{{6, 3}, {5, 4}} {
+		ids, _, err = FindInIntSubset(groups, whole, 3, c.count, c.minHits, keys)
+		require.NoError(t, err)
+		require.Nil(t, ids)
+	}
+	// A subsequent full-width Find must not see scratch from the compact lookup.
+	ids, _, err = whole.Find(3, 6, keys)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 1, 2, 3}, ids[2:])
+	require.EqualValues(t, 2, subset.GroupCount())
+	require.EqualValues(t, 3, build.GroupCount())
+
+	// A reusable iterator can outlive its owner between executions.
+	for _, pair := range []struct {
+		it    Iterator
+		owner HashMap
+	}{{groups, subset}, {whole, build}} {
+		IteratorClearOwner(pair.it)
+		ids, _, err = FindInIntSubset(groups, whole, 3, 5, 3, keys)
+		require.NoError(t, err)
+		require.Nil(t, ids)
+		IteratorChangeOwner(pair.it, pair.owner)
+	}
+}
