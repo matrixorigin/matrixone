@@ -327,6 +327,7 @@ SELECT -10 DIV -3;
 SELECT -10 / 3;
 SELECT 10 / -3;
 SELECT -10 / -3;
+SELECT +2/3 AS pos, 2/3 + (-2)/3 AS canceled, 2/3 + (-(2/3)) AS control_value;
 SELECT -10 % 3;
 SELECT 10 % -3;
 SELECT -10 % -3;

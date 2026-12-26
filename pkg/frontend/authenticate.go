@@ -951,6 +951,7 @@ var (
 		"mo_mysql_compatibility_mode": 0,
 		"mo_stages":                   0,
 		catalog.MOAutoIncrTable:       0,
+		catalog.MOAutoIncrGC:          0,
 		"mo_sessions":                 0,
 		"mo_configurations":           0,
 		"mo_locks":                    0,
@@ -992,6 +993,7 @@ var (
 		"mo_stored_procedure":           0,
 		"mo_mysql_compatibility_mode":   0,
 		catalog.MOAutoIncrTable:         0,
+		catalog.MOAutoIncrGC:            0,
 		"mo_indexes":                    0,
 		"mo_table_partitions":           0,
 		"mo_pubs":                       0,
@@ -1072,6 +1074,7 @@ var (
 		MoCatalogMoISCPLogDDL,
 		MoCatalogMoIndexUpdateDDL,
 		MoCatalogBranchMetadataDDL,
+		MoCatalogAutoIncrGCDDL,
 		MoCatalogBranchRestoreOriginDDL,
 		MoCatalogMoCcprLogDDL,
 		MoCatalogMoCcprTablesDDL,
@@ -4323,9 +4326,14 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 		}
 
 		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, dropAutoIcrColSql)
-		// drop autoIcr table
 		rtnErr = bh.Exec(deleteCtx, dropAutoIcrColSql)
 		if rtnErr != nil {
+			return rtnErr
+		}
+		// The counter table belongs to the tenant, but its pending retirements
+		// belong to sys. Remove both in this same DROP ACCOUNT transaction.
+		sql = fmt.Sprintf("delete from mo_catalog.%s where account_id = %d", catalog.MOAutoIncrGC, accountId)
+		if rtnErr = bh.Exec(ctx, sql); rtnErr != nil {
 			return rtnErr
 		}
 
@@ -10821,7 +10829,8 @@ func createTablesInMoCatalogOfGeneralTenant2(bh BackgroundExec, ca *createAccoun
 		if strings.HasPrefix(sql, fmt.Sprintf("CREATE TABLE mo_catalog.%s", catalog.MO_INDEX_UPDATE)) {
 			return true
 		}
-		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
+		if sql == MoCatalogAutoIncrGCDDL ||
+			strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
 			strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_ORIGIN)) {
 			return true
 		}

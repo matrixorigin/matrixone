@@ -1014,6 +1014,7 @@ var (
 		"mo_stored_procedure":         0,
 		"mo_mysql_compatibility_mode": 0,
 		catalog.MOAutoIncrTable:       0,
+		catalog.MOAutoIncrGC:          0,
 		"mo_indexes":                  0,
 		"mo_pubs":                     0,
 		"mo_stages":                   0,

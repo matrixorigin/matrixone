@@ -23,7 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -116,14 +116,7 @@ func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]
 		!strings.Contains(sql, "charset") && !strings.Contains(sql, "character") {
 		return nil, enumDDLDefault{}
 	}
-	var stmt tree.Statement
-	for _, mode := range [...]string{"", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
-		parsed, err := parsers.ParseOneWithSQLMode(ctx, dialect.MYSQL, table.Createsql, 1, mode)
-		if err == nil {
-			stmt = parsed
-			break
-		}
-	}
+	stmt := parsers.ParseCatalogDDL(ctx, table.Createsql)
 	if stmt == nil {
 		return nil, enumDDLDefault{}
 	}
