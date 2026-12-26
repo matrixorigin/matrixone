@@ -126,10 +126,10 @@ const (
 	ErrUpdateTableUsed      uint16 = 20322
 	ErrWindowInvalidUse     uint16 = 20323
 	ErrViewSelectTmpTable   uint16 = 20324
-	ErrNonUpdatableTable    uint16 = 20373
-	ErrViewCheckFailed      uint16 = 20374
-	ErrNonInsertableTable   uint16 = 20375
-	ErrViewNonUpdCheck      uint16 = 20376
+	ErrNonUpdatableTable    uint16 = 20374
+	ErrViewCheckFailed      uint16 = 20375
+	ErrNonInsertableTable   uint16 = 20376
+	ErrViewNonUpdCheck      uint16 = 20377
 	ErrCannotConvertString  uint16 = 20337
 
 	ErrIllegalMixOfCollations uint16 = 20338
