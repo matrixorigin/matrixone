@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -149,4 +150,31 @@ func TestMemoryFSStreamEntryDecodesSourceNotCallerBuffer(t *testing.T) {
 	require.Equal(t, "ABCD", string(got))
 	require.Equal(t, "ABCD", string(v.Entries[0].CachedData.Bytes()))
 	v.Release()
+}
+
+func TestMemoryFSReaderCloseDetachesExtent(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewMemoryFS("memory", DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	body := bytes.Repeat([]byte("abcd"), 64<<10)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "file", Entries: []IOEntry{{Size: int64(len(body)), Data: body}}}))
+	var r io.ReadCloser
+	v := IOVector{FilePath: "file", Entries: []IOEntry{{Size: 4, ReadCloserForRead: &r}}}
+	require.NoError(t, fs.Read(ctx, &v))
+	defer v.Release()
+	require.Implements(t, (*io.WriterTo)(nil), r)
+	var dst bytes.Buffer
+	n, err := io.Copy(&dst, r)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), n)
+	require.Equal(t, "abcd", dst.String())
+	require.NoError(t, r.Close())
+	require.Nil(t, r.(*bytesReadCloser).reader.Load())
+	require.NoError(t, r.Close())
+	_, err = r.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	n, err = io.Copy(&dst, r)
+	require.NoError(t, err)
+	require.Zero(t, n)
 }
