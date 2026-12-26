@@ -88,6 +88,20 @@ func (i *IOEntry) decode(ctx context.Context, r io.Reader, data []byte, allocato
 	return nil
 }
 
+// closeBytesReadCloser clears the borrowed extent when the caller closes the
+// reader. A small range may otherwise keep a much larger merged S3 response
+// alive for as long as the ReadCloser is retained.
+func closeBytesReadCloser(data []byte) io.ReadCloser {
+	reader := bytes.NewReader(data)
+	return &readCloser{
+		r: reader,
+		closeFunc: func() error {
+			reader.Reset(nil)
+			return nil
+		},
+	}
+}
+
 // Decode before touching the caller's destination. A bad cached representation
 // can then fall back to storage without writing the same prefix twice.
 func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
@@ -112,7 +126,7 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 		}
 	}
 	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
+		*i.ReadCloserForRead = closeBytesReadCloser(data)
 	}
 	return nil
 }

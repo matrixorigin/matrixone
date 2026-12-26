@@ -198,3 +198,18 @@ func TestIOEntryString(t *testing.T) {
 		t.Fatalf("got %v", str)
 	}
 }
+
+func TestReadFromBytesReaderCloseReleasesExtent(t *testing.T) {
+	var reader io.ReadCloser
+	entry := IOEntry{Size: 4, ReadCloserForRead: &reader}
+	backing := bytes.Repeat([]byte("x"), 4<<20)
+	require.NoError(t, entry.readFromBytes(t.Context(), backing[:4], DefaultCacheDataAllocator()))
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, "xxxx", string(got))
+	require.NoError(t, reader.Close())
+	got, err = io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoError(t, reader.Close())
+}
