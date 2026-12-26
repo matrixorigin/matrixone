@@ -66,6 +66,31 @@ func TestUnicodeCIIndexEncoding(t *testing.T) {
 	}
 }
 
+func TestUnicodeCIIndexShowReplay(t *testing.T) {
+	const ddl = "create table ci_show (id int primary key, " +
+		"w varchar(30) collate utf8mb4_unicode_ci, r varchar(30) collate utf8mb4_unicode_ci, " +
+		"unique key uw(w), unique key ur(r)) default charset=utf8mb4 collate=utf8mb4_unicode_ci"
+	mock := NewMockOptimizer(false)
+	src, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	src.Createsql = ddl
+	require.Len(t, src.Indexes, 2)
+	// The same declaration can describe a surviving raw key after upgrade.
+	src.Indexes[1].IndexAlgoParams = ""
+
+	rendered, stmt, err := constructShowCreateTableSQL(mock.CurrentContext(), src, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	replay, err := runOneStmt(mock, t, rendered)
+	require.NoError(t, err)
+	dst := replay.GetDdl().GetCreateTable()
+	require.Len(t, dst.IndexTables, 2)
+	require.True(t, IsUnicodeCIIndex(dst.TableDef.Indexes[0]), rendered)
+	require.Equal(t, types.T_varbinary, types.T(dst.IndexTables[0].Cols[0].Typ.Id))
+	require.Empty(t, dst.TableDef.Indexes[1].IndexAlgoParams)
+	require.Equal(t, types.T_varchar, types.T(dst.IndexTables[1].Cols[0].Typ.Id))
+}
+
 func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 	const ddl = "create table ci_copy (id int primary key, k varchar(40) collate utf8mb4_unicode_ci, unique key uk(k))"
 	for _, tc := range []struct {

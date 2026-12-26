@@ -354,7 +354,13 @@ func constructCreateTableSQLWithAutoIncrement(
 				col.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
 				name = "utf8mb4_general_ci"
 			}
-			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundantCollation); clause != "" {
+			redundant := redundantCollation
+			// Replaying a weighted UNIQUE needs an explicit column COLLATE,
+			// even when it matches the table default. Keep legacy raw keys raw.
+			if showCreate && name == "utf8mb4_unicode_ci" && hasUnicodeCIIndex(tableDef, col.Name) {
+				redundant = ""
+			}
+			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundant); clause != "" {
 				buf.WriteString(clause)
 			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&
 				savedTableDefault != nil && savedTableDefault.collation != "" {

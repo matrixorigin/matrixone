@@ -163,8 +163,12 @@ func (b *baseBinder) unicodeCIColumn(arg *Expr) bool {
 	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) {
 		return false
 	}
+	return hasUnicodeCIIndex(table, table.Cols[col.ColPos].Name)
+}
+
+func hasUnicodeCIIndex(table *TableDef, column string) bool {
 	for _, idx := range table.Indexes {
-		if IsUnicodeCIIndex(idx) && idx.Parts[0] == table.Cols[col.ColPos].Name {
+		if len(idx.GetParts()) == 1 && idx.Parts[0] == column && IsUnicodeCIIndex(idx) {
 			return true
 		}
 	}
