@@ -52,11 +52,51 @@ func odkuTestNotNull(typ types.Type, message string) *plan.Expr {
 	return odkuTestAssertion(&plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: int64(function.ISNOTNULL) << 32, ObjName: "isnotnull"}, Args: []*plan.Expr{input}}}}, message)
 }
 
+func odkuTestBadNull(t *testing.T, typ types.Type, column string) *plan.Expr {
+	t.Helper()
+	expr := odkuTestNotNull(typ, column)
+	assert, err := function.GetFunctionByName(t.Context(), "assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	f := expr.GetF()
+	f.Func = &plan.ObjectRef{Obj: assert.GetEncodedOverloadID(), ObjName: "assert"}
+	f.Args = append(f.Args, &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "bad_null"}}}})
+	return expr
+}
+
+func TestODKUBadNullRequiresExactShape(t *testing.T) {
+	typ := types.T_int64.ToType()
+	expr := odkuTestBadNull(t, typ, "rev")
+	for name, change := range map[string]func(*plan.Function){
+		"other diagnostic":   func(f *plan.Function) { f.Args[2].GetLit().Value = &plan.Literal_Sval{Sval: "fk_no_referenced_row"} },
+		"null diagnostic":    func(f *plan.Function) { f.Args[2].GetLit().Isnull = true },
+		"dynamic diagnostic": func(f *plan.Function) { f.Args[2].Expr = &plan.Expr_Col{Col: &plan.ColRef{}} },
+		"wrong type":         func(f *plan.Function) { f.Args[2].Typ.Id = int32(types.T_int64) },
+		"wrong overload":     func(f *plan.Function) { f.Func.Obj-- },
+		"wrong name":         func(f *plan.Function) { f.Func.ObjName = "_check_constraint_assert" },
+		"wrong arity":        func(f *plan.Function) { f.Args = f.Args[:2] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			modified := proto.Clone(expr).(*plan.Expr)
+			change(modified.GetF())
+			_, ok := directNotNullCheck(modified, []types.Type{typ})
+			require.False(t, ok)
+		})
+	}
+}
+
 func TestODKUNotNullCheckMatchesExecutor(t *testing.T) {
 	for _, typ := range []types.Type{types.T_int64.ToType(), types.T_varchar.ToType(), types.T_enum.ToType()} {
 		for _, constant := range []bool{false, true} {
 			for _, isNull := range []bool{false, true} {
-				for _, message := range []string{"", "column with 100% preserved message"} {
+				for _, tc := range []struct {
+					expr *plan.Expr
+					code uint16
+				}{
+					{odkuTestNotNull(typ, ""), moerr.ErrConstraintViolation},
+					{odkuTestNotNull(typ, "column with 100% preserved message"), moerr.ErrConstraintViolation},
+					{odkuTestBadNull(t, typ, "rev%1"), moerr.ErrBadNullError},
+				} {
+					message := tc.expr.GetF().Args[1].GetLit().GetSval()
 					t.Run(fmt.Sprintf("%s/const=%t/null=%t/msg=%q", typ.Oid, constant, isNull, message), func(t *testing.T) {
 						mp := mpool.MustNewZero()
 						proc := testutil.NewProcessWithMPool(t, "", mp)
@@ -99,15 +139,15 @@ func TestODKUNotNullCheckMatchesExecutor(t *testing.T) {
 							}
 							require.NoError(t, err)
 						}
-						expr := odkuTestNotNull(typ, message)
-						checks, err := CompileChecks([]*plan.Expr{expr}, []types.Type{typ}, []types.Type{typ}, proc, account)
+						checks, err := CompileChecks([]*plan.Expr{tc.expr}, []types.Type{typ}, []types.Type{typ}, proc, account)
 						require.NoError(t, err)
 						require.Len(t, checks, 1)
 						t.Cleanup(func() { FreeChecks(checks) })
+						require.True(t, DirectNotNullChecks(checks, []int32{0}))
 						image := batch.NewWithSize(1)
 						image.Vecs[0] = v
 						image.SetRowCount(1)
-						generic, err = hashbuild.NewExpressionExecutors(proc, []*plan.Expr{expr}, account)
+						generic, err = hashbuild.NewExpressionExecutors(proc, []*plan.Expr{tc.expr}, account)
 						require.NoError(t, err)
 						_, expected := generic[0].Eval(proc, []*batch.Batch{image}, nil)
 						actual := EvaluateChecks(checks, image, image, proc)
@@ -115,7 +155,7 @@ func TestODKUNotNullCheckMatchesExecutor(t *testing.T) {
 							require.NoError(t, actual)
 						} else {
 							require.Error(t, actual)
-							require.True(t, moerr.IsMoErrCode(actual, moerr.ErrConstraintViolation))
+							require.True(t, moerr.IsMoErrCode(actual, tc.code))
 							require.Equal(t, expected.Error(), actual.Error())
 						}
 					})

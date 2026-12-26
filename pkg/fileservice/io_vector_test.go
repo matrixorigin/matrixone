@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"io"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -85,6 +86,44 @@ func TestIOVectorReleaseReadResultOnErrorSkipsUndoneReleaseData(t *testing.T) {
 	require.NotNil(t, vector.Entries[1].releaseData)
 	require.False(t, vector.Entries[1].done)
 	require.Nil(t, vector.Entries[1].fromCache)
+}
+
+func TestIOVectorReadToEndRestoresSizeAfterError(t *testing.T) {
+	ctx := t.Context()
+	shortFS, err := NewMemoryFS("memory", CacheConfig{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { shortFS.Close(ctx) })
+	require.NoError(t, shortFS.Write(ctx, IOVector{
+		FilePath: "object",
+		Entries:  []IOEntry{{Size: 3, Data: []byte("abc")}},
+	}))
+
+	vector := &IOVector{
+		FilePath: "object",
+		Entries: []IOEntry{
+			{Offset: 0, Size: -1},
+			{Offset: 0, Size: 3, WriterForRead: writerFunc(func([]byte) (int, error) {
+				return 0, io.ErrClosedPipe
+			})},
+		},
+	}
+	require.ErrorIs(t, shortFS.Read(ctx, vector), io.ErrClosedPipe)
+	vector.ReleaseReadResultOnError()
+	require.Equal(t, int64(-1), vector.Entries[0].Size)
+
+	longFS, err := NewMemoryFS("memory", CacheConfig{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { longFS.Close(ctx) })
+	require.NoError(t, longFS.Write(ctx, IOVector{
+		FilePath: "object",
+		Entries:  []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+	}))
+	vector.Entries[1].WriterForRead = io.Discard
+	require.NoError(t, longFS.Read(ctx, vector))
+	require.Equal(t, []byte("abcdef"), vector.Entries[0].Data)
+	require.Equal(t, int64(6), vector.Entries[0].Size)
+	vector.Release()
+	require.False(t, vector.Entries[0].resolvedReadToEnd)
 }
 
 func TestIOVectorReadRangeDoesNotMutateReadToEndEntry(t *testing.T) {

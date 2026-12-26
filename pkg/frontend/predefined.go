@@ -385,6 +385,13 @@ var (
 		merge.MergeSettingsVersion_Curr,
 		merge.DefaultMergeSettings.String())
 
+	// A DROP commits its physical identity here without writing the counter
+	// row, which may have advanced independently of the DDL snapshot.
+	MoCatalogAutoIncrGCDDL = fmt.Sprintf(`create table mo_catalog.%s (
+		table_id bigint unsigned primary key,
+		account_id int unsigned not null
+	)`, catalog.MOAutoIncrGC)
+
 	MoCatalogBranchRestoreOriginDDL = `create table mo_catalog.mo_branch_restore_origin (
 		logical_id bigint unsigned primary key,
 		root_logical_id bigint unsigned not null,

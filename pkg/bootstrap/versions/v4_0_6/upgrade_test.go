@@ -36,11 +36,13 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 18)
-	require.Len(t, clusterUpgEntries, 2)
+	require.Len(t, tenantUpgEntries, 20)
+	require.Len(t, clusterUpgEntries, 3)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
 	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[1].UpgType)
+	require.Equal(t, catalog.MOAutoIncrGC, clusterUpgEntries[2].TableName)
+	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[2].UpgType)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
 	require.Equal(t, mongodb.TableMappings, tenantUpgEntries[1].TableName)
 	for _, entry := range tenantUpgEntries[:2] {
@@ -101,8 +103,10 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "COLUMNS", columnsDataType.TableName)
 	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
-	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[16].UpgSql)
-	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[17].UpgSql)
+	require.Equal(t, sysview.InformationSchemaTablesDDL, tenantUpgEntries[16].UpgSql)
+	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
+	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
+	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -364,7 +368,9 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		case sql == sysview.InformationSchemaCollationsData:
 			mutations = append(mutations, sql)
 			collationsPopulated = true
-		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
+		case strings.HasPrefix(sql, "SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = 'information_schema'"):
+			return executor.Result{}, nil
+		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"), sql == "DROP TABLE IF EXISTS information_schema.key_column_usage":
 			mutations = append(mutations, sql)
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
@@ -398,6 +404,8 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaColumnStatisticsDDL,
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
 		sysview.InformationSchemaColumnsDataTypeDDL(),
+		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
+		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
 		"DROP VIEW IF EXISTS information_schema.views",
 		sysview.InformationSchemaViewsDDL,
 		"DROP VIEW IF EXISTS information_schema.partitions",

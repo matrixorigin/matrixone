@@ -1,0 +1,32 @@
+drop table if exists php_session_compat;
+create table php_session_compat(i int not null default 3);
+insert into php_session_compat values (1);
+select @php_value := 1 + 2 as assigned;
+assigned
+3
+select @php_value as stored_value;
+stored_value
+3
+select default(i) as declared_value from php_session_compat limit 1;
+declared_value
+3
+select last_insert_id(77) as assigned_id;
+assigned_id
+77
+select last_insert_id() as stored_id;
+stored_id
+77
+select last_insert_id(0) as cleared_id;
+cleared_id
+0
+select last_insert_id() as stored_id;
+stored_id
+0
+select 1/3 as quotient;
+quotient
+0.3333
+select i from php_session_compat order by 9;
+SQL syntax error: ORDER BY position 9 is not in select list
+select i from php_session_compat group by 9;
+SQL syntax error: GROUP BY position 9 is not in select list
+drop table php_session_compat;

@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -39,6 +40,11 @@ func DataBranchLineageGCExecutor(
 		err := compactExpiredAlterDataBranchLineageWithExecutor(
 			ctx, sqlExecutor, time.Now().UTC(),
 		)
+		// Only defer a direct lock conflict after ExecTxn has rolled back both
+		// deletes. A joined rollback error must remain visible to the runner.
+		if moerr.IsMoErrCode(err, moerr.ErrLockConflict) {
+			return context.Cause(ctx)
+		}
 		return moerr.AttachCause(ctx, err)
 	}
 }
@@ -49,7 +55,12 @@ func compactExpiredAlterDataBranchLineageWithExecutor(
 	now time.Time,
 ) error {
 	return sqlExecutor.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-		statementOpts := executor.StatementOption{}.WithAccountID(catalog.System_Account)
+		// Restore can already own catalog locks that GC needs while waiting for
+		// GC's branch metadata locks. Never queue behind it, even on later
+		// tenant reads or deletes. Keep FOR UPDATE to protect the plan.
+		statementOpts := executor.StatementOption{}.
+			WithAccountID(catalog.System_Account).
+			WithWaitPolicy(lock.WaitPolicy_FastFail)
 		query := func(sql string) (executor.Result, error) {
 			return txn.Exec(sql, statementOpts)
 		}
