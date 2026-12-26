@@ -64,6 +64,7 @@ func TestObjectOpsCoalescingMatchesLegacy(t *testing.T) {
 
 			legacySupp := legacy.supps[table.ID()]
 			coalescedSupp := coalesced.supps[table.ID()]
+			require.Equal(t, count%(objectOpsTriggerThreshold+1), coalescedSupp.objectOperations)
 			require.Equal(t, legacySupp.objectOperations, coalescedSupp.objectOperations)
 			require.Equal(t, legacySupp.nextDue, coalescedSupp.nextDue)
 			require.True(t, legacySupp.todo.readyAt.Equal(coalescedSupp.todo.readyAt))
@@ -135,6 +136,7 @@ func TestObjectOpsDeferredSurvivesRestart(t *testing.T) {
 	require.Len(t, sched.pendingObjectOps, 1)
 
 	sched.Start()
+	t.Cleanup(sched.Stop)
 	require.Eventually(t, func() bool {
 		return len(sched.objectWake) == 0
 	}, 2*time.Second, 5*time.Millisecond)
@@ -174,9 +176,8 @@ func TestObjectOpsConcurrentProducers(t *testing.T) {
 			select {
 			case <-stopDrain:
 				return
-			default:
+			case <-coalesced.objectWake:
 				coalesced.drainPendingObjectOps()
-				time.Sleep(time.Millisecond)
 			}
 		}
 	}()
@@ -213,6 +214,7 @@ func TestObjectOpsSurvivesRestart(t *testing.T) {
 	require.Len(t, sched.pendingObjectOps, 1)
 
 	sched.Start()
+	t.Cleanup(sched.Stop)
 	require.Eventually(t, func() bool {
 		sched.objectOpsMu.Lock()
 		defer sched.objectOpsMu.Unlock()
@@ -222,7 +224,12 @@ func TestObjectOpsSurvivesRestart(t *testing.T) {
 	require.Equal(t, 1, sched.supps[table.ID()].objectOperations)
 
 	sched.Start()
-	time.Sleep(20 * time.Millisecond)
+	// A reply proves the new loop has run its initial drain, even on a busy host.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	answer, err := sched.Query(ctx, table)
+	require.NoError(t, err)
+	require.False(t, answer.NotExists)
 	sched.Stop()
 	require.Equal(t, 1, sched.supps[table.ID()].objectOperations)
 	require.Empty(t, sched.pendingObjectOps)
