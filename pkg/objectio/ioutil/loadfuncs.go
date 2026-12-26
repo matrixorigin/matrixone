@@ -518,7 +518,8 @@ func LoadColumnsData2(
 		return
 	}
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
-	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(), cols, typs, nil, fs, policy); err != nil {
+	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(),
+		cols, typs, nil, fs, policy, objectio.BindTransientColumns); err != nil {
 		return
 	}
 	vectors = make([]containers.Vector, len(cols))
@@ -536,11 +537,18 @@ func LoadColumnsData2(
 			objectio.ReleaseIOVector(&ioVectors)
 		}
 	}()
-	var obj any
 	for i := range cols {
-		obj, err = objectio.DecodeCached(ioVectors.Entries[i].CachedData)
+		data := ioVectors.Entries[i].CachedData
+		if needCopy {
+			vectors[i], err = objectio.CloneCachedVector(data, vPool)
+		} else {
+			var v vector.Vector
+			if err = objectio.MustVectorToCached(&v, data); err == nil {
+				vectors[i] = containers.ToTNVector(&v, nil)
+			}
+		}
 		if err != nil {
-			for _, col := range vectors {
+			for _, col := range vectors[:i] {
 				if col != nil {
 					col.Close()
 				}
@@ -548,26 +556,6 @@ func LoadColumnsData2(
 			vectors = nil
 			return
 		}
-
-		var vec containers.Vector
-		if needCopy {
-			if vec, err = containers.CloneVector(
-				obj.(*vector.Vector),
-				vPool.GetMPool(),
-				vPool,
-			); err != nil {
-				for _, col := range vectors {
-					if col != nil {
-						col.Close()
-					}
-				}
-				vectors = nil
-				return
-			}
-		} else {
-			vec = containers.ToTNVector(obj.(*vector.Vector), nil)
-		}
-		vectors[i] = vec
 	}
 	return
 }

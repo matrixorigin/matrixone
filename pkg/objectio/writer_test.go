@@ -15,6 +15,7 @@
 package objectio
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -583,4 +584,93 @@ func TestWriteArena(t *testing.T) {
 		require.Equal(t, ptr1, &a.serialBuf) // pointer identity — same struct
 		require.GreaterOrEqual(t, a.serialBuf.Cap(), cap1)
 	})
+}
+
+func serializationBatch(t testing.TB, constant bool) *batch.Batch {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	bat := batch.NewWithSize(1)
+	t.Cleanup(func() {
+		bat.Clean(mp)
+		mpool.DeleteMPool(mp)
+	})
+	if constant {
+		bat.Vecs[0] = vector.NewConstNull(types.T_varchar.ToType(), BlockMaxRows, mp)
+	} else {
+		bat.Vecs[0] = vector.NewVec(types.T_int8.ToType())
+		for i := range 8000 {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int8(i), i%2 == 0, mp))
+		}
+	}
+	bat.SetRowCount(bat.Vecs[0].Length())
+	return bat
+}
+
+func TestObjectWriterPreallocatesVectorWireSize(t *testing.T) {
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+	for _, constant := range []bool{false, true} {
+		bat := serializationBatch(t, constant)
+		arena := NewArena(1 << 20)
+		defer arena.FreeBuffers()
+		id := NewObjectid()
+		writer, err := NewObjectWriter(BuildObjectNameWithObjectID(&id), fs, 0, []uint16{0}, arena)
+		require.NoError(t, err)
+		_, err = writer.Write(bat)
+		require.NoError(t, err)
+
+		// A nullable column needs more than its data. A constant NULL
+		// column needs much less than its logical row count suggests.
+		payload, err := bat.Vecs[0].MarshalBinary()
+		require.NoError(t, err)
+		var expected bytes.Buffer
+		expected.Grow(IOEntryHeaderSize + len(payload))
+		expected.Write(EncodeIOEntryHeader(&IOEntryHeader{IOET_ColData, IOET_ColumnData_CurrVer}))
+		expected.Write(payload)
+		require.Equal(t, expected.Bytes(), arena.serialBuf.Bytes())
+		require.Equal(t, expected.Cap(), arena.serialBuf.Cap())
+	}
+}
+
+func BenchmarkObjectWriterSerialization(b *testing.B) {
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(b, err)
+	defer fs.Close(b.Context())
+	id := NewObjectid()
+	name := BuildObjectNameWithObjectID(&id)
+	for _, constant := range []bool{false, true} {
+		b.Run(fmt.Sprintf("constant=%t", constant), func(b *testing.B) {
+			bat := serializationBatch(b, constant)
+			b.ReportAllocs()
+			for b.Loop() {
+				w, err := NewObjectWriter(name, fs, 0, []uint16{0}, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err = w.Write(bat); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestObjectWriterReturnsInvalidVectorError(t *testing.T) {
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+	id := NewObjectid()
+	writer, err := NewObjectWriter(BuildObjectNameWithObjectID(&id), fs, 0, []uint16{0}, nil)
+	require.NoError(t, err)
+	// One declared row without any data cannot be marshaled.
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	bat.Vecs[0].SetLength(1)
+	bat.SetRowCount(1)
+	for _, write := range []func(*batch.Batch) (BlockObject, error){writer.Write, writer.WriteWithoutSeqnum} {
+		block, err := write(bat)
+		require.Error(t, err)
+		require.Nil(t, block)
+	}
 }

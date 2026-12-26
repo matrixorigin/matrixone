@@ -124,6 +124,12 @@ type ReadOneBlockOption uint8
 // all decoded views have been consumed. Only scalar/owned results may escape.
 const ShareScopedDecodedColumn ReadOneBlockOption = 1
 
+// BindTransientColumns lets a synchronous consumer bind directly to an
+// uncached read result while its IOVector lease is held. It is only honored
+// with SkipAllCache, where no shared decode or cache entry can observe the
+// unmarked data.
+const BindTransientColumns ReadOneBlockOption = 2
+
 func ReadOneBlock(
 	ctx context.Context,
 	meta *ObjectDataMeta,
@@ -136,8 +142,15 @@ func ReadOneBlock(
 	policy fileservice.Policy,
 	options ...ReadOneBlockOption,
 ) (ioVec fileservice.IOVector, err error) {
-	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, columnCacheConstructorFactory, policy,
-		slices.Contains(options, ShareScopedDecodedColumn))
+	share := slices.Contains(options, ShareScopedDecodedColumn)
+	factory := columnCacheConstructorFactory
+	if !share && policy&fileservice.SkipAllCache == fileservice.SkipAllCache &&
+		slices.Contains(options, BindTransientColumns) {
+		factory = func(size int64, algo uint8) CacheConstructor {
+			return CacheConstructor{Decode: constructorFactory(size, algo).Decode}
+		}
+	}
+	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, factory, policy, share)
 }
 
 func ReadOneBlockWithMeta(

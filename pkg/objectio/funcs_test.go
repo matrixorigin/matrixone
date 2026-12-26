@@ -900,6 +900,15 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMustVectorToRejectsUnknownColumnVersion(t *testing.T) {
+	encoded := EncodeIOEntryHeader(&IOEntryHeader{
+		Type:    IOET_ColData,
+		Version: 0xffff,
+	})
+	var destination vector.Vector
+	require.Error(t, MustVectorTo(&destination, encoded))
+}
+
 func TestColumnCacheConstructorRejectsNilCacheData(t *testing.T) {
 	allocator := &trackingCacheDataAllocator{}
 	cacheData, err := columnCacheConstructorFactory(1, compress.None).Decode(
