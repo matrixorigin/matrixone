@@ -1,8 +1,9 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 3, 2026-12-27.
+Issues #25376 and #23099. Revision 4, 2026-12-27.
 
-The revision addresses the independent reviews of 1f8f0296d2 and 437cfdd464. The
+The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464 and
+ca4d1010df. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -111,6 +112,29 @@ left join lateral (
   chosen by grouping, DISTINCT and UNION. A different visible encoding can
   otherwise turn a rounding or collation difference into a missing row.
 
+## Revision 4 decisions
+
+* Track every plan node mutated in place by `stabilizeWindow` (`WINDOW.OrderBy`)
+  or `replayKeys` (`pullupThroughProj`) in `QueryBuilder.mutatedPlanNodes`.
+  Reject shared CTE reuse in `canReuseCTE` whenever any node in any CTE
+  occurrence's subtree was mutated, even if the occurrence root's projection
+  width did not change.
+* Replace the aggregate blacklist in `repeatableGrouping` with an explicit
+  allowlist of proven commutative, associative, representation-canonical
+  aggregates: `COUNT`, `STARCOUNT`, non-float `SUM`/`AVG`/`MIN`/`MAX`/`MEDIAN`,
+  `BIT_AND`/`BIT_OR`/`BIT_XOR`, `BITMAP_CONSTRUCT_AGG`/`BITMAP_OR_AGG`,
+  `HLL_ADD_AGG`/`HLL_MERGE_AGG`/`APPROX_COUNT`/`APPROX_COUNT_DISTINCT`. All
+  other aggregates (including `VAR_POP`/`STDDEV_POP`/`VAR_SAMP`/`STDDEV_SAMP`,
+  `APPROX_PERCENTILE`, `AVG_TW_CACHE`, and serialized map-backed sketches)
+  default to requiring a single-row-per-group proof.
+* Track table-reference clause vs expression context across nested parentheses
+  in the MySQL lexer (`FROM`, `UPDATE [LOW_PRIORITY|HIGH_PRIORITY|DELAYED]
+  [IGNORE]`, `USING`, `JOIN`, `STRAIGHT_JOIN`, `APPLY`, `{ OJ ... }` vs
+  expression clauses such as `SELECT`, `WHERE`, `ON`, `GROUP`, `HAVING`,
+  `ORDER`, `LIMIT`, `SET`, `VALUES`, `INTO`, `;`). Admit `,` and `(` before
+  `LATERAL` only inside table-reference clauses, and restore table-reference
+  context when a top-level `,` closes an `ON` expression.
+
 ## Cost and limits
 
 Each domain contains at most as many tuples as its left input. A range
@@ -127,6 +151,7 @@ match back. Add a materialized common input before admitting those cases.
 For deterministic Top-N selection, include a unique tie-breaker in ORDER BY.
 
 The parser round-trip, planner capture checks and shared-cluster MySQL tests
-in `lateral_test.go`, `lateral_replay_test.go` and `lateral_boundary_test.go`
+in `lateral_test.go`, `lateral_replay_test.go`, `lateral_boundary_test.go`,
+`lateral_context_test.go` and `lateral_guard_test.go`
 cover separate contracts. The subquery
 regression also checks empty and non-empty intermediate query blocks.

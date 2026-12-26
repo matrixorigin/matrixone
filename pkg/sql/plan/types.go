@@ -353,6 +353,8 @@ type QueryBuilder struct {
 	tag2NodeID map[int32]int32
 	// Unique output of a derived parameter relation, indexed by node ID.
 	derivedDomainKeys map[int32]*Expr
+	// Plan nodes mutated in place during LATERAL replay stabilization.
+	mutatedPlanNodes map[int32]bool
 
 	nextBindTag                 int32
 	nextMsgTag                  int32

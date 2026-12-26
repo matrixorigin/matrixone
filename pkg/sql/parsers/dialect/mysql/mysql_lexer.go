@@ -217,7 +217,18 @@ type Lexer struct {
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
 	pendingSelectLockMod  selectLockModifier
+	lateralClause         lateralClauseState
+	lateralClauseStack    []lateralClauseState
 }
+
+type lateralClauseState uint8
+
+const (
+	lateralClauseExpr lateralClauseState = iota
+	lateralClauseTableRef
+	lateralClauseJoinOn
+	lateralClauseUpdateMod
+)
 
 type selectLockModifier uint8
 
@@ -282,6 +293,8 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
 	l.pendingSelectLockMod = selectLockModNone
+	l.lateralClause = lateralClauseExpr
+	l.lateralClauseStack = l.lateralClauseStack[:0]
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -422,6 +435,7 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	if l.previousToken == ALTER && (l.lastToken == CHECK || l.lastToken == CONSTRAINT) {
 		l.alterCheckName = tree.Identifier(str)
 	}
+	l.advanceLateralContext(typ)
 	l.previousToken = l.lastToken
 	l.lastToken = typ
 	lval.str = str
@@ -430,14 +444,23 @@ func (l *Lexer) Lex(lval *yySymType) int {
 
 // A query may also follow an INSERT target or be a function argument.
 // Check the table-factor position before looking through nested parentheses.
-func (l *Lexer) lateralTableAhead() bool {
+func (l *Lexer) lateralTablePos() bool {
 	switch l.lastToken {
-	case FROM, JOIN, STRAIGHT_JOIN, APPLY, UPDATE, USING, ',', '(':
+	case FROM, JOIN, STRAIGHT_JOIN, APPLY, USING:
+		return true
+	case UPDATE, LOW_PRIORITY, HIGH_PRIORITY, DELAYED, IGNORE:
+		return l.lateralClause == lateralClauseUpdateMod
+	case ',', '(':
+		return l.lateralClause == lateralClauseTableRef
 	case ID:
-		if l.previousToken != '{' { // { OJ table_reference }
-			return false
-		}
+		return l.previousToken == '{' && l.lateralClause == lateralClauseTableRef // { OJ table_reference }
 	default:
+		return false
+	}
+}
+
+func (l *Lexer) lateralTableAhead() bool {
+	if !l.lateralTablePos() {
 		return false
 	}
 	ahead := *l.scanner
@@ -452,6 +475,55 @@ func (l *Lexer) lateralTableAhead() bool {
 			return true
 		default:
 			return false
+		}
+	}
+}
+
+// advanceLateralContext tracks table-reference clauses vs expression clauses
+// across nested parentheses so ',' and '(' admit LATERAL only inside a
+// table-reference clause and UPDATE modifiers are recognized before LATERAL.
+func (l *Lexer) advanceLateralContext(typ int) {
+	switch typ {
+	case ';', 0:
+		l.lateralClause = lateralClauseExpr
+		l.lateralClauseStack = l.lateralClauseStack[:0]
+	case '(':
+		next := lateralClauseExpr
+		if l.lateralTablePos() {
+			next = lateralClauseTableRef
+		}
+		outer := l.lateralClause
+		if outer == lateralClauseUpdateMod {
+			outer = lateralClauseTableRef
+		}
+		l.lateralClauseStack = append(l.lateralClauseStack, outer)
+		l.lateralClause = next
+	case ')':
+		if n := len(l.lateralClauseStack); n > 0 {
+			l.lateralClause = l.lateralClauseStack[n-1]
+			l.lateralClauseStack = l.lateralClauseStack[:n-1]
+		}
+	case FROM, JOIN, STRAIGHT_JOIN, APPLY, USING:
+		l.lateralClause = lateralClauseTableRef
+	case UPDATE:
+		if l.lastToken != FOR && l.lastToken != KEY && l.lastToken != ON {
+			l.lateralClause = lateralClauseUpdateMod
+		}
+	case LOW_PRIORITY, HIGH_PRIORITY, DELAYED, IGNORE:
+	case ON:
+		if l.lateralClause != lateralClauseExpr {
+			l.lateralClause = lateralClauseJoinOn
+		}
+	case ',':
+		if l.lateralClause == lateralClauseJoinOn {
+			l.lateralClause = lateralClauseTableRef
+		}
+	case SELECT, WITH, WHERE, GROUP, HAVING, ORDER, LIMIT, SET, VALUES, INTO,
+		WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
+		l.lateralClause = lateralClauseExpr
+	default:
+		if l.lateralClause == lateralClauseUpdateMod {
+			l.lateralClause = lateralClauseTableRef
 		}
 	}
 }

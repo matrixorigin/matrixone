@@ -63,9 +63,11 @@ func (builder *QueryBuilder) canReuseCTE(cteRef *CTERef, rootID int32) bool {
 
 	first := cteRef.occurrences[0]
 	for _, occurrence := range cteRef.occurrences {
-		// A later rewrite may expose a private ordering key through one
-		// occurrence. The shared scan publishes only the original columns.
+		// A later rewrite may expose a private ordering key or refine window
+		// ordering inside one occurrence. The shared scan publishes only the
+		// original unmutated occurrence.
 		if occurrence.isCorrelated || len(builder.qry.Nodes[occurrence.rootID].ProjectList) != len(occurrence.types) ||
+			builder.cteSubtreeMutated(occurrence.rootID) ||
 			!sameCTEOutput(first, occurrence) ||
 			!builder.cteSubtreeIsDeterministic(occurrence.rootID, make(map[int32]bool)) {
 			return false
@@ -89,6 +91,15 @@ func (builder *QueryBuilder) canReuseCTE(cteRef *CTERef, rootID int32) bool {
 
 	refCount := float64(len(cteRef.occurrences))
 	return cteReuseIsProfitable(producerCost, stats.Outcnt, refCount)
+}
+
+func (builder *QueryBuilder) cteSubtreeMutated(rootID int32) bool {
+	if len(builder.mutatedPlanNodes) == 0 {
+		return false
+	}
+	return builder.subtreeContains(rootID, func(node *planpb.Node) bool {
+		return builder.mutatedPlanNodes[node.NodeId]
+	})
 }
 
 func cteReuseFitsMemory(stats *planpb.Stats, outputTypes []planpb.Type) bool {

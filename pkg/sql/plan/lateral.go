@@ -282,22 +282,36 @@ func (d *derivedDomain) repeatableGrouping(n *plan.Node) bool {
 		}
 	}
 	for _, agg := range n.AggList {
-		// Parallel partial sums need not merge in the same order twice.
-		// Even a one-bit difference changes the serialized lookup key.
+		// Parallel partial aggregates need not merge in the same order twice.
+		// Admit only proven commutative, associative, representation-canonical
+		// aggregates without requiring the grouping to fix each input row.
 		typ := types.T(agg.Typ.Id)
-		orderSensitive := typ == types.T_float32 || typ == types.T_float64
 		id, _ := function.DecodeOverloadID(agg.GetF().Func.Obj & function.DistinctMask)
+		var repeatable bool
 		switch id {
-		case function.ANY_VALUE, function.FIRST_ROW, function.GROUP_CONCAT,
-			function.JSON_ARRAYAGG, function.JSON_OBJECTAGG, function.MAX_BY, function.MAX_BY_NON_NULL:
-			orderSensitive = true
+		case function.COUNT, function.STARCOUNT,
+			function.BIT_AND, function.BIT_OR, function.BIT_XOR,
+			function.BITMAP_CONSTRUCT_AGG, function.BITMAP_OR_AGG,
+			function.HLL_ADD_AGG, function.HLL_MERGE_AGG,
+			function.APPROX_COUNT, function.APPROX_COUNT_DISTINCT:
+			repeatable = true
+		case function.SUM, function.AVG, function.MIN, function.MAX, function.MEDIAN:
+			repeatable = typ != types.T_float32 && typ != types.T_float64 &&
+				typ != types.T_array_float32 && typ != types.T_array_float64
 		}
-		if orderSensitive {
+		if !repeatable {
 			key := d.paginationOuterIdentity(n.Children[0])
 			return key != nil && !slices.Contains(n.GroupingFlag, false) && slices.ContainsFunc(n.GroupBy, func(e *Expr) bool { return sameDerivedColumn(e, key) })
 		}
 	}
 	return true
+}
+
+func (builder *QueryBuilder) markPlanNodeMutated(id int32) {
+	if builder.mutatedPlanNodes == nil {
+		builder.mutatedPlanNodes = make(map[int32]bool)
+	}
+	builder.mutatedPlanNodes[id] = true
 }
 
 func sameDerivedColumn(a, b *Expr) bool {
@@ -321,6 +335,7 @@ func (d *derivedDomain) stabilizeWindow(n *plan.Node) bool {
 				continue
 			}
 			w.OrderBy = append(w.OrderBy, &plan.OrderBySpec{Expr: key, Flag: plan.OrderBySpec_INTERNAL})
+			d.markPlanNodeMutated(n.NodeId)
 		}
 		return len(keys) > 0
 	default:
@@ -356,6 +371,7 @@ func (d *derivedDomain) replayKeys(id int32) []*Expr {
 			pos := slices.IndexFunc(n.ProjectList, func(e *Expr) bool { return sameDerivedColumn(key, e) })
 			if pos < 0 {
 				keys[i] = d.pullupThroughProj(d.ctx, n, n.BindingTags[0], key)
+				d.markPlanNodeMutated(n.NodeId)
 			} else {
 				keys[i] = GetColExpr(key.Typ, n.BindingTags[0], int32(pos))
 			}
