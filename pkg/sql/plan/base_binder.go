@@ -3296,6 +3296,16 @@ func (b *baseBinder) bindFuncWithArgs(
 	if err != nil {
 		return nil, err
 	}
+	if name == "like" && len(astArgs) > 0 && (len(args) == 2 || len(args) == 3) && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) {
+		switch collation := b.like0900Collation(astArgs[0], args[0]); collation {
+		case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
+			name = "_unicode_ci_like"
+			if len(args) == 2 {
+				args = append(args, makePlan2StringConstExprWithType("\\"))
+			}
+			args = append(args, makePlan2BoolConstExprWithType(collation == "utf8mb4_0900_as_cs"))
+		}
+	}
 	if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == unicodeCILiteralCollation {
 		// Keep the Unicode predicate out of byte-prefix rewrites. The released
 		// two-argument _unicode_ci_like overload retains its original behavior.

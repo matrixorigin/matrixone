@@ -12625,8 +12625,13 @@ simple_expr:
         $$ = $1
         if lit := parenthesizedCollationLiteral($1); lit != nil {
             switch strings.ToLower($3) {
-            case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
+            case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin", "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
                 lit.ExplicitCollation = $3
+            }
+        } else if col, ok := $1.(*tree.UnresolvedName); ok {
+            switch name := strings.ToLower($3); name {
+            case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
+                col.ExplicitCollation = name
             }
         }
     }

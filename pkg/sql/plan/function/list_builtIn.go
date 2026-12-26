@@ -13977,6 +13977,7 @@ var supportedOthersBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }},
 			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_bool}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
 		},
 	},
 	{

@@ -67,7 +67,7 @@ func textColumnCollationScale(name string) (int32, bool) {
 		return types.UTF8MB4BinColumnScale, true
 	case "utf8_bin", "utf8_general_ci", "utf8_unicode_ci",
 		"utf8mb3_bin", "utf8mb3_general_ci", "utf8mb3_unicode_ci",
-		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci":
+		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
 		// The declaration lives in rel_createsql. The released COLUMNS view
 		// only reads text selectors 0 and 1.
 		return 0, true
@@ -159,4 +159,37 @@ func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDD
 		}
 	}
 	return declared, tableDefault
+}
+
+// Prefer an explicit LIKE subject collation. For existing 4.2 tables the
+// column declaration is retained in the CREATE SQL, not the storage selector.
+func (b *baseBinder) like0900Collation(ast tree.Expr, subject *Expr) string {
+	for {
+		switch v := ast.(type) {
+		case *tree.ParenExpr:
+			ast = v.Expr
+			continue
+		case *tree.NumVal:
+			return strings.ToLower(v.ExplicitCollation)
+		case *tree.UnresolvedName:
+			if v.ExplicitCollation != "" {
+				return v.ExplicitCollation
+			}
+		}
+		break
+	}
+	col := subject.GetCol()
+	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
+		return ""
+	}
+	binding := b.ctx.bindingByTag[col.RelPos]
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+		return ""
+	}
+	table := b.builder.qry.Nodes[binding.nodeId].TableDef
+	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
+		return ""
+	}
+	columns, _ := declaredColumnCollations(b.GetContext(), table)
+	return strings.ToLower(columns[table.Cols[col.ColPos].Name])
 }
