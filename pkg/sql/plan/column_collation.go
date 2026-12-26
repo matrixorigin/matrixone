@@ -169,22 +169,22 @@ func effectiveColumnCollation(declared map[string]string, tableDefault enumDDLDe
 	return tableDefault.collation
 }
 
-// Prefer an explicit LIKE subject collation. For existing 4.2 tables the
-// column declaration is retained in the CREATE SQL, not the storage selector.
-func (b *baseBinder) like0900Collation(ast tree.Expr, subject *Expr) string {
-	for {
-		switch v := ast.(type) {
-		case *tree.ParenExpr:
-			ast = v.Expr
-			continue
-		case *tree.NumVal:
-			return strings.ToLower(v.ExplicitCollation)
-		case *tree.UnresolvedName:
-			if v.ExplicitCollation != "" {
-				return v.ExplicitCollation
-			}
+// COLLATE on either operand outranks a column's declared collation.
+func explicitLikeCollation(expr tree.Expr) string {
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.NumVal:
+		return strings.ToLower(e.ExplicitCollation)
+	case *tree.UnresolvedName:
+		return strings.ToLower(e.ExplicitCollation)
+	}
+	return ""
+}
+
+func (b *baseBinder) like0900Collation(ast []tree.Expr, subject *Expr) string {
+	for _, arg := range ast[:min(2, len(ast))] {
+		if coll := explicitLikeCollation(arg); coll != "" {
+			return coll
 		}
-		break
 	}
 	col := subject.GetCol()
 	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {

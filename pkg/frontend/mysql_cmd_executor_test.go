@@ -8136,3 +8136,12 @@ func TestDirectTableGrantNamespace(t *testing.T) {
 	require.Equal(t, int64(math.MinInt32), userPrivilegeID(math.MaxInt32))
 	require.Contains(t, getSqlForDeleteUser(42), fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, userPrivilegeID(42)))
 }
+
+func TestDirectTableGrantEquivalentRevokeLevels(t *testing.T) {
+	for _, levels := range [][]privilegeLevelType{{privilegeLevelDatabaseTable, privilegeLevelTable}, {privilegeLevelDatabaseStar, privilegeLevelStar}} {
+		for _, level := range levels {
+			require.ElementsMatch(t, levels, revokeLevels(true, level))
+			require.Equal(t, []privilegeLevelType{level}, revokeLevels(false, level))
+		}
+	}
+}

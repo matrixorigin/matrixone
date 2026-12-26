@@ -650,11 +650,15 @@ func (ec *ExportConfig) escapeField(value []byte, enclosure byte) []byte {
 	if !ec.userConfig.Fields.Optionally {
 		return addEscapeToString(value, enclosure)
 	}
-	var lineStart byte
+	var lineStart, fieldStart byte
+	// With no enclosure the separator must be escaped inside the value.
+	if sep := ec.userConfig.Fields.Terminated; enclosure == 0 && sep != nil && sep.Value != "" {
+		fieldStart = sep.Value[0]
+	}
 	if lines := ec.userConfig.Lines; lines != nil && lines.TerminatedBy != nil && len(lines.TerminatedBy.Value) > 0 {
 		lineStart = lines.TerminatedBy.Value[0]
 	}
-	needsEscape := func(b byte) bool { return b == 0 || b == '\\' || b == enclosure || b == lineStart }
+	needsEscape := func(b byte) bool { return b == 0 || b == '\\' || b == enclosure || b == lineStart || b == fieldStart }
 	extra := 0
 	for _, b := range value {
 		if needsEscape(b) {

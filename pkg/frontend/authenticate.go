@@ -5149,6 +5149,20 @@ func resolvePrivilegeTarget(ctx context.Context, bh BackgroundExec, target *tree
 	return user, nil
 }
 
+// Direct grants use object IDs. Authorization recognizes the qualified
+// and current-database spellings, including records from older grants.
+func revokeLevels(direct bool, level privilegeLevelType) []privilegeLevelType {
+	if direct {
+		switch level {
+		case privilegeLevelTable, privilegeLevelDatabaseTable:
+			return []privilegeLevelType{privilegeLevelDatabaseTable, privilegeLevelTable}
+		case privilegeLevelStar, privilegeLevelDatabaseStar:
+			return []privilegeLevelType{privilegeLevelDatabaseStar, privilegeLevelStar}
+		}
+	}
+	return []privilegeLevelType{level}
+}
+
 // doRevokePrivilege accomplishes the RevokePrivilege statement
 func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivilege, bh BackgroundExec) (err error) {
 	var vr *verifiedRole
@@ -5227,11 +5241,12 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 			if privType == PrivilegeTypeConnect && isPublicRole(role.name) {
 				return moerr.NewInternalErrorf(ctx, "the privilege %s can not be revoked from the role %s", privType, role.name)
 			}
-			sql = getSqlForDeleteRolePrivs(role.id, objType.String(), objId, int64(privType), privLevel.String())
-			bh.ClearExecResultSet()
-			err = bh.Exec(ctx, sql)
-			if err != nil {
-				return err
+			for _, level := range revokeLevels(role.typ == userType, privLevel) {
+				sql = getSqlForDeleteRolePrivs(role.id, objType.String(), objId, int64(privType), level.String())
+				bh.ClearExecResultSet()
+				if err = bh.Exec(ctx, sql); err != nil {
+					return err
+				}
 			}
 		}
 	}

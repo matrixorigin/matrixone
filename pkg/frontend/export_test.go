@@ -1306,3 +1306,14 @@ func TestExistingOutfileWireCode(t *testing.T) {
 	require.Equal(t, "HY000", state)
 	require.Equal(t, moerr.ErrFileAlreadyExists, err.ErrorCode())
 }
+
+func TestOptionalExportEscapesTerminators(t *testing.T) {
+	ep := &ExportConfig{userConfig: &tree.ExportParam{
+		Fields: &tree.Fields{Optionally: true, Terminated: &tree.Terminated{Value: ","}},
+		Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: "\n"}},
+	}}
+	require.Equal(t, []byte("a\\,b\\\nc"), ep.escapeField([]byte("a,b\nc"), 0))
+	require.Equal(t, []byte("a,b\\\nc"), ep.escapeField([]byte("a,b\nc"), '"'))
+	ep.userConfig.Lines.TerminatedBy.Value = "!!"
+	require.Equal(t, []byte("a\\!b\\,c"), ep.escapeField([]byte("a!b,c"), 0))
+}
