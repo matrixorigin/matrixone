@@ -772,7 +772,7 @@ func (t *STable) GetNameDesc() string { return t.desc }
 
 func (t *STable) HasDropCommitted() bool { return false }
 
-func (t *STable) IsCreateRolledBack() bool { return false }
+func (t *STable) IsMergeRetired() bool { return false }
 
 func (t *STable) IsSpecialBigTable() bool { return false }
 

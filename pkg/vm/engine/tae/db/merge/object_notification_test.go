@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
@@ -166,7 +167,10 @@ func TestObjectOpsPreserveEarlierDeadline(t *testing.T) {
 	for range objectOpsTriggerThreshold {
 		sched.OnCreateNonAppendObject(table)
 	}
-	sched.drainPendingObjectOps()
+	// The global query is the mode-switch barrier for both tables.
+	sched.handleQuery(MMsgQuery{Answer: make(chan *QueryAnswer, 1)})
+	require.Empty(t, sched.pendingObjectOps)
+	require.Equal(t, 1, sched.supps[other.ID()].objectOperations)
 	require.Zero(t, supp.objectOperations)
 	require.Equal(t, sched.baseInterval, supp.nextDue)
 	require.Equal(t, sched.clock.Now(), supp.todo.readyAt)
@@ -209,13 +213,45 @@ func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
 	require.Len(t, coalesced.msgChan, 0)
 }
 
-func TestObjectOpsUnknownDroppedTableDiscarded(t *testing.T) {
-	table := &droppedMergeTable{MergeTable: newObjectOpsTestTable(1, 1999)}
-	sched := newObjectOpsTestScheduler()
-	sched.OnCreateNonAppendObject(table)
-	sched.drainPendingObjectOps()
-	require.Empty(t, sched.pendingObjectOps)
-	require.Empty(t, sched.supps)
+func TestObjectOpsWaitForRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pending := &mergeNotificationTestTable{
+			MergeTable:   newObjectOpsTestTable(1, 1001),
+			atRead:       make(chan struct{}),
+			readReturned: make(chan struct{}),
+		}
+		active := newObjectOpsTestTable(1, 1002)
+		source := &dummyCatalogSource{initTables: []catalog.MergeTable{active}}
+		sched := NewMergeScheduler(time.Minute, source, &dummyExecutor{}, newFakeClock())
+		sched.Start()
+		defer sched.Stop()
+		sched.OnCreateNonAppendObject(pending)
+		synctest.Wait()
+
+		// Interleave unrelated commands and wakes. A table awaiting commit
+		// must not put its Catalog lock on another table's scheduling path.
+		for range 3 {
+			sched.OnCreateNonAppendObject(active)
+			synctest.Wait()
+			require.False(t, requireQuery(t, sched, active).NotExists)
+			synctest.Wait()
+		}
+		select {
+		case <-pending.atRead:
+			t.Fatal("scheduler read an unregistered table's drop state")
+		default:
+		}
+
+		sched.OnCreateNonAppendObject(pending)
+		synctest.Wait()
+		require.Empty(t, sched.changedTables, "only registration needs to wake this table")
+		sched.OnCreateTableCommit(pending)
+		require.False(t, requireQuery(t, sched, pending).NotExists)
+		sched.Stop()
+		require.Equal(t, 2, sched.supps[pending.ID()].objectOperations)
+		require.Equal(t, 3, sched.supps[active.ID()].objectOperations)
+		require.Empty(t, sched.pendingObjectOps)
+	})
 }
 
 func TestObjectOpsDeferredSurvivesRestart(t *testing.T) {
@@ -448,7 +484,7 @@ func TestObjectNotificationDoesNotWaitForMsgChan(t *testing.T) {
 	require.LessOrEqual(t, len(sched.msgChan), 1)
 }
 
-func newCreateRollbackFixture(t *testing.T, tableID uint64) (*MergeScheduler, *catalog.TableEntry, catalog.MergeTable) {
+func newUnregisteredTable(t *testing.T, tableID uint64) (*MergeScheduler, *catalog.TableEntry, txnif.AsyncTxn) {
 	cata := catalog.MockCatalog(nil)
 	t.Cleanup(func() { cata.Close() })
 	txnMgr := txnbase.NewTxnManager(
@@ -471,65 +507,45 @@ func newCreateRollbackFixture(t *testing.T, tableID uint64) (*MergeScheduler, *c
 	stats := newTestObjectStats(t, 1, 2, 1024, 10, 1, nil, 0)
 	_, err = entry.CreateObject(txn, &objectio.CreateObjOpt{Stats: stats}, nil)
 	require.NoError(t, err)
-	return sched, entry, catalog.ToMergeTable(entry)
+	return sched, entry, txn
 }
 
-func TestObjectOpsCreateRollbackReclaimsPending(t *testing.T) {
-	sched, entry, table := newCreateRollbackFixture(t, 1001)
-	sched.drainPendingObjectOps()
-	require.Len(t, sched.pendingObjectOps, 1)
+func TestObjectOpsRetireBeforeRegistration(t *testing.T) {
+	for _, event := range []string{"rollback", "drop"} {
+		t.Run(event, func(t *testing.T) {
+			sched, entry, txn := newUnregisteredTable(t, 1001)
+			table := catalog.ToMergeTable(entry)
+			sched.drainPendingObjectOps()
+			require.Len(t, sched.pendingObjectOps, 1)
 
-	require.NoError(t, entry.PrepareRollback())
-	require.True(t, table.IsCreateRolledBack())
-	require.Empty(t, sched.pendingObjectOps)
+			// Race more notifications with the terminal Catalog event.
+			var writers sync.WaitGroup
+			writers.Go(func() {
+				for range 64 {
+					sched.OnCreateNonAppendObject(table)
+				}
+			})
+			if event == "rollback" {
+				require.NoError(t, entry.PrepareRollback())
+			} else {
+				_, _, err := entry.GetDB().DropTableEntryByID(entry.ID, txn)
+				require.NoError(t, err)
+				require.False(t, table.IsMergeRetired(), "drop intent is not terminal")
+				txn.GetStore().AddTxnEntry(entry)
+				require.NoError(t, txn.Commit(t.Context()))
+				require.True(t, table.HasDropCommitted())
+			}
+			writers.Wait()
+			require.True(t, table.IsMergeRetired())
+			require.Empty(t, sched.pendingObjectOps)
+			require.Empty(t, sched.changedTables)
 
-	// A late object notification or stale registration cannot resurrect the
-	// rolled-back table after its terminal state has been published.
-	sched.OnCreateNonAppendObject(table)
-	sched.handleAddTable(table)
-	sched.drainPendingObjectOps()
-	require.Empty(t, sched.pendingObjectOps)
-	require.Empty(t, sched.supps)
-}
-
-type rollbackObservedMergeTable struct {
-	catalog.MergeTable
-	atCheck chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (t *rollbackObservedMergeTable) IsCreateRolledBack() bool {
-	t.once.Do(func() { close(t.atCheck) })
-	<-t.release
-	return t.MergeTable.IsCreateRolledBack()
-}
-
-func TestObjectOpsCreateRollbackDuringDrain(t *testing.T) {
-	sched, entry, table := newCreateRollbackFixture(t, 1001)
-	observed := &rollbackObservedMergeTable{
-		MergeTable: table,
-		atCheck:    make(chan struct{}),
-		release:    make(chan struct{}),
+			// Late notifications and stale registrations cannot revive a table.
+			sched.OnCreateNonAppendObject(table)
+			sched.handleAddTable(table)
+			sched.drainPendingObjectOps()
+			require.Empty(t, sched.pendingObjectOps)
+			require.Empty(t, sched.supps)
+		})
 	}
-	sched.objectOpsMu.Lock()
-	change := sched.pendingObjectOps[table.ID()]
-	change.table = observed
-	sched.pendingObjectOps[table.ID()] = change
-	sched.objectOpsMu.Unlock()
-
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(observed.release) }) }
-	defer release()
-	drained := make(chan struct{})
-	go func() {
-		sched.drainPendingObjectOps()
-		close(drained)
-	}()
-	waitMergeNotification(t, observed.atCheck, "pending drain terminal-state check")
-	require.NoError(t, entry.PrepareRollback())
-	release()
-	waitMergeNotification(t, drained, "drain completion after rollback")
-	require.True(t, table.IsCreateRolledBack())
-	require.Empty(t, sched.pendingObjectOps)
 }
