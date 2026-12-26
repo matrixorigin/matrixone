@@ -390,7 +390,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			defer mustExec(t, ctx, conn, "DEALLOCATE PREPARE bool_json")
 			var direct, jsonKind string
 			require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE bool_json USING @bool_math, @bool_math").Scan(&direct, &jsonKind))
-			require.Equal(t, "true", direct)
+			require.Equal(t, "1", direct)
 			require.Equal(t, "BOOLEAN", jsonKind)
 			const mixedQuery = "SELECT ?, ROUND(?)"
 			mustExec(t, ctx, conn, "PREPARE bool_mixed FROM '"+mixedQuery+"'")
@@ -402,10 +402,10 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				wantRound   float64
 				wantRoundN  bool
 			}{
-				{value: "TRUE", wantDirect: "true", wantRound: 1},
-				{value: "FALSE", wantDirect: "false"},
+				{value: "TRUE", wantDirect: "1", wantRound: 1},
+				{value: "FALSE", wantDirect: "0"},
 				{value: "NULL", wantDirectN: true, wantRoundN: true},
-				{value: "TRUE", wantDirect: "true", wantRound: 1},
+				{value: "TRUE", wantDirect: "1", wantRound: 1},
 			} {
 				mustExec(t, ctx, conn, "SET @bool_mixed = "+test.value)
 				func() {
@@ -416,8 +416,12 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 					columns, err := rows.ColumnTypes()
 					require.NoError(t, err)
 					require.Len(t, columns, 2)
-					require.Equal(t, "TEXT", columns[0].DatabaseTypeName(),
-						"a direct SQL EXECUTE parameter keeps its text result contract")
+					wantDirectType := "TINYINT"
+					if test.value == "NULL" {
+						wantDirectType = "TEXT"
+					}
+					require.Equal(t, wantDirectType, columns[0].DatabaseTypeName(),
+						"%s: a direct SQL EXECUTE parameter keeps its boolean result contract", test.value)
 					require.True(t, rows.Next())
 					var gotDirect sql.NullString
 					var gotRound sql.NullFloat64
@@ -447,8 +451,12 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 					columns, err := rows.ColumnTypes()
 					require.NoError(t, err)
 					require.Len(t, columns, 3)
-					require.Equal(t, "TEXT", columns[0].DatabaseTypeName(), "direct parameter before numeric sibling")
-					require.Equal(t, "TEXT", columns[2].DatabaseTypeName(), "direct parameter after numeric sibling")
+					wantDirectType := "TINYINT"
+					if value == "NULL" {
+						wantDirectType = "TEXT"
+					}
+					require.Equal(t, wantDirectType, columns[0].DatabaseTypeName(), "%s: direct parameter before numeric sibling", value)
+					require.Equal(t, wantDirectType, columns[2].DatabaseTypeName(), "%s: direct parameter after numeric sibling", value)
 					require.True(t, rows.Next())
 					var before, after sql.NullString
 					var numeric sql.NullFloat64
@@ -458,8 +466,12 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 					require.Equal(t, value == "NULL", !before.Valid, value)
 					require.Equal(t, value == "NULL", !after.Valid, value)
 					if value != "NULL" {
-						require.Equal(t, strings.ToLower(value), before.String, value)
-						require.Equal(t, strings.ToLower(value), after.String, value)
+						wantDirect := "0"
+						if value == "TRUE" {
+							wantDirect = "1"
+						}
+						require.Equal(t, wantDirect, before.String, value)
+						require.Equal(t, wantDirect, after.String, value)
 					}
 					require.Equal(t, value == "NULL", !numeric.Valid, value)
 					if value != "NULL" {
