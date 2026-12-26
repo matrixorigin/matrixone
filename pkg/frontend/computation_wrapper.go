@@ -101,6 +101,7 @@ type TxnComputationWrapper struct {
 	runtimeCacheTarget             *PrepareStmt
 	runtimeCacheKey                string
 	runtimeCachePlan               *plan.Plan
+	runtimeCacheStats              planStatsDependencies
 	runtimeCacheDiagnostics        []*plan.Expr
 	runtimeCacheDecimalFloatProofs []plan2.PreparedDecimalFloatProof
 	runtimeCacheColDefData         [][]byte
@@ -134,11 +135,12 @@ type TxnComputationWrapper struct {
 	hasPreparedSchedulingSQLMode bool
 	preparedSchedulingSQL        string
 
-	// protocolVersion and optimizerStatsVersions are captured when the plan is
+	// protocolVersion and statsDeps are captured when the plan is
 	// built. The session plan cache uses them instead of values observed later
 	// when execution completes.
-	protocolVersion        int64
-	optimizerStatsVersions map[optimizerStatsTableKey]uint64
+	protocolVersion   int64
+	statsDeps         planStatsDependencies
+	cachedJoinDomains []plan2.JoinDomainDependency
 
 	// A reusable logical plan and its generation snapshot are one immutable
 	// binding. cachedPlan* identifies the session-cache slot so a definition
@@ -229,6 +231,7 @@ func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
 	cwft.cachedPlanSQL = ""
 	cwft.cachedPlanIndex = 0
 	cwft.cachedPlanGeneration = nil
+	cwft.cachedJoinDomains = nil
 	cwft.freeStmt()
 	cwft.stmt = stmt
 	cwft.stmtBorrowed = false
@@ -252,6 +255,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 }
 
 func (cwft *TxnComputationWrapper) Clear() {
+	cwft.discardRuntimeCacheCandidate()
 	cwft.releaseRuntimeCacheRetiredCompiles()
 	cwft.plan = nil
 	cwft.proc = nil
@@ -269,27 +273,17 @@ func (cwft *TxnComputationWrapper) Clear() {
 	cwft.preparedSchedulingSQLMode = ""
 	cwft.hasPreparedSchedulingSQLMode = false
 	cwft.preparedSchedulingSQL = ""
-	cwft.optimizerStatsVersions = nil
+	cwft.statsDeps = planStatsDependencies{}
 	cwft.planSnapshotTS = timestamp.Timestamp{}
 	cwft.hasPlanSnapshotTS = false
 	cwft.planGenerationReused = false
 	cwft.cachedPlanSQL = ""
 	cwft.cachedPlanIndex = 0
 	cwft.cachedPlanGeneration = nil
+	cwft.cachedJoinDomains = nil
 	cwft.schedulingTrace.Reset()
 	cwft.executionIntent = nil
 	cwft.executionIntentValidated = false
-}
-
-func (cwft *TxnComputationWrapper) recordOptimizerStatsVersion(key optimizerStatsTableKey, version uint64) {
-	if cwft.optimizerStatsVersions == nil {
-		cwft.optimizerStatsVersions = make(map[optimizerStatsTableKey]uint64)
-	}
-	// Keep the first observed version. If publication happens between repeated
-	// reads, admission against the newer current version will reject the plan.
-	if _, exists := cwft.optimizerStatsVersions[key]; !exists {
-		cwft.optimizerStatsVersions[key] = version
-	}
 }
 
 func (cwft *TxnComputationWrapper) ParamVals() []any {
@@ -406,7 +400,8 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
-		clear(cwft.optimizerStatsVersions)
+		clear(cwft.statsDeps.versions)
+		cwft.statsDeps.domains = nil
 		compiler := cwft.ses.GetTxnCompileCtx()
 		restoreForceCopy := propagateForceCopyAddColumn(execCtx.reqCtx, compiler)
 		defer restoreForceCopy()
@@ -904,7 +899,7 @@ func (cwft *TxnComputationWrapper) completeCompileExecution(
 					cwft.cachedPlanGeneration,
 					cwft.plan,
 					cwft.planSnapshotTS,
-					cwft.optimizerStatsVersions,
+					cwft.statsDeps,
 				)
 			}
 			if !updated {
@@ -1601,15 +1596,21 @@ func initExecuteStmtParamWithResolverInSession(
 		// Compare against the installed specialization that may actually be
 		// reused, including its captured counts and executable join strategy.
 		candidate := executionPlan
+		deps := prepareStmt.statsDeps
 		if executionPlan.GetQuery() != nil && len(preparePlan.ParamTypes) > 0 && prepareStmt.runtimePlan != nil {
 			candidate = prepareStmt.runtimePlan
+			deps = prepareStmt.runtimeStats
 		}
-		statsChanged, err := plan2.CachedPlanStatsChanged(candidate, planningContext)
-		if err != nil {
-			prepareStmt.needsRebuild = true
-			return nil, nil, nil, "", false, err
+		// Explicit ANALYZE can change distribution without changing row counts.
+		needRebuild = !optimizerStatsVersionsCurrent(owner.GetService(), deps.versions)
+		if !needRebuild {
+			statsChanged, err := plan2.CachedPlanStatsChanged(candidate, planningContext, deps.domains...)
+			if err != nil {
+				prepareStmt.needsRebuild = true
+				return nil, nil, nil, "", false, err
+			}
+			needRebuild = statsChanged
 		}
-		needRebuild = statsChanged
 	}
 	cwft.planGenerationReused = !needRebuild
 	fieldTypes := prepareStmt.fieldTypes
@@ -1657,12 +1658,16 @@ func initExecuteStmtParamWithResolverInSession(
 	}()
 
 	// Rebuild the plan when catalog schema, session temporary-table name
-	// resolution, FK-check state, protocol, or compatibility mode changed. The
+	// resolution, statistics, FK-check state, protocol, or compatibility mode changed. The
 	// rollout gate also forces a current-transaction plan until every lock owner
 	// understands the plan-generation snapshot wire contract.
 	if needRebuild {
 		execCtx.directIndexReadAdmitted = false
-		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
+		var statsDeps planStatsDependencies
+		newPlan, err := func() (*plan.Plan, error) {
+			defer executionSes.GetTxnCompileCtx().beginPreparedStats(&statsDeps)()
+			return rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
+		}()
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
@@ -1693,6 +1698,7 @@ func initExecuteStmtParamWithResolverInSession(
 		preparePlan = newPreparePlan
 		executionPlan = preparePlan.Plan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.statsDeps = statsDeps
 		prepareStmt.directIndexReadAdmitted = execCtx.directIndexReadAdmitted
 		rebuildCommitted = true
 		prepareStmt.directResultParamPositions = plan2.PreparedPlanDirectResultParamPositions(executionPlan)
@@ -1945,8 +1951,12 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 		if !runtimePlanApplied {
 			var bound *plan2.PreparedExecutionPlan
+			// A specialization depends on the original binding as well as any
+			// additional tables read while optimizing the bound query.
+			statsDeps := prepareStmt.statsDeps.clone()
 			err = execCtx.withRootSQL(originSQL, func() error {
 				compiler := executionSes.GetTxnCompileCtx()
+				defer compiler.beginPreparedStats(&statsDeps)()
 				database := compiler.GetDatabase()
 				compiler.SetDatabase(prepareStmt.defaultDatabase)
 				defer compiler.SetDatabase(database)
@@ -1999,6 +2009,7 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 			if cacheable {
 				cwft.runtimeCacheTarget, cwft.runtimeCacheKey, cwft.runtimeCachePlan = prepareStmt, key, executionPlan
+				cwft.runtimeCacheStats = statsDeps
 				cwft.runtimeCacheDiagnostics = bound.DiagnosticCandidates
 				cwft.runtimeCacheDecimalFloatProofs = bound.DecimalFloatProofs
 			}
@@ -2118,6 +2129,7 @@ func (cwft *TxnComputationWrapper) discardRuntimeCacheCandidate() {
 	cwft.runtimeCacheTarget = nil
 	cwft.runtimeCacheKey = ""
 	cwft.runtimeCachePlan = nil
+	cwft.runtimeCacheStats = planStatsDependencies{}
 	cwft.runtimeCacheDiagnostics = nil
 	cwft.runtimeCacheDecimalFloatProofs = nil
 	cwft.runtimeCacheColDefData = nil
@@ -2141,6 +2153,7 @@ func (cwft *TxnComputationWrapper) installRuntimeCacheCandidate(runtimeCompile *
 	}
 	retiredCompile := cwft.runtimeCacheTarget.installRuntimeSpecializationCache(
 		cwft.runtimeCacheKey, cwft.runtimeCachePlan, runtimeCompile, cwft.runtimeCacheDiagnostics, cwft.runtimeCacheDecimalFloatProofs, cwft.runtimeCacheColDefData)
+	cwft.runtimeCacheTarget.runtimeStats = cwft.runtimeCacheStats
 	if retiredCompile != nil {
 		// NewCompile has already installed runtimeCompile's execution state on the
 		// shared session Process. Releasing the displaced compile here would call

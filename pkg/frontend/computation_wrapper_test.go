@@ -4632,15 +4632,20 @@ func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testi
 	require.Nil(t, prepareStmt.installRuntimeSpecializationCache("old", oldPlan, oldCompile, oldDiagnostics, nil, oldMetadata),
 		"reinstalling the live compile must not retire it")
 
+	statsKey := optimizerStatsTableKey{tableID: 42}
+	prepareStmt.runtimeStats = planStatsDependencies{versions: map[optimizerStatsTableKey]uint64{statsKey: 1}}
 	for _, compileErr := range []error{assert.AnError, context.Canceled} {
 		failedPlan := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT}}}
 		cw.runtimeCacheTarget = prepareStmt
 		cw.runtimeCacheKey = "failed"
 		cw.runtimeCachePlan = failedPlan
+		cw.runtimeCacheStats = planStatsDependencies{versions: map[optimizerStatsTableKey]uint64{statsKey: 2}}
 		cw.runtimeCacheColDefData = [][]byte{[]byte("unpublished payload")}
 		require.False(t, cw.completeRuntimeCacheCandidate(nil, compileErr))
 		require.Equal(t, "old", prepareStmt.runtimeSpecializationKey)
 		require.Same(t, oldPlan, prepareStmt.runtimePlan)
+		require.Equal(t, uint64(1), prepareStmt.runtimeStats.versions[statsKey])
+		require.Zero(t, cw.runtimeCacheStats)
 		require.Same(t, oldCompile, prepareStmt.runtimeCompile)
 		require.Same(t, oldDiagnostics[0], prepareStmt.runtimeDiagnosticCandidates[0])
 		require.Equal(t, oldMetadata, prepareStmt.runtimeColDefData)
@@ -4659,11 +4664,14 @@ func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testi
 	cw.runtimeCacheTarget = prepareStmt
 	cw.runtimeCacheKey = "new"
 	cw.runtimeCachePlan = newPlan
+	cw.runtimeCacheStats = planStatsDependencies{versions: map[optimizerStatsTableKey]uint64{statsKey: 3}}
 	newMetadata := [][]byte{[]byte("new column payload")}
 	cw.runtimeCacheColDefData = newMetadata
 	require.True(t, cw.completeRuntimeCacheCandidate(newCompile, nil))
 	require.Equal(t, "new", prepareStmt.runtimeSpecializationKey)
 	require.Same(t, newPlan, prepareStmt.runtimePlan)
+	require.Equal(t, uint64(3), prepareStmt.runtimeStats.versions[statsKey])
+	require.Zero(t, cw.runtimeCacheStats)
 	require.Same(t, newCompile, prepareStmt.runtimeCompile)
 	require.Equal(t, newMetadata, prepareStmt.runtimeColDefData)
 	require.Nil(t, cw.runtimeCacheColDefData)
@@ -4682,6 +4690,7 @@ func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testi
 	prepareStmt.clearRuntimeSpecializationCache()
 	require.Empty(t, prepareStmt.runtimeSpecializationKey)
 	require.Nil(t, prepareStmt.runtimePlan)
+	require.Zero(t, prepareStmt.runtimeStats)
 	require.Nil(t, prepareStmt.runtimeCompile)
 }
 
@@ -7380,6 +7389,98 @@ func installStatsAdmissionStorage(t testing.TB, ses *Session, table *plan.TableD
 	oldEngine := getPu("").StorageEngine
 	getPu("").StorageEngine = eng
 	t.Cleanup(func() { getPu("").StorageEngine = oldEngine })
+}
+
+// A successful publication can change NDV without changing the scan count.
+// Keep the real PREPARE, admission and rebuild owners and control only storage.
+func TestPreparedStatsPublicationAtSameCardinality(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		binary    bool
+	}{
+		{"sql", "select n_name from nation", false},
+		{"binary_specialization", "select n_name from nation where n_nationkey > ?", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, existing, cw, ec := newPreparedExecuteEnvForSQL(t, 231, "select 1")
+			defer existing.Close()
+			compiler := ses.GetTxnCompileCtx()
+			defer compiler.Close()
+			compiler.SetDatabase("tpch")
+			base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			_, table, err := base.Resolve("tpch", "nation", nil, nil)
+			require.NoError(t, err)
+			observation := func(ndv float64) *pbstats.StatsInfo {
+				stats := plan2.NewStatsInfo()
+				stats.TableCnt, stats.BlockNumber, stats.AccurateObjectNumber = 128, 1, 1
+				stats.NdvMap["n_nationkey"] = ndv
+				return stats
+			}
+			stats := observation(4)
+			installStatsAdmissionStorage(t, ses, table, func() *pbstats.StatsInfo { return stats })
+			writer := &Session{}
+			isolateOptimizerStatsTest(t, ses, writer)
+			setPu(ses.GetService(), getPu(""))
+			ec.input.isBinaryProtExecute = tc.binary
+			prepare := tree.NewPrepareString("stats_test", tc.sql)
+			defer prepare.Free()
+			prepared, err := handlePrepareString(ses, ec, prepare)
+			require.NoError(t, err)
+			defer prepared.Close()
+			var execute *plan.Execute
+			if tc.binary {
+				prepared.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())
+				prepared.paramsMP = cw.proc.Mp()
+				require.NoError(t, vector.AppendBytes(prepared.params, []byte("1"), false, cw.proc.Mp()))
+				prepared.ParamTypes = []byte{byte(defines.MYSQL_TYPE_LONG), 0}
+			} else {
+				execute = &plan.Execute{Name: prepared.Name}
+			}
+			run := func(reuse bool) *plan.Plan {
+				t.Helper()
+				ret, p, stmt, _, owned, err := initExecuteStmtParamWithResolverInSession(
+					ec, ses, ses, cw, execute, prepared.Name, base.Resolve, compiler)
+				if owned && stmt != nil {
+					stmt.Free()
+				}
+				require.NoError(t, err)
+				require.Equal(t, reuse, cw.planGenerationReused)
+				if tc.binary && ret == nil {
+					c := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
+					if !cw.installRuntimeCacheCandidate(c) {
+						c.Release()
+						t.Fatal("expected a reusable specialization")
+					}
+				}
+				return p
+			}
+			first := run(true)
+			key := ses.optimizerStatsKey(table.TblId)
+			advanceOptimizerStatsVersion(ses.GetService(), optimizerStatsTableKey{tableID: key.tableID + 1})
+			advanceOptimizerStatsVersion(ses.GetService(), optimizerStatsTableKey{accountID: key.accountID + 1, tableID: key.tableID})
+			require.Same(t, first, run(true))
+			publish := func(fresh *pbstats.StatsInfo, failure error) error {
+				return publishCollectedAnalyzeStats(writer, ec.reqCtx,
+					pbstats.StatsInfoKey{AccId: key.accountID, TableID: key.tableID}, table.Version, fresh,
+					analyzedStatsPublisherFunc(func(context.Context, pbstats.StatsInfoKey, uint32, *pbstats.StatsInfo) (*pbstats.StatsInfo, error) {
+						if failure != nil {
+							return nil, failure
+						}
+						stats = fresh
+						return fresh, nil
+					}))
+			}
+			require.ErrorIs(t, publish(observation(128), context.Canceled), context.Canceled)
+			require.Same(t, first, run(true))
+			for _, ndv := range []float64{128, 4} {
+				require.NoError(t, publish(observation(ndv), nil))
+				fresh := run(false)
+				require.NotSame(t, first, fresh)
+				require.Same(t, fresh, run(true))
+				first = fresh
+			}
+		})
+	}
 }
 
 func TestPreparedStatsGrowthRebuildsExecutionStrategy(t *testing.T) {

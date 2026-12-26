@@ -351,6 +351,8 @@ type PrepareStmt struct {
 	// protocolVersion is the cluster protocol used to build PreparePlan.
 	// A version change can alter internal function IDs in generated DML plans.
 	protocolVersion int64
+	// First versions read by PreparePlan, independent of the request wrapper.
+	statsDeps planStatsDependencies
 	// needsRebuild marks a stale prepared plan after execution-time retry or
 	// a session planning setting changes. EXECUTE owns the actual rebuild.
 	needsRebuild bool
@@ -430,6 +432,7 @@ type PrepareStmt struct {
 	// preceding execution's literal.
 	runtimeSpecializationKey    string
 	runtimePlan                 *plan.Plan
+	runtimeStats                planStatsDependencies
 	runtimeDiagnosticCandidates []*plan.Expr
 	runtimeDecimalFloatProofs   []plan2.PreparedDecimalFloatProof
 	runtimeColDefData           [][]byte
@@ -902,6 +905,7 @@ func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
 	oldRuntimeCompile := prepareStmt.runtimeCompile
 	prepareStmt.runtimeSpecializationKey = ""
 	prepareStmt.runtimePlan = nil
+	prepareStmt.runtimeStats = planStatsDependencies{}
 	prepareStmt.runtimeDiagnosticCandidates = nil
 	prepareStmt.runtimeDecimalFloatProofs = nil
 	prepareStmt.runtimeColDefData = nil
@@ -910,6 +914,7 @@ func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
 }
 
 func (prepareStmt *PrepareStmt) Close() {
+	prepareStmt.statsDeps = planStatsDependencies{}
 	prepareStmt.temporalTypes = nil
 	prepareStmt.temporalTypesResetPending = false
 	prepareStmt.fieldTypes = nil
