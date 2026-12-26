@@ -4373,7 +4373,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 
 	resultSourceTag := ctx.projectTag
 	if distinct && len(orderBys) > 0 {
-		lastNodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, lastNodeID, orderBys)
+		lastNodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, lastNodeID, orderBys)
 		if err != nil {
 			return 0, err
 		}
@@ -5401,10 +5401,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	// Flatten aggregate argument subqueries before building the AGG node.
 	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
+	limit, literal := getLiteralUint64(boundCountExpr)
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
 		// A positive LIMIT applies to completed groups. Aggregate arguments
 		// still consume the filtered input, subject to their CASE guards.
-		limit, literal := getLiteralUint64(boundCountExpr)
 		aggregateDemand := allowDemand || rankOption == nil && literal && limit > 0
 		for i, agg := range ctx.aggregates {
 			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, aggregateDemand); err != nil {
@@ -5520,13 +5520,26 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 	}
 	resultSourceTag := ctx.projectTag
-	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
-		ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, notCacheable, boundOrderBys,
-		boundCountExpr, boundOffsetExpr, rankOption,
-	)
-	if deferScalarProjection {
+	// LIMIT 0 keeps the original bindings but never demands a projected row.
+	allowDemand = allowDemand || literal && limit == 0
+	var sortKeys []bool
+	var preProjectionOrderBys []*plan.OrderBySpec
+	var deferSetProjection bool
+	if !allowDemand && slices.ContainsFunc(ctx.projects, builder.hasDeferredSetSubquery) {
+		// DISTINCT consumes every slot. Otherwise only bound sort keys
+		// must be evaluated on rows that pagination may discard.
+		if ctx.isDistinct {
+			allowDemand = true
+		} else {
+			sortKeys = builder.requiredSortProjects(ctx, boundOrderBys)
+			preProjectionOrderBys, deferSetProjection = builder.canDeferCorrelatedSetProjection(
+				ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, boundOrderBys, sortKeys, rankOption,
+			)
+		}
+	}
+	if deferSetProjection {
 		// ORDER BY is proven to use only the current input. Select the output
-		// rows first, then evaluate scalar-set projections for those rows.
+		// rows first, then evaluate correlated set projections for those rows.
 		// Keep pagination on its own node even without ORDER BY. The domain
 		// builder may need the complete input below this boundary.
 		nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)
@@ -5535,18 +5548,17 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			node.Limit = boundCountExpr
 			node.Offset = boundOffsetExpr
 		}
-		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true)
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true, nil)
 		if err == nil && len(boundOrderBys) > 0 {
 			// Flattening the scalar creates joins that may reorder the selected
 			// rows. Restore the user-visible order after those joins.
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 	} else {
-		// append PROJECT node
 		if ctx.normalizeGroupingSetDistinct {
 			nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
 		} else {
-			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand, sortKeys)
 		}
 		if err != nil {
 			return
@@ -5575,15 +5587,15 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// append DISTINCT node
 		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
-			if len(boundOrderBys) > 0 {
-				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+		}
+
+		if len(boundOrderBys) > 0 && !singleton {
+			if ctx.isDistinct || builder.hasCorrelatedSet {
+				nodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, nodeID, boundOrderBys)
+				if err != nil {
 					return
 				}
 			}
-		}
-
-		// append SORT node (include limit, offset)
-		if len(boundOrderBys) > 0 && !singleton {
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 
@@ -10100,9 +10112,11 @@ func (builder *QueryBuilder) appendProjectionNode(
 	nodeID int32,
 	notCacheable bool,
 	allowDemand bool,
+	sortKeys []bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, allowDemand); err != nil {
+		required := allowDemand || sortKeys != nil && sortKeys[i]
+		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, required); err != nil {
 			return
 		}
 		ctx.projects[i] = proj
@@ -10186,11 +10200,9 @@ func (builder *QueryBuilder) appendSortNode(ctx *BindContext, nodeID int32, boun
 	}, ctx)
 }
 
-// appendDistinctOrderProjectionNode materializes derived DISTINCT ordering
-// expressions after duplicate elimination. This keeps the DISTINCT tuple
-// unchanged and preserves the column-only sort-key shape used by optimizer and
-// spill paths.
-func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
+// appendOrderProjectionNode computes derived keys from projected values,
+// after any DISTINCT. SORT and spill paths still receive column references.
+func (builder *QueryBuilder) appendOrderProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
 	boundOrderBys []*plan.OrderBySpec,
@@ -10214,7 +10226,6 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 	}
 
 	derivedByExpr := make(map[string]int32, len(boundOrderBys))
-	projectTags := map[int32]bool{ctx.projectTag: true}
 	notCacheable := false
 	for _, orderBy := range boundOrderBys {
 		orderExpr := orderBy.Expr
@@ -10223,8 +10234,18 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 			continue
 		}
 
-		if !containsOnlyTags(orderExpr, projectTags) {
-			return 0, 0, moerr.NewInternalError(builder.GetContext(), "DISTINCT ORDER BY expression escaped projection scope")
+		// Check source references, including the left operand of IN, before
+		// flattening adds its own tags above the SELECT projection.
+		var hasSub bool
+		err = visitExecutablePlanExprTree(orderExpr, func(e *Expr) error {
+			hasSub = hasSub || e.GetSub() != nil
+			if col := e.GetCol(); e.GetCorr() != nil || col != nil && col.RelPos != ctx.projectTag {
+				return moerr.NewInternalError(builder.GetContext(), "ORDER BY expression escaped projection scope")
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, 0, err
 		}
 		key, keyErr := projectExprKey(orderExpr)
 		if keyErr != nil {
@@ -10232,6 +10253,12 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 		}
 		pos, exists := derivedByExpr[key]
 		if !exists {
+			if hasSub {
+				nodeID, orderExpr, err = builder.flattenSubqueriesWithDemand(nodeID, orderExpr, ctx, true)
+				if err != nil {
+					return 0, 0, err
+				}
+			}
 			pos = int32(len(projects))
 			derivedByExpr[key] = pos
 			projects = append(projects, orderExpr)

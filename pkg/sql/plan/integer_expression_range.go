@@ -230,9 +230,9 @@ func integerRangesFromFilters(filters []*plan.Expr) integerColumnRanges {
 		fn := filter.GetF()
 		op := fn.Func.ObjName
 		right := fn.Args[1]
-		column := integerRangeColumn(fn.Args[0])
+		column := integerSourceColumn(fn.Args[0], false)
 		if column == nil {
-			column = integerRangeColumn(right)
+			column = integerSourceColumn(right, false)
 			right = fn.Args[0]
 			switch op {
 			case "<":
@@ -296,20 +296,29 @@ func integerRangesFromFilters(filters []*plan.Expr) integerColumnRanges {
 	return ranges
 }
 
-// A lossless integer cast preserves the ordering of its input column.
-func integerRangeColumn(expr *plan.Expr) *plan.Expr {
+// Lossless casts preserve both value and order. A constant shift preserves
+// order only, so it cannot supply the column for a filter bound. Prove that
+// every intermediate result fits before looking through either operation.
+func integerSourceColumn(expr *plan.Expr, orderOnly bool) *plan.Expr {
 	if _, ok := integerExpressionBounds(expr); !ok {
 		return nil
 	}
-	for expr != nil {
-		if col := expr.GetCol(); col != nil {
-			return expr
-		}
+	for expr.GetCol() == nil {
 		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 {
+		if fn == nil || len(fn.Args) != 2 {
 			return nil
 		}
-		expr = fn.Args[0]
+		name := fn.Func.ObjName
+		switch {
+		case name == "cast":
+			expr = fn.Args[0]
+		case orderOnly && (name == "+" || name == "-") && stripConstLiteralCasts(fn.Args[1]).GetLit() != nil:
+			expr = fn.Args[0]
+		case orderOnly && name == "+" && stripConstLiteralCasts(fn.Args[0]).GetLit() != nil:
+			expr = fn.Args[1]
+		default:
+			return nil
+		}
 	}
-	return nil
+	return expr
 }
