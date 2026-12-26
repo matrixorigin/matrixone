@@ -7825,6 +7825,7 @@ func strToSignedWithProc[T constraints.Signed](
 	var i uint64
 	var l = uint64(length)
 	isBinary := to.ArgumentIsBin(0)
+	// Complete decimal and scientific character input uses the assignment contract.
 	if mode.isAssignment() {
 		bitSize = integerAssignmentBitSize(to.GetType(), bitSize)
 		if isBinary && IsBinaryCharacterType(from.GetType()) {
@@ -9062,6 +9063,7 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 	var i uint64
 	var l = uint64(length)
 	isBinary := to.ArgumentIsBin(0)
+	// Complete decimal and scientific character input uses the assignment contract.
 	if mode.isAssignment() {
 		bitSize = integerAssignmentBitSize(to.GetType(), bitSize)
 		if isBinary && IsBinaryCharacterType(from.GetType()) {
