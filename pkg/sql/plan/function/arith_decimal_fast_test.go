@@ -2647,14 +2647,21 @@ func TestD256DivBatchIndependence(t *testing.T) {
 	// The low limb of -2^64 is zero. Its magnitude cannot be passed
 	// to the inline uint64 division kernel.
 	y := (types.Decimal256{B64_127: 1}).Minus()
-	for _, xs := range [][]types.Decimal256{{y}, {y, y}} {
+	x := types.Decimal256{B64_127: 1, B0_63: 1}
+	ys := []types.Decimal256{y, y}
+	for _, xs := range [][]types.Decimal256{{x}, {x, x}} {
 		out := make([]types.Decimal256, 2)
-		require.NoError(t, d256Div(xs, []types.Decimal256{y, y}, out, 27, 0, nulls.NewWithSize(2), true))
+		nuls := nulls.NewWithSize(2)
+		require.NoError(t, d256Div(xs, ys, out, 27, 0, nuls, true))
+		require.Equal(t, []types.Decimal256{one.Minus(), one.Minus()}, out)
+		require.NoError(t, d256Mod(xs, ys, out, 0, 0, nuls, true))
 		require.Equal(t, []types.Decimal256{one, one}, out)
+		ints := make([]int64, 2)
+		require.NoError(t, d256IntDiv(xs, ys, ints, 0, 0, nuls, true))
+		require.Equal(t, []int64{-1, -1}, ints)
 	}
 }
 
-// TestD256Mod_LargeValues tests D256 Mod with values outside D128 range (generic slow path).
 func TestD256Div(t *testing.T) {
 	t.Run("VecVec", func(t *testing.T) {
 		rng := rand.New(rand.NewSource(9))
