@@ -158,13 +158,14 @@ func Test_waitHAKeeperRunningLocked(t *testing.T) {
 
 func TestClusterReadinessDeadlines(t *testing.T) {
 	for _, tc := range []struct {
-		testing         bool
-		hakeeper, shard time.Duration
+		testing                bool
+		hakeeper, shard, retry time.Duration
 	}{
-		{false, 2 * time.Minute, 30 * time.Second},
-		{true, 5 * time.Minute, 5 * time.Minute},
+		{false, 2 * time.Minute, 30 * time.Second, time.Second},
+		{true, 5 * time.Minute, 5 * time.Minute, 100 * time.Millisecond},
 	} {
 		op := &operator{testing: tc.testing}
+		assert.Equal(t, tc.retry, op.readinessRetryInterval())
 		op.reset.logger = logutil.GetPanicLogger()
 		check := func(wait func(logservice.CNHAKeeperClient) error, budget time.Duration) {
 			t.Helper()

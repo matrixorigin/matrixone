@@ -62,6 +62,9 @@ func TestInformationSchemaColumnsDDL_UsesConnectorCompatibleDataType(t *testing.
 	ddl := InformationSchemaColumnsDataTypeDDL()
 	expr := "case when mo_show_visible_bin(mc.atttyp,2) = 'BOOL' then 'tinyint' else lower(split_part(split_part(coalesce(mo_show_visible_bin_enum(mc.atttyp,mc.attr_enum),mo_show_visible_bin(mc.atttyp,2)), '(', 1), ' ', 1)) end"
 	assert.Contains(t, ddl, expr+" as DATA_TYPE,")
+	assert.Equal(t, 2, strings.Count(ddl, "internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname)"))
+	assert.Contains(t, ddl, "WHEN 1002 then 'utf8mb4' WHEN 1001 then 'latin1'")
+	assert.Contains(t, ddl, "WHEN 1002 then 'utf8mb4_0900_ai_ci' WHEN 1001 then 'latin1_swedish_ci'")
 	assert.Equal(t, InformationSchemaColumnsDeclaredMetadataDDL(), strings.Replace(ddl, expr, historicalColumnsDataTypeSQL, 1))
 	assert.Contains(t, InformationSchemaColumnsDDL, historicalColumnsDataTypeSQL+" as DATA_TYPE,")
 	assert.Contains(t, InitInformationSchemaSysTables, ddl)

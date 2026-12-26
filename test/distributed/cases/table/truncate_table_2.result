@@ -143,7 +143,7 @@ truncate table span_info;
 no such table system.span_info
 use information_schema;
 truncate table key_column_usage ;
-internal error: do not have privilege to execute the statement
+no such table information_schema.key_column_usage
 truncate table columns;
 no such table information_schema.columns
 truncate table profiling;

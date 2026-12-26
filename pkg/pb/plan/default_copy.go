@@ -22,7 +22,7 @@ func CopyDefaultInto(dst, src *Default) *Default {
 	if src == nil {
 		return nil
 	}
-	*dst = Default{OriginString: src.OriginString, NullAbility: src.NullAbility}
+	*dst = Default{OriginString: src.OriginString, NullAbility: src.NullAbility, DefaultDropped: src.DefaultDropped}
 	if src.XXX_unrecognized != nil {
 		dst.XXX_unrecognized = append([]byte{}, src.XXX_unrecognized...)
 	}

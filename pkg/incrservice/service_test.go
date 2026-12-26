@@ -652,76 +652,36 @@ func TestCreateWithTxnAborted(t *testing.T) {
 }
 
 func TestDelete(t *testing.T) {
-	lazyDeleteInterval = time.Millisecond * 10
-	runServiceTests(
-		t,
-		2,
-		func(
-			ctx context.Context,
-			ss []*service,
-			ops []client.TxnOperator) {
-			s := ss[0]
-			op := ops[0]
-
-			def := newTestTableDef(2)
-			require.NoError(t, s.Create(ctx, 0, def, op))
-			require.NoError(t, op.Commit(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-
-			s2 := ss[1]
-			op2 := ops[1]
-			require.NoError(t, s.Delete(ctx, 0, op2))
-			require.NoError(t, op2.Commit(ctx))
-			waitStoreCachesCommitted(t, s2.store.(*memStore), 0)
+	for _, tc := range []struct {
+		name     string
+		peer     int
+		rollback bool
+	}{
+		{name: "local"},
+		{name: "other service", peer: 1},
+		{name: "rollback", rollback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+				require.NoError(t, ss[0].Create(ctx, 0, newTestTableDef(2), ops[0]))
+				require.NoError(t, ops[0].Commit(ctx))
+				store := ss[0].store.(*memStore)
+				owner := ss[tc.peer]
+				require.NoError(t, owner.Delete(ctx, 0, ops[1]))
+				owner.destroyTablesOnce(ctx)
+				checkStoreCachesCommitted(t, store, 2)
+				if tc.rollback {
+					require.NoError(t, ops[1].Rollback(ctx))
+					owner.destroyTablesOnce(ctx)
+					checkStoreCachesCommitted(t, store, 2)
+					return
+				}
+				require.NoError(t, ops[1].Commit(ctx))
+				owner.destroyTablesOnce(ctx)
+				checkStoreCachesCommitted(t, store, 0)
+			})
 		})
-}
-
-func TestDeleteWithTxnAborted(t *testing.T) {
-	lazyDeleteInterval = time.Millisecond * 10
-	runServiceTests(
-		t,
-		2,
-		func(
-			ctx context.Context,
-			ss []*service,
-			ops []client.TxnOperator) {
-			s := ss[0]
-			op := ops[0]
-
-			def := newTestTableDef(2)
-			require.NoError(t, s.Create(ctx, 0, def, op))
-			require.NoError(t, op.Commit(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-
-			op2 := ops[1]
-			require.NoError(t, s.Delete(ctx, 0, op2))
-			require.NoError(t, op2.Rollback(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-		})
-}
-
-func TestDeleteOnOtherService(t *testing.T) {
-	lazyDeleteInterval = time.Millisecond * 10
-	runServiceTests(
-		t,
-		2,
-		func(
-			ctx context.Context,
-			ss []*service,
-			ops []client.TxnOperator) {
-			s := ss[0]
-			op := ops[0]
-
-			def := newTestTableDef(2)
-			require.NoError(t, s.Create(ctx, 0, def, op))
-			require.NoError(t, op.Commit(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-
-			s2 := ss[1]
-			op2 := ops[1]
-			require.NoError(t, s2.Delete(ctx, 0, op2))
-			require.NoError(t, op2.Commit(ctx))
-		})
+	}
 }
 
 func TestForceSetOffset(t *testing.T) {
@@ -4401,21 +4361,6 @@ func TestPrivateAllocationBypassesBlockedPublicWorker(t *testing.T) {
 	})
 }
 
-func waitStoreCachesCommitted(
-	_ *testing.T,
-	store *memStore,
-	n int) {
-	for {
-		store.Lock()
-		if len(store.caches[0]) == n {
-			store.Unlock()
-			return
-		}
-		store.Unlock()
-		time.Sleep(time.Millisecond * 10)
-	}
-}
-
 func checkStoreCachesCommitted(
 	t *testing.T,
 	store *memStore,
@@ -4584,6 +4529,68 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, GeneratedIDs{First: 22, Last: 22}, last, "first explicit: the later generated column")
 		})
+}
+
+func TestMetadataCurrentValueDoesNotAllocateOnColdService(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+		const tableID uint64 = 73
+		def := []AutoColumn{{ColName: "MiXeD", Step: 1, Offset: 50}}
+		require.NoError(t, ss[0].Create(ctx, tableID, def, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		defer func() { _ = ops[1].Rollback(ctx) }()
+
+		store := ss[1].store
+		before, err := store.GetColumns(ctx, tableID, nil)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		offset := before[0].Offset
+
+		for range 2 {
+			got, err := ss[1].CurrentValue(WithAutoIncrementEpoch(ctx, 7, nil), tableID, "mixed")
+			require.NoError(t, err)
+			require.Equal(t, offset+1, got)
+		}
+		got, err := ss[1].CurrentValue(WithAutoIncrementEpoch(ctx, 7, nil), tableID, "missing")
+		require.NoError(t, err)
+		require.Zero(t, got)
+		ss[1].mu.Lock()
+		n := len(ss[1].mu.tables)
+		ss[1].mu.Unlock()
+		require.Zero(t, n)
+		after, err := store.GetColumns(ctx, tableID, nil)
+		require.NoError(t, err)
+		require.Equal(t, offset, after[0].Offset)
+	})
+}
+
+func TestMetadataCurrentValueDoesNotLoadPrivateReset(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+		const tableID uint64 = 74
+		s := ss[0]
+		require.NoError(t, s.Create(ctx, tableID, newTestTableDef(1), ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		defer func() { _ = ops[1].Rollback(ctx) }()
+		require.NoError(t, s.SetOffset(ctx, tableID, "auto_0", 50, ops[1]))
+
+		key := privateResetKey{txnID: string(ops[1].Txn().ID), tableID: tableID}
+		s.mu.Lock()
+		private := s.mu.private[key]
+		s.mu.Unlock()
+		lazy, ok := private.(*lazyPrivateTableCache)
+		require.True(t, ok)
+
+		got, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 7, ops[1]), tableID, "auto_0")
+		require.NoError(t, err)
+		require.Equal(t, uint64(51), got)
+		lazy.mu.Lock()
+		allocated := lazy.mu.cache != nil || lazy.mu.build != nil
+		lazy.mu.Unlock()
+		require.False(t, allocated)
+		cols, err := s.store.GetColumns(ctx, tableID, ops[1])
+		require.NoError(t, err)
+		require.Len(t, cols, 1)
+		require.Equal(t, uint64(50), cols[0].Offset)
+	})
 }
 
 func TestServiceCurrentValue(t *testing.T) {

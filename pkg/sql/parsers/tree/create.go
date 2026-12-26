@@ -1052,7 +1052,7 @@ func InheritedDefaults(table *planpb.TableDef) map[string]*planpb.Default {
 	for _, col := range table.GetCols() {
 		// The reconstructed CREATE omits DEFAULT for AUTO_INCREMENT, even
 		// when ALTER COLUMN SET DEFAULT bound an expression on the target.
-		if col == nil || col.Hidden || col.Typ.AutoIncr || col.Default.GetExpr() == nil {
+		if col == nil || col.Hidden || col.Typ.AutoIncr || (col.Default.GetExpr() == nil && !col.Default.GetDefaultDropped()) {
 			continue
 		}
 		if defaults == nil {
