@@ -81,7 +81,10 @@ a streaming DML sink supplies two eager consumers.
 The retained key projection scales with all inputs, including duplicates.
 A large projection can exhaust a restrictive spill quota even when the
 previous plan fit in memory. This fails the statement before publication.
-The caller can retry with sufficient temporary storage.
+The caller can retry with sufficient temporary storage. Streaming every
+reader directly would force a preserved hash build on all input ordinals
+even for compact input. Repeated narrow keys can then exhaust memory
+where replay and a small count table fit.
 
 This keeps the full payload out of the replay format. A single legal input
 row, for example five 15 MiB LONGTEXT fields, can exceed the 64 MiB replay
@@ -96,22 +99,42 @@ and use one SEMI join on the main table. Each physical target appears once.
 Use the statement snapshot and retain the real old RowID, PK, index keys
 and parent columns required by FK actions.
 
+A SEMI join on the complete hidden composite PK can match at most one
+stored row per candidate. The [row estimator](../../pkg/sql/plan/stats.go)
+recognizes direct equality on that opaque column as it already does for
+separate comparisons of all components. The inverse bound applies to
+ANTI joins. Comparing only a prefix gives no such bound. Without it a
+small batch can be estimated at half the table and trigger object writes
+for every affected partition and index. The estimate only informs costing.
+It never limits the rows read, checked or written.
+
 ## Writing and failure handling
 
-On an unpartitioned table a batch can pack a writer and a victim with the
-same real PK into one execution row. Each side has at most one such row.
-A FULL OUTER join preserves both unmatched sides. This keeps a same-PK update from
-doubling the rows sent to validation, index lookups and locks. For a heap,
-a partitioned target or a single input, concatenate the two sets with
-UNION ALL. Every missing image has typed NULLs, including its serialized
-index slots. Compute old index expressions before introducing those NULLs.
+A batch can pack a writer and a victim with the same real PK into one
+execution row. Each side has at most one such row. A FULL OUTER join
+preserves both unmatched sides. This avoids doubling the work of
+validation, index lookups and locks when replacing rows in place.
 
-A partitioned table can store the old and new image in different partitions,
-even for the same PK. Carry the old routing columns on the delete branch
-and the new ones on the insert branch. Bind those slots explicitly in the
-main update context. A missing new image cannot route the delete. Composite
-partition expressions use the existing identical old and new layouts to
-prune each action once, including its colocated index writes.
+For a partitioned target, packing requires a proof that PK equality
+determines every routing column. Use the existing
+[PK equality checks](../../pkg/sql/plan/primary_key_semantics.go) to
+exclude lossy comparisons and incomplete metadata. Each routing column
+then belongs to the non-null PK and a pair has identical routes. Use the
+new value if present and the stored value for a delete-only action.
+
+When a PK may move between partitions, concatenate deletes and inserts
+with UNION ALL and route each by its own image. Heaps and single inputs
+also use separate actions. Missing images have typed NULLs, including
+serialized index slots. Compute old index expressions before adding those
+NULLs. Bind routing slots explicitly in the main update context, including
+the layout used by colocated indexes.
+
+Each partition reader can probe the same exact IN list. For validation
+scans on multi-key REPLACE batches divide the existing key limit by the
+partition count, keeping at least one point lookup when enabled. This
+bounds repeated probes. When the distinct key count exceeds the limit,
+the filter lets the scan through and DEDUP still checks the rows. This
+can trade extra scan work for fewer lookups on sparse, large targets.
 
 The final DEDUP checks retain their old-key release lists. A remaining
 conflict fails the statement. Keep the existing lock targets on new and

@@ -115,4 +115,16 @@ select row_count();
 insert into routed values (4,1,10);
 select * from routed order by g,i;
 
+-- A paired action, a delete-only victim and an insert-only row share one batch.
+replace into routed values (1,9,11),(4,3,20),(4,4,40);
+select row_count();
+select * from routed order by g,i;
+
+-- An unchanged PK can move partitions when the routing column is independent.
+create table moving (g int,i int primary key,u int unique) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into moving values (1,1,10),(2,2,20);
+replace into moving values (3,1,20),(4,3,30);
+select row_count();
+select * from moving order by i;
+
 drop database replace_conflict_lookup_27141;

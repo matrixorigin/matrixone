@@ -439,6 +439,16 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		return oldCols
 	}
 
+	markValidationScan := func(id int32) {
+		builder.markDedupTargetScan(id)
+		if parts := len(tableDef.GetPartition().GetPartitionDefs()); ordered && parts > 1 {
+			if builder.replaceProbePartitions == nil {
+				builder.replaceProbePartitions = make(map[*plan.Node]int32, len(keys))
+			}
+			builder.replaceProbePartitions[builder.qry.Nodes[id]] = int32(parts)
+		}
+	}
+
 	// detect primary key confliction (skip for fake PK tables)
 	if !isFakePK {
 		scanTag := builder.genNewBindTag()
@@ -541,7 +551,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			dedupJoinCtx.OldColList = replaceDedupOldColList(oldPkPos)
 		}
 
-		builder.markDedupTargetScan(scanNodeID)
+		markValidationScan(scanNodeID)
 		dedupJoinNode := &plan.Node{
 			NodeType:          plan.Node_JOIN,
 			Children:          []int32{scanNodeID, lastNodeID},
@@ -627,7 +637,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 		oldPkPos := oldColName2Idx[idxTableDefs[i].Name+"."+catalog.IndexTableIndexColName]
 
-		builder.markDedupTargetScan(idxTableNodeID)
+		markValidationScan(idxTableNodeID)
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:          plan.Node_JOIN,
 			Children:          []int32{idxTableNodeID, lastNodeID},
@@ -939,8 +949,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	}
 
 	if len(routing) > 0 {
-		// The two UNION branches carry the routing values of their actual
-		// row after the image columns. Each action has one physical target.
+		// The trailing slots route each action by its actual image. A paired
+		// insert and delete always have the same routing values.
 		main := updateCtxList[0]
 		for i := len(fullProjList) - len(routing); i < len(fullProjList); i++ {
 			main.PartitionCols = append(main.PartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: int32(len(finalProjList))})

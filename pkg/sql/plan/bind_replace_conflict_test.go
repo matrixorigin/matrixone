@@ -17,6 +17,8 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/stretchr/testify/require"
@@ -165,6 +167,22 @@ func TestReplacePayloadStaysOutOfKeyReplay(t *testing.T) {
 	require.Equal(t, 1, replays)
 	require.Equal(t, 1, builds)
 	require.Equal(t, 1, actionJoins)
+}
+
+func TestReplacePKDeterminesRoute(t *testing.T) {
+	integer := planpb.Type{Id: int32(types.T_int32)}
+	table := &TableDef{
+		Cols: []*ColDef{{Name: "g", Typ: integer}, {Name: "p", Typ: integer}, {Name: "i", Typ: integer}},
+		Pkey: &planpb.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: []string{"i", "g"}},
+	}
+	require.True(t, replacePKDeterminesRoute(table, nil))
+	require.True(t, replacePKDeterminesRoute(table, []int32{0}))
+	require.True(t, replacePKDeterminesRoute(table, []int32{0, 2}))
+	require.False(t, replacePKDeterminesRoute(table, []int32{0, 1}))
+	table.Cols[0].Typ.Id = int32(types.T_float64)
+	require.False(t, replacePKDeterminesRoute(table, []int32{0}), "SQL equality can collapse signed zeros")
+	table.Pkey.Names = nil
+	require.False(t, replacePKDeterminesRoute(table, []int32{2}), "missing composite key metadata")
 }
 
 func expressionContainsFunction(expr *planpb.Expr, name string) bool {

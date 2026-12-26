@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -227,17 +229,21 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 			return 0, nil, err
 		}
 	}
-	// A PK need not determine the physical partition. Keep partitioned
-	// actions separate so each is routed by the image it writes or deletes.
-	if ordered && keys[0].index < 0 && len(routing) == 0 {
+	// A delete-only action must route by its stored image even when the
+	// new row that caused the conflict was itself displaced.
+	imageWidth := len(cols)
+	for _, pos := range routing {
+		cols = append(cols, GetColExpr(table.Cols[pos].Typ, oldTag, pos))
+	}
+	if ordered && keys[0].index < 0 && replacePKDeterminesRoute(table, routing) {
 		oldPK := oldPos[table.Name+"."+table.Pkey.PkeyColName][1]
-		return builder.packReplaceByPK(ctx, writers, writerTag, victims, outputTag, cols, source.ordinal, keys[0].pos, oldPK)
+		return builder.packReplaceByPK(ctx, writers, writerTag, victims, outputTag, cols, source.ordinal, keys[0].pos, oldPK, routing)
 	}
 
 	// The existing delete-only convention uses a NULL new PK. Mask all
 	// new index keys as well, including the serialized non-unique ones.
-	inserts := make([]*Expr, len(cols))
-	for i, e := range cols {
+	inserts := make([]*Expr, imageWidth, len(cols))
+	for i, e := range cols[:imageWidth] {
 		if i < len(newCols) {
 			inserts[i] = GetColExpr(e.Typ, writerTag, int32(i))
 			cols[i] = typedNullExpr(e.Typ)
@@ -248,9 +254,7 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 	// Keep routing independent of NULL placeholders, including a NULL
 	// partition column on a real row. The input slots follow schema order.
 	for _, pos := range routing {
-		typ := table.Cols[pos].Typ
-		cols = append(cols, GetColExpr(typ, oldTag, pos))
-		inserts = append(inserts, GetColExpr(typ, writerTag, pos))
+		inserts = append(inserts, GetColExpr(table.Cols[pos].Typ, writerTag, pos))
 	}
 	del := builder.replaceProject(ctx, victims, cols)
 	ins := builder.replaceProject(ctx, writers, inserts)
@@ -259,11 +263,29 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 	return result, builder.qry.Nodes[result].ProjectList, nil
 }
 
+// A real PK can stay unchanged across a partition move. Only combine
+// images when PK equality proves equality of every routing input.
+func replacePKDeterminesRoute(table *TableDef, routing []int32) bool {
+	if len(routing) == 0 {
+		return true
+	}
+	pk, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(table)
+	if !ok {
+		return false
+	}
+	for _, pos := range routing {
+		if !slices.Contains(pk, pos) {
+			return false
+		}
+	}
+	return true
+}
+
 // Each real PK occurs at most once on either side. Pairing equal PKs lets a
 // replacement travel through validation, index lookups and locks once. Both
 // sets have already been decided. Unmatched actions keep a NULL opposite image.
 func (builder *QueryBuilder) packReplaceByPK(
-	ctx *BindContext, writers, writerTag, victims, outputTag int32, cols []*Expr, width, newPK, oldPK int32,
+	ctx *BindContext, writers, writerTag, victims, outputTag int32, cols []*Expr, width, newPK, oldPK int32, routing []int32,
 ) (int32, []*Expr, error) {
 	old := builder.replaceProject(ctx, victims, cols[width:])
 	tag := builder.qry.Nodes[old].BindingTags[0]
@@ -289,6 +311,17 @@ func (builder *QueryBuilder) packReplaceByPK(
 			images[i] = GetColExpr(typ, writerTag, int32(i))
 		} else {
 			images[i] = GetColExpr(typ, tag, int32(i)-width)
+		}
+	}
+	// Routing columns belong to the non-null PK. For a pair either image
+	// gives the same value. For an unmatched row only one side is present.
+	for i, pos := range routing {
+		slot := len(images) - len(routing) + i
+		images[slot], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*Expr{
+			GetColExpr(images[pos].Typ, writerTag, pos), images[slot],
+		})
+		if err != nil {
+			return 0, nil, err
 		}
 	}
 	id := builder.appendNode(&Node{
