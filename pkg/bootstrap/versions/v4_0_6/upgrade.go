@@ -32,12 +32,13 @@ func init() {
 	// collation and column statistics metadata for existing accounts.
 	// Offset 13 refreshes COLUMNS DATA_TYPE metadata.
 	// Offset 14 refreshes VIEWS and PARTITIONS for existing accounts.
+	// Offset 15 records retired AUTO_INCREMENT table IDs in the system catalog.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     14,
+		VersionOffset:     15,
 	}}
 }
 

@@ -429,6 +429,7 @@ mo_iceberg_publish_jobs
 mo_iceberg_refs
 mo_iceberg_residency_policy
 mo_iceberg_tables
+mo_increment_gc
 mo_index_update
 mo_indexes
 mo_iscp_log
@@ -558,6 +559,7 @@ mo_iceberg_publish_jobs
 mo_iceberg_refs
 mo_iceberg_residency_policy
 mo_iceberg_tables
+mo_increment_gc
 mo_index_update
 mo_indexes
 mo_iscp_log

@@ -652,76 +652,36 @@ func TestCreateWithTxnAborted(t *testing.T) {
 }
 
 func TestDelete(t *testing.T) {
-	lazyDeleteInterval = time.Millisecond * 10
-	runServiceTests(
-		t,
-		2,
-		func(
-			ctx context.Context,
-			ss []*service,
-			ops []client.TxnOperator) {
-			s := ss[0]
-			op := ops[0]
-
-			def := newTestTableDef(2)
-			require.NoError(t, s.Create(ctx, 0, def, op))
-			require.NoError(t, op.Commit(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-
-			s2 := ss[1]
-			op2 := ops[1]
-			require.NoError(t, s.Delete(ctx, 0, op2))
-			require.NoError(t, op2.Commit(ctx))
-			waitStoreCachesCommitted(t, s2.store.(*memStore), 0)
+	for _, tc := range []struct {
+		name     string
+		peer     int
+		rollback bool
+	}{
+		{name: "local"},
+		{name: "other service", peer: 1},
+		{name: "rollback", rollback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+				require.NoError(t, ss[0].Create(ctx, 0, newTestTableDef(2), ops[0]))
+				require.NoError(t, ops[0].Commit(ctx))
+				store := ss[0].store.(*memStore)
+				owner := ss[tc.peer]
+				require.NoError(t, owner.Delete(ctx, 0, ops[1]))
+				owner.destroyTablesOnce(ctx)
+				checkStoreCachesCommitted(t, store, 2)
+				if tc.rollback {
+					require.NoError(t, ops[1].Rollback(ctx))
+					owner.destroyTablesOnce(ctx)
+					checkStoreCachesCommitted(t, store, 2)
+					return
+				}
+				require.NoError(t, ops[1].Commit(ctx))
+				owner.destroyTablesOnce(ctx)
+				checkStoreCachesCommitted(t, store, 0)
+			})
 		})
-}
-
-func TestDeleteWithTxnAborted(t *testing.T) {
-	lazyDeleteInterval = time.Millisecond * 10
-	runServiceTests(
-		t,
-		2,
-		func(
-			ctx context.Context,
-			ss []*service,
-			ops []client.TxnOperator) {
-			s := ss[0]
-			op := ops[0]
-
-			def := newTestTableDef(2)
-			require.NoError(t, s.Create(ctx, 0, def, op))
-			require.NoError(t, op.Commit(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-
-			op2 := ops[1]
-			require.NoError(t, s.Delete(ctx, 0, op2))
-			require.NoError(t, op2.Rollback(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-		})
-}
-
-func TestDeleteOnOtherService(t *testing.T) {
-	lazyDeleteInterval = time.Millisecond * 10
-	runServiceTests(
-		t,
-		2,
-		func(
-			ctx context.Context,
-			ss []*service,
-			ops []client.TxnOperator) {
-			s := ss[0]
-			op := ops[0]
-
-			def := newTestTableDef(2)
-			require.NoError(t, s.Create(ctx, 0, def, op))
-			require.NoError(t, op.Commit(ctx))
-			checkStoreCachesCommitted(t, s.store.(*memStore), 2)
-
-			s2 := ss[1]
-			op2 := ops[1]
-			require.NoError(t, s2.Delete(ctx, 0, op2))
-			require.NoError(t, op2.Commit(ctx))
-		})
+	}
 }
 
 func TestForceSetOffset(t *testing.T) {
@@ -4399,21 +4359,6 @@ func TestPrivateAllocationBypassesBlockedPublicWorker(t *testing.T) {
 		release()
 		require.NoError(t, <-publicDone)
 	})
-}
-
-func waitStoreCachesCommitted(
-	_ *testing.T,
-	store *memStore,
-	n int) {
-	for {
-		store.Lock()
-		if len(store.caches[0]) == n {
-			store.Unlock()
-			return
-		}
-		store.Unlock()
-		time.Sleep(time.Millisecond * 10)
-	}
 }
 
 func checkStoreCachesCommitted(
