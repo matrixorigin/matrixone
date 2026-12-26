@@ -18,6 +18,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
@@ -460,6 +461,11 @@ def _rows_to_batch(rows, source_schema, schema):
                     values = [None if v is None else bool(v) for v in values]
                 source = pa.array(values, type=source_type, safe=True)
                 array = source.cast(f.type, safe=True)
+                if pa.types.is_decimal(source_type) and pa.types.is_floating(f.type):
+                    # Casting back to the original scale would hide rounding (e.g. 0.1).
+                    for value, converted in zip(values, array):
+                        if value is not None and Decimal.from_float(converted.as_py()) != value:
+                            raise ValueError("Lossy decimal-to-float conversion in result column %s" % f.name)
                 if pa.types.is_timestamp(source.type) and pa.types.is_date(f.type):
                     if not array.cast(source.type, safe=True).equals(source):
                         raise ValueError("Lossy timestamp-to-date conversion in result column %s" % f.name)
