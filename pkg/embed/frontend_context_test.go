@@ -745,7 +745,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			_, err = update.ExecContext(ctx, 1)
 			noDefault(err)
 			for _, query := range []string{insert, "insert into dst select 2, default(v) from dst where id=1",
-				"update dst set v=default(v) where id=1", "replace into dst(id) values (1)"} {
+				"update dst set v=default(v) where id=1", "update dst set v=default order by id limit 1",
+				"replace into dst(id) values (1)"} {
 				_, err = conn.ExecContext(ctx, query)
 				noDefault(err)
 			}
@@ -760,7 +761,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(v) from dst").Scan(&count, &sum))
 			require.Equal(t, 3, count)
 			require.Equal(t, 7, sum)
-			exec(t, "update ignore dst set v=default where id=1")
+			exec(t, "update ignore dst set v=default order by id limit 1")
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
 			require.Equal(t, sql.NullInt64{Valid: true}, v)
 			exec(t, "alter table dst alter column v set default NULL")

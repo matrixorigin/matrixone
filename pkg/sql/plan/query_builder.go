@@ -10474,6 +10474,12 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		return nodeID, nil
 	}
 	for i, expr := range ctx.projects[:resultLen] {
+		// UPDATE resolves DEFAULT against its target column after row
+		// selection. Forward the marker itself, not its boolean slot.
+		if isDefaultValExpr(expr) {
+			ctx.results = append(ctx.results, expr)
+			continue
+		}
 		pos := int32(i)
 		if materialize && ambiguousSetDisplay(expr) {
 			member, err := builder.materializedSetBitmap(GetColExpr(expr.Typ, sourceTag, pos), expr.GetF().Args[1].Typ)
