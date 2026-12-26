@@ -19,6 +19,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"iter"
 	"math/rand"
 	"slices"
 	"sync"
@@ -176,6 +177,38 @@ func (a *MergeScheduler) Stop() {
 		}
 		<-a.stopRecv
 	}
+}
+
+// ReconcileAfterReplay runs with the catalog notifier detached and writes
+// still disabled. Replay bypasses the normal table commit notifications.
+func (a *MergeScheduler) ReconcileAfterReplay(tables iter.Seq[catalog.MergeTable]) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if !a.stopped.Load() {
+		return moerr.NewInternalErrorNoCtx("cannot reconcile a running merge scheduler")
+	}
+
+	// Reuse the existing supporters so pauses, retries and in-flight tasks
+	// survive promotion. Never hold objectOpsMu while walking the catalog.
+	live := make(map[uint64]struct{}, len(a.supps))
+	for table := range tables {
+		live[table.ID()] = struct{}{}
+		a.handleAddTable(table)
+	}
+	for id, supp := range a.supps {
+		if _, ok := live[id]; !ok {
+			heap.Remove(&a.pq, supp.todo.index)
+			delete(a.supps, id)
+		}
+	}
+
+	// Registration consumed every live table's count. Remaining IDs have
+	// no table in the recovered catalog and cannot receive a later commit.
+	a.objectOpsMu.Lock()
+	clear(a.pendingObjectOps)
+	a.changedTables = nil
+	a.objectOpsMu.Unlock()
+	return nil
 }
 
 func (a *MergeScheduler) Start() {
@@ -767,6 +800,7 @@ func (pq *todoPQ) Push(x any) {
 func (pq *todoPQ) Pop() any {
 	n := len(*pq)
 	item := (*pq)[n-1]
+	(*pq)[n-1] = nil
 	item.index = -1
 	*pq = (*pq)[0 : n-1]
 	return item

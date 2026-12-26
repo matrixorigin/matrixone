@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
@@ -55,5 +57,31 @@ func TestCommitReplayTxn(t *testing.T) {
 	err := errors.New("commit failed")
 	require.PanicsWithError(t, err.Error(), func() {
 		commitReplayTxn(context.Background(), testReplayCommitter{err: err})
+	})
+}
+
+func TestPromotionWaitsForReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		replay := newReplayCtl(nil, driver.ReplayMode_ReplayForever, nil)
+		db := &DB{ReplayCtl: replay}
+		WithTxnMode(DBTxnMode_Replay)(db)
+		ctl := &Controller{db: db}
+		ctx, cancel := context.WithCancel(t.Context())
+		cmd := newControlCmd(ctx, ControlCmd_ToWriteMode, "")
+		go ctl.handleToWriteCmd(cmd)
+		synctest.Wait()
+		require.Equal(t, driver.ReplayMode_ReplayForWrite, replay.GetMode())
+		cancel()
+		cmd.WaitDone()
+		require.ErrorIs(t, cmd.Error(), context.Canceled)
+		require.Same(t, replay, db.ReplayCtl)
+
+		// A failed replay must stop the retry before it enables writes.
+		failure := errors.New("replay failed")
+		replay.Done(failure)
+		cmd = newControlCmd(t.Context(), ControlCmd_ToWriteMode, "")
+		ctl.handleToWriteCmd(cmd)
+		require.ErrorIs(t, cmd.Error(), failure)
+		require.True(t, db.IsReplayMode())
 	})
 }

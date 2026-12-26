@@ -90,22 +90,24 @@ func CanAddCronJob(name string, isWriteModeDB, skipMode bool) bool {
 	return false
 }
 
+func cronJobEnabled(db *DB, name string) bool {
+	return name != CronJobs_Name_GCDisk || !db.Opts.GCCfg.DisableGC
+}
+
 func AddCronJobs(db *DB) (err error) {
 	if objectio.SimpleInjected(objectio.FJ_CronJobsOpen) {
 		return ErrCronJobsOpen
 	}
-	isWriteMode := db.IsWriteMode()
-	if isWriteMode {
-		for _, name := range CronJobs_Open_WriteMode {
-			if err = AddCronJob(db, name, false); err != nil {
-				return
-			}
+	jobs := CronJobs_Open_ReplayMode
+	if db.IsWriteMode() {
+		jobs = CronJobs_Open_WriteMode
+	}
+	for _, name := range jobs {
+		if !cronJobEnabled(db, name) {
+			continue
 		}
-	} else {
-		for _, name := range CronJobs_Open_ReplayMode {
-			if err = AddCronJob(db, name, false); err != nil {
-				return
-			}
+		if err = AddCronJob(db, name, false); err != nil {
+			return
 		}
 	}
 	if db.Opts.CheckpointCfg.MetadataCheckInterval > 0 {
@@ -265,6 +267,9 @@ func RemoveCronJob(db *DB, name string) {
 
 func CheckCronJobs(db *DB, expectMode DBTxnMode) (err error) {
 	for name, spec := range CronJobs_Spec {
+		if !cronJobEnabled(db, name) {
+			continue
+		}
 		if (expectMode.IsWriteMode() && spec[1]) || (expectMode.IsReplayMode() && spec[3]) {
 			if job := db.CronJobs.GetJob(name); job == nil {
 				err = moerr.NewInternalErrorNoCtxf("missing cron job %s in %s mode", name, expectMode)

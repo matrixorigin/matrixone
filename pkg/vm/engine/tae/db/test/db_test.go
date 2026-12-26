@@ -13038,6 +13038,116 @@ func prepareTxnModeSwitchWithInflightTxn(
 	return tae, txn, rel, schema.Name
 }
 
+func TestTxnModeSwitchDrainsWALBeforeMerge(t *testing.T) {
+	ctx := t.Context()
+	opts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(nil))
+	writer := testutil.NewTestEngine(ctx, ModuleName+"-writer", t, opts)
+	defer writer.Close()
+	writer.TxnServer = newTestTxnServer(t)
+	replicaOpts := config.WithLongScanAndCKPOpts(nil, options.WithWalClientFactory(opts.WalClientFactory))
+	replica := testutil.NewReplayTestEngine(ctx, ModuleName+"-replica", t, replicaOpts)
+	defer replica.Close()
+	replica.TxnServer = newTestTxnServer(t)
+	require.NotNil(t, replica.ReplayCtl)
+
+	// Commit after the replica has constructed its scheduler. Promotion must
+	// drain the shared WAL before taking the snapshot, even if replay lags.
+	schema := catalog.MockSchema(1, -1)
+	schema.Name = "post_start"
+	txn, _, rel := testutil.CreateRelationNoCommit(t, writer.DB, "promotion", schema, true)
+	id := rel.GetMeta().(*catalog.TableEntry).ID
+	require.NoError(t, txn.Commit(ctx))
+	require.NoError(t, writer.SwitchTxnMode(ctx, 1, "todo"))
+	require.NoError(t, replica.SwitchTxnMode(ctx, 2, "todo"))
+	require.True(t, replica.IsWriteMode())
+	require.NoError(t, db.CheckCronJobs(replica.DB, db.DBTxnMode_Write))
+	require.Nil(t, replica.ReplayCtl)
+
+	txn, rel = testutil.GetRelation(t, 0, replica.DB, "promotion", schema.Name)
+	entry := rel.GetMeta().(*catalog.TableEntry)
+	require.Equal(t, id, entry.ID)
+	_, err := rel.CreateNonAppendableObject(false, nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(ctx))
+	ans, err := replica.MergeScheduler.Query(ctx, catalog.ToMergeTable(entry))
+	require.NoError(t, err)
+	require.False(t, ans.NotExists)
+}
+
+type rejectLocalTxnServer struct {
+	rpc.TxnServer
+	err error
+}
+
+func (s rejectLocalTxnServer) SwitchTxnHandleStateTo(int, ...rpc.ServerOption) error {
+	return s.err
+}
+
+func TestTxnModeSwitchPromotionRollback(t *testing.T) {
+	ctx := t.Context()
+	opts := config.WithLongScanAndCKPOpts(nil)
+	opts.GCCfg = &options.GCCfg{DisableGC: true}
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+	defer tae.Close()
+	server := newTestTxnServer(t)
+	tae.TxnServer = server
+	require.Nil(t, tae.CronJobs.GetJob(db.CronJobs_Name_GCDisk))
+	require.NoError(t, tae.SwitchTxnMode(ctx, 1, "todo"))
+
+	// Reject the last step, after the writer services have been prepared.
+	rejected := errors.New("local handling rejected")
+	tae.TxnServer = rejectLocalTxnServer{TxnServer: server, err: rejected}
+	require.ErrorIs(t, tae.SwitchTxnMode(ctx, 2, "todo"), rejected)
+	require.True(t, tae.IsReplayMode())
+	require.True(t, tae.TxnMgr.IsReplayMode())
+	require.True(t, tae.DiskCleaner.IsReplayMode())
+	require.True(t, tae.BGFlusher.IsNoop())
+	require.NoError(t, db.CheckCronJobs(tae.DB, db.DBTxnMode_Replay))
+
+	tae.TxnServer = server
+	require.NoError(t, tae.SwitchTxnMode(ctx, 2, "todo"))
+	require.True(t, tae.IsWriteMode())
+	require.NoError(t, db.CheckCronJobs(tae.DB, db.DBTxnMode_Write))
+	require.Nil(t, tae.CronJobs.GetJob(db.CronJobs_Name_GCDisk))
+}
+
+func TestTxnModeSwitchReconcilesReplayedTables(t *testing.T) {
+	ctx := t.Context()
+	tae, txn, rel, _ := prepareTxnModeSwitchWithInflightTxn(t)
+	defer tae.Close()
+	old := rel.GetMeta().(*catalog.TableEntry)
+	require.NoError(t, txn.Commit(ctx))
+	tae.MergeScheduler.PauseTable(catalog.ToMergeTable(old))
+	require.NoError(t, tae.SwitchTxnMode(ctx, 1, "todo"))
+
+	// WAL replay applies MVCC nodes directly while notifications are detached.
+	ts := tae.TxnMgr.Now()
+	replay := txnbase.NewTxn(nil, nil, []byte("replay-ddl"), ts, ts)
+	require.NoError(t, replay.ToPreparingLocked(tae.TxnMgr.Now()))
+	db := old.GetDB()
+	_, _, err := db.DropTableEntryByID(old.ID, replay)
+	require.NoError(t, err)
+	created := catalog.NewTableEntry(db, catalog.MockSchema(1, -1), replay, nil)
+	for i, entry := range []*catalog.TableEntry{old, created} {
+		require.NoError(t, entry.PrepareCommit())
+		cmd, err := entry.MakeCommand(uint32(i))
+		require.NoError(t, err)
+		tae.Catalog.ReplayCmd(cmd, nil)
+		cmd.ApplyCommit()
+	}
+	require.True(t, old.HasDropCommitted())
+	live, err := db.GetTableEntryByID(created.ID)
+	require.NoError(t, err)
+	require.True(t, live.IsActive())
+
+	require.NoError(t, tae.SwitchTxnMode(ctx, 2, "todo"))
+	for _, entry := range []*catalog.TableEntry{live, old} {
+		ans, err := tae.MergeScheduler.Query(ctx, catalog.ToMergeTable(entry))
+		require.NoError(t, err)
+		assert.Equal(t, entry == old, ans.NotExists, "table %d", entry.ID)
+	}
+}
+
 func TestTxnModeSwitchDrainsInflightCatalogEvents(t *testing.T) {
 	ctx := context.Background()
 	tae, txn, rel, _ := prepareTxnModeSwitchWithInflightTxn(t)

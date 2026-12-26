@@ -106,18 +106,21 @@ func (ctl *replayCtl) Stop() (err error) {
 	return
 }
 
-func (ctl *replayCtl) StopForWrite() (err error) {
+func (ctl *replayCtl) StopForWrite(ctx context.Context) error {
 	ctl.mode.Store(int32(driver.ReplayMode_ReplayForWrite))
-	ctl.Wait()
+	select {
+	case <-ctx.Done():
+		// Leave the reader attached so a retry or Close can still join it.
+		return context.Cause(ctx)
+	case <-ctl.doneCh:
+	}
 	// here cancel has no effect, just close the channel
 	if ctl.causeCancel != nil {
 		ctl.causeCancel(nil)
 		ctl.causeCancel = nil
 	}
 
-	// nil means no error
-	err = ctl.err
-	return
+	return ctl.err
 }
 
 func (ctl *replayCtl) GetMode() driver.ReplayMode {

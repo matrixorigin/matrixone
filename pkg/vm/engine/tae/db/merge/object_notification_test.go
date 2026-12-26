@@ -281,6 +281,41 @@ func TestObjectOpsDeferredSurvivesRestart(t *testing.T) {
 	require.Equal(t, 1, sched.supps[table.ID()].objectOperations)
 }
 
+func TestObjectOpsAfterReplay(t *testing.T) {
+	kept := newObjectOpsTestTable(1, 1001)
+	dropped := newObjectOpsTestTable(1, 1002)
+	created := newObjectOpsTestTable(1, 1003)
+	orphan := newObjectOpsTestTable(1, 1004)
+	sched := newObjectOpsTestScheduler(kept, dropped)
+	original := sched.supps[kept.ID()]
+	original.paused = true
+	original.AddTask()
+	for _, table := range []catalog.MergeTable{kept, created, orphan} {
+		sched.OnCreateNonAppendObject(table)
+	}
+	sched.drainPendingObjectOps()
+	require.Len(t, sched.pendingObjectOps, 2)
+
+	source := &dummyCatalogSource{initTables: []catalog.MergeTable{kept, created}}
+	require.NoError(t, sched.ReconcileAfterReplay(source.InitSource()))
+	require.Len(t, sched.supps, 2)
+	require.Len(t, sched.pq, 2)
+	require.NotContains(t, sched.supps, dropped.ID())
+	require.Same(t, original, sched.supps[kept.ID()])
+	require.True(t, original.paused)
+	require.EqualValues(t, 1, original.mergingTaskCnt.Load())
+	require.Equal(t, 1, original.objectOperations)
+	require.Equal(t, 1, sched.supps[created.ID()].objectOperations)
+	require.Empty(t, sched.pendingObjectOps)
+	require.Empty(t, sched.changedTables)
+
+	sched.Start()
+	defer sched.Stop()
+	require.Error(t, sched.ReconcileAfterReplay(source.InitSource()))
+	require.False(t, requireQuery(t, sched, kept).AutoMergeOn)
+	require.False(t, requireQuery(t, sched, created).NotExists)
+}
+
 func TestObjectOpsConcurrentProducers(t *testing.T) {
 	first := newObjectOpsTestTable(1, 1001)
 	second := newObjectOpsTestTable(1, 1002)
