@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -1218,10 +1217,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		if err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx); err != nil {
 			return 0, err
 		}
-		for _, id := range slices.Sorted(maps.Keys(delCtx.replaceActions)) {
-			if err := builder.appendReplaceSetNull(bindCtx, delCtx, delCtx.replaceActions[id]); err != nil {
-				return 0, err
-			}
+		if err := builder.appendReplaceActions(bindCtx, delCtx); err != nil {
+			return 0, err
 		}
 
 		lastNodeID = appendSinkScanNode(builder, bindCtx, sharedStep)
@@ -1606,161 +1603,4 @@ func replaceFunctionPreservesNull(fn *plan.Function) bool {
 		return false
 	}
 	return strings.Contains(strings.ToLower(fn.GetFunc().GetObjName()), "cast")
-}
-
-// A child can be reached through different parents of the same cascade.
-// Bind the update once, after the delete streams for all paths are complete.
-type replaceNullTarget struct {
-	ref     *ObjectRef
-	table   *TableDef
-	rowID   int
-	matches []replaceNullMatch
-}
-
-type replaceNullMatch struct {
-	parent *TableDef
-	fk     *plan.ForeignKeyDef
-	root   bool
-}
-
-func (builder *QueryBuilder) appendReplaceSetNull(
-	bindCtx *BindContext, root *dmlPlanCtx, target *replaceNullTarget,
-) error {
-	ctx := builder.GetContext()
-	builder.qry.HasForeignKeyAction = true
-	child := target.table
-	childTag := builder.genNewBindTag()
-	node := builder.appendNode(&Node{
-		NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{}, ObjRef: target.ref,
-		TableDef: CloneTableDefForPlan(child, true), BindingTags: []int32{childTag},
-	}, bindCtx)
-	project := make([]*Expr, len(child.Cols))
-	for i, col := range child.Cols {
-		project[i] = GetColExpr(col.Typ, childTag, int32(i))
-	}
-	// A semi join suffices for one constraint. For multiple constraints
-	// keep one boolean per match, never a Cartesian product of parent rows.
-	var matches []*Expr
-	columns := make(map[uint64][]*Expr)
-	for _, m := range target.matches {
-		step := root.sourceStep
-		if !m.root {
-			sink, ok := builder.deleteNode[m.parent.TblId]
-			if !ok {
-				return moerr.NewInternalErrorf(ctx, "missing cascade for %s", m.parent.Name)
-			}
-			step = int32(getStepByNodeId(builder, sink))
-		}
-		if step < 0 {
-			return moerr.NewInternalErrorf(ctx, "missing delete source for %s", m.parent.Name)
-		}
-		parentTag := builder.genNewBindTag()
-		parent := builder.appendTaggedSinkScan(bindCtx, step, parentTag)
-		if len(m.fk.Cols) == 0 || len(m.fk.Cols) != len(m.fk.ForeignCols) {
-			return moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
-		}
-		conds := make([]*Expr, len(m.fk.Cols))
-		for i, id := range m.fk.Cols {
-			left := slices.IndexFunc(child.Cols, func(col *ColDef) bool { return col.ColId == id })
-			right := slices.IndexFunc(m.parent.Cols, func(col *ColDef) bool { return col.ColId == m.fk.ForeignCols[i] })
-			if left < 0 || right < 0 {
-				return moerr.NewInternalErrorf(ctx, "missing foreign key column for %s", child.Name)
-			}
-			eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{
-				DeepCopyExpr(project[left]),
-				GetColExpr(m.parent.Cols[right].Typ, parentTag, int32(right)),
-			})
-			if err != nil {
-				return err
-			}
-			conds[i] = eq
-		}
-		var marker *Expr
-		if len(target.matches) == 1 {
-			node = builder.appendNode(&Node{
-				NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
-				Children: []int32{node, parent}, OnList: conds,
-			}, bindCtx)
-		} else {
-			var err error
-			node, marker, err = builder.insertMarkJoinWithNullablePredicates(node, parent, conds, nil, false, true, bindCtx)
-			if err != nil {
-				return err
-			}
-			matches = append(matches, marker)
-		}
-		for _, id := range m.fk.Cols {
-			columns[id] = append(columns[id], marker)
-		}
-	}
-	if len(matches) > 0 {
-		anyMatch, err := combinePlanDisjunction(ctx, matches)
-		if err != nil {
-			return err
-		}
-		node = builder.appendNode(&Node{NodeType: plan.Node_FILTER, Children: []int32{node}, FilterList: []*Expr{anyMatch}}, bindCtx)
-	}
-	updates := make(map[string]int, len(columns))
-	for i, col := range child.Cols {
-		markers, ok := columns[col.ColId]
-		if !ok {
-			continue
-		}
-		value := &Expr{Typ: col.Typ, Expr: &plan.Expr_Lit{Lit: &Const{Isnull: true}}}
-		if len(matches) > 0 {
-			matched, err := combinePlanDisjunction(ctx, DeepCopyExprList(markers))
-			if err != nil {
-				return err
-			}
-			value, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{matched, value, DeepCopyExpr(project[i])})
-			if err != nil {
-				return err
-			}
-		}
-		updates[col.Name] = len(project)
-		project = append(project, value)
-	}
-	// A row removed by any path cannot be written back by SET NULL.
-	var excluded []int32
-	if child.TblId == root.tableDef.TblId {
-		excluded = append(excluded, root.sourceStep)
-	}
-	if sink, ok := builder.deleteNode[child.TblId]; ok {
-		excluded = append(excluded, int32(getStepByNodeId(builder, sink)))
-	}
-	for _, step := range excluded {
-		if step < 0 || target.rowID < 0 {
-			return moerr.NewInternalErrorf(ctx, "missing row IDs for %s", child.Name)
-		}
-		tag := builder.genNewBindTag()
-		deleted := builder.appendTaggedSinkScan(bindCtx, step, tag)
-		row := project[target.rowID]
-		equal, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{
-			DeepCopyExpr(row), GetColExpr(row.Typ, tag, int32(target.rowID)),
-		})
-		if err != nil {
-			return err
-		}
-		node = builder.appendNode(&Node{
-			NodeType: plan.Node_JOIN, JoinType: plan.Node_ANTI, Children: []int32{node, deleted}, OnList: []*Expr{equal},
-		}, bindCtx)
-	}
-	tag := builder.genNewBindTag()
-	node = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{node}, ProjectList: project, BindingTags: []int32{tag}}, bindCtx)
-	sink := appendSinkNodeWithTag(builder, bindCtx, node, tag)
-	builder.preserveSinkProjection[sink] = struct{}{}
-	up := getDmlPlanCtx()
-	defer putDmlPlanCtx(up)
-	up.objRef = target.ref
-	up.tableDef = child
-	up.updateColLength = len(updates)
-	up.updateColPosMap = updates
-	up.rowIdPos = target.rowID
-	up.sourceStep = builder.appendStep(sink)
-	up.isFkRecursionCall = true
-	up.fkActionRoot = root.tableDef.TblId
-	up.replaceActions = root.replaceActions
-	up.updatePkCol = false
-	up.preserveUpdateSourceProjection = true
-	return buildUpdatePlans(builder.compCtx, builder, bindCtx, up, false, false)
 }

@@ -318,6 +318,64 @@ type updateParentForeignKey struct {
 	fk            *plan.ForeignKeyDef
 }
 
+func (builder *QueryBuilder) affectedUpdateParentKeys(
+	bindCtx *BindContext, tableDef *plan.TableDef, changed func(uint64) bool, ignore bool,
+) ([]updateParentForeignKey, error) {
+	affected := make([]updateParentForeignKey, 0)
+	visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
+	for _, childTableID := range tableDef.RefChildTbls {
+		if childTableID == 0 {
+			childTableID = tableDef.TblId
+		}
+		if _, ok := visited[childTableID]; ok {
+			continue
+		}
+		visited[childTableID] = struct{}{}
+
+		childObjRef, childTableDef, err := builder.compCtx.ResolveById(childTableID, bindCtx.snapshot)
+		if err != nil {
+			return nil, err
+		}
+		if childTableDef == nil {
+			return nil, moerr.NewInternalErrorf(
+				builder.GetContext(),
+				"foreign-key child table %d not found",
+				childTableID,
+			)
+		}
+
+		for _, fk := range childTableDef.Fkeys {
+			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
+				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
+			if !referencesCurrentTable {
+				continue
+			}
+			for _, parentColID := range fk.ForeignCols {
+				if changed(parentColID) {
+					if ignore {
+						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
+							return nil, err
+						}
+					}
+					affected = append(affected, updateParentForeignKey{
+						childObjRef:   childObjRef,
+						childTableDef: childTableDef,
+						fk:            fk,
+					})
+					break
+				}
+			}
+		}
+	}
+	sort.SliceStable(affected, func(i, j int) bool {
+		if affected[i].childTableDef.TblId != affected[j].childTableDef.TblId {
+			return affected[i].childTableDef.TblId < affected[j].childTableDef.TblId
+		}
+		return affected[i].fk.Name < affected[j].fk.Name
+	})
+	return affected, nil
+}
+
 func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 	bindCtx *BindContext,
 	tableDef *plan.TableDef,
@@ -337,58 +395,13 @@ func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 		parentColIDToName[col.ColId] = col.Name
 	}
 
-	affected := make([]updateParentForeignKey, 0)
-	visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
-	for _, childTableID := range tableDef.RefChildTbls {
-		if childTableID == 0 {
-			childTableID = tableDef.TblId
-		}
-		if _, ok := visited[childTableID]; ok {
-			continue
-		}
-		visited[childTableID] = struct{}{}
-
-		childObjRef, childTableDef, err := builder.compCtx.ResolveById(childTableID, bindCtx.snapshot)
-		if err != nil {
-			return 0, 0, err
-		}
-		if childTableDef == nil {
-			return 0, 0, moerr.NewInternalErrorf(
-				builder.GetContext(),
-				"foreign-key child table %d not found",
-				childTableID,
-			)
-		}
-
-		for _, fk := range childTableDef.Fkeys {
-			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
-				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-			if !referencesCurrentTable {
-				continue
-			}
-			for _, parentColID := range fk.ForeignCols {
-				if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
-					if ignore {
-						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
-							return 0, 0, err
-						}
-					}
-					affected = append(affected, updateParentForeignKey{
-						childObjRef:   childObjRef,
-						childTableDef: childTableDef,
-						fk:            fk,
-					})
-					break
-				}
-			}
-		}
+	affected, err := builder.affectedUpdateParentKeys(bindCtx, tableDef, func(id uint64) bool {
+		_, ok := newColName2Idx[alias+"."+parentColIDToName[id]]
+		return ok
+	}, ignore)
+	if err != nil {
+		return 0, 0, err
 	}
-	sort.SliceStable(affected, func(i, j int) bool {
-		if affected[i].childTableDef.TblId != affected[j].childTableDef.TblId {
-			return affected[i].childTableDef.TblId < affected[j].childTableDef.TblId
-		}
-		return affected[i].fk.Name < affected[j].fk.Name
-	})
 	if len(affected) == 0 {
 		return lastNodeID, selectNodeTag, nil
 	}
@@ -409,7 +422,7 @@ func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 		}
 	}
 
-	lastNodeID, selectNodeTag, err := builder.appendUpdateParentKeyLocks(
+	lastNodeID, selectNodeTag, err = builder.appendUpdateParentKeyLocks(
 		bindCtx,
 		tableDef,
 		alias,

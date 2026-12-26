@@ -755,10 +755,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		}
 	}
 	isUpdate := delCtx.updateColLength > 0
-	// Only the root delete belongs to MULTI_UPDATE. Every level of a
-	// REPLACE cascade still binds its children before column remapping.
-	replaceDelete := replaceAction && !isUpdate
-
 	// delete unique/secondary index table
 	// Refer to this PR:https://github.com/matrixorigin/matrixone/pull/12093
 	// we have build SK using UK code path. So we might see UK in function signature even thought it could be for
@@ -819,7 +815,12 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		builder.appendStep(lastNodeId)
 	}
 
-	// if some table references to this table
+	// REPLACE has collected the downstream ON UPDATE actions together
+	// with their originating SET NULL. Replaying them here would give the
+	// same child row an independent writer for each incoming path.
+	if replaceAction && isUpdate {
+		return nil
+	}
 	if enabled && !delCtx.skipForeignKeyChecks && len(delCtx.tableDef.RefChildTbls) > 0 {
 		nameTypMap := make(map[string]*plan.Type)
 		idNameMap := make(map[uint64]string)
@@ -887,7 +888,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 			}
 			childScanProject := childProjectList
-			if replaceDelete {
+			if replaceAction {
 				// Column pruning reconstructs the physical scan projection from
 				// referenced child columns.  Starting with the full logical list
 				// would leave stale original ordinals ahead of that compact list.
@@ -1137,15 +1138,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				fkSelfReferCond := fk.ForeignTbl == 0 &&
 					childTableDef.TblId == delCtx.tableDef.TblId
 				if fk.ForeignTbl == delCtx.tableDef.TblId || fkSelfReferCond {
-					if replaceDelete {
+					if replaceAction {
 						switch fk.OnDelete {
 						case plan.ForeignKeyDef_SET_NULL:
-							target := delCtx.replaceActions[childTableDef.TblId]
-							if target == nil {
-								target = &replaceNullTarget{ref: childObjRef, table: childTableDef, rowID: childRowIdPos}
-								delCtx.replaceActions[childTableDef.TblId] = target
+							match := replaceNullMatch{parent: delCtx.tableDef, fk: fk, root: skipTargetDelete, columns: fk.Cols}
+							if err := builder.collectReplaceNull(bindCtx, delCtx.replaceActions, childObjRef, childTableDef, match); err != nil {
+								return err
 							}
-							target.matches = append(target.matches, replaceNullMatch{parent: delCtx.tableDef, fk: fk, root: skipTargetDelete})
 							continue
 						case plan.ForeignKeyDef_CASCADE:
 							// The recursive CTE already includes all descendants.
@@ -1172,7 +1171,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					if isUpdate {
 						refAction = fk.OnUpdate
 					} else if fkSelfReferCond && refAction == plan.ForeignKeyDef_CASCADE &&
-						!replaceDelete {
+						!replaceAction {
 						// An unrestricted DELETE covers all descendants unless a row
 						// policy or tenant filter can narrow the scan.
 						if delCtx.isDeleteWithoutFilters && !builder.roleRuleRowLocalWrite &&
@@ -1194,7 +1193,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					childRelPos := int32(1)
 					var childScanTag int32
 					var childBindingTags []int32
-					if replaceDelete {
+					if replaceAction {
 						childScanTag = builder.genNewBindTag()
 						childBindingTags = []int32{childScanTag}
 						childRelPos = childScanTag
@@ -1212,7 +1211,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					parentActionTag := parentRelPos
 					var parentActionProjection []*Expr
 					parentActionStep := int32(-1)
-					if replaceDelete {
+					if replaceAction {
 						parentActionTag = builder.genNewBindTag()
 						projectionLen := len(fk.Cols)
 						if fkSelfReferCond && !isUpdate && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
@@ -1238,7 +1237,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								originColumnName := idNameMap[fk.ForeignCols[i]]
 
 								leftColPos := nameIdxMap[originColumnName]
-								if replaceDelete {
+								if replaceAction {
 									parentExpr := &Expr{
 										Typ: *nameTypMap[originColumnName],
 										Expr: &plan.Expr_Col{Col: &plan.ColRef{
@@ -1324,7 +1323,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 
 					lastNodeId = appendDeleteSourceScan()
-					if replaceDelete {
+					if replaceAction {
 						// This projection intentionally compacts the referenced parent
 						// keys to the leading positions; let the source scan prune and remap it.
 						delete(builder.preserveScanProjection, lastNodeId)
@@ -1410,6 +1409,12 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							ProjectList: joinProjection,
 						}, bindCtx)
 
+						if replaceAction {
+							if err := builder.appendReplaceReferenceError(bindCtx, lastNodeId); err != nil {
+								return err
+							}
+							break
+						}
 						colExpr := &Expr{
 							Typ: oneLeftCond.Typ,
 							Expr: &plan.Expr_Col{
@@ -1418,16 +1423,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								},
 							},
 						}
-						if replaceDelete {
-							colExpr = DeepCopyExpr(oneLeftCond)
-						}
 						errExpr := makePlan2StringConstExprWithType("Cannot delete or update a parent row: a foreign key constraint fails")
-						var isEmptyExpr *Expr
-						if replaceDelete {
-							isEmptyExpr = makePlan2BoolConstExprWithType(false)
-						} else {
-							isEmptyExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "isempty", []*Expr{colExpr})
-						}
+						isEmptyExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isempty", []*Expr{colExpr})
 						if err != nil {
 							return err
 						}
@@ -1436,16 +1433,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						})
 						if err != nil {
 							return err
-						}
-						if replaceDelete {
-							lastNodeId = builder.appendNode(&Node{
-								NodeType:    plan.Node_PROJECT,
-								Children:    []int32{lastNodeId},
-								ProjectList: []*Expr{assertExpr},
-								BindingTags: []int32{builder.genNewBindTag()},
-							}, bindCtx)
-							builder.appendStep(lastNodeId)
-							break
 						}
 						filterProjection := getProjectionByLastNode(builder, lastNodeId)
 						filterNode := &Node{
@@ -1510,7 +1497,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						upPlanCtx.allDelTableIDs = map[uint64]struct{}{}
 						upPlanCtx.isFkRecursionCall = true
 						upPlanCtx.fkActionRoot = fkActionRoot
-						upPlanCtx.replaceActions = delCtx.replaceActions
 						upPlanCtx.updatePkCol = updatePk
 
 						err = buildUpdatePlans(ctx, builder, bindCtx, upPlanCtx, false, false)
@@ -1532,7 +1518,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						// Legacy DELETE keeps the existing self-reference guard. Modern
 						// REPLACE owns the target-row delete in MULTI_UPDATE, so its old-row
 						// action path must explicitly collect self-referencing descendants.
-						if !fkSelfReferCond || replaceDelete {
+						if !fkSelfReferCond || replaceAction {
 							builder.qry.HasForeignKeyAction = true
 							if isUpdate {
 								// update stmt get plan : sink_scan -> join[f1 inner join c1 on f1.id = c1.fid, get c1.* & update cols] -> sink   then + updatePlans
@@ -1560,7 +1546,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								upPlanCtx.allDelTableIDs = map[uint64]struct{}{}
 								upPlanCtx.isFkRecursionCall = true
 								upPlanCtx.fkActionRoot = fkActionRoot
-								upPlanCtx.replaceActions = delCtx.replaceActions
 								upPlanCtx.updatePkCol = updatePk
 
 								err = buildUpdatePlans(ctx, builder, bindCtx, upPlanCtx, false, false)
@@ -1579,7 +1564,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 									ProjectList: childForJoinProject,
 									BindingTags: childBindingTags,
 								}, bindCtx)
-								if fkSelfReferCond && replaceDelete {
+								if fkSelfReferCond && replaceAction {
 									lastNodeId, err = appendExcludeReplaceOldRows(
 										builder, bindCtx, lastNodeId,
 										childScanTag, int32(childRowIdPos),
@@ -1617,7 +1602,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								upPlanCtx.rowIdPos = childRowIdPos
 								upPlanCtx.sourceStep = newSourceStep
 								upPlanCtx.sourceTag = childActionTag
-								upPlanCtx.selfCascadeExpanded = fkSelfReferCond && replaceDelete
+								upPlanCtx.selfCascadeExpanded = fkSelfReferCond && replaceAction
 								upPlanCtx.beginIdx = 0
 								upPlanCtx.allDelTableIDs = allDelTableIDs
 								upPlanCtx.isFkRecursionCall = true
