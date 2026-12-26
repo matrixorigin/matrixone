@@ -242,6 +242,46 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "0.000", rounded2048)
 			require.Equal(t, "0.99", truncated)
 		})
+		t.Run("division arithmetic at high precision", func(t *testing.T) {
+			for _, scale := range []int{27, 30} {
+				exec(t, fmt.Sprintf("set session div_precision_increment=%d", scale))
+				var sum, reverseSum, diff, reverseDiff, small string
+				row := conn.QueryRowContext(ctx, "select 200 + 1/2, 1/2 + 200, 200 - 1/2, 1/2 - 200, 20 + 1/2")
+				require.NoError(t, row.Scan(&sum, &reverseSum, &diff, &reverseDiff, &small))
+				suffix := ".5" + strings.Repeat("0", scale-1)
+				require.Equal(t, "200"+suffix, sum)
+				require.Equal(t, sum, reverseSum)
+				require.Equal(t, "199"+suffix, diff)
+				require.Equal(t, "-"+diff, reverseDiff)
+				require.Equal(t, "20"+suffix, small)
+				var wide string
+				row = conn.QueryRowContext(ctx, "select 1000000000000 + 1/2 from src")
+				require.NoError(t, row.Scan(&wide))
+				require.Equal(t, "1000000000000"+suffix, wide)
+
+				// A carry or product can overflow at working scale 36 even
+				// when each of the input coefficients fits on its own.
+				zeros := strings.Repeat("0", scale)
+				for _, tc := range []struct{ expr, want string }{
+					{"179/2 + 181/2", "180." + zeros},
+					{"179/2 - (-181/2)", "180." + zeros},
+					{"180/2 - 180/2", "0." + zeros},
+					{"(1/2) * 360", "180." + zeros},
+					{"(1/2) * 360 = 180", "1"},
+					{"cast(179/2 + 181/2 as decimal(10,2))", "180.00"},
+					{"360 * (1/2)", "180." + zeros},
+					{"(1/2) * -360", "-180." + zeros},
+					{"(1/2) * 1000000000", "500000000." + zeros},
+					{"(1/2) * 340", "170." + zeros},
+					{"(1/2) * 341", "170" + suffix},
+					{"cast(1/3 as decimal(10,2)) * 360", "118.80"},
+				} {
+					var got string
+					require.NoError(t, conn.QueryRowContext(ctx, "select "+tc.expr).Scan(&got), tc.expr)
+					require.Equal(t, tc.want, got, tc.expr)
+				}
+			}
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// The first coefficient reaches 10^38; the second exceeds 128 bits.

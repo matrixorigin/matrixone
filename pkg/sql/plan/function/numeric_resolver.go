@@ -294,6 +294,8 @@ func resolveNumericBinaryTypes(
 	var cast bool
 	var castLeft, castRight types.Type
 	switch op {
+	case numericOpAdd, numericOpSub:
+		cast, castLeft, castRight = addSubTypeCastRule(left, right)
 	case numericOpDiv, numericOpIntegerDiv:
 		cast, castLeft, castRight = arithmeticTypeCastRule2(left, right)
 	default:
