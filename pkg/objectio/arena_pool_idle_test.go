@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -140,7 +141,13 @@ func TestArenaPoolConcurrentReapReuseAndDrain(t *testing.T) {
 	wg.Wait()
 	p.drain()
 	require.False(t, invalid.Load())
-	require.Zero(t, p.count.Load())
-	require.Zero(t, p.bytes.Load())
-	require.Zero(t, budget.used.Load())
+	require.Nil(t, p.get(), "drain must remove all parked arenas")
+
+	// A timer may have detached arenas before drain took the lock.
+	// They stay charged until the reaper frees their buffers outside the lock.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Zero(c, p.count.Load(), "arena count")
+		assert.Zero(c, p.bytes.Load(), "pool bytes")
+		assert.Zero(c, budget.used.Load(), "shared budget")
+	}, 3*time.Second, time.Millisecond)
 }

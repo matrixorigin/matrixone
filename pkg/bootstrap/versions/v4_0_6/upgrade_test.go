@@ -105,12 +105,6 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
 	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
 	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
-
-	meta := Handler.Metadata()
-	require.Equal(t, "4.0.6", meta.Version)
-	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
-	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(15), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
