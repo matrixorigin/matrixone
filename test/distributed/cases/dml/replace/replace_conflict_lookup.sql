@@ -167,6 +167,32 @@ insert into pruned values (1,1,1,9);
 -- The losing row still claims the stored u=1. Reject it before deleting anything.
 replace into pruned values (7,2,1,11),(4,2,2,12);
 select * from pruned;
+
+-- The same rule covers ordered SELECT inputs on RANGE partitions.
+create table route_guard_range (g int, i int primary key, u int unique)
+partition by range(g) (partition pa values less than (3), partition pb values less than (5));
+create table route_guard_source (seq int primary key, g int, i int, u int);
+insert into route_guard_range values (3,7,40);
+insert into route_guard_source values (1,8,9,40),(2,1,9,50);
+replace into route_guard_range select g,i,u from route_guard_source order by seq;
+select * from route_guard_range order by i;
+select count(*) from route_guard_range where u=40;
+
+-- A heap with one active UNIQUE key must also validate before arbitration.
+create table route_guard_heap (u int unique, g int)
+partition by list(g) (partition pa values in (1,2), partition pb values in (3,4));
+insert into route_guard_heap values (40,3);
+replace into route_guard_heap values (40,8),(40,1);
+select * from route_guard_heap order by u;
+
+-- Legal displaced inputs still remove the stored victim.
+create table route_guard_valid (g int, i int primary key, u int unique)
+partition by list(g) (partition pa values in (1,2), partition pb values in (3,4));
+insert into route_guard_valid values (3,7,40);
+replace into route_guard_valid values (4,8,40),(1,8,41);
+select row_count();
+select * from route_guard_valid order by i;
+
 replace into pruned values (3,1,null,11),(4,1,null,12);
 select row_count();
 select * from pruned where g=4;

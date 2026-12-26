@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 
@@ -355,6 +356,7 @@ func TestPrune(t *testing.T) {
 		_, err := Prune(proc, bat, metadata, -1)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "Table has no partition for value from column_list")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
 	})
 }
 
