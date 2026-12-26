@@ -283,6 +283,7 @@ mo_iceberg_publish_jobs  𝄀
 mo_iceberg_refs  𝄀
 mo_iceberg_residency_policy  𝄀
 mo_iceberg_tables  𝄀
+mo_increment_gc  𝄀
 mo_index_update  𝄀
 mo_indexes  𝄀
 mo_iscp_log  𝄀
@@ -319,7 +320,7 @@ mo_variables  𝄀
 mo_version
 show table_number from mo_catalog;
 ➤ Number of tables in mo_catalog[-5,64,0]  𝄀
-58
+59
 show column_number from mo_database;
 ➤ Number of columns in mo_database[-5,64,0]  𝄀
 9

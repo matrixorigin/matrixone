@@ -101,6 +101,7 @@ var (
 		catalog.MOUpgradeTable:       1,
 		catalog.MOUpgradeTenantTable: 1,
 		catalog.MOAutoIncrTable:      1,
+		catalog.MOAutoIncrGC:         1,
 
 		"mo_user":                     0,
 		"mo_role":                     0,
