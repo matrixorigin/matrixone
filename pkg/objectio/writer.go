@@ -356,14 +356,23 @@ func (w *objectWriterV1) GetMaxSeqnum() uint16 {
 }
 
 func (w *objectWriterV1) Write(batch *batch.Batch) (BlockObject, error) {
-	if col := len(w.seqnums.Seqs); col == 0 {
-		w.seqnums.InitWithColCnt(len(batch.Vecs))
+	w.Lock()
+	defer w.Unlock()
+
+	// A rejected first block must not fix the schema of an untyped writer.
+	seqnums := w.seqnums
+	if col := len(seqnums.Seqs); col == 0 {
+		seqnums = &Seqnums{}
+		seqnums.InitWithColCnt(len(batch.Vecs))
 	} else if col != len(batch.Vecs) {
 		panic(fmt.Sprintf("Unmatched Write Batch, expect %d, get %d, %v", col, len(batch.Vecs), batch.Attrs))
 	}
-	block := NewBlock(w.seqnums)
-	if _, err := w.AddBlock(block, batch, w.seqnums); err != nil {
+	block := NewBlock(seqnums)
+	if _, err := w.addBlock(&w.blocks[SchemaData], block, batch, seqnums); err != nil {
 		return nil, err
+	}
+	if seqnums != w.seqnums {
+		w.seqnums = seqnums
 	}
 	return block, nil
 }
@@ -843,8 +852,26 @@ func (w *objectWriterV1) writeWithCompressScratch(offset uint32, buf []byte, com
 }
 
 func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, bat *batch.Batch, seqnums *Seqnums) (int, error) {
-	// CHANGE ME
-	// block.BlockHeader()return w.WriteWithCompress(offset, buf.Bytes()).SetBlockID(w.lastId)
+	// Only published blocks should consume arena space or influence how much
+	// memory Reset keeps. A later column can fail after earlier allocations.
+	committed := false
+	if a := w.arena; a != nil {
+		used, requested, peak := a.usedOffset, a.totalRequested, a.serialPeak
+		serialCap, compressLen := a.serialBuf.Cap(), len(a.compressBuf)
+		defer func() {
+			if committed {
+				return
+			}
+			// Drop scratch grown only for the rejected block. CompressBuf
+			// already freed its previous allocation when it grew.
+			a.resetSerialBuf(a.serialBuf.Cap() > serialCap)
+			a.usedOffset, a.totalRequested, a.serialPeak = used, requested, peak
+			if len(a.compressBuf) > compressLen {
+				arenaMPool.Free(a.compressBuf)
+				a.compressBuf = nil
+			}
+		}()
+	}
 	blockMeta.BlockHeader().SetSequence(uint16(w.lastId))
 
 	block := blockData{meta: blockMeta, seqnums: seqnums}
@@ -917,6 +944,7 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 	*blocks = append(*blocks, block)
 	w.originSize += blockOriginSize
 	w.lastId++
+	committed = true
 	return size, nil
 }
 
@@ -933,13 +961,19 @@ func (w *objectWriterV1) AddSubBlock(blockMeta BlockObject, bat *batch.Batch, se
 	if dataType < CkpMetaStart {
 		panic("invalid data type")
 	}
-	for i := int(CkpMetaStart); i <= int(CkpMetaEnd); i++ {
-		if len(w.blocks) <= i {
-			blocks := make([]blockData, 0)
-			w.blocks = append(w.blocks, blocks)
-		}
+	// WriteEnd derives the on-disk sub-schema count from len(w.blocks).
+	// Publish the extra slots only with the first successful sub-block.
+	blocks := w.blocks
+	if len(blocks) <= int(CkpMetaEnd) {
+		blocks = make([][]blockData, int(CkpMetaEnd)+1)
+		copy(blocks, w.blocks)
 	}
-	return w.addBlock(&w.blocks[dataType], blockMeta, bat, seqnums)
+	size, err := w.addBlock(&blocks[dataType], blockMeta, bat, seqnums)
+	if err != nil {
+		return 0, err
+	}
+	w.blocks = blocks
+	return size, nil
 }
 
 func (w *objectWriterV1) GetBlock(id uint32) BlockObject {

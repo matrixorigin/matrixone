@@ -661,10 +661,13 @@ func TestObjectWriterRejectsPartialBlock(t *testing.T) {
 	require.NoError(t, err)
 	defer fs.Close(t.Context())
 	id := NewObjectid()
-	writer, err := NewObjectWriter(BuildObjectNameWithObjectID(&id), fs, 0, []uint16{0, 1}, nil)
-	require.NoError(t, err)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
+	arena := NewArena(8 << 10)
+	defer arena.FreeBuffers()
+	name := BuildObjectNameWithObjectID(&id)
+	writer, err := NewObjectWriter(name, fs, 0, []uint16{0, 1}, arena)
+	require.NoError(t, err)
 	bat := batch.NewWithSize(2)
 	defer bat.Clean(mp)
 	for i := range bat.Vecs {
@@ -676,27 +679,91 @@ func TestObjectWriterRejectsPartialBlock(t *testing.T) {
 	require.NoError(t, err)
 	before := writer.GetOrignalSize()
 	require.Positive(t, before)
+	usedOffset := arena.usedOffset
+	totalRequested := arena.totalRequested
+	serialPeak := arena.serialPeak
 
 	// Fail after the first column was serialized. The rejected block must
 	// contribute neither its partial size nor a sequence number to a retry.
 	invalid := batch.NewWithSize(2)
-	invalid.Vecs[0] = bat.Vecs[0]
+	defer invalid.Clean(mp)
+	invalid.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	// Make the first column larger than the previous peak before failure.
+	require.NoError(t, vector.AppendFixedList(invalid.Vecs[0], []int64{1, 2, 3}, nil, mp))
 	invalid.Vecs[1] = vector.NewVec(types.T_int64.ToType())
-	invalid.Vecs[1].SetLength(1)
-	invalid.SetRowCount(1)
-	for _, write := range []func(*batch.Batch) (BlockObject, error){writer.Write, writer.WriteWithoutSeqnum} {
-		block, err := write(invalid)
+	invalid.Vecs[1].SetLength(3)
+	invalid.SetRowCount(3)
+
+	t.Run("infer schema on successful retry", func(t *testing.T) {
+		// A writer with no declared schema can still infer it from the first
+		// successful block, even if the rejected batch had a different width.
+		firstID := NewObjectid()
+		first, err := NewObjectWriter(BuildObjectNameWithObjectID(&firstID), fs, 0, nil, nil)
+		require.NoError(t, err)
+		_, err = first.Write(invalid)
 		require.Error(t, err)
-		require.Nil(t, block)
-		require.Equal(t, before, writer.GetOrignalSize())
+		require.Empty(t, first.GetSeqnums())
+		one := batch.NewWithSize(1)
+		one.Vecs[0] = bat.Vecs[0]
+		one.SetRowCount(1)
+		_, err = first.Write(one)
+		require.NoError(t, err)
+		require.Equal(t, []uint16{0}, first.GetSeqnums())
+	})
+
+	t.Run("discard scratch grown during fallback compression", func(t *testing.T) {
+		// The first column cannot be compressed directly into this arena.
+		small := NewArena(1)
+		defer small.FreeBuffers()
+		smallID := NewObjectid()
+		w, err := NewObjectWriter(BuildObjectNameWithObjectID(&smallID), fs, 0, []uint16{0, 1}, small)
+		require.NoError(t, err)
+		initial := small.Allocated()
+		_, err = w.Write(invalid)
+		require.Error(t, err)
+		require.Equal(t, initial, small.Allocated())
+		require.Zero(t, small.totalRequested)
+		_, err = w.Write(bat)
+		require.NoError(t, err)
+		require.NotEmpty(t, small.compressBuf)
+	})
+
+	for _, write := range []func(*batch.Batch) (BlockObject, error){writer.Write, writer.WriteWithoutSeqnum} {
+		for range 2 {
+			block, err := write(invalid)
+			require.Error(t, err)
+			require.Nil(t, block)
+			require.Equal(t, before, writer.GetOrignalSize())
+			require.Equal(t, usedOffset, arena.usedOffset)
+			require.Equal(t, totalRequested, arena.totalRequested)
+			require.Equal(t, serialPeak, arena.serialPeak)
+			require.Zero(t, arena.serialBuf.Len())
+		}
 	}
 	block, size, err := writer.WriteSubBlock(invalid, CkpMetaStart)
 	require.Error(t, err)
 	require.Nil(t, block)
 	require.Zero(t, size)
 	require.Equal(t, before, writer.GetOrignalSize())
+	require.Len(t, writer.blocks, 2, "a failed first sub-block must not publish empty schema slots")
 	block, err = writer.Write(bat)
 	require.NoError(t, err)
 	require.Equal(t, uint16(1), block.BlockHeader().Sequence())
 	require.Equal(t, 2*before, writer.GetOrignalSize())
+	denseBlock, err := writer.WriteWithoutSeqnum(bat)
+	require.NoError(t, err)
+	require.Equal(t, uint16(2), denseBlock.BlockHeader().Sequence())
+	require.Equal(t, 3*before, writer.GetOrignalSize())
+	blocks, err := writer.WriteEnd(t.Context())
+	require.NoError(t, err)
+	require.Len(t, blocks, 3)
+
+	reader, err := NewObjectReaderWithStr(name.String(), fs)
+	require.NoError(t, err)
+	meta, err := reader.ReadAllMeta(t.Context(), mp)
+	require.NoError(t, err)
+	dataMeta, ok := meta.DataMeta()
+	require.True(t, ok)
+	require.Equal(t, uint32(3), dataMeta.BlockCount())
+	require.Zero(t, objectMetaV3(meta[IOEntryHeaderSize:]).SubMetaCount())
 }
