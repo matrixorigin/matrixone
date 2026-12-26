@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -65,6 +66,52 @@ func TestCorrelatedSetPageInputs(t *testing.T) {
 			checkSetPageBranches(t, ctx, sql, true, 2)
 		})
 	}
+}
+
+func TestScalarDistinctOnJoinedPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, expr, predicate, page string
+		prepare                     bool
+	}{
+		{"integer equality", "i.id+1", "i.id=o.id", "order by o.id limit 1 offset 1", false},
+		{"prepared equality", "i.id+1", "i.id=o.id", "where o.id=? limit 1", true},
+		{"enum range", "i.e+0", "i.id>=o.id", "where o.id=2 limit 1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMySQLSpecialOrderMock()
+			table := mock.ctxt.tables["enum_order_t"]
+			table.TableType = catalog.SystemOrdinaryRel
+			table.Cols[0].Typ.Id = int32(types.T_int32)
+			query := "select (select distinct " + tc.expr + " from enum_order_t i where " + tc.predicate +
+				") from enum_order_t o join enum_order_t a on a.id=o.id " + tc.page
+			q := buildSetPageQuery(t, &mock.ctxt, query, tc.prepare)
+			// Evaluate the scalar against the selected rows without replaying the outer join.
+			require.Equal(t, 3, countReachableNodeType(q, plan.Node_TABLE_SCAN))
+		})
+	}
+}
+
+func TestScalarDistinctIntegerBounds(t *testing.T) {
+	ctx := t.Context()
+	enum := GetColExpr(plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"}, 1, 0)
+	cast := func(target types.T) *Expr {
+		t.Helper()
+		expr, err := makePlan2CastExpr(ctx, enum, plan.Type{Id: int32(target)})
+		require.NoError(t, err)
+		return expr
+	}
+	wide := cast(types.T_int64)
+	require.True(t, scalarDistinctIntegerSafe(wide))
+	require.False(t, scalarDistinctIntegerSafe(cast(types.T_int8)))
+	require.Nil(t, integerSourceColumn(wide, true))
+
+	// Even if a later subtraction would cancel it, the addition may overflow.
+	maxInt := makePlan2Int64ConstExprWithType(math.MaxInt64)
+	sum, err := BindFuncExprImplByPlanExpr(ctx, "+", []*Expr{wide, maxInt})
+	require.NoError(t, err)
+	diff, err := BindFuncExprImplByPlanExpr(ctx, "-", []*Expr{sum, maxInt})
+	require.NoError(t, err)
+	require.False(t, scalarDistinctIntegerSafe(diff))
 }
 
 func buildSetPageQuery(t *testing.T, ctx *MockCompilerContext, sql string, prepare bool) *plan.Query {

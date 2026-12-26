@@ -49,10 +49,10 @@ func (r integerExpressionRange) within(domain integerExpressionRange) bool {
 // its bound execution type, so moving it across a relational boundary cannot
 // introduce an overflow error.
 func integerExpressionBounds(expr *plan.Expr) (integerExpressionRange, bool) {
-	return integerExpressionBoundsWithColumns(expr, nil)
+	return integerExpressionBoundsWithColumns(expr, nil, false)
 }
 
-func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRanges) (integerExpressionRange, bool) {
+func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRanges, allowEnumOrdinal bool) (integerExpressionRange, bool) {
 	if expr == nil {
 		return integerExpressionRange{}, false
 	}
@@ -101,14 +101,20 @@ func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRa
 			if item.F.Func.ObjName != "cast" || len(args) != 2 || args[1] == nil || args[1].GetT() == nil || args[1].Typ.Id != expr.Typ.Id {
 				return integerExpressionRange{}, false
 			}
-			rangeValue, ok := integerExpressionBoundsWithColumns(args[0], columns)
+			// A direct ENUM column stores a uint16 ordinal, including zero.
+			// This proof does not extend to conversions of display labels.
+			if allowEnumOrdinal && args[0].GetCol() != nil && types.T(args[0].Typ.Id) == types.T_enum {
+				ordinal, _ := integerTypeRange(types.T_uint16)
+				return ordinal, ordinal.within(domain)
+			}
+			rangeValue, ok := integerExpressionBoundsWithColumns(args[0], columns, allowEnumOrdinal)
 			return rangeValue, ok && rangeValue.within(domain)
 		}
 		if len(args) != 2 {
 			return integerExpressionRange{}, false
 		}
-		left, leftOK := integerExpressionBoundsWithColumns(args[0], columns)
-		right, rightOK := integerExpressionBoundsWithColumns(args[1], columns)
+		left, leftOK := integerExpressionBoundsWithColumns(args[0], columns, allowEnumOrdinal)
+		right, rightOK := integerExpressionBoundsWithColumns(args[1], columns, allowEnumOrdinal)
 		if !leftOK || !rightOK {
 			return integerExpressionRange{}, false
 		}
@@ -205,7 +211,7 @@ func correlatedSetExpressionSafeWithColumns(expr *plan.Expr, columns integerColu
 	if mysqlSpecialDisplayColumn(expr) != nil {
 		return true
 	}
-	if _, ok := integerExpressionBoundsWithColumns(expr, columns); ok {
+	if _, ok := integerExpressionBoundsWithColumns(expr, columns, false); ok {
 		return true
 	}
 	if !paginationBooleanOperator(expr.GetF().Func.ObjName) {
