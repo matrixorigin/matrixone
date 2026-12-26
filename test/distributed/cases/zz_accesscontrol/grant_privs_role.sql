@@ -50,12 +50,37 @@ select id from testdb.direct_grant_target;
 -- @session:id=305&user=sys:direct_grant_peer&password=123456
 select id from testdb.direct_grant_target;
 -- @session
-revoke select on testdb.direct_grant_target from 'testuser'@'%';
+-- @session:id=314&user=sys:dump&password=111
+use testdb;
+grant select on direct_grant_target to direct_grant_peer;
+revoke select on direct_grant_target from 'testuser'@'%';
+-- @session
 -- @session:id=307&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=308&user=sys:direct_grant_peer&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+revoke select on testdb.direct_grant_target from direct_grant_peer;
+-- @session:id=310&user=sys:direct_grant_peer&password=123456
 select id from testdb.direct_grant_target;
 -- @session
 grant select on testdb.* to testuser;
 -- @session:id=309&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=315&user=sys:dump&password=111
+use testdb;
+revoke select on * from testuser;
+-- @session
+-- @session:id=311&user=sys:testuser&password=123456
+select id from testdb.direct_grant_target;
+-- @session
+-- @session:id=316&user=sys:dump&password=111
+use testdb;
+grant select on * to testuser;
+-- @session
+-- @session:id=313&user=sys:testuser&password=123456
 select id from testdb.direct_grant_target;
 -- @session
 drop user testuser;

@@ -8138,10 +8138,24 @@ func TestDirectTableGrantNamespace(t *testing.T) {
 }
 
 func TestDirectTableGrantEquivalentRevokeLevels(t *testing.T) {
-	for _, levels := range [][]privilegeLevelType{{privilegeLevelDatabaseTable, privilegeLevelTable}, {privilegeLevelDatabaseStar, privilegeLevelStar}} {
-		for _, level := range levels {
-			require.ElementsMatch(t, levels, revokeLevels(true, level))
-			require.Equal(t, []privilegeLevelType{level}, revokeLevels(false, level))
-		}
+	user := &verifiedRole{typ: userType, id: userPrivilegeID(7)}
+	role := &verifiedRole{typ: roleType, id: 7}
+	for _, tc := range []struct {
+		target *verifiedRole
+		level  privilegeLevelType
+		want   string
+	}{
+		{user, privilegeLevelTable, `"t","d.t"`},
+		{user, privilegeLevelDatabaseTable, `"d.t","t"`},
+		{user, privilegeLevelStar, `"*","d.*"`},
+		{user, privilegeLevelDatabaseStar, `"d.*","*"`},
+		{user, privilegeLevelStarStar, `"*.*"`},
+		{role, privilegeLevelTable, `"t"`},
+		{role, privilegeLevelDatabaseStar, `"d.*"`},
+	} {
+		sql := getSqlForDeleteRolePrivs(tc.target, objectTypeTable, 91, PrivilegeTypeSelect, tc.level)
+		want := fmt.Sprintf(`delete from mo_catalog.mo_role_privs where role_id = %d and obj_type = "table" and obj_id = 91 and privilege_id = %d and privilege_level in (%s);`,
+			tc.target.id, PrivilegeTypeSelect, tc.want)
+		require.Equal(t, want, strings.Join(strings.Fields(sql), " "))
 	}
 }

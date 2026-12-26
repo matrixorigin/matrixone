@@ -70,10 +70,27 @@ id
 27
 select id from testdb.direct_grant_target;
 internal error: do not have privilege to execute the statement
-revoke select on testdb.direct_grant_target from 'testuser'@'%';
+use testdb;
+grant select on direct_grant_target to direct_grant_peer;
+revoke select on direct_grant_target from 'testuser'@'%';
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+select id from testdb.direct_grant_target;
+id
+27
+revoke select on testdb.direct_grant_target from direct_grant_peer;
 select id from testdb.direct_grant_target;
 internal error: do not have privilege to execute the statement
 grant select on testdb.* to testuser;
+select id from testdb.direct_grant_target;
+id
+27
+use testdb;
+revoke select on * from testuser;
+select id from testdb.direct_grant_target;
+internal error: do not have privilege to execute the statement
+use testdb;
+grant select on * to testuser;
 select id from testdb.direct_grant_target;
 id
 27

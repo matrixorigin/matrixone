@@ -14102,7 +14102,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "missing_db")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{})
-		dbStarLevelFragment := scopedGrantOptionPrivilegeLevelsSQL(privilegeLevelDatabaseStar)
+		dbStarLevelFragment := scopedPrivilegeLevelsSQL(privilegeLevelDatabaseStar)
 
 		roleSet, err := getRoleSetThatPrivilegeGrantedToWGOScoped(
 			ctx,
