@@ -246,6 +246,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 	newNode := &Node{
 		QueryPublicationRef:     node.QueryPublicationRef,
 		QueryPublicationBarrier: node.QueryPublicationBarrier,
+		PartitionNames:          slices.Clone(node.PartitionNames),
 		NodeType:                node.NodeType,
 		NodeId:                  node.NodeId,
 		ExtraOptions:            node.ExtraOptions,

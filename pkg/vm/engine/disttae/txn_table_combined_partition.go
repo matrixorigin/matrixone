@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/partitionprune"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -94,6 +95,16 @@ func getPruneTablesFunc(
 		ctx context.Context,
 		param engine.RangesParam,
 	) ([]engine.Relation, error) {
+		// Re-resolve names on every execution, including after a prepared
+		// statement's partitions were dropped, truncated or replaced.
+		var selected []bool
+		if len(param.PartitionNames) > 0 {
+			var err error
+			selected, err = partitionservice.ResolvePartitionNames(ctx, metadata, param.PartitionNames)
+			if err != nil {
+				return nil, err
+			}
+		}
 		targets, err := partitionprune.Filter(
 			proc,
 			param.BlockFilters,
@@ -105,6 +116,9 @@ func getPruneTablesFunc(
 
 		relations := make([]engine.Relation, 0, len(targets))
 		for _, idx := range targets {
+			if selected != nil && !selected[idx] {
+				continue
+			}
 			rel, err := db.relation(
 				ctx,
 				metadata.Partitions[idx].PartitionTableName,

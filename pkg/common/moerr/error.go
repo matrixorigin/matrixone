@@ -395,11 +395,14 @@ const (
 	ErrWindowNoRedefineOrderBy             uint16 = 20831
 	ErrWindowDuplicateName                 uint16 = 20832
 
-	ErrOnlyOnRangeListPartition     uint16 = 20833
-	ErrAddPartitionNoNewPartition   uint16 = 20834
-	ErrCoalesceOnlyOnHashPartition  uint16 = 20835
-	ErrCoalescePartitionNoPartition uint16 = 20836
-	ErrDropLastPartition            uint16 = 20837
+	ErrOnlyOnRangeListPartition        uint16 = 20833
+	ErrAddPartitionNoNewPartition      uint16 = 20834
+	ErrCoalesceOnlyOnHashPartition     uint16 = 20835
+	ErrCoalescePartitionNoPartition    uint16 = 20836
+	ErrDropLastPartition               uint16 = 20837
+	ErrUnknownPartition                uint16 = 20838
+	ErrDropPartitionNonExistent        uint16 = 20839
+	ErrPartitionClauseOnNonpartitioned uint16 = 20840
 
 	// Group 9: streaming
 	ErrUnsupportedOption   uint16 = 20901
@@ -749,11 +752,14 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrWindowNoRedefineOrderBy:             {ER_WINDOW_NO_REDEFINE_ORDER_BY, []string{MySQLDefaultSqlState}, "Window '%s' cannot inherit '%s' since both contain an ORDER BY clause."},
 	ErrWindowDuplicateName:                 {ER_WINDOW_DUPLICATE_NAME, []string{MySQLDefaultSqlState}, "Window '%s' is defined twice."},
 
-	ErrOnlyOnRangeListPartition:     {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
-	ErrAddPartitionNoNewPartition:   {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
-	ErrCoalesceOnlyOnHashPartition:  {ER_COALESCE_ONLY_ON_HASH_PARTITION, []string{MySQLDefaultSqlState}, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
-	ErrCoalescePartitionNoPartition: {ER_COALESCE_PARTITION_NO_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be coalesced"},
-	ErrDropLastPartition:            {ER_DROP_LAST_PARTITION, []string{MySQLDefaultSqlState}, "Cannot remove all partitions, use DROP TABLE instead"},
+	ErrOnlyOnRangeListPartition:        {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
+	ErrAddPartitionNoNewPartition:      {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
+	ErrCoalesceOnlyOnHashPartition:     {ER_COALESCE_ONLY_ON_HASH_PARTITION, []string{MySQLDefaultSqlState}, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
+	ErrCoalescePartitionNoPartition:    {ER_COALESCE_PARTITION_NO_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be coalesced"},
+	ErrDropLastPartition:               {ER_DROP_LAST_PARTITION, []string{MySQLDefaultSqlState}, "Cannot remove all partitions, use DROP TABLE instead"},
+	ErrUnknownPartition:                {ER_UNKNOWN_PARTITION, []string{MySQLDefaultSqlState}, "Unknown partition '%s' in table '%s'"},
+	ErrDropPartitionNonExistent:        {ER_DROP_PARTITION_NON_EXISTENT, []string{MySQLDefaultSqlState}, "Error in list of partitions to DROP"},
+	ErrPartitionClauseOnNonpartitioned: {ER_PARTITION_CLAUSE_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "PARTITION () clause on non partitioned table"},
 
 	// Group 9: streaming
 	ErrUnsupportedOption:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported option %s"},
@@ -2073,6 +2079,18 @@ func NewErrCoalescePartitionNoPartition(ctx context.Context) *Error {
 
 func NewErrDropLastPartition(ctx context.Context) *Error {
 	return newError(ctx, ErrDropLastPartition)
+}
+
+func NewUnknownPartition(ctx context.Context, name, table string) *Error {
+	return newError(ctx, ErrUnknownPartition, name, table)
+}
+
+func NewDropPartitionNonExistent(ctx context.Context) *Error {
+	return newError(ctx, ErrDropPartitionNonExistent)
+}
+
+func NewPartitionClauseOnNonpartitioned(ctx context.Context) *Error {
+	return newError(ctx, ErrPartitionClauseOnNonpartitioned)
 }
 
 func NewErrTooManyPartitions(ctx context.Context) *Error {

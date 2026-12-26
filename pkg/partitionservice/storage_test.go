@@ -216,6 +216,7 @@ func (s *memStorage) DropPartitions(
 	def *plan.TableDef,
 	metadata partition.PartitionMetadata,
 	partitions []string,
+	partitionDefs []*plan.PartitionDef,
 	txnOp client.TxnOperator,
 ) error {
 	return nil
@@ -623,7 +624,8 @@ func makeAutoIncrOffsetResult(t *testing.T, mp *mpool.MPool, colName string, col
 	return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
 }
 
-func makeUint64ScalarResult(t *testing.T, mp *mpool.MPool, val uint64) executor.Result {
+// NewUint64ScalarResultForTest builds a single-row catalog lookup for partition tests.
+func NewUint64ScalarResultForTest(t *testing.T, mp *mpool.MPool, val uint64) executor.Result {
 	t.Helper()
 	vec := vector.NewVec(types.T_uint64.ToType())
 	require.NoError(t, vector.AppendFixed(vec, val, false, mp))
@@ -687,7 +689,7 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 							case strings.Contains(sql, "mo_increment_columns"):
 								return makeAutoIncrOffsetResult(t, mp, "id", 0, tc.txnOff), nil
 							case strings.HasPrefix(sql, "select cast(coalesce(max("):
-								return makeUint64ScalarResult(t, mp, tc.copiedMax), nil
+								return NewUint64ScalarResultForTest(t, mp, tc.copiedMax), nil
 							default:
 								return executor.Result{}, nil
 							}
@@ -742,7 +744,7 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 					case strings.Contains(sql, "mo_increment_columns"):
 						return makeAutoIncrOffsetResult(t, mp, "id", 0, 25), nil
 					case strings.HasPrefix(sql, "select cast(coalesce(max("):
-						return makeUint64ScalarResult(t, mp, 2), nil
+						return NewUint64ScalarResultForTest(t, mp, 2), nil
 					case strings.HasPrefix(sql, "drop table"):
 						return executor.Result{}, dropErr
 					default:
@@ -773,7 +775,7 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 					case strings.Contains(sql, "mo_increment_columns"):
 						return makeAutoIncrOffsetResult(t, mp, "id", 0, 10000), nil
 					case strings.HasPrefix(sql, "select cast(coalesce(max("):
-						return makeUint64ScalarResult(t, mp, 0), nil
+						return NewUint64ScalarResultForTest(t, mp, 0), nil
 					case strings.HasPrefix(strings.ToLower(sql), "create table"):
 						created = true
 					case strings.HasPrefix(strings.ToLower(sql), "drop table"):
@@ -884,7 +886,7 @@ func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
 					case strings.Contains(sql, "mo_increment_columns"):
 						return makeAutoIncrOffsetResult(t, mp, "id", 0, 50000), nil
 					case strings.HasPrefix(sql, "select cast(coalesce(max("):
-						return makeUint64ScalarResult(t, mp, 0), nil
+						return NewUint64ScalarResultForTest(t, mp, 0), nil
 					case strings.HasPrefix(strings.ToLower(sql), "create table"):
 						created = true
 					case strings.HasPrefix(strings.ToLower(sql), "drop table"):
@@ -909,6 +911,48 @@ func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
 	})
 }
 
+func TestPartitionDDLDropFailureStopsBeforeNextWrite(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	def := &plan.TableDef{TblId: 21}
+	meta := partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{
+		{Name: "p0", PartitionID: 10, Position: 0, PartitionTableName: "a"},
+		{Name: "p1", PartitionID: 11, Position: 1, PartitionTableName: "b"},
+		{Name: "p2", PartitionID: 12, Position: 2, PartitionTableName: "c"},
+	}}
+	defs := []*plan.PartitionDef{{Def: &plan.Expr{}}}
+	injected := moerr.NewInternalError(ctx, "injected catalog failure")
+	for failure := 1; failure <= 5; failure++ {
+		calls := 0
+		st := &storage{exec: repartitionTestExecutor{run: func(sql string, opts executor.StatementOption) (executor.Result, error) {
+			calls++
+			switch calls {
+			case 1:
+				require.Contains(t, sql, "partition_count = 1")
+			case 2:
+				require.Contains(t, sql, "partition_id in (10,12)")
+			case 3:
+				require.Contains(t, sql, "partition_id = 11")
+				require.True(t, opts.HasParams())
+			case 4:
+				require.Equal(t, "drop table `a`", sql)
+			case 5:
+				require.Equal(t, "drop table `c`", sql)
+			}
+			if calls == failure {
+				return executor.Result{}, injected
+			}
+			return executor.Result{}, nil
+		}}}
+		err := st.DropPartitions(ctx, def, meta, []string{"P0", "p2"}, defs, nil)
+		require.ErrorIs(t, err, injected)
+		require.Equal(t, failure, calls)
+		for i, p := range meta.Partitions {
+			require.Equal(t, uint64(10+i), p.PartitionID)
+			require.Equal(t, uint32(i), p.Position)
+		}
+	}
+}
+
 func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 0)
 	mp := mpool.MustNewZero()
@@ -930,7 +974,7 @@ func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testin
 			run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
 				executedSQL = append(executedSQL, sql)
 				if strings.HasPrefix(sql, "select rel_id from mo_catalog.mo_tables") {
-					return makeUint64ScalarResult(t, mp, newPartID), nil
+					return NewUint64ScalarResultForTest(t, mp, newPartID), nil
 				}
 				return executor.Result{}, nil
 			},
@@ -964,5 +1008,5 @@ func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testin
 
 	err := st.TruncatePartitions(ctx, def, meta, []string{"missing_part"}, nil)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "partition missing_part not found")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnknownPartition))
 }

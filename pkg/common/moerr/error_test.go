@@ -111,6 +111,9 @@ func TestPartitionManagementMySQLErrors(t *testing.T) {
 		{NewErrCoalesceOnlyOnHashPartition(t.Context()), 1509, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
 		{NewErrCoalescePartitionNoPartition(t.Context()), 1515, "At least one partition must be coalesced"},
 		{NewErrDropLastPartition(t.Context()), 1508, "Cannot remove all partitions, use DROP TABLE instead"},
+		{NewUnknownPartition(t.Context(), "p", "t"), 1735, "Unknown partition 'p' in table 't'"},
+		{NewDropPartitionNonExistent(t.Context()), 1507, "Error in list of partitions to DROP"},
+		{NewPartitionClauseOnNonpartitioned(t.Context()), 1747, "PARTITION () clause on non partitioned table"},
 	} {
 		require.Equal(t, tc.code, tc.err.MySQLCode())
 		require.Equal(t, "HY000", tc.err.SqlState())

@@ -1085,6 +1085,8 @@ message Node {
   uint32 query_publication_ref = 200;
   reserved 201; // Former per-node publication output descriptions.
   bool query_publication_barrier = 202;
+  // Explicit PARTITION selection belongs to this scan, including through PREPARE.
+  repeated string partition_names = 203;
 }
 
 message SnapshotExtraInfo {
@@ -2171,6 +2173,8 @@ message CloneTable {
 message AlterPartitionOption {
   AlterPartitionType AlterType = 1;
   repeated PartitionDef PartitionDefs = 2;
+  // Ordered physical IDs used to bind the routing predicates for ADD and DROP.
+  repeated uint64 source_partition_ids = 3;
 }
 
 enum AlterPartitionType {

@@ -7933,14 +7933,15 @@ json_table_on_error:
     }
 
 aliased_table_name:
-    table_name as_opt_id index_hint_list_opt
+    table_name partition_clause_opt as_opt_id index_hint_list_opt
     {
         $$ = &tree.AliasedTableExpr{
             Expr: $1,
+            Partitions: $2,
             As: tree.AliasClause{
-                Alias: tree.Identifier($2),
+                Alias: tree.Identifier($3),
             },
-            IndexHints: $3,
+            IndexHints: $4,
         }
     }
 

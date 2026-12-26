@@ -2346,14 +2346,14 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 	t.Run("parse error on invalid createsql", func(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = "$$$"
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause())
 		assert.Error(t, err)
 	})
 
 	t.Run("not a create table in createsql", func(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = "create view v as select 1"
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause())
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "unsupported ADD PARTITION not in create table")
 	})
@@ -2361,7 +2361,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 	t.Run("table without partition option", func(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = "create table t1 (a int)"
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause())
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "Partition management on a not partitioned table is not possible")
 	})
@@ -2369,7 +2369,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 	t.Run("unsupported method: HASH", func(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = "create table t1 (a int) partition by hash(a) partitions 2"
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause())
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "unsupported partition method in ADD PARTITION")
 	})
@@ -2383,7 +2383,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		v1 := tree.NewNumVal[int64](20, "20", false, tree.P_int64)
 		v2 := tree.NewNumVal[int64](30, "30", false, tree.P_int64)
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesLessThan(tree.Exprs{v1, v2})}
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause(p1))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "RANGE PARTITIONING can only have one parameter")
 	})
@@ -2394,7 +2394,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		max := tree.NewMaxValue()
 		pMax := &tree.Partition{Name: tree.Identifier("pmax"), Values: tree.NewValuesLessThan(tree.Exprs{max})}
 		p2 := &tree.Partition{Name: tree.Identifier("p2"), Values: tree.NewValuesLessThan(tree.Exprs{tree.NewNumVal[int64](20, "20", false, tree.P_int64)})}
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(pMax, p2))
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause(pMax, p2))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "MAXVALUE must be the last RANGE partition")
 	})
@@ -2403,7 +2403,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = rangeCreate
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesLessThan(tree.Exprs{tree.NewNumVal[int64](5, "5", false, tree.P_int64)})}
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause(p1))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "VALUES LESS THAN value must be strictly increasing")
 	})
@@ -2415,7 +2415,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = listCreate
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{})}
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause(p1))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LIST PARTITIONING must have at least one value")
 	})
@@ -2425,7 +2425,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		tdef.Createsql = listCreate
 		v := tree.NewNumVal[int64](2, "2", false, tree.P_int64)
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{v, v})}
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause(p1))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "duplicate values within the same LIST partition are not allowed")
 	})
@@ -2435,7 +2435,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		tdef.Createsql = listCreate
 		v := tree.NewNumVal[int64](1, "1", false, tree.P_int64)
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{v})}
-		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
+		_, err := bindManualPartitionChange(ctx, tdef, tdef.Createsql, newClause(p1))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LIST PARTITIONING values must be unique across partitions")
 	})
@@ -2481,7 +2481,7 @@ func TestPartitionCreateSQLIsModeIndependentForAddPartition(t *testing.T) {
 	)
 	defer clause.Free()
 
-	defs, err := constructAddedPartitionDefs(ctx, tableDef, clause)
+	defs, err := bindManualPartitionChange(ctx, tableDef, tableDef.Createsql, clause)
 	require.NoError(t, err)
 	require.Len(t, defs, 1)
 }
@@ -3311,4 +3311,25 @@ func TestBuildTruncateTemporaryTable(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPartitionDDLPlanRoundTrip(t *testing.T) {
+	scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, PartitionNames: []string{"p3", "p1"}}
+	clone := DeepCopyNode(scan)
+	scan.PartitionNames[0] = "other"
+	data, err := clone.Marshal()
+	require.NoError(t, err)
+	var received plan.Node
+	require.NoError(t, received.Unmarshal(data))
+	require.Equal(t, []string{"p3", "p1"}, received.PartitionNames)
+
+	change := &plan.AlterPartitionOption{
+		AlterType:          plan.AlterPartitionType_DropPartitionTables,
+		SourcePartitionIds: []uint64{23, 1002, 66},
+	}
+	data, err = change.Marshal()
+	require.NoError(t, err)
+	var decoded plan.AlterPartitionOption
+	require.NoError(t, decoded.Unmarshal(data))
+	require.Equal(t, change.SourcePartitionIds, decoded.SourcePartitionIds)
 }

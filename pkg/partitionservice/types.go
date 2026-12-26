@@ -95,6 +95,7 @@ type PartitionService interface {
 		ctx context.Context,
 		tableID uint64,
 		partitions []string,
+		partitionDefs []*plan.PartitionDef,
 		txnOp client.TxnOperator,
 	) error
 
@@ -159,6 +160,7 @@ type PartitionStorage interface {
 		def *plan.TableDef,
 		metadata partition.PartitionMetadata,
 		partitions []string,
+		partitionDefs []*plan.PartitionDef,
 		txnOp client.TxnOperator,
 	) error
 

@@ -2790,91 +2790,66 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		}
 	}
 
-	switch qry.AlterPartition.AlterType {
-	case plan.AlterPartitionType_AddPartitionTables:
-		stmt, _ := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
-
-		return ps.AddPartitions(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause).Partitions,
-			qry.AlterPartition.PartitionDefs,
-			c.proc.GetTxnOperator(),
-		)
-	case plan.AlterPartitionType_DropPartitionTables:
-		stmt, _ := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
-
-		names := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionDropPartitionClause).PartitionNames
-		partitions := make([]string, 0, len(names))
-		for _, p := range names {
-			partitions = append(partitions, p.String())
-		}
-
-		return ps.DropPartitions(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			partitions,
-			c.proc.GetTxnOperator(),
-		)
-	case plan.AlterPartitionType_TruncatePartitionTables:
-		stmt, _ := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
-		var partitions []string
-		names := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionTruncatePartitionClause).PartitionNames
-		for _, p := range names {
-			partitions = append(partitions, p.String())
-		}
-
-		return ps.TruncatePartitions(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			partitions,
-			c.proc.GetTxnOperator(),
-		)
-	case plan.AlterPartitionType_RedefinePartitionTables:
-		txn := c.proc.GetTxnOperator()
-		if !c.disableLock && txn.Txn().IsPessimistic() {
-			if err := c.lockPartitionRedefinition(qry); err != nil {
-				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
-					// A concurrent redefine can change both the source ID and
-					// the partition count used to build RawSQL.
-					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
-				}
-				return err
+	ctx, txn := c.proc.Ctx, c.proc.GetTxnOperator()
+	if !c.disableLock && txn.Txn().IsPessimistic() {
+		if err := c.lockPartitionRedefinition(qry); err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 			}
+			return err
 		}
-		stmt, err := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
+	}
+	// In-place DDL can change routing without changing the parent table ID.
+	// Recheck the layout bound by the planner before issuing the first write.
+	id := qry.TableDef.TblId
+	change := qry.AlterPartition
+	if ids := change.SourcePartitionIds; len(ids) > 0 {
+		meta, err := ps.GetPartitionMetadata(ctx, id, txn)
 		if err != nil {
 			return err
 		}
-		defer stmt.Free()
-		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
-
-		return ps.Redefine(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			newOptions,
-			txn,
-		)
+		if len(meta.Partitions) != len(ids) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		for i, p := range meta.Partitions {
+			if p.PartitionID != ids[i] {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+	}
+	stmt, err := parsers.ParseOneWithSQLMode(ctx, dialect.MYSQL, qry.RawSQL, c.getLower(), "PIPES_AS_CONCAT")
+	if err != nil {
+		return err
+	}
+	defer stmt.Free()
+	alter, ok := stmt.(*tree.AlterTable)
+	if !ok {
+		return moerr.NewInternalError(ctx, "expected ALTER TABLE partition statement")
+	}
+	names := func(list tree.IdentifierList) []string {
+		result := make([]string, len(list))
+		for i, name := range list {
+			result[i] = string(name)
+		}
+		return result
+	}
+	switch clause := alter.PartitionOption.(type) {
+	case *tree.AlterPartitionAddPartitionClause:
+		if change.AlterType == plan.AlterPartitionType_AddPartitionTables {
+			return ps.AddPartitions(ctx, id, clause.Partitions, change.PartitionDefs, txn)
+		}
+	case *tree.AlterPartitionDropPartitionClause:
+		if change.AlterType == plan.AlterPartitionType_DropPartitionTables {
+			return ps.DropPartitions(ctx, id, names(clause.PartitionNames), change.PartitionDefs, txn)
+		}
+	case *tree.AlterPartitionTruncatePartitionClause:
+		if change.AlterType == plan.AlterPartitionType_TruncatePartitionTables && (clause.OnAllPartitions || len(clause.PartitionNames) > 0) {
+			return ps.TruncatePartitions(ctx, id, names(clause.PartitionNames), txn)
+		}
+	case *tree.AlterPartitionRedefinePartitionClause:
+		if change.AlterType == plan.AlterPartitionType_RedefinePartitionTables {
+			return ps.Redefine(ctx, id, clause.PartitionOption, txn)
+		}
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }

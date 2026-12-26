@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -168,6 +169,9 @@ func (s *Service) AddPartitions(
 		return err
 	}
 
+	if len(partitionDefs) != len(partitions) {
+		return moerr.NewInternalError(ctx, "partition definition count mismatch")
+	}
 	values := make([]partition.Partition, 0, len(partitions))
 	n := len(metadata.Partitions)
 	for i, p := range partitions {
@@ -191,10 +195,30 @@ func (s *Service) AddPartitions(
 	)
 }
 
+// ResolvePartitionNames returns a mask indexed by catalog order. Resolve the
+// whole list before pruning or performing any DDL. Repeated SELECT names
+// select a physical partition once.
+func ResolvePartitionNames(ctx context.Context, metadata partition.PartitionMetadata, names []string) ([]bool, error) {
+	positions := make(map[string]int, len(metadata.Partitions))
+	for i, p := range metadata.Partitions {
+		positions[sqlcompat.ToLower(p.Name)] = i
+	}
+	selected := make([]bool, len(metadata.Partitions))
+	for _, name := range names {
+		i, ok := positions[sqlcompat.ToLower(name)]
+		if !ok {
+			return nil, moerr.NewUnknownPartition(ctx, name, metadata.TableName)
+		}
+		selected[i] = true
+	}
+	return selected, nil
+}
+
 func (s *Service) DropPartitions(
 	ctx context.Context,
 	tableID uint64,
 	partitions []string,
+	partitionDefs []*plan.PartitionDef,
 	txnOp client.TxnOperator,
 ) error {
 	metadata, ok, err := s.store.GetMetadata(
@@ -233,6 +257,7 @@ func (s *Service) DropPartitions(
 		def,
 		metadata,
 		partitions,
+		partitionDefs,
 		txnOp,
 	)
 }

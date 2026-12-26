@@ -1963,6 +1963,10 @@ func (node *AlterPartitionDropPartitionClause) Free() {
 
 func (node *AlterPartitionDropPartitionClause) Format(ctx *FmtCtx) {
 	ctx.WriteString(" drop partition ")
+	if node.OnAllPartitions {
+		ctx.WriteString("all")
+		return
+	}
 	node.PartitionNames.Format(ctx)
 }
 

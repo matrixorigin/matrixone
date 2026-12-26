@@ -1,0 +1,183 @@
+// Copyright 2021 - 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+)
+
+// In-place changes update mo_partition_tables, not the original CREATE. Bind
+// against the ordered definitions visible to this transaction. The columns
+// come from tableDef, so no column defaults or indexes need to be replayed.
+func planManualPartitionChange(ctx CompilerContext, tableDef *plan.TableDef, clause tree.AlterPartitionOption, change *plan.AlterPartitionOption) error {
+	if !features.IsPartitioned(tableDef.FeatureFlag) {
+		return moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
+	}
+	proc := ctx.GetProcess()
+	meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
+	if err != nil {
+		return err
+	}
+	_, drop := clause.(*tree.AlterPartitionDropPartitionClause)
+	if meta.Method != partition.PartitionMethod_Range && meta.Method != partition.PartitionMethod_List {
+		if drop {
+			return moerr.NewErrOnlyOnRangeListPartition(ctx.GetContext(), "DROP")
+		}
+		return moerr.NewNotSupported(ctx.GetContext(), "explicit partition bounds require RANGE or LIST")
+	}
+	change.AlterType = plan.AlterPartitionType_AddPartitionTables
+	if drop {
+		change.AlterType = plan.AlterPartitionType_DropPartitionTables
+	}
+	var sql strings.Builder
+	fmt.Fprintf(&sql, "create table t (c int) partition by %s (", meta.Description)
+	for i, part := range meta.Partitions {
+		if i > 0 {
+			sql.WriteString(", ")
+		}
+		fmt.Fprintf(&sql, "partition %s %s", sqlquote.Ident(part.Name), part.ExprStr)
+		change.SourcePartitionIds = append(change.SourcePartitionIds, part.PartitionID)
+	}
+	sql.WriteByte(')')
+	change.PartitionDefs, err = bindManualPartitionChange(ctx, tableDef, sql.String(), clause)
+	return err
+}
+
+func bindManualPartitionChange(ctx CompilerContext, tableDef *plan.TableDef, createSQL string, clause tree.AlterPartitionOption) ([]*plan.PartitionDef, error) {
+	req := ctx.GetContext()
+	stmt, err := parsers.ParseOneWithSQLMode(req, dialect.MYSQL, createSQL, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Free()
+	ct, ok := stmt.(*tree.CreateTable)
+	if !ok {
+		return nil, moerr.NewNotSupported(req, "unsupported ADD PARTITION not in create table")
+	}
+	if ct.PartitionOption == nil || ct.PartitionOption.PartBy == nil {
+		return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(req)
+	}
+	option := *ct.PartitionOption
+	switch option.PartBy.PType.(type) {
+	case *tree.RangeType, *tree.ListType:
+	default:
+		return nil, moerr.NewNotSupported(req, "unsupported partition method in ADD PARTITION")
+	}
+	original := option.Partitions
+	// The parser owns both ASTs. Keep their pooled slices intact until Free.
+	option.Partitions = make([]*tree.Partition, 0, len(original))
+	offset := 0
+	switch op := clause.(type) {
+	case *tree.AlterPartitionAddPartitionClause:
+		if len(op.Partitions) == 0 {
+			return nil, moerr.NewErrAddPartitionNoNewPartition(req)
+		}
+		if len(original)+len(op.Partitions) > 8192 {
+			return nil, moerr.NewErrTooManyPartitions(req)
+		}
+		offset = len(original)
+		option.Partitions = append(option.Partitions, original...)
+		option.Partitions = append(option.Partitions, op.Partitions...)
+		seen := make(map[string]struct{}, len(option.Partitions))
+		for _, part := range option.Partitions {
+			key := sqlcompat.ToLower(string(part.Name))
+			if _, found := seen[key]; found {
+				return nil, moerr.NewSameNamePartition(req, part.Name)
+			}
+			seen[key] = struct{}{}
+			if len(part.Subs) > 0 {
+				return nil, moerr.NewNotSupported(req, "sub-partition is not supported")
+			}
+		}
+	case *tree.AlterPartitionDropPartitionClause:
+		if op.OnAllPartitions {
+			return nil, moerr.NewErrDropLastPartition(req)
+		}
+		drop := make(map[string]bool, len(op.PartitionNames))
+		for _, name := range op.PartitionNames {
+			drop[sqlcompat.ToLower(string(name))] = true
+		}
+		for _, part := range original {
+			if !drop[sqlcompat.ToLower(string(part.Name))] {
+				option.Partitions = append(option.Partitions, part)
+			}
+		}
+		if len(original)-len(option.Partitions) != len(op.PartitionNames) {
+			return nil, moerr.NewDropPartitionNonExistent(req)
+		}
+		if len(option.Partitions) == 0 {
+			return nil, moerr.NewErrDropLastPartition(req)
+		}
+	default:
+		return nil, moerr.NewInternalError(req, "unexpected partition operation")
+	}
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	binding := NewBindContext(builder, nil)
+	id := builder.appendNode(&plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: tableDef, BindingTags: []int32{builder.genNewBindTag()}}, binding)
+	if err := builder.addBinding(id, tree.AliasClause{}, binding); err != nil {
+		return nil, err
+	}
+	defs, err := NewPartitionBinder(builder, binding).buildPartitionDefs(req, &option)
+	if err != nil {
+		return nil, err
+	}
+	return defs.PartitionDefs[offset:], nil
+}
+
+func (builder *QueryBuilder) bindPartitionSelection(scan *plan.Node, names tree.IdentifierList) error {
+	ctx := builder.GetContext()
+	if builder.qry.StmtType != plan.Query_SELECT {
+		return moerr.NewNotSupported(ctx, "explicit partition selection requires SELECT")
+	}
+	if scan.NodeType != plan.Node_TABLE_SCAN || !features.IsPartitioned(scan.TableDef.GetFeatureFlag()) {
+		return moerr.NewPartitionClauseOnNonpartitioned(ctx)
+	}
+	scan.PartitionNames = make([]string, len(names))
+	for i, name := range names {
+		scan.PartitionNames[i] = string(name)
+	}
+	// Reject unknown names even for constant-false filters. Historical and
+	// published reads use the execution-time snapshot and tenant instead.
+	if scan.ScanSnapshot == nil && scan.ObjRef.PubInfo == nil {
+		proc := builder.compCtx.GetProcess()
+		metadata, err := proc.GetPartitionService().GetPartitionMetadata(ctx, scan.TableDef.TblId, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		if _, err = partitionservice.ResolvePartitionNames(ctx, metadata, scan.PartitionNames); err != nil {
+			return err
+		}
+	}
+	// The combined secondary index spans all children. A covering-index
+	// substitution would bypass the selected base relations. Keep this local
+	// to the scan so another alias may still use its own indexes.
+	def := *scan.TableDef
+	def.Indexes = nil
+	scan.TableDef = &def
+	scan.NotCacheable = true
+	return nil
+}

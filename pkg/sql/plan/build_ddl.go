@@ -5388,16 +5388,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			// Both directions change routing. Rebuild and copy the existing rows.
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
 			alterTable.RawSQL = sql
-		case *tree.AlterPartitionAddPartitionClause:
-			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
-			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
-			if err != nil {
+		case *tree.AlterPartitionAddPartitionClause, *tree.AlterPartitionDropPartitionClause:
+			if err := planManualPartitionChange(ctx, tableDef, stmt.PartitionOption, alterTable.AlterPartition); err != nil {
 				return nil, err
 			}
-			alterTable.AlterPartition.PartitionDefs = defs
-		case *tree.AlterPartitionDropPartitionClause:
-			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_DropPartitionTables
 		case *tree.AlterPartitionTruncatePartitionClause:
+			if !features.IsPartitioned(tableDef.FeatureFlag) {
+				return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
+			}
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_TruncatePartitionTables
 		case *tree.AlterPartitionRedefinePartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
@@ -6128,76 +6126,6 @@ func buildPartitionResizeSQL(
 		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: option},
 	}
 	return tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps()), nil
-}
-
-func constructAddedPartitionDefs(
-	ctx CompilerContext,
-	tableDef *plan.TableDef,
-	clause *tree.AlterPartitionAddPartitionClause,
-) ([]*plan.PartitionDef, error) {
-	originTableStmt, err := parsers.ParseOneWithSQLMode(
-		ctx.GetContext(),
-		dialect.MYSQL,
-		tableDef.Createsql,
-		ctx.GetLowerCaseTableNames(),
-		"PIPES_AS_CONCAT",
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer originTableStmt.Free()
-
-	ct, ok := originTableStmt.(*tree.CreateTable)
-	if !ok {
-		return nil, moerr.NewNotSupportedNoCtx("unsupported ADD PARTITION not in create table")
-	}
-	if ct == nil || ct.PartitionOption == nil || ct.PartitionOption.PartBy == nil {
-		return nil, moerr.NewNotSupportedNoCtx("Partition management on a not partitioned table is not possible")
-	}
-
-	switch ct.PartitionOption.PartBy.PType.(type) {
-	case *tree.RangeType, *tree.ListType:
-		originParts := ct.PartitionOption.Partitions
-		newParts := clause.Partitions
-		if len(newParts) == 0 {
-			return nil, nil
-		}
-
-		merged := make([]*tree.Partition, 0, len(originParts)+len(newParts))
-		merged = append(merged, originParts...)
-		merged = append(merged, newParts...)
-
-		combined := tree.NewPartitionOption(
-			ct.PartitionOption.PartBy,
-			ct.PartitionOption.SubPartBy,
-			merged,
-		)
-
-		partBuilder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
-		partBindCtx := NewBindContext(partBuilder, nil)
-		nodeID := partBuilder.appendNode(&plan.Node{
-			NodeType:    plan.Node_TABLE_SCAN,
-			Stats:       nil,
-			ObjRef:      nil,
-			TableDef:    tableDef,
-			BindingTags: []int32{partBuilder.genNewBindTag()},
-		}, partBindCtx)
-		if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx); err != nil {
-			return nil, err
-		}
-		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
-		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
-		if err != nil {
-			return nil, err
-		}
-		originCnt := len(originParts)
-		if originCnt > len(allDefs.PartitionDefs) {
-			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
-		}
-		return allDefs.PartitionDefs[originCnt:], nil
-	default:
-		return nil, moerr.NewNotSupportedNoCtx("unsupported partition method in ADD PARTITION")
-	}
 }
 
 // validateWriteFilePattern validates the WRITE_FILE_PATTERN option that makes an

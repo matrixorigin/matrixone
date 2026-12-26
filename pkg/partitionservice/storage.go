@@ -796,7 +796,7 @@ func (s *storage) AddPartitions(
 		opts = opts.WithDisableIncrStatement()
 	}
 
-	metadata.Partitions = append(metadata.Partitions, partitions...)
+	metadata.Partitions = append(slices.Clip(metadata.Partitions), partitions...)
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
@@ -837,6 +837,7 @@ func (s *storage) DropPartitions(
 	def *plan.TableDef,
 	metadata partition.PartitionMetadata,
 	partitions []string,
+	partitionDefs []*plan.PartitionDef,
 	txnOp client.TxnOperator,
 ) error {
 	accountID, err := defines.GetAccountId(ctx)
@@ -853,87 +854,70 @@ func (s *storage) DropPartitions(
 		opts = opts.WithDisableIncrStatement()
 	}
 
-	whereCause := ""
-	tables := make([]string, 0, len(partitions))
-	for _, p := range partitions {
-		found := false
-		for i, mp := range metadata.Partitions {
-			if p == mp.Name {
-				metadata.Partitions = append(metadata.Partitions[:i], metadata.Partitions[i+1:]...)
-				whereCause += fmt.Sprintf("'%s',", p)
-				tables = append(tables, mp.PartitionTableName)
-				found = true
-				break
-			}
-		}
-		if !found {
-			return moerr.NewInvalidInput(ctx, fmt.Sprintf("partition %s not found", p))
+	selected, err := ResolvePartitionNames(ctx, metadata, partitions)
+	if err != nil || len(partitions) == 0 {
+		return moerr.NewDropPartitionNonExistent(ctx)
+	}
+	// Metadata slices can be shared with already opened relations. Never
+	// compact or rewrite the cached backing array, even on a failing statement.
+	kept := make([]partition.Partition, 0, len(metadata.Partitions))
+	removed := make([]partition.Partition, 0, len(partitions))
+	ids := make([]string, 0, len(partitions))
+	for i, p := range metadata.Partitions {
+		if selected[i] {
+			removed = append(removed, p)
+			ids = append(ids, fmt.Sprint(p.PartitionID))
+		} else {
+			kept = append(kept, p)
 		}
 	}
-
-	return s.exec.ExecTxn(
-		ctx,
-		func(txn executor.TxnExecutor) error {
-			txn.Use(catalog.MO_CATALOG)
-			err = s.updatePartitionCount(
-				metadata,
-				txn,
-			)
+	if len(removed) != len(partitions) {
+		return moerr.NewDropPartitionNonExistent(ctx)
+	}
+	if len(kept) == 0 {
+		return moerr.NewErrDropLastPartition(ctx)
+	}
+	if len(kept) != len(partitionDefs) {
+		return moerr.NewInternalError(ctx, "partition definition count mismatch")
+	}
+	metadata.Partitions = kept
+	return s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+		if err := s.updatePartitionCount(metadata, txn); err != nil {
+			return err
+		}
+		res, err := txn.Exec(fmt.Sprintf("delete from %s where primary_table_id = %d and partition_id in (%s)",
+			catalog.MOPartitionTables, metadata.TableID, strings.Join(ids, ",")), executor.StatementOption{})
+		if err != nil {
+			return err
+		}
+		res.Close()
+		for i, p := range kept {
+			if p.Position == uint32(i) {
+				continue
+			}
+			// RANGE expressions include the previous upper bound. Moving just
+			// the ordinal would leave an unrouteable gap after a middle DROP.
+			expr, err := partitionDefs[i].Def.Marshal()
 			if err != nil {
 				return err
 			}
-
-			res, err := txn.Exec(
-				fmt.Sprintf("delete from %s where primary_table_id = %d and partition_name in (%s)",
-					catalog.MOPartitionTables,
-					metadata.TableID,
-					whereCause[:len(whereCause)-1],
-				),
-				executor.StatementOption{},
-			)
+			res, err := txn.Exec(fmt.Sprintf("update %s set partition_ordinal_position = %d, partition_expression = ? where partition_id = %d and primary_table_id = %d",
+				catalog.MOPartitionTables, i, p.PartitionID, metadata.TableID), executor.StatementOption{}.WithParams([]string{string(expr)}))
 			if err != nil {
 				return err
 			}
 			res.Close()
-
-			for i, p := range metadata.Partitions {
-				p.Position = uint32(i)
-
-				res, err := txn.Exec(
-					fmt.Sprintf("update %s set partition_ordinal_position = %d where partition_id = %d and primary_table_id = %d",
-						catalog.MOPartitionTables,
-						p.Position,
-						p.PartitionID,
-						metadata.TableID,
-					),
-					executor.StatementOption{},
-				)
-				if err != nil {
-					return err
-				}
-				res.Close()
+		}
+		txn.Use(metadata.DatabaseName)
+		for _, p := range removed {
+			res, err := txn.Exec("drop table "+sqlquote.Ident(p.PartitionTableName), executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish())
+			if err != nil {
+				return err
 			}
-
-			txn.Use(metadata.DatabaseName)
-			for _, name := range tables {
-				res, err = txn.Exec(
-					fmt.Sprintf(
-						"drop table `%s`",
-						name,
-					),
-					executor.StatementOption{}.
-						WithIgnoreForeignKey().
-						WithIgnorePublish(),
-				)
-				if err != nil {
-					return err
-				}
-				res.Close()
-			}
-			return nil
-		},
-		opts,
-	)
+			res.Close()
+		}
+		return nil
+	}, opts)
 }
 
 func (s *storage) TruncatePartitions(
@@ -964,31 +948,27 @@ func (s *storage) TruncatePartitions(
 		opts = opts.WithDisableIncrStatement()
 	}
 
-	tables := make([]string, 0, len(partitions))
-	for _, p := range partitions {
-		found := false
-		for _, mp := range metadata.Partitions {
-			if p == mp.Name {
-				tables = append(tables, mp.PartitionTableName)
-				found = true
-				break
-			}
-		}
-		if !found {
-			return moerr.NewInvalidInput(ctx, fmt.Sprintf("partition %s not found", p))
+	selected, err := ResolvePartitionNames(ctx, metadata, partitions)
+	if err != nil {
+		return err
+	}
+	targets := make([]partition.Partition, 0, len(partitions))
+	for i, p := range metadata.Partitions {
+		if selected[i] {
+			targets = append(targets, p)
 		}
 	}
-
+	if len(targets) != len(partitions) {
+		return moerr.NewInvalidInput(ctx, "duplicate partition in TRUNCATE PARTITION")
+	}
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
-			for _, name := range tables {
+			for _, target := range targets {
+				name := target.PartitionTableName
 				txn.Use(metadata.DatabaseName)
 				res, err := txn.Exec(
-					fmt.Sprintf(
-						"truncate table `%s`",
-						name,
-					),
+					"truncate table "+sqlquote.Ident(name),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -1009,10 +989,10 @@ func (s *storage) TruncatePartitions(
 
 				txn.Use(catalog.MO_CATALOG)
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_id = %d where partition_table_name = '%s' and primary_table_id = %d",
+					fmt.Sprintf("update %s set partition_id = %d where partition_id = %d and primary_table_id = %d",
 						catalog.MOPartitionTables,
 						id,
-						name,
+						target.PartitionID,
 						metadata.TableID,
 					),
 					executor.StatementOption{},
@@ -1205,26 +1185,25 @@ func (s *storage) getTableIDByTableNameAndDatabaseName(
 ) (uint64, error) {
 	txn.Use(catalog.MO_CATALOG)
 
-	sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = '%s' and reldatabase = '%s'",
-		tableName,
-		databaseName,
-	)
-	res, err := txn.Exec(
-		sql,
-		executor.StatementOption{},
-	)
+	const sql = "select rel_id from mo_catalog.mo_tables where relname = ? and reldatabase = ?"
+	res, err := txn.Exec(sql, executor.StatementOption{}.WithParams([]string{tableName, databaseName}))
 	if err != nil {
 		return 0, err
 	}
 	defer res.Close()
 
-	id := uint64(0)
-	res.ReadRows(
-		func(rows int, cols []*vector.Vector) bool {
+	var id uint64
+	count := 0
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows > 0 {
 			id = executor.GetFixedRows[uint64](cols[0])[0]
-			return false
-		},
-	)
+		}
+		count += rows
+		return true
+	})
+	if count != 1 || id == 0 {
+		return 0, moerr.NewInternalErrorNoCtxf("expected one physical partition for %q.%q", databaseName, tableName)
+	}
 	return id, nil
 }
 

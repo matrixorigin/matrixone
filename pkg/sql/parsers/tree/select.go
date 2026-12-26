@@ -790,12 +790,18 @@ func (node *AliasClause) Format(ctx *FmtCtx) {
 type AliasedTableExpr struct {
 	TableExpr
 	Expr       TableExpr
+	Partitions IdentifierList
 	As         AliasClause
 	IndexHints []*IndexHint
 }
 
 func (node *AliasedTableExpr) Format(ctx *FmtCtx) {
 	node.Expr.Format(ctx)
+	if len(node.Partitions) != 0 {
+		ctx.WriteString(" partition (")
+		node.Partitions.Format(ctx)
+		ctx.WriteByte(')')
+	}
 	if node.As.Alias != "" {
 		ctx.WriteString(" as ")
 		node.As.Format(ctx)

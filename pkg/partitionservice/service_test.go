@@ -118,7 +118,7 @@ func TestDropPartitions(t *testing.T) {
 			s *Service,
 			store PartitionStorage,
 		) {
-			require.Error(t, s.DropPartitions(ctx, 1, nil, txnOp))
+			require.Error(t, s.DropPartitions(ctx, 1, nil, nil, txnOp))
 
 			tableID := uint64(1)
 			num := uint64(2)
@@ -131,7 +131,7 @@ func TestDropPartitions(t *testing.T) {
 			assert.NoError(t, s.Create(ctx, tableID, stmt, txnOp))
 			require.NoError(t, txnOp.Commit(ctx))
 
-			err := s.DropPartitions(ctx, tableID, []string{"p0"}, txnOp)
+			err := s.DropPartitions(ctx, tableID, []string{"p0"}, nil, txnOp)
 			var sqlErr *moerr.Error
 			require.ErrorAs(t, err, &sqlErr)
 			require.Equal(t, moerr.ER_ONLY_ON_RANGE_LIST_PARTITION, sqlErr.MySQLCode())

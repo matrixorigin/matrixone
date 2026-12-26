@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
 func NewPartitionBinder(builder *QueryBuilder, ctx *BindContext) *PartitionBinder {
@@ -137,6 +138,19 @@ func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.P
 	return &plan.Partition{PartitionDefs: defs}, nil
 }
 
+// Boundary comparisons run on an empty constant-fold batch. Reject a
+// column reference or runtime value before invoking the executor.
+func (p *PartitionBinder) validatePartitionConstant(ctx context.Context, value tree.Expr) error {
+	bound, err := p.BindExpr(value, 0, false)
+	if err != nil {
+		return err
+	}
+	if !rule.IsConstant(bound, false) {
+		return moerr.NewPartitionConstDomain(ctx)
+	}
+	return nil
+}
+
 func (p *PartitionBinder) constructRangeExpression(
 	ctx context.Context,
 	option *tree.PartitionOption,
@@ -145,32 +159,41 @@ func (p *PartitionBinder) constructRangeExpression(
 ) (*plan.Expr, error) {
 
 	var condition1, condition2, expr tree.Expr
-	valuesLessThan := option.Partitions[position].Values.(*tree.ValuesLessThan)
+	valuesLessThan, ok := option.Partitions[position].Values.(*tree.ValuesLessThan)
+	if !ok || len(valuesLessThan.ValueList) == 0 {
+		return nil, moerr.NewPartitionsMustBeDefined(ctx, "RANGE")
+	}
 	if len(valuesLessThan.ValueList) > 1 {
 		return nil, moerr.NewInternalError(ctx, "RANGE PARTITIONING can only have one parameter")
 	}
 	condition1 = valuesLessThan.ValueList[0]
 
 	if position > 0 {
-		valuesLessThan := option.Partitions[position-1].Values.(*tree.ValuesLessThan)
-		if len(valuesLessThan.ValueList) > 1 {
+		valuesLessThan, ok := option.Partitions[position-1].Values.(*tree.ValuesLessThan)
+		if !ok || len(valuesLessThan.ValueList) != 1 {
 			return nil, moerr.NewInternalError(ctx, "RANGE PARTITIONING can only have one parameter")
 		}
 		condition2 = valuesLessThan.ValueList[0]
 	}
 
-	// Check if condition1 is MAXVALUE
 	_, isMaxValue := condition1.(*tree.MaxValue)
+	if !isMaxValue {
+		if err := p.validatePartitionConstant(ctx, condition1); err != nil {
+			return nil, err
+		}
+	}
 
 	// Validate ordering and MAXVALUE position
 	// - MAXVALUE must be the last partition
 	// - values must be strictly increasing: prev < curr
 	if isMaxValue && position != len(option.Partitions)-1 {
-		return nil, moerr.NewInvalidInput(ctx, "MAXVALUE must be the last RANGE partition")
+		err := moerr.NewErrPartitionMaxvalue(ctx)
+		err.SetDetail("MAXVALUE must be the last RANGE partition")
+		return nil, err
 	}
 	if position > 0 {
 		if _, prevIsMax := condition2.(*tree.MaxValue); prevIsMax {
-			return nil, moerr.NewInvalidInput(ctx, "MAXVALUE can only appear in the last RANGE partition")
+			return nil, moerr.NewErrPartitionMaxvalue(ctx)
 		}
 		if !isMaxValue {
 			// check strictly increasing: condition2 < condition1
@@ -192,7 +215,7 @@ func (p *PartitionBinder) constructRangeExpression(
 			bs := vector.MustFixedColWithTypeCheck[bool](vec)
 			// constant expression, expect single row true
 			if len(bs) == 0 || !bs[0] {
-				return nil, moerr.NewInvalidInput(ctx, "VALUES LESS THAN value must be strictly increasing for each partition")
+				return nil, moerr.NewErrRangeNotIncreasing(ctx)
 			}
 		}
 	}
@@ -201,22 +224,20 @@ func (p *PartitionBinder) constructRangeExpression(
 	// v0 <= col < v1
 	// v1 <= col < v2
 	// v2 <= col (for MAXVALUE partition)
-	if position == 0 {
-		if isMaxValue {
-			// First partition with MAXVALUE: all values go here
-			expr = tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
-		} else {
-			expr = tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
-		}
-	} else {
-		if isMaxValue {
-			// Last partition with MAXVALUE: column >= condition2
-			expr = tree.NewComparisonExpr(tree.GREAT_THAN_EQUAL, column, condition2)
-		} else {
-			left := tree.NewComparisonExpr(tree.GREAT_THAN_EQUAL, column, condition2)
-			right := tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
-			expr = tree.NewAndExpr(left, right)
-		}
+	switch {
+	case position == 0 && isMaxValue:
+		// Dropping every finite bound leaves a single catch-all partition.
+		// Retain the column dependency for projected DML and evaluate one
+		// result per input row, including NULL.
+		expr = tree.NewOrExpr(tree.NewIsNullExpr(column), tree.NewIsNotNullExpr(column))
+	case position == 0:
+		expr = tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
+	case isMaxValue:
+		expr = tree.NewComparisonExpr(tree.GREAT_THAN_EQUAL, column, condition2)
+	default:
+		left := tree.NewComparisonExpr(tree.GREAT_THAN_EQUAL, column, condition2)
+		right := tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
+		expr = tree.NewAndExpr(left, right)
 	}
 
 	planExpr, err := p.BindExpr(expr, 0, false)
@@ -233,11 +254,19 @@ func (p *PartitionBinder) constructListExpression(
 	position int,
 ) (*plan.Expr, error) {
 
-	valuesIn := option.Partitions[position].Values.(*tree.ValuesIn)
-	if len(valuesIn.ValueList) == 0 {
+	valuesIn, ok := option.Partitions[position].Values.(*tree.ValuesIn)
+	if !ok || len(valuesIn.ValueList) == 0 {
 		return nil, moerr.NewInvalidInput(ctx, "LIST PARTITIONING must have at least one value")
 	}
 
+	for _, value := range valuesIn.ValueList {
+		if _, ok := value.(*tree.MaxValue); ok {
+			return nil, moerr.NewErrMaxvalueInValuesIn(ctx)
+		}
+		if err := p.validatePartitionConstant(ctx, value); err != nil {
+			return nil, err
+		}
+	}
 	// helper to evaluate constant equality between two value expressions
 	constEqual := func(a, b tree.Expr) (bool, error) {
 		eq := tree.NewComparisonExpr(tree.EQUAL, a, b)
@@ -269,14 +298,19 @@ func (p *PartitionBinder) constructListExpression(
 				return nil, err
 			}
 			if eq {
-				return nil, moerr.NewInvalidInput(ctx, "duplicate values within the same LIST partition are not allowed")
+				err := moerr.NewMultipleDefConstInListPart(ctx)
+				err.SetDetail("duplicate values within the same LIST partition are not allowed")
+				return nil, err
 			}
 		}
 	}
 
 	// 2) ensure no overlapping values with previous partitions
 	for prev := 0; prev < position; prev++ {
-		prevValuesIn := option.Partitions[prev].Values.(*tree.ValuesIn)
+		prevValuesIn, ok := option.Partitions[prev].Values.(*tree.ValuesIn)
+		if !ok {
+			return nil, moerr.NewPartitionsMustBeDefined(ctx, "LIST")
+		}
 		for _, pv := range prevValuesIn.ValueList {
 			for _, cv := range valuesIn.ValueList {
 				eq, err := constEqual(pv, cv)
@@ -284,7 +318,9 @@ func (p *PartitionBinder) constructListExpression(
 					return nil, err
 				}
 				if eq {
-					return nil, moerr.NewInvalidInput(ctx, "LIST PARTITIONING values must be unique across partitions")
+					err := moerr.NewMultipleDefConstInListPart(ctx)
+					err.SetDetail("LIST PARTITIONING values must be unique across partitions")
+					return nil, err
 				}
 			}
 		}

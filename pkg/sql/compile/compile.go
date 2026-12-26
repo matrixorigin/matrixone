@@ -7400,6 +7400,7 @@ func (c *Compile) expandRanges(
 	counterSet := new(perfcounter.CounterSet)
 	newCtx := perfcounter.AttachS3RequestKey(ctx, counterSet)
 	rangesParam := engine.RangesParam{
+		PartitionNames:     node.PartitionNames,
 		BlockFilters:       blockFilterList,
 		PreAllocBlocks:     preAllocBlocks,
 		TxnOffset:          c.TxnOffset,

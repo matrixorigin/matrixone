@@ -12015,6 +12015,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				return 0, err
 			}
 		}
+		if len(tbl.Partitions) > 0 {
+			if err := builder.bindPartitionSelection(midNode, tbl.Partitions); err != nil {
+				return 0, err
+			}
+		}
 		//if it is the non-sys account and reads the cluster table,
 		//we add an account_id filter to make sure that the non-sys account
 		//can only read its own data.

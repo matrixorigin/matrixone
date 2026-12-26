@@ -229,6 +229,7 @@ type visibilityReplayTxnExecutor struct {
 	t          *testing.T
 	txn        client.TxnOperator
 	tableID    uint64
+	childCount uint64
 	invisible  []string
 	statements []string
 	createOpts executor.StatementOption
@@ -245,6 +246,14 @@ func (e *visibilityReplayTxnExecutor) Exec(sql string, opts executor.StatementOp
 		if e.onCreate != nil {
 			e.onCreate(sql, opts)
 		}
+	}
+	// A successful child CREATE must resolve to a distinct physical ID.
+	if strings.HasPrefix(sql, "select rel_id from mo_catalog.mo_tables ") {
+		require.True(e.t, opts.HasParams())
+		mp := mpool.MustNewZero()
+		e.t.Cleanup(func() { mpool.DeleteMPool(mp) })
+		e.childCount++
+		return partitionservice.NewUint64ScalarResultForTest(e.t, mp, e.tableID+e.childCount), nil
 	}
 	query := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID)
 	if sql != query {

@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -69,6 +70,34 @@ func (s partitionRedefinitionService) Redefine(
 	ctx context.Context, tableID uint64, option *tree.PartitionOption, txn client.TxnOperator,
 ) error {
 	return s.redefine(ctx, tableID, option, txn)
+}
+
+type changedPartitionLayout struct {
+	partitionRedefinitionService
+}
+
+func (changedPartitionLayout) GetPartitionMetadata(context.Context, uint64, client.TxnOperator) (partition.PartitionMetadata, error) {
+	return partition.PartitionMetadata{Partitions: []partition.Partition{{PartitionID: 12}, {PartitionID: 14}}}, nil
+}
+
+func TestAlterPartitionStaleLayout(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	_, txnOp := newTestTxnClientAndOpWithPessimistic(gomock.NewController(t))
+	proc.Base.TxnOperator = txnOp
+	proc.Base.PartitionService = changedPartitionLayout{}
+	for _, ids := range [][]uint64{{12}, {12, 13}, {14, 12}} {
+		qry := &plan2.AlterTable{
+			Database: "db", TableDef: &plan2.TableDef{Name: "t", TblId: 42, FeatureFlag: features.Partitioned},
+			RawSQL:         "alter table t drop partition p1",
+			AlterPartition: &plan2.AlterPartitionOption{AlterType: plan2.AlterPartitionType_DropPartitionTables, SourcePartitionIds: ids},
+		}
+		scope := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+			DdlType:    plan2.DataDefinition_ALTER_TABLE,
+			Definition: &plan2.DataDefinition_AlterTable{AlterTable: qry},
+		}}}}
+		err := scope.AlterTable(&Compile{proc: proc, disableLock: true})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	}
 }
 
 func TestAlterPartitionRedefinitionLocks(t *testing.T) {
