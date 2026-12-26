@@ -17,6 +17,7 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -25,17 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/parquet-go/parquet-go"
 )
 
 // ParquetWriter handles writing data to Parquet format
 type ParquetWriter struct {
-	ctx         context.Context
 	buf         *bytes.Buffer
 	writer      *parquet.GenericWriter[any]
-	schema      *parquet.Schema
 	columnNames []string
-	columnTypes []defines.MysqlType
 }
 
 // NewParquetWriter creates a new ParquetWriter
@@ -45,19 +44,22 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 	}
 
 	columnNames := make([]string, len(mrs.Columns))
-	columnTypes := make([]defines.MysqlType, len(mrs.Columns))
-
-	// Build parquet schema from column definitions using Group (map[string]Node)
-	group := make(parquet.Group)
+	seen := make(map[string]struct{}, len(mrs.Columns))
+	group := make(parquet.Group, len(mrs.Columns))
 	for i, col := range mrs.Columns {
-		columnNames[i] = col.Name()
-		// Get the column type from MysqlColumn
 		mysqlCol, ok := col.(*MysqlColumn)
-		if !ok {
+		if !ok || mysqlCol == nil {
 			return nil, moerr.NewInternalError(ctx, "invalid column type")
 		}
-		columnTypes[i] = mysqlCol.ColumnType()
-		group[columnNames[i]] = buildParquetNode(columnTypes[i], mysqlCol.Flag())
+		name := mysqlCol.Name()
+		// Match LOAD DATA's 4.2 case mapping while preserving the original field name.
+		key := sqlcompat.ToLower(name)
+		if _, exists := seen[key]; exists {
+			return nil, moerr.NewInvalidInputf(ctx, "duplicate column name %q in parquet export", name)
+		}
+		seen[key] = struct{}{}
+		columnNames[i] = name
+		group[name] = buildParquetNode(mysqlCol.ColumnType(), mysqlCol.Flag())
 	}
 
 	schema := parquet.NewSchema("export", group)
@@ -65,12 +67,9 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 	writer := parquet.NewGenericWriter[any](buf, schema)
 
 	return &ParquetWriter{
-		ctx:         ctx,
 		buf:         buf,
 		writer:      writer,
-		schema:      schema,
 		columnNames: columnNames,
-		columnTypes: columnTypes,
 	}, nil
 }
 
@@ -92,12 +91,20 @@ func buildParquetNode(typ defines.MysqlType, flag uint16) parquet.Node {
 	case defines.MYSQL_TYPE_BIT:
 		return parquet.Optional(parquet.Leaf(parquet.Int64Type))
 	case defines.MYSQL_TYPE_LONGLONG:
+		if isUnsigned {
+			// Parquet INT64 cannot represent the complete BIGINT UNSIGNED
+			// domain. Keep the decimal representation so LOAD can parse values
+			// above math.MaxInt64 without loss.
+			return parquet.Optional(parquet.String())
+		}
 		return parquet.Optional(parquet.Leaf(parquet.Int64Type))
 	case defines.MYSQL_TYPE_FLOAT:
 		return parquet.Optional(parquet.Leaf(parquet.FloatType))
 	case defines.MYSQL_TYPE_DOUBLE:
 		return parquet.Optional(parquet.Leaf(parquet.DoubleType))
-	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP, defines.MYSQL_TYPE_TIME:
+	case defines.MYSQL_TYPE_TIMESTAMP:
+		return parquet.Optional(parquet.TimestampAdjusted(parquet.Microsecond, true))
+	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIME:
 		// Use string representation for date/time types for simplicity and compatibility
 		return parquet.Optional(parquet.String())
 	case defines.MYSQL_TYPE_DECIMAL:
@@ -168,7 +175,7 @@ func vectorValueToParquet(vec *vector.Vector, i int, timeZone *time.Location) (a
 		// Use int64 to avoid overflow (uint32 max > int32 max)
 		return int64(vector.GetFixedAtNoTypeCheck[uint32](vec, i)), nil
 	case types.T_uint64:
-		return int64(vector.GetFixedAtNoTypeCheck[uint64](vec, i)), nil
+		return strconv.FormatUint(vector.GetFixedAtNoTypeCheck[uint64](vec, i), 10), nil
 	case types.T_bit:
 		return int64(vector.GetFixedAtNoTypeCheck[uint64](vec, i)), nil
 	case types.T_float32:
@@ -194,12 +201,12 @@ func vectorValueToParquet(vec *vector.Vector, i int, timeZone *time.Location) (a
 		val := vector.GetFixedAtNoTypeCheck[types.Time](vec, i).String2(scale)
 		return val, nil
 	case types.T_timestamp:
-		if timeZone == nil {
-			timeZone = time.UTC
+		val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i)
+		if val == types.ZeroTimestamp {
+			return nil, moerr.NewInvalidInputNoCtx("cannot export zero TIMESTAMP to Parquet. Cast it to text or replace it with NULL")
 		}
-		scale := vec.GetType().Scale
-		val := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, i).String2(timeZone, scale)
-		return val, nil
+		// The Parquet UTC epoch is 1970, while MatrixOne counts from year 1.
+		return int64(val - types.UnixMicroToTimestamp(0)), nil
 	case types.T_decimal64:
 		scale := vec.GetType().Scale
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, i).Format(scale)
