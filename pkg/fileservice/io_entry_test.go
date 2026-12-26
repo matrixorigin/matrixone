@@ -24,6 +24,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,6 +114,61 @@ func TestIOEntriesReaderContinuesAfterUnknownLengthStream(t *testing.T) {
 			require.Equal(t, "cd", string(rest))
 		})
 	}
+}
+
+func TestIOEntriesReaderRejectsEmptyBoundedSource(t *testing.T) {
+	for _, bufSize := range []int{1, 3, 16} {
+		t.Run(strconv.Itoa(bufSize), func(t *testing.T) {
+			tail := strings.NewReader("Z")
+			r := newIOEntriesReader(t.Context(), []IOEntry{
+				{Size: -1, ReaderForWrite: strings.NewReader("abc")},
+				{Offset: 3, Size: 2, ReaderForWrite: strings.NewReader("")},
+				{Offset: 5, Size: 1, ReaderForWrite: tail},
+			})
+			_, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, r, make([]byte, bufSize))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrSizeNotMatch), "%v", err)
+			require.Equal(t, 1, tail.Len())
+		})
+	}
+}
+
+func TestIOEntriesReaderBoundedTerminalError(t *testing.T) {
+	for _, terminal := range []error{io.EOF, io.ErrClosedPipe} {
+		t.Run(terminal.Error(), func(t *testing.T) {
+			src := io.MultiReader(strings.NewReader("x"), readerFunc(func(p []byte) (int, error) {
+				return copy(p, "y"), terminal
+			}))
+			tail := strings.NewReader("Z")
+			r := newIOEntriesReader(t.Context(), []IOEntry{
+				{Size: 2, ReaderForWrite: src},
+				{Offset: 2, Size: 1, ReaderForWrite: tail},
+			})
+			data, err := io.ReadAll(r)
+			if terminal == io.EOF {
+				require.NoError(t, err)
+				require.Equal(t, "xyZ", string(data))
+			} else {
+				require.ErrorIs(t, err, terminal)
+				require.Equal(t, 1, tail.Len())
+			}
+		})
+	}
+}
+
+func TestMixedWriteDoesNotPublishTruncatedFile(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewLocalFS(ctx, "local", t.TempDir(), DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	v := IOVector{FilePath: "item", Entries: []IOEntry{
+		{Size: -1, ReaderForWrite: strings.NewReader("abc")},
+		{Offset: 3, Size: 2, ReaderForWrite: strings.NewReader("")},
+		{Offset: 5, Size: 1, Data: []byte("Z")},
+	}}
+	err = fs.Write(ctx, v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrSizeNotMatch), "%v", err)
+	_, err = fs.StatFile(ctx, v.FilePath)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
 }
 
 func TestReadToWriterPreservesFinalSourceError(t *testing.T) {

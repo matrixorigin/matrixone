@@ -29,6 +29,28 @@ type writeEntry struct {
 	ReaderForWrite io.Reader
 }
 
+// Fill a bounded chunk without dropping an error returned with its last
+// byte, as io.ReadFull would. A short source must fail here since an
+// unknown-length prefix can prevent the backend from checking total size.
+func (e *writeEntry) readSource(dst []byte) (int, error) {
+	if e.Size < 0 {
+		return e.ReaderForWrite.Read(dst)
+	}
+	dst = dst[:min(int64(len(dst)), e.Size)]
+	n := 0
+	for n < len(dst) {
+		m, err := e.ReaderForWrite.Read(dst[n:])
+		n += m
+		if err != nil || m == 0 {
+			if err == io.EOF && int64(n) < e.Size {
+				return n, moerr.NewSizeNotMatchNoCtx("")
+			}
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 type ioEntriesReader struct {
 	ctx     context.Context
 	entries []writeEntry
@@ -97,36 +119,19 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 		// copy data
 		var bytesRead int
 
-		if entry.ReaderForWrite != nil && entry.Size < 0 {
-			// read from size unknown reader
-			bytesRead, err = entry.ReaderForWrite.Read(buf)
+		if entry.ReaderForWrite != nil {
+			bytesRead, err = entry.readSource(buf)
+			if err != nil && err != io.EOF {
+				return n, err
+			}
 			entry.Offset += int64(bytesRead)
-			if err == io.EOF {
+			if entry.Size > 0 {
+				entry.Size -= int64(bytesRead)
+			}
+			if err == io.EOF || entry.Size == 0 {
+				// Only this source ended. Later entries may fill the buffer.
 				i.entries = i.entries[1:]
-				// Only this source ended. A later entry may fill the buffer.
 				err = nil
-			} else if err != nil {
-				return
-			}
-
-		} else if entry.ReaderForWrite != nil {
-			bytesToRead := entry.Size
-			if l := int64(len(buf)); bytesToRead > l {
-				bytesToRead = l
-			}
-			r := io.LimitReader(entry.ReaderForWrite, int64(bytesToRead))
-			bytesRead, err = io.ReadFull(r, buf[:bytesToRead])
-			if err != nil {
-				return
-			}
-			if int64(bytesRead) != bytesToRead {
-				err = moerr.NewSizeNotMatchNoCtx("")
-				return
-			}
-			entry.Offset += int64(bytesRead)
-			entry.Size -= int64(bytesRead)
-			if entry.Size == 0 {
-				i.entries = i.entries[1:]
 			}
 
 		} else {
