@@ -875,12 +875,10 @@ func constructLockOp(node *plan.Node, eng engine.Engine) (*lockop.LockOp, error)
 			arg.MarkForShare(i)
 		}
 		if target.RequireExactRows {
-			arg.RequireExactRows(target.TableId)
+			arg.MarkExactRows(i)
 		}
-	}
-	for _, target := range node.LockTargets {
 		if target.LockTable {
-			arg.LockTableWithMode(target.TableId, target.Mode, false)
+			arg.MarkTableLock(i, false)
 		}
 	}
 	return arg, nil
