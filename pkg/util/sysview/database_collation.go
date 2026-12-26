@@ -61,10 +61,8 @@ const (
 // mysqldump's /*!40100 ... */ keep their text, while ordinary block, #, //
 // and "-- " comments become a space. The same left-to-right pass matches
 // quoted tokens and keeps them, so comment markers inside a quoted name are
-// not treated as comments. A second pass removes line comments left in an
-// executable comment's text. Such a comment runs to the end of the line, past
-// the closing */, as in the lexer. Only line comments can remain: the first
-// pass ended the executable comment at the */ of any block comment inside it.
+// not treated as comments. Match executable delimiters independently so ordinary
+// comments inside them are consumed as a whole, just as in the scanner.
 //
 // The database name is removed next so that a name such as `collate x` is not
 // read as an option. Each option then takes its last declaration, because a
@@ -74,15 +72,12 @@ const (
 	schemataQuotedPattern      = "(`(?:[^`]|``)*`|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")"
 	schemataLineCommentPattern = "#.*|//.*|--(?:[[:blank:]].*|(?m:$))"
 	schemataCommentPattern     = schemataQuotedPattern +
-		"|/[*]!(?:[0-9]{5})?((?s:.*?))[*]/" +
+		"|/[*]!(?:[0-9]{5})?|[*]/" +
 		"|/[*](?s:.*?)[*]/" +
 		"|" + schemataLineCommentPattern
-	// Group 1 keeps a quoted token and group 2 keeps an executable comment's
-	// text. At most one of them matches; the other expands to nothing.
-	schemataCommentReplacement     = " $1$2 "
-	schemataLineCommentOnlyPattern = schemataQuotedPattern + "|" + schemataLineCommentPattern
-	schemataLineCommentReplacement = " $1 "
-	schemataNamePattern            = "^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
+	// Only quoted tokens are retained.
+	schemataCommentReplacement = " $1 "
+	schemataNamePattern        = "^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
 		"(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(`([^`]|``)*`|[^[:space:]/]+)"
 	// The greedy prefix makes the match end at the last declaration.
 	schemataLastCollatePattern = "(?s)^.*(^|[^a-z0-9_$])collate[[:space:]]*=?[[:space:]]*[`'\"]?[a-z0-9_]+"
@@ -92,9 +87,8 @@ const (
 )
 
 var (
-	schemataOptionsSQL = "regexp_replace(regexp_replace(regexp_replace(concat(lower(dat_createsql), ' '), " +
+	schemataOptionsSQL = "regexp_replace(regexp_replace(concat(lower(dat_createsql), ' '), " +
 		sqlquote.String(schemataCommentPattern) + ", " + sqlquote.String(schemataCommentReplacement) + "), " +
-		sqlquote.String(schemataLineCommentOnlyPattern) + ", " + sqlquote.String(schemataLineCommentReplacement) + "), " +
 		sqlquote.String(schemataNamePattern) + ", ' ')"
 	schemataCollateSQL = "regexp_replace(regexp_substr(regexp_substr(opts, " +
 		sqlquote.String(schemataLastCollatePattern) + "), " + sqlquote.String(schemataTrailingNamePattern) +
