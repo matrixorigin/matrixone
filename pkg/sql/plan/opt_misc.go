@@ -1088,6 +1088,33 @@ func (builder *QueryBuilder) distinctGroupKeys(project *plan.Node) ([]*Expr, []i
 	if project.NodeId >= 0 && int(project.NodeId) < len(builder.ctxByNode) {
 		if ctx := builder.ctxByNode[project.NodeId]; ctx != nil &&
 			len(project.BindingTags) == 1 && project.BindingTags[0] == ctx.projectTag {
+			// Filters can use the unrounded operand. DISTINCT compares the
+			// declared value, never its guard digits or selector payload.
+			// A projected primary key already fixes row identity. Avoid
+			// constructing extra hash keys that block projectUniqueGroups.
+			if ctx.quotients.filterOnly && builder.distinctStoresQuotients(ctx) {
+				if physical == nil {
+					physical = slices.Clone(project.ProjectList)
+				}
+				slot := len(ctx.projects)
+				for i, value := range ctx.projects {
+					d, ok := ctx.quotients.columns[int32(i)]
+					if !ok {
+						continue
+					}
+					if d.typ.Scale != value.Typ.Scale || d.typ.Id != value.Typ.Id {
+						key, err := appendCastBeforeExpr(builder.GetContext(), DeepCopyExpr(project.ProjectList[i]), d.typ)
+						if err != nil {
+							return nil, nil, err
+						}
+						physical[i] = key
+					}
+					if d.digits.GetCol() != nil && slot < len(physical) {
+						physical[slot] = physical[i]
+						slot++
+					}
+				}
+			}
 			// Raw positions belong to the original projection, not to later
 			// result projections that may share its binding context.
 			for visible, raw := range ctx.mysqlSpecialRawProjectPositions {

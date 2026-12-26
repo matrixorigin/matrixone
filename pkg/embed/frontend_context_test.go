@@ -654,6 +654,47 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(n order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,41,0,0", ids)
 			exec(t, "rollback")
+			// A derived filter must not delete equal integer arms because
+			// another arm adds fractional digits to the storage type.
+			const arm = "select id,n,d,if(id=2,0.250000,d) as v from denominators"
+			for _, source := range []string{
+				"select distinct id,n,d,if(id=2,0.250000,d) as v from denominators",
+				arm + " where id<3 union all " + arm + " where id>=3",
+				arm + " where id<3 union all select id,n,d,cast(d as decimal(12,4)) from denominators where id>=3",
+			} {
+				exec(t, "begin")
+				exec(t, "delete from denominators where id in (select id from ("+source+") q where (n+1/4)/d <> (n+1/4)/v)")
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
+				require.Equal(t, "1,3,4", ids, source)
+				exec(t, "rollback")
+			}
+			// A predicate using both inputs cannot run inside just one of
+			// them. It observes the declared scale of the stored value.
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from
+ (select distinct id,n,d,if(id=2,0.250000,d) v from denominators) q
+ where exists (select 1 from denominators x where x.id=q.id
+ and (q.n+1/4)/x.d<>(q.n+1/4)/q.v)`).Scan(&changed))
+			require.Equal(t, 4, changed)
+			// Equal visible results collapse even when their selected scales differ.
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from
+ (select distinct if(id=1,3.000000,d) as v from denominators) q`).Scan(&changed))
+			require.Equal(t, 2, changed)
+
+			// An alias must behave like its inline operand both with and
+			// without a surrounding exact division. A CAST still rounds.
+			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from
+ (select d,1.0/d as v,cast(1.0/d as decimal(10,4)) as r from denominators) q
+ where v<>1.0/d or abs(1.0/d)<>abs(v) or 1/v<>1/(1.0/d) or (1+1/4)/v<>(1+1/4)/(1.0/d)
+ or (1+1/4)/r=(1+1/4)/(1.0/d)`).Scan(&changed))
+			require.Zero(t, changed)
+
+			// LIMIT materializes 1/3 as 0.3333. Only that row differs from
+			// the inline value. The other rows are already exact.
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id) from
+ (select id,if(id=1,1/3,0.3333) v from denominators order by id limit 4) q
+ where 1/v<>1/if(id=1,1/3,0.3333)`).Scan(&ids))
+			require.Equal(t, "1", ids)
+
 			// MIN and MAX take the scale of the winning row. SUM also
 			// includes the fractional row, which wins neither extremum.
 			var lo, hi, total int
@@ -663,8 +704,9 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
  (1+1/4)/sum(if(id=2,1/2,d)) = (1+1/4)/(7/2) from denominators`).Scan(&lo, &hi, &total))
 			require.Equal(t, []int{1, 1, 1}, []int{lo, hi, total})
 
-			const projected = `with q as
- (select id+100 as label,n,d,if(id=2,1/2,d) as v from denominators order by id)
+			// The physical selector is not a fifth CTE column.
+			const projected = `with q(label,n,d,v) as
+ (select id+100,n,d,if(id=2,1/2,d) from denominators order by id)
  select group_concat(label order by label) from q where `
 			for _, filter := range []string{
 				"(n+1/4)/d <> (n+1/4)/(v*1)",
@@ -673,6 +715,14 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.NoError(t, conn.QueryRowContext(ctx, projected+filter).Scan(&ids), filter)
 				require.Equal(t, "102", ids, filter)
 			}
+			err = conn.QueryRowContext(ctx, "with q(i,n,d,v,extra) as ("+arm+") select count(*) from q").Scan(&changed)
+			require.ErrorContains(t, err, "4 columns available but 5 columns specified")
+			// Membership compares one value from each arm, even when
+			// the first arm computes its quotient at a row-dependent scale.
+			require.NoError(t, conn.QueryRowContext(ctx, `select 0 in (
+ select distinct (1+1/4)/if(id=2,0.250000,d) from denominators where id<3
+ union all select 0 from denominators where id>=3)`).Scan(&changed))
+			require.Equal(t, 1, changed)
 			// Hidden precision cannot change a scalar's arity, NULL on
 			// empty input, or the error on more than one row.
 			var empty sql.NullString
