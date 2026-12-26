@@ -603,7 +603,7 @@ func formatValIntoString(ses *Session, val any, t types.Type, buf *bytes.Buffer)
 // bits before SQL type inference. Special values and ±MaxFloat32 always use bit
 // literals because their decimal spellings cannot be safely cast back.
 func formatValIntoStringWithFloatCast(
-	ses *Session,
+	_ *Session,
 	val any,
 	t types.Type,
 	buf *bytes.Buffer,
@@ -744,9 +744,14 @@ func formatValIntoStringWithFloatCast(
 	case types.T_bit:
 		writeUint(val.(uint64))
 	case types.T_timestamp:
-		buf.WriteString("'")
-		buf.WriteString(val.(types.Timestamp).String2(ses.timeZone, t.Scale))
-		buf.WriteString("'")
+		// Two instants can share one local time during a DST fold. Preserve
+		// the stored instant in both ancestor probes and staged apply SQL.
+		ts := val.(types.Timestamp)
+		buf.WriteString("bit_cast(unhex('")
+		buf.Write(hex.AppendEncode(scratch[:0], types.EncodeTimestamp(&ts)))
+		buf.WriteString("') as timestamp(")
+		writeInt(int64(t.Scale))
+		buf.WriteString("))")
 	case types.T_datetime:
 		buf.WriteString("'")
 		buf.WriteString(val.(types.Datetime).String2(t.Scale))
