@@ -131,4 +131,30 @@ rollback;
 select * from nested_b order by j;
 select * from both_columns order by j;
 
+-- SET NULL can change a referenced unique key. A grandchild reached
+-- by both ON DELETE and ON UPDATE must have one final physical action.
+create table src(i int primary key);
+create table via(i int primary key, p int unique, foreign key(p) references src(i) on delete set null);
+create table dst(j int primary key, a int, b int, u int unique, foreign key(a) references src(i) on delete cascade, foreign key(b) references via(p) on update set null);
+insert into src values (9),(5);
+insert into via values (91,9),(51,5);
+insert into dst values (1,9,5,11),(2,5,9,12),(3,9,9,13),(4,5,5,14);
+-- UPDATE CASCADE must change just the affected key component.
+create table pair_ref(i int primary key, a int, b int, unique key ab(a,b), foreign key(a) references src(i) on delete set null, foreign key(b) references src(i) on delete set null);
+create table pair_dst(i int primary key, x int, y int, foreign key(x,y) references pair_ref(a,b) on update cascade);
+insert into pair_ref values (1,9,5),(2,5,9),(3,9,9),(4,5,5);
+insert into pair_dst select * from pair_ref;
+begin;
+replace into src values (9),(9);
+select * from dst order by j;
+insert into dst values (1,5,5,11),(3,5,5,13);
+select * from pair_dst order by i;
+rollback;
+select * from dst order by j;
+create table restrict_dst(i int primary key, x int, foreign key(x) references via(p) on update restrict);
+insert into restrict_dst values (1,9);
+replace into src values (9),(9);
+select * from via order by i;
+select * from dst order by j;
+
 drop database replace_claims;
