@@ -110,7 +110,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(15), meta.VersionOffset)
+	require.Equal(t, uint32(14), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
