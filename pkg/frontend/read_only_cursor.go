@@ -22,6 +22,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 )
 
+type cursorBatch struct {
+	data   *batch.Batch
+	charge int64
+}
+
 // Execution may produce concurrent batches. Detach them from the query
 // allocation account before the statement ends. Bound all materialized
 // cursors in a session together, including small-batch overhead.
@@ -31,8 +36,7 @@ type readOnlyCursor struct {
 	mu      sync.Mutex
 	ses     *Session
 	columns []Column
-	batches []*batch.Batch
-	bytes   int64
+	batches []cursorBatch
 	offset  int
 	open    bool
 }
@@ -53,18 +57,25 @@ func (c *readOnlyCursor) append(b *batch.Batch) error {
 		c.ses.cursorBytes.Add(-charge)
 		return err
 	}
-	c.bytes += charge
-	c.batches = append(c.batches, clone)
+	c.batches = append(c.batches, cursorBatch{data: clone, charge: charge})
 	return nil
 }
 
+// Return the original reservation only when the entire batch is freed.
+func (c *readOnlyCursor) releaseFront() {
+	b := c.batches[0]
+	b.data.Clean(c.ses.GetMemPool())
+	c.ses.cursorBytes.Add(-b.charge)
+	c.batches[0] = cursorBatch{}
+	c.batches = c.batches[1:]
+	c.offset = 0
+}
+
 func (c *readOnlyCursor) release() {
-	for _, b := range c.batches {
-		b.Clean(c.ses.GetMemPool())
+	for len(c.batches) > 0 {
+		c.releaseFront()
 	}
-	c.ses.cursorBytes.Add(-c.bytes)
 	c.batches = nil
-	c.bytes = 0
 	c.columns = nil
 	c.open = false
 }
@@ -119,7 +130,7 @@ func fetchPreparedRows(ses *Session, execCtx *ExecCtx, payload []byte) (err erro
 	count := binary.LittleEndian.Uint32(payload[4:])
 	wr := ses.GetResponser().MysqlRrWr()
 	for count > 0 && len(c.batches) > 0 {
-		b := c.batches[0]
+		b := c.batches[0].data
 		n := min(int(count), b.RowCount()-c.offset)
 		window, err := b.Window(c.offset, c.offset+n)
 		if err != nil {
@@ -131,10 +142,7 @@ func fetchPreparedRows(ses *Session, execCtx *ExecCtx, payload []byte) (err erro
 		count -= uint32(n)
 		c.offset += n
 		if c.offset == b.RowCount() {
-			b.Clean(ses.GetMemPool())
-			c.batches[0] = nil
-			c.batches = c.batches[1:]
-			c.offset = 0
+			c.releaseFront()
 		}
 	}
 	status := ses.GetTxnHandler().GetServerStatus()

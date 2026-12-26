@@ -169,6 +169,41 @@ func TestReadOnlyCursorFetchAfterShowTableStatus(t *testing.T) {
 	require.Zero(t, ses.cursorBytes.Load())
 }
 
+func TestReadOnlyCursorReusesConsumedBatchBudget(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	rec := &cursorProtocolRecorder{}
+	original := ses.ReplaceResponser(NewMysqlResp(rec))
+	defer ses.ReplaceResponser(original)
+	first := &readOnlyCursor{ses: ses, open: true}
+	stmt := &PrepareStmt{Name: getPrepareStmtName(9), cursor: first}
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), stmt.Name, stmt))
+	defer stmt.closeCursor()
+	second := &readOnlyCursor{ses: ses}
+	defer second.release()
+	b := returningTestBatch(t, ses, 1, 2)
+	defer b.Clean(ses.GetMemPool())
+	require.NoError(t, first.append(b))
+	charge := ses.cursorBytes.Load()
+	require.NoError(t, first.append(b))
+	// Other cursors occupy the rest of the session budget.
+	other := int64(maxSessionCursorBytes) - 2*charge
+	ses.cursorBytes.Add(other)
+	defer ses.cursorBytes.Add(-other)
+	ec := &ExecCtx{reqCtx: t.Context(), ses: ses, proc: ses.GetProc()}
+	fetchOne := []byte{9, 0, 0, 0, 1, 0, 0, 0}
+	require.NoError(t, fetchPreparedRows(ses, ec, fetchOne))
+	require.ErrorContains(t, second.append(b), "session limit")
+	require.NoError(t, fetchPreparedRows(ses, ec, fetchOne))
+	require.NotZero(t, rec.status&SERVER_STATUS_CURSOR_EXISTS)
+	require.NoError(t, second.append(b))
+	require.Equal(t, int64(maxSessionCursorBytes), ses.cursorBytes.Load())
+	stmt.closeCursor()
+	require.Equal(t, other+charge, ses.cursorBytes.Load())
+	second.release()
+	require.Equal(t, other, ses.cursorBytes.Load())
+}
+
 func TestReadOnlyCursorBudgetAndCleanup(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	defer ses.Close()
