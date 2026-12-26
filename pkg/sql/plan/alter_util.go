@@ -20,6 +20,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
+// SameColumnName compares column names as normalized by the binder.
+// Unicode simple folding also equates distinct identifiers such as s and ſ.
+func SameColumnName(a, b string) bool {
+	return a == b || sqlcompat.ToLower(a) == sqlcompat.ToLower(b)
+}
+
 // renameIndexColumnParts preserves implicit locators and updates prefix
 // metadata together with explicit index keys.
 func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*IndexDef, error) {
@@ -28,7 +34,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 	for _, index := range table.Indexes {
 		explicit := false
 		for i, part := range index.Parts {
-			if !sqlcompat.EqualFold(catalog.ResolveAlias(part), oldName) {
+			if !SameColumnName(catalog.ResolveAlias(part), oldName) {
 				continue
 			}
 			if catalog.IsAlias(part) {
@@ -48,7 +54,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 		}
 		var prefixName string
 		for name := range prefixes {
-			if sqlcompat.EqualFold(name, oldName) {
+			if SameColumnName(name, oldName) {
 				if prefixName != "" {
 					return false, nil, moerr.NewInvalidInputNoCtxf("ambiguous index prefix metadata for column %q", oldName)
 				}
@@ -62,7 +68,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 			continue
 		}
 		for name := range prefixes {
-			if name != prefixName && sqlcompat.EqualFold(name, newName) {
+			if name != prefixName && SameColumnName(name, newName) {
 				return false, nil, moerr.NewInvalidInputNoCtxf("conflicting index prefix metadata for column %q", newName)
 			}
 		}
@@ -91,7 +97,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 // FindColumn finds column in cols by name.
 func FindColumn(cols []*ColDef, name string) *ColDef {
 	for _, col := range cols {
-		if sqlcompat.EqualFold(col.Name, name) {
+		if SameColumnName(col.Name, name) {
 			return col
 		}
 	}

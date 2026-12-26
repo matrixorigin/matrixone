@@ -151,7 +151,7 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 			return false
 		}
 		source, ok := alterCtx.alterColMap[dst.Name]
-		if !ok || source.sexprType != exprColumnName || !sqlcompat.EqualFold(source.sexprStr, src.Name) {
+		if !ok || source.sexprType != exprColumnName || !SameColumnName(source.sexprStr, src.Name) {
 			return false
 		}
 		if !alterCopyTypeValueUnchanged(src, dst, true) {
@@ -446,8 +446,8 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 			return ast
 		}
 		name := cols[ref.ColPos].GetOriginCaseName()
-		if (literal.ValType == tree.P_null && sqlcompat.EqualFold(name, "null")) ||
-			(literal.ValType == tree.P_bool && sqlcompat.EqualFold(name, literal.String())) {
+		if (literal.ValType == tree.P_null && SameColumnName(name, "null")) ||
+			(literal.ValType == tree.P_bool && SameColumnName(name, literal.String())) {
 			return tree.NewUnresolvedColName(name)
 		}
 		return ast

@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -125,7 +126,7 @@ func alterCopyKeyPartsValueUnchanged(
 		// (or generated) value instead of reading the old column. Dedup can only be
 		// skipped when the planner's source mapping proves this exact target key is
 		// copied from the corresponding old key column.
-		if !ok || source.sexprType != exprColumnName || !sqlcompat.EqualFold(source.sexprStr, name) {
+		if !ok || source.sexprType != exprColumnName || !SameColumnName(source.sexprStr, name) {
 			return false
 		}
 		oldCol := FindColumn(old.Cols, name)
@@ -222,13 +223,14 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 
 	var snapshot *Snapshot
 	var tableDef *TableDef
+	var ref *ObjectRef
 	var err error
 	if resolver, ok := cctx.(interface {
 		ResolveForAlterCopy(string, string) (*ObjectRef, *TableDef, error)
 	}); ok {
-		_, tableDef, err = resolver.ResolveForAlterCopy(schemaName, tableName)
+		ref, tableDef, err = resolver.ResolveForAlterCopy(schemaName, tableName)
 	} else {
-		_, tableDef, err = cctx.Resolve(schemaName, tableName, snapshot)
+		ref, tableDef, err = cctx.Resolve(schemaName, tableName, snapshot)
 		tableDef = CloneTableDefForPlan(tableDef, true)
 	}
 	if err != nil {
@@ -261,7 +263,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		return nil, err
 	}
 
-	return buildAlterTableCopy(stmt, cctx, &source, schemaName, recompute)
+	return buildAlterTableCopy(stmt, cctx, ref, &source, schemaName, recompute)
 }
 
 func isNewStoredColumnIndex(options []tree.AlterTableOption, idx *tree.Index) bool {
@@ -290,7 +292,7 @@ func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index
 	for _, existing := range target.Indexes {
 		names[sqlcompat.ToLower(existing.IndexName)] = true
 	}
-	if strings.EqualFold(idx.Name, PrimaryKeyName) {
+	if sameIndexName(idx.Name, PrimaryKeyName) {
 		return moerr.NewErrWrongNameForIndex(ctx.GetContext(), idx.Name)
 	}
 	if err := checkDuplicateConstraint(names, idx.Name, false, ctx.GetContext()); err != nil {
@@ -305,6 +307,67 @@ func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index
 	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), nil, ctx)
 }
 
+// Index keys use the same equivalence as CREATE, ADD and index hints.
+// Unicode simple folding also equates distinct legal keys such as s and ſ.
+func sameIndexName(a, b string) bool {
+	return a == b || sqlcompat.ToLower(a) == sqlcompat.ToLower(b)
+}
+
+func resolveIndexName(indexes []*plan.IndexDef, name string) (string, bool) {
+	var match string
+	var ambiguous bool
+	for _, idx := range indexes {
+		if idx.IndexName == name {
+			return name, true
+		}
+		if sameIndexName(idx.IndexName, name) {
+			// Multiple physical members may share one exact logical name.
+			ambiguous = ambiguous || match != "" && match != idx.IndexName
+			match = idx.IndexName
+		}
+	}
+	if match == "" || ambiguous {
+		return name, false
+	}
+	return match, true
+}
+
+// renameIndex changes a logical group, never its hidden tables. The slice
+// belongs to the caller but its elements may still belong to the cached plan.
+func renameIndex(ctx context.Context, table string, indexes []*plan.IndexDef, opt *tree.AlterOptionRenameIndex) (*plan.AlterTableName, error) {
+	if sameIndexName(opt.OldName, PrimaryKeyName) {
+		return nil, moerr.NewErrWrongNameForIndex(ctx, opt.OldName)
+	}
+	old, ok := resolveIndexName(indexes, opt.OldName)
+	if !ok {
+		return nil, moerr.NewErrKeyDoesNotExist(ctx, opt.OldName, table)
+	}
+	name := opt.NewName
+	if utf8.RuneCountInString(name) > 64 {
+		return nil, moerr.NewTooLongIdentifier(ctx, name)
+	}
+	if sameIndexName(name, PrimaryKeyName) || name == "" || strings.HasSuffix(name, " ") {
+		return nil, moerr.NewErrWrongNameForIndex(ctx, name)
+	}
+	for _, idx := range indexes {
+		if idx.IndexName != old && sameIndexName(idx.IndexName, name) {
+			return nil, moerr.NewDuplicateKey(ctx, name)
+		}
+	}
+	applyIndexRename(indexes, old, name)
+	return &plan.AlterTableName{OldName: old, NewName: name}, nil
+}
+
+func applyIndexRename(indexes []*plan.IndexDef, old, name string) {
+	for i, idx := range indexes {
+		if idx.IndexName == old && name != old {
+			copy := *idx
+			copy.IndexName = name
+			indexes[i] = &copy
+		}
+	}
+}
+
 // validateAlterTableCopyOptions keeps COPY-only execution from reaching the
 // replacement builder with an option it cannot apply. Options that mutate
 // hidden index or foreign-key relations remain INPLACE-only until COPY has a
@@ -317,10 +380,11 @@ func validateAlterTableCopyOptions(
 ) error {
 	ctx := cctx.GetContext()
 	currentName := tableDef.Name
-	for _, spec := range stmt.Options {
+	for i, spec := range stmt.Options {
 		supported := true
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock,
+			*tree.AlterOptionRenameIndex,
 			*tree.AlterOptionAlterCheck,
 			*tree.AlterAddCol,
 			*tree.AlterTableModifyColumnClause,
@@ -356,7 +420,7 @@ func validateAlterTableCopyOptions(
 			supported = option.Typ == tree.AlterTableDropColumn ||
 				option.Typ == tree.AlterTableDropPrimaryKey ||
 				((option.Typ == tree.AlterTableDropIndex || option.Typ == tree.AlterTableDropKey) &&
-					hasLowerIndex(tableDef, string(option.Name)))
+					dropsLowerIndex(tableDef, stmt.Options[:i], string(option.Name)))
 		default:
 			supported = false
 		}
@@ -390,7 +454,7 @@ func setAlterCopyTableProperty(tableDef *TableDef, key, value string) {
 	})
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *ObjectRef, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
 	if err != nil {
@@ -469,6 +533,8 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				return nil, moerr.NewInvalidInputf(ctx,
 					unsupportedErrorFmt, formatTreeNode(option))
 			}
+		case *tree.AlterOptionRenameIndex:
+			_, err = renameIndex(ctx, tableDef.Name, copyTableDef.Indexes, option)
 		case *tree.AlterOptionAlterCheck:
 			// COPY re-inserts all rows under the DDL lock. A newly enforced
 			// predicate must pass before the replacement can be published.
@@ -559,10 +625,31 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		copyAutoIncrement = autoIncrementValueToOffset(autoIncrement.Value) + 1
 	}
 
+	// Each partition replays this CREATE before the parent is published.
+	// Carry catalog visibility through surviving backing tables only.
+	var invisible []string
+	if tableDef.Partition != nil {
+		names, err := invisibleIndexesForReplay(cctx, ref, tableDef, nil)
+		if err != nil {
+			return nil, err
+		}
+		hidden := make(map[string]bool)
+		for _, idx := range tableDef.Indexes {
+			if idx.IndexTableName != "" && slices.Contains(names, idx.IndexName) {
+				hidden[idx.IndexTableName] = true
+			}
+		}
+		for _, idx := range copyTableDef.Indexes {
+			if hidden[idx.IndexTableName] {
+				invisible = append(invisible, idx.IndexName)
+			}
+		}
+	}
+
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
 	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithAutoIncrement(
-		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true, copyAutoIncrement,
+		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true, copyAutoIncrement, invisible...,
 	)
 	if createTmpStmt != nil {
 		defer createTmpStmt.Free()
@@ -1151,7 +1238,7 @@ func allowTempTableAlter(stmt *tree.AlterTable) bool {
 				return false
 			}
 			rename = true
-		case *tree.AlterAddCol, *tree.AlterTableModifyColumnClause,
+		case *tree.AlterOptionRenameIndex, *tree.AlterAddCol, *tree.AlterTableModifyColumnClause,
 			*tree.AlterTableChangeColumnClause, *tree.AlterTableRenameColumnClause,
 			*tree.TableOptionAutoIncrement,
 			*tree.AlterOptionAlterCheck:
@@ -1231,7 +1318,7 @@ func ResolveAlterTableAlgorithm(
 		return ok
 	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
-	for _, spec := range validAlterSpecs {
+	for i, spec := range validAlterSpecs {
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
@@ -1256,7 +1343,7 @@ func ResolveAlterTableAlgorithm(
 				// LOWER indexes own a private stored generated column. Dropping
 				// only the constraint would leave that column in the schema and
 				// make a later DROP COLUMN fail, so rebuild the table atomically.
-				if hasLowerIndex(tableDef, string(option.Name)) {
+				if dropsLowerIndex(tableDef, validAlterSpecs[:i], string(option.Name)) {
 					requiresCopy = true
 				}
 			case tree.AlterTableDropPrimaryKey:
@@ -1439,7 +1526,7 @@ func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.Al
 	render := *table
 	render.Indexes = slices.Clone(table.Indexes)
 	setVisibility := func(name string, visible bool) {
-		invisible = slices.DeleteFunc(invisible, func(old string) bool { return sqlcompat.EqualFold(old, name) })
+		invisible = slices.DeleteFunc(invisible, func(old string) bool { return sameIndexName(old, name) })
 		if !visible {
 			invisible = append(invisible, name)
 		}
@@ -1457,6 +1544,14 @@ func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.Al
 				return index.IndexName == name
 			})
 			setVisibility(name, true)
+		case action.GetRenameIndex() != nil:
+			rename := action.GetRenameIndex()
+			applyIndexRename(render.Indexes, rename.OldName, rename.NewName)
+			for i, name := range invisible {
+				if sameIndexName(name, rename.OldName) {
+					invisible[i] = rename.NewName
+				}
+			}
 		case action.GetAlterIndex() != nil:
 			index := action.GetAlterIndex()
 			setVisibility(index.IndexName, index.Visible)

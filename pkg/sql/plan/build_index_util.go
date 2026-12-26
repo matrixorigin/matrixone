@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -76,7 +75,7 @@ func setEmptyUniqueIndexName(namesMap map[string]bool, indexConstr *tree.UniqueI
 		colName := indexConstr.KeyParts[0].ColName.ColName()
 		constrName := colName
 		i := 2
-		if strings.EqualFold(constrName, "PRIMARY") {
+		if sameIndexName(constrName, PrimaryKeyName) {
 			constrName = fmt.Sprintf("%s_%d", constrName, 2)
 			i = 3
 		}
@@ -96,7 +95,7 @@ func setEmptyIndexName(namesMap map[string]bool, indexConstr *tree.Index) {
 		colName := indexConstr.KeyParts[0].ColName.ColName()
 		constrName := colName
 		i := 2
-		if strings.EqualFold(constrName, "PRIMARY") {
+		if sameIndexName(constrName, PrimaryKeyName) {
 			constrName = fmt.Sprintf("%s_%d", constrName, 2)
 			i = 3
 		}
@@ -116,7 +115,7 @@ func setEmptyFullTextIndexName(namesMap map[string]bool, indexConstr *tree.FullT
 		colName := indexConstr.KeyParts[0].ColName.ColName()
 		constrName := colName
 		i := 2
-		if strings.EqualFold(constrName, "PRIMARY") {
+		if sameIndexName(constrName, PrimaryKeyName) {
 			constrName = fmt.Sprintf("%s_%d", constrName, 2)
 			i = 3
 		}

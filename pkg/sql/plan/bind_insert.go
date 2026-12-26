@@ -3323,7 +3323,7 @@ func (builder *QueryBuilder) isUnchangedRepartitionInsert(stmt *tree.Insert, tar
 		if col.Hidden || col.Name == catalog.Row_ID {
 			continue
 		}
-		if i == len(stmt.Columns) || !sqlcompat.EqualFold(string(stmt.Columns[i]), col.Name) {
+		if i == len(stmt.Columns) || !SameColumnName(string(stmt.Columns[i]), col.Name) {
 			return false
 		}
 		ref, ok := query.Exprs[i].Expr.(*tree.UnresolvedName)
