@@ -999,7 +999,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasExplicitRangeCollation(args) {
+	if hasRangeCollation(args) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err

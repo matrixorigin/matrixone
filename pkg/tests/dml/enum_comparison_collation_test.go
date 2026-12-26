@@ -253,3 +253,25 @@ func TestSetCollationAcrossCNs(t *testing.T) {
 		require.Equal(t, 1, empty)
 	})
 }
+
+func TestColumnCollationBetweenComplement(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx := t.Context()
+		db, _ := openBranchTestDatabase(t, c)
+		for _, collation := range []string{"utf8mb4_general_ci", "utf8mb4_unicode_ci"} {
+			t.Run(collation, func(t *testing.T) {
+				tbl := "fees_" + collation
+				execSQLDB(t, ctx, db, "create table "+tbl+" (id int primary key, region varchar(12) collate "+collation+", fee int default 0)")
+				execSQLDB(t, ctx, db, "insert into "+tbl+"(id,region) values (1,'Berlin'),(2,'Delhi'),(3,'c '),(4,null)")
+				// A bytewise range misses Berlin with 'a' and includes Delhi with 'A'.
+				for _, lo := range []string{"a", "A"} {
+					execSQLDB(t, ctx, db, "update "+tbl+" set fee=fee+10 where region between '"+lo+"' and 'c'")
+					execSQLDB(t, ctx, db, "update "+tbl+" set fee=fee+20 where region not between '"+lo+"' and 'c'")
+					got := fetchDiffRowsAsStrings(t, ctx, db, "select id,fee from "+tbl+" order by id")
+					require.Equal(t, [][]string{{"1", "10"}, {"2", "20"}, {"3", "10"}, {"4", "0"}}, got)
+					execSQLDB(t, ctx, db, "update "+tbl+" set fee=0")
+				}
+			})
+		}
+	})
+}
