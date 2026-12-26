@@ -128,8 +128,51 @@ func newBytesReadCloser(data []byte) *bytesReadCloser {
 	return reader
 }
 
+// A buffer has one lifetime even when a copy of its entry publishes a
+// different reader. Keep the buffer-only record in the same allocation
+// so detaching a stream can restore the original rollback identity.
+type readBuffer struct {
+	owner readResources
+	dec   malloc.Deallocator
+	once  sync.Once
+}
+
+func newReadBuffer(dec malloc.Deallocator) *readResources {
+	b := &readBuffer{dec: dec}
+	b.owner.buffer = b
+	return &b.owner
+}
+
+func (b *readBuffer) release() {
+	b.once.Do(func() {
+		b.dec.Deallocate()
+		b.dec = nil
+	})
+}
+
+// A materialized stream and its ownership record can share an allocation.
+// The bytes.Reader stays separate so Close can drop the borrowed extent.
+func (i *IOEntry) publishBytesReader(data []byte) {
+	pair := new(struct {
+		stream bytesReadCloser
+		owner  readResources
+	})
+	pair.stream.reader.Store(bytes.NewReader(data))
+	i.installReader(&pair.owner, &pair.stream)
+}
+
 func (i *IOEntry) publishReader(r io.ReadCloser) {
-	i.ownedReader = r
+	i.installReader(new(readResources), r)
+}
+
+// Publish into a fresh record so an earlier batch still closes its own
+// reader, even when the caller reuses the entry or the output slot.
+func (i *IOEntry) installReader(owner *readResources, r io.ReadCloser) {
+	if i.resources != nil {
+		owner.buffer = i.resources.buffer
+	}
+	owner.reader = r
+	i.resources = owner
 	*i.ReadCloserForRead = r
 }
 
@@ -166,7 +209,7 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	}
 	i.dataReset = keepData
 	if i.ReadCloserForRead != nil {
-		i.publishReader(newBytesReadCloser(data))
+		i.publishBytesReader(data)
 	} else if i.WriterForRead == nil {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
@@ -422,19 +465,19 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 		return err
 	}
 
+	ownsBuffer := i.resources != nil && i.resources.buffer != nil
 	if i.ReadCloserForRead != nil {
-		reader := newBytesReadCloser(i.Data)
-		if i.releaseData != nil {
-			i.publishReader(reader)
+		if ownsBuffer {
+			i.publishBytesReader(i.Data)
 		} else {
 			// A reader over the caller's own disk buffer stays with the caller.
-			*i.ReadCloserForRead = reader
+			*i.ReadCloserForRead = newBytesReadCloser(i.Data)
 		}
-	} else if i.releaseData != nil {
+	} else if ownsBuffer {
 		switch {
 		case !keepRaw && i.CachedData != nil:
-			i.releaseData()
-			i.releaseData = nil
+			i.resources.buffer.release()
+			i.resources = nil
 			i.Data = nil
 		case keepRaw && i.WriterForRead == nil:
 			// Release the replacement on failure, but keep the raw request.
@@ -478,23 +521,20 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 			return nil, err
 		}
 		callerData := i.Data
-		if i.releaseData != nil {
-			i.releaseData()
+		if i.resources != nil && i.resources.buffer != nil {
+			i.resources.buffer.release()
 			callerData = nil // The previous backing allocation is no longer valid.
 		}
 		i.Data = slice
-		i.releaseData = func() {
-			dec.Deallocate()
-		}
-		released := false
+		owner := newReadBuffer(dec)
+		i.resources = owner
 		finally = func(err *error) {
-			if err == nil || *err == nil || released {
+			if err == nil || *err == nil || i.resources != owner {
 				return
 			}
-			released = true
 			i.Data = callerData
-			i.releaseData = nil
-			dec.Deallocate()
+			i.resources = nil
+			owner.buffer.release()
 		}
 
 	} else {
