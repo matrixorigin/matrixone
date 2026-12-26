@@ -187,7 +187,7 @@ func (builder *QueryBuilder) excludeDeletedRows(bindCtx *BindContext, input int3
 		return 0, moerr.NewInternalError(builder.GetContext(), "missing row ID in delete source")
 	}
 	tag := builder.genNewBindTag()
-	deleted := builder.appendTaggedSinkScan(bindCtx, step, tag)
+	deleted := builder.appendDeleteRowScan(bindCtx, step, tag)
 	equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
 		DeepCopyExpr(row), GetColExpr(row.Typ, tag, pos),
 	})
@@ -231,7 +231,7 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 			return moerr.NewInternalErrorf(ctx, "missing delete source for %s", m.parent.Name)
 		}
 		parentTag := builder.genNewBindTag()
-		parent := builder.appendTaggedSinkScan(bindCtx, step, parentTag)
+		parent := builder.appendDeleteRowScan(bindCtx, step, parentTag)
 		if len(m.fk.Cols) == 0 || len(m.fk.Cols) != len(m.fk.ForeignCols) {
 			return moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
 		}

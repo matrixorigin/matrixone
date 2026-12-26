@@ -4497,6 +4497,26 @@ func TestReplaceSelfRefPlanStructure(t *testing.T) {
 	assert.True(t, hasMultiUpdate, "self-ref FK REPLACE should contain MULTI_UPDATE node")
 }
 
+func TestDeleteForeignKeyPrunesUnusedParentColumns(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_RESTRICT, plan.ForeignKeyDef_RESTRICT)
+	dept := mock.ctxt.tables["dept"]
+	dept.Indexes = dept.Indexes[:1] // Drop the (loc, dname) index, keeping UNIQUE(dname).
+	query, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
+	require.NoError(t, err)
+	// deptno drives the FK check, dname is indexed, and the writer needs
+	// the row ID after the unused loc column.
+	var columns []string
+	for _, n := range query.GetQuery().Nodes {
+		if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef.Name == "dept" {
+			for _, col := range n.TableDef.Cols {
+				columns = append(columns, col.Name)
+			}
+		}
+	}
+	require.ElementsMatch(t, []string{"deptno", "dname", catalog.Row_ID}, columns)
+}
+
 func TestDeleteSelfCascadeChecksReferences(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	fk := mock.ctxt.tables["self_ref_cascade"].Fkeys[0]

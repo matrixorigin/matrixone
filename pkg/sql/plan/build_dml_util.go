@@ -268,10 +268,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			builder.preserveScanProjection = make(map[int32]struct{})
 		}
 		builder.preserveScanProjection[lastNodeId] = struct{}{}
-		if builder.positionalSinkScans == nil {
-			builder.positionalSinkScans = make(map[int32]struct{})
-		}
-		builder.positionalSinkScans[lastNodeId] = struct{}{}
+		builder.registerPositionalSinkScan(lastNodeId)
 	}
 	lastNodeId, err = makePreUpdateDeletePlan(builder, bindCtx, updatePlanCtx, lastNodeId, allAsyncSources)
 	if err != nil || lastNodeId < 0 {
@@ -294,7 +291,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	lastNodeId = appendSinkScanNode(builder, bindCtx, updatePlanCtx.sourceStep)
 	if updatePlanCtx.preserveUpdateSourceProjection {
 		builder.preserveScanProjection[lastNodeId] = struct{}{}
-		builder.positionalSinkScans[lastNodeId] = struct{}{}
+		builder.registerPositionalSinkScan(lastNodeId)
 	}
 	lastNode := builder.qry.Nodes[lastNodeId]
 	newCols := make([]*ColDef, 0, len(updatePlanCtx.tableDef.Cols))
@@ -658,15 +655,12 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		} else {
 			nodeID = appendSinkScanNode(builder, bindCtx, delCtx.sourceStep)
 		}
-		if skipTargetDelete || delCtx.isFkRecursionCall {
+		if delCtx.isFkRecursionCall {
 			if builder.preserveScanProjection == nil {
 				builder.preserveScanProjection = make(map[int32]struct{})
 			}
 			builder.preserveScanProjection[nodeID] = struct{}{}
-			if builder.positionalSinkScans == nil {
-				builder.positionalSinkScans = make(map[int32]struct{})
-			}
-			builder.positionalSinkScans[nodeID] = struct{}{}
+			builder.registerPositionalSinkScan(nodeID)
 		}
 		return nodeID
 	}
@@ -778,8 +772,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		}
 	}
 
-	lastNodeId := appendDeleteSourceScan()
+	var lastNodeId int32
 	if !skipTargetDelete {
+		lastNodeId = appendDeleteSourceScan()
 		// The shared FK graph is built before column remapping. Index
 		// maintenance uses local column positions, like legacy DELETE. Keep
 		// the action row intact and bind its indexes after createQuery.
@@ -818,7 +813,10 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			idNameMap[col.ColId] = col.Name
 			nameIdxMap[col.Name] = int32(idx)
 		}
-		baseProject := getProjectionByLastNode(builder, lastNodeId)
+		var baseProject []*Expr
+		if isUpdate {
+			baseProject = getProjectionByLastNode(builder, lastNodeId)
+		}
 
 		seenChild := make(map[uint64]bool)
 		for _, tableId := range delCtx.tableDef.RefChildTbls {
@@ -1245,7 +1243,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					if sharedActions {
 						// Read the locked old rows under an independent tag. The remapper
 						// retains the referenced columns without a per-constraint copy.
-						lastNodeId = builder.appendTaggedSinkScan(bindCtx, delCtx.sourceStep, parentActionTag)
+						lastNodeId = builder.appendDeleteRowScan(bindCtx, delCtx.sourceStep, parentActionTag)
 					} else {
 						lastNodeId = appendDeleteSourceScan()
 					}
@@ -2277,6 +2275,13 @@ func appendCTEScanNode(builder *QueryBuilder, bindCtx *BindContext, sourceStep, 
 	}
 	lastNodeId = builder.appendNode(recursiveScanNode, bindCtx)
 	return lastNodeId
+}
+
+func (builder *QueryBuilder) registerPositionalSinkScan(scan int32) {
+	if builder.positionalSinkScans == nil {
+		builder.positionalSinkScans = make(map[int32]struct{})
+	}
+	builder.positionalSinkScans[scan] = struct{}{}
 }
 
 func (builder *QueryBuilder) keepSinkColumns(nodeID int32) {

@@ -631,7 +631,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		if err := builder.bindDeleteActions(bindCtx, ref, table, step, unrestricted); err != nil {
 			return 0, err
 		}
-		lastNodeID = builder.appendTaggedSinkScan(bindCtx, step, tag)
+		lastNodeID = builder.appendDeleteRowScan(bindCtx, step, tag)
 	}
 	dmlNode.Children = append(dmlNode.Children, lastNodeID)
 	lastNodeID = builder.appendNode(dmlNode, bindCtx)
@@ -639,8 +639,8 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 	return lastNodeID, err
 }
 
-// materializeDeleteRows keeps the old base row in table order for FK
-// readers. Only the index row IDs and keys need additional slots.
+// materializeDeleteRows exposes table ordinals during binding. Only columns
+// read by the FK actions or the writers need to survive projection pruning.
 func (builder *QueryBuilder) materializeDeleteRows(bindCtx *BindContext, locked int32, base *Node, targets []*plan.UpdateCtx) (step, tag int32) {
 	tag = builder.genNewBindTag()
 	baseTag := base.BindingTags[0]
@@ -659,9 +659,20 @@ func (builder *QueryBuilder) materializeDeleteRows(bindCtx *BindContext, locked 
 		}
 	}
 	projected := builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{locked}, ProjectList: project, BindingTags: []int32{tag}}, bindCtx)
-	sink := appendSinkNodeWithTag(builder, bindCtx, projected, tag)
-	builder.keepSinkColumns(sink)
+	// The projection owns the tag. Re-exporting it on the step root would
+	// pin every projected column even when only a few reach the consumers.
+	sink := builder.appendNode(&Node{
+		NodeType: plan.Node_SINK, Children: []int32{projected},
+		ProjectList: getProjectionByLastNodeWithTag(builder, projected, tag),
+	}, bindCtx)
 	return builder.appendStep(sink), tag
+}
+
+// All readers of the locked rows must follow the same compacted layout.
+func (builder *QueryBuilder) appendDeleteRowScan(bindCtx *BindContext, step, tag int32) int32 {
+	scan := builder.appendTaggedSinkScan(bindCtx, step, tag)
+	builder.registerPositionalSinkScan(scan)
+	return scan
 }
 
 func (builder *QueryBuilder) updateLocksOnDemand(nodeID int32) {

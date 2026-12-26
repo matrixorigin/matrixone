@@ -4,7 +4,8 @@ drop database if exists fk_delete_paths;
 create database fk_delete_paths;
 use fk_delete_paths;
 
-create table p(id int primary key, k int unique);
+-- An unreferenced column precedes both keys in the shared input.
+create table p(payload varchar(30), id int primary key, k int unique);
 create table b(id int primary key, pid int,
     foreign key(pid) references p(id) on delete cascade);
 create table a(id int primary key, pid int, code varchar(10) unique,
@@ -18,7 +19,7 @@ create table twins(aid int, bid int,
     foreign key(aid) references a(id) on delete set null,
     foreign key(bid) references b(id) on delete set null);
 
-insert into p values (1,11),(2,22);
+insert into p values ('first',1,11),('second',2,22);
 insert into b values (20,1),(30,2);
 insert into a values (10,1,'A1');
 insert into a2 values (100,'A1');
@@ -34,7 +35,7 @@ delete from p where id=2;
 select * from g order by id;
 rollback;
 begin;
-replace into p values (2,22);
+replace into p values ('replacement',2,22);
 select * from g order by id;
 rollback;
 set session optimizer_hints=@old_hints;
@@ -52,10 +53,10 @@ select * from g order by id;
 select aid,bid,count(*) as n from twins group by aid,bid order by bid;
 select id from g force index(kx) where x='A1';
 insert into g values (1,30,null,41);
-insert into p values (1,11);
+insert into p values ('reused',1,11);
 rollback;
 select * from g order by id;
-select * from p order by id;
+select id,k from p order by id;
 
 -- A cached plan bound with checks off must track changes in both directions.
 set foreign_key_checks=0;
