@@ -4377,6 +4377,10 @@ alter_option:
         opt := tree.NewAlterTableChangeColumnClause(typ, oldColumnName, newColumn, position)
     	$$ = tree.AlterTableOption(opt)
     }
+|  RENAME key_or_index ident TO ident
+    {
+        $$ = &tree.AlterOptionRenameIndex{OldName: $3.Origin(), NewName: $5.Origin()}
+    }
 |  RENAME COLUMN column_name TO column_name
     {
         var typ = tree.AlterTableRenameColumn

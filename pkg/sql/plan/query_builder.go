@@ -12014,6 +12014,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err = builder.recordIndexHints(nodeID, midNode.TableDef, tbl.IndexHints); err != nil {
 				return 0, err
 			}
+			// A covering index can replace the original scan entirely. Index
+			// names belong to the parent, whose version changes on RENAME even
+			// though the hidden table keeps its identity and version.
+			if len(tbl.IndexHints) > 0 && midNode.ObjRef != nil && midNode.TableDef != nil {
+				builder.qry.CatalogDependencies = appendPrepareSchemas(builder.qry.CatalogDependencies,
+					prepareSchemaRefWithSnapshot(midNode.ObjRef, midNode.TableDef, midNode.ScanSnapshot))
+			}
 		}
 		//if it is the non-sys account and reads the cluster table,
 		//we add an account_id filter to make sure that the non-sys account

@@ -535,7 +535,7 @@ func reindexSpecifiedParams(stmt tree.Statement, indexName string) map[string]st
 	}
 	var opt *tree.AlterOptionAlterReIndex
 	for _, o := range at.Options {
-		if ro, ok := o.(*tree.AlterOptionAlterReIndex); ok && string(ro.Name) == indexName {
+		if ro, ok := o.(*tree.AlterOptionAlterReIndex); ok && sqlcompat.EqualFold(string(ro.Name), indexName) {
 			opt = ro
 			break
 		}
@@ -935,11 +935,19 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 	var addRefChildTbls []uint64
 	var newFkeys []*plan.ForeignKeyDef
 
-	var addIndex []*plan.IndexDef
-	var dropIndexMap = make(map[string]bool)
+	// A name can be released and reused within one ALTER. Keep one private,
+	// ordered set of definitions for all actions instead of replaying changes
+	// keyed by name at the end. A column replacement already has new parts.
+	for _, ct := range oldCt.Cts {
+		if indexes, ok := ct.(*engine.IndexDef); ok {
+			oTableDef.Indexes = make([]*plan.IndexDef, len(indexes.Indexes))
+			for i, idx := range indexes.Indexes {
+				oTableDef.Indexes[i] = plan2.DeepCopyIndexDef(idx)
+			}
+			break
+		}
+	}
 	var alterIndex *plan.IndexDef
-	indexVisibilityUpdates := make(map[string]bool)
-	indexParamUpdates := make(map[string]string)
 
 	reqs := make([]*api.AlterTableReq, 0)
 	did := rel.GetDBID(c.proc.Ctx)
@@ -980,8 +988,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 				}
 				for idx, indexdef := range oTableDef.Indexes {
 					if indexdef.IndexName == constraintName {
-						dropIndexMap[indexdef.IndexName] = true
-
 						//1. drop index table
 						if indexdef.TableExist {
 							// The parent already owns catalog and index storage locks.
@@ -991,7 +997,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 								return err
 							}
 						}
-						deleteSql := fmt.Sprintf(deleteMoIndexesWithTableIdAndIndexNameFormat, oTableDef.TblId, indexdef.IndexName)
+						deleteSql := fmt.Sprintf(deleteMoIndexesWithTableIdAndIndexNameFormat, oTableDef.TblId, sqlquote.EscapeString(indexdef.IndexName))
 						if err = c.runSqlWithOptions(
 							deleteSql, executor.StatementOption{}.WithDisableLog(),
 						); err != nil {
@@ -1038,8 +1044,8 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 		case *plan.AlterTable_Action_AddIndex:
 			hasUpdateConstraints = true
 
-			indexInfo := act.AddIndex.IndexInfo // IndexInfo is named same as planner's IndexInfo
-			indexTableDef := act.AddIndex.IndexInfo.TableDef
+			indexInfo := proto.Clone(act.AddIndex.IndexInfo).(*plan.CreateTable)
+			indexTableDef := indexInfo.TableDef
 
 			if isTemp {
 				session := c.proc.GetSession()
@@ -1078,9 +1084,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 				// but have different IndexAlgoTableType (metadata, centroids, entries).
 				// We need to check both IndexName and IndexAlgoTableType for duplicates.
 				isDuplicate := false
-				for i := range addIndex {
-					if indexDef.IndexName == addIndex[i].IndexName &&
-						indexDef.IndexAlgoTableType == addIndex[i].IndexAlgoTableType {
+				for i := range oTableDef.Indexes {
+					if indexDef.IndexName == oTableDef.Indexes[i].IndexName &&
+						indexDef.IndexAlgoTableType == oTableDef.Indexes[i].IndexAlgoTableType {
 						isDuplicate = true
 						break
 					}
@@ -1088,7 +1094,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 				if isDuplicate {
 					return moerr.NewDuplicateKey(c.proc.Ctx, indexDef.IndexName)
 				}
-				addIndex = append(addIndex, indexDef)
 
 				if indexDef.Unique {
 					// 1. Unique Index related logic
@@ -1143,37 +1148,30 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 					return err
 				}
 			}
+			oTableDef.Indexes = append(oTableDef.Indexes, indexTableDef.Indexes...)
+		case *plan.AlterTable_Action_RenameIndex:
+			rename := act.RenameIndex
+			if err = c.renameIndex(oTableDef, dbName, tblName, rename.OldName, rename.NewName); err != nil {
+				return err
+			}
+			hasUpdateConstraints = true
 		case *plan.AlterTable_Action_AlterIndex:
 			hasUpdateConstraints = true
 			tableAlterIndex := act.AlterIndex
 			constraintName := tableAlterIndex.IndexName
-			for i, indexdef := range oTableDef.Indexes {
+			for _, indexdef := range oTableDef.Indexes {
 				if indexdef.IndexName == constraintName {
-					alterIndex = indexdef
-					alterIndex.Visible = tableAlterIndex.Visible
-					oTableDef.Indexes[i].Visible = tableAlterIndex.Visible
-					indexVisibilityUpdates[indexdef.IndexName] = tableAlterIndex.Visible
-					// update the index visibility in mo_catalog.mo_indexes.
-					// Escape the index name the same as the AUTO_UPDATE / REINDEX
-					// branches: it is user-supplied and a backticked identifier may
-					// contain single quotes or backslashes (the scanner still treats
-					// backslash as an escape inside '...'), which could corrupt or
-					// break out of name = '...'.
-					var updateSql string
-					visible := 0
-					if alterIndex.Visible {
-						visible = 1
-					}
-					updateSql = fmt.Sprintf(updateMoIndexesVisibleFormat, visible, oTableDef.TblId,
-						sqlquote.EscapeString(indexdef.IndexName))
-					if err = c.runSqlWithOptions(
-						updateSql, executor.StatementOption{}.WithDisableLog(),
-					); err != nil {
-						return err
-					}
-
-					break
+					indexdef.Visible = tableAlterIndex.Visible
 				}
+			}
+			visible := 0
+			if tableAlterIndex.Visible {
+				visible = 1
+			}
+			updateSQL := fmt.Sprintf(updateMoIndexesVisibleFormat, visible, oTableDef.TblId,
+				sqlquote.EscapeString(constraintName))
+			if err = c.runSqlWithOptions(updateSQL, executor.StatementOption{}.WithDisableLog()); err != nil {
+				return err
 			}
 		case *plan.AlterTable_Action_AlterAutoUpdate:
 			hasUpdateConstraints = true
@@ -1181,7 +1179,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 			constraintName := tableAlterIndex.IndexName
 
 			// simply update the index configuration
-			for i, indexDef := range oTableDef.Indexes {
+			for _, indexDef := range oTableDef.Indexes {
 				if indexDef.IndexName == constraintName {
 					alterIndex = indexDef
 
@@ -1216,8 +1214,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 
 					// 2. Update IndexDef and mo_catalog.mo_indexes.
 					alterIndex.IndexAlgoParams = newAlgoParams
-					oTableDef.Indexes[i].IndexAlgoParams = newAlgoParams
-					indexParamUpdates[indexDef.IndexName] = newAlgoParams
 					// Escape the SQL string literals, same as the REINDEX branch
 					// below: algo_params is a JSON blob (JSON does not escape SQL
 					// quotes/backslashes) and the index name is user-supplied, so
@@ -1273,7 +1269,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 			}
 			multiTableIndexes := make(map[string]*MultiTableIndex)
 
-			for i, indexDef := range oTableDef.Indexes {
+			for _, indexDef := range oTableDef.Indexes {
 				if indexDef.IndexName == constraintName {
 					alterIndex = indexDef
 
@@ -1306,8 +1302,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 					}
 					if newAlgoParams != alterIndex.IndexAlgoParams {
 						alterIndex.IndexAlgoParams = newAlgoParams
-						oTableDef.Indexes[i].IndexAlgoParams = newAlgoParams
-						indexParamUpdates[indexDef.IndexName] = newAlgoParams
 						// Escape the SQL string literals: algo_params can carry
 						// user-supplied option values and JSON encoding does not
 						// escape single quotes, so an unescaped value could break
@@ -1465,25 +1459,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 			newCt.Cts = append(newCt.Cts, t)
 		case *engine.IndexDef:
 			originHasIndexDef = true
-			// NOTE: using map and remainingIndexes slice here to avoid "Modifying a Slice During Iteration".
-			var remainingIndexes []*plan.IndexDef
-			for _, idx := range t.Indexes {
-				if !dropIndexMap[idx.IndexName] {
-					remainingIndexes = append(remainingIndexes, idx)
-				}
-			}
-			t.Indexes = remainingIndexes
-
-			t.Indexes = append(t.Indexes, addIndex...)
-			for _, idx := range t.Indexes {
-				if visible, ok := indexVisibilityUpdates[idx.IndexName]; ok {
-					idx.Visible = visible
-				}
-				if params, ok := indexParamUpdates[idx.IndexName]; ok {
-					idx.IndexAlgoParams = params
-				}
-			}
-			newCt.Cts = append(newCt.Cts, t)
+			newCt.Cts = append(newCt.Cts, &engine.IndexDef{Indexes: oTableDef.Indexes})
 		case *engine.PrimaryKeyDef:
 			newCt.Cts = append(newCt.Cts, t)
 		case *engine.StreamConfigsDef:
@@ -1495,9 +1471,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 			Fkeys: newFkeys,
 		})
 	}
-	if !originHasIndexDef && addIndex != nil {
+	if !originHasIndexDef && len(oTableDef.Indexes) > 0 {
 		newCt.Cts = append(newCt.Cts, &engine.IndexDef{
-			Indexes: addIndex,
+			Indexes: oTableDef.Indexes,
 		})
 	}
 
@@ -3345,7 +3321,7 @@ func (s *Scope) DropIndex(c *Compile) error {
 	}
 
 	// 4. delete index object from mo_catalog.mo_indexes
-	deleteSql := fmt.Sprintf(deleteMoIndexesWithTableIdAndIndexNameFormat, r.GetTableID(c.proc.Ctx), qry.IndexName)
+	deleteSql := fmt.Sprintf(deleteMoIndexesWithTableIdAndIndexNameFormat, r.GetTableID(c.proc.Ctx), sqlquote.EscapeString(qry.IndexName))
 	err = c.runSqlWithOptions(
 		deleteSql, executor.StatementOption{}.WithDisableLog(),
 	)

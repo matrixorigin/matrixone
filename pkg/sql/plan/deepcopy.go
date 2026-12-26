@@ -856,62 +856,9 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 			if action == nil {
 				continue
 			}
-			switch act := action.Action.(type) {
-			case *plan.AlterTable_Action_Drop:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_Drop{
-						Drop: &plan.AlterTableDrop{
-							Typ:  act.Drop.Typ,
-							Name: act.Drop.Name,
-						},
-					},
-				}
-			case *plan.AlterTable_Action_DisableCheck:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_DisableCheck{DisableCheck: act.DisableCheck},
-				}
-			case *plan.AlterTable_Action_AddFk:
-				AddFk := &plan.AlterTable_Action_AddFk{
-					AddFk: &plan.AlterTableAddFk{
-						DbName:    act.AddFk.DbName,
-						TableName: act.AddFk.TableName,
-						Cols:      slices.Clone(act.AddFk.Cols),
-						Fkey:      DeepCopyFkey(act.AddFk.Fkey),
-					},
-				}
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: AddFk,
-				}
-			case *plan.AlterTable_Action_AlterName:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AlterName{
-						AlterName: &plan.AlterTableName{
-							OldName: act.AlterName.OldName,
-							NewName: act.AlterName.NewName,
-						},
-					},
-				}
-			case *plan.AlterTable_Action_AlterComment:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AlterComment{
-						AlterComment: &plan.AlterTableComment{NewComment: act.AlterComment.NewComment},
-					},
-				}
-			case *plan.AlterTable_Action_AlterReplaceDef:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AlterReplaceDef{
-						AlterReplaceDef: &plan.AlterReplaceDef{},
-					},
-				}
-			case *plan.AlterTable_Action_AlterAutoIncrement:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AlterAutoIncrement{
-						AlterAutoIncrement: &plan.AlterTableAutoIncrement{
-							NewOffset: act.AlterAutoIncrement.NewOffset,
-						},
-					},
-				}
-			}
+			// Preserve every ordered action. Omitting even one ADD or RENAME
+			// changes the identity resolved by all subsequent index actions.
+			AlterTable.Actions[i] = proto.Clone(action).(*plan.AlterTable_Action)
 		}
 
 		newDf.Definition = &plan.DataDefinition_AlterTable{

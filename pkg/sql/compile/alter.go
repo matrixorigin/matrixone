@@ -1562,21 +1562,22 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 		return nil
 	}
 	type indexKey struct{ name, algo, tableType string }
-	sourceIndexes := make(map[indexKey]*plan.IndexDef, len(src.Indexes))
+	// COPY retains the original hidden-table identity until it executes
+	// CREATE. A logical name may have changed or been reused by then.
+	sourceIndexes := make(map[string]*plan.IndexDef, len(src.Indexes))
 	for _, index := range src.Indexes {
-		key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
-		sourceIndexes[key] = index
+		if index.IndexTableName != "" {
+			sourceIndexes[index.IndexTableName] = index
+		}
 	}
-	// The copied plan retains a surviving index's original hidden-table name.
-	// A newly added index can reuse the logical name but has a new hidden table.
 	surviving := make(map[indexKey]*plan.IndexDef, len(copyDef.Indexes))
-	survivingNames := make(map[string]bool)
+	survivingNames := make(map[string]string)
 	for _, index := range copyDef.Indexes {
-		key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
-		old, ok := sourceIndexes[key]
-		if ok && old.IndexTableName != "" && old.IndexTableName == index.IndexTableName {
+		old := sourceIndexes[index.IndexTableName]
+		if old != nil && strings.EqualFold(old.IndexAlgo, index.IndexAlgo) && strings.EqualFold(old.IndexAlgoTableType, index.IndexAlgoTableType) {
+			key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
 			surviving[key] = old
-			survivingNames[key.name] = true
+			survivingNames[sqlcompat.ToLower(old.IndexName)] = index.IndexName
 		}
 	}
 	if len(surviving) == 0 {
@@ -1599,6 +1600,17 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 				old, ok := surviving[key]
 				if !ok {
 					continue
+				}
+				// CREATE folds names when it re-parses the temporary DDL.
+				// Restore the requested spelling before publishing the copy.
+				if name := survivingNames[sqlcompat.ToLower(old.IndexName)]; index.IndexName != name {
+					sql := fmt.Sprintf("update mo_catalog.mo_indexes set name = %s where table_id = %d and name = %s",
+						sqlquote.String(name), targetID, sqlquote.String(index.IndexName))
+					if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
+						return err
+					}
+					index.IndexName = name
+					changed = true
 				}
 				if index.Visible != old.Visible {
 					index.Visible = old.Visible
@@ -1646,10 +1658,13 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	if err != nil {
 		return err
 	}
-	invisible = slices.DeleteFunc(invisible, func(name string) bool {
-		return !survivingNames[sqlcompat.ToLower(name)]
-	})
-	return c.setInvisibleIndexes(targetID, invisible)
+	targetNames := invisible[:0]
+	for _, name := range invisible {
+		if targetName, ok := survivingNames[sqlcompat.ToLower(name)]; ok {
+			targetNames = append(targetNames, targetName)
+		}
+	}
+	return c.setInvisibleIndexes(targetID, targetNames)
 }
 
 func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot, account int32) ([]string, error) {
