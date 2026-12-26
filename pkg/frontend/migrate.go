@@ -347,7 +347,7 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 		return migrationReplayableSetValue(e.Expr)
 	case *tree.FuncExpr:
 		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
-		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
+		if !ok || e.Schema != "" || e.Quoted || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
 			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 {
 			return false
 		}

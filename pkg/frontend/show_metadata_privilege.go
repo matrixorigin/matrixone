@@ -280,7 +280,7 @@ func rowLocalExpr(expr tree.Expr, allowDML bool) bool {
 	case *tree.ParamExpr, *tree.DefaultVal:
 		return allowDML
 	case *tree.FuncExpr:
-		if !allowDML || e.Type != tree.FUNC_TYPE_DEFAULT || e.AggType != 0 ||
+		if !allowDML || e.Schema != "" || e.Quoted || e.Type != tree.FUNC_TYPE_DEFAULT || e.AggType != 0 ||
 			e.WindowSpec != nil || len(e.OrderBy) != 0 {
 			return false
 		}

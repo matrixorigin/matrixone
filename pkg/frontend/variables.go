@@ -4464,9 +4464,11 @@ func valueIsBoolTrue(value interface{}) (bool, error) {
 }
 
 type UserDefinedVar struct {
-	Value interface{}
-	Sql   string
-	Type  types.Type
+	// Non-reversible SET outputs need the domain as well as the bitmap.
+	SetMembers string
+	Value      interface{}
+	Sql        string
+	Type       types.Type
 }
 
 // userVariableValueType describes the SQL value at assignment. In particular,

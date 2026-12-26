@@ -5055,6 +5055,10 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 	return nil
 }
 
+// ProcedureIntoKey scopes assignment targets to the exact SELECT being
+// executed, never to a nested subquery or a view it expands.
+type ProcedureIntoKey struct{ Select *tree.Select }
+
 func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isRoot bool) (int32, error) {
 	return builder.bindSelectWithGroupingOrder(stmt, ctx, isRoot, nil)
 }
@@ -5412,6 +5416,20 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		return
 	}
 	projectionBinder.clientProjection = false
+	if targets, ok := builder.GetContext().Value(ProcedureIntoKey{Select: stmt}).([]plan.Type); ok && len(targets) == resultLen {
+		for i := range targets {
+			if !isSetDisplayValueExpr(ctx.projects[i]) {
+				continue
+			}
+			// Preserve the domain for member mapping and the bitmap for
+			// numeric targets. Apply casts only after checking cardinality.
+			if isSetPlanType(&targets[i]) {
+				ctx.projects[i] = ctx.projects[i].GetF().Args[1]
+			} else if usesMySQLSpecialStorageOnAssignment(targets[i]) {
+				ctx.projects[i], _ = storedSetBitmapExpr(ctx.projects[i])
+			}
+		}
+	}
 	// Simple IN/ANY/ALL can ignore duplicate inputs. When grouping or
 	// limiting affects the answer, membership sees the materialized rows.
 	if ctx.memberConsumer == quantifiedMember && (len(boundHavingList) > 0 ||

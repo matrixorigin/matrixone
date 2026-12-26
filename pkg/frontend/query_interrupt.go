@@ -67,7 +67,7 @@ func isStandaloneSleep(stmt tree.Statement) bool {
 		}
 	}
 	fn, ok := unwrapSleepParens(clause.Exprs[0].Expr).(*tree.FuncExpr)
-	if !ok || len(fn.Exprs) != 1 {
+	if !ok || fn.Schema != "" || fn.Quoted || len(fn.Exprs) != 1 {
 		return false
 	}
 	name, ok := fn.Func.FunctionReference.(*tree.UnresolvedName)

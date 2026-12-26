@@ -35,9 +35,10 @@ type cachedStatement struct {
 // A cached plan retains only the type information that influenced binding;
 // variable values remain owned by the session and are resolved at execution.
 type userVariableTypeDependency struct {
-	name      string
-	valueType types.Type
-	exists    bool
+	name       string
+	valueType  types.Type
+	setMembers string
+	exists     bool
 }
 
 // Check at statement execution, not only at cache lookup: an earlier
@@ -46,7 +47,7 @@ func (cwft *TxnComputationWrapper) sessionPlanDependenciesChanged() bool {
 	for _, dep := range cwft.userVarTypes {
 		value, err := cwft.ses.lookupUserDefinedVar(dep.name)
 		exists := value != nil
-		if err != nil || exists != dep.exists || exists && value.Type != dep.valueType {
+		if err != nil || exists != dep.exists || exists && (value.Type != dep.valueType || value.SetMembers != dep.setMembers) {
 			return true
 		}
 	}

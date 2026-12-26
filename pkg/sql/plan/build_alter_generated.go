@@ -483,12 +483,7 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 			node.Expr = walk(node.Expr, args[0])
 		}
 	case *tree.FuncExpr:
-		name := ""
-		if node.FuncName != nil {
-			name = node.FuncName.Compare()
-		} else if ref, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok {
-			name = ref.ColName()
-		}
+		name := bareFunctionName(node)
 		switch {
 		case name == "ifnull" && len(node.Exprs) == 2 && len(args) == 3:
 			node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], args[1])
@@ -591,7 +586,7 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 }
 
 func recoverGeneratedInterval(ast tree.Expr, amount *Expr, cols []*ColDef) {
-	if node, ok := ast.(*tree.FuncExpr); ok && node.FuncName != nil && node.FuncName.Compare() == "interval" && len(node.Exprs) == 2 {
+	if node, ok := ast.(*tree.FuncExpr); ok && bareFunctionName(node) == "interval" && len(node.Exprs) == 2 {
 		node.Exprs[0] = recoverGeneratedKeywordLiterals(node.Exprs[0], amount, cols)
 	}
 }

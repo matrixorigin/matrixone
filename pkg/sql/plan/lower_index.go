@@ -49,8 +49,7 @@ func lowerIndexColumns(stmt *tree.CreateTable) (*tree.CreateTable, map[string]bo
 		if !ok || len(fn.Exprs) != 1 || fn.WindowSpec != nil {
 			continue
 		}
-		name, ok := fn.Func.FunctionReference.(*tree.UnresolvedName)
-		if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "lower") {
+		if bareFunctionName(fn) != "lower" {
 			continue
 		}
 		input, ok := unwrapParenExpr(fn.Exprs[0]).(*tree.UnresolvedName)

@@ -535,7 +535,8 @@ func buildExecute(stmt *tree.Execute, ctx CompilerContext) (*Plan, error) {
 
 	args := make([]*Expr, len(stmt.Variables))
 	for idx, variable := range stmt.Variables {
-		arg, err := binder.baseBindExpr(variable, 0, true)
+		// USING passes a variable reference, without any display wrapper.
+		arg, err := binder.baseBindVar(variable, 0, true)
 		if err != nil {
 			return nil, err
 		}

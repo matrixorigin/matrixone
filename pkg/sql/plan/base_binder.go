@@ -212,9 +212,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if typeScopes != nil && i < len(*typeScopes) {
 				if target, found := (*typeScopes)[i][name]; found {
 					if isEnumOrSetPlanType(&target) {
-						// Rebuild the ordinal or bitmap from the local's labels
-						// before applying the usual column display rules.
-						stored, err := makePlan2AssignmentCastExpr(b.GetContext(), expr, target)
+						// SET locals already hold a validated uint64 bitmap.
+						// ENUM locals still hold labels and need their ordinal.
+						stored := expr
+						if isSetPlanType(&target) {
+							stored.Typ = target
+						} else {
+							stored, err = makePlan2AssignmentCastExpr(b.GetContext(), expr, target)
+						}
 						if err != nil || b.bindRawMySQLSpecialType || exprImpl.StoredValue {
 							return stored, err
 						}
@@ -423,6 +428,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}, nil
 	case *tree.VarExpr:
 		expr, err = b.baseBindVar(exprImpl, depth, isRoot)
+		if err == nil && isSetPlanType(&expr.Typ) {
+			return makeEnumOrSetDisplayValue(b.GetContext(), expr)
+		}
 
 	case *tree.ParamExpr:
 		if b.builder == nil || !b.builder.isPrepareStatement {
@@ -520,17 +528,18 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 		typ = types.T_float64.ToType()
 	}
 	var boundKind vector.PrepareParamKind
+	var members string
 	var frozen bool
 	if !astExpr.System && b.builder != nil && b.builder.compCtx != nil {
 		if resolver, ok := b.builder.compCtx.(interface {
-			ResolveUserVariableValueType(string) (types.Type, vector.PrepareParamKind, uint8, bool, bool, error)
+			ResolveUserVariableValueType(string) (plan.Type, vector.PrepareParamKind, uint8, bool, bool, error)
 		}); ok {
 			resolved, kind, collation, tracked, isFrozen, resolveErr := resolver.ResolveUserVariableValueType(name)
 			if !tracked {
 				b.builder.hasUntrackedSessionDependency = true
 			}
-			if resolveErr == nil && resolved.Oid != types.T_any {
-				typ = resolved
+			if resolveErr == nil && types.T(resolved.Id) != types.T_any {
+				typ, members = makeTypeByPlan2Type(resolved), resolved.Enumvalues
 				boundKind, frozen = kind, isFrozen || b.builder.isPrepareStatement
 				if kind.IsString() && (b.builder.bindingSetExpression || collation == types.CharsetBinary) {
 					typ.Charset = collation
@@ -549,6 +558,7 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 				ValueKind: uint32(boundKind), ValueKindBound: frozen},
 		},
 	}
+	result.Typ.Enumvalues = members
 	if !astExpr.System && typ.Oid.IsMySQLString() {
 		// Coercibility belongs to the value and must survive materialization
 		// into a column or a scalar subquery result.

@@ -39,7 +39,8 @@ account fields and preserves quoted languages and explicit assignment scopes
 when a definition is formatted. Only bare builtin calls participate in
 special rewrites such as SQL_AUTO_IS_NULL or implicit NAME_CONST headings.
 Explicit stored calls retain their identity even if the expanded expression
-has the same shape as the builtin.
+has the same shape as the builtin. LOAD DATA rejects explicit stored calls
+in SET before translating any bare NULLIF assignment to a file token map.
 
 `COMMENT` and `SQL SECURITY` use the existing catalog fields. The authenticated
 creator remains the stored owner. A supplied `DEFINER` cannot grant privileges
@@ -59,9 +60,12 @@ copies one typed row across batches and passes no result set to the client.
 The interpreter holds the copy through assignment, then frees it on every
 exit. Physical vectors keep binary JSON, fractional temporal precision, UUID,
 YEAR and wide decimals intact. ENUM conversion uses the projection's member
-list and the declared target domain. SET values use member labels in the
-target domain's order. Reads of a local reconstruct the corresponding
-ordinal or bitmap. Binary and exact decimal output parameters retain their
+list and the declared target domain. SET locals retain the bitmap and
+declared domain. Assignments between domains map by member, including the
+empty member. When different bitmaps have the same display text, OUT and
+INOUT keep the bitmap and domain in the session. SELECT displays the labels
+while numeric casts and EXECUTE USING can read the original bits.
+Binary and exact decimal output parameters retain their
 binary flag or decimal precision and scale when passed through session
 variables and EXECUTE USING, including for NULL outputs.
 Projection width and target types are checked before assigning values. NULL
@@ -115,9 +119,10 @@ application needs one evaluation.
 The compiler rejects an assignment that could be overwritten or go unread
 on a path to RETURN. An unused local could otherwise hide its implicit
 conversion error or remove a SELECT dependency from the plan. NULL and
-in-range integer initializers are safe to discard. A conditional operand
-or argument to a replaceable function alone cannot prove that a value will
-be evaluated. This check is conservative and can reject valid routines.
+in-range integer initializers are safe to discard. A reference can disappear
+in arithmetic folded to NULL, a short-circuited BETWEEN, IN or tuple
+comparison, or an argument to a replaceable function. Such references alone
+cannot prove a read. This conservative check can reject valid routines.
 
 A versioned SQL comment and a generated CAST or CASE identify compiled
 routines. Legacy LANGUAGE SQL AS bodies retain their original evaluation

@@ -593,6 +593,9 @@ func doComQueryInBack(
 			time.Duration(ParseDuration.Nanoseconds()/int64(len(cws))),
 		)
 		beginBackJSONMergeWarningStatement(backSes, execCtx, stmt)
+		if sel, ok := stmt.(*tree.Select); ok && backSes.procedureInto != nil {
+			execCtx.reqCtx = context.WithValue(execCtx.reqCtx, plan2.ProcedureIntoKey{Select: sel}, backSes.procedureInto.targets)
+		}
 
 		tenant := backSes.GetTenantNameWithStmt(stmt)
 		if backSes.upstream != nil {

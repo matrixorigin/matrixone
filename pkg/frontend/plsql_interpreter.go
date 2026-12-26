@@ -283,6 +283,7 @@ func (interpreter *Interpreter) execFormattedSQL(sql string) error {
 // A local INTO owns at most one row across all output batches. Preserve
 // physical types (including binary JSON and wide decimals) through assignment.
 type procedureInto struct {
+	targets    []plan.Type
 	ctx        context.Context
 	columns    int
 	mp         *mpool.MPool
@@ -336,7 +337,7 @@ func (interpreter *Interpreter) selectInto(stmt *tree.Select, clause *tree.Selec
 	if !ok || back.backSes == nil {
 		return moerr.NewInternalError(interpreter.ctx, "missing SELECT INTO executor")
 	}
-	dst := &procedureInto{ctx: interpreter.ctx, columns: len(names), mp: interpreter.ses.GetTxnCompileCtx().GetProcess().Mp()}
+	dst := &procedureInto{ctx: interpreter.ctx, targets: targets, columns: len(names), mp: interpreter.ses.GetTxnCompileCtx().GetProcess().Mp()}
 	back.backSes.procedureInto = dst
 	defer func() {
 		back.backSes.procedureInto = nil
@@ -368,7 +369,7 @@ func (interpreter *Interpreter) selectInto(stmt *tree.Select, clause *tree.Selec
 		source := plan2.MakePlan2Type(vec.GetType())
 		// Physical vectors lack the ENUM/SET member list. The resolved
 		// projection carries it when the query returns a stored ordinal.
-		if i < len(dst.projection) && dst.projection[i].Typ.Id == source.Id && dst.projection[i].Typ.Enumvalues != "" {
+		if i < len(dst.projection) && dst.projection[i].Typ.Id == source.Id && (dst.projection[i].Typ.Enumvalues != "" || dst.projection[i].Typ.EnumCollation != 0) {
 			source = dst.projection[i].Typ
 		}
 		expr := plan2.GetColExpr(source, 0, int32(i))
@@ -504,7 +505,33 @@ func (interpreter *Interpreter) FlushParam() error {
 		v := (*interpreter.varScope)[0][k]
 		if _, ok := interpreter.argsMap[k]; ok && (interpreter.argsAttr[k] == tree.TYPE_INOUT || interpreter.argsAttr[k] == tree.TYPE_OUT) {
 			name := interpreter.argsMap[k].(*tree.VarExpr).Name
-			if err := interpreter.assignTypedOutput(name, v, plan2.MakeTypeByPlan2Type(interpreter.argsType[k])); err != nil {
+			arg := interpreter.argsType[k]
+			typ := plan2.MakeTypeByPlan2Type(arg)
+			if types.IsSetType(typ.Oid, arg.Enumvalues, arg.EnumCollation) {
+				domain, err := types.GetSetDomain(arg.Enumvalues, arg.EnumCollation)
+				if err != nil {
+					return err
+				}
+				// Keep the ordinary string contract for reversible SETs. A
+				// lossy label must never become the only copy of an OUT value.
+				if scope := interpreter.procedure; !domain.DisplayReversible() && scope != nil && scope.outputs != nil {
+					out := newUserDefinedVar(v, "", typ, nil)
+					out.SetMembers = arg.Enumvalues
+					scope.outputs.user[sqlcompat.ToLower(name)] = out
+					continue
+				}
+				if v != nil {
+					bits, ok := v.(uint64)
+					if !ok {
+						return moerr.NewInvalidArg(interpreter.ctx, "SET bitmap", v)
+					}
+					v, err = domain.FormatValue(bits)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if err := interpreter.assignTypedOutput(name, v, typ); err != nil {
 				return err
 			}
 		}
@@ -656,11 +683,12 @@ func (interpreter *Interpreter) withProcedureOutputs(bg bool, execute func() err
 		maps.Copy(scope.parent.outputs.user, scope.outputs.user)
 		return nil
 	}
-	for name, v := range scope.outputs.user {
-		if err := scope.diagnostics.setUserDefinedVarWithType(name, v.Value, v.Sql, v.Type); err != nil {
-			return err
-		}
-	}
+	// Staging has already resolved NULL and binary types. Publish all
+	// outputs together, including any SET member definitions.
+	owner := scope.diagnostics
+	owner.mu.Lock()
+	maps.Copy(owner.userDefinedVars, scope.outputs.user)
+	owner.mu.Unlock()
 	return nil
 }
 

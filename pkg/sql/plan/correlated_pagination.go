@@ -66,7 +66,7 @@ func zeroLimitScalarHasControlFunction(statement tree.SelectStatement) bool {
 		}
 		fn, ok := expr.(*tree.FuncExpr)
 		if ok && fn.FuncName != nil {
-			name := strings.ToLower(fn.FuncName.Origin())
+			name := bareFunctionName(fn)
 			found = name == "mo_ctl" || name == "fault_inject"
 		}
 		return !found
@@ -237,7 +237,7 @@ func zeroLimitSourceExprSafe(expr tree.Expr, allowValueOps bool, depth int) bool
 			node.WindowSpec != nil || len(node.OrderBy) != 0 {
 			return false
 		}
-		name := strings.ToLower(node.FuncName.Origin())
+		name := bareFunctionName(node)
 		switch name {
 		case "concat", "char", "coalesce", "ifnull":
 		default:

@@ -1619,7 +1619,7 @@ func rewriteExprIsMergeSafe(expr tree.Expr) bool {
 		return rewriteExprIsMergeSafe(e.Expr)
 	case *tree.FuncExpr:
 		name := rewriteFuncExprName(e)
-		if name == "" || e.Type == tree.FUNC_TYPE_TABLE ||
+		if e.Schema != "" || e.Quoted || name == "" || e.Type == tree.FUNC_TYPE_TABLE ||
 			e.WindowSpec != nil ||
 			function.GetFunctionIsAggregateByName(name) ||
 			function.GetFunctionIsWinFunByName(name) {

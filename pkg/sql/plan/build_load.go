@@ -827,6 +827,20 @@ func getProjectNode(stmt *tree.Load, ctx CompilerContext, node *plan.Node, table
 }
 
 func InitNullMap(param *tree.ExternParam, ctx CompilerContext) error {
+	// LOAD translates NULLIF into a file token map. Reject stored calls
+	// before the legacy fallback can discard any part of the SET list.
+	for _, assignment := range param.Tail.Assignments {
+		stored := false
+		walkGroupingSetOrderByExpr(assignment.Expr, func(e tree.Expr) bool {
+			if fn, ok := e.(*tree.FuncExpr); ok && (fn.Schema != "" || fn.Quoted) {
+				stored = true
+			}
+			return !stored
+		})
+		if stored {
+			return moerr.NewNotSupported(ctx.GetContext(), "stored function in LOAD DATA SET")
+		}
+	}
 	param.NullMap = make(map[string][]string)
 
 	for i := 0; i < len(param.Tail.Assignments); i++ {
@@ -840,8 +854,7 @@ func InitNullMap(param *tree.ExternParam, ctx CompilerContext) error {
 			return nil
 		}
 
-		expr2, ok := expr.Func.FunctionReference.(*tree.UnresolvedName)
-		if !ok || expr2.ColName() != "nullif" {
+		if bareFunctionName(expr) != "nullif" {
 			param.Tail.Assignments[i].Expr = nil
 			return nil
 		}

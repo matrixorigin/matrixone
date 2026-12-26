@@ -184,13 +184,47 @@ func (c *routineCompiler) charge(n int) error {
 	return nil
 }
 
+// The binder folds these operators to an untyped NULL without evaluating
+// the other operand. Cache nested checks to keep long arithmetic chains linear.
+func mayBindUntypedNull(expr tree.Expr, cache map[*tree.BinaryExpr]bool) bool {
+	expr = unwrapParenExpr(expr)
+	if n, ok := expr.(*tree.BinaryExpr); ok {
+		switch n.Op {
+		case tree.PLUS, tree.MINUS, tree.MULTI, tree.DIV, tree.MOD:
+			if result, found := cache[n]; found {
+				return result
+			}
+			cache[n] = mayBindUntypedNull(n.Left, cache) || mayBindUntypedNull(n.Right, cache)
+			return cache[n]
+		}
+	}
+	return isNullAstExpr(expr)
+}
+
 // Inlining an unused assignment would remove its implicit conversion and
 // potentially an entire SELECT. Track reads on each control-flow path. A
 // read under short-circuiting syntax, a replaceable UDF, or a query that
 // might have no input rows cannot discharge an earlier assignment.
 func (scope routineScope) consume(expr tree.Expr) {
+	nulls := make(map[*tree.BinaryExpr]bool)
 	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
 		switch n := node.(type) {
+		case *tree.BinaryExpr:
+			return !mayBindUntypedNull(n, nulls)
+		case *tree.RangeCond:
+			// BETWEEN, IN and row comparisons can lower to AND/OR.
+			if _, tuple := unwrapParenExpr(n.Left).(*tree.Tuple); !tuple {
+				scope.consume(n.Left)
+			}
+			return false
+		case *tree.ComparisonExpr:
+			if _, tuple := unwrapParenExpr(n.Left).(*tree.Tuple); tuple {
+				return false
+			}
+			if n.Op == tree.IN || n.Op == tree.NOT_IN {
+				scope.consume(n.Left)
+				return false
+			}
 		case *tree.CaseExpr:
 			if n.Expr != nil {
 				scope.consume(n.Expr)
