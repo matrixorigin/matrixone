@@ -3413,6 +3413,11 @@ func (b *baseBinder) widenDivisionArithmetic(name string, args []*Expr, result *
 			if arg.Typ.Width+width <= 38 {
 				return nil
 			}
+			// A literal quotient often uses fewer digits than its declared
+			// domain. Keep a provably safe product eligible for constant folding.
+			if v, ok := decimalLiteralCoefficient(arg); ok && decimal256FitsPrecision(v, 38-width) {
+				return nil
+			}
 			if (arg.Typ.Width-arg.Typ.Scale)+(width-scale)+result.Scale > 38 {
 				*result = types.New(types.T_decimal256, 65, result.Scale)
 			}

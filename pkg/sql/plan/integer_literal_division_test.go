@@ -71,6 +71,18 @@ func TestIntegerLiteralDivisionRoundsAtOutputScale(t *testing.T) {
 	}
 }
 
+func TestIntegerLiteralDivisionSmallProductFolds(t *testing.T) {
+	for _, sql := range []string{"select ceil(2/3) * (1/3)", "select (1/3) * ceil(2/3)"} {
+		bound, folded := bindAndFoldDivision(t, sql, 4)
+		require.Equal(t, int32(types.T_decimal128), bound.Typ.Id, sql)
+		require.Equal(t, int32(4), bound.Typ.Scale, sql)
+		dec := folded.GetLit().GetDecimal128Val()
+		require.NotNil(t, dec, sql)
+		actual := types.Decimal128{B0_63: uint64(dec.A), B64_127: uint64(dec.B)}
+		require.Equal(t, "0.3333", actual.Format(4), sql)
+	}
+}
+
 func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string
