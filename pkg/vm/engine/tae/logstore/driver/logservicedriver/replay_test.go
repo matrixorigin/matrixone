@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	storeDriver "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
@@ -464,6 +465,130 @@ func TestAppendSkipCmd5(t *testing.T) {
 }
 
 // case 1: normal
+type tailBackend struct {
+	MockBackend
+	read func(uint64) ([]pb.LogRecord, uint64, error)
+}
+
+func (b tailBackend) Read(_ context.Context, first, _ uint64) ([]pb.LogRecord, uint64, error) {
+	return b.read(first)
+}
+
+func TestReplayPromotionAtLogTail(t *testing.T) {
+	record := func(psn, dsn uint64) pb.LogRecord {
+		w := NewLogEntryWriter()
+		e := entry.MockEntryWithPayload(nil)
+		e.DSN = dsn
+		require.NoError(t, w.AppendEntry(e))
+		data, err := w.Finish()
+		require.NoError(t, err)
+		rec := logservice.NewUserLogRecord(0, len(data))
+		rec.Lsn, rec.Type = psn, pb.UserRecord
+		rec.SetPayload(data)
+		return rec
+	}
+	first, last := record(3, 1), record(4, 2)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"success", nil},
+		{"read failure", moerr.NewInternalErrorNoCtx("final read failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := storeDriver.ReplayMode_ReplayForever
+			var reads, applied []uint64
+			backend := tailBackend{NewMockBackend(), func(start uint64) ([]pb.LogRecord, uint64, error) {
+				reads = append(reads, start)
+				// LogService includes the last record and returns the input
+				// cursor at the tail. Reading beyond that record is invalid.
+				switch len(reads) {
+				case 1:
+					return []pb.LogRecord{{Type: pb.Internal, Lsn: 1}, first}, start, nil
+				case 2:
+					mode = storeDriver.ReplayMode_ReplayForWrite
+					return []pb.LogRecord{first}, start, nil
+				default:
+					return []pb.LogRecord{first, last}, start, tc.err
+				}
+			}}
+			cfg := NewConfig("", WithConfigMockClient(backend), WithConfigOptMaxClient(2), WithConfigOptMaxTimeout(time.Nanosecond))
+			d := NewLogServiceDriver(&cfg)
+			defer d.Close()
+			err := d.Replay(t.Context(), mockHandleFactory(1, func(e *entry.Entry) {
+				applied = append(applied, e.DSN)
+			}), func() storeDriver.ReplayMode { return mode }, nil)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, []uint64{1, 3, 3}, reads)
+			require.ErrorIs(t, d.GetReplayState().Err(), tc.err)
+			if tc.err != nil {
+				require.ErrorIs(t, d.Append(entry.MockEntryWithPayload(nil)), ErrNeedReplayForWrite)
+				return
+			}
+			require.Equal(t, []uint64{1, 2}, applied)
+			require.True(t, d.canWrite())
+		})
+	}
+}
+
+func TestCheckWriteTail(t *testing.T) {
+	ctx := t.Context()
+	anchor := pb.LogRecord{Type: pb.Internal, Lsn: 3}
+	page := []pb.LogRecord{anchor}
+	var readErr error
+	backend := tailBackend{NewMockBackend(), func(first uint64) ([]pb.LogRecord, uint64, error) {
+		if first == 3 && len(page) > 1 {
+			return page[:1], 4, nil
+		}
+		if first == 4 {
+			return page[1:], first, readErr
+		}
+		return page, first, nil
+	}}
+	cfg := NewConfig("", WithConfigMockClient(backend), WithConfigOptMaxClient(2))
+	d := NewLogServiceDriver(&cfg)
+	defer d.Close()
+	require.ErrorIs(t, d.CheckWriteTail(ctx), ErrNeedReplayForWrite)
+	require.NoError(t, d.Replay(ctx, mockHandleFactory(1, nil), func() storeDriver.ReplayMode {
+		return storeDriver.ReplayMode_ReplayForWrite
+	}, nil))
+
+	// Metadata can span multiple pages. A failed probe must not advance
+	// the local position, even after a later successful probe.
+	page = append(page, pb.LogRecord{Type: pb.LeaseUpdate, Lsn: 4})
+	readErr = moerr.NewInternalErrorNoCtx("tail unavailable")
+	require.ErrorIs(t, d.CheckWriteTail(ctx), readErr)
+	readErr = nil
+	require.NoError(t, d.CheckWriteTail(ctx))
+	page = append(page, pb.LogRecord{Type: pb.UserRecord, Lsn: 5})
+	require.ErrorContains(t, d.CheckWriteTail(ctx), "advanced")
+	page = nil
+	require.ErrorContains(t, d.CheckWriteTail(ctx), "missing")
+	require.NoError(t, backend.Truncate(ctx, 4))
+	require.ErrorContains(t, d.CheckWriteTail(ctx), "truncated")
+}
+
+func TestReplayStopsOnSkipWriteError(t *testing.T) {
+	d := newMockDriver(0, [][5]uint64{
+		{uint64(Cmd_Normal), 1, 1, 1, 0},
+		{uint64(Cmd_Normal), 2, 3, 3, 0},
+	}, 2)
+	failure := moerr.NewInternalErrorNoCtx("skip write failed")
+	attempts := 0
+	r := newReplayer(mockHandleFactory(1, nil), d, 10,
+		WithReplayerUnmarshalLogRecord(mockUnmarshalLogRecordFactor(d)),
+		WithReplayerAppendSkipCmd(func(context.Context, map[uint64]uint64) error {
+			attempts++
+			if attempts == 1 {
+				return failure
+			}
+			return nil
+		}),
+	)
+	require.ErrorIs(t, r.Replay(t.Context()), failure)
+	require.Equal(t, 1, attempts)
+}
+
 func Test_Replayer1(t *testing.T) {
 	ctx := context.Background()
 	mockDriver := newMockDriver(

@@ -106,18 +106,42 @@ func (ctl *replayCtl) Stop() (err error) {
 	return
 }
 
-func (ctl *replayCtl) StopForWrite() (err error) {
+func (db *DB) drainWALForWrite(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if ctl := db.ReplayCtl; ctl != nil {
+		// Only a live follower will read the tail for this attempt. A
+		// canceled attempt may already have finished its final read.
+		following := ctl.GetMode() == driver.ReplayMode_ReplayForever
+		if err := ctl.StopForWrite(ctx); err != nil {
+			return err
+		}
+		db.ReplayCtl = nil
+		if following {
+			return nil
+		}
+	}
+	// A completed drain, a failed promotion and a demoted writer can all
+	// predate a subsequent commit by the previous owner.
+	return db.Wal.CheckWriteTail(ctx)
+}
+
+func (ctl *replayCtl) StopForWrite(ctx context.Context) error {
 	ctl.mode.Store(int32(driver.ReplayMode_ReplayForWrite))
-	ctl.Wait()
+	select {
+	case <-ctx.Done():
+		// Leave the reader attached so a retry or Close can still join it.
+		return context.Cause(ctx)
+	case <-ctl.doneCh:
+	}
 	// here cancel has no effect, just close the channel
 	if ctl.causeCancel != nil {
 		ctl.causeCancel(nil)
 		ctl.causeCancel = nil
 	}
 
-	// nil means no error
-	err = ctl.err
-	return
+	return ctl.err
 }
 
 func (ctl *replayCtl) GetMode() driver.ReplayMode {

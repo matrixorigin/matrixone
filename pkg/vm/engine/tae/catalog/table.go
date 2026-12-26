@@ -54,6 +54,9 @@ type TableEntry struct {
 	db        *DBEntry
 	tableData data.Table
 	rows      atomic.Uint64
+	// Merge producers may hold the table lock. Retirement must be observable
+	// without reacquiring it, including after an uncommitted creation rolls back.
+	mergeRetired atomic.Bool
 
 	// latestKnownDMLPrepare bounds accepted epoch-aware DML prepares and
 	// committed table-data changes. An AUTO_INCREMENT reset uses it to reject
@@ -774,6 +777,7 @@ func (entry *TableEntry) PrepareRollback() (err error) {
 		if err != nil {
 			return
 		}
+		entry.retireMergeNotifications()
 	}
 	return
 }
@@ -804,14 +808,17 @@ func (entry *TableEntry) ApplyCommit(id string) (err error) {
 		entry.FreezeAppend()
 	}
 	entry.RLock()
-	lastestNode := entry.GetLatestNodeLocked()
-	schema := lastestNode.BaseNode.Schema
+	latest := entry.GetLatestNodeLocked()
+	schema := latest.BaseNode.Schema
+	dropped := latest.HasDropCommitted()
+	register := latest.DeletedAt.IsEmpty()
 	entry.RUnlock()
 	// update the shortcut to the lastest schema
 	entry.TableNode.schema.Store(schema)
 
-	// create table commit
-	if lastestNode.DeletedAt.IsEmpty() {
+	if dropped {
+		entry.retireMergeNotifications()
+	} else if register {
 		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
 			notifier.OnCreateTableCommit(ToMergeTable(entry))
 		}

@@ -19,6 +19,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"iter"
 	"math/rand"
 	"slices"
 	"sync"
@@ -97,6 +98,13 @@ type MergeScheduler struct {
 	msgChan      chan *MMsg
 	bootstrapMsg *MMsg
 
+	// Only the first pending notification marks a table for the next drain.
+	// Counts survive Stop/Start and wait for registration without polling.
+	objectOpsMu      sync.Mutex
+	pendingObjectOps map[uint64]int
+	changedTables    map[uint64]struct{}
+	objectWake       chan struct{}
+
 	pad            *launchPad
 	defaultTrigger *MMsgTaskTrigger
 
@@ -119,8 +127,10 @@ func NewMergeScheduler(
 
 		supps: make(map[uint64]*todoSupporter),
 
-		stopRecv: make(chan struct{}, 1),
-		msgChan:  make(chan *MMsg, 4096),
+		stopRecv:         make(chan struct{}, 1),
+		msgChan:          make(chan *MMsg, 4096),
+		pendingObjectOps: make(map[uint64]int),
+		objectWake:       make(chan struct{}, 1),
 
 		pad:            newLaunchPad(clock),
 		defaultTrigger: DefaultTrigger.Clone(),
@@ -169,6 +179,38 @@ func (a *MergeScheduler) Stop() {
 	}
 }
 
+// ReconcileAfterReplay runs with the catalog notifier detached and writes
+// still disabled. Replay bypasses the normal table commit notifications.
+func (a *MergeScheduler) ReconcileAfterReplay(tables iter.Seq[catalog.MergeTable]) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if !a.stopped.Load() {
+		return moerr.NewInternalErrorNoCtx("cannot reconcile a running merge scheduler")
+	}
+
+	// Reuse the existing supporters so pauses, retries and in-flight tasks
+	// survive promotion. Never hold objectOpsMu while walking the catalog.
+	live := make(map[uint64]struct{}, len(a.supps))
+	for table := range tables {
+		live[table.ID()] = struct{}{}
+		a.handleAddTable(table)
+	}
+	for id, supp := range a.supps {
+		if _, ok := live[id]; !ok {
+			heap.Remove(&a.pq, supp.todo.index)
+			delete(a.supps, id)
+		}
+	}
+
+	// Registration consumed every live table's count. Remaining IDs have
+	// no table in the recovered catalog and cannot receive a later commit.
+	a.objectOpsMu.Lock()
+	clear(a.pendingObjectOps)
+	a.changedTables = nil
+	a.objectOpsMu.Unlock()
+	return nil
+}
+
 func (a *MergeScheduler) Start() {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
@@ -211,13 +253,33 @@ func (a *MergeScheduler) OnCreateTableCommit(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
-	a.msgChan <- &MMsg{
-		Kind: MMsgKindTableChange,
-		Value: MMsgTableChange{
-			Table:     table,
-			ObjChange: true,
-		},
+	id := table.ID()
+	a.objectOpsMu.Lock()
+	defer a.objectOpsMu.Unlock()
+	// Serialize this lock-free check with cleanup so a late notification
+	// cannot recreate a count after drop or creation rollback.
+	if table.IsMergeRetired() {
+		return
 	}
+	a.pendingObjectOps[id]++
+	if a.pendingObjectOps[id] > 1 {
+		return
+	}
+	if a.changedTables == nil {
+		a.changedTables = make(map[uint64]struct{})
+	}
+	a.changedTables[id] = struct{}{}
+	select {
+	case a.objectWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *MergeScheduler) OnTableRetired(id uint64) {
+	a.objectOpsMu.Lock()
+	delete(a.pendingObjectOps, id)
+	delete(a.changedTables, id)
+	a.objectOpsMu.Unlock()
 }
 
 func (a *MergeScheduler) OnMergeDone(table catalog.MergeTable, esize int) {
@@ -738,6 +800,7 @@ func (pq *todoPQ) Push(x any) {
 func (pq *todoPQ) Pop() any {
 	n := len(*pq)
 	item := (*pq)[n-1]
+	(*pq)[n-1] = nil
 	item.index = -1
 	*pq = (*pq)[0 : n-1]
 	return item
@@ -959,6 +1022,7 @@ func (a *MergeScheduler) handleMainLoop(
 	a.fallbackSchedVacuumCheck(generation)
 
 	for {
+		a.drainPendingObjectOps()
 
 		now := a.clock.Now()
 		nextReadyAt := never
@@ -1044,6 +1108,9 @@ func (a *MergeScheduler) handleMainLoop(
 		// continue the loop
 		case <-vacuumCheckTicker.Chan():
 			a.fallbackSchedVacuumCheck(generation)
+		case <-a.objectWake:
+			// Drain at the top of the next iteration, before scheduling table work.
+			continue
 		case msg := <-a.msgChan:
 			a.dispatchMsg(generation, msg)
 			drained := false
@@ -1147,6 +1214,12 @@ func (m *todoSupporter) hasPendingOneShot() bool {
 	return false
 }
 
+func (m *todoSupporter) hasFreshUserOneShot() bool {
+	return slices.ContainsFunc(m.triggers, func(t *MMsgTaskTrigger) bool {
+		return t.byUser && t.expire.IsZero() && t.retryUntil.IsZero()
+	})
+}
+
 // pruneExpiredManualRetries runs on the scheduler loop, independently of
 // resource admission. It also returns the next expiry for PauseAll's timer.
 func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
@@ -1210,7 +1283,7 @@ func (a *MergeScheduler) handleTaskTrigger(
 	generation *mergeSchedulerGeneration,
 	msg *MMsgTaskTrigger,
 ) {
-	supp := a.supps[msg.table.ID()]
+	supp := a.syncTableSchedule(msg.table.ID())
 	if supp == nil {
 		// this table has been dropped and removed from the priority queue
 		return
@@ -1277,35 +1350,35 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 			logutil.Info("MergeExecutorEvent-PauseAll")
 			a.allPaused = true
 		}
-	} else {
-		supp := a.supps[msg.Table.ID()]
-		if supp == nil {
-			return
-		}
-		if msg.On && supp.paused {
-			logutil.Info(
-				"MergeExecutorEvent-ResumeTable",
-				zap.String("table", msg.Table.GetNameDesc()),
-			)
-			supp.paused = false
-			a.pq.Update(supp.todo, a.clock.Now().Add(time.Second*1))
-		} else if !msg.On && !supp.paused {
-			logutil.Info(
-				"MergeExecutorEvent-PauseTable",
-				zap.String("table", msg.Table.GetNameDesc()),
-			)
-			supp.paused = true
-			now := a.clock.Now()
-			due := now.Add(time.Hour * 24)
-			if retryDue, ok := a.nextManualRetryDue(supp, now); ok {
-				due = retryDue
-				if supp.todo.readyAt.Before(due) {
-					due = supp.todo.readyAt
-				}
-			}
-			a.pq.Update(supp.todo, due)
-		}
+		return
 	}
+
+	supp := a.syncTableSchedule(msg.Table.ID())
+	paused := !msg.On
+	if supp == nil || supp.paused == paused {
+		return
+	}
+	supp.paused = paused
+	delay := time.Second
+	if paused {
+		logutil.Info("MergeExecutorEvent-PauseTable", zap.String("table", msg.Table.GetNameDesc()))
+		delay = 24 * time.Hour
+	} else {
+		logutil.Info("MergeExecutorEvent-ResumeTable", zap.String("table", msg.Table.GetNameDesc()))
+	}
+
+	// Both switches change the automatic schedule. Keep an earlier manual
+	// check, including the last opportunity to retry a rejected request.
+	now := a.clock.Now()
+	due := now.Add(delay)
+	retryDue, retrying := a.nextManualRetryDue(supp, now)
+	if retrying && retryDue.Before(due) {
+		due = retryDue
+	}
+	if supp.todo.readyAt.Before(due) && (retrying || supp.hasFreshUserOneShot()) {
+		due = supp.todo.readyAt
+	}
+	a.pq.Update(supp.todo, due)
 }
 
 func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
@@ -1314,8 +1387,11 @@ func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
 		MsgQueueLen:       len(a.msgChan),
 	}
 
-	if msg.Table != nil {
-		supp := a.supps[msg.Table.ID()]
+	if msg.Table == nil {
+		// Mode switch uses the global query as a barrier after detaching Catalog.
+		a.drainPendingObjectOps()
+	} else {
+		supp := a.syncTableSchedule(msg.Table.ID())
 		if supp != nil {
 			answer.AutoMergeOn = !supp.paused
 			answer.NextCheckDue = a.clock.Until(supp.todo.readyAt)
@@ -1338,7 +1414,11 @@ func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
 }
 
 func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
-	if supp := a.supps[table.ID()]; supp != nil {
+	if table.IsMergeRetired() {
+		return
+	}
+	id := table.ID()
+	if supp := a.syncTableSchedule(id); supp != nil {
 		// ALTER commits publish a new table projection under the same ID.
 		// Preserve the queue, in-flight accounting and one-shot retries.
 		supp.todo.table = table
@@ -1351,12 +1431,29 @@ func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
 
 	// avoid busy merge when the system is just started
 	ago := 30 * time.Minute * time.Duration(rand.Intn(9)+1) / 10
-	a.supps[table.ID()] = &todoSupporter{
+	a.supps[id] = &todoSupporter{
 		todo:          todo,
 		nextDue:       a.baseInterval,
 		lastMergeTime: a.clock.Now().Add(-ago),
 	}
 	heap.Push(&a.pq, todo)
+	a.syncTableSchedule(id)
+}
+
+// A table command can overtake objectWake. Before reading or changing its
+// deadline, the main loop consumes only that table's pending notifications.
+// Leave unregistered tables pending until handleAddTable installs them.
+func (a *MergeScheduler) syncTableSchedule(id uint64) *todoSupporter {
+	supp := a.supps[id]
+	if supp == nil {
+		return nil
+	}
+	a.objectOpsMu.Lock()
+	count := a.pendingObjectOps[id]
+	delete(a.pendingObjectOps, id)
+	a.objectOpsMu.Unlock()
+	a.handleObjectOpsN(supp, count)
+	return supp
 }
 
 func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
@@ -1377,18 +1474,37 @@ func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
 }
 
 func (a *MergeScheduler) handleObjectOps(table catalog.MergeTable) {
-	if supp := a.supps[table.ID()]; supp != nil {
-		supp.objectOperations++
-		if supp.objectOperations > objectOpsTriggerThreshold {
-			supp.objectOperations = 0
-			base := a.baseInterval
-			// bring the table to the top of the priority queue
-			nextEvent := a.clock.Now().Add(base)
-			if supp.nextDue > base || supp.todo.readyAt.After(nextEvent) {
-				supp.nextDue = base
-				a.pq.Update(supp.todo, nextEvent)
-			}
-		}
+	a.handleObjectOpsN(a.supps[table.ID()], 1)
+}
+
+func (a *MergeScheduler) handleObjectOpsN(supp *todoSupporter, count int) {
+	if supp == nil || count <= 0 {
+		return
+	}
+	total := supp.objectOperations + count
+	if total <= objectOpsTriggerThreshold {
+		supp.objectOperations = total
+		return
+	}
+	supp.objectOperations = total % (objectOpsTriggerThreshold + 1)
+	// Reset backoff even if a trigger has already requested an earlier check.
+	// An object notification may advance that check, never postpone it.
+	supp.nextDue = a.baseInterval
+	nextEvent := a.clock.Now().Add(a.baseInterval)
+	if supp.todo.readyAt.After(nextEvent) {
+		a.pq.Update(supp.todo, nextEvent)
+	}
+}
+
+// Drain only new IDs. Table commands can already have consumed a count,
+// and registration will pick up any count left without a supporter.
+func (a *MergeScheduler) drainPendingObjectOps() {
+	a.objectOpsMu.Lock()
+	ids := a.changedTables
+	a.changedTables = nil
+	a.objectOpsMu.Unlock()
+	for id := range ids {
+		a.syncTableSchedule(id)
 	}
 }
 

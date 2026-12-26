@@ -244,6 +244,26 @@ func (c *Controller) handleCustomized(cmd *controlCmd) {
 	}
 }
 
+func (c *controlCmd) finishModeSwitch(name string, start time.Time, err error, steps stepFuncs) {
+	logger := logutil.Info
+	var rollbackErr error
+	if err != nil {
+		logger = logutil.Error
+		rollbackErr = steps.Apply(name+"-Rollback", true, 1)
+		if rollbackErr != nil {
+			err = errors.Join(err, rollbackErr)
+			logger = logutil.Fatal
+		}
+	}
+	logger(name+"-Done",
+		zap.String("cmd", c.String()),
+		zap.Duration("duration", time.Since(start)),
+		zap.NamedError("rollback-error", rollbackErr),
+		zap.Error(err),
+	)
+	c.setError(err)
+}
+
 func (c *Controller) handleToReplayCmd(cmd *controlCmd) {
 	switch c.db.GetTxnMode() {
 	case DBTxnMode_Replay:
@@ -254,6 +274,7 @@ func (c *Controller) handleToReplayCmd(cmd *controlCmd) {
 		cmd.setError(
 			moerr.NewTxnControlErrorNoCtxf("bad db txn mode %d to replay", c.db.GetTxnMode()),
 		)
+		return
 	}
 	// write mode -> replay mode switch steps:
 	// TODO: error handling
@@ -267,32 +288,9 @@ func (c *Controller) handleToReplayCmd(cmd *controlCmd) {
 	ctx, cancel := context.WithTimeout(cmd.ctx, 10*time.Minute)
 	defer cancel()
 
-	logger := logutil.Info
-	logger(
-		"DB-SwitchToReplay-Start",
-		zap.String("cmd", cmd.String()),
-	)
-
+	logutil.Info("DB-SwitchToReplay-Start", zap.String("cmd", cmd.String()))
 	defer func() {
-		switchErr := err
-		var rollbackErr error
-		if switchErr != nil {
-			rollbackErr = rollbackSteps.Apply("DB-SwitchToReplay-Rollback", true, 1)
-			err = switchErr
-			logger = logutil.Error
-		}
-		if rollbackErr != nil {
-			err = errors.Join(switchErr, rollbackErr)
-			logger = logutil.Fatal
-		}
-		logger(
-			"DB-SwitchToReplay-Done",
-			zap.String("cmd", cmd.String()),
-			zap.Duration("duration", time.Since(start)),
-			zap.Error(rollbackErr),
-			zap.Error(err),
-		)
-		cmd.setError(err)
+		cmd.finishModeSwitch("DB-SwitchToReplay", start, err, rollbackSteps)
 	}()
 
 	// 1. switch the checkpoint|diskcleaner to replay mode
@@ -410,6 +408,7 @@ func (c *Controller) handleToWriteCmd(cmd *controlCmd) {
 		cmd.setError(
 			moerr.NewTxnControlErrorNoCtxf("bad db txn mode %d to write", c.db.GetTxnMode()),
 		)
+		return
 	}
 	var (
 		err           error
@@ -420,100 +419,63 @@ func (c *Controller) handleToWriteCmd(cmd *controlCmd) {
 	ctx, cancel := context.WithTimeout(cmd.ctx, 10*time.Minute)
 	defer cancel()
 
-	logger := logutil.Info
-	logger(
-		"DB-SwitchToWrite-Start",
-		zap.String("cmd", cmd.String()),
-	)
-
+	logutil.Info("DB-SwitchToWrite-Start", zap.String("cmd", cmd.String()))
 	defer func() {
-		err2 := err
-		if err2 != nil {
-			err = rollbackSteps.Apply("DB-SwitchToWrite-Rollback", true, 1)
-		}
-		if err2 != nil {
-			logger = logutil.Error
-		}
-		if err != nil {
-			logger = logutil.Fatal
-		}
-		logger(
-			"DB-SwitchToWrite-Done",
-			zap.String("cmd", cmd.String()),
-			zap.Duration("duration", time.Since(start)),
-			zap.Any("rollback-error", err2),
-			zap.Error(err),
-		)
-		cmd.setError(err)
+		cmd.finishModeSwitch("DB-SwitchToWrite", start, err, rollbackSteps)
 	}()
 
-	// TODO: error handling
-	// replay mode -> write mode switch steps:
+	// The caller must fence the previous writer before each promotion.
+	if err = c.db.drainWALForWrite(ctx); err != nil {
+		return
+	}
+	if err = c.db.MergeScheduler.ReconcileAfterReplay(c.db.Catalog.InitSource()); err != nil {
+		return
+	}
 
-	// 1. it can only be changed after it receives the change-writer-config txn from the logservice
-	// TODO
+	if err = context.Cause(ctx); err != nil {
+		return
+	}
+	if err = c.db.DiskCleaner.SwitchToWriteMode(ctx); err != nil {
+		return
+	}
+	rollbackSteps.Add("restore replay disk cleaner", func() error {
+		return c.db.DiskCleaner.SwitchToReplayMode(context.Background())
+	})
 
-	// 2. stop replaying the log entries
-	// TODO
+	// A replica opened in replay mode has fewer jobs than a demoted writer.
+	for _, name := range CronJobs_Open_WriteMode {
+		if c.db.CronJobs.GetJob(name) != nil || !cronJobEnabled(c.db, name) {
+			continue
+		}
+		if err = AddCronJob(c.db, name, true); err != nil {
+			return
+		}
+		rollbackSteps.Add("remove "+name, func() error {
+			RemoveCronJob(c.db, name)
+			return nil
+		})
+	}
+	if err = CheckCronJobs(c.db, DBTxnMode_Write); err != nil {
+		return
+	}
 
-	// 3. switch the txnmgr to write mode
-	c.db.TxnMgr.ToWriteMode()
-	// Replay has advanced MaxCommittedTS while this database was read-only.
-	// Publish that floor before accepting requests so table-target reads remain
-	// available after failover as well as during initial writer recovery.
+	// Publish the recovered catalog read floor and attach merge notifications
+	// before admitting local writes.
 	c.db.TxnMgr.InitializeTableReadTargets()
-
 	c.db.Catalog.SetMergeNotifier(c.db.MergeScheduler)
+	c.db.TxnMgr.ToWriteMode()
 	c.db.MergeScheduler.Start()
-	rollbackSteps.Add("stop merge scheduler", func() error {
+	c.db.BGFlusher.Restart()
+	rollbackSteps.Add("restore replay services", func() error {
+		c.db.TxnMgr.ToReplayMode()
+		c.db.BGFlusher.Stop()
 		c.db.MergeScheduler.Stop()
 		c.db.Catalog.SetMergeNotifier(nil)
 		return nil
 	})
-
-	// 4. unfreeze the write requests
 	if err = c.db.TxnServer.SwitchTxnHandleStateTo(rpc2.TxnLocalHandle); err != nil {
 		return
 	}
-
-	// 5. start merge scheduler|checkpoint|diskcleaner
-	// 5.1 TODO: start the merger|checkpoint|flusher
-	c.db.BGFlusher.Restart() // TODO: Restart with new config
-	rollbackSteps.Add("stop bg flusher", func() error {
-		c.db.BGFlusher.Stop()
-		return nil
-	})
-
-	// 5.2 switch the diskcleaner to write mode
-	if err = c.db.DiskCleaner.SwitchToWriteMode(ctx); err != nil {
-		// Rollback
-		return
-	}
-	if !c.db.Opts.GCCfg.DisableGC {
-		if err = AddCronJob(
-			c.db, CronJobs_Name_GCDisk, true,
-		); err != nil {
-			// Rollback
-			return
-		}
-	}
-	if err = AddCronJob(
-		c.db, CronJobs_Name_GCCheckpoint, true,
-	); err != nil {
-		// Rollback
-		return
-	}
-	// if err = AddCronJob(
-	// 	c.db, CronJobs_Name_Scanner, true,
-	// ); err != nil {
-	// 	// Rollback
-	// 	return
-	// }
-	if err = CheckCronJobs(c.db, DBTxnMode_Write); err != nil {
-		// Rollback
-		return
-	}
-	// 5.x TODO
 
 	WithTxnMode(DBTxnMode_Write)(c.db)
 }
@@ -556,7 +518,8 @@ func (c *Controller) handleToStartGC(cmd *controlCmd) {
 		err   error
 		start time.Time = time.Now()
 	)
-	if c.db.Opts.GCCfg.DisableGC {
+	if !cronJobEnabled(c.db, CronJobs_Name_GCDisk) {
+		cmd.setError(nil)
 		return
 	}
 

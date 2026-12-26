@@ -42,9 +42,14 @@ type MergeNotifierOnCatalog interface {
 	// OnCreateTableCommit is called when a table is created and committed.
 	// The table is not visible to users until it is committed.
 	OnCreateTableCommit(table MergeTable)
-	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required
-	// CreateNonAppendObject is just used for trigger merge task, it is not a big deal if the object is rollbacked
+	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required.
+	// Implementations must not block on scheduler capacity: calls may hold catalog
+	// locks. Object operations may be coalesced by table, but their count must be
+	// preserved. CreateNonAppendObject only triggers merge work; rollback is fine.
 	OnCreateNonAppendObject(table MergeTable)
+	// OnTableRetired discards object counts on committed drop or creation rollback.
+	// Implementations must not block on scheduler capacity.
+	OnTableRetired(id uint64)
 }
 
 type CatalogEventSource interface {
@@ -77,6 +82,8 @@ type MergeTable interface {
 	GetNameDesc() string
 	ID() uint64
 	HasDropCommitted() bool
+	// IsMergeRetired must be lock-free. Producers can already hold the table lock.
+	IsMergeRetired() bool
 
 	IsSpecialBigTable() bool // upgrade: old objects in big table is not merged by default
 	IsFromPublication() bool // check if table is created by publication, should skip merge
@@ -157,6 +164,17 @@ type TNMergeTable struct {
 
 func (t TNMergeTable) ID() uint64 {
 	return t.TableEntry.ID
+}
+
+func (t TNMergeTable) IsMergeRetired() bool {
+	return t.TableEntry.mergeRetired.Load()
+}
+
+func (entry *TableEntry) retireMergeNotifications() {
+	entry.mergeRetired.Store(true)
+	if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
+		notifier.OnTableRetired(entry.ID)
+	}
 }
 
 func (t TNMergeTable) IsSpecialBigTable() bool {

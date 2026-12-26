@@ -117,8 +117,10 @@ func (d *LogServiceDriver) onWaitCommitted(items []any, nextQueue chan any) {
 		committer := item.(*groupCommitter)
 		committer.Wait()
 		committer.PutbackClient()
-		committer.NotifyCommitted()
+		// Publish the committed WAL position before waking a caller that
+		// may immediately hand off the writer.
 		d.recordCommitInfo(committer)
+		committer.NotifyCommitted()
 		putCommitter(committer)
 	}
 }

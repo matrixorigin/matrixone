@@ -59,6 +59,10 @@ type Store interface {
 	// it returns the truncated dsn
 	GetTruncated() uint64
 
+	// CheckWriteTail verifies that no other writer has extended the WAL
+	// since this instance last replayed or committed records.
+	CheckWriteTail(context.Context) error
+
 	Replay(
 		ctx context.Context,
 		h ApplyHandle,

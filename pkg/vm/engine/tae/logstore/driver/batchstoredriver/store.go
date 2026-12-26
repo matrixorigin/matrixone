@@ -272,6 +272,11 @@ func (bs *baseStore) Append(e *entry.Entry) error {
 	return nil
 }
 
+// This local WAL is exclusive to its open store.
+func (bs *baseStore) CheckWriteTail(ctx context.Context) error {
+	return context.Cause(ctx)
+}
+
 func (bs *baseStore) Replay(
 	ctx context.Context,
 	h driver.ApplyHandle,

@@ -26,6 +26,10 @@ type Driver interface {
 	Truncate(lsn uint64) error
 	GetTruncated() (dsn uint64, err error)
 	Close() error
+	// CheckWriteTail verifies that no other writer has extended the WAL
+	// since this instance last replayed or committed records.
+	CheckWriteTail(context.Context) error
+
 	Replay(
 		ctx context.Context,
 		h ApplyHandle,

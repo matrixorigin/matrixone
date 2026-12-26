@@ -21,6 +21,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 )
 
+func (w *StoreImpl) CheckWriteTail(ctx context.Context) error {
+	return w.driver.CheckWriteTail(ctx)
+}
+
 func (w *StoreImpl) Replay(
 	ctx context.Context, h ApplyHandle, modeGetter func() driver.ReplayMode, opt *driver.ReplayOption,
 ) error {
