@@ -1669,6 +1669,40 @@ func TestJsonArrayAppend(t *testing.T) {
 		require.Equal(t, `{"arr": [1, 2]}`, jsonVectorRowString(t, vec, 0))
 	})
 
+	t.Run("prepared scalar types", func(t *testing.T) {
+		path := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$"}, nil)
+		amount := NewFunctionTestConstInput(types.T_text.ToType(), []string{"9007199254740993.00"}, nil)
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"[]"}, nil),
+			path, amount,
+			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"-7"}, nil),
+			path, amount,
+		}, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
+		defer tc.Free()
+		tc.parameters[2].SetPrepareParamKind(vector.PrepareParamDecimal)
+		tc.parameters[4].SetPrepareParamKind(vector.PrepareParamInteger)
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		require.NoError(t, tc.fn(tc.parameters, tc.result, proc, tc.fnLength, nil))
+		vec := tc.GetResultVectorDirectly()
+		require.Equal(t, `[9007199254740993.00, -7, "9007199254740993.00"]`, jsonVectorRowString(t, vec, 0))
+		arr := types.DecodeJson(vec.GetBytesAt(0))
+		require.Equal(t, bytejson.TpCodeDecimal, arr.GetArrayElem(0).Type)
+		require.Equal(t, bytejson.TpCodeInt64, arr.GetArrayElem(1).Type)
+		require.Equal(t, bytejson.TpCodeString, arr.GetArrayElem(2).Type)
+	})
+
+	t.Run("invalid prepared decimal", func(t *testing.T) {
+		v, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1.2junk"), 1, proc.Mp())
+		require.NoError(t, err)
+		defer v.Free(proc.Mp())
+		v.SetPrepareParamKind(vector.PrepareParamDecimal)
+		op := newOpBuiltInJsonSet()
+		_, err = op.buildJsonModifyValue(proc, v, 0, bytejson.JsonModifyArrayAppend)
+		require.ErrorContains(t, err, "invalid decimal parameter for json_array_append")
+		_, err = op.buildJsonModifyValue(proc, v, 0, bytejson.JsonModifyArrayInsert)
+		require.ErrorContains(t, err, "invalid decimal parameter for json_array_insert")
+	})
+
 	t.Run("sql null value and json null document", func(t *testing.T) {
 		vec := runJsonFunctionWithSelectList(t, proc,
 			[]FunctionTestInput{

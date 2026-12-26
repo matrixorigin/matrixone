@@ -1839,6 +1839,8 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 		return "json_replace"
 	case bytejson.JsonModifyArrayAppend:
 		return "json_array_append"
+	case bytejson.JsonModifyArrayInsert:
+		return "json_array_insert"
 	default:
 		return ""
 	}
@@ -1846,9 +1848,10 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 
 func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int, mode bytejson.JsonModifyType) (bytejson.ByteJson, error) {
 	// 4.2 transports prepared scalars as text with a separate source kind.
-	// ARRAY_INSERT consumes that kind only at value positions.
-	if mode == bytejson.JsonModifyArrayInsert && v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
-		if value, handled, err := jsonPreparedScalar(proc, v, row, "json_array_insert"); handled {
+	// Array modifiers consume that kind only at value positions.
+	if (mode == bytejson.JsonModifyArrayAppend || mode == bytejson.JsonModifyArrayInsert) &&
+		v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
+		if value, handled, err := jsonPreparedScalar(proc, v, row, jsonModifyFunctionName(mode)); handled {
 			return value, err
 		}
 	}
