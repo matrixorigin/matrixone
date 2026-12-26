@@ -1266,6 +1266,41 @@ class BaseMatrixOneQuery:
         source = self._physical_source()
         if source is not None and not isinstance(source, TableClause):
             raise ValueError('Derived query sources cannot mutate a physical table')
+        if self._projection:
+            self._validate_mutation_projection()
+
+    def _validate_mutation_projection(self):
+        """select() changes the output but leaves filters and the write target in place."""
+        from sqlalchemy import select
+        from sqlalchemy.sql.selectable import TableClause
+
+        error = 'UPDATE/DELETE requires a single target matching the original source'
+        expressions = []
+        for _, field in self._projection.result_slots(self._projection.fields):
+            if field.entity and self._is_sqlalchemy_model:
+                # The original entity may use a private inheritance join for reads.
+                if field.entity.target is not self._read_entity:
+                    raise ValueError(error)
+                continue
+            expression = field.entity.target if field.entity else field.expression
+            if expression is not None and not isinstance(expression, str):
+                expressions.append(expression)
+        if not expressions:
+            return
+
+        statement = select(*expressions)
+        sources = list(statement.get_final_froms())
+        # A mapped scalar subquery can have an owner without an outer FROM.
+        sources.extend(selectable_of(entity) for entity in _projection_entities(statement))
+        if self._source_selectable is not None:
+            target = self._source_selectable._deannotate()
+            if any(table._deannotate() is not target for table in sources):
+                raise ValueError(error)
+        elif sources and isinstance(self.model_class, str):
+            parts = identifier_parts(self._table_name, qualified=True)
+            target_name = parts if len(parts) == 2 else (None, parts[0])
+            if any(not isinstance(t, TableClause) or (t.schema, t.name) != target_name for t in sources):
+                raise ValueError(error)
 
     def _physical_source(self):
         from sqlalchemy.sql.selectable import AliasedReturnsRows

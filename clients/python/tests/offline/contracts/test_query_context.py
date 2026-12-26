@@ -143,6 +143,45 @@ async def test_derived_alias_required_default_and_null_binds(rows, owner):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize(
+    'build',
+    [
+        pytest.param(lambda db: db.query(Parent).select(Child), id='switched'),
+        pytest.param(lambda db: db.query(Parent, Child), id='multiple'),
+        pytest.param(lambda db: db.query(Parent, Child.id), id='mixed'),
+        pytest.param(lambda db: db.query('context_parent').select(Child), id='named-entity'),
+        pytest.param(lambda db: db.query('context_parent').select(Child.id), id='named-column'),
+        pytest.param(lambda db: db.query(Parent).select(Parent.id, Line.parent), id='computed'),
+    ],
+)
+async def test_mutation_rejects_foreign_projection_before_dispatch(owner, operation, build):
+    owner.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = build(owner)
+    with pytest.raises(ValueError, match='single target'):
+        await resolve(query.update(id=9).execute() if operation == 'update' else query.delete())
+    owner.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mutation_rechecks_projection_at_compilation(owner):
+    owner.execute = Mock(side_effect=AssertionError('must reject before execution'))
+    query = owner.query(Parent).update(id=9).select(Child.id)
+    with pytest.raises(ValueError, match='single target'):
+        await resolve(query.explain_analyze())
+    owner.execute.assert_not_called()
+
+
+def test_mutation_accepts_original_entity_and_its_columns():
+    client = Client()
+    for root in (Parent, 'context_parent'):
+        expected = client.query(root).filter_by(id=1).update(id=9).to_sql()
+        for projection in [(Parent,), (Parent.id,), (Parent, Parent.id)]:
+            assert client.query(root).select(*projection).filter_by(id=1).update(id=9).to_sql() == expected
+    assert client.query(Line).select(Line.parent).update(id=9).to_sql() == client.query(Line).update(id=9).to_sql()
+
+
+@pytest.mark.asyncio
 async def test_derived_alias_mutations_reject_before_callable_or_dispatch(rows, owner):
     calls = []
     bound = bindparam('threshold', callable_=lambda: calls.append('bind') or 1, type_=Integer)
