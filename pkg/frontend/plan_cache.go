@@ -124,7 +124,7 @@ func (ses *Session) cacheExecutedPlans(sql string, cws []ComputationWrapper, pro
 
 	for _, cw := range cws {
 		tcw, ok := cw.(*TxnComputationWrapper)
-		if !ok || tcw.stmtBorrowed || tcw.protocolVersion != protocolVersion || !checkNodeCanCache(tcw.plan) {
+		if !ok || tcw.stmtBorrowed || tcw.hasSQLUDF || tcw.protocolVersion != protocolVersion || !checkNodeCanCache(tcw.plan) {
 			return
 		}
 	}
@@ -152,7 +152,7 @@ func (cp *cachedPlan) refresh(cws []ComputationWrapper, protocolVersion int64) {
 			continue
 		}
 		tcw, ok := cw.(*TxnComputationWrapper)
-		if ok && tcw.stmtBorrowed && tcw.stmt == slot.stmt && tcw.protocolVersion == protocolVersion && checkNodeCanCache(tcw.plan) {
+		if ok && tcw.stmtBorrowed && !tcw.hasSQLUDF && tcw.stmt == slot.stmt && tcw.protocolVersion == protocolVersion && checkNodeCanCache(tcw.plan) {
 			slot.plan, slot.indexStats, slot.userVarTypes = tcw.plan, tcw.indexStats, tcw.userVarTypes
 			slot.connectionCollation, slot.hasConnectionCollation = tcw.connectionCollation, tcw.hasConnectionCollation
 		}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
 
 func init() {
@@ -138,14 +139,14 @@ type FunctionName struct {
 
 func (node *FunctionName) Format(ctx *FmtCtx) {
 	if node.Name.ExplicitCatalog {
-		ctx.WriteString(string(node.Name.CatalogName))
+		ctx.WriteIdentifier(node.Name.CatalogName)
 		ctx.WriteByte('.')
 	}
 	if node.Name.ExplicitSchema {
-		ctx.WriteString(string(node.Name.SchemaName))
+		ctx.WriteIdentifier(node.Name.SchemaName)
 		ctx.WriteByte('.')
 	}
-	ctx.WriteString(string(node.Name.ObjectName))
+	ctx.WriteIdentifier(node.Name.ObjectName)
 }
 
 func (node *FunctionName) HasNoNameQualifier() bool {
@@ -169,7 +170,24 @@ const (
 	PYTHON FunctionLanguage = "python"
 )
 
+type ReturnStmt struct {
+	statementImpl
+	Expr Expr
+}
+
+func (node *ReturnStmt) Format(ctx *FmtCtx) {
+	ctx.WriteString("return ")
+	node.Expr.Format(ctx)
+}
+
+func (node *ReturnStmt) GetStatementType() string { return "Return" }
+func (node *ReturnStmt) GetQueryType() string     { return QueryTypeOth }
+
 type CreateFunction struct {
+	IfNotExists     bool
+	Definer         string
+	Characteristics RoutineCharacteristics
+	Routine         Statement
 	statementImpl
 	Replace    bool
 	Name       *FunctionName
@@ -210,11 +228,10 @@ func (node *CreateFunction) Valid() error {
 }
 
 func (node *CreateFunction) Format(ctx *FmtCtx) {
-	ctx.WriteString("create ")
-	if node.Replace {
-		ctx.WriteString("or replace ")
-	}
-	ctx.WriteString("function ")
+	routineCtx := *ctx
+	routineCtx.quoteSpecialIdentifiers = true
+	ctx = &routineCtx
+	formatRoutinePrefix(ctx, node.Replace, node.Definer, "function", node.IfNotExists)
 
 	// func_name (args)
 	node.Name.Format(ctx)
@@ -232,24 +249,30 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 	ctx.WriteString(" returns ")
 	node.ReturnType.Format(ctx)
 
-	// language lang
-	ctx.WriteString(" language ")
-	ctx.WriteString(node.Language)
-
-	// as 'body', or import 'body'
-	if !node.Import {
-		ctx.WriteString(" as '")
-	} else {
-		ctx.WriteString(" import '")
+	characteristics := node.Characteristics
+	if node.Routine != nil {
+		characteristics.Format(ctx)
+		ctx.WriteByte(' ')
+		// Routine literals must round-trip even with the default format context.
+		bodyCtx := *ctx
+		bodyCtx.singleQuoteString = true
+		bodyCtx.quoteString = false
+		bodyCtx.replayableComparisonOps = true
+		bodyCtx.byteExactBinaryLiterals = true
+		node.Routine.Format(&bodyCtx)
+		return
 	}
-	ctx.WriteString(node.Body)
-	ctx.WriteString("'")
-
-	// handler 'handler'
+	characteristics.Language = node.Language
+	characteristics.Format(ctx)
+	if node.Import {
+		ctx.WriteString(" import ")
+	} else {
+		ctx.WriteString(" as ")
+	}
+	ctx.WriteString(sqlquote.StringWithMode(node.Body, ctx.NoBackslashEscape()))
 	if node.Handler != "" {
-		ctx.WriteString(" handler '")
-		ctx.WriteString(node.Handler)
-		ctx.WriteString("'")
+		ctx.WriteString(" handler ")
+		ctx.WriteString(sqlquote.StringWithMode(node.Handler, ctx.NoBackslashEscape()))
 	}
 }
 
@@ -273,6 +296,8 @@ func (node *CreateFunction) Free() {
 }
 
 type DropFunction struct {
+	// NoSignature distinguishes DROP FUNCTION f from the zero-argument f().
+	NoSignature bool
 	statementImpl
 	Name     *FunctionName
 	Args     FunctionArgs
@@ -298,6 +323,9 @@ func (node *DropFunction) Format(ctx *FmtCtx) {
 		ctx.WriteString("if exists ")
 	}
 	node.Name.Format(ctx)
+	if node.NoSignature {
+		return
+	}
 	ctx.WriteString(" (")
 
 	for i, def := range node.Args {

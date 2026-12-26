@@ -350,6 +350,7 @@ type PrepareStmt struct {
 	protocolVersion int64
 	// EXECUTE rebuilds a stale plan without discarding the prepared handle.
 	needsRebuild bool
+	hasSQLUDF    bool
 
 	// schedulingSQLMode freezes the lexical mode used when Sql was prepared.
 	// EXECUTE must not reinterpret optimizer comments after session sql_mode

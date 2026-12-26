@@ -1560,8 +1560,6 @@ const (
 
 	checkUdfWithDb = `select function_id,body from mo_catalog.mo_user_defined_function where db = "%s" order by function_id;`
 
-	checkUdfExistence = `select function_id from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" and json_extract(args, '$[*].type') %s order by function_id;`
-
 	checkStoredProcedureArgs = `select proc_id, args from mo_catalog.mo_stored_procedure where name = "%s" and db = "%s" order by proc_id;`
 
 	checkProcedureExistence = `select proc_id from mo_catalog.mo_stored_procedure where name = "%s" and db = "%s" order by proc_id;`
@@ -2301,7 +2299,7 @@ func getSqlForupdateConfigurationByAccount(ctx context.Context, varValue, accoun
 }
 
 func getSqlForSpBody(_ context.Context, name string, db string) (string, error) {
-	return fmt.Sprintf(fetchSqlOfSpFormat, name, db), nil
+	return fmt.Sprintf(fetchSqlOfSpFormat, sqlquote.EscapeString(name), sqlquote.EscapeString(db)), nil
 }
 
 // isIndexTable decides a table is the index table or not
@@ -2372,7 +2370,7 @@ func getSqlForGetRolesOfCurrentUser(userId int64) string {
 
 // getSqlForCheckProcedureExistence get the sql for check the procedure exist or not
 func getSqlForCheckProcedureExistence(pdName, dbName string) string {
-	return fmt.Sprintf(checkProcedureExistence, pdName, dbName)
+	return fmt.Sprintf(checkProcedureExistence, escapeSQLStringForDoubleQuotes(pdName), escapeSQLStringForDoubleQuotes(dbName))
 }
 
 func isBannedDatabase(dbName string) bool {
@@ -4820,17 +4818,57 @@ func doAlterRole(ctx context.Context, ses *Session, ar *tree.AlterRole) (err err
 
 type rmPkg func(path string) error
 
+// lookupFunction resolves a single catalog identity in the DDL transaction.
+// MySQL routines use the database and name. Legacy MO signatures compare the
+// decoded argument types, independent of JSON whitespace and array formatting.
+func lookupFunction(ctx context.Context, bh BackgroundExec, name, db string, signature []string, byName bool) (ExecResult, uint64, error) {
+	bh.ClearExecResultSet()
+	query := fmt.Sprintf(checkUdfArgs, escapeSQLStringForDoubleQuotes(name), escapeSQLStringForDoubleQuotes(db))
+	if err := bh.Exec(ctx, query); err != nil {
+		return nil, 0, err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil || !execResultArrayHasData(results) {
+		return nil, 0, err
+	}
+	rows := results[0]
+	var match ExecResult
+	var index uint64
+	for i := uint64(0); i < rows.GetRowCount(); i++ {
+		if !byName {
+			raw, err := rows.GetString(ctx, i, 0)
+			if err != nil {
+				return nil, 0, err
+			}
+			var args []function.Arg
+			if err := json.Unmarshal([]byte(raw), &args); err != nil {
+				return nil, 0, err
+			}
+			if len(args) != len(signature) {
+				continue
+			}
+			same := true
+			for j, arg := range args {
+				if arg.Type != signature[j] {
+					same = false
+					break
+				}
+			}
+			if !same {
+				continue
+			}
+		}
+		if match != nil {
+			return nil, 0, moerr.NewInvalidInputf(ctx, "ambiguous function %s, specify its argument types", name)
+		}
+		match, index = rows, i
+	}
+	return match, index, nil
+}
+
 func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm rmPkg) (err error) {
-	var sql string
-	var argstr string
-	var bodyStr string
-	var checkDatabase string
 	var dbName string
 	var dbExists bool
-	var matched bool
-	var funcId int64
-	var erArray []ExecResult
-
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
@@ -4861,87 +4899,40 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 		return moerr.NewBadDB(ctx, dbName)
 	}
 
-	// validate database name and signature (name + args)
-	bh.ClearExecResultSet()
-	checkDatabase = fmt.Sprintf(checkUdfArgs, string(df.Name.Name.ObjectName), dbName)
-	err = bh.Exec(ctx, checkDatabase)
+	signature := make([]string, len(df.Args))
+	for i, arg := range df.Args {
+		signature[i], err = plan2.GetFunctionArgTypeStrFromAst(arg)
+		if err != nil {
+			return err
+		}
+	}
+	name := string(df.Name.Name.ObjectName)
+	match, index, err := lookupFunction(ctx, bh, name, dbName, signature, df.NoSignature)
 	if err != nil {
 		return err
 	}
-
-	erArray, err = getResultSet(ctx, bh)
-	if err != nil {
-		return err
-	}
-
-	if execResultArrayHasData(erArray) {
-		receivedArgsType := make([]string, len(df.Args))
-		for i, arg := range df.Args {
-			typ, err := plan2.GetFunctionArgTypeStrFromAst(arg)
-			if err != nil {
-				return err
-			}
-			receivedArgsType[i] = typ
-		}
-
-		// function with provided name and db exists, now check arguments
-		for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-			argstr, err = erArray[0].GetString(ctx, i, 0)
-			if err != nil {
-				return err
-			}
-			funcId, err = erArray[0].GetInt64(ctx, i, 1)
-			if err != nil {
-				return err
-			}
-			bodyStr, err = erArray[0].GetString(ctx, i, 2)
-			if err != nil {
-				return err
-			}
-			argList := make([]*function.Arg, 0)
-			json.Unmarshal([]byte(argstr), &argList)
-			if len(argList) == len(df.Args) {
-				match := true
-				for j, arg := range argList {
-					typ := receivedArgsType[j]
-					if arg.Type != typ {
-						match = false
-						break
-					}
-				}
-				if !match {
-					continue
-				}
-				handleArgMatch := func() (rtnErr error) {
-					sql = fmt.Sprintf(deleteUserDefinedFunctionFormat, funcId)
-
-					rtnErr = bh.Exec(ctx, sql)
-					if rtnErr != nil {
-						return rtnErr
-					}
-					u := &function.NonSqlUdfBody{}
-					if json.Unmarshal([]byte(bodyStr), u) == nil && u.Import {
-						rm(u.Body)
-					}
-
-					return rtnErr
-				}
-				err = handleArgMatch()
-				if err != nil {
-					return err
-				}
-				matched = true
-			}
-		}
-		if matched {
+	if match == nil {
+		if df.IfExists {
 			return nil
 		}
+		return moerr.NewNoUDFNoCtx(name)
 	}
-	// No function with the requested name and signature exists.
-	if df.IfExists {
-		return nil
+	id, err := match.GetInt64(ctx, index, 1)
+	if err != nil {
+		return err
 	}
-	return moerr.NewNoUDFNoCtx(string(df.Name.Name.ObjectName))
+	body, err := match.GetString(ctx, index, 2)
+	if err != nil {
+		return err
+	}
+	if err := bh.Exec(ctx, fmt.Sprintf(deleteUserDefinedFunctionFormat, id)); err != nil {
+		return err
+	}
+	u := &function.NonSqlUdfBody{}
+	if json.Unmarshal([]byte(body), u) == nil && u.Import {
+		rm(u.Body)
+	}
+	return nil
 }
 
 func doDropFunctionWithDB(ctx context.Context, ses *Session, stmt tree.Statement, rm rmPkg) (err error) {
@@ -5077,7 +5068,7 @@ func doDropProcedure(ctx context.Context, ses *Session, dp *tree.DropProcedure) 
 
 	// validate database name and signature (name + args)
 	bh.ClearExecResultSet()
-	checkDatabase = fmt.Sprintf(checkStoredProcedureArgs, string(dp.Name.Name.ObjectName), dbName)
+	checkDatabase = fmt.Sprintf(checkStoredProcedureArgs, escapeSQLStringForDoubleQuotes(string(dp.Name.Name.ObjectName)), escapeSQLStringForDoubleQuotes(dbName))
 	err = bh.Exec(ctx, checkDatabase)
 	if err != nil {
 		return err
@@ -11512,13 +11503,10 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	var retTypeStr string
 	var dbName string
 	var dbExists bool
-	var checkExistence string
 	var argsJson []byte
-	var argsCondition string
 	var fmtctx *tree.FmtCtx
 	var argList []*function.Arg
 	var typeList []string
-	var erArray []ExecResult
 
 	// a database must be selected or specified as qualifier when create a function
 	if cf.Name.HasNoNameQualifier() {
@@ -11568,32 +11556,6 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		return err
 	}
 
-	if len(typeList) == 0 {
-		argsCondition = "is null"
-	} else if len(typeList) == 1 {
-		argsCondition = fmt.Sprintf(`= '"%v"'`, typeList[0])
-	} else {
-		typesJson, _ := json.Marshal(typeList)
-		argsCondition = fmt.Sprintf(`= '%v'`, string(typesJson))
-	}
-
-	// validate duplicate function declaration
-	bh.ClearExecResultSet()
-	checkExistence = fmt.Sprintf(checkUdfExistence, string(cf.Name.Name.ObjectName), dbName, argsCondition)
-	err = bh.Exec(execCtx.reqCtx, checkExistence)
-	if err != nil {
-		return err
-	}
-
-	erArray, err = getResultSet(execCtx.reqCtx, bh)
-	if err != nil {
-		return err
-	}
-
-	if execResultArrayHasData(erArray) && !cf.Replace {
-		return moerr.NewUDFAlreadyExistsNoCtx(string(cf.Name.Name.ObjectName))
-	}
-
 	err = bh.Exec(execCtx.reqCtx, "begin;")
 	defer func() {
 		err = finishTxn(execCtx.reqCtx, bh, err)
@@ -11602,9 +11564,27 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		return err
 	}
 
+	name := string(cf.Name.Name.ObjectName)
+	match, index, err := lookupFunction(execCtx.reqCtx, bh, name, dbName, typeList, cf.Routine != nil)
+	if err != nil {
+		return err
+	}
+	if match != nil && !cf.Replace {
+		if cf.IfNotExists {
+			return nil
+		}
+		return moerr.NewUDFAlreadyExistsNoCtx(string(cf.Name.Name.ObjectName))
+	}
+
 	var body string
 	if cf.Language == string(tree.SQL) {
 		body = cf.Body
+		if cf.Routine != nil {
+			body, err = plan2.CompileSQLRoutine(execCtx.reqCtx, cf, sessionSQLModeForParser(ses))
+			if err != nil {
+				return err
+			}
+		}
 	} else {
 		if cf.Import {
 			// check
@@ -11643,28 +11623,37 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		// in storage and break json.Unmarshal when invoking python UDFs.
 		body = string(byt)
 	}
+	security := "DEFINER"
+	if cf.Characteristics.Security != "" {
+		security = strings.ToUpper(cf.Characteristics.Security)
+	}
+	comment := ""
+	if cf.Characteristics.Comment != nil {
+		comment = *cf.Characteristics.Comment
+	}
+	// A parsed DEFINER never grants another account's identity.
+	args := sqlquote.EscapeString(string(argsJson))
 	body = escapeSQLStringForDoubleQuotes(body)
 	parserSQLMode := plan2.EscapeFormat(sessionSQLModeForParser(ses))
 
-	if execResultArrayHasData(erArray) { // replace
-		var id int64
-		id, err = erArray[0].GetInt64(execCtx.reqCtx, 0, 0)
+	if match != nil { // replace
+		id, err := match.GetInt64(execCtx.reqCtx, index, 1)
 		if err != nil {
 			return err
 		}
 		initMoUdf = fmt.Sprintf(updateMoUserDefinedFunctionFormat,
 			ses.GetTenantInfo().GetDefaultRoleID(),
-			string(argsJson),
+			args,
 			retTypeStr, body, cf.Language,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", parserSQLMode,
-			int32(id))
+			sqlquote.EscapeString(tenant.GetUser()), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", security, sqlquote.EscapeString(comment), "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", parserSQLMode,
+			id)
 	} else { // create
 		initMoUdf = fmt.Sprintf(initMoUserDefinedFunctionFormat,
-			string(cf.Name.Name.ObjectName),
+			escapeSQLStringForDoubleQuotes(name),
 			ses.GetTenantInfo().GetDefaultRoleID(),
-			string(argsJson),
-			retTypeStr, body, cf.Language, dbName,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", parserSQLMode)
+			args,
+			retTypeStr, body, cf.Language, escapeSQLStringForDoubleQuotes(dbName),
+			escapeSQLStringForDoubleQuotes(tenant.GetUser()), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", security, escapeSQLStringForDoubleQuotes(comment), "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", parserSQLMode)
 	}
 
 	err = bh.Exec(execCtx.reqCtx, initMoUdf)
@@ -11707,13 +11696,7 @@ func escapeSQLStringForDoubleQuotes(s string) string {
 func InitProcedure(ctx context.Context, ses *Session, tenant *TenantInfo, cp *tree.CreateProcedure) (err error) {
 	var initMoProcedure string
 	var dbName string
-	var checkExistence string
-	parserSQLMode := sessionSQLModeForParser(ses)
-	var argsJson []byte
-	// var fmtctx *tree.FmtCtx
-	var erArray []ExecResult
-
-	// a database must be selected or specified as qualifier when create a function
+	name := string(cp.Name.Name.ObjectName)
 	if cp.Name.HasNoNameQualifier() {
 		if ses.DatabaseNameIsEmpty() {
 			return moerr.NewNoDBNoCtx()
@@ -11726,16 +11709,54 @@ func InitProcedure(ctx context.Context, ses *Session, tenant *TenantInfo, cp *tr
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
-	// build argmap and marshal as json
-	fmtctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+	err = bh.Exec(ctx, "begin;")
+	defer func() {
+		err = finishTxn(ctx, bh, err)
+	}()
+	if err != nil {
+		return err
+	}
 
-	// build argmap and marshal as json
+	// A qualified name can refer to a database other than the selected one.
+	if !cp.Name.HasNoNameQualifier() {
+		exists, err := checkDatabaseExistsOrNot(ctx, bh, dbName)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return moerr.NewBadDB(ctx, dbName)
+		}
+	}
+
+	// Existence and replacement must refer to the same catalog snapshot.
+	bh.ClearExecResultSet()
+	if err = bh.Exec(ctx, getSqlForCheckProcedureExistence(name, dbName)); err != nil {
+		return err
+	}
+	erArray, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	if execResultArrayHasData(erArray) && !cp.Replace {
+		if cp.IfNotExists {
+			return nil
+		}
+		return moerr.NewProcedureAlreadyExistsNoCtx(name)
+	}
+
+	fmtctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+	seen := make(map[string]bool, len(cp.Args))
 	argList := make([]tree.ProcedureArgForMarshal, len(cp.Args))
 	for i := 0; i < len(cp.Args); i++ {
 		curName := cp.Args[i].GetName(fmtctx)
 		fmtctx.Reset()
 
-		if curName == "mo" || strings.HasPrefix(curName, "mo.") || strings.HasPrefix(curName, "out_") {
+		key := sqlcompat.ToLower(curName)
+		if seen[key] {
+			return moerr.NewInvalidInputf(ctx, "duplicate procedure argument %s", curName)
+		}
+		seen[key] = true
+		if cp.Lang == "starlark" && (key == "mo" || strings.HasPrefix(key, "mo.") || strings.HasPrefix(key, "out_")) {
 			return moerr.NewInvalidInput(ctx, "mo, mo.*, out_* are reserved and cannot be used as a procedure argument name")
 		}
 
@@ -11750,59 +11771,41 @@ func InitProcedure(ctx context.Context, ses *Session, tenant *TenantInfo, cp *tr
 			InOutType: cp.Args[i].(*tree.ProcedureArgDecl).InOutType,
 		}
 	}
-	argsJson, err = json.Marshal(argList)
+	argsJson, err := json.Marshal(argList)
 	if err != nil {
 		return err
 	}
 
-	// validate duplicate procedure declaration
-	bh.ClearExecResultSet()
-	checkExistence = getSqlForCheckProcedureExistence(string(cp.Name.Name.ObjectName), dbName)
-	err = bh.Exec(ctx, checkExistence)
-	if err != nil {
-		return err
+	// The parser accepts MySQL definers for compatibility. The catalog owner
+	// remains the authenticated creator, never an identity supplied in SQL.
+	security := "DEFINER"
+	if cp.Characteristics.Security != "" {
+		security = strings.ToUpper(cp.Characteristics.Security)
 	}
-
-	erArray, err = getResultSet(ctx, bh)
-	if err != nil {
-		return err
+	comment := ""
+	if cp.Characteristics.Comment != nil {
+		comment = sqlquote.EscapeString(*cp.Characteristics.Comment)
 	}
-
-	if execResultArrayHasData(erArray) && !cp.Replace {
-		return moerr.NewProcedureAlreadyExistsNoCtx(string(cp.Name.Name.ObjectName))
-	}
-
-	err = bh.Exec(ctx, "begin;")
-	defer func() {
-		err = finishTxn(ctx, bh, err)
-	}()
-	if err != nil {
-		return err
-	}
-
+	parserSQLMode := sessionSQLModeForParser(ses)
+	args := sqlquote.EscapeString(string(argsJson))
+	body := sqlquote.EscapeString(cp.Body)
+	creator := sqlquote.EscapeString(tenant.GetUser())
+	dbName = sqlquote.EscapeString(dbName)
+	now := types.CurrentTimestamp().String2(time.UTC, 0)
 	if execResultArrayHasData(erArray) {
-		var id int64
-		id, err = erArray[0].GetInt64(ctx, 0, 0)
+		id, err := erArray[0].GetInt64(ctx, 0, 0)
 		if err != nil {
 			return err
 		}
 		initMoProcedure = fmt.Sprintf(updateMoStoredProcedureFormat,
-			string(argsJson),
-			cp.Lang, plan2.EscapeFormat(cp.Body), plan2.EscapeFormat(parserSQLMode), dbName,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci",
-			int32(id))
+			args, sqlquote.EscapeString(cp.Lang), body, sqlquote.EscapeString(parserSQLMode), dbName,
+			creator, now, "PROCEDURE", security, comment, "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", id)
 	} else {
 		initMoProcedure = fmt.Sprintf(initMoStoredProcedureFormat,
-			string(cp.Name.Name.ObjectName),
-			string(argsJson),
-			cp.Lang, plan2.EscapeFormat(cp.Body), plan2.EscapeFormat(parserSQLMode), dbName,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci")
+			sqlquote.EscapeString(name), args, sqlquote.EscapeString(cp.Lang), body, sqlquote.EscapeString(parserSQLMode), dbName,
+			creator, now, now, "PROCEDURE", security, comment, "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci")
 	}
-	err = bh.Exec(ctx, initMoProcedure)
-	if err != nil {
-		return err
-	}
-	return err
+	return bh.Exec(ctx, initMoProcedure)
 }
 
 func doAlterDatabaseConfig(ctx context.Context, ses *Session, ad *tree.AlterDataBaseConfig) error {
@@ -12196,9 +12199,10 @@ func doInterpretCall(
 
 	// build argsAttr and argsMap
 	ses.Info(ctx, "Interpret procedure call length:"+strconv.Itoa(len(argList)))
-	i := 0
-	for _, v := range argList {
+	var interpreter Interpreter
+	for i, v := range argList {
 		name := sqlcompat.ToLower(v.ArgName)
+		interpreter.argsOrder = append(interpreter.argsOrder, name)
 		argType, err := plan2.GetTypeFromAst(ctx, v.Type)
 		if err != nil {
 			return nil, err
@@ -12206,10 +12210,7 @@ func doInterpretCall(
 		argsAttr[name] = v.InOutType
 		argsMap[name] = call.Args[i]
 		argsType[name] = argType
-		i++
 	}
-
-	var interpreter Interpreter
 	interpreter.ctx = ctx
 	interpreter.fmtctx = fmtctx
 	interpreter.ses = ses

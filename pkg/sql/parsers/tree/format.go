@@ -48,6 +48,7 @@ type FmtCtx struct {
 	normalizeExprNames            bool
 	legacyCheckConstraintNames    bool
 	stringLiteralPositions        *[]StringLiteralPosition
+	formatName                    func(*FmtCtx, *UnresolvedName) bool
 }
 
 // StringLiteralPosition is the byte range of a formatted string literal.
@@ -87,6 +88,12 @@ func WithSingleQuoteString() FmtCtxOption {
 // WithStringLiteralPositions records string literal ranges when formatting SQL with WithSingleQuoteString.
 func WithStringLiteralPositions(positions *[]StringLiteralPosition) FmtCtxOption {
 	return func(ctx *FmtCtx) { ctx.stringLiteralPositions = positions }
+}
+
+// WithNameFormatter lets a stored expression substitute bound operands while
+// formatting. Returning false retains ordinary identifier quoting.
+func WithNameFormatter(f func(*FmtCtx, *UnresolvedName) bool) FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.formatName = f }
 }
 
 func WithQuoteIdentifier() FmtCtxOption {

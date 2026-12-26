@@ -16,6 +16,7 @@ package tree
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
 
 func init() {
@@ -134,14 +135,14 @@ type ProcedureName struct {
 
 func (node *ProcedureName) Format(ctx *FmtCtx) {
 	if node.Name.ExplicitCatalog {
-		ctx.WriteString(string(node.Name.CatalogName))
+		ctx.WriteIdentifier(node.Name.CatalogName)
 		ctx.WriteByte('.')
 	}
 	if node.Name.ExplicitSchema {
-		ctx.WriteString(string(node.Name.SchemaName))
+		ctx.WriteIdentifier(node.Name.SchemaName)
 		ctx.WriteByte('.')
 	}
-	ctx.WriteString(string(node.Name.ObjectName))
+	ctx.WriteIdentifier(node.Name.ObjectName)
 }
 
 func (node *ProcedureName) HasNoNameQualifier() bool {
@@ -175,7 +176,61 @@ func NewProcedureArgDecl(f InOutArgType, n *UnresolvedName, t ResolvableTypeRefe
 	}
 }
 
+// RoutineCharacteristics are declarations, not permission grants or
+// instructions to evaluate a routine outside the caller's session.
+type RoutineCharacteristics struct {
+	Comment     *string
+	Language    string
+	Determinism string
+	DataAccess  string
+	Security    string
+}
+
+func (c RoutineCharacteristics) Format(ctx *FmtCtx) {
+	if c.Language != "" {
+		ctx.WriteString(" language ")
+		ctx.WriteString(c.Language)
+	}
+	if c.Determinism != "" {
+		ctx.WriteByte(' ')
+		ctx.WriteString(c.Determinism)
+	}
+	if c.DataAccess != "" {
+		ctx.WriteByte(' ')
+		ctx.WriteString(c.DataAccess)
+	}
+	if c.Security != "" {
+		ctx.WriteString(" sql security ")
+		ctx.WriteString(c.Security)
+	}
+	if c.Comment != nil {
+		ctx.WriteString(" comment ")
+		ctx.WriteString(sqlquote.StringWithMode(*c.Comment, ctx.NoBackslashEscape()))
+	}
+}
+
+func formatRoutinePrefix(ctx *FmtCtx, replace bool, definer, kind string, ifNotExists bool) {
+	ctx.WriteString("create ")
+	if replace {
+		ctx.WriteString("or replace ")
+	}
+	if definer != "" {
+		ctx.WriteString("definer = ")
+		ctx.WriteString(definer)
+		ctx.WriteByte(' ')
+	}
+	ctx.WriteString(kind)
+	ctx.WriteByte(' ')
+	if ifNotExists {
+		ctx.WriteString("if not exists ")
+	}
+}
+
 type CreateProcedure struct {
+	IfNotExists     bool
+	Definer         string
+	Characteristics RoutineCharacteristics
+	Compound        bool
 	statementImpl
 	Replace bool
 	Name    *ProcedureName
@@ -195,11 +250,10 @@ func NewCreateProcedure(replace bool, n *ProcedureName, a ProcedureArgs, lang st
 }
 
 func (node *CreateProcedure) Format(ctx *FmtCtx) {
-	if node.Replace {
-		ctx.WriteString("create or replace procedure ")
-	} else {
-		ctx.WriteString("create procedure ")
-	}
+	routineCtx := *ctx
+	routineCtx.quoteSpecialIdentifiers = true
+	ctx = &routineCtx
+	formatRoutinePrefix(ctx, node.Replace, node.Definer, "procedure", node.IfNotExists)
 
 	node.Name.Format(ctx)
 
@@ -213,19 +267,22 @@ func (node *CreateProcedure) Format(ctx *FmtCtx) {
 	}
 	ctx.WriteString(")")
 
-	ctx.WriteString(" language ")
-	ctx.WriteString("'")
-	if node.Lang != "" {
-		ctx.WriteString(node.Lang)
-	} else {
-		// default to sql
-		ctx.WriteString("sql")
+	node.Characteristics.Format(ctx)
+	if node.Compound {
+		ctx.WriteByte(' ')
+		ctx.WriteString(node.Body)
+		return
 	}
-	ctx.WriteString("' ")
-
-	ctx.WriteString("'")
-	ctx.WriteString(node.Body)
-	ctx.WriteString("'")
+	lang := node.Lang
+	if lang == "" {
+		lang = "sql"
+	}
+	if node.Characteristics.Language == "" {
+		ctx.WriteString(" language ")
+		ctx.WriteString(sqlquote.StringWithMode(lang, ctx.NoBackslashEscape()))
+	}
+	ctx.WriteByte(' ')
+	ctx.WriteString(sqlquote.StringWithMode(node.Body, ctx.NoBackslashEscape()))
 }
 
 func (node *CreateProcedure) GetStatementType() string { return "Create Procedure" }

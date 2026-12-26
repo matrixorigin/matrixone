@@ -459,6 +459,10 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
+	return evalSimplePlanExpr(ctx, planExpr, feSes, targetType)
+}
+
+func evalSimplePlanExpr(ctx context.Context, planExpr *plan.Expr, feSes FeSession, targetType *plan.Type) (interface{}, error) {
 	if targetType != nil {
 		var err error
 		planExpr, err = plan2.MakePlan2AssignmentCastExpr(ctx, planExpr, *targetType)

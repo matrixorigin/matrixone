@@ -18,13 +18,18 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
 type SpStatus int
@@ -55,6 +60,7 @@ type Interpreter struct {
 	varTypeScope *[]map[string]plan.Type
 	fmtctx       *tree.FmtCtx
 	result       []ExecResult
+	argsOrder    []string                     // declaration order, including aliased OUT arguments
 	argsAttr     map[string]tree.InOutArgType // used for IN, OUT, IN/OUT check
 	argsMap      map[string]tree.Expr         // used for argument to parameter mapping
 	argsType     map[string]plan.Type         // declared SQL type for every parameter
@@ -232,9 +238,105 @@ func (interpreter *Interpreter) execFormattedSQL(sql string) error {
 	return interpreter.bh.Exec(interpreter.ctx, sql)
 }
 
+// A local INTO consumes at most one row across all output batches. Keep typed
+// constants, not a reference to the pipeline's vectors or a client result set.
+type procedureInto struct {
+	ctx     context.Context
+	columns int
+	mu      sync.Mutex
+	row     []*plan.Expr
+}
+
+func (dst *procedureInto) capture(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+	if bat == nil || bat.RowCount() == 0 {
+		return nil
+	}
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	if len(bat.Vecs) != dst.columns {
+		return moerr.NewSelectIntoColumns(dst.ctx)
+	}
+	if dst.row != nil || bat.RowCount() > 1 {
+		return moerr.NewSelectIntoRows(dst.ctx)
+	}
+	dst.row = make([]*plan.Expr, dst.columns)
+	for i, vec := range bat.Vecs {
+		lit := rule.GetConstantValue(vec, true, 0)
+		if lit == nil {
+			return moerr.NewInvalidArg(dst.ctx, "SELECT INTO source type", vec.GetType().Oid)
+		}
+		dst.row[i] = &plan.Expr{Typ: plan2.MakePlan2Type(vec.GetType()), Expr: &plan.Expr_Lit{Lit: lit}}
+	}
+	return nil
+}
+
+func (interpreter *Interpreter) selectInto(stmt *tree.Select, clause *tree.SelectClause) error {
+	names := clause.IntoLocals
+	targets := make([]plan.Type, len(names))
+	for i, name := range names {
+		typ, ok := interpreter.GetSpVarType(name)
+		if !ok {
+			return moerr.NewInvalidInputf(interpreter.ctx, "undeclared variable %s", name)
+		}
+		targets[i] = typ
+	}
+
+	// Send a regular SELECT through the procedure's transaction and policy
+	// checks. Do not mutate the stored AST: a loop can execute it again.
+	query, projection := *stmt, *clause
+	projection.IntoLocals = nil
+	query.Select = &projection
+	back, ok := unwrapBackgroundExec(interpreter.bh).(*backExec)
+	if !ok || back.backSes == nil {
+		return moerr.NewInternalError(interpreter.ctx, "missing SELECT INTO executor")
+	}
+	dst := &procedureInto{ctx: interpreter.ctx, columns: len(names)}
+	back.backSes.procedureInto = dst
+	defer func() { back.backSes.procedureInto = nil }()
+	if err := interpreter.execFormattedSQL(interpreter.GetStatementString(&query)); err != nil {
+		return err
+	}
+
+	if dst.row == nil {
+		interpreter.setAffectedRows(0)
+		if scope := interpreter.procedure; scope != nil && scope.diagnostics != nil {
+			warnings := scope.diagnostics.NewWarningDiagnosticBatch()
+			warnings.AddWarning(moerr.ER_SP_FETCH_NO_DATA, func() string { return "No data - zero rows fetched, selected, or processed" })
+			scope.diagnostics.PublishWarningDiagnosticBatch(warnings)
+		}
+		return nil
+	}
+
+	// Publish only after every conversion has succeeded, using the same
+	// assignment coercion as SET. NULL is a value, unlike a missing row.
+	values := make([]any, len(names))
+	for i, expr := range dst.row {
+		value, err := evalSimplePlanExpr(interpreter.ctx, expr, interpreter.ses, &targets[i])
+		if err != nil {
+			return err
+		}
+		values[i] = value
+	}
+	for i, name := range names {
+		if err := interpreter.SetSpVar(name, values[i]); err != nil {
+			return err
+		}
+	}
+	interpreter.setAffectedRows(1)
+	return nil
+}
+
 func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (SpStatus, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
+	if sel, ok := stmt.(*tree.Select); ok {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && len(clause.IntoLocals) != 0 {
+			if err := interpreter.selectInto(sel, clause); err != nil {
+				return SpNotOk, err
+			}
+			return SpOk, nil
+		}
+	}
 	var err error
 	if _, ok := stmt.(*tree.PrepareString); ok && interpreter.procedure != nil {
 		// The embedded SQL is raw text, not a formatted procedure AST.
@@ -250,8 +352,12 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (SpStatus, error
 	if err != nil {
 		return SpNotOk, err
 	}
-	if execResultArrayHasData(erArray) {
-		interpreter.result = append(interpreter.result, erArray...)
+	// Empty SELECTs still send column metadata and terminate a result set.
+	// Ignore empty status responses, which have no columns.
+	for _, result := range erArray {
+		if result.GetRowCount() != 0 || result.GetColumnCount() != 0 {
+			interpreter.result = append(interpreter.result, result)
+		}
 	}
 	return SpOk, nil
 }
@@ -302,7 +408,8 @@ func (interpreter *Interpreter) SetSpVar(name string, value interface{}) error {
 }
 
 func (interpreter *Interpreter) FlushParam() error {
-	for k, v := range (*interpreter.varScope)[0] {
+	for _, k := range interpreter.argsOrder {
+		v := (*interpreter.varScope)[0][k]
 		if _, ok := interpreter.argsMap[k]; ok && (interpreter.argsAttr[k] == tree.TYPE_INOUT || interpreter.argsAttr[k] == tree.TYPE_OUT) {
 			// save INOUT at session
 			interpreter.bh.ClearExecResultSet()
@@ -419,7 +526,15 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 	return 0, nil
 }
 
-func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg bool) (err error) {
+func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg bool) error {
+	// Publish OUT/INOUT only after both the body and its commit succeed.
+	if err := interpreter.executeSpBody(stmt, dbName, bg); err != nil {
+		return err
+	}
+	return interpreter.FlushParam()
+}
+
+func (interpreter *Interpreter) executeSpBody(stmt tree.Statement, dbName string, bg bool) (err error) {
 	curScope := make(map[string]interface{})
 	curTypeScope := make(map[string]plan.Type)
 	interpreter.ensureVariableScopes()
@@ -434,7 +549,7 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	interpreter.bh.ClearExecResultSet()
 
 	// use current database as default
-	err = interpreter.bh.Exec(interpreter.ctx, "use "+dbName)
+	err = interpreter.bh.Exec(interpreter.ctx, "use "+sqlquote.Ident(dbName))
 	if err != nil {
 		return err
 	}
@@ -455,13 +570,20 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	*interpreter.varScope = append(*interpreter.varScope, curScope)
 	*interpreter.varTypeScope = append(*interpreter.varTypeScope, curTypeScope)
 	interpreter.ctx = interpreter.storedProcedureContext()
-	for name, v := range interpreter.argsMap {
+	if interpreter.argsOrder == nil {
+		// Direct users of the interpreter may provide only an argument map.
+		for name := range interpreter.argsMap {
+			interpreter.argsOrder = append(interpreter.argsOrder, name)
+		}
+	}
+	for _, name := range interpreter.argsOrder {
+		v := interpreter.argsMap[name]
 		argType, hasArgType := interpreter.argsType[name]
 		if hasArgType {
 			curTypeScope[name] = argType
 		}
 		var value interface{}
-		if varParam, ok := v.(*tree.VarExpr); ok {
+		if varParam, ok := v.(*tree.VarExpr); ok && !varParam.System {
 			if interpreter.argsAttr[name] == tree.TYPE_OUT {
 				curScope[name] = nil
 			} else { // For INOUT and IN type, fetch store its previous value
@@ -505,28 +627,7 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	interpreter.setAffectedRows(interpreter.initialAffectedRows)
 	interpreter.activateProcedure()
 	_, err = interpreter.interpret(stmt)
-
-	if err != nil {
-		return err
-	}
-
-	// // commit the param flush part of sp
-	// err = interpreter.bh.Exec(interpreter.ctx, "begin;")
-	// if err != nil {
-	// 	return err
-	// }
-
-	err = interpreter.FlushParam()
-	if err != nil {
-		return err
-	}
-
-	// err = interpreter.bh.Exec(interpreter.ctx, "commit;")
-	// if err != nil {
-	// 	return err
-	// }
-
-	return nil
+	return err
 }
 
 func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error) {
@@ -770,7 +871,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		if err := interpreter.setVariables(st.Assignments); err != nil {
 			return SpNotOk, err
 		}
-	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
+	default:
 		if !isDiagnosticsStatement(stmt) {
 			interpreter.resetProcedureDiagnostics()
 		}

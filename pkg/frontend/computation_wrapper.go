@@ -106,6 +106,7 @@ type TxnComputationWrapper struct {
 	protocolVersion        int64
 	indexStats             []indexPrefixDependency
 	userVarTypes           []userVariableTypeDependency
+	hasSQLUDF              bool
 	connectionCollation    uint8
 	hasConnectionCollation bool
 }
@@ -169,6 +170,7 @@ func (cwft *TxnComputationWrapper) Plan() *plan.Plan {
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
 	cwft.indexStats = nil
 	cwft.userVarTypes = nil
+	cwft.hasSQLUDF = false
 	cwft.hasConnectionCollation = false
 	cwft.plan = nil
 	cwft.publishedView = nil
@@ -197,6 +199,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 func (cwft *TxnComputationWrapper) Clear() {
 	cwft.indexStats = nil
 	cwft.userVarTypes = nil
+	cwft.hasSQLUDF = false
 	cwft.hasConnectionCollation = false
 	cwft.plan = nil
 	cwft.publishedView = nil
@@ -1025,7 +1028,9 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
 	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
-	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
+	// SQL UDFs are expanded into expressions. Their catalog rows have no
+	// table version to invalidate a prepared plan after replacement or DROP.
+	needRebuild := mustRebindPublishedView || prepareStmt.hasSQLUDF || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
 	var rebuiltColDefData [][]byte
@@ -1099,6 +1104,7 @@ func initExecuteStmtParamWithResolverInSession(
 			prepareStmt.userVariableTypes = variableTypes
 		}
 		prepareStmt.rebindPublishedView = prepareStmt.rebindPublishedView || cwft.publishedView != nil
+		prepareStmt.hasSQLUDF = prepareStmt.hasSQLUDF || cwft.hasSQLUDF
 		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || manifestChanged
 		prepareStmt.authorization = nil
 		rebuiltColDefData = newColDefData
@@ -1168,7 +1174,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if hadStaleCompile {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
-		if !prepareStmt.rebindPublishedView && !prepareStmt.recheckPublishedView && !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
+		if !prepareStmt.rebindPublishedView && !prepareStmt.recheckPublishedView && !prepareStmt.hasSQLUDF && !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				shouldCachePrepareCompile(preparePlan.Plan) && !executionIntent.Explicit {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.

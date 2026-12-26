@@ -59,9 +59,16 @@ var kAlwaysFalseExpr = &plan.Expr{
 
 // Find the innermost local before qualification can turn a bare name into
 // a table reference. Explicitly qualified names always designate columns.
-func procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int, bool) {
+func (bc *BindContext) procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int, bool) {
 	if ctx == nil || ref.Star || ref.NumParts != 1 || ctx.Value(defines.InSp{}) != true {
 		return "", 0, false
+	}
+	// A stored function has its own lexical scope. Its actual arguments
+	// were bound before entering the function.
+	for scope := bc; scope != nil; scope = scope.parent {
+		if scope.sqlUdfArgs != nil {
+			return "", 0, false
+		}
 	}
 	scopes, _ := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 	if scopes != nil {
@@ -191,11 +198,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
 
 	case *tree.UnresolvedName:
-		if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
-			expr = udfArg
+		if udfArg, bindErr := b.bindSQLUdfArgument(exprImpl); udfArg != nil || bindErr != nil {
+			expr, err = udfArg, bindErr
 			break
 		}
-		if name, i, ok := procedureLocal(b.GetContext(), exprImpl); ok {
+		if name, i, ok := b.ctx.procedureLocal(b.GetContext(), exprImpl); ok {
 			typ := types.T_text.ToType()
 			expr = &Expr{
 				Typ:  makePlan2Type(&typ),
@@ -787,7 +794,9 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		parent = parent.parent
 	}
 
-	if parent == nil {
+	// Do not resolve misspelled columns in a stored query against the
+	// caller. Explicit $n arguments follow bindSQLUdfArgument instead.
+	if parent == nil || parent.sqlUdfArgs != nil {
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
 		}
@@ -4675,6 +4684,22 @@ func bindFuncExprImplUdf(
 
 	switch udf.Language {
 	case string(tree.SQL):
+		// Only calls still being expanded are recursive. Sibling calls and
+		// nested calls in an already bound argument are independent.
+		if builder := b.builder; builder != nil {
+			key := strings.ToLower(udf.Db + "." + name)
+			for _, arg := range udf.Args {
+				key += "\x00" + arg.Type
+			}
+			if slices.Contains(builder.sqlUdfPath, key) {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "recursive SQL function call: %s", name)
+			}
+			if len(builder.sqlUdfPath) >= 64 || len(builder.sqlUdfPath) > 0 && builder.udfResolutionCount > 4096 {
+				return nil, moerr.NewInvalidInput(b.GetContext(), "SQL function nesting limit exceeded")
+			}
+			builder.sqlUdfPath = append(builder.sqlUdfPath, key)
+			defer func() { builder.sqlUdfPath = builder.sqlUdfPath[:len(builder.sqlUdfPath)-1] }()
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -4824,10 +4849,13 @@ func replaceSQLUdfArgMarkers(sql string, argCount int, sqlMode string, markerFor
 }
 
 func (b *baseBinder) pushSQLUdfArguments(args map[string]*plan.Expr) func() {
-	if b.ctx == nil || len(args) == 0 {
+	if b.ctx == nil {
 		return func() {}
 	}
-
+	if args == nil {
+		// Keep a scope boundary for functions with no arguments as well.
+		args = make(map[string]*plan.Expr)
+	}
 	previous := b.ctx.sqlUdfArgs
 	b.ctx.sqlUdfArgs = args
 	return func() {
@@ -4835,26 +4863,43 @@ func (b *baseBinder) pushSQLUdfArguments(args map[string]*plan.Expr) func() {
 	}
 }
 
-func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, bool) {
+func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, error) {
 	if b.ctx == nil || name.NumParts != 1 {
-		return nil, false
+		return nil, nil
 	}
 
 	argName := name.ColName()
 	depth := int32(0)
 	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
 		if arg, ok := ctx.sqlUdfArgs[argName]; ok {
+			// Repeated uses of an already expanded argument can double its
+			// tree even when every call is a non-recursive sibling.
+			if builder := b.builder; builder != nil {
+				err := visitPlanExprTree(arg, func(*plan.Expr) error {
+					builder.sqlUdfCopiedNodes++
+					if builder.sqlUdfCopiedNodes > 1<<16 {
+						return moerr.NewInvalidInput(b.GetContext(), "SQL function expansion limit exceeded")
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
 			expr, correlated := correlateBoundExpr(arg, depth)
 			if correlated {
 				for inner := b.ctx; inner != nil && inner != ctx; inner = inner.parent {
 					inner.isCorrelated = true
 				}
 			}
-			return expr, true
+			return expr, nil
+		}
+		if ctx.sqlUdfArgs != nil {
+			break
 		}
 		depth++
 	}
-	return nil, false
+	return nil, nil
 }
 
 func correlateBoundExpr(arg *plan.Expr, depth int32) (*plan.Expr, bool) {

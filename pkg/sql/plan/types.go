@@ -359,6 +359,8 @@ type QueryBuilder struct {
 	nextSQLUdfCallID            uint64
 	udfResolutionCount          uint64
 	udfExpansionDepth           uint32
+	sqlUdfCopiedNodes           uint32
+	sqlUdfPath                  []string
 	zeroScalarRewriteGeneration uint64
 	// Tracks source retention even when the carrier is already present.
 	zeroScalarRetentionGeneration uint64
@@ -693,6 +695,7 @@ type BindContext struct {
 	// being expanded in this query block. The UDF body uses body-unique marker
 	// names for its $n parameters; resolving those markers from a child query
 	// block turns the argument's column references into correlated references.
+	// A non-nil map, even if empty, is a lexical scope boundary.
 	sqlUdfArgs map[string]*plan.Expr
 	// zeroScalarRootSourceSafe is set only after the original AST and the
 	// complete binding pass prove the narrow LIMIT 0 source has no hidden

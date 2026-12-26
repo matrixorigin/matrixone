@@ -454,6 +454,7 @@ func (node *Select) AssignmentTarget() string {
 type SelectClause struct {
 	AssignmentTarget string
 	IntoVars         []*VarExpr
+	IntoLocals       []string // SELECT ... INTO procedure parameters or local variables
 	SelectStatement
 	Distinct bool
 	Exprs    SelectExprs
@@ -496,6 +497,15 @@ func (node *SelectClause) Format(ctx *FmtCtx) {
 		ctx.WriteString(" := ")
 	}
 	node.Exprs.Format(ctx)
+	if len(node.IntoLocals) > 0 {
+		ctx.WriteString(" into ")
+		for i, name := range node.IntoLocals {
+			if i > 0 {
+				ctx.WriteString(", ")
+			}
+			ctx.WriteIdentifier(Identifier(name))
+		}
+	}
 	if len(node.IntoVars) > 0 {
 		ctx.WriteString(" into ")
 		for i, v := range node.IntoVars {

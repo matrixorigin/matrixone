@@ -142,6 +142,9 @@ func (node *UnresolvedName) ColNameOrigin() string {
 }
 
 func (node *UnresolvedName) Format(ctx *FmtCtx) {
+	if ctx.formatName != nil && ctx.formatName(ctx, node) {
+		return
+	}
 	for i := node.NumParts - 1; i >= 0; i-- {
 		name := node.CStrParts[i].Origin()
 		if ctx.normalizeExprNames {

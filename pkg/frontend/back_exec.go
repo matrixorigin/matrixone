@@ -1133,7 +1133,8 @@ type backSession struct {
 	procedureReadOnly bool
 	protectedPolicy   *derivedProtectedPolicy
 	// Internal background work does not share a client's procedure scope.
-	procedure *procedureExecutionScope
+	procedure     *procedureExecutionScope
+	procedureInto *procedureInto // scoped to one SELECT INTO on this executor
 	// routingIntent is the immutable statement-owned scheduling snapshot. A
 	// back session has no process of its own, so it must keep the snapshot here
 	// until doComQueryInBack seeds the child process. In particular, this keeps
@@ -1305,6 +1306,9 @@ func (backSes *backSession) Clear() {
 }
 
 func (backSes *backSession) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if dst := backSes.procedureInto; dst != nil {
+		return dst.capture
+	}
 	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
 		return backSes.outputCallback(backSes, execCtx, bat, crs)
 	}

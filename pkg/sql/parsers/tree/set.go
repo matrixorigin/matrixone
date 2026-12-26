@@ -73,7 +73,11 @@ func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 	} else if node.IsTransactionReadOnly() {
 		ctx.WriteString("@@session.")
 	}
-	ctx.WriteString(node.Name)
+	if ctx.quoteSpecialIdentifiers && node.System && !node.Global && !node.Unqualified && !node.SetNames {
+		ctx.WriteIdentifier(Identifier(node.Name))
+	} else {
+		ctx.WriteString(node.Name)
+	}
 	ctx.WriteString(" =")
 	if node.Value != nil {
 		ctx.WriteByte(' ')

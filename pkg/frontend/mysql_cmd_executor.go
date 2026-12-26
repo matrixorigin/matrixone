@@ -2771,6 +2771,7 @@ func createPrepareStmtInSession(
 	}
 	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
 		prepareStmt.userVariableTypes = append([]userVariableTypeDependency(nil), cw.userVarTypes...)
+		prepareStmt.hasSQLUDF = cw.hasSQLUDF
 	}
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
@@ -3846,6 +3847,7 @@ func beginStatementPlanBuild(ctx plan2.CompilerContext, ses FeSession) func(erro
 		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
 			cw.indexStats = nil
 			cw.userVarTypes = nil
+			cw.hasSQLUDF = false
 			cw.hasConnectionCollation = false
 			cw.protocolVersion = currentProtocolVersion(cw.proc)
 		}

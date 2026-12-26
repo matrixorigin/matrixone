@@ -989,6 +989,9 @@ func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (udf *
 		}
 
 		if matchNum == 1 {
+			if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok && matchedList[0].Udf.Language == string(tree.SQL) {
+				cw.hasSQLUDF = true
+			}
 			matchedList[0].Udf.ArgsType = function.UdfArgTypeCast(fromList, matchedList[0].TypeList)
 			return matchedList[0].Udf, err
 		}

@@ -18,12 +18,18 @@ package mysql
 import (
     "fmt"
     "strings"
+    "github.com/matrixorigin/matrixone/pkg/common/sqlquote"
     "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/util"
     "github.com/matrixorigin/matrixone/pkg/defines"
 )
+
+type routinePrefix struct {
+    replace bool
+    definer string
+}
 
 func sqlTaskNodeString(node tree.NodeFormatter) string {
     if node == nil {
@@ -43,18 +49,24 @@ func makeSelectStarFromTable(tbl tree.TableExpr) *tree.SelectClause {
     }
 }
 
-func sqlTaskBodyString(stmt tree.Statement) string {
+func sqlTaskBodyString(stmt tree.Statement) (string, bool) {
     compound, ok := stmt.(*tree.CompoundStmt)
     if !ok || compound == nil {
-        return ""
+        return "", false
     }
     parts := make([]string, 0, len(compound.Stmts))
     for _, s := range compound.Stmts {
+        // Tasks replay each top-level statement without a routine scope.
+        if sel, ok := s.(*tree.Select); ok {
+            if clause, ok := sel.Select.(*tree.SelectClause); ok && len(clause.IntoLocals) != 0 {
+                return "", false
+            }
+        }
         if s != nil {
             parts = append(parts, tree.StringWithOpts(s, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()))
         }
     }
-    return strings.Join(parts, "; ")
+    return strings.Join(parts, "; "), true
 }
 
 func sqlTaskInt64(v any) int64 {
@@ -155,6 +167,10 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
 
+    routinePrefix routinePrefix
+    characteristics tree.RoutineCharacteristics
+    procHead *tree.CreateProcedure
+    funcHead *tree.CreateFunction
     procName *tree.ProcedureName
     procArg tree.ProcedureArg
     procArgs tree.ProcedureArgs
@@ -885,7 +901,12 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <sourceOptional> replace_opt
 %type <str> database_or_schema
 %type <indexType> using_opt
-%type <str> opt_lang
+%type <routinePrefix> routine_prefix
+%type <str> routine_definer routine_data_access routine_determinism
+%type <characteristics> routine_characteristics
+%type <procHead> proc_head
+%type <funcHead> func_head
+%type <statement> return_stmt function_body
 %type <indexCategory> index_prefix
 %type <keyParts> index_column_list index_column_list_opt
 %type <keyPart> index_column
@@ -1052,6 +1073,11 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %token <str> WINDOW
 %nonassoc WINDOW_NAME_EMPTY
 
+// Routine words remain non-reserved in identifier positions.
+%token <str> DETERMINISTIC READS MODIFIES RETURN
+%token INTO_OUTFILE
+%type <str> routine_role_name
+
 %start start_command
 
 // python udf
@@ -1104,6 +1130,20 @@ block_type_stmt:
 |   while_stmt
 |   iterate_stmt
 |   leave_stmt
+|   return_stmt
+|   SELECT select_options_opt select_expression_list INTO var_name_list from_opt where_expression_opt group_by_opt having_opt window_clause_opt order_by_opt limit_opt
+    {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
+        clause := &tree.SelectClause{
+            Distinct: distinct, Option: $2,
+            Exprs: $3, IntoLocals: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Windows: $10,
+        }
+        $$ = &tree.Select{Select: clause, OrderBy: $11, Limit: $12}
+    }
 |   normal_stmt
     {
         $$ = $1
@@ -5953,7 +5993,14 @@ drop_prepare_stmt:
     }
 
 drop_function_stmt:
-    DROP FUNCTION exists_opt func_name '(' func_args_list_opt ')'
+    DROP FUNCTION exists_opt func_name
+    {
+        drop := tree.NewDropFunction($4, nil)
+        drop.IfExists = $3
+        drop.NoSignature = true
+        $$ = drop
+    }
+|   DROP FUNCTION exists_opt func_name '(' func_args_list_opt ')'
     {
         var ifExists = $3
         var name = $4
@@ -6575,7 +6622,7 @@ export_data_param_opt:
     {
         $$ = nil
     }
-|   INTO OUTFILE STRING export_format_opt export_splitsize_opt export_fields export_lines_opt header_opt max_file_size_opt force_quote_opt
+|   INTO_OUTFILE OUTFILE STRING export_format_opt export_splitsize_opt export_fields export_lines_opt header_opt max_file_size_opt force_quote_opt
     {
         $$ = &tree.ExportParam{
             Outfile:      true,
@@ -8178,6 +8225,11 @@ create_sql_task_stmt:
             cronExpr = $5.CronExpr
             timezone = $5.Timezone
         }
+        body, ok := sqlTaskBodyString($10)
+        if !ok {
+            yylex.Error("SQL task body cannot assign routine variables")
+            goto ret1
+        }
         $$ = &tree.CreateSQLTask{
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
@@ -8186,7 +8238,7 @@ create_sql_task_stmt:
             GateCondition: sqlTaskNodeString($6),
             RetryLimit: $7,
             Timeout: $8,
-            SQLBody: sqlTaskBodyString($10),
+            SQLBody: body,
         }
     }
 
@@ -8273,13 +8325,139 @@ extension_name:
         $$ = $1.Compare()
     }
 
-create_procedure_stmt:
-    CREATE replace_opt PROCEDURE proc_name '(' proc_args_list_opt ')' opt_lang STRING
+routine_prefix:
+    CREATE replace_opt
     {
-        $$ = tree.NewCreateProcedure(
-            $2, $4, $6, $8, $9,
-        )
+        $$ = routinePrefix{replace: $2}
     }
+|   CREATE routine_definer
+    {
+        $$ = routinePrefix{definer: $2}
+    }
+|   CREATE OR REPLACE routine_definer
+    {
+        $$ = routinePrefix{replace: true, definer: $4}
+    }
+
+routine_definer:
+    DEFINER '=' user_name
+    {
+        noEscape := yylex.(*Lexer).HasSQLMode(SQLModeNoBackslashEscapes)
+        $$ = sqlquote.StringWithMode($3.Username, noEscape) + "@" + sqlquote.StringWithMode($3.Hostname, noEscape)
+    }
+|   DEFINER '=' CURRENT_USER braces_opt
+    {
+        $$ = "current_user"
+    }
+
+routine_characteristics:
+    /* empty */
+    {
+        $$ = tree.RoutineCharacteristics{}
+    }
+|   routine_characteristics COMMENT_KEYWORD STRING
+    {
+        $$ = $1
+        comment := $3
+        $$.Comment = &comment
+    }
+|   routine_characteristics LANGUAGE func_lang
+    {
+        $$ = $1
+        $$.Language = $3
+    }
+|   routine_characteristics LANGUAGE STRING
+    {
+        $$ = $1
+        $$.Language = $3
+    }
+|   routine_characteristics routine_determinism
+    {
+        $$ = $1
+        $$.Determinism = $2
+    }
+|   routine_characteristics routine_data_access
+    {
+        $$ = $1
+        $$.DataAccess = $2
+    }
+|   routine_characteristics SQL SECURITY security_opt
+    {
+        $$ = $1
+        $$.Security = strings.ToLower($4)
+    }
+
+routine_determinism:
+    DETERMINISTIC
+    {
+        $$ = "deterministic"
+    }
+|   NOT DETERMINISTIC
+    {
+        $$ = "not deterministic"
+    }
+
+routine_data_access:
+    ID SQL
+    {
+        if !strings.EqualFold($1, "contains") {
+            yylex.Error("expected CONTAINS SQL")
+            goto ret1
+        }
+        $$ = "contains sql"
+    }
+|   NO SQL
+    {
+        $$ = "no sql"
+    }
+|   READS SQL DATA
+    {
+        $$ = "reads sql data"
+    }
+|   MODIFIES SQL DATA
+    {
+        $$ = "modifies sql data"
+    }
+
+proc_head:
+    routine_prefix PROCEDURE not_exists_opt proc_name '(' proc_args_list_opt ')' routine_characteristics
+    {
+        if $1.replace && $3 {
+            yylex.Error("OR REPLACE and IF NOT EXISTS are mutually exclusive")
+            goto ret1
+        }
+        $$ = tree.NewCreateProcedure($1.replace, $4, $6, "sql", "")
+        $$.IfNotExists = $3
+        $$.Definer = $1.definer
+        $$.Characteristics = $8
+    }
+
+create_procedure_stmt:
+    proc_head STRING
+    {
+        if lang := $1.Characteristics.Language; lang != "" {
+            $1.Lang = lang
+            $1.Characteristics.Language = ""
+        }
+        $1.Body = $2
+        $$ = $1
+    }
+|   proc_head procedure_as_opt SPBEGIN stmt_list_return END
+    {
+        if lang := $1.Characteristics.Language; lang != "" && !strings.EqualFold(lang, "sql") {
+            yylex.Error("expected LANGUAGE SQL")
+            goto ret1
+        }
+        // Persist the original block, including quoted literals, under the
+        // creation SQL mode. Never split a routine at an inner semicolon.
+        $1.Body = yylex.(*Lexer).scanner.buf[$<pos>3-len($3):$<pos>5]
+        $1.Compound = true
+        $$ = $1
+    }
+
+procedure_as_opt:
+    /* empty */
+|   AS
 
 proc_name:
     ident
@@ -8339,46 +8517,65 @@ proc_arg_in_out_type:
         $$ = tree.TYPE_INOUT
     }
 
-opt_lang:
+func_head:
+    routine_prefix FUNCTION not_exists_opt func_name '(' func_args_list_opt ')' RETURNS func_return routine_characteristics
     {
-        $$ = "sql"
-    }
-|   LANGUAGE STRING
-    {   
-        $$ = $2
+        if $1.replace && $3 {
+            yylex.Error("OR REPLACE and IF NOT EXISTS are mutually exclusive")
+            goto ret1
+        }
+        $$ = tree.NewCreateFunction($1.replace, $4, $6, $9, $10.Language, false, "", "")
+        $$.IfNotExists = $3
+        $$.Definer = $1.definer
+        $$.Characteristics = $10
     }
 
 create_function_stmt:
-    CREATE replace_opt FUNCTION func_name '(' func_args_list_opt ')' RETURNS func_return LANGUAGE func_lang func_body_import STRING func_handler_opt
+    func_head func_body_import STRING func_handler_opt
     {
-    	if $13 == "" {
-            yylex.Error("no function body error")
+        if $1.Language == "" || $3 == "" {
+            yylex.Error("missing function language or body")
             goto ret1
         }
-        if $11 == "python" && $14 == "" {
+        if strings.EqualFold($1.Language, "python") && $4 == "" {
             yylex.Error("no handler error")
             goto ret1
         }
+        $1.Import = $2
+        $1.Body = $3
+        $1.Handler = $4
+        $$ = $1
+    }
+|   func_head function_body_start function_body
+    {
+        yylex.(*Lexer).inFunctionBody = false
+        if $1.Language != "" && !strings.EqualFold($1.Language, "sql") {
+            yylex.Error("expected LANGUAGE SQL")
+            goto ret1
+        }
+        $1.Language = "sql"
+        $1.Routine = $3
+        $$ = $1
+    }
 
-        var Replace = $2
-        var Name = $4
-        var Args = $6
-        var ReturnType = $9
-        var Language = $11
-        var Import = $12
-        var Body = $13
-        var Handler = $14
+function_body_start:
+    /* empty */
+    {
+        yylex.(*Lexer).inFunctionBody = true
+    }
 
-        $$ = tree.NewCreateFunction(
-            Replace,
-            Name,
-            Args,
-            ReturnType,
-            Language,
-            Import,
-            Body,
-            Handler,
-        )
+function_body:
+    block_stmt
+|   return_stmt
+
+return_stmt:
+    RETURN expression
+    {
+        if !yylex.(*Lexer).inFunctionBody {
+            yylex.Error("RETURN is only valid in a stored function")
+            goto ret1
+        }
+        $$ = &tree.ReturnStmt{Expr: $2}
     }
 
 func_name:
@@ -9347,7 +9544,11 @@ role_spec:
     }
 
 role_name:
-    ID
+    routine_role_name
+    {
+        $$ = tree.NewCStr($1, 1)
+    }
+|   ID
 	{
 		$$ = tree.NewCStr($1, 1)
     }
@@ -9379,6 +9580,12 @@ role_name:
         {
         $$ = tree.NewCStr("nth_value", 1)
     }
+
+routine_role_name:
+    DETERMINISTIC
+|   READS
+|   MODIFIES
+|   RETURN
 
 index_prefix:
     {
@@ -15999,6 +16206,10 @@ non_reserved_keyword:
 |   UNCOMMITTED
 |   UNSIGNED
 |   UNUSED
+|   DETERMINISTIC
+|   READS
+|   MODIFIES
+|   RETURN
 |   UNLOCK
 |   USER
 |   VARBINARY

@@ -3406,10 +3406,10 @@ var (
 			output: `do SLEEP(5)`,
 		}, {
 			input:  `DECLARE a, b INT`,
-			output: `declare a b int default null`,
+			output: `declare a, b int default null`,
 		}, {
 			input:  `DECLARE a, b INT DEFAULT 1`,
-			output: `declare a b int default 1`,
+			output: `declare a, b int default 1`,
 		}, {
 			input: "grant truncate on table *.* to r1",
 		}, {
@@ -5261,7 +5261,7 @@ var (
 					DECLARE z INT;
 					DECLARE fl FLOAT DEFAULT 1.0;
 				END`,
-		output: `begin declare x y varchar(10) default null; declare z int default null; declare fl float default 1.0; end`,
+		output: `begin declare x, y varchar(10) default null; declare z int default null; declare fl float default 1.0; end`,
 	}, {
 		input: `BEGIN
 					CASE v

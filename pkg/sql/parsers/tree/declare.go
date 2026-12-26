@@ -24,9 +24,13 @@ type Declare struct {
 
 func (node *Declare) Format(ctx *FmtCtx) {
 	ctx.WriteString("declare ")
-	for _, v := range node.Variables {
-		ctx.WriteString(v + " ")
+	for i, v := range node.Variables {
+		if i != 0 {
+			ctx.WriteString(", ")
+		}
+		ctx.WriteIdentifier(Identifier(v))
 	}
+	ctx.WriteByte(' ')
 	node.ColumnType.InternalType.Format(ctx)
 	ctx.WriteString(" default ")
 	node.DefaultVal.Format(ctx)

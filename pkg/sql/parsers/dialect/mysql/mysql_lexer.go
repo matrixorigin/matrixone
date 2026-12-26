@@ -237,6 +237,7 @@ type Lexer struct {
 	cteEffects              map[string]selectEffects
 	cteBindings             []cteEffectBinding
 	calcFoundRowsCount      int
+	inFunctionBody          bool
 	pendingSelectLockMod    selectLockModifier
 	jsonTablePolicyWarnings map[int]uint64
 }
@@ -304,6 +305,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteEffects = nil
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
+	l.inFunctionBody = false
 	l.pendingSelectLockMod = selectLockModNone
 }
 
@@ -364,12 +366,15 @@ func (l *Lexer) Lex(lval *yySymType) int {
 			*l.scanner = snapshot
 		}
 	}
-	// Disambiguate a user-variable target from INTO OUTFILE without
-	// consuming the variable or changing the grammar of nested SELECTs.
+	// Distinguish INTO @user and INTO OUTFILE from a block's INTO
+	// local_name before reducing the optional FROM clause.
 	if typ == INTO {
 		lookahead := *l.scanner
-		if next, _ := lookahead.Scan(); next == AT_ID {
+		switch next, _ := lookahead.Scan(); next {
+		case AT_ID:
 			typ = INTO_USER_VARIABLE
+		case OUTFILE:
+			typ = INTO_OUTFILE
 		}
 	}
 	if typ == FOR {

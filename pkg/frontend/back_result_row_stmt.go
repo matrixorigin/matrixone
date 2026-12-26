@@ -19,6 +19,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -38,6 +39,11 @@ func executeResultRowStmtInBack(backSes *backSession,
 			zap.Error(err))
 		return
 	}
+	// Check the resolved projection before the runner can return zero rows
+	// (or expand a wildcard to an unexpected number of columns).
+	if dst := backSes.procedureInto; dst != nil && len(columns) != dst.columns {
+		return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+	}
 	for _, c := range columns {
 		mysqlc := c.(Column)
 		mrs.AddColumn(mysqlc)
@@ -55,6 +61,15 @@ func executeResultRowStmtInBack(backSes *backSession,
 	runBegin := time.Now()
 	if _, err = execCtx.runner.Run(0); err != nil {
 		return
+	}
+
+	if dst := backSes.procedureInto; dst != nil {
+		if dst.row != nil {
+			execCtx.proc.StageFoundRows(execCtx.proc.FoundRowsForResult(1))
+		}
+	} else if backSes.procedure != nil {
+		// An empty result may never reach the batch callback.
+		backSes.SaveResultSet()
 	}
 
 	// only log if run time is longer than 1s
