@@ -5620,6 +5620,9 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		if err == nil && len(boundOrderBys) > 0 {
 			// Flattening the scalar creates joins that may reorder the selected
 			// rows. Restore the user-visible order after those joins.
+			if nodeID, resultSourceTag, err = builder.appendOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+				return
+			}
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 	} else {

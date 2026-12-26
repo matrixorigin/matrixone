@@ -1782,6 +1782,104 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 						require.Equal(t, 10, currDistOk)
 					})
 				})
+
+				// R18 regression (R17-M1): explicit collated sort keys over direct
+				// character columns preserve safe deferred pagination of an unrelated
+				// correlated-set scalar subquery while respecting consumer collation.
+				t.Run("R18_deferred_correlated_set_pagination", func(t *testing.T) {
+					type pageRow struct {
+						pk int
+						k  string
+						s  int64
+					}
+					queryPageRows := func(subT *testing.T, q string) []pageRow {
+						subT.Helper()
+						rows, qErr := conn.QueryContext(ctx, q)
+						require.NoError(subT, qErr, q)
+						defer rows.Close()
+						var out []pageRow
+						for rows.Next() {
+							var r pageRow
+							require.NoError(subT, rows.Scan(&r.pk, &r.k, &r.s), q)
+							out = append(out, r)
+						}
+						require.NoError(subT, rows.Err(), q)
+						return out
+					}
+
+					exec("CREATE TABLE r17_page_outer (id INT PRIMARY KEY, c VARCHAR(16) COLLATE utf8mb4_bin)")
+					exec("CREATE TABLE r17_page_inner (id INT PRIMARY KEY, v BIGINT)")
+					exec("INSERT INTO r17_page_outer VALUES (1, 'a'), (2, 'Z')")
+					exec("INSERT INTO r17_page_inner VALUES (1, 7), (2, 9223372036854775807)")
+
+					const fallibleScalar = "(SELECT i.v+i.v FROM r17_page_inner i WHERE i.id=o.id UNION SELECT i.v+i.v FROM r17_page_inner i WHERE i.id=o.id)"
+
+					// Exact R17-M1 discriminator plus general_ci, binary, 0900_ai_ci,
+					// unicode_ci, and bare control: page 1 must return (1,'a',14) without
+					// demanding row 2's overflowing BIGINT addition.
+					for _, tc := range []struct {
+						name string
+						sql  string
+					}{
+						{
+							name: "exact_r17_m1_bin",
+							sql:  "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1",
+						},
+						{
+							name: "general_ci",
+							sql:  "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+						},
+						{
+							name: "binary",
+							sql:  "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r17_page_outer o ORDER BY pk, k COLLATE binary LIMIT 1",
+						},
+						{
+							name: "uca0900",
+							sql:  "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+						},
+						{
+							name: "unicode_ci",
+							sql:  "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_unicode_ci LIMIT 1",
+						},
+						{
+							name: "bare_control",
+							sql:  "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r17_page_outer o ORDER BY pk, k LIMIT 1",
+						},
+					} {
+						got := queryPageRows(t, tc.sql)
+						require.Equal(t, []pageRow{{pk: 1, k: "a", s: 14}}, got,
+							"R17-M1 %s: got %+v, want [{pk:1 k:a s:14}]", tc.name, got)
+					}
+
+					// Next page (OFFSET 1) and unpaginated query genuinely demand row 2 and overflow.
+					offErr := queryExpectErr(t,
+						"SELECT o.id AS pk, o.c AS k, "+fallibleScalar+" AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1 OFFSET 1")
+					require.NotContains(t, offErr.Error(), "correlated set", "OFFSET 1 should execute and overflow, got %v", offErr)
+					noLimErr := queryExpectErr(t,
+						"SELECT o.id AS pk, o.c AS k, "+fallibleScalar+" AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin")
+					require.NotContains(t, noLimErr.Error(), "correlated set", "unpaginated query should execute and overflow, got %v", noLimErr)
+
+					// Actual requested consumer collation is enforced during deferred pagination.
+					exec("CREATE TABLE r18_tie_outer (id INT PRIMARY KEY, grp INT, c VARCHAR(16) COLLATE utf8mb4_bin)")
+					exec("CREATE TABLE r18_tie_inner (id INT PRIMARY KEY, v BIGINT)")
+					exec("INSERT INTO r18_tie_outer VALUES (1, 1, 'Z'), (2, 1, 'a')")
+					exec("INSERT INTO r18_tie_inner VALUES (1, 100), (2, 200)")
+					const totalScalar = "(SELECT i.v FROM r18_tie_inner i WHERE i.id=o.id UNION SELECT i.v FROM r18_tie_inner i WHERE i.id=o.id)"
+
+					gotGen := queryPageRows(t,
+						"SELECT o.id AS pk, o.c AS k, "+totalScalar+" AS s FROM r18_tie_outer o ORDER BY grp, k COLLATE utf8mb4_general_ci LIMIT 1")
+					require.Equal(t, []pageRow{{pk: 2, k: "a", s: 200}}, gotGen,
+						"R17-M1 tie general_ci: got %+v, want [{pk:2 k:a s:200}]", gotGen)
+					gotBin := queryPageRows(t,
+						"SELECT o.id AS pk, o.c AS k, "+totalScalar+" AS s FROM r18_tie_outer o ORDER BY grp, k COLLATE utf8mb4_bin LIMIT 1")
+					require.Equal(t, []pageRow{{pk: 1, k: "Z", s: 100}}, gotBin,
+						"R17-M1 tie bin: got %+v, want [{pk:1 k:Z s:100}]", gotBin)
+
+					// Negative control: computed alias still keeps fail-closed guard.
+					negErr := queryExpectErr(t,
+						"SELECT o.id AS pk, CONCAT(o.c, '') AS k, "+fallibleScalar+" AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1")
+					require.Contains(t, negErr.Error(), "correlated set")
+				})
 			})
 		})
 	})

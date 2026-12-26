@@ -187,6 +187,39 @@ func (builder *QueryBuilder) hasDeferredSetSubquery(expr *plan.Expr) bool {
 	return false
 }
 
+func isSafePreProjectionCollatedOrderKey(expr *plan.Expr, ctx *BindContext) (*plan.ColRef, bool) {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) == 0 {
+		return nil, false
+	}
+	col := fn.Args[0].GetCol()
+	if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+		return nil, false
+	}
+	src := ctx.projects[col.ColPos]
+	if src.GetCol() == nil {
+		return nil, false
+	}
+	oid := types.T(src.Typ.Id)
+	if oid != types.T_char && oid != types.T_varchar && oid != types.T_text {
+		return nil, false
+	}
+	switch fn.Func.ObjName {
+	case "cast":
+		if len(fn.Args) != 2 || fn.Args[1].GetT() == nil || types.T(fn.Args[1].Typ.Id) != types.T_text {
+			return nil, false
+		}
+		if fn.Args[1].Typ.EnumEncoding != uint32(types.CharsetBinary) && src.Typ.EnumEncoding == uint32(types.CharsetBinary) {
+			return nil, false
+		}
+		return col, true
+	case "_uca0900_ai_ci_key", "_unicode_ci_order_key":
+		return col, len(fn.Args) == 1
+	default:
+		return nil, false
+	}
+}
+
 func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 	ctx *BindContext,
 	nodeID int32,
@@ -209,11 +242,17 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 	preProjectionOrderBys := make([]*plan.OrderBySpec, len(orderBys))
 	for i, orderBy := range orderBys {
 		// A derived key reads the materialized projection. It cannot be
-		// evaluated on its input, even when binding folded it to a literal.
+		// evaluated on its input, even when binding folded it to a literal,
+		// except for a total collated sort key over a direct character column.
 		expr := orderBy.GetExpr()
 		col := expr.GetCol()
+		var derivedWrap *plan.Expr
 		if col == nil {
-			return nil, false
+			var ok bool
+			if col, ok = isSafePreProjectionCollatedOrderKey(expr, ctx); !ok {
+				return nil, false
+			}
+			derivedWrap = expr
 		}
 		if col.RelPos == ctx.projectTag {
 			if col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
@@ -233,8 +272,15 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 		if hasSubquery(expr) || !containsOnlyTags(expr, inputTags) || exprMayChangeWhenRepeated(expr) {
 			return nil, false
 		}
+		preExpr := DeepCopyExpr(expr)
+		if derivedWrap != nil {
+			sanitizePlannerCollationType(&preExpr.Typ, false)
+			wrapped := DeepCopyExpr(derivedWrap)
+			wrapped.GetF().Args[0] = preExpr
+			preExpr = wrapped
+		}
 		preProjectionOrderBys[i] = DeepCopyOrderBySpec(orderBy)
-		preProjectionOrderBys[i].Expr = DeepCopyExpr(expr)
+		preProjectionOrderBys[i].Expr = preExpr
 	}
 	for i := resultLen; i < len(ctx.projects); i++ {
 		if !sortKeys[i] {

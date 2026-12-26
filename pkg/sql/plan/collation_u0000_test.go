@@ -3399,3 +3399,146 @@ func TestCollationU0000R17NativeOrderAndDistinctShadowing(t *testing.T) {
 		}
 	})
 }
+
+func TestCollationU0000R18DeferredPaginationCollatedOrder(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	register := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := pDDL.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		td.TableType = catalog.SystemOrdinaryRel
+		td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+		for i, col := range td.Cols {
+			if col.Primary {
+				col.Typ.NotNullable = true
+			}
+			td.Name2ColIndex[col.Name] = int32(i)
+		}
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+	register("r18_page_outer", "CREATE TABLE r18_page_outer (id INT PRIMARY KEY, grp INT, c VARCHAR(16) COLLATE utf8mb4_bin, b VARBINARY(16))", 9460)
+	register("r18_page_inner", "CREATE TABLE r18_page_inner (id INT PRIMARY KEY, v BIGINT, txt VARCHAR(16))", 9461)
+
+	const fallibleScalar = "(SELECT i.v+i.v FROM r18_page_inner i WHERE i.id=o.id UNION SELECT i.v+i.v FROM r18_page_inner i WHERE i.id=o.id)"
+	const totalScalar = "(SELECT i.v FROM r18_page_inner i WHERE i.id=o.id UNION SELECT i.v FROM r18_page_inner i WHERE i.id=o.id)"
+
+	// Bare control must keep safe pre-projection pagination on both C4 and C5.
+	t.Run("bare_control_pk_then_k", func(t *testing.T) {
+		sql := "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k LIMIT 1"
+		p, err := buildSingleStmt(mock, t, sql)
+		require.NoError(t, err, sql)
+		assertNoPlannerOnlyCollationInPlan(t, p)
+	})
+
+	// Positive cases: total collated sort keys over direct character columns must
+	// keep safe pre-projection pagination instead of raising correlated-set NYI.
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		wantKeyFunc string
+	}{
+		{
+			name:        "exact_r17_m1_pk_then_bin",
+			sql:         "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1",
+			wantKeyFunc: "cast",
+		},
+		{
+			name:        "pk_then_general_ci",
+			sql:         "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+			wantKeyFunc: "cast",
+		},
+		{
+			name:        "pk_then_binary_from_binary_collated_col",
+			sql:         "SELECT o.id AS pk, o.c COLLATE binary AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE binary LIMIT 1",
+			wantKeyFunc: "cast",
+		},
+		{
+			name:        "pk_then_uca0900",
+			sql:         "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+			wantKeyFunc: "_uca0900_ai_ci_key",
+		},
+		{
+			name:        "pk_then_unicode_ci",
+			sql:         "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_unicode_ci LIMIT 1",
+			wantKeyFunc: "_unicode_ci_order_key",
+		},
+		{
+			name:        "pk_then_unselected_source_col_collate",
+			sql:         "SELECT o.id AS pk, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, o.c COLLATE utf8mb4_general_ci LIMIT 1",
+			wantKeyFunc: "cast",
+		},
+		{
+			name:        "pk_then_bin_offset_1",
+			sql:         "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1 OFFSET 1",
+			wantKeyFunc: "cast",
+		},
+		{
+			name:        "leading_general_ci_with_total_scalar",
+			sql:         "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM r18_page_outer o ORDER BY k COLLATE utf8mb4_general_ci LIMIT 1",
+			wantKeyFunc: "cast",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, err, "R17-M1: %s", tc.sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+
+			// Verify pre-pagination SORT with LIMIT exists beneath the scalar JOIN
+			// and the collated sort key function is materialized cleanly.
+			q := p.GetQuery()
+			require.NotNil(t, q)
+			hasLimitedSort := false
+			for _, node := range q.Nodes {
+				if node.NodeType == planpb.Node_SORT && node.Limit != nil {
+					hasLimitedSort = true
+					break
+				}
+			}
+			require.True(t, hasLimitedSort, "expected pre-pagination SORT+LIMIT in plan for %s", tc.sql)
+			require.GreaterOrEqual(t, countReachablePlanFuncOccurrences(p, tc.wantKeyFunc), 1,
+				"expected %s sort key in plan for %s", tc.wantKeyFunc, tc.sql)
+		})
+	}
+
+	// Negative controls: unsafe or non-source derived sort keys MUST keep
+	// canDeferCorrelatedSetProjection fail-closed (preserving #36155 NYI guard).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "order_by_deferred_scalar_blocks_sibling_deferral",
+			sql:  "SELECT o.id AS pk, (SELECT i.txt FROM r18_page_inner i WHERE i.id=o.id UNION SELECT i.txt FROM r18_page_inner i WHERE i.id=o.id) AS s1, " + fallibleScalar + " AS s2 FROM r18_page_outer o ORDER BY s1 COLLATE utf8mb4_general_ci LIMIT 1",
+		},
+		{
+			name: "order_by_computed_concat_alias",
+			sql:  "SELECT o.id AS pk, CONCAT(o.c, '') AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+		},
+		{
+			name: "order_by_varbinary_utf8_validating_cast",
+			sql:  "SELECT o.id AS pk, o.b AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+		},
+		{
+			name: "order_by_varbinary_uca0900_validating_cast",
+			sql:  "SELECT o.id AS pk, o.b AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+		},
+		{
+			name: "order_by_binary_collated_col_to_general_ci",
+			sql:  "SELECT o.id AS pk, o.c COLLATE binary AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+		},
+		{
+			name: "order_by_volatile_nextval_alias",
+			sql:  "SELECT o.id AS pk, NEXTVAL('r18_s') AS k, " + fallibleScalar + " AS s FROM r18_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildSingleStmt(mock, t, tc.sql)
+			require.Error(t, err, tc.sql)
+			require.Contains(t, err.Error(), "correlated set", tc.sql)
+		})
+	}
+}
