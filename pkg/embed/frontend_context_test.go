@@ -282,6 +282,28 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				}
 			}
 		})
+		t.Run("wide products with negative operands", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			// Both coefficients end in a negative low limb. Neither fits in
+			// int64, even when the low limb alone would also fit in int32.
+			var small, large string
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ cast('-18446744073709551617' as decimal(38,0)) * (1/2),
+ (1/2) * cast('-18446744078004518912' as decimal(38,0))`).Scan(&small, &large))
+			require.Equal(t, "-9223372036854775808.5000", small)
+			require.Equal(t, "-9223372039002259456.0000", large)
+		})
+		t.Run("aggregates after scale alignment", func(t *testing.T) {
+			exec(t, "create table amounts (d decimal(38,0))")
+			exec(t, "insert into amounts values (1),(3)")
+			var variance, deviation, median float64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select variance(d+0.5), stddev(d-0.5), median(d+0.5) from amounts").
+				Scan(&variance, &deviation, &median))
+			require.Equal(t, 1.0, variance)
+			require.Equal(t, 1.0, deviation)
+			require.Equal(t, 2.5, median)
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// The first coefficient reaches 10^38; the second exceeds 128 bits.

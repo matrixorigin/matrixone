@@ -387,12 +387,16 @@ func TestDecimal256Format(t *testing.T) {
 	}
 }
 
-func TestDecimal256ToFloat64NegativeScale(t *testing.T) {
-	x := Decimal256FromInt64(123)
-	if got := Decimal256ToFloat64(x, -2); got != 12300 {
-		t.Fatalf("unexpected Decimal256ToFloat64 result: %v", got)
+func TestDecimal256ToFloat64(t *testing.T) {
+	require.Equal(t, 12300.0, Decimal256ToFloat64(Decimal256FromInt64(123), -2))
+	for _, bit := range []int{127, 128, 200} {
+		x := Decimal256{B0_63: 1}.Left(bit)
+		want := math.Ldexp(1, bit) / 10
+		require.Equal(t, want, Decimal256ToFloat64(x, 1))
+		require.Equal(t, -want, Decimal256ToFloat64(x.Minus(), 1))
 	}
 }
+
 func TestCompare64(t *testing.T) {
 	x := Decimal64(0)
 	y := ^x

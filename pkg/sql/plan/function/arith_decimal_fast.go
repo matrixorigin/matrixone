@@ -1407,25 +1407,26 @@ func d64AllFitInt32(vs []types.Decimal64) bool {
 	return or == 0
 }
 
-// d256AllFitInt64 checks whether every D256 element fits in int64 range.
-// True when B64_127, B128_191, B192_255 are all sign extension of B0_63 bit 63.
+// Each upper limb must independently match the sign extension of bit 63.
+// Compare before combining the differences. In Go, | and ^ have equal precedence.
+func d256Excess64(x *types.Decimal256) uint64 {
+	ext := uint64(int64(x.B0_63) >> 63)
+	return (x.B64_127 ^ ext) | (x.B128_191 ^ ext) | (x.B192_255 ^ ext)
+}
+
 func d256AllFitInt64(vs []types.Decimal256, n int) bool {
 	for i := 0; i < n; i++ {
-		signExt := uint64(int64(vs[i].B0_63) >> 63)
-		if vs[i].B64_127^signExt|vs[i].B128_191^signExt|vs[i].B192_255^signExt != 0 {
+		if d256Excess64(&vs[i]) != 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// d256AllFitInt32 checks whether every D256 element fits in int32 range [-2^31, 2^31-1].
-// Uses OR-reduce: upper limbs must be sign extension AND B0_63 must fit in int32.
 func d256AllFitInt32(vs []types.Decimal256, n int) bool {
 	var or uint64
 	for i := 0; i < n; i++ {
-		signExt := uint64(int64(vs[i].B0_63) >> 63)
-		or |= vs[i].B64_127 ^ signExt | vs[i].B128_191 ^ signExt | vs[i].B192_255 ^ signExt
+		or |= d256Excess64(&vs[i])
 		or |= (vs[i].B0_63 + 0x80000000) >> 32
 	}
 	return or == 0

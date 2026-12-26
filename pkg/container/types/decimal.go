@@ -1669,6 +1669,10 @@ func Decimal64ToFloat64(x Decimal64, scale int32) float64 {
 		x = x.Minus()
 	}
 	y := float64(x)
+	return scaleDecimalFloat64(y, scale, signx)
+}
+
+func scaleDecimalFloat64(y float64, scale int32, signx bool) float64 {
 	for scale > 19 {
 		scale -= 19
 		y /= float64(Pow10[19])
@@ -1695,23 +1699,7 @@ func Decimal128ToFloat64(x Decimal128, scale int32) float64 {
 	}
 	y := float64(x.B64_127) * FloatHigh
 	y += float64(x.B0_63)
-	for scale > 19 {
-		scale -= 19
-		y /= float64(Pow10[19])
-	}
-	if scale >= 0 {
-		y /= float64(Pow10[scale])
-	} else {
-		for scale < -19 {
-			scale += 19
-			y *= float64(Pow10[19])
-		}
-		y *= float64(Pow10[-scale])
-	}
-	if signx {
-		y = -y
-	}
-	return y
+	return scaleDecimalFloat64(y, scale, signx)
 }
 
 func Decimal64FromFloat64(x float64, width, scale int32) (y Decimal64, err error) {
@@ -1859,15 +1847,12 @@ func Decimal256ToFloat64(x Decimal256, scale int32) float64 {
 	if sign {
 		x = x.Minus()
 	}
-	for x.B128_191 != 0 || x.B192_255 != 0 {
-		x, _ = x.Scale(-1)
-		scale--
-	}
-	y := Decimal128ToFloat64(Decimal128{x.B0_63, x.B64_127}, scale)
-	if sign {
-		y = -y
-	}
-	return y
+	// All four limbs are unsigned after taking the magnitude. In
+	// particular, bit 127 is not a sign bit, even if the high half is zero.
+	y := float64(x.B192_255)*FloatHigh + float64(x.B128_191)
+	y = y*FloatHigh + float64(x.B64_127)
+	y = y*FloatHigh + float64(x.B0_63)
+	return scaleDecimalFloat64(y, scale, sign)
 }
 
 func Parse64(x string) (y Decimal64, scale int32, err error) {

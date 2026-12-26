@@ -4969,6 +4969,16 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				return nil, err
 			}
 		}
+	case "median", "approx_percentile":
+		// Order statistics have DECIMAL128 kernels. Accept a wider
+		// intermediate only if its coefficient fits without rounding.
+		if len(args) > 0 && args[0].Typ.Id == int32(types.T_decimal256) && args[0].Typ.Scale <= 38 {
+			target := types.New(types.T_decimal128, 38, args[0].Typ.Scale)
+			args[0], err = appendCastBeforeExprWithOverload(ctx, args[0], makePlan2Type(&target), function.ExactDecimalCastOverload)
+			if err != nil {
+				return nil, err
+			}
+		}
 	case "bit_and", "bit_or", "bit_xor":
 		if len(args) == 0 {
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
