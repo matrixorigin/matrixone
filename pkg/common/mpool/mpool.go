@@ -1069,6 +1069,17 @@ func GlobalCap() int64 {
 	return n
 }
 
+// ClampToGlobalCap returns cap, or the global cap if cap is larger.
+// NewMPool rejects a cap above the global cap, so callers that use a large
+// default (for example 1 TB) clamp it first to keep a smaller [limit] memory
+// from making them fail.
+func ClampToGlobalCap(cap int64) int64 {
+	if g := GlobalCap(); cap > g {
+		return g
+	}
+	return cap
+}
+
 // tryReserveOffHeap admits a validated, positive size without overflowing the
 // counter. A limit below the current usage rejects further reservations.
 func tryReserveOffHeap(used *atomic.Int64, limit, size int64) bool {
