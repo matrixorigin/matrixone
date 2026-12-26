@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,30 +63,53 @@ func TestUTImpact(t *testing.T) {
 	git("init", "-q")
 	write("go.mod", "module example.org/m\n\ngo 1.22\n")
 	write("lib/lib.go", "package lib\n")
+	write("untested/code.go", "package untested\n")
 	write("helper/helper.go", "package helper\nimport _ \"example.org/m/lib\"\n")
 	write("app/app.go", "package app\n")
 	write("app/external_test.go", "//go:build race && matrixone_test\n\npackage app_test\nimport _ \"example.org/m/helper\"\n")
 	write("app/app_test.go", "package app\n")
 	write("client/client.go", "package client\nimport _ \"example.org/m/app\"\n")
 	write("client/client_test.go", "package client\n")
+	// These test-only source dependencies have no import edges. Mirror the
+	// paths of the real readers, including the repository-wide import audit.
+	write("pkg/iceberg/api/import_boundary_test.go", "package api\n")
+	write("pkg/util/sysview/data.go", "package sysview\nconst Reserved = 1\n")
+	write("pkg/util/sysview/data_test.go", "package sysview\n")
+	write("pkg/sql/parsers/dialect/mysql/keyword_policy_test.go", `package mysql
+import ("os"; "testing")
+func TestPolicy(t *testing.T) {
+	if _, err := os.ReadFile("../../../../util/sysview/data.go"); err != nil { t.Fatal(err) }
+}
+`)
+	write("pkg/frontend/data_branch_snapshot_test.go", "package frontend\n")
+	write("pkg/fileservice/sql_file_access_source_test.go", "package fileservice\n")
+	write("pkg/sql/plan/build_show.go", "package plan\n")
+	write("pkg/sql/plan/other_test.go", "package plan\n")
+	inventory := []string{"untested", "lib", "app", "client", "pkg/util/sysview", "pkg/sql/parsers/dialect/mysql",
+		"pkg/sql/plan", "pkg/frontend", "pkg/fileservice", "pkg/iceberg/api"}
 	git("add", ".")
 	git("commit", "-qm", "fixture")
 	base := git("rev-parse", "HEAD")
-	check := func(ref, head, want string) {
+	check := func(ref, head string, want ...string) {
 		t.Helper()
 		write("event.json", fmt.Sprintf(`{"pull_request":{"base":{"sha":%q,"ref":%q,"repo":{"full_name":"matrixorigin/matrixone"}},"head":{"sha":%q}}}`, base, ref, head))
 		cmd := exec.Command("python3", script, "matrixone_test")
 		cmd.Dir = dir
-		cmd.Stdin = strings.NewReader("example.org/m/lib\nexample.org/m/app\nexample.org/m/client\n")
+		scope := func(pkgs []string) string {
+			const prefix = "example.org/m/"
+			return prefix + strings.Join(pkgs, "\n"+prefix) + "\n"
+		}
+		cmd.Stdin = strings.NewReader(scope(inventory))
 		out, err := cmd.Output()
-		if want == "" {
+		if len(want) == 0 {
 			if err == nil || len(out) > 0 {
 				t.Fatalf("expected full fallback, got %q, %v", out, err)
 			}
 			return
 		}
-		if err != nil || strings.TrimSpace(string(out)) != want {
-			t.Fatalf("scope %q, want %q, err=%v", out, want, err)
+		want = append(want, "pkg/iceberg/api")
+		if err != nil || string(out) != scope(want) {
+			t.Fatalf("scope %q, want %q, err=%v", out, scope(want), err)
 		}
 	}
 	change := func(path, text string) string {
@@ -96,20 +120,37 @@ func TestUTImpact(t *testing.T) {
 		return git("rev-parse", "HEAD")
 	}
 	head := change("app/app_test.go", "package app\n// changed\n")
-	check("4.2-dev", head, "example.org/m/app")
-	check("main", head, "")
-	check("4.2-dev", base, "")
+	check("4.2-dev", head, "app")
+	check("main", head)
+	check("4.2-dev", base)
 	base = head
 	head = change("lib/lib.go", "package lib\n// changed\n")
-	check("4.2-dev", head, "example.org/m/lib\nexample.org/m/app")
+	check("4.2-dev", head, "lib", "app")
 	base = head
 	head = change("app/app.go", "package app\n// changed\n")
-	check("4.2-dev", head, "example.org/m/app\nexample.org/m/client")
+	check("4.2-dev", head, "app", "client")
 	write("client/dirty.go", "package client\n")
-	check("4.2-dev", head, "")
+	check("4.2-dev", head)
 	if err := os.Remove(filepath.Join(dir, "client/dirty.go")); err != nil {
 		t.Fatal(err)
 	}
-	check("4.2-dev", change("hidden_windows.go", "package hidden\n"), "")
-	check("4.2-dev", change("fixture.test", "select 1;"), "")
+	base = head
+	head = change("pkg/util/sysview/data.go", "package sysview\nconst Reserved = 0\n")
+	check("4.2-dev", head, "pkg/util/sysview", "pkg/sql/parsers/dialect/mysql")
+	base = head
+	head = change("pkg/sql/plan/build_show.go", "package plan\n// changed\n")
+	check("4.2-dev", head, "pkg/sql/plan", "pkg/frontend", "pkg/fileservice")
+	base = head
+	head = change("pkg/sql/plan/other_test.go", "package plan\n// changed\n")
+	check("4.2-dev", head, "pkg/sql/plan")
+	base = head
+	check("4.2-dev", change("untested/code.go", "package untested\n// changed\n"))
+	base = git("rev-parse", "HEAD")
+	check("4.2-dev", change("hidden_windows.go", "package hidden\n"))
+	base = git("rev-parse", "HEAD")
+	check("4.2-dev", change("fixture.test", "select 1;"))
+	// A missing reader must not silently narrow the scope.
+	base = git("rev-parse", "HEAD")
+	inventory = slices.DeleteFunc(inventory, func(pkg string) bool { return pkg == "pkg/sql/parsers/dialect/mysql" })
+	check("4.2-dev", change("pkg/util/sysview/data.go", "package sysview\nconst Reserved = 1\n"))
 }

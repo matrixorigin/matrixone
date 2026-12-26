@@ -90,10 +90,25 @@ def packages(tags, targets):
             pos += 1
 
 
+def source_readers(changed):
+    """Tests that open Go sources directly, outside the import graph."""
+    # The Iceberg adapter import check walks the repository, including tests.
+    readers = {"pkg/iceberg/api/import_boundary_test.go"}
+    if "pkg/util/sysview/data.go" in changed:
+        readers.add("pkg/sql/parsers/dialect/mysql/keyword_policy_test.go")
+    if "pkg/sql/plan/build_show.go" in changed:
+        readers.add("pkg/frontend/data_branch_snapshot_test.go")
+    if any(path.startswith(("pkg/frontend/", "pkg/sql/")) and not path.endswith("_test.go")
+           for path in changed):
+        readers.add("pkg/fileservice/sql_file_access_source_test.go")
+    return readers
+
+
 def affected(tags, targets, changed):
     reverse, test_users = defaultdict(set), defaultdict(set)
     seen, tests, selected, production = set(), set(), set(), set()
     remaining = set(changed)
+    readers, reader_packages = source_readers(changed), set()
     for node in packages(tags, targets):
         pkg = node["ImportPath"]
         seen.add(pkg)
@@ -111,6 +126,9 @@ def affected(tags, targets, changed):
                       "EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"):
             for name in node.get(field, ()):
                 path = os.path.normpath(os.path.join(directory, name))
+                if field in ("TestGoFiles", "XTestGoFiles") and path in readers and pkg in targets:
+                    readers.remove(path)
+                    reader_packages.add(pkg)
                 if path not in changed:
                     continue
                 if "Embed" in field:
@@ -123,6 +141,8 @@ def affected(tags, targets, changed):
                 else:
                     production.add(pkg)
 
+    if readers:
+        raise ValueError(f"missing source-reading tests: {sorted(readers)}")
     if remaining or not targets.issubset(seen):
         raise ValueError("inactive input or incomplete race graph")
     # A production edit propagates through imports. A test-only edge ends
@@ -136,7 +156,8 @@ def affected(tags, targets, changed):
     selected.update(production & targets)
     if not selected.intersection(tests):
         raise ValueError("no affected tests")
-    return selected
+    # Repository-wide checks must not mask an otherwise empty selection.
+    return selected | reader_packages
 
 
 if __name__ == "__main__":
