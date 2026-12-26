@@ -135,6 +135,15 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 		{4, "select sign(coalesce(-1/32768, 2/32768))", "-1"},
 		{4, "select coalesce(1/3, 1/3) + 0", "0.3333"},
 		{4, "select if(1/32768, 10, 20)", "10"},
+		{4, "select sign(sqrt(1/32768))", "1"},
+		{4, "select sign(sqrt(2/32768))", "1"},
+		{4, "select floor(sqrt(32767/32768))", "0"},
+		{4, "select floor(sqrt(32766/32768))", "0"},
+		{4, "select if(cast(1/32768 as double),10,20)", "10"},
+		{4, "select if(cast(2/32768 as double),10,20)", "10"},
+		{4, "select if(cast(-1/32768 as double),10,20)", "10"},
+		{4, "select if(cast(0/32768 as double),10,20)", "20"},
+		{4, "select if(cast(1/32768 as decimal(10,4)),10,20)", "20"},
 		{4, "select if(2/32768, 10, 20)", "10"},
 		{4, "select if(-1/32768, 10, 20)", "10"},
 		{4, "select if(0/32768, 10, 20)", "20"},
@@ -223,6 +232,8 @@ func formatFoldedNumeric(t *testing.T, e *planpb.Expr) string {
 		return types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}.Format(e.Typ.Scale)
 	case *planpb.Literal_Decimal64Val:
 		return types.Decimal64(v.Decimal64Val.A).Format(e.Typ.Scale)
+	case *planpb.Literal_Dval:
+		return fmt.Sprint(v.Dval)
 	case *planpb.Literal_I64Val:
 		return fmt.Sprint(v.I64Val)
 	default:

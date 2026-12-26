@@ -213,7 +213,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// A nested numeric expression (e.g. ABS) must not round its
 		// division operand before the explicit conversion.
 		previous := b.division
-		b.division = divisionContext{consume: types.T(typ.Id).IsDecimal()}
+		b.division = divisionContext{consume: types.T(typ.Id).IsDecimal() || types.T(typ.Id).IsFloat()}
 		defer func() { b.division = previous }()
 		div := decimalLiteralDivision(exprImpl.Expr)
 		if div != nil && types.T(typ.Id).IsDecimal() {
@@ -3214,7 +3214,12 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 		// A conditional's selected value flows to its consumer, so it keeps the
 		// consumer's numeric context and reports a display type of its own.
 		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
-		if !conditional && (b.division.project || b.division.consume) {
+		// Approximate numeric functions consume the quotient before display rounding.
+		if supportsGenericNumericFunctionContext(name) {
+			outer := b.division
+			b.division = divisionContext{consume: true}
+			defer func() { b.division = outer }()
+		} else if !conditional && (b.division.project || b.division.consume) {
 			outer := b.division
 			b.division = divisionContext{}
 			defer func() { b.division = outer }()
