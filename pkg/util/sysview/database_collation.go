@@ -15,10 +15,12 @@
 package sysview
 
 import (
-	"slices"
+	"context"
 	"strings"
 
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 // DatabaseCollationCharsets maps each collation accepted in a persisted
@@ -54,122 +56,85 @@ const (
 	schemataFallbackCollation = "utf8mb4_0900_ai_ci"
 )
 
-// The view cannot call the SQL parser, so it reads the declared options from
-// mo_database.dat_createsql with regular expressions.
-//
-// Comments are resolved first, as the lexer does. Executable comments such as
-// mysqldump's /*!40100 ... */ keep their text, while ordinary block, #, //
-// and "-- " comments become a space. The same left-to-right pass matches
-// quoted tokens and keeps them, so comment markers inside a quoted name are
-// not treated as comments. Match executable delimiters independently so ordinary
-// comments inside them are consumed as a whole, just as in the scanner.
-//
-// The database name is removed next so that a name such as `collate x` is not
-// read as an option. Each option then takes its last declaration, because a
-// later option overrides an earlier one in the parser. POSIX classes keep
-// backslashes out of the stored view text.
-const (
-	// The scanner verifies matching tags before storing the DDL. A dollar
-	// string ends at the next dollar sign, including for a nonempty tag.
-	schemataDollarDelimiter    = "[$][[:alnum:]_]*[$]"
-	schemataDollarString       = schemataDollarDelimiter + "[^$]*" + schemataDollarDelimiter
-	schemataQuotedPattern      = "(`(?:[^`]|``)*`|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|" + schemataDollarString + ")"
-	schemataLineCommentPattern = "#.*|//.*|--(?:[[:blank:]].*|(?m:$))"
-	schemataCommentPattern     = schemataQuotedPattern +
-		// The scanner consumes the _utf8mb4 introducer before returning
-		// the single-quoted string. Keep that string as one token.
-		"|_utf8mb4[[:space:]]*('(?:[^']|'')*')" +
-		"|/[*]!(?:[0-9]{5})?|[*]/" +
-		"|/[*](?s:.*?)[*]/" +
-		"|" + schemataLineCommentPattern
-	// Only quoted tokens are retained.
-	schemataCommentReplacement = " $1$2 "
-	schemataNamePattern        = "^[[:space:]]*create[[:space:]]+(database|schema)[[:space:]]+" +
-		"(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(`([^`]|``)*`|[^[:space:]/]+)"
+// ExtractDeclaredDatabaseCharsetCollation resolves the persisted DDL for both
+// SHOW CREATE DATABASE and SCHEMATA. Let the parser handle quoted tokens,
+// introducers, escapes and comments before applying the last nonblank options.
+func ExtractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
+	if strings.TrimSpace(createSQL) == "" {
+		return "", "", false
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return "", "", false
+	}
+	defer stmt.Free()
+	cd, ok := stmt.(*tree.CreateDatabase)
+	if !ok || len(cd.CreateOptions) == 0 {
+		return "", "", false
+	}
 
-	// Consume quoted tokens as a unit so option-like text inside a value
-	// cannot become a declaration. The greedy prefix selects the last option.
-	schemataOptionPrefix = "^(?:" + schemataQuotedPattern + "|[^`'\"])*[[:space:]]"
-	// SHOW ignores blank declarations. Keep every other value in full, even
-	// when an unsupported suffix follows a known charset or collation.
-	schemataValuePattern = "(?:" + schemataDollarDelimiter + "[[:space:]]*[^$[:space:]][^$]*" + schemataDollarDelimiter +
-		"|'[[:space:]]*(?:[^'[:space:]]|'')(?:[^']|'')*'|" +
-		"\"[[:space:]]*(?:[^\"[:space:]]|\"\")(?:[^\"]|\"\")*\"|" +
-		"`[[:space:]]*(?:[^`[:space:]]|``)(?:[^`]|``)*`|[^$`'\";[:space:]=][^`'\";[:space:]=]*)"
-	schemataOptionValue         = "(?:[[:space:]]*=[[:space:]]*|[[:space:]]+)" + schemataValuePattern
-	schemataLastCollatePattern  = schemataOptionPrefix + "collate" + schemataOptionValue
-	schemataLastCharsetPattern  = schemataOptionPrefix + "(charset|char(?:acter)?[[:space:]]+set)" + schemataOptionValue
-	schemataTrailingNamePattern = schemataValuePattern + "$"
-	schemataQuoteDelimiter      = "(?:[`'\"]|" + schemataDollarDelimiter + ")"
-	schemataUnquotePattern      = "(?s)^" + schemataQuoteDelimiter + "[[:space:]]*(.*?)[[:space:]]*" + schemataQuoteDelimiter + "$"
-)
+	var rawCharset, rawCollation string
+	for _, opt := range cd.CreateOptions {
+		switch o := opt.(type) {
+		case *tree.CreateOptionCharset:
+			if v := strings.ToLower(strings.TrimSpace(o.Charset)); v != "" {
+				rawCharset = v
+			}
+		case *tree.CreateOptionCollate:
+			if v := strings.ToLower(strings.TrimSpace(o.Collate)); v != "" {
+				rawCollation = v
+			}
+		}
+	}
+	if rawCharset == "" && rawCollation == "" {
+		return "", "", false
+	}
 
-var (
-	schemataOptionsSQL = "regexp_replace(regexp_replace(concat(lower(dat_createsql), ' '), " +
-		sqlquote.String(schemataCommentPattern) + ", " + sqlquote.String(schemataCommentReplacement) + "), " +
-		sqlquote.String(schemataNamePattern) + ", ' ')"
-	schemataCollateSQL = "regexp_replace(" + schemataOptionSQL(schemataLastCollatePattern) + ", '^utf8mb3_', 'utf8_')"
-	schemataCharsetSQL = "regexp_replace(" + schemataOptionSQL(schemataLastCharsetPattern) + ", '^utf8mb3$', 'utf8')"
-)
+	if rawCharset == "utf8mb3" {
+		rawCharset = "utf8"
+	}
+	if strings.HasPrefix(rawCollation, "utf8mb3_") {
+		rawCollation = "utf8_" + strings.TrimPrefix(rawCollation, "utf8mb3_")
+	}
 
-func schemataOptionSQL(pattern string) string {
-	return "regexp_replace(regexp_substr(regexp_substr(opts, " + sqlquote.String(pattern) +
-		"), " + sqlquote.String(schemataTrailingNamePattern) + "), " + sqlquote.String(schemataUnquotePattern) + ", '$1')"
+	if rawCollation != "" {
+		collCharset, valid := DatabaseCollationCharsets[rawCollation]
+		if !valid {
+			return "", "", false
+		}
+		if rawCharset != "" && rawCharset != collCharset {
+			return "", "", false
+		}
+		return collCharset, rawCollation, true
+	}
+
+	defaultCollation, valid := DatabaseCharsetDefaultCollations[rawCharset]
+	if !valid {
+		return "", "", false
+	}
+	return rawCharset, defaultCollation, true
 }
 
-// schemataDefaultsSQL follows extractDeclaredDatabaseCharsetCollation in
-// SHOW CREATE DATABASE. A supported collation wins when the declared charset
-// is absent or matches it. Otherwise a supported charset reports its default
-// collation. Anything else reports the fallback pair.
-func schemataDefaultsSQL(charset bool) string {
-	collations := make([]string, 0, len(DatabaseCollationCharsets))
-	for name := range DatabaseCollationCharsets {
-		collations = append(collations, name)
+// DatabaseDefaultCollation keeps SCHEMATA's historical default for catalog
+// rows with no usable declaration. SHOW omits the options in this case.
+func DatabaseDefaultCollation(ctx context.Context, createSQL string) string {
+	_, coll, ok := ExtractDeclaredDatabaseCharsetCollation(ctx, createSQL)
+	if !ok {
+		return schemataFallbackCollation
 	}
-	slices.Sort(collations)
-	charsets := make([]string, 0, len(DatabaseCharsetDefaultCollations))
-	for name := range DatabaseCharsetDefaultCollations {
-		charsets = append(charsets, name)
-	}
-	slices.Sort(charsets)
-
-	fallback := schemataFallbackCollation
-	if charset {
-		fallback = schemataFallbackCharset
-	}
-	// coalesce keeps the column NOT NULL, as in MySQL; CASE alone is nullable.
-	var sql strings.Builder
-	sql.WriteString("cast(coalesce(case")
-	for _, name := range collations {
-		cs := DatabaseCollationCharsets[name]
-		result := name
-		if charset {
-			result = cs
-		}
-		sql.WriteString(" when coll = " + sqlquote.String(name) +
-			" and (cs is null or cs = " + sqlquote.String(cs) + ") then " + sqlquote.String(result))
-	}
-	sql.WriteString(" when coll is null then case cs")
-	for _, cs := range charsets {
-		result := DatabaseCharsetDefaultCollations[cs]
-		if charset {
-			result = cs
-		}
-		sql.WriteString(" when " + sqlquote.String(cs) + " then " + sqlquote.String(result))
-	}
-	sql.WriteString(" end end, " + sqlquote.String(fallback) + ") as varchar(64))")
-	return sql.String()
+	return coll
 }
 
 func informationSchemaSchemataDDL() string {
+	// All supported collation names start with their charset, including
+	// "binary" which has no suffix. Keep both columns non-null for NULL DDL.
 	return "CREATE VIEW information_schema.SCHEMATA AS SELECT " +
 		"'def' AS CATALOG_NAME," +
 		"datname AS SCHEMA_NAME," +
-		schemataDefaultsSQL(true) + " AS DEFAULT_CHARACTER_SET_NAME," +
-		schemataDefaultsSQL(false) + " AS DEFAULT_COLLATION_NAME," +
+		"cast(coalesce(substring_index(coll, '_', 1), '" + schemataFallbackCharset + "') as varchar(64)) AS DEFAULT_CHARACTER_SET_NAME," +
+		"cast(coalesce(coll, '" + schemataFallbackCollation + "') as varchar(64)) AS DEFAULT_COLLATION_NAME," +
 		"if(true, NULL, '') AS SQL_PATH," +
 		"cast('NO' as varchar(3)) AS DEFAULT_ENCRYPTION " +
-		"FROM (SELECT datname, " + schemataCollateSQL + " AS coll, " + schemataCharsetSQL + " AS cs " +
-		"FROM (SELECT datname, " + schemataOptionsSQL + " AS opts " +
-		"FROM mo_catalog.mo_database where account_id = current_account_id() or (account_id = 0 and datname in ('mo_catalog'))) o) d"
+		"FROM (SELECT datname, _mo_database_collation(dat_createsql) AS coll " +
+		"FROM mo_catalog.mo_database where account_id = current_account_id() or (account_id = 0 and datname in ('mo_catalog'))) d"
 }

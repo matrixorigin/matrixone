@@ -82,7 +82,7 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 	createSql := "CREATE DATABASE " + sqlquote.Ident(name)
 	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
 		if rawCreateSQL, err := getter.GetDatabaseCreateSql(name, snapshot); err == nil && rawCreateSQL != "" {
-			if charset, collation, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
+			if charset, collation, ok := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
 				createSql = fmt.Sprintf("%s /*!40100 DEFAULT CHARACTER SET %s COLLATE %s */", createSql, charset, collation)
 			}
 		}
@@ -95,62 +95,6 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 
 type databaseCreateSQLGetter interface {
 	GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error)
-}
-
-func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
-	if strings.TrimSpace(createSQL) == "" {
-		return "", "", false
-	}
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
-	if err != nil {
-		return "", "", false
-	}
-	defer stmt.Free()
-	cd, ok := stmt.(*tree.CreateDatabase)
-	if !ok || len(cd.CreateOptions) == 0 {
-		return "", "", false
-	}
-
-	var rawCharset, rawCollation string
-	for _, opt := range cd.CreateOptions {
-		switch o := opt.(type) {
-		case *tree.CreateOptionCharset:
-			if v := strings.ToLower(strings.TrimSpace(o.Charset)); v != "" {
-				rawCharset = v
-			}
-		case *tree.CreateOptionCollate:
-			if v := strings.ToLower(strings.TrimSpace(o.Collate)); v != "" {
-				rawCollation = v
-			}
-		}
-	}
-	if rawCharset == "" && rawCollation == "" {
-		return "", "", false
-	}
-
-	if rawCharset == "utf8mb3" {
-		rawCharset = "utf8"
-	}
-	if strings.HasPrefix(rawCollation, "utf8mb3_") {
-		rawCollation = "utf8_" + strings.TrimPrefix(rawCollation, "utf8mb3_")
-	}
-
-	if rawCollation != "" {
-		collCharset, valid := sysview.DatabaseCollationCharsets[rawCollation]
-		if !valid {
-			return "", "", false
-		}
-		if rawCharset != "" && rawCharset != collCharset {
-			return "", "", false
-		}
-		return collCharset, rawCollation, true
-	}
-
-	defaultCollation, valid := sysview.DatabaseCharsetDefaultCollations[rawCharset]
-	if !valid {
-		return "", "", false
-	}
-	return rawCharset, defaultCollation, true
 }
 
 type restoreTableMetadataKey struct{}

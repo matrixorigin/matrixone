@@ -18,7 +18,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -28,21 +27,10 @@ func TestInformationSchemaSchemataDDLReadsDeclaredDefaults(t *testing.T) {
 	require.Equal(t, informationSchemaSchemataDDL(), ddl, "the DDL must be deterministic for upgrade checks")
 	assert.Contains(t, InitInformationSchemaSysTables, ddl)
 	assert.True(t, strings.HasPrefix(ddl, "CREATE VIEW information_schema.SCHEMATA AS SELECT "))
-	assert.Contains(t, ddl, "lower(dat_createsql)")
+	assert.Contains(t, ddl, "_mo_database_collation(dat_createsql) AS coll")
 	assert.Contains(t, ddl, "FROM mo_catalog.mo_database where account_id = current_account_id() or (account_id = 0 and datname in ('mo_catalog'))")
-	// Backslashes would be reinterpreted when the stored view is re-parsed.
-	assert.NotContains(t, ddl, `\`)
-
-	for name, cs := range DatabaseCollationCharsets {
-		assert.Contains(t, ddl, "when coll = '"+name+"' and (cs is null or cs = '"+cs+"') then '"+name+"'")
-		assert.Contains(t, ddl, "when coll = '"+name+"' and (cs is null or cs = '"+cs+"') then '"+cs+"'")
-	}
-	for cs, name := range DatabaseCharsetDefaultCollations {
-		assert.Contains(t, ddl, "when '"+cs+"' then '"+name+"'")
-		assert.Contains(t, ddl, "when '"+cs+"' then '"+cs+"'")
-	}
-	assert.Contains(t, ddl, "end end, 'utf8mb4') as varchar(64)) AS DEFAULT_CHARACTER_SET_NAME")
-	assert.Contains(t, ddl, "end end, 'utf8mb4_0900_ai_ci') as varchar(64)) AS DEFAULT_COLLATION_NAME")
+	assert.Contains(t, ddl, "coalesce(substring_index(coll, '_', 1), 'utf8mb4') as varchar(64)) AS DEFAULT_CHARACTER_SET_NAME")
+	assert.Contains(t, ddl, "coalesce(coll, 'utf8mb4_0900_ai_ci') as varchar(64)) AS DEFAULT_COLLATION_NAME")
 }
 
 func TestDatabaseCollationMapsAreAdvertised(t *testing.T) {
@@ -52,46 +40,12 @@ func TestDatabaseCollationMapsAreAdvertised(t *testing.T) {
 	}
 	for name, cs := range DatabaseCollationCharsets {
 		require.Equal(t, advertised[name], cs, name)
+		prefix, _, _ := strings.Cut(name, "_")
+		require.Equal(t, cs, prefix, name)
 	}
 	for cs, name := range DatabaseCharsetDefaultCollations {
 		require.Equal(t, cs, DatabaseCollationCharsets[name], cs)
 	}
-}
-
-// schemataViewDefaults evaluates the view's patterns in the order the view
-// applies them, with the engine and line mode used by regexp_replace and
-// regexp_substr, and then applies the CASE mapping.
-func schemataViewDefaults(t *testing.T, createSQL string) (string, string) {
-	t.Helper()
-	compile := func(pattern string) *regexp.Regexp {
-		re, err := regexp.CompileWithLineMode(pattern, regexp.UnixLines)
-		require.NoError(t, err, pattern)
-		return re
-	}
-	opts := compile(schemataCommentPattern).ReplaceAllString(strings.ToLower(createSQL)+" ", schemataCommentReplacement)
-	opts = compile(schemataNamePattern).ReplaceAllString(opts, " ")
-	last := func(pattern string) (string, bool) {
-		prefix := compile(pattern).FindStringIndex(opts)
-		if prefix == nil {
-			return "", false
-		}
-		value := compile(schemataTrailingNamePattern).FindString(opts[:prefix[1]])
-		return compile(schemataUnquotePattern).ReplaceAllString(value, "$1"), true
-	}
-	coll, hasColl := last(schemataLastCollatePattern)
-	cs, hasCS := last(schemataLastCharsetPattern)
-	coll = strings.Replace(coll, "utf8mb3_", "utf8_", 1)
-	if cs == "utf8mb3" {
-		cs = "utf8"
-	}
-	if hasColl {
-		if collCS, ok := DatabaseCollationCharsets[coll]; ok && (!hasCS || cs == collCS) {
-			return collCS, coll
-		}
-	} else if name, ok := DatabaseCharsetDefaultCollations[cs]; ok && hasCS {
-		return cs, name
-	}
-	return schemataFallbackCharset, schemataFallbackCollation
 }
 
 func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
@@ -99,6 +53,9 @@ func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
 		sql, cs, coll string
 	}{
 		{"create database d", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d charset $utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{"create database d collate $$x collate utf8mb4_bin $$", "utf8mb4", "utf8mb4_0900_ai_ci"},
+		{`create database d charset utf8 collate _utf8mb4'utf8_bin\t'`, "utf8", "utf8_bin"},
 		{"create database d collate = 'UTF8MB4_BIN'", "utf8mb4", "utf8mb4_bin"},
 		{"create database d default charset = utf8", "utf8", "utf8_general_ci"},
 		{"create database d collate utf8mb3_bin", "utf8", "utf8_bin"},
@@ -161,7 +118,8 @@ func TestSchemataDefaultsFollowDeclaredOptions(t *testing.T) {
 		{"create database d collate utf8mb4_bin collate utf8mb4_unicode_ci", "utf8mb4", "utf8mb4_unicode_ci"},
 		{"create database d charset binary charset utf8", "utf8", "utf8_general_ci"},
 	} {
-		cs, coll := schemataViewDefaults(t, tc.sql)
+		coll := DatabaseDefaultCollation(t.Context(), tc.sql)
+		cs, _, _ := strings.Cut(coll, "_")
 		assert.Equal(t, []string{tc.cs, tc.coll}, []string{cs, coll}, tc.sql)
 	}
 }

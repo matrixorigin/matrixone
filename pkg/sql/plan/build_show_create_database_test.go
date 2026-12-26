@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
 func TestShowCreateDatabasePreservesDeclaredCharsetCollation(t *testing.T) {
@@ -124,7 +125,7 @@ func TestBuildCreateDatabasePopulatesSqlFallback(t *testing.T) {
 	p, err := BuildPlan(ctx, cd, false)
 	require.NoError(t, err)
 	gotSQL := p.GetDdl().GetCreateDatabase().GetSql()
-	cs, coll, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), gotSQL)
+	cs, coll, ok := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), gotSQL)
 	require.True(t, ok)
 	require.Equal(t, "utf8mb4", cs)
 	require.Equal(t, "utf8mb4_0900_ai_ci", coll)
@@ -180,7 +181,7 @@ func TestExtractDeclaredDatabaseCharsetCollationNormalization(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			charset, collation, ok := extractDeclaredDatabaseCharsetCollation(context.Background(), tc.createSQL)
+			charset, collation, ok := sysview.ExtractDeclaredDatabaseCharsetCollation(context.Background(), tc.createSQL)
 			require.Equal(t, tc.wantOK, ok)
 			require.Equal(t, tc.wantCharset, charset)
 			require.Equal(t, tc.wantCollation, collation)

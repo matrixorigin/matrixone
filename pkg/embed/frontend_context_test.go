@@ -1205,3 +1205,46 @@ func TestShowGrantsIncludesDirectAndRolePrivileges(t *testing.T) {
 		require.ElementsMatch(t, inherited, grants())
 	})
 }
+
+func TestSchemataMatchesShowCreateDatabase(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		for _, tc := range []struct {
+			name, options, charset, collation string
+			declared                          bool
+		}{
+			{"sc_bare", "charset $utf8 collate utf8mb4_bin", "utf8mb4", "utf8mb4_0900_ai_ci", false},
+			{"sc_opaque", "collate $$x collate utf8mb4_bin $$", "utf8mb4", "utf8mb4_0900_ai_ci", false},
+			{"sc_decoded", `charset utf8 collate _utf8mb4'utf8_bin\t'`, "utf8", "utf8_bin", true},
+			{"sc_quoted", "collate $tag$utf8mb4_bin$tag$", "utf8mb4", "utf8mb4_bin", true},
+			{"sc_binary", "character set binary", "binary", "binary", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := db.ExecContext(ctx, "create database "+tc.name+" "+tc.options)
+				require.NoError(t, err)
+				defer func() {
+					_, err := db.ExecContext(ctx, "drop database "+tc.name)
+					require.NoError(t, err)
+				}()
+				var name, ddl, charset, collation string
+				require.NoError(t, db.QueryRowContext(ctx, "show create database "+tc.name).Scan(&name, &ddl))
+				require.NoError(t, db.QueryRowContext(ctx, "select default_character_set_name, default_collation_name "+
+					"from information_schema.schemata where schema_name = ?", tc.name).Scan(&charset, &collation))
+				require.Equal(t, tc.charset, charset)
+				require.Equal(t, tc.collation, collation)
+				if tc.declared {
+					require.Contains(t, ddl, "CHARACTER SET "+charset+" COLLATE "+collation)
+				} else {
+					require.NotContains(t, ddl, " COLLATE ")
+				}
+			})
+		}
+	})
+}
