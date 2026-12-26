@@ -3487,20 +3487,15 @@ func TestCollationU0000R18DeferredPaginationCollatedOrder(t *testing.T) {
 			require.NoError(t, err, "R17-M1: %s", tc.sql)
 			assertNoPlannerOnlyCollationInPlan(t, p)
 
-			// Verify pre-pagination SORT with LIMIT exists beneath the scalar JOIN
-			// and the collated sort key function is materialized cleanly.
+			// Verify pre-pagination SORT with LIMIT exists on the driving child
+			// beneath the scalar JOIN and the collated sort key function is
+			// materialized on that pre-pagination SORT.
 			q := p.GetQuery()
 			require.NotNil(t, q)
-			hasLimitedSort := false
-			for _, node := range q.Nodes {
-				if node.NodeType == planpb.Node_SORT && node.Limit != nil {
-					hasLimitedSort = true
-					break
-				}
-			}
-			require.True(t, hasLimitedSort, "expected pre-pagination SORT+LIMIT in plan for %s", tc.sql)
-			require.GreaterOrEqual(t, countReachablePlanFuncOccurrences(p, tc.wantKeyFunc), 1,
-				"expected %s sort key in plan for %s", tc.wantKeyFunc, tc.sql)
+			drivingSort := findDrivingSortBelowScalarJoin(q)
+			require.NotNil(t, drivingSort, "expected pre-pagination SORT+LIMIT on driving child of scalar JOIN for %s", tc.sql)
+			require.True(t, orderByContainsPlanFunc(drivingSort, tc.wantKeyFunc),
+				"expected %s sort key on driving pre-pagination SORT for %s", tc.wantKeyFunc, tc.sql)
 		})
 	}
 
@@ -3541,4 +3536,350 @@ func TestCollationU0000R18DeferredPaginationCollatedOrder(t *testing.T) {
 			require.Contains(t, err.Error(), "correlated set", tc.sql)
 		})
 	}
+}
+
+func findDrivingSortBelowScalarJoin(q *planpb.Query) *planpb.Node {
+	if q == nil || len(q.Steps) == 0 {
+		return nil
+	}
+	visited := make(map[int32]bool)
+	var findDriving func(id int32, belowScalarJoin bool) *planpb.Node
+	findDriving = func(id int32, belowScalarJoin bool) *planpb.Node {
+		if id < 0 || int(id) >= len(q.Nodes) || visited[id] {
+			return nil
+		}
+		visited[id] = true
+		node := q.Nodes[id]
+		if node == nil {
+			return nil
+		}
+		if belowScalarJoin {
+			if node.NodeType == planpb.Node_SORT && (node.Limit != nil || node.Offset != nil) {
+				return node
+			}
+			for _, child := range node.Children {
+				if found := findDriving(child, true); found != nil {
+					return found
+				}
+			}
+			return nil
+		}
+		if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_SINGLE && len(node.Children) == 2 {
+			drivingChild := node.Children[0]
+			if node.IsRightJoin {
+				drivingChild = node.Children[1]
+			}
+			return findDriving(drivingChild, true)
+		}
+		for _, child := range node.Children {
+			if found := findDriving(child, false); found != nil {
+				return found
+			}
+		}
+		return nil
+	}
+	return findDriving(q.Steps[len(q.Steps)-1], false)
+}
+
+func exprContainsPlanFunc(expr *planpb.Expr, funcName string) bool {
+	if expr == nil {
+		return false
+	}
+	fn := expr.GetF()
+	if fn == nil {
+		return false
+	}
+	if fn.Func != nil && fn.Func.ObjName == funcName {
+		return true
+	}
+	for _, arg := range fn.Args {
+		if exprContainsPlanFunc(arg, funcName) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderByContainsPlanFunc(sortNode *planpb.Node, funcName string) bool {
+	if sortNode == nil {
+		return false
+	}
+	for _, ob := range sortNode.OrderBy {
+		if exprContainsPlanFunc(ob.GetExpr(), funcName) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderByHasUCAWrappedCharCast(sortNode *planpb.Node, ucaFuncName string) bool {
+	if sortNode == nil {
+		return false
+	}
+	for _, ob := range sortNode.OrderBy {
+		fn := ob.GetExpr().GetF()
+		if fn == nil || fn.Func == nil || fn.Func.ObjName != ucaFuncName || len(fn.Args) != 1 {
+			continue
+		}
+		castFn := fn.Args[0].GetF()
+		if castFn != nil && castFn.Func != nil && castFn.Func.ObjName == "cast" &&
+			len(castFn.Args) == 2 && castFn.Args[0].GetCol() != nil &&
+			types.T(castFn.Args[0].Typ.Id) == types.T_char &&
+			castFn.Args[1].GetT() != nil && types.T(castFn.Args[1].Typ.Id) == types.T_varchar {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCollationU0000R19CharUCAAndDerivedBinaryPagination(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	register := func(name, ddl string, tblID uint64) {
+		pDDL, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err)
+		td := pDDL.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		td.TableType = catalog.SystemOrdinaryRel
+		td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+		for i, col := range td.Cols {
+			if col.Primary {
+				col.Typ.NotNullable = true
+			}
+			td.Name2ColIndex[col.Name] = int32(i)
+		}
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+	register("r19_page_char", "CREATE TABLE r19_page_char (id INT PRIMARY KEY, grp INT, c CHAR(16) COLLATE utf8mb4_bin, txt TEXT COLLATE utf8mb4_bin, v VARCHAR(16) COLLATE utf8mb4_bin, b VARBINARY(16))", 9470)
+	register("r19_page_inner", "CREATE TABLE r19_page_inner (id INT PRIMARY KEY, v BIGINT)", 9471)
+
+	const fallibleScalar = "(SELECT i.v+i.v FROM r19_page_inner i WHERE i.id=o.id UNION SELECT i.v+i.v FROM r19_page_inner i WHERE i.id=o.id)"
+	const totalScalar = "(SELECT i.v FROM r19_page_inner i WHERE i.id=o.id UNION SELECT i.v FROM r19_page_inner i WHERE i.id=o.id)"
+
+	// R18-M1: CHAR(16) under both unary UCA order keys wraps the source column in
+	// a lossless implicit cast to VARCHAR(65535); preserve that wrapper and keep
+	// safe pre-pagination on the driving side of the scalar JOIN.
+	t.Run("R18_M1_char_uca_positive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			sql            string
+			wantKeyFunc    string
+			expectCharCast bool
+		}{
+			{
+				name:           "exact_r18_m1_char_uca0900",
+				sql:            "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+				wantKeyFunc:    "_uca0900_ai_ci_key",
+				expectCharCast: true,
+			},
+			{
+				name:           "char_unicode_ci",
+				sql:            "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_unicode_ci LIMIT 1",
+				wantKeyFunc:    "_unicode_ci_order_key",
+				expectCharCast: true,
+			},
+			{
+				name:           "char_unselected_uca0900",
+				sql:            "SELECT o.id AS pk, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, o.c COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+				wantKeyFunc:    "_uca0900_ai_ci_key",
+				expectCharCast: true,
+			},
+			{
+				name:           "char_unselected_unicode_ci",
+				sql:            "SELECT o.id AS pk, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, o.c COLLATE utf8mb4_unicode_ci LIMIT 1",
+				wantKeyFunc:    "_unicode_ci_order_key",
+				expectCharCast: true,
+			},
+			{
+				name:           "char_uca0900_offset_1",
+				sql:            "SELECT o.id AS pk, o.c AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1 OFFSET 1",
+				wantKeyFunc:    "_uca0900_ai_ci_key",
+				expectCharCast: true,
+			},
+			{
+				name:           "char_derived_forwarded_uca0900",
+				sql:            "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, c FROM r19_page_char) AS o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+				wantKeyFunc:    "_uca0900_ai_ci_key",
+				expectCharCast: true,
+			},
+			{
+				name:        "text_native_general_ci",
+				sql:         "SELECT o.id AS pk, o.txt AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+				wantKeyFunc: "cast",
+			},
+			{
+				name:        "text_native_bin",
+				sql:         "SELECT o.id AS pk, o.txt AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1",
+				wantKeyFunc: "cast",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				drivingSort := findDrivingSortBelowScalarJoin(p.GetQuery())
+				require.NotNil(t, drivingSort, "expected pre-pagination SORT+LIMIT below scalar JOIN for %s", tc.sql)
+				require.True(t, orderByContainsPlanFunc(drivingSort, tc.wantKeyFunc),
+					"expected %s on driving pre-pagination SORT for %s", tc.wantKeyFunc, tc.sql)
+				if tc.expectCharCast {
+					require.True(t, orderByHasUCAWrappedCharCast(drivingSort, tc.wantKeyFunc),
+						"expected preserved CHAR->VARCHAR cast inside %s on driving SORT for %s", tc.wantKeyFunc, tc.sql)
+				}
+			})
+		}
+	})
+
+	// TEXT -> VARCHAR(65535) under unary UCA keys is narrowing and may throw 1406
+	// on long TEXT values, so it MUST retain the fail-closed correlated-set guard.
+	t.Run("R18_M1_text_uca_narrowing_guarded", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{
+				name: "text_uca0900_fail_closed",
+				sql:  "SELECT o.id AS pk, o.txt AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+			},
+			{
+				name: "text_unicode_ci_fail_closed",
+				sql:  "SELECT o.id AS pk, o.txt AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_unicode_ci LIMIT 1",
+			},
+			{
+				name: "varbinary_uca0900_fail_closed",
+				sql:  "SELECT o.id AS pk, o.b AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildSingleStmt(mock, t, tc.sql)
+				require.Error(t, err, tc.sql)
+				require.Contains(t, err.Error(), "correlated set", tc.sql)
+			})
+		}
+	})
+
+	// R18-M2: A derived binary literal (0xff -> T_varchar with Literal.IsBin=true)
+	// MUST NOT lift a UTF-8-validating native cast into the driving pre-page SORT
+	// below the scalar JOIN; contrast against a forwarded real VARCHAR scan,
+	// typed VARBINARY, and a non-validating COLLATE binary target.
+	t.Run("R18_M2_derived_binary_provenance", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			sql         string
+			wantLifted  bool
+			wantKeyFunc string
+		}{
+			{
+				name:       "exact_r18_m2_derived_0xff_general_ci_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, 0xff AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_general_ci, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:       "derived_0xff_utf8mb4_bin_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, 0xff AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_bin, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:       "nested_derived_0xff_general_ci_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, c FROM (SELECT id, 0xff AS c FROM r19_page_char) AS inner_o) AS o ORDER BY k COLLATE utf8mb4_general_ci, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:       "derived_if_0xff_general_ci_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, IF(id = 1, 'a', 0xff) AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_general_ci, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:       "derived_collate_binary_to_general_ci_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, v COLLATE binary AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_general_ci, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:       "derived_varbinary_to_general_ci_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, b AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_general_ci, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:       "derived_0xff_uca0900_not_lifted",
+				sql:        "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, 0xff AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_0900_ai_ci, pk LIMIT 1",
+				wantLifted: false,
+			},
+			{
+				name:        "contrast_derived_real_varchar_scan_general_ci_lifted",
+				sql:         "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, v AS c FROM r19_page_char) AS o ORDER BY k COLLATE utf8mb4_general_ci, pk LIMIT 1",
+				wantLifted:  true,
+				wantKeyFunc: "cast",
+			},
+			{
+				name:        "contrast_derived_0xff_binary_target_lifted",
+				sql:         "SELECT o.id AS pk, o.c AS k, " + totalScalar + " AS s FROM (SELECT id, 0xff AS c FROM r19_page_char) AS o ORDER BY k COLLATE binary, pk LIMIT 1",
+				wantLifted:  true,
+				wantKeyFunc: "cast",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				drivingSort := findDrivingSortBelowScalarJoin(p.GetQuery())
+				if tc.wantLifted {
+					require.NotNil(t, drivingSort, "expected pre-pagination SORT+LIMIT below scalar JOIN for %s", tc.sql)
+					require.True(t, orderByContainsPlanFunc(drivingSort, tc.wantKeyFunc),
+						"expected %s on driving pre-pagination SORT for %s", tc.wantKeyFunc, tc.sql)
+				} else {
+					require.Nil(t, drivingSort, "expected NO pre-pagination SORT below scalar JOIN for %s", tc.sql)
+				}
+			})
+		}
+	})
+
+	// Local-vector IsBin=true oracle: runtime UTF-8 validation fires on a
+	// T_varchar vector with IsBin=true for CharsetUTF8 and CharsetUTF8MB4Bin
+	// targets, while CharsetBinary and IsBin=false text remain total.
+	t.Run("R18_M2_local_vector_isbin_cast_validation", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		colExpr := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 16},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
+		}
+		evalCast := func(input []byte, isBin bool, targetCharset uint32) ([]byte, error) {
+			target := makeSimplePlan2Type(types.T_text)
+			(stringCollation{identity: targetCharset, rank: 0}).apply(&target)
+			castExpr, err := appendCastBeforeExpr(proc.Ctx, DeepCopyExpr(colExpr), target)
+			require.NoError(t, err)
+			exec, err := colexec.NewExpressionExecutor(proc, castExpr)
+			require.NoError(t, err)
+			defer exec.Free()
+
+			vec := vector.NewVec(types.T_varchar.ToType())
+			defer vec.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(vec, input, false, proc.Mp()))
+			vec.SetIsBin(isBin)
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vec
+			bat.SetRowCount(1)
+
+			out, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+			if err != nil {
+				return nil, err
+			}
+			return append([]byte(nil), out.GetBytesAt(0)...), nil
+		}
+
+		_, err := evalCast([]byte{0xff}, true, uint32(types.CharsetUTF8))
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotConvertString), "expected ErrCannotConvertString (3854), got %v", err)
+
+		_, err = evalCast([]byte{0xff}, true, uint32(types.CharsetUTF8MB4Bin))
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotConvertString), "expected ErrCannotConvertString (3854), got %v", err)
+
+		gotBin, err := evalCast([]byte{0xff}, true, uint32(types.CharsetBinary))
+		require.NoError(t, err)
+		require.Equal(t, []byte{0xff}, gotBin)
+
+		gotText, err := evalCast([]byte("abc"), false, uint32(types.CharsetUTF8))
+		require.NoError(t, err)
+		require.Equal(t, []byte("abc"), gotText)
+	})
 }

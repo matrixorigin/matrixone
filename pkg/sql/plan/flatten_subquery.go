@@ -187,36 +187,147 @@ func (builder *QueryBuilder) hasDeferredSetSubquery(expr *plan.Expr) bool {
 	return false
 }
 
-func isSafePreProjectionCollatedOrderKey(expr *plan.Expr, ctx *BindContext) (*plan.ColRef, bool) {
+func isCharacterPlanOID(oid types.T) bool {
+	return oid == types.T_char || oid == types.T_varchar || oid == types.T_text
+}
+
+func fitsVarcharOrderTarget(typ plan.Type, destWidth int32) bool {
+	switch types.T(typ.Id) {
+	case types.T_char:
+		return typ.Width >= 0 && typ.Width <= types.MaxCharLen &&
+			destWidth >= types.MaxCharLen && destWidth >= typ.Width
+	case types.T_varchar:
+		return typ.Width >= 0 && typ.Width <= types.MaxVarcharLen &&
+			destWidth >= types.MaxVarcharLen && destWidth >= typ.Width
+	default:
+		return false
+	}
+}
+
+// provenCharacterSourceType traces a projected column reference back through
+// forwarding projections to a base TABLE_SCAN character column. When
+// requireNonBinary is true, every hop and the stored column must also carry a
+// non-binary charset so runtime vectors cannot carry IsBin or CharsetBinary
+// into a UTF-8-validating cast.
+func (builder *QueryBuilder) provenCharacterSourceType(expr *plan.Expr, requireNonBinary bool) (plan.Type, bool) {
+	if builder == nil || expr == nil {
+		return plan.Type{}, false
+	}
+	seen := make(map[[2]int32]bool)
+	cur := expr
+	for {
+		col := cur.GetCol()
+		if col == nil || !isCharacterPlanOID(types.T(cur.Typ.Id)) ||
+			(requireNonBinary && cur.Typ.EnumEncoding == uint32(types.CharsetBinary)) {
+			return plan.Type{}, false
+		}
+		key := [2]int32{col.RelPos, col.ColPos}
+		if seen[key] {
+			return plan.Type{}, false
+		}
+		seen[key] = true
+
+		nodeID, ok := builder.tag2NodeID[col.RelPos]
+		if !ok || nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+			return plan.Type{}, false
+		}
+		node := builder.qry.Nodes[nodeID]
+		if node == nil || len(node.BindingTags) != 1 || node.BindingTags[0] != col.RelPos {
+			return plan.Type{}, false
+		}
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			if node.TableDef == nil || len(node.ProjectList) != 0 ||
+				col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) {
+				return plan.Type{}, false
+			}
+			colTyp := node.TableDef.Cols[col.ColPos].Typ
+			if !isCharacterPlanOID(types.T(colTyp.Id)) ||
+				(requireNonBinary && colTyp.EnumEncoding == uint32(types.CharsetBinary)) {
+				return plan.Type{}, false
+			}
+			return colTyp, true
+		case plan.Node_PROJECT:
+			if col.ColPos < 0 || int(col.ColPos) >= len(node.ProjectList) {
+				return plan.Type{}, false
+			}
+			cur = node.ProjectList[col.ColPos]
+		default:
+			return plan.Type{}, false
+		}
+	}
+}
+
+func (builder *QueryBuilder) isSafePreProjectionCollatedOrderKey(expr *plan.Expr, ctx *BindContext) (*plan.ColRef, bool, bool) {
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) == 0 {
-		return nil, false
+		return nil, false, false
 	}
-	col := fn.Args[0].GetCol()
-	if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
-		return nil, false
+	projectSource := func(arg *plan.Expr) (*plan.ColRef, *plan.Expr, bool) {
+		col := arg.GetCol()
+		if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+			return nil, nil, false
+		}
+		src := ctx.projects[col.ColPos]
+		if src.GetCol() == nil || !isCharacterPlanOID(types.T(src.Typ.Id)) {
+			return nil, nil, false
+		}
+		return col, src, true
 	}
-	src := ctx.projects[col.ColPos]
-	if src.GetCol() == nil {
-		return nil, false
-	}
-	oid := types.T(src.Typ.Id)
-	if oid != types.T_char && oid != types.T_varchar && oid != types.T_text {
-		return nil, false
-	}
+
 	switch fn.Func.ObjName {
 	case "cast":
 		if len(fn.Args) != 2 || fn.Args[1].GetT() == nil || types.T(fn.Args[1].Typ.Id) != types.T_text {
-			return nil, false
+			return nil, false, false
 		}
-		if fn.Args[1].Typ.EnumEncoding != uint32(types.CharsetBinary) && src.Typ.EnumEncoding == uint32(types.CharsetBinary) {
-			return nil, false
+		col, src, ok := projectSource(fn.Args[0])
+		if !ok {
+			return nil, false, false
 		}
-		return col, true
+		switch fn.Args[1].Typ.EnumEncoding {
+		case uint32(types.CharsetBinary):
+			return col, false, true
+		case uint32(types.CharsetUTF8), uint32(types.CharsetUTF8MB4Bin):
+			if _, ok := builder.provenCharacterSourceType(src, true); !ok {
+				return nil, false, false
+			}
+			return col, false, true
+		default:
+			return nil, false, false
+		}
 	case "_uca0900_ai_ci_key", "_unicode_ci_order_key":
-		return col, len(fn.Args) == 1
+		if len(fn.Args) != 1 {
+			return nil, false, false
+		}
+		if col, src, ok := projectSource(fn.Args[0]); ok {
+			if _, ok := builder.provenCharacterSourceType(src, true); !ok {
+				return nil, false, false
+			}
+			return col, false, true
+		}
+		castFn := fn.Args[0].GetF()
+		if castFn == nil || castFn.Func == nil || castFn.Func.ObjName != "cast" ||
+			castFn.SyntaxExplicitCast || len(castFn.Args) != 2 || castFn.Args[1].GetT() == nil {
+			return nil, false, false
+		}
+		col, src, ok := projectSource(castFn.Args[0])
+		if !ok {
+			return nil, false, false
+		}
+		targetTyp := castFn.Args[1].Typ
+		if types.T(targetTyp.Id) != types.T_varchar || targetTyp.EnumEncoding != 0 {
+			return nil, false, false
+		}
+		provenTyp, ok := builder.provenCharacterSourceType(src, true)
+		if !ok {
+			return nil, false, false
+		}
+		if !fitsVarcharOrderTarget(src.Typ, targetTyp.Width) || !fitsVarcharOrderTarget(provenTyp, targetTyp.Width) {
+			return nil, false, false
+		}
+		return col, true, true
 	default:
-		return nil, false
+		return nil, false, false
 	}
 }
 
@@ -247,9 +358,10 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 		expr := orderBy.GetExpr()
 		col := expr.GetCol()
 		var derivedWrap *plan.Expr
+		var unwrapCast bool
 		if col == nil {
 			var ok bool
-			if col, ok = isSafePreProjectionCollatedOrderKey(expr, ctx); !ok {
+			if col, unwrapCast, ok = builder.isSafePreProjectionCollatedOrderKey(expr, ctx); !ok {
 				return nil, false
 			}
 			derivedWrap = expr
@@ -276,7 +388,11 @@ func (builder *QueryBuilder) canDeferCorrelatedSetProjection(
 		if derivedWrap != nil {
 			sanitizePlannerCollationType(&preExpr.Typ, false)
 			wrapped := DeepCopyExpr(derivedWrap)
-			wrapped.GetF().Args[0] = preExpr
+			if unwrapCast {
+				wrapped.GetF().Args[0].GetF().Args[0] = preExpr
+			} else {
+				wrapped.GetF().Args[0] = preExpr
+			}
 			preExpr = wrapped
 		}
 		preProjectionOrderBys[i] = DeepCopyOrderBySpec(orderBy)

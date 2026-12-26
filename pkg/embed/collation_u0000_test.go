@@ -1854,10 +1854,10 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 					// Next page (OFFSET 1) and unpaginated query genuinely demand row 2 and overflow.
 					offErr := queryExpectErr(t,
 						"SELECT o.id AS pk, o.c AS k, "+fallibleScalar+" AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1 OFFSET 1")
-					require.NotContains(t, offErr.Error(), "correlated set", "OFFSET 1 should execute and overflow, got %v", offErr)
+					require.Contains(t, offErr.Error(), "data out of range", "OFFSET 1 should execute and overflow, got %v", offErr)
 					noLimErr := queryExpectErr(t,
 						"SELECT o.id AS pk, o.c AS k, "+fallibleScalar+" AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_bin")
-					require.NotContains(t, noLimErr.Error(), "correlated set", "unpaginated query should execute and overflow, got %v", noLimErr)
+					require.Contains(t, noLimErr.Error(), "data out of range", "unpaginated query should execute and overflow, got %v", noLimErr)
 
 					// Actual requested consumer collation is enforced during deferred pagination.
 					exec("CREATE TABLE r18_tie_outer (id INT PRIMARY KEY, grp INT, c VARCHAR(16) COLLATE utf8mb4_bin)")
@@ -1879,6 +1879,128 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 					negErr := queryExpectErr(t,
 						"SELECT o.id AS pk, CONCAT(o.c, '') AS k, "+fallibleScalar+" AS s FROM r17_page_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1")
 					require.Contains(t, negErr.Error(), "correlated set")
+
+					// R19 regressions (R18-M1 & R18-M2): CHAR(16) preserves deferred
+					// pagination under both unary UCA order keys while TEXT UCA stays
+					// guarded, and derived 0xff avoids premature pre-join UTF-8 cast lift.
+					t.Run("R19_char_uca_and_derived_binary_pagination", func(t *testing.T) {
+						exec("CREATE TABLE r19_char_outer (id INT PRIMARY KEY, grp INT, c CHAR(16) COLLATE utf8mb4_bin, txt TEXT COLLATE utf8mb4_bin)")
+						exec("CREATE TABLE r19_char_inner (id INT PRIMARY KEY, v BIGINT)")
+						exec("INSERT INTO r19_char_outer VALUES (1, 1, 'a', 'a'), (2, 1, 'Z', 'Z')")
+						exec("INSERT INTO r19_char_inner VALUES (1, 7), (2, 9223372036854775807)")
+
+						const r19Fallible = "(SELECT i.v+i.v FROM r19_char_inner i WHERE i.id=o.id UNION SELECT i.v+i.v FROM r19_char_inner i WHERE i.id=o.id)"
+						const r19Total = "(SELECT i.v FROM r19_char_inner i WHERE i.id=o.id UNION SELECT i.v FROM r19_char_inner i WHERE i.id=o.id)"
+
+						querySinglePKAndS := func(subT *testing.T, q string) (int, int64) {
+							subT.Helper()
+							rows, qErr := conn.QueryContext(ctx, q)
+							require.NoError(subT, qErr, q)
+							defer rows.Close()
+							var pk int
+							var s int64
+							require.True(subT, rows.Next(), q)
+							require.NoError(subT, rows.Scan(&pk, &s), q)
+							require.False(subT, rows.Next(), q)
+							require.NoError(subT, rows.Err(), q)
+							return pk, s
+						}
+
+						t.Run("R18_M1_char_uca_pagination", func(t *testing.T) {
+							// Exact R18-M1 CHAR(16) cases (both UCA keys) + native TEXT controls.
+							for _, tc := range []struct {
+								name string
+								sql  string
+							}{
+								{
+									name: "exact_r18_m1_char_uca0900",
+									sql:  "SELECT o.id AS pk, o.c AS k, " + r19Fallible + " AS s FROM r19_char_outer o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+								},
+								{
+									name: "char_unicode_ci",
+									sql:  "SELECT o.id AS pk, o.c AS k, " + r19Fallible + " AS s FROM r19_char_outer o ORDER BY pk, k COLLATE utf8mb4_unicode_ci LIMIT 1",
+								},
+								{
+									name: "text_native_general_ci",
+									sql:  "SELECT o.id AS pk, o.txt AS k, " + r19Fallible + " AS s FROM r19_char_outer o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1",
+								},
+								{
+									name: "text_native_bin",
+									sql:  "SELECT o.id AS pk, o.txt AS k, " + r19Fallible + " AS s FROM r19_char_outer o ORDER BY pk, k COLLATE utf8mb4_bin LIMIT 1",
+								},
+							} {
+								got := queryPageRows(t, tc.sql)
+								require.Equal(t, []pageRow{{pk: 1, k: "a", s: 14}}, got,
+									"R18-M1 %s: got %+v, want [{pk:1 k:a s:14}]", tc.name, got)
+							}
+
+							// Unselected CHAR(16) UCA order keys also preserve page 1.
+							for _, colName := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+								q := "SELECT o.id AS pk, " + r19Fallible + " AS s FROM r19_char_outer o ORDER BY pk, o.c COLLATE " + colName + " LIMIT 1"
+								pk, s := querySinglePKAndS(t, q)
+								require.Equal(t, 1, pk)
+								require.Equal(t, int64(14), s)
+							}
+
+							// CHAR(16) next page (OFFSET 1) under both UCA keys genuinely overflows.
+							for _, colName := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+								offCharErr := queryExpectErr(t,
+									"SELECT o.id AS pk, o.c AS k, "+r19Fallible+" AS s FROM r19_char_outer o ORDER BY pk, k COLLATE "+colName+" LIMIT 1 OFFSET 1")
+								require.Contains(t, offCharErr.Error(), "data out of range",
+									"R18-M1 CHAR OFFSET 1 (%s) should execute and overflow, got %v", colName, offCharErr)
+							}
+
+							// TEXT under unary UCA keys keeps the fail-closed correlated-set guard.
+							for _, colName := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+								txtErr := queryExpectErr(t,
+									"SELECT o.id AS pk, o.txt AS k, "+r19Fallible+" AS s FROM r19_char_outer o ORDER BY pk, k COLLATE "+colName+" LIMIT 1")
+								require.Contains(t, txtErr.Error(), "correlated set",
+									"TEXT UCA (%s) should stay fail-closed, got %v", colName, txtErr)
+							}
+
+							// CHAR(16) UCA tie-breaking enforces consumer collation cleanly.
+							exec("CREATE TABLE r19_char_tie (id INT PRIMARY KEY, grp INT, c CHAR(16) COLLATE utf8mb4_bin)")
+							exec("CREATE TABLE r19_char_tie_i (id INT PRIMARY KEY, v BIGINT)")
+							exec("INSERT INTO r19_char_tie VALUES (1, 1, 'Z'), (2, 1, 'a')")
+							exec("INSERT INTO r19_char_tie_i VALUES (1, 100), (2, 200)")
+							const tieScalar = "(SELECT i.v FROM r19_char_tie_i i WHERE i.id=o.id UNION SELECT i.v FROM r19_char_tie_i i WHERE i.id=o.id)"
+
+							gotCharUCA := queryPageRows(t,
+								"SELECT o.id AS pk, o.c AS k, "+tieScalar+" AS s FROM r19_char_tie o ORDER BY grp, k COLLATE utf8mb4_0900_ai_ci LIMIT 1")
+							require.Equal(t, []pageRow{{pk: 2, k: "a", s: 200}}, gotCharUCA)
+							gotCharUni := queryPageRows(t,
+								"SELECT o.id AS pk, o.c AS k, "+tieScalar+" AS s FROM r19_char_tie o ORDER BY grp, k COLLATE utf8mb4_unicode_ci LIMIT 1")
+							require.Equal(t, []pageRow{{pk: 2, k: "a", s: 200}}, gotCharUni)
+							gotCharBin := queryPageRows(t,
+								"SELECT o.id AS pk, o.c AS k, "+tieScalar+" AS s FROM r19_char_tie o ORDER BY grp, k COLLATE utf8mb4_bin LIMIT 1")
+							require.Equal(t, []pageRow{{pk: 1, k: "Z", s: 100}}, gotCharBin)
+						})
+
+						t.Run("R18_M2_derived_binary_pagination", func(t *testing.T) {
+							// Forwarded real CHAR(16) and non-validating COLLATE binary succeed.
+							gotFwd := queryPageRows(t,
+								"SELECT o.id AS pk, o.c AS k, "+r19Total+" AS s FROM (SELECT id, c FROM r19_char_outer) AS o ORDER BY pk, k COLLATE utf8mb4_general_ci LIMIT 1")
+							require.Equal(t, []pageRow{{pk: 1, k: "a", s: 7}}, gotFwd)
+
+							gotHexBin := queryPageRows(t,
+								"SELECT o.id AS pk, o.c AS k, "+r19Total+" AS s FROM (SELECT id, 0xff AS c FROM r19_char_outer) AS o ORDER BY k COLLATE binary, pk LIMIT 1")
+							require.Equal(t, []pageRow{{pk: 1, k: "\xff", s: 7}}, gotHexBin)
+
+							// Exact R18-M2 wire discriminator: declining the pre-join lift keeps
+							// the derived 0xff cast out of pre-page TOP (on C5 the lifted TOP
+							// directly reads the IsBin=true projection vector and fails with 3854).
+							for _, colName := range []string{"utf8mb4_general_ci", "utf8mb4_bin"} {
+								gotHex := queryPageRows(t,
+									"SELECT o.id AS pk, o.c AS k, "+r19Total+" AS s FROM (SELECT id, 0xff AS c FROM r19_char_outer) AS o ORDER BY k COLLATE "+colName+", pk LIMIT 1")
+								require.Equal(t, []pageRow{{pk: 1, k: "\xff", s: 7}}, gotHex,
+									"R18-M2 derived 0xff (%s) must not lift validating cast below scalar join", colName)
+							}
+
+							// Direct executor UTF-8 validation on 0xff remains intact (Error 3854).
+							directHexErr := queryExpectErr(t, "SELECT 0xff COLLATE utf8mb4_general_ci")
+							require.Contains(t, directHexErr.Error(), "Cannot convert string")
+						})
+					})
 				})
 			})
 		})
