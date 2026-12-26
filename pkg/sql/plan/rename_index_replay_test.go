@@ -31,9 +31,10 @@ func TestRenameIndexReplay(t *testing.T) {
 		idx := makeIvfIncludeAlterIndexDefForTable("reused", catalog.SystemSI_IVFFLAT_TblType_Entries, "back'1", []string{"title"})
 		sqls, err := renameIncludedColumnsForAlgo(&plan.TableDef{TblId: 12, Indexes: []*plan.IndexDef{idx}}, idx.IndexAlgo, "title", "headline")
 		require.NoError(t, err)
-		require.Len(t, sqls, 1)
-		require.Contains(t, sqls[0], "index_table_name in ("+sqlquote.String(idx.IndexTableName)+")")
-		require.NotContains(t, sqls[0], "reused")
+		require.Empty(t, sqls)
+		require.Equal(t, "back'1", idx.IndexTableName)
+		require.Equal(t, []string{"headline"}, idx.IncludedColumns)
+		require.Contains(t, idx.IndexAlgoParams, "headline")
 	})
 	t.Run("all fulltext fields", func(t *testing.T) {
 		idx := &plan.IndexDef{IndexName: "ft", IndexTableName: "hidden", Parts: []string{"body"}, IncludedColumns: []string{"id"},

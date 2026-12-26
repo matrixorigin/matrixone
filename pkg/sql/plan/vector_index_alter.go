@@ -16,11 +16,9 @@ package plan
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -47,11 +45,8 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 		return nil, nil
 	}
 
-	// The deferred catalog update runs after REINDEX and AUTO_UPDATE.
-	// Keep only the INCLUDE change and the original backing tables here.
-	// A logical name can be reassigned before the update runs.
-	groups := make(map[string][]string)
-	var includeOrder []string
+	// COPY creates fresh catalog rows. INPLACE publishes the surviving
+	// physical members after REINDEX and AUTO_UPDATE finish merging options.
 	for _, indexDef := range tableDef.Indexes {
 		if indexDef == nil || !strings.EqualFold(indexDef.IndexAlgo, algo) {
 			continue
@@ -89,26 +84,8 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 			return nil, err
 		}
 		indexDef.IndexAlgoParams = algoParams
-		if _, seen := groups[encodedIncludeColumns]; !seen {
-			includeOrder = append(includeOrder, encodedIncludeColumns)
-		}
-		groups[encodedIncludeColumns] = append(groups[encodedIncludeColumns], sqlquote.String(indexDef.IndexTableName))
 	}
-
-	if len(includeOrder) == 0 {
-		return nil, nil
-	}
-	sqls := make([]string, 0, len(includeOrder))
-	for _, columns := range includeOrder {
-		// Match the key migration above without replacing build options
-		// or the typed session_vars of the current catalog row.
-		sqls = append(sqls, fmt.Sprintf(
-			"update `mo_catalog`.`mo_indexes` set algo_params = "+
-				"json_set(json_remove(algo_params, '$.include_columns'), '$.included_columns', %s) "+
-				"where table_id = %d and index_table_name in (%s) ; ",
-			sqlquote.String(columns), tableDef.TblId, strings.Join(groups[columns], ", ")))
-	}
-	return sqls, nil
+	return nil, nil
 }
 
 func marshalRenamedIncludeColumns(existing string, cols []string) (string, error) {

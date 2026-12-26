@@ -22,11 +22,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -192,5 +193,98 @@ func TestRenameIndexIncludeReindex(t *testing.T) {
 				require.NotContains(t, params, catalog.IncludedColumns)
 			})
 		}
+		for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+			prefix := "strict_"
+			if mode == "" {
+				prefix = "permissive_"
+			}
+			s.exec(t, "set session sql_mode='"+mode+"'")
+			var actual string
+			require.NoError(t, conn.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&actual))
+			require.Equal(t, mode, actual)
+			for _, tc := range []struct {
+				algo, order  string
+				width, extra int
+			}{
+				{"ivfpq", "alone", 63, 0},
+				{"ivfpq", "forward", 63, 0},
+				{"ivfpq", "reverse", 62, 0},
+				{"ivfpq", "alone", 63, 20},
+				{"cagra", "forward", 62, 0},
+				{"cagra", "reverse", 62, 0},
+			} {
+				table := fmt.Sprintf("%s%s_%s_%d", prefix, tc.algo, tc.order, tc.extra)
+				t.Run(table, func(t *testing.T) {
+					s.wideInclude(t, table, tc.algo, tc.order, tc.width, tc.extra)
+				})
+			}
+		}
 	})
+}
+
+// Exercise the actual VARCHAR(2048) assignment, including permissive SQL mode
+// where a truncated catalog value could otherwise commit without an error.
+func (s session) wideInclude(t *testing.T, table, algo, order string, width, extra int) {
+	t.Helper()
+	cols := make([]string, 27)
+	for i := range cols {
+		cols[i] = fmt.Sprintf("c%02d", i) + strings.Repeat("a", width-3)
+		if i > 0 && i <= extra {
+			cols[i] += "b"
+		}
+	}
+	opts, key, value := "lists=2 m=8 bits_per_code=8", "lists", "4"
+	if algo == "cagra" {
+		opts, key, value = "intermediate_graph_degree=16 graph_degree=8 itopk_size=32", "graph_degree", "12"
+	}
+	s.exec(t, "create table "+table+"(id bigint primary key, v vecf32(8), "+strings.Join(cols, " int, ")+" int)")
+	s.exec(t, "insert into "+table+"(id,v) values (1,'[1,2,3,4,5,6,7,8]')")
+	s.exec(t, "create index ix using "+algo+" on "+table+"(v) op_type 'vector_l2_ops' "+opts+
+		" quantization 'float16' async include ("+strings.Join(cols, ",")+")")
+	before := s.members(t, table, "ix")
+	alter := "alter table " + table + " "
+	if extra != 0 {
+		// One more ASCII character would require 2049. Neither mode may
+		// commit an incomplete JSON document or a partial rename.
+		_, err := s.conn.ExecContext(s.ctx, alter+"rename key ix to iy, rename column "+cols[0]+" to "+cols[0]+"z, algorithm=inplace")
+		var myErr *mysql.MySQLError
+		require.ErrorAs(t, err, &myErr)
+		require.Equal(t, uint16(1406), myErr.Number)
+		require.Equal(t, before, s.members(t, table, "ix"))
+	}
+
+	old := cols[0]
+	cols[0] = "d" + old[1:]
+	rename := "rename key ix to iy, rename column " + old + " to " + cols[0]
+	switch order {
+	case "forward":
+		rename += ", alter reindex iy " + algo + " " + key + "=" + value
+	case "reverse":
+		rename = "alter reindex ix " + algo + " " + key + "=" + value + ", " + rename
+	}
+	s.exec(t, alter+rename+", algorithm=inplace")
+	for physical, idx := range s.members(t, table, "iy") {
+		prev := before[physical]
+		require.NotNil(t, prev)
+		require.Equal(t, cols, idx.IncludedColumns)
+		var expected map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal([]byte(prev.IndexAlgoParams), &expected))
+		require.NotEmpty(t, expected["session_vars"])
+		expected[catalog.IncludedColumns] = json.RawMessage(strconv.Quote(strings.Join(cols, ",")))
+		if order != "alone" {
+			expected[key] = json.RawMessage(strconv.Quote(value))
+		}
+		compact, err := json.Marshal(expected)
+		require.NoError(t, err)
+		require.Equal(t, string(compact), idx.IndexAlgoParams)
+		var raw string
+		require.NoError(t, s.conn.QueryRowContext(s.ctx, "select algo_params from mo_catalog.mo_indexes where index_table_name=? and name='iy' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname=?)", physical, table).Scan(&raw))
+		require.True(t, json.Valid([]byte(raw)))
+		require.LessOrEqual(t, len(raw), 2048)
+		require.Equal(t, string(compact), raw)
+		t.Logf("%s %s compact bytes=%d", table, idx.IndexAlgoTableType, len(raw))
+		if algo == "ivfpq" && width == 63 {
+			require.Len(t, raw, 2028+extra)
+		}
+	}
 }

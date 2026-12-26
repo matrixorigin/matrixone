@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -1488,6 +1489,29 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 
 	// add requests that require exactly-once execution semantics
 	if hasDefReplace {
+		// Publish the final compact INCLUDE payload by physical identity. A
+		// logical name may have been reused, and SQL JSON casts add spaces
+		// that can overflow mo_indexes.algo_params even for an equal-length rename.
+		original := make(map[string]string, len(qry.TableDef.Indexes))
+		for _, idx := range qry.TableDef.Indexes {
+			original[idx.IndexTableName] = idx.IndexAlgoParams
+		}
+		for _, idx := range oTableDef.Indexes {
+			old, exists := original[idx.IndexTableName]
+			if !exists || len(idx.IncludedColumns) == 0 || old == idx.IndexAlgoParams {
+				continue
+			}
+			// Do not let permissive assignment truncate a JSON document.
+			if utf8.RuneCountInString(idx.IndexAlgoParams) > 2048 {
+				return moerr.NewErrCastWidthExceeded(c.proc.Ctx, "Data too long for column 'algo_params' in mo_catalog.mo_indexes")
+			}
+			sql := fmt.Sprintf("update mo_catalog.mo_indexes set algo_params = %s where table_id = %d and index_table_name = %s",
+				sqlquote.String(idx.IndexAlgoParams), tblId, sqlquote.String(idx.IndexTableName))
+			if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
+				return err
+			}
+		}
+
 		// replace def take the very first place
 		reqs = append([]*api.AlterTableReq{
 			api.NewReplaceDefReq(did, tid, checkDef),
