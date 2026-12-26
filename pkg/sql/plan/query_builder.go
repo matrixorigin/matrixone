@@ -168,7 +168,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2NodeID:                       make(map[int32]int32),
 		isPrepareStatement:               isPrepareStatement,
 		bindingSetExpression:             bindingSetExpression,
-		deleteNode:                       make(map[uint64]int32),
+		deleteStreams:                    make(map[uint64]deleteStream),
 		skipStats:                        skipStats,
 		optimizationHistory:              make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an

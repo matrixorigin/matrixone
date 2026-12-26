@@ -386,7 +386,7 @@ type QueryBuilder struct {
 	// write policy. Legacy DML also starts with a Query_SELECT plan.
 	collectSelectWarnings bool
 
-	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	deleteStreams map[uint64]deleteStream
 
 	// spill memory for aggregate function
 	aggSpillMem int64

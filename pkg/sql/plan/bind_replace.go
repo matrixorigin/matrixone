@@ -1157,10 +1157,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		// set consumed by MULTI_UPDATE. This supports VALUES parameters/functions
 		// and REPLACE SELECT/TABLE without serializing their AST into background SQL.
 		evaluatedSinkID := appendSinkNode(builder, bindCtx, lastNodeID)
-		if builder.preserveSinkProjection == nil {
-			builder.preserveSinkProjection = make(map[int32]struct{})
-		}
-		builder.preserveSinkProjection[evaluatedSinkID] = struct{}{}
+		builder.keepSinkColumns(evaluatedSinkID)
 		evaluatedStep := builder.appendStep(evaluatedSinkID)
 
 		lockedSourceID := appendSinkScanNode(builder, bindCtx, evaluatedStep)
@@ -1179,7 +1176,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		reCheckifNeedLockWholeTable(builder)
 
 		sharedSinkID := appendSinkNode(builder, bindCtx, lockedSourceID)
-		builder.preserveSinkProjection[sharedSinkID] = struct{}{}
+		builder.keepSinkColumns(sharedSinkID)
 		sharedStep := builder.appendStep(sharedSinkID)
 
 		actionSourceID := appendSinkScanNode(builder, bindCtx, sharedStep)
@@ -1203,21 +1200,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			BindingTags: []int32{actionTag},
 		}, bindCtx)
 		actionSinkID := appendSinkNode(builder, bindCtx, actionSourceID)
-		builder.preserveSinkProjection[actionSinkID] = struct{}{}
+		builder.keepSinkColumns(actionSinkID)
 		actionStep := builder.appendStep(actionSinkID)
 
-		delCtx := getDmlPlanCtx()
-		delCtx.objRef = objRef
-		delCtx.tableDef = tableDef
-		delCtx.sourceStep = actionStep
-		delCtx.rowIdPos = int(tableDef.Name2ColIndex[catalog.Row_ID])
-		delCtx.allDelTableIDs = map[uint64]struct{}{tableDef.TblId: {}}
-		defer putDmlPlanCtx(delCtx)
-		delCtx.replaceActions = make(map[uint64]*replaceNullTarget)
-		if err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx); err != nil {
-			return 0, err
-		}
-		if err := builder.appendReplaceActions(bindCtx, delCtx); err != nil {
+		if err := builder.bindDeleteActions(bindCtx, objRef, tableDef, actionStep, false); err != nil {
 			return 0, err
 		}
 

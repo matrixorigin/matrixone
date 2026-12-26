@@ -1,0 +1,75 @@
+drop database if exists fk_delete_paths;
+create database fk_delete_paths;
+use fk_delete_paths;
+create table p(id int primary key, k int unique);
+create table b(id int primary key, pid int,
+foreign key(pid) references p(id) on delete cascade);
+create table a(id int primary key, pid int, code varchar(10) unique,
+foreign key(pid) references p(id) on delete cascade);
+create table a2(id int primary key, code varchar(10) unique,
+foreign key(code) references a(code) on delete set null);
+create table g(id int primary key, bid int, x varchar(10), u int unique, key kx(x),
+foreign key(bid) references b(id) on delete cascade,
+foreign key(x) references a2(code) on update cascade);
+create table twins(aid int, bid int,
+foreign key(aid) references a(id) on delete set null,
+foreign key(bid) references b(id) on delete set null);
+insert into p values (1,11),(2,22);
+insert into b values (20,1),(30,2);
+insert into a values (10,1,'A1');
+insert into a2 values (100,'A1');
+insert into g values (1,20,'A1',41),(2,30,'A1',42);
+insert into twins values (10,20),(10,20),(10,30);
+create table z(pid int);
+insert into z values (1),(1);
+delete p,z from p join z on p.id=z.pid where p.id=1;
+not supported: multi-table DELETE with overlapping foreign key updates
+select count(*) as n from z;
+n
+2
+begin;
+delete p from p join z on p.id=z.pid where p.id=1;
+select * from g order by id;
+id    bid    x    u
+2    30    null    42
+select aid,bid,count(*) as n from twins group by aid,bid order by bid;
+aid    bid    n
+null    null    2
+null    30    1
+select id from g force index(kx) where x='A1';
+id
+insert into g values (1,30,null,41);
+insert into p values (1,11);
+rollback;
+select * from g order by id;
+id    bid    x    u
+1    20    A1    41
+2    30    A1    42
+select * from p order by id;
+id    k
+1    11
+2    22
+set foreign_key_checks=0;
+prepare d from 'delete from p where id=?';
+set @i=1;
+begin;
+execute d using @i;
+select * from g order by id;
+id    bid    x    u
+1    20    A1    41
+2    30    A1    42
+rollback;
+set foreign_key_checks=1;
+execute d using @i;
+deallocate prepare d;
+select * from g order by id;
+id    bid    x    u
+2    30    null    42
+select * from a2 order by id;
+id    code
+100    null
+select aid,bid,count(*) as n from twins group by aid,bid order by bid;
+aid    bid    n
+null    null    2
+null    30    1
+drop database fk_delete_paths;

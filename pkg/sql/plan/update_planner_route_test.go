@@ -1220,13 +1220,17 @@ func countUpdateFkAsserts(query *planpb.Query) int {
 
 func updateFkPlanContainsTypedAssert(query *planpb.Query, errType string) bool {
 	for _, node := range query.Nodes {
-		for _, filter := range node.FilterList {
-			fn := filter.GetF()
-			if fn == nil || fn.Func.ObjName != "assert" || len(fn.Args) != 3 {
-				continue
-			}
-			if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == errType {
-				return true
+		// A violation is reported by a filter on candidate rows or by
+		// the terminal projection of a stream of proven violations.
+		for _, list := range [][]*planpb.Expr{node.FilterList, node.ProjectList} {
+			for _, expr := range list {
+				fn := expr.GetF()
+				if fn == nil || fn.Func.ObjName != "assert" || len(fn.Args) != 3 {
+					continue
+				}
+				if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == errType {
+					return true
+				}
 			}
 		}
 	}

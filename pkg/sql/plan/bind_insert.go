@@ -303,7 +303,7 @@ func (builder *QueryBuilder) appendIrregularMaintSource(
 	sinkTag := builder.genNewBindTag()
 	sinkID := appendSinkNodeWithTag(builder, bindCtx, newRowImageID, sinkTag)
 	if forceMaterialize {
-		builder.preserveReturningSinkProjection(sinkID)
+		builder.keepSinkColumns(sinkID)
 	}
 	maintStep := builder.appendStep(sinkID)
 
@@ -441,6 +441,36 @@ func (builder *QueryBuilder) appendResolvedIrregularMaintSource(
 	builder.irregularMaintObjRef = objRef
 
 	return builder.appendTaggedSinkScan(bindCtx, joinStep, finalProjTag), nil
+}
+
+func (builder *QueryBuilder) recordDeleteIndexMaintenance(
+	step int32,
+	indexes []*plan.IndexDef,
+	tableDef *plan.TableDef,
+	objRef *plan.ObjectRef,
+	pkPos int32,
+) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	if tableDef.Pkey == nil {
+		return moerr.NewInternalError(builder.GetContext(), "DELETE irregular maintenance requires a primary key")
+	}
+	pkColIdx, ok := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
+	if !ok || pkColIdx < 0 || int(pkColIdx) >= len(tableDef.Cols) {
+		return moerr.NewInternalError(builder.GetContext(), "DELETE cannot locate irregular maintenance primary key")
+	}
+	maintTableDef := *tableDef
+	maintTableDef.Indexes = indexes
+	builder.irregularMaintSourceStep = step
+	if err := builder.recordIrregularDeleteKey(step, pkPos); err != nil {
+		return err
+	}
+	builder.irregularMaintIndexes = indexes
+	builder.irregularMaintTableDef = &maintTableDef
+	builder.irregularMaintObjRef = objRef
+	builder.irregularMaintSkipInsert = true
+	return nil
 }
 
 func (builder *QueryBuilder) recordIrregularDeleteKey(step, pkPos int32) error {
@@ -909,6 +939,12 @@ func (builder *QueryBuilder) buildIrregularMasterDeleteByPk(bindCtx *BindContext
 // rows after createQuery, then optimizes the completed DML graph once.
 func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *BindContext) error {
 	if len(builder.irregularMaintIndexes) == 0 && len(builder.fkIndexActions) == 0 {
+		// Cascade discovery materializes potential fan-outs. Once all FK
+		// readers are known, fold single-reader exchanges even when there
+		// are no secondary indexes to maintain.
+		if query.HasForeignKeyAction && query.StmtType == plan.Query_DELETE {
+			reduceSinkSinkScanNodes(query)
+		}
 		return nil
 	}
 	for i := range builder.fkIndexActions {
@@ -916,11 +952,11 @@ func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *
 		// Follow the same final action stream as the base-table delete.
 		action := &builder.fkIndexActions[i]
 		if action.updateColLength == 0 {
-			step := getStepByNodeId(builder, builder.deleteNode[action.tableDef.TblId])
-			if step < 0 {
+			source, ok := builder.deleteStreams[action.tableDef.TblId]
+			if !ok {
 				return moerr.NewInternalErrorf(builder.GetContext(), "missing FK delete source for %s", action.tableDef.Name)
 			}
-			action.sourceStep = int32(step)
+			action.sourceStep = source.step
 		}
 		if err := buildDeleteIndexPlans(builder.compCtx, builder, bindCtx, action, false); err != nil {
 			return err

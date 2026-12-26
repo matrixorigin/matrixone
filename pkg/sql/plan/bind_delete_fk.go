@@ -22,39 +22,60 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+// DELETE and REPLACE both own their root writes in MULTI_UPDATE. Discover
+// permanent victims before planning any writes to surviving child rows.
+func (builder *QueryBuilder) bindDeleteActions(bindCtx *BindContext, objRef *ObjectRef, tableDef *TableDef, actionStep int32, unrestricted bool) error {
+	delCtx := getDmlPlanCtx()
+	defer putDmlPlanCtx(delCtx)
+	delCtx.objRef = objRef
+	delCtx.tableDef = tableDef
+	delCtx.sourceStep = actionStep
+	delCtx.rowIdPos = getRowIdPos(tableDef)
+	if delCtx.rowIdPos < 0 {
+		return moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", tableDef.Name)
+	}
+	delCtx.allDelTableIDs = map[uint64]struct{}{tableDef.TblId: {}}
+	delCtx.isDeleteWithoutFilters = unrestricted
+	delCtx.deleteActions = make(map[uint64]*deleteActionTarget)
+	if err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx); err != nil {
+		return err
+	}
+	return builder.appendDeleteActions(bindCtx, delCtx)
+}
+
 // A child can be reached through different parents of the same cascade.
 // Bind the update once, after the delete streams for all paths are complete.
-type replaceNullTarget struct {
+type deleteActionTarget struct {
 	ref       *ObjectRef
 	table     *TableDef
 	rowID     int
-	matches   []replaceNullMatch
-	checks    []replaceNullMatch
+	matches   []deleteActionMatch
+	checks    []deleteActionMatch
 	positions map[uint64]int32 // referenced column ID to its new value in the update stream
 	step      int32
 }
 
-type replaceNullMatch struct {
+type deleteActionMatch struct {
 	parent  *TableDef
 	fk      *plan.ForeignKeyDef
 	root    bool
 	columns []uint64 // child columns to clear, empty for RESTRICT
 	// Secondary actions match the old key only where the referenced
 	// component actually became NULL in the parent's new row.
-	update  *replaceNullTarget
+	update  *deleteActionTarget
 	trigger uint64
 }
 
-// REPLACE can only change a surviving referencing column to NULL. Propagate
+// A delete can only change a surviving referencing column to NULL. Propagate
 // each such column once. SET NULL affects the whole child key, whereas an
 // UPDATE CASCADE changes just the corresponding component.
-func (builder *QueryBuilder) collectReplaceNull(
-	bindCtx *BindContext, targets map[uint64]*replaceNullTarget,
-	ref *ObjectRef, child *TableDef, m replaceNullMatch,
+func (builder *QueryBuilder) collectNullAction(
+	bindCtx *BindContext, targets map[uint64]*deleteActionTarget,
+	ref *ObjectRef, child *TableDef, m deleteActionMatch,
 ) error {
 	t := targets[child.TblId]
 	if t == nil {
-		t = &replaceNullTarget{ref: ref, table: child, rowID: getRowIdPos(child)}
+		t = &deleteActionTarget{ref: ref, table: child, rowID: getRowIdPos(child)}
 		if t.rowID < 0 {
 			return moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", child.Name)
 		}
@@ -96,14 +117,14 @@ func (builder *QueryBuilder) collectReplaceNull(
 			if !slices.Contains(added, id) {
 				continue
 			}
-			next := replaceNullMatch{parent: child, fk: fk, update: t, trigger: id}
+			next := deleteActionMatch{parent: child, fk: fk, update: t, trigger: id}
 			switch fk.OnUpdate {
 			case plan.ForeignKeyDef_SET_NULL:
 				next.columns = fk.Cols
 			case plan.ForeignKeyDef_CASCADE:
 				next.columns = fk.Cols[i : i+1]
 			}
-			if err := builder.collectReplaceNull(bindCtx, targets, key.childObjRef, key.childTableDef, next); err != nil {
+			if err := builder.collectNullAction(bindCtx, targets, key.childObjRef, key.childTableDef, next); err != nil {
 				return err
 			}
 		}
@@ -111,16 +132,16 @@ func (builder *QueryBuilder) collectReplaceNull(
 	return nil
 }
 
-func (builder *QueryBuilder) appendReplaceActions(bindCtx *BindContext, root *dmlPlanCtx) error {
+func (builder *QueryBuilder) appendDeleteActions(bindCtx *BindContext, root *dmlPlanCtx) error {
 	// Build the sources in dependency order, independently of table IDs.
-	// The REPLACE input already owns step zero.
-	var emit func(*replaceNullTarget) error
-	emit = func(t *replaceNullTarget) error {
+	// The input step precedes every generated action.
+	var emit func(*deleteActionTarget) error
+	emit = func(t *deleteActionTarget) error {
 		if t.step > 0 || len(t.matches) == 0 {
 			return nil
 		}
 		if t.step < 0 {
-			return moerr.NewNotSupported(builder.GetContext(), "cyclic ON UPDATE actions during REPLACE")
+			return moerr.NewNotSupported(builder.GetContext(), "cyclic ON UPDATE actions triggered by a delete")
 		}
 		t.step = -1
 		for _, m := range t.matches {
@@ -130,18 +151,18 @@ func (builder *QueryBuilder) appendReplaceActions(bindCtx *BindContext, root *dm
 				}
 			}
 		}
-		return builder.appendReplaceChildAction(bindCtx, root, t, t.matches, false)
+		return builder.appendDeleteChildAction(bindCtx, root, t, t.matches, false)
 	}
-	ids := slices.Sorted(maps.Keys(root.replaceActions))
+	ids := slices.Sorted(maps.Keys(root.deleteActions))
 	for _, id := range ids {
-		if err := emit(root.replaceActions[id]); err != nil {
+		if err := emit(root.deleteActions[id]); err != nil {
 			return err
 		}
 	}
 	for _, id := range ids {
-		t := root.replaceActions[id]
+		t := root.deleteActions[id]
 		if len(t.checks) != 0 {
-			if err := builder.appendReplaceChildAction(bindCtx, root, t, t.checks, true); err != nil {
+			if err := builder.appendDeleteChildAction(bindCtx, root, t, t.checks, true); err != nil {
 				return err
 			}
 		}
@@ -149,8 +170,8 @@ func (builder *QueryBuilder) appendReplaceActions(bindCtx *BindContext, root *dm
 	return nil
 }
 
-func (builder *QueryBuilder) appendReplaceChildAction(
-	bindCtx *BindContext, root *dmlPlanCtx, target *replaceNullTarget, actions []replaceNullMatch, restrict bool,
+func (builder *QueryBuilder) appendDeleteChildAction(
+	bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget, actions []deleteActionMatch, restrict bool,
 ) error {
 	ctx := builder.GetContext()
 	builder.qry.HasForeignKeyAction = true
@@ -173,11 +194,11 @@ func (builder *QueryBuilder) appendReplaceChildAction(
 		if m.update != nil {
 			step = m.update.step
 		} else if !m.root {
-			sink, ok := builder.deleteNode[m.parent.TblId]
+			source, ok := builder.deleteStreams[m.parent.TblId]
 			if !ok {
 				return moerr.NewInternalErrorf(ctx, "missing cascade for %s", m.parent.Name)
 			}
-			step = int32(getStepByNodeId(builder, sink))
+			step = source.step
 		}
 		if step < 0 {
 			return moerr.NewInternalErrorf(ctx, "missing delete source for %s", m.parent.Name)
@@ -246,8 +267,8 @@ func (builder *QueryBuilder) appendReplaceChildAction(
 	if child.TblId == root.tableDef.TblId {
 		excluded = append(excluded, root.sourceStep)
 	}
-	if sink, ok := builder.deleteNode[child.TblId]; ok {
-		excluded = append(excluded, int32(getStepByNodeId(builder, sink)))
+	if source, ok := builder.deleteStreams[child.TblId]; ok {
+		excluded = append(excluded, source.step)
 	}
 	for _, step := range excluded {
 		if step < 0 {
@@ -267,7 +288,7 @@ func (builder *QueryBuilder) appendReplaceChildAction(
 		}, bindCtx)
 	}
 	if restrict {
-		return builder.appendReplaceReferenceError(bindCtx, node)
+		return builder.appendReferenceError(bindCtx, node)
 	}
 
 	updates := make(map[string]int, len(columns))
@@ -296,7 +317,7 @@ func (builder *QueryBuilder) appendReplaceChildAction(
 	tag := builder.genNewBindTag()
 	node = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{node}, ProjectList: project, BindingTags: []int32{tag}}, bindCtx)
 	sink := appendSinkNodeWithTag(builder, bindCtx, node, tag)
-	builder.preserveSinkProjection[sink] = struct{}{}
+	builder.keepSinkColumns(sink)
 	up := getDmlPlanCtx()
 	defer putDmlPlanCtx(up)
 	up.objRef = target.ref
@@ -309,7 +330,7 @@ func (builder *QueryBuilder) appendReplaceChildAction(
 	up.sourceStep = builder.appendStep(sink)
 	up.isFkRecursionCall = true
 	up.fkActionRoot = root.tableDef.TblId
-	up.replaceActions = root.replaceActions
+	up.deleteActions = root.deleteActions
 	up.preserveUpdateSourceProjection = true
 	if err := buildUpdatePlans(builder.compCtx, builder, bindCtx, up, false, false); err != nil {
 		return err
@@ -322,7 +343,7 @@ func (builder *QueryBuilder) appendReplaceChildAction(
 }
 
 // Each input row is a surviving reference to a key that is going away.
-func (builder *QueryBuilder) appendReplaceReferenceError(bindCtx *BindContext, node int32) error {
+func (builder *QueryBuilder) appendReferenceError(bindCtx *BindContext, node int32) error {
 	fail, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
 		makePlan2BoolConstExprWithType(false),
 		makePlan2StringConstExprWithType("Cannot delete or update a parent row: a foreign key constraint fails"),

@@ -188,36 +188,6 @@ func (builder *QueryBuilder) recordReturningSource(
 	builder.returningColPos = makeReturningColPos(tableDef, colPos)
 }
 
-func (builder *QueryBuilder) recordReturningIrregularMaintenance(
-	indexes []*planpb.IndexDef,
-	tableDef *planpb.TableDef,
-	objRef *planpb.ObjectRef,
-	pkPos int32,
-	skipInsert bool,
-) error {
-	if len(indexes) == 0 {
-		return nil
-	}
-	if tableDef.Pkey == nil {
-		return moerr.NewInternalError(builder.GetContext(), "DML RETURNING irregular maintenance requires a primary key")
-	}
-	pkColIdx, ok := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
-	if !ok || pkColIdx < 0 || int(pkColIdx) >= len(tableDef.Cols) {
-		return moerr.NewInternalError(builder.GetContext(), "DML RETURNING cannot locate irregular maintenance primary key")
-	}
-	maintTableDef := *tableDef
-	maintTableDef.Indexes = indexes
-	builder.irregularMaintSourceStep = builder.returningSourceStep
-	if err := builder.recordIrregularDeleteKey(builder.returningSourceStep, pkPos); err != nil {
-		return err
-	}
-	builder.irregularMaintIndexes = indexes
-	builder.irregularMaintTableDef = &maintTableDef
-	builder.irregularMaintObjRef = objRef
-	builder.irregularMaintSkipInsert = skipInsert
-	return nil
-}
-
 // materializeReturningSource gives the mutation and RETURNING projection
 // independent readers of exactly the same final row-image generation.
 func (builder *QueryBuilder) materializeReturningSource(
@@ -231,17 +201,10 @@ func (builder *QueryBuilder) materializeReturningSource(
 	colPos map[string]int32,
 ) int32 {
 	sinkID := appendSinkNodeWithTag(builder, bindCtx, inputNodeID, inputTag)
-	builder.preserveReturningSinkProjection(sinkID)
+	builder.keepSinkColumns(sinkID)
 	step := builder.appendStep(sinkID)
 	builder.recordReturningSource(step, tableDef, objRef, tableName, alias, colPos)
 	return builder.appendTaggedSinkScan(bindCtx, step, inputTag)
-}
-
-func (builder *QueryBuilder) preserveReturningSinkProjection(nodeID int32) {
-	if builder.preserveSinkProjection == nil {
-		builder.preserveSinkProjection = make(map[int32]struct{})
-	}
-	builder.preserveSinkProjection[nodeID] = struct{}{}
 }
 
 func returningExprForbidden(expr *planpb.Expr) string {
