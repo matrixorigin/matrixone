@@ -1253,7 +1253,7 @@ func (a *MergeScheduler) handleTaskTrigger(
 	generation *mergeSchedulerGeneration,
 	msg *MMsgTaskTrigger,
 ) {
-	supp := a.supps[msg.table.ID()]
+	supp := a.syncTableSchedule(msg.table.ID())
 	if supp == nil {
 		// this table has been dropped and removed from the priority queue
 		return
@@ -1321,7 +1321,7 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 			a.allPaused = true
 		}
 	} else {
-		supp := a.supps[msg.Table.ID()]
+		supp := a.syncTableSchedule(msg.Table.ID())
 		if supp == nil {
 			return
 		}
@@ -1358,7 +1358,7 @@ func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
 	}
 
 	if msg.Table != nil {
-		supp := a.supps[msg.Table.ID()]
+		supp := a.syncTableSchedule(msg.Table.ID())
 		if supp != nil {
 			answer.AutoMergeOn = !supp.paused
 			answer.NextCheckDue = a.clock.Until(supp.todo.readyAt)
@@ -1384,11 +1384,11 @@ func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
 	if table.IsCreateRolledBack() {
 		return
 	}
-	if supp := a.supps[table.ID()]; supp != nil {
+	id := table.ID()
+	if supp := a.syncTableSchedule(id); supp != nil {
 		// ALTER commits publish a new table projection under the same ID.
 		// Preserve the queue, in-flight accounting and one-shot retries.
 		supp.todo.table = table
-		a.applyPendingObjectOps(table)
 		return
 	}
 	todo := &todoItem{
@@ -1398,28 +1398,33 @@ func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
 
 	// avoid busy merge when the system is just started
 	ago := 30 * time.Minute * time.Duration(rand.Intn(9)+1) / 10
-	a.supps[table.ID()] = &todoSupporter{
+	a.supps[id] = &todoSupporter{
 		todo:          todo,
 		nextDue:       a.baseInterval,
 		lastMergeTime: a.clock.Now().Add(-ago),
 	}
 	heap.Push(&a.pq, todo)
-	a.applyPendingObjectOps(table)
+	a.syncTableSchedule(id)
 }
 
-// applyPendingObjectOps joins object notifications that arrived before the
-// table registration message. The main loop owns both paths, so taking and
-// applying the pending entry cannot duplicate a concurrent drain.
-func (a *MergeScheduler) applyPendingObjectOps(table catalog.MergeTable) {
+// A table command can overtake objectWake. Before reading or changing its
+// deadline, the main loop consumes only that table's pending notifications.
+// Leave unregistered tables pending until handleAddTable installs them.
+func (a *MergeScheduler) syncTableSchedule(id uint64) *todoSupporter {
+	supp := a.supps[id]
+	if supp == nil {
+		return nil
+	}
 	a.objectOpsMu.Lock()
-	pending, ok := a.pendingObjectOps[table.ID()]
+	pending, ok := a.pendingObjectOps[id]
 	if ok {
-		delete(a.pendingObjectOps, table.ID())
+		delete(a.pendingObjectOps, id)
 	}
 	a.objectOpsMu.Unlock()
 	if ok {
-		a.handleObjectOpsN(table, pending.count)
+		a.handleObjectOpsN(supp, pending.count)
 	}
+	return supp
 }
 
 func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
@@ -1440,18 +1445,11 @@ func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
 }
 
 func (a *MergeScheduler) handleObjectOps(table catalog.MergeTable) {
-	a.handleObjectOpsN(table, 1)
+	a.handleObjectOpsN(a.supps[table.ID()], 1)
 }
 
-// handleObjectOpsN is equivalent to count calls to handleObjectOps. Multiple
-// threshold crossings need only one priority update: the final counter and
-// ready time are identical, while the work no longer scales with object count.
-func (a *MergeScheduler) handleObjectOpsN(table catalog.MergeTable, count int) {
-	if count <= 0 {
-		return
-	}
-	supp := a.supps[table.ID()]
-	if supp == nil {
+func (a *MergeScheduler) handleObjectOpsN(supp *todoSupporter, count int) {
+	if supp == nil || count <= 0 {
 		return
 	}
 	total := supp.objectOperations + count
@@ -1460,10 +1458,11 @@ func (a *MergeScheduler) handleObjectOpsN(table catalog.MergeTable, count int) {
 		return
 	}
 	supp.objectOperations = total % (objectOpsTriggerThreshold + 1)
-	base := a.baseInterval
-	nextEvent := a.clock.Now().Add(base)
-	if supp.nextDue > base || supp.todo.readyAt.After(nextEvent) {
-		supp.nextDue = base
+	// Reset backoff even if a trigger has already requested an earlier check.
+	// An object notification may advance that check, never postpone it.
+	supp.nextDue = a.baseInterval
+	nextEvent := a.clock.Now().Add(a.baseInterval)
+	if supp.todo.readyAt.After(nextEvent) {
 		a.pq.Update(supp.todo, nextEvent)
 	}
 }
@@ -1482,16 +1481,14 @@ func (a *MergeScheduler) drainPendingObjectOps() {
 	a.objectOpsMu.Unlock()
 	deferred := make([]pendingObjectOps, 0)
 	for _, change := range pending {
-		if a.supps[change.table.ID()] == nil &&
-			!change.table.HasDropCommitted() &&
-			!change.table.IsCreateRolledBack() {
+		if supp := a.supps[change.table.ID()]; supp != nil {
+			a.handleObjectOpsN(supp, change.count)
+		} else if !change.table.HasDropCommitted() && !change.table.IsCreateRolledBack() {
 			// The table registration message may still be queued behind this
 			// object notification. Retain the count for handleAddTable instead
 			// of losing it through cross-channel reordering.
 			deferred = append(deferred, change)
-			continue
 		}
-		a.handleObjectOpsN(change.table, change.count)
 	}
 	if len(deferred) > 0 {
 		a.objectOpsMu.Lock()

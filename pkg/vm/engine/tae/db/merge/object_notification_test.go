@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -76,6 +77,86 @@ func TestObjectOpsCoalescingMatchesLegacy(t *testing.T) {
 	}
 }
 
+func TestObjectOpsCommandOrder(t *testing.T) {
+	for _, command := range []string{"query", "pause", "patch"} {
+		t.Run(command, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const base = 5 * time.Second
+				table := &reservationProbeTable{MergeTable: newObjectOpsTestTable(1, 1001)}
+				clock := newFakeClock()
+				source := &dummyCatalogSource{initTables: []catalog.MergeTable{table}}
+				sched := NewMergeScheduler(base, source, &dummyExecutor{}, clock)
+				sched.PatchTestRscController(&reservationProbeRSC{limit: 1 << 30})
+				sched.Start()
+				defer sched.Stop()
+				synctest.Wait()
+				clock.Advance(base)
+				synctest.Wait()
+				require.Equal(t, 2*base, requireQuery(t, sched, table).NextCheckDue)
+
+				// Hold the loop in a previous reply so the next command runs
+				// in the same dispatch batch, before the loop handles objectWake.
+				gate := make(chan *QueryAnswer)
+				sched.msgChan <- &MMsg{Kind: MMsgKindQuery, Value: MMsgQuery{Answer: gate}}
+				synctest.Wait()
+				release := sync.OnceFunc(func() {
+					<-gate
+					synctest.Wait()
+				})
+				defer release()
+				for i := range objectOpsTriggerThreshold + 1 {
+					stats := newTestObjectStats(t, int32(i), int32(i+1), 1<<20, 100, 0, nil, 0)
+					table.stats = append(table.stats, stats)
+					sched.OnCreateNonAppendObject(table)
+				}
+				switch command {
+				case "query":
+					var answer *QueryAnswer
+					var err error
+					go func() { answer, err = sched.Query(t.Context(), table) }()
+					synctest.Wait()
+					release()
+					require.NoError(t, err)
+					require.Equal(t, base, answer.NextCheckDue)
+				case "pause":
+					sched.PauseTable(table)
+					release()
+					require.Equal(t, 24*time.Hour, requireQuery(t, sched, table).NextCheckDue)
+				case "patch":
+					// The patch expires before the next periodic check.
+					opts := NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Hour, DefaultLayerZeroOpts.CPoints)
+					patch := NewMMsgTaskTrigger(table).WithL0(opts).WithExpire(clock.Now().Add(2 * time.Second))
+					require.NoError(t, sched.SendTrigger(patch))
+					release()
+					require.Equal(t, 1, requireQuery(t, sched, table).DataMergeCnt)
+				}
+			})
+		})
+	}
+}
+
+func TestObjectOpsPreserveEarlierDeadline(t *testing.T) {
+	table := newObjectOpsTestTable(1, 1001)
+	other := newObjectOpsTestTable(1, 1002)
+	sched := newObjectOpsTestScheduler(table, other)
+	supp := sched.supps[table.ID()]
+	supp.nextDue = 2 * sched.baseInterval
+	sched.OnCreateNonAppendObject(other)
+	sched.OnCreateNonAppendObject(table)
+	sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(table))
+	require.Equal(t, 1, supp.objectOperations)
+	require.Contains(t, sched.pendingObjectOps, other.ID())
+
+	// Cross the threshold after the trigger, with one notification already counted.
+	for range objectOpsTriggerThreshold {
+		sched.OnCreateNonAppendObject(table)
+	}
+	sched.drainPendingObjectOps()
+	require.Zero(t, supp.objectOperations)
+	require.Equal(t, sched.baseInterval, supp.nextDue)
+	require.Equal(t, sched.clock.Now(), supp.todo.readyAt)
+}
+
 func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
 	first := newObjectOpsTestTable(1, 1001)
 	second := newObjectOpsTestTable(1, 1002)
@@ -92,6 +173,7 @@ func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
 		coalesced.OnCreateNonAppendObject(second)
 	}
 	coalesced.OnCreateNonAppendObject(unknown)
+	coalesced.handleTaskTrigger(nil, NewMMsgTaskTrigger(unknown))
 	coalesced.drainPendingObjectOps()
 
 	for _, table := range []catalog.MergeTable{first, second} {
