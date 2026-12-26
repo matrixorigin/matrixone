@@ -733,12 +733,6 @@ func LockTableWithContext(
 		ctx, eng, proc, tableID, pkType, lock.LockMode_Exclusive, changeDef, true, false)
 }
 
-// LockTableWithModeAndContext uses the current statement context for
-// frontend statements that do not create an execution pipeline.
-func LockTableWithModeAndContext(ctx context.Context, eng engine.Engine, proc *process.Process, tableID uint64, pkType types.Type, mode lock.LockMode, changeDef bool) error {
-	return lockTableWithModeAndContext(ctx, eng, proc, tableID, pkType, mode, changeDef, true, false)
-}
-
 // LockTableWithMode locks all rows in a table with the specified lock mode.
 func LockTableWithMode(
 	eng engine.Engine,
@@ -767,7 +761,7 @@ func lockTableWithModeAndContext(
 	changeDef bool,
 	retryOnRefresh, forShare bool) error {
 	txnOp := proc.GetTxnOperator()
-	if !txnOp.Txn().IsPessimistic() {
+	if !txnOp.Txn().IsPessimistic() || txnOp.LockSkipped(tableID, mode) {
 		return nil
 	}
 	parker := types.NewPacker()

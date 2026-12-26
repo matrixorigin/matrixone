@@ -185,8 +185,8 @@ type Session struct {
 	tempTableRenames map[string][]tempTableRename
 	// ddlVersion changes after every successful session DDL. It covers
 	// transaction-local catalog writes that are not visible in CatalogCache.
-	ddlVersion      atomic.Uint64
-	hasLockedTables atomic.Bool
+	ddlVersion atomic.Uint64
+	tableLocks atomic.Pointer[explicitTableLocks]
 
 	// The compatibility default of @@transaction_isolation does not imply
 	// an override of the cluster's transaction policy.
@@ -1167,6 +1167,9 @@ func (ses *Session) Close() {
 	// The connection is already being closed, but its catalog cleanup is
 	// still owned by the frontend and can use the remaining dependencies.
 	cleanupCtx := context.WithoutCancel(ses.getCleanupContext())
+	if err := ses.releaseTableLocks(cleanupCtx); err != nil {
+		logutil.Error("table lock cleanup failed", zap.Error(err))
+	}
 	if err := ses.dropTemporaryTables(cleanupCtx); err != nil {
 		logutil.Error("temporary table cleanup failed", zap.Error(err))
 	}

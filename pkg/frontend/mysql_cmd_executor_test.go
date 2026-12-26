@@ -3580,33 +3580,26 @@ func Test_statement_type(t *testing.T) {
 
 func TestLockTablesSessionState(t *testing.T) {
 	ses := &Session{}
+	ses.txnHandler = &TxnHandler{}
+	held := &explicitTableLocks{tables: map[[2]string]bool{{"db", "t"}: true, {"db", "r"}: false}}
+	ses.tableLocks.Store(held)
+	// Ending a data transaction must leave the connection's lock owner intact.
+	ses.txnHandler.invalidateTxnUnsafe()
+	require.Same(t, held, ses.tableLocks.Load())
+	require.NoError(t, held.check("db", "t", true))
+	require.NoError(t, held.check("db", "r", false))
+	require.ErrorContains(t, held.check("db", "r", true), "READ lock")
+	require.ErrorContains(t, held.check("other", "t", false), "was not locked")
 
-	lockCtx := &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   &tree.LockTableStmt{},
-	}
-	_, err := execInFrontend(ses, lockCtx)
+	unlock := &ExecCtx{reqCtx: t.Context(), stmt: &tree.UnLockTableStmt{}}
+	_, err := execInFrontend(ses, unlock)
 	require.NoError(t, err)
-	require.True(t, ses.hasLockedTables.Load())
-	require.False(t, lockCtx.txnOpt.byCommit)
-
-	unlockCtx := &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   &tree.UnLockTableStmt{},
-	}
-	_, err = execInFrontend(ses, unlockCtx)
+	require.True(t, unlock.txnOpt.byCommit)
+	require.Same(t, held, ses.tableLocks.Load(), "release must wait for commit")
+	ses.tableLocks.Store(nil)
+	_, err = execInFrontend(ses, unlock)
 	require.NoError(t, err)
-	require.True(t, unlockCtx.txnOpt.byCommit)
-	require.False(t, ses.hasLockedTables.Load())
-
-	unlockAgainCtx := &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   &tree.UnLockTableStmt{},
-	}
-	_, err = execInFrontend(ses, unlockAgainCtx)
-	require.NoError(t, err)
-	require.False(t, unlockAgainCtx.txnOpt.byCommit)
-	require.False(t, ses.hasLockedTables.Load())
+	require.False(t, unlock.txnOpt.byCommit)
 }
 
 func TestCanExecuteDataBranchMergePickInUncommittedTransaction(t *testing.T) {
@@ -8138,19 +8131,6 @@ func TestClientUpdateCountsRequestScope(t *testing.T) {
 	require.False(t, compiler.ClientUpdateCounts(), "internal updates must count matched rows even when the session opts in")
 }
 
-func TestLockTablesSessionStateAfterTransactionEnd(t *testing.T) {
-	th := &TxnHandler{explicitLocks: true, readLocked: map[[2]string]bool{{"db", "t"}: true}}
-	ses := &Session{}
-	ses.txnHandler = th
-	ses.hasLockedTables.Store(true)
-	th.invalidateTxnUnsafe()
-	require.Empty(t, th.readLocked)
-	// UNLOCK must not commit a new transaction after the lock owner ended.
-	unlock := &ExecCtx{reqCtx: t.Context(), stmt: &tree.UnLockTableStmt{}}
-	_, err := execInFrontend(ses, unlock)
-	require.NoError(t, err)
-	require.False(t, unlock.txnOpt.byCommit)
-}
 func TestDirectTableGrantNamespace(t *testing.T) {
 	require.Equal(t, int64(-1), userPrivilegeID(0))
 	require.Equal(t, int64(math.MinInt32), userPrivilegeID(math.MaxInt32))

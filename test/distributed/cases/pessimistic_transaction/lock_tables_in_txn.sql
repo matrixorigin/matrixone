@@ -33,4 +33,31 @@ unlock tables;
 rollback;
 select * from txn_lock_table order by id;
 
+set autocommit = 1;
+lock tables txn_lock_table write;
+update txn_lock_table set note = 'committed' where id = 1;
+rollback;
+select note from txn_lock_table where id = 1;
+unlock tables;
+
+set autocommit = 0;
+lock tables txn_lock_table write;
+update txn_lock_table set note = 'rolled back' where id = 1;
+rollback;
+select note from txn_lock_table where id = 1;
+unlock tables;
+set autocommit = 1;
+
+lock tables txn_lock_table read;
+truncate table txn_lock_table;
+select * from txn_lock_table for update;
+select note from txn_lock_table where id = 1;
+unlock tables;
+
+lock tables txn_lock_table write;
+alter table txn_lock_table add column extra int default 0;
+update txn_lock_table set extra = 10 where id = 1;
+unlock tables;
+select id from txn_lock_table where extra = 10;
+
 drop database issue_23129;

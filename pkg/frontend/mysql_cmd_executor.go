@@ -58,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -5059,6 +5060,17 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
+			if held := execCtx.txnOpt.pendingLocks; held != nil {
+				execCtx.txnOpt.pendingLocks = nil
+				if err != nil {
+					err = errors.Join(err, held.release(execCtx.reqCtx, timestamp.Timestamp{}))
+				} else {
+					ses.(*Session).tableLocks.Store(held)
+				}
+			}
+			if _, unlock := execCtx.stmt.(*tree.UnLockTableStmt); unlock && err == nil && execCtx.txnOpt.byCommit {
+				err = ses.(*Session).releaseTableLocks(execCtx.reqCtx)
+			}
 			if err == nil {
 				th.publishNextCharacteristics(execCtx.txnOpt.nextAccessMode, execCtx.txnOpt.nextTxnIsolation)
 			}
@@ -5083,12 +5095,6 @@ func executeStmtWithWorkspace(ses FeSession,
 		// doComQuery has already enforced the active-transaction policy.
 		finishTxn = false
 		return dispatchStmt(ses, statsArr, execCtx)
-	case *tree.LockTableStmt:
-		// Commit the previous transaction and keep a new lock owner until UNLOCK.
-		execCtx.txnOpt.byBegin = true
-		if session, ok := ses.(*Session); ok {
-			session.hasLockedTables.Store(false)
-		}
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true
@@ -5964,6 +5970,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if execute, ok := stmt.(*tree.Execute); ok {
 			if prepared, e := ses.GetPrepareStmt(execCtx.reqCtx, string(execute.Name)); e == nil && prepared != nil {
 				effective = prepared.PrepareStmt
+			}
+		}
+		if held := ses.tableLocks.Load(); held != nil {
+			if err = held.checkDDL(ses, effective); err != nil {
+				return err
 			}
 		}
 		execCtx.implicitCommit = requiresClientDDLCommit(ses, effective) && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
