@@ -161,6 +161,9 @@ func (builder *QueryBuilder) getFullTextIndexScanSql(params string, idxtbl strin
 	if err != nil {
 		return "", err
 	}
+	if param.Like0900 {
+		fulltext.SetLike0900(ps)
+	}
 	return fulltext.PatternToSql(ps, mode, idxtbl, param.Parser, scoreAlgo)
 }
 

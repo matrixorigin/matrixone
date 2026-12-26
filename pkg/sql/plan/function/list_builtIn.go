@@ -168,6 +168,18 @@ func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 }
 
 var supportedStringBuiltIns = []FuncNew{
+	{
+		functionId: MO_DATABASE_COLLATION,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
+			newOp:      func() executeLogicOfOverload { return databaseCollation },
+		}},
+	},
 	{functionId: MO_VIEW_SQL, class: plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, newOp: func() executeLogicOfOverload { return viewSQL }},
@@ -13256,6 +13268,17 @@ var supportedOthersBuiltIns = []FuncNew{
 					return builtInInternalAutoIncrement
 				},
 			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_uint64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalAutoIncrement
+				},
+			},
 		},
 	},
 
@@ -13487,6 +13510,8 @@ var supportedOthersBuiltIns = []FuncNew{
 					return builtInInternalCharacterSet
 				},
 			},
+			{overloadId: 1, volatile: true, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return builtInInternalCharacterSet }},
+			{overloadId: 2, volatile: true, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return builtInInternalCharacterSet }},
 		},
 	},
 
@@ -13598,6 +13623,9 @@ var supportedOthersBuiltIns = []FuncNew{
 					return LastInsertID
 				},
 			},
+			{overloadId: 1, args: []types.T{types.T_uint64}, volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:   func() executeLogicOfOverload { return SetLastInsertID }},
 		},
 	},
 
@@ -13977,6 +14005,7 @@ var supportedOthersBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }},
 			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_bool}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
 		},
 	},
 	{
@@ -15118,6 +15147,17 @@ var supportedOthersBuiltIns = []FuncNew{
 							if isNull || !flag {
 								if errType == "bad_null" {
 									return moerr.NewBadNullError(proc.Ctx, errMsg)
+								}
+								if errType == "fk_ignore_no_referenced_row" || errType == "fk_ignore_row_is_referenced" {
+									code := moerr.ER_NO_REFERENCED_ROW_2
+									if errType == "fk_ignore_row_is_referenced" {
+										code = moerr.ER_ROW_IS_REFERENCED_2
+									}
+									if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+										warnings.AddWarning(code, func() string { return errMsg })
+									}
+									res.AppendMustValue(false)
+									continue
 								}
 								if errType == "fk_no_referenced_row" {
 									return moerr.NewErrFKNoReferencedRow2(proc.Ctx)

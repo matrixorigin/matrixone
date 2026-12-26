@@ -62,6 +62,7 @@ type checkLockTableBindLockService struct {
 type trackingUnlockLockService struct {
 	lockservice.LockService
 	unlockCount int
+	unlockTS    timestamp.Timestamp
 	unlockErr   error
 }
 
@@ -95,7 +96,20 @@ func TestCommitAfterFailedFirstLockUsesCleanupResolver(t *testing.T) {
 	}, WithUserTxn())
 }
 
-func (s *trackingUnlockLockService) Unlock(context.Context, []byte, timestamp.Timestamp, ...lock.ExtraMutation) error {
+func TestReleaseTableLocksPublishesSessionCommit(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		service := &trackingUnlockLockService{}
+		tc.lockService = service
+		ts := newTestTimestamp(42)
+		require.NoError(t, ReleaseTableLocks(ctx, tc, ts))
+		require.Equal(t, 1, service.unlockCount)
+		require.Equal(t, ts, service.unlockTS)
+		require.Equal(t, txn.TxnStatus_Aborted, tc.Status(), "the lock owner has no data to commit")
+	})
+}
+
+func (s *trackingUnlockLockService) Unlock(_ context.Context, _ []byte, ts timestamp.Timestamp, _ ...lock.ExtraMutation) error {
+	s.unlockTS = ts
 	s.unlockCount++
 	return s.unlockErr
 }

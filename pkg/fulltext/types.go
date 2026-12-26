@@ -101,8 +101,9 @@ Run Eval() to get final answer and score
 
 // Parser parameters
 type FullTextParserParam struct {
-	Parser string `json:"parser"`
-	Async  string `json:"async"`
+	Like0900 bool   `json:"like0900,omitempty"`
+	Parser   string `json:"parser"`
+	Async    string `json:"async"`
 }
 
 // Search accumulator is to parse the search string into list of pattern and each pattern will associate with WordAccum by pattern.Text
@@ -165,6 +166,7 @@ func OperatorToString(op int) string {
 
 // Pattern works on both Natural Language and Boolean mode
 type Pattern struct {
+	like0900 bool
 	Text     string
 	Operator int
 	Children []*Pattern

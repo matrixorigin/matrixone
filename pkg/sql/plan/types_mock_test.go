@@ -731,6 +731,21 @@ func (mr *MockBinderMockRecorder) BindExpr(arg0, arg1, arg2 interface{}) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindExpr", reflect.TypeOf((*MockBinder)(nil).BindExpr), arg0, arg1, arg2)
 }
 
+// BindPredicate mocks base method.
+func (m *MockBinder) BindPredicate(arg0 tree.Expr, arg1 int32, arg2 bool) (*plan.Expr, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BindPredicate", arg0, arg1, arg2)
+	ret0, _ := ret[0].(*plan.Expr)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// BindPredicate indicates an expected call of BindPredicate.
+func (mr *MockBinderMockRecorder) BindPredicate(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindPredicate", reflect.TypeOf((*MockBinder)(nil).BindPredicate), arg0, arg1, arg2)
+}
+
 // BindSubquery mocks base method.
 func (m *MockBinder) BindSubquery(arg0 *tree.Subquery, arg1 bool) (*plan.Expr, error) {
 	m.ctrl.T.Helper()

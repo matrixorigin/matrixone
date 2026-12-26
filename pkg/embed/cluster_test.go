@@ -844,6 +844,58 @@ func TestWithTestingBoundsHeartbeatRecoveryInsideStoreLiveness(t *testing.T) {
 	}
 }
 
+func TestLocalClusterTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		testing  bool
+		override bool
+	}{
+		{"normal", false, false},
+		{"local", true, false},
+		{"fixture override", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []Option{WithCNCount(1), WithDataPath(t.TempDir())}
+			if tc.testing {
+				opts = append(opts, WithTesting())
+			}
+			if tc.override {
+				opts = append(opts, WithPreStart(func(s ServiceOperator) {
+					s.Adjust(func(cfg *ServiceConfig) {
+						cfg.LogService.RTTMillisecond = 75
+					})
+				}))
+			}
+			c, err := NewCluster(opts...)
+			if c != nil {
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+			}
+			require.NoError(t, err)
+			var log ServiceOperator
+			c.ForeachServices(func(s ServiceOperator) bool {
+				if s.ServiceType() == metadata.ServiceType_LOG {
+					log = s
+					return false
+				}
+				return true
+			})
+			require.NotNil(t, log)
+			cfg := log.GetServiceConfig().LogService
+			require.Equal(t, tc.testing, cfg.LogDBDisablePrealloc)
+			switch {
+			case tc.override:
+				require.Equal(t, uint64(75), cfg.RTTMillisecond)
+			case tc.testing:
+				require.Equal(t, uint64(100), cfg.RTTMillisecond)
+				require.Equal(t, time.Second, cfg.HAKeeperCheckInterval.Duration)
+			default:
+				require.Equal(t, uint64(200), cfg.RTTMillisecond)
+				require.Equal(t, 3*time.Second, cfg.HAKeeperCheckInterval.Duration)
+			}
+		})
+	}
+}
+
 func TestTableFlushCheckOnlyForTestClusters(t *testing.T) {
 	for _, tc := range []struct {
 		name string

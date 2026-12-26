@@ -798,7 +798,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 
 		// delete origin table
 		pkPos, pkTyp := getPkPos(delCtx.tableDef, false)
-		delNodeInfo := makeDeleteNodeInfo(ctx, delCtx.objRef, delCtx.tableDef, delCtx.rowIdPos, !delCtx.logicalAffectedRows, pkPos, pkTyp, delCtx.lockTable)
+		delNodeInfo := makeDeleteNodeInfo(ctx, delCtx.objRef, delCtx.tableDef, delCtx.rowIdPos, !delCtx.logicalAffectedRows && !delCtx.isFkRecursionCall, pkPos, pkTyp, delCtx.lockTable)
 		delNodeInfo.preserveProjection = delCtx.sourceTag != 0
 		lastNodeId, err = makeOneDeletePlan(builder, bindCtx, lastNodeId, delNodeInfo, false, false, canTruncate)
 		putDeleteNodeInfo(delNodeInfo)

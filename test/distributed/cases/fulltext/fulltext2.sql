@@ -410,6 +410,49 @@ where match (content)
 against ('popular' in boolean mode);
 drop table example1;
 
+-- A required term with no postings makes the conjunction empty.
+-- A prefix can still reach a longer indexed word, including in a join.
+drop table if exists boolean_words;
+create table boolean_words (id int primary key, body text, fulltext(body));
+insert into boolean_words values (1, 'must xy the'), (2, 'must xyz theatre'), (3, 'must th that'), (4, 'must other');
+select id from boolean_words where match(body) against ('+xy +must' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+must +the' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+xy*' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+t*' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+must +th*' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+must -th*' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+must +(<the >xyz)' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+must -(<the >xyz)' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+must +(<the >xy)' in boolean mode) order by id;
+insert into boolean_words values (5, 'à'), (6, 'àb'), (7, 'àbc');
+select id from boolean_words where match(body) against ('+Àb' in boolean mode) order by id;
+select id from boolean_words where match(body) against ('+à*' in boolean mode) order by id;
+drop table boolean_words;
+create table boolean_accents (id int primary key, body text collate utf8mb4_0900_ai_ci, fulltext(body));
+insert into boolean_accents values (1, 'the'), (2, 'theatre'), (3, 'ocean');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+insert into boolean_accents values (4, 'thé'), (5, 'théâtre');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+drop table boolean_accents;
+create table boolean_accents (id int primary key, body text collate utf8mb4_bin, fulltext(body));
+insert into boolean_accents values (1, 'the'), (2, 'theatre'), (3, 'ocean');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+insert into boolean_accents values (4, 'thé'), (5, 'théâtre');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+drop table boolean_accents;
+
 
 
 

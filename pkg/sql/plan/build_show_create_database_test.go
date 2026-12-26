@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
 func TestShowCreateDatabasePreservesDeclaredCharsetCollation(t *testing.T) {
@@ -33,6 +34,11 @@ func TestShowCreateDatabasePreservesDeclaredCharsetCollation(t *testing.T) {
 		createSQL string
 		wantDDL   string
 	}{
+		{
+			name:      "dollar quoted collation",
+			createSQL: "CREATE DATABASE test_p6_ddl COLLATE $$utf8mb4_bin$$",
+			wantDDL:   "CREATE DATABASE `test_p6_ddl` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin */",
+		},
 		{
 			name:      "explicit utf8mb4_0900_ai_ci",
 			createSQL: "CREATE DATABASE test_p6_ddl DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
@@ -119,7 +125,7 @@ func TestBuildCreateDatabasePopulatesSqlFallback(t *testing.T) {
 	p, err := BuildPlan(ctx, cd, false)
 	require.NoError(t, err)
 	gotSQL := p.GetDdl().GetCreateDatabase().GetSql()
-	cs, coll, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), gotSQL)
+	cs, coll, ok := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), gotSQL)
 	require.True(t, ok)
 	require.Equal(t, "utf8mb4", cs)
 	require.Equal(t, "utf8mb4_0900_ai_ci", coll)
@@ -158,11 +164,24 @@ func TestExtractDeclaredDatabaseCharsetCollationNormalization(t *testing.T) {
 			wantOK: true, wantCharset: "binary", wantCollation: "binary"},
 		{name: "last charset option wins", createSQL: "CREATE DATABASE d CHARACTER SET latin1 CHARACTER SET utf8mb4",
 			wantOK: true, wantCharset: "utf8mb4", wantCollation: "utf8mb4_0900_ai_ci"},
+		{name: "ordinary comment does not override declaration",
+			createSQL: "CREATE DATABASE d /* COLLATE utf8mb4_bin */ COLLATE utf8mb4_unicode_ci",
+			wantOK:    true, wantCharset: "utf8mb4", wantCollation: "utf8mb4_unicode_ci"},
+		{name: "ordinary comment alone declares nothing", createSQL: "CREATE DATABASE d /* COLLATE utf8mb4_bin */"},
+		{name: "slash line comment does not declare options",
+			createSQL: "CREATE DATABASE d // COLLATE utf8mb4_bin\n  CHARACTER SET utf8mb4",
+			wantOK:    true, wantCharset: "utf8mb4", wantCollation: "utf8mb4_0900_ai_ci"},
+		{name: "line comment inside executable comment",
+			createSQL: "CREATE DATABASE d /*!40100 # COLLATE utf8mb4_bin\n CHARACTER SET utf8 */",
+			wantOK:    true, wantCharset: "utf8", wantCollation: "utf8_general_ci"},
+		{name: "executable comment declares options",
+			createSQL: "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `d` /*!40100 DEFAULT CHARACTER SET utf8 */",
+			wantOK:    true, wantCharset: "utf8", wantCollation: "utf8_general_ci"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			charset, collation, ok := extractDeclaredDatabaseCharsetCollation(context.Background(), tc.createSQL)
+			charset, collation, ok := sysview.ExtractDeclaredDatabaseCharsetCollation(context.Background(), tc.createSQL)
 			require.Equal(t, tc.wantOK, ok)
 			require.Equal(t, tc.wantCharset, charset)
 			require.Equal(t, tc.wantCollation, collation)

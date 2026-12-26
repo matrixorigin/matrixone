@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -6825,7 +6826,8 @@ func outPutPlan(logicPlan *Plan, toFile bool, t *testing.T) {
 		json = getJSON(logicPlan.GetDcl(), t)
 	}
 	if toFile {
-		err := os.WriteFile("/tmp/mo_plan_test.json", json, 0777)
+		// Parallel test processes must not overwrite each other's plan dumps.
+		err := os.WriteFile(filepath.Join(t.ArtifactDir(), "mo_plan_test.json"), json, 0o600)
 		if err != nil {
 			t.Logf("%+v", err)
 		}

@@ -185,8 +185,8 @@ type Session struct {
 	tempTableRenames map[string][]tempTableRename
 	// ddlVersion changes after every successful session DDL. It covers
 	// transaction-local catalog writes that are not visible in CatalogCache.
-	ddlVersion      atomic.Uint64
-	hasLockedTables atomic.Bool
+	ddlVersion atomic.Uint64
+	tableLocks atomic.Pointer[explicitTableLocks]
 
 	// The compatibility default of @@transaction_isolation does not imply
 	// an override of the cluster's transaction policy.
@@ -270,7 +270,8 @@ type Session struct {
 
 	// sentRows used to record rows it sent to client for motrace.StatementInfo.
 	// If there is NO exec_plan, sentRows will be 0.
-	sentRows atomic.Int64
+	cursorBytes atomic.Int64
+	sentRows    atomic.Int64
 	// writeBytes count of bytes send back to client.
 	writeBytes int
 	// packetCounter count the tcp packet send to client.
@@ -1166,6 +1167,9 @@ func (ses *Session) Close() {
 	// The connection is already being closed, but its catalog cleanup is
 	// still owned by the frontend and can use the remaining dependencies.
 	cleanupCtx := context.WithoutCancel(ses.getCleanupContext())
+	if err := ses.releaseTableLocks(cleanupCtx); err != nil {
+		logutil.Error("table lock cleanup failed", zap.Error(err))
+	}
 	if err := ses.dropTemporaryTables(cleanupCtx); err != nil {
 		logutil.Error("temporary table cleanup failed", zap.Error(err))
 	}
@@ -1501,6 +1505,35 @@ type selectIntoResult struct {
 	types []types.Type
 }
 
+// selectAssignmentOutputCallback binds the assignment to the executed SELECT,
+// not to a PREPARE or EXECUTE wrapper. It keeps the caller's row output path.
+func (ses *Session) selectAssignmentOutputCallback(
+	execCtx *ExecCtx,
+	stmt tree.Statement,
+	fill func(*batch.Batch, *perfcounter.CounterSet) error,
+) func(*batch.Batch, *perfcounter.CounterSet) error {
+	sel, ok := stmt.(*tree.Select)
+	if !ok || sel == nil {
+		return fill
+	}
+	target := sel.AssignmentTarget()
+	if target == "" {
+		return fill
+	}
+	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+		if bat != nil && bat.RowCount() > 0 && len(bat.Vecs) > 0 {
+			row := make([]any, len(bat.Vecs))
+			if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, bat.RowCount()-1, row, false); err != nil {
+				return err
+			}
+			if err := ses.setUserDefinedVarWithType(target, row[0], "", userVariableResultType(row[0], bat.Vecs[0], nil)); err != nil {
+				return err
+			}
+		}
+		return fill(bat, crs)
+	}
+}
+
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
 	if execCtx != nil {
 		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
@@ -1542,9 +1575,13 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+	fill := func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
 		return ses.outputCallback(ses, execCtx, bat, crs)
 	}
+	if execCtx == nil {
+		return fill
+	}
+	return ses.selectAssignmentOutputCallback(execCtx, execCtx.stmt, fill)
 }
 
 func (ses *Session) resetDiagnostics() {

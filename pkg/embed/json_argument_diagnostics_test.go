@@ -94,7 +94,7 @@ func TestJSONArgumentDiagnosticsSQL(t *testing.T) {
 			{"remove_wildcard", `select json_remove('{}', '$.*')`, 3149, "42000", "path expressions may not contain"},
 			{"objectagg_null_key", `select json_objectagg(null, 1)`, 3158, "22032", "JSON documents may not contain NULL member names."},
 			{"object_null_key", `select json_object(null, 1)`, 3158, "22032", "JSON documents may not contain NULL member names."},
-			{"insert_implicit", `insert into documents values (2, '{bad}', '')`, 20301, "HY000", "invalid input: json text {bad}"},
+			{"insert_implicit", `insert into documents values (2, '{bad}', '')`, 3140, "22032", "invalid input: json text {bad}"},
 			{"insert_select_implicit", `insert into documents select 3, raw, raw from documents where id = 1`, 20301, "HY000", "invalid input: json text {bad}"},
 			{"insert_explicit", `insert into documents values (2, cast('{bad}' as json), '')`, 3141, "22032", "argument 1 to function cast_as_json"},
 			{"update_implicit", `update documents set doc = raw where id = 1`, 20301, "HY000", "invalid input: json text {bad}"},

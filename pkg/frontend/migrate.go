@@ -407,7 +407,7 @@ func replayMigrationVariables(ctx context.Context, ses *Session, statements []st
 // preparation database and SQL mode, and client-visible protocol metadata.
 func migrationPrepareProof(ses *Session, stmt *PrepareStmt) []byte {
 	if ses.GetTenantInfo() == nil || stmt == nil || stmt.roleRules == nil || len(stmt.roleRules.first) != 0 ||
-		stmt.optionalRewrites || stmt.IsCloudNonuser || stmt.Sql == "" ||
+		stmt.cursor != nil || stmt.optionalRewrites || stmt.IsCloudNonuser || stmt.Sql == "" ||
 		len(stmt.getFromSendLongData) != 0 || len(stmt.remapDb) != 0 ||
 		!migrationTempTablesMatch(ses, stmt) ||
 		stmt.defaultDatabase != ses.GetDatabaseName() ||

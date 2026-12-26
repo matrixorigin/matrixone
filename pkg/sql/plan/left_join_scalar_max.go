@@ -33,7 +33,7 @@ func (builder *QueryBuilder) bindLeftJoinOn(
 		if scalarArg >= 0 {
 			binder = NewJoinOnBinder(builder, ctx)
 		}
-		cond, err := bindCondition(builder, term, NoAlias, ctx, binder)
+		cond, err := bindCondition(term, NoAlias, ctx, binder)
 		if err != nil {
 			return 0, nil, err
 		}

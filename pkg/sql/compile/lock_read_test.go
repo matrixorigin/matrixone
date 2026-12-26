@@ -197,6 +197,8 @@ func TestLockReadPrePipelineTableTimeout(t *testing.T) {
 			require.NotEqual(t, catalogTableID, dataTableID)
 			op.EXPECT().AddWaitLock(catalogTableID, gomock.Any(), gomock.Any()).Return(uint64(1))
 			op.EXPECT().RemoveWaitLock(uint64(1))
+			// This read has no existing session lock, so it must try the exclusive lock.
+			op.EXPECT().LockSkipped(dataTableID, lock.LockMode_Exclusive).Return(false)
 			op.EXPECT().AddWaitLock(dataTableID, gomock.Any(), gomock.Any()).Return(uint64(2))
 			op.EXPECT().RemoveWaitLock(uint64(2))
 			holder := []byte("table-lock-owner")

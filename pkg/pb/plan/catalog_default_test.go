@@ -25,6 +25,7 @@ func TestCatalogZeroDefault(t *testing.T) {
 		{"nil", nil, false},
 		{"zero", &Default{}, true},
 		{"nullable", &Default{NullAbility: true}, true},
+		{"dropped", &Default{NullAbility: true, DefaultDropped: true}, false},
 		{"expression", &Default{Expr: &Expr{}}, false},
 		{"origin", &Default{OriginString: "0"}, false},
 		{"empty unknown", &Default{XXX_unrecognized: []byte{}}, false},

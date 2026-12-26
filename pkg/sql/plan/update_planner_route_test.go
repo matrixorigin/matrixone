@@ -376,6 +376,20 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 		))
 	}
 
+	t.Run("IGNORE filters only rows violating a foreign key", func(t *testing.T) {
+		for _, tc := range []struct{ sql, diagnostic string }{
+			{"UPDATE IGNORE emp SET deptno = 2", "fk_ignore_no_referenced_row"},
+			{"DELETE IGNORE FROM dept WHERE deptno = 2", "fk_ignore_row_is_referenced"},
+		} {
+			mock := NewMockOptimizer(true)
+			prepareEmpDept(mock)
+			mock.ctxt.tables["emp"].Fkeys[0].OnDelete = planpb.ForeignKeyDef_RESTRICT
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			require.True(t, updateFkPlanContainsTypedAssert(p.GetQuery(), tc.diagnostic), tc.sql)
+		}
+	})
+
 	t.Run("unrelated child column uses multi update without parent probe", func(t *testing.T) {
 		mock := NewMockOptimizer(true)
 		prepareEmpDept(mock)

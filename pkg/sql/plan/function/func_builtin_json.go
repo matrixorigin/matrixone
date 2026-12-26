@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -1839,6 +1840,8 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 		return "json_replace"
 	case bytejson.JsonModifyArrayAppend:
 		return "json_array_append"
+	case bytejson.JsonModifyArrayInsert:
+		return "json_array_insert"
 	default:
 		return ""
 	}
@@ -1846,9 +1849,10 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 
 func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int, mode bytejson.JsonModifyType) (bytejson.ByteJson, error) {
 	// 4.2 transports prepared scalars as text with a separate source kind.
-	// ARRAY_INSERT consumes that kind only at value positions.
-	if mode == bytejson.JsonModifyArrayInsert && v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
-		if value, handled, err := jsonPreparedScalar(proc, v, row, "json_array_insert"); handled {
+	// Array modifiers consume that kind only at value positions.
+	if (mode == bytejson.JsonModifyArrayAppend || mode == bytejson.JsonModifyArrayInsert) &&
+		v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
+		if value, handled, err := jsonPreparedScalar(proc, v, row, jsonModifyFunctionName(mode)); handled {
 			return value, err
 		}
 	}
@@ -1876,11 +1880,15 @@ func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functi
 		if !validDecimalParameter(value) {
 			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid decimal parameter for %s", functionName)
 		}
-		return newTypedByteJson(bytejson.TpCodeDecimal, value), true, nil
-	case vector.PrepareParamFloat32:
+		return newTypedByteJson(bytejson.TpCodeDecimal, jsonDecimalText(value)), true, nil
+	case vector.PrepareParamFloat32, vector.PrepareParamFloat:
 		value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
 		if err != nil {
 			return bytejson.Null, true, err
+		}
+		// ParseFloat accepts NaN and infinities, but JSON numbers do not.
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid floating-point parameter for %s", functionName)
 		}
 		out, err := bytejson.CreateByteJSON(value)
 		return out, true, err
@@ -1894,6 +1902,26 @@ func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functi
 		return out, true, err
 	}
 	return bytejson.Null, false, nil
+}
+
+// jsonDecimalText converts a validated SQL decimal to a JSON number. Decimal
+// payloads are emitted verbatim, so keep the fraction and exponent exact.
+func jsonDecimalText(value string) string {
+	var sign, exponent string
+	if value[0] == '-' || value[0] == '+' {
+		if value[0] == '-' {
+			sign = "-"
+		}
+		value = value[1:]
+	}
+	if i := strings.IndexAny(value, "eE"); i >= 0 {
+		value, exponent = value[:i], "e"+value[i+1:]
+	}
+	value = strings.TrimSuffix(strings.TrimLeft(value, "0"), ".")
+	if value == "" || value[0] == '.' {
+		return sign + "0" + value + exponent
+	}
+	return sign + value + exponent
 }
 
 type opBuiltInJsonArray struct{}
