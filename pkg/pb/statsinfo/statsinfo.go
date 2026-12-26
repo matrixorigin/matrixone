@@ -22,6 +22,7 @@ import (
 const (
 	ExactJoinDistributionVersion uint32 = 1
 	ExactJoinMaxColumns                 = 4
+	ExactJoinMaxProtoBytes              = 16 << 10
 	ExactJoinMaxRows             uint64 = 100000
 )
 

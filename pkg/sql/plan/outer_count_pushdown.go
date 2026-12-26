@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	analyzestats "github.com/matrixorigin/matrixone/pkg/statistics/analyze"
 )
 
 // pushDownOuterCounts replaces a grouped COUNT, MIN or MAX over a
@@ -128,6 +129,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	}
 	var key *plan.Expr
 	var equality *plan.Expr
+	var leftJoinKey, rightJoinKey *plan.ColRef
 	var filters []*plan.Expr
 	rightTags := map[int32]bool{right.BindingTags[0]: true}
 	for _, pred := range splitPlanConjunctions(join.OnList) {
@@ -140,6 +142,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 				return
 			}
 			equality = pred
+			leftJoinKey, rightJoinKey = l.Col, r.Col
 			key = GetColExpr(right.TableDef.Cols[r.Col.ColPos].Typ, right.BindingTags[0], r.Col.ColPos)
 			continue
 		}
@@ -152,25 +155,25 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 		!sqlEqualityJoinUsesOneIdentityDomain(key.Typ, agg.GroupBy[0].Typ) {
 		return
 	}
-	groups := estimateNDVAfterSelection(getExprNdv(key, builder), right.Stats)
-	if w := builder.getStatsInfoByCol(key.GetCol()); w != nil && w.GetStats() != nil {
-		stats := w.GetStats()
-		name := key.GetCol().Name
-		lo, hasLo := stats.MinValMap[name]
-		hi, hasHi := stats.MaxValMap[name]
-		oid, hasType := stats.DataTypeMap[name]
-		if hasLo && hasHi && hasType && oid == uint64(key.Typ.Id) {
-			groups = boundNDVByIntegerSpan(groups, types.T(key.Typ.Id), lo, hi, !key.Typ.NotNullable)
-		}
-	}
-	var costOK bool
 	if extremum {
-		costOK = outerExtremumCostAllows(right.Stats, left.Stats, groups)
+		if len(filters) != 0 || !builder.outerExtremumWorthwhile(left, right, leftJoinKey, rightJoinKey) {
+			return
+		}
 	} else {
-		costOK = outerCountCostAllows(right.Stats, left.Stats, groups)
-	}
-	if !costOK {
-		return
+		groups := estimateNDVAfterSelection(getExprNdv(key, builder), right.Stats)
+		if w := builder.getStatsInfoByCol(key.GetCol()); w != nil && w.GetStats() != nil {
+			stats := w.GetStats()
+			name := key.GetCol().Name
+			lo, hasLo := stats.MinValMap[name]
+			hi, hasHi := stats.MaxValMap[name]
+			oid, hasType := stats.DataTypeMap[name]
+			if hasLo && hasHi && hasType && oid == uint64(key.Typ.Id) {
+				groups = boundNDVByIntegerSpan(groups, types.T(key.Typ.Id), lo, hi, !key.Typ.NotNullable)
+			}
+		}
+		if !outerCountCostAllows(right.Stats, left.Stats, groups) {
+			return
+		}
 	}
 
 	// Bind all fallible proposal expressions before publishing any nodes/edges.
@@ -228,20 +231,41 @@ func outerCountCostAllows(fact, preserved *plan.Stats, groups float64) bool {
 		fact.Outcnt >= 4*hashmap.UnitLimit && groups <= fact.Outcnt/4 && groups <= preserved.Outcnt
 }
 
-// outerExtremumCostAllows compares F fact rows, P preserved rows and G
-// fact-side groups. The original plan probes F rows and aggregates the
-// J ~= F*min(P,G)/G matched rows; the rewrite aggregates F rows and joins G
-// groups, and the final aggregate disappears. The rewrite pays iff G < J,
-// i.e. G*G < F*min(P,G); require a 2x margin. A selective preserved side
-// (P << G) keeps the original plan, where the join prunes before grouping.
-func outerExtremumCostAllows(fact, preserved *plan.Stats, groups float64) bool {
-	valid := func(n float64) bool { return n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) }
-	if fact == nil || preserved == nil || !valid(fact.Outcnt) || !valid(preserved.Outcnt) || !valid(groups) ||
-		fact.Outcnt < 4*hashmap.UnitLimit {
+// The caller has proved a single equality to the preserved primary key.
+// If every non-NULL fact key matches, each fact row joins once and each
+// preserved key absent from the fact contributes one null-extended row.
+// Without complete membership, even identical NDVs and bounds can hide a
+// selective join that should prune rows before computing MIN or MAX.
+func (builder *QueryBuilder) outerExtremumWorthwhile(left, right *plan.Node, leftKey, rightKey *plan.ColRef) bool {
+	pk, unique := exactJoinDomain(left, leftKey, builder)
+	if pk == nil || pk.NullRows != 0 || pk.NonNullRows != unique {
 		return false
 	}
-	// Divide first so huge estimates overflow to +Inf on the left only.
-	return 2*groups*(groups/fact.Outcnt) <= math.Min(preserved.Outcnt, groups)
+	fact, distinct := exactJoinDomain(right, rightKey, builder)
+	if fact == nil || !analyzestats.IntegerDomainContains(pk, fact) {
+		return false
+	}
+	joined := float64(fact.NonNullRows) + float64(unique-distinct)
+	groups := distinct
+	if fact.NullRows > 0 {
+		groups++
+	}
+	return outerExtremumCostAllows(right.Stats, left.Stats, float64(groups), joined)
+}
+
+const outerExtremumMinJoinAggregateFraction = 0.9
+
+// outerExtremumCostAllows admits the rewrite only when exact current
+// distributions show that the join-first aggregate processes nearly as many
+// rows as the fact-side partial aggregate. This avoids trading a selective
+// join for a full fact-table MIN/MAX pass based on guessed key overlap.
+func outerExtremumCostAllows(fact, preserved *plan.Stats, groups, joinAggregateRows float64) bool {
+	valid := func(n float64) bool { return n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) }
+	if fact == nil || preserved == nil || !valid(fact.Outcnt) || !valid(preserved.Outcnt) || !valid(groups) ||
+		!valid(joinAggregateRows) || fact.Outcnt < 4*hashmap.UnitLimit {
+		return false
+	}
+	return joinAggregateRows >= outerExtremumMinJoinAggregateFraction*fact.Outcnt && 2*groups <= fact.Outcnt
 }
 
 func outerCountPlainScan(scan *plan.Node) bool {
