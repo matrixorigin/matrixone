@@ -227,6 +227,10 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err != nil {
 			return
 		}
+	case *tree.ShowCreateProcedure:
+		return stats, showCreateProcedure(execCtx.reqCtx, ses, st)
+	case *tree.ShowCreateUserStmt:
+		return stats, showCreateUser(execCtx.reqCtx, ses, st)
 	case *tree.ShowVariables:
 		ses.EnterFPrint(FPShowVariables)
 		defer ses.ExitFPrint(FPShowVariables)

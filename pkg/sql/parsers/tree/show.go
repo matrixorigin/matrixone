@@ -14,6 +14,8 @@
 
 package tree
 
+import "github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+
 type Show interface {
 	Explain
 }
@@ -98,6 +100,41 @@ func (node *ShowCreateDatabase) GetQueryType() string     { return QueryTypeOth 
 func NewShowCreateDatabase(i bool, n string) *ShowCreateDatabase {
 	return &ShowCreateDatabase{IfNotExists: i, Name: n}
 }
+
+type ShowCreateProcedure struct {
+	showImpl
+	Name *UnresolvedObjectName
+}
+
+func (node *ShowCreateProcedure) Format(ctx *FmtCtx) {
+	ctx.WriteString("show create procedure ")
+	ctx.WriteString(sqlquote.QualifiedIdent(node.Name.GetDBName(), node.Name.GetTableName()))
+}
+
+func (node *ShowCreateProcedure) GetStatementType() string { return "Show Create Procedure" }
+func (node *ShowCreateProcedure) GetQueryType() string     { return QueryTypeOth }
+func (node *ShowCreateProcedure) StmtKind() StmtKind       { return compositeResRowType }
+
+type ShowCreateUserStmt struct {
+	showImpl
+	// A nil user denotes the authenticated principal, resolved at execution.
+	User *UsernameRecord
+}
+
+func (node *ShowCreateUserStmt) Format(ctx *FmtCtx) {
+	ctx.WriteString("show create user ")
+	if node.User == nil {
+		ctx.WriteString("current_user()")
+		return
+	}
+	ctx.writeSQLStringLiteral(sqlquote.StringWithMode(node.User.Username, ctx.NoBackslashEscape()))
+	ctx.WriteByte('@')
+	ctx.writeSQLStringLiteral(sqlquote.StringWithMode(node.User.Hostname, ctx.NoBackslashEscape()))
+}
+
+func (node *ShowCreateUserStmt) GetStatementType() string { return "Show Create User" }
+func (node *ShowCreateUserStmt) GetQueryType() string     { return QueryTypeOth }
+func (node *ShowCreateUserStmt) StmtKind() StmtKind       { return compositeResRowType }
 
 // SHOW COLUMNS statement.
 type ShowColumns struct {

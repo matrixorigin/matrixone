@@ -2765,13 +2765,24 @@ func createPrepareStmtInSession(
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
 	if ok {
-		columns := getPreparedResultColumns(prepareStmt, sessionTxnHaveDDL(executionSes))
 		resper := execCtx.resper
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, preparePlan)); err != nil {
-			logutil.Errorf("Error make column def data for prepare statement: %v", err)
+		writer := resper.MysqlRrWr()
+		if showMetaColumns(saveStmt) != nil {
+			// SQL PREPARE publishes no columns. Defer catalog checks to EXECUTE.
+			if mp, ok := writer.(*MysqlProtocolImpl); ok && owner.GetCmd() == COM_STMT_PREPARE {
+				prepareStmt.ColDefData, err = mp.prepareShowMeta(execCtx.reqCtx, owner, saveStmt)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			columns := getPreparedResultColumns(prepareStmt, sessionTxnHaveDDL(executionSes))
+			if prepareStmt.ColDefData, err = writer.MakeColumnDefData(execCtx.reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, preparePlan)); err != nil {
+				logutil.Errorf("Error make column def data for prepare statement: %v", err)
+			}
 		}
 	}
 	prepareStmt.IsCloudNonuser = nonuser

@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -296,11 +297,11 @@ func TestFormSql(t *testing.T) {
 		sql, _ = getSqlForPasswordOfUser(context.TODO(), "u")
 		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(getPasswordOfUserFormat, "u"))
 		sql, _ = getSqlForCheckRoleExists(context.TODO(), 0, "r")
-		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(checkRoleExistsFormat, 0, "r"))
+		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(checkRoleExistsFormat, 0, sqlquote.String("r")))
 		sql, _ = getSqlForRoleIdOfRole(context.TODO(), "r")
-		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(roleIdOfRoleFormat, "r"))
+		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(roleIdOfRoleFormat, sqlquote.String("r")))
 		sql, _ = getSqlForRoleOfUser(context.TODO(), 0, "r")
-		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(getRoleOfUserFormat, 0, "r"))
+		convey.So(sql, convey.ShouldEqual, fmt.Sprintf(getRoleOfUserFormat, 0, sqlquote.String("r")))
 	})
 }
 
@@ -17285,9 +17286,9 @@ func TestCopyTablePrivileges(t *testing.T) {
 
 		inserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_role_privs")
 		require.Len(t, inserts, 2)
-		require.Contains(t, inserts[0], `values (3001,"reader","table",10002,30,"select","d.t",2001,`)
+		require.Contains(t, inserts[0], `values (3001,'reader',"table",10002,30,"select","d.t",2001,`)
 		require.Contains(t, inserts[0], ",true);")
-		require.Contains(t, inserts[1], `values (3002,"writer","table",10002,31,"insert","t",2001,`)
+		require.Contains(t, inserts[1], `values (3002,'writer',"table",10002,31,"insert","t",2001,`)
 		require.Contains(t, inserts[1], ",false);")
 	})
 
@@ -17313,7 +17314,7 @@ func TestCopyTablePrivileges(t *testing.T) {
 
 		inserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_role_privs")
 		require.Len(t, inserts, 1)
-		require.Contains(t, inserts[0], `values (3001,"reader","table",10002,30,"select","d.t",2003,`)
+		require.Contains(t, inserts[0], `values (3001,'reader',"table",10002,30,"select","d.t",2003,`)
 	})
 
 	t.Run("returns error when source table cannot be resolved", func(t *testing.T) {
@@ -17452,7 +17453,7 @@ func TestCopyTablePrivileges(t *testing.T) {
 			require.Contains(t, bh.executedSQLs, copyTablePrivilegesSelectSQLForTest(srcID, snapshotTS))
 			inserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_role_privs")
 			require.Len(t, inserts, 1)
-			require.Contains(t, inserts[0], `values (3001,"reader","table",10002,30,"select","d.t",2001,`)
+			require.Contains(t, inserts[0], `values (3001,'reader',"table",10002,30,"select","d.t",2001,`)
 		})
 	}
 }

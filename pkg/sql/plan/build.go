@@ -736,6 +736,13 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*P
 		return buildShowIndex(stmt, ctx)
 	case *tree.ShowGrants:
 		return buildShowGrants(stmt, ctx)
+	case *tree.ShowCreateProcedure, *tree.ShowCreateUserStmt:
+		if p, ok := stmt.(*tree.ShowCreateProcedure); ok && p.Name.GetDBName() == "" && ctx.DefaultDatabase() == "" {
+			return nil, moerr.NewNoDB(ctx.GetContext())
+		}
+		// The frontend resolves catalog data for binary PREPARE metadata
+		// and rechecks permissions and the current definition at EXECUTE.
+		return &Plan{Plan: &plan.Plan_Ddl{Ddl: &plan.DataDefinition{DdlType: plan.DataDefinition_SHOW_TARGET}}}, nil
 	case *tree.ShowVariables:
 		return buildShowVariables(stmt, ctx)
 	case *tree.ShowStatus:
