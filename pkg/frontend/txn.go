@@ -219,8 +219,10 @@ type TxnHandler struct {
 	service string
 	storage engine.Engine
 
-	txnOp       TxnOperator
-	sequenceDDL []process.SequenceDDL
+	txnOp         TxnOperator
+	explicitLocks bool
+	readLocked    map[[2]string]bool
+	sequenceDDL   []process.SequenceDDL
 
 	txnReadOnly         bool
 	txnSessionWorkspace bool
@@ -306,6 +308,8 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
 	th.txnOp = nil
+	th.explicitLocks = false
+	th.readLocked = nil
 	th.sequenceDDL = nil
 	th.txnReadOnly = false
 	th.txnSessionWorkspace = false
@@ -697,6 +701,10 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 				th.sequenceDDL = append(th.sequenceDDL, changes...)
 			}
 		}
+	}
+	if th.explicitLocks && isLockTableStatement(execCtx.stmt) {
+		// LOCK TABLES already committed the previous transaction on entry.
+		return nil
 	}
 	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)

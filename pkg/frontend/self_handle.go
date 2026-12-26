@@ -599,10 +599,16 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		defer ses.ExitFPrint(FPSetTransaction)
 		err = setTransactionCharacteristics(ses, execCtx, st)
 	case *tree.LockTableStmt:
+		if len(st.TableLocks) > 0 {
+			if err = acquireExplicitTableLocks(ses, execCtx, st); err != nil {
+				return
+			}
+		}
 		ses.hasLockedTables.Store(true)
 	case *tree.UnLockTableStmt:
 		if ses.hasLockedTables.Swap(false) {
-			execCtx.txnOpt.byCommit = true
+			th := ses.GetTxnHandler()
+			execCtx.txnOpt.byCommit = th == nil || th.explicitLocks
 		}
 	case *tree.BackupStart:
 		ses.EnterFPrint(FPBackupStart)

@@ -5083,6 +5083,12 @@ func executeStmtWithWorkspace(ses FeSession,
 		// doComQuery has already enforced the active-transaction policy.
 		finishTxn = false
 		return dispatchStmt(ses, statsArr, execCtx)
+	case *tree.LockTableStmt:
+		// Commit the previous transaction and keep a new lock owner until UNLOCK.
+		execCtx.txnOpt.byBegin = true
+		if session, ok := ses.(*Session); ok {
+			session.hasLockedTables.Store(false)
+		}
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true

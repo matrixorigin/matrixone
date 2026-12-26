@@ -463,6 +463,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			return nil, nil
 		}
 
+		if err := cwft.checkReadLockedTables(execCtx); err != nil {
+			return nil, err
+		}
 		if retComp == nil {
 			var schedulingSQLMode *string
 			if cwft.hasPreparedSchedulingSQLMode {
@@ -502,6 +505,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 
 	} else {
+		if err := cwft.checkReadLockedTables(execCtx); err != nil {
+			return nil, err
+		}
 		cwft.compile, err = createCompile(
 			execCtx,
 			cwft.ses,
