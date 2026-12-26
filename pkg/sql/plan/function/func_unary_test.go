@@ -3195,6 +3195,19 @@ func initStAreaTestCase() []tcTemp {
 				[]bool{false, false, false, false, false, false}),
 		},
 		{
+			info: "test st_area preserves small areas under cancellation in either winding",
+			inputs: []FunctionTestInput{
+				NewFunctionTestInput(types.T_geometry.ToType(),
+					[]string{
+						"POLYGON((0 0,100000000 99999999,200000001 199999999,0 0))",
+						"POLYGON((0 0,200000001 199999999,100000000 99999999,0 0))",
+					},
+					[]bool{false, false}),
+			},
+			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
+				[]float64{0.5, 0.5}, []bool{false, false}),
+		},
+		{
 			info: "test st_area null",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_geometry.ToType(),

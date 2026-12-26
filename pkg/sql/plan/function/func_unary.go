@@ -5707,21 +5707,17 @@ func polygonAreaFromRingContent(content string) (float64, error) {
 		return 0, moerr.NewInvalidInputNoCtx("invalid polygon payload")
 	}
 
-	prevX, prevY, err := parseCoordinatePairWithError(points[len(points)-1], "invalid polygon payload")
-	if err != nil {
-		return 0, err
-	}
-
-	area := 0.0
-	for _, point := range points {
+	// Use the planar kernel's precision fallback when cross products cancel.
+	// The caller still subtracts holes from the exterior ring.
+	ring := make([]geo.Coord, len(points))
+	for i, point := range points {
 		x, y, err := parseCoordinatePairWithError(point, "invalid polygon payload")
 		if err != nil {
 			return 0, err
 		}
-		area += prevX*y - x*prevY
-		prevX, prevY = x, y
+		ring[i] = geo.Coord{X: x, Y: y}
 	}
-	return math.Abs(area) / 2, nil
+	return geo.CartesianArea(geo.Polygon{Rings: [][]geo.Coord{ring}}), nil
 }
 
 func parseCoordinatePair(point string) (float64, float64, error) {
