@@ -97,9 +97,7 @@ func TestMockCleaner_BackupProtection(t *testing.T) {
 	assert.True(t, updateTime.IsZero())
 	assert.False(t, isActive)
 
-	// These should not panic
-	c.SetBackupProtection(ts)
-	c.UpdateBackupProtection(ts)
+	assert.NoError(t, c.SetBackupProtection(ts))
 	c.RemoveBackupProtection()
 }
 
