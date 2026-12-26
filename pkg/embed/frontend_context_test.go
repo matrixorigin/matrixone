@@ -636,19 +636,52 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from denominators where
  (n+1/4)/cast(d as decimal(20,4)) <> (n+1/4)/if(id=2,1/2,cast(d as decimal(20,4)))`).Scan(&changed))
 			require.Equal(t, 1, changed)
-			// An unused arm must not change the write set after numeric
-			// operations, even when a merged query hides the selector column.
+			// Read the affected keys inside the transaction. Counts alone
+			// cannot tell whether the condition selected the right row.
 			exec(t, "begin")
-			exec(t, `update denominators set n=99 where
- (n+1/4)/abs(d) <> (n+1/4)/abs(if(id=2,1/2,d)+0)`)
+			exec(t, "delete from denominators where (n+1/4)/abs(d) <> (n+1/4)/(select if(false,1/2,3))")
 			var ids string
-			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators where n=99").Scan(&ids))
-			require.Equal(t, "2", ids)
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
+			require.Equal(t, "1,2,3,4", ids)
+			for _, divisor := range []string{
+				"abs(if(id=2,1/2,d)+0)",
+				"(select if(id=2,1/2,abs(d)))",
+				"(select if(x.id=2,1/2,abs(x.d)) from denominators x where x.id=t.id)",
+				"(select max(if(x.id=2,1/2,abs(x.d))) from denominators x where x.id=t.id)",
+			} {
+				exec(t, "update denominators t set n=n+10 where (n+1/4)/abs(d) <> (n+1/4)/"+divisor)
+			}
+			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(n order by id) from denominators").Scan(&ids))
+			require.Equal(t, "1,41,0,0", ids)
 			exec(t, "rollback")
-			require.NoError(t, conn.QueryRowContext(ctx, `with q as
+			// MIN and MAX take the scale of the winning row. SUM also
+			// includes the fractional row, which wins neither extremum.
+			var lo, hi, total int
+			require.NoError(t, conn.QueryRowContext(ctx, `select
+ (1+1/4)/min(if(id=2,1/2,d)) = (1+1/4)/(-3),
+ (1+1/4)/max(if(id=2,1/2,d)) = (1+1/4)/3,
+ (1+1/4)/sum(if(id=2,1/2,d)) = (1+1/4)/(7/2) from denominators`).Scan(&lo, &hi, &total))
+			require.Equal(t, []int{1, 1, 1}, []int{lo, hi, total})
+
+			const projected = `with q as
  (select id+100 as label,n,d,if(id=2,1/2,d) as v from denominators order by id)
- select group_concat(label order by label) from q where (n+1/4)/d <> (n+1/4)/(v*1)`).Scan(&ids))
-			require.Equal(t, "102", ids)
+ select group_concat(label order by label) from q where `
+			for _, filter := range []string{
+				"(n+1/4)/d <> (n+1/4)/(v*1)",
+				"exists(select 1 from denominators x where x.id+100=q.label and (q.n+1/4)/q.d <> (q.n+1/4)/q.v)",
+			} {
+				require.NoError(t, conn.QueryRowContext(ctx, projected+filter).Scan(&ids), filter)
+				require.Equal(t, "102", ids, filter)
+			}
+			// Hidden precision cannot change a scalar's arity, NULL on
+			// empty input, or the error on more than one row.
+			var empty sql.NullString
+			require.NoError(t, conn.QueryRowContext(ctx, "select (1+1/4)/(select if(id=2,1/2,d) from denominators where id=0)").Scan(&empty))
+			require.False(t, empty.Valid)
+			err = conn.QueryRowContext(ctx, "select (1+1/4)/(select if(id=2,1/2,d) from denominators)").Scan(&empty)
+			var multi *mysql.MySQLError
+			require.ErrorAs(t, err, &multi)
+			require.Equal(t, uint16(1242), multi.Number)
 
 			// The fractional scales add in the product. At 9+6 the
 			// selected quotient needs a fourth group, not three.
@@ -666,6 +699,12 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			exec(t, "set session div_precision_increment=4")
 			_, err = conn.ExecContext(ctx, "delete from denominators where (n+1/4)/if(rand()>0.5,1/2,d)>0")
 			require.ErrorContains(t, err, "volatile condition")
+			// The same selector is safe when only the numeric value is used.
+			const volatileMax = "(select max(if(rand()>=0,1/2,d)) from denominators)"
+			require.NoError(t, conn.QueryRowContext(ctx, "select 1+"+volatileMax+">0").Scan(&changed))
+			require.Equal(t, 1, changed)
+			err = conn.QueryRowContext(ctx, "select (1+1/4)/"+volatileMax).Scan(&empty)
+			require.ErrorContains(t, err, "volatile condition")
 			exec(t, "delete from denominators where "+different)
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,3,4", ids)
@@ -680,6 +719,13 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
  (n+1/4)/if(id=1,1/2,d/2)>0, (n+1/4)/if(id=1,d/3,d/2)>0
  from denominators where id=3`).Scan(&direct, &mixed, &uniform))
 			require.Equal(t, []int{1, 1, 1}, []int{direct, mixed, uniform})
+			// Equal scales still require the unrounded working value.
+			require.NoError(t, conn.QueryRowContext(ctx, `select id from
+ (select id,n,if(id=1,d/3,d/2) v from denominators) q where id=3 and (n+1/4)/v>0`).Scan(&direct))
+			require.Equal(t, 3, direct)
+			require.NoError(t, conn.QueryRowContext(ctx, `select (0+1/4)/max(if(id=1,d/3,d/2))>0
+ from denominators where id=3`).Scan(&direct))
+			require.Equal(t, 1, direct)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
