@@ -161,8 +161,11 @@ func TestSecond(t *testing.T) {
 	for _, tc := range []struct {
 		name, flags             string
 		fail, matrix, persisted bool
+		parallel                string
 	}{
 		{name: "prebuilt"},
+		{name: "parallel", parallel: "2"},
+		{name: "parallel failure", parallel: "2", fail: true},
 		{name: "prebuilt failure", fail: true},
 		{name: "custom flags", flags: "-cpu=1,2 -skip=TestFirst", matrix: true},
 		{name: "persistent flags", flags: "-cpu=1,2 -skip=TestFirst", matrix: true, persisted: true},
@@ -186,7 +189,7 @@ run_plan_race_shards example.org/fixture/plan`, "bash", tools)
 				flags = ""
 			}
 			cmd.Env = append(os.Environ(), "GOWORK=off", "GOENV="+goenv, "GOFLAGS="+flags,
-				"GOMAXPROCS=4", "CHECK_CPU="+strconv.FormatBool(tc.matrix), "FAIL_FIRST="+strconv.FormatBool(tc.fail),
+				"PLAN_RACE_PARALLEL="+tc.parallel, "GOMAXPROCS=4", "CHECK_CPU="+strconv.FormatBool(tc.matrix), "FAIL_FIRST="+strconv.FormatBool(tc.fail),
 				"CGO_ENABLED=1", "GORACE=atexit_sleep_ms=0")
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != tc.fail {
@@ -261,5 +264,60 @@ func TestCoverageClusterPackages(t *testing.T) {
 	}
 	if _, err := run("./missing"); err == nil {
 		t.Fatal("lost discovery failure")
+	}
+}
+
+func TestPartitionRacePackages(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		slots string
+		scope string
+		want  string
+	}{
+		{"full", "2", "misc embed/clonecommit tests/dml tests/issues/isolated tests/issues sql/plan logservice embed tests/issues/isolated/other",
+			"light: tests/issues/isolated embed misc tests/issues/isolated/other\nserial: embed/clonecommit logservice\nheavy: tests/issues tests/dml\nplan: sql/plan"},
+		{"one slot", "1", "tests/issues tests/shard",
+			"light:\nserial: tests/issues\nheavy: tests/shard\nplan:"},
+		{"only plan", "2", "sql/plan", "light:\nserial:\nheavy:\nplan: sql/plan"},
+		{"only isolated child", "2", "tests/issues/isolated/child", "light: tests/issues/isolated/child\nserial:\nheavy:\nplan:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "-eu", "-c", `
+source ./ut_tools.bash
+long_light=() light=() serial=() heavy=() plan_package=
+partition_race_packages example.org/m
+echo "light:" ${long_light[@]} ${light[@]}
+echo "serial:" ${serial[@]}
+echo "heavy:" ${heavy[@]}
+echo "plan:" $plan_package`)
+			cmd.Env = append(os.Environ(), "HEAVY_CLUSTER_SLOTS="+tc.slots)
+			pkgs := strings.Fields(tc.scope)
+			for i := range pkgs {
+				pkgs[i] = "example.org/m/pkg/" + pkgs[i]
+			}
+			cmd.Stdin = strings.NewReader(strings.Join(pkgs, "\n") + "\n")
+			out, err := cmd.CombinedOutput()
+			got := strings.TrimSpace(strings.ReplaceAll(string(out), "example.org/m/pkg/", ""))
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, want %q: %v", got, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestRaceCompileFlags(t *testing.T) {
+	for _, tc := range []struct {
+		actions, debug, flags, want string
+	}{
+		{"true", "0", "-modcacherw", "-gcflags=all=-dwarf=false"},
+		{"true", "0", "'-gcflags=example.org/...=-N -l'", ""},
+		{"true", "1", "", ""},
+		{"false", "0", "", ""},
+	} {
+		cmd := exec.Command("bash", "-eu", "-c", `source ./ut_tools.bash; race_compile_flags "$1"`, "bash", tc.flags)
+		cmd.Env = append(os.Environ(), "GITHUB_ACTIONS="+tc.actions, "UT_RACE_COMPILE_DWARF="+tc.debug)
+		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != tc.want {
+			t.Fatalf("race_compile_flags(%+v): %q, %v", tc, out, err)
+		}
 	}
 }

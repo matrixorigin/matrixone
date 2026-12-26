@@ -60,6 +60,50 @@ function install_go_ut_analysis() {
         go install "github.com/matrixorigin/go-ut-analysis@${GO_UT_ANALYSIS_VERSION}"
 }
 
+# Normal go test links discard DWARF. On CI avoid generating it in every
+# race archive in the first place. Keep caller-supplied compiler flags and
+# the developer's normal cache profile. Never export this to nested builds.
+function race_compile_flags() {
+    if [[ "${GITHUB_ACTIONS:-}" == true && "${UT_RACE_COMPILE_DWARF:-0}" == 0 &&
+          "$1" != *-gcflags* ]]; then
+        echo "-gcflags=all=-dwarf=false"
+    fi
+}
+
+# Partition the selected inventory once. Preserve the exclusive runner
+# boundary for fixed ports and clone/replay recovery.
+# The two long-running light packages each hold a cluster slot for much
+# of the wave. Start them before the alphabetical tail of short jobs.
+function partition_race_packages() {
+    local module=$1 pkg
+    while IFS= read -r pkg; do
+        case "${pkg}" in
+            "${module}"/pkg/sql/plan) plan_package=${pkg} ;;
+            "${module}"/pkg/embed/clonecommit|"${module}"/pkg/embed/firstreplay|\
+            "${module}"/pkg/logservice|"${module}"/pkg/vm/engine/tae/logstore|\
+            "${module}"/pkg/vm/engine/tae/logstore/driver/logservicedriver|\
+            "${module}"/pkg/tests/txnexecutor)
+                serial+=("${pkg}") ;;
+            "${module}"/pkg/tests/issues)
+                # Issues uses leased embedded ports. Start it at the front
+                # of the heavy wave so the other slot can drain DML, shard
+                # and partition tests while its shared fixture is live.
+                if (( HEAVY_CLUSTER_SLOTS > 1 )); then
+                    heavy=("${pkg}" "${heavy[@]}")
+                else
+                    serial+=("${pkg}")
+                fi ;;
+            "${module}"/pkg/sql/plan/function|"${module}"/pkg/tests/dml|\
+            "${module}"/pkg/tests/shard|"${module}"/pkg/tests/partition)
+                heavy+=("${pkg}") ;;
+            "${module}"/pkg/embed|"${module}"/pkg/tests/issues/isolated)
+                long_light+=("${pkg}") ;;
+            "${module}"|"${module}"/*) light+=("${pkg}") ;;
+            *) logger "ERR" "Unexpected UT package: ${pkg}"; return 1 ;;
+        esac
+    done
+}
+
 function run_plan_race_shards() (
     local plan_package=$1
     local test_list="${G_WKSP}/${G_TS}-plan-race-tests.out"
@@ -78,13 +122,22 @@ function run_plan_race_shards() (
     fi
 
     local plan_dir binary_dir binary go_flags
+    local parallel=${PLAN_RACE_PARALLEL:-1}
+    if [[ -z "${PLAN_RACE_PARALLEL:-}" && "${OSTYPE}" == linux* &&
+          "${UT_PARALLEL:-1}" == 8 && "${HEAVY_RACE_PARALLEL:-1}" != 1 ]]; then
+        parallel=2
+    fi
+    if [[ "${parallel}" != 1 && "${parallel}" != 2 ]]; then
+        logger "ERR" "PLAN_RACE_PARALLEL must be 1 or 2"
+        return 2
+    fi
     export MO_TEST_CLUSTER_ADMISSION_SLOTS=1 LD_LIBRARY_PATH CGO_CFLAGS CGO_LDFLAGS
     # Only go test translates GOFLAGS (including go env -w settings) into
     # test binary arguments. Keep discovery and execution on the same path.
     go_flags=$(go env GOFLAGS) || return 1
     if [[ -n "${go_flags}" ]]; then
         logger "INF" "Using go test for plan shards to preserve GOFLAGS"
-        go test ${GO_MODULE_MODE} -short -race -tags "${TAGS}" \
+        go test ${GO_MODULE_MODE} ${race_gcflags:-} -short -race -tags "${TAGS}" \
             -list '^(Test|Fuzz|Example)' "${plan_package}" > "${test_list}"
     else
         # Link once and run each shard in a fresh process.
@@ -93,7 +146,7 @@ function run_plan_race_shards() (
         binary_dir=$(mktemp -d "${G_WKSP}/plan-race.XXXXXXXX") || return 1
         trap 'rm -rf -- "${binary_dir}"' EXIT
         binary="${binary_dir}/plan.test"
-        go test ${GO_MODULE_MODE} -c -race -tags "${TAGS}" -o "${binary}" "${plan_package}" || return 1
+        go test ${GO_MODULE_MODE} ${race_gcflags:-} -c -ldflags=-w -race -tags "${TAGS}" -o "${binary}" "${plan_package}" || return 1
         # Match go test's package working directory, including for TestMain.
         (cd "${plan_dir}" && "${binary}" -test.short -test.list '^(Test|Fuzz|Example)') > "${test_list}"
     fi
@@ -128,6 +181,11 @@ function run_plan_race_shards() (
         return 2
     fi
 
+    # GOFLAGS can request shared output files or custom execution. Keep
+    # that path serial. Stream the first shard of each pair straight to
+    # the report and buffer only its peer to prevent interleaved JSON.
+    local -a pids=()
+    local first=0 i output
     logger "INF" "Run ${test_count} tests in ${plan_package} across ${PLAN_RACE_SHARDS} fresh race-detector processes"
     for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
         if (( shard_counts[shard] == 0 )); then
@@ -136,13 +194,25 @@ function run_plan_race_shards() (
         shard_patterns[shard]+=')$'
         logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${PLAN_RACE_SHARDS} (${shard_counts[shard]} tests)"
         if [[ -n "${go_flags}" ]]; then
-            go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" \
+            go test ${GO_MODULE_MODE} ${race_gcflags:-} -short -v -json -tags "${TAGS}" \
                 -p 1 -count=1 -timeout "${UT_TIMEOUT}m" -race \
                 -run "${shard_patterns[shard]}" "${plan_package}" >> "${UT_REPORT}" || shard_status=1
-        elif ! (cd "${plan_dir}" && go tool test2json -t -p "${plan_package}" \
+            continue
+        fi
+        output=${UT_REPORT}
+        if (( shard != first )); then output="${binary_dir}/${shard}.json"; fi
+        (cd "${plan_dir}" && exec go tool test2json -t -p "${plan_package}" \
             "${binary}" -test.short -test.v=test2json -test.paniconexit0 -test.count=1 \
-            -test.timeout="${UT_TIMEOUT}m" -test.run="${shard_patterns[shard]}") >> "${UT_REPORT}"; then
-            shard_status=1
+            -test.timeout="${UT_TIMEOUT}m" -test.run="${shard_patterns[shard]}") >> "${output}" &
+        pids[shard]=$!
+        if (( shard - first + 1 == parallel || shard + 1 == PLAN_RACE_SHARDS || shard + 1 == test_count )); then
+            for (( i = first; i <= shard; i++ )); do
+                wait "${pids[i]}" || shard_status=1
+                if (( i != first )); then
+                    cat "${binary_dir}/${i}.json" >> "${UT_REPORT}" || shard_status=1
+                fi
+            done
+            first=$((shard + 1))
         fi
     done
 
