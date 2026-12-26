@@ -428,6 +428,30 @@ insert into boolean_words values (5, 'à'), (6, 'àb'), (7, 'àbc');
 select id from boolean_words where match(body) against ('+Àb' in boolean mode) order by id;
 select id from boolean_words where match(body) against ('+à*' in boolean mode) order by id;
 drop table boolean_words;
+create table boolean_accents (id int primary key, body text collate utf8mb4_0900_ai_ci, fulltext(body));
+insert into boolean_accents values (1, 'the'), (2, 'theatre'), (3, 'ocean');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+insert into boolean_accents values (4, 'thé'), (5, 'théâtre');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+drop table boolean_accents;
+create table boolean_accents (id int primary key, body text collate utf8mb4_bin, fulltext(body));
+insert into boolean_accents values (1, 'the'), (2, 'theatre'), (3, 'ocean');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+insert into boolean_accents values (4, 'thé'), (5, 'théâtre');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+drop table boolean_accents;
 
 
 

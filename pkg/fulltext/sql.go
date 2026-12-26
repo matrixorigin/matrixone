@@ -16,13 +16,13 @@ package fulltext
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"vitess.io/vitess/go/mysql/collations/colldata"
 )
 
 /*
@@ -201,7 +201,7 @@ func prefixPredicate(p *Pattern, column string) string {
 }
 
 func booleanPrefixPredicate(p *Pattern, column, parser string) string {
-	return prefixPredicate(p, column) + skipIgnoredPrefix(parser, column, strings.TrimSuffix(p.Text, "*"))
+	return prefixPredicate(p, column) + skipIgnoredPrefix(parser, column, strings.TrimSuffix(p.Text, "*"), p.like0900)
 }
 
 // The classic index also stores short tokens and stopwords. Apply the default
@@ -210,6 +210,22 @@ func booleanPrefixPredicate(p *Pattern, column, parser string) string {
 var booleanStopwords = []string{
 	"about", "are", "com", "for", "from", "how", "that", "the", "this", "und",
 	"was", "what", "when", "where", "who", "will", "with", "www",
+}
+
+// Collation 255 is utf8mb4_0900_ai_ci, also used by the LIKE predicate.
+var booleanLookup0900 = colldata.Lookup(255)
+
+// Match possible stopwords using the lookup collation. Filter the stored
+// token by spelling: MySQL indexes "thé" but skips "the", even though
+// either spelling of the search term can match the accented posting.
+func matchesBooleanStopword(stop, term string, prefix, like0900 bool) bool {
+	if like0900 {
+		return booleanLookup0900.Collate([]byte(stop), []byte(term), prefix) == 0
+	}
+	if prefix {
+		return strings.HasPrefix(stop, term)
+	}
+	return stop == term
 }
 
 func defaultWordParser(parser string) bool { return parser == "" || parser == "default" }
@@ -231,8 +247,20 @@ func shortBooleanWord(word string) bool {
 // For Chinese, word should be tokenize into ngram
 func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, error) {
 
-	if mode == int64(tree.FULLTEXT_BOOLEAN) && defaultWordParser(parser) && (shortBooleanWord(p.Text) || slices.Contains(booleanStopwords, p.Text)) {
-		return fmt.Sprintf("SELECT doc_id FROM %s WHERE false", idxtbl), nil
+	if mode == int64(tree.FULLTEXT_BOOLEAN) && defaultWordParser(parser) {
+		if shortBooleanWord(p.Text) {
+			return fmt.Sprintf("SELECT doc_id FROM %s WHERE false", idxtbl), nil
+		}
+		for _, stop := range booleanStopwords {
+			if !matchesBooleanStopword(stop, p.Text, false, p.like0900) {
+				continue
+			}
+			if !p.like0900 {
+				return fmt.Sprintf("SELECT doc_id FROM %s WHERE false", idxtbl), nil
+			}
+			return fmt.Sprintf("SELECT doc_id FROM %s WHERE %s AND word <> '%s' GROUP BY doc_id",
+				idxtbl, tokenPredicate(p), stop), nil
+		}
 	}
 	if parser == "json_value" {
 		sql := fmt.Sprintf("SELECT doc_id FROM %s WHERE word = '%s'", idxtbl, escape(p.Text))
@@ -257,7 +285,7 @@ func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, e
 
 // Keep prefix_eq available to the index, then exclude ineligible matching
 // tokens. For example, th* matches theatre but neither th, the nor that.
-func skipIgnoredPrefix(parser, column, prefix string) string {
+func skipIgnoredPrefix(parser, column, prefix string, like0900 bool) string {
 	if !defaultWordParser(parser) || prefix == "" {
 		return ""
 	}
@@ -266,7 +294,7 @@ func skipIgnoredPrefix(parser, column, prefix string) string {
 		fmt.Fprintf(&filter, " AND char_length(%s) >= 3", column)
 	}
 	for _, stop := range booleanStopwords {
-		if strings.HasPrefix(stop, prefix) {
+		if matchesBooleanStopword(stop, prefix, true, like0900) {
 			fmt.Fprintf(&filter, " AND %s <> '%s'", column, stop)
 		}
 	}
@@ -445,7 +473,7 @@ func GenSql(p *Pattern, mode int64, idxtbl string, joinsql []*SqlNode, isJoin bo
 					predicate := booleanPrefixPredicate(tp, alias+".word", parser)
 					if !tp.like0900 {
 						prefix := kw[:len(kw)-1]
-						predicate = fmt.Sprintf("prefix_eq(%s.word, '%s')%s", alias, escape(prefix), skipIgnoredPrefix(parser, alias+".word", prefix))
+						predicate = fmt.Sprintf("prefix_eq(%s.word, '%s')%s", alias, escape(prefix), skipIgnoredPrefix(parser, alias+".word", prefix, false))
 					}
 					sql = fmt.Sprintf("SELECT %s.doc_id, CAST(%d as int) FROM %s as %s, %s WHERE %s.doc_id = %s.doc_id AND %s",
 						jn.Label, idx, idxtbl, alias, jn.Label, jn.Label, alias, predicate)

@@ -627,6 +627,61 @@ select id from boolean_words where match(body) against ('+à*' in boolean mode) 
 ➤ id[4,32,0]  𝄀
 7
 drop table boolean_words;
+create table boolean_accents (id int primary key, body text collate utf8mb4_0900_ai_ci, fulltext(body));
+insert into boolean_accents values (1, 'the'), (2, 'theatre'), (3, 'ocean');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+➤ id[4,32,0]
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+➤ id[4,32,0]
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+2
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+2
+insert into boolean_accents values (4, 'thé'), (5, 'théâtre');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+4
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+4
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+4  𝄀
+5
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+4  𝄀
+5
+drop table boolean_accents;
+create table boolean_accents (id int primary key, body text collate utf8mb4_bin, fulltext(body));
+insert into boolean_accents values (1, 'the'), (2, 'theatre'), (3, 'ocean');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+➤ id[4,32,0]
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+➤ id[4,32,0]
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+2
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+➤ id[4,32,0]
+insert into boolean_accents values (4, 'thé'), (5, 'théâtre');
+select id from boolean_accents where match(body) against ('+the' in boolean mode) order by id;
+➤ id[4,32,0]
+select id from boolean_accents where match(body) against ('+thé' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+4
+select id from boolean_accents where match(body) against ('+the*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+2
+select id from boolean_accents where match(body) against ('+thé*' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+4  𝄀
+5
+drop table boolean_accents;
 drop table if exists example_json;
 create table example_json (
 id int auto_increment primary key,

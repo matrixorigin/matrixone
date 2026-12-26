@@ -302,10 +302,10 @@ func TestBooleanDefaultWordLookup(t *testing.T) {
 		require.Contains(t, sql, "word <> 'the'")
 		require.NotContains(t, sql, "word <> 'with'")
 	}
-	require.Equal(t, " AND word <> 'the'", skipIgnoredPrefix("", "word", "the"))
-	require.Empty(t, skipIgnoredPrefix("ngram", "word", "the"))
-	require.Empty(t, skipIgnoredPrefix("json_value", "word", "th"))
-	require.Empty(t, skipIgnoredPrefix("", "word", "中文"))
+	require.Equal(t, " AND word <> 'the'", skipIgnoredPrefix("", "word", "the", false))
+	require.Empty(t, skipIgnoredPrefix("ngram", "word", "the", false))
+	require.Empty(t, skipIgnoredPrefix("json_value", "word", "th", false))
+	require.Empty(t, skipIgnoredPrefix("", "word", "中文", false))
 	require.False(t, shortBooleanWord("中文"))
 	require.False(t, shortBooleanWord("àbc"))
 	words := []*Pattern{{Text: "no_prefix", Operator: TEXT}}
@@ -344,4 +344,31 @@ func TestClassicBooleanQuoteScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ps, 1)
 	require.Equal(t, PHRASE, ps[0].Operator)
+}
+
+func TestBooleanStopwordLookup0900(t *testing.T) {
+	mode := int64(tree.FULLTEXT_BOOLEAN)
+	generate := func(term string, ai bool) string {
+		t.Helper()
+		ps, err := ParsePattern(term, mode, "default")
+		require.NoError(t, err)
+		if ai {
+			SetLike0900(ps)
+		}
+		sql, err := PatternToSql(ps, mode, "idx", "default", ALGO_TFIDF)
+		require.NoError(t, err)
+		return sql
+	}
+	for _, term := range []string{"+the", "+thé", "+the*", "+thé*", "+ocean +thé", "+ocean +thé*", "+ocean -thé*"} {
+		sql := generate(term, true)
+		require.Contains(t, sql, "word <> 'the'", term)
+		require.NotContains(t, sql, "WHERE false", term)
+	}
+	require.Contains(t, generate("+thé", true), "LIKE 'thé' ESCAPE '!'")
+	require.Contains(t, generate("+thé*", true), "LIKE 'thé%' ESCAPE '!'")
+	require.Contains(t, generate("+whére*", true), "word <> 'where'")
+	require.NotContains(t, generate("+theatre", true), "word <> 'the'")
+	require.NotContains(t, generate("+thé", false), "WHERE false")
+	require.NotContains(t, generate("+thé*", false), "word <> 'the'")
+	require.Contains(t, generate("+the", false), "WHERE false")
 }
