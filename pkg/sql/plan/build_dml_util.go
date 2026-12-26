@@ -1115,21 +1115,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				fkSelfReferCond := fk.ForeignTbl == 0 &&
 					childTableDef.TblId == delCtx.tableDef.TblId
 				if fk.ForeignTbl == delCtx.tableDef.TblId || fkSelfReferCond {
-					if sharedActions {
-						switch fk.OnDelete {
-						case plan.ForeignKeyDef_SET_NULL:
-							match := deleteActionMatch{parent: delCtx.tableDef, fk: fk, root: skipTargetDelete, columns: fk.Cols}
-							if err := builder.collectDeleteUpdate(bindCtx, delCtx.deleteActions, childObjRef, childTableDef, match); err != nil {
-								return err
-							}
-							continue
-						case plan.ForeignKeyDef_CASCADE:
-							// The recursive CTE already includes all descendants.
-							if fkSelfReferCond && delCtx.selfCascadeExpanded {
-								continue
-							}
-						}
-					}
 					// update stmt: update the columns do not contain ref key, skip
 					updateRefColumn := make(map[string]int32)
 					if isUpdate {
@@ -1158,6 +1143,23 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						// Only REPLACE expands self-cascades. For other deletes,
 						// allow leaves and reject referenced rows at execution time.
 						refAction = plan.ForeignKeyDef_RESTRICT
+					}
+					if sharedActions {
+						// Only CASCADE discovers more victims. Bind checks and
+						// rewrites after every incoming delete path is known.
+						if refAction != plan.ForeignKeyDef_CASCADE {
+							m := deleteActionMatch{parent: delCtx.tableDef, fk: fk, root: skipTargetDelete}
+							if refAction == plan.ForeignKeyDef_SET_NULL {
+								m.columns = fk.Cols
+							}
+							if err := builder.collectDeleteAction(bindCtx, delCtx.deleteActions, childObjRef, childTableDef, m); err != nil {
+								return err
+							}
+							continue
+						}
+						if fkSelfReferCond && delCtx.selfCascadeExpanded {
+							continue // The recursive CTE already includes all descendants.
+						}
 					}
 					if isUpdate && delCtx.checkMode == filterUpdateCheck {
 						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
@@ -1311,18 +1313,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							BindingTags: childBindingTags,
 						}, bindCtx)
 
-						if sharedActions {
-							// Report the first child that still references a victim. The
-							// child is the probe, so no matched-parent set is needed.
-							violations := builder.appendNode(&plan.Node{
-								NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
-								Children: []int32{rightId, lastNodeId}, OnList: joinConds,
-							}, bindCtx)
-							if err := builder.appendReferenceError(bindCtx, violations); err != nil {
-								return err
-							}
-							break
-						}
 						lastNodeId = builder.appendNode(&plan.Node{
 							NodeType:    plan.Node_JOIN,
 							Children:    []int32{lastNodeId, rightId},

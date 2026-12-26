@@ -46,9 +46,25 @@ insert into z values (1),(1);
 delete p,z from p join z on p.id=z.pid where p.id=1;
 select count(*) as n from z;
 
+-- b is visited before a. RESTRICT must still see the independent
+-- CASCADE, and must reject a second, surviving reference to the same b.
+create table guarded(aid int, bid int,
+    foreign key(bid) references b(id) on delete restrict,
+    foreign key(aid) references a(id) on delete cascade);
+insert into guarded values (10,20),(null,20),(null,30);
+delete from p where id=1;
+select * from b order by id;
+select * from guarded order by bid,aid;
+delete from guarded where aid is null and bid=20;
+begin;
+replace into p values ('replacement',1,11);
+select * from guarded;
+rollback;
+
 -- Both equal rows survive. Neither the old index entry nor row 1 can be written back.
 begin;
 delete p from p join z on p.id=z.pid where p.id=1;
+select * from guarded;
 select * from g order by id;
 select aid,bid,count(*) as n from twins group by aid,bid order by bid;
 select id from g force index(kx) where x='A1';

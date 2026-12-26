@@ -44,7 +44,7 @@ func (builder *QueryBuilder) bindDeleteActions(bindCtx *BindContext, objRef *Obj
 }
 
 // A child can be reached through different parents of the same cascade.
-// Bind the update once, after the delete streams for all paths are complete.
+// Check references and bind one rewrite after all delete streams are complete.
 type deleteActionTarget struct {
 	ref       *ObjectRef
 	table     *TableDef
@@ -75,7 +75,7 @@ type deleteActionMatch struct {
 // An initial SET NULL may also change a generated key. Propagate each
 // affected column once. SET NULL assigns the entire referencing key,
 // while UPDATE CASCADE copies the corresponding new key component.
-func (builder *QueryBuilder) collectDeleteUpdate(
+func (builder *QueryBuilder) collectDeleteAction(
 	bindCtx *BindContext, targets map[uint64]*deleteActionTarget,
 	ref *ObjectRef, child *TableDef, m deleteActionMatch,
 ) error {
@@ -149,7 +149,7 @@ func (builder *QueryBuilder) collectDeleteUpdate(
 			case plan.ForeignKeyDef_CASCADE:
 				next.columns = fk.Cols[i : i+1]
 			}
-			if err := builder.collectDeleteUpdate(bindCtx, targets, key.childObjRef, key.childTableDef, next); err != nil {
+			if err := builder.collectDeleteAction(bindCtx, targets, key.childObjRef, key.childTableDef, next); err != nil {
 				return err
 			}
 		}
@@ -176,7 +176,7 @@ func (builder *QueryBuilder) appendDeleteActions(bindCtx *BindContext, root *dml
 				}
 			}
 		}
-		return builder.appendDeleteChildAction(bindCtx, root, t, t.matches, false)
+		return builder.appendDeleteChildUpdate(bindCtx, root, t)
 	}
 	ids := slices.Sorted(maps.Keys(root.deleteActions))
 	for _, id := range ids {
@@ -186,8 +186,8 @@ func (builder *QueryBuilder) appendDeleteActions(bindCtx *BindContext, root *dml
 	}
 	for _, id := range ids {
 		t := root.deleteActions[id]
-		if len(t.checks) != 0 {
-			if err := builder.appendDeleteChildAction(bindCtx, root, t, t.checks, true); err != nil {
+		for _, check := range t.checks {
+			if err := builder.appendDeleteCheck(bindCtx, root, t, check); err != nil {
 				return err
 			}
 		}
@@ -323,18 +323,41 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	return node, deleteAssignment{fk: m.fk, match: marker, value: value}, nil
 }
 
-func (builder *QueryBuilder) appendDeleteChildAction(
-	bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget, actions []deleteActionMatch, restrict bool,
-) error {
+func (builder *QueryBuilder) scanDeleteChild(bindCtx *BindContext, target *deleteActionTarget) (node, tag int32) {
+	tag = builder.genNewBindTag()
+	node = builder.appendNode(&Node{
+		NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{}, ObjRef: target.ref,
+		TableDef: CloneTableDefForPlan(target.table, true), BindingTags: []int32{tag},
+	}, bindCtx)
+	return node, tag
+}
+
+// Neither a reference check nor a rewrite applies to a child deleted by
+// another path. Compare physical rows, since a surviving sibling can share
+// the very same foreign key.
+func (builder *QueryBuilder) excludeDeleteVictims(
+	bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget, node, tag int32,
+) (int32, error) {
+	id, pos := target.table.TblId, int32(target.rowID)
+	row := GetColExpr(target.table.Cols[pos].Typ, tag, pos)
+	if id == root.tableDef.TblId {
+		var err error
+		node, err = builder.excludeDeletedRows(bindCtx, node, row, root.sourceStep, pos)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if source, ok := builder.deleteStreams[id]; ok {
+		return builder.excludeDeletedRows(bindCtx, node, row, source.step, pos)
+	}
+	return node, nil
+}
+
+func (builder *QueryBuilder) appendDeleteChildUpdate(bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget) error {
 	ctx := builder.GetContext()
 	builder.qry.HasForeignKeyAction = true
-	child := target.table
-	childTag := builder.genNewBindTag()
-	node := builder.appendNode(&Node{
-		NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{}, ObjRef: target.ref,
-		TableDef: CloneTableDefForPlan(child, true), BindingTags: []int32{childTag},
-	}, bindCtx)
-	project := foreignKeyRowProject(child, childTag)
+	child, actions := target.table, target.matches
+	node, childTag := builder.scanDeleteChild(bindCtx, target)
 	var matches []*Expr
 	columns := make(map[uint64][]deleteAssignment)
 	for _, m := range actions {
@@ -358,25 +381,11 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 		}
 		node = builder.appendNode(&Node{NodeType: plan.Node_FILTER, Children: []int32{node}, FilterList: []*Expr{anyMatch}}, bindCtx)
 	}
-	// A row removed by any path cannot be written back by SET NULL.
-	var excluded []int32
-	if child.TblId == root.tableDef.TblId {
-		excluded = append(excluded, root.sourceStep)
+	node, err := builder.excludeDeleteVictims(bindCtx, root, target, node, childTag)
+	if err != nil {
+		return err
 	}
-	if source, ok := builder.deleteStreams[child.TblId]; ok {
-		excluded = append(excluded, source.step)
-	}
-	for _, step := range excluded {
-		var err error
-		node, err = builder.excludeDeletedRows(bindCtx, node, project[target.rowID], step, int32(target.rowID))
-		if err != nil {
-			return err
-		}
-	}
-	if restrict {
-		return builder.appendReferenceError(bindCtx, node)
-	}
-
+	project := foreignKeyRowProject(child, childTag)
 	updates := make(map[string]int, len(columns))
 	checkReferences := false
 	for i, col := range child.Cols {
@@ -558,8 +567,24 @@ func (builder *QueryBuilder) checkCascadeAssignments(
 	return node, nil
 }
 
-// Each input row is a surviving reference to a key that is going away.
-func (builder *QueryBuilder) appendReferenceError(bindCtx *BindContext, node int32) error {
+// A check needs only existence, even when the child has several foreign
+// keys. Keep each equality eligible for a semi join.
+func (builder *QueryBuilder) appendDeleteCheck(
+	bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget, check deleteActionMatch,
+) error {
+	node, tag := builder.scanDeleteChild(bindCtx, target)
+	node, _, err := builder.appendDeleteMatch(bindCtx, node, target.table, tag, root.sourceStep, check, true)
+	if err != nil {
+		return err
+	}
+	// A direct self-reference is an immediate restriction on the old row,
+	// including filtered self-cascades. It cannot exempt itself.
+	if check.update != nil || check.fk.ForeignTbl != 0 {
+		node, err = builder.excludeDeleteVictims(bindCtx, root, target, node, tag)
+		if err != nil {
+			return err
+		}
+	}
 	fail, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
 		makePlan2BoolConstExprWithType(false),
 		makePlan2StringConstExprWithType("Cannot delete or update a parent row: a foreign key constraint fails"),

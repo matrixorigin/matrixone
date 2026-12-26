@@ -4517,6 +4517,27 @@ func TestDeleteForeignKeyPrunesUnusedParentColumns(t *testing.T) {
 	require.ElementsMatch(t, []string{"deptno", "dname", catalog.Row_ID}, columns)
 }
 
+func TestDeleteRestrictExcludesOnlyCascadeVictims(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	child := mock.ctxt.tables["replace_fk_c"]
+	// pid restricts deletion. A second FK on id can remove that same child.
+	for _, cascade := range []bool{false, true} {
+		if cascade {
+			child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
+				Name: "cascade_id", Cols: []uint64{child.Cols[0].ColId},
+				ForeignTbl: child.Fkeys[0].ForeignTbl, ForeignCols: child.Fkeys[0].ForeignCols,
+				OnDelete: plan.ForeignKeyDef_CASCADE,
+			})
+		}
+		p, err := runOneStmt(mock, t, "delete from replace_fk_p where id = 1")
+		require.NoError(t, err)
+		q := p.GetQuery()
+		requireQueryStepDependenciesAcyclic(t, q)
+		require.True(t, updateFkPlanContainsTypedAssert(q, foreignKeyRowIsReferencedAssert))
+		require.Equal(t, cascade, hasJoinType(q, plan.Node_ANTI))
+	}
+}
+
 func TestDeleteSelfCascadeChecksReferences(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	fk := mock.ctxt.tables["self_ref_cascade"].Fkeys[0]

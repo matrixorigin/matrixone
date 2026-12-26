@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 3 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 4 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -92,7 +92,14 @@ Match the complete old key. SET NULL clears the referencing tuple. UPDATE CASCAD
 copies changed components. Reject incompatible assignments or lossy conversions.
 Recompute generated columns before locking the new key and validating other
 parents. For y = x + 1, moving x from 1 to 9 requires (9,10) alone. Check
-RESTRICT against surviving references. Respect foreign_key_checks on plan reuse.
+RESTRICT against surviving child rows. A separate CASCADE may delete some
+children of a restricted key while others keep referencing it. Collect checks
+alongside SET NULL, then match the old key with a semi join. Only if the child
+also has a deletion source, subtract its victims by physical row ID. The order
+of sibling discovery cannot decide the result. A direct self-reference retains
+the existing immediate check on the old row, including a row referencing
+itself. A check alone does not make a DELETE plan uncacheable. Respect
+foreign_key_checks on plan reuse.
 
 Invalidate cached DELETE plans on a foreign_key_checks change for both legacy
 DELETE targets and MULTI_UPDATE deletion targets with referencing children,
