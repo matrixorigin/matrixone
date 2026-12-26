@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -47,6 +48,7 @@ func TestShowMetaCatalog(t *testing.T) {
 	}{
 		{"procedure", proc, [][]any{row("[]")}, nil, "''hello''"},
 		{"current user", user, [][]any{{rootName, rootHost, userStatusLockForever, "app_role"}}, nil, "DEFAULT ROLE `app_role` ACCOUNT LOCK"},
+		{"suspended admin", user, [][]any{{rootName, rootHost, tree.AccountStatusSuspend.String(), accountAdminRoleName}}, nil, "ACCOUNT UNLOCK"},
 		{"ambiguous", "show create procedure other.p", [][]any{row("[]"), row("[]")}, nil, ""},
 		{"invalid status", user, [][]any{{rootName, rootHost, "unknown", ""}}, nil, ""},
 		{"invalid json", proc, [][]any{row("{")}, nil, ""},
@@ -228,6 +230,170 @@ func TestShowMetaUserLiteralModes(t *testing.T) {
 			require.NoError(t, err)
 			defer parsed.Free()
 			require.Equal(t, host, parsed.(*tree.CreateUser).Users[0].Hostname)
+		})
+	}
+}
+
+func parseStringExprForShowMetaTest(t *testing.T, expr tree.Expr) string {
+	t.Helper()
+	num, ok := expr.(*tree.NumVal)
+	require.True(t, ok, "expected literal expression, got %T", expr)
+	require.Equal(t, tree.P_char, num.ValType)
+	return num.String()
+}
+
+func parseInsertValueForShowMetaTest(t *testing.T, ctx context.Context, sql string, colIdx int) string {
+	t.Helper()
+	stmt, err := mysql.ParseOne(ctx, sql, 1)
+	require.NoError(t, err, sql)
+	defer stmt.Free()
+	ins, ok := stmt.(*tree.Insert)
+	require.True(t, ok, "expected insert, got %T", stmt)
+	vc, ok := ins.Rows.Select.(*tree.ValuesClause)
+	require.True(t, ok, "expected values clause, got %T", ins.Rows.Select)
+	require.Len(t, vc.Rows, 1)
+	require.Greater(t, len(vc.Rows[0]), colIdx)
+	return parseStringExprForShowMetaTest(t, vc.Rows[0][colIdx])
+}
+
+func parseWhereColLiteralForShowMetaTest(t *testing.T, expr tree.Expr, col string) (string, bool) {
+	t.Helper()
+	switch e := expr.(type) {
+	case *tree.AndExpr:
+		if v, ok := parseWhereColLiteralForShowMetaTest(t, e.Left, col); ok {
+			return v, true
+		}
+		return parseWhereColLiteralForShowMetaTest(t, e.Right, col)
+	case *tree.ComparisonExpr:
+		u, ok := e.Left.(*tree.UnresolvedName)
+		if ok && u.ColName() == col {
+			return parseStringExprForShowMetaTest(t, e.Right), true
+		}
+	}
+	return "", false
+}
+
+func TestShowMetaRoleCatalogLiteral(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	const (
+		roleName = `qa_a\lex`
+		oldName  = `qa_old\role`
+	)
+
+	// Verify InitRole persists exact role bytes matching lookup queries.
+	t.Run("init_role", func(t *testing.T) {
+		ses := newSes(gomock.NewController(t))
+		t.Cleanup(ses.Close)
+		bh := &backgroundExecTest{}
+		bh.init()
+		roleSQL, err := getSqlForRoleIdOfRole(ctx, roleName)
+		require.NoError(t, err)
+		userSQL, err := getSqlForPasswordOfUser(ctx, roleName)
+		require.NoError(t, err)
+		bh.sql2result[roleSQL] = &MysqlResultSet{}
+		bh.sql2result[userSQL] = &MysqlResultSet{}
+		stub := gostub.StubFunc(&NewBackgroundExec, bh)
+		defer stub.Reset()
+
+		require.NoError(t, InitRole(ctx, ses, ses.GetTenantInfo(), &tree.CreateRole{
+			Roles: []*tree.Role{{UserName: roleName}},
+		}))
+		inserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_role")
+		require.Len(t, inserts, 1)
+		require.Equal(t, roleName, parseInsertValueForShowMetaTest(t, ctx, inserts[0], 0))
+	})
+
+	// Verify all role lookup, rename, membership, and privilege SQL builders preserve backslashes.
+	t.Run("sql_builders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{"role_id", func() (string, error) { return getSqlForRoleIdOfRole(ctx, roleName) }},
+			{"role_exists", func() (string, error) { return getSqlForCheckRoleExists(ctx, 7, roleName) }},
+			{"role_of_user", func() (string, error) { return getSqlForRoleOfUser(ctx, 9, roleName) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sql, err := tc.fn()
+				require.NoError(t, err)
+				stmt, err := mysql.ParseOne(ctx, sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				sel := stmt.(*tree.Select).Select.(*tree.SelectClause)
+				got, ok := parseWhereColLiteralForShowMetaTest(t, sel.Where.Expr, "role_name")
+				require.True(t, ok, sql)
+				require.Equal(t, roleName, got)
+			})
+		}
+
+		renameSQL, err := getSqlForUpdateRoleName(ctx, oldName, roleName)
+		require.NoError(t, err)
+		stmt, err := mysql.ParseOne(ctx, renameSQL, 1)
+		require.NoError(t, err, renameSQL)
+		defer stmt.Free()
+		upd := stmt.(*tree.Update)
+		require.Len(t, upd.Exprs, 1)
+		require.Equal(t, roleName, parseStringExprForShowMetaTest(t, upd.Exprs[0].Expr))
+		gotOld, ok := parseWhereColLiteralForShowMetaTest(t, upd.Where.Expr, "role_name")
+		require.True(t, ok, renameSQL)
+		require.Equal(t, oldName, gotOld)
+
+		privSQL := getSqlForInsertRolePrivs(7, roleName, objectTypeTable.String(), 11, int64(PrivilegeTypeSelect), "select", "d.t", 1, "2026-01-01 00:00:00", false)
+		require.Equal(t, roleName, parseInsertValueForShowMetaTest(t, ctx, privSQL, 1))
+	})
+
+	t.Run("copy_table_privileges", func(t *testing.T) {
+		ses := newSes(gomock.NewController(t))
+		t.Cleanup(ses.Close)
+		bh := &backgroundExecTest{}
+		bh.init()
+		srcSQL, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, "src_db", "src_tbl", sysAccountID, timestamp.Timestamp{})
+		require.NoError(t, err)
+		dstSQL, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, "dst_db", "dst_tbl", sysAccountID, timestamp.Timestamp{})
+		require.NoError(t, err)
+		bh.sql2result[srcSQL] = newMrsForCheckDatabaseTable([][]any{{int64(101)}})
+		bh.sql2result[dstSQL] = newMrsForCheckDatabaseTable([][]any{{int64(102)}})
+		bh.sql2result[copyTablePrivilegesSelectSQLForTest(101, timestamp.Timestamp{})] = newMrsForCopyTablePrivileges([][]any{
+			{int64(7), roleName, int64(PrivilegeTypeSelect), "select", "d.t", "false"},
+		})
+		require.NoError(t, copyTablePrivileges(ctx, ses, bh, "src_db", "src_tbl", "dst_db", "dst_tbl", sysAccountID, sysAccountID, timestamp.Timestamp{}))
+		inserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_role_privs")
+		require.Len(t, inserts, 1)
+		require.Equal(t, roleName, parseInsertValueForShowMetaTest(t, ctx, inserts[0], 1))
+	})
+}
+
+func TestShowMetaAccountAdminLiteral(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	for _, adminName := range []string{"o'brien", `ad\name`, `a"b`} {
+		t.Run(adminName, func(t *testing.T) {
+			ses := newSes(gomock.NewController(t))
+			t.Cleanup(ses.Close)
+			bh := &backgroundExecTest{}
+			bh.init()
+			checkSQL, err := getSqlForCheckTenant(ctx, "acc_lit")
+			require.NoError(t, err)
+			bh.sql2result[checkSQL] = &MysqlResultSet{
+				Columns: make([]Column, 1),
+				Data:    [][]any{{int64(55)}},
+			}
+			ca := &createAccount{
+				Name:      "acc_lit",
+				AdminName: adminName,
+				IdentTyp:  tree.AccountIdentifiedByPassword,
+				IdentStr:  "111",
+			}
+			tenant, tenantCtx, err := createTablesInMoCatalogOfGeneralTenant(ctx, bh, "4.2.10", ca)
+			require.NoError(t, err)
+			require.NoError(t, createTablesInMoCatalogOfGeneralTenant2(bh, ca, tenantCtx, tenant, getPu(ses.GetService())))
+
+			accInserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_account(")
+			require.Len(t, accInserts, 1)
+			require.Equal(t, adminName, parseInsertValueForShowMetaTest(t, ctx, accInserts[0], 1))
+
+			userInserts := filterExecutedSQLsForTest(bh.executedSQLs, "insert into mo_catalog.mo_user(")
+			require.Len(t, userInserts, 1)
+			require.Equal(t, adminName, parseInsertValueForShowMetaTest(t, ctx, userInserts[0], 2))
 		})
 	}
 }

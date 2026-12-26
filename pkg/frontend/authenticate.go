@@ -1231,7 +1231,7 @@ var (
 				status,
 				created_time,
 				comments,
-				create_version) values ("%s","%s","%s","%s","%s","%s");`
+				create_version) values ("%s",%s,"%s","%s","%s","%s");`
 	initMoRoleFormat = `insert into mo_catalog.mo_role(
 				role_id,
 				role_name,
@@ -1246,7 +1246,7 @@ var (
 				owner,
 				created_time,
 				comments
-			) values ("%s",%d,%d,"%s","%s");`
+			) values (%s,%d,%d,"%s","%s");`
 	initMoUserFormat = `insert into mo_catalog.mo_user(
 				user_id,
 				user_host,
@@ -1259,7 +1259,7 @@ var (
 				creator,
 				owner,
 				default_role
-    		) values(%d,"%s","%s","%s","%s","%s",%s, "%s",%d,%d,%d);`
+			) values(%d,"%s",%s,"%s","%s","%s",%s, "%s",%d,%d,%d);`
 	initMoUserWithoutIDFormat = `insert into mo_catalog.mo_user(
 				user_host,
 				user_name,
@@ -1331,16 +1331,16 @@ const (
 
 	updateStatusLockOfUserForeverFormat = `update mo_catalog.mo_user set status = "%s" where user_name = "%s";`
 
-	checkRoleExistsFormat = `select role_id from mo_catalog.mo_role where role_id = %d and role_name = "%s";`
+	checkRoleExistsFormat = `select role_id from mo_catalog.mo_role where role_id = %d and role_name = %s;`
 
 	roleNameOfRoleIdFormat = `select role_name from mo_catalog.mo_role where role_id = %d;`
 
-	roleIdOfRoleFormat = `select role_id from mo_catalog.mo_role where role_name = "%s" order by role_id;`
+	roleIdOfRoleFormat = `select role_id from mo_catalog.mo_role where role_name = %s order by role_id;`
 
-	updateRoleNameFormat = `update mo_catalog.mo_role set role_name = "%s" where role_name = "%s" order by role_id;`
+	updateRoleNameFormat = `update mo_catalog.mo_role set role_name = %s where role_name = %s order by role_id;`
 
 	// operations on the mo_user_grant
-	getRoleOfUserFormat = `select r.role_id from  mo_catalog.mo_role r, mo_catalog.mo_user_grant ug where ug.role_id = r.role_id and ug.user_id = %d and r.role_name = "%s";`
+	getRoleOfUserFormat = `select r.role_id from  mo_catalog.mo_role r, mo_catalog.mo_user_grant ug where ug.role_id = r.role_id and ug.user_id = %d and r.role_name = %s;`
 
 	getRoleIdOfUserIdFormat = `select role_id,with_grant_option from mo_catalog.mo_user_grant where user_id = %d;`
 
@@ -1395,7 +1395,7 @@ const (
 	updateRolePrivsFormat = `update mo_catalog.mo_role_privs set operation_user_id = %d, granted_time = "%s", with_grant_option = %v where role_id = %d and obj_type = "%s" and obj_id = %d and privilege_id = %d;`
 
 	insertRolePrivsFormat = `insert into mo_catalog.mo_role_privs(role_id,role_name,obj_type,obj_id,privilege_id,privilege_name,privilege_level,operation_user_id,granted_time,with_grant_option) 
-								values (%d,"%s","%s",%d,%d,"%s","%s",%d,"%s",%v);`
+								values (%d,%s,"%s",%d,%d,"%s","%s",%d,"%s",%v);`
 
 	deleteRolePrivsFormat = `delete from mo_catalog.mo_role_privs 
        									where role_id = %d 
@@ -1855,7 +1855,7 @@ func getSqlForCheckRoleExists(ctx context.Context, roleID int, roleName string) 
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(checkRoleExistsFormat, roleID, roleName), nil
+	return fmt.Sprintf(checkRoleExistsFormat, roleID, sqlquote.String(roleName)), nil
 }
 
 func getSqlForRoleNameOfRoleId(roleId int64) string {
@@ -1867,7 +1867,7 @@ func getSqlForRoleIdOfRole(ctx context.Context, roleName string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(roleIdOfRoleFormat, sqlquote.EscapeString(roleName)), nil
+	return fmt.Sprintf(roleIdOfRoleFormat, sqlquote.String(roleName)), nil
 }
 
 func getSqlForUpdateRoleName(ctx context.Context, oldName, newName string) (string, error) {
@@ -1879,7 +1879,7 @@ func getSqlForUpdateRoleName(ctx context.Context, oldName, newName string) (stri
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(updateRoleNameFormat, newName, oldName), nil
+	return fmt.Sprintf(updateRoleNameFormat, sqlquote.String(newName), sqlquote.String(oldName)), nil
 }
 
 func getSqlForRoleOfUser(ctx context.Context, userID int64, roleName string) (string, error) {
@@ -1887,7 +1887,7 @@ func getSqlForRoleOfUser(ctx context.Context, userID int64, roleName string) (st
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(getRoleOfUserFormat, userID, roleName), nil
+	return fmt.Sprintf(getRoleOfUserFormat, userID, sqlquote.String(roleName)), nil
 }
 
 func getSqlForRoleIdOfUserId(userId int) string {
@@ -2012,7 +2012,7 @@ func getSqlForUpdateRolePrivs(userId int64, timestamp string, withGrantOption bo
 }
 
 func getSqlForInsertRolePrivs(roleId int64, roleName, objType string, objId, privilegeId int64, privilegeName, privilegeLevel string, operationUserId int64, grantedTime string, withGrantOption bool) string {
-	return fmt.Sprintf(insertRolePrivsFormat, roleId, roleName, objType, objId, privilegeId, privilegeName, privilegeLevel, operationUserId, grantedTime, withGrantOption)
+	return fmt.Sprintf(insertRolePrivsFormat, roleId, sqlquote.String(roleName), objType, objId, privilegeId, privilegeName, privilegeLevel, operationUserId, grantedTime, withGrantOption)
 }
 
 func getSqlForDeleteRolePrivs(roleId int64, objType string, objId, privilegeId int64, privilegeLevel string) string {
@@ -5302,8 +5302,7 @@ func copyTablePrivileges(
 			return moerr.NewInvalidInputNoCtxf("invalid with_grant_option value %q", withGrantOptionStr)
 		}
 
-		insertSQL := fmt.Sprintf(
-			insertRolePrivsFormat,
+		insertSQL := getSqlForInsertRolePrivs(
 			roleID,
 			roleName,
 			objectTypeTable.String(),
@@ -10712,7 +10711,7 @@ func createTablesInMoCatalogOfGeneralTenant(ctx context.Context, bh BackgroundEx
 		}
 	}
 
-	initMoAccount = fmt.Sprintf(initMoAccountWithoutIDFormat, ca.Name, sqlquote.EscapeString(ca.AdminName), status, types.CurrentTimestamp().String2(time.UTC, 0), comment, finalVersion)
+	initMoAccount = fmt.Sprintf(initMoAccountWithoutIDFormat, ca.Name, sqlquote.String(ca.AdminName), status, types.CurrentTimestamp().String2(time.UTC, 0), comment, finalVersion)
 	// execute the insert
 	err = bh.Exec(ctx, initMoAccount)
 	if err != nil {
@@ -10878,7 +10877,7 @@ func createTablesInMoCatalogOfGeneralTenant2(bh BackgroundExec, ca *createAccoun
 	}
 
 	// the first user id in the general tenant
-	initMoUser1 := fmt.Sprintf(initMoUserFormat, newTenant.GetUserID(), rootHost, sqlquote.EscapeString(name), encryption, status,
+	initMoUser1 := fmt.Sprintf(initMoUserFormat, newTenant.GetUserID(), rootHost, sqlquote.String(name), encryption, status,
 		types.CurrentTimestamp().String2(time.UTC, 0), rootExpiredTime, rootLoginType,
 		newTenant.GetUserID(), newTenant.GetDefaultRoleID(), accountAdminRoleID)
 	addSqlIntoSet(initMoUser1)
@@ -11393,7 +11392,7 @@ func InitRole(ctx context.Context, ses *Session, tenant *TenantInfo, cr *tree.Cr
 			return err
 		}
 
-		initMoRole := fmt.Sprintf(initMoRoleWithoutIDFormat, r.UserName, tenant.GetUserID(), tenant.GetDefaultRoleID(),
+		initMoRole := fmt.Sprintf(initMoRoleWithoutIDFormat, sqlquote.String(r.UserName), tenant.GetUserID(), tenant.GetDefaultRoleID(),
 			types.CurrentTimestamp().String2(time.UTC, 0), "")
 		err = bh.Exec(ctx, initMoRole)
 		if err != nil {

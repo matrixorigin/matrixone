@@ -27,11 +27,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	parser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
-func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testing.T, string) *sql.Conn, port int64) {
+func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testing.T, string) *sql.Conn, port int64, internal executor.SQLExecutor) {
 	login := func(t *testing.T, name, password, denial string) {
 		t.Helper()
 		cfg := mysql.NewConfig()
@@ -246,5 +249,200 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 			"set global validate_password.number_count=4", "set global validate_password.special_char_count=2")
 		pwd = replay(t, admin, "meta_guard", "localhost", "unlock", "meta_guard", "")
 		login(t, "meta_policy#meta_guard#public", pwd, "")
+	})
+
+	t.Run("literal_role_catalog", func(t *testing.T) {
+		sys := connect(t, "dump:111")
+		mustExecAll(t, ctx, sys, "create account meta_role_iso admin_name 'admin' identified by '111'")
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			mustExecAll(t, cleanup, sys, "drop account meta_role_iso")
+		})
+		admin := connect(t, "meta_role_iso#admin#accountadmin:111")
+		mustExecAll(t, ctx, admin,
+			"set sql_mode = ''",
+			"create user qa_alex identified by 'fixture'",
+			"create role qa_marker",
+			`create role 'qa_a\\lex'`,
+		)
+
+		var alexID int64
+		var alexHex string
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select user_id, hex(user_name) from mo_catalog.mo_user where user_name = 'qa_alex'").Scan(&alexID, &alexHex))
+		assert.Equal(t, "71615F616C6578", strings.ToUpper(alexHex))
+
+		var markerID int64
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select role_id from mo_catalog.mo_role where role_name = 'qa_marker'").Scan(&markerID))
+
+		var roleIDs []int64
+		var roleHexes []string
+		func() {
+			rows, err := admin.QueryContext(ctx,
+				`select role_id, hex(role_name) from mo_catalog.mo_role where role_name in ('qa_alex', 'qa_a\\lex') order by role_id`)
+			require.NoError(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var id int64
+				var hexName string
+				require.NoError(t, rows.Scan(&id, &hexName))
+				roleIDs = append(roleIDs, id)
+				roleHexes = append(roleHexes, strings.ToUpper(hexName))
+			}
+			require.NoError(t, rows.Err())
+		}()
+		require.Len(t, roleIDs, 1)
+		roleID := roleIDs[0]
+		require.Equal(t, []string{"71615F615C6C6578"}, roleHexes)
+
+		checkMarkerGrants := func(wantUsers, wantRoles int) {
+			t.Helper()
+			var users, roles int
+			require.NoError(t, admin.QueryRowContext(ctx,
+				"select count(*) from mo_catalog.mo_user_grant where role_id = ? and user_id = ?", markerID, alexID).Scan(&users))
+			require.NoError(t, admin.QueryRowContext(ctx,
+				"select count(*) from mo_catalog.mo_role_grant where granted_id = ? and grantee_id = ?", markerID, roleID).Scan(&roles))
+			assert.Equal(t, wantUsers, users)
+			assert.Equal(t, wantRoles, roles)
+		}
+
+		mustExecAll(t, ctx, admin, "grant qa_marker to qa_alex")
+		checkMarkerGrants(1, 0)
+		mustExecAll(t, ctx, admin, `grant qa_marker to 'qa_a\\lex'`)
+		checkMarkerGrants(1, 1)
+		mustExecAll(t, ctx, admin, "revoke qa_marker from qa_alex")
+		checkMarkerGrants(0, 1)
+		mustExecAll(t, ctx, admin, `revoke qa_marker from 'qa_a\\lex'`)
+		checkMarkerGrants(0, 0)
+
+		mustExecAll(t, ctx, admin, "create database r3db", "create table r3db.t (id int)", `grant select on table r3db.t to 'qa_a\\lex'`)
+		var privRoleHex string
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select hex(role_name) from mo_catalog.mo_role_privs where role_id = ? and privilege_name = 'select'", roleID).Scan(&privRoleHex))
+		assert.Equal(t, "71615F615C6C6578", strings.ToUpper(privRoleHex))
+		mustExecAll(t, ctx, admin, `revoke select on table r3db.t from 'qa_a\\lex'`)
+		var privCount int
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select count(*) from mo_catalog.mo_role_privs where role_id = ?", roleID).Scan(&privCount))
+		assert.Zero(t, privCount)
+
+		mustExecAll(t, ctx, admin, `grant 'qa_a\\lex' to qa_alex`)
+		alexConn := connect(t, "meta_role_iso#qa_alex#public:fixture")
+		mustExecAll(t, ctx, alexConn, `set role 'qa_a\\lex'`)
+		login(t, `meta_role_iso#qa_alex#qa_a\lex`, "fixture", "")
+
+		mustExecAll(t, ctx, admin, "create user qa_def identified by 'fixture' default role `qa_a\\lex`")
+		var defDDL string
+		require.NoError(t, admin.QueryRowContext(ctx, "show create user qa_def").Scan(&defDDL))
+		assert.Contains(t, defDDL, "DEFAULT ROLE `qa_a\\lex`")
+		defPwd := replay(t, admin, "qa_def", "localhost", "unlock", "qa_def", "")
+		var storedDefaultRole int64
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select default_role from mo_catalog.mo_user where user_name = 'qa_def'").Scan(&storedDefaultRole))
+		assert.Equal(t, roleID, storedDefaultRole)
+		login(t, `meta_role_iso#qa_def#qa_a\lex`, defPwd, "")
+
+		mustExecAll(t, ctx, admin, `alter role 'qa_a\\lex' rename to qa_role_tmp`)
+		var renamedName string
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select role_name from mo_catalog.mo_role where role_id = ?", roleID).Scan(&renamedName))
+		assert.Equal(t, "qa_role_tmp", renamedName)
+
+		mustExecAll(t, ctx, admin, `alter role qa_role_tmp rename to 'qa_a\\lex'`)
+		var restoredHex string
+		require.NoError(t, admin.QueryRowContext(ctx,
+			"select hex(role_name) from mo_catalog.mo_role where role_id = ?", roleID).Scan(&restoredHex))
+		assert.Equal(t, "71615F615C6C6578", strings.ToUpper(restoredHex))
+
+		_, err := admin.ExecContext(ctx, `alter role 'qa_a\\lex' rename to qa_alex`)
+		assert.Error(t, err)
+
+		mustExecAll(t, ctx, admin, `drop role 'qa_a\\lex'`)
+		for _, q := range []struct {
+			sql  string
+			args []any
+		}{
+			{`select count(*) from mo_catalog.mo_role where role_id = ? or role_name in ('qa_alex', 'qa_a\\lex')`, []any{roleID}},
+			{"select count(*) from mo_catalog.mo_user_grant where role_id = ?", []any{roleID}},
+			{"select count(*) from mo_catalog.mo_role_grant where granted_id = ? or grantee_id = ?", []any{roleID, roleID}},
+			{"select count(*) from mo_catalog.mo_role_privs where role_id = ?", []any{roleID}},
+		} {
+			var n int
+			require.NoError(t, admin.QueryRowContext(ctx, q.sql, q.args...).Scan(&n), q.sql)
+			assert.Zero(t, n, q.sql)
+		}
+	})
+
+	t.Run("tenant_admin_quotes", func(t *testing.T) {
+		sys := connect(t, "dump:111")
+		for _, tc := range []struct {
+			name, account, literal, want string
+		}{
+			{"single_quote", "meta_quote", "'o''brien'", "o'brien"},
+			{"double_quote", "meta_dquote", `'a"b'`, `a"b`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mustExecAll(t, ctx, sys, "create account "+tc.account+" admin_name "+tc.literal+" identified by '111'")
+				t.Cleanup(func() {
+					cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+					defer cancel()
+					mustExecAll(t, cleanup, sys, "drop account "+tc.account)
+				})
+				var accountID uint32
+				var storedAdmin string
+				require.NoError(t, sys.QueryRowContext(ctx,
+					"select account_id, admin_name from mo_catalog.mo_account where account_name = ?", tc.account).Scan(&accountID, &storedAdmin))
+				assert.Equal(t, tc.want, storedAdmin)
+
+				res, err := internal.Exec(defines.AttachAccountId(ctx, accountID),
+					"select user_name from mo_catalog.mo_user order by user_id",
+					executor.Options{}.WithAccountID(accountID).WithWaitCommittedLogApplied())
+				require.NoError(t, err)
+				defer res.Close()
+				var storedUsers []string
+				res.ReadRows(func(_ int, cols []*vector.Vector) bool {
+					for _, raw := range executor.GetBytesRows(cols[0]) {
+						storedUsers = append(storedUsers, string(raw))
+					}
+					return true
+				})
+				assert.Equal(t, []string{tc.want}, storedUsers)
+			})
+		}
+	})
+
+	t.Run("suspended_reopened_account_admin", func(t *testing.T) {
+		sys := connect(t, "dump:111")
+		mustExecAll(t, ctx, sys,
+			"create account meta_susp admin_name 'admin' identified by '111' suspend",
+			"alter account meta_susp open",
+		)
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			mustExecAll(t, cleanup, sys, "drop account meta_susp")
+		})
+		conn := connect(t, "meta_susp#admin#accountadmin:111")
+		check(t, conn, "admin", "localhost", "suspend")
+		rows, err := conn.QueryContext(ctx, "show create user current_user()")
+		require.NoError(t, err)
+		defer rows.Close()
+		columns, err := rows.Columns()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"CREATE USER for admin@localhost"}, columns)
+		var ddl string
+		require.True(t, rows.Next())
+		require.NoError(t, rows.Scan(&ddl))
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+		assert.True(t, strings.HasSuffix(ddl, " ACCOUNT UNLOCK"), ddl)
+		stmt, err := parser.ParseOne(ctx, ddl, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		user := stmt.(*tree.CreateUser).Users[0]
+		assert.Equal(t, "admin", user.Username)
+		assert.Equal(t, "localhost", user.Hostname)
 	})
 }

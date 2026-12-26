@@ -240,7 +240,9 @@ func showCreateUser(ctx context.Context, ses *Session, st *tree.ShowCreateUserSt
 		ddl += " LOCK"
 	case userStatusLockForever:
 		ddl += " ACCOUNT LOCK"
-	case userStatusUnlock:
+	case userStatusUnlock, tree.AccountStatusSuspend.String():
+		// CREATE ACCOUNT ... SUSPEND seeds mo_user.status as "suspend" and
+		// ALTER ACCOUNT ... OPEN leaves it unchanged; session login treats it as unlocked.
 		ddl += " ACCOUNT UNLOCK"
 	default:
 		return moerr.NewInternalError(ctx, "invalid user status")

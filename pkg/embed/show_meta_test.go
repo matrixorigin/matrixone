@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
 )
@@ -376,6 +377,7 @@ func TestShowMetaWire(t *testing.T) {
 	})
 
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	testShowMetaAccount(t, ctx, connect, port)
+	internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+	testShowMetaAccount(t, ctx, connect, port, internal)
 	testShowMetaPackets(t, ctx, port)
 }
