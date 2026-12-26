@@ -3381,6 +3381,56 @@ func (b *baseBinder) visibleDivision(expr *Expr, text bool) (*Expr, error) {
 	return b.bindFunction(name, args)
 }
 
+// Only the working value has guard digits. Widen it before the kernel runs,
+// leaving ordinary equal-scale decimals and explicit casts on their usual path.
+func (b *baseBinder) widenDivisionArithmetic(name string, args []*Expr, result *types.Type) error {
+	if len(args) != 2 || result.Oid != types.T_decimal128 || (name != "+" && name != "-" && name != "*") {
+		return nil
+	}
+	for i, arg := range args {
+		display, ok := b.division.display[arg]
+		if !ok || arg.Typ.Scale <= display.typ.Scale || types.T(arg.Typ.Id) != types.T_decimal128 {
+			continue
+		}
+		peer := makeTypeByPlan2Expr(args[1-i])
+		if name == "*" {
+			// The product may need the sum of the two coefficient widths.
+			// Bound the displayed integer part separately from its scale.
+			width, scale := peer.Width, peer.Scale
+			if digits, integer := function.IntegerDecimalDigits(peer); integer {
+				width, scale = digits, 0
+				// Small integer constants need not widen the published type.
+				if lit := args[1-i].GetLit(); lit != nil && !lit.Isnull {
+					if v, ok := literalSignedValue(lit); ok {
+						width = signedIntegerLiteralWidth(v) - 1
+					} else if v, ok := literalUnsignedValue(lit); ok {
+						width = int32(len(strconv.FormatUint(v, 10)))
+					}
+				}
+			} else if !peer.Oid.IsDecimal() || peer.Oid == types.T_decimal256 {
+				return nil
+			}
+			if arg.Typ.Width+width <= 38 {
+				return nil
+			}
+			if (arg.Typ.Width-arg.Typ.Scale)+(width-scale)+result.Scale > 38 {
+				*result = types.New(types.T_decimal256, 65, result.Scale)
+			}
+		} else if peer.Oid != types.T_decimal128 || arg.Typ.Scale != peer.Scale ||
+			arg.Typ.Width != 38 || peer.Width != 38 {
+			// The shared resolver already handles different scales. At equal
+			// scales only two full-width operands can overflow on a carry.
+			return nil
+		}
+		wide := arg.Typ
+		wide.Id = int32(types.T_decimal256)
+		var err error
+		args[i], err = appendCastBeforeExpr(b.GetContext(), arg, wide)
+		return err
+	}
+	return nil
+}
+
 // Resolve the ordinary overload only when a quotient has hidden digits.
 // Numeric inputs use the working value. A conversion to text must see the
 // declared scale, even inside a comparison or another numeric expression.
@@ -3425,6 +3475,9 @@ func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error
 		}
 	}
 	ret := resolved.GetReturnType()
+	if err := b.widenDivisionArithmetic(name, args, &ret); err != nil {
+		return Type{}, err
+	}
 	return makePlan2Type(&ret), nil
 }
 

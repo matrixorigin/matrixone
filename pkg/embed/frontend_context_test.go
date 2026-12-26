@@ -487,6 +487,26 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				row = conn.QueryRowContext(ctx, "select 1000000000000 + 1/2 from src")
 				require.NoError(t, row.Scan(&wide))
 				require.Equal(t, "1000000000000"+suffix, wide)
+
+				// A carry or product can overflow at working scale 36 even
+				// when each of the input coefficients fits on its own.
+				zeros := strings.Repeat("0", scale)
+				for _, tc := range []struct{ expr, want string }{
+					{"179/2 + 181/2", "180." + zeros},
+					{"179/2 - (-181/2)", "180." + zeros},
+					{"180/2 - 180/2", "0." + zeros},
+					{"(1/2) * 360", "180." + zeros},
+					{"360 * (1/2)", "180." + zeros},
+					{"(1/2) * -360", "-180." + zeros},
+					{"(1/2) * 1000000000", "500000000." + zeros},
+					{"(1/2) * 340", "170." + zeros},
+					{"(1/2) * 341", "170" + suffix},
+					{"cast(1/3 as decimal(10,2)) * 360", "118.80"},
+				} {
+					var got string
+					require.NoError(t, conn.QueryRowContext(ctx, "select "+tc.expr).Scan(&got), tc.expr)
+					require.Equal(t, tc.want, got, tc.expr)
+				}
 			}
 			var rounded, explicit, large string
 			row := conn.QueryRowContext(ctx, `select 200 + 1/3 + 1/3,
