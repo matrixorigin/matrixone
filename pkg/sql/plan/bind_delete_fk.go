@@ -34,10 +34,9 @@ func (builder *QueryBuilder) bindDeleteActions(bindCtx *BindContext, objRef *Obj
 	if delCtx.rowIdPos < 0 {
 		return moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", tableDef.Name)
 	}
-	delCtx.allDelTableIDs = map[uint64]struct{}{tableDef.TblId: {}}
 	delCtx.isDeleteWithoutFilters = unrestricted
 	delCtx.deleteActions = make(map[uint64]*deleteActionTarget)
-	if err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx); err != nil {
+	if err := builder.bindCascadeSources(bindCtx, delCtx); err != nil {
 		return err
 	}
 	return builder.appendDeleteActions(bindCtx, delCtx)
@@ -49,6 +48,8 @@ type deleteActionTarget struct {
 	ref       *ObjectRef
 	table     *TableDef
 	rowID     int
+	cascades  []deleteActionMatch
+	component *deleteActionTarget
 	matches   []deleteActionMatch
 	checks    []deleteActionMatch
 	positions map[uint64]deleteKeyUpdate
@@ -73,20 +74,16 @@ type deleteActionMatch struct {
 	trigger int // position in fk.ForeignCols
 }
 
-// A self-recursive source follows one FK. Neither alternating different
-// self edges nor feeding a new row back into an ancestor is a DAG.
-func (d *dmlPlanCtx) needsCascadeCheck(fk *plan.ForeignKeyDef, child *TableDef) bool {
-	if fk.ForeignTbl == 0 {
-		return slices.ContainsFunc(child.Fkeys, func(other *plan.ForeignKeyDef) bool {
-			return other != fk && other.ForeignTbl == 0 && other.OnDelete == plan.ForeignKeyDef_CASCADE
-		})
+func (builder *QueryBuilder) deleteTarget(targets map[uint64]*deleteActionTarget, ref *ObjectRef, child *TableDef) (*deleteActionTarget, error) {
+	if t := targets[child.TblId]; t != nil {
+		return t, nil
 	}
-	for p := d.cascadeParent; p != nil; p = p.cascadeParent {
-		if p.tableDef.TblId == child.TblId {
-			return true
-		}
+	t := &deleteActionTarget{ref: ref, table: child, rowID: getRowIdPos(child)}
+	if t.rowID < 0 {
+		return nil, moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", child.Name)
 	}
-	return false
+	targets[child.TblId] = t
+	return t, nil
 }
 
 // An initial SET NULL may also change a generated key. Propagate each
@@ -96,13 +93,9 @@ func (builder *QueryBuilder) collectDeleteAction(
 	bindCtx *BindContext, targets map[uint64]*deleteActionTarget,
 	ref *ObjectRef, child *TableDef, m deleteActionMatch,
 ) error {
-	t := targets[child.TblId]
-	if t == nil {
-		t = &deleteActionTarget{ref: ref, table: child, rowID: getRowIdPos(child)}
-		if t.rowID < 0 {
-			return moerr.NewInternalErrorf(builder.GetContext(), "missing row ID for %s", child.Name)
-		}
-		targets[child.TblId] = t
+	t, err := builder.deleteTarget(targets, ref, child)
+	if err != nil {
+		return err
 	}
 	if len(m.columns) == 0 {
 		t.checks = append(t.checks, m)
@@ -268,8 +261,9 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	}
 	parentTag := builder.genNewBindTag()
 	parent := builder.appendDeleteRowScan(bindCtx, step, parentTag)
-	if len(m.fk.Cols) == 0 || len(m.fk.Cols) != len(m.fk.ForeignCols) {
-		return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
+	conds, keys, err := builder.deleteKeyConditions(m.parent, child, m.fk, parentTag, childTag, m.update != nil)
+	if err != nil {
+		return 0, deleteAssignment{}, err
 	}
 	// Different parent rows can share a referenced prefix. Each component
 	// must see the same set of changed tuples, not just the rows that
@@ -285,20 +279,8 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	}
 	var marker, value *Expr
 	var changes []*Expr
-	conds := make([]*Expr, len(m.fk.Cols))
-	for i, id := range m.fk.Cols {
-		left := slices.IndexFunc(child.Cols, func(col *ColDef) bool { return col.ColId == id })
-		right := slices.IndexFunc(m.parent.Cols, func(col *ColDef) bool { return col.ColId == m.fk.ForeignCols[i] })
-		if left < 0 || right < 0 {
-			return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "missing foreign key column for %s", child.Name)
-		}
-		key := GetColExpr(m.parent.Cols[right].Typ, parentTag, int32(right))
-		eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{GetColExpr(child.Cols[left].Typ, childTag, int32(left)), key})
-		if err != nil {
-			return 0, deleteAssignment{}, err
-		}
-		conds[i] = eq
-		if m.update == nil || (!distinct && i != m.trigger) {
+	for i, key := range keys {
+		if !distinct && i != m.trigger {
 			continue
 		}
 		update, ok := m.update.positions[m.fk.ForeignCols[i]]
@@ -356,6 +338,35 @@ func (builder *QueryBuilder) appendDeleteMatch(
 	}
 
 	return node, deleteAssignment{fk: m.fk, match: marker, value: value}, nil
+}
+
+func (builder *QueryBuilder) deleteKeyConditions(parent, child *TableDef, fk *plan.ForeignKeyDef, parentTag, childTag int32, needKeys bool) ([]*Expr, []*Expr, error) {
+	ctx := builder.GetContext()
+	if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+		return nil, nil, moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
+	}
+	var keys []*Expr
+	if needKeys {
+		keys = make([]*Expr, len(fk.Cols))
+	}
+	conds := make([]*Expr, len(fk.Cols))
+	for i, id := range fk.Cols {
+		left := slices.IndexFunc(child.Cols, func(col *ColDef) bool { return col.ColId == id })
+		right := slices.IndexFunc(parent.Cols, func(col *ColDef) bool { return col.ColId == fk.ForeignCols[i] })
+		if left < 0 || right < 0 {
+			return nil, nil, moerr.NewInternalErrorf(ctx, "missing foreign key column for %s", child.Name)
+		}
+		key := GetColExpr(parent.Cols[right].Typ, parentTag, int32(right))
+		eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{GetColExpr(child.Cols[left].Typ, childTag, int32(left)), key})
+		if err != nil {
+			return nil, nil, err
+		}
+		conds[i] = eq
+		if needKeys {
+			keys[i] = key
+		}
+	}
+	return conds, keys, nil
 }
 
 func (builder *QueryBuilder) scanDeleteChild(bindCtx *BindContext, target *deleteActionTarget) (node, tag int32) {

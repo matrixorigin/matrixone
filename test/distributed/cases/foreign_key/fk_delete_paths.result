@@ -199,4 +199,45 @@ id    g    h
 select * from leaf order by id;
 id    x    y    rid
 100    9    10    null
+create table entry_p(id int primary key);
+create table left_c(id int primary key, pid int, rid int, foreign key(pid) references entry_p(id) on delete cascade);
+create table right_c(id int primary key, pid int, lid int, foreign key(pid) references entry_p(id) on delete cascade);
+alter table left_c add constraint lr foreign key(rid) references right_c(id) on delete cascade;
+alter table right_c add constraint rl foreign key(lid) references left_c(id) on delete cascade;
+create table tail_c(id int primary key, lid int, foreign key(lid) references left_c(id) on delete cascade);
+insert into entry_p values(1),(2);
+insert into right_c values(10,1,null);
+insert into left_c values(20,null,10),(21,2,null);
+insert into right_c values(30,null,20),(31,null,21);
+insert into left_c values(40,null,30);
+update right_c set lid=40 where id=10;
+insert into tail_c values(50,40),(51,21);
+begin;
+delete from entry_p where id=1;
+select id from left_c order by id;
+id
+21
+select id from right_c order by id;
+id
+31
+select id from tail_c order by id;
+id
+51
+rollback;
+replace into entry_p values(2);
+select id from left_c order by id;
+id
+20
+40
+select id from right_c order by id;
+id
+10
+30
+select id from tail_c order by id;
+id
+50
+delete from entry_p;
+select count(*) from tail_c;
+count(*)
+0
 drop database fk_delete_paths;

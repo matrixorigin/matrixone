@@ -4575,6 +4575,40 @@ func TestDeleteRestrictExcludesOnlyCascadeVictims(t *testing.T) {
 	}
 }
 
+func TestDeleteCascadeComponent(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	cleanupMockProcess(t, mock.ctxt.GetProcess())
+	root := mock.ctxt.tables["replace_fk_p"]
+	a, b := mock.ctxt.tables["replace_fk_c"], mock.ctxt.tables["replace_fk_cc"]
+	root.RefChildTbls = []uint64{a.TblId, b.TblId}
+	for _, pair := range [][2]*TableDef{{a, b}, {b, a}} {
+		child, other := pair[0], pair[1]
+		child.RefChildTbls = []uint64{other.TblId}
+		child.Fkeys[0].ForeignTbl = root.TblId
+		child.Fkeys[0].OnDelete = plan.ForeignKeyDef_CASCADE
+		child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
+			Name: "peer", Cols: []uint64{child.Cols[0].ColId},
+			ForeignTbl: other.TblId, ForeignCols: []uint64{other.Cols[0].ColId},
+			OnDelete: plan.ForeignKeyDef_CASCADE,
+		})
+	}
+	for _, sql := range []string{"delete from replace_fk_p where id = 1", "replace into replace_fk_p values (1,'x')"} {
+		p, err := runOneStmt(mock, t, sql)
+		require.NoError(t, err)
+		var closures int
+		for _, n := range p.GetQuery().Nodes {
+			if n.NodeType == plan.Node_RECURSIVE_CTE {
+				require.True(t, n.RecursiveUnionDistinct)
+				require.Len(t, n.ProjectList, 2)
+				closures++
+			}
+		}
+		require.Equal(t, 1, closures, sql)
+		require.True(t, queryDeletesTable(p.GetQuery(), a.Name))
+		require.True(t, queryDeletesTable(p.GetQuery(), b.Name))
+	}
+}
+
 func TestDeleteCascadeBackEdge(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	cleanupMockProcess(t, mock.ctxt.GetProcess())

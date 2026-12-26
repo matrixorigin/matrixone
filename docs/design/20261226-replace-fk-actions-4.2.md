@@ -1,6 +1,6 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 7 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Revision 8 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
 The ownership change and two execution-plan fields require design review together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
@@ -88,25 +88,47 @@ proposals share the slot. Reject conflicts before the write. Publish one update
 source step per table and reuse it for dependents. This plan-level ownership
 avoids a second execution ledger. Remapping must preserve every sink dependency.
 
-Discover CASCADE edges depth first. The root owns its locked input. For
-each other table, merge incoming victim streams by physical row ID and
-redirect their consumers, including downstream cascades, to the union.
-A second sibling contributes rows even if its destination was visited
-earlier. Only edges to active ancestors would feed a source back into
-itself. Cut those edges and record a check. Freeze the resulting acyclic
-deletion plan before binding survivor checks and rewrites. For each cut
-edge, subtract the final child victims from the children matching final
-parent victims. An empty difference proves closure. Otherwise abort the
-statement with 20105 before commit. A legacy DELETE with independent
-writers has no shared victim set to check. Reject a cyclic cascade there
-at planning time with 20105. Never truncate at a chosen depth.
+With p cascading to both a and b and two reciprocal FKs, a live path
+p → b → a used to fail with 20105 or succeed depending on which table
+was created first. Sorting tables only swaps the failure to the mirror
+case. Deleting through one branch before finding the others can also lose
+a descendant. Plan the reachable CASCADE graph first. Group mutually
+reachable descendants into strongly connected components. Process them
+in dependency order, after all their incoming sources are complete.
+Use the same action targets for grouping, checks and rewrites. An acyclic
+child retains its normal membership join. Union multiple incoming sources
+before locking and writing a table once. No recursive operator, repeated
+catalog walk or extra scan is needed on an acyclic path.
 
-REPLACE uses one recursive source for a single self-cascade. With several
-self edges, build **no** recursive source. Check coverage on every such
-edge instead. This avoids mutually waiting readers and preserves operations
-with no additional victims. These are ordinary statement checks with the
-same cancellation and cleanup as RESTRICT. Filtered DELETE keeps its
-immediate self-reference rule.
+For each cyclic group seed one recursive UNION DISTINCT with the
+(table ID, physical row ID) pairs reached from outside the group. Build
+the internal edges by matching each FK against its full parent key with
+ordinary typed equality. Follow edges from the last frontier until no new
+pairs remain. One recursive input and one visited set serve the group.
+The existing MergeCTE owns the DISTINCT set, cancellation, memory
+accounting, recursion limit, reset and release. Cycles in the data
+terminate by physical identity. Never stop at an arbitrary graph depth.
+Join the resulting IDs back to each member, then use its normal lock and
+write path. All checks, rewrites and outgoing actions use those same
+locked sources. Errors, including a depth limit, abort the statement.
+
+The planner walks O(tables + FKs) relationships. Recursive work is local
+to cyclic groups. Their joins can scan the member tables even for a point
+delete. For V reached rows and E matching internal parent-child pairs,
+the distinct set scales with V and an edge hash build with E. Duplicate
+parent witnesses can inflate E. Measure high fan-out and empty inputs
+separately. Compare acyclic plans, narrow and wide batches with the
+previous revision. Reject a repeatable material regression on acyclic
+inputs. Validate both table orders, mirror data, multiple entries,
+a closed data cycle, deep chains, rollback and subsequent reuse.
+
+The explicit target stays under MULTI_UPDATE ownership. An edge back
+to that target is a coverage check against the rows already owned by
+the root and its self-cascade. Reject additional root rows with 20105.
+A legacy DELETE with independent writers still rejects a cyclic cascade
+at planning time. Keep the existing single self-cascade on REPLACE,
+coverage checks for multiple root self edges and immediate restrictions
+for filtered self-DELETE. No changes to the wire or storage format.
 
 Match the complete old key. SET NULL clears the referencing tuple. UPDATE CASCADE
 copies changed components. Reject incompatible assignments or lossy conversions.
