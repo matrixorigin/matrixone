@@ -377,7 +377,10 @@ func (w *objectWriterV1) WriteSubBlock(batch *batch.Batch, dataType DataMetaType
 	denseSeqnums.InitWithColCnt(len(batch.Vecs))
 	block := NewBlock(denseSeqnums)
 	size, err := w.AddSubBlock(block, batch, denseSeqnums, dataType)
-	return block, size, err
+	if err != nil {
+		return nil, 0, err
+	}
+	return block, size, nil
 }
 
 func (w *objectWriterV1) WriteWithoutSeqnum(batch *batch.Batch) (BlockObject, error) {
@@ -854,6 +857,7 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 	var data []byte
 	var rows int
 	var size int
+	var blockOriginSize uint32
 	for i, vec := range bat.Vecs {
 		if i == 0 {
 			rows = vec.Length()
@@ -910,10 +914,11 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setLocation(ext)
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setDataType(uint8(vec.GetType().Oid))
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).SetNullCnt(uint32(vec.GetNulls().GetCardinality()))
-		w.originSize += ext.OriginSize()
+		blockOriginSize += ext.OriginSize()
 	}
 	blockMeta.BlockHeader().SetRows(uint32(rows))
 	*blocks = append(*blocks, block)
+	w.originSize += blockOriginSize
 	w.lastId++
 	return size, nil
 }

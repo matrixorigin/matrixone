@@ -745,3 +745,48 @@ func TestObjectWriterRejectsUnresolvedTypeBeforeMutation(t *testing.T) {
 	}
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestObjectWriterRejectsPartialBlock(t *testing.T) {
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+	id := NewObjectid()
+	writer, err := NewObjectWriter(BuildObjectNameWithObjectID(&id), fs, 0, []uint16{0, 1}, nil)
+	require.NoError(t, err)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
+	for i := range bat.Vecs {
+		bat.Vecs[i] = vector.NewVec(types.T_int64.ToType())
+		require.NoError(t, vector.AppendFixed(bat.Vecs[i], int64(i), false, mp))
+	}
+	bat.SetRowCount(1)
+	_, err = writer.Write(bat)
+	require.NoError(t, err)
+	before := writer.GetOrignalSize()
+	require.Positive(t, before)
+
+	// Fail after the first column was serialized. The rejected block must
+	// contribute neither its partial size nor a sequence number to a retry.
+	invalid := batch.NewWithSize(2)
+	invalid.Vecs[0] = bat.Vecs[0]
+	invalid.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	invalid.Vecs[1].SetLength(1)
+	invalid.SetRowCount(1)
+	for _, write := range []func(*batch.Batch) (BlockObject, error){writer.Write, writer.WriteWithoutSeqnum} {
+		block, err := write(invalid)
+		require.Error(t, err)
+		require.Nil(t, block)
+		require.Equal(t, before, writer.GetOrignalSize())
+	}
+	block, size, err := writer.WriteSubBlock(invalid, CkpMetaStart)
+	require.Error(t, err)
+	require.Nil(t, block)
+	require.Zero(t, size)
+	require.Equal(t, before, writer.GetOrignalSize())
+	block, err = writer.Write(bat)
+	require.NoError(t, err)
+	require.Equal(t, uint16(1), block.BlockHeader().Sequence())
+	require.Equal(t, 2*before, writer.GetOrignalSize())
+}
