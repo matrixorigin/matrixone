@@ -176,6 +176,7 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	}
 	if i.Size < 0 {
 		i.Size = int64(len(data))
+		i.resolvedReadToEnd = true
 	}
 	return nil
 }

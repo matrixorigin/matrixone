@@ -37,6 +37,7 @@ func (i *IOVector) Release() {
 		// none of the read/converter inputs are needed on this hot release path.
 		data, releaseData, lease := entries[idx].CachedData, entries[idx].releaseData, entries[idx].decodeLease
 		// A subsequent read may install a different caller-owned destination.
+		entries[idx].resolvedReadToEnd = false
 		entries[idx].dataBorrow = noDataBorrow
 		if data != nil {
 			data.Release()
@@ -63,6 +64,10 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.Data = []byte{}
 		}
 		entry.dataBorrow = noDataBorrow
+		if entry.resolvedReadToEnd {
+			entry.Size = -1
+			entry.resolvedReadToEnd = false
+		}
 		if release := entry.releaseData; entry.done && release != nil {
 			// A retry must not reuse aliases to the released buffer.
 			entry.releaseData = nil

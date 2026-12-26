@@ -193,7 +193,11 @@ type IOEntry struct {
 	// readAtMost allows a raw reader to end cleanly before Size at file EOF.
 	readAtMost bool
 
-	dataBorrow dataBorrow
+	// resolvedReadToEnd remembers that Size was derived from a successful
+	// read-to-end response. A failed batch must restore the caller's -1
+	// request before retrying against a different response.
+	resolvedReadToEnd bool
+	dataBorrow        dataBorrow
 
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache
