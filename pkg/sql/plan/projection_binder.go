@@ -44,38 +44,11 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	if colPos, ok := b.ctx.groupByAst[astStr]; ok {
-		value, err := b.groupedColumnRef(colPos, 0)
-		if err != nil || b.numericTargetType == nil {
-			if err == nil {
-				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-			}
-			return value, err
-		}
-		typ := b.ctx.mysqlSpecialNumericTypeForExpr(value)
-		if typ == nil || (b.numericTargetType.Id != int32(types.T_year) && !isEnumPlanType(typ)) {
+		expr, err := b.bindGroupedProjection(colPos)
+		if err == nil {
 			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-			return value, nil
 		}
-		if isSetPlanType(typ) {
-			// YEAR consumes a number before the final result projection.
-			// Use the grouped label even when a representative bitmap exists.
-			raw, err := b.builder.materializedSetBitmap(value, *typ)
-			if err != nil {
-				return nil, err
-			}
-			raw.Typ.Enumvalues = ""
-			raw.Typ.EnumEncoding = 0
-			raw.Typ.EnumCollation = 0
-			appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-			return raw, nil
-		}
-		if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
-			if err == nil {
-				appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-			}
-			return raw, err
-		}
-		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
+		return expr, err
 	}
 
 	colPos, found := b.ctx.aggregatePosition(astExpr, astStr)
@@ -153,6 +126,33 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	return b.baseBindExpr(astExpr, depth, isRoot)
+}
+
+func (b *ProjectionBinder) bindGroupedProjection(colPos int32) (*plan.Expr, error) {
+	value, err := b.groupedColumnRef(colPos, 0)
+	if err != nil || b.numericTargetType == nil {
+		return value, err
+	}
+	typ := b.ctx.mysqlSpecialNumericTypeForExpr(value)
+	if typ == nil || (b.numericTargetType.Id != int32(types.T_year) && !isEnumPlanType(typ)) {
+		return value, nil
+	}
+	if isSetPlanType(typ) {
+		// YEAR consumes a number before the final result projection.
+		// Use the grouped label even when a representative bitmap exists.
+		raw, err := b.builder.materializedSetBitmap(value, *typ)
+		if err != nil {
+			return nil, err
+		}
+		raw.Typ.Enumvalues = ""
+		raw.Typ.EnumEncoding = 0
+		raw.Typ.EnumCollation = 0
+		return raw, nil
+	}
+	if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
+		return raw, err
+	}
+	return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 }
 
 func (b *ProjectionBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
