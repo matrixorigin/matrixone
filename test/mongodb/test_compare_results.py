@@ -109,6 +109,31 @@ class CompareResultsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rules array"):
                 MODULE.load_rules(source.name)
 
+    def test_cli_rejects_duplicate_json_members_before_comparison(self):
+        row = '{"id":1,"batch":{"v":"old"}}'
+        changed = '{"id":1,"batch":{"v":"new"}}'
+        conflict = ('{"rules":[{"key":[1],"column":"batch","expected":{"v":"old"},'
+                    '"actual":null,"actual":{"v":"new"},"rule":"batch update"}]}')
+        cases = [
+            ('\n{"id":2,"id":1,"batch":{"v":"old"}}', row, '{}', "id", "old:2"),
+            (row, r'{"id":1,"batch":{"v":"new","\u0076":"old"}}', '{}', "v", "new:1"),
+            (row, changed, conflict, "actual", "rules"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            expected, actual, rules = [pathlib.Path(directory) / name for name in ("old", "new", "rules")]
+            argv = ["compare_results.py", str(expected), str(actual), "--keys", "id",
+                    "--expected-differences", str(rules)]
+            for left, right, exceptions, field, location in cases:
+                with self.subTest(field=field):
+                    expected.write_text(left, encoding="utf-8")
+                    actual.write_text(right, encoding="utf-8")
+                    rules.write_text(exceptions, encoding="utf-8")
+                    with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(MODULE.main(), 2, output.getvalue())
+                    failure = json.loads(output.getvalue())["failures"][0]
+                    self.assertEqual(failure["class"], "invalid-input")
+                    self.assertIn(f"{location}: duplicate JSON member {field!r}", failure["error"])
+
     def test_cli_only_accepts_exact_named_exceptions(self):
         row = {"device_id": "a", "site_id": "b", "window_start": "c"}
         rule = {"key": ["a", "b", "c"], "column": "source_batch", "expected": "old",

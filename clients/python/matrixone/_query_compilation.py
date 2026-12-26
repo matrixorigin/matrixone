@@ -312,6 +312,44 @@ def mapped_label(field):
     return owner, mapped
 
 
+def _mapped_owners(expression):
+    """Visit every outer ORM operand. A SELECT owns its own column references."""
+    pending = [expression]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, SelectBase) or (isinstance(node, FromClause) and not isinstance(node, ColumnElement)):
+            continue
+        if isinstance(node, Label):
+            owner, mapped = mapped_label(node)
+            if mapped is not None:
+                # A mapped property is one operand even when its SQL is a
+                # correlated scalar SELECT or has been relabeled on an alias.
+                yield owner.entity
+                continue
+        else:
+            owner = node._annotations.get('parententity')
+            if hasattr(owner, 'mapper'):
+                yield owner.entity
+        pending.extend(node.get_children())
+
+
+def outer_scope(expressions):
+    """Keep SQL sources and mapped owners distinct even when they share a table."""
+    sources, owners = {}, {}
+    for expression in expressions:
+        if not isinstance(expression, ClauseElement):
+            continue
+        for source in expression._from_objects:
+            sources.setdefault(source._deannotate(), source)
+        for entity in _mapped_owners(expression):
+            owners[entity] = None
+    # A mapped scalar subquery has an owner but no outer FROM of its own.
+    for entity in owners:
+        source = selectable_of(entity)
+        sources.setdefault(source._deannotate(), source)
+    return tuple(sources.values()), tuple(owners)
+
+
 def validate_alias_field(field):
     if isinstance(field, Label):
         owner, mapped = mapped_label(field)
