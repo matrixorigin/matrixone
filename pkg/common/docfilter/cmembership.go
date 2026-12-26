@@ -14,30 +14,16 @@
 
 package docfilter
 
-/*
-// The paged bitmap is the pbitmap library (thirdparties), linked statically.
-#cgo CFLAGS: -I${SRCDIR}/../../../thirdparties/install/include
-#cgo LDFLAGS: ${SRCDIR}/../../../thirdparties/install/lib/libpbitmap.a
-#include <stdlib.h>
-#include "pbitmap.h"
-static void *mo_pbitmap_new(void) {
-  void *out = NULL;
-  if (pbitmap_create(&out, 0, 0) != PBITMAP_OK) return NULL;
-  return out;
-}
-*/
-import "C"
-
 import (
 	"context"
 	"math"
 	"math/bits"
 	"slices"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
+	"github.com/matrixorigin/matrixone/pkg/common/xcall"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -231,42 +217,13 @@ func ExactKeyCount(f MembershipFilter) (uint64, error) {
 	}
 }
 
-// vecFixedArgs returns the C arguments for the physical elements of v: 1 for a non-null
-// constant, 0 for a const-null or an empty constant, v.Length() otherwise, with the null
-// words covering every row.
-func vecFixedArgs(v *vector.Vector) (data unsafe.Pointer, dataLen C.size_t, elemsz C.size_t, nitem C.size_t, nullPtr unsafe.Pointer, nullLen C.size_t) {
-	fixed := v.GetData()
-	elemsz = C.size_t(v.GetType().TypeSize())
-	isConst := v.IsConst()
-	if isConst {
-		if v.IsConstNull() || v.Length() == 0 {
-			nitem = 0
-		} else {
-			nitem = 1
-		}
-	} else {
-		nitem = C.size_t(v.Length())
-	}
-	if len(fixed) > 0 && nitem > 0 {
-		data = unsafe.Pointer(&fixed[0])
-		dataLen = C.size_t(len(fixed))
-	}
-	if words := v.GetNulls().GetBitmap().WordsCovering(int(nitem)); words != nil && !isConst {
-		nullPtr = unsafe.Pointer(&words[0])
-		nullLen = C.size_t((uint64(nitem) + 7) / 8)
-	}
-	return
-}
-
-const pagedBitmapPageBytes = int64(1) << (C.PBITMAP_PAGE_BITS - 3)
-
 // PagedBitmap collects integer keys without knowing their range (pbitmap.h): a page
 // of 2^PBITMAP_PAGE_BITS keys holds 16-bit offsets, or a bitmap from
 // 1/PBITMAP_SPARSE_RATIO of their keys, and pages with few keys keep them as 8-byte keys. Each call that allocates
 // reserves, with admission, a budget beyond the memory held, and keeps only what it
 // holds after, until Free.
 type PagedBitmap struct {
-	ptr       unsafe.Pointer
+	ptr       *xcall.PBitmap
 	admission MemoryAdmission
 	reserved  int64
 	finished  bool // finished, or finalized, since the last Add
@@ -274,9 +231,9 @@ type PagedBitmap struct {
 
 // NewPagedBitmap returns an empty paged bitmap.
 func NewPagedBitmap(admission MemoryAdmission) (*PagedBitmap, error) {
-	ptr := C.mo_pbitmap_new()
-	if ptr == nil {
-		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: allocation failed")
+	ptr, err := xcall.NewPBitmap()
+	if err != nil {
+		return nil, err
 	}
 	return &PagedBitmap{ptr: ptr, admission: admission}, nil
 }
@@ -304,14 +261,14 @@ const pagedBitmapStepBytes = int64(64 << 10)
 
 // withBudget runs call with a budget beyond the memory held, reserved with admission,
 // until it no longer stops for memory.
-func (p *PagedBitmap) withBudget(call func(budget C.uint64_t) C.int) error {
+func (p *PagedBitmap) withBudget(call func(budget uint64) int32) error {
 	return p.withBudgetStep(pagedBitmapStepBytes, call)
 }
 
 // withBudgetStep is withBudget with a first step of step bytes beyond the memory held;
 // each stop reserves at least what it asked for and doubles the step, so a call that
 // keeps allocating repeats a bounded number of times.
-func (p *PagedBitmap) withBudgetStep(step int64, call func(budget C.uint64_t) C.int) error {
+func (p *PagedBitmap) withBudgetStep(step int64, call func(budget uint64) int32) error {
 	need := int64(0)
 	for {
 		budget := max(p.bytes()+step, need)
@@ -319,13 +276,13 @@ func (p *PagedBitmap) withBudgetStep(step int64, call func(budget C.uint64_t) C.
 			p.settle()
 			return err
 		}
-		status := call(C.uint64_t(budget))
+		status := call(uint64(budget))
 		p.settle()
 		switch status {
-		case C.PBITMAP_OK:
+		case xcall.PBitmapOK:
 			return nil
-		case C.PBITMAP_BUDGET:
-			need = int64(C.pbitmap_need(p.ptr))
+		case xcall.PBitmapBudget:
+			need = p.ptr.Need()
 			step *= 2
 		default:
 			return moerr.NewInternalErrorNoCtxf("paged bitmap: failed with status %d", int(status))
@@ -338,12 +295,13 @@ func (p *PagedBitmap) Add(v *vector.Vector) error {
 	if !SupportsBitset(*v.GetType()) {
 		return moerr.NewInvalidInputNoCtx("paged bitmap: needs integer keys")
 	}
-	data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
-	next := C.size_t(0)
+	rows := physicalRows(v)
+	nulls := nullWords(v, rows)
+	var next uint64
 	p.finished = false
-	return p.withBudget(func(budget C.uint64_t) C.int {
-		status := C.pbitmap_add_fixed_from(p.ptr, data, length, width, nitem, nulls, nullLen, next, budget)
-		next = C.pbitmap_next(p.ptr)
+	return p.withBudget(func(budget uint64) int32 {
+		var status int32
+		next, status = p.ptr.AddFixed(v.GetData(), v.GetType().TypeSize(), rows, nulls, next, budget)
 		return status
 	})
 }
@@ -358,18 +316,14 @@ func (p *PagedBitmap) finish() error {
 	if p.finished {
 		return nil
 	}
-	err := p.withBudget(func(budget C.uint64_t) C.int {
-		return C.pbitmap_finish(p.ptr, budget)
-	})
+	err := p.withBudget(p.ptr.Finish)
 	p.finished = err == nil
 	return err
 }
 
 // finalize makes the bitmap readable: it sorts the keys that have no page of their own.
 func (p *PagedBitmap) finalize() error {
-	err := p.withBudget(func(budget C.uint64_t) C.int {
-		return C.pbitmap_finalize(p.ptr, budget)
-	})
+	err := p.withBudget(p.ptr.Finalize)
 	p.finished = p.finished || err == nil
 	return err
 }
@@ -400,7 +354,7 @@ func (p *PagedBitmap) unreserve(bytes int64) {
 
 // bytes is the C memory held.
 func (p *PagedBitmap) bytes() int64 {
-	return int64(C.pbitmap_bytes(p.ptr))
+	return p.ptr.Bytes()
 }
 
 // settle releases the reservation the pages do not use.
@@ -410,15 +364,15 @@ func (p *PagedBitmap) settle() {
 
 // Count returns the number of keys.
 func (p *PagedBitmap) count() uint64 {
-	return uint64(C.pbitmap_count(p.ptr))
+	return p.ptr.Count()
 }
 
 // Build returns the exact membership of the keys and their number: a cbitmap when its
 // span bitmap is no larger than a sorted64 array, else the paged bitmap itself. A
 // bitmap without keys returns a nil filter.
 func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (MembershipFilter, uint64, error) {
-	var lo, hi C.uint64_t
-	if !C.pbitmap_range(p.ptr, &lo, &hi) {
+	lo, hi, ok := p.ptr.Range()
+	if !ok {
 		return nil, 0, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -433,10 +387,10 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 	count := p.count()
 	base := uint64(0)
 	if CbitmapUseOffset {
-		base = uint64(lo) &^ 63
+		base = lo &^ 63
 	}
-	if bitCap := cbitmapBitCapForCount(count); bitCap != 0 && uint64(hi)-base < bitCap {
-		span := uint64(hi) - base + 1
+	if bitCap := cbitmapBitCapForCount(count); bitCap != 0 && hi-base < bitCap {
+		span := hi - base + 1
 		size, ok := cbitmapPayloadBytes(span)
 		if !ok {
 			return nil, 0, moerr.NewInternalErrorNoCtx("cbitmap: range too large")
@@ -452,8 +406,7 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 			}
 			return nil, 0, err
 		}
-		if status := C.pbitmap_or_words(p.ptr, C.uint64_t(base), C.uint64_t(span),
-			(*C.uint64_t)(unsafe.Pointer(&filter.words[0]))); status != C.PBITMAP_OK {
+		if status := p.ptr.OrWords(base, span, filter.words); status != xcall.PBitmapOK {
 			filter.Free()
 			return nil, 0, moerr.NewInternalErrorNoCtxf("paged bitmap: or failed with status %d", int(status))
 		}
@@ -483,16 +436,15 @@ func (p *PagedBitmap) Merge(others ...*PagedBitmap) error {
 			return err
 		}
 	}
-	srcs := (*[1 << 30]unsafe.Pointer)(C.malloc(C.size_t(len(others)) * C.size_t(unsafe.Sizeof(unsafe.Pointer(nil)))))[:len(others):len(others)]
-	defer C.free(unsafe.Pointer(&srcs[0]))
+	srcs := make([]*xcall.PBitmap, len(others))
 	// A merge adds at most what the others hold.
 	step := pagedBitmapStepBytes
 	for i, o := range others {
 		srcs[i] = o.ptr
 		step += o.bytes()
 	}
-	return p.withBudgetStep(step, func(budget C.uint64_t) C.int {
-		return C.pbitmap_merge_all(p.ptr, &srcs[0], C.size_t(len(srcs)), budget)
+	return p.withBudgetStep(step, func(budget uint64) int32 {
+		return p.ptr.Merge(srcs, budget)
 	})
 }
 
@@ -515,7 +467,7 @@ func (p *PagedBitmap) Free() {
 	if p == nil || p.ptr == nil {
 		return
 	}
-	C.pbitmap_free(p.ptr)
+	p.ptr.Free()
 	p.ptr = nil
 	p.unreserve(p.reserved)
 }
@@ -527,12 +479,12 @@ const TagPagedBitmap byte = 5
 // a key span too wide for a cbitmap. It is refcounted like CbitmapFilter; the pages and
 // their admission are released by the last Free.
 type CPagedBitmapFilter struct {
-	ptr           unsafe.Pointer
+	ptr           *xcall.PBitmap
 	refcnt        refs.Count
 	memoryRelease func()
 }
 
-func newCPagedBitmapFilter(ptr unsafe.Pointer, release func()) *CPagedBitmapFilter {
+func newCPagedBitmapFilter(ptr *xcall.PBitmap, release func()) *CPagedBitmapFilter {
 	f := &CPagedBitmapFilter{ptr: ptr, memoryRelease: release}
 	f.refcnt.Store(1)
 	return f
@@ -543,10 +495,10 @@ func (f *CPagedBitmapFilter) Test(data []byte) bool {
 	if f == nil || f.ptr == nil {
 		return false
 	}
-	return bool(C.pbitmap_contains(f.ptr, C.uint64_t(rawIntToUint64(data))))
+	return f.ptr.Contains(rawIntToUint64(data))
 }
 
-// TestVector tests every row of an integer key vector in one cgo call.
+// TestVector tests every row of an integer key vector in one SDK call.
 func (f *CPagedBitmapFilter) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
 	if f == nil || f.ptr == nil {
 		return nil
@@ -558,11 +510,11 @@ func (f *CPagedBitmapFilter) testVectorInto(v *vector.Vector, res []uint8, cb fu
 	if len(res) == 0 {
 		return res
 	}
-	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data == nil {
+	rows := physicalRows(v)
+	if rows == 0 || len(v.GetData()) == 0 {
 		clear(res)
 	} else {
-		C.pbitmap_test_fixed(f.ptr, data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
+		f.ptr.TestFixed(v.GetData(), v.GetType().TypeSize(), nullWords(v, rows), res[:rows])
 	}
 	finalizeVecResults(v, res, cb)
 	return res
@@ -580,7 +532,7 @@ func (f *CPagedBitmapFilter) Share() MembershipFilter {
 // Free drops one reference; the pages are released when the last is freed.
 func (f *CPagedBitmapFilter) Free() {
 	if f != nil && f.ptr != nil && f.refcnt.TryRelease() {
-		C.pbitmap_free(f.ptr)
+		f.ptr.Free()
 		f.ptr = nil
 		if f.memoryRelease != nil {
 			f.memoryRelease()
@@ -598,7 +550,7 @@ func (f *CPagedBitmapFilter) CBytes() []byte {
 	if f == nil || f.ptr == nil {
 		return nil
 	}
-	return unsafe.Slice((*byte)(f.ptr), 1)
+	return f.ptr.CBytes()
 }
 
 // CKind reports the paged bitmap tag.
@@ -611,17 +563,17 @@ func (f *CPagedBitmapFilter) taggedSize() (int64, error) {
 	if f == nil || f.ptr == nil {
 		return 0, moerr.NewInternalErrorNoCtx("paged bitmap: invalid filter")
 	}
-	return int64(C.pbitmap_serialized_size(f.ptr)) + 1, nil
+	return int64(f.ptr.SerializedSize()) + 1, nil
 }
 
 func (f *CPagedBitmapFilter) taggedBytes() ([]byte, error) {
 	if f == nil || f.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: invalid filter")
 	}
-	n := C.pbitmap_serialized_size(f.ptr)
-	data := make([]byte, 1+int(n))
+	n := f.ptr.SerializedSize()
+	data := make([]byte, 1+n)
 	data[0] = TagPagedBitmap
-	if !bool(C.pbitmap_serialize_into(f.ptr, (*C.uint8_t)(unsafe.Pointer(&data[1])), n)) {
+	if !f.ptr.SerializeInto(data[1:]) {
 		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: serialize failed")
 	}
 	return data, nil
@@ -633,9 +585,9 @@ func NewCPagedBitmapFilter(payload []byte) (*CPagedBitmapFilter, error) {
 	if len(payload) == 0 {
 		return nil, moerr.NewInvalidInputNoCtx("paged bitmap: empty payload")
 	}
-	var ptr unsafe.Pointer
-	if status := C.pbitmap_load(unsafe.Pointer(&payload[0]), C.size_t(len(payload)), &ptr); status != C.PBITMAP_OK {
-		return nil, moerr.NewInvalidInputNoCtxf("paged bitmap: invalid payload (status %d)", int(status))
+	ptr, err := xcall.LoadPBitmap(payload)
+	if err != nil {
+		return nil, err
 	}
 	return newCPagedBitmapFilter(ptr, nil), nil
 }
@@ -656,5 +608,5 @@ var _ CFilter = (*CPagedBitmapFilter)(nil)
 
 // count returns the number of keys.
 func (f *CPagedBitmapFilter) count() uint64 {
-	return uint64(C.pbitmap_count(f.ptr))
+	return f.ptr.Count()
 }

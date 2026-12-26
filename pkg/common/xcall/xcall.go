@@ -190,6 +190,11 @@ func cFrameLayout() (i, p, r uintptr) {
 	return unsafe.Offsetof(f.i), unsafe.Offsetof(f.p), unsafe.Offsetof(f.r)
 }
 
+// pbitmapLayout is checked by XCPBitmap_V1 before returning its table.
+func pbitmapLayout() (table, fixed uintptr) {
+	return unsafe.Sizeof(pbitmapAPI{}), unsafe.Sizeof(fixedKeys{})
+}
+
 func sliceData[T any](s []T) unsafe.Pointer {
 	if len(s) == 0 {
 		return nil
@@ -362,6 +367,7 @@ type sdkFuncs struct {
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
 	usearchSearch uintptr
+	pbitmap       *pbitmapAPI
 	runtimes      uint64
 	// funcs holds the XCall_* functions resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new function.
@@ -488,6 +494,10 @@ func Load(path string) (err error) {
 	}
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
+	}
+	if p, err := purego.Dlsym(h, "XCPBitmap_V1"); err == nil {
+		table, fixed := pbitmapLayout()
+		f.pbitmap = bindPBitmap(p, table, fixed)
 	}
 	ok = true
 	sdk.err = nil

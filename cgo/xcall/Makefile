@@ -18,7 +18,7 @@ THIRDPARTY_DIR := ../../thirdparties/install
 # xcall_include/ holds the SDK's headers, shipped beside the library for
 # LANGUAGE LIB authors and the JIT (xcall_jit.c).
 CFLAGS = -std=c11 -g $(OPT_LV) -Wall -Werror -fPIC -fvisibility=hidden -Ixcall_include -I$(THIRDPARTY_DIR)/include
-OBJS := xcall_sdk.o l2distance.o xcall_test_kernels.o usearch_search.o xcall_jit.o
+OBJS := xcall_sdk.o l2distance.o xcall_test_kernels.o usearch_search.o pbitmap.o xcall_jit.o
 LDFLAGS := -lm -ldl -lpthread -L$(THIRDPARTY_DIR)/lib -lusearch_c -lpbitmap
 TARGET_LIB := xcall_sdk.so
 
@@ -58,6 +58,8 @@ endif
 
 $(TARGET_LIB): $(OBJS) $(CUDA_OBJS)
 	$(XC_CC) $(OBJS) $(CUDA_OBJS) $(LDFLAGS) $(RPATH_FLAGS) -o $@
+
+pbitmap.o: $(THIRDPARTY_DIR)/include/pbitmap.h
 
 %.o: %.c xcall_include/xcall_sdk.h xcall_include/xcall_types.h l2distance.h xcall_cuda.h xcall_usearch.h ../membership.h
 	$(XC_CC) $(CFLAGS) -c $< -o $@
