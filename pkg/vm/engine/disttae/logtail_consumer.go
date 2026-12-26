@@ -738,7 +738,7 @@ func (c *PushClient) toSubscribeTable(
 	for {
 		switch state {
 		case Unsubscribed:
-			state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
+			state, attempt, err = c.toSubIfUnsubscribed(ctx, dbID, tableID)
 		case Subscribing, Unsubscribing:
 			state, attempt, err = c.waitForSubscriptionChange(ctx, dbID, tableID, state, attempt)
 		case SubRspReceived:
@@ -1693,15 +1693,10 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 	return ps, true, Subscribed, pending
 }
 
-func (c *PushClient) toSubIfUnsubscribed(ctx context.Context, dbId, tblId uint64) (SubscribeState, error) {
-	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, dbId, tblId)
-	return state, err
-}
-
-func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbId, tblId uint64) (SubscribeState, *subEntry, error) {
+func (c *PushClient) toSubIfUnsubscribed(ctx context.Context, dbID, tableID uint64) (SubscribeState, *subEntry, error) {
 	for {
-		state, ent, _, err := c.subscribeIfReady(ctx, dbId, tblId)
-		if ent != nil || err != nil {
+		ready, state, ent, err := c.pollSubscriptionChange(ctx, dbID, tableID, Unsubscribed)
+		if ready {
 			return state, ent, err
 		}
 		if err := c.subscriber.waitReady(ctx); err != nil {
@@ -1921,20 +1916,22 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 	}
 }
 
-// Return the entry together with its state. A waiter can observe a new
-// pending request without owning it, so only transfer ownership on handoff.
 func (c *PushClient) waitForSubscriptionChange(
 	ctx context.Context, dbID, tableID uint64, waiting SubscribeState, attempt *subEntry,
-) (SubscribeState, *subEntry, error) {
+) (_ SubscribeState, _ *subEntry, retErr error) {
+	// Until a successful handoff, a failed wait belongs to the original
+	// subscription. An unsubscribe waiter never owns its replacement.
+	defer func() {
+		if retErr != nil && waiting == Subscribing {
+			c.subscribed.markRetrySubscribeEntry(dbID, tableID, attempt)
+		}
+	}()
+
 	ticker := time.NewTicker(periodToCheckTableSubscribeSucceed)
 	defer ticker.Stop()
-
 	for range maxCheckRangeTableSubscribeSucceed {
 		select {
 		case <-ctx.Done():
-			if waiting == Subscribing {
-				c.subscribed.markRetrySubscribeEntry(dbID, tableID, attempt)
-			}
 			return InvalidSubState, nil, ctx.Err()
 		case <-ticker.C:
 			changed, state, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, waiting)
@@ -1942,9 +1939,6 @@ func (c *PushClient) waitForSubscriptionChange(
 				return state, current, err
 			}
 		}
-	}
-	if waiting == Subscribing {
-		c.subscribed.markRetrySubscribeEntry(dbID, tableID, attempt)
 	}
 	return InvalidSubState, nil, moerr.NewInternalErrorf(
 		ctx,
@@ -1969,9 +1963,20 @@ func (c *PushClient) pollSubscriptionChange(
 	ctx context.Context, dbID, tableID uint64, waiting SubscribeState,
 ) (bool, SubscribeState, *subEntry, error) {
 	state, ent, created, err := c.subscribeIfReady(ctx, dbID, tableID)
-	// A fresh send starts its own wait even if both states are Subscribing.
-	changed := err != nil || created || ent != nil && state != waiting
-	return changed, state, ent, err
+	if err != nil || created {
+		// A successful enqueue binds this caller to its own request even if
+		// cancellation raced the send. Its next wait handles cancellation.
+		return true, state, ent, err
+	}
+	if ent == nil || state == waiting {
+		return false, state, ent, nil
+	}
+	// The map lookup can block behind a writer. Check cancellation before
+	// adopting an existing entry, including when rejoining after reconnect.
+	if err := ctx.Err(); err != nil {
+		return true, InvalidSubState, nil, err
+	}
+	return true, state, ent, nil
 }
 
 func (c *PushClient) Disconnect() error {

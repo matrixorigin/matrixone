@@ -319,7 +319,7 @@ func TestCanceledReplayBeforeAdmissionOnlyMarksObservedAttempt(t *testing.T) {
 			var c PushClient
 			c.subscribed.m = make(map[uint64]*subEntry)
 			c.SetSubscribeState(dbID, tableID, SubRspReceived)
-			state, attempt, err := c.toSubIfUnsubscribedAttempt(t.Context(), dbID, tableID)
+			state, attempt, err := c.toSubIfUnsubscribed(t.Context(), dbID, tableID)
 			require.NoError(t, err)
 			require.Equal(t, SubRspReceived, state)
 

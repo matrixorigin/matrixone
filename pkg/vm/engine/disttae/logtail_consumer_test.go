@@ -3344,7 +3344,7 @@ func TestToSubIfUnsubscribed_Concurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			state, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
+			state, _, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
 			if err == nil && (state == Subscribing || state == Subscribed) {
 				successCount.Add(1)
 			}
@@ -3401,7 +3401,7 @@ func TestToSubIfUnsubscribedPreservesStateInstalledWhileWaitingReady(t *testing.
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				state, err := c.toSubIfUnsubscribed(ctx, dbID, tableID)
+				state, _, err := c.toSubIfUnsubscribed(ctx, dbID, tableID)
 				done <- result{state, err}
 			}()
 			select {
@@ -3447,7 +3447,7 @@ func TestToSubIfUnsubscribedPreservesStateInstalledWhileWaitingReady(t *testing.
 				state, _, err := c.waitForSubscriptionChange(baseCtx, dbID, tableID, Subscribing, entry)
 				require.NoError(t, err)
 				require.Equal(t, SubRspReceived, state)
-				state, err = c.toSubIfUnsubscribed(baseCtx, dbID, tableID)
+				state, _, err = c.toSubIfUnsubscribed(baseCtx, dbID, tableID)
 				require.NoError(t, err)
 				require.Equal(t, SubRspReceived, state)
 				require.Zero(t, sendCount.Load())
@@ -3485,7 +3485,7 @@ func TestToSubIfUnsubscribedConcurrentWaitReadySingleSend(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			state, err := c.toSubIfUnsubscribed(observed, dbID, tableID)
+			state, _, err := c.toSubIfUnsubscribed(observed, dbID, tableID)
 			results <- result{state, err}
 		}()
 	}
@@ -3540,7 +3540,7 @@ func TestToSubIfUnsubscribedCanceledWaitCanRetry(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		state, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
+		state, _, err := c.toSubIfUnsubscribed(ctx, 1000, 100)
 		done <- result{state, err}
 	}()
 	select {
@@ -3561,7 +3561,7 @@ func TestToSubIfUnsubscribedCanceledWaitCanRetry(t *testing.T) {
 	require.Zero(t, c.subscribed.nextIncarnation)
 	require.Zero(t, sends.Load())
 	c.subscriber.setReady()
-	state, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
+	state, _, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
 	require.NoError(t, err)
 	require.Equal(t, Subscribing, state)
 	require.Equal(t, int32(1), sends.Load())
@@ -3703,12 +3703,12 @@ func TestToSubIfUnsubscribedSendFailureCanRetry(t *testing.T) {
 		}
 		return nil
 	}
-	state, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
+	state, _, err := c.toSubIfUnsubscribed(context.Background(), 1000, 100)
 	require.ErrorIs(t, err, failure)
 	require.Equal(t, Unsubscribed, state)
 	require.Empty(t, c.subscribed.m)
 	require.Equal(t, uint64(1), c.subscribed.nextIncarnation)
-	state, err = c.toSubIfUnsubscribed(context.Background(), 1000, 100)
+	state, _, err = c.toSubIfUnsubscribed(context.Background(), 1000, 100)
 	require.NoError(t, err)
 	require.Equal(t, Subscribing, state)
 	require.Equal(t, 2, sends)
@@ -3781,7 +3781,7 @@ func TestLoadAndConsumeLatestCkp_Concurrent(t *testing.T) {
 }
 
 func TestSubscriptionLostBeforeSnapshot(t *testing.T) {
-	for _, mode := range []string{"replacement", "resubscribe", "cancel", "send failure"} {
+	for _, mode := range []string{"replacement", "resubscribe", "cancel", "canceled rejoin", "send failure"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const dbID, tableID = uint64(1000), uint64(100)
@@ -3820,6 +3820,11 @@ func TestSubscriptionLostBeforeSnapshot(t *testing.T) {
 				delete(c.subscribed.m, tableID)
 				delete(c.eng.partitions, [2]uint64{dbID, tableID})
 				c.checkpointReplay = nil
+				if mode == "canceled rejoin" {
+					cancel()
+					c.SetSubscribeState(dbID, tableID, SubRspReceived)
+					c.subscriber.setReady()
+				}
 				close(gate)
 				synctest.Wait()
 
@@ -3847,12 +3852,15 @@ func TestSubscriptionLostBeforeSnapshot(t *testing.T) {
 					require.Same(t, part.Snapshot(), ps)
 					require.True(t, pending)
 					require.Zero(t, sends)
-				case "cancel":
+				case "cancel", "canceled rejoin":
 					cancel()
 					<-done
 					require.ErrorIs(t, err, context.Canceled)
 					require.Nil(t, ps)
 					require.Zero(t, sends)
+					if mode == "canceled rejoin" {
+						require.False(t, c.subscribed.m[tableID].retrySubscribe)
+					}
 				case "send failure":
 					c.subscriber.setReady()
 					<-done
@@ -3881,11 +3889,23 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 		return nil
 	}
 
-	// Cancellation after the response arrived leaves its checkpoint unusable.
-	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel only after this caller has joined the response and is waiting
+	// for checkpoint admission. The response now belongs to this attempt.
+	c.checkpointReplay = make(chan struct{}, 1)
+	c.checkpointReplay <- struct{}{}
+	base, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &observedDoneContext{Context: base, entered: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- c.TryToSubscribeTable(ctx, 0, dbID, tableID, "db", "t") }()
+	select {
+	case <-ctx.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscription did not reach checkpoint admission")
+	}
 	cancel()
-	_, err := c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db")
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, <-result, context.Canceled)
+	<-c.checkpointReplay
 	require.True(t, c.subscribed.m[tableID].retrySubscribe)
 
 	state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
@@ -4022,6 +4042,34 @@ func TestCanceledSubscribeResponsePreservesRetryMarker(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, Unsubscribing, state)
 	require.Equal(t, 1, unsubs)
+}
+
+func TestCanceledSubscriptionPollDoesNotAdoptAnotherRequest(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	for _, tc := range []struct {
+		name          string
+		waiting, next SubscribeState
+	}{
+		{"response after replacement", Subscribing, SubRspReceived},
+		{"another caller resubscribed", Unsubscribing, Subscribing},
+		{"another caller received a response", Unsubscribing, SubRspReceived},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c PushClient
+			c.subscribed.m = make(map[uint64]*subEntry)
+			c.SetSubscribeState(dbID, tableID, tc.waiting)
+			// The ticker already won the select. Cancellation and replacement
+			// happen before the poll gets to read the new entry.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			c.SetSubscribeState(dbID, tableID, tc.next)
+			changed, _, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, tc.waiting)
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, changed)
+			require.Nil(t, current)
+			require.False(t, c.subscribed.m[tableID].retrySubscribe)
+		})
+	}
 }
 
 func TestCanceledSubscribeWaitDoesNotMarkReplacement(t *testing.T) {

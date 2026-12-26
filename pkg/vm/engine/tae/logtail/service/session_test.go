@@ -579,8 +579,14 @@ func TestPublishOrdersSelectedUpdatesBeforeUnsubscribe(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("publish did not reach response admission")
 	}
-	// Let the unsubscribe race with the selected update. Resume as soon as
-	// the writer is waiting for selection to finish or the ACK has overtaken it.
+	// Probe before starting the writer. Once it starts, TryRLock cannot
+	// distinguish a writer waiting for Publish from one already in Unregister.
+	if ss.mu.TryLock() {
+		ss.mu.Unlock()
+		close(pool.resume)
+		<-published
+		t.Fatal("unsubscribe can retire the selected table before update admission")
+	}
 	acked := make(chan error, 1)
 	go func() { acked <- ss.CompleteUnsubscription(ctx, a, ss.Unregister(id)) }()
 	ready := assert.Eventually(t, func() bool {
