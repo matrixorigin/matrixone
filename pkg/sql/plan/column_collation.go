@@ -161,6 +161,14 @@ func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDD
 	return declared, tableDefault
 }
 
+// A declared column collation takes precedence over the table default.
+func effectiveColumnCollation(declared map[string]string, tableDefault enumDDLDefault, name string) string {
+	if value := declared[name]; value != "" {
+		return strings.ToLower(value)
+	}
+	return tableDefault.collation
+}
+
 // Prefer an explicit LIKE subject collation. For existing 4.2 tables the
 // column declaration is retained in the CREATE SQL, not the storage selector.
 func (b *baseBinder) like0900Collation(ast tree.Expr, subject *Expr) string {
@@ -190,6 +198,6 @@ func (b *baseBinder) like0900Collation(ast tree.Expr, subject *Expr) string {
 	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
 		return ""
 	}
-	columns, _ := declaredColumnCollations(b.GetContext(), table)
-	return strings.ToLower(columns[table.Cols[col.ColPos].Name])
+	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
+	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name)
 }

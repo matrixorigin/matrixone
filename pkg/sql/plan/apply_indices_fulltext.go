@@ -519,10 +519,13 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			// lookup for both constant and prepared patterns, only when every indexed
 			// column declares the same 0900 accent-insensitive collation.
 			if len(idxdef.Parts) > 0 && strings.Contains(strings.ToLower(scanNode.TableDef.Createsql), "utf8mb4_0900_ai_ci") {
-				decl, _ := declaredColumnCollations(builder.GetContext(), scanNode.TableDef)
+				decl, tableDefault := declaredColumnCollations(builder.GetContext(), scanNode.TableDef)
 				use0900 := true
 				for _, name := range idxdef.Parts {
-					use0900 = use0900 && strings.EqualFold(decl[name], "utf8mb4_0900_ai_ci")
+					if effectiveColumnCollation(decl, tableDefault, name) != "utf8mb4_0900_ai_ci" {
+						use0900 = false
+						break
+					}
 				}
 				if use0900 {
 					var config fulltext.FullTextParserParam

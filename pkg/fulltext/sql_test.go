@@ -313,6 +313,20 @@ func TestBooleanDefaultWordLookup(t *testing.T) {
 	require.Contains(t, tokenPredicate(words[0]), "LIKE 'no!_prefix' ESCAPE '!'")
 }
 
+func TestPrefixPredicate0900AiCI(t *testing.T) {
+	p := &Pattern{Text: "malag*", Operator: STAR}
+	SetLike0900([]*Pattern{p})
+	assert.Equal(t,
+		"word COLLATE utf8mb4_0900_ai_ci LIKE 'malag%' ESCAPE '!'",
+		prefixPredicate(p, "word"))
+
+	p = &Pattern{Text: "a_%!*", Operator: STAR}
+	SetLike0900([]*Pattern{p})
+	assert.Equal(t,
+		"word COLLATE utf8mb4_0900_ai_ci LIKE 'a!_!%!!%' ESCAPE '!'",
+		prefixPredicate(p, "word"))
+}
+
 // Classic BOOLEAN treats only a whole quoted query as a phrase (#29289).
 func TestClassicBooleanQuoteScope(t *testing.T) {
 	for _, pattern := range []string{`+"exact phrase"`, `+must -exclude +"exact phrase" +prefix*`} {
