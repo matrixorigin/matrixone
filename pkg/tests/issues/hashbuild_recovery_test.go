@@ -73,7 +73,7 @@ func TestHashBuildSharedBudgetRecoverySQL(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	conn, err := db.Conn(ctx)
+	conn, err := testutils.WaitForSQLConn(ctx, db)
 	require.NoError(t, err)
 	defer conn.Close()
 
