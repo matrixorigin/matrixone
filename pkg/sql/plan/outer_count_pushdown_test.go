@@ -429,6 +429,37 @@ func TestOuterExtremumPushdownRejections(t *testing.T) {
 	}
 }
 
+type outerDomainRecorder struct {
+	CompilerContext
+	domains []JoinDomainDependency
+}
+
+func (r *outerDomainRecorder) RecordJoinDomain(d JoinDomainDependency) {
+	r.domains = append(r.domains, d)
+}
+
+func TestCachedPlanStatsChangedRechecksBothJoinDomains(t *testing.T) {
+	b, root := outerExtremumTestBuilder(t, "max")
+	for _, scan := range b.qry.Nodes[:2] {
+		scan.ObjRef = &plan.ObjectRef{Obj: int64(scan.TableDef.TblId)}
+	}
+	ctx := &outerDomainRecorder{CompilerContext: b.compCtx}
+	b.compCtx = ctx
+	require.True(t, b.pushDownOuterCounts(root))
+	require.Len(t, ctx.domains, 2)
+	p := &plan.Plan{Plan: &plan.Plan_Query{Query: b.qry}}
+	changed, err := CachedPlanStatsChanged(p, ctx, ctx.domains...)
+	require.NoError(t, err)
+	require.False(t, changed)
+	for i := range ctx.domains {
+		stale := append([]JoinDomainDependency(nil), ctx.domains...)
+		stale[i].analyzed = types.BuildTS(1, 0)
+		changed, err = CachedPlanStatsChanged(p, ctx, stale...)
+		require.NoError(t, err)
+		require.True(t, changed)
+	}
+}
+
 func TestOuterExtremumDomainEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -489,11 +520,19 @@ func TestOuterExtremumDomainEvidence(t *testing.T) {
 				dist.PopulationRows, key.NonNullRows = n, n
 				rs.TableCnt, right.Stats.TableCnt, right.Stats.Outcnt = float64(n), float64(n), float64(n)
 			}
+			ctx := &outerDomainRecorder{CompilerContext: b.compCtx}
+			b.compCtx = ctx
 			before := proto.Clone(b.qry)
 			require.Equal(t, tc.want, b.pushDownOuterCounts(root))
 			if !tc.want {
 				require.True(t, proto.Equal(before, b.qry))
+				require.Empty(t, ctx.domains)
+				return
 			}
+			require.Equal(t, []JoinDomainDependency{
+				{database: left.TableDef.DbId, table: left.TableDef.TblId, analyzed: types.BuildTS(2, 0)},
+				{database: right.TableDef.DbId, table: right.TableDef.TblId, analyzed: types.BuildTS(2, 0)},
+			}, ctx.domains)
 		})
 	}
 }
