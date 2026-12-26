@@ -288,6 +288,7 @@ func alterColumn(
 				}
 				colDef.Default = defaultValue
 			} else if spec.OptionType == tree.AlterColumnOptionDropDefault {
+				colDef.Default.DefaultDropped = colDef.Default.NullAbility
 				colDef.Default.Expr = nil
 				colDef.Default.OriginString = ""
 			}

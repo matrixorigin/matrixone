@@ -466,7 +466,16 @@ func (c *cluster) createServiceOperators(from int) error {
 		}
 		if c.options.testing {
 			s.Adjust(applyTestingHAKeeperBackendReadTimeout)
-			if s.serviceType == metadata.ServiceType_TN {
+			switch s.serviceType {
+			case metadata.ServiceType_LOG:
+				s.Adjust(func(cfg *ServiceConfig) {
+					// A single local voter has no network round trip. Keep
+					// the real election, replica checks and log rotation.
+					cfg.LogService.RTTMillisecond = 100
+					cfg.LogService.HAKeeperCheckInterval.Duration = time.Second
+					cfg.LogService.LogDBDisablePrealloc = true
+				})
+			case metadata.ServiceType_TN:
 				s.Adjust(func(cfg *ServiceConfig) {
 					// Small local tables typically flush well before the 500ms retry.
 					tn := cfg.TN_please_use_getTNServiceConfig

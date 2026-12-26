@@ -75,6 +75,36 @@ func procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int,
 	return "", 0, false
 }
 
+// BindPredicate preserves the value until the truth test, including when
+// the predicate is a bare expression without a comparison operator.
+func (b *baseBinder) BindPredicate(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {
+	expr, err := b.bindTruthOperand(ast, depth, isRoot)
+	if err == nil && types.T(expr.Typ.Id).IsDecimal() {
+		return decimalTruthExpr(b.GetContext(), expr)
+	}
+	return expr, err
+}
+
+func (b *baseBinder) bindTruthOperand(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {
+	expr, err := b.bindWorkingExpr(ast, depth, isRoot)
+	if err != nil {
+		return nil, err
+	}
+	return bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, ast, expr)
+}
+
+func (b *baseBinder) bindWorkingExpr(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {
+	outer := b.division
+	b.division = divisionContext{working: true}
+	defer func() { b.division = outer }()
+	return b.impl.BindExpr(ast, depth, isRoot)
+}
+
+// DECIMAL has no direct BOOL cast. Compare exactly, preserving NULL.
+func decimalTruthExpr(ctx context.Context, value *Expr) (*Expr, error) {
+	return BindFuncExprImplByPlanExpr(ctx, "!=", []*Expr{value, makePlan2Int64ConstExprWithType(0)})
+}
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	// Numeric consumers read direct ENUM/SET storage values. Nested string
 	// expressions establish their own contracts and still receive labels.
@@ -128,11 +158,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 			expr.GetSub().Typ = plan.SubqueryRef_NOT_EXISTS
 		} else {
-			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
-			if err != nil {
-				return
-			}
-			expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, exprImpl.Expr, expr)
+			expr, err = b.BindPredicate(exprImpl.Expr, depth, false)
 			if err != nil {
 				return
 			}
@@ -149,14 +175,20 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.BinaryExpr:
 		expr, err = b.bindBinaryExpr(exprImpl, depth, isRoot)
 
-	case *tree.ComparisonExpr:
-		expr, err = b.bindComparisonExpr(exprImpl, depth, isRoot)
+	case *tree.ComparisonExpr, *tree.RangeCond:
+		// Comparisons consume the intermediate decimal rather than the
+		// rounded text-protocol projection. Keep this local to the operands.
+		previous := b.division
+		b.division = divisionContext{working: true}
+		defer func() { b.division = previous }()
+		if rng, ok := exprImpl.(*tree.RangeCond); ok {
+			expr, err = b.bindRangeCond(rng, depth, isRoot)
+		} else {
+			expr, err = b.bindComparisonExpr(exprImpl.(*tree.ComparisonExpr), depth, isRoot)
+		}
 
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
-
-	case *tree.RangeCond:
-		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
 	case *tree.UnresolvedName:
 		if !exprImpl.ViewBaseRow {
@@ -203,7 +235,17 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		parentParamType := b.numericParamType
 		b.numericParamType = nil
-		if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
+		// A nested numeric expression (e.g. ABS) must not round its
+		// division operand before the explicit conversion.
+		previous := b.division
+		numeric := makeTypeByPlan2Type(typ).IsNumeric()
+		text := types.T(typ.Id).IsMySQLString()
+		b.division = divisionContext{working: numeric || text}
+		defer func() { b.division = previous }()
+		div := decimalLiteralDivision(exprImpl.Expr)
+		if div != nil && types.T(typ.Id).IsDecimal() {
+			expr, err = b.bindDivision(div, depth, &typ)
+		} else if b.mysqlSpecialTypeInAst(exprImpl.Expr) && numeric {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
 				return b.impl.BindExpr(exprImpl.Expr, depth, false)
 			})
@@ -220,7 +262,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// ENUM and SET normally bind as their display strings.  An explicit
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
-		if makeTypeByPlan2Type(typ).IsNumeric() {
+		if numeric {
 			if exposed := b.builder.noFromSpecialScalarProjection(b.ctx, exprImpl.Expr, expr); exposed != nil {
 				expr = exposed
 				if _, raw := storedMySQLSpecialTypeExpr(expr); !raw {
@@ -249,8 +291,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 				return
 			}
 		}
-		if types.T(typ.Id).IsMySQLString() {
-			expr = userVariableTextRead(expr)
+		if text {
+			expr, err = b.visibleDivision(userVariableTextRead(expr), true)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			castCtx := b.GetContext()
@@ -712,6 +757,12 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				},
 			}
 		}
+		if binding != nil && binding.quotients.display != nil {
+			if display, ok := binding.quotients.display[colPos]; ok {
+				_, filter := b.impl.(*WhereBinder)
+				return b.divisionReference(expr, display, filter || !binding.quotients.filterOnly)
+			}
+		}
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
@@ -783,6 +834,9 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
 	subCtx.existenceOnly = astExpr.Exists
+	// Scalar and quantified comparisons must bind both operands at the
+	// same precision. EXISTS does not consume any projected value.
+	subCtx.division.working = b.division.working && !astExpr.Exists
 	subCtx.memberConsumer = scalarMember
 	if b.quantifiedRight == astExpr {
 		subCtx.memberConsumer = quantifiedMember
@@ -875,6 +929,9 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		returnExpr.GetSub().Typ = plan.SubqueryRef_EXISTS
 	} else if rowSize == 1 {
 		returnExpr.Typ = subCtx.results[0].Typ
+		if display, ok := subCtx.quotients.display[0]; ok && subCtx.division.working {
+			b.division.remember(returnExpr, display)
+		}
 	}
 
 	return returnExpr, nil
@@ -1070,6 +1127,121 @@ func quotedDecimalOperand(expr tree.Expr) (*Expr, bool) {
 	return makePlan2Float64ConstExprWithType(f), true
 }
 
+// Move transparent signs onto a literal numerator without mutating the AST.
+// Zero divisors and non-literals retain the normal unary binding path.
+func decimalLiteralDivision(expr tree.Expr) *tree.BinaryExpr {
+	var minus *tree.UnaryExpr
+	for {
+		expr = unwrapParenExpr(expr)
+		u, ok := expr.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch u.Op {
+		case tree.UNARY_MINUS:
+			if minus == nil {
+				minus = u
+			} else {
+				minus = nil
+			}
+		case tree.UNARY_PLUS:
+		default:
+			return nil
+		}
+		expr = u.Expr
+	}
+	div, ok := expr.(*tree.BinaryExpr)
+	if !ok || div.Op != tree.DIV {
+		return nil
+	}
+	_, _, left := integerLiteralMagnitude(div.Left)
+	d, _, right := integerLiteralMagnitude(div.Right)
+	if !left || !right || d.B0_63 == 0 {
+		return nil
+	}
+	if minus == nil {
+		return div
+	}
+	copyDiv, sign := *div, *minus
+	sign.Expr = div.Left
+	copyDiv.Left = &sign
+	return &copyDiv
+}
+
+func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castType *Type) (*Expr, error) {
+	// Exact integer literals have zero input scale. Preserve DECIMAL metadata
+	// in the text and prepared statement protocols.
+	dividend, dividendNegative, lok := integerLiteralMagnitude(astExpr.Left)
+	divisor, divisorNegative, rok := integerLiteralMagnitude(astExpr.Right)
+	// Leave zero divisors to normal binding so skipped branches retain their original coercion rules.
+	if lok && rok && divisor.B0_63 != 0 && b.builder != nil && b.builder.compCtx != nil {
+		b.builder.hasUntrackedSessionDependency = true
+		scale := int32(4)
+		if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
+			if n, ok := v.(int64); ok && n >= 0 && n <= 30 {
+				scale = int32(n)
+			}
+		}
+		// MySQL retains complete nine-digit fractional groups until an
+		// explicit DECIMAL cast. Round once at the requested scale, or
+		// truncate at the last available group and let CAST pad zeros.
+		displayScale := scale
+		available := (scale + 8) / 9 * 9
+		if castType != nil {
+			scale = min(castType.Scale, available)
+		} else if b.division.working {
+			scale = available
+		}
+		// A scaled uint64 may need up to 56 digits including guard digits.
+		scaled, err := dividend.Scale(scale)
+		if err != nil {
+			return nil, err
+		}
+		// MySQL computes fractional digits in groups of nine. At a
+		// group boundary no guard digit remains for display rounding.
+		var wide types.Decimal256
+		if scale == available {
+			wide, err = scaled.Div256Trunc(divisor)
+		} else {
+			wide, err = scaled.Div256(divisor)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if dividendNegative != divisorNegative {
+			wide = wide.Minus()
+		}
+		// An arithmetic operand must retain the integer range of the
+		// original uint64, even if this particular quotient is small.
+		// At scale 36, for example, two 90s fit separately but not as a sum.
+		// Standalone values and explicit casts only need their own digits.
+		working := b.division.working && castType == nil
+		quotientType := func(s int32) Type {
+			if 20+s > 38 && (working || !decimalCoefficientFitsColumn(wide, scale, 38, s)) {
+				return Type{Id: int32(types.T_decimal256), Width: 20 + s, Scale: s}
+			}
+			return Type{Id: int32(types.T_decimal128), Width: min(38, 20+s), Scale: s}
+		}
+		resultType := quotientType(scale)
+		var result *Expr
+		if resultType.Id == int32(types.T_decimal256) {
+			// The plan literal format has no Decimal256 arm.
+			result, err = appendCastBeforeExpr(b.GetContext(), makePlan2StringConstExprWithType(wide.Format(scale)), resultType)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
+			result = MakePlan2Decimal128ExprWithType(quotient, &resultType)
+		}
+		if working {
+			b.division.remember(result, quotientType(displayScale))
+		}
+		return result, nil
+	}
+	return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+}
+
 func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.PLUS:
@@ -1089,7 +1261,7 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 	case tree.MOD:
 		return b.bindFuncExprImplByAstExpr("%", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.DIV:
-		return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+		return b.bindDivision(astExpr, depth, nil)
 	case tree.INTEGER_DIV:
 		return b.bindFuncExprImplByAstExpr("div", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.BIT_XOR:
@@ -1104,6 +1276,38 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 		return b.bindFuncExprImplByAstExpr(">>", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	}
 	return nil, moerr.NewNYIf(b.GetContext(), "'%v' operator", astExpr.Op.ToString())
+}
+
+// Only signs and parentheses preserve an integer literal. Keep the magnitude
+// unsigned so negating MinInt64 or a large unsigned literal cannot overflow.
+func integerLiteralMagnitude(expr tree.Expr) (magnitude types.Decimal256, negative, ok bool) {
+	for {
+		switch n := expr.(type) {
+		case *tree.ParenExpr:
+			expr = n.Expr
+		case *tree.UnaryExpr:
+			switch n.Op {
+			case tree.UNARY_MINUS:
+				negative = !negative
+			case tree.UNARY_PLUS:
+			default:
+				return types.Decimal256{}, false, false
+			}
+			expr = n.Expr
+		case *tree.NumVal:
+			if n.Kind() != tree.Int {
+				return types.Decimal256{}, false, false
+			}
+			v, _ := n.Uint64()
+			if n.ValType == tree.P_int64 && int64(v) < 0 {
+				v = -v
+				negative = !negative
+			}
+			return types.Decimal256{B0_63: v}, negative, true
+		default:
+			return types.Decimal256{}, false, false
+		}
+	}
 }
 
 func isNumericBinaryOp(op tree.BinaryOp) bool {
@@ -1177,6 +1381,11 @@ func isNumericArithmeticRoot(astExpr tree.Expr) bool {
 }
 
 func (b *baseBinder) bindNumericExprWithContext(astExpr tree.Expr, depth int32, outer *Type) (*Expr, error) {
+	// A numeric assignment, like an explicit cast, owns the final rounding.
+	if outer != nil && !b.division.working && isNumericAssignmentTarget(*outer) {
+		b.division.working = true
+		defer func() { b.division = divisionContext{} }()
+	}
 	return b.bindNumericExprWithContextMode(astExpr, depth, outer, true)
 }
 
@@ -1994,7 +2203,7 @@ func supportsGenericNumericFunctionContext(name string) bool {
 func isNumericContextFunction(name string) bool {
 	switch name {
 	case "+", "-", "*", "/", "%", "div", "^", "unary_plus", "unary_minus",
-		"mod", "if", "coalesce", "ifnull", "nullif":
+		"mod", "if", "iff", "coalesce", "ifnull", "nullif":
 		return true
 	default:
 		return false
@@ -2039,7 +2248,7 @@ func numericFunctionResultArgs(name string, argCount int) ([]int, bool) {
 			return nil, false
 		}
 		return []int{0, 1}, true
-	case "if", "coalesce", "ifnull", "nullif":
+	case "if", "iff", "coalesce", "ifnull", "nullif":
 		indexes := controlFlowValueIndexes(name, argCount)
 		return indexes, len(indexes) > 0
 	default:
@@ -2065,7 +2274,7 @@ func numericFunctionArgKeepsContext(name string, idx, argCount int) bool {
 
 func numericFunctionHasSelectiveContext(name string) bool {
 	switch name {
-	case "case", "if", "ifnull", "nullif":
+	case "case", "if", "iff", "ifnull", "nullif":
 		return true
 	default:
 		return false
@@ -2882,6 +3091,31 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if strings.EqualFold(funcName, "default") {
+		if len(astExpr.Exprs) != 1 {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires one column")
+		}
+		name, ok := astExpr.Exprs[0].(*tree.UnresolvedName)
+		if !ok || b.ctx == nil || b.builder == nil {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
+		}
+		expr, err := b.impl.BindColRef(name, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		if ref := expr.GetCol(); ref != nil {
+			if binding := b.ctx.bindingByTag[ref.RelPos]; binding != nil && binding.nodeId >= 0 {
+				def := b.builder.qry.Nodes[binding.nodeId].TableDef
+				if def != nil && ref.ColPos >= 0 && int(ref.ColPos) < len(def.Cols) {
+					col := def.Cols[ref.ColPos]
+					if col.Default != nil {
+						return getDefaultExpr(b.GetContext(), col)
+					}
+				}
+			}
+		}
+		return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
+	}
 	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
 	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
 	// would turn it into text before overload selection.
@@ -2928,9 +3162,9 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		if b.ctx.timeTag > 0 {
 			return b.impl.BindTimeWindowFunc(funcName, astExpr, depth, isRoot)
 		}
-		return expr, err
+		return b.resultColumn(expr, nil)
 	} else if function.GetFunctionIsWinFunByName(funcName) {
-		return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
+		return b.resultColumn(b.impl.BindWinFunc(funcName, astExpr, depth, isRoot))
 	}
 
 	expr, err := b.bindFuncExprImplByAstExpr(funcName, astExpr.Exprs, depth)
@@ -2944,31 +3178,73 @@ func isPreparedNumericAggregate(name string, argCount int) bool {
 	return argCount == 1 && (strings.EqualFold(name, "sum") || strings.EqualFold(name, "avg"))
 }
 
-// bindPreparedNumericAggregateFuncExpr gives prepared SUM/AVG arguments the
-// same static numeric context as prepared arithmetic. ParamRef remains TEXT for
-// transport and an explicit cast materializes the inferred computation type.
-// Non-parameter expressions stay on their original binding path, so ordinary
-// SUM/AVG over string columns continues to be rejected by aggregate overload
-// resolution.
-func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
-	name string,
-	astArgs []tree.Expr,
-	depth int32,
-) (*plan.Expr, error) {
+func (b *baseBinder) bindAggregateCall(name string, call *tree.FuncExpr, depth int32) (*plan.Expr, error) {
+	astArgs := call.Exprs
 	// Only SELECT needs an expression-driven batch. For a write, even
 	// inside a scalar subquery, the executing statement controls collection.
 	if name == NameGroupConcat && b.builder != nil && b.builder.collectSelectWarnings {
 		b.builder.qry.WarningExpressionCount++
 	}
-	if b.builder == nil || !b.builder.isPrepareStatement || !isPreparedNumericAggregate(name, len(astArgs)) {
-		return b.bindFuncExprImplByAstExpr(name, astArgs, depth)
+	// Format text and build distinct keys from the declared value. The
+	// aggregate slot itself must remain a function, not a cast of one.
+	// Window MIN/MAX select a stored value. SUM/AVG accumulate the
+	// original expression even when the window is buffered.
+	storedValue := call.WindowSpec != nil && (name == "min" || name == "max") && b.ctx.materializedWindow
+	working := name != NameGroupConcat && !aggregateUsesDistinct(name, call) && !storedValue
+	outer := b.division
+	b.division = divisionContext{working: working}
+	defer func() { b.division = outer }()
+	var result *Expr
+	var err error
+	if b.builder != nil && b.builder.isPrepareStatement && isPreparedNumericAggregate(name, len(astArgs)) {
+		// Infer prepared SUM/AVG parameters without changing their wire type.
+		arg, bindErr := b.bindNumericExprWithContext(astArgs[0], depth, nil)
+		if bindErr != nil {
+			return nil, bindErr
+		}
+		result, err = b.bindFuncWithArgs(name, astArgs, depth, false, false, []*Expr{arg})
+	} else {
+		result, err = b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	}
+	if display, ok := b.division.display[result]; ok && b.ctx != nil {
+		b.ctx.division.remember(result, display.typ)
+	}
+	return result, err
+}
 
-	arg, err := b.bindNumericExprWithContext(astArgs[0], depth, nil)
-	if err != nil {
-		return nil, err
+func (d *divisionContext) remember(expr *Expr, display Type, arms ...*Expr) {
+	if d.display == nil {
+		d.display = make(map[*Expr]divisionDisplay)
 	}
-	return b.bindFunction(name, []*plan.Expr{arg})
+	d.display[expr] = divisionDisplay{typ: display, arms: arms}
+}
+
+// A single aggregate may be both displayed and consumed by another expression.
+func (b *baseBinder) resultColumn(ref *Expr, err error) (*Expr, error) {
+	if err != nil || b.ctx == nil || len(b.ctx.division.display) == 0 || ref.GetCol() == nil {
+		return ref, err
+	}
+	col := ref.GetCol()
+	var source *Expr
+	switch col.RelPos {
+	case b.ctx.aggregateTag:
+		source = b.ctx.aggregates[col.ColPos]
+	case b.ctx.windowTag:
+		source = b.ctx.windows[col.ColPos].GetW().WindowFunc
+	}
+	if display, ok := b.ctx.division.display[source]; ok {
+		return b.divisionReference(ref, display.typ, true)
+	}
+	return ref, nil
+}
+
+func (b *baseBinder) divisionReference(ref *Expr, display Type, transparent bool) (*Expr, error) {
+	display.NotNullable = ref.Typ.NotNullable
+	if !transparent || !b.division.working {
+		return appendCastBeforeExpr(b.GetContext(), ref, display)
+	}
+	b.division.remember(ref, display)
+	return ref, nil
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
@@ -3042,8 +3318,195 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 	return BindFuncExprImplByPlanExpr(b.GetContext(), "fulltext_match", args)
 }
 
-func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
-	return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
+func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*Expr, error) {
+	// A scalar call consumes its arguments before the result is displayed.
+	// Carry the visible type separately until the outermost expression.
+	if b.division.working {
+		return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
+	}
+	b.division.working = true
+	defer func() { b.division = divisionContext{} }()
+	result, err := b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
+	if err != nil || len(b.division.display) == 0 {
+		return result, err
+	}
+	declared, err := b.declaredDivision(result)
+	// Only the outer SELECT list displays an arm directly. If a sort also
+	// needs this value, its hidden numeric key must be safe to repeat.
+	p, ok := b.impl.(*ProjectionBinder)
+	if err != nil || !ok || !p.clientProjection || b.division.display[result].arms == nil || scalarResultMayChangeWhenRepeated(declared) {
+		return declared, err
+	}
+	output, err := b.visibleDivision(result, false)
+	if err != nil {
+		return nil, err
+	}
+	if output == result {
+		return declared, nil
+	}
+	if p.ctx.decimalOrderKeys == nil {
+		p.ctx.decimalOrderKeys = make(map[*Expr]*Expr)
+	}
+	p.ctx.decimalOrderKeys[output] = declared
+	return output, nil
+}
+
+func (b *baseBinder) declaredDivision(expr *Expr) (*Expr, error) {
+	if d, ok := b.division.display[expr]; ok && (d.typ.Scale != expr.Typ.Scale || d.typ.Id != expr.Typ.Id) {
+		return appendCastBeforeExpr(b.GetContext(), expr, d.typ)
+	}
+	return expr, nil
+}
+
+// Detect differences before the conditional coerces its arms to one type.
+func (b *baseBinder) mixedDecimalScales(args []*Expr, indexes []int) bool {
+	scale := int32(-1)
+	mixed := false
+	for _, i := range indexes {
+		t := &args[i].Typ
+		if d, ok := b.division.display[args[i]]; ok {
+			t = &d.typ
+			mixed = mixed || d.arms != nil
+		}
+		oid := types.T(t.Id)
+		if oid == types.T_any {
+			continue
+		}
+		if !oid.IsDecimal() && !oid.IsInteger() {
+			return false
+		}
+		mixed = mixed || (scale >= 0 && scale != t.Scale)
+		scale = t.Scale
+	}
+	return mixed
+}
+
+// Numeric consumers use the working expression. When rendering IF or CASE,
+// round each selected value at its own scale before combining the arms.
+// DISTINCT materializes a common decimal key instead.
+func (b *baseBinder) visibleDivision(expr *Expr, text bool) (*Expr, error) {
+	arms := b.division.display[expr].arms
+	if arms == nil {
+		return b.declaredDivision(expr)
+	}
+	name := expr.GetF().Func.ObjName
+	var args []*Expr
+	for _, i := range controlFlowValueIndexes(name, len(arms)) {
+		value, err := b.visibleDivision(arms[i], text)
+		if err != nil {
+			return nil, err
+		}
+		if text && !types.T(value.Typ.Id).IsMySQLString() {
+			width := controlFlowStringWidth(value, makeTypeByPlan2Expr(value))
+			value, err = appendCastBeforeExpr(b.GetContext(), value, Type{Id: int32(types.T_varchar), Width: width})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if value != arms[i] {
+			if args == nil {
+				args = slices.Clone(arms)
+			}
+			args[i] = value
+		}
+	}
+	if args == nil {
+		return expr, nil
+	}
+	return b.bindFunction(name, args)
+}
+
+// Bound an exact coefficient before multiplication. A literal quotient
+// often uses only a fraction of its uint64 input domain, so e.g. n*(1/2)
+// at the default scale stays on the ordinary DECIMAL128 path.
+func coefficientDigits(expr *Expr) int32 {
+	if n, ok := function.IntegerDecimalDigits(makeTypeByPlan2Expr(expr)); ok {
+		return n
+	}
+	if v, ok := decimalLiteralCoefficient(expr); ok {
+		if v.Sign() {
+			v = v.Minus()
+		}
+		if v.B64_127|v.B128_191|v.B192_255 == 0 {
+			return int32(len(strconv.FormatUint(v.B0_63, 10)))
+		}
+	}
+	return expr.Typ.Width
+}
+
+// A product can use both coefficients. Division scales the dividend
+// by the divisor's scale and up to six extra fractional places.
+func quotientProductNeedsWide(name string, args []*Expr) bool {
+	switch name {
+	case "*":
+		return coefficientDigits(args[0])+coefficientDigits(args[1]) > 38
+	case "/":
+		return coefficientDigits(args[0])+args[1].Typ.Scale+6 > 38
+	}
+	return false
+}
+
+// Resolve the ordinary overload for expressions containing a quotient.
+// Numeric inputs use the working value. A conversion to text must see the
+// declared scale, even inside a comparison or another numeric expression.
+func (b *baseBinder) divisionDisplayType(name string, args []*Expr) (Type, error) {
+	if len(b.division.display) == 0 {
+		return Type{}, nil
+	}
+	var visible []types.Type
+	for i, arg := range args {
+		if d, ok := b.division.display[arg]; ok {
+			if visible == nil {
+				visible = make([]types.Type, len(args))
+				for j, a := range args {
+					visible[j] = makeTypeByPlan2Expr(a)
+				}
+			}
+			visible[i] = makeTypeByPlan2Type(d.typ)
+		}
+	}
+	if visible == nil {
+		return Type{}, nil
+	}
+	resolved, err := function.GetFunctionByName(b.GetContext(), name, visible)
+	// Some expressions (e.g. BETWEEN) are rewritten by the binder when
+	// there is no direct overload. Do not round their operands here.
+	if err != nil {
+		return Type{}, nil
+	}
+	if targets, cast := resolved.ShouldDoImplicitTypeCast(); cast {
+		for i, target := range targets {
+			if i >= len(args) || target.IsNumeric() || target.IsBoolean() || target.Oid == types.T_any {
+				continue
+			}
+			if target.Oid.IsMySQLString() {
+				args[i], err = b.visibleDivision(args[i], true)
+			} else {
+				args[i], err = b.declaredDivision(args[i])
+			}
+			if err != nil {
+				return Type{}, err
+			}
+		}
+	}
+	ret := resolved.GetReturnType()
+	if ret.Oid == types.T_decimal128 && len(args) == 2 && quotientProductNeedsWide(name, args) {
+		// Widen the quotient at its working scale. The existing overload
+		// will promote its peer, and output keeps the declared scale.
+		for i, arg := range args {
+			if _, ok := b.division.display[arg]; ok && arg.Typ.Id == int32(types.T_decimal128) {
+				target := arg.Typ
+				target.Id = int32(types.T_decimal256)
+				args[i], err = appendCastBeforeExpr(b.GetContext(), arg, target)
+				if err != nil {
+					return Type{}, err
+				}
+				ret = types.New(types.T_decimal256, 65, ret.Scale)
+				break
+			}
+		}
+	}
+	return makePlan2Type(&ret), nil
 }
 
 func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedLeft(name string, astArgs []tree.Expr, depth int32, repeatedLeft bool) (*plan.Expr, error) {
@@ -3257,19 +3720,22 @@ func (b *baseBinder) bindFuncWithArgs(
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 			}
-			expr, err := b.impl.BindExpr(arg, depth, false)
+			var expr *Expr
+			var err error
+			switch {
+			case idx == 0 && (name == "if" || name == "iff"):
+				// IF evaluates DECIMAL truth directly, without a comparison vector.
+				expr, err = b.bindTruthOperand(arg, depth, false)
+			case booleanFunctionOperand(name, idx, len(astArgs)):
+				expr, err = b.BindPredicate(arg, depth, false)
+			default:
+				expr, err = b.impl.BindExpr(arg, depth, false)
+			}
 			b.numericParamType = paramType
 			b.numericSubqueryTarget = subqueryTarget
 			if err != nil {
 				return nil, err
 			}
-			if booleanFunctionOperand(name, idx, len(astArgs)) {
-				expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, arg, expr)
-				if err != nil {
-					return nil, err
-				}
-			}
-
 			args[idx] = expr
 			if b.builder != nil && ((idx == 0 && repeatedLeft) || (idx == 1 && repeatedRight)) &&
 				b.builder.expressionHasVaryingScalarSubquery(expr) {
@@ -3387,12 +3853,53 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 
 	if b.builder != nil {
+		display, err := b.divisionDisplayType(name, args)
+		if err != nil {
+			return nil, err
+		}
+		// IFNULL is lowered to CASE but exposes its common scale, like COALESCE.
+		var arms []*Expr
+		if !isIfNull && (name == "if" || name == "iff" || name == "case") && b.mixedDecimalScales(args, valueIndexes) {
+			arms = slices.Clone(args)
+		}
 		e, err := b.bindFunction(name, args)
 		if err == nil {
 			if strings.EqualFold(name, "assert") && len(args) == 3 {
 				e, err = b.guardPublicThreeArgAssert(e)
 				if err != nil {
 					return nil, err
+				}
+			}
+			// Do not expose the quotient's guard digits when the requested
+			// precision exceeds its declared scale.
+			if (name == "round" || name == "truncate") && len(args) > 0 && types.T(e.Typ.Id).IsDecimal() {
+				if saved, ok := b.division.display[args[0]]; ok {
+					typ := saved.typ
+					if len(astArgs) == 1 {
+						typ.Scale = 0
+					} else if len(astArgs) == 2 {
+						if digits, negative, literal := integerLiteralMagnitude(astArgs[1]); literal {
+							if negative {
+								typ.Scale = 0
+							} else {
+								typ.Scale = int32(min(uint64(typ.Scale), digits.B0_63))
+							}
+						}
+					}
+					if e.Typ.Scale > typ.Scale {
+						builtinResult = true
+						return appendCastBeforeExpr(b.GetContext(), e, typ)
+					}
+				}
+			}
+			if types.T(e.Typ.Id).IsDecimal() {
+				if arms != nil && e.GetF().GetFunc().GetObjName() == name {
+					if display.Id == 0 {
+						display = e.Typ
+					}
+					b.division.remember(e, display, arms...)
+				} else if types.T(display.Id).IsDecimal() && e.Typ.Scale > display.Scale {
+					b.division.remember(e, display)
 				}
 			}
 			if isIfNull {
@@ -3455,15 +3962,16 @@ func booleanFunctionOperand(name string, index, count int) bool {
 		return true
 	case "case":
 		return index < count-1 && index%2 == 0
-	case "if", "iff":
-		return index == 0
 	default:
 		return false
 	}
 }
 
 func (b *baseBinder) resolvePreparedNumericArgs(name string, args []*Expr) ([]*Expr, error) {
-	if len(args) != 2 {
+	// Typed operands go through ordinary overload resolution. Casting them
+	// here as well hides the declared scale of a working quotient and can
+	// cause the second pass to infer precision from a synthesized cast.
+	if len(args) != 2 || (args[0].Typ.Id != int32(types.T_any) && args[1].Typ.Id != int32(types.T_any)) {
 		return args, nil
 	}
 
@@ -4647,6 +5155,16 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				Id:          int32(types.T_float64),
 				NotNullable: args[0].Typ.NotNullable,
 			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	case "median", "approx_percentile":
+		// Order statistics have DECIMAL128 kernels. Accept a wider
+		// intermediate only if its coefficient fits without rounding.
+		if len(args) > 0 && args[0].Typ.Id == int32(types.T_decimal256) && args[0].Typ.Scale <= 38 {
+			target := types.New(types.T_decimal128, 38, args[0].Typ.Scale)
+			args[0], err = appendCastBeforeExprWithOverload(ctx, args[0], makePlan2Type(&target), function.ExactDecimalCastOverload)
 			if err != nil {
 				return nil, err
 			}

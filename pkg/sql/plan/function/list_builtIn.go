@@ -13267,6 +13267,17 @@ var supportedOthersBuiltIns = []FuncNew{
 					return builtInInternalAutoIncrement
 				},
 			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_uint64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalAutoIncrement
+				},
+			},
 		},
 	},
 
@@ -13498,6 +13509,8 @@ var supportedOthersBuiltIns = []FuncNew{
 					return builtInInternalCharacterSet
 				},
 			},
+			{overloadId: 1, volatile: true, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return builtInInternalCharacterSet }},
+			{overloadId: 2, volatile: true, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return builtInInternalCharacterSet }},
 		},
 	},
 
@@ -13609,6 +13622,9 @@ var supportedOthersBuiltIns = []FuncNew{
 					return LastInsertID
 				},
 			},
+			{overloadId: 1, args: []types.T{types.T_uint64}, volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:   func() executeLogicOfOverload { return SetLastInsertID }},
 		},
 	},
 
