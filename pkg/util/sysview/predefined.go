@@ -312,14 +312,9 @@ var (
 		"IS_GRANTABLE varchar(3) NOT NULL DEFAULT ''" +
 		")"
 
-	InformationSchemaSchemataDDL = "CREATE VIEW information_schema.SCHEMATA AS SELECT " +
-		"'def' AS CATALOG_NAME," +
-		"datname AS SCHEMA_NAME," +
-		"'utf8mb4' AS DEFAULT_CHARACTER_SET_NAME," +
-		"'utf8mb4_0900_ai_ci' AS DEFAULT_COLLATION_NAME," +
-		"if(true, NULL, '') AS SQL_PATH," +
-		"cast('NO' as varchar(3)) AS DEFAULT_ENCRYPTION " +
-		"FROM mo_catalog.mo_database where account_id = current_account_id() or (account_id = 0 and datname in ('mo_catalog'))"
+	// SCHEMATA reports the charset and collation declared in each database's
+	// persisted CREATE DATABASE statement.
+	InformationSchemaSchemataDDL = informationSchemaSchemataDDL()
 
 	InformationSchemaCharacterSetsDDL = "CREATE TABLE information_schema.CHARACTER_SETS (" +
 		"CHARACTER_SET_NAME varchar(64)," +

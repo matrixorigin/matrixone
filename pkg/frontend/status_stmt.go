@@ -163,6 +163,12 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			if err = exportAllDataFromBatches(ep); err != nil {
 				return
 			}
+			// SELECT has no DML count. Report rows across all export batches
+			// and file splits, excluding headers, only after the drain succeeds.
+			if execCtx.runResult == nil {
+				execCtx.runResult = &util.RunResult{}
+			}
+			execCtx.runResult.AffectRows = ep.exportedRows.Load()
 
 		} else {
 			return moerr.NewInternalError(execCtx.reqCtx, "select without it generates the result rows")

@@ -3312,3 +3312,23 @@ func TestBuildTruncateTemporaryTable(t *testing.T) {
 		}
 	}
 }
+
+func TestLowerExpressionKey(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	runTestShouldPass(mock, t, []string{"CREATE TABLE p4_fx(id INT PRIMARY KEY,s VARCHAR(32),KEY ix_ls ((LOWER(s))))"}, false, false)
+}
+
+func TestLike0900ExplicitOperands(t *testing.T) {
+	col := tree.NewUnresolvedColName("p")
+	col.ExplicitCollation = "utf8mb4_0900_as_cs"
+	v := tree.NewUnresolvedColName("v")
+	b := &baseBinder{}
+	for _, args := range [][]tree.Expr{{v, &tree.ParenExpr{Expr: col}}, {col, v}} {
+		got, err := b.like0900Collation(args[0], args[1], &Expr{})
+		require.NoError(t, err)
+		require.Equal(t, col.ExplicitCollation, got)
+	}
+	defaults := enumDDLDefault{collation: "utf8mb4_0900_ai_ci"}
+	require.Equal(t, "utf8mb4_0900_ai_ci", effectiveColumnCollation(nil, defaults, "v"))
+	require.Equal(t, col.ExplicitCollation, effectiveColumnCollation(map[string]string{"v": col.ExplicitCollation}, defaults, "v"))
+}

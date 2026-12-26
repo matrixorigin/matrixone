@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -46,6 +47,150 @@ func bindRawTextKeys(table *TableDef) *TableDef {
 	return bound
 }
 
+// The catalog uses the same text selector for general_ci and unicode_ci.
+// Keep this distinction on the binding only. Collation 224 is a comparison
+// identity, not a supported vector encoding (including CREATE AS SELECT).
+// bindRawTextKeys has already excluded unmarked, bytewise keys.
+func (b *Binding) bindUnicodeCIColumns(ctx context.Context, table *TableDef) {
+	var declared map[string]string
+	checked := false
+	for i, col := range table.Cols {
+		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) {
+			continue
+		}
+		// The marker is authoritative even when the original DDL is missing.
+		// A peer in a join may have the same declaration without an index.
+		if !hasUnicodeCIIndex(table, col.Name) {
+			if !checked {
+				checked = true
+				if strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_unicode_ci") {
+					declared, _ = declaredColumnCollations(ctx, table)
+				}
+			}
+			if declared[col.Name] != "utf8mb4_unicode_ci" {
+				continue
+			}
+		}
+		b.markUnicodeCIColumn(i)
+	}
+}
+
+func (b *Binding) markUnicodeCIColumn(pos int) {
+	if b.unicodeCI == nil {
+		b.unicodeCI = make([]bool, len(b.cols))
+	}
+	b.unicodeCI[pos] = true
+}
+
+// Honor explicit overrides on CI columns and their derived text without
+// writing the logical Unicode identity into a vector or a table definition.
+func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
+	if name == "" || bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI || !types.T(expr.Typ.Id).IsMySQLString() {
+		return
+	}
+	unicode := strings.EqualFold(name, "utf8mb4_unicode_ci")
+	id := types.TextCollationForName(name)
+	if unicode || id == types.CharsetUTF8 {
+		bc.rememberUnicodeCI(expr, unicode)
+		id = types.CharsetUTF8
+	}
+	if id != 0 {
+		(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
+	}
+}
+
+func (bc *BindContext) rememberUnicodeCI(expr *Expr, unicode bool) {
+	if bc.unicodeCIOverrides == nil {
+		bc.unicodeCIOverrides = make(map[*Expr]bool)
+	}
+	bc.unicodeCIOverrides[expr] = unicode
+}
+
+func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
+	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI {
+		return false
+	}
+	// The outer operand of IN/ANY/ALL was bound before the inner
+	// comparison. An explicit general_ci (false) must also win here.
+	for scope := bc; scope != nil; scope = scope.parent {
+		if unicode, ok := scope.unicodeCIOverrides[expr]; ok {
+			return unicode
+		}
+	}
+	// Resolve only arguments that determine the returned text. A CASE
+	// condition, for example, must not influence its result's collation.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		domain, ok := inheritedStringCollation(strings.ToLower(fn.Func.ObjName), fn.Args, func(arg *Expr) (stringCollation, bool) {
+			return expressionStringCollationForComparison(arg, bc, 0)
+		})
+		return ok && domain.identity == unicodeCILiteralCollation
+	}
+	var rel, pos int32
+	if col := expr.GetCol(); col != nil {
+		rel, pos = col.RelPos, col.ColPos
+	} else if corr := expr.GetCorr(); corr != nil {
+		rel, pos = corr.RelPos, corr.ColPos
+	} else {
+		return false
+	}
+	// A quantified comparison is bound in the inner scope. Its left operand
+	// may still refer to the outer table, and its right to a projected column.
+	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
+		if b := scope.bindingByTag[rel]; b != nil {
+			return int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+		}
+		// The synthetic result column carries the physical type and rank.
+		// Resolve the original SELECT expression (including LOWER or an
+		// explicit COLLATE) in its own scope, before any sort projection.
+		if (rel == scope.rootTag() || rel == scope.projectTag) && int(pos) < len(scope.projects) {
+			project := scope.projects[pos]
+			if col := project.GetCol(); col == nil || col.RelPos != rel {
+				return scope.unicodeCIResult(project)
+			}
+		}
+	}
+	return false
+}
+
+// Quantified set and tuple comparisons can bind an independent copy of
+// an operand. Preserve its explicit choice without changing the wire type.
+func (bc *BindContext) copyComparisonExpr(expr *Expr) *Expr {
+	clone := DeepCopyExpr(expr)
+	if bc == nil || expr == nil {
+		return clone
+	}
+	preserve := func(src, dst *Expr) {
+		if src.Typ.EnumEncoding == types.EnumCollationGeneralCI && src.Typ.CollationCoercibilitySet && src.Typ.CollationCoercibility == 0 {
+			bc.rememberUnicodeCI(dst, bc.unicodeCIResult(src))
+		}
+	}
+	if items := expr.GetList(); items != nil {
+		for i, item := range items.List {
+			preserve(item, clone.GetList().List[i])
+		}
+	} else {
+		preserve(expr, clone)
+	}
+	return clone
+}
+
+func unicodeCISetOutput(branches []*BindContext, idx int) bool {
+	var selected stringCollation
+	found := false
+	for _, branch := range branches {
+		candidate, ok := expressionStringCollationForComparison(branch.results[idx], branch, 0)
+		if !ok {
+			continue
+		}
+		if !found {
+			selected, found = candidate, true
+		} else {
+			selected = mergeStringCollation(selected, candidate)
+		}
+	}
+	return found && selected.identity == unicodeCILiteralCollation
+}
+
 func hasRawTextKey(table *TableDef, name string) bool {
 	pk := table.Pkey
 	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))
@@ -53,7 +198,7 @@ func hasRawTextKey(table *TableDef, name string) bool {
 		if !idx.Unique || !slices.Contains(idx.Parts, name) {
 			continue
 		}
-		if unicodeCIIndex(idx) {
+		if IsUnicodeCIIndex(idx) {
 			return false
 		}
 		raw = true
@@ -67,7 +212,7 @@ func textColumnCollationScale(name string) (int32, bool) {
 		return types.UTF8MB4BinColumnScale, true
 	case "utf8_bin", "utf8_general_ci", "utf8_unicode_ci",
 		"utf8mb3_bin", "utf8mb3_general_ci", "utf8mb3_unicode_ci",
-		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci":
+		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs":
 		// The declaration lives in rel_createsql. The released COLUMNS view
 		// only reads text selectors 0 and 1.
 		return 0, true
@@ -152,4 +297,73 @@ func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDD
 		}
 	}
 	return declared, tableDefault
+}
+
+// A declared column collation takes precedence over the table default.
+func effectiveColumnCollation(declared map[string]string, tableDefault enumDDLDefault, name string) string {
+	if value := declared[name]; value != "" {
+		return strings.ToLower(value)
+	}
+	return tableDefault.collation
+}
+
+func explicitLikeCollation(ast tree.Expr) string {
+	for {
+		paren, ok := ast.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		if paren.ExplicitCollation != "" {
+			return paren.ExplicitCollation
+		}
+		ast = paren.Expr
+	}
+	switch v := ast.(type) {
+	case *tree.NumVal:
+		return strings.ToLower(v.ExplicitCollation)
+	case *tree.UnresolvedName:
+		return v.ExplicitCollation
+	case *tree.ParamExpr:
+		return v.ExplicitCollation
+	}
+	return ""
+}
+
+// Resolve the comparison collation before falling back to a declared column
+// or table default. COLLATE has coercibility zero in MySQL, so either explicit
+// operand wins over an implicit declaration. Two different explicit names are
+// an illegal mix even when both are otherwise accepted by the parser.
+func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject *Expr) (string, error) {
+	subjectExplicit := explicitLikeCollation(subjectAst)
+	patternExplicit := explicitLikeCollation(patternAst)
+	if subjectExplicit != "" && patternExplicit != "" && subjectExplicit != patternExplicit {
+		return "", moerr.NewIllegalMixOfCollations(
+			b.GetContext(), subjectExplicit, "EXPLICIT", patternExplicit, "EXPLICIT", "like")
+	}
+	if subjectExplicit != "" {
+		return subjectExplicit, nil
+	}
+	if patternExplicit != "" {
+		return patternExplicit, nil
+	}
+
+	// For existing 4.2 tables the column declaration is retained in the
+	// CREATE SQL, not the storage selector.
+	if subject == nil {
+		return "", nil
+	}
+	col := subject.GetCol()
+	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {
+		return "", nil
+	}
+	binding := b.ctx.bindingByTag[col.RelPos]
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+		return "", nil
+	}
+	table := b.builder.qry.Nodes[binding.nodeId].TableDef
+	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) || !strings.Contains(strings.ToLower(table.Createsql), "utf8mb4_0900_") {
+		return "", nil
+	}
+	columns, tableDefault := declaredColumnCollations(b.GetContext(), table)
+	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
 }

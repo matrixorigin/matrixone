@@ -42,4 +42,11 @@ insert into j values (1,'{"w":"Hi"}'),(2,'{"w":"hi"}'),(3,'{"w":"other"}');
 select id from j where match(body) against('Hi') order by id;
 select id from j where match(body) against('hi') order by id;
 
+create table accents (id int primary key, body varchar(80), fulltext(body)) default character set utf8mb4 collate utf8mb4_0900_ai_ci;
+insert into accents values (1,'Málaga ocean'),(2,'malaga ocean'),(3,'Malagasy world'),(4,'other ocean');
+select id from accents where match(body) against('+malaga' in boolean mode) order by id;
+select id from accents where match(body) against('+malag*' in boolean mode) order by id;
+select id from accents where match(body) against('+ocean +malag*' in boolean mode) order by id;
+select id from accents where body like 'malaga%' order by id;
+
 drop database ft_case;

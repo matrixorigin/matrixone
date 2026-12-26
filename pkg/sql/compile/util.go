@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -156,20 +157,12 @@ var (
 func genInsertIndexTableSql(originTableDef *plan.TableDef, indexDef *plan.IndexDef, DBName string, isUnique bool) (string, error) {
 	// insert data into index table
 	var insertSQL string
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(indexDef.IndexAlgoParams)
+	partExprs, err := indexPartExpressions(originTableDef, indexDef)
 	if err != nil {
 		return "", err
 	}
-	binaryBytesV1, err := catalog.HasBinaryPrefixBytesV1Encoding(indexDef.IndexAlgoParams)
-	if err != nil {
-		return "", err
-	}
-	parts := indexDef.Parts
 	spatialIndex := catalog.IsRTreeIndexAlgo(indexDef.IndexAlgo)
-	if spatialIndex && len(parts) > 0 {
-		parts = parts[:1]
-	}
-	temp := strings.Join(indexPartExpressions(originTableDef, parts, prefixLengths, binaryBytesV1), ",")
+	temp := strings.Join(partExprs, ",")
 	if len(originTableDef.Pkey.PkeyColName) == 0 {
 		if len(indexDef.Parts) == 1 || spatialIndex {
 			insertSQL = fmt.Sprintf(insertIntoSingleIndexTableWithoutPKeyFormat, DBName, indexDef.IndexTableName, temp, DBName, originTableDef.Name, temp)
@@ -539,7 +532,25 @@ func isBinaryIndexPrefixColumn(tableDef *plan.TableDef, colName string) bool {
 	}
 }
 
-func indexPartExpressions(tableDef *plan.TableDef, parts []string, prefixLengths map[string]int, binaryBytesV1 bool) []string {
+// The duplicate check permits the subsequent backfill to skip deduplication.
+// Both statements must therefore use exactly the same physical key.
+func indexPartExpressions(tableDef *plan.TableDef, indexDef *plan.IndexDef) ([]string, error) {
+	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(indexDef.IndexAlgoParams)
+	if err != nil {
+		return nil, err
+	}
+	binaryBytesV1, err := catalog.HasBinaryPrefixBytesV1Encoding(indexDef.IndexAlgoParams)
+	if err != nil {
+		return nil, err
+	}
+	parts := indexDef.Parts
+	spatialIndex := catalog.IsRTreeIndexAlgo(indexDef.IndexAlgo)
+	if spatialIndex && len(parts) > 0 {
+		parts = parts[:1]
+	}
+	if plan2.IsUnicodeCIIndex(indexDef) {
+		return []string{"_unicode_ci_key(" + quoteMySQLIdent(parts[0]) + ")"}, nil
+	}
 	expressions := make([]string, len(parts))
 	for i, part := range parts {
 		part = catalog.ResolveAlias(part)
@@ -553,7 +564,7 @@ func indexPartExpressions(tableDef *plan.TableDef, parts []string, prefixLengths
 		}
 		expressions[i] = expr
 	}
-	return expressions
+	return expressions, nil
 }
 
 func quoteMySQLIdent(ident string) string {

@@ -294,9 +294,13 @@ func constructCreateTableSQLWithAutoIncrement(
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
 
 	// col.Name -> col.OriginName
+	expressions := make(map[string]string)
 	colNameToOriginName := make(map[string]string)
 	colIdToOriginName := make(map[uint64]string)
 	for _, col := range tableDef.Cols {
+		if isLowerIndexColumn(col) {
+			expressions[col.Name] = "(" + col.GeneratedCol.OriginString + ")"
+		}
 		if col.Hidden {
 			continue
 		}
@@ -354,7 +358,13 @@ func constructCreateTableSQLWithAutoIncrement(
 				col.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
 				name = "utf8mb4_general_ci"
 			}
-			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundantCollation); clause != "" {
+			redundant := redundantCollation
+			// Replaying a weighted UNIQUE needs an explicit column COLLATE,
+			// even when it matches the table default. Keep legacy raw keys raw.
+			if showCreate && name == "utf8mb4_unicode_ci" && hasUnicodeCIIndex(tableDef, col.Name) {
+				redundant = ""
+			}
+			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundant); clause != "" {
 				buf.WriteString(clause)
 			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&
 				savedTableDefault != nil && savedTableDefault.collation != "" {
@@ -627,6 +637,12 @@ func constructCreateTableSQLWithAutoIncrement(
 						rewriteIndexStr += ","
 					}
 
+					if expr, ok := expressions[part]; ok {
+						indexStr += expr
+						rewriteIndexStr += expr
+						i++
+						continue
+					}
 					originPart := colNameToOriginName[part]
 					indexStr += sqlquote.Ident(originPart)
 					rewriteIndexStr += sqlquote.Ident(originPart)

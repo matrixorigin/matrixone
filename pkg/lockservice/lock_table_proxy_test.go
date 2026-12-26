@@ -834,7 +834,19 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 			s1 := services[0]
 			s2 := services[1]
 
-			owner, proxy := setupProxyUnlock(t, ctx, s1, s2, tableID, row, &proxyUnlockProbe{responseErr: errors.New("handoff response lost")})
+			probe := &proxyUnlockProbe{responseErr: errors.New("handoff response lost")}
+			owner, proxy := setupProxyUnlock(t, ctx, s1, s2, tableID, row, probe)
+			// Resolver cleanup uses TryLock. Retry transient contention only
+			// before reaching the remote probe, never a failed handoff RPC.
+			release := func() error {
+				for {
+					err := unlockProxyUnknownCommit(ctx, s2, unknownTxn)
+					if err != ErrLockTimeout || probe.responseErr == nil || ctx.Err() != nil {
+						return err
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
 			_, err := s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 			_, err = s2.Lock(ctx, tableID, [][]byte{row}, firstReplacementTxn, newTestRowSharedOptions())
@@ -842,7 +854,7 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 
 			// The owner has already moved unknown -> firstReplacement, but the
 			// proxy still records unknown and must retry that same representative.
-			err = unlockProxyUnknownCommit(ctx, s2, unknownTxn)
+			err = release()
 			require.EqualError(t, err, "handoff response lost")
 
 			holder, ok, err := owner.getLockHolder(ctx, row)

@@ -85,6 +85,7 @@ type InternalInsertOptions struct {
 	PreservedAutoCols []string // Sorted destination names of inherited auto-increment columns.
 	RepartitionSource string
 	RepartitionTarget string
+	LockedCopyTarget  uint64 // physical COPY target already covered by the session WRITE lock
 }
 
 func (o *InternalInsertOptions) DedupFor(database, tableName string) *plan.AlterCopyOpt {
@@ -172,6 +173,7 @@ type StatementOption struct {
 	inheritedChecks                    map[string]tree.InheritedSchemaExpr
 	inheritedGenerated                 map[string]tree.InheritedSchemaExpr
 	inheritedLegacyBinaryPrefixIndexes map[string]bool
+	inheritedRawUniqueIndexes          map[string]bool
 	generatedDecimalReconcile          []string
 	catalogCheck                       *CatalogCheck
 	lowerCaseTableNames                *int64
