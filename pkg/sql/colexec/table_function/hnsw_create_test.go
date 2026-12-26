@@ -46,6 +46,8 @@ type hnswSource struct {
 	rows [][]float64
 	// streamErr fails the streamed SELECT after its rows.
 	streamErr error
+	// failInsert injects a failure at the borrowed transaction boundary.
+	failInsert func(string) error
 	// untilCanceled streams the rows until the SELECT is canceled, then fails it as the SQL
 	// executor does: the error is sent on the error channel and also returned.
 	untilCanceled bool
@@ -129,6 +131,11 @@ func runHnswCreate(t *testing.T, params, cfg string, src hnswSource) (*hnswCreat
 	}
 	query := func(sql string) (executor.Result, error) {
 		run.sqls = append(run.sqls, sql)
+		if src.failInsert != nil && strings.HasPrefix(sql, "INSERT INTO ") {
+			if err := src.failInsert(sql); err != nil {
+				return executor.Result{}, err
+			}
+		}
 		switch {
 		case strings.HasPrefix(sql, "SELECT count(*)"):
 			return int64Result(t, mp, int64(len(src.rows))), nil
@@ -243,6 +250,48 @@ func TestHnswCreateCapacity(t *testing.T) {
 		caps = append(caps, m.maxCapacity)
 	}
 	require.Equal(t, []uint{2, 2, 1}, caps)
+}
+
+func TestHnswCreateRolloverPersistenceFailure(t *testing.T) {
+	for _, failAt := range []string{"second model", "metadata"} {
+		t.Run(failAt, func(t *testing.T) {
+			src := hnswSource{typ: types.T_array_float32, dim: 4, rows: hnswRows(32, 4)}
+			fail := moerr.NewInternalErrorNoCtx("failed writing " + failAt)
+			chunks := 0
+			src.failInsert = func(sql string) error {
+				if strings.HasPrefix(sql, "INSERT INTO `db`.`__index`") {
+					chunks++
+					if chunks == 2 && failAt == "second model" {
+						return fail
+					}
+				} else if strings.HasPrefix(sql, "INSERT INTO `db`.`__meta`") {
+					require.Equal(t, 2, chunks)
+					return fail
+				}
+				return nil
+			}
+			// Registered before the run so this checks the TVF's own free path.
+			var paths []string
+			t.Cleanup(func() {
+				for _, path := range paths {
+					require.NoFileExists(t, path)
+				}
+			})
+			run, err := runHnswCreate(t, `{"op_type":"vector_l2_ops","max_index_capacity":"16"}`, hnswCfg(src, false), src)
+			require.ErrorIs(t, err, fail)
+			require.Equal(t, 2, chunks)
+			if failAt == "second model" {
+				require.Empty(t, run.find("INSERT INTO `db`.`__meta`"))
+			}
+			models := run.state.build.(typedHnswBuilder[float32]).GetIndexes()
+			require.Len(t, models, 2)
+			for _, m := range models {
+				require.Nil(t, m.Index)
+				require.FileExists(t, m.Path)
+			}
+			paths = []string{models[0].Path, models[1].Path}
+		})
+	}
 }
 
 // An int8 index on a float column trains its range from a sample and writes it to its dict

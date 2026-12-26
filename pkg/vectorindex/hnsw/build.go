@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -39,7 +38,11 @@ type HnswBuild[T types.ArrayElement] struct {
 	wg       sync.WaitGroup
 	once     sync.Once
 	mutex    sync.Mutex
-	count    atomic.Int64
+	count    uint
+	// While rotating is non-nil, one worker owns the transition. No more
+	// adds can be assigned to the old model, even while the mutex is free.
+	rotating chan struct{}
+	ctx      context.Context
 
 	// Worker-error propagation for the multi-threaded build. `stopped` is closed
 	// once the first worker fails (or the context is cancelled); producers select on
@@ -51,7 +54,7 @@ type HnswBuild[T types.ArrayElement] struct {
 	workerErr error
 
 	// tmpDir is the LOCAL fileservice scratch volume, resolved once here because
-	// getIndexForAdd creates models with no SqlProcess in scope.
+	// nextModel creates models with no SqlProcess in scope.
 	tmpDir string
 
 	// bounds is the range an int8/uint8 build maps every vector with, set before any Add.
@@ -110,6 +113,8 @@ func NewHnswBuild[T types.ArrayElement](sqlproc *sqlexec.SqlProcess, uid string,
 
 	info = &HnswBuild[T]{
 		tmpDir:  hnswSpillDir(sqlproc),
+		stopped: make(chan struct{}),
+		ctx:     context.Background(),
 		uid:     uid,
 		cfg:     cfg,
 		tblcfg:  tblcfg,
@@ -117,9 +122,11 @@ func NewHnswBuild[T types.ArrayElement](sqlproc *sqlexec.SqlProcess, uid string,
 		nthread: int(nthread),
 	}
 
+	if sqlproc != nil {
+		info.ctx = sqlproc.GetContext()
+	}
 	if nthread > 1 {
 		info.add_chan = make(chan AddItem[T], nthread*4)
-		info.stopped = make(chan struct{})
 
 		// create multi-threads worker for add
 		for i := 0; i < info.nthread; i++ {
@@ -159,7 +166,7 @@ func (h *HnswBuild[T]) addFromChannel(sqlproc *sqlexec.SqlProcess) (stream_close
 	}
 
 	// add
-	err = h.addVectorSync(res.key, res.vec)
+	err = h.addVector(res.key, res.vec)
 	if err != nil {
 		return false, err
 	}
@@ -249,100 +256,84 @@ func (h *HnswBuild[T]) createIndexUniqueKey(id int64) string {
 	return fmt.Sprintf("%s:%d", h.uid, id)
 }
 
-func (h *HnswBuild[T]) getIndexForAddSync() (idx *HnswModel[T], save_idx *HnswModel[T], err error) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-	return h.getIndexForAdd()
-}
-
-func (h *HnswBuild[T]) getIndexForAdd() (idx *HnswModel[T], save_idx *HnswModel[T], err error) {
-
-	save_idx = nil
-	nidx := int64(len(h.indexes))
-	if nidx == 0 {
-		idx, err = NewHnswModelForBuild[T](h.createIndexUniqueKey(nidx), h.cfg, h.nthread, h.modelCapacity(nidx), 0, h.tmpDir)
-		if err != nil {
-			return nil, nil, err
+// nextModel runs without the mutex. SaveToFile releases the old native
+// index on success. Only then can its memory budget be reused for Reserve.
+func (h *HnswBuild[T]) nextModel(prev *HnswModel[T], n int64) (*HnswModel[T], error) {
+	if prev != nil {
+		prev.inflight.Wait()
+		if err := h.WorkerErr(); err != nil {
+			return nil, err
 		}
-		idx.Bounds = h.bounds
-		h.indexes = append(h.indexes, idx)
-	} else {
-		// get last index
-		idx = h.indexes[nidx-1]
-
-		cnt := h.count.Load()
-		if uint(cnt) >= idx.MaxCapacity {
-			// assign save_idx to save out of mutex
-			save_idx = idx
-
-			// create new index
-			idx, err = NewHnswModelForBuild[T](h.createIndexUniqueKey(nidx), h.cfg, h.nthread, h.modelCapacity(nidx), 0, h.tmpDir)
-			if err != nil {
-				return nil, nil, err
-			}
-			idx.Bounds = h.bounds
-			h.indexes = append(h.indexes, idx)
-			// reset count for next index
-			h.count.Store(0)
+		if err := context.Cause(h.ctx); err != nil {
+			return nil, err
+		}
+		if err := prev.SaveToFile(); err != nil {
+			return nil, err
 		}
 	}
-	h.count.Add(1)
-
-	// Reserve an in-flight slot on the index this add will go to, under the same lock
-	// that decides rollover. A later rollover that hands this index back as save_idx
-	// will wait for these to drain before SaveToFile() saves+destroys it.
-	idx.inflight.Add(1)
-
-	return idx, save_idx, nil
+	if err := context.Cause(h.ctx); err != nil {
+		return nil, err
+	}
+	return NewHnswModelForBuild[T](h.createIndexUniqueKey(n), h.cfg, h.nthread, h.modelCapacity(n), 0, h.tmpDir)
 }
 
-// add vector to the build
-// it will check the current index is full and add the vector to available index
-// sync version for multi-thread
-func (h *HnswBuild[T]) addVectorSync(key int64, vec []T) error {
-	idx, save_idx, err := h.getIndexForAddSync()
-	if err != nil {
-		return err
-	}
-	defer idx.inflight.Done()
-
-	if save_idx != nil {
-		// Wait for every add already assigned to the rolled-over index to finish before
-		// saving+destroying it. Otherwise SaveToFile() could persist a partial index or
-		// free the usearch index while a peer worker is still calling idx.Add() on it.
-		// This index receives no new adds (rollover already swapped in the next index
-		// under the lock), so the wait converges.
-		save_idx.inflight.Wait()
-		if err = save_idx.SaveToFile(); err != nil {
-			return err
-		}
-	}
-
-	return idx.Add(key, vec)
-}
-
-// add vector to the build
-// it will check the current index is full and add the vector to available index
-// single-threaded version.
 func (h *HnswBuild[T]) addVector(key int64, vec []T) error {
 	h.mutex.Lock()
-	defer h.mutex.Unlock()
-	idx, save_idx, err := h.getIndexForAdd()
-	if err != nil {
-		return err
+	for h.rotating != nil {
+		done := h.rotating
+		h.mutex.Unlock()
+		select {
+		case <-done:
+		case <-h.ctx.Done():
+			return context.Cause(h.ctx)
+		}
+		h.mutex.Lock()
 	}
-	defer idx.inflight.Done()
+	select {
+	case <-h.stopped:
+		h.mutex.Unlock()
+		return h.WorkerErr()
+	default:
+	}
 
-	if save_idx != nil {
-		// Single-threaded: the rolled-over index has no in-flight adds (each add
-		// completes before the next), so this is a no-op barrier kept for symmetry.
-		save_idx.inflight.Wait()
-		if err = save_idx.SaveToFile(); err != nil {
+	n := len(h.indexes)
+	var idx *HnswModel[T]
+	if n > 0 {
+		idx = h.indexes[n-1]
+	}
+	if idx == nil || h.count >= idx.MaxCapacity {
+		h.rotating = make(chan struct{})
+		h.mutex.Unlock()
+		next, err := h.nextModel(idx, int64(n))
+		h.mutex.Lock()
+		close(h.rotating)
+		h.rotating = nil
+		if err != nil {
+			// Publish a terminal failure before any waiter can retry the save.
+			h.recordWorkerErr(err)
+			h.mutex.Unlock()
 			return err
 		}
+		idx = next
+		idx.Bounds = h.bounds
+		h.indexes = append(h.indexes, idx)
+		h.count = 0
 	}
-
-	return idx.Add(key, vec)
+	h.count++
+	idx.inflight.Add(1)
+	if h.nthread == 1 {
+		// Concurrent callers share the only native add slot in direct mode.
+		defer h.mutex.Unlock()
+	} else {
+		h.mutex.Unlock()
+	}
+	defer idx.inflight.Done()
+	err := idx.Add(key, vec)
+	if err != nil {
+		// The worker draining this model must see the error before Wait returns.
+		h.recordWorkerErr(err)
+	}
+	return err
 }
 
 // generate SQL to update the secondary index tables
