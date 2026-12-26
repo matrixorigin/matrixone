@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/rpc"
@@ -650,62 +651,6 @@ func TestCopyFileAndGetMetaFilesWithFiltering(t *testing.T) {
 	}
 }
 
-// TestExecBackupWithProtectionUpdate tests backup protection update ticker
-// Note: This test is simplified to avoid complex runtime mocking
-// The actual protection update logic is tested in integration tests
-func TestExecBackupWithProtectionUpdate(t *testing.T) {
-
-	ctx := context.Background()
-
-	// Create test file service
-	srcFs, err := fileservice.NewMemoryFS("src", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	dstFs, err := fileservice.NewMemoryFS("dst", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-
-	// Create a minimal checkpoint file
-	now := time.Now()
-	ts := types.BuildTS(now.UnixNano(), 0)
-	ckpName := "meta_" + ioutil.EncodeCKPMetadataName(ts, ts)
-	ckpContent := []byte("checkpoint content")
-	err = srcFs.Write(ctx, fileservice.IOVector{
-		FilePath: ckpName,
-		Entries: []fileservice.IOEntry{
-			{
-				ReaderForWrite: bytes.NewReader(ckpContent),
-				Size:           int64(len(ckpContent)),
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	// Create names array for execBackup
-	// execBackup expects: names[0] = backupTime, names[1] = trimInfo (format: "cnLoc|version|endTS|tnLoc|startTS")
-	// The function will panic if names[1] doesn't have enough parts when split by "|"
-	names := []string{
-		"backup_time",
-		"cnLoc|1|" + ts.ToString() + "|tnLoc|" + ts.ToString(),
-		ckpName,
-	}
-
-	// Run execBackup without SQL executor (will skip protection setup)
-	// This covers the code path where exec == nil
-	// Note: execBackup will fail due to missing checkpoint structure, but it should
-	// at least execute the protection setup code path where exec == nil
-	// We use a defer recover to catch the panic and verify the protection code was reached
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				// Expected panic due to incomplete checkpoint structure
-				// This is OK for coverage testing
-				t.Logf("Expected panic in execBackup: %v", r)
-			}
-		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
-		_ = err
-	}()
-}
-
 // TestExecBackupWithBaseTS tests execBackup with baseTS (no start TS)
 func TestExecBackupWithBaseTS(t *testing.T) {
 
@@ -922,9 +867,14 @@ func TestBackupProtectionOverlap(t *testing.T) {
 		}
 	}
 	require.NoError(t, db.DiskCleaner.FlushQueue(ctx))
+	// A live object can survive a scan even without protection. Use the
+	// same eligible checkpoints to prove the scan pauses and resumes.
+	before := cleaner.GetScanWaterMark()
+	eligible := func(*checkpoint.CheckpointEntry) bool { return true }
 	checkGC := func(t *testing.T) {
 		t.Helper()
-		require.NoError(t, cleaner.Process(ctx, nil))
+		require.NoError(t, cleaner.Process(ctx, eligible))
+		require.Same(t, before, cleaner.GetScanWaterMark())
 		for name := range files {
 			_, err := opts.Fs.StatFile(ctx, name)
 			require.NoError(t, err, name)
@@ -969,4 +919,13 @@ func TestBackupProtectionOverlap(t *testing.T) {
 			require.False(t, active)
 		})
 	}
+
+	require.NoError(t, cleaner.Process(ctx, eligible))
+	after := cleaner.GetScanWaterMark()
+	require.NotNil(t, after)
+	if before != nil {
+		start, end := before.GetEnd(), after.GetEnd()
+		require.True(t, end.GT(&start))
+	}
+	require.Zero(t, mp.CurrNB())
 }
