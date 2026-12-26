@@ -3312,3 +3312,8 @@ func TestBuildTruncateTemporaryTable(t *testing.T) {
 		}
 	}
 }
+
+func TestLowerExpressionKey(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	runTestShouldPass(mock, t, []string{"CREATE TABLE p4_fx(id INT PRIMARY KEY,s VARCHAR(32),KEY ix_ls ((LOWER(s))))"}, false, false)
+}

@@ -165,8 +165,7 @@ func PhraseTopKBM25SQL(ps []*Pattern, mode int64, idxTable string, idfSq float64
 	), true, nil
 }
 
-// GenTextSql that support ngram in boolean mode
-// Use the index column declaration at lookup time, including indexes
+// SetLike0900 uses the index column declaration at lookup time, including indexes
 // built before the planner carried 0900 collation information.
 func SetLike0900(ps []*Pattern) {
 	for _, p := range ps {
@@ -189,7 +188,7 @@ func tokenPredicate(p *Pattern) string {
 // For Chinese, word should be tokenize into ngram
 func GenTextSql(p *Pattern, mode int64, idxtbl string, parser string) (string, error) {
 
-	if defaultWordParser(parser) && ignoredBooleanWord(p.Text) {
+	if mode == int64(tree.FULLTEXT_BOOLEAN) && defaultWordParser(parser) && ignoredBooleanWord(p.Text) {
 		return fmt.Sprintf("SELECT doc_id FROM %s WHERE false", idxtbl), nil
 	}
 	if parser == "json_value" {
