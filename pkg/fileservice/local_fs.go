@@ -756,9 +756,9 @@ func (l *LocalFS) handleReadCloserForRead(
 
 	fileWithChecksum := l.newChecksumFile(ctx, file)
 
-	entry := vector.Entries[i]
-	if entry.Offset > 0 {
-		_, err = fileWithChecksum.Seek(int64(entry.Offset), io.SeekStart)
+	offset, size := vector.Entries[i].Offset, vector.Entries[i].Size
+	if offset > 0 {
+		_, err = fileWithChecksum.Seek(int64(offset), io.SeekStart)
 		if err != nil {
 			return err
 		}
@@ -772,7 +772,7 @@ func (l *LocalFS) handleReadCloserForRead(
 	vector.Entries[i].setReadCloser(ctx, &readCloser{
 		r: r,
 		closeFunc: func() error {
-			fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+			fileWithChecksum.dontNeedContentRange(offset, size)
 			return file.Close()
 		},
 	}, l)

@@ -50,6 +50,7 @@ type S3FS struct {
 	name            string
 	storage         ObjectStorage
 	rawStorage      ObjectStorage
+	storageSlots    *objectStorageSemaphore
 	keyPrefix       string
 
 	memCache    *MemCache
@@ -182,9 +183,9 @@ func NewS3FS(
 		concurrency = 1024
 	}
 	fs.sparseReads = newSparseReadBudget(backend, args.MaxConnsPerHost, concurrency)
-	limited := newObjectStorageSemaphore(fs.storage, concurrency)
-	limited.active = &fs.sparseReads.pool.active
-	fs.storage = limited
+	fs.storageSlots = newObjectStorageSemaphore(fs.storage, concurrency)
+	fs.storageSlots.active = &fs.sparseReads.pool.active
+	fs.storage = fs.storageSlots
 
 	// metrics
 	fs.storage = newObjectStorageMetrics(
@@ -1221,9 +1222,36 @@ func readS3Content(src io.Reader, expected int64, budget *semaphore.Weighted) ([
 	return buf.Bytes(), err
 }
 
+// One record per physical read. The transport reports whether this response
+// occupied the last HTTP/1 connection, independently of storage permits.
+type s3ReadStats struct {
+	bytes    atomic.Int64
+	httpFull atomic.Bool
+}
+
+// Keep the counter and close bookkeeping in a single reader, without
+// allocating a close callback for each GET.
+type s3ReadCloser struct {
+	countingReader
+	closer        io.Closer
+	ctx           context.Context
+	accountActual bool
+}
+
+func (r *s3ReadCloser) Close() error {
+	LogEvent(r.ctx, str_reader_close)
+	bytesRead := r.C.Load()
+	metric.S3ReadIOBytesHistogram.Observe(float64(bytesRead))
+	if r.accountActual {
+		perfcounter.Update(r.ctx, func(counter *perfcounter.CounterSet) {
+			counter.FileService.S3ReadSize.Add(bytesRead)
+		})
+	}
+	return r.closer.Close()
+}
+
 func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, source *cacheRead) (err error) {
 	if vector.allDone() {
-		// all cache hit
 		return nil
 	}
 
@@ -1232,52 +1260,39 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 		return err
 	}
 
-	// a function to get an io.ReadCloser
-	getReader := func(ctx context.Context, min *int64, max *int64, accountActual bool) (io.ReadCloser, error) {
+	// Return the transport pressure observed by this GET to direct readers.
+	getReader := func(ctx context.Context, min *int64, max *int64, accountActual bool) (io.ReadCloser, bool, error) {
 		LogEvent(ctx, str_get_reader_begin)
 		t0 := time.Now()
 		defer func() {
 			LogEvent(ctx, str_get_reader_end)
 			metric.FSReadDurationGetReader.Observe(time.Since(t0).Seconds())
 		}()
-		bytesCounter := new(atomic.Int64)
+		stats := new(s3ReadStats)
 		ctx, spanR := trace.Start(ctx, "S3FS.read.getReader")
 		defer spanR.End()
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		key := s.pathToKey(path.File)
 		reads := perfcounter.ScanReads(ctx)
 		started := reads.Start()
-		r, err := s.storage.Read(ctx, key, min, max)
+		r, err := s.storage.Read(context.WithValue(ctx, httpTraceKey{}, stats), key, min, max)
 		reads.End(perfcounter.S3ReadNS, started)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return &readCloser{
-			r: &countingReader{
-				R:     r,
-				C:     bytesCounter,
-				reads: reads,
-			},
-			closeFunc: func() error {
-				LogEvent(ctx, str_reader_close)
-				bytesRead := bytesCounter.Load()
-				metric.S3ReadIOBytesHistogram.Observe(float64(bytesRead))
-				if accountActual {
-					perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
-						counter.FileService.S3ReadSize.Add(bytesRead)
-					})
-				}
-				return r.Close()
-			},
-		}, nil
+		return &s3ReadCloser{
+			countingReader: countingReader{R: r, C: &stats.bytes, reads: reads},
+			closer:         r, ctx: ctx, accountActual: accountActual,
+		}, stats.httpFull.Load(), nil
 	}
 
 	if allowFullFile && s.willCacheFullObject(vector) {
 		done, err := s.readFullObjectToDiskCacheStreaming(ctx, vector, path.File,
 			func(ctx context.Context, min, max *int64) (io.ReadCloser, error) {
-				return getReader(ctx, min, max, false)
+				r, _, err := getReader(ctx, min, max, false)
+				return r, err
 			})
 		if err != nil {
 			return err
@@ -1287,6 +1302,8 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 		}
 		return errFullObjectFillSkipped
 	}
+	var replays s3StreamReplays
+	defer replays.close()
 	for entries := vector.Entries; len(entries) > 0; {
 		batch := planReadBatch(entries, true)
 		var cachePrefix *cacheRead
@@ -1294,7 +1311,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			batch.probeEOF && len(batch.entries) == len(vector.Entries) {
 			cachePrefix = source
 		}
-		if err := s.readBatch(ctx, path.File, batch, getReader, cachePrefix); err != nil {
+		if err := s.readBatch(ctx, path.File, batch, len(batch.entries) < len(entries), getReader, cachePrefix, &replays); err != nil {
 			return err
 		}
 		entries = entries[len(batch.entries):]
@@ -1302,8 +1319,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 	return nil
 }
 
-func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
-	getReader func(context.Context, *int64, *int64, bool) (io.ReadCloser, error), cachePrefix *cacheRead,
+func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch, moreBatches bool,
+	getReader func(context.Context, *int64, *int64, bool) (io.ReadCloser, bool, error),
+	cachePrefix *cacheRead, replays *s3StreamReplays,
 ) error {
 	entries, min, max := batch.entries, batch.start, batch.end
 	plan := batch.sparsePlan()
@@ -1345,7 +1363,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			readCtx, cancel = context.WithCancelCause(readCtx)
 			defer cancel(nil)
 		}
-		reader, err := getReader(readCtx, start, fetchEnd, false)
+		reader, _, err := getReader(readCtx, start, fetchEnd, false)
 		if err != nil {
 			if *start >= 0 && (fetchEnd == nil || *start < *fetchEnd) && isHTTPRangeNotSatisfiable(err) {
 				return nil // sliceExtent classifies EOF for each logical entry.
@@ -1465,6 +1483,25 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		prefetchedSparseWindows = true
 	}
 
+	// Only look ahead under pressure. A later entry can reuse the current
+	// buffer or a loaded sparse span without opening another response.
+	needsGET := func(rest []IOEntry) bool {
+		for i := range rest {
+			e := &rest[i]
+			if e.done {
+				continue
+			}
+			if span, _ := plan.forEntry(e); span != nil {
+				if span.data == nil {
+					return true
+				}
+			} else if contentBytes == nil || !e.within(*min, max) {
+				return true
+			}
+		}
+		return false
+	}
+
 	numNotDoneEntries := 0
 	defer func() {
 		metric.FSReadS3Counter.Add(float64(numNotDoneEntries))
@@ -1488,7 +1525,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 				end = ptrTo(entry.Offset + entry.Size)
 			}
 			start := entry.Offset
-			reader, err := getReader(ctx, &start, end, entry.readAtMost)
+			reader, httpFull, err := getReader(ctx, &start, end, entry.readAtMost)
 			if err != nil {
 				if start >= 0 && (end == nil || start < *end) && isHTTPRangeNotSatisfiable(err) {
 					if entry.readAtMost {
@@ -1513,6 +1550,14 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 					return err
 				}
 			} else {
+				// Until the vector returns, an unread response can hold both
+				// a storage permit and the HTTP connection needed by the next GET.
+				if (httpFull || s.storageSlots.full()) && (moreBatches || needsGET(entries[i+1:])) {
+					reader, err = replays.save(ctx, reader, entry.Size)
+					if err != nil {
+						return err
+					}
+				}
 				raw := entry.setReadCloser(ctx, reader, s)
 				runtime.SetFinalizer(raw, func(r *extentReadCloser) { _ = r.Close() })
 			}
