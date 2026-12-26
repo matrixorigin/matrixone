@@ -119,7 +119,7 @@ type dmlPlanCtx struct {
 	pkFilterExprs          []*Expr
 	isDeleteWithoutFilters bool
 	// MULTI_UPDATE owns the root delete. Its descendants share
-	// the pending SET NULL actions until all cascade sources are known.
+	// pending updates until all cascade sources are known.
 	deleteActions                  map[uint64]*deleteActionTarget
 	selfCascadeExpanded            bool
 	preserveUpdateSourceProjection bool
@@ -287,9 +287,19 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		return err
 	}
 
+	if updatePlanCtx.deleteActions != nil {
+		// The shared action graph still uses binding tags. Its positional
+		// insert and constraint readers are attached with the index writers.
+		return nil
+	}
+	return buildUpdateInsertPlan(ctx, builder, bindCtx, updatePlanCtx, addAffectedRows)
+}
+
+func buildUpdateInsertPlan(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindContext, updatePlanCtx *dmlPlanCtx, addAffectedRows bool) error {
 	// sink_scan -> project -> preinsert -> sink
-	lastNodeId = appendSinkScanNode(builder, bindCtx, updatePlanCtx.sourceStep)
-	if updatePlanCtx.preserveUpdateSourceProjection {
+	lastNodeId := appendSinkScanNode(builder, bindCtx, updatePlanCtx.sourceStep)
+	preserve := updatePlanCtx.preserveUpdateSourceProjection && builder.sinkColRef == nil
+	if preserve {
 		builder.preserveScanProjection[lastNodeId] = struct{}{}
 		builder.registerPositionalSinkScan(lastNodeId)
 	}
@@ -341,7 +351,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	lastNodeId = builder.appendNode(projectNode, bindCtx)
 	//append preinsert node
 	lastNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, insertTable, lastNodeId, true)
-	if updatePlanCtx.preserveUpdateSourceProjection {
+	if preserve {
 		if builder.preservePreInsertProjection == nil {
 			builder.preservePreInsertProjection = make(map[int32]struct{})
 		}
@@ -350,7 +360,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 
 	//append sink node
 	lastNodeId = appendSinkNode(builder, bindCtx, lastNodeId)
-	if updatePlanCtx.preserveUpdateSourceProjection {
+	if preserve {
 		builder.keepSinkColumns(lastNodeId)
 	}
 	sourceStep := builder.appendStep(lastNodeId)
@@ -775,13 +785,12 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	var lastNodeId int32
 	if !skipTargetDelete {
 		lastNodeId = appendDeleteSourceScan()
-		// The shared FK graph is built before column remapping. Index
-		// maintenance uses local column positions, like legacy DELETE. Keep
-		// the action row intact and bind its indexes after createQuery.
-		if sharedActions && len(delCtx.tableDef.Indexes) > 0 {
+		// Index and update writers use physical positions. Bind them after
+		// createQuery has remapped the shared FK graph.
+		if sharedActions && (isUpdate || len(delCtx.tableDef.Indexes) > 0) {
 			source := builder.qry.Steps[delCtx.sourceStep]
 			builder.keepSinkColumns(source)
-			builder.fkIndexActions = append(builder.fkIndexActions, *delCtx)
+			builder.fkWriters = append(builder.fkWriters, *delCtx)
 		} else if err = buildDeleteIndexPlans(ctx, builder, bindCtx, delCtx, canTruncate); err != nil {
 			return err
 		}
@@ -1108,7 +1117,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						switch fk.OnDelete {
 						case plan.ForeignKeyDef_SET_NULL:
 							match := deleteActionMatch{parent: delCtx.tableDef, fk: fk, root: skipTargetDelete, columns: fk.Cols}
-							if err := builder.collectNullAction(bindCtx, delCtx.deleteActions, childObjRef, childTableDef, match); err != nil {
+							if err := builder.collectDeleteUpdate(bindCtx, delCtx.deleteActions, childObjRef, childTableDef, match); err != nil {
 								return err
 							}
 							continue
@@ -4159,108 +4168,78 @@ func makePreUpdateDeletePlan(
 		}
 		lastNodeId = builder.appendNode(trimNode, bindCtx)
 	}
-	originProjectListLen := len(lastProjectList)
-
-	//lock new pk for update statement (if update pk)
-	updatesPrimaryKey := false
-	if delCtx.tableDef.Pkey != nil {
-		if delCtx.tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName {
-			for _, colName := range delCtx.tableDef.Pkey.Names {
-				if _, ok := delCtx.updateColPosMap[colName]; ok {
-					updatesPrimaryKey = true
-					break
-				}
-			}
-		} else {
-			_, updatesPrimaryKey = delCtx.updateColPosMap[delCtx.tableDef.Pkey.PkeyColName]
-		}
+	if delCtx.updateColLength == 0 || !delCtx.updatePkCol || !primaryKeyUpdated(delCtx.tableDef, delCtx.updateColPosMap) {
+		return lastNodeId, nil
 	}
-	if delCtx.updateColLength > 0 && delCtx.updatePkCol && updatesPrimaryKey {
-		newPkPos := int32(0)
 
-		// for compound primary key, we need append hidden pk column to the project list
-		if delCtx.tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName {
-			pkColExpr := make([]*Expr, len(delCtx.tableDef.Pkey.Names))
-			for i, colName := range delCtx.tableDef.Pkey.Names {
-				colIdx := 0
-				var colTyp *Type
-				if idx, exists := delCtx.updateColPosMap[colName]; exists {
-					colIdx = idx
-					colTyp = &lastProjectList[idx].Typ
-				} else {
-					for idx, col := range delCtx.tableDef.Cols {
-						if col.Name == colName {
-							colIdx = idx
-							colTyp = &col.Typ
-							break
-						}
+	// The new key comes from the final assignments, including generated
+	// columns. Keep its binding through both the projection and the lock.
+	pk := delCtx.tableDef.Pkey
+	newPkPos := int32(delCtx.updateColPosMap[pk.PkeyColName])
+	compound := pk.PkeyColName == catalog.CPrimaryKeyColName
+	if compound {
+		parts := make([]*Expr, len(pk.Names))
+		for i, name := range pk.Names {
+			pos, updated := delCtx.updateColPosMap[name]
+			if !updated {
+				pos = -1
+				for j, col := range delCtx.tableDef.Cols {
+					if col.Name == name {
+						pos = j
+						break
 					}
 				}
-				pkColExpr[i] = &Expr{
-					Typ:  *colTyp,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(colIdx)}},
+				if pos < 0 {
+					return -1, moerr.NewInternalErrorf(builder.GetContext(), "missing primary key column %s", name)
 				}
 			}
-			cpPkExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", pkColExpr)
-			if err != nil {
-				return -1, err
-			}
-			newPkPos = int32(len(lastProjectList))
-			lastProjectList = append(lastProjectList, constraintKey(delCtx.tableDef, delCtx.tableDef.Pkey.Names, cpPkExpr))
-			projNode := &Node{
-				NodeType:    plan.Node_PROJECT,
-				Children:    []int32{lastNodeId},
-				ProjectList: lastProjectList,
-			}
-			lastNodeId = builder.appendNode(projNode, bindCtx)
-		} else {
-			// one pk col, just use update pos
-			for k, v := range delCtx.updateColPosMap {
-				if k == delCtx.tableDef.Pkey.PkeyColName {
-					newPkPos = int32(v)
-					break
-				}
-			}
+			parts[i] = GetColExpr(lastProjectList[pos].Typ, rowTag, int32(pos))
 		}
-
-		lockTarget := &plan.LockTarget{
-			TableId:            delCtx.tableDef.TblId,
-			PrimaryColIdxInBat: newPkPos,
-			PrimaryColTyp:      pkTyp,
-			RefreshTsIdxInBat:  -1, //unsupport now
-			LockTable:          false,
+		key, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", parts)
+		if err != nil {
+			return -1, err
 		}
-		lockNode := &Node{
-			NodeType:    plan.Node_LOCK_OP,
-			Children:    []int32{lastNodeId},
-			LockTargets: []*plan.LockTarget{lockTarget},
+		newPkPos = int32(len(lastProjectList))
+		proj := &Node{
+			NodeType: plan.Node_PROJECT, Children: []int32{lastNodeId},
+			ProjectList: append(lastProjectList, constraintKey(delCtx.tableDef, pk.Names, key)),
 		}
-		lastNodeId = builder.appendNode(lockNode, bindCtx)
+		if rowTag != 0 {
+			for _, col := range lastProjectList {
+				col.GetCol().RelPos = rowTag
+			}
+			rowTag = builder.genNewBindTag()
+			proj.BindingTags = []int32{rowTag}
+		}
+		lastNodeId = builder.appendNode(proj, bindCtx)
 	}
 
-	if len(lastProjectList) > originProjectListLen {
-		projectList := lastProjectList[0:originProjectListLen]
-		projNode := &Node{
-			NodeType:    plan.Node_PROJECT,
-			Children:    []int32{lastNodeId},
-			ProjectList: projectList,
+	newLock := &Node{
+		NodeType: plan.Node_LOCK_OP, Children: []int32{lastNodeId},
+		LockTargets: []*plan.LockTarget{{
+			TableId: delCtx.tableDef.TblId, PrimaryColIdxInBat: newPkPos, PrimaryColRelPos: rowTag,
+			PrimaryColTyp: pkTyp, RefreshTsIdxInBat: -1,
+		}},
+	}
+	if rowTag != 0 {
+		newLock.BindingTags = []int32{rowTag}
+	}
+	lastNodeId = builder.appendNode(newLock, bindCtx)
+	if rowTag != 0 {
+		builder.preserveLockProjection[lastNodeId] = struct{}{}
+	}
+	if compound {
+		// Drop the temporary serialized key before the positional writers.
+		trim := &Node{NodeType: plan.Node_PROJECT, Children: []int32{lastNodeId}, ProjectList: lastProjectList}
+		if rowTag != 0 {
+			trim.ProjectList = getProjectionByLastNodeWithTag(builder, lastNodeId, rowTag)[:newPkPos]
+			trim.BindingTags = []int32{builder.genNewBindTag()}
 		}
-		lastNodeId = builder.appendNode(projNode, bindCtx)
+		lastNodeId = builder.appendNode(trim, bindCtx)
 	}
 
 	return lastNodeId, nil
 }
-
-// func getColPos(expr *Expr, colPos map[int32]int32) {
-// 	switch e := expr.Expr.(type) {
-// 	case *plan.Expr_Col:
-// 		colPos[e.Col.ColPos] = 0
-// 	case *plan.Expr_F:
-// 		for _, arg := range e.F.Args {
-// 			getColPos(arg, colPos)
-// 		}
-// 	}
-// }
 
 func appendLockNode(
 	builder *QueryBuilder,

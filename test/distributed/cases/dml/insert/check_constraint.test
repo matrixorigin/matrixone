@@ -478,4 +478,54 @@ delete from fk_zero_parent where id = 1;
 select id, pid, cast(serial_full(g) = serial_full(cast('-0' as double)) as unsigned) as negative_zero
     from fk_zero_child force index(idx_zero_g) where g = 0 order by id;
 
+-- Two generated parent keys feed the same column. Equal assignments coalesce.
+-- A disagreement must abort the entire statement, including unrelated rows.
+create table fk_origin(id int primary key);
+create table fk_single(
+    pid int, fallback int,
+    g int generated always as (ifnull(pid, fallback)) stored,
+    primary key(g),
+    foreign key(pid) references fk_origin(id) on delete set null
+);
+create table fk_compound(
+    tenant int, pid int, fallback int,
+    g int generated always as (ifnull(pid, fallback)) stored,
+    primary key(g, tenant),
+    foreign key(pid) references fk_origin(id) on delete set null
+);
+create table fk_shared(
+    id int primary key, ref_g int, tenant int,
+    foreign key(ref_g) references fk_single(g) on update cascade,
+    foreign key(ref_g, tenant) references fk_compound(g, tenant) on update cascade
+);
+insert into fk_origin values (1), (2);
+insert into fk_single(pid, fallback) values (1, 9), (2, 8);
+insert into fk_compound(tenant, pid, fallback) values (7, 1, 9), (7, 2, 6);
+insert into fk_shared values (100, 1, 7), (200, 2, 7);
+delete from fk_origin where id in (1, 2);
+select id from fk_origin order by id;
+select id, ref_g, tenant from fk_shared order by id;
+delete from fk_origin where id = 1;
+select pid, g from fk_single order by g;
+select tenant, pid, g from fk_compound order by g;
+select id, ref_g, tenant from fk_shared order by id;
+
+-- A successful assignment cast must still identify the new referenced key.
+create table fk_precision(
+    pid int, fallback decimal(10,4),
+    g decimal(10,4) generated always as (ifnull(pid, fallback)) stored,
+    unique key ug(g),
+    foreign key(pid) references fk_origin(id) on delete set null
+);
+create table fk_rounded(
+    id int primary key, ref_g decimal(10,2),
+    foreign key(ref_g) references fk_precision(g) on update cascade
+);
+insert into fk_origin values (3), (4);
+insert into fk_precision(pid, fallback) values (3, 3.3400), (4, 4.3456);
+insert into fk_rounded values (30, 3), (40, 4);
+delete from fk_origin where id = 3;
+delete from fk_origin where id = 4;
+select r.id, p.pid, r.ref_g from fk_rounded r join fk_precision p on r.ref_g = p.g order by r.id;
+
 drop database check_constraint_test;

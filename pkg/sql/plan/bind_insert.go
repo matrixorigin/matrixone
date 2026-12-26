@@ -938,7 +938,7 @@ func (builder *QueryBuilder) buildIrregularMasterDeleteByPk(bindCtx *BindContext
 // finishIndexMaintenance binds positional readers to the physical action
 // rows after createQuery, then optimizes the completed DML graph once.
 func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *BindContext) error {
-	if len(builder.irregularMaintIndexes) == 0 && len(builder.fkIndexActions) == 0 {
+	if len(builder.irregularMaintIndexes) == 0 && len(builder.fkWriters) == 0 {
 		// Cascade discovery materializes potential fan-outs. Once all FK
 		// readers are known, fold single-reader exchanges even when there
 		// are no secondary indexes to maintain.
@@ -947,10 +947,10 @@ func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *
 		}
 		return nil
 	}
-	for i := range builder.fkIndexActions {
+	for i := range builder.fkWriters {
 		// Multiple FK paths can merge their original sources into a UNION.
 		// Follow the same final action stream as the base-table delete.
-		action := &builder.fkIndexActions[i]
+		action := &builder.fkWriters[i]
 		if action.updateColLength == 0 {
 			source, ok := builder.deleteStreams[action.tableDef.TblId]
 			if !ok {
@@ -960,6 +960,11 @@ func (builder *QueryBuilder) finishIndexMaintenance(query *plan.Query, bindCtx *
 		}
 		if err := buildDeleteIndexPlans(builder.compCtx, builder, bindCtx, action, false); err != nil {
 			return err
+		}
+		if action.updateColLength > 0 {
+			if err := buildUpdateInsertPlan(builder.compCtx, builder, bindCtx, action, false); err != nil {
+				return err
+			}
 		}
 	}
 	if len(builder.irregularMaintIndexes) > 0 {

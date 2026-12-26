@@ -74,7 +74,7 @@ func TestGeneratedOutgoingFKChecksUseSQLEquality(t *testing.T) {
 	require.Equal(t, []bool{true, false, true, true}, vector.MustFixedColNoTypeCheck[bool](allowed))
 }
 
-func TestGeneratedFKParentMustBeOutsideActionClosure(t *testing.T) {
+func TestFKParentMustBeOutsideActionClosure(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	ctx.id2name = map[uint64]string{2: "outside", 3: "child", 4: "descendant", 5: "cycle_a", 6: "cycle_b"}
 	ctx.tables = map[string]*TableDef{
@@ -100,7 +100,7 @@ func TestGeneratedFKParentMustBeOutsideActionClosure(t *testing.T) {
 		{"missing definition", 1, 7, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stable, err := generatedFKParentIsStable(builder, bindCtx, tc.root, tc.parent)
+			stable, err := fkParentIsStable(builder, bindCtx, tc.root, tc.parent)
 			require.NoError(t, err)
 			require.Equal(t, tc.stable, stable)
 		})

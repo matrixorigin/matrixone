@@ -51,25 +51,31 @@ type deleteActionTarget struct {
 	rowID     int
 	matches   []deleteActionMatch
 	checks    []deleteActionMatch
-	positions map[uint64]int32 // referenced column ID to its new value in the update stream
+	positions map[uint64]deleteKeyUpdate
 	step      int32
+}
+
+// SET NULL chains require only existence tests. A generated key can
+// produce a non-NULL value, which CASCADE must carry downstream.
+type deleteKeyUpdate struct {
+	pos        int32
+	carryValue bool
 }
 
 type deleteActionMatch struct {
 	parent  *TableDef
 	fk      *plan.ForeignKeyDef
 	root    bool
-	columns []uint64 // child columns to clear, empty for RESTRICT
-	// Secondary actions match the old key only where the referenced
-	// component actually became NULL in the parent's new row.
+	columns []uint64 // assigned child columns, empty for RESTRICT
+	// For ON UPDATE, match the old key only when this component changed.
 	update  *deleteActionTarget
-	trigger uint64
+	trigger int // position in fk.ForeignCols
 }
 
-// A delete can only change a surviving referencing column to NULL. Propagate
-// each such column once. SET NULL affects the whole child key, whereas an
-// UPDATE CASCADE changes just the corresponding component.
-func (builder *QueryBuilder) collectNullAction(
+// An initial SET NULL may also change a generated key. Propagate each
+// affected column once. SET NULL assigns the entire referencing key,
+// while UPDATE CASCADE copies the corresponding new key component.
+func (builder *QueryBuilder) collectDeleteUpdate(
 	bindCtx *BindContext, targets map[uint64]*deleteActionTarget,
 	ref *ObjectRef, child *TableDef, m deleteActionMatch,
 ) error {
@@ -90,17 +96,36 @@ func (builder *QueryBuilder) collectNullAction(
 		return nil
 	}
 	if t.positions == nil {
-		t.positions = make(map[uint64]int32)
+		t.positions = make(map[uint64]deleteKeyUpdate)
 	}
 	var added []uint64
 	for _, id := range m.columns {
 		if _, seen := t.positions[id]; !seen {
-			t.positions[id] = -1
+			t.positions[id] = deleteKeyUpdate{pos: -1}
 			added = append(added, id)
 		}
 	}
 	if len(added) == 0 {
 		return nil
+	}
+	if slices.ContainsFunc(child.Cols, func(c *ColDef) bool { return c.GeneratedCol != nil }) {
+		var names []string
+		for _, col := range child.Cols {
+			if slices.Contains(added, col.ColId) {
+				names = append(names, col.Name)
+			}
+		}
+		derived, err := affectedGeneratedColumns(child, names)
+		if err != nil {
+			return err
+		}
+		for _, i := range derived {
+			id := child.Cols[i].ColId
+			if _, seen := t.positions[id]; !seen {
+				t.positions[id] = deleteKeyUpdate{pos: -1}
+				added = append(added, id)
+			}
+		}
 	}
 	keys, err := builder.affectedUpdateParentKeys(bindCtx, child, func(id uint64) bool {
 		return slices.Contains(added, id)
@@ -117,14 +142,14 @@ func (builder *QueryBuilder) collectNullAction(
 			if !slices.Contains(added, id) {
 				continue
 			}
-			next := deleteActionMatch{parent: child, fk: fk, update: t, trigger: id}
+			next := deleteActionMatch{parent: child, fk: fk, update: t, trigger: i}
 			switch fk.OnUpdate {
 			case plan.ForeignKeyDef_SET_NULL:
 				next.columns = fk.Cols
 			case plan.ForeignKeyDef_CASCADE:
 				next.columns = fk.Cols[i : i+1]
 			}
-			if err := builder.collectNullAction(bindCtx, targets, key.childObjRef, key.childTableDef, next); err != nil {
+			if err := builder.collectDeleteUpdate(bindCtx, targets, key.childObjRef, key.childTableDef, next); err != nil {
 				return err
 			}
 		}
@@ -200,6 +225,104 @@ func (builder *QueryBuilder) excludeDeletedRows(bindCtx *BindContext, input int3
 	}, bindCtx), nil
 }
 
+type deleteAssignment struct {
+	fk    *plan.ForeignKeyDef
+	match *Expr
+	value *Expr // nil for SET NULL
+}
+
+// Use a semi join for one existence check, a mark per alternative,
+// and a single join only when the new parent value is needed.
+func (builder *QueryBuilder) appendDeleteMatch(
+	bindCtx *BindContext, node int32, child *TableDef, childTag, step int32, m deleteActionMatch, single bool,
+) (int32, deleteAssignment, error) {
+	ctx := builder.GetContext()
+	if m.update != nil {
+		step = m.update.step
+	} else if !m.root {
+		source, ok := builder.deleteStreams[m.parent.TblId]
+		if !ok {
+			return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "missing cascade for %s", m.parent.Name)
+		}
+		step = source.step
+	}
+	if step < 0 {
+		return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "missing delete source for %s", m.parent.Name)
+	}
+	parentTag := builder.genNewBindTag()
+	parent := builder.appendDeleteRowScan(bindCtx, step, parentTag)
+	if len(m.fk.Cols) == 0 || len(m.fk.Cols) != len(m.fk.ForeignCols) {
+		return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
+	}
+	var oldKey, value *Expr
+	conds := make([]*Expr, len(m.fk.Cols))
+	for i, id := range m.fk.Cols {
+		left := slices.IndexFunc(child.Cols, func(col *ColDef) bool { return col.ColId == id })
+		right := slices.IndexFunc(m.parent.Cols, func(col *ColDef) bool { return col.ColId == m.fk.ForeignCols[i] })
+		if left < 0 || right < 0 {
+			return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "missing foreign key column for %s", child.Name)
+		}
+		key := GetColExpr(m.parent.Cols[right].Typ, parentTag, int32(right))
+		if m.update != nil && i == m.trigger {
+			oldKey = DeepCopyExpr(key)
+		}
+		eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{GetColExpr(child.Cols[left].Typ, childTag, int32(left)), key})
+		if err != nil {
+			return 0, deleteAssignment{}, err
+		}
+		conds[i] = eq
+	}
+	if m.update != nil {
+		// Equality with the old key above already excludes NULLs.
+		key, ok := m.update.positions[m.fk.ForeignCols[m.trigger]]
+		pos := key.pos
+		if !ok || pos < 0 || int(pos) >= len(builder.qry.Nodes[parent].ProjectList) {
+			return 0, deleteAssignment{}, moerr.NewInternalErrorf(ctx, "missing updated foreign key column for %s", m.parent.Name)
+		}
+		col := GetColExpr(builder.qry.Nodes[parent].ProjectList[pos].Typ, parentTag, pos)
+		if key.carryValue && m.fk.OnUpdate == plan.ForeignKeyDef_CASCADE {
+			value = DeepCopyExpr(col)
+		}
+		unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(oldKey), col})
+		if err != nil {
+			return 0, deleteAssignment{}, err
+		}
+		changed, err := BindFuncExprImplByPlanExpr(ctx, "not", []*Expr{unchanged})
+		if err != nil {
+			return 0, deleteAssignment{}, err
+		}
+		parent = builder.appendNode(&Node{NodeType: plan.Node_FILTER, Children: []int32{parent}, FilterList: []*Expr{changed}}, bindCtx)
+	}
+	var marker *Expr
+	if value != nil {
+		// Only a value-carrying cascade needs a right-side output. The old
+		// key distinguishes a match with a NULL new value from no match.
+		node = builder.appendNode(&Node{
+			NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE,
+			Children: []int32{node, parent}, OnList: conds,
+		}, bindCtx)
+		oldKey.Typ.NotNullable = false
+		var err error
+		marker, err = BindFuncExprImplByPlanExpr(ctx, "isnotnull", []*Expr{oldKey})
+		if err != nil {
+			return 0, deleteAssignment{}, err
+		}
+	} else if single {
+		node = builder.appendNode(&Node{
+			NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+			Children: []int32{node, parent}, OnList: conds,
+		}, bindCtx)
+	} else {
+		var err error
+		node, marker, err = builder.insertMarkJoinWithNullablePredicates(node, parent, conds, nil, false, true, bindCtx)
+		if err != nil {
+			return 0, deleteAssignment{}, err
+		}
+	}
+
+	return node, deleteAssignment{fk: m.fk, match: marker, value: value}, nil
+}
+
 func (builder *QueryBuilder) appendDeleteChildAction(
 	bindCtx *BindContext, root *dmlPlanCtx, target *deleteActionTarget, actions []deleteActionMatch, restrict bool,
 ) error {
@@ -212,74 +335,20 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 		TableDef: CloneTableDefForPlan(child, true), BindingTags: []int32{childTag},
 	}, bindCtx)
 	project := foreignKeyRowProject(child, childTag)
-	// A semi join suffices for one constraint. For multiple constraints
-	// keep one boolean per match, never a Cartesian product of parent rows.
 	var matches []*Expr
-	columns := make(map[uint64][]*Expr)
+	columns := make(map[uint64][]deleteAssignment)
 	for _, m := range actions {
-		step := root.sourceStep
-		if m.update != nil {
-			step = m.update.step
-		} else if !m.root {
-			source, ok := builder.deleteStreams[m.parent.TblId]
-			if !ok {
-				return moerr.NewInternalErrorf(ctx, "missing cascade for %s", m.parent.Name)
-			}
-			step = source.step
+		var write deleteAssignment
+		var err error
+		node, write, err = builder.appendDeleteMatch(bindCtx, node, child, childTag, root.sourceStep, m, len(actions) == 1)
+		if err != nil {
+			return err
 		}
-		if step < 0 {
-			return moerr.NewInternalErrorf(ctx, "missing delete source for %s", m.parent.Name)
-		}
-		parentTag := builder.genNewBindTag()
-		parent := builder.appendDeleteRowScan(bindCtx, step, parentTag)
-		if len(m.fk.Cols) == 0 || len(m.fk.Cols) != len(m.fk.ForeignCols) {
-			return moerr.NewInternalErrorf(ctx, "inconsistent foreign key columns for %s", child.Name)
-		}
-		conds := make([]*Expr, len(m.fk.Cols))
-		for i, id := range m.fk.Cols {
-			left := slices.IndexFunc(child.Cols, func(col *ColDef) bool { return col.ColId == id })
-			right := slices.IndexFunc(m.parent.Cols, func(col *ColDef) bool { return col.ColId == m.fk.ForeignCols[i] })
-			if left < 0 || right < 0 {
-				return moerr.NewInternalErrorf(ctx, "missing foreign key column for %s", child.Name)
-			}
-			eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{
-				DeepCopyExpr(project[left]),
-				GetColExpr(m.parent.Cols[right].Typ, parentTag, int32(right)),
-			})
-			if err != nil {
-				return err
-			}
-			conds[i] = eq
-		}
-		if m.update != nil {
-			// Equality with the old key above already excludes NULLs.
-			pos, ok := m.update.positions[m.trigger]
-			if !ok || pos < 0 || int(pos) >= len(builder.qry.Nodes[parent].ProjectList) {
-				return moerr.NewInternalErrorf(ctx, "missing updated foreign key column for %s", m.parent.Name)
-			}
-			col := GetColExpr(builder.qry.Nodes[parent].ProjectList[pos].Typ, parentTag, pos)
-			becameNull, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{col})
-			if err != nil {
-				return err
-			}
-			parent = builder.appendNode(&Node{NodeType: plan.Node_FILTER, Children: []int32{parent}, FilterList: []*Expr{becameNull}}, bindCtx)
-		}
-		var marker *Expr
-		if len(actions) == 1 {
-			node = builder.appendNode(&Node{
-				NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
-				Children: []int32{node, parent}, OnList: conds,
-			}, bindCtx)
-		} else {
-			var err error
-			node, marker, err = builder.insertMarkJoinWithNullablePredicates(node, parent, conds, nil, false, true, bindCtx)
-			if err != nil {
-				return err
-			}
-			matches = append(matches, marker)
+		if write.match != nil {
+			matches = append(matches, write.match)
 		}
 		for _, id := range m.columns {
-			columns[id] = append(columns[id], marker)
+			columns[id] = append(columns[id], write)
 		}
 	}
 	if len(matches) > 0 {
@@ -309,38 +378,64 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 	}
 
 	updates := make(map[string]int, len(columns))
+	checkReferences := false
 	for i, col := range child.Cols {
-		markers, ok := columns[col.ColId]
+		writes, ok := columns[col.ColId]
 		if !ok {
 			continue
 		}
-		value := &Expr{Typ: col.Typ, Expr: &plan.Expr_Lit{Lit: &Const{Isnull: true}}}
-		if len(matches) > 0 {
-			matched, err := combinePlanDisjunction(ctx, DeepCopyExprList(markers))
+		value := DeepCopyExpr(project[i])
+		for _, write := range writes {
+			assigned := write.value
+			if assigned == nil {
+				assigned = makeTypedNull(col.Typ)
+			} else {
+				checkReferences = checkReferences || len(child.Fkeys) > 1 || !isSameColumnType(assigned.Typ, col.Typ)
+				var err error
+				assigned, err = makePlan2AssignmentCastExpr(ctx, assigned, col.Typ)
+				if err != nil {
+					return err
+				}
+			}
+			if len(actions) == 1 {
+				value = assigned
+				break
+			}
+			var err error
+			value, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{DeepCopyExpr(write.match), assigned, value})
 			if err != nil {
 				return err
 			}
-			value, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{matched, value, DeepCopyExpr(project[i])})
-			if err != nil {
-				return err
-			}
-		}
-		if target.positions != nil {
-			target.positions[col.ColId] = int32(len(project))
 		}
 		updates[col.Name] = len(project)
 		project = append(project, value)
 	}
+	var checked []*plan.ForeignKeyDef
+	if checkReferences {
+		var err error
+		node, checked, err = builder.checkCascadeReferences(bindCtx, root.tableDef.TblId, child, node, columns, project, updates)
+		if err != nil {
+			return err
+		}
+	}
 	tag := builder.genNewBindTag()
 	node = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{node}, ProjectList: project, BindingTags: []int32{tag}}, bindCtx)
+	if len(checked) > 0 {
+		table := *child
+		table.Fkeys = checked
+		var err error
+		node, tag, err = appendOutgoingFKLookup(builder, bindCtx, node, tag, &table, updateRowPositions(child, updates))
+		if err != nil {
+			return err
+		}
+	}
 	sink := appendSinkNodeWithTag(builder, bindCtx, node, tag)
 	builder.keepSinkColumns(sink)
 	up := getDmlPlanCtx()
 	defer putDmlPlanCtx(up)
 	up.objRef = target.ref
 	up.tableDef = child
-	// SET NULL changes nullable columns, never a primary key.
-	up.updatePkCol = false
+	up.updatePkCol = primaryKeyUpdated(child, updates)
 	up.updateColLength = len(updates)
 	up.updateColPosMap = updates
 	up.rowIdPos = target.rowID
@@ -354,9 +449,109 @@ func (builder *QueryBuilder) appendDeleteChildAction(
 	}
 	target.step = up.sourceStep
 	if target.positions != nil {
-		builder.preserveSinkProjection[builder.qry.Steps[target.step]] = struct{}{}
+		for i, col := range child.Cols {
+			if _, tracked := target.positions[col.ColId]; !tracked {
+				continue
+			}
+			// Guarded generated keys must stay unchanged. Their existing
+			// slot is the final value after the row assertion succeeds.
+			pos, changed := up.updateColPosMap[col.Name]
+			if !changed {
+				pos = i
+			}
+			target.positions[col.ColId] = deleteKeyUpdate{
+				pos: int32(pos), carryValue: col.GeneratedCol != nil || carriesDeleteValue(columns[col.ColId]),
+			}
+		}
 	}
 	return nil
+}
+
+func carriesDeleteValue(writes []deleteAssignment) bool {
+	return slices.ContainsFunc(writes, func(w deleteAssignment) bool { return w.value != nil })
+}
+
+// A cascade proves one reference, not every FK sharing the column.
+// Check stable parents normally. For a changing parent, the value must
+// agree with its own cascade, or leave the reference unchanged or NULL.
+func (builder *QueryBuilder) checkCascadeReferences(
+	bindCtx *BindContext, root uint64, table *TableDef, node int32,
+	columns map[uint64][]deleteAssignment, project []*Expr, updates map[string]int,
+) (int32, []*plan.ForeignKeyDef, error) {
+	ctx := builder.GetContext()
+	var checked []*plan.ForeignKeyDef
+	var checks []*Expr
+	var positions []int
+	for i, col := range table.Cols {
+		writes := columns[col.ColId]
+		if !carriesDeleteValue(writes) {
+			continue
+		}
+		value := project[updates[col.Name]]
+		for _, fk := range table.Fkeys {
+			if !slices.Contains(fk.Cols, col.ColId) || slices.Contains(checked, fk) {
+				continue
+			}
+			k := slices.IndexFunc(writes, func(w deleteAssignment) bool {
+				return w.fk.ForeignTbl == fk.ForeignTbl && w.fk.Name == fk.Name
+			})
+			if k >= 0 && len(writes) == 1 && isSameColumnType(writes[k].value.Typ, col.Typ) {
+				continue
+			}
+			if k < 0 {
+				stable, err := fkParentIsStable(builder, bindCtx, root, fk.ForeignTbl)
+				if err != nil {
+					return 0, nil, err
+				}
+				if stable {
+					checked = append(checked, fk)
+					continue
+				}
+			}
+			// A cast can succeed and still round away the referenced key.
+			// Validate the final assignment against the original parent value.
+			allowed := makePlan2BoolConstExprWithType(true)
+			reason := "lossy foreign key cascade on column '" + col.Name + "'"
+			if k < 0 || len(writes) > 1 {
+				reason = "conflicting foreign key actions on column '" + col.Name + "'"
+				if positions == nil {
+					positions = updateRowPositions(table, updates)
+				}
+				unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(project[i])})
+				if err != nil {
+					return 0, nil, err
+				}
+				allowed, err = nullableOrUnchangedFK(ctx, table, fk, project, positions, unchanged)
+				if err != nil {
+					return 0, nil, err
+				}
+			}
+			if k >= 0 {
+				w := writes[k]
+				want := w.value
+				if want == nil {
+					want = makeTypedNull(col.Typ)
+				}
+				equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(value), DeepCopyExpr(want)})
+				if err != nil {
+					return 0, nil, err
+				}
+				allowed, err = BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{DeepCopyExpr(w.match), equal, allowed})
+				if err != nil {
+					return 0, nil, err
+				}
+			}
+			check, err := bindForeignKeyUpdateAssertion(ctx, allowed, reason)
+			if err != nil {
+				return 0, nil, err
+			}
+			checks = append(checks, check)
+		}
+	}
+	if len(checks) > 0 {
+		node = builder.appendRowBoundFilter(bindCtx, node, checks, nil)
+	}
+	return node, checked, nil
 }
 
 // Each input row is a surviving reference to a key that is going away.
