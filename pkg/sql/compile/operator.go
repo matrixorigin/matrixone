@@ -3189,22 +3189,27 @@ func isStringShuffleKeyType(typ int32) bool {
 	}
 }
 
-// cross-cn dispath  will send same batch to all register
-func constructDispatch(idx int, target []*Scope, source *Scope, node *plan.Node, left bool) *dispatch.Dispatch {
-	hasRemote, arg := constructDispatchLocalAndRemote(idx, target, source)
-	if node.Stats.HashmapStats.Shuffle {
-		arg.FuncId = dispatch.ShuffleToAllFunc
-		if node.Stats.HashmapStats.ShuffleTypeForMultiCN == plan.ShuffleTypeForMultiCN_Hybrid {
-			if left {
-				arg.ShuffleType = plan2.ShuffleToLocalMatchedReg
-			} else {
-				arg.ShuffleType = plan2.ShuffleToMultiMatchedReg
-			}
+func constructShuffleDispatch(
+	idx int, target []*Scope, source *Scope, routing plan.ShuffleTypeForMultiCN, probe bool,
+) *dispatch.Dispatch {
+	_, arg := constructDispatchLocalAndRemote(idx, target, source)
+	arg.FuncId = dispatch.ShuffleToAllFunc
+	arg.ShuffleType = plan2.ShuffleToRegIndex
+	if routing == plan.ShuffleTypeForMultiCN_Hybrid {
+		if probe {
+			arg.ShuffleType = plan2.ShuffleToLocalMatchedReg
 		} else {
-			arg.ShuffleType = plan2.ShuffleToRegIndex
+			arg.ShuffleType = plan2.ShuffleToMultiMatchedReg
 		}
-		return arg
 	}
+	return arg
+}
+
+func constructDispatch(idx int, target []*Scope, source *Scope, node *plan.Node, left bool) *dispatch.Dispatch {
+	if node.Stats.HashmapStats.Shuffle {
+		return constructShuffleDispatch(idx, target, source, node.Stats.HashmapStats.ShuffleTypeForMultiCN, left)
+	}
+	hasRemote, arg := constructDispatchLocalAndRemote(idx, target, source)
 	if hasRemote {
 		arg.FuncId = dispatch.SendToAllFunc
 	} else {

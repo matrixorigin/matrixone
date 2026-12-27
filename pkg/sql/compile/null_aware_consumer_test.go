@@ -19,7 +19,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dependent"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -249,23 +253,155 @@ func TestNullAwarePreparedConsumerIsolation(t *testing.T) {
 	require.False(t, sensitive)
 }
 
+// Compile through both entry points. The plan may advertise REUSE even
+// when the list needs a new shuffle to communicate with the other buckets.
+func TestNullAwareLocalShuffleInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		dop                       int32
+		right, outer, list, reuse bool
+	}{
+		{"list NULL across buckets", 4, true, false, true, false},
+		{"both facts", 4, true, true, true, false},
+		{"one bucket sees the full list", 1, true, true, true, true},
+		{"outer NULL uses shared facts", 4, true, true, false, true},
+		{"left anti builds the list", 4, false, true, true, true},
+		{"ordinary right anti", 4, true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cn := engine.Node{Addr: "cn1:6001", Mcpu: int(tc.dop)}
+			c := newCompileForShuffleJoinTest(t, engine.Nodes{cn})
+			node := newShuffleJoinTestNode(tc.dop)
+			node.JoinType, node.IsRightJoin = plan.Node_ANTI, tc.right
+			node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
+			probe := newShuffleJoinTestScope(t, cn, int(tc.dop))
+			build := newShuffleJoinTestScope(t, cn, int(tc.dop))
+			original := probe.RootOp
+			child := &plan.Node{Stats: &plan.Stats{Dop: tc.dop}}
+			scopes := c.compileShuffleJoin(node, child, child, []*Scope{probe}, []*Scope{build})
+			defer ReleaseScopes(scopes)
+			require.Len(t, scopes, 1)
+			join := scopes[0].RootOp.(*hashjoin.HashJoin)
+			require.Equal(t, tc.list, join.NullAwareList)
+			require.Equal(t, tc.outer, join.NullAwareOuter)
+			input := join.GetChildren(0)
+			if tc.reuse {
+				require.Same(t, original, input)
+			} else {
+				sh := input.(*shuffle.Shuffle)
+				require.True(t, sh.CopyNullKey)
+				require.False(t, sh.SendRowMark)
+				require.Equal(t, tc.dop, sh.BucketNum)
+				require.Same(t, original, sh.GetChildren(0))
+			}
+			hb := build.RootOp.(*hashbuild.HashBuild)
+			require.Equal(t, tc.right && tc.outer, hb.NullAwareOuter)
+			require.Equal(t, !tc.right && tc.list, hb.TrackNullKeys)
+			sh := hb.GetChildren(0).(*shuffle.Shuffle)
+			require.Equal(t, !tc.right && tc.list, sh.CopyNullKey)
+			require.False(t, sh.SendRowMark)
+		})
+	}
+}
+
+func TestNullAwareShuffleReceiverOwnership(t *testing.T) {
+	local := engine.Node{Addr: "cn1:6001", Mcpu: 1}
+	other := engine.Node{Addr: "cn2:6001", Mcpu: 1}
+	for _, tc := range []struct {
+		name                              string
+		right, outer, list, hybrid, reuse bool
+	}{
+		{"nonempty list mark", true, true, false, false, false},
+		{"NULL key copy", true, false, true, false, false},
+		{"hybrid cannot replicate unmatched build rows", true, true, true, true, false},
+		{"left anti sends facts from the build", false, true, true, false, true},
+		{"proven keys", true, false, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, engine.Nodes{local, other})
+			node := newShuffleJoinTestNode(1)
+			node.JoinType, node.IsRightJoin = plan.Node_ANTI, tc.right
+			node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
+			if tc.hybrid {
+				node.Stats.HashmapStats.ShuffleTypeForMultiCN = plan.ShuffleTypeForMultiCN_Hybrid
+			}
+			before := *node.Stats.HashmapStats
+			probes := []*Scope{newShuffleJoinTestScope(t, local, 1), newShuffleJoinTestScope(t, other, 1)}
+			builds := []*Scope{newShuffleJoinTestScope(t, local, 1), newShuffleJoinTestScope(t, other, 1)}
+			child := &plan.Node{Stats: &plan.Stats{Dop: 1}}
+			scopes := c.compileDistributedShuffleJoin(node, child, child, probes, builds, c.cnList, false, false)
+			defer ReleaseScopes(scopes)
+			require.Len(t, scopes, 2)
+			check := func(source *Scope, listSide bool) {
+				d := source.RootOp.(*dispatch.Dispatch)
+				require.Equal(t, plan2.ShuffleToRegIndex, d.ShuffleType)
+				sh := d.GetChildren(0).(*shuffle.Shuffle)
+				require.True(t, sh.DrainAllBuckets)
+				require.Equal(t, int32(2), sh.BucketNum)
+				require.Equal(t, listSide && tc.list, sh.CopyNullKey)
+				require.Equal(t, listSide && tc.outer, sh.SendRowMark)
+			}
+			for i, s := range scopes {
+				require.Equal(t, tc.reuse, probes[i] == s)
+				join := s.RootOp.(*hashjoin.HashJoin)
+				require.Equal(t, tc.list, join.NullAwareList)
+				require.Equal(t, tc.outer, join.NullAwareOuter)
+				require.Nil(t, join.Facts, "remote buckets cannot share a process-local list")
+				hb := s.PreScopes[0].RootOp.(*hashbuild.HashBuild)
+				require.Equal(t, tc.outer && tc.right, hb.NullAwareOuter)
+				require.Equal(t, tc.list && !tc.right, hb.TrackNullKeys)
+				if !tc.reuse {
+					check(probes[i], tc.right)
+				}
+				check(builds[i], !tc.right)
+			}
+			require.Equal(t, before, *node.Stats.HashmapStats)
+			require.Equal(t, tc.list, node.NullAwareList)
+			require.Equal(t, tc.outer, node.NullAwareOuter)
+		})
+	}
+}
+
 func TestNullAwareShuffleChoiceIsLocalToLayout(t *testing.T) {
-	c := newCompileForShuffleJoinTest(t, engine.Nodes{{Addr: "cn1:6001", Mcpu: 2}})
+	cn := engine.Node{Addr: "cn1:6001", Mcpu: 2}
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{cn})
 	node := newShuffleJoinTestNode(2)
-	node.JoinType, node.IsRightJoin, node.NullAwareList = plan.Node_ANTI, true, true
-	for _, reuse := range []bool{true, false} {
-		var probes []*Scope
-		if reuse {
-			probes = []*Scope{newShuffleJoinTestScope(t, c.cnList[0], 1), newShuffleJoinTestScope(t, c.cnList[0], 1)}
-		} else {
-			probes = []*Scope{newShuffleJoinTestScope(t, c.cnList[0], 2)}
+	node.JoinType, node.IsRightJoin, node.NullAwareOuter = plan.Node_ANTI, true, true
+	node.Stats.HashmapStats.ShuffleTypeForMultiCN = plan.ShuffleTypeForMultiCN_Hybrid
+	// The same cached plan can see two coordinator buckets, a packed
+	// stream that needs to be split, or receivers on another CN.
+	for _, tc := range []struct {
+		packed, remote, reuse bool
+	}{{false, false, true}, {true, false, false}, {false, true, false}, {false, false, true}} {
+		c.addr = cn.Addr
+		if tc.remote {
+			c.addr = "other:6002"
 		}
-		build := newShuffleJoinTestScope(t, c.cnList[0], 2)
-		scopes, physical := c.newShuffleJoinScopeListAtSides(probes, []*Scope{build}, node, c.cnList, false, true)
-		t.Cleanup(func() { ReleaseScopes(scopes) })
+		var probes []*Scope
+		if tc.packed {
+			probes = []*Scope{newShuffleJoinTestScope(t, cn, 2)}
+		} else {
+			probes = []*Scope{newShuffleJoinTestScope(t, cn, 1), newShuffleJoinTestScope(t, cn, 1)}
+		}
+		child := &plan.Node{Stats: &plan.Stats{Dop: 2}}
+		build := newShuffleJoinTestScope(t, cn, 1)
+		scopes := c.compileDistributedShuffleJoin(node, child, child, probes, []*Scope{build}, c.cnList, false, false)
+		defer ReleaseScopes(scopes)
 		require.Len(t, scopes, 2)
-		require.Equal(t, !reuse, physical.NullAwareList)
-		require.True(t, node.NullAwareList)
+		require.Equal(t, tc.reuse, scopes[0] == probes[0])
+		first := scopes[0].RootOp.(*hashjoin.HashJoin)
+		second := scopes[1].RootOp.(*hashjoin.HashJoin)
+		require.True(t, first.NullAwareOuter && second.NullAwareOuter)
+		if tc.remote {
+			require.Nil(t, first.Facts)
+			require.Nil(t, second.Facts)
+		} else {
+			require.NotNil(t, first.Facts)
+			require.Same(t, first.Facts, second.Facts)
+		}
+		require.Equal(t, plan2.ShuffleToRegIndex, build.RootOp.(*dispatch.Dispatch).ShuffleType)
+		require.Equal(t, plan.ShuffleTypeForMultiCN_Hybrid, node.Stats.HashmapStats.ShuffleTypeForMultiCN)
+		require.Equal(t, plan.ShuffleMethod_Reuse, node.Stats.HashmapStats.ShuffleMethod)
 	}
 }
 
