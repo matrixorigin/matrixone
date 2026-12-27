@@ -11210,11 +11210,18 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		return 0, err
 	}
 	defer cleanup()
+	hasQueryPublicationSource := source != viewStmt.AsSource
+	if scope == nil && obj.PubInfo == nil {
+		source, err = freezeStoredViewStarSelect(builder.GetContext(), source, viewStmt.ColNames, tableDef, viewData, schema, table)
+		if err != nil {
+			return 0, err
+		}
+	}
 	nodeID, err = builder.bindSelect(source, viewCtx, false)
 	if err != nil {
 		return
 	}
-	if source != viewStmt.AsSource {
+	if hasQueryPublicationSource {
 		// The stored view and the QUERY metadata source have independent
 		// bindings. Keep consumer filters on the unified row projection.
 		nodeID = builder.appendNode(&Node{

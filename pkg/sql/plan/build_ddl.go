@@ -89,6 +89,13 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	return mode
 }
 
+func restoreViewStarSourceCols(ctx CompilerContext) ([]string, bool) {
+	if provider, ok := ctx.(interface{ GetRestoreViewStarSourceCols() ([]string, bool) }); ok {
+		return provider.GetRestoreViewStarSourceCols()
+	}
+	return nil, false
+}
+
 func parserSQLModeFromContext(ctx CompilerContext) *string {
 	sqlMode := ""
 	val, err := ctx.ResolveVariable("sql_mode", true, false)
@@ -254,7 +261,16 @@ func genViewTableDef(ctx CompilerContext, dbName, viewName, algorithm string, st
 	}
 
 	mode := restoreViewBindingMode(ctx)
-	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, mode, validate)
+	restoreStarCols, isRestore := restoreViewStarSourceCols(ctx)
+	effectiveStmt := stmt
+	if isRestore && len(restoreStarCols) > 0 {
+		var freezeErr error
+		effectiveStmt, freezeErr = freezeViewStarSelectForRestore(ctx.GetContext(), stmt, restoreStarCols, dbName, viewName)
+		if freezeErr != nil {
+			return nil, freezeErr
+		}
+	}
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(effectiveStmt), false, true, false, mode, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +281,7 @@ func genViewTableDef(ctx CompilerContext, dbName, viewName, algorithm string, st
 		return nil, moerr.NewViewWrongList(ctx.GetContext())
 	}
 	if tree.NormalizeViewCheckOption(checkOption) != "" {
-		if err := validateViewDefinitionForCheckOption(ctx, dbName, viewName, algorithm, stmt, colNames, validSnapshotOf(ctx)); err != nil {
+		if err := validateViewDefinitionForCheckOption(ctx, dbName, viewName, algorithm, effectiveStmt, colNames, validSnapshotOf(ctx)); err != nil {
 			return nil, err
 		}
 	}
@@ -308,12 +324,22 @@ func genViewTableDef(ctx CompilerContext, dbName, viewName, algorithm string, st
 		}
 	}
 
+	var starSourceCols []string
+	if isRestore {
+		if len(restoreStarCols) > 0 {
+			starSourceCols = slices.Clone(restoreStarCols)
+		}
+	} else if _, _, _, _, ok := unwrapSingleSourceStarSelect(stmt); ok && len(query.Headings) == len(projectList) {
+		starSourceCols = append([]string(nil), query.Headings...)
+	}
+
 	viewData, err := json.Marshal(ViewData{
 		Stmt:                    viewSql,
 		DefaultDatabase:         ctx.DefaultDatabase(),
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		CheckOption:             tree.NormalizeViewCheckOption(checkOption),
+		StarSourceCols:          starSourceCols,
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
 		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
@@ -521,7 +547,19 @@ func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, 
 	if snapshot := ctx.GetSnapshot(); IsSnapshotValid(snapshot) {
 		bindCtx.snapshot = snapshot
 	}
-	if _, err := builder.bindSelect(viewSelectSource(stmt.AsSource), bindCtx, true); err != nil {
+	source := stmt.AsSource
+	if restoreStarCols, isRestore := restoreViewStarSourceCols(ctx); isRestore && len(restoreStarCols) > 0 {
+		dbName := string(stmt.Name.SchemaName)
+		if dbName == "" {
+			dbName = ctx.DefaultDatabase()
+		}
+		var err error
+		source, err = freezeViewStarSelectForRestore(ctx.GetContext(), source, restoreStarCols, dbName, string(stmt.Name.ObjectName))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := builder.bindSelect(viewSelectSource(source), bindCtx, true); err != nil {
 		return nil, err
 	}
 	return bindCtx.views, nil

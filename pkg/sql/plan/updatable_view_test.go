@@ -793,9 +793,15 @@ func TestUpdatableViewPlannerRejections(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
 
-		// Stored view schema has 2 cols, but SELECT * FROM nation expands to 4 cols.
-		registerMockUpdatableView(t, ctx, db, "v_stale_schema", "create view v_stale_schema as select * from nation", 921004, []string{"n_nationkey", "n_name"})
-		_, err = buildMockPlanForSQL(t, ctx, "delete from v_stale_schema", false)
+		// Stored view schema has frozen subset [n_nationkey, n_name] while nation has 4 cols:
+		// additive columns must preserve the valid frozen projection, whereas a genuinely missing
+		// original column must still return ErrBadView.
+		registerMockUpdatableView(t, ctx, db, "v_frozen_star", "create view v_frozen_star as select * from nation", 921004, []string{"n_nationkey", "n_name"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_frozen_star", false)
+		require.NoError(t, err)
+
+		registerMockUpdatableView(t, ctx, db, "v_missing_orig_star", "create view v_missing_orig_star as select * from nation", 921005, []string{"n_nationkey", "dropped_col"})
+		_, err = buildMockPlanForSQL(t, ctx, "delete from v_missing_orig_star", false)
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
 	})
@@ -3646,4 +3652,410 @@ func TestUpdatableViewR10dRepeatedUpdateCapturedLikeCollation(t *testing.T) {
 		outerCtx.repeatedUpdateRole = &repeatedUpdateRole{tag: 71, oldWidth: 3}
 		require.Equal(t, "", binder.declared0900ColumnCollation(corr(71, 4)))
 	})
+}
+
+func TestUpdatableViewR11StarViewAdditiveBaseSchema(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool, defExpr *plan.Expr) *plan.ColDef {
+		return &plan.ColDef{
+			Name:    name,
+			Primary: pk,
+			Typ:     plan.Type{Id: int32(types.T_int32), NotNullable: !nullable},
+			Default: &plan.Default{NullAbility: nullable, Expr: defExpr},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid)},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) *plan.TableDef {
+		name2Idx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			name2Idx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+			Pkey:          &plan.PrimaryKeyDef{Names: pkNames, PkeyColName: pkNames[0]},
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+		return td
+	}
+	registerStarView := func(name, ddl string, id uint64, colNames []string, starSourceCols []string) {
+		vd := ViewData{
+			Stmt:                    ddl,
+			DefaultDatabase:         db,
+			RightJoinUsingStarOrder: true,
+			IntegerCastDiagnostics:  true,
+			FreshEpochSemantics:     true,
+		}
+		raw, err := json.Marshal(vd)
+		require.NoError(t, err)
+		if len(starSourceCols) > 0 {
+			var m map[string]any
+			require.NoError(t, json.Unmarshal(raw, &m))
+			m["star_source_cols"] = starSourceCols
+			raw, err = json.Marshal(m)
+			require.NoError(t, err)
+		}
+		cols := make([]*plan.ColDef, 0, len(colNames))
+		name2Idx := make(map[string]int32, len(colNames))
+		for i, cn := range colNames {
+			name2Idx[cn] = int32(i)
+			cols = append(cols, &plan.ColDef{Name: cn, Typ: plan.Type{Id: int32(types.T_int32)}})
+		}
+		td := &plan.TableDef{
+			TblId:         id,
+			DbName:        db,
+			Name:          name,
+			TableType:     catalog.SystemViewRel,
+			Cols:          cols,
+			Name2ColIndex: name2Idx,
+			ViewSql:       &plan.ViewDef{View: string(raw)},
+		}
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+
+	// Base table starts with (id, x) at view creation time.
+	registerTable("r11_t", 995001, []*plan.ColDef{
+		intCol("id", true, false, nil),
+		intCol("x", false, true, nil),
+		rowIDCol,
+	})
+	registerStarView("r11_v_exp", "create view r11_v_exp as select id, x from r11_t where x > 0 with check option", 995101, []string{"id", "x"}, nil)
+	registerStarView("r11_v_star", "create view r11_v_star as select * from r11_t where x > 0 with check option", 995102, []string{"id", "x"}, nil)
+	registerStarView("r11_v_qstar", "create view r11_v_qstar as select r11_t.* from r11_t where x > 0 with check option", 995103, []string{"id", "x"}, nil)
+	registerStarView("r11_v_mix", "create view r11_v_mix as select id as id_copy, r11_t.*, x + 1 as x1 from r11_t", 995104, []string{"id_copy", "id", "x", "x1"}, nil)
+	registerStarView("r11_v_chain", "create view r11_v_chain as select * from r11_v_star where x < 100 with cascaded check option", 995105, []string{"id", "x"}, nil)
+	registerStarView("r11_v_cols", "create view r11_v_cols (cid, cx) as select * from r11_t where x > 0 with check option", 995106, []string{"cid", "cx"}, []string{"id", "x"})
+	registerStarView("r11_v_cols_legacy", "create view r11_v_cols_legacy (cid, cx) as select * from r11_t", 995107, []string{"cid", "cx"}, nil)
+
+	// Verify DDL builder persists star_source_cols strictly for single-source star views
+	// (including plain SELECT * and explicit-column-list star views), and omits it for
+	// explicit non-star views and multi-table JOIN views.
+	t.Run("DDL builder freezes star_source_cols strictly for single-source star views", func(t *testing.T) {
+		p, err := buildMockPlanForSQL(t, ctx, "create view r11_ddl_cols (cid, cx) as select * from r11_t where x > 0 with check option", false)
+		require.NoError(t, err)
+		var vd map[string]any
+		require.NoError(t, json.Unmarshal([]byte(p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &vd))
+		require.Equal(t, []any{"id", "x"}, vd["star_source_cols"])
+
+		pPlain, err := buildMockPlanForSQL(t, ctx, "create view r11_ddl_star as select * from r11_t where x > 0 with check option", false)
+		require.NoError(t, err)
+		var vdPlain map[string]any
+		require.NoError(t, json.Unmarshal([]byte(pPlain.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &vdPlain))
+		require.Equal(t, []any{"id", "x"}, vdPlain["star_source_cols"])
+
+		pExp, err := buildMockPlanForSQL(t, ctx, "create view r11_ddl_exp as select id, x from r11_t", false)
+		require.NoError(t, err)
+		var vdExp map[string]any
+		require.NoError(t, json.Unmarshal([]byte(pExp.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &vdExp))
+		_, hasExp := vdExp["star_source_cols"]
+		require.False(t, hasExp, "non-star view must omit star_source_cols")
+
+		pJoin, err := buildMockPlanForSQL(t, ctx, "create view r11_ddl_join as select a.* from r11_t a join r11_t b on a.id = b.id", false)
+		require.NoError(t, err)
+		var vdJoin map[string]any
+		require.NoError(t, json.Unmarshal([]byte(pJoin.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &vdJoin))
+		_, hasJoin := vdJoin["star_source_cols"]
+		require.False(t, hasJoin, "multi-table JOIN star view must omit star_source_cols")
+	})
+
+	t.Run("legacy renamed star view without star_source_cols refuses writes even on unchanged schema", func(t *testing.T) {
+		// Unchanged 2-col table: legacy read still works, but writes conservatively refuse (ErrBadView).
+		pSel, err := buildMockPlanForSQL(t, ctx, "select * from r11_v_cols_legacy", false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"cid", "cx"}, pSel.GetQuery().GetHeadings())
+
+		_, err = buildMockPlanForSQL(t, ctx, "update r11_v_cols_legacy set cx = 99 where cid = 1", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+		_, err = buildMockPlanForSQL(t, ctx, "delete from r11_v_cols_legacy where cid = 1", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+	})
+
+	// Simulate additive base-table evolution: ADD COLUMN extra_first INT NULL FIRST, ADD COLUMN extra INT NULL, ADD COLUMN extra_def INT NOT NULL DEFAULT 7.
+	registerTable("r11_t", 995001, []*plan.ColDef{
+		intCol("extra_first", false, true, nil),
+		intCol("id", true, false, nil),
+		intCol("x", false, true, nil),
+		intCol("extra", false, true, nil),
+		intCol("extra_def", false, false, makePlan2Int32ConstExprWithType(7)),
+		rowIDCol,
+	})
+
+	t.Run("read, DDL, and write share identical frozen projection after additive base columns (including FIRST)", func(t *testing.T) {
+		// Read path matches frozen 2-column schema for both plain star and explicit-column-list star views.
+		for _, tc := range []struct {
+			view string
+			want []string
+		}{
+			{"r11_v_exp", []string{"id", "x"}},
+			{"r11_v_star", []string{"id", "x"}},
+			{"r11_v_qstar", []string{"id", "x"}},
+			{"r11_v_chain", []string{"id", "x"}},
+			{"r11_v_cols", []string{"cid", "cx"}},
+		} {
+			pSel, err := buildMockPlanForSQL(t, ctx, "select * from "+tc.view, false)
+			require.NoError(t, err, tc.view)
+			require.Equal(t, tc.want, pSel.GetQuery().GetHeadings(), "SELECT * headings mismatch for %s", tc.view)
+		}
+
+		// INSERT INTO star_view SELECT * FROM star_view and joined self-DELETE on renamed star view both succeed.
+		for _, sql := range []string{
+			"insert into r11_v_star select * from r11_v_star where id = 99",
+			"delete a from r11_v_cols a join r11_v_cols b on a.cid = b.cid",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p.GetQuery(), sql)
+		}
+
+		// Creating a child SELECT * WITH CHECK OPTION view over frozen star view freezes 2 cols (not 5)
+		// and rejects selecting newly added hidden column `extra`.
+		pChild, err := buildMockPlanForSQL(t, ctx, "create view r11_v_child_star as select * from r11_v_star where x > 5 with check option", false)
+		require.NoError(t, err)
+		childCols := visibleColsOfTableDef(pChild.GetDdl().GetCreateView().GetTableDef())
+		require.Len(t, childCols, 2)
+		require.Equal(t, "id", childCols[0].Name)
+		require.Equal(t, "x", childCols[1].Name)
+
+		_, err = buildMockPlanForSQL(t, ctx, "create view r11_v_bad_extra as select id, extra from r11_v_star where x > 5 with check option", false)
+		require.Error(t, err, "added base column must not leak into child view over frozen star view")
+
+		for _, v := range []string{"r11_v_exp", "r11_v_star", "r11_v_qstar", "r11_v_chain"} {
+			for _, sql := range []string{
+				"insert into " + v + " values (1, 10)",
+				"insert into " + v + " (id, x) values (2, 20)",
+				"replace into " + v + " values (1, 15)",
+				"insert into " + v + " values (1, 10) on duplicate key update x = x + 1",
+				"update " + v + " set x = 25 where id = 1",
+				"delete from " + v + " where id = 1",
+			} {
+				p, err := buildMockPlanForSQL(t, ctx, sql, false)
+				require.NoError(t, err, "%s on %s", sql, v)
+				require.NotNil(t, p.GetQuery(), "%s on %s", sql, v)
+			}
+			// Newly added base columns stay hidden from the frozen view namespace.
+			for _, badSQL := range []string{
+				"insert into " + v + " (id, x, extra) values (3, 30, 1)",
+				"update " + v + " set extra = 1 where id = 1",
+				"delete from " + v + " where extra is null",
+			} {
+				_, err := buildMockPlanForSQL(t, ctx, badSQL, false)
+				require.Error(t, err, badSQL)
+			}
+		}
+
+		// Explicit-column-list star view with persisted star_source_cols survives ADD COLUMN FIRST.
+		for _, sql := range []string{
+			"insert into r11_v_cols values (1, 10)",
+			"update r11_v_cols set cx = 20 where cid = 1",
+			"delete from r11_v_cols where cid = 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p.GetQuery(), sql)
+		}
+
+		// Mixed star + derived view remains updatable on direct column x and rejects derived x1 / duplicate INSERT.
+		p, err := buildMockPlanForSQL(t, ctx, "update r11_v_mix set x = 30 where id = 1", false)
+		require.NoError(t, err)
+		require.NotNil(t, p.GetQuery())
+		_, err = buildMockPlanForSQL(t, ctx, "update r11_v_mix set x1 = 5 where id = 1", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+		_, err = buildMockPlanForSQL(t, ctx, "insert into r11_v_mix (id, x) values (1, 10)", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+
+		// Creating a new explicit WITH CHECK OPTION view over the frozen star view succeeds.
+		_, err = buildMockPlanForSQL(t, ctx, "create view r11_v_over_star as select id, x from r11_v_star where x > 5 with check option", false)
+		require.NoError(t, err)
+
+		// Legacy renamed star view without star_source_cols still rejects safely on base count drift.
+		_, err = buildMockPlanForSQL(t, ctx, "delete from r11_v_cols_legacy where cid = 1", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+	})
+
+	t.Run("reordered underlying view keeps read and write bound to identical source columns", func(t *testing.T) {
+		registerTable("r11_ord_t", 995003, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("a", false, true, nil),
+			intCol("b", false, true, nil),
+			rowIDCol,
+		})
+		// v1 initially exposes (id, a, b); v2(k,p,q) freezes star_source_cols=[id,a,b]; w filters p > 0.
+		// Then v1 is altered to (id, b, a).
+		registerStarView("r11_ord_v1", "create view r11_ord_v1 as select id, b, a from r11_ord_t", 995301, []string{"id", "b", "a"}, nil)
+		registerStarView("r11_ord_v2", "create view r11_ord_v2 (k, p, q) as select * from r11_ord_v1", 995302, []string{"k", "p", "q"}, []string{"id", "a", "b"})
+		registerStarView("r11_ord_w", "create view r11_ord_w as select * from r11_ord_v2 where p > 0 with cascaded check option", 995303, []string{"k", "p", "q"}, []string{"k", "p", "q"})
+
+		findScanGTColPos := func(q *plan.Query) []int32 {
+			var cols []int32
+			var walk func(*plan.Expr)
+			walk = func(e *plan.Expr) {
+				if e == nil {
+					return
+				}
+				if fn := e.GetF(); fn != nil {
+					if fn.Func.GetObjName() == ">" && len(fn.Args) == 2 {
+						if c := fn.Args[0].GetCol(); c != nil {
+							cols = append(cols, c.ColPos)
+						}
+					}
+					for _, a := range fn.Args {
+						walk(a)
+					}
+				}
+			}
+			for _, n := range q.Nodes {
+				if n != nil && n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.Name == "r11_ord_t" {
+					for _, f := range n.FilterList {
+						walk(f)
+					}
+				}
+			}
+			return cols
+		}
+
+		pSel, err := buildMockPlanForSQL(t, ctx, "select k from r11_ord_w", false)
+		require.NoError(t, err)
+		pDel, err := buildMockPlanForSQL(t, ctx, "delete from r11_ord_w", false)
+		require.NoError(t, err)
+		// Column `a` is at ColPos=1 on r11_ord_t (whereas `b` is ColPos=2).
+		require.Equal(t, []int32{1}, findScanGTColPos(pSel.GetQuery()), "SELECT k FROM w must filter on column a (ColPos=1), not b")
+		require.Equal(t, []int32{1}, findScanGTColPos(pDel.GetQuery()), "DELETE FROM w must filter on column a (ColPos=1), not b")
+	})
+
+	t.Run("additive NOT NULL column without default blocks INSERT but allows UPDATE and DELETE", func(t *testing.T) {
+		registerTable("r11_t_req", 995002, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("x", false, true, nil),
+			intCol("req", false, false, nil),
+			rowIDCol,
+		})
+		registerStarView("r11_v_req_exp", "create view r11_v_req_exp as select id, x from r11_t_req", 995201, []string{"id", "x"}, nil)
+		registerStarView("r11_v_req_star", "create view r11_v_req_star as select * from r11_t_req", 995202, []string{"id", "x"}, nil)
+
+		for _, v := range []string{"r11_v_req_exp", "r11_v_req_star"} {
+			_, err := buildMockPlanForSQL(t, ctx, "insert into "+v+" values (1, 10)", false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+			_, err = buildMockPlanForSQL(t, ctx, "update "+v+" set x = 20 where id = 1", false)
+			require.NoError(t, err, v)
+			_, err = buildMockPlanForSQL(t, ctx, "delete from "+v+" where id = 1", false)
+			require.NoError(t, err, v)
+		}
+	})
+
+	t.Run("genuinely dropped original column, legacy equal-width swap, and malformed star_source_cols return errors", func(t *testing.T) {
+		// Drop x and add y: column count stays 2, but original frozen column x is missing.
+		registerTable("r11_t", 995001, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("y", false, true, nil),
+			rowIDCol,
+		})
+		for _, v := range []string{"r11_v_exp", "r11_v_star", "r11_v_qstar", "r11_v_chain", "r11_v_cols", "r11_v_cols_legacy", "r11_v_mix"} {
+			_, err := buildMockPlanForSQL(t, ctx, "delete from "+v, false)
+			require.Error(t, err, v)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "%s: %v", v, err)
+		}
+		// Read path also rejects dropped column on frozen star views (never silently serves y as x).
+		for _, v := range []string{"r11_v_star", "r11_v_qstar", "r11_v_cols"} {
+			_, err := buildMockPlanForSQL(t, ctx, "select * from "+v, false)
+			require.Error(t, err, "SELECT * FROM %s must reject dropped original column x", v)
+		}
+
+		// Malformed non-empty star_source_cols (wrong length or blank entry) must never silently degrade.
+		registerStarView("r11_v_bad_arr", "create view r11_v_bad_arr (cid, cx) as select * from r11_t", 995297, []string{"cid", "cx"}, []string{"id"})
+		registerStarView("r11_v_blank_arr", "create view r11_v_blank_arr (cid, cx) as select * from r11_t", 995298, []string{"cid", "cx"}, []string{"id", " "})
+		for _, v := range []string{"r11_v_bad_arr", "r11_v_blank_arr"} {
+			_, err := buildMockPlanForSQL(t, ctx, "delete from "+v, false)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "%s delete: %v", v, err)
+			_, err = buildMockPlanForSQL(t, ctx, "select * from "+v, false)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "%s select: %v", v, err)
+		}
+
+		// Malformed stored schema (non-star count exceeds storedCols) also returns ErrBadView.
+		registerStarView("r11_v_bad_count", "create view r11_v_bad_count as select id, * from r11_t", 995299, []string{"id"}, nil)
+		_, err := buildMockPlanForSQL(t, ctx, "delete from r11_v_bad_count", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
+	})
+
+	t.Run("restore and clone replay freezes star_source_cols and refuses broken replacement columns", func(t *testing.T) {
+		// Widened table: replay with persisted star_source_cols=[id,x] succeeds without 1353 and preserves [id,x].
+		registerTable("r11_t", 995001, []*plan.ColDef{
+			intCol("extra_first", false, true, nil),
+			intCol("id", true, false, nil),
+			intCol("x", false, true, nil),
+			rowIDCol,
+		})
+		rcWidened := &r11RestoreStarMockContext{crossDBMockContext: ctx, starCols: []string{"id", "x"}}
+		pOk, err := buildMockPlanForSQL(t, rcWidened, "create view r11_restored_cols (cid, cx) as select * from r11_t where x > 0 with check option", false)
+		require.NoError(t, err)
+		restoredCols := visibleColsOfTableDef(pOk.GetDdl().GetCreateView().GetTableDef())
+		require.Len(t, restoredCols, 2)
+		var vd map[string]any
+		require.NoError(t, json.Unmarshal([]byte(pOk.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &vd))
+		require.Equal(t, []any{"id", "x"}, vd["star_source_cols"])
+
+		// Legacy restore (no star_source_cols) must NOT fabricate fresh star_source_cols.
+		registerTable("r11_t", 995001, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("y", false, true, nil),
+			rowIDCol,
+		})
+		rcLegacy := &r11RestoreStarMockContext{crossDBMockContext: ctx, starCols: nil}
+		pLeg, err := buildMockPlanForSQL(t, rcLegacy, "create view r11_restored_legacy (cid, cx) as select * from r11_t", false)
+		require.NoError(t, err)
+		var vdLeg map[string]any
+		require.NoError(t, json.Unmarshal([]byte(pLeg.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &vdLeg))
+		_, hasLegStar := vdLeg["star_source_cols"]
+		require.False(t, hasLegStar, "legacy restore without star_source_cols must not fabricate star_source_cols")
+
+		// Broken replacement table (id, y): replay with persisted star_source_cols=[id,x] MUST fail on both DDL and dependency collection!
+		rcBroken := &r11RestoreStarMockContext{crossDBMockContext: ctx, starCols: []string{"id", "x"}}
+		_, err = buildMockPlanForSQL(t, rcBroken, "create view r11_restored_broken (cid, cx) as select * from r11_t", false)
+		require.Error(t, err, "restore/clone must reject dropped original column x instead of rebinding to y")
+
+		stmts, parseErr := parsers.Parse(t.Context(), dialect.MYSQL, "create view r11_restored_broken (cid, cx) as select * from r11_t", 1)
+		require.NoError(t, parseErr)
+		defer func() {
+			for _, s := range stmts {
+				s.Free()
+			}
+		}()
+		_, depErr := CollectRestoreViewDependencies(rcBroken, stmts[0].(*tree.CreateView), nil, nil)
+		require.Error(t, depErr, "CollectRestoreViewDependencies must reject dropped original column x")
+	})
+}
+
+type r11RestoreStarMockContext struct {
+	*crossDBMockContext
+	starCols []string
+}
+
+func (c *r11RestoreStarMockContext) GetRestoreViewStarSourceCols() ([]string, bool) {
+	return append([]string(nil), c.starCols...), true
 }

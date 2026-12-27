@@ -2005,5 +2005,263 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 				where a.id = 1`)
 			require.Equal(t, [][2]int{{1, 1}, {2, 0}}, queryIDHit(t))
 		})
+
+		t.Run("r11_additive_base_schema_explicit_vs_star_views", func(t *testing.T) {
+			queryBaseRows := func(t *testing.T) [][5]string {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, "select coalesce(cast(extra_first as varchar), 'NULL'), id, x, coalesce(cast(extra as varchar), 'NULL'), extra_def from r11_t order by id")
+				require.NoError(t, err)
+				defer rows.Close()
+				var out [][5]string
+				for rows.Next() {
+					var r [5]string
+					require.NoError(t, rows.Scan(&r[0], &r[1], &r[2], &r[3], &r[4]))
+					out = append(out, r)
+				}
+				require.NoError(t, rows.Err())
+				return out
+			}
+
+			// 1. Create base table and explicit-column vs star views BEFORE additive ALTER TABLE.
+			exec(t, "create table r11_t (id int primary key, x int)")
+			exec(t, "create view r11_v_exp as select id, x from r11_t where x > 0 with check option")
+			exec(t, "create view r11_v_star as select * from r11_t where x > 0 with check option")
+			exec(t, "create view r11_v_qstar as select r11_t.* from r11_t where x > 0 with check option")
+			exec(t, "create view r11_v_cols (cid, cx) as select * from r11_t where x > 0 with check option")
+			exec(t, "create view r11_v_mix as select *, x + 1 as x1 from r11_t")
+			exec(t, "create view r11_v_chain as select * from r11_v_star where x < 100 with cascaded check option")
+
+			// Additive schema changes: trailing nullable, trailing NOT NULL DEFAULT, and leading FIRST nullable.
+			exec(t, "alter table r11_t add column extra int null")
+			exec(t, "alter table r11_t add column extra_def int not null default 7")
+			exec(t, "alter table r11_t add column extra_first int null first")
+
+			// Both explicit-column and all star views continue supporting INSERT, UPDATE, DELETE, REPLACE, ODKU, and CHECK OPTION.
+			exec(t, "insert into r11_v_exp values (1, 10)")
+			exec(t, "insert into r11_v_star values (2, 20)")
+			exec(t, "insert into r11_v_qstar (id, x) values (3, 30)")
+			exec(t, "insert into r11_v_cols values (4, 40)")
+			exec(t, "insert into r11_v_chain values (5, 50)")
+			require.Equal(t, [][5]string{
+				{"NULL", "1", "10", "NULL", "7"},
+				{"NULL", "2", "20", "NULL", "7"},
+				{"NULL", "3", "30", "NULL", "7"},
+				{"NULL", "4", "40", "NULL", "7"},
+				{"NULL", "5", "50", "NULL", "7"},
+			}, queryBaseRows(t))
+
+			// Read/DDL/Write unification: SELECT * on frozen star views & explicit-column-list star views
+			// returns exact 2 creation-time columns (no extra columns leaked, no 1353 error).
+			queryTwoColView := func(t *testing.T, q string) ([]string, [][2]int) {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				cols, err := rows.Columns()
+				require.NoError(t, err, q)
+				var out [][2]int
+				for rows.Next() {
+					var a, b int
+					require.NoError(t, rows.Scan(&a, &b), q)
+					out = append(out, [2]int{a, b})
+				}
+				require.NoError(t, rows.Err(), q)
+				return cols, out
+			}
+			wantFiveRows := [][2]int{{1, 10}, {2, 20}, {3, 30}, {4, 40}, {5, 50}}
+			starCols, starRows := queryTwoColView(t, "select * from r11_v_star order by id")
+			require.Equal(t, []string{"id", "x"}, starCols)
+			require.Equal(t, wantFiveRows, starRows)
+			namedCols, namedRows := queryTwoColView(t, "select * from r11_v_cols order by cid")
+			require.Equal(t, []string{"cid", "cx"}, namedCols)
+			require.Equal(t, wantFiveRows, namedRows)
+
+			// INSERT INTO star_view SELECT * FROM star_view succeeds (matching 2-col frozen schema).
+			exec(t, "insert into r11_v_star select * from r11_v_star where id = 99")
+
+			// Child SELECT * WITH CHECK OPTION view created AFTER ADD COLUMN freezes 2 cols and works for DML.
+			exec(t, "create view r11_v_post_child as select * from r11_v_star where x > 0 with check option")
+			postCols, postRows := queryTwoColView(t, "select * from r11_v_post_child order by id")
+			require.Equal(t, []string{"id", "x"}, postCols)
+			require.Equal(t, wantFiveRows, postRows)
+			exec(t, "update r11_v_post_child set x = 21 where id = 2")
+			require.Equal(t, 21, queryInt(t, "select x from r11_t where id = 2"))
+			exec(t, "update r11_v_post_child set x = 20 where id = 2")
+			require.Error(t, execErr("create view r11_v_bad_extra as select id, extra from r11_v_star where x > 0 with check option"))
+
+			// WITH CHECK OPTION remains enforced on both explicit and star views.
+			requireMySQLErr(t, execErr("insert into r11_v_exp values (10, -1)"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r11_v_star values (11, -1)"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r11_v_qstar values (12, -1)"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r11_v_cols values (13, -1)"), 1369, "HY000")
+			requireMySQLErr(t, execErr("insert into r11_v_chain values (14, 150)"), 1369, "HY000")
+
+			// UPDATE, ODKU, REPLACE, and DELETE work consistently across explicit and star views.
+			exec(t, "update r11_v_exp set x = 11 where id = 1")
+			exec(t, "update r11_v_star set x = 22 where id = 2")
+			exec(t, "insert into r11_v_qstar values (3, 30) on duplicate key update x = 33")
+			exec(t, "update r11_v_cols set cx = 44 where cid = 4")
+			exec(t, "replace into r11_v_chain values (5, 55)")
+			exec(t, "update r11_v_mix set x = 23 where id = 2")
+			requireMySQLErr(t, execErr("update r11_v_mix set x1 = 99 where id = 2"), 1288, "HY000")
+			require.Equal(t, [][5]string{
+				{"NULL", "1", "11", "NULL", "7"},
+				{"NULL", "2", "23", "NULL", "7"},
+				{"NULL", "3", "33", "NULL", "7"},
+				{"NULL", "4", "44", "NULL", "7"},
+				{"NULL", "5", "55", "NULL", "7"},
+			}, queryBaseRows(t))
+
+			// Newly added base columns are NOT exposed through frozen star view DML.
+			require.Error(t, execErr("insert into r11_v_star (id, x, extra) values (9, 9, 1)"))
+			require.Error(t, execErr("update r11_v_star set extra = 1 where id = 2"))
+			require.Error(t, execErr("delete from r11_v_star where extra is null"))
+
+			// Joined self-DELETE on renamed star view (target + read-side view) succeeds without 1353.
+			exec(t, "delete a from r11_v_cols a join r11_v_cols b on a.cid = b.cid where a.cid = 4")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r11_t where id = 4"))
+
+			exec(t, "delete from r11_v_exp where id = 1")
+			exec(t, "delete from r11_v_star where id = 2")
+			exec(t, "delete from r11_v_qstar where id = 3")
+			exec(t, "delete from r11_v_chain where id = 5")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r11_t"))
+
+			// 2. Additive NOT NULL column without default blocks INSERT (1471) while keeping UPDATE/DELETE working.
+			exec(t, "create table r11_t_req (id int primary key, x int)")
+			exec(t, "create view r11_v_req_exp as select id, x from r11_t_req")
+			exec(t, "create view r11_v_req_star as select * from r11_t_req")
+			exec(t, "alter table r11_t_req add column req int not null")
+			exec(t, "insert into r11_t_req values (1, 10, 100), (2, 20, 200)")
+
+			requireMySQLErr(t, execErr("insert into r11_v_req_exp values (3, 30)"), 1471, "HY000")
+			requireMySQLErr(t, execErr("insert into r11_v_req_star values (3, 30)"), 1471, "HY000")
+			exec(t, "update r11_v_req_exp set x = 11 where id = 1")
+			exec(t, "update r11_v_req_star set x = 22 where id = 2")
+			require.Equal(t, 11, queryInt(t, "select x from r11_t_req where id = 1"))
+			require.Equal(t, 22, queryInt(t, "select x from r11_t_req where id = 2"))
+			exec(t, "delete from r11_v_req_exp where id = 1")
+			exec(t, "delete from r11_v_req_star where id = 2")
+			require.Equal(t, 0, queryInt(t, "select count(*) from r11_t_req"))
+
+			// 3. Dropping an original frozen column (even after adding a replacement column to match count)
+			// must still reject writes AND reads on both explicit and star views.
+			exec(t, "create table r11_t_drop (id int primary key, x int)")
+			exec(t, "create view r11_v_drop_exp as select id, x from r11_t_drop")
+			exec(t, "create view r11_v_drop_star as select * from r11_t_drop")
+			exec(t, "create view r11_v_drop_cols (cid, cx) as select * from r11_t_drop")
+			exec(t, "alter table r11_t_drop drop column x")
+			exec(t, "alter table r11_t_drop add column y int")
+
+			requireMySQLErr(t, execErr("delete from r11_v_drop_exp"), 1356, "HY000")
+			requireMySQLErr(t, execErr("delete from r11_v_drop_star"), 1356, "HY000")
+			requireMySQLErr(t, execErr("delete from r11_v_drop_cols"), 1356, "HY000")
+			require.Error(t, execErr("select * from r11_v_drop_star"))
+			require.Error(t, execErr("select * from r11_v_drop_cols"))
+
+			// 4. Reordered underlying view columns: SELECT, INSERT, UPDATE, CHECK OPTION, and DELETE
+			// must agree on exact column identity (p -> a, q -> b) even after ALTER VIEW v1 reorders (id, b, a).
+			queryTriple := func(t *testing.T, q string) [][3]int {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var out [][3]int
+				for rows.Next() {
+					var a, b, c int
+					require.NoError(t, rows.Scan(&a, &b, &c), q)
+					out = append(out, [3]int{a, b, c})
+				}
+				require.NoError(t, rows.Err(), q)
+				return out
+			}
+			exec(t, "create table r11_ord_t (id int primary key, a int, b int)")
+			exec(t, "insert into r11_ord_t values (1, -10, 20), (2, 20, -10)")
+			exec(t, "create view r11_ord_v1 as select id, a, b from r11_ord_t")
+			exec(t, "create view r11_ord_v2 (k, p, q) as select * from r11_ord_v1")
+			exec(t, "create view r11_ord_w as select * from r11_ord_v2 where p > 0 with cascaded check option")
+			exec(t, "alter view r11_ord_v1 as select id, b, a from r11_ord_t")
+
+			// SELECT and UPDATE both see row 2 (a=20 > 0) as the sole visible row in r11_ord_w.
+			require.Equal(t, [][3]int{{2, 20, -10}}, queryTriple(t, "select k, p, q from r11_ord_w order by k"))
+			exec(t, "update r11_ord_w set q = 77")
+			require.Equal(t, [][3]int{{1, -10, 20}, {2, 20, 77}}, queryTriple(t, "select id, a, b from r11_ord_t order by id"))
+			require.Equal(t, [][3]int{{2, 20, 77}}, queryTriple(t, "select k, p, q from r11_ord_w order by k"))
+
+			// INSERT through w remains visible through SELECT on w (same p=a predicate).
+			exec(t, "insert into r11_ord_w values (3, 5, -5)")
+			require.Equal(t, [][3]int{{2, 20, 77}, {3, 5, -5}}, queryTriple(t, "select k, p, q from r11_ord_w order by k"))
+
+			// Joined DELETE and simple DELETE delete exact same rows visible via SELECT.
+			exec(t, "create table r11_ord_ids (id int primary key)")
+			exec(t, "insert into r11_ord_ids values (1), (2)")
+			exec(t, "delete r11_ord_w from r11_ord_w join r11_ord_ids on r11_ord_ids.id = r11_ord_w.k")
+			require.Equal(t, [][3]int{{1, -10, 20}, {3, 5, -5}}, queryTriple(t, "select id, a, b from r11_ord_t order by id"))
+			exec(t, "delete from r11_ord_w")
+			require.Equal(t, [][3]int{{1, -10, 20}}, queryTriple(t, "select id, a, b from r11_ord_t order by id"))
+
+			// 5. Database CLONE and SNAPSHOT RESTORE preserve frozen star_source_cols:
+			//    - Valid additive-column views clone/restore with identical 2-col frozen schema & writes.
+			//    - Broken views (DROP x + ADD y) fail clone/restore rather than rebinding c2 -> y.
+			defer func() {
+				cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+				defer stop()
+				_, _ = db.ExecContext(cleanup, "use uv_db1")
+				_, _ = db.ExecContext(cleanup, "drop snapshot if exists r11_sp_ok")
+				_, _ = db.ExecContext(cleanup, "drop snapshot if exists r11_sp_bad")
+				_, _ = db.ExecContext(cleanup, "drop database if exists r11_clone_ok_dst")
+				_, _ = db.ExecContext(cleanup, "drop database if exists r11_clone_ok_src")
+				_, _ = db.ExecContext(cleanup, "drop database if exists r11_clone_bad_dst")
+				_, _ = db.ExecContext(cleanup, "drop database if exists r11_clone_bad_src")
+			}()
+			exec(t, "drop snapshot if exists r11_sp_ok")
+			exec(t, "drop snapshot if exists r11_sp_bad")
+			exec(t, "drop database if exists r11_clone_ok_dst")
+			exec(t, "drop database if exists r11_clone_ok_src")
+			exec(t, "drop database if exists r11_clone_bad_dst")
+			exec(t, "drop database if exists r11_clone_bad_src")
+
+			exec(t, "create database r11_clone_ok_src")
+			exec(t, "create table r11_clone_ok_src.t (id int primary key, x int)")
+			exec(t, "create view r11_clone_ok_src.plain_v as select * from r11_clone_ok_src.t")
+			exec(t, "create view r11_clone_ok_src.named_v (cid, cx) as select t.* from r11_clone_ok_src.t where x > 0 with check option")
+			exec(t, "alter table r11_clone_ok_src.t add column extra int default 7 first")
+			exec(t, "insert into r11_clone_ok_src.named_v values (1, 10)")
+
+			exec(t, "create database r11_clone_ok_dst clone r11_clone_ok_src")
+			cCols, cRows := queryTwoColView(t, "select * from r11_clone_ok_dst.plain_v order by id")
+			require.Equal(t, []string{"id", "x"}, cCols)
+			require.Equal(t, [][2]int{{1, 10}}, cRows)
+			cnCols, cnRows := queryTwoColView(t, "select * from r11_clone_ok_dst.named_v order by cid")
+			require.Equal(t, []string{"cid", "cx"}, cnCols)
+			require.Equal(t, [][2]int{{1, 10}}, cnRows)
+			exec(t, "insert into r11_clone_ok_dst.named_v values (2, 20)")
+			requireMySQLErr(t, execErr("insert into r11_clone_ok_dst.named_v values (3, -5)"), 1369, "HY000")
+			require.Equal(t, [][3]int{{7, 1, 10}, {7, 2, 20}}, queryTriple(t, "select extra, id, x from r11_clone_ok_dst.t order by id"))
+
+			exec(t, "create snapshot r11_sp_ok for database r11_clone_ok_src")
+			exec(t, "insert into r11_clone_ok_src.named_v values (9, 90)")
+			exec(t, "restore database r11_clone_ok_src{snapshot='r11_sp_ok'}")
+			rsCols, rsRows := queryTwoColView(t, "select * from r11_clone_ok_src.named_v order by cid")
+			require.Equal(t, []string{"cid", "cx"}, rsCols)
+			require.Equal(t, [][2]int{{1, 10}}, rsRows)
+			exec(t, "insert into r11_clone_ok_src.named_v values (2, 20)")
+			require.Equal(t, [][3]int{{7, 1, 10}, {7, 2, 20}}, queryTriple(t, "select extra, id, x from r11_clone_ok_src.t order by id"))
+
+			// Broken view (DROP x + ADD y): source rejects 1356, and CLONE / RESTORE must fail rather than rebind c2 -> y.
+			exec(t, "create database r11_clone_bad_src")
+			exec(t, "create table r11_clone_bad_src.t (id int primary key, x int)")
+			exec(t, "create view r11_clone_bad_src.v (c1, c2) as select * from r11_clone_bad_src.t")
+			exec(t, "alter table r11_clone_bad_src.t drop column x")
+			exec(t, "alter table r11_clone_bad_src.t add column y int")
+			exec(t, "insert into r11_clone_bad_src.t values (1, 8)")
+			requireMySQLErr(t, execErr("update r11_clone_bad_src.v set c2 = 99 where c1 = 1"), 1356, "HY000")
+			require.Equal(t, 8, queryInt(t, "select y from r11_clone_bad_src.t where id = 1"))
+			require.Error(t, execErr("create database r11_clone_bad_dst clone r11_clone_bad_src"))
+			exec(t, "create snapshot r11_sp_bad for database r11_clone_bad_src")
+			require.Error(t, execErr("restore database r11_clone_bad_src{snapshot='r11_sp_bad'}"))
+			require.Equal(t, 8, queryInt(t, "select y from r11_clone_bad_src.t where id = 1"))
+			exec(t, "use uv_db1")
+		})
 	})
 }

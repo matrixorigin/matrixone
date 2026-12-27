@@ -845,6 +845,90 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 	}
 }
 
+type restoreViewStarColsCaptureExec struct {
+	*backgroundExecTest
+	compiler  *TxnCompilerContext
+	hasMethod bool
+	gotCols   []string
+	isRestore bool
+}
+
+func (b *restoreViewStarColsCaptureExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
+	settings, _ := ctx.Value(restoreViewCreationKey{}).(*restoreViewCreationSettings)
+	b.compiler.SetExecCtx(&ExecCtx{input: &UserInput{restoreView: settings}})
+	defer b.compiler.SetExecCtx(nil)
+	var iface any = b.compiler
+	if p, ok := iface.(interface{ GetRestoreViewStarSourceCols() ([]string, bool) }); ok {
+		b.hasMethod = true
+		b.gotCols, b.isRestore = p.GetRestoreViewStarSourceCols()
+	}
+	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
+}
+
+func TestViewRestoreAndClonePreserveStarSourceCols(t *testing.T) {
+	viewDefMap := map[string]any{
+		"Stmt":             "create view v(c1, c2) as select * from src.t",
+		"DefaultDatabase":  "src",
+		"star_source_cols": []string{"id", "x"},
+	}
+	rawWithStar, err := json.Marshal(viewDefMap)
+	require.NoError(t, err)
+
+	legacyRaw, err := json.Marshal(map[string]any{
+		"Stmt":            "create view v(c1, c2) as select * from src.t",
+		"DefaultDatabase": "src",
+	})
+	require.NoError(t, err)
+
+	t.Run("snapshot restore carries persisted star_source_cols", func(t *testing.T) {
+		v := &tableInfo{dbName: "src", tblName: "v", typ: view, viewDef: string(rawWithStar)}
+		require.NoError(t, v.loadViewCreation(t.Context()))
+
+		bh := &restoreViewStarColsCaptureExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext("src")}
+		bh.init()
+		require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, v))
+		require.True(t, bh.hasMethod, "TxnCompilerContext must expose GetRestoreViewStarSourceCols")
+		require.True(t, bh.isRestore)
+		require.Equal(t, []string{"id", "x"}, bh.gotCols)
+
+		// Outside restore, GetRestoreViewStarSourceCols reports (nil, false).
+		var iface any = bh.compiler
+		p := iface.(interface{ GetRestoreViewStarSourceCols() ([]string, bool) })
+		cols, restoring := p.GetRestoreViewStarSourceCols()
+		require.False(t, restoring)
+		require.Nil(t, cols)
+	})
+
+	t.Run("database clone preserves cloned star_source_cols without mutating source", func(t *testing.T) {
+		srcView := &tableInfo{dbName: "src", tblName: "v", typ: view, viewDef: string(rawWithStar)}
+		require.NoError(t, srcView.loadViewCreation(t.Context()))
+		srcKey := genKey("src", "v")
+		dstKey := genKey("dst", "v")
+		clonedMap, order, err := rewriteCloneViewInfos(map[string]*tableInfo{srcKey: srcView}, []string{srcKey}, "src", "dst", 0)
+		require.NoError(t, err)
+		require.Equal(t, []string{dstKey}, order)
+
+		bh := &restoreViewStarColsCaptureExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext("dst")}
+		bh.init()
+		require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, clonedMap[dstKey]))
+		require.True(t, bh.hasMethod)
+		require.True(t, bh.isRestore)
+		require.Equal(t, []string{"id", "x"}, bh.gotCols)
+	})
+
+	t.Run("legacy view restore preserves nil star_source_cols with isRestore=true", func(t *testing.T) {
+		v := &tableInfo{dbName: "src", tblName: "v", typ: view, viewDef: string(legacyRaw)}
+		require.NoError(t, v.loadViewCreation(t.Context()))
+
+		bh := &restoreViewStarColsCaptureExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext("src")}
+		bh.init()
+		require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, v))
+		require.True(t, bh.hasMethod)
+		require.True(t, bh.isRestore)
+		require.Nil(t, bh.gotCols)
+	})
+}
+
 func restoreTestExecutedSQLContains(bh *backgroundExecTest, needle string) bool {
 	for _, sql := range bh.executedSQLs {
 		if strings.Contains(sql, needle) {

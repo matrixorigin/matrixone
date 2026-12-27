@@ -1696,6 +1696,7 @@ type restoreViewCompilerContext struct {
 	legacyRightJoinUsingStar bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
+	starSourceCols           []string
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
@@ -1712,6 +1713,10 @@ func (c restoreViewCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyEpoch() bool {
 	return c.legacyEpoch
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewStarSourceCols() ([]string, bool) {
+	return slices.Clone(c.starSourceCols), true
 }
 
 func collectRestoreViewDependencies(
@@ -1737,6 +1742,7 @@ func collectRestoreViewDependencies(
 				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
 				legacyIntegerCast:        settings.legacyIntegerCast,
 				legacyEpoch:              settings.legacyEpoch,
+				starSourceCols:           slices.Clone(settings.starSourceCols),
 			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
@@ -2329,11 +2335,14 @@ type restoreViewCreationSettings struct {
 	legacyRightJoinUsingStar bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
+	starSourceCols           []string
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 	if tblInfo.viewCreation != nil {
-		return *tblInfo.viewCreation
+		settings := *tblInfo.viewCreation
+		settings.starSourceCols = slices.Clone(settings.starSourceCols)
+		return settings
 	}
 	return restoreViewCreationSettings{
 		defaultDatabase:          tblInfo.dbName,
@@ -2374,6 +2383,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
 	settings.legacyIntegerCast = !data.IntegerCastDiagnostics
 	settings.legacyEpoch = !data.FreshEpochSemantics
+	settings.starSourceCols = slices.Clone(data.StarSourceCols)
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt

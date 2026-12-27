@@ -939,26 +939,27 @@ func subqueryReferencesTargetTable(
 }
 
 type viewLayer struct {
-	db            string
-	name          string
-	objRef        *plan.ObjectRef
-	tableDef      *plan.TableDef
-	defaultDB     string
-	sourceDB      string
-	sourceName    string
-	sourceAlias   string
-	selectClause  *tree.SelectClause
-	colNames      tree.IdentifierList
-	checkOption   string
-	bindingMode   viewBindingMode
-	whereOnBase   tree.Expr
-	depKey        string
-	privKey       string
-	catalogDep    *plan.ObjectRef
-	cols          []viewColumnMapping
-	colMap        map[string]viewColumnMapping
-	hasDerived    bool
-	hasDupBaseCol bool
+	db             string
+	name           string
+	objRef         *plan.ObjectRef
+	tableDef       *plan.TableDef
+	defaultDB      string
+	sourceDB       string
+	sourceName     string
+	sourceAlias    string
+	selectClause   *tree.SelectClause
+	colNames       tree.IdentifierList
+	starSourceCols []string
+	checkOption    string
+	bindingMode    viewBindingMode
+	whereOnBase    tree.Expr
+	depKey         string
+	privKey        string
+	catalogDep     *plan.ObjectRef
+	cols           []viewColumnMapping
+	colMap         map[string]viewColumnMapping
+	hasDerived     bool
+	hasDupBaseCol  bool
 }
 
 func isUnsupportedViewBaseTable(db string, objRef *plan.ObjectRef, tableDef *plan.TableDef) bool {
@@ -1247,21 +1248,22 @@ func resolveUpdatableView(
 		}
 
 		layers = append(layers, viewLayer{
-			db:           curDB,
-			name:         curName,
-			objRef:       objRef,
-			tableDef:     tableDef,
-			defaultDB:    viewDefaultDB,
-			sourceDB:     nextDB,
-			sourceName:   srcName,
-			sourceAlias:  srcAlias,
-			selectClause: sc,
-			colNames:     cv.ColNames,
-			checkOption:  checkOpt,
-			bindingMode:  bindingMode,
-			depKey:       depKey,
-			privKey:      privKey,
-			catalogDep:   prepareSchemaRefWithSnapshot(objRef, tableDef, snapshot),
+			db:             curDB,
+			name:           curName,
+			objRef:         objRef,
+			tableDef:       tableDef,
+			defaultDB:      viewDefaultDB,
+			sourceDB:       nextDB,
+			sourceName:     srcName,
+			sourceAlias:    srcAlias,
+			selectClause:   sc,
+			colNames:       cv.ColNames,
+			starSourceCols: viewData.StarSourceCols,
+			checkOption:    checkOpt,
+			bindingMode:    bindingMode,
+			depKey:         depKey,
+			privKey:        privKey,
+			catalogDep:     prepareSchemaRefWithSnapshot(objRef, tableDef, snapshot),
 		})
 
 		curDB = nextDB
@@ -1312,21 +1314,25 @@ func resolveUpdatableView(
 			srcQualifier = layer.sourceName
 		}
 
-		// Expand SELECT list.
+		// Expand SELECT list using frozen creation-time columns for * / t.* so
+		// additive base-table changes preserve valid frozen projections while
+		// still rejecting dropped or renamed original columns.
+		storedCols := visibleColsOfTableDef(layer.tableDef)
+		starCount := 0
+		for _, se := range layer.selectClause.Exprs {
+			if viewSelectExprIsStar(se.Expr) {
+				starCount++
+			}
+		}
 		var expanded []viewColumnMapping
 		for _, se := range layer.selectClause.Exprs {
 			switch expr := se.Expr.(type) {
 			case tree.UnqualifiedStar:
-				for _, ic := range innerCols {
-					expanded = append(expanded, viewColumnMapping{
-						viewCol:       ic.viewCol,
-						viewColOrigin: ic.viewColOrigin,
-						baseCol:       ic.baseCol,
-						baseExpr:      cloneTreeNode(ic.baseExpr),
-						explicitName:  true,
-						modeReq:       ic.modeReq,
-					})
+				starCols, err := expandViewLayerStar(ctx, layer, storedCols, starCount, len(expanded), innerCols, innerColMap)
+				if err != nil {
+					return nil, err
 				}
+				expanded = append(expanded, starCols...)
 				continue
 			case *tree.UnresolvedName:
 				if expr.Star {
@@ -1334,16 +1340,11 @@ func resolveUpdatableView(
 					if !matchesViewSourceQualifier(ctx, tblPart, dbPart, srcQualifier, layer.sourceName, layer.sourceDB, layer.sourceAlias != "") {
 						return nil, moerr.NewBadView(ctx.GetContext(), layer.db, layer.name)
 					}
-					for _, ic := range innerCols {
-						expanded = append(expanded, viewColumnMapping{
-							viewCol:       ic.viewCol,
-							viewColOrigin: ic.viewColOrigin,
-							baseCol:       ic.baseCol,
-							baseExpr:      cloneTreeNode(ic.baseExpr),
-							explicitName:  true,
-							modeReq:       ic.modeReq,
-						})
+					starCols, err := expandViewLayerStar(ctx, layer, storedCols, starCount, len(expanded), innerCols, innerColMap)
+					if err != nil {
+						return nil, err
 					}
+					expanded = append(expanded, starCols...)
 					continue
 				}
 			}
@@ -1435,7 +1436,6 @@ func resolveUpdatableView(
 		}
 
 		// Verify against stored catalog view schema to catch altered/mismatched underlying tables.
-		storedCols := visibleColsOfTableDef(layer.tableDef)
 		if len(storedCols) > 0 {
 			if len(storedCols) != len(expanded) {
 				return nil, moerr.NewBadView(ctx.GetContext(), layer.db, layer.name)
@@ -1585,6 +1585,294 @@ func resolveUpdatableView(
 		}
 	}
 	return rv, nil
+}
+
+func viewSelectExprIsStar(expr tree.Expr) bool {
+	switch e := expr.(type) {
+	case tree.UnqualifiedStar:
+		return true
+	case *tree.UnresolvedName:
+		return e.Star
+	}
+	return false
+}
+
+// unwrapSingleSourceStarSelect extracts a single-source SELECT clause that
+// contains at least one * or t.* projection and no CTE, UNION, GROUP BY,
+// HAVING, window clause, JOIN, derived table, or implicit DUAL source.
+func unwrapSingleSourceStarSelect(sel *tree.Select) (*tree.SelectClause, *tree.TableName, string, int, bool) {
+	cur := sel
+	var sc *tree.SelectClause
+	for cur != nil {
+		if cur.With != nil {
+			return nil, nil, "", 0, false
+		}
+		switch impl := cur.Select.(type) {
+		case *tree.ParenSelect:
+			cur = impl.Select
+		case *tree.SelectClause:
+			sc = impl
+			cur = nil
+		default:
+			return nil, nil, "", 0, false
+		}
+	}
+	if sc == nil || sc.GroupBy != nil || sc.Having != nil || len(sc.Windows) > 0 {
+		return nil, nil, "", 0, false
+	}
+	if sc.From == nil || len(sc.From.Tables) != 1 {
+		return nil, nil, "", 0, false
+	}
+	srcTbl, srcAlias, ok := isSimpleViewTableSource(sc.From.Tables[0])
+	if !ok || srcTbl == nil || isImplicitValueSource(string(srcTbl.SchemaName), string(srcTbl.ObjectName)) {
+		return nil, nil, "", 0, false
+	}
+	starCount := 0
+	for _, se := range sc.Exprs {
+		if viewSelectExprIsStar(se.Expr) {
+			starCount++
+		}
+	}
+	if starCount == 0 {
+		return nil, nil, "", 0, false
+	}
+	return sc, srcTbl, srcAlias, starCount, true
+}
+
+// resolveFrozenStarSourceNames computes the creation-time frozen source column
+// names and per-star expansion width shared by read (bindViewDefinition) and
+// write (resolveUpdatableView) paths.
+//
+// Invariants:
+//   - A non-empty persisted StarSourceCols slice must match storedCols width (if
+//     present) and divide evenly across star items with non-empty column names;
+//     malformed slices never silently degrade.
+//   - Without StarSourceCols, unrenamed star views (len(colNames) == 0) derive
+//     their verified source names directly from storedCols.
+//   - Legacy explicit-column-list star views (len(colNames) > 0) lacking
+//     StarSourceCols cannot prove original column identity: writes conservatively
+//     return ErrBadView, while read-only binding keeps legacy dynamic expansion.
+func resolveFrozenStarSourceNames(
+	ctx context.Context,
+	db, name string,
+	selectExprs tree.SelectExprs,
+	starCount int,
+	colNames tree.IdentifierList,
+	storedCols []*plan.ColDef,
+	starSourceCols []string,
+	forWrite bool,
+) ([]string, int, bool, error) {
+	if starCount <= 0 {
+		return nil, 0, false, nil
+	}
+	nonStarCount := len(selectExprs) - starCount
+
+	if len(starSourceCols) > 0 {
+		if len(storedCols) > 0 && len(starSourceCols) != len(storedCols) {
+			return nil, 0, false, moerr.NewBadView(ctx, db, name)
+		}
+		totalStarCols := len(starSourceCols) - nonStarCount
+		if totalStarCols <= 0 || totalStarCols%starCount != 0 {
+			return nil, 0, false, moerr.NewBadView(ctx, db, name)
+		}
+		perStarCount := totalStarCols / starCount
+		outIdx := 0
+		for _, se := range selectExprs {
+			if viewSelectExprIsStar(se.Expr) {
+				if outIdx+perStarCount > len(starSourceCols) {
+					return nil, 0, false, moerr.NewBadView(ctx, db, name)
+				}
+				for i := 0; i < perStarCount; i++ {
+					if strings.TrimSpace(starSourceCols[outIdx+i]) == "" {
+						return nil, 0, false, moerr.NewBadView(ctx, db, name)
+					}
+				}
+				outIdx += perStarCount
+			} else {
+				outIdx++
+			}
+		}
+		return starSourceCols, perStarCount, true, nil
+	}
+
+	if len(storedCols) == 0 {
+		return nil, 0, false, nil
+	}
+
+	totalStarCols := len(storedCols) - nonStarCount
+	if totalStarCols <= 0 || totalStarCols%starCount != 0 {
+		return nil, 0, false, moerr.NewBadView(ctx, db, name)
+	}
+	perStarCount := totalStarCols / starCount
+
+	if len(colNames) == 0 {
+		names := make([]string, len(storedCols))
+		for i, sc := range storedCols {
+			names[i] = sc.Name
+		}
+		return names, perStarCount, true, nil
+	}
+
+	if forWrite {
+		return nil, 0, false, moerr.NewBadView(ctx, db, name)
+	}
+	return nil, 0, false, nil
+}
+
+func rewriteFrozenStarSelectAST(
+	ctx context.Context,
+	sel *tree.Select,
+	sourceNames []string,
+	perStarCount int,
+	db, name string,
+) (*tree.Select, error) {
+	cloned := cloneTreeNode(sel)
+	clonedSC, _, _, _, ok := unwrapSingleSourceStarSelect(cloned)
+	if !ok || clonedSC == nil {
+		return sel, nil
+	}
+	newExprs := make(tree.SelectExprs, 0, len(sourceNames))
+	outIdx := 0
+	for _, se := range clonedSC.Exprs {
+		switch expr := se.Expr.(type) {
+		case tree.UnqualifiedStar:
+			if outIdx+perStarCount > len(sourceNames) {
+				return nil, moerr.NewBadView(ctx, db, name)
+			}
+			for i := 0; i < perStarCount; i++ {
+				newExprs = append(newExprs, tree.SelectExpr{
+					Expr: tree.NewUnresolvedColName(sourceNames[outIdx+i]),
+				})
+			}
+			outIdx += perStarCount
+		case *tree.UnresolvedName:
+			if expr.Star {
+				if outIdx+perStarCount > len(sourceNames) {
+					return nil, moerr.NewBadView(ctx, db, name)
+				}
+				for i := 0; i < perStarCount; i++ {
+					colCStr := tree.NewCStr(sourceNames[outIdx+i], 1)
+					var colExpr *tree.UnresolvedName
+					switch {
+					case expr.NumParts >= 2:
+						colExpr = tree.NewUnresolvedName(expr.CStrParts[1], expr.CStrParts[0], colCStr)
+					case expr.NumParts == 1:
+						colExpr = tree.NewUnresolvedName(expr.CStrParts[0], colCStr)
+					default:
+						colExpr = tree.NewUnresolvedColName(sourceNames[outIdx+i])
+					}
+					newExprs = append(newExprs, tree.SelectExpr{Expr: colExpr})
+				}
+				outIdx += perStarCount
+				continue
+			}
+			newExprs = append(newExprs, se)
+			outIdx++
+		default:
+			newExprs = append(newExprs, se)
+			outIdx++
+		}
+	}
+	clonedSC.Exprs = newExprs
+	return cloned, nil
+}
+
+// freezeStoredViewStarSelect rewrites * / t.* on a persisted single-source star
+// view to its creation-time frozen source columns so SELECT, nested DDL, and
+// non-target JOIN references match the writable-view DML projection.
+func freezeStoredViewStarSelect(
+	ctx context.Context,
+	sel *tree.Select,
+	colNames tree.IdentifierList,
+	tableDef *plan.TableDef,
+	viewData ViewData,
+	schema, table string,
+) (*tree.Select, error) {
+	sc, _, _, starCount, ok := unwrapSingleSourceStarSelect(sel)
+	if !ok {
+		return sel, nil
+	}
+	storedCols := visibleColsOfTableDef(tableDef)
+	sourceNames, perStarCount, freeze, err := resolveFrozenStarSourceNames(
+		ctx, schema, table, sc.Exprs, starCount, colNames, storedCols, viewData.StarSourceCols, false,
+	)
+	if err != nil || !freeze {
+		return sel, err
+	}
+	return rewriteFrozenStarSelectAST(ctx, sel, sourceNames, perStarCount, schema, table)
+}
+
+// freezeViewStarSelectForRestore applies persisted creation-time StarSourceCols
+// while replaying CREATE VIEW during snapshot restore or database clone.
+func freezeViewStarSelectForRestore(
+	ctx context.Context,
+	sel *tree.Select,
+	restoreStarCols []string,
+	db, name string,
+) (*tree.Select, error) {
+	if len(restoreStarCols) == 0 {
+		return sel, nil
+	}
+	sc, _, _, starCount, ok := unwrapSingleSourceStarSelect(sel)
+	if !ok {
+		return sel, nil
+	}
+	sourceNames, perStarCount, freeze, err := resolveFrozenStarSourceNames(
+		ctx, db, name, sc.Exprs, starCount, nil, nil, restoreStarCols, false,
+	)
+	if err != nil || !freeze {
+		return sel, err
+	}
+	return rewriteFrozenStarSelectAST(ctx, sel, sourceNames, perStarCount, db, name)
+}
+
+func expandViewLayerStar(
+	ctx CompilerContext,
+	layer *viewLayer,
+	storedCols []*plan.ColDef,
+	starCount int,
+	startIdx int,
+	innerCols []viewColumnMapping,
+	innerColMap map[string]viewColumnMapping,
+) ([]viewColumnMapping, error) {
+	cloneMapping := func(ic viewColumnMapping) viewColumnMapping {
+		return viewColumnMapping{
+			viewCol:       ic.viewCol,
+			viewColOrigin: ic.viewColOrigin,
+			baseCol:       ic.baseCol,
+			baseExpr:      cloneTreeNode(ic.baseExpr),
+			explicitName:  true,
+			modeReq:       ic.modeReq,
+		}
+	}
+
+	sourceNames, perStarCount, freeze, err := resolveFrozenStarSourceNames(
+		ctx.GetContext(), layer.db, layer.name,
+		layer.selectClause.Exprs, starCount, layer.colNames, storedCols, layer.starSourceCols, true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !freeze {
+		// Synthetic views without persisted catalog columns fall back to current source columns.
+		out := make([]viewColumnMapping, 0, len(innerCols))
+		for _, ic := range innerCols {
+			out = append(out, cloneMapping(ic))
+		}
+		return out, nil
+	}
+	if startIdx < 0 || startIdx+perStarCount > len(sourceNames) {
+		return nil, moerr.NewBadView(ctx.GetContext(), layer.db, layer.name)
+	}
+	out := make([]viewColumnMapping, 0, perStarCount)
+	for i := 0; i < perStarCount; i++ {
+		ic, ok := innerColMap[sqlcompat.ToLower(sourceNames[startIdx+i])]
+		if !ok {
+			return nil, moerr.NewBadView(ctx.GetContext(), layer.db, layer.name)
+		}
+		out = append(out, cloneMapping(ic))
+	}
+	return out, nil
 }
 
 func starQualifierParts(u *tree.UnresolvedName) (tblPart, dbPart string) {

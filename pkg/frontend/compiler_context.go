@@ -332,6 +332,18 @@ func (tcc *TxnCompilerContext) GetRestoreViewLegacyEpoch() bool {
 	return execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil && execCtx.input.restoreView.legacyEpoch
 }
 
+// GetRestoreViewStarSourceCols returns persisted creation-time star source column
+// names and whether the current DDL is replaying a stored view from restore/clone.
+func (tcc *TxnCompilerContext) GetRestoreViewStarSourceCols() ([]string, bool) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
+		return nil, false
+	}
+	return slices.Clone(execCtx.input.restoreView.starSourceCols), true
+}
+
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
 	return tcc.execCtx.ses.GetAccountId(), nil
 }

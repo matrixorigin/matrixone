@@ -273,10 +273,11 @@ type BaseOptimizer struct {
 type ViewData struct {
 	Stmt                    string
 	DefaultDatabase         string
-	SQLMode                 *string `json:"sql_mode,omitempty"`
-	SecurityType            string  `json:"security_type,omitempty"`
-	CheckOption             string  `json:"check_option,omitempty"`
-	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
+	SQLMode                 *string  `json:"sql_mode,omitempty"`
+	SecurityType            string   `json:"security_type,omitempty"`
+	CheckOption             string   `json:"check_option,omitempty"`
+	StarSourceCols          []string `json:"star_source_cols,omitempty"`
+	RightJoinUsingStarOrder bool     `json:"right_join_using_star_order,omitempty"`
 	// Absent on released views. Only newly authored views opt in.
 	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
 	FreshEpochSemantics    bool `json:"fresh_epoch_semantics,omitempty"`
