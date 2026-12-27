@@ -21,6 +21,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"math"
+	"math/big"
 	"path"
 	"reflect"
 	"slices"
@@ -4446,10 +4447,9 @@ func fillValuesOfParamsInEscapeSubtree(e *Expr, params []*Expr) *Expr {
 	}
 }
 
-// ValidatePreparedWindowParams validates LAG/LEAD/NTH_VALUE markers before the
-// generic expression cast path can discard their protocol source type. This
-// is also called by the cached prepared-execution path, which does not replace
-// ParamRefs in the plan for each execution.
+// ValidatePreparedWindowParams validates original window argument domains before
+// the generic expression cast path can round away a fraction or a sign. This is
+// also called by cached prepared execution, which retains ParamRefs in the plan.
 func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramVals []any) error {
 	if preparePlan == nil || len(paramVals) == 0 {
 		return nil
@@ -4471,6 +4471,13 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 			if window == nil {
 				continue
 			}
+			if window.Frame != nil {
+				for _, bound := range []*plan.FrameBound{window.Frame.Start, window.Frame.End} {
+					if err := validatePreparedWindowFrameBound(ctx, window, bound, paramVals); err != nil {
+						return err
+					}
+				}
+			}
 			function := window.GetWindowFunc().GetF()
 			if function == nil || len(function.Args) < 2 {
 				continue
@@ -4483,9 +4490,15 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 				if position < 0 || int(position) >= len(paramVals) {
 					return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
 				}
-				valid := isNonNegativePreparedInteger(paramVals[position])
+				value := paramVals[position]
+				var valid bool
 				if name == "nth_value" {
-					valid = isPositivePreparedInteger(paramVals[position])
+					valid = preparedWindowParamIsNull(value) || isPositivePreparedInteger(value)
+					if !valid {
+						_, valid = preparedNativeNthValueOffset(value)
+					}
+				} else {
+					valid = isNonNegativePreparedInteger(value)
 				}
 				if !valid {
 					return moerr.NewWrongArguments(ctx, name)
@@ -4496,19 +4509,106 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 	return nil
 }
 
-// PreparedLagLeadParamPositions returns the zero-based parameter positions
-// used as prepared LAG/LEAD offsets.
-func PreparedLagLeadParamPositions(preparePlan *Plan) []int32 {
+func validatePreparedWindowFrameBound(
+	ctx context.Context,
+	window *plan.WindowSpec,
+	bound *plan.FrameBound,
+	paramVals []any,
+) error {
+	if bound == nil || bound.UnBounded || bound.Val == nil {
+		return nil
+	}
+	position, ok := preparedWindowArgumentParamPosition(bound.Val)
+	if !ok {
+		return nil
+	}
+	if position < 0 || int(position) >= len(paramVals) {
+		return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
+	}
+	value := paramVals[position]
+	if param, ok := AsParamValue(value); ok {
+		value = param.Value
+	}
+	if value == nil {
+		return moerr.NewInvalidInput(ctx, "window frame bound cannot be NULL")
+	}
+
+	// Read the original domain before an integer ORDER BY key can round
+	// away a negative fraction. RANGE permits positive fractions.
+	integer, negative := validatePreparedPaginationValue(value)
+	switch v := value.(type) {
+	case float32:
+		value = float64(v)
+	case []byte:
+		value = string(v)
+	}
+	switch v := value.(type) {
+	case float64:
+		negative = v < 0 || math.IsNaN(v) || math.IsInf(v, 0)
+		integer = v < 1<<64 && math.Trunc(v) == v
+	case string:
+		if number, ok := windowFrameDecimal(v); ok {
+			negative = number.Sign() < 0
+			integer = number.IsInt() && number.Num().IsUint64()
+		}
+	}
+	switch window.Frame.Type {
+	case plan.FrameClause_ROWS:
+		if negative || !integer {
+			return moerr.NewInvalidInput(ctx, "window frame bound must be a non-negative integer")
+		}
+	case plan.FrameClause_RANGE:
+		if negative {
+			return moerr.NewInvalidInput(ctx, "window RANGE frame bound must be a finite non-negative numeric value")
+		}
+	}
+	return nil
+}
+
+func preparedWindowParamIsNull(value any) bool {
+	if param, ok := AsParamValue(value); ok {
+		return param.Value == nil
+	}
+	return value == nil
+}
+
+// Normalize SQL decimal syntax before exact comparison. Rat.SetString
+// alone also accepts rational fractions and arbitrarily large exponents.
+func windowFrameDecimal(text string) (*big.Rat, bool) {
+	_, _, canonical, ok := PreparedDecimalRuntimeDomains(text)
+	if !ok {
+		return nil, false
+	}
+	return new(big.Rat).SetString(canonical)
+}
+
+// Only a COM_STMT string marker may supply an integer as decimal text.
+func preparedNativeNthValueOffset(value any) (int64, bool) {
+	param, ok := AsParamValue(value)
+	if !ok || !param.IsBinaryProtocol || ParamValueKind(param) != types.StringConversionString {
+		return 0, false
+	}
+	var text string
+	switch v := param.Value.(type) {
+	case string:
+		text = v
+	case []byte:
+		text = string(v)
+	default:
+		return 0, false
+	}
+	offset, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	return offset, err == nil && offset > 0
+}
+
+// PreparedWindowOffsets collects fixed LAG/LEAD markers and direct NTH_VALUE
+// user variables in one pass per prepared plan. Only the latter need the
+// current assignment type even when the statement has no markers.
+func PreparedWindowOffsets(preparePlan *Plan) (lagLeadPositions []int32, hasNthValueVariable bool) {
 	positions := make(map[int32]struct{})
-	if preparePlan == nil {
-		return nil
-	}
 	query := preparePlan.GetQuery()
-	if query == nil && preparePlan.GetDdl() != nil {
-		query = preparePlan.GetDdl().GetQuery()
-	}
 	if query == nil {
-		return nil
+		query = preparePlan.GetDdl().GetQuery()
 	}
 
 	for _, node := range query.GetNodes() {
@@ -4525,21 +4625,25 @@ func PreparedLagLeadParamPositions(preparePlan *Plan) []int32 {
 				continue
 			}
 			name := function.GetFunc().GetObjName()
-			if name != "lag" && name != "lead" {
-				continue
-			}
-			if position, ok := preparedWindowArgumentParamPosition(function.Args[1]); ok {
-				positions[position] = struct{}{}
+			switch name {
+			case "lag", "lead":
+				if position, ok := preparedWindowArgumentParamPosition(function.Args[1]); ok {
+					positions[position] = struct{}{}
+				}
+			case "nth_value":
+				if variable := function.Args[1].GetV(); variable != nil && !variable.System {
+					hasNthValueVariable = true
+				}
 			}
 		}
 	}
 
-	result := make([]int32, 0, len(positions))
+	lagLeadPositions = make([]int32, 0, len(positions))
 	for position := range positions {
-		result = append(result, position)
+		lagLeadPositions = append(lagLeadPositions, position)
 	}
-	slices.Sort(result)
-	return result
+	slices.Sort(lagLeadPositions)
+	return lagLeadPositions, hasNthValueVariable
 }
 
 func preparedNumericComparisonTextParamPositions(
@@ -7129,7 +7233,8 @@ func replaceParamValsWithSelection(
 	// result-domain specialization (for example SET @k = 2 may carry DECIMAL
 	// metadata while LIMIT still requires UINT64).
 	fixedIntegerPositions := PreparedPaginationParamPositions(plan0)
-	fixedIntegerPositions = append(fixedIntegerPositions, PreparedLagLeadParamPositions(plan0)...)
+	lagLeadPositions, _ := PreparedWindowOffsets(plan0)
+	fixedIntegerPositions = append(fixedIntegerPositions, lagLeadPositions...)
 	for _, position := range fixedIntegerPositions {
 		if position >= 0 && int(position) < len(sqlExecuteNumericParams) {
 			sqlExecuteNumericParams[position] = nil

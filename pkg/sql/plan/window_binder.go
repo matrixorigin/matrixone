@@ -1224,6 +1224,15 @@ func bindWindowSpec(
 		(typ == nil || !types.Type{Oid: types.T(typ.Id)}.IsNumeric()) {
 		return nil, moerr.NewParseError(b.GetContext(), "Window '<unnamed window>' with a parameterized RANGE frame requires a numeric ORDER BY expression")
 	}
+	if ws.Frame.Type == tree.Rows {
+		for _, bound := range []*tree.FrameBound{ws.Frame.Start, ws.Frame.End} {
+			if bound != nil {
+				if err := validateRowsWindowFrameLiteral(b.GetContext(), bound.Expr); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	var err error
 	if ws.Frame.Start.Expr != nil {
 		if isWindowFrameParam(ws.Frame.Start.Expr) || isDirectPreparedWindowIntervalBound(ws.Frame.Start.Expr) {
@@ -1650,6 +1659,41 @@ func constantFoldedPeriod(ctx context.Context, expr *plan.Expr, proc *process.Pr
 		return int64(value), nil
 	}
 	return 0, nil
+}
+
+// validateRowsWindowFrameLiteral rejects a non-integral ROWS literal before
+// the ordinary uint64 coercion can round it. Exact zero-scale spellings such
+// as 2.0 remain integers; NULL retains the established illegal-frame error.
+func validateRowsWindowFrameLiteral(ctx context.Context, expr tree.Expr) error {
+	negative := false
+	expr = unwrapParenExpr(expr)
+	for {
+		unary, ok := expr.(*tree.UnaryExpr)
+		if !ok || (unary.Op != tree.UNARY_PLUS && unary.Op != tree.UNARY_MINUS) {
+			break
+		}
+		negative = negative != (unary.Op == tree.UNARY_MINUS)
+		expr = unwrapParenExpr(unary.Expr)
+	}
+	literal, ok := expr.(*tree.NumVal)
+	if !ok {
+		return nil
+	}
+	if literal.ValType == tree.P_null {
+		return newWindowFrameIllegalError(ctx)
+	}
+	if literal.ValType != tree.P_decimal && literal.ValType != tree.P_float64 {
+		return nil
+	}
+	text := literal.String()
+	if negative {
+		text = "-" + text
+	}
+	value, ok := windowFrameDecimal(text)
+	if !ok || !value.IsInt() || !value.Num().IsUint64() {
+		return newWindowFrameIllegalError(ctx)
+	}
+	return nil
 }
 
 func isWindowFrameParam(expr tree.Expr) bool {

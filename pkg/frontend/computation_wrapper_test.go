@@ -328,8 +328,6 @@ func newPreparedExecuteEnvForSQLWithCompilerContext(
 	preparePlan, err := buildPlan(ctx, nil, compilerContext, prepareString)
 	require.NoError(t, err)
 
-	fixedIntegerParamPositions, hasPaginationParams, hasLagLeadParams :=
-		preparedFixedIntegerParamPositions(preparePlan.GetDcl().GetPrepare().Plan)
 	prepareStmt := &PrepareStmt{
 		Name:                       stmtName,
 		Sql:                        prepareString.Sql,
@@ -349,12 +347,10 @@ func newPreparedExecuteEnvForSQLWithCompilerContext(
 			preparePlan.GetDcl().GetPrepare().Plan),
 		jsonMemberOfParamPositions: plan2.PreparedJSONMemberOfParamPositions(
 			preparePlan.GetDcl().GetPrepare().Plan),
-		fixedIntegerParamPositions: fixedIntegerParamPositions,
 		bitCountOverloadParamPositions: plan2.PreparedPlanBitCountFallbackParamPositions(
 			preparePlan.GetDcl().GetPrepare().Plan),
-		hasPaginationParams: hasPaginationParams,
-		hasLagLeadParams:    hasLagLeadParams,
 	}
+	prepareStmt.refreshOffsetMetadata(preparePlan.GetDcl().GetPrepare().Plan)
 	prepareStmt.refreshGenerateSeriesParamMetadata(preparePlan.GetDcl().GetPrepare().Plan)
 	require.NoError(t, ses.SetPrepareStmt(ctx, stmtName, prepareStmt))
 
@@ -4780,7 +4776,7 @@ func BenchmarkInitExecuteStmtParamRepeatedDecimalSemanticCategoryNoPagination(b 
 	}}, IsPrepare: true}
 	prepareStmt.PreparePlan.GetDcl().GetPrepare().Plan = manualPlan
 	prepareStmt.directResultParamPositions = plan2.PreparedPlanDirectResultParamPositions(manualPlan)
-	prepareStmt.refreshFixedIntegerParamPositions(manualPlan)
+	prepareStmt.refreshOffsetMetadata(manualPlan)
 	require.Empty(b, prepareStmt.fixedIntegerParamPositions,
 		"the no-pagination hot path must reuse empty fixed-position metadata")
 	prepareStmt.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())

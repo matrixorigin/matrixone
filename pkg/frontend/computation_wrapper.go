@@ -1293,22 +1293,15 @@ func binaryProtocolPrepareParamIsBinaryString(mysqlType defines.MysqlType) bool 
 	}
 }
 
-// preparedFixedIntegerParamPositions returns static execute-time metadata for
-// one prepared-plan generation. LIMIT/OFFSET and LAG/LEAD offsets have the
-// same fixed unsigned-integer contract, so retain one sorted position list for
-// all binary execute-time consumers.
-func preparedFixedIntegerParamPositions(preparePlan *plan2.Plan) ([]int32, bool, bool) {
-	paginationPositions := plan2.PreparedPaginationParamPositions(preparePlan)
-	lagLeadPositions := plan2.PreparedLagLeadParamPositions(preparePlan)
-	fixedIntegerPositions := append(paginationPositions, lagLeadPositions...)
-	slices.Sort(fixedIntegerPositions)
-	return fixedIntegerPositions, len(paginationPositions) > 0, len(lagLeadPositions) > 0
-}
-
-func (prepareStmt *PrepareStmt) refreshFixedIntegerParamPositions(preparePlan *plan2.Plan) {
-	prepareStmt.fixedIntegerParamPositions,
-		prepareStmt.hasPaginationParams,
-		prepareStmt.hasLagLeadParams = preparedFixedIntegerParamPositions(preparePlan)
+// Collect the offset contracts once per prepared-plan generation. Pagination
+// and LAG/LEAD share an unsigned integer domain on the binary protocol.
+func (prepareStmt *PrepareStmt) refreshOffsetMetadata(preparePlan *plan2.Plan) {
+	pagination := plan2.PreparedPaginationParamPositions(preparePlan)
+	lagLead, hasNthVariable := plan2.PreparedWindowOffsets(preparePlan)
+	prepareStmt.hasPaginationParams = len(pagination) > 0
+	prepareStmt.hasNthValueVariable = hasNthVariable
+	prepareStmt.fixedIntegerParamPositions = append(pagination, lagLead...)
+	slices.Sort(prepareStmt.fixedIntegerParamPositions)
 }
 
 func binaryProtocolPrepareParamType(
@@ -1697,7 +1690,7 @@ func initExecuteStmtParamWithResolverInSession(
 			newPreparePlan.Plan)
 		prepareStmt.inetNtoaParamPositions = plan2.PreparedPlanInetNtoaParamPositions(
 			newPreparePlan.Plan)
-		prepareStmt.refreshFixedIntegerParamPositions(newPreparePlan.Plan)
+		prepareStmt.refreshOffsetMetadata(newPreparePlan.Plan)
 		if hasPreparedGroupConcat {
 			pendingGroupConcatColDefData = newColDefData
 			pendingGroupConcatColDefDataSet = true
@@ -1745,7 +1738,9 @@ func initExecuteStmtParamWithResolverInSession(
 
 	numParams := len(preparePlan.ParamTypes)
 	binaryExecute := execCtx.input != nil && execCtx.input.isBinaryProtExecute
-	sourceBindingQuery := executionPlan.GetQuery() != nil && numParams > 0
+	// A direct NTH_VALUE offset depends on its current assignment type.
+	// An unrelated marker must not decide whether that type is refreshed.
+	sourceBindingQuery := executionPlan.GetQuery() != nil && (numParams > 0 || prepareStmt.hasNthValueVariable)
 	// Recreate the cached compile only when a plan dependency changed or an
 	// execution-time retry proved that its physical topology was stale.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears
@@ -1873,7 +1868,7 @@ func initExecuteStmtParamWithResolverInSession(
 			return nil, nil, nil, originSQL, false, err
 		}
 	}
-	if prepareStmt.hasPaginationParams || prepareStmt.hasLagLeadParams {
+	if len(prepareStmt.fixedIntegerParamPositions) != 0 {
 		if err = normalizePreparedOffsetBooleans(cwft.proc, prepareStmt.fixedIntegerParamPositions, cwft.paramVals); err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
