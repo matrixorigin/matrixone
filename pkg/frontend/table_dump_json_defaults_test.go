@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -44,7 +45,7 @@ func TestTableDumpHistoricalJSONBoundPayload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, source.Unmarshal(fixture.TableDef))
-			compiler := sqlplan.NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
 			require.NoError(t, err)
 			defer stmt.Free()

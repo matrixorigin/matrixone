@@ -37,7 +37,7 @@ func TestCRC32LegacyGeneratedAttributeValidation(t *testing.T) {
 				}
 				sql := "alter table constraint_test.t_on_update_gen " + verb + " bigint unsigned " + clauses
 				t.Run(sql, func(t *testing.T) {
-					mock := NewMockOptimizer(true, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					base := mock.ctxt.tables["t_on_update_gen"]
 					base.Indexes = nil
 					pos := mockTableColPos(t, base, "val")
@@ -74,7 +74,7 @@ func TestCRC32LegacyGeneratedAttributeValidation(t *testing.T) {
 func TestCRC32CopyGeneratedAttributeValidation(t *testing.T) {
 	for _, attribute := range []string{"default 0", "on update current_timestamp", "auto_increment"} {
 		t.Run(attribute, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			sql := "create table t(j json, g bigint unsigned generated always as (crc32(j)) stored " + attribute + ")"
 			stmt, err := mysql.ParseOne(proc.Ctx, sql, 1)

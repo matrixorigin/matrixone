@@ -59,7 +59,7 @@ func TestDerivedTableCapturesReferenceInNestedSubquery(t *testing.T) {
 		  where a.n_nationkey = o.n_nationkey order by 1 limit 3) g)
 		 from nation o group by o.n_nationkey`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		p, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err, sql)
 		require.NoError(t, p.GetQuery().ValidateCorrelation(), sql)
 	}
@@ -68,7 +68,7 @@ func TestDerivedTableCapturesReferenceInNestedSubquery(t *testing.T) {
 // A FROM sibling stays out of reach for a subquery of a derived table, as it
 // does for the derived table itself (no LATERAL).
 func TestDerivedTableNestedSubqueryCannotSeeFromSibling(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		`select o.n_nationkey, g.n_nationkey from nation o, (select a.n_nationkey from nation a
 		  where exists (select 1 from region r where r.r_regionkey = o.n_regionkey and r.r_regionkey = a.n_regionkey)) g`)
 	require.Error(t, err)
@@ -97,7 +97,7 @@ func TestNormalizeDependentDerivedTableCountsSubqueryLevels(t *testing.T) {
 		}
 	}
 	newBuilder := func(nodes []*plan.Node) *QueryBuilder {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		builder.qry.Nodes = nodes
 		return builder
 	}

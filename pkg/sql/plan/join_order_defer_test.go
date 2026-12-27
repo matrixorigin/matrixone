@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // likesQuery is the shape of LDBC Interactive Complex 7: the 20 latest likers
@@ -47,7 +48,7 @@ func planLikes(t *testing.T, sql string) *plan.Query {
 
 // planLikesWithMessages is planLikes with messageRows rows in message.
 func planLikesWithMessages(t *testing.T, sql string, messageRows float64) *plan.Query {
-	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
+	mock := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	statsCache := NewStatsCache()
 	int64Col := func(name string) *plan.ColDef {

@@ -68,7 +68,7 @@ func TestInlineLoadEscapeBytePlanning(t *testing.T) {
 		{
 			name: "binder",
 			build: func(t *testing.T, sql string) *Plan {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				pn, err := runOneStmt(mock, t, sql)
 				require.NoError(t, err)
 				return pn
@@ -77,7 +77,7 @@ func TestInlineLoadEscapeBytePlanning(t *testing.T) {
 		{
 			name: "legacy",
 			build: func(t *testing.T, sql string) *Plan {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, true)
 				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()

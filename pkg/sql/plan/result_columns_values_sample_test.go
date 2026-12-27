@@ -46,7 +46,7 @@ func TestResultColumnValueScanProducers(t *testing.T) {
 }
 
 func TestSampleProjectedGroupsKeepProducerOrdinals(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name, selectList, groupList string
 		groupSlots                  []int32
@@ -97,7 +97,7 @@ func TestResultColumnValuesStopAtComputedProducer(t *testing.T) {
 }
 
 func TestSampleForwardedBooleanResultKinds(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stored := pb.ResultColumnKind_RESULT_COLUMN_KIND_STORED
 	computed := pb.ResultColumnKind_RESULT_COLUMN_KIND_COMPUTED
 	input := "(select role_id,with_grant_option b,role_id>0 p from mo_catalog.mo_role_privs union all select role_id,with_grant_option b,role_id>0 p from mo_catalog.mo_role_privs) d"

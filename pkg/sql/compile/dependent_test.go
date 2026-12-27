@@ -300,7 +300,7 @@ func TestDependentNativeStages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			defer proc.Free()
-			mock := plan2.NewMockOptimizer(true, proc)
+			mock := plan2.NewMockOptimizer(proc)
 			stmts, err := mysql.Parse(proc.Ctx, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
@@ -445,7 +445,7 @@ func TestDependentExternalSourceReuse(t *testing.T) {
 		}
 		return nil, nil
 	})
-	mock := plan2.NewMockOptimizer(true, proc)
+	mock := plan2.NewMockOptimizer(proc)
 	stmts, err := mysql.Parse(proc.Ctx, `SELECT (SELECT (SELECT MAX(n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY<=n1.N_NATIONKEY)) FROM NATION n1`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
@@ -532,7 +532,7 @@ func TestDependentFuzzyFilterDemand(t *testing.T) {
 			t.Run(fmt.Sprintf("side_%d_duplicate_%t", side, duplicate), func(t *testing.T) {
 				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 				defer proc.Free()
-				mock := plan2.NewMockOptimizer(true, proc)
+				mock := plan2.NewMockOptimizer(proc)
 				stmts, err := mysql.Parse(proc.Ctx, `SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n`, 1)
 				require.NoError(t, err)
 				defer stmts[0].Free()

@@ -26,7 +26,7 @@ import (
 // it stays a MARK join, which reads its whole right input before probing and
 // emits every left row. All three readers share one producer.
 func TestCTEReuseThroughExistsAsValue(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const zombies = `with z as (select c_custkey zid from nation join customer on c_nationkey = n_nationkey
 	  left join orders on c_custkey = o_custkey and o_orderdate >= date '1995-01-01'
 	  where n_name = 'INDIA' group by c_custkey having count(o_orderkey) < 5) `

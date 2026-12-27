@@ -49,7 +49,7 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 	var source pb.TableDef
 	require.NoError(t, source.Unmarshal(wire))
 	before := proto.Clone(&source).(*pb.TableDef)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 
 	sensitive, err := AnalyzeTableDumpBindings(compiler, &source, &source)
 	require.True(t, sensitive, "radix-origin archives must retain the bound payload")
@@ -109,7 +109,7 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 // metadata. An upgraded table can mix them with newly authored magnitude
 // expressions after ALTER; DUMP must accept each authentic complete tree.
 func TestTableDumpReleasedRadixCatalogWire(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	def := tableDumpDDLCreate(t, compiler,
 		"create table t(id int primary key, d decimal(6,4) default (cast(0x41 as decimal(6,4))), g decimal(6,4) as (cast(0x41 as decimal(6,4))) stored, new_d decimal(6,4) default (cast(0x41 as decimal(6,4))))")
 	d, err := hex.DecodeString("0A110A08082010012006280412058A01020841121D2863617374283078343120617320646563696D616C28362C20342929291801")

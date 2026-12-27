@@ -33,7 +33,7 @@ import (
 func outerCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int32), NotNullable: true}
@@ -185,7 +185,7 @@ func TestOuterCountIntegerSpanBounds(t *testing.T) {
 
 func TestOuterCountSQLReachability(t *testing.T) {
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for _, name := range []string{"customer", "orders"} {
 		table := ctx.tables[name]
@@ -571,7 +571,7 @@ func TestOuterExtremumCostBoundaries(t *testing.T) {
 func outerExtremumSQLPlan(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	setOuterDomainReader(t, ctx)
 	for _, name := range []string{"customer", "orders"} {

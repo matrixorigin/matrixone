@@ -87,7 +87,7 @@ func TestRowOrderingComparisonEnumLabelKeepsOtherVolatileInputs(t *testing.T) {
 // SQL binding supplies the column's own declaration. Build mismatched calls
 // directly and exercise the guard on a repeated subquery projection.
 func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	ctx := builder.GetContext()
 	check := func(field *Expr, unsafe bool) {
 		t.Helper()
@@ -161,7 +161,7 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 // label (#35439). A row admitted for a label must not compare such a value,
 // whichever field or side holds it.
 func TestRowOrderingLabelRowRejectsOrdinalAsText(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	ctx := builder.GetContext()
 	bind := func(name string, args ...*Expr) *Expr {
 		t.Helper()

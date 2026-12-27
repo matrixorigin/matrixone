@@ -145,7 +145,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 		{"alter database target collate utf8mb4_unicode_ci", "target", "utf8mb4_unicode_ci"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.ResolveVariableFunc = func(string, bool, bool) (any, error) { return "utf8mb4_bin", nil }
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
@@ -170,7 +170,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 	for _, sql := range []string{"alter database mo_catalog collate utf8mb4_bin", "alter database target collate unknown"} {
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+		_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 		stmt.Free()
 		require.Error(t, err)
 	}
@@ -180,7 +180,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 			for _, sql := range []string{"alter database target collate utf8mb4_bin", "create database target collate utf8mb4_bin"} {
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
-				_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+				_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 				stmt.Free()
 				require.ErrorContains(t, err, "protocol version 118")
 			}
@@ -205,7 +205,7 @@ func TestCreateTableInheritsDatabaseDefaults(t *testing.T) {
 		{sql: "create table target.failure(v varchar(8))", read: true, readError: true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			proc := ctx.GetProcess()
 			reads := 0
 			ctx.GetDatabaseIdFunc = func(name string, _ *Snapshot) (uint64, error) { require.Equal(t, "target", name); return 42, nil }
@@ -266,7 +266,7 @@ func TestDatabaseDefaultsPreserveReplayedTableCollation(t *testing.T) {
 	databaseDefaultsProtocol(t, defines.MORPCVersion118)
 	for _, replay := range []bool{false, true} {
 		t.Run(map[bool]string{false: "show after alter database", true: "like into different database"}[replay], func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			def, err := buildTestCreateTableStmt(mock, "create table source(v varchar(8)) collate utf8mb4_general_ci")
 			require.NoError(t, err)
 			proc := mock.ctxt.GetProcess()

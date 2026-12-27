@@ -30,7 +30,7 @@ func TestAlterCopyAddColumnCertificate(t *testing.T) {
 		"alter table t1 add column d int, algorithm=copy, lock=exclusive",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			p, err := buildSingleStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			q := p.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, q.AlgorithmType)
@@ -82,7 +82,7 @@ func TestAlterCopyMixedOptionsHaveNoAddCertificate(t *testing.T) {
 		"add constraint ck_d check(d>0)", "engine=innodb",
 	} {
 		t.Run(suffix, func(t *testing.T) {
-			p, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			p, err := buildSingleStmt(newTestOptimizer(t), t,
 				"alter table t1 add column d int, "+suffix)
 			require.NoError(t, err)
 			for _, action := range p.GetDdl().GetAlterTable().Actions {
@@ -98,7 +98,7 @@ func TestAlterCopyMixedOptionsHaveNoAddCertificate(t *testing.T) {
 		require.False(t, pureAlterAddColumns(options))
 	}
 	for _, hint := range []string{"algorithm=unknown", "lock=unknown"} {
-		_, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "alter table t1 add column d int, "+hint)
+		_, err := buildSingleStmt(newTestOptimizer(t), t, "alter table t1 add column d int, "+hint)
 		require.Error(t, err)
 	}
 }

@@ -26,7 +26,7 @@ import (
 
 func buildUnionTopNQuery(t *testing.T, sql string) *planpb.Query {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	built, err := BuildPlan(ctx, stmt, false, nil)

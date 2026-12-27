@@ -25,6 +25,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -65,7 +66,7 @@ func newGroupingExpressionTestBuilder(t *testing.T, proc *process.Process) *Quer
 }
 
 func TestPushdownGroupingExpressionPreservesRowsAndSlots(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, consumer := range []string{"only_derived", "raw_group_key", "hidden_metadata", "nonnullable_input", "bound_collation"} {
 		t.Run(consumer, func(t *testing.T) {
 			builder := newGroupingExpressionTestBuilder(t, proc)
@@ -181,7 +182,7 @@ func TestPushdownGroupingExpressionPreservesRowsAndSlots(t *testing.T) {
 }
 
 func TestPushdownGroupingExpressionGuards(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, tc := range []struct {
 		name string
 		edit func(*QueryBuilder, *planpb.Node, *planpb.Node, *planpb.Expr)
@@ -241,7 +242,7 @@ func TestPushdownGroupingExpressionGuards(t *testing.T) {
 }
 
 func TestOptimizePushesGroupingExpressionBeforeJoin(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	mock, cache := NewMockCompilerContext(true, proc), NewStatsCache()
 	for name, rows := range map[string]float64{"lineitem": 10000000, "supplier": 100} {
 		table := mock.tables[name]

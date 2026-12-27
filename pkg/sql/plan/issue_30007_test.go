@@ -22,7 +22,7 @@ import (
 )
 
 func TestUnionAllFilteredConstantBranchKeepsRightColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, test := range []struct {
 		name       string
 		sql        string

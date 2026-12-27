@@ -46,7 +46,7 @@ func readTableDumpDatetimeFractionalPrepatch(t *testing.T) *planpb.TableDef {
 func TestTableDumpDatetimeFractionalPrepatchDefinitionVsRebind(t *testing.T) {
 	source := readTableDumpDatetimeFractionalPrepatch(t)
 	before := proto.Clone(source).(*planpb.TableDef)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 
 	sensitive, err := AnalyzeTableDumpBindings(compiler, source, source)
 	require.NoError(t, err, "DUMP must verify the authentic pre-PR expression")
@@ -75,7 +75,7 @@ func TestTableDumpDatetimeFractionalPrepatchDefinitionVsRebind(t *testing.T) {
 
 func TestTableDumpDatetimeFractionalBindingModes(t *testing.T) {
 	historical := readTableDumpDatetimeFractionalPrepatch(t)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	current := tableDumpDDLCreate(t, compiler, tableDumpDatetimeFractionalDDL)
 	items := tableDumpExpressions(current)
 	require.Len(t, items, 1)
@@ -98,7 +98,7 @@ func TestTableDumpDatetimeFractionalBindingModes(t *testing.T) {
 
 func TestTableDumpDatetimeFractionalRejectsUnprovenBindings(t *testing.T) {
 	source := readTableDumpDatetimeFractionalPrepatch(t)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	unrelated := tableDumpDDLCreate(t, compiler,
 		"create table legacy_datetime_fractional(id int primary key, u datetime(0), constraint fractional_boundary check(u < '2024-01-01 00:00:01'))")
 
@@ -132,7 +132,7 @@ func TestTableDumpDatetimeFractionalBinaryHexRoundTrip(t *testing.T) {
 	const ddl = "create table legacy_datetime_fractional_binary(id int primary key, u datetime(0), constraint fractional_binary_boundary check(u < _binary '2024-01-01 00:00:00.4'))"
 	const literalText = "2024-01-01 00:00:00.4"
 
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	current := tableDumpDDLCreate(t, compiler, ddl)
 	items := tableDumpExpressions(current)
 	require.Len(t, items, 1)

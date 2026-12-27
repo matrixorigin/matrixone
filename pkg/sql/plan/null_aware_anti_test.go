@@ -58,7 +58,7 @@ func TestNullAwareAntiFacts(t *testing.T) {
 		{"correlated all", "select n_name from tpch.nation n where n.n_regionkey > all (select r.r_regionkey from tpch.region r where r.r_name = n.n_name)", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var antis []*planpb.Node
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
@@ -98,7 +98,7 @@ func TestNullAwareOnlyWithOneQuantifiedSubquery(t *testing.T) {
 		{"cte with not in used twice", "with c as (select n_name from tpch.nation n where " + notIn + ") select count(*) from c c1, c c2", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var notInFact, allFact bool
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {

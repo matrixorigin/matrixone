@@ -270,7 +270,7 @@ func parseSelectHeadingExpr(t *testing.T, sql string) tree.Expr {
 }
 
 func TestBuildCTASLowercasesApostropheInQuotedAlias(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"create table t as select 1 as `A'B`", 1)
 	require.NoError(t, err)
@@ -290,7 +290,7 @@ func TestBuildCTASLowercasesApostropheInQuotedAlias(t *testing.T) {
 }
 
 func newDateFormatCompilerContext(t testing.TB) *MockCompilerContext {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	datetime := planpb.Type{Id: int32(types.T_datetime)}
 	ctx.tables["time01"] = &planpb.TableDef{
 		TblId:     1001,
@@ -415,7 +415,7 @@ func TestHeadingProvenanceIsLazyAndSparse(t *testing.T) {
 	ctx := NewBindContext(nil, nil)
 	require.Nil(t, ctx.headingProvenance)
 	require.Nil(t, ctx.generatedHeadingProvenance)
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	require.Nil(t, builder.headingProvenanceByNode)
 
 	for i := 0; i < 1000; i++ {

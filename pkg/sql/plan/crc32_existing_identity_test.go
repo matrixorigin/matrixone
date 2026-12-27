@@ -25,6 +25,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +34,7 @@ import (
 // function identity assertion separately checks that the fix uses CRC32's
 // existing signature; neither assertion can stand in for the other.
 func TestCRC32JSONTextWithExistingFunctionIdentity(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	legacy := legacyCRC32Expr()
 	fresh, err := BindFuncExprImplByPlanExpr(proc.Ctx, "crc32", []*Expr{DeepCopyExpr(legacy.GetF().Args[0])})
@@ -114,7 +115,7 @@ func TestCRC32JSONTextWithExistingFunctionIdentity(t *testing.T) {
 // A partially selected expression must not read a malformed unselected row.
 // Reusing the executor after an error must also discard the prior batch state.
 func TestCRC32JSONTextSelectionAndExecutorReuse(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	arg := legacyCRC32Expr().GetF().Args[0]
 	bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, "crc32", []*Expr{arg})
@@ -154,7 +155,7 @@ func TestCRC32JSONTextSelectionAndExecutorReuse(t *testing.T) {
 // execution. The same initially unresolved marker must accept JSON, text,
 // binary bytes and SQL NULL without changing the cached expression.
 func TestCRC32UntypedPreparedRebindingPreservesDomains(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	marker := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_any)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
 	prepared, err := BindFuncExprImplByPlanExpr(proc.Ctx, "crc32", []*Expr{marker})

@@ -54,7 +54,7 @@ func (c *subscriberOnlyCompilerContext) Resolve(
 // planned again (e.g. compile retry after an RC "def changed" error).
 func TestBuildCloneTableSubscriptionReplanKeepsAlias(t *testing.T) {
 	const rootSQL = "CREATE TABLE localdb.copy CLONE subdb.source"
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := newTestCompiler(t, false)
 	base.dbs["localdb"] = true
 	base.dbs["subdb"] = true
 	base.tables["source"] = &plan.TableDef{
@@ -109,7 +109,7 @@ func TestBuildCloneTableSubscriptionReplanKeepsAlias(t *testing.T) {
 // fails (or succeeds) for the same reason instead of losing the alias.
 func TestBuildCloneTableSubscriptionPlanningErrorKeepsAlias(t *testing.T) {
 	const rootSQL = "CREATE TABLE mysql.copy CLONE subdb.source"
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := newTestCompiler(t, false)
 	base.dbs["localdb"] = true
 	base.dbs["subdb"] = true
 	base.tables["source"] = &plan.TableDef{

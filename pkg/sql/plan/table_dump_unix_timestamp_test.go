@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,7 +57,7 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 	require.Equal(t, "released_default", table.Name)
 	require.GreaterOrEqual(t, len(table.Cols), 2)
 
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(true, proc)
 	compiler.tables[table.Name] = &table
@@ -107,7 +108,7 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 }
 
 func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
 	stmt, err := mysql.ParseOne(t.Context(), "create table t("+
@@ -168,7 +169,7 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 }
 
 func TestTableDumpV1UnixTimestampDefaultWithStableLiteral(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
 	stmt, err := mysql.ParseOne(t.Context(),
@@ -202,7 +203,7 @@ func TestTableDumpV1UnixTimestampDefaultWithStableLiteral(t *testing.T) {
 func TestTableDumpV1UnixTimestampBoundaryRemainsSensitive(t *testing.T) {
 	for _, value := range []string{"1970-01-01 00:00:00", "3001-01-20 00:00:00"} {
 		t.Run(value, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			compiler := NewMockCompilerContext(false, proc)
 			stmt, err := mysql.ParseOne(t.Context(),
@@ -220,7 +221,7 @@ func TestTableDumpV1UnixTimestampBoundaryRemainsSensitive(t *testing.T) {
 }
 
 func TestTableDumpV1UnixTimestampDatetimeRemainsSensitive(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
 	stmt, err := mysql.ParseOne(t.Context(),
@@ -236,7 +237,7 @@ func TestTableDumpV1UnixTimestampDatetimeRemainsSensitive(t *testing.T) {
 }
 
 func TestTableDumpReleasedUnixTimestampDatetimeOverload(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
 	stmt, err := mysql.ParseOne(t.Context(),
@@ -270,7 +271,7 @@ func TestTableDumpHistoricalUnixTimestampDatetimeDefault(t *testing.T) {
 		{"fractional", "2024-01-01 01:02:03.123456", "decimal(38,6)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			compiler := NewMockCompilerContext(false, proc)
 			sql := "create table historical_datetime (a " + tc.column +

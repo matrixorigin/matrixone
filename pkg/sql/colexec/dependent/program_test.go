@@ -59,7 +59,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	previous, _ := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, previous)
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion119)
-	optimizer := plan2.NewMockOptimizer(true, proc)
+	optimizer := plan2.NewMockOptimizer(proc)
 	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1 LIMIT 5`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()

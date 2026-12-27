@@ -24,6 +24,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +39,7 @@ func TestLoadPrimaryKeyValidationPlan(t *testing.T) {
 		{"replace unchanged", "nation", "1,n,1,c", "replace", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setLoadPrimaryKeyCheck(&mock.ctxt, 1)
 			pn, err := runOneStmt(mock, t, fmt.Sprintf("load data inline format='csv', data='%s' %s into table %s fields terminated by ','", tc.data, tc.mode, tc.table))
 			require.NoError(t, err)
@@ -78,9 +79,9 @@ func TestLoadPrimaryKeyValidationJoinOrientation(t *testing.T) {
 		{"left spill fallback", 1 << 20, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.Base.Lim.Size = 2 << 30 // Budget the estimated keys, without allocating rows.
-			mock := NewMockOptimizer(true, proc)
+			mock := NewMockOptimizer(proc)
 			setLoadPrimaryKeyCheck(&mock.ctxt, 1)
 			pn, err := runOneStmt(mock, t, "load data inline format='csv', data='1,d,l' into table dept fields terminated by ','")
 			require.NoError(t, err)
@@ -131,7 +132,7 @@ func TestLoadPrimaryKeyValidationFallback(t *testing.T) {
 	for _, check := range []bool{false, true} {
 		t.Run(fmt.Sprintf("CNPrimaryCheck=%t", check), func(t *testing.T) {
 			config.CNPrimaryCheck.Store(check)
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setLoadPrimaryKeyCheck(&mock.ctxt, 1)
 			stmt, err := mysql.ParseOne(t.Context(), "load data inline format='csv', data='1,n,1,c' into table nation fields terminated by ','", 1)
 			require.NoError(t, err)
@@ -167,7 +168,7 @@ func TestLoadPrimaryKeyValidationExemptions(t *testing.T) {
 		{"internal index", func(_ *QueryBuilder, tbl *planpb.TableDef) { tbl.Name = catalog.SecondaryIndexTableNamePrefix + "test" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 			b.qry.LoadTag = true
 			b.checkLoadPrimaryKey = true
 			target := &planpb.TableDef{Name: "ordinary"}
@@ -178,7 +179,7 @@ func TestLoadPrimaryKeyValidationExemptions(t *testing.T) {
 }
 
 func TestLoadCompositePrimaryKeyValidationPlan(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	setLoadPrimaryKeyCheck(ctx, 1)
 	create, err := mysql.ParseOne(t.Context(), "create table load_tuple(a int,b int,primary key(a,b))", 1)
 	require.NoError(t, err)
@@ -269,7 +270,7 @@ func setLoadPrimaryKeyCheck(ctx *MockCompilerContext, value int8) {
 func TestLoadPrimaryKeyCheckSessionPolicy(t *testing.T) {
 	for _, enabled := range []int8{0, 1} {
 		t.Run(fmt.Sprintf("enabled=%d", enabled), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setLoadPrimaryKeyCheck(&mock.ctxt, enabled)
 			sql := "load data inline format='csv', data='1,n,1,c' into table nation fields terminated by ','"
 			for _, legacy := range []bool{false, true} {
@@ -323,7 +324,7 @@ func TestLoadPrimaryKeyCheckResolution(t *testing.T) {
 		{"resolver failure", nil, failure, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			ctx.ResolveVariableFunc = func(name string, system, global bool) (interface{}, error) {
 				require.Equal(t, "mo_pk_check_by_cn", name)
 				require.True(t, system)

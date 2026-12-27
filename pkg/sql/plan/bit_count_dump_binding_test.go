@@ -41,7 +41,7 @@ func TestTableDumpBitCountMergeBaseBinding(t *testing.T) {
 	require.Equal(t, "dea4f40b17d0893da6823fec1fdd27cf6493dea3", snapshot.Source)
 	var source pb.TableDef
 	require.NoError(t, source.Unmarshal(snapshot.Definition))
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, snapshot.SQL))
 	sensitive, err := AnalyzeTableDumpBindings(compiler, target, &source)
 	require.NoError(t, err)
@@ -67,7 +67,7 @@ func TestTableDumpBitCountMergeBaseBinding(t *testing.T) {
 }
 
 func TestTableDumpIntegerBitCountRejectsForgedLegacyCast(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
 		"create table t(i int, g double generated always as (cast(bit_count(i) as double)) stored)"))
 	forged := DeepCopyTableDef(target, true)
@@ -93,7 +93,7 @@ func TestTableDumpIntegerBitCountRejectsForgedLegacyCast(t *testing.T) {
 // The fixture contains attr_generated directly from the official v4.2.8
 // catalog, rather than a tree constructed with the compatibility binder.
 func TestTableDumpV428IntegerCatalogBindings(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	const ddl = "create table t(id int primary key, i int, s double generated always as (CAST(BIT_COUNT(i) AS DOUBLE)) stored, v double generated always as (CAST(BIT_COUNT(i) AS DOUBLE)) virtual)"
 	current := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 	legacy := DeepCopyTableDef(current, true)
@@ -135,7 +135,7 @@ func TestTableDumpBitCountBindingAcrossOwners(t *testing.T) {
 		{"binary", "create table t(b varbinary(8), d double generated always as (cast(bit_count(b) as double)) stored)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, tc.ddl))
 			for _, supplied := range []*pb.TableDef{nil, table} {
 				sensitive, err := AnalyzeTableDumpBindings(compiler, table, supplied)
@@ -147,7 +147,7 @@ func TestTableDumpBitCountBindingAcrossOwners(t *testing.T) {
 }
 
 func TestRecoverVerifiedBitCountWithReleasedPower(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, `CREATE TABLE mixed (
 		id INT PRIMARY KEY, d DOUBLE,
 		b BIGINT GENERATED ALWAYS AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED,
@@ -180,7 +180,7 @@ func TestRecoverVerifiedBitCountRejectsUnprovedArithmetic(t *testing.T) {
 		"bit_count(cast(d as double)) + 9007199254740992",
 	} {
 		t.Run(expr, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, "create table t(d double, g bigint as ("+expr+") stored)"))
 			restored, releasedPower, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
@@ -198,7 +198,7 @@ func TestRecoverVerifiedBitCountRejectsUnprovedCheck(t *testing.T) {
 		"bit_count(cast(d as double)) between 0 and cast(d as decimal(20,4)) / 3",
 	} {
 		t.Run(expr, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
 				"create table t(d double, constraint ck check("+expr+"))"))
 			restored, releasedPower, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
@@ -210,7 +210,7 @@ func TestRecoverVerifiedBitCountRejectsUnprovedCheck(t *testing.T) {
 }
 
 func TestRecoverVerifiedBitCountChecksEnclosingExpression(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	const ddl = "create table t(d double, g bigint as (bit_count(cast(d as double)) + 1) stored)"
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 	other := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, strings.Replace(ddl, "+ 1", "+ 2", 1)))
@@ -221,7 +221,7 @@ func TestRecoverVerifiedBitCountChecksEnclosingExpression(t *testing.T) {
 }
 
 func TestRecoverVerifiedBitCountRequiresUnambiguousSQLMode(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
 		"create table t(d double, g bigint as (bit_count(cast(d as double))) stored)"))
 	// The same origin denotes the column under ANSI_QUOTES and a string

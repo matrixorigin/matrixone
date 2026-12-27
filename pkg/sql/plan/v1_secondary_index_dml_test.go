@@ -161,7 +161,7 @@ func TestV1RegularSecondaryIndexDMLUsesPhysicalKeys(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			kA, kAN := registerMockV1RegularSecondaryIndexTable(t, mock)
 
 			logicPlan, err := runOneStmt(mock, t, tc.sql)
@@ -231,7 +231,7 @@ func TestV1RegularSecondaryIndexBinaryPrefixDML(t *testing.T) {
 		{"fk replace set null", "replace into v1_parent values (1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			parent := registerMockV1IndexDDL(t, mock, 99100, "create table v1_parent (id int primary key)")
 			child := registerMockV1IndexDDL(t, mock, 99110, `
 				create table v1_binary (
@@ -308,7 +308,7 @@ func TestV1SecondaryIndexUniqueBinaryPrefixDML(t *testing.T) {
 		{"replace", "replace into v1_unique_binary (id,u,b,n) values (1, 'Alpha', 'ABCD', 1)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := registerMockV1IndexDDL(t, mock, 99110, `
 				create table v1_unique_binary (
 					id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique,
@@ -364,7 +364,7 @@ func TestV1SecondaryIndexUniqueBinaryPrefixDML(t *testing.T) {
 }
 
 func TestV1SecondaryIndexSingleUniqueBinaryPrefixODKU(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	base := registerMockV1IndexDDL(t, mock, 99110, `
 		create table v1_unique_binary (
 			id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique,
@@ -406,7 +406,7 @@ func TestV1SecondaryIndexSingleUniqueBinaryPrefixODKU(t *testing.T) {
 }
 
 func TestV1SecondaryIndexUniqueBinaryPrefixLockAndPreInsert(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	base := registerMockV1IndexDDL(t, mock, 99110, `
 		create table v1_unique_binary (
 			id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique,
@@ -648,7 +648,7 @@ func TestV1PrefixedPKSecondaryIndexDMLPreservesFullPKSuffix(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			var parent *planpb.TableDef
 			if tc.withFK {
 				parent = registerMockV1IndexDDL(t, mock, 99200, "create table v1_parent_pk (id int primary key)")

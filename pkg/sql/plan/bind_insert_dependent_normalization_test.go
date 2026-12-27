@@ -133,7 +133,7 @@ func dependentAnyCoalesceUnderLit(nodes []*planpb.Node, companion int64) bool {
 // insert projection is exercised against real catalog shapes.
 func dependentBuildTable(t *testing.T, ddl string) *planpb.TableDef {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -165,7 +165,7 @@ func dependentDriveInsertError(
 	ignore bool,
 ) ([]*planpb.Node, error) {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_INSERT, ctx, false, true)
 	bindCtx := NewBindContext(builder, nil)
 	child := builder.appendNode(&planpb.Node{NodeType: planpb.Node_VALUE_SCAN}, bindCtx)
@@ -264,7 +264,7 @@ func TestInsertIgnoreNormalizesDependentRowExpressions(t *testing.T) {
 // NULL-default map), so the answer for a column is static and order-free: a
 // forward reference resolves identically wherever the DDL permits one.
 func TestCoalesceIgnoreFillRefsNormalizeDependentSources(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 	int64Typ := planpb.Type{Id: int32(types.T_int64)}
 	exprDefault := planpb.NewFunctionExpr(int64Typ, &planpb.ObjectRef{ObjName: "+"}, []*planpb.Expr{
 		makePlan2Int64ConstExprWithType(1),
@@ -341,7 +341,7 @@ func TestCoalesceIgnoreFillRefsNormalizeDependentSources(t *testing.T) {
 // mo_enum_ignore_fill(ref, fill), coalesce of two values of that ENUM, which
 // keeps the stored value 0. SET and CHAR keep main's rewrite.
 func TestCoalesceIgnoreFillRefsKeepColumnType(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 	rewrite := func(t *testing.T, typ planpb.Type) *planpb.Expr {
 		tableDef := &planpb.TableDef{Cols: []*planpb.ColDef{
 			{Name: "x", Typ: typ, NotNull: true, Default: &planpb.Default{NullAbility: true}},

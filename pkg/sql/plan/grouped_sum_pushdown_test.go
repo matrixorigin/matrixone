@@ -20,12 +20,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func groupedSumTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	ctx := NewEmptyCompilerContext(newPlanTestProcess(t))
+	ctx := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	valueType := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}

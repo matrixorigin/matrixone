@@ -23,7 +23,7 @@ import (
 )
 
 func TestGetResultColumnsFromPlanPreservesMarkJoinBooleanProvenance(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const stored = planpb.ResultColumnKind_RESULT_COLUMN_KIND_STORED
 	const computed = planpb.ResultColumnKind_RESULT_COLUMN_KIND_COMPUTED
 	const in = "role_id in (select n_nationkey from nation)"

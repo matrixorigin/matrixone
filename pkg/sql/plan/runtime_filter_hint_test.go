@@ -84,7 +84,7 @@ func TestScalarPredicateRuntimeFilterDisableHint(t *testing.T) {
 		{name: "other nonzero", hint: "runtimeFilter=2", disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			service := optimizer.CurrentContext().GetProcess().GetService()
 			setPlanTestGlobalVariable(t, service, moruntime.MOProtocolVersion, defines.MORPCVersion43)
 			setPlanTestGlobalVariable(t, service, "optimizer_hints", tc.hint)

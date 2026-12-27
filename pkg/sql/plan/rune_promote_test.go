@@ -107,7 +107,7 @@ func TestPromoteRuneArguments(t *testing.T) {
 // that have no RuneX kernel on the CHAR / VARCHAR text, and a comparison with
 // a number on the string.
 func TestRuneFunctionsBindAsStrings(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"select c1 + c3 from runes",
 		"select c1 & 1 from runes",
@@ -143,7 +143,7 @@ func TestRuneCharDomainKey(t *testing.T) {
 	_, changed = sqlEqualStringLiteral(varTyp, lit)
 	require.False(t, changed)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t, "select r_id from runes where c1 = 'a' and c1 = 'a '")
 	require.NoError(t, err)
 	for _, f := range scanFilters(t, p, "runes") {

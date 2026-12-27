@@ -259,7 +259,7 @@ func TestShowColumnsSplitsPhysicalAndLogicalAuthority(t *testing.T) {
 		"show column_number from nation",
 	} {
 		t.Run(stmt, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, stmt)
+			p, err := runOneStmt(newTestOptimizer(t), t, stmt)
 			require.NoError(t, err, stmt)
 			require.True(t, collectNodeScanTables(p.GetQuery())["mo_columns"],
 				stmt+": ordinary tables keep their physical mo_columns read")

@@ -80,7 +80,7 @@ func TestAntiContainmentRejectsVolatilePredicate(t *testing.T) {
 }
 
 func TestImpliedAntiJoinPlanRewrite(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -95,7 +95,7 @@ func TestImpliedAntiJoinPlanRewrite(t *testing.T) {
 	require.Equal(t, 1, countReachableAntiJoins(query))
 	require.Equal(t, 1, countReachableTableScans(query, "partsupp"))
 
-	control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	control, err := runOneStmt(newTestOptimizer(t), t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -106,7 +106,7 @@ func TestImpliedAntiJoinPlanRewrite(t *testing.T) {
 }
 
 func TestImpliedAntiJoinRejectsIndependentWitnesses(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -234,7 +234,7 @@ func TestImpliedAntiJoinRejectsProjectedDifferentKeys(t *testing.T) {
 	// relations. Slot-position equality does not prove the keys are the
 	// same column: merging these witnesses admits rows that violate the
 	// removed membership condition.
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -253,7 +253,7 @@ func TestImpliedAntiJoinKeepsProjectedSameKey(t *testing.T) {
 	// Positive control: both witnesses project the same full-width,
 	// original-order column list, so slot positions preserve their lineage
 	// to the underlying columns and the contained witness is still implied.
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -273,7 +273,7 @@ func TestImpliedAntiJoinKeepsReorderedSameKey(t *testing.T) {
 	// reorder: the slot-lineage check resolves each referenced slot to its
 	// underlying column on both sides, so the keys are provably the same
 	// column and the contained witness is still implied.
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select count(*)
 		from supplier s
 		where not exists (

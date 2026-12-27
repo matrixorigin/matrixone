@@ -30,6 +30,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -58,7 +59,7 @@ func TestTableDumpTimestampDefaults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			if tc.createTZ != 0 {
 				proc.GetSessionInfo().TimeZone = time.FixedZone("creation", tc.createTZ)
@@ -147,7 +148,7 @@ func TestTableDumpTimestampDefaults(t *testing.T) {
 }
 
 func TestTableDumpRejectsExpressionsForEmptyTarget(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "a"}}}
 	supplied := proto.Clone(target).(*planpb.TableDef)
 	supplied.Cols[0].Default = &planpb.Default{OriginString: "1", Expr: makePlan2Int64ConstExprWithType(1)}
@@ -156,7 +157,7 @@ func TestTableDumpRejectsExpressionsForEmptyTarget(t *testing.T) {
 }
 
 func TestTableDumpCaptureStillVerifiesEveryDefault(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
 	def := tableDumpDDLCreate(t, compiler, "create table t(a datetime default (from_unixtime(1704067200)), b int default (1+1))")
@@ -208,7 +209,7 @@ func TestTableDumpDefaultTimeZones(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			location, err := time.LoadLocation(tc.creationZone)
 			require.NoError(t, err)
 			proc.GetSessionInfo().TimeZone = location
@@ -397,7 +398,7 @@ func TestTableDumpDefaultLocales(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			zone, err := time.LoadLocation(tc.zone)
 			require.NoError(t, err)
 			proc.GetSessionInfo().TimeZone = zone
@@ -494,7 +495,7 @@ func TestTableDumpHistoricalJapaneseMonthAbbrev(t *testing.T) {
 		{"half_hour_creation", "varchar(200) default (concat(cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', date_format(from_unixtime(1709251200),'%b %Y-%m-%d %H:%i:%s')))", "0: 3月 2024-03-01 05:30:00", "0:3月 2024-03-01 05:30:00", "0:4月 2024-03-01 05:30:00", "en_US", 0, 5*3600 + 30*60, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			if tc.creationZoneSeconds != 0 {
 				proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", int(tc.creationZoneSeconds))
@@ -581,7 +582,7 @@ func TestTableDumpHistoricalJapaneseMonthAbbrev(t *testing.T) {
 }
 
 func TestTableDumpCurrentMonthAbbrevNonUTCCreation(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 9*3600)
 	proc.GetSessionInfo().LCTimeNames = "en_US"
 	compiler := NewMockCompilerContext(false, proc)
@@ -616,7 +617,7 @@ func TestTableDumpCurrentMonthAbbrevNonUTCCreation(t *testing.T) {
 }
 
 func TestTableDumpCurrentMonthAbbrevLargeExpressionNearZoneBoundary(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
 	proc.GetSessionInfo().LCTimeNames = "en_US"
 	compiler := NewMockCompilerContext(false, proc)
@@ -648,7 +649,7 @@ func TestTableDumpCurrentMonthAbbrevLargeExpressionNearZoneBoundary(t *testing.T
 }
 
 func TestTableDumpHistoricalJapaneseLargeExpressionNonHourZone(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
 	proc.GetSessionInfo().LCTimeNames = "ja_JP"
 	compiler := NewMockCompilerContext(false, proc)
@@ -685,7 +686,7 @@ func TestTableDumpHistoricalJapaneseLargeExpressionNonHourZone(t *testing.T) {
 func TestTableDumpGermanDefaultNearZoneBoundaryWithinBudget(t *testing.T) {
 	for _, verb := range []string{"%M", "%b"} {
 		t.Run(verb, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
 			proc.GetSessionInfo().LCTimeNames = "de_DE"
 			compiler := NewMockCompilerContext(false, proc)
@@ -719,7 +720,7 @@ func TestTableDumpGermanDefaultNearZoneBoundaryWithinBudget(t *testing.T) {
 }
 
 func TestTableDumpGermanMonthLengthRanksLocaleWithinBudget(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
 	proc.GetSessionInfo().LCTimeNames = "de_DE"
 	compiler := NewMockCompilerContext(false, proc)
@@ -762,7 +763,7 @@ func TestTableDumpConditionalLocaleDefaultFindsMinuteOffset(t *testing.T) {
 		{"reordered-non-iso", "%H:%i %d.%m.%Y", "7:13:47 01.02.2024", 180},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
 			proc.GetSessionInfo().LCTimeNames = "de_DE"
 			compiler := NewMockCompilerContext(false, proc)
@@ -799,7 +800,7 @@ func TestTableDumpConditionalLocaleDefaultFindsMinuteOffset(t *testing.T) {
 }
 
 func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().LCTimeNames = "en_US"
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
@@ -861,7 +862,7 @@ func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 }
 
 func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 5*3600+30*60)
 	proc.GetSessionInfo().LCTimeNames = "ja_JP"
 	compiler := NewMockCompilerContext(false, proc)
@@ -914,7 +915,7 @@ func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
 }
 
 func TestTableDumpCurrentMonthAbbrevNamedZoneRules(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	creationZone, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
 	proc.GetSessionInfo().TimeZone = creationZone
@@ -984,7 +985,7 @@ func TestTableDumpCheapPrecisionCandidatesBeforeSessions(t *testing.T) {
 		columns   int
 	}{{"precision10", 10, 1}, {"three_precision4", 4, 3}} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			proc.GetSessionInfo().LCTimeNames = "en_US"
 			compiler := NewMockCompilerContext(false, proc)
@@ -1044,7 +1045,7 @@ func TestTableDumpZeroTemporalDefaultsAcrossSQLModes(t *testing.T) {
 		for _, origin := range []string{zero, "0", "(0)"} {
 			t.Run(typ+"/"+origin, func(t *testing.T) {
 				t.Parallel()
-				proc := newPlanTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				proc.GetSessionInfo().TimeZone = time.UTC
 				mode := ""
 				proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
@@ -1127,7 +1128,7 @@ func TestTableDumpPreZeroTemporalDefault(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(raw, &source))
 			require.Equal(t, int64(62135596800000000), source.Cols[0].Default.Expr.GetLit().GetTimestampval())
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			ctx := NewMockCompilerContext(false, proc)
 			ctx.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {

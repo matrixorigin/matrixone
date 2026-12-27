@@ -56,7 +56,7 @@ min(o_orderkey) over (partition by o_custkey order by o_orderkey rows unbounded 
 window w as (partition by o_custkey order by o_orderdate rows unbounded preceding)`, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			logic, err := runOneStmt(opt, t, tc.sql)
 			require.NoError(t, err)
 			query := logic.GetQuery()

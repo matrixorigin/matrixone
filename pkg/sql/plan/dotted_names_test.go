@@ -56,7 +56,7 @@ func TestGetColumnMapFindsDottedNames(t *testing.T) {
 // TestScanColumnNamesResolve checks the names that the planner gives to the
 // columns of a scan. The readers must find the right column by them.
 func TestScanColumnNamesResolve(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	typ := planpb.Type{Id: int32(types.T_int64)}
 	for i, def := range []*planpb.TableDef{
 		{Name: "dotted_probe", Cols: []*planpb.ColDef{{Name: "pad", Typ: typ}, {Name: "v", Typ: typ}, {Name: "x.v", Typ: typ}}},

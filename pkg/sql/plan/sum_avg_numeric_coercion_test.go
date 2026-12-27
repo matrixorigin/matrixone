@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,7 +60,7 @@ func TestSumAvgSQLBindingCoercesNumericOperands(t *testing.T) {
 				{"window", "select " + name + "(n_name) over (order by n_nationkey rows between unbounded preceding and current row) from nation"},
 			} {
 				t.Run(name+"/"+source.Oid.String()+"/"+shape.name, func(t *testing.T) {
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					table := DeepCopyTableDef(mock.ctxt.tables["nation"], true)
 					table.Cols[1].Typ = makePlan2Type(&source)
 					mock.ctxt.tables["nation"] = table
@@ -126,8 +127,8 @@ func TestSumAvgDistinctRewriteKeepsNumericCast(t *testing.T) {
 func TestSumAvgPreparedExecutionBinaryNumericLiteral(t *testing.T) {
 	for _, name := range []string{"sum", "avg"} {
 		t.Run(name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			mock := NewMockOptimizer(false, proc)
+			proc := testutil.NewPlanProcess(t)
+			mock := NewMockOptimizer(proc)
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 			require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
@@ -163,7 +164,7 @@ func TestSumAvgBinaryNumericLiteralBinding(t *testing.T) {
 		} {
 			for _, window := range []string{"", " over ()"} {
 				t.Run(name+"/"+operand.sql+window, func(t *testing.T) {
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					p, err := runOneStmt(mock, t, "select "+name+"("+operand.sql+")"+window+" from nation")
 					require.NoError(t, err)
 					agg := sumAvgTestExpression(t, p, name)
@@ -189,7 +190,7 @@ func TestSumAvgBinaryNumericLiteralBinding(t *testing.T) {
 						require.NoError(t, err)
 						bound := sumAvgTestExpression(t, filled, name)
 						require.Equal(t, int32(types.T_uint64), bound.GetF().Args[0].Typ.Id)
-						folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(bound.GetF().Args[0]), newPlanTestProcess(t), false, true)
+						folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(bound.GetF().Args[0]), testutil.NewPlanProcess(t), false, true)
 						require.NoError(t, err)
 						require.Equal(t, uint64(9007199254740993), folded.GetLit().GetU64Val())
 					}

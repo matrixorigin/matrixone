@@ -35,7 +35,7 @@ func TestIssue30246ReplaceOverlapFencesInsertImage(t *testing.T) {
 	}
 	for name, fkOrder := range orders {
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 			addCascadeGrandchild(t, mock)
 
@@ -116,7 +116,7 @@ func TestIssue30246TaggedGrandchildOverlapDelete(t *testing.T) {
 	}
 	for name, fkOrder := range orders {
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 			addSetNullCascadeGrandchildOverlap(t, mock, fkOrder)
 

@@ -125,7 +125,7 @@ func deferredIndexStatsError(t *testing.T, builder *QueryBuilder, id int32) erro
 
 func indexStatsTestContext(t *testing.T) *MockCompilerContext {
 	t.Helper()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.objects["stats_source"] = &pbplan.ObjectRef{Db: 10, Obj: 20, SchemaName: "db", ObjName: "stats_source"}
 	source := &pbplan.TableDef{Name: "stats_source", DbName: "db", TblId: 20, DbId: 10, Version: 7,
 		TableType: catalog.SystemOrdinaryRel, Pkey: &pbplan.PrimaryKeyDef{PkeyColName: "id"}}

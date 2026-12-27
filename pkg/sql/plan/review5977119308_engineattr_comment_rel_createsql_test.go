@@ -42,7 +42,7 @@ func relCreateSQLRoundtrip(t *testing.T, sql string) (*tree.CreateTable, string)
 	// The multi-statement request fallback serializes this statement's
 	// canonical AST, which is the exact rel_createsql owner consumed by the
 	// catalog (mirrors the review 5967618815 PROPERTIES closure).
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.NotEmpty(t, createSQL, sql)
 

@@ -211,7 +211,7 @@ func (o subscriptionMetadataTestOptimizer) CurrentContext() CompilerContext {
 
 func newSubscriptionMetadataTestOptimizer(t testing.TB) (Optimizer, *subscriptionMetadataTestContext) {
 	ctx := &subscriptionMetadataTestContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		lowerCaseTableNames: 1,
 		subscription: &SubscriptionMeta{
 			AccountId: 0,
@@ -1284,14 +1284,14 @@ func TestBuildSubscriptionMetadataPersistedSystemViews(t *testing.T) {
 		sysview.InformationSchemaTablesDDL,
 		sysview.InformationSchemaColumnsDDL,
 	} {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, ddl)
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, ddl)
 		require.NoError(t, err)
 		require.NotNil(t, logicPlan.GetDdl())
 	}
 }
 
 func TestInformationSchemaColumnPrivilegesRemainNotNullable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, sysview.InformationSchemaColumnsDDL)
 	require.NoError(t, err)
 	for _, col := range logicPlan.GetDdl().GetCreateView().GetTableDef().GetCols() {
@@ -1305,7 +1305,7 @@ func TestInformationSchemaColumnPrivilegesRemainNotNullable(t *testing.T) {
 
 func TestBuildSubscriptionTablesUsesOneReachableProducer(t *testing.T) {
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"SELECT * FROM information_schema.TABLES",
 	)
@@ -1317,7 +1317,7 @@ func TestBuildSubscriptionTablesUsesOneReachableProducer(t *testing.T) {
 }
 
 func TestBuildSubscriptionMetadataProtocolAndViewGate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(plan.Query_SELECT, mock.CurrentContext(), false, true)
 	proc := builder.compCtx.GetProcess()
 	rt := runtime.ServiceRuntime(proc.GetService())

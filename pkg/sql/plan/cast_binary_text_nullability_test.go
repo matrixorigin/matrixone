@@ -60,7 +60,7 @@ func findProjectionFn(t *testing.T, p *plan.Plan, objName string) *plan.Expr {
 }
 
 func TestExplicitBinaryToTextCastNullabilityInference(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 
 	// Primary: real BuildPlan over a NOT NULL binary column
 	// (mo_tables.partition_info is T_blob NOT NULL in the mock catalog).

@@ -44,7 +44,7 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, source.Unmarshal(fixture.TableDef))
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			contextBefore := compiler.GetProcess().Ctx
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
 			require.NoError(t, err)
@@ -90,7 +90,7 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 }
 
 func TestTableDumpRejectsMixedJSONEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"create table mixed_json_era(a int default (ifnull(json_length('null'),0) + ifnull(json_length('null'),0)))", 1)
 	require.NoError(t, err)

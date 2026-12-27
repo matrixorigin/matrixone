@@ -64,7 +64,7 @@ func TestCalendarIntervalTypedBinding(t *testing.T) {
 }
 
 func TestCalendarIntervalPreparedTimeKeepsLegacyNormalizer(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare calendar_time from select date_add(cast('12:00:00' as time(6)), interval ? second)")
+	prepared, err := runOneStmt(newTestOptimizer(t), t, "prepare calendar_time from select date_add(cast('12:00:00' as time(6)), interval ? second)")
 	require.NoError(t, err)
 	p := prepared.GetDcl().GetPrepare().GetPlan()
 	require.Nil(t, findPlanFunctionExpr(p, "to_calendar_interval"))
@@ -127,7 +127,7 @@ func requireDecimalCalendarProtocol(t *testing.T, expr *planpb.Expr) {
 // A view can fold the entire arithmetic expression before serialization;
 // authoring must still observe the helper while binding its function tree.
 func TestCalendarIntervalViewAdmissionBeforeFold(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)

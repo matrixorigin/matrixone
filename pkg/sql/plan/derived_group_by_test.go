@@ -39,7 +39,7 @@ func derivedGroupTestContext(t *testing.T, builder *QueryBuilder) *BindContext {
 }
 
 func TestPruneDerivedGroupBy(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	ctx := derivedGroupTestContext(t, builder)
 	original := DeepCopyExpr(ctx.groups[0])
 	originalGroups := fmt.Sprint(ctx.groups)
@@ -65,7 +65,7 @@ func TestPruneDerivedGroupBy(t *testing.T) {
 }
 
 func TestPruneDerivedGroupByAtomicFallback(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	tests := []struct {
 		name   string
 		mutate func(*BindContext)
@@ -153,7 +153,7 @@ func TestBuildPlanPrunesDerivedGroupKeys(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			p, err := runOneStmt(optimizer, t, tt.sql)
 			require.NoError(t, err)
 			found := false
@@ -169,7 +169,7 @@ func TestBuildPlanPrunesDerivedGroupKeys(t *testing.T) {
 }
 
 func TestPruneDerivedGroupByUnknownStateIsAtomic(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	for _, tc := range []struct {
 		name, function string
 		typ            types.T

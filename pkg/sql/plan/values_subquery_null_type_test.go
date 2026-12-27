@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,7 +67,7 @@ func TestValuesWithSubqueriesTypesBareNullBranches(t *testing.T) {
 		{"insert-empty-scalar-result", "insert into dept(deptno,dname,loc) values (1,(select dname from dept where false),'x'),(2,null,'y')", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			query := p.GetQuery()
 
@@ -143,7 +144,7 @@ func TestValuesWithSubqueriesTypedArrayBranches(t *testing.T) {
 		{"vector-literal-literal-row", "insert into docs_vec_raw(id, payload, embedding) values (3,(select 30),null),(-3,5,'[7,8,9]'),(-4,null,null)", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			query := p.GetQuery()
 			arrayID := int32(types.T_array_float32)
@@ -193,7 +194,7 @@ func TestValuesWithSubqueriesTypedArrayBranches(t *testing.T) {
 // untouched.
 func TestValuesWithSubqueriesTypedArrayF64BranchCarrier(t *testing.T) {
 	const twinName = "docs_vec64_raw_local"
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 
 	baseRef, baseDef, err := ctx.Resolve("constraint_test", "docs_vec_raw", nil, nil)
@@ -303,7 +304,7 @@ func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
 		{"insert-vecf32-all-literal-bit", `insert into docs_vec_raw values (9, b'1', 9)`},
 	} {
 		t.Run(stmt.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, stmt.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, stmt.sql)
 			require.NoError(t, err, "the bit row must plan like any VALUES row")
 			anchored := false
 			for _, node := range p.GetQuery().GetNodes() {
@@ -341,7 +342,7 @@ func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
 	// same private-context resolver as the f64 carrier test; the shared mock
 	// schema stays untouched).
 	const twinName = "docs_vec64_bit_local"
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 	baseRef, baseDef, err := ctx.Resolve("constraint_test", "docs_vec_raw", nil, nil)
 	require.NoError(t, err)

@@ -31,7 +31,7 @@ import (
 // optimizer_hints string on defines.OptimizerHints{} (the value the internal SQL executor bridges
 // onto the execution context). An empty string carries no value at all.
 func builderWithHintCtx(t testing.TB, hints string) *QueryBuilder {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	ctx := context.Background()
 	if hints != "" {
 		ctx = context.WithValue(ctx, defines.OptimizerHints{}, hints)
@@ -94,7 +94,7 @@ func TestParseOptimizeHintsPerStatement(t *testing.T) {
 	})
 
 	t.Run("non-string context value is ignored", func(t *testing.T) {
-		mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+		mock := newTestCompiler(t, true)
 		mock.SetContext(context.WithValue(context.Background(), defines.OptimizerHints{}, 42))
 		b := NewQueryBuilder(plan.Query_SELECT, mock, false, true)
 		b.parseOptimizeHints()
@@ -148,7 +148,7 @@ func TestPreparedBlockFilterDisabledHintPersistsInPlan(t *testing.T) {
 			if tc.statement != "" {
 				ctx = context.WithValue(ctx, defines.OptimizerHints{}, tc.statement)
 			}
-			mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+			mock := newTestCompiler(t, true)
 			mock.SetContext(ctx)
 			svc := mock.GetProcess().GetService()
 			setPlanTestGlobalVariable(t, svc, "optimizer_hints", tc.global)

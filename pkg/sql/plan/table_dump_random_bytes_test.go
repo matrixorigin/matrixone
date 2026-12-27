@@ -31,7 +31,7 @@ import (
 
 func buildTableDumpRandomBytesFixture(t *testing.T, ddl string) (*MockCompilerContext, *planpb.TableDef) {
 	t.Helper()
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	defer stmt.Free()

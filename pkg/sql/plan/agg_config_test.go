@@ -51,7 +51,7 @@ func percentileDirection(fn *planpb.Function) []byte {
 // findFunctionByName finds the aggregate or window function name in a plan.
 func findFunctionByName(t *testing.T, sql, name string) *planpb.Function {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err, sql)
 	if fn := findAggregateByName(logicPlan.GetQuery(), name); fn != nil {
 		return fn

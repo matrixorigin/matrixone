@@ -96,7 +96,7 @@ func TestPreparedUpdateEnumSetMarkers(t *testing.T) {
 		{"set", types.T_uint64},
 	} {
 		t.Run(target.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, col := range mock.ctxt.tables["emp"].Cols {
 				if col.Name == "sal" {
 					col.Typ.Id = int32(target.oid)
@@ -121,7 +121,7 @@ func TestUpdateSpecialExpressionBindsRowScope(t *testing.T) {
 		{"set", types.T_uint64},
 	} {
 		t.Run(target.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, col := range mock.ctxt.tables["emp"].Cols {
 				if col.Name == "sal" {
 					col.Typ.Id = int32(target.oid)
@@ -140,7 +140,7 @@ func TestUpdateSpecialExpressionBindsRowScope(t *testing.T) {
 }
 
 func TestPreparedInsertSetMarker(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, col := range mock.ctxt.tables["emp"].Cols {
 		if col.Name == "sal" {
 			col.Typ.Id = int32(types.T_uint64)
@@ -165,7 +165,7 @@ func TestPreparedSetAssignmentUsesSourceDomain(t *testing.T) {
 		{"update bitmap", "update constraint_test.emp set sal=? where empno=1", moSetCastIndexValueToIndexFun, types.T_int64.ToType(), int64(3)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, col := range mock.ctxt.tables["emp"].Cols {
 				if col.Name == "sal" {
 					col.Typ.Id = int32(types.T_uint64)
@@ -601,7 +601,7 @@ func TestPreparedGeometrySRIDPlanIsValueSpecialized(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	prepared, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	prepared, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 	require.NoError(t, NormalizePrepareParamRefs(ctx, prepared))
 	fn := findPlanFunctionExpr(prepared, "st_srid")
@@ -829,7 +829,7 @@ func TestFuncCastForGeometryTypeNull(t *testing.T) {
 
 func mockGeometryPreparedDMLPlan(t *testing.T, sql string, srid uint32, sridDefined bool) *plan.Plan {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	table := ctx.tables["emp"]
 	for _, col := range table.Cols {
 		if col.Name == "sal" {
@@ -848,7 +848,7 @@ func mockGeometryPreparedDMLPlan(t *testing.T, sql string, srid uint32, sridDefi
 
 func mockInetNtoaPreparedDMLPlan(t *testing.T, sql string) *plan.Plan {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	table := ctx.tables["emp"]
 	for _, col := range table.Cols {
 		if col.Name == "sal" {

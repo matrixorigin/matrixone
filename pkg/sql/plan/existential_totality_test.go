@@ -32,7 +32,7 @@ func TestMixedExistenceKeyPlanning(t *testing.T) {
 		  where r2.r_name = cast(n.n_nationkey as char))`
 	for _, storedText := range []bool{false, true} {
 		t.Run(map[bool]string{false: "varchar", true: "stored text"}[storedText], func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			if storedText {
 				for _, c := range opt.ctxt.tables["nation"].Cols {
 					if c.Name == "n_nationkey" {
@@ -95,7 +95,7 @@ func TestExistentialArithmeticKeyPlanning(t *testing.T) {
 				if consumer.join == planpb.Node_MARK {
 					sql += " from tpch.nation n"
 				}
-				p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				p, err := runOneStmt(newTestOptimizer(t), t, sql)
 				require.NoError(t, err)
 				query := p.GetQuery()
 				require.True(t, reachablePlanHasJoinType(query, consumer.join), "expected %s", consumer.join)
@@ -133,7 +133,7 @@ func TestExistentialArithmeticKeepsUnsafeBarriers(t *testing.T) {
 	} {
 		for _, prefix := range []string{"select exists", "select n.n_name from tpch.nation n where exists", "select n.n_name from tpch.nation n where not exists"} {
 			t.Run(tc.name+"/"+prefix, func(t *testing.T) {
-				opt := NewMockOptimizer(true, newPlanTestProcess(t))
+				opt := newTestOptimizer(t)
 				if tc.wide {
 					for _, col := range opt.ctxt.tables["nation"].Cols {
 						if col.Name == "n_regionkey" {
@@ -173,7 +173,7 @@ func TestExistentialArithmeticNonEqualityKeepsCondition(t *testing.T) {
 		{"mixed disjunction", "r.r_regionkey = n.n_regionkey - 1 or r.r_regionkey > n.n_regionkey + 1", function.OR},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			p, err := runOneStmt(newTestOptimizer(t), t,
 				"select exists (select 1 from tpch.region r where "+tc.predicate+") from tpch.nation n")
 			require.NoError(t, err)
 			require.True(t, reachablePlanHasNode(p.GetQuery(), func(node *planpb.Node) bool {
@@ -226,7 +226,7 @@ func TestExistentialKeyTotalityKeepsUnsafeBarriers(t *testing.T) {
 		{"computed unbounded string", `select exists (select 1 from tpch.region r where r.r_name = cast(repeat(n.n_name, 100000) as char)) from tpch.nation n`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var marks int
 			for _, node := range p.GetQuery().Nodes {
@@ -246,7 +246,7 @@ func TestExistentialKeyTotalityKeepsUnsafeBarriers(t *testing.T) {
 }
 
 func TestMixedExistenceThreeBranches(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	p, err := runOneStmt(newTestOptimizer(t), t, `
 	 select n.n_name from tpch.nation n where
 	 exists(select 1 from tpch.region r where r.r_regionkey=n.n_regionkey and r.r_name=n.n_name) or
 	 exists(select 1 from tpch.nation x where x.n_regionkey=n.n_regionkey and x.n_nationkey=n.n_nationkey) or

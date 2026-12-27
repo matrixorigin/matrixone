@@ -42,7 +42,7 @@ func unarySignOperands(t *testing.T, expr *planpb.Expr) []types.T {
 // their SQL text binds to the same tree again. So they keep the 8-bit operand
 // that catalogs already contain, while a query reads the whole value.
 func TestStoredUnarySignKeepsCatalogBinding(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler, `create table t(
 		e enum('a','b'), x text, b varbinary(20),
@@ -71,7 +71,7 @@ func TestPartitionUnarySignKeepsCatalogBinding(t *testing.T) {
 		partition by list (-e) (partition p0 values in (-1), partition p1 values in (-2))`, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	built, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err)
 	partition := built.GetDdl().GetCreateTable().GetTableDef().GetPartition()
 	require.Len(t, partition.GetPartitionDefs(), 2)

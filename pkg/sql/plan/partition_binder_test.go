@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +41,7 @@ func TestBuildPartitionDefs(t *testing.T) {
 }
 
 func TestPartitionJSONBoundsUseRequestContext(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	previous, cancelPrevious := context.WithCancel(t.Context())
 	cancelPrevious()
 	proc.Ctx = previous
@@ -288,7 +289,7 @@ func TestConstructHashExpression(t *testing.T) {
 }
 
 func newTestPartitionBinder(t testing.TB) *PartitionBinder {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(plan.Query_SELECT, mock.CurrentContext(), false, false)
 	bindContext := NewBindContext(builder, nil)
 

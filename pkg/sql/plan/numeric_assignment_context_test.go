@@ -28,7 +28,7 @@ import (
 )
 
 func TestPreparedNumericContextKeepsExplicitDecimalThroughWeakLiteral(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	prepared, err := runOneStmt(newTestOptimizer(t), t,
 		"prepare stmt_decimal_weak_literal from 'select cast(abs(? + 0.5) as decimal(20,2))'")
 	require.NoError(t, err)
 
@@ -40,7 +40,7 @@ func TestPreparedNumericContextKeepsExplicitDecimalThroughWeakLiteral(t *testing
 		require.Equal(t, int32(2), typ.Scale)
 	}
 
-	doublePrepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	doublePrepared, err := runOneStmt(newTestOptimizer(t), t,
 		"prepare stmt_double_weak_literal from 'select cast(abs(? + 0.5) as double)'")
 	require.NoError(t, err)
 	doubleParamTypes := collectUniquePlanParamTypes(t, doublePrepared.GetDcl().GetPrepare().Plan)
@@ -118,7 +118,7 @@ func TestPreparedNumericContextUsesInsertValuesTarget(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -151,7 +151,7 @@ func TestNumericValuesFunctionWithoutParamsKeepsOwnArgDomain(t *testing.T) {
 
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
@@ -162,7 +162,7 @@ func TestNumericValuesFunctionWithoutParamsKeepsOwnArgDomain(t *testing.T) {
 }
 
 func TestPreparedNumericReturningFunctionKeepsIndependentArgDomain(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(),
 		"insert into constraint_test.emp (empno) values (field(?, ?, ?))", 1)
 	require.NoError(t, err)
@@ -802,7 +802,7 @@ func TestPreparedNumericContextUsesInsertSelectTarget(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -823,7 +823,7 @@ func TestPreparedNumericContextUsesInsertSelectTarget(t *testing.T) {
 }
 
 func TestPreparedNumericFunctionControlArgUsesOverloadType(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := mysql.Parse(
 		optimizer.CurrentContext().GetContext(),
 		"insert into constraint_test.emp (sal) select round(?, ?)",
@@ -840,7 +840,7 @@ func TestPreparedNumericFunctionControlArgUsesOverloadType(t *testing.T) {
 }
 
 func TestPreparedNumericAggregateReachesCorrelatedDerivedTable(t *testing.T) {
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	// SUM seeds a float64 target for d.x before the correlated derived source is
 	// bound, exercising the numeric-projection buildTable entry.
 	stmt, err := mysql.ParseOne(
@@ -921,7 +921,7 @@ func TestPreparedNumericContextUsesPaginatedValuesCTEProjection(t *testing.T) {
 		{"legacy", "insert into " + target + explicit + outerLimit + " on duplicate key update sal = 0", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			intType := planpb.Type{Id: int32(types.T_int32)}
 			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, sal decimal(7,2))")
 			require.NoError(t, err)
@@ -975,7 +975,7 @@ func TestPreparedNumericContextUsesPaginatedTableFunctionProjection(t *testing.T
 		{"keyless_odku", "insert into " + target + projection + outerLimit + " on duplicate key update sal = 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, j int, sal decimal(7,2))")
 			require.NoError(t, err)
 			dst := ddl.GetDdl().GetCreateTable().GetTableDef()
@@ -1045,7 +1045,7 @@ func TestPreparedNumericContextUsesStarVisibleColumns(t *testing.T) {
 		{"values_cte", "(with c(__mo_filepath, i) as (values row(0, 1)) select c.*, d.sal, 0 from c cross join (select ? + ? as sal) as d)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, wide_value decimal(20,4), narrow_value decimal(7,2))")
 			require.NoError(t, err)
 			optimizer.ctxt.tables["dst_num"] = ddl.GetDdl().GetCreateTable().GetTableDef()
@@ -1085,7 +1085,7 @@ func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) 
 		{"join_with_placeholder", narrow + "select d.* from " + inner + " as d cross join dual limit 1", 31},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			intType := planpb.Type{Id: int32(types.T_int32)}
 			optimizer.ctxt.tables["historical"] = &planpb.TableDef{
 				Name: "historical",
@@ -1111,7 +1111,7 @@ func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) 
 }
 
 func TestNumericProjectionPageStarHeadings(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), true, false)
 	stmt, err := mysql.ParseOne(t.Context(), "with v as (select 1) (select 0 as __mo_filepath, 1 as i limit 2) limit 1", 1)
 	require.NoError(t, err)
@@ -1155,7 +1155,7 @@ func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
 		{"qualified_physical", "v as (values row(1))", "tpch.v", []string{"physical"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["v"] = &planpb.TableDef{
 				Name: "v",
 				Cols: []*planpb.ColDef{{Name: "physical", Typ: planpb.Type{Id: int32(types.T_int32)}}},
@@ -1235,7 +1235,7 @@ func TestPreparedNumericContextUsesClusterTableStarVisibility(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			optimizer.ctxt.GetAccountIdFunc = func() (uint32, error) {
 				return test.accountID, nil
 			}
@@ -1267,7 +1267,7 @@ func TestPreparedNumericContextUsesClusterTableStarVisibility(t *testing.T) {
 }
 
 func TestPreparedNumericContextUsesClusterTableStarVisibilityInScalarLineage(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	optimizer.ctxt.GetAccountIdFunc = func() (uint32, error) {
 		return 1, nil
 	}
@@ -1301,7 +1301,7 @@ func TestPreparedNumericContextUsesClusterTableStarVisibilityInScalarLineage(t *
 }
 
 func TestPreparedNumericContextDoesNotPropagateThroughExistsSubquery(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(
 		optimizer.CurrentContext().GetContext(),
 		"insert into constraint_test.emp (sal) select (select ? + ? where exists(select ? + ?))",
@@ -1323,7 +1323,7 @@ func TestPreparedNumericContextDoesNotPropagateThroughExistsSubquery(t *testing.
 }
 
 func TestPreparedNumericContextKeepsIndependentGroupByParameters(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(
 		optimizer.CurrentContext().GetContext(),
 		"insert into constraint_test.emp (sal) select ? + ? from nation group by ? + ?",
@@ -1347,7 +1347,7 @@ func TestPreparedNumericContextKeepsIndependentGroupByParameters(t *testing.T) {
 func TestPreparedNumericContextReusesGroupByAliasParameters(t *testing.T) {
 	for _, grouping := range []string{"group by x", "group by x with rollup", "group by rollup(x)", "group by 1 with rollup"} {
 		t.Run(grouping, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmt, err := mysql.ParseOne(
 				optimizer.CurrentContext().GetContext(),
 				"insert into constraint_test.emp (sal) select ? + ? as x from nation "+grouping,
@@ -1447,7 +1447,7 @@ func TestPreparedNumericContextHandlesMergedJoinStarColumns(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmt, err := mysql.ParseOne(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -1472,7 +1472,7 @@ func TestPreparedNumericContextHandlesMergedJoinStarColumns(t *testing.T) {
 }
 
 func TestPreparedNumericContextUsesSampleSuffixTarget(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(
 		optimizer.CurrentContext().GetContext(),
 		"insert into constraint_test.emp (sal, deptno, comm) "+
@@ -1494,7 +1494,7 @@ func TestPreparedNumericContextUsesSampleSuffixTarget(t *testing.T) {
 }
 
 func TestPreparedNumericContextUsesLegacyInsertSelectTarget(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(
 		optimizer.CurrentContext().GetContext(),
 		"insert into ext(v) select ? + ? from nation",
@@ -1646,7 +1646,7 @@ func TestPreparedNonNumericAssignmentKeepsTargetType(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -1672,7 +1672,7 @@ func TestNumericAssignmentTargetKeepsGroupedProjection(t *testing.T) {
 	}
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
@@ -1683,7 +1683,7 @@ func TestNumericAssignmentTargetKeepsGroupedProjection(t *testing.T) {
 }
 
 func TestParameterizedGroupingSetsKeepDistinctPositions(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := mysql.Parse(
 		optimizer.CurrentContext().GetContext(),
 		"select count(*) from nation group by grouping sets "+
@@ -1724,7 +1724,7 @@ func TestNumericConditionalContextSkipsPredicateParams(t *testing.T) {
 	}
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
@@ -1738,7 +1738,7 @@ func TestNumericConditionalContextSkipsPredicateParams(t *testing.T) {
 }
 
 func TestValuesExprIsFuncCall(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	sql := "insert into constraint_test.emp (sal) values " +
 		"(1), (-1), (mod(1, 2)), ((mod(1, 2))), (abs(1)), ((abs(1))), (cast(abs(1) as double))"
 	stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
@@ -1757,7 +1757,7 @@ func TestValuesExprIsFuncCall(t *testing.T) {
 }
 
 func TestBindProjectionListWithSampleFunc(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	sql := "select n_name, sample(n_nationkey, 10 rows) from nation group by n_name"
 	stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 	require.NoError(t, err)
@@ -1958,7 +1958,7 @@ func TestPreparedNumericContextUsesUpdateTarget(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 

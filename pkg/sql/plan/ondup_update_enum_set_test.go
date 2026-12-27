@@ -46,7 +46,7 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		tableDef.Cols = append(tableDef.Cols, col)
 		tableDef.Name2ColIndex[col.Name] = int32(i)
 	}
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 
 	for _, test := range []struct {
 		assignment string

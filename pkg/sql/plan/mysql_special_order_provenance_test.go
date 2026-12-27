@@ -138,7 +138,7 @@ func TestGroupedMySQLSpecialValueProof(t *testing.T) {
 }
 
 func newMySQLSpecialOrderMock(t testing.TB) *MockOptimizer {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["enum_order_t"] = &planpb.ObjectRef{Obj: 9001, ObjName: "enum_order_t"}
 	mock.ctxt.tables["enum_order_t"] = &planpb.TableDef{
 		TblId: 9001,

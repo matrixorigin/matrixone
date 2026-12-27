@@ -79,7 +79,7 @@ func findLocalRankWindowSpec(queryPlan *planpb.Plan, name string) *planpb.Window
 }
 
 func bindLocalRankSQL(t *testing.T, sql string) (*planpb.Plan, error) {
-	return runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	return runOneStmt(newTestOptimizer(t), t, sql)
 }
 
 // bindTmRankWidthSQL binds `tmrank(o_totalprice, <width>) OVER (ORDER BY

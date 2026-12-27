@@ -161,7 +161,7 @@ func TestVectorRowFetchObservedEqualityStaysOnBaseScan(t *testing.T) {
 		{name: "row_fetch", marked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			ctx := &equalityBoundContext{
 				CompilerContext:  mock.CurrentContext(),

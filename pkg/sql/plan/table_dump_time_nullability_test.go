@@ -34,7 +34,7 @@ import (
 // deliberately keeps fraction-free to avoid preexisting precision rebind
 // differences of the column-referencing form.
 func TestTableDumpTimeStringNullabilityEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["gtime"] = &plan.TableDef{Name: "gtime"}
 	const ddl = "create table gtime(a varchar(25) not null,g time(0) generated always as (time(a)) stored)"
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
@@ -63,7 +63,7 @@ func TestTableDumpTimeStringNullabilityEra(t *testing.T) {
 // review 5688430687: the fraction-free TIME('12:00:00') generated expression
 // that the 9ebefa5bc1 catalog persisted with NOT NULL metadata.
 func TestTableDumpTimeLiteralNullabilityEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["ltime"] = &plan.TableDef{Name: "ltime"}
 	const ddl = "create table ltime(g time(0) generated always as (time('12:00:00')) stored)"
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
@@ -105,7 +105,7 @@ func TestTableDumpTimeLiteralNullabilityEra(t *testing.T) {
 // pre-8dd era reproduces that mixed tree; the dump consumer must re-verify it
 // through an independent intermediate era.
 func TestTableDumpTimeIntermediateEraCombined(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["ck"] = &plan.TableDef{Name: "ck"}
 	const ddl = "create table ck(a int,check(time('12:00:00') is not null and date('2024-01-01') is not null))"
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)

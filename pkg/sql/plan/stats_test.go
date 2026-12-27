@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	index2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
@@ -702,7 +703,7 @@ func TestStatsSelectivityClampAvoidsNonFiniteJoin(t *testing.T) {
 }
 
 func TestAntiJoinCardinalityUsesPrimaryKeyLowerBound(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	makeEquality := func(leftPos, rightPos int32) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
@@ -808,7 +809,7 @@ func TestAntiJoinCardinalityUsesPrimaryKeyLowerBound(t *testing.T) {
 }
 
 func TestSemiJoinCoverageDoesNotReuseMatchingFilterRatio(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	key := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	eq, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(key, 10, 0), GetColExpr(key, 20, 0)})
 	require.NoError(t, err)
@@ -1087,7 +1088,7 @@ func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
 }
 
 func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	part := ctx.tables["part"]
 	require.NotNil(t, part)
 	stats := NewStatsInfo()
@@ -1186,7 +1187,7 @@ func TestEstimateRangeSelectivityPreservesClippedBoundaryMembership(t *testing.T
 }
 
 func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	part := mock.tables["part"]
 	require.NotNil(t, part)
 	statsCache := NewStatsCache()
@@ -1227,7 +1228,7 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 // single constant-false filter, so the scan carrying that filter must be
 // estimated near zero, never as a full-table count.
 func TestContradictoryPredicateScanEstimate(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	part := mock.tables["part"]
 	require.NotNil(t, part)
 	nation := mock.tables["nation"]
@@ -1446,7 +1447,7 @@ func TestSignedZeroPointDomainSQLValueEquality(t *testing.T) {
 		require.NoError(t, err)
 		return bound
 	}
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	normalize := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1511,7 +1512,7 @@ func TestUnicodeCollationPointDomainSQLValueEquality(t *testing.T) {
 		return bind("between", col(ptype), makePlan2StringConstExprWithType(lo), makePlan2StringConstExprWithType(hi))
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1621,7 +1622,7 @@ func TestTemporalPrecisionPointDomainSQLValueEquality(t *testing.T) {
 		return v
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1762,7 +1763,7 @@ func TestDecimalWidthPointDomainSQLValueEquality(t *testing.T) {
 		return bind("=", bigCol(), dec128Lit(width, coeff))
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1860,7 +1861,7 @@ func TestDecimalProvenancePointDomainSQLValueEquality(t *testing.T) {
 	require.True(t, markedLit(18, 1900).GetLit().GetDecimalLiteralRequiresV82())
 	require.False(t, plainLit(18, 1900).GetLit().GetDecimalLiteralRequiresV82())
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1949,7 +1950,7 @@ func TestIntegerCastPointDomainSQLValueEquality(t *testing.T) {
 		return bind("between", col(), intLit(64, -1, lo), intLit(64, -1, hi))
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2054,7 +2055,7 @@ func TestDoubleCastPointDomainSQLValueEquality(t *testing.T) {
 	// makePlan2Float32ConstExprWithType) and widened to its exact float64
 	// value at runtime comparisons.
 	f32Payload := func(v float64) float64 { return float64(float32(v)) }
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2183,7 +2184,7 @@ func TestFoldedSourcePointDomainSQLValueEquality(t *testing.T) {
 	}
 	// A real bind-time DIV fold: the result materializes an int64 literal and
 	// retains the folded source expression in Literal.Src.
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	divFold := func(coeff int64) *planpb.Expr {
 		bound := bind("div", decLit(coeff), intLit(1))
 		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, bound, proc, false, true)
@@ -2206,7 +2207,7 @@ func TestFoldedSourcePointDomainSQLValueEquality(t *testing.T) {
 	require.NotNil(t, div19.GetLit().Src, "integer-division fold must retain its source")
 	require.True(t, staticIntegerComparisonPeer(div19.GetLit().Src))
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2306,7 +2307,7 @@ func TestFoldedBooleanLiteralSelectivityBounds(t *testing.T) {
 // disjoint OR (and its equivalent IN list) must never estimate below either
 // per-value operand.
 func TestConsolidatedOrAndInListSelectivityControls(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	part := mock.tables["part"]
 	require.NotNil(t, part)
 
@@ -2645,7 +2646,7 @@ func TestGetExecType_IndexSearchScanRespectsOneCNAndDDL(t *testing.T) {
 }
 
 func TestDetermineBuildSidePreservesDeclaredRuntimeFilterDependency(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	builder.qry.Nodes = []*planpb.Node{
 		{NodeId: 0, NodeType: planpb.Node_INDEX_SEARCH_SCAN, Stats: &planpb.Stats{Outcnt: 2}},
 		{NodeId: 1, NodeType: planpb.Node_TABLE_SCAN, Stats: &planpb.Stats{Outcnt: 100}},
@@ -2664,7 +2665,7 @@ func TestDetermineBuildSidePreservesDeclaredRuntimeFilterDependency(t *testing.T
 }
 
 func TestGuardedDiagnosticKeepsLoopJoinSupportedOrientation(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	timeType := planpb.Type{Id: int32(types.T_time)}
 	leftTag, rightTag := int32(10), int32(20)
@@ -2761,7 +2762,7 @@ func TestDetermineBuildSideCostsUnfilteredIndexByRetainedBytes(t *testing.T) {
 		}
 		statsCache.Set(2, indexStats)
 		ctx := &statsCacheCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			statsCache:          statsCache,
 		}
 		builder := NewQueryBuilder(planpb.Query_UPDATE, ctx, false, true)
@@ -3510,7 +3511,7 @@ func TestHasRecursiveScanHandlesGeneralPlanGraphs(t *testing.T) {
 }
 
 func TestDetermineBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
@@ -3566,7 +3567,7 @@ func TestDetermineBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
 }
 
 func TestDetermineInnerBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
@@ -4346,7 +4347,7 @@ func TestStatsInfoCacheCompletion(t *testing.T) {
 }
 
 func TestCachedPlanStatsChanged(t *testing.T) {
-	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, false)}
 	scan := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN,
 		ObjRef: &planpb.ObjectRef{Obj: 42}, TableDef: &planpb.TableDef{Name: "events", Version: 7},
 		Stats: &planpb.Stats{TableCnt: 5, Outcnt: 1},
@@ -4400,7 +4401,7 @@ func TestCachedPlanStatsChanged(t *testing.T) {
 }
 
 func TestCachedLimitZeroFinalPlan(t *testing.T) {
-	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, false)}
 	statements, err := mysql.Parse(ctx.GetContext(), "select n_nationkey from nation limit 0", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
@@ -4498,7 +4499,7 @@ func TestCachedPlanStatsAdmissionQueryShapes(t *testing.T) {
 		{"select n_name from nation join region on n_regionkey=r_regionkey where n_nationkey=1", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			// The legacy TPCH mock uses cluster-key metadata with empty key
 			// names. Supply a real composite primary-key catalog for this test.
 			table := ctx.tables["partsupp"]
@@ -4534,7 +4535,7 @@ func TestCachedPlanStatsAdmissionQueryShapes(t *testing.T) {
 }
 
 func BenchmarkCachedPointPlanAdmission(b *testing.B) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(b))
+	ctx := newTestCompiler(b, false)
 	stmts, err := mysql.Parse(ctx.GetContext(), "select n_name from nation where n_nationkey=1", 1)
 	require.NoError(b, err)
 	defer stmts[0].Free()
@@ -4563,7 +4564,7 @@ func TestCachedPlanStrictStatsReachability(t *testing.T) {
 			q := &planpb.Query{Nodes: []*planpb.Node{scan,
 				{NodeType: planpb.Node_JOIN, JoinType: tc.joinType, IsRightJoin: tc.right, Children: []int32{0, 0}}}, Steps: []int32{0}}
 			p := &planpb.Plan{Plan: &planpb.Plan_Query{Query: q}}
-			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), stats: &pb.StatsInfo{TableCnt: 129}}
+			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, false), stats: &pb.StatsInfo{TableCnt: 129}}
 			changed, err := CachedPlanStatsChanged(p, ctx)
 			require.NoError(t, err)
 			require.False(t, changed, "abandoned construction joins are not executable")

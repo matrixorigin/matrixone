@@ -30,7 +30,7 @@ import (
 func joinCountContext(t *testing.T) *fixedStatsCompilerContext {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for name, table := range map[string]struct {
 		rows float64
@@ -121,7 +121,7 @@ func TestJoinCountPushdownSQL(t *testing.T) {
 func joinCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int64)}

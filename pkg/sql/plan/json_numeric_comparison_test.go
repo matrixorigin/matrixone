@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,8 +52,8 @@ func TestJSONNumericPredicatesDoNotDefinePhysicalLockKeys(t *testing.T) {
 				if tc.prepared {
 					statement = fmt.Sprintf("prepare json_lock from %q", statement)
 				}
-				proc := newPlanTestProcess(t)
-				logic, err := runOneStmt(NewMockOptimizer(true, proc), t, statement)
+				proc := testutil.NewPlanProcess(t)
+				logic, err := runOneStmt(NewMockOptimizer(proc), t, statement)
 				require.NoError(t, err)
 				if tc.prepared {
 					logic = logic.GetDcl().GetPrepare().Plan

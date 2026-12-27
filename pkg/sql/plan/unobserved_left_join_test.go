@@ -524,7 +524,7 @@ func TestUnobservedLeftJoinSQL(t *testing.T) {
 				"join orders on o_custkey = n_nationkey) d on d.x = c_custkey"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.hint != "" {
 				setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", tc.hint)
 			}

@@ -100,7 +100,7 @@ func TestCRC32DefaultAlterRejectsConvertedInput(t *testing.T) {
 		"alter table constraint_test.t_on_update_gen change column val val varchar(32), algorithm=copy",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			base.Indexes = nil
 			base.Name2ColIndex = make(map[string]int32, len(base.Cols))
@@ -168,7 +168,7 @@ func TestCRC32UnchangedDefaultClauseRejectsConvertedSiblingInput(t *testing.T) {
 // default binding. A JSON-to-BIGINT conversion on the hashed input must
 // fail that rebuild instead of publishing stale overload-0 metadata.
 func TestCRC32DefaultCopyRebuildRejectsConvertedInput(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	built, err := runOneStmt(mock, t,
 		"create table t_on_update_gen(j json, c bigint unsigned default (crc32(j)))")
 	require.NoError(t, err)

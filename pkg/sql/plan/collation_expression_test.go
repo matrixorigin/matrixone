@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,7 +120,7 @@ func TestBitwiseAggregateCollationProvenance(t *testing.T) {
 }
 
 func TestExplicitCollationConflicts(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	left := "_utf8mb4'a' collate utf8mb4_bin"
 	right := "_utf8mb4'b' collate utf8mb4_general_ci"
 	for _, sql := range []string{
@@ -182,7 +183,7 @@ func TestExpressionCollationAdmission(t *testing.T) {
 }
 
 func TestExpressionCollationAssignmentAdmission(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	build := func(sql string) (*Plan, error) {
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
@@ -225,7 +226,7 @@ func TestExpressionCollationAssignmentAdmission(t *testing.T) {
 }
 
 func TestExpressionCollationUTF8CharsetAdmission(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	build := func(sql string) (*Plan, error) {
 		t.Helper()
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
@@ -383,7 +384,7 @@ func TestExpressionCollationPreparedParameterConstraint(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, sourceType := range []types.Type{types.T_text.ToType(), types.T_varbinary.ToType(), types.T_any.ToType()} {
 		ctx := withPreparedSourceBindings(t.Context(), []PreparedSourceBinding{
 			{Position: 0, Type: sourceType}, {Position: 1, Type: types.T_text.ToType()},
@@ -439,7 +440,7 @@ func TestExpressionCollationDerivedMetadata(t *testing.T) {
 			require.Zero(t, bound.Typ.CollationVersion)
 		})
 	}
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	for _, sql := range []string{
 		"select 'Á' collate utf8mb4_unicode_ci as v union all select 'a'",
 		"values row('Á' collate utf8mb4_unicode_ci), row('a')",
@@ -473,7 +474,7 @@ func TestExpressionCollationDerivedMetadata(t *testing.T) {
 }
 
 func TestExpressionCollationSubqueryProvenance(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	native := types.NewWithCharset(types.T_varchar, 20, 0, types.CharsetUTF8MB4UnicodeCI)
 	native.CollationVersion = 1
 	compiler.tables["collation_scalar"] = &TableDef{Name: "collation_scalar", Cols: []*ColDef{
@@ -555,14 +556,14 @@ func TestExpressionCollationWindowTraversal(t *testing.T) {
 			"from nation group by n_regionkey with rollup", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	built, err := BuildPlan(optimizer.CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, countReachableNodeType(built.GetQuery(), pb.Node_WINDOW))
 }
 
 func TestExpressionCollationSemantics(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, tc := range []struct {
 		input string
 		want  string
@@ -825,7 +826,7 @@ func TestRegexpBinaryIntroducerKeepsCharsetMismatch(t *testing.T) {
 // whichever operand they happen to read. Every other function keeps its
 // legacy operand identities for exactly this operand mix.
 func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	generalType := types.NewWithCharset(types.T_varchar, 30, 0, types.CharsetUTF8)
 	binType := types.NewWithCharset(types.T_varchar, 30, 0, types.CharsetUTF8MB4Bin)
 	newCol := func(typ types.Type, pos int32) *Expr {
@@ -946,7 +947,7 @@ func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
 // an unfolded CAST, exercised below) keeps the byte-wise routing instead of
 // losing its domain to a VARCHAR conversion cast.
 func TestPatternBinaryColumnCastTieRestored(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	build := func(sql string) (*Plan, error) {
 		t.Helper()
@@ -1186,7 +1187,7 @@ func TestImplicitSameCharsetTextBinWinsAcrossCollationRevisions(t *testing.T) {
 }
 
 func TestExpressionCollationVectorAndReuse(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, nullable := range []bool{false, true} {
 		t.Run(map[bool]string{false: "values", true: "null"}[nullable], func(t *testing.T) {
 			typ := types.NewWithCharset(types.T_varchar, 20, 0, types.CharsetUTF8MB4UnicodeCI)

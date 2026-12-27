@@ -40,7 +40,7 @@ func parseSingleSelectForParenTest(t *testing.T, sqlText string) *tree.Select {
 
 func newParenTestOptimizer(t *testing.T) (*MockOptimizer, *MockCompilerContext) {
 	t.Helper()
-	compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, true)
 	t.Cleanup(compiler.GetProcess().Free)
 	compiler.tables["ps_t"] = &TableDef{
 		Name:   "ps_t",

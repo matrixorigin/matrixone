@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 type frontendJSONMergeWarningSink struct {
@@ -76,7 +77,7 @@ func TestBuildPlanWithPrepareModeReusesJSONMergeWarningLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			sink := new(frontendJSONMergeWarningSink)
-			compilerCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			originalContext := plan.WithJSONMergeWarningContext(ctx, sink, plan.JSONMergeWarningUser)
 			compilerCtx.SetContext(originalContext)
 			_, err = buildPlanWithPrepareMode(ctx, nil, compilerCtx, stmt, false, nil, nil)
@@ -146,7 +147,7 @@ func TestCTASPrivilegePlanningDoesNotReplayJSONMergeWarning(t *testing.T) {
 		if !before {
 			// The private source bind emits the user's warning; the real session
 			// compiler below is used only for the privilege-only source rebind.
-			sourceCompiler := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+			sourceCompiler := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			sourceCompiler.SetContext(originalContext)
 			_, err = buildPlanWithPrepareMode(ctx, ses, sourceCompiler, stmt.(*tree.CreateTable).AsSource, false, nil, nil)
 			require.NoError(t, err)

@@ -71,7 +71,7 @@ func TestSelectProductDemand(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()

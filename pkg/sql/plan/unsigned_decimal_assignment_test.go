@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -58,7 +59,7 @@ func withUnsignedDecimalAuthoringFloor(t *testing.T, proc *process.Process) {
 // across decimal64/128/256 widths, and a plain signed DECIMAL keeps mask zero
 // (I4: unattributed plans stay byte-identical).
 func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -120,7 +121,7 @@ const unsignedDecimalAdmissionStrictQuoted = `"` + unsignedDecimalAdmissionStric
 // persisted DEFAULT composition carries the mode-resolved admission entry
 // (strict evaluation happens at replay, never at authoring).
 func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -205,7 +206,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 // (ER_INVALID_DEFAULT, 1067) and compose the mode-resolved admission for a
 // constant non-negative source.
 func TestBuildDDLUnsignedDecimalOnUpdateStrictConstant(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	_ = NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -304,7 +305,7 @@ func newUnsignedDecimalMockTable(ctx *MockCompilerContext) {
 // layers on the ignore axis; plain statements take the mode-resolved names;
 // and the plain signed control column keeps the untouched assignment shape.
 func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 	newUnsignedDecimalMockTable(ctx)
@@ -374,7 +375,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 // carrying a non-distinctive target mask (I4).
 func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 	tctx := context.Background()
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
 	attributed := plan.Type{
@@ -548,7 +549,7 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 // existing row re-enters through the write-side assignment admission. An
 // identical definition keeps INPLACE.
 func TestAlterModifyUnsignedDomainForcesCopy(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -602,7 +603,7 @@ func TestAlterModifyUnsignedDomainForcesCopy(t *testing.T) {
 // The plan-internal composition path is unaffected and is pinned by
 // TestBuildInsertUnsignedDecimalAdmission above.
 func TestUnsignedDecimalAdmissionNamesRejectPublicCalls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		// ANY-typed bare NULL source: the exact reviewer reconstruction.
 		"select unsigned_decimal_admission(NULL, cast(0 as decimal(10,2)), 'x')",

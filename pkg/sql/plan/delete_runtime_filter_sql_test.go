@@ -25,12 +25,13 @@ import (
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestBoundedDeleteIndexRuntimeFilterSQL(t *testing.T) {
-	proc := newPlanTestProcess(t)
-	mock := NewMockOptimizer(true, proc)
+	proc := testutil.NewPlanProcess(t)
+	mock := NewMockOptimizer(proc)
 	ddl, err := runOneStmt(mock, t, `create table bounded_delete (
 		id varchar(32) not null, expires_at datetime(6) not null,
 		token_hash varchar(32) not null, session_id varchar(32),
@@ -61,7 +62,7 @@ func TestBoundedDeleteIndexRuntimeFilterSQL(t *testing.T) {
 	// mutate them. The physical PK's NDV is deliberately stale, not a claim
 	// that a unique index actually contains only 1,000 distinct keys.
 	newContext := func() *updateIndexBuildTestContext {
-		mock := NewMockOptimizer(true, proc)
+		mock := NewMockOptimizer(proc)
 		ctx := &updateIndexBuildTestContext{MockCompilerContext: &mock.ctxt, statsCache: NewStatsCache(), statsByID: make(map[uint64]*statspb.StatsInfo)}
 		for i, original := range tables {
 			table := proto.Clone(original).(*planpb.TableDef)

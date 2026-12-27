@@ -38,7 +38,7 @@ import (
 func TestReleasedMarkerFreeNestedWindowInferenceBindsMiddleOwner(t *testing.T) {
 	createSQL := "create view pg189.v_triple as ((select count(*) as a from pg189.tw_src interval(ts, 1, minute)) interval(ts, 2, minute) order by a) interval(ts, 3, minute) limit 5"
 	def := `{"Stmt":"` + createSQL + `","DefaultDatabase":"pg189","sql_mode":"","security_type":"DEFINER"}`
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.SetContext(context.Background())
 	seedReleasePg189TwSrc(t, ctx)
 	viewDef := &TableDef{
@@ -79,7 +79,7 @@ func TestReleasedMarkerFreeNestedWindowInferenceBindsMiddleOwner(t *testing.T) {
 	// complete-statement validation surface.
 	marked := markedReleaseViewData(t, def)
 	requireRecognizedMarker(t, marked)
-	markedCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	markedCtx := newTestCompiler(t, false)
 	markedCtx.SetContext(context.Background())
 	_, mderr := DescribeViewColumns(markedCtx, marked)
 	require.ErrorContainsf(t, mderr, "multiple time window clauses",
@@ -87,7 +87,7 @@ func TestReleasedMarkerFreeNestedWindowInferenceBindsMiddleOwner(t *testing.T) {
 }
 
 func TestCTASPageInferencePreservesSource(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.SetContext(context.Background())
 	seedReleasePg189TwSrc(t, ctx)
 	for _, query := range []string{

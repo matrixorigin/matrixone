@@ -36,7 +36,7 @@ func TestAutoIDCachePlanAndPersistence(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			require.Contains(t, tree.String(stmt, dialect.MYSQL), fmt.Sprintf("auto_id_cache = %d", size))
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			p, err := BuildPlan(ctx, stmt, false, nil)
 			require.NoError(t, err)
 			def := p.GetDdl().GetCreateTable().GetTableDef()
@@ -97,7 +97,7 @@ func TestAutoIDCacheZeroWithoutAutoColumn(t *testing.T) {
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(id bigint) auto_id_cache=0", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err)
 	require.Zero(t, p.GetDdl().GetCreateTable().GetTableDef().AutoIdCache)
 }
@@ -113,7 +113,7 @@ func TestAutoIDCachePlanRejectsInvalidOptions(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, "AUTO_ID_CACHE")
 		})
 	}

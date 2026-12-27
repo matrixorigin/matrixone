@@ -26,7 +26,7 @@ import (
 )
 
 func TestRangeScalarKeyDedupPlan(t *testing.T) {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	ctx := &groupingSetStatsCompilerContext{MockCompilerContext: mock, statsCache: NewStatsCache()}
 	bigint := plan.Type{Id: int32(types.T_int64), NotNullable: true}
 	for i, name := range []string{"range_l", "range_r"} {

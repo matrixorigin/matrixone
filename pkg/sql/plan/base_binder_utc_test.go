@@ -118,7 +118,7 @@ func TestBuildUTCFunctionReturnTypePrecision(t *testing.T) {
 				"select "+test.function+"(0), "+test.function+"(3), "+test.function+"(6)", 1)
 			require.NoError(t, err)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			pl, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 			require.NoError(t, err)
 
 			var results []*planpb.Expr

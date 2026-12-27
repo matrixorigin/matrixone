@@ -280,7 +280,7 @@ func TestLagLeadPersistedDDLRebuild(t *testing.T) {
 			{"text", "cast('2024-01-01' as date)", types.T_text, types.MaxLongTextLen, 0},
 		} {
 			t.Run(name+tc.sourceType+tc.defaultSQL, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				source, err := buildTestCreateTableStmt(mock, "create table lag_lead_source(v "+tc.sourceType+")")
 				require.NoError(t, err)
 				mock.ctxt.tables["lag_lead_source"] = source
@@ -325,7 +325,7 @@ func TestLagLeadWindowLiteralIdentity(t *testing.T) {
 			{"(7,0,'0.5') over (), " + name + "(7,0,'0.5') over ()", []types.T{types.T_varchar, types.T_varchar}, 1},
 		} {
 			t.Run(name+tc.args, func(t *testing.T) {
-				p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+name+tc.args)
+				p, err := runOneStmt(newTestOptimizer(t), t, "select "+name+tc.args)
 				require.NoError(t, err)
 				specs := allWindowSpecs(p)
 				require.Len(t, specs, tc.windows)

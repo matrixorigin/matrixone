@@ -27,7 +27,7 @@ import (
 // SHOW CREATE TABLE must print a string default so that replaying the
 // output stores the same default (#31066).
 func TestShowCreateTableStringDefaultRoundTrip(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const sourceSQL = "create table t_default_quote (" +
 		"a varchar(10) default 'it''s', " +
 		"b varchar(10) default 'x`y', " +

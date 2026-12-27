@@ -78,7 +78,7 @@ func TestIssue30246MixedActionCascadeMaintenanceBothOrders(t *testing.T) {
 	}
 	for name, fkOrder := range orders {
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 			addCascadeGrandchild(t, mock)
 			empTable := mock.ctxt.tables["emp"]

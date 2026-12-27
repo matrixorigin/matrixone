@@ -23,12 +23,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func groupedMeasureTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(newPlanTestProcess(t)), false, false)
+	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false, false)
 	k := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	v := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	label := plan.Type{Id: int32(types.T_varchar), Width: 20}
@@ -171,7 +172,7 @@ func TestGroupedMeasureReuseRejectsDifferentBagsAndMultiplicity(t *testing.T) {
 
 func TestGroupedMeasureSQLReachability(t *testing.T) {
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for _, name := range []string{"customer", "orders", "lineitem"} {
 		table := ctx.tables[name]

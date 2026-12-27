@@ -157,7 +157,7 @@ func TestIssue33591CheckFkGeneratedColumns(t *testing.T) {
 }
 
 func TestIssue33591CheckAlterSurvivingFkGeneratedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	cctx := mock.CurrentContext()
 
 	fk := &plan.ForeignKeyDef{
@@ -234,7 +234,7 @@ func TestIssue33591SwapJoinChildrenPreservesPrebuiltRightJoin(t *testing.T) {
 }
 
 func TestIssue33591LegacyStoredGeneratedCascadeBuildsRuntimeGuard(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// Re-use mock's catalog by creating p -> mid(pid, g STORED) -> leaf(mid_g ON UPDATE CASCADE) directly in mock tables
 	// to verify legacy catalog tables emit the runtime migration guard with the constraint name on DELETE and REPLACE.
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
@@ -313,7 +313,7 @@ func TestIssue33591LegacyStoredGeneratedCascadeBuildsRuntimeGuard(t *testing.T) 
 }
 
 func TestIssue33591RepeatedGeneratedChainAvoidsExponentialBlowup(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
 	makeAdd := func(pos int32, name string) *plan.Expr {
 		e, err := BindFuncExprImplByPlanExpr(mock.CurrentContext().GetContext(), "+", []*plan.Expr{
@@ -393,7 +393,7 @@ func TestIssue33591RepeatedGeneratedChainAvoidsExponentialBlowup(t *testing.T) {
 }
 
 func TestIssue33591LegacyDirectGeneratedSetNullNoOOB(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
 	pDef := &plan.TableDef{
 		TblId: 93001, Name: "ld_p",
@@ -466,7 +466,7 @@ func TestIssue33591LegacyDirectGeneratedSetNullNoOOB(t *testing.T) {
 }
 
 func TestIssue33591LegacyCompositeGeneratedFkGuardedAtomically(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
 
 	pDef := &plan.TableDef{
@@ -735,7 +735,7 @@ func TestIssue33591LegacyCompositeGeneratedFkGuardedAtomically(t *testing.T) {
 }
 
 func TestIssue33591MetadataErrorsNotSwallowed(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
 
 	// M1: self-ref ResolveById failure must propagate error instead of falling back to rowid-less TableDef.
@@ -789,7 +789,7 @@ func TestIssue33591MetadataErrorsNotSwallowed(t *testing.T) {
 }
 
 func TestIssue33591ReplaceDiamondPreRemapPlanInvariants(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
 
 	rdP := &plan.TableDef{

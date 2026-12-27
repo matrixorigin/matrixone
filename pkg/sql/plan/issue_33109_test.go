@@ -67,7 +67,7 @@ func addReplaceSetNullGrandchild(t *testing.T, mock *MockOptimizer) {
 // parent of an ON DELETE SET NULL grandchild used to fail at remapping with
 // "Column remapping failed" on an AGG GroupBy. The equivalent DELETE works.
 func TestIssue33109ReplaceCascadeSetNullGrandchild(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addReplaceSetNullGrandchild(t, mock)
 
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_cp VALUES (1, 'p1_new')")
@@ -121,7 +121,7 @@ func setNullSourceIsGrouped(query *plan.Query, child string) bool {
 }
 
 func TestIssue33109DeleteCascadeSetNullGrandchildStillPlans(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addReplaceSetNullGrandchild(t, mock)
 
 	logicPlan, err := runOneStmt(mock, t, "DELETE FROM replace_fk_cp WHERE id = 1")

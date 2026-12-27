@@ -65,7 +65,7 @@ func containsCRC32JSONTextCall(owner any) (bool, error) {
 }
 
 func TestCRC32ReplayDoesNotAffectUnrelatedCreate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	source := &planpb.TableDef{Name: "source", Cols: []*planpb.ColDef{
 		{Name: "j", Typ: planpb.Type{Id: int32(types.T_json)}},
 		{Name: "c", Typ: planpb.Type{Id: int32(types.T_uint64)}, GeneratedCol: &planpb.GeneratedCol{Expr: legacyCRC32Expr(), OriginString: "crc32(j)", IsStored: true}},
@@ -93,7 +93,7 @@ func TestCRC32LegacyCheckCopyReplay(t *testing.T) {
 		{"changed_input_type", types.T_int64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			expr, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), ">", []*Expr{legacyCRC32Expr(), MakePlan2Uint64ConstExprWithType(0)})
 			require.NoError(t, err)
 			original := &planpb.TableDef{Name: "original", Cols: []*planpb.ColDef{
@@ -148,7 +148,7 @@ func TestCRC32LegacyCheckCopyClauseOrder(t *testing.T) {
 		{"change_varchar_then_move", "change column j j varchar(32), modify column x int after id", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			created, err := runOneStmt(mock, t, "create table tpch.crc32_check_order(id int primary key, j json, x int)")
 			require.NoError(t, err)
 			base := created.GetDdl().GetCreateTable().TableDef
@@ -228,7 +228,7 @@ func TestCRC32LegacyCheckAlterRejectsInputConversion(t *testing.T) {
 		`alter table constraint_test.t_on_update_gen change column val val varchar(32)`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			base.Indexes = nil
 			base.Name2ColIndex = make(map[string]int32, len(base.Cols))
@@ -301,7 +301,7 @@ func TestCRC32CopyRetainsBoundGeneratedIdentity(t *testing.T) {
 }
 
 func TestCRC32PreparedAndLegacyBinding(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare crc32_stmt from 'select crc32(?)'")
+	prepared, err := runOneStmt(newTestOptimizer(t), t, "prepare crc32_stmt from 'select crc32(?)'")
 	require.NoError(t, err)
 	original := prepared.GetDcl().GetPrepare().Plan
 	for _, tc := range []struct {
@@ -355,7 +355,7 @@ func TestCRC32LegacyGeneratedDMLPlans(t *testing.T) {
 		`insert into constraint_test.t_on_update_gen(id,val,updated_at) values(1,'{"t1":"a"}',null) on duplicate key update val=values(val)`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			sourcePos := mockTableColPos(t, base, "val")
 			generatedPos := mockTableColPos(t, base, "g")
@@ -384,7 +384,7 @@ func TestCRC32LegacyGeneratedDMLPlans(t *testing.T) {
 }
 
 func TestCRC32PersistedDDLUsesExistingAdmission(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.ctxt.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	saved, present := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -407,7 +407,7 @@ func TestCRC32PersistedDDLUsesExistingAdmission(t *testing.T) {
 }
 
 func TestCRC32JSONMatchesExplicitTextCastAdmission(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.ctxt.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	keys := []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolAuthoringFloor}
@@ -468,7 +468,7 @@ func TestCRC32LegacyCatalogLikeAndAlter(t *testing.T) {
 		`alter table constraint_test.t_on_update_gen modify column val json first`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			base.Indexes = nil
 			base.Name2ColIndex = make(map[string]int32, len(base.Cols))

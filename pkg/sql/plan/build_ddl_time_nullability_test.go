@@ -51,7 +51,7 @@ func TestBuildCreateTimeConversionNullabilityMetadata(t *testing.T) {
 			for _, prefix := range []string{"create view tv_view (tv) as ", "create table tv_ctas as "} {
 				func() {
 					sql := prefix + tc.selectSQL
-					ctx := &rootSQLCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), rootSQL: sql}
+					ctx := &rootSQLCompilerContext{MockCompilerContext: newTestCompiler(t, false), rootSQL: sql}
 					stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 					require.NoError(t, err)
 					defer stmt.Free()

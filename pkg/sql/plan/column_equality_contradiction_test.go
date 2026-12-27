@@ -136,7 +136,7 @@ func BenchmarkFoldContradictedScanFilters(b *testing.B) {
 			sql = string(text)
 		}
 		b.Run(tc.name+"/pass", func(b *testing.B) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(b)), b, sql)
+			p, err := runOneStmt(newTestOptimizer(b), b, sql)
 			require.NoError(b, err)
 			builder := &QueryBuilder{qry: p.GetQuery()}
 			root := p.GetQuery().Steps[0]
@@ -147,7 +147,7 @@ func BenchmarkFoldContradictedScanFilters(b *testing.B) {
 			}
 		})
 		b.Run(tc.name+"/plan", func(b *testing.B) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(b))
+			opt := newTestOptimizer(b)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

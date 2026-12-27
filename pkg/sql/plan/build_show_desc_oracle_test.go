@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -153,8 +154,8 @@ func descKeptByFilterPattern(t *testing.T, proc *process.Process, p *Plan, patte
 // CURRENT stored spelling, exactly like a fresh plan. The evaluated predicate
 // runs first; the saved-AST pristine check comes afterwards (#32197 review).
 func TestDescColNameReplanRefiltersAfterStoredSpellingChange(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	proc := newPlanTestProcess(t)
+	mock := newTestOptimizer(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := mock.CurrentContext()
 	stmt := descParseOne(t, ctx, "desc nation n_name")
 	defer stmt.Free()
@@ -224,8 +225,8 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			proc := newPlanTestProcess(t)
+			mock := newTestOptimizer(t)
+			proc := testutil.NewPlanProcess(t)
 			descAddUserViewFixture(t, mock, "v_hit", tc.physicalName, tc.physicalOrigin)
 			stmt := descParseOne(t, mock.CurrentContext(), "desc v_hit LIVENAME")
 			defer stmt.Free()
@@ -241,16 +242,16 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 		})
 	}
 	t.Run("current physical control", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		proc := newPlanTestProcess(t)
+		mock := newTestOptimizer(t)
+		proc := testutil.NewPlanProcess(t)
 		got, err := runOneStmt(mock, t, "desc nation n_name")
 		require.NoError(t, err)
 		require.Equal(t, []string{"n_name"},
 			descKeptByFilterPattern(t, proc, got, "n_name", []string{"n_name", "n_nationkey"}))
 	})
 	t.Run("lowercase authored argument", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		proc := newPlanTestProcess(t)
+		mock := newTestOptimizer(t)
+		proc := testutil.NewPlanProcess(t)
 		descAddUserViewFixture(t, mock, "v_ctl", "livename", "LiveName")
 		got, err := runOneStmt(mock, t, "desc v_ctl livename")
 		require.NoError(t, err)
@@ -258,8 +259,8 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 			descKeptByFilterPattern(t, proc, got, "livename", []string{"livename", "n_regionkey"}))
 	})
 	t.Run("authored wildcard keeps authored semantics", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		proc := newPlanTestProcess(t)
+		mock := newTestOptimizer(t)
+		proc := testutil.NewPlanProcess(t)
 		descAddUserViewFixture(t, mock, "v_ctl", "livename", "LiveName")
 		got, err := runOneStmt(mock, t, "desc v_ctl `live%`")
 		require.NoError(t, err)
@@ -267,8 +268,8 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 			descKeptByFilterPattern(t, proc, got, "live%", []string{"livename", "n_regionkey"}))
 	})
 	t.Run("unknown name filters to no rows", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		proc := newPlanTestProcess(t)
+		mock := newTestOptimizer(t)
+		proc := testutil.NewPlanProcess(t)
 		descAddUserViewFixture(t, mock, "v_ctl", "livename", "LiveName")
 		got, err := runOneStmt(mock, t, "desc v_ctl nosuchcol")
 		require.NoError(t, err)
@@ -368,7 +369,7 @@ func (c *descPostDescriptionBindFailContext) GetAccountId() (uint32, error) {
 // the caller on success, on description failure, and on rewritten-sql failure.
 func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.T) {
 	newRecorder := func(t *testing.T) (*MockOptimizer, *descViewProviderRecorder) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		descAddUserViewFixture(t, mock, "v_sub", "livename", "LiveName")
 		obj := mock.ctxt.objects["v_sub"]
 		obj.PubInfo = &plan.PubInfo{TenantId: 17}
@@ -380,7 +381,7 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 
 	t.Run("success binds publisher then cleans up", func(t *testing.T) {
 		_, rec := newRecorder(t)
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		stmt := descParseOne(t, rec, "desc v_sub LIVENAME")
 		defer stmt.Free()
 		sc := descShowColumns(t, stmt)
@@ -460,7 +461,7 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 	})
 
 	t.Run("subscription view without provider fails closed", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		descAddUserViewFixture(t, mock, "v_nop", "livename", "LiveName")
 		mock.ctxt.objects["v_nop"].PubInfo = &plan.PubInfo{TenantId: 17}
 		wrapper := &descNoProviderSubscribedContext{
@@ -490,8 +491,8 @@ func (c *descNoProviderSubscribedContext) GetQueryingSubscription() *Subscriptio
 // columns, with the escaped forms behaving verbatim like the authored
 // LIKE comparison.
 func TestDescQuotedWildcardFiltersThroughRealLikeEvaluation(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	proc := newPlanTestProcess(t)
+	mock := newTestOptimizer(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := mock.CurrentContext()
 	fields := []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}
 

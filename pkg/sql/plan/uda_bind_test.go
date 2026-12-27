@@ -98,7 +98,7 @@ func newUdaBindMockContext(t *testing.T) *udaBindMockContext {
 		return u
 	}
 	c := &udaBindMockContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		udfs: map[string]*function.Udf{
 			"avg_step": udaIdentity(&function.Udf{Body: pair, RetType: function.MultiReturnTypeName(2)},
 				udf.LanguageStarlark, f64, i64, f64),

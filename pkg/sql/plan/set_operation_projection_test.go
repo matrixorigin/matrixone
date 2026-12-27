@@ -42,7 +42,7 @@ func TestSetOperationFunctionColumnPruning(t *testing.T) {
 		{"lateral-input", `select path from (select n.path,n.value from (select '[1,2]' j) t,unnest(t.j) n union all select n.path,n.value from (select '[3,4]' j) t,unnest(t.j) n) u`, []string{"col", "seq", "key", "path", "index", "value", "this"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			p, err := runOneStmt(mock, t, tc.query)
 			require.NoError(t, err)
 			q := p.GetQuery()
@@ -94,7 +94,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 		{"error-record", "select e from (select a,b,__mo_error_message e from ext union all select a,b,__mo_error_message from ext) u", []string{"a", "b", catalog.ExternalErrorMessage}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.objects["ext"] = &planpb.ObjectRef{DbName: "tpch", ObjName: "ext", Obj: 4345}
 			mock.ctxt.tables["ext"] = &planpb.TableDef{
 				Name: "ext", TableType: catalog.SystemExternalRel,
@@ -158,7 +158,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 func TestFilteredSetOperationProjection(t *testing.T) {
 	for _, op := range []string{"union all", "union", "intersect", "intersect all", "except", "except all"} {
 		t.Run(op, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			p, err := runOneStmt(newTestOptimizer(t), t,
 				"select k,v from (select 1 k,10 v "+op+" select 2,20) u where k>0")
 			require.NoError(t, err)
 			found := false

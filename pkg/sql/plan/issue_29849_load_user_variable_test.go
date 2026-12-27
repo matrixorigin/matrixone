@@ -33,7 +33,7 @@ func TestIssue29849LoadDataSetNullIfUserVariable(t *testing.T) {
 	require.NoError(t, err)
 	assertIssue29849LoadUserVariablePlan(t, modernPlan)
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, issue29849LoadSQL, 1)
 	require.NoError(t, err)
 	defer statement.Free()
@@ -55,7 +55,7 @@ func TestIssue29849LoadDataSetNullIfUserVariable(t *testing.T) {
 }
 
 func TestIssue29849LoadDataSetNullIfUserVariableSuppliesNotNullTarget(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, issue29849LoadSQL, 1)
 	require.NoError(t, err)
 	defer statement.Free()

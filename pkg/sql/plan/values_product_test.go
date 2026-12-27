@@ -61,9 +61,9 @@ func TestSingletonLiteralValuesProductPublicPlan(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.target)
+			target, err := runOneStmt(newTestOptimizer(t), t, tc.target)
 			require.NoError(t, err)
-			control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.control)
+			control, err := runOneStmt(newTestOptimizer(t), t, tc.control)
 			require.NoError(t, err)
 
 			nodes := reachableLiteralValuesNodes(target.GetQuery())
@@ -101,7 +101,7 @@ func TestSingletonLiteralValuesProductPublicNegativeControls(t *testing.T) {
 		{"dml consumer", "insert into nation(n_nationkey,n_name,n_regionkey,n_comment) select n_nationkey,n_name,s.v,n_comment from nation cross join (values row(7)) as s(v)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			found := false
 			for _, node := range reachableLiteralValuesNodes(p.GetQuery()) {
@@ -115,7 +115,7 @@ func TestSingletonLiteralValuesProductPublicNegativeControls(t *testing.T) {
 func TestSingletonLiteralValuesProductPreparedParameterFailsClosed(t *testing.T) {
 	for _, value := range []any{int64(7), int64(8), nil} {
 		t.Run(fmt.Sprint(value), func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 				"select n_nationkey, s.v from nation cross join (values row(?)) as s(v)", 1)
 			require.NoError(t, err)
@@ -183,7 +183,7 @@ func TestSingletonLiteralValuesProductPreservesPartitionTopNWithTies(t *testing.
 				       %s() over (partition by o_custkey order by o_orderkey) as rn
 				from orders cross join (values row(7)) as s(v)
 			) ranked where rn <= 1`, tc.function)
-			result, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			result, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			nodes := reachableLiteralValuesNodes(result.GetQuery())
 			var partition *plan.Node
@@ -209,11 +209,11 @@ func TestSingletonLiteralValuesProductPreservesResultColumnMetadata(t *testing.T
 	// physical table name, and the control plan keeps the same projection
 	// without triggering the rewrite, so equal rows alone would not settle
 	// the comparison - only the published column metadata does.
-	target, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	target, err := runOneStmt(newTestOptimizer(t), t,
 		`select z.n_nationkey, s.v from nation z cross join (values row(7)) as s(v)`)
 	require.NoError(t, err)
 
-	control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	control, err := runOneStmt(newTestOptimizer(t), t,
 		`select z.n_nationkey, 7 as v from nation z`)
 	require.NoError(t, err)
 

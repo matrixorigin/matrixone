@@ -79,7 +79,7 @@ func tableUdf(t *testing.T, create string) (string, *function.Udf) {
 
 func newTableUdfContext(t *testing.T, creates ...string) *tableUdfMockCompilerContext {
 	ctx := &tableUdfMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		udfs: map[string]*function.Udf{
 			"scalar_fn": {Body: "$1", Language: string(tree.SQL), RetType: "INT"},
 		},

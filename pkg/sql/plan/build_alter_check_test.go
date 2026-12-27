@@ -37,7 +37,7 @@ import (
 
 func newCheckAlterOptimizer(t *testing.T, ddl string) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t, ddl)
 	require.NoError(t, err)
 	source := p.GetDdl().GetCreateTable().TableDef
@@ -332,7 +332,7 @@ func TestAlterConstraintDropResolution(t *testing.T) {
 		require.Equal(t, planpb.AlterTableDrop_INDEX, alter.Actions[0].GetDrop().Typ)
 	})
 	t.Run("generic foreign key drop stays inplace", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, planpb.ForeignKeyDef_RESTRICT, planpb.ForeignKeyDef_RESTRICT)
 		fk := mock.ctxt.tables["emp"].Fkeys[0]
 		p, err := runOneStmt(mock, t, "alter table emp drop constraint "+fk.Name)
@@ -1055,7 +1055,7 @@ func TestAlterRenameRetainedCheckPreservesBoundPrecision(t *testing.T) {
 	// CREATE), not rebind it under the session setting active when the COPY
 	// executes. Execution wraps the temporary CREATE in
 	// WithAlterTableDDLReplay (pkg/sql/compile/alter.go).
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ddl := "create table check_t(id int primary key,a decimal(10,2),b decimal(10,2),v int,constraint ck check(a/b>0.3333333))"
 	createdStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)

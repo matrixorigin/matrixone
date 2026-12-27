@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	util "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // reportedClusterTableDef mirrors what DDL produces for the table in issue
@@ -107,7 +108,7 @@ func unqualified(name string) string {
 // this predicate shape, and the runtime resolves the column by the same
 // unqualified name comparison.
 func TestReportedClusterBySQLEmitsPrefixInRangePredicate(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 	tableDef := reportedClusterTableDef()
 	ctx.tables[tableDef.Name] = tableDef

@@ -113,7 +113,7 @@ func TestInsertIgnorePreInsertForComputedNotNull(t *testing.T) {
 // same flag the production planner sets.
 func computedDriveValueScan(t *testing.T, ddl string, insertSQL string) *planpb.Node {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(mock.CurrentContext().GetContext(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	createPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)

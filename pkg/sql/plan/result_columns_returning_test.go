@@ -40,7 +40,7 @@ func TestReturningBooleanResultKinds(t *testing.T) {
 		{"update returning_bool set flag=false returning not flag,flag,true", []pb.ResultColumnKind{computed, stored, computed}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			require.True(t, p.GetQuery().HasReturning)
 			columns := GetResultColumnsFromPlan(p)

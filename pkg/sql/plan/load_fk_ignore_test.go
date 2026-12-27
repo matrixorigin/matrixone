@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,7 +42,7 @@ func TestLoadForeignKeyRoutingAndPolicy(t *testing.T) {
 		{name: "mixed self", table: "self_ref", columns: "id,parent_id,name", policy: "ignore", self: true, mixed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.off {
 				mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 					if name == "foreign_key_checks" {
@@ -120,7 +121,7 @@ func TestLoadForeignKeyRoutingAndPolicy(t *testing.T) {
 }
 
 func TestLoadForeignKeyIgnoreProtocolGate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	service := mock.ctxt.GetProcess().GetService()
 	for _, version := range []int64{defines.MORPCVersion124, defines.MORPCVersion125} {
 		setPlanTestGlobalVariable(t, service, runtime.MOProtocolVersion, version)
@@ -165,8 +166,8 @@ func TestInsertIgnoreForeignKeyBelowLoadProtocol(t *testing.T) {
 		{"generated ID admission", "insert ignore into replace_fk_c (pid) values (2)", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			mock := NewMockOptimizer(true, proc)
+			proc := testutil.NewPlanProcess(t)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.tables["replace_fk_c"].Cols[0].Typ.AutoIncr = tc.generatedID
 			setPlanTestGlobalVariable(t, proc.GetService(), runtime.MOProtocolVersion, int64(defines.MORPCVersion124))
 			p, err := runOneStmt(mock, t, tc.sql)
@@ -192,7 +193,7 @@ func TestLoadForeignKeyBarrierBeforeIndexFanout(t *testing.T) {
 		{"fk only", "ignore", false}, {"check and fk", "ignore", true}, {"ordinary", "", false}, {"prefix unique", "ignore", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables["docs_ft"]
 			fk := *mock.ctxt.tables["replace_fk_c"].Fkeys[0]
 			fk.Cols = []uint64{table.Cols[2].ColId}

@@ -22,7 +22,7 @@ import (
 )
 
 func TestLeftJoinNullFilterRewritesToAnti(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicalPlan, err := runOneStmt(mock, t, `
 		select n.n_nationkey
 		from nation n
@@ -39,7 +39,7 @@ func TestLeftJoinNullFilterRollbackHintKeepsLeftJoin(t *testing.T) {
 
 	setPlanTestGlobalVariable(t, "", "optimizer_hints", "outerAntiPlanning=1")
 
-	logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicalPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select n.n_nationkey
 		from nation n
 		left join region r on n.n_regionkey = r.r_regionkey
@@ -62,7 +62,7 @@ func TestLeftJoinNullFilterRetainedPredicateVolatility(t *testing.T) {
 		{name: "nested volatile predicate", predicate: "rand() + 1 < 1.5"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+			logicalPlan, err := runOneStmt(newTestOptimizer(t), t, `
 				select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
@@ -130,7 +130,7 @@ func TestLeftJoinNullFilterAntiRewriteFailsClosed(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicalPlan, err := runOneStmt(mock, t, test.sql)
 			require.NoError(t, err)
 

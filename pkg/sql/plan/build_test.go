@@ -104,7 +104,7 @@ func TestInsertValuesScalarSubqueries(t *testing.T) {
 		"insert into dept(deptno,dname,loc) values(100,'literal','x'),((select max(n_nationkey) from nation),'lookup','x'),(101,'literal','x')",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			logical, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			for _, node := range logical.GetQuery().Nodes {
 				for _, exprs := range [][]*plan.Expr{node.ProjectList, node.FilterList, node.OnList, node.GroupBy, node.AggList} {
@@ -126,7 +126,7 @@ func TestInsertValuesScalarSubqueries(t *testing.T) {
 		"prepare insert_lookup from 'insert into dept(deptno,dname,loc) values((select max(n_nationkey) from nation where n_nationkey<=?),?,?)'",
 		"prepare insert_numeric_lookup from 'insert into dept(deptno,dname,loc) values((select round(?+0)),?,?)'",
 	} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		_, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err, sql)
 	}
 }
@@ -139,7 +139,7 @@ func TestInsertValuesSQLUdfAdmission(t *testing.T) {
 	} {
 		for _, rows := range []int{1, maxValuesSubqueryBranches, maxValuesSubqueryBranches + 1} {
 			t.Run(fmt.Sprintf("%s/%d", expr, rows), func(t *testing.T) {
-				ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+				ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 				text := "insert into dept(deptno,dname,loc) values " + strings.TrimSuffix(strings.Repeat("("+expr+",'udf','x'),", rows), ",")
 				stmt, err := mysql.ParseOne(ctx.GetContext(), text, 1)
 				require.NoError(t, err)
@@ -161,7 +161,7 @@ func TestInsertValuesSQLUdfAdmission(t *testing.T) {
 		"insert into dept values((select f_values_wrapped_lookup()),'explicit','x')",
 		"replace into dept values(f_values_lookup(),'unchanged','x')",
 	} {
-		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 		stmt, err := mysql.ParseOne(ctx.GetContext(), text, 1)
 		require.NoError(t, err)
 		_, err = BuildPlan(ctx, stmt, false, nil)
@@ -176,7 +176,7 @@ func TestInsertValuesSubqueryFreePlan(t *testing.T) {
 		"insert into dept(deptno,dname,loc) values(1,default,default)",
 		"insert into dept(deptno,dname,loc) values(1+0,concat('a','b'),'x')",
 	} {
-		logical, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		logical, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err)
 		rowsets := 0
 		for _, node := range logical.GetQuery().Nodes {
@@ -193,7 +193,7 @@ func TestInsertValuesSubqueryFreePlan(t *testing.T) {
 func TestInsertValuesSubqueryAdmissionAndScope(t *testing.T) {
 	for _, rows := range []int{maxValuesSubqueryBranches, maxValuesSubqueryBranches + 1} {
 		sql := strings.Replace(makeReplaceValuesWithAllSubqueries(rows), "REPLACE", "INSERT", 1)
-		logical, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		logical, err := runOneStmt(newTestOptimizer(t), t, sql)
 		if rows > maxValuesSubqueryBranches {
 			require.ErrorContains(t, err, "VALUES supports at most 32 rows containing subqueries")
 		} else {
@@ -206,7 +206,7 @@ func TestInsertValuesSubqueryAdmissionAndScope(t *testing.T) {
 		"insert into dept(deptno,dname,loc) values((select max(n_nationkey) from nation),'scalar','x')",
 		strings.Replace(makeReplaceValuesWithAllSubqueries(maxValuesSubqueryBranches+1), "REPLACE", "INSERT", 1),
 	} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		builder := NewQueryBuilder(plan.Query_INSERT, &mock.ctxt, false, true)
 		parent := NewBindContext(builder, nil)
 		previous := valuesSubqueryBinding{rows: &tree.ValuesClause{}, parent: parent, ctx: parent}
@@ -224,7 +224,7 @@ func TestInsertValuesSubqueryAdmissionAndScope(t *testing.T) {
 		require.Equal(t, previous, builder.valuesSubqueryBinding, "borrowed scope survives neither success nor error")
 	}
 	t.Run("cold context is shared and other binders stay closed", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		builder := NewQueryBuilder(plan.Query_INSERT, &mock.ctxt, false, true)
 		parent := NewBindContext(builder, nil)
 		stmt, err := mysql.ParseOne(mock.ctxt.GetContext(), "insert into dept values((select max(n_nationkey) from nation),'x','y')", 1)
@@ -280,7 +280,7 @@ func BenchmarkInsertValuesPlanning(b *testing.B) {
 						}
 					}
 					sql := text.String()
-					mock := NewMockOptimizer(true, newPlanTestProcess(b))
+					mock := newTestOptimizer(b)
 					if shape == "typed" {
 						mock.ctxt.tables[tableName] = &plan.TableDef{
 							Name: tableName, TblId: 917,
@@ -361,7 +361,7 @@ func BenchmarkInsert(b *testing.B) {
 // (1064/42000) like the same statement executed directly, not the generic
 // 1105 for unclassified errors (#30434).
 func TestBuildPrepareStringSyntaxErrorIsParseError(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt := tree.NewPrepareString("bad_stmt", "SELECT FROM")
 	defer stmt.Free()
 	_, err := buildPrepare(stmt, ctx, nil)
@@ -385,7 +385,7 @@ func TestBuildPrepareRejectsUnsupportedStatements(t *testing.T) {
 		"prepare p from 'execute p'",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			prepared, err := runOneStmt(mock, t, sql)
 			require.Nil(t, prepared)
 			var prepareErr *moerr.Error
@@ -432,7 +432,7 @@ func TestBuildPrepareAdmitsEngineASTNodes(t *testing.T) {
 
 func TestBuildPrepareStringUsesSessionSQLMode(t *testing.T) {
 	ctx := &sqlModeMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		sqlMode:             "PIPES_AS_CONCAT",
 	}
 	p, err := buildPrepare(tree.NewPrepareString("stmt_sql_mode", "select 'a'||'b'"), ctx, nil)
@@ -450,7 +450,7 @@ func TestPreparePublicationUsesFrontendExecutionPlan(t *testing.T) {
 		"show publication coverage pub",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			stmt := tree.NewPrepareString("stmt", sql)
 			defer stmt.Free()
 			p, err := buildPrepare(stmt, ctx, nil)
@@ -466,7 +466,7 @@ func TestPreparePublicationUsesFrontendExecutionPlan(t *testing.T) {
 }
 
 func TestPreparePublicationLikeParameter(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, binaryPrepare := range []bool{false, true} {
 		t.Run(fmt.Sprintf("binary=%t", binaryPrepare), func(t *testing.T) {
 			var stmt tree.Prepare
@@ -491,7 +491,7 @@ func TestPreparePublicationLikeParameter(t *testing.T) {
 
 func TestPreparePublicationRejectsUnsupportedPattern(t *testing.T) {
 	t.Run("invalid parameter offset", func(t *testing.T) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmts, err := mysql.Parse(ctx.GetContext(), "show publications like ?", 1)
 		require.NoError(t, err)
 		defer stmts[0].Free()
@@ -506,7 +506,7 @@ func TestPreparePublicationRejectsUnsupportedPattern(t *testing.T) {
 		t.Run(sql, func(t *testing.T) {
 			stmt := tree.NewPrepareString("stmt", sql)
 			defer stmt.Free()
-			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			_, err := buildPrepare(stmt, newTestCompiler(t, true), nil)
 			require.ErrorContains(t, err, "requires a string literal or parameter marker LIKE pattern")
 		})
 	}
@@ -546,7 +546,7 @@ func TestPrepareShowVariablesWhereParameter(t *testing.T) {
 			},
 		} {
 			t.Run(fmt.Sprintf("binary=%t/%s", binaryPrepare, tc.sql), func(t *testing.T) {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, true)
 				var stmt tree.Prepare
 				if binaryPrepare {
 					parsed, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
@@ -580,7 +580,7 @@ func TestPrepareShowVariablesRejectsLikeMarker(t *testing.T) {
 		t.Run(sql, func(t *testing.T) {
 			stmt := tree.NewPrepareString("stmt", sql)
 			defer stmt.Free()
-			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			_, err := buildPrepare(stmt, newTestCompiler(t, true), nil)
 			require.ErrorContains(t, err, "SHOW VARIABLES parameter markers are supported only in the WHERE clause")
 		})
 	}
@@ -594,7 +594,7 @@ func TestPrepareShowCollationRejectsMarkers(t *testing.T) {
 		t.Run(sql, func(t *testing.T) {
 			stmt := tree.NewPrepareString("stmt", sql)
 			defer stmt.Free()
-			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			_, err := buildPrepare(stmt, newTestCompiler(t, true), nil)
 			require.ErrorContains(t, err, "SHOW COLLATION filters do not support parameter markers")
 		})
 	}
@@ -662,7 +662,7 @@ func TestPrepareDataBranchUsesFrontendExecutionPlan(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			prepare := p.GetDcl().GetPrepare()
 			require.NotNil(t, prepare)
@@ -682,7 +682,7 @@ func TestPrepareDataBranchRejectsSubqueryParameters(t *testing.T) {
 		"select t.`begin` + ? from branch t",
 	} {
 		t.Run(query, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"prepare stmt from 'data branch pick branch into base keys("+query+") when conflict accept'")
 			require.ErrorContains(t, err, "prepared DATA BRANCH PICK KEYS subqueries do not support parameter markers")
 		})
@@ -690,7 +690,7 @@ func TestPrepareDataBranchRejectsSubqueryParameters(t *testing.T) {
 }
 
 func TestPreparedSetVariablesCollectParamsInAssignmentOrder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @first = ? + 1, @second = ?'")
 	require.NoError(t, err)
@@ -706,7 +706,7 @@ func TestPreparedSetVariablesCollectParamsInAssignmentOrder(t *testing.T) {
 }
 
 func TestPreparedSetVariablesCollectScalarSubqueryParams(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = (select ?)'")
 	require.NoError(t, err)
@@ -717,7 +717,7 @@ func TestPreparedSetVariablesCollectScalarSubqueryParams(t *testing.T) {
 }
 
 func TestPreparedSetVariablesCollectScalarAggregateParams(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = (select sum(cast(? as signed)))'")
 	require.NoError(t, err)
@@ -728,7 +728,7 @@ func TestPreparedSetVariablesCollectScalarAggregateParams(t *testing.T) {
 }
 
 func TestPreparedSetVariablesCollectScalarGroupByParams(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = (select max(1) group by cast(? as signed))'")
 	require.NoError(t, err)
@@ -739,7 +739,7 @@ func TestPreparedSetVariablesCollectScalarGroupByParams(t *testing.T) {
 }
 
 func TestPreparedSetVariablesCollectWindowParams(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = (select sum(cast(? as signed)) over (partition by cast(? as signed) order by cast(? as signed)))'")
 	require.NoError(t, err)
@@ -750,7 +750,7 @@ func TestPreparedSetVariablesCollectWindowParams(t *testing.T) {
 }
 
 func TestPreparedSetVariablesKeepGlobalParamOrderAcrossSubqueries(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @first = ?, @nested = (select (select ?)), @third = ?'")
 	require.NoError(t, err)
@@ -767,7 +767,7 @@ func TestPreparedSetVariablesKeepGlobalParamOrderAcrossSubqueries(t *testing.T) 
 }
 
 func TestPreparedSetVariablesCollectScalarSubquerySchemas(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = (select n_nationkey from nation where n_nationkey = ?)'")
 	require.NoError(t, err)
@@ -780,7 +780,7 @@ func TestPreparedSetVariablesCollectScalarSubquerySchemas(t *testing.T) {
 }
 
 func TestPreparedLiteralSetHasNoParams(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = 41 + 1'")
 	require.NoError(t, err)
@@ -809,7 +809,7 @@ func findFirstParamPos(expr *plan.Expr) int32 {
 
 func TestBuildViewPersistsSessionSQLMode(t *testing.T) {
 	ctx := &sqlModeMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		sqlMode:             "ANSI_QUOTES",
 	}
 	stmt, err := mysql.ParseOneWithSQLMode(
@@ -846,7 +846,7 @@ func TestPerformRejectsNestedSelectIntoOutfile(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 			require.ErrorContains(t, err, "PERFORM SELECT INTO OUTFILE")
 		})
 	}
@@ -865,7 +865,7 @@ func TestPerformAllowsNestedSelectWithoutOutfile(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 			require.NoError(t, err)
 		})
 	}
@@ -882,7 +882,7 @@ func TestSingleSQL(t *testing.T) {
 	// sql := "update dept set deptno = 11 where deptno = 10"
 	sqls := []string{"prepare stmt1 from update nation set n_name = ? where n_nationkey = ?",
 		"prepare stmt1 from insert into  nation values (?, ?, ?, ?) ON DUPLICATE KEY UPDATE n_name=?"}
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	for _, sql := range sqls {
 		logicPlan, err := runOneStmt(mock, t, sql)
@@ -1161,7 +1161,7 @@ func planHasUnboundedTextToTinyTextCast(p *Plan) bool {
 }
 
 func TestUpdateTextConcatCoalesceKeepsTextAssignmentCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	logicPlan, err := runOneStmt(mock, t, "update text_cast_t set txt = concat(coalesce(vc, txt, ''), ' suffix') where id = 1")
@@ -1171,7 +1171,7 @@ func TestUpdateTextConcatCoalesceKeepsTextAssignmentCast(t *testing.T) {
 }
 
 func TestPrepareUpdateTextConcatCoalesceKeepsTextAssignmentCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	logicPlan, err := runOneStmt(mock, t, "prepare stmt1 from update text_cast_t set txt = concat(coalesce(txt, ''), ?) where id = ?")
@@ -1180,7 +1180,7 @@ func TestPrepareUpdateTextConcatCoalesceKeepsTextAssignmentCast(t *testing.T) {
 }
 
 func TestUpdateTextCaseKeepsTextAssignmentCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	logicPlan, err := runOneStmt(mock, t, "update text_cast_t set txt = case when id = 1 then txt else '' end where id = 1")
@@ -1189,7 +1189,7 @@ func TestUpdateTextCaseKeepsTextAssignmentCast(t *testing.T) {
 }
 
 func TestUpdateTextIfKeepsTextAssignmentCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	logicPlan, err := runOneStmt(mock, t, "update text_cast_t set txt = if(id = 1, txt, '') where id = 1")
@@ -1198,7 +1198,7 @@ func TestUpdateTextIfKeepsTextAssignmentCast(t *testing.T) {
 }
 
 func TestUpdateVarcharFromTextKeepsVarcharWidthCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	logicPlan, err := runOneStmt(mock, t, "update text_cast_t set vc = txt where id = 1")
@@ -1207,7 +1207,7 @@ func TestUpdateVarcharFromTextKeepsVarcharWidthCast(t *testing.T) {
 }
 
 func TestInsertSelectVarcharFromTextUsesAssignmentCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	// INSERT ... SELECT is an assignment path: it routes CHAR/VARCHAR targets
@@ -1218,7 +1218,7 @@ func TestInsertSelectVarcharFromTextUsesAssignmentCast(t *testing.T) {
 }
 
 func TestInsertSelectEnumToJSONQuotesDisplayValue(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	source := mock.ctxt.tables["nation"]
 	source.Cols[1].Typ = plan.Type{
 		Id:         int32(types.T_enum),
@@ -1285,7 +1285,7 @@ func TestInsertSelectEnumToJSONQuotesDisplayValue(t *testing.T) {
 }
 
 func TestProjectedEnumToJSONExplicitCastQuotesDisplayValue(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	source := mock.ctxt.tables["nation"]
 	source.Cols[1].Typ = plan.Type{
 		Id:         int32(types.T_enum),
@@ -1317,7 +1317,7 @@ func TestProjectedEnumToJSONExplicitCastQuotesDisplayValue(t *testing.T) {
 }
 
 func TestUpdateProjectedEnumToJSONQuotesDisplayValue(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["nation"]
 	table.Cols[1].Typ = plan.Type{
 		Id:         int32(types.T_enum),
@@ -1363,7 +1363,7 @@ func TestUpdateProjectedEnumToJSONQuotesDisplayValue(t *testing.T) {
 }
 
 func TestSetDisplayValueToJSONQuotesAcrossPlannerPaths(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["nation"]
 	table.Cols[1].Typ = plan.Type{
 		Id:         int32(types.T_uint64),
@@ -1418,7 +1418,7 @@ func TestSetDisplayValueToJSONQuotesAcrossPlannerPaths(t *testing.T) {
 }
 
 func TestProjectedSetNumericCastUsesStoredBitmap(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[1].Typ = plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
 
 	for _, tc := range []struct {
@@ -1500,7 +1500,7 @@ func requireSetOperationProjectionWidths(t *testing.T, p *Plan) {
 }
 
 func TestInsertSelectProjectedSetUsesStoredBitmap(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[1].Typ = plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
 	addSetBitmapDestinationForTest(mock)
 
@@ -1515,7 +1515,7 @@ func TestInsertSelectProjectedSetUsesStoredBitmap(t *testing.T) {
 }
 
 func TestInsertSelectSetTargetRejectsUnknownSourceColumn(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addSetBitmapDestinationForTest(mock)
 	mock.ctxt.tables["set_bitmap_destination"].Cols[1].Typ.Enumvalues = "a,b"
 
@@ -1611,7 +1611,7 @@ func planHasExpr(p *Plan, match func(*plan.Expr) bool) bool {
 }
 
 func TestOnDuplicateUpdateVarcharFromTextUsesAssignmentCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addTextCastTableForTest(mock)
 
 	// ON DUPLICATE KEY UPDATE is an assignment path (not INSERT IGNORE), so it
@@ -1630,7 +1630,7 @@ func TestOnDuplicateUpdateVarcharFromTextUsesAssignmentCast(t *testing.T) {
 
 // test single table plan building
 func TestSingleTableSQLBuilder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"SELECT '1900-01-01 00:00:00' + INTERVAL 2147483648 SECOND",
@@ -1755,7 +1755,7 @@ func TestSingleTableSQLBuilder(t *testing.T) {
 }
 
 func TestRollupWindowRanksAfterRollupUnion(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name                    string
 		sql                     string
@@ -1867,7 +1867,7 @@ func TestRollupWindowRanksAfterRollupUnion(t *testing.T) {
 }
 
 func TestRollupWindowAliasCollisionsPreserveSourceScope(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name               string
 		sql                string
@@ -1989,7 +1989,7 @@ func TestRollupWindowAliasCollisionsPreserveSourceScope(t *testing.T) {
 }
 
 func TestRollupWindowHavingAliasCollisionWithHiddenGroup(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, `
 		select sum(n_nationkey) as n_regionkey,
 		       row_number() over (order by sum(n_nationkey)) as rn
@@ -2022,7 +2022,7 @@ func TestRollupWindowHavingAliasCollisionWithHiddenGroup(t *testing.T) {
 }
 
 func TestRollupWindowHavingPreservesFromScopeErrors(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name      string
 		sql       string
@@ -2113,7 +2113,7 @@ func TestRollupWindowHavingAvoidsUnsafeASTVisitor(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, test.sql)
 			require.NoError(t, err)
 		})
@@ -2157,16 +2157,16 @@ func TestRollupSamplePlanning(t *testing.T) {
 		"select l_returnflag,sample(l_quantity,1 rows) from lineitem group by grouping sets ((l_returnflag),())",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			logical, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			require.True(t, reachableNodeType(logical.GetQuery(), plan.Node_SAMPLE))
 			require.False(t, reachableNodeType(logical.GetQuery(), plan.Node_AGG))
 		})
 	}
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"select l_returnflag,sample(l_quantity,1 rows),count(*) from lineitem group by l_returnflag with rollup")
 	require.ErrorContains(t, err, "cannot fixed non-scalar function and scalar function in the same query")
-	logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	logical, err := runOneStmt(newTestOptimizer(t), t,
 		"select v from (select sample(l_quantity,1 rows) as v from lineitem) s group by v with rollup")
 	require.NoError(t, err)
 	require.True(t, reachableNodeType(logical.GetQuery(), plan.Node_AGG),
@@ -2298,7 +2298,7 @@ func TestRewriteRollupWindowSelectGuards(t *testing.T) {
 }
 
 func TestRewriteRollupWindowUnsupportedDoesNotFallback(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(
 		mock,
 		t,
@@ -2502,7 +2502,7 @@ func TestOnlyFullGroupByAllowsCorrelatedSubqueryOnGroupedColumn(t *testing.T) {
 	}
 
 	for _, sql := range sqls {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		_, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err, sql)
 	}
@@ -2656,7 +2656,7 @@ func TestOnlyFullGroupByAllowsCorrelatedHavingOnUngroupedOuterQuery(t *testing.T
 
 	for i, sql := range sqls {
 		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, sql)
 			require.NoError(t, err, sql)
 		})
@@ -2664,7 +2664,7 @@ func TestOnlyFullGroupByAllowsCorrelatedHavingOnUngroupedOuterQuery(t *testing.T
 }
 
 func TestOnlyFullGroupByNonAggregateHavingBuildsFilter(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t, `
 		SELECT n_regionkey
 		FROM nation
@@ -2687,7 +2687,7 @@ func TestOnlyFullGroupByNonAggregateHavingBuildsFilter(t *testing.T) {
 }
 
 func TestOnlyFullGroupByAllowsNonAggregateHavingOnInformationSchemaView(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	p, err := runOneStmt(mock, t, `
 		SELECT TABLE_SCHEMA AS TABLE_CAT,
@@ -2721,7 +2721,7 @@ func TestOnlyFullGroupByAllowsNonAggregateHavingOnInformationSchemaView(t *testi
 }
 
 func TestOnlyFullGroupByRejectsNonAggregateHavingAnonymousExpression(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey + 1
@@ -2731,7 +2731,7 @@ func TestOnlyFullGroupByRejectsNonAggregateHavingAnonymousExpression(t *testing.
 }
 
 func TestOnlyFullGroupByAllowsNonAggregateHavingDirectAlias(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey AS region_key
@@ -2741,7 +2741,7 @@ func TestOnlyFullGroupByAllowsNonAggregateHavingDirectAlias(t *testing.T) {
 }
 
 func TestOnlyFullGroupByAllowsNonAggregateHavingDirectColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey
@@ -2751,7 +2751,7 @@ func TestOnlyFullGroupByAllowsNonAggregateHavingDirectColumn(t *testing.T) {
 }
 
 func TestOnlyFullGroupByRejectsExplicitImplicitHavingNameCollision(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_nationkey AS n_regionkey, n_regionkey
@@ -2761,7 +2761,7 @@ func TestOnlyFullGroupByRejectsExplicitImplicitHavingNameCollision(t *testing.T)
 }
 
 func TestOnlyFullGroupByAllowsEquivalentExplicitImplicitHavingName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey AS n_regionkey, n_regionkey
@@ -2771,7 +2771,7 @@ func TestOnlyFullGroupByAllowsEquivalentExplicitImplicitHavingName(t *testing.T)
 }
 
 func TestOnlyFullGroupByExplicitHavingAliasPrecedesUnprojectedSource(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_nationkey AS n_regionkey
@@ -2781,7 +2781,7 @@ func TestOnlyFullGroupByExplicitHavingAliasPrecedesUnprojectedSource(t *testing.
 }
 
 func TestOnlyFullGroupByAllowsProjectedSourceWithDifferentHavingAlias(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey AS region_key
@@ -2799,7 +2799,7 @@ func TestOnlyFullGroupByRejectsUnprojectedOrEmbeddedHavingSource(t *testing.T) {
 		 FROM nation
 		 HAVING n_regionkey > 0`,
 	} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 		_, err := runOneStmt(mock, t, sql)
 		require.ErrorContains(t, err, "must appear in the GROUP BY clause", sql)
@@ -2807,7 +2807,7 @@ func TestOnlyFullGroupByRejectsUnprojectedOrEmbeddedHavingSource(t *testing.T) {
 }
 
 func TestOnlyFullGroupByRejectsAmbiguousProjectedSourceName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n1.n_regionkey AS region_key
@@ -2818,7 +2818,7 @@ func TestOnlyFullGroupByRejectsAmbiguousProjectedSourceName(t *testing.T) {
 }
 
 func TestOnlyFullGroupByAllowsUnaryPlusImplicitHavingName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT +n_regionkey
@@ -2828,7 +2828,7 @@ func TestOnlyFullGroupByAllowsUnaryPlusImplicitHavingName(t *testing.T) {
 }
 
 func TestOnlyFullGroupByAllowsNestedUnaryPlusImplicitHavingName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT ++n_regionkey
@@ -2838,7 +2838,7 @@ func TestOnlyFullGroupByAllowsNestedUnaryPlusImplicitHavingName(t *testing.T) {
 }
 
 func TestOnlyFullGroupByAllowsUnaryPlusQualifiedHavingProjectedColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT +nation.n_regionkey
@@ -2848,7 +2848,7 @@ func TestOnlyFullGroupByAllowsUnaryPlusQualifiedHavingProjectedColumn(t *testing
 }
 
 func TestOnlyFullGroupByAllowsEquivalentUnaryPlusHavingOutputs(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT +n_regionkey AS n_regionkey, n_regionkey
@@ -2872,7 +2872,7 @@ func TestOnlyFullGroupByAllowsQualifiedHavingProjectedColumn(t *testing.T) {
 		 FROM tpch.nation
 		 HAVING nation.n_regionkey > 0`,
 	} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 		_, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err, sql)
@@ -2880,7 +2880,7 @@ func TestOnlyFullGroupByAllowsQualifiedHavingProjectedColumn(t *testing.T) {
 }
 
 func TestOnlyFullGroupByRejectsQualifiedColumnInsideAnonymousProjection(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey + 1 AS region_key
@@ -2890,7 +2890,7 @@ func TestOnlyFullGroupByRejectsQualifiedColumnInsideAnonymousProjection(t *testi
 }
 
 func TestOnlyFullGroupByRejectsAmbiguousHavingAlias(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey AS x, n_nationkey AS x
@@ -2900,7 +2900,7 @@ func TestOnlyFullGroupByRejectsAmbiguousHavingAlias(t *testing.T) {
 }
 
 func TestOnlyFullGroupByAllowsEquivalentDuplicateHavingAlias(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey AS x, n_regionkey AS x
@@ -2910,7 +2910,7 @@ func TestOnlyFullGroupByAllowsEquivalentDuplicateHavingAlias(t *testing.T) {
 }
 
 func TestMatrixOneNativeStillRejectsNonAggregateHavingColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY,MATRIXONE_NATIVE")
 	_, err := runOneStmt(mock, t, `
 		SELECT n_regionkey
@@ -2920,7 +2920,7 @@ func TestMatrixOneNativeStillRejectsNonAggregateHavingColumn(t *testing.T) {
 }
 
 func TestOnlyFullGroupByWindowOnlyHavingBuildsPreWindowFilter(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t, `
 		SELECT ROW_NUMBER() OVER ()
 		FROM nation
@@ -2942,7 +2942,7 @@ func TestOnlyFullGroupByWindowOnlyHavingBuildsPreWindowFilter(t *testing.T) {
 }
 
 func TestForUpdateLocksAfterCorrelatedNonAggregateHaving(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t, `
 		SELECT n_regionkey
 		FROM nation
@@ -3097,7 +3097,7 @@ func TestOnlyFullGroupByRejectsCorrelatedSubqueryOnUngroupedColumn(t *testing.T)
 	}
 
 	for _, tt := range sqls {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		_, err := runOneStmt(mock, t, tt.sql)
 		require.Error(t, err, tt.sql)
 		require.Contains(t, err.Error(), tt.errContains)
@@ -3132,7 +3132,7 @@ func TestOnlyFullGroupByPreservesCorrelatedAggregateNYI(t *testing.T) {
 	}
 
 	for _, sql := range sqls {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		_, err := runOneStmt(mock, t, sql)
 		require.Error(t, err, sql)
 		require.Contains(t, err.Error(), "correlated columns in aggregate function")
@@ -3141,7 +3141,7 @@ func TestOnlyFullGroupByPreservesCorrelatedAggregateNYI(t *testing.T) {
 
 // test join table plan building
 func TestJoinTableSqlBuilder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// should pass
 	sqls := []string{
@@ -3181,7 +3181,7 @@ func TestJoinTableSqlBuilder(t *testing.T) {
 }
 
 func TestMySQLJoinSyntaxVariantsPlan(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"SELECT * FROM { OJ NATION left outer join NATION2 on NATION.N_NATIONKEY = NATION2.N_NATIONKEY }",
 		"SELECT * FROM NATION straight_join NATION2 using(N_NATIONKEY)",
@@ -3191,7 +3191,7 @@ func TestMySQLJoinSyntaxVariantsPlan(t *testing.T) {
 
 // test derived table plan building
 func TestDerivedTableSqlBuilder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"select c_custkey from (select c_custkey from CUSTOMER ) a",
@@ -3269,7 +3269,7 @@ func TestDerivedTableAliasValidation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, test.sql)
 			require.Error(t, err)
 
@@ -3284,7 +3284,7 @@ func TestDerivedTableAliasValidation(t *testing.T) {
 
 // test derived table plan building
 func TestUnionSqlBuilder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"(select 1) union (select 1)",
@@ -3348,7 +3348,7 @@ func countLockOpNodes(logicPlan *Plan) int {
 }
 
 func TestSelectSharedLockMode(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name            string
 		sql             string
@@ -3408,7 +3408,7 @@ func TestSelectSharedLockMode(t *testing.T) {
 
 // test CTE plan building
 func TestCTESqlBuilder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// should pass
 	sqls := []string{
@@ -3437,7 +3437,7 @@ func TestCTESqlBuilder(t *testing.T) {
 }
 
 func TestInsert(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"INSERT INTO NATION VALUES (1, 'NAME1',21, 'COMMENT1'), (2, 'NAME2', 22, 'COMMENT2')",
@@ -3463,7 +3463,7 @@ func TestInsert(t *testing.T) {
 }
 
 func TestLoadPlanUsesSingleTableLockTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(
 		mock,
 		t,
@@ -3488,7 +3488,7 @@ func TestLoadPlanUsesSingleTableLockTarget(t *testing.T) {
 }
 
 func TestLoadPlanKeepsUniqueIndexRowLockTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(
 		mock,
 		t,
@@ -3532,7 +3532,7 @@ func TestLargeDMLKeepsRowScopedLockTarget(t *testing.T) {
 
 	for _, sql := range sqls {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, nil)
+			mock := NewMockOptimizer(nil)
 			proc := testutil.NewProc(t)
 			lockService := mock_lock.NewMockLockService(gomock.NewController(t))
 			lockService.EXPECT().GetConfig().Return(lockservice.Config{
@@ -3682,7 +3682,7 @@ func TestLargeUpdateTableLockRequiresUnrestrictedSingleTarget(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, nil)
+			mock := NewMockOptimizer(nil)
 			if test.prepare != nil {
 				test.prepare(mock)
 			}
@@ -3733,7 +3733,7 @@ func TestLargeUnrestrictedIndexedUpdateLocksEveryWrittenNamespace(t *testing.T) 
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, nil)
+			mock := NewMockOptimizer(nil)
 			addIndexHintChoiceTableForTest(mock)
 			proc := testutil.NewProc(t)
 			lockService := mock_lock.NewMockLockService(gomock.NewController(t))
@@ -3809,7 +3809,7 @@ func TestLargeSharedLockTargetsKeepBoundedFallback(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, nil)
+			mock := NewMockOptimizer(nil)
 			if test.prepare != nil {
 				test.prepare(mock)
 			}
@@ -3845,7 +3845,7 @@ func TestLargeSharedLockTargetsKeepBoundedFallback(t *testing.T) {
 }
 
 func TestApplyLockTableFallbackGuardsAndModes(t *testing.T) {
-	mock := NewMockOptimizer(true, nil)
+	mock := NewMockOptimizer(nil)
 	markedAtBoundary := &plan.LockTarget{Mode: lockpb.LockMode_Exclusive}
 	markedAboveBoundary := &plan.LockTarget{Mode: lockpb.LockMode_Exclusive}
 	builder := &QueryBuilder{
@@ -3959,7 +3959,7 @@ func TestApplyLockTableFallbackUsesFullUpdateSourceCardinality(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, nil)
+			mock := NewMockOptimizer(nil)
 			proc := testutil.NewProc(t)
 			lockService := mock_lock.NewMockLockService(gomock.NewController(t))
 			lockService.EXPECT().GetConfig().Return(lockservice.Config{
@@ -3995,7 +3995,7 @@ func TestApplyLockTableFallbackUsesFullUpdateSourceCardinality(t *testing.T) {
 }
 
 func TestInsertIntoMarkedTemporaryTableUsesModernPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	catalog.MarkTableDefTemporary(mock.ctxt.tables["nation"])
 	// Resolve sets this session-scoped bit when the logical temporary-table
 	// alias is mapped to its physical table.
@@ -4283,7 +4283,7 @@ func TestClusterTableInsertUsesModernPath(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addClusterGeneratedInsertTableForTest(mock)
 
 			logicPlan, err := runOneStmt(mock, t, test.sql)
@@ -4321,7 +4321,7 @@ func TestClusterTableInsertRejectsUnsupportedSyntax(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addClusterGeneratedInsertTableForTest(mock)
 
 			_, err := runOneStmt(mock, t, test.sql)
@@ -4331,7 +4331,7 @@ func TestClusterTableInsertRejectsUnsupportedSyntax(t *testing.T) {
 }
 
 func TestClusterTableLoadUsesModernPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addClusterGeneratedInsertTableForTest(mock)
 
 	logicPlan, err := runOneStmt(mock, t,
@@ -4345,7 +4345,7 @@ func TestClusterTableLoadUsesModernPath(t *testing.T) {
 }
 
 func TestInsertIgnoreIntoInternalIndexTableRemainsUnsupported(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"insert ignore into `__mo_index_secondary_meta` (`__mo_index_key`, `__mo_index_val`) "+
 			"values ('version', '0')")
@@ -4353,7 +4353,7 @@ func TestInsertIgnoreIntoInternalIndexTableRemainsUnsupported(t *testing.T) {
 }
 
 func TestInsertIgnoreWithMultipleUniqueConstraintsUsesCoordinatedDedup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t,
 		"INSERT IGNORE INTO dept VALUES (1, 'Sales', 'NY'), (1, 'Marketing', 'SF')")
 	require.NoError(t, err)
@@ -4383,7 +4383,7 @@ func TestInsertIgnoreWithMultipleUniqueConstraintsUsesCoordinatedDedup(t *testin
 }
 
 func TestInsertIgnoreAutoIncrementReorderSkipsConstrainedTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// The final generated primary key is assigned after the row-level filters.
 	// A CHECK on that value must therefore keep the established path until the
 	// assignment is moved before constraint evaluation.
@@ -4414,7 +4414,7 @@ func TestInsertIgnoreAutoIncrementReorderKeepsAuxiliaryColumns(t *testing.T) {
 		{"composite_with_check", []string{"dname", "loc"}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			tableDef := mock.ctxt.tables["dept"]
 			tableDef.Cols[0].Typ.AutoIncr = true
 			tableDef.Indexes[0].Parts = tc.parts
@@ -4443,7 +4443,7 @@ func TestInsertIgnoreAutoIncrementReorderKeepsAuxiliaryColumns(t *testing.T) {
 }
 
 func TestInsertIgnoreAutoIncrementReorderIsEnabledForPlainTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["dept"]
 	tableDef.Cols[0].Typ.AutoIncr = true
 	logicPlan, err := runOneStmt(mock, t,
@@ -4462,7 +4462,7 @@ func TestInsertIgnoreAutoIncrementReorderIsEnabledForPlainTable(t *testing.T) {
 }
 
 func TestInsertIgnoreAutoIncrementProvenanceNameDoesNotCollideWithUserColumn(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["dept"]
 	require.NotNil(t, tableDef)
 
@@ -4498,7 +4498,7 @@ func TestInsertIgnoreAutoIncrementProvenanceNameDoesNotCollideWithUserColumn(t *
 }
 
 func TestInsertIgnoreAutoIncrementReorderSkipsDependentUniqueIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["dept"]
 	tableDef.Cols[0].Typ.AutoIncr = true
 	tableDef.Indexes[0].Parts = []string{"deptno", "dname"}
@@ -4520,7 +4520,7 @@ func TestInsertIgnoreAutoIncrementReorderSkipsDependentUniqueIndex(t *testing.T)
 }
 
 func TestInsertIgnoreSingleUniqueConstraintKeepsExistingDedupPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t,
 		"INSERT IGNORE INTO fake_pk_t VALUES (1, 'x'), (1, 'y')")
 	require.NoError(t, err)
@@ -4542,7 +4542,7 @@ func TestInsertIgnoreSingleUniqueConstraintKeepsExistingDedupPath(t *testing.T) 
 }
 
 func TestUpdate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"UPDATE NATION SET N_NAME ='U1', N_REGIONKEY=2",
@@ -4577,7 +4577,7 @@ func TestUpdate(t *testing.T) {
 }
 
 func TestUpdateIgnoreUsesIgnoreDedupAction(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t,
 		"UPDATE IGNORE NATION SET N_NATIONKEY = N_NATIONKEY + 1")
 	require.NoError(t, err)
@@ -4593,7 +4593,7 @@ func TestUpdateIgnoreUsesIgnoreDedupAction(t *testing.T) {
 }
 
 func TestUpdateIgnoreUsesAssignmentIgnoreCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t,
 		"UPDATE IGNORE NATION SET N_NAME = CAST('abcdefghijklmnopqrstuvwxyz' AS TEXT)")
 	require.NoError(t, err)
@@ -4641,7 +4641,7 @@ func TestUpdateRecomputesCompositeClusterByKey(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			configureProductsAsCompositeClusterByTable(t, mock)
 
 			logicPlan, err := runOneStmt(mock, t, testCase.sql)
@@ -4723,7 +4723,7 @@ func configureProductsAsCompositeClusterByTable(t *testing.T, mock *MockOptimize
 }
 
 func TestDropIndexIfExistsMissingIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t, "drop index if exists nonexist on test_idx")
 	require.NoError(t, err)
@@ -4738,7 +4738,7 @@ func TestDropIndexIfExistsMissingIndex(t *testing.T) {
 }
 
 func TestUpdatePgStyleFromDedupsDuplicateSourceMatchesOnNewPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t,
 		"UPDATE NATION SET N_NAME = NATION2.N_NAME FROM NATION2 WHERE NATION.N_REGIONKEY = NATION2.R_REGIONKEY")
@@ -4760,7 +4760,7 @@ func TestUpdatePgStyleFromDedupsDuplicateSourceMatchesOnNewPath(t *testing.T) {
 }
 
 func TestMultiTargetUpdateUsesIndependentModernSelectors(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(
 		mock,
 		t,
@@ -4840,7 +4840,7 @@ func TestMultiTargetUpdateUsesIndependentModernSelectors(t *testing.T) {
 }
 
 func TestMultiTargetUpdateIgnoreUsesIndependentTargetBranches(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(
 		mock,
 		t,
@@ -4869,7 +4869,7 @@ func TestMultiTargetUpdateIgnoreUsesIndependentTargetBranches(t *testing.T) {
 }
 
 func TestMultiTargetUpdateSupportsTwoAutoIncrementTargets(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tableName := range []string{"nation", "nation2"} {
 		tableDef := mock.ctxt.tables[tableName]
 		pkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
@@ -4916,7 +4916,7 @@ func TestPartitionedMultiTargetUpdateUsesModernPlan(t *testing.T) {
 			partitionColumnCount: 2,
 		},
 	} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].FeatureFlag |= features.Partitioned
 		mock.ctxt.tables["nation"].Partition = &plan.Partition{
 			PartitionDefs: []*plan.PartitionDef{{
@@ -4948,7 +4948,7 @@ func TestPartitionedMultiTargetUpdateUsesModernPlan(t *testing.T) {
 }
 
 func TestReadOnlySiblingAliasIsNotWritableTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(
 		mock,
 		t,
@@ -4964,7 +4964,7 @@ func TestModernMultiTargetOnUpdateColumnsKeepActiveSelectorsTyped(t *testing.T) 
 		"UPDATE emp, dept SET emp.job = 'a', dept.loc = 'b' " +
 			"WHERE emp.deptno = dept.deptno",
 	} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockOnUpdateExpr(t, mock, "nation", "n_regionkey", "1")
 		setMockOnUpdateExpr(t, mock, "emp", "sal", "1")
 		setMockOnUpdateExpr(t, mock, "dept", "dname", "'updated'")
@@ -4982,7 +4982,7 @@ func TestModernMultiTargetOnUpdateColumnsKeepActiveSelectorsTyped(t *testing.T) 
 }
 
 func TestUpdatePgStyleFromDedupPicksWholeSourceRow(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t,
 		"UPDATE NATION SET N_NAME = NATION2.N_NAME, N_COMMENT = NATION2.N_COMMENT FROM NATION2 WHERE NATION.N_REGIONKEY = NATION2.R_REGIONKEY")
@@ -5000,7 +5000,7 @@ func TestUpdatePgStyleFromDedupPicksWholeSourceRow(t *testing.T) {
 }
 
 func TestUpdatePgStyleFromDedupFKTablePicksWholeSourceRow(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t,
 		"UPDATE emp SET sal = dept.deptno, comm = dept.deptno FROM dept WHERE emp.deptno = dept.deptno")
@@ -5020,7 +5020,7 @@ func TestUpdatePgStyleFromDedupFKTablePicksWholeSourceRow(t *testing.T) {
 // TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 checks that
 // the dedup key of UPDATE ... FROM is row_id, never the geometry column.
 func TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	geoTyp := plan.Type{Id: int32(types.T_geometry32)}
 	setMockColumnType(t, mock, "nation", "n_comment", geoTyp)
 
@@ -5043,7 +5043,7 @@ func TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32(t *testing.T) {
 // modern path for an FK-bearing target against the same GEOMETRY32
 // partition-key crash.
 func TestUpdatePgStyleFromDedupFKTablePartitionsByRowIDNotGeometry32(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	geoTyp := plan.Type{Id: int32(types.T_geometry32)}
 	setMockColumnType(t, mock, "emp", "hiredate", geoTyp)
 
@@ -5065,7 +5065,7 @@ func TestUpdatePgStyleFromDedupFKTablePartitionsByRowIDNotGeometry32(t *testing.
 // TestUpdatePgStyleFromFKTableUsesModernDedup guards the new FK-table route:
 // unrelated child columns stay on the modern row_number dedup path.
 func TestUpdatePgStyleFromFKTableUsesModernDedup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t,
 		"UPDATE emp SET sal = dept.deptno, comm = dept.deptno FROM dept WHERE emp.deptno = dept.deptno")
@@ -5083,7 +5083,7 @@ func TestUpdatePgStyleFromFKTableUsesModernDedup(t *testing.T) {
 }
 
 func TestUpdatePgStyleFromDedupExpandsDefaultBeforeDedup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockDefaultExpr(t, mock, "nation", "n_name", "name-default")
 
 	logicPlan, err := runOneStmt(mock, t,
@@ -5105,7 +5105,7 @@ func TestUpdatePgStyleFromDedupExpandsDefaultBeforeDedup(t *testing.T) {
 }
 
 func TestUpdatePgStyleFromDedupAllowsVectorUpdateColumn(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	vecTyp := plan.Type{Id: int32(types.T_array_float32), Width: 4}
 	setMockColumnType(t, mock, "nation", "n_comment", vecTyp)
 	setMockColumnType(t, mock, "nation2", "n_comment", vecTyp)
@@ -5118,7 +5118,7 @@ func TestUpdatePgStyleFromDedupAllowsVectorUpdateColumn(t *testing.T) {
 }
 
 func TestUpdatePgStyleFromDedupKeepsGeneratedColumnsAfterDedup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "nation", "n_comment", "n_name")
 
 	logicPlan, err := runOneStmt(mock, t,
@@ -5156,7 +5156,7 @@ func TestUpdatePgStyleFromDedupAllowsDecimal256AndEnumUpdateColumns(t *testing.T
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setMockColumnType(t, mock, "nation", "n_comment", tt.typ)
 			setMockColumnType(t, mock, "region", "r_comment", tt.typ)
 
@@ -5169,7 +5169,7 @@ func TestUpdatePgStyleFromDedupAllowsDecimal256AndEnumUpdateColumns(t *testing.T
 }
 
 func TestModernMultiTargetGeneratedColumnsKeepTargetContexts(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "emp", "ename", "job")
 	setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 
@@ -5187,7 +5187,7 @@ func TestModernMultiTargetUpdateContextLayoutDeterministic(t *testing.T) {
 	var want []string
 	for iter := 0; iter < 16; iter++ {
 		t.Run(fmt.Sprintf("build_%d", iter), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, sql)
 			require.NoError(t, err, "iteration %d", iter)
 			got := modernUpdateContextLayout(logicPlan.GetQuery())
@@ -5243,7 +5243,7 @@ func modernUpdateContextLayout(query *Query) []string {
 }
 
 func TestModernMultiTargetGeneratedColumnsUseDefault(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockDefaultExpr(t, mock, "emp", "job", "job-default")
 	setMockGeneratedColumn(t, mock, "emp", "ename", "job")
 
@@ -5255,7 +5255,7 @@ func TestModernMultiTargetGeneratedColumnsUseDefault(t *testing.T) {
 }
 
 func TestModernMultiTargetGeneratedColumnsUseOnUpdate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockOnUpdateExpr(t, mock, "emp", "job", "job-on-update")
 	setMockGeneratedColumn(t, mock, "emp", "ename", "job")
 
@@ -5267,7 +5267,7 @@ func TestModernMultiTargetGeneratedColumnsUseOnUpdate(t *testing.T) {
 }
 
 func TestModernMultiTargetGeneratedColumnChainBuildsCompleteContexts(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "emp", "mgr", "empno")
 	setMockGeneratedColumn(t, mock, "emp", "deptno", "mgr")
 	emp := mock.ctxt.tables["emp"]
@@ -5322,7 +5322,7 @@ func TestModernMultiTargetGeneratedColumnChainBuildsCompleteContexts(t *testing.
 func TestDeleteCascadeIndexPreservesActionRows(t *testing.T) {
 	for _, parts := range [][]string{{"deptno"}, {"deptno", "ename"}} {
 		t.Run(strings.Join(parts, "_"), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_CASCADE, plan.ForeignKeyDef_RESTRICT)
 			emp := mock.ctxt.tables["emp"]
 			index := emp.Indexes[1]
@@ -5365,7 +5365,7 @@ func TestDeleteCascadeIndexPreservesActionRows(t *testing.T) {
 
 func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	t.Run("ordinary child update marks prepare uncacheable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_CASCADE)
 
 		query := buildPreparedQuery(t, mock, "prepare stmt1 from update emp set deptno = ? where empno = ?")
@@ -5373,7 +5373,7 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 
 	t.Run("unrelated child update remains cacheable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_CASCADE)
 
 		query := buildPreparedQuery(t, mock, "prepare stmt1 from update emp set ename = ? where empno = ?")
@@ -5381,7 +5381,7 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 
 	t.Run("parent update cascade marks prepare uncacheable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_RESTRICT, plan.ForeignKeyDef_CASCADE)
 
 		query := buildPreparedQuery(t, mock, "prepare stmt1 from update dept set deptno = deptno + 10 where deptno = ?")
@@ -5389,7 +5389,7 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 
 	t.Run("unrelated parent update remains cacheable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_RESTRICT, plan.ForeignKeyDef_CASCADE)
 
 		query := buildPreparedQuery(t, mock, "prepare stmt1 from update dept set loc = ? where deptno = ?")
@@ -5397,7 +5397,7 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 
 	t.Run("child update remains uncacheable with checks disabled", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_CASCADE)
 		mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 			switch name {
@@ -5415,7 +5415,7 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 
 	t.Run("parent delete set null marks prepare uncacheable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
 
 		query := buildPreparedQuery(t, mock, "prepare stmt1 from delete from dept where deptno = ?")
@@ -5423,7 +5423,7 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 
 	t.Run("parent delete restrict keeps prepare cacheable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_RESTRICT, plan.ForeignKeyDef_RESTRICT)
 
 		query := buildPreparedQuery(t, mock, "prepare stmt1 from delete from dept where deptno = ?")
@@ -5440,7 +5440,7 @@ func TestDeleteSetNullMaintainsSerializedSecondaryIndexEntry(t *testing.T) {
 		{name: "two declared columns", parts: []string{"deptno", "ename", catalog.CreateAlias("empno")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
 			emp := mock.ctxt.tables["emp"]
 			require.Len(t, emp.Indexes, 2)
@@ -5473,7 +5473,7 @@ func TestPreparedInsertForeignKeyPlansRemainSensitiveAcrossChecks(t *testing.T) 
 	for _, checks := range []int64{0, 1} {
 		for _, statement := range statements {
 			t.Run(fmt.Sprintf("%s/checks=%d", statement.name, checks), func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 					switch name {
 					case "foreign_key_checks":
@@ -5543,7 +5543,7 @@ func setMockEmpDeptForeignKeyAction(
 }
 
 func TestModernMultiTargetNonFirstTableGeneratedColumn(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// Generate dname from loc on the second table (dept).
 	setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 
@@ -5555,7 +5555,7 @@ func TestModernMultiTargetNonFirstTableGeneratedColumn(t *testing.T) {
 }
 
 func TestMultiTargetUpdateGeneratedColumnGuardUsesProjectInput(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 
 	logicPlan, err := runOneStmt(mock, t,
@@ -5565,7 +5565,7 @@ func TestMultiTargetUpdateGeneratedColumnGuardUsesProjectInput(t *testing.T) {
 }
 
 func TestModernMultiTargetGeneratedColumnChainSurvivesOptimize(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// Chain: sal depends on comm, comm is a SET column.
 	// After optimization and rewrite, sal's generated expr should use the SET value of comm.
 	setMockGeneratedColumn(t, mock, "emp", "sal", "comm")
@@ -5578,7 +5578,7 @@ func TestModernMultiTargetGeneratedColumnChainSurvivesOptimize(t *testing.T) {
 }
 
 func TestUpdateGeneratedColumnDerivedTableSourceOnFKTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "emp", "sal", "comm")
 
 	logicPlan, err := runOneStmt(mock, t,
@@ -5931,7 +5931,7 @@ func exprContainsColName(expr *plan.Expr, name string) bool {
 }
 
 func TestDelete(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"DELETE FROM NATION",
@@ -5953,7 +5953,7 @@ func TestDelete(t *testing.T) {
 }
 
 func TestReplacePKTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// REPLACE on tables with real primary keys should pass
 	sqls := []string{
 		"REPLACE INTO dept VALUES (1, 'Sales', 'New York')",
@@ -5972,7 +5972,7 @@ func TestReplacePKTable(t *testing.T) {
 }
 
 func TestReplaceScalarSubqueriesInValuesAndSet(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []string{
 		"REPLACE INTO dept SET deptno = (SELECT MAX(n_nationkey) FROM nation), dname = 'set-subquery', loc = 'x'",
 		"REPLACE INTO dept (deptno, dname, loc) VALUES ((SELECT MAX(n_nationkey) FROM nation), 'values-subquery', 'x')",
@@ -6142,7 +6142,7 @@ func TestReplaceScalarSubqueryLargeValuesBatchesLiterals(t *testing.T) {
 		rowCount     = 1000
 		maxPlanNodes = 48
 	)
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, makeReplaceValuesWithSingleSubquery(rowCount))
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, makeReplaceValuesWithSingleSubquery(rowCount))
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.LessOrEqual(t, len(query.Nodes), maxPlanNodes,
@@ -6164,7 +6164,7 @@ func TestReplaceScalarSubqueryLargeValuesBatchesLiterals(t *testing.T) {
 }
 
 func TestReplaceScalarSubqueryValuesBranchLimit(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 		makeReplaceValuesWithAllSubqueries(maxValuesSubqueryBranches))
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
@@ -6178,7 +6178,7 @@ func TestReplaceScalarSubqueryValuesBranchLimit(t *testing.T) {
 	}
 	require.Equal(t, maxValuesSubqueryBranches-1, unionAllCount)
 
-	_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err = runOneStmt(newTestOptimizer(t), t,
 		makeReplaceValuesWithAllSubqueries(maxValuesSubqueryBranches+1))
 	require.ErrorContains(t, err,
 		fmt.Sprintf("VALUES supports at most %d rows containing subqueries", maxValuesSubqueryBranches))
@@ -6186,11 +6186,11 @@ func TestReplaceScalarSubqueryValuesBranchLimit(t *testing.T) {
 
 func benchmarkReplaceScalarSubqueryValuesPlan(b *testing.B, sqlText string) {
 	var nodeCount, sourceBranches int
-	proc := newPlanTestProcess(b)
+	proc := testutil.NewPlanProcess(b)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		built, err := runOneStmt(NewMockOptimizer(true, proc), b, sqlText)
+		built, err := runOneStmt(NewMockOptimizer(proc), b, sqlText)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -6219,11 +6219,11 @@ func BenchmarkReplaceScalarSubqueryValuesOverBranchLimit(b *testing.B) {
 	sqlText := makeReplaceValuesWithAllSubqueries(1000)
 	wantError := fmt.Sprintf(
 		"VALUES supports at most %d rows containing subqueries", maxValuesSubqueryBranches)
-	proc := newPlanTestProcess(b)
+	proc := testutil.NewPlanProcess(b)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_, err := runOneStmt(NewMockOptimizer(true, proc), b, sqlText)
+		_, err := runOneStmt(NewMockOptimizer(proc), b, sqlText)
 		if err == nil || !strings.Contains(err.Error(), wantError) {
 			b.Fatalf("expected %q, got %v", wantError, err)
 		}
@@ -6231,7 +6231,7 @@ func BenchmarkReplaceScalarSubqueryValuesOverBranchLimit(b *testing.B) {
 }
 
 func TestReplaceRewritesLegacyGeneratedColumnCast(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["dept"]
 	require.NotNil(t, tableDef)
 
@@ -6274,7 +6274,7 @@ func TestReplaceRewritesLegacyGeneratedColumnCast(t *testing.T) {
 }
 
 func TestAssignmentCastPlanProtocolSelection(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, tc := range []struct {
 		version    int64
 		stringCast string
@@ -6283,7 +6283,7 @@ func TestAssignmentCastPlanProtocolSelection(t *testing.T) {
 		{defines.MORPCVersion5, "cast_assign"},
 	} {
 		setPlanTestGlobalVariable(t, proc.GetService(), moruntime.MOProtocolVersion, tc.version)
-		mock := NewMockOptimizer(true, proc)
+		mock := NewMockOptimizer(proc)
 		stmt, err := mysql.ParseOne(
 			t.Context(),
 			"INSERT INTO dept (deptno, dname, loc) SELECT 1, 'Sales', 'NY'",
@@ -6341,7 +6341,7 @@ func addPositiveCheck(t *testing.T, mock *MockOptimizer, tableName, columnName s
 func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 
 	build := func(sql string) *plan.Query {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addPositiveCheck(t, mock, "dept", "deptno")
 
 		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
@@ -6369,9 +6369,9 @@ func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 	})
 
 	t.Run("replace rejects mixed-version cluster", func(t *testing.T) {
-		mock := NewMockOptimizer(true, nil)
+		mock := NewMockOptimizer(nil)
 		addPositiveCheck(t, mock, "dept", "deptno")
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		setPlanTestGlobalVariable(t, proc.GetService(), moruntime.MOProtocolVersion, defines.MORPCVersion6)
 		mock.ctxt.GetProcessFunc = func() *process.Process { return proc }
 
@@ -6425,7 +6425,7 @@ func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 	}
 
 	t.Run("ODKU without unique key asserts on legacy fallback", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		tableDef := mock.ctxt.tables["fake_pk_t"]
 		tableDef.Indexes = nil
 		colPos := tableDef.Name2ColIndex["a"]
@@ -6489,7 +6489,7 @@ func TestInsertIgnoreCheckCompositeUniqueNeedsLockKeyProjection(t *testing.T) {
 }
 
 func TestInsertIgnoreCheckCompositeUniqueBuildsPlan(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["dept_composite_uk"]
 	addPositiveCheck(t, mock, tableDef.Name, "deptno")
 
@@ -6528,7 +6528,7 @@ func TestLoadCheckConstraintPolicy(t *testing.T) {
 			{"insert_ignore", "insert ignore into %s values (1,'Sales','NY')", true, false, 0},
 		} {
 			t.Run(table+"/"+tc.name, func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				setLoadPrimaryKeyCheck(&mock.ctxt, 1)
 				addPositiveCheck(t, mock, table, "deptno")
 				stmt, err := mysql.ParseOne(t.Context(), fmt.Sprintf(tc.sql, table), 1)
@@ -6579,7 +6579,7 @@ func TestLoadCheckConstraintPolicy(t *testing.T) {
 }
 
 func TestReplaceSetColRefAsDefault(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// REPLACE ... SET col = <expr referencing columns> must bind the RHS column
 	// references as DEFAULT(col) instead of failing with
 	// "ambiguous column reference". The exact computed values are covered by BVT.
@@ -6605,14 +6605,14 @@ func TestReplaceSetColRefAsDefault(t *testing.T) {
 }
 
 func TestReplaceSetFunctionColRefAsDefault(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	runTestShouldPass(mock, t, []string{
 		"REPLACE INTO dept SET deptno = 1, dname = upper(dname)",
 	}, false, false)
 }
 
 func TestReplaceFakePKTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// REPLACE on table with only unique key (fake PK) should pass
 	sqls := []string{
 		"REPLACE INTO fake_pk_t VALUES (1, 'hello')",
@@ -6623,7 +6623,7 @@ func TestReplaceFakePKTable(t *testing.T) {
 }
 
 func TestReplaceFakePKCompositeNullableUKSkipsNullKeyIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	idxTbl := catalog.UniqueIndexTableNamePrefix + "fake-pk-comp-uk-ab"
 
 	// touchesIdx reports whether the REPLACE plan reads or maintains the uk_ab index
@@ -6663,7 +6663,7 @@ func TestReplaceFakePKCompositeNullableUKSkipsNullKeyIndex(t *testing.T) {
 }
 
 func TestReplaceChildParentFKUsesInPlanCheck(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// emp has a child->parent foreign key (deptno references dept(deptno)). REPLACE
 	// must enforce parent existence in-plan with the per-FK MARK-join assert the modern
 	// INSERT path uses, not silently allow an orphan child row. emp has no
@@ -6685,7 +6685,7 @@ func TestReplaceChildParentFKUsesInPlanCheck(t *testing.T) {
 }
 
 func TestReplaceFKTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// REPLACE on table with foreign key should pass (modern path)
 	sqls := []string{
 		"REPLACE INTO emp VALUES (1, 'Alice', 'DEV', 0, '2020-01-01', 5000.00, 500.00, 1)",
@@ -6694,7 +6694,7 @@ func TestReplaceFKTable(t *testing.T) {
 }
 
 func TestReplaceSelfRefFKTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// REPLACE on self-referencing FK table with RESTRICT should produce assert checks
 	sqls := []string{
 		"REPLACE INTO self_ref VALUES (1, NULL, 'root')",
@@ -6706,7 +6706,7 @@ func TestReplaceSelfRefFKTable(t *testing.T) {
 func TestReplaceSelfRefFKCascade(t *testing.T) {
 	for _, indexKind := range []string{"no_index", "secondary", "unique"} {
 		t.Run(indexKind, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables["self_ref_cascade"]
 			var index *plan.IndexDef
 			if indexKind != "no_index" {
@@ -6743,7 +6743,7 @@ func TestReplaceSelfRefFKCascade(t *testing.T) {
 }
 
 func TestReplacePlanStructure(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Test that REPLACE produces Query_INSERT statement type
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO dept VALUES (1, 'Sales', 'NY')")
@@ -6771,7 +6771,7 @@ func TestReplacePlanStructure(t *testing.T) {
 }
 
 func TestInsertOnDupFakePKUsesModernPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// fake_pk_t has no real PK, only unique key(a). ON DUPLICATE KEY UPDATE must
 	// be planned on the modern DEDUP JOIN + MULTI_UPDATE path (using the unique
@@ -6806,7 +6806,7 @@ func TestInsertOnDupFakePKUsesModernPath(t *testing.T) {
 }
 
 func TestInsertOnDupFKUsesModernPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// emp has a foreign key (deptno) references dept(deptno). ON DUPLICATE KEY
 	// UPDATE on an FK table must be planned on the modern MULTI_UPDATE path, not the
@@ -6833,7 +6833,7 @@ func TestInsertOnDupFKUsesModernPath(t *testing.T) {
 }
 
 func TestInsertChildParentFKUsesInPlanCheck(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// emp has a child→parent foreign key (deptno references dept(deptno)). A plain
 	// INSERT must enforce it with the row-scoped in-plan assert (a FILTER over the
@@ -6862,7 +6862,7 @@ func TestInsertChildParentFKUsesInPlanCheck(t *testing.T) {
 }
 
 func TestInsertOnDupChildParentFKUsesInPlanCheck(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// ON DUPLICATE KEY UPDATE on emp (deptno references dept) must enforce the
 	// child→parent FK with a row-scoped in-plan assert over the final merged image,
@@ -6898,7 +6898,7 @@ func TestInsertOnDupChildParentFKUsesInPlanCheck(t *testing.T) {
 }
 
 func TestInsertIgnoreChildParentFKDropsRows(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// INSERT IGNORE on emp (deptno references dept) must drop the rows whose parent
 	// does not exist (MySQL row-skip), not assert. On the modern path that is a MARK
@@ -6955,7 +6955,7 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 	}
 
 	build := func(sql string) *plan.Query {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addPositiveCheck(t, mock, "emp", "deptno")
 
 		logicPlan, err := runOneStmt(mock, t, sql)
@@ -7038,7 +7038,7 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 	})
 
 	t.Run("joined update does not validate read-only source", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addCheck := func(tableName, checkName, colName string) {
 			tableDef := mock.ctxt.tables[tableName]
 			colPos := int32(-1)
@@ -7164,7 +7164,7 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 }
 
 func TestUpdateWithoutCheckConstraintAddsNoAssert(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET deptno = deptno + 1")
 	require.NoError(t, err)
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -7174,7 +7174,7 @@ func TestUpdateWithoutCheckConstraintAddsNoAssert(t *testing.T) {
 }
 
 func TestInsertOnDupSelfReferFKUsesModernPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// self_ref has a self-referencing foreign key (parent_id references
 	// self_ref(id)). ON DUPLICATE KEY UPDATE must be planned on the modern
@@ -7205,7 +7205,7 @@ func TestInsertOnDupSelfReferFKUsesModernPath(t *testing.T) {
 }
 
 func TestInsertOnDupRealPKUniqueKeyConflictUpdates(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// dept has a real PK (deptno) and a unique key (dname). To align with MySQL,
 	// a unique-key conflict on a real-PK table must trigger an UPDATE of the
@@ -7251,7 +7251,7 @@ func TestInsertOnDupRealPKUniqueKeyConflictUpdates(t *testing.T) {
 }
 
 func TestInsertOnDupRealPKCompositeUniqueKeyConflict(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// dept_ck has a real PK (deptno) and a composite unique key (dname, loc),
 	// plus a free column note. The target arbiter must consume the serialized
@@ -7292,7 +7292,7 @@ func TestInsertOnDupRealPKCompositeUniqueKeyConflict(t *testing.T) {
 // dedup-update join) instead of rejecting it with "insert into vector/text
 // index table".
 func TestInsertOnDupIndexMetaTableUsesModernPath(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Mirrors the internal SQL generated by handleIvfIndexMetaTable.
 	logicPlan, err := runOneStmt(mock, t,
@@ -7318,7 +7318,7 @@ func TestInsertOnDupIndexMetaTableUsesModernPath(t *testing.T) {
 }
 
 func TestReplaceNonUniqueSingleIndexDeleteUsesIndexRowID(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t,
 		"REPLACE INTO single_idx_t VALUES (1, 100)")
@@ -7397,7 +7397,7 @@ func findDedupBuildKeepLastFlags(query *plan.Query) []bool {
 }
 
 func TestDedupBuildKeepLastOnlyForReplace(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	replacePlan, err := runOneStmt(mock, t, "REPLACE INTO dept VALUES (1, 'Sales', 'NY')")
 	if err != nil {
@@ -7421,7 +7421,7 @@ func TestDedupBuildKeepLastOnlyForReplace(t *testing.T) {
 }
 
 func TestReplaceSelfRefPlanStructure(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Self-referencing FK with RESTRICT should build plan successfully
 	// FK constraints are enforced via DetectSqls (post-execution), not in-plan asserts
@@ -7444,7 +7444,7 @@ func TestReplaceSelfRefPlanStructure(t *testing.T) {
 }
 
 func TestDeleteSelfReferSetNull(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["self_ref_cascade"]
 	tableDef.Fkeys[0].OnDelete = plan.ForeignKeyDef_SET_NULL
 	tableDef.Fkeys[0].OnUpdate = plan.ForeignKeyDef_SET_NULL
@@ -7459,7 +7459,7 @@ func TestDeleteSelfReferSetNull(t *testing.T) {
 }
 
 func TestDeleteSelfReferCascade(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t, "DELETE FROM self_ref_cascade WHERE id = 1")
 	require.NoError(t, err)
@@ -7475,7 +7475,7 @@ func TestDeleteSelfReferCascade(t *testing.T) {
 }
 
 func TestDeleteSelfReferCascadeAcrossForeignKeys(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t,
 		"DELETE FROM self_ref_multi_cascade WHERE id = 1")
@@ -7510,7 +7510,7 @@ func TestDeleteSelfReferCascadeAcrossForeignKeys(t *testing.T) {
 // numeric literal inside the type's range compares in the column's precision (the column
 // is not cast), and that an out-of-range literal keeps the widened comparison.
 func TestLowPrecisionFloatLiteralNarrowing(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	firstFilter := func(sql string) *plan.Expr {
 		p, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err, sql)
@@ -7595,7 +7595,7 @@ func TestLowPrecisionFloatLiteralNarrowing(t *testing.T) {
 // same value are not folded as different constants, and that a multi-table UPDATE
 // projects bf16/vecf8/vecf4 values in the column types.
 func TestLowPrecisionFloatColumnsStayNarrow(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	columnWidened := func(sql string) (bool, string) {
 		p, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err, sql)
@@ -7643,7 +7643,7 @@ func TestLowPrecisionFloatColumnsStayNarrow(t *testing.T) {
 // TestInsertValuesBlobVector checks that a vector column type is not the binding type of a
 // literal in VALUES, so CAST(X'...' AS BLOB) binds as the binary vector input.
 func TestInsertValuesBlobVector(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"INSERT INTO docs_ft (id, embedding) VALUES (1, CAST(X'0000803F0000004000004040' AS BLOB))",
 		"INSERT INTO vecblock_t (id, a, b) VALUES (1, CAST(X'0000803F000000400000404000008040' AS BLOB), CAST(X'0000803F000000400000404000008040' AS BLOB))",
@@ -7658,7 +7658,7 @@ func TestInsertValuesBlobVector(t *testing.T) {
 // of vecf8/vecf4 columns, comparing the cells with <=> without casting them to vecf32.
 func TestUpdateChangedRowsBlockScaledVector(t *testing.T) {
 	for _, count := range []bool{true, false} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.CurrentContext().GetProcess().Base.SessionInfo.CountUpdateChangedRows = count
 		logicPlan, err := runOneStmt(mock, t, "UPDATE vecblock_t SET a = '[4,3,2,1]', b = '[1,2,3,4]' WHERE id = 2")
 		require.NoError(t, err, "count changed rows %v", count)
@@ -7701,7 +7701,7 @@ func TestUpdateChangedRowsBlockScaledVector(t *testing.T) {
 // that vecf8/vecf4 widen to vecf32 for the allowlisted functions and compare as the other
 // narrow vector types, and that their byte encodings stay rejected.
 func TestLowPrecisionFloatPlans(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"SELECT id, SUM(id) OVER (ORDER BY f RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM vecblock_t",
 		"SELECT ANY_VALUE(f), MEDIAN(f), STDDEV(f), GROUP_CONCAT(f) FROM vecblock_t",
@@ -7746,7 +7746,7 @@ func TestUpdateSelfReferCascadeUsesModernPlan(t *testing.T) {
 		"UPDATE self_ref_cascade SET id = 10 WHERE id = 1",
 		"UPDATE self_ref_cascade SET id = id + 10 WHERE id IN (1, 2)",
 	} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.CurrentContext().GetProcess().Base.SessionInfo.CountUpdateChangedRows = true
 		logicPlan, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err)
@@ -7868,7 +7868,7 @@ func requireRecursiveCTESources(t *testing.T, query *plan.Query) {
 }
 
 func TestReplaceSelfRefCascade(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Self-referencing FK with CASCADE should also build successfully
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO self_ref_cascade VALUES (1, NULL)")
@@ -7953,7 +7953,7 @@ func TestReplaceSelfRefCascade(t *testing.T) {
 }
 
 func TestReplaceDetectSqls(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// REPLACE on a RESTRICT self-ref FK table must generate a
 	// REPLACE_PARENT_CHK: pre-check SQL that references both the FK column
@@ -7983,7 +7983,7 @@ func TestReplaceDetectSqls(t *testing.T) {
 }
 
 func TestReplaceForeignKeyPlanRemainsSensitiveWhenChecksDisabled(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 		switch name {
 		case "foreign_key_checks":
@@ -8012,7 +8012,7 @@ func TestChildInsertSkipsForeignKeyLockBarrierInOptimisticMode(t *testing.T) {
 		{name: "replace", sql: "REPLACE INTO replace_fk_c VALUES (10, 1), (11, 1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setMockTxnMode(mock, txnpb.TxnMode_Optimistic)
 
 			logicPlan, err := runOneStmt(mock, t, tc.sql)
@@ -8034,7 +8034,7 @@ func TestChildInsertSkipsForeignKeyLockBarrierInOptimisticMode(t *testing.T) {
 	for i := range values {
 		values[i] = fmt.Sprintf("(%d, 1)", i+100)
 	}
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockTxnMode(mock, txnpb.TxnMode_Optimistic)
 	logicPlan, err := runOneStmt(mock, t, "INSERT INTO replace_fk_c VALUES "+strings.Join(values, ","))
 	require.NoError(t, err)
@@ -8047,7 +8047,7 @@ func TestChildInsertSkipsForeignKeyLockBarrierInOptimisticMode(t *testing.T) {
 }
 
 func TestChildInsertKeepsForeignKeyLockBarrierInPessimisticMode(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockTxnMode(mock, txnpb.TxnMode_Pessimistic)
 
 	logicPlan, err := runOneStmt(mock, t, "INSERT INTO replace_fk_c VALUES (10, 1), (11, 1)")
@@ -8076,7 +8076,7 @@ func TestDeepCopyQueryKeepsReplaceDetectionSQLIndependent(t *testing.T) {
 }
 
 func TestReplaceDetectSqlsExplicitColumnsCaseInsensitive(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// User-supplied column names use mixed case; lookup must be
 	// case-insensitive so the pre-check is still generated.
@@ -8101,7 +8101,7 @@ func TestReplaceDetectSqlsExplicitColumnsCaseInsensitive(t *testing.T) {
 }
 
 func TestReplaceDetectSqlsNonLiteralSkip(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Function calls (rand(), uuid(), now(), ...) cannot be safely
 	// embedded into the pre-check SQL because they would be
@@ -8124,7 +8124,7 @@ func TestReplaceDetectSqlsNonLiteralSkip(t *testing.T) {
 }
 
 func TestReplaceDetectSqlsMultipleRows(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Multi-row REPLACE: every row's referenced PK value must be
 	// embedded into the same pre-check IN list.
@@ -8221,7 +8221,7 @@ func assertLockTargetTypesMatchInput(t *testing.T, query *plan.Query) {
 }
 
 func TestReplaceParentSideFKRestrict(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// REPLACE on a parent table whose PK is referenced by a child with
 	// ON DELETE RESTRICT must generate a REPLACE_PARENT_CHK: pre-check SQL
@@ -8240,7 +8240,7 @@ func TestReplaceParentSideFKRestrict(t *testing.T) {
 }
 
 func TestReplaceParentSideFKCascade(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// REPLACE on a parent table whose PK is referenced by a child with
 	// ON DELETE CASCADE must generate a REPLACE_PARENT_ACTION: delete SQL
@@ -8258,7 +8258,7 @@ func TestReplaceParentSideFKCascade(t *testing.T) {
 }
 
 func TestReplaceParentSideFKExplicitColumns(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Explicit column list (mixed case) must still resolve the PK position and
 	// generate the parent-side pre-check.
@@ -8276,7 +8276,7 @@ func TestReplaceParentSideFKExplicitColumns(t *testing.T) {
 }
 
 func TestReplaceParentSideFKNoAction(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// ON DELETE NO ACTION behaves like RESTRICT: it must generate a
 	// REPLACE_PARENT_CHK: pre-check, not a CASCADE/SET NULL action.
@@ -8293,7 +8293,7 @@ func TestReplaceParentSideFKNoAction(t *testing.T) {
 }
 
 func TestReplaceParentSideFKSetDefault(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_dp VALUES (1, 'p1_new')")
 	if err != nil {
@@ -8308,7 +8308,7 @@ func TestReplaceParentSideFKSetDefault(t *testing.T) {
 }
 
 func TestReplaceParentSideFKMultiRow(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Multi-row REPLACE: every literal PK value must be embedded into the same
 	// parent-side action IN list (issue #24951 data-integrity case).
@@ -8326,7 +8326,7 @@ func TestReplaceParentSideFKMultiRow(t *testing.T) {
 }
 
 func TestReplaceParentSideFKMixedLiteralRows(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Mixed literal/function input is evaluated once by the main row-image plan.
 	logicPlan, err := runOneStmt(mock, t,
@@ -8336,7 +8336,7 @@ func TestReplaceParentSideFKMixedLiteralRows(t *testing.T) {
 }
 
 func TestReplaceParentSideFKSetNull(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// REPLACE on a parent table whose PK is referenced by a child with
 	// ON DELETE SET NULL must generate a REPLACE_PARENT_ACTION: update SQL
@@ -8354,7 +8354,7 @@ func TestReplaceParentSideFKSetNull(t *testing.T) {
 }
 
 func TestReplaceSelfReferSetNullExcludesMainOldRow(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["self_ref_cascade"]
 	tableDef.Fkeys[0].OnDelete = plan.ForeignKeyDef_SET_NULL
 	tableDef.Fkeys[0].OnUpdate = plan.ForeignKeyDef_SET_NULL
@@ -8388,7 +8388,7 @@ func TestReplaceSelfReferSetNullExcludesMainOldRow(t *testing.T) {
 }
 
 func TestReplaceCascadeWinsOverSetNullForSameChildRow(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	child := DeepCopyTableDef(mock.ctxt.tables["replace_fk_sc"], true)
 	mock.ctxt.tables["replace_fk_sc"] = child
 	if child.Name2ColIndex == nil {
@@ -8423,7 +8423,7 @@ func TestReplaceCascadeWinsOverSetNullForSameChildRow(t *testing.T) {
 }
 
 func TestReplaceParentSideFKCombinesSetNullActions(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	child := DeepCopyTableDef(mock.ctxt.tables["replace_fk_sc"], true)
 	mock.ctxt.tables["replace_fk_sc"] = child
 	if child.Name2ColIndex == nil {
@@ -8470,7 +8470,7 @@ func TestReplaceParentSideFKCombinesSetNullActions(t *testing.T) {
 }
 
 func TestReplaceRecursiveCascadeLocksReferencedUniqueIndexKey(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	cascadeChild := DeepCopyTableDef(mock.ctxt.tables["replace_fk_cc"], true)
 	mock.ctxt.tables["replace_fk_cc"] = cascadeChild
 	rootObj := mock.ctxt.objects["replace_fk_cp"]
@@ -8590,7 +8590,7 @@ func TestReplaceRecursiveCascadeLocksReferencedUniqueIndexKey(t *testing.T) {
 }
 
 func TestReplaceParentSideFKNonLiteralSkip(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Non-literal expressions are evaluated by the main REPLACE row image.
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_p VALUES (rand(), 'x')")
@@ -8599,7 +8599,7 @@ func TestReplaceParentSideFKNonLiteralSkip(t *testing.T) {
 }
 
 func TestReplaceParentSideFKUnsupportedSources(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	preparedSQL := "REPLACE INTO replace_fk_p VALUES (?, 'x')"
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), preparedSQL, 1)
 	require.NoError(t, err)
@@ -8614,7 +8614,7 @@ func TestReplaceParentSideFKUnsupportedSources(t *testing.T) {
 }
 
 func TestChildInsertLocksForeignKeyParentShared(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, "INSERT INTO replace_fk_c VALUES (10, 1)")
 	require.NoError(t, err)
 
@@ -8701,7 +8701,7 @@ func TestChildInsertLocksForeignKeyParentShared(t *testing.T) {
 }
 
 func TestChildInsertLockKeyUsesParentDecimalType(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["replace_fk_p"]
 	child := mock.ctxt.tables["replace_fk_c"]
 	parent.Cols[0].Typ = plan.Type{Id: int32(types.T_decimal64), Width: 5, Scale: 2}
@@ -8731,7 +8731,7 @@ func TestChildInsertLockKeyUsesParentDecimalType(t *testing.T) {
 func TestInsertDecimalSelfForeignKeyCatalogEncodings(t *testing.T) {
 	for _, encoding := range []string{"zero_sentinel", "physical_table_id", "external_table_id"} {
 		t.Run(encoding, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables["replace_fk_c"]
 			table.Cols[0].Typ = plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}
 			table.Cols[1].Typ = plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 3}
@@ -8768,7 +8768,7 @@ func TestInsertDecimalSelfForeignKeyCatalogEncodings(t *testing.T) {
 }
 
 func TestChildInsertChainsMultipleForeignKeyLocks(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	child := mock.ctxt.tables["replace_fk_c"]
 	fkCopy := *child.Fkeys[0]
 	child.Fkeys = append(child.Fkeys, &fkCopy)
@@ -8816,7 +8816,7 @@ func TestChildInsertChainsMultipleForeignKeyLocks(t *testing.T) {
 }
 
 func TestChildInsertLocksCompositeParentPrimaryKey(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["replace_fk_p"]
 	child := mock.ctxt.tables["replace_fk_c"]
 	parent.Cols = append(parent.Cols,
@@ -8855,7 +8855,7 @@ func TestChildInsertLocksCompositeParentPrimaryKey(t *testing.T) {
 }
 
 func TestChildInsertLocksCompositeParentPrimaryKeyPrefixTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["replace_fk_p"]
 	parent.Cols = append(parent.Cols,
 		&plan.ColDef{Name: "k", ColId: 3, Typ: plan.Type{Id: int32(types.T_int32), Width: 32}},
@@ -8918,7 +8918,7 @@ func TestChildInsertLocksCompositeParentPrimaryKeyPrefixTable(t *testing.T) {
 }
 
 func TestChildInsertLocksReferencedUniqueIndexKey(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["replace_fk_p"]
 	child := mock.ctxt.tables["replace_fk_c"]
 	child.Cols[1].Typ = plan.Type{Id: int32(types.T_varchar), Width: 20}
@@ -8958,7 +8958,7 @@ func TestChildInsertLocksReferencedUniqueIndexKey(t *testing.T) {
 }
 
 func TestReplaceAndChildInsertUseCanonicalForeignKeyLockOrder(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["replace_fk_p"]
 	child := mock.ctxt.tables["replace_fk_c"]
 	if parent.Name2ColIndex == nil {
@@ -9086,7 +9086,7 @@ func TestSelectLockPoliciesReachOnlyTheirQueryBlockTargets(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, test.sql)
 			require.NoError(t, err)
 			if test.correlated {
@@ -9115,7 +9115,7 @@ func TestShareSkipLockedKeepsLimitAboveLockFilterAfterPlanBuild(t *testing.T) {
 		"SELECT N.N_NATIONKEY FROM NATION N LEFT JOIN REGION R ON N.N_REGIONKEY = R.R_REGIONKEY ORDER BY N.N_NATIONKEY LIMIT 3 FOR SHARE SKIP LOCKED",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, sql)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -9222,7 +9222,7 @@ func TestDeepCopyPreservesSharedLockMode(t *testing.T) {
 }
 
 func TestReplaceODKU(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// INSERT ON DUPLICATE KEY UPDATE should be rewritten to REPLACE path
 	sqls := []string{
 		"INSERT INTO dept VALUES (1, 'Sales', 'NY') ON DUPLICATE KEY UPDATE loc = VALUES(loc)",
@@ -9231,7 +9231,7 @@ func TestReplaceODKU(t *testing.T) {
 }
 
 func TestSubQuery(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION)",                                 // unrelated
@@ -9360,7 +9360,7 @@ func TestCorrelatedScalarAggregatePushdown(t *testing.T) {
 	}
 
 	for i, sql := range optimized {
-		logicPlan, err := runSelectWithValidator(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql, func(query *plan.Query) error {
+		logicPlan, err := runSelectWithValidator(newTestOptimizer(t), t, sql, func(query *plan.Query) error {
 			agg := findAggregateByFunction(query, "avg")
 			require.NotNil(t, agg, "case %d: correlated AVG not found before remapping", i)
 			require.Len(t, agg.Children, 1)
@@ -9415,7 +9415,7 @@ func TestCorrelatedScalarAggregatePushdown(t *testing.T) {
 		   and ` + correlated,
 	}
 	for i, sql := range controls {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err)
 		query := logicPlan.GetQuery()
 		agg := findAggregateByFunction(query, "avg")
@@ -9484,7 +9484,7 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 	}
 
 	for _, sql := range tests {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err, sql)
 
 		foundAgg := false
@@ -9502,7 +9502,7 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 }
 
 func TestIssue23154VectorScalarSubqueryFlattenedEverywhere(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	vectorCol := mock.ctxt.tables["nation"].Cols[3]
 	vectorCol.Typ = plan.Type{Id: int32(types.T_array_float64), Width: 1024}
 
@@ -9551,7 +9551,7 @@ func TestIssue23154VectorScalarSubqueryFlattenedEverywhere(t *testing.T) {
 }
 
 func TestIssue23157VectorScoreScalarSubqueryFlattened(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	vectorCol := mock.ctxt.tables["nation"].Cols[3]
 	vectorCol.Typ = plan.Type{Id: int32(types.T_array_float64), Width: 1024}
 
@@ -9606,7 +9606,7 @@ func TestAggregateArgumentScalarSubqueryFlattenedBeforeOrderedGroupConcat(t *tes
 	               AVG((SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY = n.N_NATIONKEY))
 	        FROM NATION n
 	        GROUP BY n.N_REGIONKEY`
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err)
 
 	foundGroupConcatAgg := false
@@ -9648,7 +9648,7 @@ func TestGroupConcatLogicalCallsKeepIndependentAggregateSlots(t *testing.T) {
 	// warning for each one. The planner must not collapse the second call into
 	// the first aggregate slot through aggregateByAst.
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		`SELECT GROUP_CONCAT(N_NAME ORDER BY N_NATIONKEY),
 		        HEX(GROUP_CONCAT(N_NAME ORDER BY N_NATIONKEY))
@@ -9743,14 +9743,14 @@ func TestGroupConcatAliasReferencesReuseAggregateSlot(t *testing.T) {
 	}
 	for name, query := range queries {
 		t.Run(name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query.sql)
 			require.NoError(t, err)
 			require.Equal(t, query.want, countGroupConcatAggregateSlots(logicPlan.GetQuery()))
 		})
 	}
 
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		`SELECT GROUP_CONCAT(N_NAME ORDER BY N_NATIONKEY)
 		   FROM NATION
@@ -9762,7 +9762,7 @@ func TestGroupConcatAliasReferencesReuseAggregateSlot(t *testing.T) {
 
 func TestGroupConcatAliasesKeepTheirOwnAggregateSlots(t *testing.T) {
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		`WITH t AS (SELECT 1 AS id)
 		 SELECT GROUP_CONCAT(UUID()) AS a, GROUP_CONCAT(UUID()) AS b
@@ -9775,7 +9775,7 @@ func TestGroupConcatAliasesKeepTheirOwnAggregateSlots(t *testing.T) {
 
 func TestGroupConcatAliasExpansionDoesNotChangeGroupByBinding(t *testing.T) {
 	_, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		`WITH t AS (SELECT 1 AS id UNION ALL SELECT 2 AS id)
 		 SELECT id + 1 AS a
@@ -9842,7 +9842,7 @@ func TestGroupConcatOrderByScalarSubqueryIsFlattened(t *testing.T) {
 
 	for name, sql := range tests {
 		t.Run(name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 
 			foundGroupConcat := false
@@ -9869,7 +9869,7 @@ func TestGroupConcatOrderByScalarSubqueryIsFlattened(t *testing.T) {
 
 func TestGroupConcatOrdinalReusesArgument(t *testing.T) {
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"SELECT GROUP_CONCAT(RAND() ORDER BY 1) FROM NATION",
 	)
@@ -9898,14 +9898,14 @@ func TestGroupConcatAcceptsConstantOrderExpressions(t *testing.T) {
 		"SELECT GROUP_CONCAT(N_NAME ORDER BY 1.5) FROM NATION",
 		"SELECT GROUP_CONCAT(N_NAME ORDER BY -1) FROM NATION",
 	} {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		_, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err, sql)
 	}
 }
 
 func TestGroupConcatRejectsUnsupportedOrderKeyType(t *testing.T) {
 	_, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"SELECT GROUP_CONCAT(N_NAME ORDER BY (N_REGIONKEY, N_NAME)) FROM NATION",
 	)
@@ -9916,7 +9916,7 @@ func TestGroupConcatRejectsUnsupportedOrderKeyType(t *testing.T) {
 
 func TestOrderedGroupConcatInNonEquiCorrelatedScalarSubqueryKeepsConfig(t *testing.T) {
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		`SELECT o.N_REGIONKEY, o.N_NAME,
 		        (SELECT GROUP_CONCAT(i.N_NAME ORDER BY i.N_NATIONKEY DESC SEPARATOR '~')
@@ -9952,7 +9952,7 @@ func TestOrderedGroupConcatInNonEquiCorrelatedScalarSubqueryKeepsConfig(t *testi
 }
 
 func TestMysqlCompatibilityMode(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"SELECT n_nationkey FROM NATION group by n_name",
@@ -10113,7 +10113,7 @@ func TestOnlyFullGroupByMySQLAndMatrixOneNativeModes(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(test.mode)
 			stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
@@ -10232,7 +10232,7 @@ func TestOnlyFullGroupByEnumColumnValidation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 			_, tableDef, err := mock.ctxt.Resolve("constraint_test", "emp", nil, nil)
 			require.NoError(t, err)
@@ -10252,7 +10252,7 @@ func TestOnlyFullGroupByEnumColumnValidation(t *testing.T) {
 }
 
 func TestTcl(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"start transaction",
@@ -10270,7 +10270,7 @@ func TestTcl(t *testing.T) {
 }
 
 func TestDdl(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"create database db_name",               //db not exists and pass
@@ -10330,7 +10330,7 @@ func TestDdl(t *testing.T) {
 }
 
 func TestCreateTableMultiplePrimaryKeyError(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"create table t1 (a int primary key, b int primary key)",
 		"create table t2 (a int primary key, primary key (a))",
@@ -10344,7 +10344,7 @@ func TestCreateTableMultiplePrimaryKeyError(t *testing.T) {
 }
 
 func TestShow(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"show variables",
@@ -10412,7 +10412,7 @@ func TestShow(t *testing.T) {
 }
 
 func TestResultColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	getColumns := func(sql string) []*ColDef {
 		logicPlan, err := runOneStmt(mock, t, sql)
 		if err != nil {
@@ -10466,7 +10466,7 @@ func TestResultColumns(t *testing.T) {
 }
 
 func TestResultColumns2(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	getColumns := func(sql string) []*ColDef {
 		logicPlan, err := runOneStmt(mock, t, sql)
 		if err != nil {
@@ -10514,7 +10514,7 @@ func TestResultColumns2(t *testing.T) {
 }
 
 func TestBuildUnnest(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		`select * from unnest('{"a":1}') as f`,
 		`select * from unnest('{"a":1}', '') as f`,
@@ -10537,7 +10537,7 @@ func TestBuildUnnest(t *testing.T) {
 
 func TestVisitRule(t *testing.T) {
 	sql := "select * from nation where n_nationkey > 10 or n_nationkey=@int_var or abs(-1) > 1"
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := context.TODO()
 	plan, err := runOneStmt(mock, t, sql)
 	if err != nil {
@@ -10572,7 +10572,7 @@ func TestVisitRule(t *testing.T) {
 
 func TestVisitRule2(t *testing.T) {
 	sql := "select * from nation where n_nationkey > 10"
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := context.TODO()
 	queryPlan, err := runOneStmt(mock, t, sql)
 	if err != nil {
@@ -10742,7 +10742,7 @@ func Test_limitUint64(t *testing.T) {
 		"SELECT IFNULL(CAST(@var AS BIGINT UNSIGNED), 1)",
 	}
 	testutil.NewProc(t)
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	for _, sql := range sqls {
 		logicPlan, err := runOneStmt(mock, t, sql)
@@ -10795,7 +10795,7 @@ func findDedupJoinCaptureList(t *testing.T, query *plan.Query) []plan.OldColCapt
 // (cluster keys, etc.) — so absolute positions are layout-sensitive but the
 // count formula is not.
 func TestReplaceCaptureListNarrowed(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// self_ref: id PK + parent_id + name + Row_ID; zero indexes.
 	// requiredOldCols = {Row_ID, id} ⇒ capture list length == 2.
@@ -10837,7 +10837,7 @@ func TestReplaceCaptureListNarrowed(t *testing.T) {
 // guards against accidentally enabling capture on a path the optimizer
 // can't yet feed correctly.
 func TestReplaceCaptureList_NotEmittedWhenMergedScanDisabled(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	cases := []struct {
 		name string
@@ -10870,7 +10870,7 @@ func TestReplaceCaptureList_NotEmittedWhenMergedScanDisabled(t *testing.T) {
 }
 
 func TestReplaceCaptureDedupJoinDoesNotShuffle(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t,
 		"REPLACE INTO self_ref VALUES (1, NULL, 'root')")
 	if err != nil {
@@ -10908,7 +10908,7 @@ func TestReplaceCaptureDedupJoinDoesNotShuffle(t *testing.T) {
 // the earlier code nil-deref panicked). It must instead reject the query with a
 // clear error rather than silently collapsing to the subquery's first column.
 func TestCountDistinctRowSubqueryRejected(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	var (
 		plan *Plan
 		err  error
@@ -10923,7 +10923,7 @@ func TestCountDistinctRowSubqueryRejected(t *testing.T) {
 }
 
 func TestSubqueryInJoinOn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"SELECT a.n_nationkey FROM nation a JOIN nation b ON b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_regionkey = a.n_regionkey)",
 		"SELECT n_name FROM nation JOIN region ON r_regionkey = (SELECT MAX(r_regionkey) FROM region)",
@@ -10956,7 +10956,7 @@ func TestSubqueryInJoinOn(t *testing.T) {
 }
 
 func TestSubqueryInOuterJoinOn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name     string
 		sql      string
@@ -11057,7 +11057,7 @@ func TestSamePhysicalTargetAliasesShareMergedFinalRows(t *testing.T) {
 			"JOIN nation2 n2 ON n2.n_nationkey = a.n_nationkey " +
 			"SET a.n_name = 'a', b.n_comment = 'b', n2.n_name = 'n2'",
 	} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		logicPlan, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err, sql)
 
@@ -11108,7 +11108,7 @@ func TestSamePhysicalTargetAliasesShareMergedFinalRows(t *testing.T) {
 }
 
 func TestModernMultiTargetGeneratedColumns(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "emp", "ename", "job")
 	setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 
@@ -11126,7 +11126,7 @@ func TestModernMultiTargetGeneratedColumns(t *testing.T) {
 }
 
 func TestUpdateIgnoreChecksRepeatedPhysicalAliasesAtMergedCandidate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name string
 		sql  string
@@ -11186,7 +11186,7 @@ func TestUpdateIgnoreChecksRepeatedPhysicalAliasesAtMergedCandidate(t *testing.T
 }
 
 func TestUpdateIgnoreRecomputesGeneratedColumnsForRepeatedPhysicalCandidates(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 
 	logicPlan, err := runOneStmt(mock, t,
@@ -11230,7 +11230,7 @@ func TestUpdateIgnoreRepeatedAliasPlanningSharesOneMergeAggregate(t *testing.T) 
 
 	for _, aliasCount := range []int{8, 16, 24} {
 		t.Run(fmt.Sprintf("%d aliases", aliasCount), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, buildRepeatedAliasUpdateSQL(aliasCount))
 			require.NoError(t, err)
 			aggregates := 0
@@ -11254,7 +11254,7 @@ func TestUpdateIgnoreRepeatedAliasPlanningObservesCancellation(t *testing.T) {
 		stmt, err := mysql.ParseOne(t.Context(), buildRepeatedAliasUpdateSQL(aliasCount), 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		builder := NewQueryBuilder(plan.Query_UPDATE, mock.CurrentContext(), false, true)
 		rootID, bindErr := builder.bindUpdate(stmt.(*tree.Update), NewBindContext(builder, nil), NewDMLContext())
 		require.NoError(t, bindErr)
@@ -11275,7 +11275,7 @@ func TestUpdateIgnoreRepeatedAliasPlanningObservesCancellation(t *testing.T) {
 		stmt, err := mysql.ParseOne(t.Context(), buildRepeatedAliasUpdateSQL(aliasCount), 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		builder := NewQueryBuilder(plan.Query_UPDATE, mock.CurrentContext(), false, true)
 		rootID, bindErr := builder.bindUpdate(stmt.(*tree.Update), NewBindContext(builder, nil), NewDMLContext())
 		require.NoError(t, bindErr)
@@ -11319,7 +11319,7 @@ func planNodeDependsOn(query *plan.Query, nodeID, dependencyID int32, visited ma
 func TestExtensionPlansAreNotSupported(t *testing.T) {
 	for _, sql := range []string{"load some_ext", "create extension pg as myext file '/missing.so'"} {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -11339,13 +11339,13 @@ func TestExtensionPlansAreNotSupported(t *testing.T) {
 
 // Only internal SQL may name the index of a CENTROIDX join, whose operator writes it.
 func TestCentroidxIndexParametersAreInternal(t *testing.T) {
-	mock := NewMockOptimizer(false, nil)
+	mock := NewMockOptimizer(nil)
 	_, err := runOneStmt(mock, t, "SELECT N_NAME FROM NATION CENTROIDX('vector_l2_ops', '{}', '{\"ignored\":\"t\"}') JOIN REGION ON N_REGIONKEY = R_REGIONKEY")
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 }
 
 func TestPreparedSetRetainsFoldedZeroScalarSources(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @p = ?, @answer = 1 + (select cast(null as signed) + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)'")
 	require.NoError(t, err)
@@ -11360,7 +11360,7 @@ func TestPreparedSetRetainsFoldedZeroScalarSources(t *testing.T) {
 }
 
 func TestPreparedSetRetainsFoldedZeroScalarSourcesWithExists(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = case when exists(select 1 from nation) then (select cast(null as signed) + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1) else 1 end'")
 	require.NoError(t, err)
@@ -11374,7 +11374,7 @@ func TestPreparedSetRetainsFoldedZeroScalarSourcesWithExists(t *testing.T) {
 }
 
 func TestPreparedSetRetainsFoldedZeroScalarSourcesAfterRebinding(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = ? + cast((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1) as decimal(10,2))'")
 	require.NoError(t, err)
@@ -11389,7 +11389,7 @@ func TestPreparedSetRetainsFoldedZeroScalarSourcesAfterRebinding(t *testing.T) {
 }
 
 func TestPreparedSetRetainsRepeatedCaseSubquerySources(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"prepare stmt1 from 'set @answer = case (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n where n.n_nationkey = ? limit 1) when 1 then 11 when 2 then 12 else 13 end'")
 	require.NoError(t, err)

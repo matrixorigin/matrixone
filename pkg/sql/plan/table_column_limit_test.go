@@ -58,7 +58,7 @@ func TestTableColumnLimitCreate(t *testing.T) {
 		{"overflow", 4097, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			p, err := buildSingleStmt(mock, t, columnLimitCreateSQL(tc.n, tc.suffix))
 			if tc.n > 4096 {
 				requireColumnLimitError(t, err)
@@ -87,7 +87,7 @@ func TestTableColumnLimitCTAS(t *testing.T) {
 			for i := range columns {
 				columns[i] = fmt.Sprintf("1 AS c%d", i)
 			}
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			p, err := buildSingleStmt(mock, t, "CREATE TABLE wide "+tc.explicit+" AS SELECT "+strings.Join(columns, ","))
 			if tc.reject {
 				requireColumnLimitError(t, err)
@@ -104,7 +104,7 @@ func TestTableColumnLimitCTAS(t *testing.T) {
 
 func columnLimitFixture(t *testing.T, n int) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := buildSingleStmt(mock, t, columnLimitCreateSQL(min(n, 4096), ",PRIMARY KEY(c0)"))
 	require.NoError(t, err)
 	def := p.GetDdl().GetCreateTable().TableDef

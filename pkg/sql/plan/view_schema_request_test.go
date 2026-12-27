@@ -129,7 +129,7 @@ type viewSchemaTestFixture struct {
 
 func newViewSchemaTestFixture(t testing.TB) *viewSchemaTestFixture {
 	t.Helper()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.SetContext(t.Context())
 	mock.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	mock.GetDatabaseIdFunc = func(string, *Snapshot) (uint64, error) { return 7, nil }
@@ -2089,7 +2089,7 @@ func TestViewSchemaRequestLegacyPeelExpansionSplit(t *testing.T) {
 
 	storedExpansion := func(t *testing.T, definition string) (*Plan, error) {
 		t.Helper()
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		tsType := types.T_datetime.ToType()
 		// The mock's binder resolves only its own default database, so the
 		// expansion replica rewrites the stored definition's database label to

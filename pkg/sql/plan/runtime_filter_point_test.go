@@ -23,6 +23,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,8 +52,8 @@ func TestNonUniqueEqualityUpdateRuntimeFiltersWithMissingStats(t *testing.T) {
 
 func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.Type, predicate string, want, skewed bool) {
 	t.Helper()
-	proc := newPlanTestProcess(t)
-	mock := NewMockOptimizer(true, proc)
+	proc := testutil.NewPlanProcess(t)
+	mock := NewMockOptimizer(proc)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Indexes = table.Indexes[:2]
@@ -409,7 +410,7 @@ func TestSingleRowOnDupTargetsWithStaleStats(t *testing.T) {
 		{"select", "SELECT deptno,dname,loc FROM constraint_test.dept", 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := &updateIndexBuildTestContext{
 				MockCompilerContext: &mock.ctxt, statsCache: NewStatsCache(),
 				statsByID: make(map[uint64]*statspb.StatsInfo),

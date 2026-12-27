@@ -36,7 +36,7 @@ import (
 // BuildPlan.
 func enumNumericMockContext(t *testing.T, idType, valType planpb.Type) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext().(*MockCompilerContext)
+	ctx := newTestOptimizer(t).CurrentContext().(*MockCompilerContext)
 	table := ctx.tables["single_idx_t"]
 	require.NotNil(t, table, "mock schema table single_idx_t must exist")
 	table.Cols[0].Typ = idType

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +34,7 @@ func TestReplaceValuesSQLModeLookupDoesNotScaleWithRows(t *testing.T) {
 	for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
 		for _, verb := range []string{"replace", "insert"} {
 			lookups := func(rowCount int) int {
-				proc := newPlanTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				count := 0
 				proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
 					if name == "sql_mode" {
@@ -42,7 +43,7 @@ func TestReplaceValuesSQLModeLookupDoesNotScaleWithRows(t *testing.T) {
 					}
 					return nil, nil
 				})
-				mock := NewMockOptimizer(false, proc)
+				mock := NewMockOptimizer(proc)
 				mock.ctxt.SetSqlModeOverride(mode)
 				created, err := runOneStmt(mock, t, "create table values_mode_t (id int primary key, amount decimal(6,2), delivery datetime, info char(24))")
 				require.NoError(t, err)
@@ -78,7 +79,7 @@ func (s *issue32002WarningSink) AppendWarningDiagnostic(code uint16, _ string) {
 }
 
 func TestCTASDegreesFromNotNullColumnIsNullable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	created, err := runOneStmt(mock, t, "create table degrees_source(v double not null)")
 	require.NoError(t, err)
 	table := created.GetDdl().GetCreateTable().TableDef
@@ -102,14 +103,14 @@ func TestCTASDegreesFromNotNullColumnIsNullable(t *testing.T) {
 }
 
 func TestStrictDateValuesKeepsClockTextForAssignment(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
 		if name == "sql_mode" {
 			return "STRICT_TRANS_TABLES", nil
 		}
 		return nil, nil
 	})
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	mock.ctxt.SetSqlModeOverride("STRICT_TRANS_TABLES")
 	created, err := runOneStmt(mock, t, "create table date_target(d date)")
 	require.NoError(t, err)
@@ -159,7 +160,7 @@ func TestDecimalValuesUsesIntegerAssignmentPolicy(t *testing.T) {
 		{"ignore", "STRICT_TRANS_TABLES", "insert ignore into decimal_target values (300.0)", "cast_ignore", "tinyint unsigned", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
 				if name == "sql_mode" {
 					return tc.mode, nil
@@ -168,7 +169,7 @@ func TestDecimalValuesUsesIntegerAssignmentPolicy(t *testing.T) {
 			})
 			sink := &issue32002WarningSink{}
 			proc.WarningSink = sink
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.SetSqlModeOverride(tc.mode)
 			created, err := runOneStmt(mock, t, "create table decimal_target(u "+tc.columnType+")")
 			require.NoError(t, err)

@@ -31,6 +31,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +46,7 @@ func TestLegacyTimestampRuntimeNullAssignment(t *testing.T) {
 		{name: "explicit defaults enabled"},
 	} {
 		t.Run(policy.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 				if name == "explicit_defaults_for_timestamp" {
 					return !policy.legacy, nil
@@ -96,7 +97,7 @@ func TestLegacyTimestampRuntimeNullAssignment(t *testing.T) {
 }
 
 func TestLegacyTimestampVolatileWrapperSharesMemoOwner(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.ResolveVariableFunc = func(string, bool, bool) (interface{}, error) { return int8(0), nil }
 	builder := NewQueryBuilder(planpb.Query_UPDATE, &mock.ctxt, false, false)
 	col := &planpb.ColDef{Typ: planpb.Type{Id: int32(types.T_timestamp)}, Default: &planpb.Default{}}
@@ -132,7 +133,7 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 		{"explicit defaults enabled", "first_ts TIMESTAMP(6)", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 				if name == "explicit_defaults_for_timestamp" {
 					return !tc.legacy, nil
@@ -178,9 +179,9 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 func TestLegacyImplicitTimestampCreateTableSQLReplay(t *testing.T) {
 	for scale := 0; scale <= 6; scale++ {
 		t.Run(fmt.Sprint(scale), func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
 				if name == "explicit_defaults_for_timestamp" {
 					return false, nil
@@ -254,9 +255,9 @@ func TestLegacyExplicitTemporalDefaultCreateTableSQLReplay(t *testing.T) {
 		{"timestamp(3)", "(CAST(CURRENT_TIMESTAMP(6) AS DATETIME(3)))", false},
 	} {
 		t.Run(tc.colType+"/"+tc.origin, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			build := func(ddl string) (*planpb.TableDef, error) {
 				stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
 				require.NoError(t, err)
@@ -314,11 +315,11 @@ func TestReleasedTimestampNoArgDefaultReplay(t *testing.T) {
 	var storedUpdate planpb.OnUpdate
 	require.NoError(t, proto.Unmarshal(updateData, &storedUpdate))
 
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
 	proc.Base.UnixTime = at.UnixNano()
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	build := func(sql string) (*planpb.TableDef, error) {
 		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 		require.NoError(t, err)
@@ -393,7 +394,7 @@ func TestReleasedTimestampNoArgDefaultReplay(t *testing.T) {
 }
 
 func TestLegacyTimestampZeroAdmissionAndReplay(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	legacy, mode := true, "STRICT_TRANS_TABLES,NO_ZERO_DATE"
 	resolve := func(name string, _, _ bool) (interface{}, error) {
 		if name == "explicit_defaults_for_timestamp" {
@@ -457,11 +458,11 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 			"0a83010a0808351001200628063a770a142080808080d043420b636173745f73747269637412510a0808341001200628063a450a0d2080808080d00242046361737412260a060835100128063a1c0a1a2080808080900b421163757272656e745f74696d657374616d70120c0a0808341001200628065a00120c0a0808351001200628065a00122a28636173742863757272656e745f74696d657374616d702829206173206461746574696d6528362929291801"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
 			proc.Base.UnixTime = at.UnixNano()
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.SetContext(WithTableDumpSchemaReplay(mock.ctxt.GetContext(), nil))
 			stmt, err := mysql.ParseOne(t.Context(), "create table t (id int primary key, v timestamp(6) null default "+tc.sql+")", 1)
 			require.NoError(t, err)
@@ -527,10 +528,10 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 }
 
 func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC).UnixNano()
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	ctx := mock.ctxt.GetContext()
 	build := func(t *testing.T, sql string) *planpb.TableDef {
 		t.Helper()
@@ -602,10 +603,10 @@ func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
 }
 
 func TestLegacyExpandedClockDefaultReplay(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	ctx := mock.ctxt.GetContext()
 	build := func(sql string) *planpb.TableDef {
 		t.Helper()
@@ -669,10 +670,10 @@ func TestLegacyExpandedClockDefaultReplay(t *testing.T) {
 }
 
 func TestStringClockAssignmentReplay(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC).UnixNano()
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	ctx := proc.Ctx
 	build := func(sql string) *planpb.TableDef {
 		t.Helper()

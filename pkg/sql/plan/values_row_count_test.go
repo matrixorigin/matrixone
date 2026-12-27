@@ -88,7 +88,7 @@ func TestStandaloneValuesRowsetRowCount(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			result, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			query := result.GetQuery()
 			scan := requireSingleValueScan(t, query)
@@ -116,7 +116,7 @@ func TestStandaloneValuesRowsetRowCount(t *testing.T) {
 }
 
 func TestPreparedStandaloneValuesRowsetRowCount(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select * from (values row(?),row(?)) as v(a)", 1)
 	require.NoError(t, err)

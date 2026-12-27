@@ -37,7 +37,7 @@ func useLegacyGroupingSetPlan(t *testing.T, mock *MockOptimizer) {
 
 func buildSharedGroupingSetPlan(t *testing.T, sql string) *planpb.Query {
 	t.Helper()
-	return buildSharedGroupingSetPlanWithContext(t, sql, NewMockCompilerContext(true, newPlanTestProcess(t)))
+	return buildSharedGroupingSetPlanWithContext(t, sql, newTestCompiler(t, true))
 }
 
 func setGroupingSetTestProtocol(t *testing.T, ctx CompilerContext, version int64) {
@@ -78,7 +78,7 @@ func TestGroupingSetInputSharingProtocolGate(t *testing.T) {
 		from lineitem
 		group by l_returnflag, l_linestatus with rollup`
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 
 	build := func(version int64) *planpb.Query {
 		t.Helper()
@@ -150,7 +150,7 @@ func TestRollupEmptyInputGuard(t *testing.T) {
 
 func bindEmptyRollupBranches(t *testing.T, sql string) (*QueryBuilder, int32, []groupingSetBranch) {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	setGroupingSetTestProtocol(t, ctx, defines.MORPCVersion49)
 	stmt, err := mysql.ParseOne(context.Background(), sql, 1)
 	require.NoError(t, err)
@@ -333,7 +333,7 @@ func TestDirectGroupingSetSplitPlan(t *testing.T) {
 	require.Equal(t, 1, shape.aggregatesOnExpand)
 	require.Zero(t, shape.sinkScans)
 
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	cache := NewStatsCache()
 	cache.Set(mock.tables["lineitem"].TblId, &statsinfo.StatsInfo{
 		TableCnt: 6_000_000,
@@ -611,7 +611,7 @@ type groupingSetShape struct {
 }
 
 func TestGroupingSetExpandKeepsOutputFilterAboveInput(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	typ := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnull", []*planpb.Expr{
 		GetColExpr(typ, 20, 0),
@@ -702,7 +702,7 @@ func reachableGroupingSetShape(query *planpb.Query) groupingSetShape {
 // value: (a,b) -> 0, (a) -> 1, () -> 3.
 func TestFoldGroupingFunctionsPerBranch(t *testing.T) {
 	for _, legacy := range []bool{true, false} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		if legacy {
 			useLegacyGroupingSetPlan(t, mock)
 		}

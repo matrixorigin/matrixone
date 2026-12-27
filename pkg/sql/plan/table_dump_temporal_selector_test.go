@@ -37,7 +37,7 @@ func TestTableDumpPriorTemporalSelector(t *testing.T) {
   t timestamp DEFAULT CURRENT_TIMESTAMP(),
   PRIMARY KEY (id)
 ) COLLATE=utf8mb4_general_ci`
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCreate(t, compiler, ddl)
 	data, err := base64.StdEncoding.DecodeString(tableDumpTemporalSelectorWire)
 	require.NoError(t, err)

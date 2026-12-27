@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,7 +56,7 @@ func TestCTASDecimalArithmeticPublishesDerivedPrecision(t *testing.T) {
 		{"direct product", "l_extendedprice * l_discount", 30, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "create table derived_precision as select "+tc.expr+" as amount from lineitem")
+			built, err := buildSingleStmt(newTestOptimizer(t), t, "create table derived_precision as select "+tc.expr+" as amount from lineitem")
 			require.NoError(t, err)
 			col := built.GetDdl().GetCreateTable().GetTableDef().Cols[0]
 			require.Equal(t, int32(types.T_decimal128), col.Typ.Id)
@@ -71,8 +72,8 @@ func TestDecimalPrecisionRetainsFullIntegerValues(t *testing.T) {
 		{"unsigned bigint", "select cast(18446744073709551615 as unsigned) * cast('1.00' as decimal(15,2))", "18446744073709551615.00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			built, err := runOneExprStmt(NewMockOptimizer(false, proc), t, tc.sql)
+			proc := testutil.NewPlanProcess(t)
+			built, err := runOneExprStmt(NewMockOptimizer(proc), t, tc.sql)
 			require.NoError(t, err)
 			expr := built.GetQuery().Nodes[1].ProjectList[0]
 			executor, err := colexec.NewExpressionExecutor(proc, expr)
@@ -97,7 +98,7 @@ func TestCTASDecimalAggregatePrecisionUsesColumnDomains(t *testing.T) {
 		{"average", "avg", types.T_decimal128, 34, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			built, err := buildSingleStmt(newTestOptimizer(t), t,
 				"create table derived_aggregate as select "+tc.aggregate+"(l_extendedprice * l_discount) as amount from lineitem")
 			require.NoError(t, err)
 			col := built.GetDdl().GetCreateTable().GetTableDef().Cols[0]
@@ -125,7 +126,7 @@ func TestPreparedDecimalArithmeticRetainsDeclaredRuntimeDomains(t *testing.T) {
 				"abs(cast(n_nationkey as decimal(15,2)) " + op + " ?)",
 			} {
 				t.Run(tc.name+expression, func(t *testing.T) {
-					prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+					prepared, err := runOneStmt(newTestOptimizer(t), t,
 						"prepare arithmetic_domain from 'select "+expression+" as amount from nation'")
 					require.NoError(t, err)
 					cached := prepared.GetDcl().GetPrepare().Plan
@@ -173,7 +174,7 @@ func TestPreparedDecimalArithmeticRecursiveRebindRetainsDomain(t *testing.T) {
 }
 
 func TestDecimalCheckedCarrierProductRetainsFollowingDomain(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	leftType, rightType, tailType := types.New(types.T_decimal128, 20, 0), types.New(types.T_decimal64, 18, 0), types.New(types.T_decimal64, 17, 0)
 	first, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{decimalArithmeticTestColumn(leftType, 0), decimalArithmeticTestColumn(rightType, 1)})
 	require.NoError(t, err)

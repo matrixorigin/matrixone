@@ -435,7 +435,7 @@ func TestLegacyFloatStringProofBindGuards(t *testing.T) {
 // is the dtype/varchar_ddl_width.sql and sysview DEFAULT_ENCRYPTION
 // regression shape.
 func TestExplicitCastValidLiteralNullability75(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 
 	// Schema consumer (CTAS): the literal cast column must be authored NOT NULL.
 	ctasPlan, err := runOneStmt(opt, t, "create table explicit_cast_literal_ctas75 as select cast('old' as varchar(65535)) as v")
@@ -521,7 +521,7 @@ func TestCreateViewCastLiteralNullability87(t *testing.T) {
 	buildView := func(t *testing.T, sql string) *planpb.TableDef {
 		t.Helper()
 		ctx := &rootSQLCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             sql,
 		}
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)

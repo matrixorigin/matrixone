@@ -96,7 +96,7 @@ func TestOrderedCoveringIndexReadCost(t *testing.T) {
 }
 
 func TestEqualityFixedScanOrder(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	for _, tc := range []struct {
 		query     string

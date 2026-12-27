@@ -53,7 +53,7 @@ func TestGroupedAnyValueHaving(t *testing.T) {
 		{"cte", "with q as (" + target + ") select c from q", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			logical, err := runOneStmt(opt, t, tc.sql)
 			require.NoError(t, err)
 			var groupedKeys int
@@ -98,7 +98,7 @@ func TestGroupedAnyValueHavingPreservesSingletonGroup(t *testing.T) {
 		{"not null unique index", "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			table := opt.ctxt.tablesByQualifiedName[mockQualifiedTableName("bvt_test1", "t1")]
 			require.NotNil(t, table)
 			pos, found := tableColumnPosition(table, tc.key)

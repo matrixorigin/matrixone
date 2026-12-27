@@ -91,7 +91,7 @@ func TestPreparedTemporalResultContracts(t *testing.T) {
 				name = "ctas/" + tc.name
 			}
 			t.Run(name, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				proc := mock.ctxt.GetProcess()
 				proc.GetSessionInfo().TimeZone = time.UTC
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
@@ -172,7 +172,7 @@ func TestPreparedTemporalWriteConsumers(t *testing.T) {
 		{"date hour", "date_add(?, interval 1 hour)", "2024-02-28", "2024-02-28 01:00:00.000000", types.T_date.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			proc.GetSessionInfo().TimeZone = time.UTC
 			table := mock.ctxt.tables["nation"]
@@ -243,7 +243,7 @@ func TestPreparedSharedProjectionKeepsWriterDestination(t *testing.T) {
 }
 
 func TestPreparedCalendarSelectHistory(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := &mock.ctxt
 	originalContext := ctx.GetContext()
 	defer ctx.SetContext(originalContext)
@@ -308,7 +308,7 @@ func TestPreparedCalendarSelectHistory(t *testing.T) {
 func TestPreparedTemporalMarkerReuse(t *testing.T) {
 	for _, expression := range []string{"timestamp(?)", "date_add(?, interval 1 hour)", "addtime(?, '02:00:00.000001')"} {
 		t.Run(expression, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			proc.GetSessionInfo().TimeZone = time.UTC
 			sql := "create table temporal_reuse as select " + expression + " as v"
@@ -383,7 +383,7 @@ func TestPreparedCalendarUnitWithCountMarker(t *testing.T) {
 		{"timestampadd(microsecond, ?, ?)", types.T_datetime, 6, "2024-01-31 12:34:56.123457"},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			sql := "create table temporal_count as select " + tc.expression + " as v"
 			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
 			require.NoError(t, err)
@@ -432,7 +432,7 @@ func TestPreparedCalendarUnitWithCountMarker(t *testing.T) {
 func TestPreparedCalendarNullCountDoesNotReport(t *testing.T) {
 	for _, unit := range []string{"day", "month"} {
 		t.Run(unit, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			// Supply the session defaults missing from the mock so variable
 			// lookup errors cannot pollute the diagnostic-side-effect oracle.
 			defaults := mock.ctxt

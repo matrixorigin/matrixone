@@ -769,7 +769,7 @@ func TestScalarTimeShortStringComparisonKeepsStringSemantics(t *testing.T) {
 // not duplicate it.
 func bindVolatileDateExpr(t *testing.T) *planpb.Expr {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 		"select cast(date_add(date '2026-01-01', interval nextval('date_string_between_seq') day) as date)")
 	require.NoError(t, err)
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -803,7 +803,7 @@ func requireSingleNegativeAuxID(t *testing.T, expr *planpb.Expr) int32 {
 // expansion runs, and both independent comparisons consume the same
 // memoized value (issue #31539 review).
 func TestDateStringVolatileBetweenExpandsWithSharedEvaluationMemo(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 		"select cast(date_add(date '2026-01-01', interval nextval('date_string_between_seq') day) as date) "+
 			"between '2026-01-01 12:00:00' and date '2026-01-02'")
 	require.NoError(t, err)
@@ -872,7 +872,7 @@ func TestDateStringVolatileBetweenExpansionSharesMemoizedEvaluation(t *testing.T
 
 func bindVolatileDatetimeExpr(t *testing.T) *planpb.Expr {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 		"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0))")
 	require.NoError(t, err)
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -888,7 +888,7 @@ func bindVolatileDatetimeExpr(t *testing.T) *planpb.Expr {
 }
 
 func TestDatetimeStringVolatileBetweenExpandsWithSharedEvaluationMemo(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 		"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) "+
 			"between '2026-01-01 00:00:00.4' and 'not-a-date'")
 	require.NoError(t, err)
@@ -965,7 +965,7 @@ func TestDatetimeStringVolatileBetweenLateExpansionSharesEvaluationMemo(t *testi
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 				"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) between "+tc.bounds)
 			require.NoError(t, err)
 

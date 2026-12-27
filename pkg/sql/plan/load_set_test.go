@@ -94,7 +94,7 @@ func TestLoadSetCollatedNullIfValidation(t *testing.T) {
 		{expression: "NULLIF(n_name,'NULL') COLLATE utf8mb4_bin", wantError: true},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
 				"LOAD DATA INLINE FORMAT='csv', DATA='x,y' INTO TABLE nation SET n_name=nullif(n_name,'NULL'),n_name="+tc.expression, 1)
 			require.NoError(t, err)
@@ -116,7 +116,7 @@ func TestLoadSetCollatedNullIfValidation(t *testing.T) {
 }
 
 func TestLoadSetSupportedNullIfRebind(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
 		"LOAD DATA INLINE FORMAT='csv', DATA='x,y' INTO TABLE nation SET n_name=NuLlIf(n_name,'NULL'),n_name=nullif(n_name,'')", 1)
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func testLoadSetRejectedWithoutMutation(t *testing.T, assignments string, code u
 			name = "legacy"
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
 				"LOAD DATA INLINE FORMAT='csv', DATA='1,2,alpha,NULL' INTO TABLE nation FIELDS TERMINATED BY ',' (n_nationkey,n_regionkey,n_name,@v) SET "+assignments, 1)
 			require.NoError(t, err)

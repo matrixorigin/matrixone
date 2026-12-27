@@ -770,10 +770,10 @@ func TestBindSetVariableResultExprUsesPreparedModeForDecimalParam(t *testing.T) 
 	selectStmt := stmt.(*tree.Select)
 	expr := selectStmt.Select.(*tree.SelectClause).Exprs[0].Expr
 
-	_, err = plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), false)
+	_, err = plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false)
 	require.ErrorContains(t, err, "only prepare statement can use ? expr")
 
-	bound, err := plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), true)
+	bound, err := plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), true)
 	require.NoError(t, err)
 	require.NotNil(t, bound)
 }
@@ -2405,7 +2405,7 @@ func TestJdbcResultMetadataForTextTemporalAndYear(t *testing.T) {
 }
 
 func TestResultColumnMetadataDistinguishesBlobFromText(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select partition_info, aes_encrypt(rel_createsql, 'key'), rel_createsql, relname from mo_catalog.mo_tables")
 	require.NoError(t, err)
@@ -2689,7 +2689,7 @@ func TestComputedBooleanResultUsesNumericWireMetadata(t *testing.T) {
 }
 
 func TestAggregateBooleanResultUsesNumericWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, sql := range []string{
 		"select min(n_nationkey is null) as p from nation",
 		"select max(n_nationkey is null) as p from nation",
@@ -2710,7 +2710,7 @@ func TestAggregateBooleanResultUsesNumericWireMetadata(t *testing.T) {
 }
 
 func TestWindowBooleanResultUsesNumericWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, tc := range []struct {
 		name   string
 		sql    string
@@ -2770,7 +2770,7 @@ func TestWindowBooleanResultUsesNumericWireMetadata(t *testing.T) {
 }
 
 func TestWindowBooleanResultKeepsStoredBooleanSiblingWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
 	require.NoError(t, err)
@@ -2789,7 +2789,7 @@ func TestWindowBooleanResultKeepsStoredBooleanSiblingWireMetadata(t *testing.T) 
 }
 
 func TestStackedWindowBooleanResultsKeepWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select first_value(with_grant_option) over (order by role_id), "+
 			"max(with_grant_option is null) over (), "+
@@ -2816,7 +2816,7 @@ func TestStackedWindowBooleanResultsKeepWireMetadata(t *testing.T) {
 }
 
 func TestStackedWindowBooleanResultsKeepMixedOutputOrder(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -2869,7 +2869,7 @@ func TestStackedWindowBooleanResultsKeepMixedOutputOrder(t *testing.T) {
 }
 
 func TestJoinedBooleanResultsKeepWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, tc := range []struct {
 		name string
 		sql  string

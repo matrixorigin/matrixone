@@ -42,7 +42,7 @@ func TestReleaseStoredPageGeneration(t *testing.T) {
 		{"current-generation recorded definition applies the enclosing page", func() *int64 { v := int64(1); return &v }()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, true)
 			t.Cleanup(compiler.GetProcess().Free)
 			data, err := json.Marshal(ViewData{Stmt: viewBody, DefaultDatabase: "db", SecurityType: "DEFINER", CTEScopeProtocol: tc.generation})
 			require.NoError(t, err)

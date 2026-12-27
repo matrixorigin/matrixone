@@ -34,7 +34,7 @@ import (
 // No engine or cluster is needed to test write-target admission.
 func hiddenWriteOptimizer(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for i, ddl := range []string{
 		"create table hidden_composite(a int,b int,v int,g int generated always as(v+1) stored,primary key(a,b))",
 		"create table hidden_no_key(a int)",

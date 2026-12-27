@@ -133,7 +133,7 @@ func findReachableSemiJoin(query *plan.Query, root int32) *plan.Node {
 }
 
 func TestIndexSearchAlias(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	require.Equal(t, "mo_hnsw_alias_0", indexSearchAlias(ctx, "mo_hnsw_alias"))
 	ctx.bindingByTable["mo_hnsw_alias_0"] = &Binding{}

@@ -29,7 +29,7 @@ import (
 
 func graphPlanBuilder(t *testing.T, joinType planpb.Node_JoinType, rows, ndv float64) *QueryBuilder {
 	ctx := &statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache()}
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache()}
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 	typ := planpb.Type{Id: int32(types.T_int64)}
 	table := &planpb.TableDef{TblId: graphTableID, Cols: []*planpb.ColDef{{Name: "a", Typ: typ}, {Name: "b", Typ: typ}}}
@@ -265,7 +265,7 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 		} {
 			t.Run(joinType.String()+"/"+tc.name, func(t *testing.T) {
 				ctx := &statsCacheCompilerContext{
-					MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache()}
+					MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache()}
 				builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 				ctx.statsCache.Set(left, stats(500, 100, 100))
 				if tc.stats != nil {

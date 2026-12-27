@@ -58,7 +58,7 @@ func parseExactlyOneSelect(t *testing.T, sql string) *tree.Select {
 }
 
 func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// requireNoPhysical proves through the real mock resolver (the same
 	// compatibility fallback production uses) that no physical object with

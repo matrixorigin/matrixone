@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +39,7 @@ func TestLoadSamplesWithStatementFileAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "sample.csv")
 			require.NoError(t, os.WriteFile(file, []byte(tc.data), 0600))
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.Base.SessionInfo.Account = tc.account
 			proc.Base.SessionInfo.Role = tc.role
 			ctx := NewMockCompilerContext(true, proc)

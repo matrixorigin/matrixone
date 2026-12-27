@@ -36,7 +36,7 @@ func TestExplicitTemporalCastPredicateReachesScan(t *testing.T) {
 		{"prepare", "cast('1994-01-01' as datetime)", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			sink := &floatCastWarningSink{}
 			ctx.GetProcess().WarningSink = sink
 			stmt, err := mysql.ParseOne(ctx.GetContext(), `select count(*) from tpch.lineitem l

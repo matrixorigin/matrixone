@@ -25,7 +25,7 @@ import (
 // readers in the executable plan of sql.
 func viewReusePlanShape(t *testing.T, sql string) (lineitemScans, sinks, sinkScans int) {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, sql)
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()

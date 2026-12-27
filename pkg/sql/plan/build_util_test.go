@@ -129,7 +129,7 @@ func TestStoredGeneratedFunctionIdentities(t *testing.T) {
 // declarations against a newly bound target. Historical IDs must pass both
 // comparisons without changing either definition.
 func TestArchiveWithPreviousMainFunctionIDs(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table g (
 		id int primary key, t varchar(20), n bigint, u bigint unsigned, f uuid,
 		ver smallint generated always as (uuid_extract_version(f)) stored)`, 1)
@@ -456,7 +456,7 @@ func TestConvertCharBinaryTypeResolution(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			require.NotNil(t, logicPlan.GetQuery())
 
@@ -666,7 +666,7 @@ func TestGetTypeFromAstBuildsMediumIntAliases(t *testing.T) {
 }
 
 func TestBuildCastToMediumIntIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "SELECT CAST(1 AS MEDIUMINT)")
+	_, err := runOneStmt(newTestOptimizer(t), t, "SELECT CAST(1 AS MEDIUMINT)")
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), err)
 	require.Contains(t, strings.ToLower(err.Error()), "mediumint")
@@ -1270,7 +1270,7 @@ func TestBuildZeroTemporalDefaultRespectsSQLMode(t *testing.T) {
 }
 
 func TestBuildPlanFencesHexDefaultBeforeConstantFold(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
@@ -1686,7 +1686,7 @@ func TestBuildGeneratedExprFunctionsAreDeterministic(t *testing.T) {
 }
 
 func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	proc := builder.compCtx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion5)
@@ -1745,7 +1745,7 @@ func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
 }
 
 func TestGeneratedTemporalBigIntAssignmentBinding(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(true, proc)
 	ctx := compiler.GetContext()
 	target := plan.Type{Id: int32(types.T_int64)}
@@ -1946,7 +1946,7 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 }
 
 func TestDefaultBlobTextAssignmentPolicy(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	proc := builder.compCtx.GetProcess()
 	for _, oid := range []types.T{types.T_blob, types.T_text} {
 		target := plan.Type{Id: int32(oid), Width: types.MaxTinyTextLen}

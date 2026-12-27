@@ -27,7 +27,7 @@ import (
 
 func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 	t.Run("preserved side", func(t *testing.T) {
-		logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		logicalPlan, err := runOneStmt(newTestOptimizer(t), t, `
 			select n.n_nationkey, o.o_orderkey
 			from nation n
 			left join orders o on n.n_nationkey = o.o_custkey
@@ -44,7 +44,7 @@ func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 	})
 
 	t.Run("nullable side", func(t *testing.T) {
-		logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		logicalPlan, err := runOneStmt(newTestOptimizer(t), t, `
 			select n.n_nationkey, c.c_custkey, o.o_orderkey
 			from nation n
 			left join customer c on n.n_nationkey = c.c_nationkey
@@ -65,7 +65,7 @@ func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 
 		setPlanTestGlobalVariable(t, "", "optimizer_hints", "outerAntiPlanning=1")
 
-		preservedPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		preservedPlan, err := runOneStmt(newTestOptimizer(t), t, `
 			select n.n_nationkey, o.o_orderkey
 			from nation n
 			left join orders o on n.n_nationkey = o.o_custkey
@@ -78,7 +78,7 @@ func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 			[]string{"region"},
 		), preservedPlan.GetQuery().String())
 
-		nullablePlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		nullablePlan, err := runOneStmt(newTestOptimizer(t), t, `
 			select n.n_nationkey, c.c_custkey, o.o_orderkey
 			from nation n
 			left join customer c on n.n_nationkey = c.c_nationkey
@@ -385,7 +385,7 @@ func newOuterJoinAssociativityBuilder(t testing.TB, uniqueInner, commuteUpper bo
 
 	return &QueryBuilder{
 		qry:     &planpb.Query{Nodes: nodes},
-		compCtx: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		compCtx: newTestCompiler(t, true),
 	}
 }
 

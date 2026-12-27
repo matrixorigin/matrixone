@@ -76,7 +76,7 @@ func TestExactDecimalNativeIntegerFilters(t *testing.T) {
 		"id in (1.0,(select 3.0))", "id not in (1.0,(select 3.0))", "id between (select 1.0) and (select 3.0)",
 		"id=(select 2147483647.0)", "id=(select 3.0000000000000000000000000000000000000000)"} {
 		t.Run(predicate, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
 			require.NoError(t, err)
@@ -107,7 +107,7 @@ func TestExplicitIntegerCastNativeFilters(t *testing.T) {
 			"cast(id as int)<=>3",
 		} {
 			t.Run(columnType.String()+"/"+predicate, func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				addIndexHintChoiceTableForTest(mock)
 				mock.ctxt.tables["index_hint_t"].Cols[0].Typ = makeSimplePlan2Type(columnType)
 				mock.ctxt.tables["index_hint_t"].Cols[0].Typ.NotNullable = true
@@ -138,7 +138,7 @@ func TestExplicitIntegerCastSecondaryAccess(t *testing.T) {
 			"cast(a as int) between cast(1 as int) and cast(3 as int)",
 		} {
 			t.Run(columnType.String()+"/"+predicate, func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				addIndexHintChoiceTableForTest(mock)
 				mock.ctxt.tables["index_hint_t"].Cols[1].Typ = makeSimplePlan2Type(columnType)
 				query, err := runOneStmt(mock, t, "select id from index_hint_t force index(idx_a) where "+predicate)
@@ -171,7 +171,7 @@ func TestIntegerCastChainProof(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			builder := NewQueryBuilder(pb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			column := GetColExpr(makeSimplePlan2Type(tc.source), 0, 0)
 			expr := column
 			for _, target := range tc.chain {
@@ -197,7 +197,7 @@ func TestIntegerCastChainProof(t *testing.T) {
 }
 
 func TestIntegerCastPredicatePreservesProjection(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	query, err := runOneStmt(mock, t, "select cast(a as signed) as widened from index_hint_t use index() where cast(a as int)=3")
 	require.NoError(t, err)
@@ -237,14 +237,14 @@ func TestNullableUniqueHintCompleteness(t *testing.T) {
 		{"select id,a,b from index_hint_t force index(idx_ab) order by id", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			query, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 			require.Equal(t, tc.usesIndex, findFirstIndexScanName(query) != "")
 		})
 	}
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	for _, c := range mock.ctxt.tables["index_hint_t"].Cols {
 		c.Typ.NotNullable = true
@@ -256,7 +256,7 @@ func TestNullableUniqueHintCompleteness(t *testing.T) {
 }
 
 func TestSparseUniqueRejectionIsAtomic(t *testing.T) {
-	builder := NewQueryBuilder(pb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	tag := builder.genNewBindTag()
 	node := &pb.Node{BindingTags: []int32{tag}, TableDef: &pb.TableDef{Cols: []*pb.ColDef{{Name: "k", Typ: pb.Type{Id: int32(types.T_int32)}}}, Name2ColIndex: map[string]int32{"k": 0}, Pkey: &pb.PrimaryKeyDef{PkeyColName: "k"}}}
 	index := &pb.IndexDef{Unique: true, Parts: []string{"k"}, IndexName: "uq", IndexTableName: "missing", TableExist: true}
@@ -278,7 +278,7 @@ func TestExactDecimalPreservesOtherDomains(t *testing.T) {
 		"cast(id as smallint)=3", "cast(cast(id as smallint) as int)=3", "cast(id as unsigned)=3",
 		"id=(select 3.1)", "id=(select 2147483648.0)", "id=(select 3e0)", "cast(id as decimal(12,1))=(select 3.0)"} {
 		t.Run(predicate, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
 			require.NoError(t, err)
@@ -317,7 +317,7 @@ func TestNativeIntegerNormalizationSafety(t *testing.T) {
 		{"approximate", types.T_int32, pb.Type{Id: int32(types.T_float64)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			builder := NewQueryBuilder(pb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			column := GetColExpr(pb.Type{Id: int32(tc.source)}, 0, 0)
 			cast, err := appendCastBeforeExpr(ctx, column, tc.target)
 			require.NoError(t, err)
@@ -334,7 +334,7 @@ func TestNativeIntegerNormalizationSafety(t *testing.T) {
 		})
 	}
 
-	builder := NewQueryBuilder(pb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	column := GetColExpr(pb.Type{Id: int32(types.T_int32)}, 0, 0)
 	cast, err := appendCastBeforeExpr(ctx, column, pb.Type{Id: int32(types.T_decimal128), Width: 11, Scale: 1})
 	require.NoError(t, err)
@@ -410,7 +410,7 @@ func TestNativeIntegerNormalizationSafety(t *testing.T) {
 func TestNumericDomainProofCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.SetContext(ctx)
 	b := NewQueryBuilder(pb.Query_SELECT, compiler, false, false)
 	require.ErrorIs(t, b.rewriteNumericDomainFilters(0, pb.Node_JOIN), context.Canceled)

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,7 +75,7 @@ func TestPairwiseBinaryTieWinner(t *testing.T) {
 // the column's collation — folding where MySQL compares byte-wise. The
 // BINARY operator binds as the binary() function and carries the same stamp.
 func TestPatternBinaryCastCoercibilitySurvivesFolding(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	bindConstant := func(expr string) *Expr {
 		t.Helper()
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+expr, 1)

@@ -39,7 +39,7 @@ func TestCharsetConversionRetainsUnaffectedSubtrees(t *testing.T) {
 		{"authored_collate", "varchar(8)", "varchar(64)", "concat(v collate utf8mb4_bin='a',a/b)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 			build := func(increment int64, sql string) *planpb.Plan {
 				t.Helper()

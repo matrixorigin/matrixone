@@ -40,7 +40,7 @@ func TestCTASPropertiesRelCreateSQLReparses(t *testing.T) {
 	// canonical AST, which is the exact rel_createsql owner consumed by the
 	// catalog. The mock compiler context keeps GetRootSql empty so the
 	// canonical AST serialization path runs.
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.NotEmpty(t, createSQL)
 	require.Contains(t, createSQL, "properties", createSQL)
@@ -72,7 +72,7 @@ func TestCTASPropertiesPlanBuildStillSucceeds(t *testing.T) {
 	sql := "CREATE TABLE cq2 PROPERTIES ('k'='v') AS SELECT 1 AS a"
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err, sql)
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err, sql)
 	ddl := p.GetDdl()
 	require.NotNil(t, ddl, sql)

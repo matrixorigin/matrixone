@@ -26,7 +26,7 @@ import (
 // not-supported error instead of an internal error that echoes a mangled
 // "explain format =  for connection" statement.
 func TestExplainForConnectionNotSupported(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"explain for connection 328",
 		"explain format = 'json' for connection 999",

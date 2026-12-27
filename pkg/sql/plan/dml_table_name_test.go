@@ -65,7 +65,7 @@ func TestDeleteTargetIdentity(t *testing.T) {
 		{"delete ignored.region,n from nation as region join nation2 n on region.n_nationkey=n.n_nationkey", planpb.Node_DELETE, []string{"nation", "nation2"}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var targets []string
 			for _, node := range logicPlan.GetQuery().Nodes {

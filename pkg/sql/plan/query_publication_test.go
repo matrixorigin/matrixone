@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -324,7 +325,7 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 		{"rune", 1},
 	} {
 		t.Run(storage.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			mock := NewMockCompilerContext(false, proc)
 			fallback := NewMockCompilerContext(false, proc)
 			mock.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (any, error) {
@@ -1018,7 +1019,7 @@ func TestShowCreatePublicationAlwaysRefreshesPreparedPlan(t *testing.T) {
 		{name: "initially query", sql: "CREATE PUBLICATION export DATABASE sales QUERY (SELECT id FROM orders) ACCOUNT reader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			const catalogTableID = 990021
 			mock.ctxt.objects[catalog.MO_PUBS] = &ObjectRef{
 				Obj: catalogTableID, SchemaName: catalog.MO_CATALOG, ObjName: catalog.MO_PUBS,
@@ -1048,7 +1049,7 @@ func TestShowCreatePublicationAlwaysRefreshesPreparedPlan(t *testing.T) {
 }
 
 func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	def := pubsub.QueryPublicationDefinition{
 		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id, name from t",
 		Sources: []pubsub.QueryPublicationSource{{

@@ -105,7 +105,7 @@ func TestInSubqueryRetainsSortForNestedLocks(t *testing.T) {
 
 func inSubquerySortCounts(t *testing.T, sql string) (inner, outer int) {
 	t.Helper()
-	logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	logical, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err)
 	query := logical.GetQuery()
 	require.NotNil(t, query)

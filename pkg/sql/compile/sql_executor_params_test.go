@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,7 +59,7 @@ func TestNormalizeInternalPreparePlan(t *testing.T) {
 		require.NoError(t, err)
 		defer stmt.Free()
 
-		ctx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+		ctx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		ctx.SetContext(t.Context())
 		pn, err := plan2.BuildPlan(ctx, stmt, true, nil)
 		require.NoError(t, err)
@@ -75,7 +76,7 @@ func TestNormalizeInternalPreparePlan(t *testing.T) {
 		require.NoError(t, err)
 		defer stmt.Free()
 
-		ctx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+		ctx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		ctx.SetContext(t.Context())
 		pn, err := plan2.BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err)
@@ -93,7 +94,7 @@ func TestNormalizeInternalPreparePlan(t *testing.T) {
 			positions = []int32{1, 2}
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			ctx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			ctx.SetContext(context.Background())
 			projection := make([]*plan.Expr, len(positions))
 			for i, pos := range positions {
@@ -117,7 +118,7 @@ func TestNormalizeInternalPreparePlan(t *testing.T) {
 		})
 	}
 	t.Run("unsupported dcl still rejected", func(t *testing.T) {
-		ctx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+		ctx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		ctx.SetContext(context.Background())
 		pn := &plan.Plan{Plan: &plan.Plan_Dcl{Dcl: &plan.DataControl{DclType: plan.DataControl_PREPARE}}}
 		require.ErrorContains(t, normalizeInternalPreparePlan(ctx, pn), "cannot prepare TCL and DCL")

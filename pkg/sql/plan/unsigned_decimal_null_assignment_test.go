@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // collectAssignmentFunctionExprs gathers every function plan expression whose
@@ -78,7 +79,7 @@ func collectAssignmentFunctionExprs(queryPlan *plan.Plan, names ...string) []*pl
 
 func buildUnsignedDecimalNullInsertPlan(t *testing.T, sql string) *plan.Plan {
 	t.Helper()
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 	newUnsignedDecimalMockTable(ctx)
@@ -150,7 +151,7 @@ func TestUnsignedDecimalValuesNullAssignment(t *testing.T) {
 				"an admission node must never carry the ANY type (the executor cannot allocate it): %s", built.String())
 			// Executor-level assertion over the actual planned node: result
 			// allocation from the planned type must succeed.
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			withUnsignedDecimalAuthoringFloor(t, proc)
 			executor, err := colexec.NewExpressionExecutor(proc, admission)
 			require.NoError(t, err)
@@ -162,7 +163,7 @@ func TestUnsignedDecimalValuesNullAssignment(t *testing.T) {
 	assertRowsetTypedNull := func(t *testing.T, sql string) {
 		built := buildUnsignedDecimalNullInsertPlan(t, sql)
 		expr := findNullRowsetAssignment(t, built)
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		withUnsignedDecimalAuthoringFloor(t, proc)
 		result, free, err := colexec.GetReadonlyResultFromExpression(
 			proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})

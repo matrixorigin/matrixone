@@ -67,7 +67,7 @@ func TestRoleRuleDMLKeepsSinglePointScan(t *testing.T) {
 		{statement: update + "?", parameter: "5", wantPoint: true},
 	} {
 		t.Run(tc.statement+tc.parameter, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			sql := pointUpdateRoleRule + tc.statement
 			var p *Plan
 			if tc.parameter == "" {
@@ -132,7 +132,7 @@ func BenchmarkRoleRulePointUpdatePlan(b *testing.B) {
 		{"policy", pointUpdateRoleRule + statement},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+			ctx := newTestCompiler(b, true)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

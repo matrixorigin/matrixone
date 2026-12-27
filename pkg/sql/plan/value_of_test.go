@@ -139,7 +139,7 @@ func buildMultiValuePlanWithSQLBody(t *testing.T, sql, sqlBody string) (*Plan, e
 // buildMultiValuePlanCounted also returns how many times each function name
 // resolved.
 func buildMultiValuePlanCounted(t *testing.T, sql, sqlBody string) (*Plan, map[string]int, error) {
-	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t, sqlBody: sqlBody,
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t, sqlBody: sqlBody,
 		resolved: make(map[string]int)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)

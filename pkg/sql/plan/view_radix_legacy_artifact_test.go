@@ -86,7 +86,7 @@ func TestReleasedViewDefRadixValueAtPlanConsumer(t *testing.T) {
 	require.Empty(t, original.CheckOption)
 	require.Nil(t, original.LowerCaseTableNames)
 
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	catalog := &glm37LegacyViewCompiler{MockCompilerContext: mock,
 		def: &TableDef{
 			Name: "v", DbName: "glm36legacy", TblId: 99, Version: 5,

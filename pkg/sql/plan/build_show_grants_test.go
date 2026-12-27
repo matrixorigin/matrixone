@@ -29,7 +29,7 @@ import (
 // catalog (logical relation ID for table/view grants, database ID for
 // db-bound grants) instead of echoing the stored privilege-level type token.
 func Test_buildShowGrantsResolvesGrantedObjectScope(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	p, err := runOneStmt(mock, t, "show grants for ROLE role1")
 	require.NoError(t, err)
@@ -136,7 +136,7 @@ func Test_buildShowGrantsCurrentUserSQLIdentityAndScope(t *testing.T) {
 // hostname pair still parses. The mock catalog has no mo_user_grant table,
 // so the user form asserts statement parse rather than a full build.
 func Test_buildShowGrantsRawShowArgumentsStillBuild(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	p, err := runOneStmt(mock, t, "show grants for ROLE `r``1`")
 	require.NoError(t, err, "a backtick in the SHOW role argument must not break the rewrite")

@@ -28,7 +28,7 @@ import (
 
 func TestBinaryConversionRetainsSessionBoundComputation(t *testing.T) {
 	databaseDefaultsProtocol(t, defines.MORPCVersion129)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	build := func(increment int64, sql string) *planpb.Plan {
 		t.Helper()
@@ -92,7 +92,7 @@ func TestCharsetConversionRetainsTypedComputation(t *testing.T) {
 	for _, expression := range []string{"a/b", "cast(a/b as char(32))", "cast(a/b as char(64))"} {
 		for _, collation := range []string{"utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"} {
 			t.Run(expression+"/"+collation, func(t *testing.T) {
-				compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+				compiler := newTestCompiler(t, false)
 				compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 				build := func(increment int64, sql string) *planpb.Plan {
 					t.Helper()

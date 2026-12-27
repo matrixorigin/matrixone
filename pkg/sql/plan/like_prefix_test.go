@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -82,7 +83,7 @@ func TestLikePrefixIndexAccess(t *testing.T) {
 		{"%abc", false},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			table := mock.ctxt.tables["index_hint_t"]
 			table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}
@@ -242,7 +243,7 @@ func TestPrefixIndexRepresentations(t *testing.T) {
 		{name: "lossy prefix index", typ: planpb.Type{Id: int32(types.T_varchar), Width: 40}, declaredPrefix: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			table := mock.ctxt.tables["index_hint_t"]
 			table.Cols[1].Typ = tc.typ
@@ -461,7 +462,7 @@ func TestLikePrefixPlanCostScales(t *testing.T) {
 		{name: "backfill budget", rows: 20000000, noncover: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			table := mock.ctxt.tables["index_hint_t"]
 			table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}
@@ -509,7 +510,7 @@ func TestLikePrefixPlanCostScales(t *testing.T) {
 
 func TestPrefixRangeExactnessAndResidualAgreement(t *testing.T) {
 	for _, prefix := range []string{"a", "ab\x00", "中文", "\x7f", "\ud7ff", "a\U0010ffff"} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		table := mock.ctxt.tables["index_hint_t"]
 		table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}
@@ -544,7 +545,7 @@ func TestPrefixRangeExactnessAndResidualAgreement(t *testing.T) {
 }
 
 func TestLikePrefixKeepsSelectiveINAccess(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}
@@ -599,7 +600,7 @@ func TestLikePrefixKeepsSelectiveINAccess(t *testing.T) {
 }
 
 func TestLikePrefixKeepsSelectiveCoveringRange(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}
@@ -797,8 +798,8 @@ func TestRegularIndexFixedInputsRejectsNestedDynamicValues(t *testing.T) {
 }
 
 func TestRangeAlternativeLiteralStringINTotality(t *testing.T) {
-	proc := newPlanTestProcess(t)
-	mock := NewMockOptimizer(true, proc)
+	proc := testutil.NewPlanProcess(t)
+	mock := NewMockOptimizer(proc)
 	builder := NewQueryBuilder(planpb.Query_SELECT, &mock.ctxt, false, true)
 	node := &planpb.Node{BindingTags: []int32{7}}
 	makeExpr := func(charset uint8) *planpb.Expr {
@@ -946,7 +947,7 @@ func TestLikeLiteralEqualitySelectivity(t *testing.T) {
 
 func TestLikePrefixSmallInputAdmission(t *testing.T) {
 	run := func(t *testing.T, rows, input uint64, covering, force, ordinary bool) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		table := mock.ctxt.tables["index_hint_t"]
 		table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}

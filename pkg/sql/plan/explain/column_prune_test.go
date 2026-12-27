@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -179,7 +180,7 @@ func TestSingleTableQueryPrune(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			mock := plan2.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			logicPlan, err := buildOneStmt(mock, t, c.sql)
 			if err != nil {
 				t.Fatalf("%+v", err)
@@ -241,7 +242,7 @@ func TestCountStarInnerJoinPrunesOutputColumns(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(testutil.NewPlanProcess(t)), t, test.sql)
 			require.NoError(t, err)
 
 			var join *plan.Node
@@ -456,7 +457,7 @@ func TestJoinQueryPrune(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			mock := plan2.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			logicPlan, err := buildOneStmt(mock, t, c.sql)
 			if err != nil {
 				t.Fatalf("%+v", err)
@@ -531,7 +532,7 @@ func TestNestedQueryPrune(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			mock := plan2.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			logicPlan, err := buildOneStmt(mock, t, c.sql)
 			if err != nil {
 				t.Fatalf("%+v", err)
@@ -618,7 +619,7 @@ func TestDerivedTableQueryPrune(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			mock := plan2.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			logicPlan, err := buildOneStmt(mock, t, c.sql)
 			if err != nil {
 				t.Fatalf("%+v", err)
@@ -774,7 +775,7 @@ func TestColumnPruneSemanticBoundaries(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			mock := plan2.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			logicPlan, err := buildOneStmt(mock, t, c.sql)
 			require.NoError(t, err)
 			columns, err := getPrunedTableColumns(logicPlan)
@@ -826,7 +827,7 @@ func TestUnionAllAggregateOutputPruning(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(testutil.NewPlanProcess(t)), t, tc.sql)
 			require.NoError(t, err)
 			aggregates, unions := 0, 0
 			for _, node := range reachablePlanNodes(logicPlan.GetQuery()) {
@@ -879,7 +880,7 @@ func TestUnionAllComputedOutputPruning(t *testing.T) {
 		{"effectful sample", "select n_regionkey from (select sample(sleep(0),n_regionkey,2 rows) from nation union all select sample(sleep(0),r_regionkey,2 rows) from region) u", 1, 0, 4, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := buildOneStmt(plan2.NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := buildOneStmt(plan2.NewMockOptimizer(testutil.NewPlanProcess(t)), t, tc.sql)
 			require.NoError(t, err)
 			width, windows, slots, unions := 0, 0, 0, 0
 			for _, n := range reachablePlanNodes(p.GetQuery()) {
@@ -937,7 +938,7 @@ func TestUnionAllTimeWindowOutputPruning(t *testing.T) {
 			}
 			branch += " interval(updated_at,5,second)" + tc.suffix
 			operand := "select c,s,w from (" + branch + ") t"
-			p, err := buildOneStmt(plan2.NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			p, err := buildOneStmt(plan2.NewMockOptimizer(testutil.NewPlanProcess(t)), t,
 				"select "+tc.output+" from ("+operand+" union all "+operand+") u")
 			require.NoError(t, err)
 			unions, windows, sums := 0, 0, 0
@@ -966,7 +967,7 @@ func TestUnionAllTimeWindowOutputPruning(t *testing.T) {
 func TestColumnPruneOperatorShape(t *testing.T) {
 	t.Run("scan chooses deterministic row carrier", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from nation",
 		)
@@ -981,7 +982,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("union all compacts output positions", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_name from (select n_name, n_comment from nation union all select r_name, r_comment from region) u",
 		)
@@ -1000,7 +1001,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("union all chooses low-cost discarded position", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from (select n_name, n_regionkey from nation union all select r_name, r_regionkey from region) u",
 		)
@@ -1025,7 +1026,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("scalar aggregate chooses low-cost row carrier", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from (select group_concat(n_name), count(*) from nation) g",
 		)
@@ -1045,7 +1046,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("scalar aggregate handles consumed interval carrier candidate", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from (select count(date_add(date '2026-01-01', interval n_regionkey day)), count(*) from nation) s",
 		)
@@ -1065,7 +1066,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("union all retains side-effecting positions", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select a from (select n_name as a, sleep(0) as side_effect from nation union all select r_name, sleep(0) from region) u",
 		)
@@ -1084,7 +1085,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("aggregate compacts having slots", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select c_custkey from (select c_custkey, count(c_comment) as cnt, sum(c_acctbal) as total from customer group by c_custkey having sum(c_acctbal) > 0) g",
 		)
@@ -1108,7 +1109,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("aggregate retains side-effecting inputs", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select c_custkey from (select c_custkey, sum(sleep(0)) as side_effect from customer group by c_custkey) g",
 		)
@@ -1127,7 +1128,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("sample compacts discarded output slots", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_regionkey from (select sample(n_name, n_regionkey, 2 rows) from nation) s",
 		)
@@ -1155,7 +1156,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("sample chooses low-cost discarded carrier", func(t *testing.T) {
 		consumedPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_name, n_regionkey from (select sample(n_name, n_regionkey, 2 rows) from nation) s",
 		)
@@ -1167,7 +1168,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 		}, consumedColumns)
 
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from (select sample(n_name, n_regionkey, 2 rows) from nation) s",
 		)
@@ -1193,7 +1194,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("sample compacts having-only output", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_nationkey from (select n_nationkey, sample(n_name, n_regionkey, 2 rows) from nation group by n_nationkey) s where n_regionkey > 0",
 		)
@@ -1237,7 +1238,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 		},
 	} {
 		t.Run("sample retains side-effecting output "+test.name, func(t *testing.T) {
-			logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(testutil.NewPlanProcess(t)), t, test.sql)
 			require.NoError(t, err)
 
 			var sampleNode *plan.Node
@@ -1255,7 +1256,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("order consumes retained volatile project", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select attname, mo_table_col_max(att_database, att_relname, attname), mo_table_col_min(att_database, att_relname, attname) from mo_catalog.mo_columns order by attnum",
 		)
@@ -1318,7 +1319,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 	} {
 		t.Run("join retains volatile input project "+test.name, func(t *testing.T) {
 			logicPlan, err := buildOneStmt(
-				plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+				plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 				t,
 				"select count(*) from (select "+test.expr+" as s from nation) l join region r on l.s <= r.r_regionkey",
 			)
@@ -1348,7 +1349,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("project retains volatile sibling evaluation order", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select timestampdiff(second, t1, t2), a from (select sysdate() as t1, sleep(2) as a, sysdate() as t2) as times",
 		)
@@ -1374,7 +1375,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("sample retains nullable outputs for row cardinality", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from (select sample(n_comment, n_regionkey, 2 rows) from nation) s",
 		)
@@ -1399,7 +1400,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("unused window operators are unreachable", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_name from (select n_name, row_number() over (partition by n_regionkey order by n_comment) as rn from nation) w",
 		)
@@ -1412,7 +1413,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("unused window with side effects remains reachable", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_name from (select n_name, row_number() over (order by sleep(0)) as rn from nation) w",
 		)
@@ -1430,7 +1431,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("order sensitive aggregate retains window without exposing its output", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select n_regionkey, json_arrayagg(n_name) from (select n_regionkey, n_name, row_number() over (partition by n_regionkey order by n_comment) as rn from nation) w group by n_regionkey",
 		)
@@ -1450,7 +1451,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("discarded order sensitive carrier does not retain window order", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select 1 from (select json_arrayagg(n_name) from (select n_name, row_number() over (order by n_comment) as rn from nation) w) g",
 		)
@@ -1464,7 +1465,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("order sensitive aggregate retains stacked windows", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"select json_arrayagg(n_name) from (select n_name, row_number() over (order by n_regionkey) as rn1, row_number() over (order by n_comment) as rn2 from nation) w",
 		)
@@ -1481,7 +1482,7 @@ func TestColumnPruneOperatorShape(t *testing.T) {
 
 	t.Run("cte consumers expose only referenced columns", func(t *testing.T) {
 		logicPlan, err := buildOneStmt(
-			plan2.NewMockOptimizer(false, newPlanTestProcess(t)),
+			plan2.NewMockOptimizer(testutil.NewPlanProcess(t)),
 			t,
 			"with c as (select n_name, n_comment from nation) select x.n_name from c x join c y on x.n_name = y.n_name",
 		)

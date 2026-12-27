@@ -50,7 +50,7 @@ func buildJSONMergeWarningTestPlan(
 }
 
 func TestJSONMergeWarningLifecycle(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	sink := new(jsonMergeWarningTestSink)
 
 	buildJSONMergeWarningTestPlan(t, ctx, JSONMergeWarningUser, sink)
@@ -72,6 +72,6 @@ func TestJSONMergeWarningLifecycle(t *testing.T) {
 }
 
 func TestJSONMergeWarningWithoutSinkIsSafe(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	buildJSONMergeWarningTestPlan(t, ctx, JSONMergeWarningUser, nil)
 }

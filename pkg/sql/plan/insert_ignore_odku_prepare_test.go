@@ -40,7 +40,7 @@ func TestPreparedNoKeyODKUParameters(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(modifier+tc.name, func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				sql := fmt.Sprintf(
 					"prepare s from insert %sinto insert_fk_no_key_c values (?, ?) on duplicate key update pid = %s",
 					modifier,
@@ -56,7 +56,7 @@ func TestPreparedNoKeyODKUParameters(t *testing.T) {
 }
 
 func TestNoKeyODKUUsesLegacyStatementID(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "insert_fk_no_key_c")]
 	require.NotNil(t, table)
 	table.Cols[0].Typ.AutoIncr = true

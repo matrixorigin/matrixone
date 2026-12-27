@@ -24,11 +24,11 @@ import (
 func TestIndexFileChunksInternalOnly(t *testing.T) {
 	const sql = "select index_id, chunk_id, data, tag from index_file_chunks('x', 0, 1) as f"
 
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	_, err := runOneStmt(opt, t, sql)
 	require.ErrorContains(t, err, "not supported", "user SQL cannot call index_file_chunks")
 
-	opt = NewMockOptimizer(false, newPlanTestProcess(t))
+	opt = newTestOptimizer(t)
 	mc := opt.CurrentContext().(*MockCompilerContext)
 	mc.SetContext(defines.AttachInternalExecutor(mc.GetContext()))
 	p, err := runOneStmt(opt, t, sql)

@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,7 +108,7 @@ func TestCTASDecimalRoundingMetadataAtMaxPrecision(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			logicPlan, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			logicPlan, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.NoError(t, err)
 			cols := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
@@ -123,7 +124,7 @@ func TestCTASDecimalRoundingMetadataAtMaxPrecision(t *testing.T) {
 			roundTripStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, roundTripSQL, 1)
 			require.NoError(t, err)
 			defer roundTripStmt.Free()
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), roundTripStmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), roundTripStmt, false, nil)
 			require.NoError(t, err)
 		})
 	}
@@ -152,7 +153,7 @@ func TestDecimalRoundingVariableDigitsReserveCarry(t *testing.T) {
 func TestDecimalRoundCarryFeedsArithmetic(t *testing.T) {
 	for _, variableDigits := range []bool{false, true} {
 		t.Run(map[bool]string{false: "constant_digits", true: "variable_digits"}[variableDigits], func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			inputType := types.New(types.T_decimal64, 15, 0)
 			column := decimalArithmeticTestColumn(inputType, 0)
 			square, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{column, column})
@@ -201,7 +202,7 @@ func TestDecimalDirectedRoundingPositionFeedsArithmetic(t *testing.T) {
 				{-29, 30, false}, {-30, 30, false}, {-31, 31, false}, {-35, 35, false}, {-37, 37, false}, {-38, 0, true},
 			} {
 				t.Run(fmt.Sprintf("%s/variable_%t/digits_%d", name, variable, tc.digits), func(t *testing.T) {
-					proc := newPlanTestProcess(t)
+					proc := testutil.NewPlanProcess(t)
 					valueType := types.New(types.T_decimal128, 30, 0)
 					factorType := types.New(types.T_decimal64, 10, 0)
 					input := batch.NewWithSize(3)

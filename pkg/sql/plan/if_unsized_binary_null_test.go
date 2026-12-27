@@ -67,7 +67,7 @@ func TestQueryIfUnsizedBinaryNullProjection(t *testing.T) {
 			width: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+			mock := newTestCompiler(t, false)
 			stmts, err := mysql.Parse(mock.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()

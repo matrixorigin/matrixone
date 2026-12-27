@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
@@ -67,7 +68,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			p, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			p, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t)), stmt, false, nil)
 			require.NoError(t, err)
 			var targets []string
 			for _, ref := range p.GetQuery().SelectLockReferences {

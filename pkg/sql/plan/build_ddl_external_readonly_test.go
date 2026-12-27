@@ -62,7 +62,7 @@ func durableExternalCreateSQL(t *testing.T, ddl string) string {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	p, err := BuildPlan(ctx, stmt, false, nil)
 	require.NoError(t, err)
 	for _, def := range p.GetDdl().GetCreateTable().GetTableDef().GetDefs() {
@@ -180,7 +180,7 @@ func TestBuildTruncateReadOnlyFileExternalRejectedAcrossDurableShapes(t *testing
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.objects[shape.tableName] = &ObjectRef{SchemaName: "tpch", ObjName: shape.tableName}
 			ctx.tables[shape.tableName] = externalTableDef(shape.tableName, shape.createSQL)
 
@@ -208,7 +208,7 @@ func TestBuildTruncateWritableFileExternalOptionShapeKeepsDedicatedError(t *test
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["wo"] = &ObjectRef{SchemaName: "tpch", ObjName: "wo"}
 	ctx.tables["wo"] = externalTableDef("wo", createSQL)
 
@@ -248,7 +248,7 @@ func TestBuildTruncateKafkaExternalTableKeepsNoOpPlan(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["ext_kafka"] = &ObjectRef{SchemaName: "tpch", ObjName: "ext_kafka"}
 	ctx.tables["ext_kafka"] = newKafkaEnvelopeExternalTable("ext_kafka")
 
@@ -276,7 +276,7 @@ func TestBuildAlterReadOnlyFileExternalReportsAlterContractAcrossShapes(t *testi
 				require.NoError(t, err)
 				defer stmt.Free()
 
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				ctx.objects[shape.tableName] = &ObjectRef{SchemaName: "tpch", ObjName: shape.tableName}
 				ctx.tables[shape.tableName] = externalTableDef(shape.tableName, shape.createSQL)
 
@@ -296,7 +296,7 @@ func TestBuildAlterKafkaExternalTableKeepsExistingError(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["ext_kafka"] = &ObjectRef{SchemaName: "tpch", ObjName: "ext_kafka"}
 	ctx.tables["ext_kafka"] = newKafkaEnvelopeExternalTable("ext_kafka")
 
@@ -320,7 +320,7 @@ func TestBuildAlterReadOnlyFileExternalDelegatesIndexSubactions(t *testing.T) {
 				require.NoError(t, err)
 				defer stmt.Free()
 
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				ctx.objects[shape.tableName] = &ObjectRef{SchemaName: "tpch", ObjName: shape.tableName}
 				def := externalTableDef(shape.tableName, shape.createSQL)
 				ctx.tables[shape.tableName] = def

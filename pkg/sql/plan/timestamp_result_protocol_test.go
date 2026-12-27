@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 		for oid, inputType := range []types.T{types.T_date, types.T_datetime, types.T_timestamp, types.T_varchar, types.T_char} {
 			for _, legacy := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s/%s/legacy%t", zone, inputType, legacy), func(t *testing.T) {
-					proc := newPlanTestProcess(t)
+					proc := testutil.NewPlanProcess(t)
 					proc.GetSessionInfo().TimeZone = zone
 					dt, err := types.ParseDatetime("2024-02-29 12:34:56.123456", 6)
 					require.NoError(t, err)
@@ -107,7 +108,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 }
 
 func TestTimestampRejectsMismatchedSerializedResults(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, oid := range []int32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10} {
 		want := types.T_datetime
 		if oid >= 5 {
@@ -123,7 +124,7 @@ func TestTimestampRejectsMismatchedSerializedResults(t *testing.T) {
 }
 
 func TestTimestampPersistedAdmissionAndFoldedView(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	keys := []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor}
@@ -212,7 +213,7 @@ func TestCTASPopulationProtocolSurvivesQueryReleaseAndFolding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, prepared := range []bool{false, true} {
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
@@ -245,7 +246,7 @@ func TestCTASPopulationProtocolSurvivesQueryReleaseAndFolding(t *testing.T) {
 }
 
 func TestCTASPopulationProtocolSurvivesStoredViewExpansion(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := moruntime.ServiceRuntime(ctx.GetProcess().GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor} {
 		old, exists := rt.GetGlobalVariables(key)

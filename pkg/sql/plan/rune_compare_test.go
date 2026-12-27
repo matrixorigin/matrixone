@@ -53,7 +53,7 @@ func isBareRuneColumn(e *plan.Expr, oid types.T) bool {
 // it can hold binds as RuneX op RuneX, the literal packed and the column not
 // cast (D6), for every comparison operator and IN.
 func TestRuneComparisonBindsNatively(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, c := range []struct {
 		where string
 		col   types.T
@@ -101,7 +101,7 @@ func TestRuneComparisonBindsNatively(t *testing.T) {
 // TestRuneComparisonPromotes: a literal a RuneX cannot hold, a VARCHAR
 // column, or a RuneX of the other kind compares as CHAR(N) / VARCHAR(N).
 func TestRuneComparisonPromotes(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, where := range []string{
 		"c1 = s",
 		"c1 = v1",
@@ -129,7 +129,7 @@ func TestRuneComparisonPromotes(t *testing.T) {
 // TestRuneAggregatesBindNatively: MIN, MAX, ANY_VALUE and COUNT take a
 // RuneX argument as it is, and MIN / MAX return it.
 func TestRuneAggregatesBindNatively(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t, "select min(c1), max(c3), any_value(v1), count(c1), count(distinct c1) from runes group by c1, v1")
 	require.NoError(t, err)
 	found := 0
@@ -157,7 +157,7 @@ func TestRuneAggregatesBindNatively(t *testing.T) {
 // longer than X binds as a native RuneX comparison with a literal it holds,
 // or as a constant.
 func TestRuneOverlongLiteralRewrite(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, c := range []struct {
 		where, op, lit string
 	}{
@@ -286,7 +286,7 @@ func castsRuneColumn(e *plan.Expr) bool {
 // TestRuneInListWithOverlongItem: an IN list item a RuneX cannot hold does
 // not make the column a string.
 func TestRuneInListWithOverlongItem(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, where := range []string{
 		"c1 in ('A', 'RR', 'N')",
 		"c1 not in ('A', 'RR', 'N')",
@@ -304,7 +304,7 @@ func TestRuneInListWithOverlongItem(t *testing.T) {
 // or as the concatenated value, binds, sorting the CHAR / VARCHAR the column
 // stands for.
 func TestRuneGroupConcatOrderKey(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"select group_concat(r_id order by c3) from runes",
 		"select group_concat(c1 order by c1 desc, r_id) from runes",
@@ -320,7 +320,7 @@ func TestRuneGroupConcatOrderKey(t *testing.T) {
 // runtime filter rejects; comparisons through a CHAR / VARCHAR promotion are
 // not proven.
 func TestRuneLiteralPredicateIsTotal(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, c := range []struct {
 		where string
 		total bool

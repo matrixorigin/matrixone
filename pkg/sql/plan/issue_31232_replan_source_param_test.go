@@ -57,7 +57,7 @@ func TestSerializedSourceParamSurvivesReplan(t *testing.T) {
 	}
 
 	t.Run("full legacy double plan", func(t *testing.T) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
@@ -82,7 +82,7 @@ func TestSerializedSourceParamSurvivesReplan(t *testing.T) {
 	})
 
 	t.Run("binder replay sequence", func(t *testing.T) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
@@ -134,7 +134,7 @@ func TestSerializedSourceParamSurvivesUserVariableReplan(t *testing.T) {
 		const legacySQL = "LOAD DATA INLINE FORMAT='csv', DATA='1,keep\\n2,sentinel\\n' " +
 			"INTO TABLE nation FIELDS TERMINATED BY ',' (n_nationkey, n_regionkey, n_name, @v) " +
 			"SET n_comment=NULLIF(@v,'sentinel')"
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmt, err := mysql.ParseOne(t.Context(), legacySQL, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
@@ -247,7 +247,7 @@ func TestSerializedSourceParamSurvivesUserVariableReplan(t *testing.T) {
 	t.Run("binder replay sequence keeps the assignment rebindable", func(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, true)
 				stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()

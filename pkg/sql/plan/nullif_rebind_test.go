@@ -71,7 +71,7 @@ func TestInitNullMapRebindReturnsSameRules(t *testing.T) {
 }
 
 func TestExternalNullMapSurvivesPlanRebuild(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"create external table xt(a varchar(20),b varchar(20)) infile{'filepath'='ignored.csv'} fields terminated by ',' set a=nullif(a,'null'),a=nullif(a,''),b=nullif(b,'nil')", 1)
 	require.NoError(t, err)

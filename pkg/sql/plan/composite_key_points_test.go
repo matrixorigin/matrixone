@@ -27,11 +27,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCompositePointCandidate(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	table := makeExprOptThreePartCompositeSortKeyTableDef()
 	delete(table.Name2ColIndex, table.Pkey.PkeyColName)
 	table.Cols[3].Name = catalog.CPrimaryKeyColName
@@ -362,7 +363,7 @@ func TestCompositePointPreparedValueBudget(t *testing.T) {
 		{name: "normal cast preserves binary bytes", value: []byte{0xff, 0}, castWidth: 3, want: 7, wantAdmit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer params.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(params, tc.value, tc.null, proc.Mp()))
@@ -391,7 +392,7 @@ func TestCompositePointPreparedValueBudget(t *testing.T) {
 		})
 	}
 	t.Run("missing execution binding", func(t *testing.T) {
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		typ := types.T_varchar.ToType()
 		param := &pb.Expr{Typ: makePlan2Type(&typ), Expr: &pb.Expr_P{P: &pb.ParamRef{Pos: 0}}}
 		_, ok := compositePointValueSize(context.Background(), proc, param)
@@ -470,7 +471,7 @@ func TestCompositePointSerialBindingPreservesPreparedState(t *testing.T) {
 func TestCompositePointFrozenSources(t *testing.T) {
 	for _, change := range []string{"none", "selected ordinal", "unselected ordinal", "unselected cast", "unselected overwidth", "literal provenance"} {
 		t.Run(change, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			table := makeExprOptThreePartCompositeSortKeyTableDef()
 			delete(table.Name2ColIndex, table.Pkey.PkeyColName)
 			table.Cols[3].Name = catalog.CPrimaryKeyColName
@@ -575,7 +576,7 @@ func TestCompositePointRejectsFallibleUnselectedEquality(t *testing.T) {
 		want  bool
 	}{{"abc", true}, {"abcd", false}} {
 		t.Run(tc.value, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer params.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
@@ -622,8 +623,8 @@ func TestCompositePointFallbackPreservesPreparedPlanCache(t *testing.T) {
 		{name: "forced secondary null", sql: "select a,b from index_hint_t force index(uk_ab) where a=? and b='abc' and ((b=? and id=?) or (b=? and id=?))", params: 5, indexed: true, nullLast: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			mock := NewMockOptimizer(true, proc)
+			proc := testutil.NewPlanProcess(t)
+			mock := NewMockOptimizer(proc)
 			addPrimaryPrefixIndexTableForTest(mock)
 			table := mock.ctxt.tables["index_hint_t"]
 			for i := range 3 {
@@ -676,7 +677,7 @@ func TestCompositePointFallbackPreservesPreparedPlanCache(t *testing.T) {
 }
 
 func TestCompositePointProposalRevalidation(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	newProposal := func(t *testing.T) (*QueryBuilder, *compositePointCapture, *pb.Node) {
 		t.Helper()
 		table := makeExprOptThreePartCompositeSortKeyTableDef()

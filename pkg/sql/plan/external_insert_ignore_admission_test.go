@@ -36,7 +36,7 @@ import (
 // a INT NOT NULL. The mock catalog's built-in NATION table is the SELECT source.
 func newExtIgnoreAdmissionMock(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	newTarget := func(name string, tblId uint64, externSQL string) *planpb.TableDef {
 		def := &planpb.TableDef{

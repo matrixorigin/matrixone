@@ -81,7 +81,7 @@ func (c stringColumn) builder(t *testing.T) (*QueryBuilder, *pb.StatsInfo) {
 	}
 	cache := NewStatsCache()
 	cache.Set(7, stats)
-	ctx := &recursiveStepContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), cache: cache}
+	ctx := &recursiveStepContext{MockCompilerContext: newTestCompiler(t, true), cache: cache}
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	builder.tag2Table[1] = table
 	return builder, stats

@@ -100,7 +100,7 @@ func TestCTECommonConsumerTopNHoisted(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -123,7 +123,7 @@ func TestCTECommonConsumerTopNHoisted(t *testing.T) {
 }
 
 func TestCTECommonConsumerTopNHoistedOrderContract(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, cteCommonTopNProducer+`select sum(m) from (
 		(select m from c order by m desc, l_suppkey limit 5) union all
 		(select m from c order by m desc, l_suppkey limit 5)) u`)
@@ -196,7 +196,7 @@ func TestCTECommonConsumerTopNNotHoisted(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -229,7 +229,7 @@ func TestCTECommonConsumerTopNReaderProjection(t *testing.T) {
 		{name: "llm chat", sql: query(`llm_chat('echo', '', '', '', cast(m as varchar(20))) q`, `m+0, l_suppkey`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -253,7 +253,7 @@ func TestCTECommonConsumerTopNProjectionIsTotal(t *testing.T) {
 	project := func(exprs ...*planpb.Expr) *planpb.Node {
 		return &planpb.Node{NodeType: planpb.Node_PROJECT, BindingTags: []int32{5}, ProjectList: exprs}
 	}
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	require.True(t, builder.cteConsumerProjectionIsTotal(project()))
 	require.True(t, builder.cteConsumerProjectionIsTotal(project(
 		GetColExpr(typ, 3, 0), makePlan2Int64ConstExprWithType(1))))
@@ -263,7 +263,7 @@ func TestCTECommonConsumerTopNProjectionIsTotal(t *testing.T) {
 }
 
 func TestCTECommonConsumerTopNSQLCalcFoundRows(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, cteCommonTopNProducer+`select sql_calc_found_rows sum(m) from (
 		(select l_suppkey, m from c order by m+0, l_suppkey limit 8) union all
 		(select l_suppkey, m from c order by m+0, l_suppkey limit 8)) u`)
@@ -455,7 +455,7 @@ func TestCTECommonConsumerTopNProducerPublishesColumns(t *testing.T) {
 			(select l_suppkey, m, dsc from c order by m+0, l_suppkey limit ` + secondLimit + `)) u`
 	}
 	plan := func(sql string) *planpb.Query {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		logicPlan, err := runOneStmt(mock, t, sql)
 		require.NoError(t, err)
 		return logicPlan.GetQuery()

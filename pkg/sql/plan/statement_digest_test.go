@@ -71,7 +71,7 @@ func TestStatementDigestProvenance(t *testing.T) {
 }
 
 func testDigestProvenance(t *testing.T, name string, id int32, otherName string) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	extractDigestFunc := func(p *planpb.Plan) *planpb.Function {
 		t.Helper()

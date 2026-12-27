@@ -33,7 +33,7 @@ func TestRollupDerivedFilterPushdownRespectsGroupingFlag(t *testing.T) {
 		{name: "is not null", predicate: "grp is not null", filterName: "isnotnull"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			useLegacyGroupingSetPlan(t, mock)
 			logicPlan, err := runOneStmt(mock, t, `
 				select grp, total
@@ -80,7 +80,7 @@ func TestRollupComputedOutputFilterPushdown(t *testing.T) {
 		{"mixed-active-keys", "n_regionkey+n_nationkey", "n_regionkey,n_nationkey", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setGroupingSetTestProtocol(t, mock.CurrentContext(), defines.MORPCVersion49)
 			// Exercise the supported static path at the current protocol. No
 			// superseded shared-plan branch nodes participate in these assertions.
@@ -149,7 +149,7 @@ func TestRollupMultiColumnFilterPushdownRespectsEachBranch(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			useLegacyGroupingSetPlan(t, mock)
 			logicPlan, err := runOneStmt(mock, t, `
 				select grp1, grp2, total
@@ -231,7 +231,7 @@ func TestAggFilterPushdownConservativelyKeepsUnsafeGroupRefs(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+			builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, true), false, false)
 			scanTag := builder.GenNewBindTag()
 			groupTag := builder.GenNewBindTag()
 			aggregateTag := builder.GenNewBindTag()
@@ -269,7 +269,7 @@ func TestAggFilterPushdownConservativelyKeepsUnsafeGroupRefs(t *testing.T) {
 }
 
 func TestAggFilterPushdownWithoutGroupingFlagsKeepsLegacyPath(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select grp
 		from (select distinct n_comment as grp from nation) as distinct_rows
 		where grp is null`)

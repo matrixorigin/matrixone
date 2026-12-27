@@ -35,6 +35,7 @@ import (
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
@@ -156,7 +157,7 @@ func TestGetOpAndToAccountIDNormalizesMissingNamedSnapshot(t *testing.T) {
 	ctx := context.Background()
 
 	resolverContext := &cloneSnapshotResolutionCompilerContext{
-		MockCompilerContext: plan2.NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t)),
 		ctx:                 ctx,
 		resolveErr:          moerr.NewInternalErrorf(ctx, "find 0 snapshot records by name(%s), expect only 1", snapshotName),
 	}

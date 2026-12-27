@@ -219,7 +219,7 @@ func TestTableFunctionDisplayName(t *testing.T) {
 }
 
 func TestPushdownLimitToCallbackUdtf(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, false), false, true)
 	u64 := MakePlan2Uint64ConstExprWithType
 	newPlan := func(args ...*plan.Expr) (scan, project *plan.Node) {
 		scan = &plan.Node{

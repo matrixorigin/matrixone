@@ -31,7 +31,7 @@ import (
 func aggregateMembershipTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	k := plan.Type{Id: int32(types.T_int32), NotNullable: true}
@@ -142,7 +142,7 @@ func TestAggregateMembershipRejectsUnsafeOrUnprofitableDomains(t *testing.T) {
 
 func TestOrdinaryScanPreservesIntegerRangeFilterOrder(t *testing.T) {
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	part := ctx.tables["part"]
 	ctx.statsCache.Set(part.TblId, &statsinfo.StatsInfo{
@@ -238,7 +238,7 @@ func TestAggregateMembershipSQLReachability(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+				MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 			}}
 			partRows := tc.partRows
 			if partRows == 0 {

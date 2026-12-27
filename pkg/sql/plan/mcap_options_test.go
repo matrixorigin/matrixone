@@ -157,7 +157,7 @@ func TestMCAPExternalPersistenceAndShow(t *testing.T) {
 		{"old_parquet", `infile {'filepath'='dir/*.parquet','format'='parquet'}`, "dir/*.parquet", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
 			build := func(sql string) *TableDef {
 				stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
@@ -205,7 +205,7 @@ func TestMCAPSnapshotTarget(t *testing.T) {
 }
 
 func TestMCAPExternalSyntheticColumns(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	const table = "mcap_external"
 	ctx.objects[table] = &ObjectRef{DbName: "tpch", ObjName: table, Obj: 4344}
 	ctx.tables[table] = externalTableDef(table, durableExternalCreateSQL(t,
@@ -234,7 +234,7 @@ func TestMCAPExternalSyntheticColumns(t *testing.T) {
 }
 
 func TestMCAPExternalRowCountProjection(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name, options string
 	}{

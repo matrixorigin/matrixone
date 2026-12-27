@@ -69,7 +69,7 @@ func TestSecondaryUniqueLeftJoinElimination(t *testing.T) {
 		{name: "hash proof hint", hint: "determineHashOnPK=1", keepJoin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			left := mock.ctxt.tables["composite_unique_in_t"]
 			right := DeepCopyTableDef(left, true)
@@ -193,7 +193,7 @@ func TestSecondaryUniqueLeftJoinRejectsUnexpectedBoundState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			table := mock.ctxt.tables["composite_unique_in_t"]
 			setSecondaryUniqueJoinHiddenPrimaryKey(table)

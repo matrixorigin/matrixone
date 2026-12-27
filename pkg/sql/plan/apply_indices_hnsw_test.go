@@ -68,7 +68,7 @@ func makeConsistentHnswMultiTableIndexForTest(indexName, idxAlgoParams string, p
 
 // Early rejection is read-only and needs one planner process for all cases.
 func TestPrepareHnswIndexContextRejectsUnsupportedInputs(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	distance := &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}
 	cases := []struct {
 		name   string
@@ -163,7 +163,7 @@ func TestPrepareHnswIndexContextRejectsUnsupportedInputs(t *testing.T) {
 
 // TestPrepareHnswIndexContext_ArgsNotFound tests the case where getArgsFromDistFn returns found=false
 func TestPrepareHnswIndexContext_ArgsNotFound(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	// Create a scan node with proper table def
 	scanNode := &plan.Node{
@@ -231,7 +231,7 @@ func TestPrepareHnswIndexContext_ArgsNotFound(t *testing.T) {
 
 // TestPrepareHnswIndexContext_ResolveVariableError tests the case where ResolveVariable returns an error
 func TestPrepareHnswIndexContext_ResolveVariableError(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -311,7 +311,7 @@ func TestPrepareHnswIndexContext_ResolveVariableError(t *testing.T) {
 
 // TestPrepareHnswIndexContext_Success tests the successful case where all conditions are met
 func TestPrepareHnswIndexContext_Success(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -402,7 +402,7 @@ func TestPrepareHnswIndexContext_Success(t *testing.T) {
 }
 
 func TestApplyIndicesForSortUsingHnswKeepsFiltersOnScan(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -547,7 +547,7 @@ func TestApplyIndicesForSortUsingHnswKeepsFiltersOnScan(t *testing.T) {
 // given limit and returns the index search node.
 func applyHnswAndGetSearchNode(t *testing.T, limit *plan.Expr) *plan.Node {
 	t.Helper()
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -719,7 +719,7 @@ func TestPrepareHnswIndexContext_DifferentDistanceFunctions(t *testing.T) {
 				return
 			}
 
-			baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			baseMockCtx := newTestCompiler(t, true)
 			mockCtx := &customMockCompilerContext{
 				MockCompilerContext: baseMockCtx,
 				resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -787,7 +787,7 @@ func TestPrepareHnswIndexContext_DifferentDistanceFunctions(t *testing.T) {
 // returns nil for vector-search variables it does not carry; the planner must
 // fall back to the default instead of panicking on .(int64) (issue #29147).
 func TestResolveInt64VariableNilFallsBackToDefault(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	var value any
 	var resolveErr error
 	mockCtx := &customMockCompilerContext{
@@ -821,7 +821,7 @@ func TestResolveInt64VariableNilFallsBackToDefault(t *testing.T) {
 // nil falls back to the default, a float64 passes through, an int64 widens, and any
 // other type / a resolver error surfaces an error instead of panicking.
 func TestResolveFloat64VariableTypes(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	var value any
 	var resolveErr error
 	mockCtx := &customMockCompilerContext{
@@ -921,7 +921,7 @@ func TestDedupTargetScanIsNarrow(t *testing.T) {
 		"replace into constraint_test.emp values (1, 'a', 'b', 1, '2020-01-01', 1.0, 1.0, 1)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			query := p.GetQuery()
 			dedups := 0
@@ -958,7 +958,7 @@ func TestScanOfSomeColumnsReadsColumnRanges(t *testing.T) {
 		{"select * from constraint_test.emp", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			scans := 0
 			for _, n := range p.GetQuery().Nodes {
@@ -1030,7 +1030,7 @@ func TestHnswExactThreshold(t *testing.T) {
 		{"ratio 1: every member", 1, 1e7, 10000000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			ctx.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 				if name == "vector_membership_ratio" {
 					return tc.ratio, nil

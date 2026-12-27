@@ -147,7 +147,7 @@ func TestTableDumpDDLColumnScopeBindings(t *testing.T) {
 		{"default_nullable", "a bigint,g bigint default (a+1)", "a", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			sql := "create table ddl_scope(" + tc.declarations + ")"
 			created := tableDumpDDLCreate(t, ctx, sql)
 			createdBefore := proto.Clone(created)
@@ -199,7 +199,7 @@ func TestTableDumpDDLColumnScopeBindings(t *testing.T) {
 }
 
 func TestTableDumpDDLColumnScopeRejectsForgedTrees(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	sql := func(expression string) string {
 		return "create table ddl_scope(a bigint not null,g bigint generated always as (" + expression + ") stored)"
 	}

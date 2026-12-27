@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,8 +46,8 @@ func TestBinaryLiteralNumericContextThroughPlanner(t *testing.T) {
 		{"select if(x'30', 1, 2), if('0', 1, 2)", []string{"1", "2"}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			p, err := runOneStmt(NewMockOptimizer(false, proc), t, tc.sql)
+			proc := testutil.NewPlanProcess(t)
+			p, err := runOneStmt(NewMockOptimizer(proc), t, tc.sql)
 			require.NoError(t, err)
 			query := p.GetQuery()
 			projections := query.Nodes[query.Steps[query.MainOutputStep()]].ProjectList

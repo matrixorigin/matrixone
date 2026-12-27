@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,7 +55,7 @@ func tableDumpBinaryOverloads(expr *planpb.Expr) (overloads []int32) {
 }
 
 func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	fresh := buildTableDumpBinaryTableDef(t, compiler)

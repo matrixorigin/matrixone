@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -208,8 +209,8 @@ func TestSetStorageConditionsExemptFromBooleanContracts(t *testing.T) {
 
 	// The consumption gate stays open in both session modes for a SET-only
 	// catalog definition - the r8 parity contract for existing catalogs.
-	mysqlProc := newPlanTestProcess(t)
-	nativeProc := newPlanTestProcess(t)
+	mysqlProc := testutil.NewPlanProcess(t)
+	nativeProc := testutil.NewPlanProcess(t)
 	nativeProc.GetSessionInfo().MatrixOneNativeMode = true
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), mysqlProc, tableDefOwner(setIF(), setStorageBoolCastExpr())))
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, tableDefOwner(setIF(), setStorageBoolCastExpr())))

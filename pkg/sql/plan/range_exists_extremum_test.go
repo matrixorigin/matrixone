@@ -31,7 +31,7 @@ import (
 
 func rangeExistsTestContext(t *testing.T, outerRows, innerRows float64, oid types.T) *groupingSetStatsCompilerContext {
 	t.Helper()
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	ctx := &groupingSetStatsCompilerContext{MockCompilerContext: mock, statsCache: NewStatsCache()}
 	for i, name := range []string{"range_outer", "range_inner"} {
 		id := uint64(341240 + i)

@@ -110,7 +110,7 @@ func TestDateNumericSerializedExecution(t *testing.T) {
 }
 
 func TestDateNumericPersistedAdmissionAndFoldedView(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	oldVersion, hadVersion := rt.GetGlobalVariables(moruntime.MOProtocolVersion)

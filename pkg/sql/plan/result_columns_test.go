@@ -151,7 +151,7 @@ func TestGetResultColumnsFromPlanPreservesReorderedConstraintMetadata(t *testing
 }
 
 func TestGetResultColumnsFromPlanCarriesJoinedColumnMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicalPlan, err := runOneStmt(mock, t,
 		"select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey")
 	require.NoError(t, err)
@@ -164,7 +164,7 @@ func TestGetResultColumnsFromPlanCarriesJoinedColumnMetadata(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanClearsNotNullForOuterJoinedColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicalPlan, err := runOneStmt(mock, t,
 		"select r.r_regionkey from nation n left join region r on n.n_regionkey = r.r_regionkey")
 	require.NoError(t, err)
@@ -177,7 +177,7 @@ func TestGetResultColumnsFromPlanClearsNotNullForOuterJoinedColumn(t *testing.T)
 }
 
 func TestGetResultColumnsFromPlanCarriesOriginMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicalPlan, err := runOneStmt(mock, t,
 		"select n.n_nationkey as key_alias from nation as n")
 	require.NoError(t, err)
@@ -198,7 +198,7 @@ func TestGetResultColumnsFromPlanCarriesOriginMetadata(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanLeavesComputedOriginEmpty(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicalPlan, err := runOneStmt(mock, t,
 		"select n.n_nationkey + 1 as derived_key from nation as n")
 	require.NoError(t, err)
@@ -212,7 +212,7 @@ func TestGetResultColumnsFromPlanLeavesComputedOriginEmpty(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanPreservesBooleanExpressionKind(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -245,7 +245,7 @@ func TestGetResultColumnsFromPlanPreservesBooleanExpressionKind(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanPreservesJoinedBooleanProvenance(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, barrier := range []string{"distinct", "group by"} {
 		for _, nativeSide := range []string{"a", "b"} {
 			for _, join := range []string{"cross join", "inner join", "left join", "right join"} {
@@ -352,7 +352,7 @@ func TestResultColumnJoinRouteUsesOwningChildOutput(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanPreservesStoredBooleanBesideWindowResult(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
 	require.NoError(t, err)
@@ -364,7 +364,7 @@ func TestGetResultColumnsFromPlanPreservesStoredBooleanBesideWindowResult(t *tes
 }
 
 func TestGetResultColumnsFromPlanPreservesComputedStackedWindowResult(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	p, err := runOneStmt(mock, t,
 		"select first_value(with_grant_option) over (order by role_id), "+
 			"max(with_grant_option is null) over (), "+
@@ -380,7 +380,7 @@ func TestGetResultColumnsFromPlanPreservesComputedStackedWindowResult(t *testing
 }
 
 func TestGetResultColumnsFromPlanPreservesTwoWindowOutputOrder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name string
 		sql  string

@@ -34,7 +34,7 @@ func roundtripAdmittedOptionCTAS(t *testing.T, optionSuffix, serializedMust stri
 	require.NoError(t, err, sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.NotEmpty(t, createSQL, sql)
 	require.Contains(t, createSQL, serializedMust, createSQL)
@@ -317,7 +317,7 @@ func TestCTASAllAdmittedOptionsCombinedRoundtrip(t *testing.T) {
 	require.NoError(t, err, sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	for _, must := range []string{
 		"compression = 'zlib'", "encryption = 'Y'", "delay_key_write = 1",
@@ -378,7 +378,7 @@ func TestPlainCreateAdmittedOptionLiteralRoundtrip(t *testing.T) {
 	require.NoError(t, err, sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.Contains(t, createSQL, "compression = 'zlib'", createSQL)
 	reStmt, reErr := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)

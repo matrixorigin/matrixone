@@ -84,7 +84,7 @@ func nestedResultColumnCTEPlan(t testing.TB, expression string, depth int) *pb.P
 	for level := 1; level <= depth; level++ {
 		ctes = append(ctes, fmt.Sprintf("c%d AS (SELECT n FROM c%d UNION ALL SELECT n FROM c%d)", level, level-1, level-1))
 	}
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	p, err := runOneStmt(newTestOptimizer(t), t,
 		"WITH "+strings.Join(ctes, ",")+fmt.Sprintf(" SELECT n FROM c%d", depth))
 	require.NoError(t, err)
 	return p
@@ -152,7 +152,7 @@ func BenchmarkBooleanJoinClassification(b *testing.B) {
 				outputs[i] = fmt.Sprintf("a.p%d", i)
 			}
 			sql := "SELECT " + strings.Join(outputs, ",") + ",b.flag FROM (SELECT DISTINCT " + strings.Join(projections, ",") + " FROM mo_catalog.mo_role_privs) a CROSS JOIN (SELECT DISTINCT with_grant_option flag FROM mo_catalog.mo_role_privs) b"
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(b)), b, sql)
+			p, err := runOneStmt(newTestOptimizer(b), b, sql)
 			require.NoError(b, err)
 			query := p.GetQuery()
 			joinID := int32(-1)

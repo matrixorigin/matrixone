@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +82,7 @@ func registerDefaultFuncTestTable(t *testing.T, mock *MockOptimizer, createSQL s
 }
 
 func TestDefaultFunctionSignedLiterals(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, `CREATE TABLE signed_t (
 		a INT DEFAULT -1, b INT DEFAULT (-1), c INT DEFAULT ((-1)),
 		d INT DEFAULT +7, e INT DEFAULT (+7),
@@ -163,7 +164,7 @@ func TestDefaultFunctionLegacySignedLiterals(t *testing.T) {
 }
 
 func TestDefaultFunctionBindAndPlan(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, `
 		CREATE TABLE def_t (
 			id INT PRIMARY KEY AUTO_INCREMENT,
@@ -332,8 +333,8 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 	})
 
 	t.Run("materialized string functions follow strict mode", func(t *testing.T) {
-		proc := newPlanTestProcess(t)
-		opt := NewMockOptimizer(false, proc)
+		proc := testutil.NewPlanProcess(t)
+		opt := NewMockOptimizer(proc)
 		for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
 			proc.SetResolveVariableFunc(func(name string, system, global bool) (any, error) {
 				if name == "sql_mode" {
@@ -995,7 +996,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 }
 
 func TestDefaultFunctionExternalTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, `CREATE EXTERNAL TABLE ext_defaults (
 		id INT NOT NULL, label VARCHAR(255) DEFAULT 'style', n INT
 	) INFILE {'filepath'='ignored.csv'}`)
@@ -1049,7 +1050,7 @@ func TestDefaultFunctionExternalTable(t *testing.T) {
 }
 
 func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name       string
 		tableName  string
@@ -1224,7 +1225,7 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 }
 
 func TestGeneratedDefaultPrimaryKeyNullability(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct{ name, sql string }{
 		{"table key", "CREATE TABLE t (a INT, g INT AS (DEFAULT(a)) STORED, PRIMARY KEY(a))"},
 		{"inline key", "CREATE TABLE t (a INT PRIMARY KEY, g INT AS (DEFAULT(a)) STORED)"},
@@ -1281,7 +1282,7 @@ func TestGeneratedDefaultPrimaryKeyNullability(t *testing.T) {
 }
 
 func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	var containsFuncName func(*planpb.Expr, string) bool
 	containsFuncName = func(e *planpb.Expr, name string) bool {
@@ -1464,7 +1465,7 @@ func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
 
 func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 	t.Run("string literal null vs SQL NULL default forces COPY both directions", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 
 		registerDefaultFuncTestTable(t, mock, `
 			CREATE TABLE gen_str_null_t (
@@ -1506,7 +1507,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 	})
 
 	t.Run("unrelated ALTER preserves existing bound generated expression", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		divInc := int64(10)
 		mock.ctxt.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
 			if system && name == "div_precision_increment" {
@@ -1561,7 +1562,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 	})
 
 	t.Run("INSERT UNION ALL resolves SET domains per column", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_union_t (id INT PRIMARY KEY, s SET('a','1') DEFAULT 'a', e SET('', 'a') DEFAULT 1)")
 		mock.ctxt.tables["set_union_t"].TableType = catalog.SystemOrdinaryRel
 		for _, tc := range []struct {
@@ -1590,7 +1591,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 	})
 
 	t.Run("INSERT IGNORE SELECT preserves empty-member SET bitmap 1 for DEFAULT(s)", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_ign_sel_t (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1)")
 		mock.ctxt.tables["set_ign_sel_t"].TableType = catalog.SystemOrdinaryRel
 
@@ -1648,7 +1649,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 	})
 
 	t.Run("INSERT SELECT UNION deduplicates ENUM via display semantics", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_union_src (id INT PRIMARY KEY, e ENUM('') DEFAULT '')")
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_union_dst (id INT PRIMARY KEY, e ENUM('') DEFAULT '')")
 		mock.ctxt.tables["enum_union_src"].TableType = catalog.SystemOrdinaryRel
@@ -1684,7 +1685,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 }
 
 func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE special_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17')")
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE int_dest (a INT, b INT)")
 	for _, name := range []string{"special_src", "int_dest"} {
@@ -1752,7 +1753,7 @@ func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
 }
 
 func TestDefaultFuncEnumSetStringArithmetic(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE arithmetic_src (id INT, s SET('1','9') DEFAULT '9', e ENUM('1','9') DEFAULT '9', v VARCHAR(20))")
 	for _, expr := range []string{
 		"DEFAULT(s) + v", "v - DEFAULT(s)", "IF(id = 1, DEFAULT(s), s) * v",
@@ -1770,7 +1771,7 @@ func TestDefaultFuncEnumSetStringArithmetic(t *testing.T) {
 }
 
 func TestDefaultFuncEnumSetFieldIdentity(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE special_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17')")
 	mock.ctxt.tables["special_src"].TableType = catalog.SystemOrdinaryRel
 	const fields = "SELECT e, s, DEFAULT(e), DEFAULT(s) FROM special_src"
@@ -1803,7 +1804,7 @@ func TestDefaultFuncEnumSetFieldIdentity(t *testing.T) {
 }
 
 func TestDefaultFuncProjectedSetStorage(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE bitmap_src (id INT PRIMARY KEY, s SET('','17') DEFAULT 1)")
 	mock.ctxt.tables["bitmap_src"].TableType = catalog.SystemOrdinaryRel
 	for _, tc := range []struct {
@@ -1827,7 +1828,7 @@ func TestDefaultFuncProjectedSetStorage(t *testing.T) {
 }
 
 func TestEnumAssignmentStorage(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_src (id INT PRIMARY KEY, e ENUM('','sentinel'))")
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_dst (id INT PRIMARY KEY, e ENUM('sentinel','red'))")
 	for _, name := range []string{"enum_src", "enum_dst"} {

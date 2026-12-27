@@ -31,7 +31,7 @@ func TestSelectPlanStructure(t *testing.T) {
 		require.True(t, strings.HasSuffix(expr.GetCol().Name, "."+name), expr.GetCol().Name)
 		require.Equal(t, int32(typ), expr.Typ.Id)
 	}
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct{ name, sql string }{
 		{"single_column", "SELECT l_orderkey FROM lineitem"},
 		{"repeated_column", "SELECT l_orderkey, l_orderkey FROM lineitem"},

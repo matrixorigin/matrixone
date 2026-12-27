@@ -73,7 +73,7 @@ func TestDropColumnPreservesIndexKeyPartOrder(t *testing.T) {
 		{keyParts: "a DESC, b ASC", want: "A"},
 	} {
 		t.Run(tc.keyParts, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			p, err := runOneStmt(mock, t, "CREATE TABLE drop_order (id INT PRIMARY KEY, a INT, b INT, "+
 				"KEY gone1(a DESC), UNIQUE KEY gone2(a DESC), KEY k("+tc.keyParts+"), UNIQUE KEY ku("+tc.keyParts+"))")
 			require.NoError(t, err)
@@ -106,7 +106,7 @@ func TestDropColumnThenChangePreservesSurvivingIndexPrefix(t *testing.T) {
 		{keyParts: "a(2), b(3)"},
 	} {
 		t.Run(tc.keyParts, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			source, err := buildTestCreateTableStmt(mock, "CREATE TABLE drop_prefix "+
 				"(id INT PRIMARY KEY, a VARCHAR(10), b VARCHAR(10), KEY k("+tc.keyParts+"))")
 			require.NoError(t, err)
@@ -122,7 +122,7 @@ func TestDropColumnThenChangePreservesSurvivingIndexPrefix(t *testing.T) {
 			alter := built.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			// The COPY executor reconstructs the index by replaying this DDL.
-			replayed, err := buildTestCreateTableStmt(NewMockOptimizer(false, newPlanTestProcess(t)), alter.GetCreateTmpTableSql())
+			replayed, err := buildTestCreateTableStmt(newTestOptimizer(t), alter.GetCreateTmpTableSql())
 			require.NoError(t, err)
 			for _, def := range []*TableDef{alter.GetCopyTableDef(), replayed} {
 				require.Len(t, def.Indexes, 1)
@@ -298,7 +298,7 @@ func TestLowPrecisionFloatKeyParts(t *testing.T) {
 		require.NoError(t, checkPrimaryKeyPartType(ctx, plan.Type{Id: int32(id)}, "k"))
 	}
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, typ := range []string{"bf16", "float16", "float8", "float4"} {
 		for _, sql := range []string{
 			"create table lp (k " + typ + " primary key, v int)",

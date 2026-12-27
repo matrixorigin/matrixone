@@ -36,7 +36,7 @@ func rewriteIvfflatProjectingTitle(t *testing.T, includedColumns []string) (*Que
 // title = 'x'] ORDER BY l2_distance(v, '[1,1,1]') LIMIT 10, with the filter pushed down
 // to the search when filtered.
 func rewriteIvfflat(t *testing.T, includedColumns []string, filtered bool) (*QueryBuilder, *plan.Node) {
-	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, false)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {

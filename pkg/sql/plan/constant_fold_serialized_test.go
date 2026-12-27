@@ -95,7 +95,7 @@ func TestWideExplicitConstantConsumers(t *testing.T) {
 		"id<(select cast(3 as decimal(65,1)))",
 	} {
 		t.Run(predicate, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
 			require.NoError(t, err)
@@ -107,7 +107,7 @@ func TestWideExplicitConstantConsumers(t *testing.T) {
 func TestDecimal256ConstantFoldBoundaries(t *testing.T) {
 	for _, api := range []string{"public", "rule"} {
 		t.Run(api, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
 			wide := types.New(types.T_decimal256, 65, 1)
@@ -296,7 +296,7 @@ func TestOptimizerConstantFoldsNegativeSecToTime(t *testing.T) {
 	stmt, err := mysql.ParseOne(t.Context(), "select sec_to_time(-2378)", 1)
 	require.NoError(t, err)
 
-	query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+	query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, query.Steps)
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -434,7 +434,7 @@ func TestOptimizerPreservesByteIdenticalSerializedProvenance(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
 			require.NoError(t, err)
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			require.NotEmpty(t, query.Steps)
 			root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -470,7 +470,7 @@ func TestOptimizerPreservesSerializedListProvenance(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
 			require.NoError(t, err)
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			literalVecExpr := findFirstLiteralVecExpr(query)
@@ -506,7 +506,7 @@ func TestOptimizerDoesNotTreatSerializedProvenanceAsFilterValue(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			seenScan := false
@@ -633,7 +633,7 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 }
 
 func TestConstantFoldPreservesExplicitCastSource(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := mysql.ParseOne(t.Context(), "select cast('x' as char)", 1)
 	require.NoError(t, err)
 	pl, err := BuildPlan(ctx, stmt, false, nil)
@@ -691,7 +691,7 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
 			require.NoError(t, err)
 			pl, err := BuildPlan(ctx, stmt, false, nil)
@@ -737,7 +737,7 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 }
 
 func TestConstantFoldDynamicIPFunctionLosesFunctionNode(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := mysql.ParseOne(t.Context(), "select inet_ntoa('1.6')", 1)
 	require.NoError(t, err)
 	defer stmt.Free()

@@ -29,6 +29,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -238,7 +239,7 @@ func TestLoadCommentIgnorePlanEntries(t *testing.T) {
 		t.Run(fmt.Sprintf("legacy%v", legacy), func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "data.csv")
 			require.NoError(t, os.WriteFile(file, []byte("#note\n1\n2\n3\n"), 0600))
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
 			ctx := NewMockCompilerContext(true, proc)
 			ctx.SetContext(t.Context())

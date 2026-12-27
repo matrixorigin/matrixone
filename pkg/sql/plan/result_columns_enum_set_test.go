@@ -125,7 +125,7 @@ func TestEnumSetResultMetadataDoesNotRestoreSchemaSource(t *testing.T) {
 }
 
 func TestProtoP305ResultColumnOriginAndMultipleKey(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["c_p3_meta_5"] = &pb.ObjectRef{SchemaName: "tpch", Obj: 9010, ObjName: "c_p3_meta_5"}
 	mock.ctxt.tables["c_p3_meta_5"] = &pb.TableDef{
 		TblId:        9010,
@@ -538,7 +538,7 @@ func TestResultColumnMySQLKeyFlags(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.shortCharStorage {
 				mock.ctxt.SetContext(WithShortCharStorage(mock.ctxt.GetContext(), true))
 			}

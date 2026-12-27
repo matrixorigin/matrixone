@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,14 +156,14 @@ func TestSerializedIndexComparisonNormalizesOnlyLosslessBounds(t *testing.T) {
 			require.Equal(t, original, filter, "optional normalization must not change SQL residuals")
 		}
 	}
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	vec := MakePlan2StringVecExprWithType(proc.Mp(), "1", "2")
 	vec.Typ = planpb.Type{Id: int32(types.T_int64)}
 	require.False(t, serializedIndexInUsable(ctx, vec, vec.Typ), "physical vector metadata controls serialization")
 }
 
 func TestRegularIndexComparisonKeepsSafePrefixAndResidual(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	tag := builder.genNewBindTag()
 	idx := &IndexDef{IndexName: "idx_tenant_date", IndexAlgo: catalog.MoIndexDefaultAlgo.ToString(), IndexTableName: "__mo_idx_tenant_date", Parts: []string{"tenant", "d", "id"}, TableExist: true}
@@ -204,7 +205,7 @@ func TestRegularIndexComparisonKeepsSafePrefixAndResidual(t *testing.T) {
 }
 
 func TestDirectIndexComparisonPreservesScalarOverload(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, proc), false, true)
 	typ := planpb.Type{Id: int32(types.T_datetime), Scale: 6}
@@ -245,7 +246,7 @@ func TestCompositeKeyComparisonKeepsMixedTemporalPredicates(t *testing.T) {
 		table *planpb.TableDef
 	}{{"primary", makeExprOptCompositeSortKeyTableDef()}, {"cluster", makeExprOptCompositeClusterKeyTableDef()}} {
 		t.Run(key.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+			builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, true), false, false)
 			tag := builder.genNewBindTag()
 			key.table.Cols[1].Typ = planpb.Type{Id: int32(types.T_datetime), Scale: 6}
 			first := makeExprOptBinaryInt64Expr(t, builder.compCtx.(*MockCompilerContext), "=", makeExprOptInt64Col(tag, 0, "a"), 1)
@@ -270,7 +271,7 @@ func TestCompositeKeyComparisonKeepsMixedTemporalPredicates(t *testing.T) {
 }
 
 func TestCompositeKeyComparisonRequiresExactResidual(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	table := makeExprOptThreePartCompositeSortKeyTableDef()
@@ -315,7 +316,7 @@ func TestIndexDecimalComparisonRejectsOverflowingNormalization(t *testing.T) {
 }
 
 func TestSerializedIndexComparisonChecksFoldedStringDomain(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, oid := range []types.T{types.T_char, types.T_varchar} {
 		t.Run(oid.String(), func(t *testing.T) {
 			typ := types.New(oid, 8, 0)
@@ -333,7 +334,7 @@ func TestSerializedIndexComparisonChecksFoldedStringDomain(t *testing.T) {
 }
 
 func TestCompositeKeyOrPreservesExactArms(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	for _, oid := range []types.T{types.T_int64, types.T_varbinary} {
@@ -367,7 +368,7 @@ func TestCompositeKeyOrPreservesExactArms(t *testing.T) {
 }
 
 func TestCompositeStringRangeFlags(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	for _, prefix := range []bool{false, true} {

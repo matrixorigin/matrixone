@@ -35,7 +35,7 @@ const admissionPrefixTimestampType = types.T_timestamp
 // admission-vs-write fixtures do.
 func admissionPrefixFixtureContext(t *testing.T, ddl string) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext().(*MockCompilerContext)
+	ctx := newTestOptimizer(t).CurrentContext().(*MockCompilerContext)
 	stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
 	require.NoError(t, err)
 	defer stmt.Free()

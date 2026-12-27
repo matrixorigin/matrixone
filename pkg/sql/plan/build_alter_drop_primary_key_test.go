@@ -25,7 +25,7 @@ import (
 
 func newCopyDropPrimaryKeyOptimizer(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["test_idx"]
 	tableDef.Pkey = &planpb.PrimaryKeyDef{
 		Names:       []string{"n_nationkey"},

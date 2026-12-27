@@ -23,6 +23,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -34,7 +35,7 @@ import (
 // from this process exactly like production sessions.
 func nativeModeOptimizer(t *testing.T) (*MockOptimizer, *process.Process) {
 	t.Helper()
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().MatrixOneNativeMode = true
 	setPlanTestGlobalVariable(t, proc.GetService(), moruntime.InternalSQLExecutor,
 		executor.NewMemExecutor(func(string) (executor.Result, error) {
@@ -48,7 +49,7 @@ func nativeModeOptimizer(t *testing.T) (*MockOptimizer, *process.Process) {
 // mysqlModeOptimizer is the default MySQL-mode connection control.
 func mysqlModeOptimizer(t *testing.T) (*MockOptimizer, *process.Process) {
 	t.Helper()
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	setPlanTestGlobalVariable(t, proc.GetService(), moruntime.InternalSQLExecutor,
 		executor.NewMemExecutor(func(string) (executor.Result, error) {
 			return executor.Result{}, nil
@@ -176,11 +177,11 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mysqlProc := newPlanTestProcess(t)
+	mysqlProc := testutil.NewPlanProcess(t)
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), mysqlProc, cased),
 		"a MySQL-mode session evaluates the authored expression")
 
-	nativeProc := newPlanTestProcess(t)
+	nativeProc := testutil.NewPlanProcess(t)
 	nativeProc.GetSessionInfo().MatrixOneNativeMode = true
 	err = RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, cased)
 	require.Error(t, err,

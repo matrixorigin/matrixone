@@ -34,7 +34,7 @@ func TestNewQueryBuilderCapturesSpillThresholdBoundaries(t *testing.T) {
 				"max_dop":        int64(8),
 			}
 			seen := make(map[string]int)
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
 				require.True(t, system)
 				require.False(t, global)
@@ -65,7 +65,7 @@ func TestNewQueryBuilderRejectsNonInt64SpillThresholds(t *testing.T) {
 		"sort_spill_mem": float64(65_536),
 		"max_dop":        int(8),
 	}
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
 		return values[name], nil
 	}
@@ -93,7 +93,7 @@ func TestSetOperationCapturesAggregateSpillThreshold(t *testing.T) {
 			{"except all", planpb.Node_MINUS_ALL, false},
 		} {
 			t.Run(fmt.Sprintf("%s/%d", tc.setOp, threshold), func(t *testing.T) {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, true)
 				base := *ctx
 				ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
 					if name == "agg_spill_mem" {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -30,16 +31,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newPlanTestProcess owns memory-backed dependencies for the test lifetime.
-func newPlanTestProcess(t testing.TB) *process.Process {
+func newTestOptimizer(t testing.TB) *MockOptimizer {
 	t.Helper()
-	fs := testutil.NewFS(nil)
-	t.Cleanup(func() { fs.Close(context.Background()) })
-	return testutil.NewProcess(t, testutil.WithFileService(fs))
+	return NewMockOptimizer(testutil.NewPlanProcess(t))
+}
+
+func newTestCompiler(t testing.TB, isDML bool) *MockCompilerContext {
+	t.Helper()
+	return NewMockCompilerContext(isDML, testutil.NewPlanProcess(t))
+}
+
+func newSelectBuilder(t testing.TB) *QueryBuilder {
+	t.Helper()
+	return NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, true), false, true)
 }
 
 func TestMockCompilerContextReusesProcess(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, tc := range []struct {
 		name string
 		ctx  *MockCompilerContext
@@ -67,7 +75,7 @@ func TestMockCompilerContextReusesProcess(t *testing.T) {
 }
 
 func TestCopiedMockCompilerContextReusesProcess(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	original := NewEmptyCompilerContext(proc)
 	copied := *original
 	require.NotNil(t, original.GetProcess())
@@ -120,7 +128,7 @@ func TestMockCompilerContextDoesNotLeakInternalSQLExecutor(t *testing.T) {
 
 		// This is the same plan-building producer shape used by the frontend
 		// named-window regression, using syntax supported by this branch.
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		queryPlan, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err)
 		require.NotNil(t, queryPlan.GetQuery())
@@ -191,7 +199,7 @@ func TestPlanFixtureReleasesPoolAtChildEnd(t *testing.T) {
 	}
 	before := count()
 	t.Run("owned compiler session", func(t *testing.T) {
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		ctx := NewEmptyCompilerContext(proc)
 		require.NotNil(t, ctx.GetProcess())
 		require.Same(t, proc, ctx.GetProcess())

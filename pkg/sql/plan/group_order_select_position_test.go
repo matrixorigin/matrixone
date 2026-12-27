@@ -23,7 +23,7 @@ import (
 
 func plannedGroupKeys(t *testing.T, sql string) []string {
 	t.Helper()
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	optimizer.CurrentContext().(*MockCompilerContext).SetSqlModeOverride("")
 	logicPlan, err := runOneStmt(optimizer, t, sql)
 	require.NoError(t, err)
@@ -72,7 +72,7 @@ func TestGroupByUnaryPlusUsesSelectOrdinal(t *testing.T) {
 }
 
 func TestGroupByUnaryPlusOrdinalPassesStrictGrouping(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"select ename, count(*) from constraint_test.emp group by +1")
 	require.NoError(t, err)
 }
@@ -89,7 +89,7 @@ func TestGroupByUnaryPlusPreservesConstantAndErrorBoundaries(t *testing.T) {
 
 	for _, ordinal := range []string{"+0", "+99"} {
 		t.Run("invalid "+ordinal, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"select ename, count(*) from constraint_test.emp group by "+ordinal)
 			require.ErrorContains(t, err, "GROUP BY position "+ordinal[1:]+" is not in select list")
 		})
@@ -99,14 +99,14 @@ func TestGroupByUnaryPlusPreservesConstantAndErrorBoundaries(t *testing.T) {
 func TestGroupByOrdinalRejectsGroupingSetHiddenOrderProjection(t *testing.T) {
 	for _, ordinal := range []string{"2", "+2", "(+2)"} {
 		t.Run("hidden position "+ordinal, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"select count(*) from nation group by "+ordinal+" with rollup order by n_nationkey+1")
 			require.ErrorContains(t, err, "GROUP BY position 2 is not in select list")
 		})
 	}
 
 	t.Run("visible ordinal remains usable", func(t *testing.T) {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"select n_regionkey, count(*) from nation group by +1 with rollup order by sum(n_nationkey)+1")
 		require.NoError(t, err)
 	})
@@ -115,14 +115,14 @@ func TestGroupByOrdinalRejectsGroupingSetHiddenOrderProjection(t *testing.T) {
 func TestGroupByUnaryPlusOrdinalRollupWindowRemapping(t *testing.T) {
 	for _, ordinal := range []string{"2", "+2", "(+2)"} {
 		t.Run("visible projection "+ordinal, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"select row_number() over () as rn, n_regionkey as x, count(*) from nation group by x, "+ordinal+" with rollup")
 			require.NoError(t, err)
 		})
 	}
 
 	t.Run("out of range", func(t *testing.T) {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"select row_number() over () as rn, n_regionkey as x, count(*) from nation group by x, +4 with rollup")
 		require.ErrorContains(t, err, "GROUP BY position 4 is not in select list")
 	})
@@ -186,7 +186,7 @@ func TestGroupByAliasPrecedenceAndConstants(t *testing.T) {
 	})
 
 	t.Run("unique integer alias remains a constant", func(t *testing.T) {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 			"select 1 as k, count(*) from constraint_test.emp group by k")
 		require.NoError(t, err)
 		agg := firstReachableNode(logicPlan.GetQuery(), planpb.Node_AGG)
@@ -234,7 +234,7 @@ func TestOrderByOrdinalUsesVisibleSelectArity(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
@@ -243,7 +243,7 @@ func TestOrderByOrdinalUsesVisibleSelectArity(t *testing.T) {
 func TestOrderByVisibleOrdinalAfterHiddenExpression(t *testing.T) {
 	plannedKeys := func(sql string) []string {
 		t.Helper()
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err)
 		sort := firstReachableNode(logicPlan.GetQuery(), planpb.Node_SORT)
 		require.NotNil(t, sort)

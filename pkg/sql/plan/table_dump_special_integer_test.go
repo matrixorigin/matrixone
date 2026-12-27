@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +51,7 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	require.Len(t, fixtures, 8)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	ctx := divPrecisionCompilerContext{CompilerContext: compiler, increment: 4}
 	for name, sql := range map[string]string{
@@ -98,7 +99,7 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 }
 
 func TestTableDumpPowerOverloads(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"create table t(a double, b double, constraint ck check (pow(a,b) + power(a,b) > 0))", 1)
@@ -168,7 +169,7 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 				return check
 			}
 			released := decode(tc.released)
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 				"create table t("+tc.columns+", constraint "+released.Name+" check ("+released.OriginSql+"))", 1)
@@ -226,7 +227,7 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 }
 
 func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	build := func(t *testing.T, name, declarations string) *planpb.TableDef {
 		t.Helper()
 		compiler.tables[name] = &planpb.TableDef{Name: name}
@@ -342,7 +343,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 }
 
 func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	for _, tc := range []struct {
 		name, declarations string
@@ -368,7 +369,7 @@ func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
 }
 
 func TestRecoverTableDumpV1PowerNotNullInputs(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["t"] = &planpb.TableDef{Name: "t"}
 	for _, tc := range []struct {
 		name, declaration string
@@ -421,7 +422,7 @@ func TestRecoverTableDumpV1PowerNotNullInputs(t *testing.T) {
 }
 
 func TestTableDumpReleasedPowerDefaults(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["t"] = &planpb.TableDef{Name: "t"}
 	for _, tc := range []struct {
 		name, expression, encoding string
@@ -508,7 +509,7 @@ func TestTableDumpLegacyTimeWidthCompatibility(t *testing.T) {
 }
 
 func TestTableDumpLegacySpecialIntegerBindings(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	rt := moruntime.ServiceRuntime(compiler.GetProcess().GetService())
 	old, exists := rt.GetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor)
@@ -641,7 +642,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 	require.Equal(t, "3fc00709eccc277c175c7a09eed2605ca1aaee29", direct.Source)
 	require.NotContains(t, direct.DDL, "/")
 	fixtures["direct_decimal"] = direct.Definition
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	ctx := divPrecisionCompilerContext{CompilerContext: compiler, increment: 4}
@@ -757,7 +758,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 }
 
 func TestTableDumpDirectDefaultUsesHistoricalEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	setPlanTestGlobalVariable(t, compiler.GetProcess().GetService(), moruntime.PersistedExpressionProtocolAuthoringFloor, int64(defines.MORPCLatestVersion))
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(d datetime(6) default(timestampadd(second,cast(1.50 as decimal(10,2)),cast('2024-01-01' as datetime(6)))))", 1)
 	require.NoError(t, err)
@@ -791,7 +792,7 @@ func TestTableDumpExactPreDecimalDivBindings(t *testing.T) {
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	require.Len(t, fixtures, 2)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	for name, sql := range map[string]string{
 		"signed":   "create table t(a decimal(10,2), b decimal(10,2), g bigint generated always as (a div b) stored, check(a div b > 0))",
@@ -863,7 +864,7 @@ func tableDumpIntegerDivNodes(expr *planpb.Expr) []*planpb.Expr {
 }
 
 func TestTableDumpRejectsMixedDecimalDivEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"create table t(a decimal(10,2),b bigint unsigned,check((a div b)+(a div b)>0))", 1)
@@ -894,7 +895,7 @@ func TestTableDumpRejectsMixedDecimalDivEra(t *testing.T) {
 }
 
 func TestTableDumpDecimalDivEraComposition(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"create table t(a decimal(10,2),b bigint unsigned,g datetime(6) generated always as(timestampadd(second,(a div b)+0.5,cast('2024-01-01' as datetime(6)))) stored)", 1)
@@ -981,7 +982,7 @@ func TestTableDumpPreTemporalNullabilityBindings(t *testing.T) {
 			if name == "implicit" || name == "implicit_constant" {
 				typ = "varchar(64)"
 			}
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(a varchar(32) not null,g "+typ+" generated always as ("+exprs[name]+") stored,check("+exprs[name]+" is not null))", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -1027,7 +1028,7 @@ func TestTableDumpPreTemporalNullabilityBindings(t *testing.T) {
 }
 
 func TestTableDumpRejectsMixedTemporalNullability(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(g varchar(64) generated always as (concat(cast('2024-01-01' as datetime),cast('2024-02-01' as datetime))) stored)", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -1086,7 +1087,7 @@ func TestTableDumpPreIncompleteTemporalStringBindings(t *testing.T) {
 			}
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(raw, &source))
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(a varchar(32) not null,g varchar(64) generated always as (date_format(a,'"+pattern+"')) stored)", 1)
 			require.NoError(t, err)
 			defer stmt.Free()

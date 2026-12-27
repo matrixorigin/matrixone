@@ -31,7 +31,7 @@ import (
 // root, so sameLegacyFloatOrigin must reject a candidate that is identical to
 // the stored expression except for a forged root Typ.NotNullable.
 func TestLegacyFloatOriginRejectsForgedRootNullability(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	compiler := &mock.ctxt
 	stmt, err := mysql.ParseOne(t.Context(), "select coalesce(cast(x'61' as char), 'fallback')", 1)
 	require.NoError(t, err)

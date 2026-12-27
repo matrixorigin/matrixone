@@ -41,7 +41,7 @@ func TestGroupedCountHavingFilter(t *testing.T) {
 		{"count(*) > 0 and count(*) < 100", true},
 	} {
 		t.Run(tc.having, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			const query = "select n_regionkey, count(*) from nation group by n_regionkey"
 			q, err := runOneStmt(opt, t, query+" having "+tc.having)
 			require.NoError(t, err)
@@ -93,7 +93,7 @@ func TestCollapseBoundedDerivedCount(t *testing.T) {
 		{"additional consumer", consumer + ", max(c)", bounded, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			q, err := runOneStmt(opt, t, "select "+tc.consumer+" as total from ("+tc.derived+") q")
 			require.NoError(t, err)
 			var grouped, scalarCount bool

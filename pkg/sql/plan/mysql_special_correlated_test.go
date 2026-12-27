@@ -27,7 +27,7 @@ import (
 // comparison crosses two different member orderings.
 func newCorrelatedSpecialTypeMock(t testing.TB) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["enum_l"] = &planpb.ObjectRef{Obj: 9101, ObjName: "enum_l"}
 	mock.ctxt.tables["enum_l"] = &planpb.TableDef{
 		TblId: 9101,

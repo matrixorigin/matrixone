@@ -116,7 +116,7 @@ func TestRecursiveStepJoinOrderFromWholeTables(t *testing.T) {
 func recursiveStepShape(t *testing.T, first, step string) string {
 	t.Helper()
 	sql := "with recursive r(k) as (" + first + " union " + step + ") select count(*) from r"
-	ctx := &recursiveStepContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), cache: NewStatsCache()}
+	ctx := &recursiveStepContext{MockCompilerContext: newTestCompiler(t, true), cache: NewStatsCache()}
 	p, err := BuildPlan(ctx, parseRecursiveStep(t, sql), false, nil)
 	require.NoError(t, err)
 	query := p.GetQuery()

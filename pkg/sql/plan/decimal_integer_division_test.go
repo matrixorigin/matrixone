@@ -37,7 +37,7 @@ func TestDecimalIntegerDivSchemaBinding(t *testing.T) {
 	} {
 		for _, kind := range []string{"table", "view"} {
 			t.Run(kind+"_"+tc.name, func(t *testing.T) {
-				p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "create "+kind+" decimal_div_test as "+tc.query)
+				p, err := runOneStmt(newTestOptimizer(t), t, "create "+kind+" decimal_div_test as "+tc.query)
 				require.NoError(t, err)
 				var cols []*ColDef
 				if kind == "table" {
@@ -142,7 +142,7 @@ func TestDecimalIntegerDivViewBoundaryPlan(t *testing.T) {
 }
 
 func TestDecimalIntegerDivPersistedFloor(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare decimal_div_floor from 'select cast(? as decimal(10,3)) div cast(2 as unsigned)'")
+	p, err := runOneStmt(newTestOptimizer(t), t, "prepare decimal_div_floor from 'select cast(? as decimal(10,3)) div cast(2 as unsigned)'")
 	require.NoError(t, err)
 	expr := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, "div")
 	require.NotNil(t, expr)

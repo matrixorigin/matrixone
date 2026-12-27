@@ -229,7 +229,7 @@ func TestTemporalNumericConsumerColumns(t *testing.T) {
 
 func TestPreparedTemporalNumericConsumers(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	prepared, err := runOneStmt(newTestOptimizer(t), t,
 		`prepare temporal_numeric_prepared from 'select ? & 3, 3 & ?, bit_count(?), sec_to_time(?), ~?'`)
 	require.NoError(t, err)
 	original := prepared.GetDcl().GetPrepare().Plan
@@ -324,7 +324,7 @@ func TestUnaryTildeDefaultKeepsOperandBinding(t *testing.T) {
 		{name: "unsigned time", sql: "create table d (v bigint unsigned default (~time'01:02:03'))", wantUint: ^uint64(10203)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			built, err := BuildPlan(NewMockCompilerContext(false, proc), stmt, false, nil)
@@ -345,7 +345,7 @@ func TestUnaryTildeDefaultKeepsOperandBinding(t *testing.T) {
 // AST binding must not put a non-temporal unary NOT operand in the integer
 // source context; only a bound temporal operand gets the private cast.
 func TestUnaryTildeBindsOperandInOrdinaryContext(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	binaryType := types.New(types.T_binary, 2, 0)
 	binder := NewDefaultBinder(proc.Ctx, nil, nil, makePlan2Type(&binaryType), nil)
 	for _, tc := range []struct {

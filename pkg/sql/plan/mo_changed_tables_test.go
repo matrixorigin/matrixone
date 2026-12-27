@@ -34,7 +34,7 @@ func TestMoChangedTablesPublicPlan(t *testing.T) {
 		"select mo_changed_tables.kind from (mo_changed_tables(NULL))",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -74,7 +74,7 @@ func TestMoChangedTablesAliasScope(t *testing.T) {
 		{"select * from (select 1) s cross apply mo_changed_tables(NULL) w", "must run as an independent table function"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()

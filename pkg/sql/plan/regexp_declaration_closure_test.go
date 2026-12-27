@@ -43,7 +43,7 @@ func TestStringLengthWitnessSerializedGrowth(t *testing.T) {
 					if prepare {
 						sql = "prepare length_witness from '" + sql + "'"
 					}
-					p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+					p, err := runOneStmt(newTestOptimizer(t), t, sql)
 					require.NoError(t, err)
 					sizes[i] = proto.Size(p)
 					copied := DeepCopyPlan(p)
@@ -63,7 +63,7 @@ func BenchmarkStringLengthWitnessDeepCopy(b *testing.B) {
 			for range depth {
 				source = "left(" + source + ",ceil(2.1))"
 			}
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(b)), b, "select "+source)
+			p, err := runOneStmt(newTestOptimizer(b), b, "select "+source)
 			require.NoError(b, err)
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -110,7 +110,7 @@ func TestRegexpDeclarationClosure(t *testing.T) {
 				query = "prepare regexp_closure from '" + strings.ReplaceAll(query, "'", "''") + "'"
 			}
 			t.Run(query, func(t *testing.T) {
-				_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+				_, err := runOneStmt(newTestOptimizer(t), t, query)
 				if tc.mismatch {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrCharacterSetMismatch), err)
 				} else {

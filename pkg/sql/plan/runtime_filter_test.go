@@ -59,7 +59,7 @@ func makeMixedSideRuntimeFilterResidual(typ planpb.Type, leftTag, rightTag int32
 func newRuntimeFilterSingleTestBuilder(t testing.TB, rightSingle bool) *QueryBuilder {
 	pkType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	return &QueryBuilder{
-		compCtx: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		compCtx: newTestCompiler(t, true),
 		qry: &planpb.Query{Nodes: []*planpb.Node{
 			{
 				NodeType:    planpb.Node_TABLE_SCAN,
@@ -398,7 +398,7 @@ func TestIrregularDeleteRuntimeFilterDropsLocalConsumerForDistributedIVF(t *test
 }
 
 func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select n.n_name
 		from tpch.nation n join tpch.region r
 			on n.n_regionkey = r.r_regionkey
@@ -445,7 +445,7 @@ func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
 }
 
 func TestScalarPredicateRuntimeFilterProtocolGate(t *testing.T) {
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	ctx := optimizer.CurrentContext()
 
 	build := func(version int64) *planpb.Query {
@@ -478,7 +478,7 @@ func TestScalarPredicateRuntimeFilterProtocolGate(t *testing.T) {
 }
 
 func TestCorrelatedScalarPredicateDoesNotCreateRuntimeFilter(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select n.n_name from tpch.nation n
 		where n.n_regionkey = (
 			select r.r_regionkey from tpch.region r

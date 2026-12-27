@@ -24,7 +24,7 @@ import (
 )
 
 func TestGuardedSumUnionDomain(t *testing.T) {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	// The subtotal and the nullable CASE must have the same result type.
 	for _, col := range mock.tables["orders"].Cols {
 		if col.Name == "o_totalprice" {

@@ -72,7 +72,7 @@ func TestRecursiveCTEParenthesizedRecursiveOperandLimit(t *testing.T) {
 	require.True(t, ok, "the original wrapper must survive recursive-member discovery")
 	require.NotNil(t, member.Select.Limit)
 
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err)
 	hasLimit := false
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -110,7 +110,7 @@ func TestRecursiveCTEParenthesizedRecursiveOperandPlan(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			require.NotNil(t, logicPlan.GetQuery())
 			var recursiveNode *planpb.Node
@@ -143,7 +143,7 @@ func TestRecursiveUnionDistinctPlan(t *testing.T) {
 					select n + 1 from r where n < 10
 				)
 				select * from r`, test.union)
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
 			require.NoError(t, err)
 
 			var recursiveNode *planpb.Node
@@ -160,7 +160,7 @@ func TestRecursiveUnionDistinctPlan(t *testing.T) {
 }
 
 func TestRecursiveUnionRejectsMixedModes(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	_, err := runOneStmt(newTestOptimizer(t), t, `
 		with recursive r(n) as (
 			select 1
 			union all
@@ -305,7 +305,7 @@ func TestRecursiveCteAggregateQueryBlockScope(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			if test.wantError == "" {
 				require.NoError(t, err)
 				return
@@ -349,7 +349,7 @@ func TestRecursiveCteConsumerAliases(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.query)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.query)
 			require.NoError(t, err)
 			require.Equal(t, test.expectedHeadings, logicPlan.GetQuery().Headings)
 		})
@@ -377,7 +377,7 @@ func TestRecursiveCteCanReferencePrecedingCte(t *testing.T) {
 		)
 		select * from seq`,
 	} {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+		_, err := runOneStmt(newTestOptimizer(t), t, query)
 		require.NoError(t, err)
 	}
 }
@@ -401,7 +401,7 @@ func TestRecursiveCteFilteredPrecedingCteStaysInline(t *testing.T) {
 				where seq.n < 8
 			)
 			%s`, consumer)
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
 			require.NoError(t, err)
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.ExtraOptions == materialized.CTESinkOption {
@@ -438,7 +438,7 @@ func TestRecursiveCtePrecedingCteReuseStepGraphGuards(t *testing.T) {
 		select count(*) from seq cross join base`,
 	}
 	for _, query := range queries {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
 		require.NoError(t, err)
 		for _, node := range logicPlan.GetQuery().Nodes {
 			if node.ExtraOptions == materialized.CTESinkOption {
@@ -467,20 +467,20 @@ func TestRecursiveCteConsumerColumnAliasList(t *testing.T) {
 	aliased := join.Left.(*tree.AliasedTableExpr)
 	aliased.As.Cols = tree.IdentifierList{tree.Identifier("renamed_n")}
 
-	logicPlan, err := BuildPlan(NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), stmt, false, nil)
+	logicPlan, err := BuildPlan(newTestOptimizer(t).CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"renamed_n", "renamed_n"}, logicPlan.GetQuery().Headings)
 }
 
 func TestRecursiveCteExplicitAliasHidesOriginalName(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, recursiveSequenceSQL(`
+	_, err := runOneStmt(newTestOptimizer(t), t, recursiveSequenceSQL(`
 		select seq.n from seq as a`))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "seq")
 }
 
 func TestRecursiveCteDuplicateExplicitAliasStillErrors(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, recursiveSequenceSQL(`
+	_, err := runOneStmt(newTestOptimizer(t), t, recursiveSequenceSQL(`
 		select a.n from seq as a cross join seq as a`))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "table 'a' specified more than once")
@@ -517,7 +517,7 @@ func TestRecursiveCteStringAnchorUsesAssignmentCast(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rt.SetGlobalVariables(runtime.MOProtocolVersion, test.version)
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
 			require.NoError(t, err)
 
 			functionNames := recursivePlanFunctionNames(logicPlan)
@@ -530,7 +530,7 @@ func TestRecursiveCteStringAnchorUsesAssignmentCast(t *testing.T) {
 }
 
 func TestRecursiveCteDecimalAnchorKeepsCheckedCast(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		with recursive r(n) as (
 			select cast(999.99 as decimal(5, 2))
 			union all
@@ -591,7 +591,7 @@ func TestOrdinaryAliasesRemainUnchanged(t *testing.T) {
 		{query: "select n.n_name from nation as n", heading: "n_name"},
 		{query: "select d.n from (select 1 as n) as d", heading: "n"},
 	} {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.query)
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.query)
 		require.NoError(t, err)
 		require.Equal(t, []string{test.heading}, logicPlan.GetQuery().Headings)
 	}
@@ -613,7 +613,7 @@ func splitRecursiveMembersForTest(t *testing.T, sql string) []tree.SelectStateme
 	require.NoError(t, err)
 	cte := statements[0].(*tree.Select).With.CTEs[0]
 	stmt := cte.Stmt.(*tree.Select).Select
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_SELECT, opt.CurrentContext(), false, true)
 	var members []tree.SelectStatement
 	_, _, err = builder.splitRecursiveMember(&stmt, string(cte.Name.Alias), &members)
@@ -777,7 +777,7 @@ func TestRecursiveCTEReferenceInJoinRejected(t *testing.T) {
 		{"outer join", "select b.r_regionkey, r.n + 1 from region b left join r on r.d = b.r_regionkey", "unsupport outer join"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"with recursive r(d, n) as (select 1, 0 union "+test.member+") select * from r")
 			require.ErrorContains(t, err, test.err)
 		})
@@ -789,7 +789,7 @@ func TestRecursiveCTEReferenceInJoinStar(t *testing.T) {
 	const query = "with recursive r as (select deptno, dname, loc from dept union select * from r join dept a %s) select * from r"
 	requireRecursiveMemberJoins(t, 1, fmt.Sprintf(query, "using (deptno, dname, loc)"))
 
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, fmt.Sprintf(query, "on a.deptno = r.deptno"))
+	_, err := runOneStmt(newTestOptimizer(t), t, fmt.Sprintf(query, "on a.deptno = r.deptno"))
 	require.ErrorContains(t, err, "projection error")
 }
 
@@ -797,7 +797,7 @@ func TestRecursiveCTEReferenceInJoinStar(t *testing.T) {
 // members have the given number of joins in total, each with a condition.
 func requireRecursiveMemberJoins(t *testing.T, joins int, sql string) *planpb.Query {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 

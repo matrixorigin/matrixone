@@ -179,7 +179,7 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	require.Equal(t, []VirtualTimestampExpansionFinding{
 		{Column: "g14", Cost: maxVirtualTimestampExpansionNodes + 1},
 	}, VirtualTimestampExpansionFindings(table))
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["legacydag"] = table
 	compiler.objects["legacydag"] = &pb.ObjectRef{SchemaName: "tpch", ObjName: "legacydag", Obj: 12345}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select g14 from legacydag where g14 > 0", 1)

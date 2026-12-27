@@ -53,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/stage"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -2214,7 +2215,7 @@ func TestTableDumpRestoreReleasedAnonymousPowerCheck(t *testing.T) {
 	require.True(t, changed)
 	require.Equal(t, "ac_chk_1", restored.Checks[0].Name)
 	require.True(t, proto.Equal(source.Checks[0].Check, restored.Checks[0].Check))
-	ctx := sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := sqlplan.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	releasedPower, err := sqlplan.ProveTableDumpReleasedPower(ctx, target, restored)
 	require.NoError(t, err)
 	require.True(t, releasedPower)

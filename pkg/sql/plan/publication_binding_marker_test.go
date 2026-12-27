@@ -106,7 +106,7 @@ func TestPublicationViewBindingMarkerRefusesUdfBinding(t *testing.T) {
 
 	t.Run("publication policy precedes provenance guards", func(t *testing.T) {
 		markedContext := defines.WithPublicationViewBinding(t.Context())
-		compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+		compiler := newTestCompiler(t, true)
 		compiler.SetContext(markedContext)
 		builder := &QueryBuilder{
 			compCtx:                     compiler,

@@ -31,7 +31,7 @@ import (
 // ER_BAD_FIELD_ERROR 1054 (42S22) "Unknown column 't3.a' in 'on clause'"
 // instead of a Postgres-style missing FROM entry.
 func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	forwardCases := []struct {
 		name string
@@ -90,7 +90,7 @@ func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
 // aliases, qualified names, ON subqueries and outer correlation keep binding,
 // while unrelated failures keep their own error classes.
 func TestJoinOnForwardReferenceControls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	noErrorCases := []struct {
 		name string
@@ -171,7 +171,7 @@ func TestJoinOnForwardReferenceControls(t *testing.T) {
 // resolve the same qualifier, while a legal same-name local alias keeps
 // resolving against its innermost scope.
 func TestJoinOnNestedScopeResolution(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("nested invalid forward ON reference keeps the on-clause class", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `
@@ -216,7 +216,7 @@ func TestJoinOnNestedScopeResolution(t *testing.T) {
 // outside a join ON, and a missing column of an existing outer alias keeps
 // its does-not-exist bad-field diagnosis.
 func TestJoinOnParentDiagnosticsOwnership(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("derived duplicate column keeps the ambiguity diagnostic", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `SELECT dup.x FROM (SELECT a, b FROM bvt_test2.t2) AS dup (x, x)`)
@@ -263,7 +263,7 @@ func TestJoinOnParentDiagnosticsOwnership(t *testing.T) {
 // by the lowercase and decimal BVT cases: a real table of another schema
 // and a database-qualified name that exists nowhere.
 func TestJoinOnQualifiedNamespaceErrorClass(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("table elsewhere in the catalog stays rejected with the on-clause class", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `
@@ -300,7 +300,7 @@ func TestJoinOnQualifiedNamespaceErrorClass(t *testing.T) {
 // though the correlation walk consults this ON binder at depth > 0, while a
 // valid correlation through the same delegated path still binds.
 func TestJoinOnSubqueryClauseDiagnosticsOwnership(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("nested WHERE name keeps its missing FROM diagnostic", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `

@@ -60,7 +60,7 @@ func TestScalarMaxProductCountElimination(t *testing.T) {
 		{name: "conditioned join", join: "join", tail: " on true", keepProduct: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.bigint {
 				mock.ctxt.tables["nation"].Cols[0].Typ = types.T_int64.ToType().PlanType()
 				mock.ctxt.tables["region"].Cols[0].Typ = types.T_int64.ToType().PlanType()
@@ -156,7 +156,7 @@ func TestScalarMaxProductCountRejectsUnexpectedBoundState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
 			stmt, err := mysql.ParseOne(ctx.GetContext(),
 				"select count(*) from nation t cross join (select max(r_regionkey) from region) s", 1)
@@ -190,7 +190,7 @@ func TestScalarMaxProductCountRejectsUnexpectedBoundState(t *testing.T) {
 }
 
 func TestScalarMaxProductCountNarrowLiteralProof(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext()
 	stmt, err := mysql.ParseOne(ctx.GetContext(),
 		"select max(r_regionkey) from region where r_regionkey>0 and r_regionkey<10", 1)

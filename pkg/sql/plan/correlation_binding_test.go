@@ -26,7 +26,7 @@ import (
 )
 
 func TestDependentSetInputPreservesCaptureType(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	medium := types.T_int32.ToType().PlanType()
 	medium.Width = 24
 	integer := types.T_int32.ToType().PlanType()
@@ -57,7 +57,7 @@ func TestDependentPreparedTypeEdges(t *testing.T) {
 		`INSERT INTO constraint_test.t1(a,b) VALUES(1,'incoming') ON DUPLICATE KEY UPDATE b=(SELECT (SELECT concat(t1.b, ?)))`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stmts, err := mysql.Parse(context.Background(), sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
@@ -87,11 +87,11 @@ func TestDependentPublicPlan(t *testing.T) {
 		`SELECT n1.N_NATIONKEY, (SELECT MAX(n2.N_REGIONKEY) FROM NATION n2 WHERE n2.N_REGIONKEY = (SELECT COUNT(*) FROM NATION n3 WHERE n3.N_NATIONKEY = n1.N_NATIONKEY)) FROM NATION n1`,
 		`SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		p, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err, sql)
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
-		op := NewBaseOptimizer(NewMockOptimizer(true, newPlanTestProcess(t)).CurrentContext())
+		op := NewBaseOptimizer(newTestOptimizer(t).CurrentContext())
 		op.qry = DeepCopyQuery(p.GetQuery())
 		optimized, err := op.optimize()
 		require.NoError(t, err)
@@ -107,7 +107,7 @@ func TestDependentODKUAssignmentBinding(t *testing.T) {
 		`b=(SELECT concat(b, VALUES(b)))`,
 	} {
 		t.Run(update, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			p, err := runOneStmt(mock, t,
 				`INSERT INTO constraint_test.t1(a,b) VALUES(1,'incoming') ON DUPLICATE KEY UPDATE `+update)
 			require.NoError(t, err)
@@ -150,7 +150,7 @@ func TestDependentConditionalInsertBinding(t *testing.T) {
 		 else into t2(a,b) values(deptno,(select(select deptno+1)))
 		 select deptno from dept`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		p, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err)
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
@@ -165,7 +165,7 @@ func TestDependentConditionalInsertBinding(t *testing.T) {
 }
 
 func TestDependentBindingForwardsAncestorSlots(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	typ := plan.Type{Id: int32(types.T_int64)}
 	rootCtx := NewBindContext(builder, nil)
 	middleCtx := NewBindContext(builder, rootCtx)
@@ -198,7 +198,7 @@ func TestDependentBindingForwardsAncestorSlots(t *testing.T) {
 }
 
 func TestDependentBindingDoesNotMergeSemanticOwners(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	typ := plan.Type{Id: int32(types.T_varchar), Width: 12, PadSpace: true}
 	corr := func(tag, depth int32) *plan.Expr {
@@ -217,7 +217,7 @@ func TestDependentBindingDoesNotMergeSemanticOwners(t *testing.T) {
 }
 
 func TestDependentStagesIsolateSharedOwners(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	shared := &plan.Expr{Expr: &plan.Expr_Dependent{Dependent: &plan.DependentExpr{ProgramId: 1}}}
 	partition := &plan.Node{NodeId: 0, NodeType: plan.Node_PARTITION, OrderBy: []*plan.OrderBySpec{{Expr: shared}}}
 	window := &plan.Node{NodeId: 1, NodeType: plan.Node_WINDOW, Children: []int32{0}, ProjectList: []*plan.Expr{shared}}
@@ -240,7 +240,7 @@ func TestDependentStagesIsolateSharedOwners(t *testing.T) {
 }
 
 func TestDependentBindingFailureDoesNotPublishPartialSlots(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	valid := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{Depth: 1}}}
 	invalid := DeepCopyExpr(valid)

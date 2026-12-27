@@ -27,7 +27,7 @@ import (
 
 func leftJoinCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	valueType := plan.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -208,7 +208,7 @@ func TestLeftJoinColumnCountRejections(t *testing.T) {
 }
 
 func TestLeftJoinColumnCountSQLReachability(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := mysql.ParseOne(ctx.GetContext(),
 		"select count(o_orderkey) from customer left join orders on c_custkey=o_custkey", 1)
 	require.NoError(t, err)

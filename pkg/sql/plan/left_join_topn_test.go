@@ -27,7 +27,7 @@ func newLeftJoinTopNTestBuilder(t *testing.T) (*QueryBuilder, *planpb.Node, int3
 	t.Helper()
 	builder := NewQueryBuilder(
 		planpb.Query_SELECT,
-		NewMockCompilerContext(true, newPlanTestProcess(t)),
+		newTestCompiler(t, true),
 		false,
 		true,
 	)

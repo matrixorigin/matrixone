@@ -46,7 +46,7 @@ func restoreLegacyCRC32JSONInput(expr *planpb.Expr) bool {
 // from freshly authored CRC32 SQL or inject stale column coordinates.
 func legacyCRC32AutoIncrementCopyFixture(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	built, err := runOneStmt(mock, t, "create table t_on_update_gen(id bigint unsigned not null primary key, val json, g bigint unsigned generated always as (crc32(val) + id) stored)")
 	require.NoError(t, err)
 	table := built.GetDdl().GetCreateTable().TableDef

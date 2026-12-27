@@ -40,7 +40,7 @@ func TestAlterTableIgnoresStorageOptions(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			p, err := runOneStmt(mock, t, c.sql)
 			require.NoError(t, err)
 			alter := p.GetDdl().GetAlterTable()

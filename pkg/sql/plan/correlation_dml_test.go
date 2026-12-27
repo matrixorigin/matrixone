@@ -28,7 +28,7 @@ import (
 )
 
 func TestCorrelationSinkReductionPreservesMainOutput(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_DELETE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_DELETE, newTestCompiler(t, true), false, true)
 	x := MakePlan2Int64ConstExprWithType(1)
 	col := GetColExpr(x.Typ, 0, 0)
 	builder.qry.Nodes = []*plan.Node{
@@ -101,7 +101,7 @@ func TestDependentDMLStepOwnership(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
 				Format: tree.CSV,
 				Option: []string{"filepath", "stage://dependent_stage/ownership_*.csv", "format", "csv", "write_file_pattern", "stage://dependent_stage/ownership_%U.csv"},

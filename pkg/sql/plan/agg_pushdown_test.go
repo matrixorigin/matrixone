@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,7 +152,7 @@ func TestSumPushdownDecimalPublication(t *testing.T) {
 		{"-10000000000000000000000000000000000000000", false},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			input := batch.NewWithSize(1)
 			input.Vecs[0] = vector.NewVec(makeTypeByPlan2Type(agg.AggList[0].Typ), proc.Mp())
 			defer input.Clean(proc.Mp())

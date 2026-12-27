@@ -44,7 +44,7 @@ func TestCorrelatedTableFunctionInJoinIsApply(t *testing.T) {
 			[]planpb.Node_ApplyType{planpb.Node_OUTERAPPLY}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var applies []planpb.Node_ApplyType
 			scans, filters := 0, 0
@@ -76,7 +76,7 @@ func TestCorrelatedTableFunctionInJoinIsApply(t *testing.T) {
 }
 
 func TestCorrelatedTableFunctionRejectsOtherJoins(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		`SELECT n.n_nationkey, u.value FROM nation n RIGHT JOIN unnest(n.n_name, '$') u ON true`)
 	require.ErrorContains(t, err, "correlated table function requires INNER or CROSS JOIN")
 }

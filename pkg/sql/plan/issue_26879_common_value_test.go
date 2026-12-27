@@ -39,7 +39,7 @@ func TestPreparedCommonValueAggregatesPeerDomains(t *testing.T) {
 	} {
 		for _, binary := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/binary=%t", expression, binary), func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				proc := mock.ctxt.GetProcess()
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -89,7 +89,7 @@ func TestPreparedCommonValueRootStringBoundary(t *testing.T) {
 		for _, child := range []string{"coalesce(?,?)", "ifnull(?,?)", "coalesce(?,coalesce(?,?))", "coalesce(?,?),coalesce(?,?)"} {
 			for _, binary := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/binary=%t", name, child, binary), func(t *testing.T) {
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					proc := mock.ctxt.GetProcess()
 					expression := name + "(cast(1 as decimal(38,0)),?," + child + ")"
 					count := strings.Count(expression, "?")
@@ -170,7 +170,7 @@ func TestPreparedCommonValueJointMarkerDomains(t *testing.T) {
 		for _, binary := range []bool{false, true} {
 			for _, reversed := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/binary=%t/reversed=%t", tc.name, binary, reversed), func(t *testing.T) {
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					proc := mock.ctxt.GetProcess()
 					params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 					defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -267,7 +267,7 @@ func TestIssue26879PreparedExecutionCommonValue(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/%s/binary=%t", domain.name, tc.name, binary), func(t *testing.T) {
 					for row := 0; row < 3; row++ {
 						t.Run(fmt.Sprintf("row_%d", row), func(t *testing.T) {
-							mock := NewMockOptimizer(false, newPlanTestProcess(t))
+							mock := newTestOptimizer(t)
 							proc := mock.ctxt.GetProcess()
 							params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 							defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()

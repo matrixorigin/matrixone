@@ -86,7 +86,7 @@ func TestRegexpWitnessDeclarationConservation(t *testing.T) {
 					query = "prepare witness_contract from '" + strings.ReplaceAll(sql, "'", "''") + "'"
 				}
 				t.Run(query, func(t *testing.T) {
-					_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+					_, err := runOneStmt(newTestOptimizer(t), t, query)
 					if tc.mismatch {
 						require.True(t, moerr.IsMoErrCode(err, moerr.ErrCharacterSetMismatch), err)
 					} else {
@@ -112,7 +112,7 @@ func TestRegexpSubstringUnknownPrepare(t *testing.T) {
 	} {
 		query := "prepare substring_unknown from 'select regexp_like(cast(" + tc.source + " as binary),''a'')'"
 		t.Run(tc.source, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+			_, err := runOneStmt(newTestOptimizer(t), t, query)
 			if tc.mismatch {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrCharacterSetMismatch), err)
 			} else {
@@ -131,7 +131,7 @@ func TestRegexpRepeatUnknownCountPrepare(t *testing.T) {
 	} {
 		query := "prepare repeat_unknown from 'select " + strings.ReplaceAll(consumer, "'", "''") + "'"
 		t.Run(query, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+			_, err := runOneStmt(newTestOptimizer(t), t, query)
 			require.NoError(t, err, "unknown marker count must retain an unbounded declaration")
 		})
 	}
@@ -140,7 +140,7 @@ func TestRegexpRepeatUnknownCountPrepare(t *testing.T) {
 func TestRegexpRepeatUnknownCountDeclaredType(t *testing.T) {
 	for _, source := range []string{"repeat('',null)", "repeat('',cast(null as signed))", "repeat('',@n)"} {
 		t.Run(source, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+source)
+			p, err := runOneStmt(newTestOptimizer(t), t, "select "+source)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
@@ -182,7 +182,7 @@ func TestStringDeclarationWitnessBounds(t *testing.T) {
 		{"substring(cast('abc' as char(3)),2147483648)", 3},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+tc.source)
+			p, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.source)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			require.NotNil(t, q)
@@ -244,7 +244,7 @@ func TestStringWitnessFamiliesLinearSpace(t *testing.T) {
 				previous := 0
 				for _, depth := range []int{16, 32, 64, 128, 256} {
 					sql := witnessFamilySQL(kind, depth, prepare)
-					p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+					p, err := runOneStmt(newTestOptimizer(t), t, sql)
 					require.NoError(t, err)
 					size := proto.Size(p)
 					require.LessOrEqual(t, size, 1024*depth+4096, "per-node metadata must be bounded, not an entire source chain")
@@ -264,7 +264,7 @@ func BenchmarkStringWitnessFamiliesDeepCopy(b *testing.B) {
 	for _, kind := range []string{"lpad", "substring", "repeat", "mixed"} {
 		for _, depth := range []int{64, 128, 256} {
 			b.Run(fmt.Sprintf("%s/%d", kind, depth), func(b *testing.B) {
-				p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(b)), b, witnessFamilySQL(kind, depth, false))
+				p, err := runOneStmt(newTestOptimizer(b), b, witnessFamilySQL(kind, depth, false))
 				require.NoError(b, err)
 				b.ReportAllocs()
 				b.ResetTimer()

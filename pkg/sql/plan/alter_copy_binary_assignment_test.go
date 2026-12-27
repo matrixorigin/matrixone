@@ -49,7 +49,7 @@ func TestAlterCopyBinaryAssignmentBoundary(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "cast_strict", expression.GetF().Func.ObjName)
 
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.SetContext(copyContext)
 			builder := NewQueryBuilder(pbplan.Query_SELECT, compiler, false, false)
 			stored := &pbplan.Expr{Typ: target, Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: 1}}}
@@ -82,7 +82,7 @@ func TestAlterCopyBinaryAssignmentBoundary(t *testing.T) {
 	}
 	require.False(t, alterCopyBinaryAssignment(copyContext, Type{Id: int32(types.T_varchar), Width: 4}))
 	t.Run("mediumint COPY keeps assignment bounds", func(t *testing.T) {
-		compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+		compiler := newTestCompiler(t, false)
 		compiler.SetContext(copyContext)
 		builder := NewQueryBuilder(pbplan.Query_SELECT, compiler, false, false)
 		physicalType := types.New(types.T_int32, 24, -1)
@@ -99,7 +99,7 @@ func TestAlterCopyBinaryAssignmentBoundary(t *testing.T) {
 }
 
 func TestAlterCopyUnchangedBinaryProjection(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	compiler := &mock.ctxt
 	for i, name := range []string{"src", "dst"} {
 		def, err := buildTestCreateTableStmt(mock, "create table "+name+"(v binary(1))")

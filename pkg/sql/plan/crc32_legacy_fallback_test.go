@@ -64,7 +64,7 @@ func TestCRC32LegacyGeneratedFallbackRoutes(t *testing.T) {
 			"insert ignore into constraint_test.insert_fk_no_key_c(id,pid,crc_input) select id,pid,crc_input from constraint_test.insert_fk_no_key_c on duplicate key update pid=values(pid)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables[tc.table]
 			require.NotNil(t, table)
 			if tc.name == "modern_load" {
@@ -115,7 +115,7 @@ func TestCRC32LegacyGeneratedFallbackRoutes(t *testing.T) {
 }
 
 func TestCRC32LegacyGeneratedFallbackForeignKeySetNull(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["self_ref_cascade"]
 	table.Fkeys[0].OnDelete = planpb.ForeignKeyDef_SET_NULL
 	const sql = "delete from self_ref_cascade where id = 1"

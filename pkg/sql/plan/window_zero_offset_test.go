@@ -26,7 +26,7 @@ import (
 func TestLiteralZeroValueWindowComputedColumn(t *testing.T) {
 	for _, unique := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unique=%t", unique), func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("bvt_test1", "t1")]
 			require.NotNil(t, table)
 			table.Cols[1].Typ.NotNullable = false
@@ -72,7 +72,7 @@ func TestLiteralZeroValueWindow(t *testing.T) {
 		{"unordered result", "select x from (select lag(b,0) over (order by a) x from bvt_test1.t1) w", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("bvt_test1", "t1")]
 			require.NotNil(t, table)
 			table.Cols[1].Typ.NotNullable = false

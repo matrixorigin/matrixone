@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,7 +60,7 @@ func TestCountEliminatesUnobservedSort(t *testing.T) {
 		) s`, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			logical, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			query := logical.GetQuery()
 			require.NotNil(t, query)
@@ -94,7 +95,7 @@ func TestCountAndExactBigIntSumEliminateUnionAllInputSort(t *testing.T) {
 		) q`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			logical, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			query := logical.GetQuery()
 			require.NotNil(t, query)
@@ -165,7 +166,7 @@ func TestCountKeepsObservableOrUnsafeSort(t *testing.T) {
 		) s`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			logical, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			require.True(t, reachableNodeType(logical.GetQuery(), planpb.Node_SORT))
 		})
@@ -176,7 +177,7 @@ func TestCountKeepsObservableOrUnsafeSort(t *testing.T) {
 // Eliminating it would let removeEffectlessLeftJoins prune that branch and hide
 // the failing ON cast, so both nodes must stay reachable.
 func TestCountSortKeepsReleasedDiagnosticLeftJoin(t *testing.T) {
-	logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `select count(*) from (
+	logical, err := runOneStmt(newTestOptimizer(t), t, `select count(*) from (
 		select e.ename from constraint_test.emp e
 		left join constraint_test.dept d on e.deptno = d.deptno and cast(d.dname as decimal(10,0)) > 0
 		order by d.deptno
@@ -196,7 +197,7 @@ func TestCountSortKeepsReleasedDiagnosticLeftJoin(t *testing.T) {
 func TestLeftJoinPruneRejectsFallibleJoinInRightBranch(t *testing.T) {
 	typ := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	eq := func(l, r int32) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(newPlanTestProcess(t).Ctx, "=",
+		expr, err := BindFuncExprImplByPlanExpr(testutil.NewPlanProcess(t).Ctx, "=",
 			[]*planpb.Expr{GetColExpr(typ, l, 0), GetColExpr(typ, r, 0)})
 		require.NoError(t, err)
 		return expr
@@ -248,7 +249,7 @@ func TestCountSortEliminationPreservesOuterOrder(t *testing.T) {
 		) q order by sum(a)`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			logical, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			query := logical.GetQuery()
 			require.Equal(t, 1, reachableNodeTypeCount(query, planpb.Node_SORT))
@@ -262,7 +263,7 @@ func TestCountSortEliminationPreservesOuterOrder(t *testing.T) {
 func newCountSortTestBuilder(t *testing.T) *QueryBuilder {
 	t.Helper()
 	typ := planpb.Type{Id: int32(types.T_int64)}
-	count, err := BindFuncExprImplByPlanExpr(newPlanTestProcess(t).Ctx, "count",
+	count, err := BindFuncExprImplByPlanExpr(testutil.NewPlanProcess(t).Ctx, "count",
 		[]*planpb.Expr{GetColExpr(typ, 20, 0)})
 	require.NoError(t, err)
 	return &QueryBuilder{qry: &planpb.Query{
@@ -289,7 +290,7 @@ func TestCountSortEliminationRejectsProjectedSort(t *testing.T) {
 
 func newCountSortPositionalTestBuilder(t *testing.T) *QueryBuilder {
 	t.Helper()
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
 	sum, err := BindFuncExprImplByPlanExpr(optimizer.CurrentContext().GetContext(), "sum",
 		[]*planpb.Expr{GetColExpr(typ, 0, 0)})
@@ -406,7 +407,7 @@ func TestCountSortEliminationRewiresOnlyItsConsumer(t *testing.T) {
 
 func newCountSortUnionTestBuilder(t *testing.T) *QueryBuilder {
 	t.Helper()
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	// Native bound BIGINT keeps the unspecified scale sentinel.
 	typ := planpb.Type{Id: int32(types.T_int64), Scale: -1}
 	sum, err := BindFuncExprImplByPlanExpr(optimizer.CurrentContext().GetContext(), "sum",

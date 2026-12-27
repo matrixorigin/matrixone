@@ -39,7 +39,7 @@ func TestIntegerPrecisionLiteralPlan(t *testing.T) {
 		{"2*3", 3}, {"-0002*3", 6}, {"(+0002)+1", 6}, {"0002*3", 6}, {k + "+1", 72}, {k + "*1", 66}, {"(" + k + "+1)+1", 67}, {"cast(2 as signed)*2", 22},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
-			p, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+tc.expr)
+			p, err := runOneExprStmt(newTestOptimizer(t), t, "select "+tc.expr)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			require.NotNil(t, q.IntegerPrecision)
@@ -88,7 +88,7 @@ func TestIntegerPrecisionImportAndUnknown(t *testing.T) {
 }
 
 func TestIntegerPrecisionOptionalMetadataDoesNotExecute(t *testing.T) {
-	p, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select cast(100 as signed)*cast(100 as signed)")
+	p, err := runOneExprStmt(newTestOptimizer(t), t, "select cast(100 as signed)*cast(100 as signed)")
 	require.NoError(t, err)
 	q := p.GetQuery()
 	require.NotNil(t, q.IntegerPrecision)
@@ -133,7 +133,7 @@ func TestIntegerPrecisionOldConsumerExecutesWidenedSignature(t *testing.T) {
 }
 
 func TestIntegerPrecisionReturningAndPresentationCopy(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "update returning_bool set n=n returning n+n,flag")
+	p, err := runOneStmt(newTestOptimizer(t), t, "update returning_bool set n=n returning n+n,flag")
 	require.NoError(t, err)
 	require.NoError(t, p.GetQuery().ValidateIntegerPrecision())
 	cols := GetResultColumnsFromPlan(p)
@@ -147,7 +147,7 @@ func TestIntegerPrecisionReturningAndPresentationCopy(t *testing.T) {
 }
 
 func TestIntegerPrecisionLegacyParameterRefresh(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(t.Context(), "select ?*cast(2 as signed)", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -176,7 +176,7 @@ func TestIntegerPrecisionLegacyParameterRefresh(t *testing.T) {
 }
 
 func TestIntegerPrecisionParameterOwnershipStopsAtCast(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(t.Context(), "select ?*cast(2 as signed),cast(? as signed)", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -200,7 +200,7 @@ func TestIntegerPrecisionSetOperationOutputs(t *testing.T) {
 					require.NoError(t, err)
 					func() {
 						defer stmt.Free()
-						p, err := BuildPlan(NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), stmt, prepare, nil)
+						p, err := BuildPlan(newTestOptimizer(t).CurrentContext(), stmt, prepare, nil)
 						require.NoError(t, err, query)
 						q := p.GetQuery()
 						require.Equal(t, []string{"x", "y"}, q.Headings)
@@ -220,7 +220,7 @@ func TestIntegerPrecisionSetOperationOutputs(t *testing.T) {
 		stmt, err := mysql.ParseOne(t.Context(), "select ?*2 as x union all select ?*3", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		p, err := BuildPlan(NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), stmt, true, nil)
+		p, err := BuildPlan(newTestOptimizer(t).CurrentContext(), stmt, true, nil)
 		require.NoError(t, err)
 		require.Equal(t, []string{"x"}, p.GetQuery().Headings)
 		require.Len(t, GetResultColumnsFromPlan(p), 1)
@@ -229,17 +229,17 @@ func TestIntegerPrecisionSetOperationOutputs(t *testing.T) {
 
 func TestIntegerPrecisionCollapsedUnionIsReference(t *testing.T) {
 	projection := "select attr_seqnum*attr_seqnum*attr_seqnum as x from mo_catalog.mo_columns"
-	p, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, projection+" union "+projection)
+	p, err := runOneExprStmt(newTestOptimizer(t), t, projection+" union "+projection)
 	require.NoError(t, err)
 	q := p.GetQuery()
 	require.Equal(t, []string{"x"}, q.Headings)
 	require.NoError(t, q.ValidateIntegerPrecision())
 	require.NotNil(t, q.IntegerPrecision)
 	require.Equal(t, pb.IntegerPrecisionOutput_SQL_REFERENCE, q.IntegerPrecision.Outputs[0].RootClass)
-	ctas, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "create table collapsed_integer as "+projection+" union "+projection)
+	ctas, err := runOneStmt(newTestOptimizer(t), t, "create table collapsed_integer as "+projection+" union "+projection)
 	require.NoError(t, err)
 	require.Equal(t, int32(types.T_int64), ctas.GetDdl().GetCreateTable().TableDef.Cols[0].Typ.Id, "deduplication cannot turn a SQL reference into a direct CTAS root")
-	raw, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select 1 as x union all select 2")
+	raw, err := runOneExprStmt(newTestOptimizer(t), t, "select 1 as x union all select 2")
 	require.NoError(t, err)
 	require.Equal(t, []string{"x"}, raw.GetQuery().Headings)
 	require.Nil(t, raw.GetQuery().IntegerPrecision)
@@ -272,12 +272,12 @@ func TestIntegerPrecisionGroupingSchemaRoots(t *testing.T) {
 					ctasStmt, err := mysql.ParseOne(t.Context(), "create table integer_grouped as "+selectSQL, 1)
 					require.NoError(t, err)
 					defer ctasStmt.Free()
-					ctas, err := BuildPlan(NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), ctasStmt, false, nil)
+					ctas, err := BuildPlan(newTestOptimizer(t).CurrentContext(), ctasStmt, false, nil)
 					require.NoError(t, err, selectSQL)
 					selectStmt, err := mysql.ParseOne(t.Context(), selectSQL, 1)
 					require.NoError(t, err)
 					defer selectStmt.Free()
-					selectPlan, err := BuildPlan(NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), selectStmt, false, nil)
+					selectPlan, err := BuildPlan(newTestOptimizer(t).CurrentContext(), selectStmt, false, nil)
 					require.NoError(t, err)
 					q := selectPlan.GetQuery()
 					require.NoError(t, q.ValidateIntegerPrecision())
@@ -309,13 +309,13 @@ func TestIntegerPrecisionWindowGroupingActualReferences(t *testing.T) {
 		"with grouped as (" + source + ") select x from grouped",
 	} {
 		t.Run(query, func(t *testing.T) {
-			p, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+			p, err := runOneExprStmt(newTestOptimizer(t), t, query)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			require.NotNil(t, q.IntegerPrecision)
 			require.Equal(t, pb.IntegerPrecisionOutput_SQL_REFERENCE, q.IntegerPrecision.Outputs[0].RootClass)
 			require.Equal(t, uint64(10), evaluateIntegerPrecision(q.IntegerPrecision)[q.IntegerPrecision.Outputs[0].Node-1].DisplayLength())
-			ctas, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "create table integer_window_reference as "+query)
+			ctas, err := runOneStmt(newTestOptimizer(t), t, "create table integer_window_reference as "+query)
 			require.NoError(t, err)
 			require.Equal(t, int32(types.T_int64), ctas.GetDdl().GetCreateTable().TableDef.Cols[0].Typ.Id)
 		})

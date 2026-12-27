@@ -188,7 +188,7 @@ func Test_buildTestShowCreateTable(t *testing.T) {
 }
 
 func Test_buildShowCreateTableSpatialIndex(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE spatial_src (
 		id INT NOT NULL,
 		g POINT NOT NULL,
@@ -225,7 +225,7 @@ func TestShowCreateTablePreservesInvisibleIndexes(t *testing.T) {
 }
 
 func TestShowCreateTableUsesVisibleSystemIndexWithoutCatalogRow(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE legacy_mo_tables (
 		id INT PRIMARY KEY,
 		rel_logical_id BIGINT,
@@ -248,7 +248,7 @@ func TestShowCreateTableUsesVisibleSystemIndexWithoutCatalogRow(t *testing.T) {
 }
 
 func TestShowCreateTablePreservesIndexPrefixLengths(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE prefix_show_src (
 		id INT PRIMARY KEY,
 		name VARCHAR(191),
@@ -269,7 +269,7 @@ func TestShowCreateTablePreservesIndexPrefixLengths(t *testing.T) {
 }
 
 func TestCreateAndAlterCopyTablePreserveIndexVisibility(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE visibility_src (
 		id INT PRIMARY KEY,
 		a INT,
@@ -299,7 +299,7 @@ func TestCreateAndAlterCopyTablePreserveIndexVisibility(t *testing.T) {
 }
 
 func TestConstructCreateTableSQLDefaultsAmbiguousIndexVisibilityToVisible(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE legacy_visibility_src (
 		id INT PRIMARY KEY,
 		a INT,
@@ -323,7 +323,7 @@ func TestConstructCreateTableSQLDefaultsAmbiguousIndexVisibilityToVisible(t *tes
 }
 
 func TestConstructCreateTableSQLDoesNotMutateIndexComments(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE comment_src (
 		id INT PRIMARY KEY,
 		KEY idx_id (id)
@@ -343,7 +343,7 @@ func TestConstructCreateTableSQLDoesNotMutateIndexComments(t *testing.T) {
 }
 
 func TestConstructCreateTableSQLRoundTripsIndexCommentEscaping(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const comment = `index's comment\with unicode 维度`
 	// The doubled backslash is the SQL spelling that the MySQL scanner reads as
 	// one semantic backslash on the inline CREATE path.
@@ -367,7 +367,7 @@ func TestConstructCreateTableSQLRoundTripsIndexCommentEscaping(t *testing.T) {
 }
 
 func TestShowCreateTableTransportPreservesIndexCommentBackslash(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const comment = `index's comment\with unicode 维度`
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE show_transport_comment (
 		id INT PRIMARY KEY,
@@ -398,7 +398,7 @@ func TestShowCreateTableTransportPreservesIndexCommentBackslash(t *testing.T) {
 }
 
 func TestShowCreateTableTransportPreservesBackslashControls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name    string
 		comment string
@@ -427,7 +427,7 @@ func TestShowCreateTableTransportPreservesBackslashControls(t *testing.T) {
 }
 
 func TestAlterAddIndexCommentParserPreservesBackslash(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	statements, err := mysql.Parse(mock.ctxt.GetContext(), `ALTER TABLE comment_roundtrip ADD KEY idx_note(note) COMMENT 'index''s comment\\with unicode 维度'`, 1)
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
@@ -443,7 +443,7 @@ func TestAlterAddIndexCommentParserPreservesBackslash(t *testing.T) {
 }
 
 func Test_ShowCreateTableUsesIncludedColumnsFromIndexDef(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE vector_src (
 		id INT NOT NULL,
 		embedding VECF32(3),
@@ -467,7 +467,7 @@ func Test_ShowCreateTableUsesIncludedColumnsFromIndexDef(t *testing.T) {
 }
 
 func Test_ShowCreateTableQuotesIncludedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE vector_src_reserved (
 		id INT NOT NULL,
 		embedding VECF32(3),
@@ -490,7 +490,7 @@ func Test_ShowCreateTableQuotesIncludedColumns(t *testing.T) {
 }
 
 func Test_ShowCreateTableRendersApostropheIncludeColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, "CREATE TABLE vector_src_apostrophe (\n\tid INT NOT NULL,\n\tembedding VECF32(3),\n\t`pay'load` INT,\n\tPRIMARY KEY (id)\n)")
 	require.NoError(t, err)
 
@@ -511,7 +511,7 @@ func Test_ShowCreateTableRendersApostropheIncludeColumns(t *testing.T) {
 }
 
 func Test_ShowCreateTableRendersApostropheCheckName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, "CREATE TABLE check_src_apostrophe (\n\tid INT NOT NULL,\n\tv INT,\n\tPRIMARY KEY (id),\n\tCONSTRAINT `c'k` CHECK (v >= 0)\n)")
 	require.NoError(t, err)
 
@@ -530,7 +530,7 @@ func Test_ShowCreateTableRendersSingleIncludeWhenAlgoParamsAlsoCarryIncludeColum
 		{name: "ivfpq", algo: catalog.MoIndexIvfpqAlgo.ToString()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE vector_src_gpu (
 				id INT NOT NULL,
 				embedding VECF32(3),
@@ -565,7 +565,7 @@ func Test_ShowCreateTableRendersLegacyAlgoParamsIncludeColumns(t *testing.T) {
 		{name: "ivfpq", algo: catalog.MoIndexIvfpqAlgo.ToString()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE vector_src_gpu (
 				id INT NOT NULL,
 				embedding VECF32(3),
@@ -600,7 +600,7 @@ func Test_ShowCreateTableUsesStoredDDLForChecks(t *testing.T) {
 		CONSTRAINT chk_score CHECK (c_score IS NULL OR (c_score >= 0 AND c_score <= 100))
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, sql)
 	if err != nil {
 		t.Fatalf("build create table failed: %+v", err)
@@ -623,7 +623,7 @@ func Test_ShowCreateTableUsesStoredDDLForChecks(t *testing.T) {
 }
 
 func TestConstructCreateTableSQLUsesStructuredColumnCheck(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(
 		mock,
 		"create table t(a int constraint positive_a check (a > 0))",
@@ -643,7 +643,7 @@ func TestConstructCreateTableSQLUsesStructuredColumnCheck(t *testing.T) {
 
 func TestConstructCreateTableSQLPreservesCheckAcrossSQLModes(t *testing.T) {
 	build := func(sql, sqlMode string) *plan.TableDef {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.SetSqlModeOverride(sqlMode)
 		stmt, err := parsers.ParseOneWithSQLMode(
 			context.Background(),
@@ -814,7 +814,7 @@ func Test_SingleShowCreateTable(t *testing.T) {
 }
 
 func TestConstructCreateTableSQLPreservesPropertyQuotes(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const sourceSQL = `create table property_source (id int) properties('key"with''quote\\slash' = 'value"with''quote\\slash')`
 
 	sourceDef, err := buildTestCreateTableStmt(mock, sourceSQL)
@@ -848,7 +848,7 @@ func TestConstructCreateTableSQLPreservesPropertiesAcrossSQLModes(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.mode)
 			sourceStmt, err := mysql.ParseOneWithSQLMode(t.Context(), tc.sourceSQL, 1, tc.mode)
 			require.NoError(t, err)
@@ -913,7 +913,7 @@ func buildTestCreateTableStmt(opt Optimizer, sql string) (*TableDef, error) {
 }
 
 func buildTestShowCreateTable(t testing.TB, sql string) (string, error) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, sql)
 	if err != nil {
 		return "", err
@@ -929,7 +929,7 @@ func buildTestShowCreateTable(t testing.TB, sql string) (string, error) {
 
 func buildTestShowCreateExternalTable(t *testing.T, tableName string, param *tree.ExternParam) string {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	jsonBytes, err := json.Marshal(param)
 	require.NoError(t, err)
 
@@ -957,7 +957,7 @@ func buildTestShowCreateExternalTable(t *testing.T, tableName string, param *tre
 }
 
 func TestShowCreateIcebergExternalTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := &plan.TableDef{
 		Name:      "gold_orders",
 		TableType: catalog.SystemExternalRel,
@@ -983,7 +983,7 @@ func TestShowCreateIcebergExternalTable(t *testing.T) {
 }
 
 func TestShowCreateMongoDBExternalTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := &plan.TableDef{
 		Name:        "events",
 		TableType:   catalog.SystemExternalRel,
@@ -1264,7 +1264,7 @@ func TestConstructCreateTableSQLPreservesExternalOptionsAcrossSQLModes(t *testin
 		{name: "no backslash escapes", sqlMode: "NO_BACKSLASH_ESCAPES"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.sqlMode)
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
 				ScanType: tree.INFILE,
@@ -1330,7 +1330,7 @@ func TestConstructCreateTableSQLPreservesS3OptionsAcrossSQLModes(t *testing.T) {
 		{name: "no backslash escapes", sqlMode: "NO_BACKSLASH_ESCAPES"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.sqlMode)
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
 				ScanType: tree.S3,
@@ -1382,7 +1382,7 @@ func TestConstructCreateTableSQLPreservesMongoOptionsAcrossSQLModes(t *testing.T
 		{name: "no backslash escapes", sqlMode: "NO_BACKSLASH_ESCAPES"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.sqlMode)
 			createSQL := sqlmongodb.BuildCreateSQLEnvelope(sqlmongodb.TableMapping{
 				Connection:     connection,
@@ -1468,7 +1468,7 @@ func TestConstructCreateTableSQLPreservesIcebergOptionsAcrossSQLModes(t *testing
 		{name: "no backslash escapes", sqlMode: "NO_BACKSLASH_ESCAPES"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.sqlMode)
 			tableDef := &plan.TableDef{
 				Name:      "iceberg_options_" + strings.ReplaceAll(tc.name, " ", "_"),
@@ -1581,7 +1581,7 @@ func TestConstructCreateTableSQLPreservesExternalLineTerminators(t *testing.T) {
 		{name: "crlf", value: "\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
 				ScanType: tree.INFILE,
 				Option:   []string{"filepath", "/data/source.csv", "format", tree.CSV},
@@ -1621,7 +1621,7 @@ func TestConstructCreateTableSQLPreservesExternalLineTerminators(t *testing.T) {
 }
 
 func TestShowCreatePreservesTextCollationMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock, `create table collated_show(
 		bin_text varchar(10),
 		general_text varchar(10) collate utf8mb4_general_ci,
@@ -1639,7 +1639,7 @@ func TestShowCreatePreservesTextCollationMetadata(t *testing.T) {
 }
 
 func TestShowCreateSerializesGeneralCIDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (interface{}, error) {
 		if name == "collation_server" && isSystem && !isGlobal {
 			return "utf8mb4_bin", nil
@@ -1656,7 +1656,7 @@ func TestShowCreateSerializesGeneralCIDefault(t *testing.T) {
 }
 
 func TestCreateSQLWithoutContextSerializesGeneralCIDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock,
 		"create table general_replay(v varchar(10)) collate utf8mb4_general_ci")
 	require.NoError(t, err)
@@ -1667,7 +1667,7 @@ func TestCreateSQLWithoutContextSerializesGeneralCIDefault(t *testing.T) {
 }
 
 func TestShowCreateKeepsLegacyDefaultOutputStable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock,
 		"create table legacy_show(general_text varchar(10))")
 	require.NoError(t, err)
@@ -1680,7 +1680,7 @@ func TestShowCreateKeepsLegacyDefaultOutputStable(t *testing.T) {
 }
 
 func TestShowCreateRoundTripsMigratedGeneralCIColumnWithLegacyDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (interface{}, error) {
 		if name == "collation_server" && isSystem && !isGlobal {
 			return "utf8mb4_bin", nil
@@ -1704,7 +1704,7 @@ func TestShowCreateRoundTripsMigratedGeneralCIColumnWithLegacyDefault(t *testing
 }
 
 func TestShowCreateDistinguishesMixedLegacyAndGeneralCIColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock,
 		"create table legacy_show(legacy_text varchar(10), general_text varchar(10))")
 	require.NoError(t, err)
@@ -1732,7 +1732,7 @@ func TestShowCreateDistinguishesMixedLegacyAndGeneralCIColumns(t *testing.T) {
 }
 
 func TestShowCreateRoundTripsFullyLegacyBytewiseText(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (interface{}, error) {
 		if name == "collation_server" && isSystem && !isGlobal {
 			return "utf8mb4_general_ci", nil
@@ -1761,7 +1761,7 @@ func TestShowCreateRoundTripsFullyLegacyBytewiseText(t *testing.T) {
 }
 
 func TestShowCreateRoundTripsLegacyColumnWithGeneralDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef, err := buildTestCreateTableStmt(mock,
 		"create table migrated_default(legacy_text varchar(10)) collate utf8mb4_general_ci")
 	require.NoError(t, err)
@@ -1819,7 +1819,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 		{"no_backslash_escapes", "NO_BACKSLASH_ESCAPES", `'UP','Down','O''Brien','Back\slash','Back\''quote'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.SetSqlModeOverride(tc.mode)
 			stmt, err := mysql.ParseOneWithSQLMode(t.Context(), fmt.Sprintf(`create table scalar_roundtrip (
 				id int primary key, flag bool default null,
@@ -1875,7 +1875,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 }
 
 func TestShowCreateHiveCatalogAlias(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	td := &plan.TableDef{Name: "events", DbName: "db", TableType: catalog.SystemExternalRel, FeatureFlag: features.HiveExternal,
 		Createsql: `{"HiveTable":{"Catalog":"lake","Database":"sales","Table":"orders","CatalogID":3},"Format":"parquet","HivePartitioning":true,"ScanType":1,"Option":["hive_catalog_version","1"]}`}
 	stmtSQL, stmt, err := ConstructCreateTableSQL(&mock.ctxt, td, nil, true, nil)

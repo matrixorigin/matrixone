@@ -32,7 +32,7 @@ func TestIntervalOperatorAcceptsTimeOperand(t *testing.T) {
 		{"select cast('10:00:00' as time) + interval '1:30' hour_minute", "date_add"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			require.NotNil(t, findPlanFunctionExpr(p, tc.fn), p.String())
 		})

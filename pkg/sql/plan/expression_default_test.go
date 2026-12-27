@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,7 +71,7 @@ func TestExpressionDefaultNullIfStringSource(t *testing.T) {
 		{name: "NULL input", sourceType: "varchar(16)", expression: "reverse(nullif(coalesce(txt,_binary ''),''))", nullInput: true, nullResult: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			ctx := NewMockCompilerContext(false, proc)
 			resultType, resultOID := "varbinary(64)", types.T_varbinary
 			if tc.integerResult {
@@ -120,7 +121,7 @@ func TestExpressionDefaultNullIfStringSource(t *testing.T) {
 }
 
 func TestExpressionDefaultProtocolAdmission(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	old, _ := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -146,7 +147,7 @@ func TestExpressionDefaultProtocolAdmission(t *testing.T) {
 }
 
 func TestCTASDefaultRebindAndReplay(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(context.Background(), "create table src(a bigint, b bigint default (a+a))", 1)
 	require.NoError(t, err)
 	p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
@@ -191,7 +192,7 @@ func TestCTASDefaultRebindAndReplay(t *testing.T) {
 // Only a changed operand type or an explicitly authored target DEFAULT should
 // bind under the target session's precision setting.
 func TestCTASInheritedDefaultKeepsBoundDivisionPrecision(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// Keep the unrelated reverse-FK catalog lookup inside the mock.
 	mock.ctxt.tables["src"] = &planpb.TableDef{Name: "src"}
 	mock.ctxt.tables["dst"] = &planpb.TableDef{Name: "dst"}
@@ -315,7 +316,7 @@ func TestCTASInheritedDefaultKeepsBoundDivisionPrecision(t *testing.T) {
 
 func TestLoadDefaultMaterialization(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmt, err := mysql.ParseOne(context.Background(),
 			"create table t(a bigint, b bigint, c bigint default (a+1), d bigint default (c+1))", 1)
 		require.NoError(t, err)
@@ -408,7 +409,7 @@ func TestExpressionDefaultBindsAgainstCompleteRowSchema(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.Len(t, cols, 4)
@@ -425,7 +426,7 @@ func TestExpressionDefaultAllowsForwardReferenceToBaseColumn(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 2)
@@ -478,7 +479,7 @@ func TestExpressionDefaultRejectsInvalidDependencyGraph(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, tt.want)
 		})
 	}
@@ -521,7 +522,7 @@ func TestDefaultExprExpanderRejectsCycle(t *testing.T) {
 }
 
 func TestMaterializedDefaultProjectionKeepsDependencyBoundedAndStable(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 	nodeCtx := NewBindContext(builder, nil)
 	intTyp := expressionDefaultIntType()
 	childID := builder.appendNode(&planpb.Node{
@@ -576,7 +577,7 @@ func TestMaterializedDefaultProjectionKeepsDependencyBoundedAndStable(t *testing
 }
 
 func TestMaterializedProjectionStagesVolatileGeneratedDependency(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 	nodeCtx := NewBindContext(builder, nil)
 	floatTyp := planpb.Type{Id: int32(types.T_float64), Width: 64}
 	childID := builder.appendNode(&planpb.Node{
@@ -615,7 +616,7 @@ func TestMaterializedProjectionStagesVolatileGeneratedDependency(t *testing.T) {
 }
 
 func TestMaterializedProjectionGroupsIndependentDependencyLevels(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 	nodeCtx := NewBindContext(builder, nil)
 	intTyp := expressionDefaultIntType()
 	childID := builder.appendNode(&planpb.Node{
@@ -689,7 +690,7 @@ func TestDefaultExprExpanderHonorsAggregateExpansionBudget(t *testing.T) {
 }
 
 func TestInsertExpressionDefaultReadsMaterializedVolatileDependency(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const (
 		tableName = "expression_default_dml"
 		tableID   = uint64(29001)
@@ -796,7 +797,7 @@ func TestNormalizeUpdateAssignmentDefault(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, proc), false, true)
 			binder := NewProjectionBinder(builder, NewBindContext(builder, nil), nil)
 			rhs, err := binder.BindExpr(&tree.DefaultVal{}, 0, true)
@@ -828,7 +829,7 @@ func TestNormalizeUpdateAssignmentDefault(t *testing.T) {
 }
 
 func TestSequentialUpdateDefaultReadsCurrentRowImage(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_UPDATE, newTestCompiler(t, true), false, true)
 	nodeCtx := NewBindContext(builder, nil)
 	floatTyp := planpb.Type{Id: int32(types.T_float64), Width: 64}
 	rowIDTyp := planpb.Type{Id: int32(types.T_Rowid), Width: 16}

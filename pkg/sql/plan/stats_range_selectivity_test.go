@@ -36,7 +36,7 @@ import (
 func rangeSelPartContext(t *testing.T) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		statsCache:          NewStatsCache(),
 	}}
 	part := ctx.tables["part"]
@@ -76,7 +76,7 @@ func rangeSelScan(t *testing.T, p *Plan, table string) *planpb.Node {
 
 func rangeSelIndexContext(t *testing.T) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Indexes = table.Indexes[:1]

@@ -201,7 +201,7 @@ func testWindowValidationBinder() *stubWindowBinder {
 const preparedWindowFrameSQL = "select sum(n_nationkey) over (order by n_nationkey rows between ? preceding and ? following) from nation"
 
 func TestPreparedWindowFrameMarkers(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, preparedWindowFrameSQL, 1)
 	require.NoError(t, err)
 
@@ -213,7 +213,7 @@ func TestPreparedWindowFrameMarkers(t *testing.T) {
 }
 
 func TestBuildPlanRejectsNegativeTemporalWindowBounds(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	units := []string{"microsecond", "second", "minute", "hour", "day", "month", "year"}
 	for _, unit := range units {
 		t.Run(unit, func(t *testing.T) {
@@ -251,7 +251,7 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 		{name: "same direction preceding", frame: "rows between 2 preceding and 3 preceding"},
 		{name: "same direction following", frame: "rows between 3 following and 2 following"},
 	}
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			orderBy := tc.orderBy
@@ -277,7 +277,7 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 }
 
 func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	previous, cancelPrevious := context.WithCancel(t.Context())
 	cancelPrevious()
 	proc.Ctx = previous
@@ -324,7 +324,7 @@ func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
 }
 
 func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	tests := []struct {
 		name    string
 		sql     string
@@ -395,7 +395,7 @@ func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
 }
 
 func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, name := range []string{"lag", "lead"} {
 		for _, offset := range []string{
 			"-1",
@@ -432,7 +432,7 @@ func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
 }
 
 func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := parsers.ParseOne(
 		context.Background(),
 		dialect.MYSQL,
@@ -491,7 +491,7 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	require.Equal(t, int64(2), offsetLit.GetI64Val(), offsetLit.String())
 
 	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"prepare nth_param from 'select nth_value(a, ?) over (order by a) from select_test.bind_select'",
 	)
@@ -505,7 +505,7 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 }
 
 func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
 		optimizer.CurrentContext().GetContext(),
 		dialect.MYSQL,
@@ -523,7 +523,7 @@ func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
 }
 
 func TestPreparedWindowRangeFrameMarkersInBothBounds(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
 		optimizer.CurrentContext().GetContext(),
 		dialect.MYSQL,
@@ -540,7 +540,7 @@ func TestPreparedWindowRangeFrameMarkersInBothBounds(t *testing.T) {
 }
 
 func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
 		optimizer.CurrentContext().GetContext(),
 		dialect.MYSQL,
@@ -555,7 +555,7 @@ func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
 
 func TestPreparedWindowIntervalFrameMarkers(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	prepared, err := runOneStmt(newTestOptimizer(t), t,
 		"prepare frame_interval from select sum(n_nationkey) over (order by cast('2026-01-01' as datetime) range between interval ? second preceding and interval ? day following) from nation")
 	require.NoError(t, err)
 	prepare := prepared.GetDcl().GetPrepare()
@@ -594,7 +594,7 @@ func TestWindowIntervalFrameRequiresTemporalRange(t *testing.T) {
 		{"range", "n_nationkey", "requires a temporal ORDER BY"},
 	} {
 		for _, value := range []string{"?", "1", "-1"} {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL,
 				"select sum(n_nationkey) over (order by "+tc.order+" "+tc.frame+" interval "+value+" day preceding) from nation", 1)
 			require.NoError(t, err)
@@ -638,7 +638,7 @@ func TestYearKeyNumericRangeFrameBindsIntegerDistance(t *testing.T) {
 				orderBy += " desc"
 			}
 			sql := "select sum(x) over (order by " + orderBy + " " + tc.frame + ") from (select 1 x) t"
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
@@ -678,7 +678,7 @@ func TestYearKeyIntervalRangeFrameRejectedAtBinding(t *testing.T) {
 	} {
 		t.Run(frame, func(t *testing.T) {
 			sql := "select sum(x) over (order by cast(2020 as year) " + frame + ") from (select 1 x) t"
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
@@ -694,7 +694,7 @@ func TestYearKeyIntervalRangeFrameRejectedAtBinding(t *testing.T) {
 func TestPreparedWindowNestedIntervalFrameMarkersAreUnsupported(t *testing.T) {
 	for _, frameType := range []string{"rows", "range"} {
 		t.Run(frameType, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(
 				optimizer.CurrentContext().GetContext(),
 				dialect.MYSQL,
@@ -837,7 +837,7 @@ func buildNamedWindowPlan(t *testing.T, sql string) (*planpb.Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	return BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 }
 
 func TestNamedWindowSpecHelpers(t *testing.T) {
@@ -1118,7 +1118,7 @@ func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			logicPlan, err := runOneStmt(
-				NewMockOptimizer(false, newPlanTestProcess(t)),
+				newTestOptimizer(t),
 				t,
 				"prepare named_window_param from '"+test.sql+"'",
 			)
@@ -1132,7 +1132,7 @@ func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
 
 	t.Run("nested definitions are globally deduplicated", func(t *testing.T) {
 		logicPlan, err := runOneStmt(
-			NewMockOptimizer(false, newPlanTestProcess(t)),
+			newTestOptimizer(t),
 			t,
 			`prepare nested_named_window_param from '
 				select 1 from nation
@@ -1189,7 +1189,7 @@ func TestNamedWindowValidationRetainsDependencies(t *testing.T) {
 
 	t.Run("prepare schema invalidation", func(t *testing.T) {
 		logicPlan, err := runOneStmt(
-			NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			newTestOptimizer(t), t,
 			"prepare unused_named_window_dependency from '"+sql+"'",
 		)
 		require.NoError(t, err)
@@ -1248,7 +1248,7 @@ func TestOptimizerRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			if test.dependent {
@@ -1271,8 +1271,8 @@ func TestOptimizerRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
 }
 
 func TestWindowValidationPrivilegeCarriersAreCompactAndDeduplicated(t *testing.T) {
-	owner := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
-	validation := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	owner := newSelectBuilder(t)
+	validation := newSelectBuilder(t)
 	wideTable := &planpb.TableDef{
 		TableType: "ordinary", Name: "region", TblId: 42, Version: 7, DbName: "tpch", DbId: 3,
 		Cols: make([]*planpb.ColDef, 1024),
@@ -1444,7 +1444,7 @@ func TestNamedWindowLimitPerQueryBlock(t *testing.T) {
 }
 
 func TestSnapshotWindowValidationCTEState(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	declarationCtx := NewBindContext(builder, nil)
 	declarationCtx.views = []string{"original_view"}
@@ -1600,7 +1600,7 @@ func requirePreparedWindowFrameParam(t *testing.T, expr *planpb.Expr, typ types.
 }
 
 func TestProjectionAndHavingBinderBindExprOnWindowAlias(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1623,7 +1623,7 @@ func TestProjectionAndHavingBinderBindExprOnWindowAlias(t *testing.T) {
 }
 
 func TestProjectionBinderBindWinFuncCachesWindowExpr(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1673,7 +1673,7 @@ func TestProjectionBinderRejectsNestedWindowFuncFromSQL(t *testing.T) {
 }
 
 func TestBuildPlanWindowDependencyValidation(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 
 	tests := []struct {
 		name    string
@@ -1731,7 +1731,7 @@ func TestBuildPlanWindowDependencyValidation(t *testing.T) {
 
 func TestHavingBinderBindWinFuncCoversFrameAndGuard(t *testing.T) {
 	t.Run("inside aggregate rejects window func", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 		bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1743,7 +1743,7 @@ func TestHavingBinderBindWinFuncCoversFrameAndGuard(t *testing.T) {
 	})
 
 	t.Run("range frame binds frame constants", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 		bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -2253,7 +2253,7 @@ func TestResetWindowIntervalExprRejectsNegativeValues(t *testing.T) {
 }
 
 func TestBinderMakeFrameConstValueWrappers(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	havingBinder := NewHavingBinder(builder, bindCtx)
@@ -2327,7 +2327,7 @@ func TestWindowScalarInputsAreLowered(t *testing.T) {
 		{"stacked windows", "select row_number() over(order by (select 1)),sum((select n_nationkey)) over(partition by n_regionkey) from nation", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			stmts, err := parsers.Parse(opt.CurrentContext().GetContext(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			p, err := BuildPlan(opt.CurrentContext(), stmts[0], false, nil)
@@ -2361,7 +2361,7 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 		"select row_number() over(partition by (select 1,2)) from nation",
 		"select row_number() over(order by (select n_nationkey,n_regionkey from nation limit 1)) from nation",
 	} {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		_, err = BuildPlan(ctx, stmts[0], false, nil)
@@ -2373,7 +2373,7 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 		"select (1,2)=(select n_nationkey,n_regionkey from nation limit 1)",
 		"select exists(select n_nationkey,n_regionkey from nation)",
 	} {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		_, err = BuildPlan(ctx, stmts[0], false, nil)
@@ -2397,7 +2397,7 @@ func TestNtileRequiresRowIndependentBuckets(t *testing.T) {
 		{"constant expression", "select ntile(1 + 1) over (order by n_nationkey) from nation", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, tc.sql)
 			if tc.invalid {
 				require.EqualError(t, err, "Incorrect arguments to ntile")

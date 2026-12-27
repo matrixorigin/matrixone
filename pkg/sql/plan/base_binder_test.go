@@ -199,7 +199,7 @@ func TestIgnoreSpaceGenericFunctionsDoNotUseBuiltins(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 			if test.wantErr {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), "function '")
@@ -421,7 +421,7 @@ func TestNthValueOffsetUsesCurrentUserVariableType(t *testing.T) {
 		{name: "text prepare integer execute", variable: "str_var", current: types.T_int64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			sql := "select ?,n_nationkey,nth_value(n_nationkey,@" + tc.variable + ") over " +
 				"(order by n_nationkey rows between unbounded preceding and unbounded following) from nation"
 			seed, err := runOneStmt(optimizer, t, "prepare seed from '"+sql+"'")
@@ -574,7 +574,7 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 }
 
 func TestSQLUDFRetainsNestedZeroScalarRewriteSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select f_discard((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n union all select 1))", 1)
 	require.NoError(t, err)
@@ -591,7 +591,7 @@ func TestSQLUDFRetainsNestedZeroScalarRewriteSources(t *testing.T) {
 }
 
 func TestSQLIdentityUDFKeepsNestedZeroScalarSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select f_identity((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1))", 1)
 	require.NoError(t, err)
@@ -624,7 +624,7 @@ func TestSQLIdentityUDFKeepsNestedZeroScalarSources(t *testing.T) {
 }
 
 func TestBuiltinRetainsNestedZeroScalarRewriteSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select null + (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)", 1)
 	require.NoError(t, err)
@@ -654,7 +654,7 @@ func TestBuiltinFoldedZeroScalarRetainsSources(t *testing.T) {
 		{"folded argument to UDF", "select f_identity(null + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)) from nation n", []string{"region"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -678,7 +678,7 @@ func TestBuiltinFoldedZeroScalarRetainsSources(t *testing.T) {
 }
 
 func TestSQLUDFDiscardsFoldedWrapperAndRetainsSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select f_discard(null + (select null + (select c.c_custkey from region r where r.r_regionkey > c.c_custkey limit 0) from customer c limit 1))", 1)
 	require.NoError(t, err)
@@ -721,7 +721,7 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, folded := range []bool{false, true} {
-				ctx := &zeroScalarSavedResultContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+				ctx := &zeroScalarSavedResultContext{newTestCompiler(t, true)}
 				wrapper := fmt.Sprintf("(select (select q.%s from region r where r.r_regionkey > q.%s limit 0) from %s q limit 1)", tc.column, tc.column, tc.source)
 				if folded {
 					wrapper = "null + " + wrapper
@@ -742,7 +742,7 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 				}))
 				require.True(t, found, "live source must reach frontend authorization")
 			}
-			ctx := &zeroScalarSavedResultContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &zeroScalarSavedResultContext{newTestCompiler(t, true)}
 			windowSQL := fmt.Sprintf("select n.n_nationkey from nation n window w as (order by (select null + (select q.%s from region r where r.r_regionkey > q.%s limit 0) from %s q limit 1))", tc.column, tc.column, tc.source)
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, windowSQL, 1)
 			require.NoError(t, err)
@@ -750,7 +750,7 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 			stmt.Free()
 			require.ErrorContains(t, err, "special source in correlated scalar LIMIT 0 wrapper")
 
-			ctx = &zeroScalarSavedResultContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx = &zeroScalarSavedResultContext{newTestCompiler(t, true)}
 			windowSQL = fmt.Sprintf("select n.n_nationkey from nation n window w as (order by null + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0), (select q.%s from %s q limit 1))", tc.column, tc.source)
 			stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL, windowSQL, 1)
 			require.NoError(t, err)
@@ -762,7 +762,7 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 }
 
 func TestZeroScalarControlAuthorization(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, expr := range []string{
 		"(select mo_ctl('cn', 'GetProtocolVersion', '') limit 0)",
 		"exists(select mo_ctl('cn', 'GetProtocolVersion', '') limit 0)",
@@ -826,7 +826,7 @@ func TestZeroScalarRetentionIgnoresLiteralSourceMetadata(t *testing.T) {
 }
 
 func TestSQLIdentityUDFKeepsZeroScalarDependentProgram(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select f_identity((select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)) from nation n", 1)
 	require.NoError(t, err)
@@ -884,7 +884,7 @@ func TestSQLUDFBindsPowerInDefinitionScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &powerUdfCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, true),
 				bodies: map[string]function.Udf{
 					"old_scalar":       {Body: "power($1,0.5)", LegacyPower: true},
 					"old_query":        {Body: "select power($1,0.5)", LegacyPower: true},
@@ -941,7 +941,7 @@ func TestPreparedSQLUDFRetainsBoundPowerSemantics(t *testing.T) {
 		{"current wraps legacy", "current_outer(?)", true, []int32{1, 0}, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			compiler := &powerUdfCompilerContext{
 				MockCompilerContext: NewMockCompilerContext(false, proc),
 				bodies: map[string]function.Udf{
@@ -1032,7 +1032,7 @@ func TestSQLUDFBindsTableAndValuesQueryTerms(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &powerUdfCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				bodies: map[string]function.Udf{
 					"query_term": {Body: tc.body, SQLMode: &mode},
 				},
@@ -1071,7 +1071,7 @@ func TestSQLUDFBindsTableAndValuesQueryTerms(t *testing.T) {
 
 func TestBindSQLUDFPerformIdentifiers(t *testing.T) {
 	ctx := &powerUdfCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		bodies: map[string]function.Udf{
 			"bare_column":      {Body: "perform + $1"},
 			"qualified_column": {Body: "perform.perform + $1"},
@@ -1088,7 +1088,7 @@ func TestBindSQLUDFPerformIdentifiers(t *testing.T) {
 
 func TestSQLUDFReportsInvalidBody(t *testing.T) {
 	ctx := &powerUdfCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		bodies: map[string]function.Udf{
 			"incomplete_query": {Body: "(select 1) union all"},
 		},
@@ -1114,7 +1114,7 @@ func TestBindSQLUDFTableReadCorrelatesColumnArgument(t *testing.T) {
 		}
 	}()
 
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	built, err := BuildPlan(ctx, stmts[0], false, nil)
 	require.NoError(t, err)
 
@@ -1132,7 +1132,7 @@ func TestBindSQLUDFRetainsDiscardedSetOperationZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	built, err := BuildPlan(ctx, stmts[0], false, nil)
 	require.NoError(t, err)
 	retained := false
@@ -1232,7 +1232,7 @@ func TestBindSQLUDFIdentityRetainsZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.NoError(t, err)
 }
@@ -1246,7 +1246,7 @@ func TestBindSQLUDFDirectIdentityRetainsZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.NoError(t, err)
 }
@@ -1260,7 +1260,7 @@ func TestBindSQLUDFQueryBodyIdentityFailsClosedForZeroLimitSource(t *testing.T) 
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.ErrorContains(t, err, "SQL UDF query body with a correlated scalar LIMIT 0 argument")
 }
@@ -1274,7 +1274,7 @@ func TestBindSQLUDFRepeatedArgumentFailsClosedForZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.ErrorContains(t, err, "SQL UDF with a repeated correlated scalar LIMIT 0 argument")
 }
@@ -1286,7 +1286,7 @@ func TestBindSQLUDFRepeatedUnrelatedArgument(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 		})
@@ -1316,7 +1316,7 @@ func TestBindSQLUDFArgumentMarkersFollowLexerSemantics(t *testing.T) {
 				}
 			}()
 
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			_, err = BuildPlan(ctx, stmts[0], false, nil)
 			require.NoError(t, err)
 		})
@@ -1806,7 +1806,7 @@ func TestBinaryLiteralComparisonKeepsVarbinaryColumnUncast(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["bind_select"].Cols[0].Typ = plan.Type{
 				Id:      int32(types.T_varbinary),
 				Width:   8,
@@ -1841,7 +1841,7 @@ func TestBinaryLiteralComparisonKeepsVarbinaryColumnUncast(t *testing.T) {
 }
 
 func TestMinMaxSerialExpressionsKeepBinaryCollation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	p, err := runOneStmt(newTestOptimizer(t), t,
 		"select min(serial(a, b)), max(serial(a, b)), "+
 			"min(serial_full(a, b)), max(serial_full(a, b)) "+
 			"from select_test.bind_select")
@@ -1866,7 +1866,7 @@ func TestMinMaxSerialExpressionsKeepBinaryCollation(t *testing.T) {
 }
 
 func TestMinMaxConcatExpressionsKeepBinaryCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   10,
@@ -1901,7 +1901,7 @@ func TestMinMaxConcatExpressionsKeepBinaryCollation(t *testing.T) {
 }
 
 func TestMinMaxCastTextUsesExplicitGeneralCICollation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	p, err := runOneStmt(newTestOptimizer(t), t,
 		"select min(cast(c as char)), max(cast(c as varchar(20))), "+
 			"min(cast(c as text)) from select_test.bind_select")
 	require.NoError(t, err)
@@ -1926,7 +1926,7 @@ func TestMinMaxCastTextUsesExplicitGeneralCICollation(t *testing.T) {
 }
 
 func TestMinMaxDerivedStringExpressionsKeepCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   10,
@@ -1974,7 +1974,7 @@ func TestMinMaxDerivedStringExpressionsKeepCollation(t *testing.T) {
 }
 
 func TestMinMaxConditionalStringExpressionsKeepCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[1].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   80,
@@ -2018,7 +2018,7 @@ func TestMinMaxConditionalStringExpressionsKeepCollation(t *testing.T) {
 }
 
 func TestMinMaxParseJSONLStringUsesExplicitGeneralCICollation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	p, err := runOneStmt(newTestOptimizer(t), t,
 		"select min(col0), max(col0) from parse_jsonl_data($$[\"a\"]\n[\"B\"]$$, 's') t")
 	require.NoError(t, err)
 
@@ -2069,7 +2069,7 @@ func TestMinMaxGeneratedTableFunctionStringsUseExplicitGeneralCICollation(t *tes
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.query)
+			p, err := runOneStmt(newTestOptimizer(t), t, test.query)
 			require.NoError(t, err)
 
 			var aggregates []*plan.Expr
@@ -2092,7 +2092,7 @@ func TestMinMaxGeneratedTableFunctionStringsUseExplicitGeneralCICollation(t *tes
 }
 
 func TestMinOverUnionTreatsPureNullAsCollationNeutral(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   1,
@@ -2162,7 +2162,7 @@ func TestMinOverUnionTreatsPureNullAsCollationNeutral(t *testing.T) {
 }
 
 func TestMinOverGroupConcatPreservesTextShapedBinaryCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   10,
@@ -2205,7 +2205,7 @@ func TestConvertUsingCharsetAdmissionMatchesEvaluator(t *testing.T) {
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
-				p, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+				p, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 				require.ErrorContains(t, err, "for CONVERT USING")
 				if charset == "latin1" {
 					require.ErrorContains(t, err, "unsupported character set 'latin1' for CONVERT USING")
@@ -2223,7 +2223,7 @@ func TestConvertUsingCharsetAdmissionMatchesEvaluator(t *testing.T) {
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
-				p, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+				p, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 				require.NoError(t, err)
 				require.NotNil(t, p)
 			})
@@ -2233,7 +2233,7 @@ func TestConvertUsingCharsetAdmissionMatchesEvaluator(t *testing.T) {
 		"create table c01_utf32_ddl(c varchar(1)) default charset=utf32", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint32(types.CharsetUTF8), p.GetDdl().GetCreateTable().GetTableDef().DefaultCharset)
 }
@@ -2392,7 +2392,7 @@ func TestBindFuncExprImplByPlanExpr_NonConstantTemporalComparisonUsesCommonKeyTy
 }
 
 func TestBuildPlan_DatetimeTimestampComparisonIsZonemappable(t *testing.T) {
-	compilerCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := newTestCompiler(t, true)
 	compilerCtx.dbs["system"] = true
 	compilerCtx.objects["statement_info"] = &plan.ObjectRef{
 		SchemaName: "system",
@@ -2658,7 +2658,7 @@ func bindNameConstSelect(t testing.TB, sql string) error {
 	if err != nil {
 		return err
 	}
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	return err
 }
 
@@ -2722,7 +2722,7 @@ func TestSQLUDFDiscardedPredicateOnlyCorrelatedArgument(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+name+"("+args+") from nation n", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 		})
@@ -2734,7 +2734,7 @@ func TestSQLUDFForwardedRepeatedZeroScalarArgument(t *testing.T) {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	require.ErrorContains(t, err, "SQL UDF with a repeated correlated scalar LIMIT 0 argument")
 }
@@ -2746,7 +2746,7 @@ func TestSQLUDFDiscardedZeroScalarKeepsTableDependency(t *testing.T) {
 				"select "+strings.Replace(call, "%s", "(select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)", 1)+" from nation n", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			found := false
@@ -2768,7 +2768,7 @@ func TestSQLUDFFoldedZeroScalarRetainsValidationSources(t *testing.T) {
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 		built, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err)
 		return built
@@ -2835,7 +2835,7 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			require.True(t, hasExistsPrivilegeCarrier(q, "region"))
@@ -2853,7 +2853,7 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 }
 
 func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, version := range []int64{defines.MORPCVersion134, defines.MORPCVersion135} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			databaseDefaultsProtocol(t, version)
@@ -2885,7 +2885,7 @@ func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
 }
 
 func TestSQLUDFGuardedMakeTimePrecision(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	databaseDefaultsProtocol(t, defines.MORPCVersion135)
 	for _, sql := range []string{
 		"select maketime(1, 1, f_hex(4))",

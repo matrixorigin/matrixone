@@ -45,7 +45,7 @@ func TestDirectInsertSetOperationSources(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stmt, err := parsers.ParseOne(
 				context.Background(),
 				dialect.MYSQL,
@@ -67,7 +67,7 @@ func TestDirectInsertSetOperationSources(t *testing.T) {
 }
 
 func TestParenthesizedInsertSetOperationSourceRemainsSupported(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(
 		context.Background(),
 		dialect.MYSQL,
@@ -87,7 +87,7 @@ func TestParenthesizedInsertSetOperationSourceRemainsSupported(t *testing.T) {
 }
 
 func TestLegacyDirectInsertSetOperationSource(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(
 		context.Background(),
 		dialect.MYSQL,
@@ -104,7 +104,7 @@ func TestLegacyDirectInsertSetOperationSource(t *testing.T) {
 
 func TestParenthesizedInsertSourcePreservesOuterLock(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 			"insert into nation (select * from nation union all select * from nation2)", 1)
 		require.NoError(t, err)
@@ -128,7 +128,7 @@ func TestParenthesizedInsertCTEPaginationKeepsRewrite(t *testing.T) {
 	const source = `(with w as (select rewritten_value from tpch.dept)
 		(select rewritten_value from w limit 2) limit 1)`
 	for _, query := range []string{source, "(" + source + ")"} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		p, err := runOneStmtWithRewriteHints(mock, t, insert+query)
 		require.NoError(t, err, query)
 		require.True(t, p.GetQuery().GetHasTableRewrite(), query)
@@ -136,7 +136,7 @@ func TestParenthesizedInsertCTEPaginationKeepsRewrite(t *testing.T) {
 }
 
 func TestDirectInsertSetOperationReportsBranchWidthError(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(
 		context.Background(),
 		dialect.MYSQL,
@@ -175,7 +175,7 @@ func TestSetOperationMaterializesBinaryCharacterResults(t *testing.T) {
 		{"bit literals", "select b'00110001' union all select b'00110010'", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.query)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.query)
 			require.NoError(t, err)
 			set := lastSetOperationNode(p.GetQuery())
 			require.NotNil(t, set)
@@ -228,7 +228,7 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 			" order by i * (select max(dir) from sort_direction) limit 1", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["sort_direction"] = &planpb.TableDef{
 				Name: "sort_direction",
 				Cols: []*planpb.ColDef{{Name: "dir", Typ: planpb.Type{Id: int32(types.T_int32)}}},
@@ -268,7 +268,7 @@ func TestPaginationCTEStarHeadings(t *testing.T) {
 		{"empty", "with j as (select * from " + hidden + ") " + page, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["sort_direction"] = &planpb.TableDef{
 				Name: "sort_direction",
 				Cols: []*planpb.ColDef{{Name: "dir", Typ: planpb.Type{Id: int32(types.T_int32)}}},

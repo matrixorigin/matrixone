@@ -39,7 +39,7 @@ func TestBindInsertForeignKeyUsesTypedAssert(t *testing.T) {
 	}
 
 	t.Run("plain insert", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
 		logicPlan, err := runOneStmt(mock, t, "INSERT INTO emp(deptno) VALUES (2)")
@@ -51,7 +51,7 @@ func TestBindInsertForeignKeyUsesTypedAssert(t *testing.T) {
 	})
 
 	t.Run("insert on duplicate key update", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
 		logicPlan, err := runOneStmt(mock, t,
@@ -64,7 +64,7 @@ func TestBindInsertForeignKeyUsesTypedAssert(t *testing.T) {
 	})
 
 	t.Run("replace", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
 		logicPlan, err := runOneStmt(mock, t, "REPLACE INTO emp(empno, deptno) VALUES (1, 2)")

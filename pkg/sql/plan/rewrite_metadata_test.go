@@ -253,7 +253,7 @@ func TestRewriteMetadataHelpers(t *testing.T) {
 
 func newRewriteMetadataTestContext(t *testing.T) (*QueryBuilder, *BindContext) {
 	t.Helper()
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	builder := NewQueryBuilder(planpb.Query_SELECT, compiler, true, false)
 	ctx := NewBindContext(builder, nil)
 	ctx.projectTag = 7
@@ -302,7 +302,7 @@ func (c *rewriteMetadataModeCompiler) GetLowerCaseTableNames() int64 { return c.
 func TestRewriteMetadataIdentifierIdentity(t *testing.T) {
 	for _, mode := range []int64{0, 1, 2} {
 		t.Run(fmt.Sprintf("mode%d", mode), func(t *testing.T) {
-			compiler := &rewriteMetadataModeCompiler{NewMockCompilerContext(false, newPlanTestProcess(t)), mode}
+			compiler := &rewriteMetadataModeCompiler{newTestCompiler(t, false), mode}
 			builder := NewQueryBuilder(planpb.Query_SELECT, compiler, true, false)
 			_, ctx := newRewriteMetadataTestContext(t)
 			ctx.lower = 1 // Stored view mode must not override the caller mode.

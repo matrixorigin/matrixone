@@ -40,7 +40,7 @@ func TestBitCountProjectionConversionIgnoresSibling(t *testing.T) {
 		{name: "explicit limit", sibling: ", e.empno in (select 1 where false) z", limit: " limit 1", want: function.BitCountFloat64FieldOverload},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			p, err := runOneStmt(optimizer, t, "select bit_count(x) from (select cast(e.sal as double) x"+tc.sibling+" from constraint_test.emp e"+tc.limit+") s")
 			require.NoError(t, err)
 			fn := findPlanFunctionExpr(p, "bit_count")
@@ -60,7 +60,7 @@ func TestBitCountProjectedSelectorUsesFieldConversion(t *testing.T) {
 		"select bit_count(x) from (select if(e.empno=1,e.sal,cast(e.sal as double)) x,e.empno in (select 1 where false) z from constraint_test.emp e) s",
 	} {
 		t.Run(query, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			p, err := runOneStmt(optimizer, t, query)
 			require.NoError(t, err)
 			fn := findPlanFunctionExpr(p, "bit_count")
@@ -72,7 +72,7 @@ func TestBitCountProjectedSelectorUsesFieldConversion(t *testing.T) {
 }
 
 func TestBitCountConditionalBinding(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	queryPlan, err := runOneStmt(optimizer, t, `select
 		bit_count(case when e.empno=1 then cast(e.sal as double)+0 else cast(e.sal as double) end)
 		from constraint_test.emp e`)
@@ -90,7 +90,7 @@ func TestBitCountConditionalBinding(t *testing.T) {
 }
 
 func TestBitCountMergedSelectorFilterReachesJoinInput(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	ctx := optimizer.CurrentContext().(*MockCompilerContext)
 	table := ctx.tables["emp"]
 	for _, col := range table.Cols {
@@ -170,7 +170,7 @@ func TestBitCountCorrelatedScalarProjectionBinding(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 			salPos, ok := tableColumnPosition(table, "sal")
 			require.True(t, ok)
@@ -202,7 +202,7 @@ func TestBitCountFoldedSourceSurvivesPlanCopies(t *testing.T) {
 }
 
 func TestBitCountFoldedSourceDoesNotChangeCatalogDefinitions(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	const ddl = `create table t (d double default (cast(3.9 as double)+0),
 		g double generated always as (cast(3.9 as double)+0) stored)`
 	table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
@@ -225,7 +225,7 @@ func TestBitCountScalarShortcutStaysWithItsOperand(t *testing.T) {
 		`select bit_count((select max(i.sal) from constraint_test.emp i where (select (select e.sal)) > 0)) from constraint_test.emp e`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 			pos, ok := tableColumnPosition(table, "sal")
 			require.True(t, ok)
@@ -239,7 +239,7 @@ func TestBitCountScalarShortcutStaysWithItsOperand(t *testing.T) {
 }
 
 func TestTableDumpReleasedBitCountBindings(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	const ddl = "create table t (d double not null, g bigint generated always as " +
 		"(bit_count(cast(d as double)) + bit_count(cast(-d as double))) stored)"
 	current := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
@@ -298,7 +298,7 @@ func TestTableDumpBitCountBindingSensitivity(t *testing.T) {
 		{"mixed integer and float calls", "cast(bit_count(i) as double)+bit_count(d)", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			ddl := "create table t (i int, n int not null, d double, c decimal(8,2), s varchar(8), e enum('red','blue'), g double generated always as (" + tc.expression + ") stored)"
 			table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 			for _, supplied := range []*pb.TableDef{nil, table} {
@@ -319,7 +319,7 @@ func TestTableDumpFoldedBitCountBindingSensitivity(t *testing.T) {
 		{"float", "bit_count(cast(3.9 as double))", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			ddl := "create table t (g double default (" + tc.expression + "))"
 			table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 			require.NotNil(t, table.Cols[0].Default.Expr.GetLit(), "the default must exercise a folded binding")
@@ -345,7 +345,7 @@ func TestBitCountLowersReducedScalarSelector(t *testing.T) {
 			{"nested repeated plus", "(select +(+(select ", ")))"},
 		} {
 			t.Run(tc.name+"/"+shape.name, func(t *testing.T) {
-				optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+				optimizer := newTestOptimizer(t)
 				table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 				salPos, ok := tableColumnPosition(table, "sal")
 				require.True(t, ok)
@@ -374,7 +374,7 @@ func TestBitCountLowersReducedScalarSelector(t *testing.T) {
 }
 
 func TestBitCountFilteredSingletonRetainsVolatileRowComparison(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	p, err := runOneStmt(optimizer, t,
 		"select (1,0) < (select get_lock('bit_count_group_test',0),1 where true)")
 	require.NoError(t, err)
@@ -392,7 +392,7 @@ func TestTablelessSubqueryInlinesLiteralTrueOnly(t *testing.T) {
 		{name: "volatile value", subquery: "select rand() where true", wantMark: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			p, err := runOneStmt(optimizer, t, "select e.empno in ("+tc.subquery+") from constraint_test.emp e")
 			require.NoError(t, err)
 			q := p.GetQuery()
@@ -429,7 +429,7 @@ func TestBitCountGroupedSelectorKeepsGroupingContract(t *testing.T) {
 		{"volatile condition", "", "if(rand()>0.5,e.sal,cast(e.sal as double))", "k", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			ctx := optimizer.CurrentContext().(*MockCompilerContext)
 			ctx.SetSqlModeOverride(tc.mode)
 			table := ctx.tables["emp"]
@@ -465,7 +465,7 @@ func TestBitCountGroupedSelectorKeepsGroupingContract(t *testing.T) {
 	}
 
 	t.Run("ungrouped column remains invalid", func(t *testing.T) {
-		optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+		optimizer := newTestOptimizer(t)
 		optimizer.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 		_, err := runOneStmt(optimizer, t, "select e.empno,bit_count("+selector+") from constraint_test.emp e group by "+selector)
 		require.ErrorContains(t, err, "must appear in the GROUP BY clause")
@@ -488,7 +488,7 @@ func TestBitCountGroupedTextConditionStoresBoolean(t *testing.T) {
 		{"mixed grouped and input text", "select bit_count(" + mixed + ") from constraint_test.emp e group by e.ename," + mixed, 0, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			ctx := optimizer.CurrentContext().(*MockCompilerContext)
 			ctx.SetSqlModeOverride("")
 			table := ctx.tables["emp"]
@@ -531,7 +531,7 @@ func TestBitCountSharedImplicitGroupRepresentative(t *testing.T) {
 		{"HAVING BETWEEN shares row", "bit_count(" + selector + ")", " having e.empno between e.empno and 2", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			ctx := optimizer.CurrentContext().(*MockCompilerContext)
 			ctx.SetSqlModeOverride("")
 			table := ctx.tables["emp"]
@@ -573,7 +573,7 @@ func TestBitCountGroupedHavingBoundReads(t *testing.T) {
 		{"inactive representative", "count(*)", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			ctx := optimizer.CurrentContext().(*MockCompilerContext)
 			ctx.SetSqlModeOverride("")
 			table := ctx.tables["emp"]
@@ -632,7 +632,7 @@ func TestBitCountGroupedHavingBoundReads(t *testing.T) {
 }
 
 func TestBitCountGroupedOuterJoinRowPresence(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	ctx := optimizer.CurrentContext().(*MockCompilerContext)
 	ctx.SetSqlModeOverride("")
 	ctx.isDml = true // Keep the hidden row identity exposed by the engine catalog.

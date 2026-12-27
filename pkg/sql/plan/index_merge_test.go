@@ -34,7 +34,7 @@ import (
 
 func newIndexMergePlanContext(t *testing.T) *encodedIndexPlanTestContext {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Indexes = []*planpb.IndexDef{table.Indexes[0], {

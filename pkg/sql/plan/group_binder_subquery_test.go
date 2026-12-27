@@ -54,7 +54,7 @@ func TestBuildPlanFlattensUncorrelatedScalarGroupKeys(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			require.NoError(t, err)
 			assertScalarGroupKeysFlattened(t, logicPlan.GetQuery(), test.wantJoin)
 		})
@@ -68,7 +68,7 @@ func TestBuildPreparedPlanFlattensUncorrelatedScalarGroupKey(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 	assertScalarGroupKeysFlattened(t, logicPlan.GetQuery(), true)
 }
@@ -104,7 +104,7 @@ func TestBuildPlanKeepsUnsupportedGroupSubqueriesFailClosed(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			require.ErrorContains(t, err, test.wantErr)
 		})
 	}
@@ -173,7 +173,7 @@ func TestBuildPlanBindsCorrelatedGroupKeys(t *testing.T) {
 		"select n.n_nationkey, (select count(*) from tpch.region r group by n.n_nationkey) from tpch.nation n",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			if p.GetQuery().Correlation != nil {
 				require.NoError(t, p.GetQuery().ValidateCorrelation())

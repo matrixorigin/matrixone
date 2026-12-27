@@ -53,7 +53,7 @@ func TestPreparedFieldResolvedStringDomain(t *testing.T) {
 	} {
 		for _, sourceOID := range []types.T{types.T_varchar, types.T_varbinary} {
 			t.Run(tc.name+"/"+sourceOID.String(), func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				proc := mock.ctxt.GetProcess()
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
@@ -119,7 +119,7 @@ func TestFieldResolvedSelectorStringDomain(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.NoError(t, err)
 			field := findPlanFunctionExpr(bound, "field")
 			require.NotNil(t, field)
@@ -308,7 +308,7 @@ func TestStringDeclarationBoundaries(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.NoError(t, err)
 			reverse := findPlanFunctionExpr(bound, "reverse")
 			require.NotNil(t, reverse)
@@ -335,7 +335,7 @@ func TestStringCommonValueDeclarationBoundary(t *testing.T) {
 				"select reverse(coalesce("+tc.value+",'')) from nation", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.NoError(t, err)
 			coalesce := findPlanFunctionExpr(bound, "coalesce")
 			require.NotNil(t, coalesce)
@@ -391,7 +391,7 @@ func TestStringDeclarationConsumers(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.NoError(t, err)
 			consumer := findPlanFunctionExpr(bound, tc.function)
 			require.NotNil(t, consumer)
@@ -412,7 +412,7 @@ func TestSerializedJoinKeyRetainsPhysicalOwner(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.NoError(t, err)
 			comparison := findPlanFunctionExpr(bound, "=")
 			require.NotNil(t, comparison)
@@ -574,7 +574,7 @@ func TestPreparedFieldTypeHistory(t *testing.T) {
 		{"numeric transition", false, []types.T{types.T_blob, types.T_int64, types.T_varchar, types.T_blob}, []types.T{types.T_blob, types.T_int64, types.T_int64, types.T_int64}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field(case when ? then ? else null end, 'Z', 'A', 'a')", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -627,7 +627,7 @@ func TestPreparedFieldHistoryRelations(t *testing.T) {
 		{"with d as (select case when ? then ? else null end x) select field(x,'A','a'),field(x,'a','A') from d", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -702,7 +702,7 @@ func TestPreparedFieldOverflowAdmission(t *testing.T) {
 func TestPreparedFieldUnrelatedStatementsKeepNoHistory(t *testing.T) {
 	for _, sql := range []string{"select ?", "select case when ? then ? else null end", "select field(cast(case when ? then ? else null end as char),'A','a')", "select field(case when true then 'a' else 'b' end,'A','a')"} {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.SetContext(WithPreparedFieldTypes(context.Background(), nil))
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
@@ -724,7 +724,7 @@ func TestPreparedFieldWrappedTypeHistory(t *testing.T) {
 	for _, wrapper := range []string{"concat(?)", "concat_ws('', ?)", "(select ? limit 1)"} {
 		for _, first := range []types.T{types.T_any, types.T_varchar, types.T_blob, types.T_int64} {
 			t.Run(wrapper+"/"+first.String(), func(t *testing.T) {
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field(case when ? then "+wrapper+" else null end,'A','a')", 1)
 				require.NoError(t, err)
 				defer stmt.Free()

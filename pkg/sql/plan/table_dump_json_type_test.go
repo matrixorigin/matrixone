@@ -46,7 +46,7 @@ func requireTableDumpJSONTypeOverloads(t *testing.T, def *planpb.TableDef, overl
 }
 
 func TestTableDumpJSONTypeBindingCompatibility(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table t (
 		id int primary key,
 		doc json,
@@ -146,7 +146,7 @@ func TestTableDumpVerifiesV429JSONTypeBindings(t *testing.T) {
 	require.NoError(t, extra.Unmarshal(extraBytes))
 	require.Len(t, extra.Checks, 1)
 
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table released_json_type ("+
 		"id int primary key, doc json, kind varchar(32) generated always as (JSON_TYPE(doc)) stored, "+
 		"constraint released_json_type_integer check (JSON_TYPE(`doc`) = 'INTEGER'))", 1)

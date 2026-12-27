@@ -37,7 +37,7 @@ import (
 // strip happens on a serialization copy, so the plan builder stays reusable.
 func TestCreateExternalTableParamMetadataRoundTrips(t *testing.T) {
 	buildProperty := func(t *testing.T, sql string) (*tree.CreateTable, *tree.ExternParam) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		t.Cleanup(func() { stmt.Free() })

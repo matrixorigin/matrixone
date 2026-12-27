@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -395,7 +396,7 @@ func TestScalarAggregateGroupPosRejectsInvalidTraversal(t *testing.T) {
 }
 
 func TestCorrelatedLimitIsPartitionedByCorrelationKey(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY
 		          FROM NATION n2
@@ -429,7 +430,7 @@ func TestCorrelatedLimitIsPartitionedByCorrelationKey(t *testing.T) {
 }
 
 func TestCorrelatedLimitKeepsNonPartitionableRelation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	p, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY
 		          FROM NATION n2
@@ -443,7 +444,7 @@ func TestCorrelatedLimitKeepsNonPartitionableRelation(t *testing.T) {
 }
 
 func TestCorrelatedLimitKeepsCorrelatedOrdering(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	p, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY
 		          FROM NATION n2
@@ -466,7 +467,7 @@ func TestCorrelatedExistenceLimitIsRemoved(t *testing.T) {
 	} {
 		for _, quantifier := range []string{"EXISTS", "NOT EXISTS"} {
 			t.Run(test.name+"/"+quantifier, func(t *testing.T) {
-				logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+				logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 				SELECT n1.N_NATIONKEY
 				  FROM NATION n1
 				 WHERE `+quantifier+` (
@@ -494,7 +495,7 @@ func TestOnlyRootCorrelatedExistenceLimitIsRemoved(t *testing.T) {
 			innerTag int32 = 10
 			outerTag int32 = 20
 		)
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		innerKey := GetColExpr(plan.Type{Id: int32(types.T_int32)}, innerTag, 0)
 		builder.qry.Nodes = []*plan.Node{
 			{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{innerTag}},
@@ -643,7 +644,7 @@ func TestCorrelatedPaginationValidatesUnsafeBoundaries(t *testing.T) {
 				predicates = test.predicates()
 			}
 
-			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			builder.qry.Nodes = []*plan.Node{node}
 			builder.ctxByNode = []*BindContext{nil}
 			_, err := builder.rewriteCorrelatedPagination(
@@ -678,7 +679,7 @@ func TestCorrelatedPaginationKeepsSafeGlobalLimits(t *testing.T) {
 				NodeType: plan.Node_PROJECT,
 				Limit:    makePlan2Uint64ConstExprWithType(test.limit),
 			}
-			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			builder.qry.Nodes = []*plan.Node{node}
 			builder.ctxByNode = []*BindContext{nil}
 
@@ -713,7 +714,7 @@ func TestCorrelatedPaginationRootAndDeepScalarBoundaries(t *testing.T) {
 	}
 
 	t.Run("existential root rejects malformed sort", func(t *testing.T) {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		node := &plan.Node{
 			NodeType: plan.Node_SORT,
 			Children: []int32{0, 0},
@@ -728,7 +729,7 @@ func TestCorrelatedPaginationRootAndDeepScalarBoundaries(t *testing.T) {
 	})
 
 	t.Run("deep scalar keeps its boundary for established rejection", func(t *testing.T) {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		node := &plan.Node{NodeType: plan.Node_PROJECT, Limit: makePlan2Uint64ConstExprWithType(1)}
 		builder.qry.Nodes = []*plan.Node{node}
 
@@ -749,7 +750,7 @@ func TestCorrelatedPaginationProjectionCorrelationDetection(t *testing.T) {
 		Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 20, ColPos: 0, Depth: 1}},
 	}
 	projectedCol := GetColExpr(intType, projectionTag, 0)
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.qry.Nodes = []*plan.Node{
 		{NodeType: plan.Node_TABLE_SCAN},
 		{
@@ -820,7 +821,7 @@ func TestCorrelatedPaginationPartitionKeyHelpers(t *testing.T) {
 }
 
 func TestCorrelatedLimitOffsetUsesPartitionedInterval(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY
 		          FROM NATION n2
@@ -845,7 +846,7 @@ func TestCorrelatedLimitOffsetUsesPartitionedInterval(t *testing.T) {
 }
 
 func TestCorrelatedLimitUsesEveryEqualityKey(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY
 		          FROM NATION n2
@@ -877,7 +878,7 @@ func TestCorrelatedPaginationPartitionTypeSupported(t *testing.T) {
 }
 
 func TestCorrelatedScalarAggregateLimitIsPartitioned(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT COALESCE(MAX(n2.N_NATIONKEY), 0)
 		          FROM NATION n2
@@ -922,7 +923,7 @@ func reachableFlattenSubqueryNodes(query *plan.Query) []*plan.Node {
 }
 
 func TestNestedCorrelatedScalarAggregatePullsUpGroupingKey(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT MAX(n2.N_REGIONKEY)
 		          FROM NATION n2
@@ -975,7 +976,7 @@ func TestNestedCorrelatedScalarAggregatePullsUpGroupingKey(t *testing.T) {
 }
 
 func TestNestedCorrelatedAffineSumAggregatePullsUpGroupingKey(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT MAX(n2.N_REGIONKEY)
 		          FROM NATION n2
@@ -993,7 +994,7 @@ func TestNestedCorrelatedAffineSumAggregatePullsUpGroupingKey(t *testing.T) {
 }
 
 func TestNullPropagatesFromAggregateThroughAffineArithmetic(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	aggregateType := plan.Type{Id: int32(types.T_decimal128), Width: 38}
 	anchor0 := GetColExpr(aggregateType, 11, 0)
 	anchor1 := GetColExpr(aggregateType, 11, 1)
@@ -1090,7 +1091,7 @@ func TestTransparentCorrelatedDerivedTableChain(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
@@ -1235,7 +1236,7 @@ func TestCorrelatedDerivedTableLexicalVisibility(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -1259,7 +1260,7 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 					) d
 				)
 		)`
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, immediateParent)
+	_, err := runOneStmt(newTestOptimizer(t), t, immediateParent)
 	require.NoError(t, err)
 
 	for _, tt := range []struct {
@@ -1347,7 +1348,7 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})
@@ -1358,7 +1359,7 @@ func TestTransparentCorrelatedDerivedTableNormalizationIsAtomic(t *testing.T) {
 	const outerTag int32 = 41
 
 	newBuilder := func(nodes []*plan.Node) *QueryBuilder {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		builder.qry.Nodes = nodes
 		return builder
 	}
@@ -1544,7 +1545,7 @@ func TestNestedCorrelatedScalarUsesDependentPrograms(t *testing.T) {
 		                 LIMIT 1 OFFSET 1))
 		   FROM NATION n1`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		p, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, err)
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
@@ -1584,7 +1585,7 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
@@ -1637,7 +1638,7 @@ func TestFilteringOrOfExistsUsesOneUnionSemiJoin(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
@@ -1705,7 +1706,7 @@ func TestFilteringOrOfExistsRewriteControls(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
 			require.True(t, reachablePlanHasJoinType(query, plan.Node_MARK))
@@ -1726,7 +1727,7 @@ func TestFallibleExistsPredicateKeepsIsTrueBarrier(t *testing.T) {
 		{"sorted stored key", `select exists (select r.r_regionkey from tpch.region r where r.r_regionkey = n.n_regionkey order by r.r_regionkey) from tpch.nation n`, function.EQUAL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var mark *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -1806,7 +1807,7 @@ func TestNullableNotExistsJoinPredicateNormalization(t *testing.T) {
 	)`
 
 	t.Run("filtering anti join exposes equality", func(t *testing.T) {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 			"select n.n_nationkey from tpch.nation n where "+correlatedNotExists)
 		require.NoError(t, err)
 
@@ -1826,7 +1827,7 @@ func TestNullableNotExistsJoinPredicateNormalization(t *testing.T) {
 	})
 
 	t.Run("projected mark join exposes equality and totalizes marker", func(t *testing.T) {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 			"select "+correlatedNotExists+" from tpch.nation n")
 		require.NoError(t, err)
 
@@ -1924,7 +1925,7 @@ func TestDirectCorrelatedScalarProjectionUsesMatchMarker(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 				"select n.*, ("+tt.subquery+") as x from tpch.nation n")
 			require.NoError(t, err)
 
@@ -1978,7 +1979,7 @@ func TestDirectCorrelatedScalarProjectionUsesMatchMarker(t *testing.T) {
 }
 
 func TestCorrelatedScalarAggregateProjectionRunsAfterJoin(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 		"select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey = n.n_regionkey) as total from tpch.nation n")
 	require.NoError(t, err)
 
@@ -2014,7 +2015,7 @@ func TestCorrelatedDistinctAggregateProjectionRunsAfterJoin(t *testing.T) {
 		{name: "group concat", aggregate: "group_concat(distinct r.r_name order by r.r_name)"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t,
 				"select n.n_nationkey, (select "+test.aggregate+
 					" from tpch.region r where r.r_regionkey = n.n_regionkey) from tpch.nation n")
 			require.NoError(t, err)
@@ -2139,7 +2140,7 @@ func TestCorrelatedScalarAggregatePostJoinProjectionEligibility(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, hasCorrelatedAggregatePostJoinProjection(logicPlan.GetQuery()))
 		})
@@ -2181,7 +2182,7 @@ func TestPrepareCorrelatedScalarAggregatePostJoinProjection(t *testing.T) {
 	projection := plan.NewFunctionExpr(aggregateType(types.T_int64), &plan.ObjectRef{ObjName: "case"}, projectionArgs)
 	correlationKey := GetColExpr(plan.Type{Id: int32(types.T_int32)}, groupTag, 0)
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.qry.Nodes = []*plan.Node{
 		{
 			NodeType:    plan.Node_AGG,
@@ -2265,7 +2266,7 @@ func TestMakeAggregateEmptyResultExpr(t *testing.T) {
 }
 
 func TestRestoreAggregateEmptyResultIgnoresDistinctFlag(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	for _, test := range []struct {
 		name     string
 		typ      plan.Type
@@ -2360,7 +2361,7 @@ func TestPrepareCorrelatedScalarAggregatePostJoinProjectionRejectsUnsupportedSha
 			if tt.mutate != nil {
 				tt.mutate(ctx, nodes)
 			}
-			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			builder.qry.Nodes = nodes
 
 			newSubID, postJoinProjections, ok, err := builder.prepareCorrelatedScalarAggregatePostJoinProjection(1, ctx, []*plan.Expr{newSubqueryBoolConst(true)}, nil, false)
@@ -2379,7 +2380,7 @@ func TestPrepareCorrelatedScalarAggregatePostJoinProjectionRejectsUnsupportedSha
 
 func TestPrepareCorrelatedScalarAggregatePostJoinProjectionRejectsUnsupportedDirectAggregate(t *testing.T) {
 	aggregate := newFlattenSubqueryTestAggregate("hll_add_agg", plan.Type{Id: int32(types.T_varbinary)})
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.qry.Nodes = []*plan.Node{{
 		NodeType:    plan.Node_AGG,
 		AggList:     []*plan.Expr{aggregate},
@@ -2455,7 +2456,7 @@ func TestWrappedCorrelatedScalarProjectionIsEvaluatedAfterJoin(t *testing.T) {
 		"if(n.n_regionkey > 0, n.n_regionkey, 0)",
 		"case when n.n_regionkey > 0 then n.n_regionkey else 0 end",
 	} {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+		logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 			SELECT n.n_nationkey,
 			       (SELECT `+projection+`
 			          FROM region r
@@ -2466,7 +2467,7 @@ func TestWrappedCorrelatedScalarProjectionIsEvaluatedAfterJoin(t *testing.T) {
 		assertReachablePlanHasNoCorrelatedExpr(t, logicPlan.GetQuery())
 	}
 
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	_, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n.n_nationkey,
 		       (SELECT rand() + n.n_regionkey
 		          FROM region r
@@ -2477,7 +2478,7 @@ func TestWrappedCorrelatedScalarProjectionIsEvaluatedAfterJoin(t *testing.T) {
 }
 
 func TestMixedCorrelatedScalarProjectionUsesPerOuterLimit(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n.n_nationkey,
 		       (SELECT CASE WHEN r.r_regionkey > 0 THEN n.n_regionkey ELSE 0 END
 		          FROM region r
@@ -2519,10 +2520,10 @@ func TestMixedCorrelatedScalarProjectionUsesPerOuterLimit(t *testing.T) {
 		         LIMIT 1)
 		  FROM nation n`, 1)
 	require.NoError(t, parseErr)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), preparedStmt, true, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), preparedStmt, true, nil)
 	require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 
-	_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	_, err = runOneStmt(newTestOptimizer(t), t, `
 		SELECT n.n_nationkey,
 		       (SELECT CASE WHEN r.r_regionkey > 0 THEN n.n_regionkey ELSE 0 END
 		          FROM region r
@@ -2545,7 +2546,7 @@ func TestMixedCorrelatedScalarProjectionUsesPerOuterLimit(t *testing.T) {
 		          LIMIT 1)
 		   FROM nation n`,
 	} {
-		_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		_, err = runOneStmt(newTestOptimizer(t), t, sql)
 		require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 		require.NotContains(t, err.Error(), "Column remapping failed")
 	}
@@ -2566,7 +2567,7 @@ func TestMixedCorrelatedScalarProjectionUsesPerOuterLimit(t *testing.T) {
 		          WHERE r.r_regionkey > n.n_regionkey
 		          LIMIT 1) >= 0`,
 	} {
-		_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		_, err = runOneStmt(newTestOptimizer(t), t, sql)
 		require.ErrorContains(t, err, "outer input without a stable row identity")
 	}
 
@@ -2582,14 +2583,14 @@ func TestMixedCorrelatedScalarProjectionUsesPerOuterLimit(t *testing.T) {
 		                          WHERE r.r_regionkey > n.n_regionkey
 		                          LIMIT 1)`,
 	} {
-		_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		_, err = runOneStmt(newTestOptimizer(t), t, sql)
 		require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 	}
 }
 
 func TestWrappedCorrelatedScalarProjectionAdmission(t *testing.T) {
 	t.Run("deep projection uses dependent execution", func(t *testing.T) {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `SELECT n.n_nationkey,
+		p, err := runOneStmt(newTestOptimizer(t), t, `SELECT n.n_nationkey,
 		        (SELECT (SELECT CASE WHEN n.n_regionkey > 0 THEN n.n_regionkey ELSE 0 END
 		                          FROM region r
 		                          LIMIT 1)
@@ -2651,7 +2652,7 @@ func TestWrappedCorrelatedScalarProjectionAdmission(t *testing.T) {
 		                          WHERE r.r_regionkey = n.n_regionkey
 		                          LIMIT 1)`,
 	} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		_, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 	}
 
@@ -2680,7 +2681,7 @@ func TestWrappedCorrelatedScalarProjectionAdmission(t *testing.T) {
 		         HAVING count(*) > 0)
 		   FROM nation n`,
 	} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		_, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.ErrorContains(t, err, "wrapped correlated aggregate projection cannot be safely decorrelated")
 	}
 
@@ -2693,7 +2694,7 @@ func TestWrappedCorrelatedScalarProjectionAdmission(t *testing.T) {
 		  FROM nation n`, 1)
 	require.NoError(t, err)
 	defer preparedStmt.Free()
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), preparedStmt, true, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), preparedStmt, true, nil)
 	require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 
 	for _, sql := range []string{
@@ -2708,14 +2709,14 @@ func TestWrappedCorrelatedScalarProjectionAdmission(t *testing.T) {
 		          WHERE r.r_regionkey = n.n_regionkey)
 		   FROM nation n`,
 	} {
-		logicPlan, planErr := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+		logicPlan, planErr := runOneStmt(newTestOptimizer(t), t, sql)
 		require.NoError(t, planErr)
 		assertReachablePlanHasNoCorrelatedExpr(t, logicPlan.GetQuery())
 	}
 }
 
 func TestDirectCorrelatedScalarProjectionCasePreservesType(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	for _, tt := range []struct {
 		name string
@@ -2853,7 +2854,7 @@ func TestNormalizeCorrelatedScalarProjectionFallsBack(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			builder.qry.Nodes = tt.nodes
 			ctx := &BindContext{
 				projectTag: projectTag,
@@ -2874,7 +2875,7 @@ func TestNormalizeCorrelatedScalarProjectionFallsBack(t *testing.T) {
 }
 
 func TestGenerateRowComparisonBuildsBalancedTree(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	subqueryCtx := NewBindContext(builder, nil)
 	subqueryCtx.projectTag = 2
 	subqueryCtx.results = make([]*plan.Expr, TableColumnCountLimit)
@@ -2911,7 +2912,7 @@ func TestGenerateRowComparisonBuildsBalancedTree(t *testing.T) {
 }
 
 func TestGenerateRowComparisonRejectsEmptyTuple(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	subqueryCtx := NewBindContext(builder, nil)
 
 	_, err := builder.generateRowComparison("=", &plan.Expr{
@@ -3025,7 +3026,7 @@ func TestPullupPreservesFoldableScalars(t *testing.T) {
 }
 
 func TestCorrelatedCaseLimitKeepsConstantOwnership(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY FROM NATION n2
 		         WHERE n2.N_NAME = concat_ws('', CASE WHEN n1.N_NAME = 'edit'
@@ -3064,7 +3065,7 @@ func TestExistenceMarkProducerProof(t *testing.T) {
 		{"all", "n.n_regionkey=all(select r.r_regionkey from region r where r.r_comment=n.n_comment)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, "select "+tc.expression+" from nation n")
+			p, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expression+" from nation n")
 			require.NoError(t, err)
 			marks := 0
 			buildHasRand := false
@@ -3118,7 +3119,7 @@ func TestCorrelatedScalarRootZeroKeepsInnerScan(t *testing.T) {
 		{"qualified table with shadowing CTE", `with region as (select 1 as r_regionkey) select n.n_nationkey, (select n.n_nationkey from tpch.region r where r.r_regionkey > n.n_nationkey limit 0) as v from tpch.nation n`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			result, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			q := result.GetQuery()
 			require.NotNil(t, q)
@@ -3251,7 +3252,7 @@ func TestZeroScalarDiscardedWrapperRetainsAuthorizationSource(t *testing.T) {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	require.NoError(t, err)
 	require.False(t, queryHasReachableTable(query, "customer"))
@@ -3350,7 +3351,7 @@ func TestCorrelatedExistsAggregateBoundary(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			if tc.captures == 0 {
@@ -3441,7 +3442,7 @@ func TestCorrelatedExistsVolatileAggregateSibling(t *testing.T) {
 		SELECT MAX(i.n_nationkey) FROM nation i
 		WHERE i.n_nationkey = o.k AND nextval('aggregate_sibling_seq') = '1'
 		GROUP BY i.n_regionkey HAVING COUNT(*) = 1)`
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+	p, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err)
 	q := p.GetQuery()
 	require.True(t, reachablePlanHasNodeType(q, plan.Node_UNION_ALL))
@@ -3496,7 +3497,7 @@ func TestCorrelatedExistsAggregateVolatility(t *testing.T) {
 			sql := `SELECT o.k FROM (SELECT n_nationkey AS k FROM nation
 				UNION ALL SELECT n_nationkey FROM nation) o WHERE EXISTS (` +
 				tc.with + fmt.Sprintf(aggregate, tc.source, tc.filter, tc.having) + ")"
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			require.NoError(t, q.ValidateCorrelation())
@@ -3549,7 +3550,7 @@ func TestCorrelatedExistsAggregateEnclosingCTE(t *testing.T) {
 				SELECT o.n_nationkey FROM nation o WHERE EXISTS (
 					SELECT %s FROM e i JOIN e j ON i.k = j.k WHERE i.k = o.n_nationkey
 					GROUP BY i.g HAVING %s)`, tc.cte, tc.project, tc.having)
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, query)
+			p, err := runOneStmt(newTestOptimizer(t), t, query)
 			if tc.captureError {
 				require.ErrorContains(t, err, "shared CTE capture across dependent invocations")
 				return
@@ -3580,7 +3581,7 @@ func TestCorrelatedExistsAggregateEnclosingCTE(t *testing.T) {
 }
 
 func TestCorrelatedExistsAggregateDemandBoundaries(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	random := makeVolatileJoinFilter(t, ctx, nil).GetF().Args[0]
 	maximum, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "max", []*plan.Expr{random})
 	require.NoError(t, err)
@@ -3633,7 +3634,7 @@ func TestCorrelatedExistsUnobservedGroups(t *testing.T) {
 			if tc.name == "dynamic offset" {
 				sql = "PREPARE grouped_page FROM '" + sql + "'"
 			}
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			if tc.name == "dynamic offset" {
 				p = p.GetDcl().GetPrepare().GetPlan()
@@ -3669,7 +3670,7 @@ func TestCorrelatedExistsBoundEqualityDomain(t *testing.T) {
 		{"nullable integers", plan.Type{Id: int32(types.T_int32)}, plan.Type{Id: int32(types.T_int32)}, "<=>", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			nation := opt.ctxt.tables["nation"]
 			for _, col := range nation.Cols {
 				switch col.Name {
@@ -3717,7 +3718,7 @@ func TestCorrelatedExistsMixedDomainPagination(t *testing.T) {
 			for _, op := range domain.ops {
 				for _, page := range []string{"LIMIT 1", "LIMIT 1 OFFSET 0", "LIMIT 1 OFFSET 1", "LIMIT 0", "LIMIT 0 OFFSET 1"} {
 					t.Run(consumer.sql+"/"+domain.name+"/"+op+"/"+page, func(t *testing.T) {
-						opt := NewMockOptimizer(true, newPlanTestProcess(t))
+						opt := newTestOptimizer(t)
 						for _, col := range opt.ctxt.tables["nation"].Cols {
 							switch col.Name {
 							case "n_name":
@@ -3792,7 +3793,7 @@ func TestCorrelatedRootPaginationWithSharedVolatileCTE(t *testing.T) {
 	} {
 		for _, page := range tc.pages {
 			t.Run(tc.consumer+"/"+page, func(t *testing.T) {
-				opt := NewEmptyMockOptimizer(newPlanTestProcess(t))
+				opt := NewEmptyMockOptimizer(testutil.NewPlanProcess(t))
 				opt.ctxt.dbs = map[string]bool{"tpch": true}
 				opt.ctxt.tables["inner_json"] = &plan.TableDef{TblId: 1, Name: "inner_json", Cols: []*plan.ColDef{
 					{Name: "k", Typ: plan.Type{Id: int32(types.T_json)}},
@@ -3850,7 +3851,7 @@ func TestCorrelatedPaginationBoundsAndCTE(t *testing.T) {
 			if tc.dependent {
 				inner, outer = types.T_json, types.T_bool
 			}
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			for _, col := range opt.ctxt.tables["nation"].Cols {
 				switch col.Name {
 				case "n_name":
@@ -3967,7 +3968,7 @@ func TestCorrelatedQuantifiedMixedDomainPagination(t *testing.T) {
 		{"all with parameter limit", "SELECT 0 < ALL" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			for _, col := range opt.ctxt.tables["nation"].Cols {
 				switch col.Name {
 				case "n_name":

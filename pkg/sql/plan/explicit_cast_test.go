@@ -95,7 +95,7 @@ func TestTemporalIntegerCastFilteredCorrelation(t *testing.T) {
 	for _, projection := range []string{"l_shipdate", "cast(l_shipdate as datetime(6))", "least(l_shipdate,l_shipdate)", "if(l_orderkey=1,l_shipdate,cast(l_shipdate as datetime(6)))"} {
 		for _, target := range []string{"signed", "unsigned"} {
 			t.Run(projection+"/"+target, func(t *testing.T) {
-				opt := NewMockOptimizer(false, newPlanTestProcess(t))
+				opt := newTestOptimizer(t)
 				ctx := opt.CurrentContext().(*MockCompilerContext)
 				col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 				col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
@@ -119,7 +119,7 @@ func TestTemporalIntegerCastDecorrelationExits(t *testing.T) {
 		{"deep", "select cast((select (select cast(l_shipdate as datetime(6)))) as signed) from lineitem", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			ctx := opt.CurrentContext().(*MockCompilerContext)
 			col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 			col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
@@ -150,7 +150,7 @@ func TestTemporalIntegerCastDecorrelationExits(t *testing.T) {
 }
 
 func TestTemporalIntegerCastMaterializedCorrelation(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	ctx := opt.CurrentContext().(*MockCompilerContext)
 	col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 	col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
@@ -181,7 +181,7 @@ func TestTemporalIntegerCastAliasPreservesScalarOutput(t *testing.T) {
 		{"having_wrapped", "select coalesce((select cast(l_shipdate as datetime(6))),null) as d from lineitem having cast(d as signed)>0 order by cast(d as unsigned)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			ctx := opt.CurrentContext().(*MockCompilerContext)
 			col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 			col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
@@ -200,7 +200,7 @@ func TestTemporalIntegerCastAliasPreservesScalarOutput(t *testing.T) {
 }
 
 func TestTemporalIntegerCastScalarProjectionPolicy(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	p, err := runOneStmt(opt, t, "select cast((select cast('2024-02-29 23:59:59.500000' as datetime(6))) as signed)")
 	require.NoError(t, err)
 	found := false
@@ -303,7 +303,7 @@ func TestExplicitCastProvenanceUsesLegacyOverload(t *testing.T) {
 func TestTypedDateExplicitCastRetainsProtocolAndNullabilityAfterSerialization(t *testing.T) {
 	for _, sourceType := range []types.T{types.T_date, types.T_datetime} {
 		t.Run(sourceType.String(), func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			ctx := opt.CurrentContext().(*MockCompilerContext)
 			source := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 			source.Typ.Id = int32(sourceType)

@@ -25,13 +25,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 // runeMockContext is a mock compiler context with MapShortCharTypeVariable set to
 // value (nil: unset, an error); every other variable keeps the mock value.
 func runeMockContext(t *testing.T, value any) *MockCompilerContext {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	base := NewMockCompilerContext(false, proc)
 	ctx := NewMockCompilerContext(false, proc)
 	ctx.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (any, error) {

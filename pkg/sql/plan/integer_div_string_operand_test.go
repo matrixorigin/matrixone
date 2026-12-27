@@ -94,7 +94,7 @@ func TestIntegerDivStringFloatJSONColumnsBind(t *testing.T) {
 		})
 	}
 
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select n_name div n_comment, n_comment div n_name from nation")
+	_, err := runOneStmt(newTestOptimizer(t), t, "select n_name div n_comment, n_comment div n_name from nation")
 	require.NoError(t, err)
 }
 
@@ -108,7 +108,7 @@ func TestIntegerDivStringAndParamPrepare(t *testing.T) {
 		{sql: "prepare issue36041_right from 'select ? div ''2'''", param: 7},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			prepared, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			queryPlan := prepared.GetDcl().GetPrepare().Plan
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), queryPlan, []any{sqlIntParam(tc.param)})

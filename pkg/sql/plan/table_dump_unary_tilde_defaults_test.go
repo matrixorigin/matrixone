@@ -43,7 +43,7 @@ func TestTableDumpHistoricalUnaryTildeDefaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, source.Unmarshal(fixture.TableDef))
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			// DUMP of a table created before the upgrade re-verifies its catalog.
 			_, err := AnalyzeTableDumpBindings(compiler, &source, &source)
 			require.NoError(t, err)

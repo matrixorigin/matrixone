@@ -73,7 +73,7 @@ func lateGroupFetchTPCHContext(t *testing.T, sf float64, hints string, vars map[
 		"p_retailprice": {901, 2098.99}, "p_size": {1, 50}, "c_acctbal": {-999.99, 9999.99},
 		"s_acctbal": {-999.99, 9999.99}, "o_totalprice": {857.71, 555285.16},
 	}
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	if hints != "" {
 		mock.SetContext(context.WithValue(mock.GetContext(), defines.OptimizerHints{}, hints))
 	}

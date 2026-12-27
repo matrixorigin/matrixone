@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +40,7 @@ func TestConditionalBinaryCoercionPreservesSelectedBytes(t *testing.T) {
 	long := strings.Repeat("😀", 20000)
 	for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
 		t.Run("sql_mode="+mode, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(proc.Free)
 			rt := moruntime.ServiceRuntime(proc.GetService())
 			previous, hadPrevious := rt.GetGlobalVariables(moruntime.MOProtocolVersion)

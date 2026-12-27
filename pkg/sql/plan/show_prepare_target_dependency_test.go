@@ -75,7 +75,7 @@ func objSummary(d *plan.ObjectRef) string {
 // builder-declared dependency a warmed prepared handle has nothing to
 // invalidate against cross-session COPY ALTER.
 func TestShowCreateTableTracksTargetDependency(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	def := mock.ctxt.tables["nation"]
 	require.NotNil(t, def)
 	def.DbId, def.TblId, def.Version = 42, 100, 7
@@ -99,7 +99,7 @@ func TestShowCreateTableTracksTargetDependency(t *testing.T) {
 // The fixture has two constraints on the same parent (deduplicated), and one
 // self-reference that the child's own captured ref already covers.
 func TestShowCreateTableTracksForeignKeyParentDependency(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	nation := mock.ctxt.tables["nation"]
 	require.NotNil(t, nation)
 
@@ -151,7 +151,7 @@ func TestShowCreateViewTracksTargetDependency(t *testing.T) {
 		"show create table v1",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			def := mock.ctxt.tables["v1"]
 			require.NotNil(t, def)
 			def.DbId, def.TblId, def.Version = 52, 200, 9
@@ -184,7 +184,7 @@ func TestShowIndexTracksTargetDependency(t *testing.T) {
 		{sql: "show index from single_idx_t where Key_name = 'PRIMARY'", table: "single_idx_t"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			def := mock.ctxt.tables[tc.table]
 			require.NotNil(t, def)
 			def.DbId, def.TblId, def.Version = 62, 300, 13

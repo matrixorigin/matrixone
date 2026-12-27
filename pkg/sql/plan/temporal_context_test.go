@@ -32,7 +32,7 @@ func TestTemporalMathBinderUsesDirectDoubleCast(t *testing.T) {
 	for _, oid := range []types.T{types.T_date, types.T_datetime, types.T_time, types.T_timestamp} {
 		for _, name := range []string{"abs", "sign", "sqrt", "floor", "ceil", "ceiling", "round", "truncate"} {
 			t.Run(oid.String()+"/"+name, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				source := oid.ToType()
 				if oid != types.T_date {
 					source.Scale = 6
@@ -121,7 +121,7 @@ func TestTemporalContextSQLExpressions(t *testing.T) {
 		{"abs(cast('2024-01-02' as date))", float64(20240102)},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+tc.expr)
+			p, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expr)
 			require.NoError(t, err)
 			query := p.GetQuery()
 			expr := query.Nodes[query.Steps[0]].ProjectList[0]

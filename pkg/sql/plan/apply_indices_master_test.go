@@ -23,11 +23,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMasterIndexPaginationIsAppliedOnce(t *testing.T) {
-	compCtx := NewEmptyCompilerContext(newPlanTestProcess(t))
+	compCtx := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compCtx.isDml = true
 	compCtx.objects["__mo_master_idx"] = &planpb.ObjectRef{SchemaName: "test", ObjName: "__mo_master_idx"}
 	compCtx.tables["__mo_master_idx"] = &planpb.TableDef{
@@ -100,7 +101,7 @@ func TestMasterIndexPaginationIsAppliedOnce(t *testing.T) {
 // written. Published unsorted, the consumer refuses to prune and every block is
 // scanned -- correct, but the index buys nothing.
 func TestMasterIndexPublishesSortedPrefixPayload(t *testing.T) {
-	compCtx := NewEmptyCompilerContext(newPlanTestProcess(t))
+	compCtx := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compCtx.isDml = true
 	compCtx.objects["__mo_master_idx"] = &planpb.ObjectRef{SchemaName: "test", ObjName: "__mo_master_idx"}
 	compCtx.tables["__mo_master_idx"] = &planpb.TableDef{

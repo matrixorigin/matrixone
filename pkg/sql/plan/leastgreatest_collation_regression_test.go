@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -46,7 +47,7 @@ func TestLeastGreatestCollationSQLNull(t *testing.T) {
 			}
 			for _, call := range calls {
 				t.Run(name+"/"+call, func(t *testing.T) {
-					proc := newPlanTestProcess(t)
+					proc := testutil.NewPlanProcess(t)
 					ctx := NewMockCompilerContext(false, proc)
 					stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+name+"("+call+")", 1)
 					require.NoError(t, err)
@@ -72,7 +73,7 @@ func TestLeastGreatestCollationSQLNull(t *testing.T) {
 }
 
 func TestLeastGreatestCollationPersistedAdmissionAndViewRead(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor} {

@@ -103,7 +103,7 @@ func repeatedTargetDedupsByIndexTable(query *plan.Query) map[string][]*plan.Node
 
 func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 	t.Run("one merged physical check per unique index", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		tableDef := mock.ctxt.tables["dept"]
 		require.Len(t, tableDef.Indexes, 2)
 		secondIndex := *tableDef.Indexes[0]
@@ -140,7 +140,7 @@ func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 	})
 
 	t.Run("NULL assignment adds no independent alias check", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		tableDef := mock.ctxt.tables["dept"]
 		logicPlan, err := runOneStmt(mock, t,
 			"UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
@@ -152,7 +152,7 @@ func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 	})
 
 	t.Run("ordinary non unique index adds no check", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		tableDef := mock.ctxt.tables["dept"]
 		logicPlan, err := runOneStmt(mock, t,
 			"UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
@@ -165,7 +165,7 @@ func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 }
 
 func TestUpdateIgnoreRepeatedPhysicalTargetKeepsAliasChecks(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["dept"]
 	require.Len(t, tableDef.Indexes, 2)
 	secondIndex := *tableDef.Indexes[0]

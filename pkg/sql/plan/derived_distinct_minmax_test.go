@@ -75,7 +75,7 @@ func TestRemoveDerivedDistinctBelowScalarMinMax(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 
 			groupingOnlyAggs := 0
@@ -143,7 +143,7 @@ func TestCollapseDerivedBigintMax(t *testing.T) {
 		{"join input", "select max(m) from (select max(l_orderkey) as m from lineitem join nation on l_partkey=n_nationkey group by l_partkey) q", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			p, err := runOneStmt(opt, t, tc.sql)
 			require.NoError(t, err)
 			grouped := false

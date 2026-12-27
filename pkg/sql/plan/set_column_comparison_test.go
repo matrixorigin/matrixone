@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,8 +45,8 @@ func TestSetColumnComparisonUsesMemberValues(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			mock := NewMockOptimizer(false, proc)
+			proc := testutil.NewPlanProcess(t)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
 			mock.ctxt.tables["nation"].Cols[2].Typ = planpb.Type{Id: int32(types.T_uint64), Enumvalues: tc.rightMembers}
 			pl, err := runOneExprStmt(mock, t, "select "+tc.expr+" from nation")
@@ -103,8 +104,8 @@ func setComparisonInputRelPos(expr *planpb.Expr) {
 }
 
 func TestSetColumnJoinUsesMemberValues(t *testing.T) {
-	proc := newPlanTestProcess(t)
-	mock := NewMockOptimizer(false, proc)
+	proc := testutil.NewPlanProcess(t)
+	mock := NewMockOptimizer(proc)
 	mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
 	mock.ctxt.tables["nation"].Cols[2].Typ = planpb.Type{Id: int32(types.T_uint64), Enumvalues: "b,a"}
 	pl, err := runOneExprStmt(mock, t, "select l.n_nationkey, r.n_nationkey from nation l join nation r on l.n_name = r.n_regionkey")

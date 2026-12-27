@@ -55,7 +55,7 @@ func TestCloneSourceSnapshotScope(t *testing.T) {
 		t.Cleanup(stmt.Free)
 		return stmt.(*tree.CloneTable)
 	}
-	ctx := &cloneSourceScopeContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &cloneSourceScopeContext{MockCompilerContext: newTestCompiler(t, false)}
 	prior := &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 90}, Tenant: &planpb.SnapshotTenant{TenantID: 15}}
 	ctx.current = prior
 	ctx.named = &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}, Tenant: &planpb.SnapshotTenant{TenantID: 7}}
@@ -122,7 +122,7 @@ func (c *prepareCloneSourceContext) DatabaseExists(db string, snapshot *Snapshot
 
 func TestPrepareCloneWithAccountValidatesSourceWithoutTargetProbe(t *testing.T) {
 	ctx := &prepareCloneSourceContext{cloneSourceScopeContext: &cloneSourceScopeContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 	}}
 	prior := &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 90}, Tenant: &planpb.SnapshotTenant{TenantID: 0}}
 	ctx.current = prior
@@ -228,7 +228,7 @@ func TestBuildCloneTableSnapshotResolutionErrors(t *testing.T) {
 			defer stmt.Free()
 
 			ctx := &cloneSnapshotCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				snapshotErr:         test.snapshotErr,
 			}
 			_, err = BuildPlan(ctx, stmt, false, nil)

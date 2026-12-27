@@ -76,7 +76,7 @@ func TestQueryBuilderCarriesDivPrecisionIncrementIntoBinding(t *testing.T) {
 	} {
 		t.Run(test.want.String(), func(t *testing.T) {
 			compiler := divPrecisionCompilerContext{
-				CompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+				CompilerContext: newTestCompiler(t, true),
 				increment:       test.increment,
 			}
 			builder := NewQueryBuilder(planpb.Query_SELECT, compiler, false, true)
@@ -89,7 +89,7 @@ func TestQueryBuilderCarriesDivPrecisionIncrementIntoBinding(t *testing.T) {
 }
 
 func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	// An existing table entry keeps unrelated FK reverse-catalog queries out
 	// of this binding test.
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
@@ -309,7 +309,7 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 }
 
 func BenchmarkAnalyzeTableDumpBindingsChecks(b *testing.B) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(b))
+	compiler := newTestCompiler(b, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	rt := moruntime.ServiceRuntime(compiler.GetProcess().GetService())
 	oldVersion, hadVersion := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -354,7 +354,7 @@ func BenchmarkAnalyzeTableDumpBindingsChecks(b *testing.B) {
 }
 
 func TestPreparedDivisionSpecializationUsesPrecisionIncrementContext(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	prepared, err := runOneStmt(newTestOptimizer(t), t,
 		`prepare div_precision from 'select ? / 2 as q'`)
 	require.NoError(t, err)
 

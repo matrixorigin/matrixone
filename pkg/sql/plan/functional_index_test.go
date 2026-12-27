@@ -25,7 +25,7 @@ import (
 )
 
 func TestFunctionalIndexOwnershipAfterDropColumn(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := runtime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
@@ -67,7 +67,7 @@ func TestFunctionalIndexOwnershipAfterDropColumn(t *testing.T) {
 }
 
 func TestFunctionalIndexLegacyVisibleColumn(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table legacy(id int primary key,user_value int,index ordinary(user_value))", 1)
 	require.NoError(t, err)
 	p, err := BuildPlan(ctx, stmt, false, nil)
@@ -123,7 +123,7 @@ func TestFunctionalIndexLegacyVisibleColumn(t *testing.T) {
 }
 
 func TestFunctionalIndexSyntheticKeyLayout(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := runtime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
@@ -150,7 +150,7 @@ func TestFunctionalIndexSyntheticKeyLayout(t *testing.T) {
 }
 
 func TestFunctionalIndexDDL(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := runtime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
@@ -318,7 +318,7 @@ func TestFunctionalIndexDDL(t *testing.T) {
 }
 
 func TestFunctionalCompositeIndexDDL(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := runtime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	// Functional-index metadata is a new persisted contract.  The current main
@@ -373,7 +373,7 @@ func TestFunctionalCompositeIndexDDL(t *testing.T) {
 }
 
 func TestFunctionalIndexOriginStringQuotesLiterals(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := runtime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)

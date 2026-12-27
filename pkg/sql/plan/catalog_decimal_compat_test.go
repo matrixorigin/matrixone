@@ -54,7 +54,7 @@ func legacyDecimalPredicate(def *pb.TableDef) *pb.Expr {
 
 func executeLegacyDecimalExpression(t *testing.T, def *pb.TableDef, expression *pb.Expr, value uint64) (*vector.Vector, error) {
 	t.Helper()
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	input := batch.NewWithSize(2)
 	input.Vecs[0] = vector.NewVec(makeTypeByPlan2Type(def.Cols[0].Typ), proc.Mp())
 	input.Vecs[1] = vector.NewVec(makeTypeByPlan2Type(def.Cols[1].Typ), proc.Mp())
@@ -106,7 +106,7 @@ func TestPersistedDecimalCoercionsSurviveCatalogUpgrade(t *testing.T) {
 			_, err = executeLegacyDecimalPredicate(t, stored, 1000000000000000000)
 			require.Error(t, err)
 			owned := CloneTableDefForPlan(stored, true)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			require.NoError(t, MigrateLegacyCatalogTableDef(proc.GetTopContext(), proc, owned))
 			for _, value := range []uint64{999999999999999999, 1000000000000000000, math.MaxInt64} {
 				got, err = executeLegacyDecimalPredicate(t, owned, value)
@@ -135,7 +135,7 @@ func TestPersistedDecimalNormalizationPreservesDeclaredAssignment(t *testing.T) 
 	stored := new(pb.TableDef)
 	require.NoError(t, stored.Unmarshal(legacyDecimalCatalogFixtures(t)["declared_assignment"]))
 	owned := CloneTableDefForPlan(stored, true)
-	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), newPlanTestProcess(t), owned))
+	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), testutil.NewPlanProcess(t), owned))
 	require.Same(t, stored.Cols[2], owned.Cols[2], "a declared assignment is not an operator coercion")
 	result, err := executeLegacyDecimalExpression(t, owned, legacyDecimalPredicate(owned), 999999999999999999)
 	require.NoError(t, err)
@@ -147,7 +147,7 @@ func TestPersistedDecimalNormalizationPreservesDeclaredAssignment(t *testing.T) 
 func TestPersistedDecimalNormalizationMatchesFreshBinding(t *testing.T) {
 	stored := new(pb.TableDef)
 	require.NoError(t, stored.Unmarshal(legacyDecimalCatalogFixtures(t)["signed_compare"]))
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	owned := CloneTableDefForPlan(stored, true)
 	require.NoError(t, MigrateLegacyCatalogTableDef(proc.GetTopContext(), proc, owned))
 	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "create table legacy_cmp(i bigint, tm time(0), constraint ck check(i > tm))", 1)
@@ -194,7 +194,7 @@ func TestPersistedDecimalBetweenSurvivesCatalogUpgrade(t *testing.T) {
 				require.False(t, upper)
 			}
 			owned := CloneTableDefForPlan(stored, true)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			require.NoError(t, MigrateLegacyCatalogTableDef(proc.GetTopContext(), proc, owned))
 			if name == "explicit_between" {
 				require.Same(t, stored.Cols[2], owned.Cols[2], "explicit CAST remains unchanged")
@@ -263,7 +263,7 @@ func TestPersistedDecimalInRangeSurvivesCatalogUpgrade(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, upper, "explicit CAST keeps its original clamping semantics")
 			}
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL,
 				fmt.Sprintf("create table legacy_cmp(i bigint, tm time(0), g bool generated always as (in_range(%s,cast('00:00:00' as time(0)),cast('00:00:01' as time(0)),%d)) stored)", input, flag), 1)
 			require.NoError(t, err)
@@ -298,7 +298,7 @@ func TestPersistedDecimalInRangeSurvivesCatalogUpgrade(t *testing.T) {
 				})
 			}
 			t.Run("null", func(t *testing.T) {
-				proc := newPlanTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				input := batch.NewWithSize(2)
 				t.Cleanup(func() { input.Clean(proc.Mp()) })
 				input.Vecs[0] = vector.NewConstNull(types.T_int64.ToType(), 1, proc.Mp())
@@ -339,7 +339,7 @@ func TestPersistedDecimalNormalizationOwnsOnlyChangedWrappers(t *testing.T) {
 		t.Run(fmt.Sprintf("reader_%d", i), func(t *testing.T) {
 			t.Parallel()
 			owned := CloneTableDefForPlan(stored, true)
-			require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), newPlanTestProcess(t), owned))
+			require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), testutil.NewPlanProcess(t), owned))
 			require.NotSame(t, stored.Checks[0], owned.Checks[0])
 			require.NotSame(t, stored.Cols[0], owned.Cols[0])
 			require.Same(t, stored.Cols[1], owned.Cols[1])
@@ -377,7 +377,7 @@ func TestPersistedDecimalNormalizationUnchangedAllocations(t *testing.T) {
 	for _, withDefaults := range []bool{false, true} {
 		t.Run(fmt.Sprintf("null_defaults_%v", withDefaults), func(t *testing.T) {
 			stored := unchangedDecimalCatalog(withDefaults)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			var resolved *pb.TableDef
 			var err error
 			baseline := testing.AllocsPerRun(10, func() {
@@ -436,7 +436,7 @@ func TestPersistedDecimalNormalizationCancellation(t *testing.T) {
 	_, changed, err := normalizeCatalogExpr(ctx, stored.Checks[0].Check)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, changed)
-	err = MigrateLegacyCatalogTableDef(ctx, newPlanTestProcess(t), CloneTableDefForPlan(stored, true))
+	err = MigrateLegacyCatalogTableDef(ctx, testutil.NewPlanProcess(t), CloneTableDefForPlan(stored, true))
 	require.ErrorIs(t, err, context.Canceled, "current request cancellation must still propagate")
 	after, err := stored.Marshal()
 	require.NoError(t, err)
@@ -451,7 +451,7 @@ func TestPersistedDecimalNormalizationPreservesExplicitCasts(t *testing.T) {
 			stored := new(pb.TableDef)
 			require.NoError(t, stored.Unmarshal(fixtures[name]))
 			owned := CloneTableDefForPlan(stored, true)
-			require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), newPlanTestProcess(t), owned))
+			require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), testutil.NewPlanProcess(t), owned))
 			got, err := executeLegacyDecimalPredicate(t, owned, 999999999999999999)
 			require.NoError(t, err)
 			require.True(t, got)

@@ -35,8 +35,8 @@ import (
 // delegates every other variable back to the stock mock behavior.
 func newSqlAutoIsNullTestContext(t *testing.T, value interface{}, resolveErr error) *MockCompilerContext {
 	t.Helper()
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
-	cc := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := newTestCompiler(t, false)
+	cc := newTestCompiler(t, false)
 	cc.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		if name == sqlAutoIsNullVariableName {
 			return value, resolveErr

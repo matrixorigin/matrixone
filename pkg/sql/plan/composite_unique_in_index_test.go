@@ -99,7 +99,7 @@ func TestCompositeUniqueTrailingInPointAccess(t *testing.T) {
 		{name: "IN on leading part", fromAndWhere: "composite_unique_in_t use index(idx_c,uk_abc) where a in (1,2) and b=2 and c=3", wantIndex: "uk_abc", wantLookup: "in", wantItems: 2, wantBaseFilts: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			p, err := runOneStmt(mock, t, "select payload from "+tc.fromAndWhere)
 			require.NoError(t, err)
@@ -140,7 +140,7 @@ func TestCompositeUniqueTrailingInRejectsPrefixLengths(t *testing.T) {
 		{name: "malformed prefix metadata", params: `{bad json`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			table := mock.ctxt.tables["composite_unique_in_t"]
 			for _, col := range table.Cols {
@@ -170,7 +170,7 @@ func TestCompositeUniqueForcedOrderRejectsPrefixPointAccess(t *testing.T) {
 		{name: "trailing prefix singleton IN", params: `{"prefix_lengths":"c:3"}`, predicate: "a='abcdef' and b=2 and c in ('ghijkl')"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			table := mock.ctxt.tables["composite_unique_in_t"]
 			for _, col := range table.Cols {
@@ -221,7 +221,7 @@ func TestCompositeUniqueForcedOrderRejectsCompetingPrefixAccess(t *testing.T) {
 		{name: "known statistics full first", reverse: true, knownStats: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := addCompetingCompositeUniqueIndexesForTest(mock, tc.reverse)
 			builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 			tag := builder.genNewBindTag()
@@ -291,7 +291,7 @@ func TestCompositeUniqueMissingStatsPreferCompleteEquality(t *testing.T) {
 		{name: "complete equality index first", reverse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := addFullValueCompetingUniqueIndexesForTest(mock, tc.reverse)
 			builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 			tag := builder.genNewBindTag()
@@ -364,7 +364,7 @@ func findCompositeUniqueSerializedKeySet(p *Plan) *pb.Node {
 }
 
 func TestCompositeUniqueTrailingInIndexOnlyAccess(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addCompositeUniqueInTableForTest(mock)
 	p, err := runOneStmt(mock, t, "select a,b,c from composite_unique_in_t force index(uk_abc) "+
 		"where a=1 and b=2 and c in (3,4,5)")
@@ -396,7 +396,7 @@ func TestCompositeUniqueKeySetCardinalityAndFastPath(t *testing.T) {
 		{name: "multiple set dimensions are not zipped", predicate: "a in (1,2) and b in (2,3) and c=4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			if tc.strings {
 				table := mock.ctxt.tables["composite_unique_in_t"]
@@ -420,7 +420,7 @@ func TestCompositeUniqueKeySetCardinalityAndFastPath(t *testing.T) {
 }
 
 func TestFastExactKeySetMatchesSerialFolding(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 	idxDef := &pb.IndexDef{Unique: true, Parts: []string{"a", "b"}}
@@ -635,7 +635,7 @@ func TestIndexKeySetCostAndMalformedInputBoundaries(t *testing.T) {
 }
 
 func TestIndexKeySetWorkBudgetAndDynamicValues(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addCompositeUniqueInTableForTest(mock)
 	builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 	tag := builder.genNewBindTag()
@@ -714,7 +714,7 @@ func TestIndexKeySetResolutionRetrySharesBudget(t *testing.T) {
 		{name: "changed input revalidates before alternate", roomForSecond: true, changeInput: true, wantIndex: "uk_one"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := addFullValueCompetingUniqueIndexesForTest(mock, false)
 			resolver := &compositeUniqueKeySetResolver{
 				MockCompilerContext: &mock.ctxt,
@@ -782,7 +782,7 @@ func TestIndexKeySetResolutionRetrySharesBudget(t *testing.T) {
 }
 
 func TestIndexKeySetCancellationIsNotADecline(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := addFullValueCompetingUniqueIndexesForTest(mock, false)
 	resolver := &compositeUniqueKeySetResolver{
 		MockCompilerContext: &mock.ctxt,

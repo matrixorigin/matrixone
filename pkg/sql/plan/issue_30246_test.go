@@ -141,7 +141,7 @@ func sinkStepsUnderTargetDeleteRoots(query *plan.Query, family map[string]bool) 
 // index-maintenance branches and the grandchild cascade branches.
 func TestIssue30246MergedCascadeRewiresAllDeleteConsumers(t *testing.T) {
 	const mockGrandchildTableID uint64 = 88890
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	empUnderCascadeSetNullOverlap(t, mock, []plan.ForeignKeyDef_RefAction{
 		plan.ForeignKeyDef_CASCADE, plan.ForeignKeyDef_CASCADE,
 	})
@@ -238,7 +238,7 @@ func TestIssue30246OverlappingCascadeAndSetNullOrderInvariant(t *testing.T) {
 	deletes := make([][]string, len(orders))
 	inserts := make([][]string, len(orders))
 	for i, fkOrder := range orders {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 
 		logicPlan, err := runOneStmt(mock, t, "DELETE FROM dept WHERE deptno = 10")

@@ -28,7 +28,7 @@ func updateIgnoreReservationNull(expr *plan.Expr) bool {
 
 func updateIgnoreMergedReservationChecks(t *testing.T, sql string) int {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, sql)
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()

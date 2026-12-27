@@ -24,7 +24,7 @@ import (
 
 func requireDDLMySQLDiagnostic(t *testing.T, sql string, code uint16, state, message string) {
 	t.Helper()
-	_, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	_, err := buildSingleStmt(newTestOptimizer(t), t, sql)
 	var typed *moerr.Error
 	require.ErrorAs(t, err, &typed)
 	require.Equal(t, code, typed.MySQLCode())
@@ -61,7 +61,7 @@ func TestDDLColumnLengthMySQLDiagnostic(t *testing.T) {
 
 func TestDDLColumnLengthBoundaryAndCastControl(t *testing.T) {
 	built, err := buildSingleStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"create table valid_char_binary (C char(255), B binary(255))",
 	)
@@ -87,7 +87,7 @@ func TestDDLColumnLengthBoundaryAndCastControl(t *testing.T) {
 		"alter table nation change column n_name Renamed255 binary(255)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err = buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			_, err = buildSingleStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 		})
 	}
@@ -139,7 +139,7 @@ func TestRegularIndexMissingColumnValidControls(t *testing.T) {
 		"alter table nation add index idx_valid_alter (n_comment)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			_, err := buildSingleStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 		})
 	}

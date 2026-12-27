@@ -40,7 +40,7 @@ func TestLegacyCRC32SameTypeCopyInputIdentity(t *testing.T) {
 		{"move_competing_input", "modify column updated_at json first", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			base.Indexes = nil
 			base.Name2ColIndex = make(map[string]int32, len(base.Cols))

@@ -86,7 +86,7 @@ func TestRecursiveCTEPrefixLimit(t *testing.T) {
 func TestRecursiveCTEOffsetOutsideFeedback(t *testing.T) {
 	for _, union := range []string{"union all", "union distinct"} {
 		t.Run(union, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
 			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf(`
 				with recursive c(n) as (
@@ -113,7 +113,7 @@ func TestRecursiveCTEOffsetOutsideFeedback(t *testing.T) {
 }
 
 func TestRecursiveCTEVolatileOffsetMemoIdentity(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
 	logicPlan, err := runOneStmt(optimizer, t, `
 		with recursive c(n) as (
@@ -156,7 +156,7 @@ func TestRecursiveCTEVolatileLimitMemoIdentity(t *testing.T) {
 		{name: "volatile offset", offset: "cast(nextval('off_s') as signed)", volatileOffset: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
 			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf(`
 				with recursive c(n) as (

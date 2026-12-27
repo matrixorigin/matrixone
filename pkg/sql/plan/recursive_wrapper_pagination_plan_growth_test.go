@@ -37,7 +37,7 @@ func buildPaginationStagePlan(t *testing.T, stages int) string {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err, sql)
 	defer stmt.Free()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	query, err := mock.Optimize(stmt)
 	require.NoError(t, err, sql)
 	return query.String()
@@ -80,7 +80,7 @@ func buildPaginationWireQuery(t *testing.T, stages int, prepared bool) *pbplan.Q
 	require.NoError(t, err, sql)
 	require.Len(t, stmts, 1, sql)
 	defer stmts[0].Free()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	opt := NewBaseOptimizer(ctx)
 	if prepared {
 		opt = NewPrepareOptimizer(ctx)

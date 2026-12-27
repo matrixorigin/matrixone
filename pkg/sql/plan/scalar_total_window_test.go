@@ -32,13 +32,14 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // setPlanTestCNs makes the planner see a cluster of n CNs.
 func setPlanTestCNs(t *testing.T, n int) {
 	t.Helper()
-	rt := moruntime.ServiceRuntime(newPlanTestProcess(t).GetService())
+	rt := moruntime.ServiceRuntime(testutil.NewPlanProcess(t).GetService())
 	old, had := rt.GetGlobalVariables(moruntime.ClusterService)
 	cns := make([]metadata.CNService, n)
 	for i := range cns {
@@ -360,7 +361,7 @@ func (s *totalWarningSink) AppendWarningBatch(total uint64, _ []uint16, _ []stri
 // or an error for any input, and never warns. SEC_TO_TIME is the control: for a
 // value that it clips it warns, for others it does not, and it is not admitted.
 func TestScalarTotalQuietExprsNeverWarn(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.SetStmtProfile(&process.StmtProfile{})
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
 	proc.GetSessionInfo().SqlMode = "ERROR_FOR_DIVISION_BY_ZERO"

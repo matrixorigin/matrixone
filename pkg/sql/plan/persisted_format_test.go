@@ -34,7 +34,7 @@ import (
 )
 
 func TestPersistedFormatCatalogCompatibility(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := moruntime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, exists := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
 	t.Cleanup(func() {
@@ -84,7 +84,7 @@ func TestPersistedFormatCatalogCompatibility(t *testing.T) {
 }
 
 func TestPersistedMediumIntCatalogType(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"CREATE TABLE mediumint_catalog (m MEDIUMINT, mu MEDIUMINT UNSIGNED, display_int INT(24))", 1)
 	require.NoError(t, err)
@@ -150,7 +150,7 @@ func TestPersistedFormatRoundingAndProjection(t *testing.T) {
 }
 
 func TestPersistedFormatLegacyPrecisionDomains(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	for _, precision := range []string{
 		"cast('2024-01-01' as date)",
@@ -247,7 +247,7 @@ func TestPersistedFormatDefaultCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	update, err := buildOnUpdate(proc.Ctx, col, typ, proc)
 	require.NoError(t, err)
-	ctas, err := buildCTASDefaultFromOrigin(NewMockCompilerContext(false, newPlanTestProcess(t)), typ, true, "format(2.5, 0)", "col")
+	ctas, err := buildCTASDefaultFromOrigin(newTestCompiler(t, false), typ, true, "format(2.5, 0)", "col")
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		name string

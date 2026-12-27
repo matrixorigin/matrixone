@@ -34,7 +34,7 @@ func TestUpdateSelfFKDetectionUsesOnlyWrittenTargets(t *testing.T) {
 		{"self reference only read", "update constraint_test.self_ref s join tpch.nation n on s.id=n.n_nationkey set n.n_name='changed'", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			var checks []string
 			for _, sql := range p.GetQuery().DetectSqls {
@@ -64,7 +64,7 @@ func TestUpdateGeneratedAssignmentsValidateBeforeDeduplication(t *testing.T) {
 		{"single target invalid then default", "update constraint_test.self_ref set name='bad',name=default,parent_id=parent_id", "self_ref", "name", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables[tc.table]
 			for _, col := range table.Cols {
 				if col.Name == tc.column {
@@ -82,7 +82,7 @@ func TestUpdateGeneratedAssignmentsValidateBeforeDeduplication(t *testing.T) {
 }
 
 func TestUpdateGeneratedValidationKeepsSequentialErrorOrder(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["self_ref"]
 	for _, col := range table.Cols {
 		switch col.Name {

@@ -38,7 +38,7 @@ import (
 // ErrUnsupportedDML) to route the statement through the legacy builder.
 func loadDependentDrive(t *testing.T, ddl string, loadSQL string, selfFk bool) (*planpb.Query, *planpb.TableDef) {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(mock.CurrentContext().GetContext(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	createPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)

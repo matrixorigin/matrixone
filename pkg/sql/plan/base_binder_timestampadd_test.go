@@ -334,7 +334,7 @@ func TestTimestampAddSecondStoredSelection(t *testing.T) {
 		} {
 			t.Run(fmt.Sprint(storage.Id, "/", tc.input), func(t *testing.T) {
 				proc := testutil.NewProcess(t)
-				mock := NewMockOptimizer(false, proc)
+				mock := NewMockOptimizer(proc)
 				mock.ctxt.tables["nation"].Cols[1].Typ = storage
 				pl, err := runOneExprStmt(mock, t, "select timestampdiff(microsecond,cast('2024-01-01' as datetime(6)),timestampadd(second,"+tc.input+",cast('2024-01-01' as datetime(6)))) from nation")
 				require.NoError(t, err)

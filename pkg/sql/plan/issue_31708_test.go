@@ -31,7 +31,7 @@ import (
 // issue31708Optimizer resolves the user variables as untyped runtime values,
 // the state `SET @dt = '2026-01-15'` leaves in a variable.
 func issue31708Optimizer(t *testing.T) Optimizer {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	optimizer.ctxt.ResolveVariableTypeFunc = func(varName string, isSystemVar, isGlobalVar bool) (Type, error) {
 		if !isSystemVar && (varName == "dt" || varName == "n") {
 			return makeSimplePlan2Type(types.T_any), nil

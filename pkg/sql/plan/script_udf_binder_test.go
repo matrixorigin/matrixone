@@ -31,7 +31,7 @@ import (
 // The script built-ins run whatever body they are given, so SQL text may not
 // call them; only the routine binder does, after resolving a revision.
 func TestScriptUdfBuiltinsAreNotCallableFromSQL(t *testing.T) {
-	mock := NewMockOptimizer(false, nil)
+	mock := NewMockOptimizer(nil)
 	for _, sql := range []string{
 		`select __mo_starlark_udf('{"definition_schema_version":1,"handler":"main","source":"def main(): return 1"}', cast(null as bigint))`,
 		`select __MO_STARLARK_UDF('{}', cast(null as bigint), 1)`,
@@ -85,7 +85,7 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 
 	// A table created with one before keeps working: ADD PARTITION re-binds
 	// its stored definition.
-	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t,
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t,
 		resolved: make(map[string]int)}
 	tableDef := &plan.TableDef{
 		Name:      "pt",
@@ -110,7 +110,7 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 
 	// LIKE, CLONE and TRUNCATE replay the stored definition: it binds.
 	hashed := "create table pt (a bigint) partition by hash(sv(a)) partitions 2"
-	replay := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t,
+	replay := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t,
 		resolved: make(map[string]int)}
 	replay.SetContext(WithPersistedDDLReplay(replay.GetContext(), tableDef, tableDef))
 	create, err := parsers.ParseOne(context.Background(), dialect.MYSQL, hashed, 1)

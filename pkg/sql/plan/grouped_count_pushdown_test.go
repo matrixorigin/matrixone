@@ -33,7 +33,7 @@ import (
 func groupedCountContext(t *testing.T) *fixedStatsCompilerContext {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for name, table := range map[string]struct {
 		rows float64

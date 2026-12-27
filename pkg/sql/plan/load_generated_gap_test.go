@@ -39,7 +39,7 @@ func TestImplicitLoadScanSkipsGeneratedColumns(t *testing.T) {
 		{"no primary key", "create table gen_gap(a int, g int as (a*2) stored, b varchar(5), c int)", []string{"a", "b", "c"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			create, err := mysql.ParseOne(t.Context(), tc.create, 1)
 			require.NoError(t, err)
 			defer create.Free()

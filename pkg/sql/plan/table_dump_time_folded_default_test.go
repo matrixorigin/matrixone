@@ -30,7 +30,7 @@ import (
 
 func buildFoldedDefaultFixture(t *testing.T, table, ddl string) *plan.TableDef {
 	t.Helper()
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables[table] = &plan.TableDef{Name: table}
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
@@ -90,7 +90,7 @@ func TestTableDumpTimeFoldedDefaultEra(t *testing.T) {
 	// synthesis contract.
 	require.False(t, timeLit.Typ.NotNullable)
 	require.False(t, dateLit.Typ.NotNullable)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables[table] = &plan.TableDef{Name: table}
 	_, err := AnalyzeTableDumpBindings(compiler, def, def)
 	require.NoError(t, err)
@@ -122,7 +122,7 @@ func TestTableDumpTimeJSONEraDefault(t *testing.T) {
 	jsonLit := args[1]
 	require.NotNil(t, jsonLit.GetLit(), "json_length('null') folds with current JSON semantics")
 	require.True(t, jsonLit.Typ.NotNullable)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables[table] = &plan.TableDef{Name: table}
 	_, err := AnalyzeTableDumpBindings(compiler, def, def)
 	require.NoError(t, err)
@@ -131,7 +131,7 @@ func TestTableDumpTimeJSONEraDefault(t *testing.T) {
 	// dump-origin era: the conversion, its derived cast metadata and the
 	// fold carry the pre-fix binding, while json_length keeps current
 	// JSON-era semantics.
-	eraCompiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	eraCompiler := newTestCompiler(t, false)
 	eraCompiler.tables[table] = &plan.TableDef{Name: table}
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
@@ -191,7 +191,7 @@ func TestReviewFixturesFromFrozenBase(t *testing.T) {
 				require.True(t, args[0].Typ.NotNullable, "frozen jd casts keep NOT NULL metadata")
 				require.NotNil(t, args[1].GetLit())
 			}
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.tables[table] = &plan.TableDef{Name: table}
 
 			// DUMP export consumer: AnalyzeTableDumpBindings(ctx, def, def).

@@ -567,7 +567,7 @@ func TestAggregateDependsOnInputOrder(t *testing.T) {
 }
 
 func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		`WITH ranked AS (

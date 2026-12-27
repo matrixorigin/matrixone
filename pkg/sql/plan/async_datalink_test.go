@@ -37,7 +37,7 @@ func TestAsyncDatalinkUpdateFinalAssignments(t *testing.T) {
 		{"generated automatic source", true, true, "val=val+1", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext().(*MockCompilerContext)
+			ctx := newTestOptimizer(t).CurrentContext().(*MockCompilerContext)
 			table := ctx.tables["t_on_update_gen"]
 			table.Cols[2].Typ = planpb.Type{Id: int32(types.T_datalink)}
 			table.Cols[3].Typ = planpb.Type{Id: int32(types.T_datalink)}
@@ -113,7 +113,7 @@ func TestAsyncDatalinkColumnsAndFinalBinding(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"path"}, columns)
 	table.Indexes = nil // modern DML deliberately strips the original definitions.
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
 	ctx := NewBindContext(builder, nil)
 	builder.qry.Nodes = []*planpb.Node{{NodeType: planpb.Node_PROJECT, Stats: &planpb.Stats{Outcnt: 1, Selectivity: 1}, BindingTags: []int32{42}, ProjectList: []*planpb.Expr{makePlan2StringConstExprWithType("already computed")}}}

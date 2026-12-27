@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,7 +77,7 @@ func tableDumpLabelEraCheckExpr(t *testing.T, def *planpb.TableDef) *planpb.Expr
 // deterministically instead of rejecting the manifest.
 func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
 	const schema = "create table t(e enum('a','b'), g varchar(20) generated always as (cast(e as char)) stored, check (concat(e,'')='b'))"
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	current := buildTableDumpLabelEraTableDef(t, compiler, schema)
@@ -198,7 +199,7 @@ func TestNativeModeSetBoolCastIdentityWithLegacyBinding(t *testing.T) {
 		"create table tg (s set('a','b'), g bool generated always as (cast(s as bool)))",
 		"create table tg (e enum('a','b') not null, g bool generated always as (cast(e as bool)))",
 	} {
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		compiler := NewMockCompilerContext(false, proc)
 		compiler.tables["tg"] = &planpb.TableDef{Name: "tg"}
 		recoveredBinding := buildTableDumpLabelEraTableDef(t, compiler, schema)
@@ -236,7 +237,7 @@ func TestNativeModeSetBoolCastIdentityWithLegacyBinding(t *testing.T) {
 // flag. The mixed ENUM/SET-plus-POW witness is covered separately by
 // TestTableDumpEnumSetPlusReleasedPowerRecovery below.
 func TestTableDumpEnumSetLabelEraReleasedPowerProvenance(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 
 	t.Run("label-era recovery alone never claims released power", func(t *testing.T) {
@@ -266,7 +267,7 @@ func TestTableDumpEnumSetLabelEraReleasedPowerProvenance(t *testing.T) {
 // for restored and later writes.
 func TestTableDumpEnumSetPlusReleasedPowerRecovery(t *testing.T) {
 	const schema = `create table t (id int primary key, e enum('a','b'), b int, g varchar(40) generated always as (concat(e, ':', power(b,2))) stored)`
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	current := buildTableDumpLabelEraTableDef(t, compiler, schema)
@@ -323,7 +324,7 @@ func TestTableDumpEnumSetPlusReleasedPowerRecovery(t *testing.T) {
 // reachable raw candidate.
 func TestTableDumpReleasedPowerProvenanceEraWitnesses(t *testing.T) {
 	const schema = `create table t (id int primary key, e enum('a','b'), b int, g varchar(40) generated always as (concat(e, ':', power(b,2))))`
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	plainCtx := proc.Ctx
@@ -424,7 +425,7 @@ func TestBareSameDeclarationEnumSetTargetKeepsStoredBitmap(t *testing.T) {
 		{sameEnum, moEnumCastIndexToValueFun, true},
 		{diffEnum, moEnumCastValueToIndexFun, false},
 	} {
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		compiler := NewMockCompilerContext(false, proc)
 		compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 		def := buildTableDumpLabelEraTableDef(t, compiler, tc.schema)
@@ -450,7 +451,7 @@ func TestPersistedCheckNumericCastAlignsWithSelectBinding(t *testing.T) {
 	const schema = `create table t (k int primary key, e ENUM('11','22'),
   g VARCHAR(20) generated always as (CAST(e AS CHAR)),
   constraint c1 check (CAST(CONCAT(e,'0') AS UNSIGNED)=220))`
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler, schema)
@@ -471,7 +472,7 @@ func TestPersistedCheckNumericCastAlignsWithSelectBinding(t *testing.T) {
 // while the opted-in CHECK/generated binder resolves exactly the special
 // columns its table declares.
 func TestPersistedBinderDiscoveryIsOptInAndEnumSetScoped(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	enumT := planpb.Type{Id: int32(types.T_enum), Enumvalues: "11,22"}
 	intT := planpb.Type{Id: int32(types.T_int32)}
 	unresolved := func(col string) *tree.UnresolvedName {

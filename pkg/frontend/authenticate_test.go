@@ -6834,7 +6834,7 @@ func TestNamedWindowValidationDependencyRequiresSelectPrivilege(t *testing.T) {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select 1 from nation window unused_w as (order by (select r_name from region limit 1))", 1)
 	require.NoError(t, err)
-	queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t)), stmt, false, nil)
 	require.NoError(t, err)
 	dependencies := queryPlan.GetQuery().GetCatalogDependencies()
 	require.Len(t, dependencies, 2)
@@ -6921,7 +6921,7 @@ func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
 
 	newCompilerContext := func() *namedWindowAuthorizationCompilerContext {
 		return &namedWindowAuthorizationCompilerContext{
-			MockCompilerContext: plan2.NewMockCompilerContext(true, newPlanTestProcess(t)),
+			MockCompilerContext: plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 			mongoObject: &plan.ObjectRef{
 				Db: 1, Obj: 2, SchemaName: "mongo_window_auth", ObjName: "events",
 			},
@@ -18409,7 +18409,7 @@ func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {
 	defer stmt.Free()
 
 	for _, prepare := range []bool{false, true} {
-		compiler := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+		compiler := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 		query, err := plan2.NewBaseOptimizer(compiler).Optimize(stmt, prepare, nil)
 		require.NoError(t, err)
 		handler := &marshalPlanHandler{query: query}
@@ -18516,7 +18516,7 @@ func TestSQLUDFArgumentSelectPrivilege(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			compiler := &sqlUDFArgumentCompiler{plan2.NewMockCompilerContext(true, newPlanTestProcess(t))}
+			compiler := &sqlUDFArgumentCompiler{plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))}
 			query, err := plan2.NewBaseOptimizer(compiler).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			tips, err := extractPrivilegeTipsFromPlan(&plan.Plan{Plan: &plan.Plan_Query{Query: query}})

@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -806,7 +807,7 @@ func TestFullTextBooleanPublicPreparedReuseKeepsPatternIdentity(t *testing.T) {
 			require.Len(t, paramTypes, 5)
 			require.Equal(t, int32(0), markers[0].GetP().Pos, "execution binding is zero-based after the real PREPARE reset")
 			originalPattern := DeepCopyExpr(pattern)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			evaluatePattern := func(e *planpb.Expr) string {
 				executor, err := colexec.NewExpressionExecutor(proc, e)
 				require.NoError(t, err)

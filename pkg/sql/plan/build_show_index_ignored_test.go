@@ -29,7 +29,7 @@ import (
 )
 
 func newShowIndexIgnoredTestContext(t *testing.T) *MockCompilerContext {
-	cc := NewMockCompilerContext(false, newPlanTestProcess(t))
+	cc := newTestCompiler(t, false)
 	vt := &planpb.TableDef{
 		Name:  "vt",
 		TblId: 9001,

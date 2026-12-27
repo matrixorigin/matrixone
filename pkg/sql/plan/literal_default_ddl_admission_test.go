@@ -343,7 +343,7 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 	require.Equal(t, "TestGenerateLegacyNumericWidthLiteralDefaultFixture", file.Generator)
 	require.Len(t, file.Fixtures, 2)
 
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &plan.TableDef{Name: "t"}
 
 	for name, sql := range file.Cases {
@@ -399,7 +399,7 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 // correction; the historical positive-width fixtures above keep their own
 // immutable payload bytes.
 func TestTableDumpVerifiesNewSignedDecimalLiteralDefault(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(5) default -1.25)", 1)
 	require.NoError(t, err)
@@ -474,7 +474,7 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 
 	// The complete CREATE plan stores the same catalog state and must keep
 	// verifying through the real dump consumer unchanged.
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(1) default (-0.25))", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -528,7 +528,7 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 // legal witnesses against the real stored payload, the older tree's fold of
 // the same origin keeps verifying, and a tampered payload stays rejected.
 func TestTableDumpVerifiesLeadingZeroBareSignedDecimalDefault(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(5) default -000001.25)", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -659,7 +659,7 @@ func TestDDLUnaryPlusBareLiteralAdmission(t *testing.T) {
 	// The persisted consumer reparses the origin: the plus form must
 	// self-verify through the real table-dump analysis exactly like the
 	// minus form in TestTableDumpVerifiesNewSignedDecimalLiteralDefault.
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(5) default +1.25)", 1)
 	require.NoError(t, err)
 	defer stmt.Free()

@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -142,7 +143,7 @@ func TestColumnDefinitionWireMetadataControls(t *testing.T) {
 // reproduction and verifies the exact metadata MySQL 8 clients observe for the
 // ordinary SELECT (COM_QUERY) path.
 func TestDecimalWireMetadataFromSql(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select cast(1.123456 as decimal(24,6)) as metric_value")
 	require.NoError(t, err)

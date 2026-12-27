@@ -41,7 +41,7 @@ func TestDecimalModLiteralMetadata(t *testing.T) {
 		{"mod(0.5,2)", 1, 1},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
-			query, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+tc.expression)
+			query, err := runOneExprStmt(newTestOptimizer(t), t, "select "+tc.expression)
 			require.NoError(t, err)
 			expr := query.GetQuery().Nodes[query.GetQuery().Steps[0]].ProjectList[0]
 			require.Equal(t, tc.width, expr.Typ.Width)

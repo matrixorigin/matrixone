@@ -24,6 +24,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,7 +52,7 @@ func TestRowNumberMax(t *testing.T) {
 		{"second consumer", "max(rn) as n, min(rn)", "row_number() over (order by a) rn from bvt_test1.t1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			logical, err := runOneStmt(optimizer, t, "select "+tc.outer+" from (select "+tc.inner+") q")
 			require.NoError(t, err)
 			query := logical.GetQuery()
@@ -114,14 +115,14 @@ func TestRowNumberMaxConsumerGuards(t *testing.T) {
 		{"group", "select max(rn) from (" + inner + ") q group by rn"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			logical, err := runOneStmt(optimizer, t, tc.sql)
 			require.NoError(t, err)
 			require.True(t, reachableNodeType(logical.GetQuery(), planpb.Node_WINDOW))
 		})
 	}
 	t.Run("invalid order column", func(t *testing.T) {
-		optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+		optimizer := newTestOptimizer(t)
 		_, err := runOneStmt(optimizer, t, "select max(rn) from (select row_number() over (order by missing_column) rn from bvt_test1.t1) q")
 		require.ErrorContains(t, err, "missing_column")
 	})
@@ -137,7 +138,7 @@ func TestRowNumberMaxResult(t *testing.T) {
 		{"signed count limit", math.MaxInt64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			countType := makePlan2Int64ConstExprWithType(1).Typ
 			unsigned := types.T_uint64.ToType()
 			resultType := makePlan2Type(&unsigned)

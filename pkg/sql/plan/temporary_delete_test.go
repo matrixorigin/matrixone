@@ -30,7 +30,7 @@ func TestTemporaryDeleteDoesNotRewriteToTruncate(t *testing.T) {
 			name = "temporary"
 		}
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables["nation"]
 			table.IsTemporary = temporary
 			ctx := &DMLContext{

@@ -23,7 +23,7 @@ import (
 )
 
 func TestTimeWindowBooleanResultKinds(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name, projection, suffix string
 		widths                   []int

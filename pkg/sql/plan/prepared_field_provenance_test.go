@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,7 +106,7 @@ func TestPreparedFieldProducerProvenance(t *testing.T) {
 		{"ELT declaration without reprepare", "select field(case when ? then elt(1,?) else null end,'A','a')", false, types.T_blob, types.T_text, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -159,7 +160,7 @@ func TestPreparedFieldWindowDefaultParameters(t *testing.T) {
 				conditionName = "/text"
 			}
 			t.Run(tc.expr+conditionName, func(t *testing.T) {
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 					"select field(case when ? then "+tc.expr+" else null end,'A','a')", 1)
 				require.NoError(t, err)
@@ -267,7 +268,7 @@ func TestPreparedFieldRetainedProvenance(t *testing.T) {
 				name = "/text"
 			}
 			t.Run(tc.expr+name, func(t *testing.T) {
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field("+tc.expr+",'A','a')", 1)
 				require.NoError(t, err)
 				defer stmt.Free()
@@ -329,7 +330,7 @@ func TestPreparedFieldStringConsumerWithoutHistory(t *testing.T) {
 	} {
 		for _, oid := range []types.T{types.T_any, types.T_varchar, types.T_blob} {
 			t.Run(expr+"/"+oid.String(), func(t *testing.T) {
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				ctx.SetContext(WithPreparedFieldTypes(context.Background(), nil))
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+expr, 1)
 				require.NoError(t, err)
@@ -352,7 +353,7 @@ func TestPreparedConditionalDeclarationWithoutHistory(t *testing.T) {
 	for _, value := range []string{"n_name", "lpad(n_name,3,'z')"} {
 		for _, boundary := range []string{"limit 1", "having x is not null"} {
 			t.Run(value+"/"+boundary, func(t *testing.T) {
-				proc := newPlanTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
@@ -390,7 +391,7 @@ func TestPreparedFieldSetResolvedDeclaration(t *testing.T) {
 			for _, oid := range []types.T{types.T_varchar, types.T_blob} {
 				t.Run(peer+order+"/"+oid.String(), func(t *testing.T) {
 					sql := "select field(concat_ws('',elt(1,(select x from (select case when ? then lower(coalesce(?,null)) else null end x union all select " + peer + ") d where x<>''" + order + " limit 1))),'A','a')"
-					ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+					ctx := newTestCompiler(t, false)
 					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 					require.NoError(t, err)
 					defer stmt.Free()
@@ -410,7 +411,7 @@ func TestPreparedFieldSetResolvedDeclaration(t *testing.T) {
 }
 
 func TestPreparedFieldProvenanceReprepare(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select field(concat_ws('',case when ? then lower(coalesce(?,null)) else null end),'A','a')", 1)
 	require.NoError(t, err)
@@ -441,7 +442,7 @@ func TestPreparedFieldProvenanceReprepare(t *testing.T) {
 }
 
 func TestPreparedFieldNullIfReprepare(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field(case when ? then nullif(?,'x') else null end,'A','a')", 1)
 	require.NoError(t, err)
 	defer stmt.Free()

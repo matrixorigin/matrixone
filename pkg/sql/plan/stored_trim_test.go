@@ -91,7 +91,7 @@ func evalTrimCall(t *testing.T, compiler *MockCompilerContext, expr *planpb.Expr
 func TestStoredTrimKeepsCatalogBinding(t *testing.T) {
 	for _, columnType := range []string{"varchar(20)", "char(20)", "text", "varbinary(20)"} {
 		t.Run(columnType, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 			def := buildTableDumpLabelEraTableDef(t, compiler, `create table t(
 				v `+columnType+`,
@@ -117,7 +117,7 @@ func TestStoredTrimKeepsCatalogBinding(t *testing.T) {
 }
 
 func TestResolvingTrimAgainKeepsOverload(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler,
 		"create table t(v varchar(20), g varchar(20) generated always as (trim(both '202' from v)) stored)")
@@ -145,7 +145,7 @@ func TestResolvingTrimAgainKeepsOverload(t *testing.T) {
 // ALTER TABLE ... CONVERT resolves a stored call again when the character set
 // of its column changes, without binding the SQL text of the expression.
 func TestCharsetConversionKeepsStoredTrim(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler, `create table t(
 		v varchar(20),

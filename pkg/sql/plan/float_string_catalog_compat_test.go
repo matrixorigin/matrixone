@@ -54,7 +54,7 @@ func legacyFloatTable(t *testing.T, name string) *planpb.TableDef {
 
 func floatCatalogCompiler(t testing.TB) *MockCompilerContext {
 	t.Helper()
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	rt := moruntime.ServiceRuntime(compiler.GetProcess().GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolAuthoringFloor} {

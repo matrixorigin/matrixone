@@ -32,7 +32,7 @@ import (
 // holds the given ordinary base tables.
 func newGraphTestCompiler(t testing.TB, ddls ...string) *MockCompilerContext {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, ddl := range ddls {
 		p, err := runOneStmt(mock, t, ddl)
 		require.NoError(t, err, ddl)

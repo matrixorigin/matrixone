@@ -67,7 +67,7 @@ func TestIndexUsesUnicodeCollationDisablesCovering(t *testing.T) {
 }
 
 func TestUnicodeHintedCoveringFallsBackToBaseRows(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	tag := builder.genNewBindTag()
 	node := &planpb.Node{
 		BindingTags: []int32{tag},
@@ -130,7 +130,7 @@ func TestCheckIndexFilterRejectsSignedZeroFloatColumns(t *testing.T) {
 }
 
 func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["single_idx_t"]
 	index := table.Indexes[0]
 	index.Unique = true
@@ -187,7 +187,7 @@ func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
 func TestIndexHintNonExecutingConsumers(t *testing.T) {
 	for _, prefix := range []string{"explain ", "create view v as ", "create table ctas as "} {
 		t.Run(prefix, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, prefix+"select val from single_idx_t force index(idx_missing)")
 			var moErr *moerr.Error
 			require.ErrorAs(t, err, &moErr)
@@ -199,7 +199,7 @@ func TestIndexHintNonExecutingConsumers(t *testing.T) {
 }
 
 func TestIndexHintMissingIndexDefersPermanentTableValidation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	queryPlan, err := runOneStmt(mock, t, "select val from single_idx_t force index(idx_missing) where val = 1")
 	require.NoError(t, err)
 	require.Len(t, queryPlan.GetQuery().GetUnresolvedIndexHints(), 1)
@@ -216,7 +216,7 @@ func TestIndexHintMissingIndexDefersPermanentTableValidation(t *testing.T) {
 }
 
 func TestIndexVisibilityMetadataDoesNotRejectHint(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	indexDef := mock.ctxt.tables["single_idx_t"].Indexes[0]
 	indexDef.Visible = false
 
@@ -225,7 +225,7 @@ func TestIndexVisibilityMetadataDoesNotRejectHint(t *testing.T) {
 }
 
 func TestSingleColumnUniqueDecimalRangeUsesIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	decimalType := planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}
 	mainTable := mock.ctxt.tables["index_hint_t"]
@@ -252,7 +252,7 @@ func TestSingleColumnUniqueDecimalRangeUsesIndex(t *testing.T) {
 }
 
 func TestDirectUniqueDecimalRangeResidualFilterUsesDirectKey(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	decimalType := planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}
 	mainTable := mock.ctxt.tables["index_hint_t"]
@@ -306,7 +306,7 @@ func TestDirectUniqueDecimalRangeResidualFilterUsesDirectKey(t *testing.T) {
 
 func TestEncodedRegularIndexCostRejectsRoundingDecimalRange(t *testing.T) {
 	makeOptimizer := func() *MockOptimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{
 			Id: int32(types.T_decimal64), Width: 10, Scale: 2,
@@ -349,7 +349,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyEncoding(t *testing.T) {
 	}
 
 	t.Run("serialized index part", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		baseTag := builder.genNewBindTag()
 		indexTag := builder.genNewBindTag()
 		filter := makeTypedInt64RangeFilterExpr(baseTag, 1, ">=", 10, intType)
@@ -377,7 +377,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyEncoding(t *testing.T) {
 	})
 
 	t.Run("Unicode serialized part stays on the base scan", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		baseTag := builder.genNewBindTag()
 		indexTag := builder.genNewBindTag()
 		filter := makeStringEqFilterExpr(baseTag, 1, "Alpha")
@@ -404,7 +404,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyEncoding(t *testing.T) {
 	})
 
 	t.Run("all serialized residuals", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		baseTag := builder.genNewBindTag()
 		indexTag := builder.genNewBindTag()
 		node := &planpb.Node{
@@ -434,7 +434,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyEncoding(t *testing.T) {
 	})
 
 	t.Run("composite primary key part", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		baseTag := builder.genNewBindTag()
 		indexTag := builder.genNewBindTag()
 		filter := makeTypedInt64RangeFilterExpr(baseTag, 0, ">=", 10, intType)
@@ -477,7 +477,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyEncoding(t *testing.T) {
 	})
 
 	t.Run("invalid serialized key metadata skips optional pushdown", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		baseTag := builder.genNewBindTag()
 		indexTag := builder.genNewBindTag()
 		node := &planpb.Node{
@@ -655,7 +655,7 @@ func TestFilterRegularIndexesByScanHints(t *testing.T) {
 }
 
 func TestRecordIndexHintsValidatesNames(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	tableDef := &planpb.TableDef{
 		Name: "t",
 		Pkey: &planpb.PrimaryKeyDef{
@@ -692,7 +692,7 @@ func TestRecordIndexHintsValidatesNames(t *testing.T) {
 
 func TestRecordIndexHintsDefersMissingPermanentIndex(t *testing.T) {
 	newBuilder := func(isTemporary bool) *QueryBuilder {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		builder.qry.Nodes = []*planpb.Node{{
 			NodeId: 0,
 			ObjRef: &planpb.ObjectRef{
@@ -806,7 +806,7 @@ func TestRecordIndexHintsMySQLCompatibility(t *testing.T) {
 	}
 
 	t.Run("unscoped hint applies to all scopes", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		err := builder.recordIndexHints(1, tableDef, []*tree.IndexHint{
 			{HintType: tree.HintUse, HintScope: tree.HintForScan, IndexNames: []string{"idx_al"}},
 		})
@@ -823,7 +823,7 @@ func TestRecordIndexHintsMySQLCompatibility(t *testing.T) {
 	})
 
 	t.Run("force and ignore reject empty list", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		require.Error(t, builder.recordIndexHints(1, tableDef, []*tree.IndexHint{
 			{HintType: tree.HintForce, HintScope: tree.HintForJoin},
 		}))
@@ -833,7 +833,7 @@ func TestRecordIndexHintsMySQLCompatibility(t *testing.T) {
 	})
 
 	t.Run("use and force conflict", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		err := builder.recordIndexHints(1, tableDef, []*tree.IndexHint{
 			{HintType: tree.HintUse, HintScope: tree.HintForJoin, IndexNames: []string{"idx_alpha"}},
 			{HintType: tree.HintForce, HintScope: tree.HintForJoin, IndexNames: []string{"idx_beta"}},
@@ -842,7 +842,7 @@ func TestRecordIndexHintsMySQLCompatibility(t *testing.T) {
 	})
 
 	t.Run("use and force conflict across scopes", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		err := builder.recordIndexHints(1, tableDef, []*tree.IndexHint{
 			{HintType: tree.HintUse, HintScope: tree.HintForJoin, IndexNames: []string{"idx_alpha"}},
 			{HintType: tree.HintForce, HintScope: tree.HintForOrderBy, IndexNames: []string{"idx_beta"}},
@@ -851,7 +851,7 @@ func TestRecordIndexHintsMySQLCompatibility(t *testing.T) {
 	})
 
 	t.Run("ambiguous prefix", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		err := builder.recordIndexHints(1, tableDef, []*tree.IndexHint{
 			{HintType: tree.HintUse, HintScope: tree.HintForJoin, IndexNames: []string{"idx_"}},
 		})
@@ -860,7 +860,7 @@ func TestRecordIndexHintsMySQLCompatibility(t *testing.T) {
 }
 
 func TestIndexHintAffectsRegularIndexChoice(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	plan, err := runOneStmt(mock, t, "select a from index_hint_t use index(idx_ab) where a = 1")
@@ -882,7 +882,7 @@ func TestIndexHintRuntimeConstantSelectors(t *testing.T) {
 	} {
 		for _, reverse := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/reverse=%t", tc.name, reverse), func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				t.Cleanup(mock.ctxt.GetProcess().Free)
 				addIndexHintChoiceTableForTest(mock)
 				// Avoid an implicit widening cast on the indexed column.
@@ -905,7 +905,7 @@ func TestIndexHintRuntimeConstantSelectors(t *testing.T) {
 }
 
 func TestIndexHintUseEmptyDisablesRegularIndexChoice(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	plan, err := runOneStmt(mock, t, "select a from index_hint_t use index() where a = 1")
@@ -914,7 +914,7 @@ func TestIndexHintUseEmptyDisablesRegularIndexChoice(t *testing.T) {
 }
 
 func TestIndexHintOrderScopeSelectsCoveringIndexWithoutFilter(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, "select a from index_hint_t force index for order by(idx_a) order by a limit 10")
@@ -927,7 +927,7 @@ func TestIndexHintOrderScopeSelectsCoveringIndexWithoutFilter(t *testing.T) {
 }
 
 func TestForceIndexForOrderSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t,
@@ -941,7 +941,7 @@ func TestForceIndexForOrderSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
 }
 
 func TestIndexHintOrderScopeKeepsFloatSortLogical(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{Id: int32(types.T_float64)}
 
@@ -957,7 +957,7 @@ func TestIndexHintOrderScopeKeepsFloatSortLogical(t *testing.T) {
 }
 
 func TestIndexHintOrderScopePreservesCoveringIndexFilters(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, "select id,a,b from index_hint_t force index for order by(idx_ab) where b = 1 order by a limit 1")
@@ -980,7 +980,7 @@ func TestScopedForceIndexPreservesFilterEvaluationDomain(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			planScan := func(t *testing.T, inValue string) *planpb.Node {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				addIndexHintChoiceTableForTest(mock)
 				mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 32}
 
@@ -1031,7 +1031,7 @@ func TestForceIndexOrderAcceptsEqualityFixedLeadingPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			addIndexHintPayloadColumnForTest(mock)
 
@@ -1139,7 +1139,7 @@ func TestPlainForceIndexRetainsAccessWhenOrderIsIncompatible(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			addIndexHintPayloadColumnForTest(mock)
 
@@ -1164,7 +1164,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 		{name: "volatile left operand", predicate: "floor(rand() * 2) = a"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{Id: int32(types.T_float64)}
 
@@ -1177,7 +1177,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 	}
 
 	t.Run("order-scoped force does not become scan force", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t,
@@ -1188,7 +1188,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 	})
 
 	t.Run("ordinary optimizer remains unforced", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t,
@@ -1199,7 +1199,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 	})
 
 	t.Run("invalid plain force defers permanent-table validation", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t,
@@ -1211,7 +1211,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 }
 
 func TestIgnoreIndexForOrderByBlocksCoveringIndexOrderedRead(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, `
@@ -1256,7 +1256,7 @@ func hasMessageType(messages []planpb.MsgHeader, msgType int32) bool {
 }
 
 func TestIndexHintOrderScopeBuildsNonCoveringBackfillJoin(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, "select b from index_hint_t force index for order by(idx_a) order by a")
@@ -1266,7 +1266,7 @@ func TestIndexHintOrderScopeBuildsNonCoveringBackfillJoin(t *testing.T) {
 }
 
 func TestIndexHintOrderScopeFindsScanBelowJoin(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a limit 3")
@@ -1278,7 +1278,7 @@ func TestIndexHintOrderScopeFindsScanBelowJoin(t *testing.T) {
 }
 
 func TestIndexHintPrimaryOrderAndGroupScopes(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, "select id from index_hint_t force index for order by(primary) order by id")
@@ -1295,7 +1295,7 @@ func TestIndexHintPrimaryOrderAndGroupScopes(t *testing.T) {
 }
 
 func TestIndexHintGroupScopeSelectsAndIgnoresCoveringIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, "select a, count(*) from index_hint_t where a = 1 group by a")
@@ -1340,7 +1340,7 @@ func TestIndexHintGroupScopeSelectsAndIgnoresCoveringIndex(t *testing.T) {
 }
 
 func TestSecondaryIndexHiddenDependenciesSurviveGroupedJoinRemap(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addGroupedJoinIndexTablesForTest(mock)
 
 	tests := []struct {
@@ -1521,7 +1521,7 @@ func TestGroupedJoinForceIndexCandidateClosure(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addGroupedJoinIndexTablesForTest(mock)
 			addGroupedJoinAlternativeIndexForTest(mock)
 			queryPlan, err := runOneStmt(mock, t, fmt.Sprintf(`
@@ -1546,7 +1546,7 @@ func TestGroupedJoinForceIndexCandidateClosure(t *testing.T) {
 }
 
 func TestIndexHintRejectsInvalidCombinations(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	_, err := runOneStmt(mock, t, "select a from index_hint_t force index() where a = 1")
@@ -1581,7 +1581,7 @@ func TestHintedIndexAccessReturnsMetadataErrors(t *testing.T) {
 		{name: "nil metadata", nilMetadata: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := &indexHintResolveFailureContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), nilMetadata: tc.nilMetadata}
+			ctx := &indexHintResolveFailureContext{MockCompilerContext: newTestCompiler(t, true), nilMetadata: tc.nilMetadata}
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 			tag := builder.genNewBindTag()
 			idxDef := &planpb.IndexDef{
@@ -1611,7 +1611,7 @@ func TestHintedIndexAccessReturnsMetadataErrors(t *testing.T) {
 }
 
 func TestForceIndexJoinUsesLeadingCompositePrefix(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addEventIndexReproTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t, `
@@ -1629,7 +1629,7 @@ func TestForceIndexJoinUsesLeadingCompositePrefix(t *testing.T) {
 }
 
 func TestForceIndexJoinUsesLeadingCompositePrefixFromBuildSide(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addEventIndexReproTableForTest(mock)
 	// Preserve the SQL-written build/probe orientation so this test reaches the
 	// forced right-input path independently of cardinality-based join reordering.
@@ -1656,7 +1656,7 @@ func TestForceIndexJoinUsesLeadingCompositePrefixFromBuildSide(t *testing.T) {
 }
 
 func TestForceIndexJoinBuildSideRetainsGenericFallback(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addEventIndexReproTableForTest(mock)
 	mock.ctxt.SetContext(context.WithValue(
 		mock.ctxt.GetContext(), defines.OptimizerHints{}, "joinOrdering=1"))
@@ -1703,7 +1703,7 @@ func (optimizer *fixedStatsForcedIndexOptimizer) Optimize(stmt tree.Statement) (
 }
 
 func TestForceIndexJoinGenericFallbackPreservesCardinalityBuildSide(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addEventIndexReproTableForTest(mock)
 
 	cache := NewStatsCache()
@@ -2885,7 +2885,7 @@ func TestForceIndexForJoinPreservesMatchingIndexAccess(t *testing.T) {
 }
 
 func TestForceIndexForJoinReplacesRealCoveringFilterScan(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	tableDef := mock.ctxt.tables["index_hint_t"]
 	tableDef.Indexes = append([]*planpb.IndexDef{
@@ -2978,7 +2978,7 @@ func TestForceIndexForJoinReturnsMetadataErrorsAtomically(t *testing.T) {
 	for _, nilMetadata := range []bool{false, true} {
 		builder, joinID, leftScanID, leftDef := makeIndexHintJoinBuilder(t)
 		builder.compCtx = &indexHintResolveFailureContext{
-			MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), nilMetadata: nilMetadata,
+			MockCompilerContext: newTestCompiler(t, true), nilMetadata: nilMetadata,
 		}
 		require.NoError(t, builder.recordIndexHints(leftScanID, leftDef, []*tree.IndexHint{{
 			HintType: tree.HintForce, HintScope: tree.HintForJoin, IndexNames: []string{"idx_a"},
@@ -3000,7 +3000,7 @@ func TestForceIndexForJoinReturnsMetadataErrorsAtomically(t *testing.T) {
 
 func TestRightForceIndexForJoinRollsBackSwapOnMetadataError(t *testing.T) {
 	builder, joinID, _, _ := makeIndexHintJoinBuilder(t)
-	builder.compCtx = &indexHintResolveFailureContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	builder.compCtx = &indexHintResolveFailureContext{MockCompilerContext: newTestCompiler(t, true)}
 	joinNode := builder.qry.Nodes[joinID]
 	rightScanID := joinNode.Children[1]
 	rightScan := builder.qry.Nodes[rightScanID]
@@ -3026,7 +3026,7 @@ func TestRightForceIndexForJoinRollsBackSwapOnMetadataError(t *testing.T) {
 func makeRightForcedJoinWithMetadataFailure(t *testing.T) (*QueryBuilder, int32, int32, int32) {
 	t.Helper()
 	builder, joinID, leftScanID, _ := makeIndexHintJoinBuilder(t)
-	builder.compCtx = &indexHintResolveFailureContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	builder.compCtx = &indexHintResolveFailureContext{MockCompilerContext: newTestCompiler(t, true)}
 	joinNode := builder.qry.Nodes[joinID]
 	rightScanID := joinNode.Children[1]
 	rightScan := builder.qry.Nodes[rightScanID]
@@ -3116,7 +3116,7 @@ func findIndexScanNameForTable(query *planpb.Query, table string) string {
 }
 
 func TestForceIndexForJoinDoesNotBlockOuterJoinFilterAccess(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	addOuterJoinHintTable := func(name, indexName string, tableID uint64) {
 		tableDef := DeepCopyTableDef(mock.ctxt.tables["index_hint_t"], true)
@@ -3188,7 +3188,7 @@ func TestForceIndexForJoinIsConsumedInsideThreeTableTree(t *testing.T) {
 }
 
 func TestForceIndexPrepassStopsAtQueryBlockBoundary(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	outerCtx := NewBindContext(builder, nil)
 	innerCtx := NewBindContext(builder, outerCtx)
 	scanTag := builder.genNewBindTag()
@@ -3265,7 +3265,7 @@ func makeIndexHintJoinBuilder(t *testing.T) (*QueryBuilder, int32, int32, *planp
 }
 
 func TestIndexHintOrderScopeControlsTopSortRewrite(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	tag := builder.genNewBindTag()
 	indexScan := &planpb.Node{
 		NodeId:      1,
@@ -3354,7 +3354,7 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 		{name: "historical snapshot declines before resolver", value: 500, historical: true, wantOK: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, testutil.NewProcess(t))
+			mock := NewMockOptimizer(testutil.NewProcess(t))
 			addIndexHintChoiceTableForTest(mock)
 			ctx := &equalityBoundContext{
 				CompilerContext: mock.CurrentContext(), rows: 100000, total: 100000,
@@ -3474,7 +3474,7 @@ func TestSampledIndexJoinResolutionErrorsPreserveControl(t *testing.T) {
 		{name: "deadline remains fatal", err: context.DeadlineExceeded, wantPanic: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, testutil.NewProcess(t))
+			mock := NewMockOptimizer(testutil.NewProcess(t))
 			ctx := &sampledJoinResolverErrorContext{CompilerContext: mock.CurrentContext(), err: tc.err}
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 			node := &planpb.Node{NodeId: 7, ObjRef: &planpb.ObjectRef{}, TableDef: &planpb.TableDef{Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id"}}}
@@ -3751,7 +3751,7 @@ func planHasSort(p *Plan) bool {
 func TestCoveringMatcherDoesNotApplyBackfillCapacity(t *testing.T) {
 	// Exercise the pure candidate matcher with a node that simulates sysbench
 	// random_ranges (10M rows, outcnt=10000, selectivity=0.001).
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	idxDef := &IndexDef{
 		IndexName:      "idx_k",
@@ -3815,7 +3815,7 @@ func TestCoveringMatcherDoesNotApplyBackfillCapacity(t *testing.T) {
 }
 
 func TestRegularIndexSelectorRejectsBroadEncodedEquality(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	bindTag := builder.genNewBindTag()
 	idxDef := &planpb.IndexDef{
@@ -4015,7 +4015,7 @@ func newEncodedIndexCostTestCase(
 ) (*QueryBuilder, int32, *planpb.IndexDef, map[[2]int32]int) {
 	t.Helper()
 
-	baseCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseCtx := newTestCompiler(t, true)
 	statsCache := NewStatsCache()
 	statsInfo := NewStatsInfo()
 	statsInfo.TableCnt = 800_000
@@ -4866,7 +4866,7 @@ func newEncodedExistsPlanTestContext(t testing.TB, stateNDV float64) *encodedInd
 		tagsTableID     uint64 = 20_002
 		indexTableID    uint64 = 20_003
 	)
-	baseCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseCtx := newTestCompiler(t, true)
 	intType := planpb.Type{Id: int32(types.T_int32), NotNullable: true}
 	bigintType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	stateType := planpb.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}
@@ -5344,7 +5344,7 @@ func TestEncodedIndexCostPreparedMixedOrPreservesKnownWorkFromPublicPlan(t *test
 }
 
 func TestEncodedIndexRangeLowerSelectivityComposesStableOrBranches(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	knownNarrow := makeIntBetweenFilterExpr(0, 0, 1, 10)
 	knownNarrow.Selectivity = 0.2
 	knownWide := makeIntBetweenFilterExpr(0, 0, 1, 20)
@@ -6297,7 +6297,7 @@ func TestRegularIndexSelectorChargesResidualExtractionOnLeadingCandidates(t *tes
 }
 
 func TestSuspendScanProtection_RestoresExactCount(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	const scanID int32 = 42
 
 	builder.protectedScans[scanID] = 3
@@ -6311,7 +6311,7 @@ func TestSuspendScanProtection_RestoresExactCount(t *testing.T) {
 }
 
 func TestSuspendScanProtection_NoExistingProtection(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	const scanID int32 = 24
 
 	restore := builder.suspendScanProtection(scanID)
@@ -6324,7 +6324,7 @@ func TestSuspendScanProtection_NoExistingProtection(t *testing.T) {
 }
 
 func TestSuspendScanProtection_DoesNotDeleteNewProtection(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	const scanID int32 = 88
 
 	restore := builder.suspendScanProtection(scanID)
@@ -6336,7 +6336,7 @@ func TestSuspendScanProtection_DoesNotDeleteNewProtection(t *testing.T) {
 }
 
 func TestSuspendScanProtection_PreservesNewProtectionAlongsideOriginal(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	const scanID int32 = 89
 
 	builder.protectedScans[scanID] = 3
@@ -6349,7 +6349,7 @@ func TestSuspendScanProtection_PreservesNewProtectionAlongsideOriginal(t *testin
 }
 
 func TestWithSuspendedScanProtection_RestoresAfterPanic(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	const scanID int32 = 64
 
 	builder.protectedScans[scanID] = 2
@@ -6913,7 +6913,7 @@ func TestFullTextScanProtectionSkipsRegularIndexRule(t *testing.T) {
 }
 
 func TestRegularIndexRuleSkipsIrregularIndexes(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	nodeID := int32(12)
 	node := &planpb.Node{
@@ -6964,7 +6964,7 @@ func TestRegularIndexRuleSkipsIrregularIndexes(t *testing.T) {
 }
 
 func TestApplyIndicesForJoinsSkipsIrregularIndexes(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	leftTag := builder.genNewBindTag()
 	rightTag := builder.genNewBindTag()
@@ -7041,7 +7041,7 @@ func TestApplyIndicesForJoinsSkipsIrregularIndexes(t *testing.T) {
 }
 
 func TestFindMatchFullTextIndexRequiresScanBindingAndConstantMode(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ftDef := makeFullTextJoinTestTableDef("ft", true)
 	ftDef.Indexes[0].Visible = false
 	ftTag := builder.genNewBindTag()
@@ -7121,7 +7121,7 @@ type fullTextJoinMockCompilerContext struct {
 }
 
 func newFullTextJoinMockCompilerContext(t testing.TB) *fullTextJoinMockCompilerContext {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := &fullTextJoinMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, proc)}
 	proc.SetResolveVariableFunc(ctx.ResolveVariable)
 	return ctx
@@ -7365,7 +7365,7 @@ func makeTestRegularIndexProjectBuilder(
 ) (*QueryBuilder, int32) {
 	t.Helper()
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.nameByColRef[[2]int32{200, 0}] = "id"
 
 	scanNode := &planpb.Node{
@@ -7435,7 +7435,7 @@ func makeTestRegularIndexMessageBuilder(
 ) (*QueryBuilder, int32) {
 	t.Helper()
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &planpb.Node{
 		NodeType: planpb.Node_TABLE_SCAN,
@@ -7895,7 +7895,7 @@ func TestHandleMessageFromTopToScanUnsupportedLeadingKey(t *testing.T) {
 		for _, flag := range []planpb.OrderBySpec_OrderByFlag{0, planpb.OrderBySpec_DESC} {
 			for _, multi := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/flag=%d/multi=%t", typ, flag, multi), func(t *testing.T) {
-					builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+					builder := newSelectBuilder(t)
 					tag := builder.genNewBindTag()
 					keyType := planpb.Type{Id: int32(typ), NotNullable: true}
 					idType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -7931,7 +7931,7 @@ func TestHandleMessageFromTopToScanUnsupportedLeadingKey(t *testing.T) {
 }
 
 func TestHandleMessageFromTopToScanThroughDirectProjection(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	scanTag := builder.genNewBindTag()
 	projectTag := builder.genNewBindTag()
@@ -7998,7 +7998,7 @@ func TestHandleMessageFromTopToScanPushesRegularIndexLimitThroughDirectProjectio
 }
 
 func TestHandleMessageFromTopToScanSkipsSortWithoutOrderKey(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.qry.Nodes = []*planpb.Node{
 		{NodeType: planpb.Node_TABLE_SCAN, NodeId: 0},
 		{NodeType: planpb.Node_SORT, NodeId: 1, Children: []int32{0}, Limit: makePlan2Uint64ConstExprWithType(1)},
@@ -8009,7 +8009,7 @@ func TestHandleMessageFromTopToScanSkipsSortWithoutOrderKey(t *testing.T) {
 }
 
 func TestHandleMessageFromTopToScanPreservesShuffleOnRejectedPath(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	leftTag := builder.genNewBindTag()
 	rightTag := builder.genNewBindTag()
 	left := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, NodeId: 0, BindingTags: []int32{leftTag}}
@@ -8041,7 +8041,7 @@ func TestHandleMessageFromTopToScanPreservesShuffleOnRejectedPath(t *testing.T) 
 }
 
 func TestHandleMessageFromTopToScanDisablesShuffleOnAcceptedPath(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	leftTag := builder.genNewBindTag()
 	rightTag := builder.genNewBindTag()
 	left := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, NodeId: 0, BindingTags: []int32{leftTag}}
@@ -8124,7 +8124,7 @@ func TestHandleMessageFromTopToScanPushesCompositePrimaryKeyOrderedLimit(t *test
 	})
 	require.NoError(t, err)
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	scanNode := &planpb.Node{
 		NodeType:    planpb.Node_TABLE_SCAN,
 		NodeId:      0,
@@ -8157,7 +8157,7 @@ func TestHandleMessageFromTopToScanPushesCompositePrimaryKeyOrderedLimit(t *test
 	require.Equal(t, uint64(1000), scanNode.IndexReaderParam.Limit.GetLit().GetU64Val())
 
 	// Multi-key support adds dynamic bounds, not another static-limit path.
-	multiBuilder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	multiBuilder := newSelectBuilder(t)
 	multiScan, multiSort := DeepCopyNode(scanNode), DeepCopyNode(sortNode)
 	multiScan.OrderBy, multiScan.RecvMsgList, multiScan.IndexReaderParam = nil, nil, nil
 	multiSort.SendMsgList = nil
@@ -8184,7 +8184,7 @@ func TestHandleMessageFromTopToScanPushesCompositePrimaryKeyOrderedLimit(t *test
 		&planpb.ObjectRef{ObjName: ">"},
 		[]*planpb.Expr{DeepCopyExpr(pkExpr), runtimeBound},
 	)
-	rejectBuilder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	rejectBuilder := newSelectBuilder(t)
 	rejectScanNode := &planpb.Node{
 		NodeType:    planpb.Node_TABLE_SCAN,
 		NodeId:      0,
@@ -8221,7 +8221,7 @@ func TestHandleMessageFromTopToScanRejectsCompositePrimaryKeyOrderedLimitWithRes
 	})
 	require.NoError(t, err)
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	scanNode := &planpb.Node{
 		NodeType:    planpb.Node_TABLE_SCAN,
 		NodeId:      0,
@@ -8358,7 +8358,7 @@ func TestRegularIndexFullPrefixEqualityRequiresComparisonSerial(t *testing.T) {
 }
 
 func TestRewriteRegularIndexCursorRangeFilter(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	scanNode := &planpb.Node{
 		BindingTags: []int32{100},
 		TableDef: &planpb.TableDef{
@@ -8609,7 +8609,7 @@ func TestRegularIndexOnlyMatchRequiresContiguousPrefix(t *testing.T) {
 }
 
 func TestRangeBackfillDetectsPairedRangeOnIndexColumn(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	idxDef := &IndexDef{
 		IndexName:      "idx_price",
@@ -8648,7 +8648,7 @@ func TestRangeBackfillDetectsPairedRangeOnIndexColumn(t *testing.T) {
 }
 
 func TestRangeBackfillSkipsNonEqualityOnDeclaredPrefix(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	prefixParams := `{"prefix_lengths":"name:3"}`
 	makeIndex := func(unique bool, parts []string, params string) *planpb.IndexDef {
@@ -8764,7 +8764,7 @@ func TestRangeBackfillSkipsNonEqualityOnDeclaredPrefix(t *testing.T) {
 }
 
 func TestRangeBackfillUsesCompleteRangeIndexAlternative(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	prefixIdx := &planpb.IndexDef{
 		IndexName:       "idx_name_prefix",
@@ -8837,7 +8837,7 @@ func TestScopedForceHintsRejectLossyPrefixIndex(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			tableDef := mock.ctxt.tables["index_hint_t"]
 			tableDef.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 32}
@@ -8977,7 +8977,7 @@ func TestRegularIndexPrefixMetadataUsable(t *testing.T) {
 }
 
 func TestRangeBackfillSkipsDeclaredPrefixIndexes(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	node := &planpb.Node{
 		Stats:       &planpb.Stats{TableCnt: 1000, Cost: 1000, Outcnt: 1},
@@ -9030,7 +9030,7 @@ func TestRangeBackfillSkipsDeclaredPrefixIndexes(t *testing.T) {
 }
 
 func TestMakeIndexLookupPartExprDoesNotFailOpen(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:           []string{"name"},
 		IndexAlgoParams: `{"prefix_lengths":"name:0"}`,
@@ -9042,7 +9042,7 @@ func TestMakeIndexLookupPartExprDoesNotFailOpen(t *testing.T) {
 }
 
 func TestPrefixedPKSecondaryIndexOptimizerHandling(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		IndexName:       "k",
 		IndexTableName:  "__mo_index_secondary_pk_pref",
@@ -9063,7 +9063,7 @@ func TestPrefixedPKSecondaryIndexOptimizerHandling(t *testing.T) {
 	// A prefixed-PK secondary index must never be used as a covering index scan,
 	// and a forced lookup must backfill through the base table using prefix_eq
 	// over the truncated leading prefix rather than the un-truncated PK.
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	vcBase := registerMockV1IndexDDL(t, mock, 99301, `
 		create table v1_opt_pk_pref_vc (
 			id varchar(20) primary key,
@@ -9127,7 +9127,7 @@ func TestPrefixedPKSecondaryIndexOptimizerHandling(t *testing.T) {
 }
 
 func TestReplaceEqualConditionUsesNullPropagatingSerialForNonUniqueCompositeIndex(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"status", "due", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -9144,7 +9144,7 @@ func TestReplaceEqualConditionUsesNullPropagatingSerialForNonUniqueCompositeInde
 }
 
 func TestReplaceEqualConditionKeepsSerialForUniqueCompositeIndex(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"status", "due"},
 		Unique: true,
@@ -9164,7 +9164,7 @@ func TestReplaceEqualConditionKeepsSerialForUniqueCompositeIndex(t *testing.T) {
 }
 
 func TestReplaceEqualConditionTruncatesPrefixIndexLookupPart(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	prefixParams, err := catalog.IndexParamsMapToJsonString(map[string]string{
 		catalog.IndexAlgoParamPrefixLengths: "status:4",
 	})
@@ -9201,7 +9201,7 @@ func TestReplaceEqualConditionTruncatesPrefixIndexLookupPart(t *testing.T) {
 }
 
 func TestReplaceEqualConditionTruncatesSinglePartPrefixIndexLookup(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	prefixParams, err := catalog.IndexParamsMapToJsonString(map[string]string{
 		catalog.IndexAlgoParamPrefixLengths: "status:4",
 	})
@@ -9263,7 +9263,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyShape(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			baseTag := builder.genNewBindTag()
 			indexTag := builder.genNewBindTag()
 			node := &planpb.Node{
@@ -9306,7 +9306,7 @@ func TestApplyExtraFiltersOnIndexUsesPhysicalKeyShape(t *testing.T) {
 }
 
 func TestReplaceNonEqualConditionUsesNullPropagatingSerialForNonUniqueCompositeIndexIn(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"status", "due", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -9321,7 +9321,7 @@ func TestReplaceNonEqualConditionUsesNullPropagatingSerialForNonUniqueCompositeI
 }
 
 func TestReplaceNonEqualConditionWrapsEachPreparedInListItemWithSerial(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"b", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -9342,7 +9342,7 @@ func TestReplaceNonEqualConditionWrapsEachPreparedInListItemWithSerial(t *testin
 }
 
 func TestReplaceNonEqualConditionWidensByteStringOpenLowerBound(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"b", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -9373,7 +9373,7 @@ func TestReplaceNonEqualConditionWidensByteStringOpenLowerBound(t *testing.T) {
 }
 
 func TestIndexOnlyResidualDetectsNestedByteStringPrefixLookup(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"b", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -9402,7 +9402,7 @@ func TestIndexOnlyResidualDetectsNestedByteStringPrefixLookup(t *testing.T) {
 }
 
 func TestIndexOnlyResidualLeadingFilterPositionsAreMinimal(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"first", "last", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -9494,7 +9494,7 @@ func TestRegularIndexSelectorRejectsLossyPrefixIndex(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			ctx := NewBindContext(builder, nil)
 			bindTag := builder.genNewBindTag()
 			idxDef := &planpb.IndexDef{
@@ -9541,7 +9541,7 @@ func TestApplyIndicesForFiltersUsesIndexJoinForPrefixIndex(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	bindTag := builder.genNewBindTag()
 	idxDef := &planpb.IndexDef{
@@ -9590,7 +9590,7 @@ func TestApplyIndicesForFiltersUsesIndexJoinForPrefixIndex(t *testing.T) {
 }
 
 func TestApplyIndicesForFiltersIgnoresVisibilityMetadata(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	bindTag := builder.genNewBindTag()
 	idxDef := &planpb.IndexDef{
@@ -9692,7 +9692,7 @@ func TestRegularIndexSelectorUsesComparisonNullSemanticsAndMinimalResiduals(t *t
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			ctx := NewBindContext(builder, nil)
 			bindTag := builder.genNewBindTag()
 			idxDef := &planpb.IndexDef{
@@ -9800,7 +9800,7 @@ func TestIndexFilterNeedsDecodedNullResidual(t *testing.T) {
 
 func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 	t.Run("one-part covering limit scan keeps decoded residual", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t, "select id, a from index_hint_t force index(idx_a) where a < 10 limit 1")
@@ -9819,7 +9819,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 	})
 
 	t.Run("safe or keeps decoded residual", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t, "select id from index_hint_t force index(idx_a) where a < 10 or a >= 100")
@@ -9838,7 +9838,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 	})
 
 	t.Run("non-nullable strict upper bound skips residual", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		mock.ctxt.tables["index_hint_t"].Cols[1].Typ.NotNullable = true
 
@@ -9850,7 +9850,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 	})
 
 	t.Run("backfill join keeps base residual", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		tableDef := mock.ctxt.tables["index_hint_t"]
 		payloadPos := int32(len(tableDef.Cols))
@@ -9882,7 +9882,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 		"select id from index_hint_t where a > 10",
 	} {
 		t.Run("unsafe prefix comparison stays on base scan "+sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 
 			queryPlan, err := runOneStmt(mock, t, sql)
@@ -9927,7 +9927,7 @@ func TestRegularIndexSelectorPreservesVarcharResidualForPrefixPredicates(t *test
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			ctx := NewBindContext(builder, nil)
 			bindTag := builder.genNewBindTag()
 			idxDef := &planpb.IndexDef{
@@ -10071,7 +10071,7 @@ func TestRegularIndexSelectorHandlesByteStringPrefixLookups(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := newSelectBuilder(t)
 			ctx := NewBindContext(builder, nil)
 			bindTag := builder.genNewBindTag()
 			idxDef := &planpb.IndexDef{
@@ -10175,7 +10175,7 @@ func TestIndexOnlyResidualLeadingFilterPositionsRecognizesNestedPrefixRange(t *t
 }
 
 func TestReplaceRangePairCondition_UsesPrefixBetweenForSecondaryIndex(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"price", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
@@ -10214,7 +10214,7 @@ func TestReplaceRangePairCondition_UsesPrefixBetweenForSecondaryIndex(t *testing
 func TestRegularIndexSelectorCoalescesRangePair(t *testing.T) {
 	makeScan := func(t *testing.T, columnType planpb.Type, filters []*planpb.Expr) (*QueryBuilder, int32, *planpb.IndexDef) {
 		t.Helper()
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		ctx := NewBindContext(builder, nil)
 		bindTag := builder.genNewBindTag()
 		idxDef := &planpb.IndexDef{
@@ -10287,7 +10287,7 @@ func TestRegularIndexSelectorCoalescesRangePair(t *testing.T) {
 
 func TestRegularIndexRangeAccessControls(t *testing.T) {
 	t.Run("forced leading between uses a serialized lookup", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t,
@@ -10308,7 +10308,7 @@ func TestRegularIndexRangeAccessControls(t *testing.T) {
 	})
 
 	t.Run("forced count distinct between uses a serialized lookup", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t,
@@ -10322,7 +10322,7 @@ func TestRegularIndexRangeAccessControls(t *testing.T) {
 	})
 
 	t.Run("default range join uses a serialized lookup", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
 		queryPlan, err := runOneStmt(mock, t, `
@@ -10387,7 +10387,7 @@ func TestRegularIndexCompositeSuffixRangePreservesFilterEvaluationDomain(t *test
 		{name: "literal suffix retains serialized range", bound: "'x'", wantLookup: "prefix_in_range"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			table := mock.ctxt.tables["index_hint_t"]
 			table.Cols[2].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 32}
@@ -10407,7 +10407,7 @@ func TestRegularIndexCompositeSuffixRangePreservesFilterEvaluationDomain(t *test
 }
 
 func TestRegularIndexCompositeSuffixRange(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
 	queryPlan, err := runOneStmt(mock, t,
@@ -10430,7 +10430,7 @@ func TestRegularIndexCompositeSuffixRange(t *testing.T) {
 func TestRegularIndexCompositeSuffixRangeBounds(t *testing.T) {
 	planScan := func(t *testing.T, where string, prepare func(*MockOptimizer)) *planpb.Node {
 		t.Helper()
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		if prepare != nil {
 			prepare(mock)
@@ -10508,7 +10508,7 @@ func TestRegularIndexCompositeSuffixRangeBounds(t *testing.T) {
 		{name: "unique closed comparison pair", index: "uk_ab", closedPair: true, lookupName: "between"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			where := "a = 9 and b > 90 and b < 100"
 			if tt.closed {
@@ -10621,7 +10621,7 @@ func TestRegularIndexUniqueSuffixRangeRequiresCompleteRowSource(t *testing.T) {
 		{name: "one-sided range rejects null in trailing part", where: "a = 9 and b > 90 and c is not null", wantIndex: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			tableDef := mock.ctxt.tables["index_hint_t"]
 			tableDef.Cols = append(tableDef.Cols, &planpb.ColDef{
@@ -10651,7 +10651,7 @@ func TestRegularIndexUniqueSuffixRangeRequiresCompleteRowSource(t *testing.T) {
 }
 
 func TestReplaceRangePairConditionWidensByteStringOpenLowerBound(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"b", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
 		Unique: false,
@@ -10680,7 +10680,7 @@ func TestReplaceRangePairConditionWidensByteStringOpenLowerBound(t *testing.T) {
 }
 
 func TestIndexRangeSerializationNormalizesDecimalBounds(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	idxDef := &planpb.IndexDef{
 		Parts:  []string{"price", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
@@ -10875,7 +10875,7 @@ func TestIndexRangeSerializationNormalizesDecimalBounds(t *testing.T) {
 }
 
 func TestRangeBackfillMatchesPairedRangesOnMultipleColumns(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	idxPrice := &IndexDef{
 		IndexName:      "idx_price",
@@ -10921,7 +10921,7 @@ func TestRangeBackfillMatchesPairedRangesOnMultipleColumns(t *testing.T) {
 }
 
 func TestRangeBackfillMatchesSingleAndPairedRangesOnMultipleColumns(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	idxPrice := &IndexDef{
 		IndexName:      "idx_price",
@@ -11347,7 +11347,7 @@ func TestFindSpatialIndexFilterSkipsGeodeticEnvelope(t *testing.T) {
 }
 
 func TestSpatialIndexOnlyScanInheritsOrderHints(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	tag := builder.genNewBindTag()
 	idxDef := &planpb.IndexDef{
@@ -11896,7 +11896,7 @@ func TestRegularIndexOverlappingObjectsKeepSparseBackfill(t *testing.T) {
 }
 
 func TestRangeBackfillSkipsLargePairedRangeByStats(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindTag := builder.genNewBindTag()
 	idxDef := &IndexDef{
 		IndexName:      "idx_price",

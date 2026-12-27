@@ -37,7 +37,7 @@ func TestIntervalOperatorAcceptsAllStringOperands(t *testing.T) {
 		{"select cast('2026-01-31' as binary(10)) + interval 1 day", "date_add"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			require.NotNil(t, findPlanFunctionExpr(p, tc.fn), p.String())
 		})
@@ -57,7 +57,7 @@ func TestPreparedIntervalOperatorAcceptsMarkerOperand(t *testing.T) {
 		{"prepare s3 from select ? - interval 1 hour", "date_sub"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			prepared, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 			preparedPlan := prepared.GetDcl().GetPrepare().GetPlan()
 			require.NotNil(t, findPlanFunctionExpr(preparedPlan, tc.fn), preparedPlan.String())

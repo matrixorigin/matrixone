@@ -44,7 +44,7 @@ func buildTextDomainPlan(t *testing.T, sql string) *planpb.Plan {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	t.Cleanup(stmt.Free)
-	bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err)
 	return bound
 }
@@ -333,7 +333,7 @@ func TestSelectedTextLinearPlans(t *testing.T) {
 func TestPreparedTextRowsRegexp(t *testing.T) {
 	const sql = "prepare selected_rows from 'select hex(x),char_length(x),regexp_instr(cast(x as binary(8)),?) " +
 		"from (select repeat(" + mixedCoalesce + ",if(rand()<0.5,0,1)) x from nation)d'"
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	prepared, err := runOneStmt(newTestOptimizer(t), t, sql)
 	require.NoError(t, err)
 	cached := prepared.GetDcl().GetPrepare().Plan
 	snapshot := proto.Clone(cached)
@@ -384,7 +384,7 @@ func TestTextRowsSlotPreservesWitness(t *testing.T) {
 }
 
 func TestTextRowsWindowPassthrough(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	mp := proc.Mp()
 	input := batch.NewWithSize(3)
 	input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2, 3}, nil, mp)
@@ -497,7 +497,7 @@ func TestTextRowsSingletonGroup(t *testing.T) {
 }
 
 func TestTextRowsSingletonTemporalGroup(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	cols := mock.ctxt.tables["nation"].Cols
 	cols[0].Typ = Type{Id: int32(types.T_datetime), Scale: 6, NotNullable: true}
 	cols[3].Typ = types.New(types.T_varbinary, 16, 0).PlanType()

@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 func TestSetParentRejectsJoinGraphCycle(t *testing.T) {
@@ -265,7 +266,7 @@ func TestSemiJoinPushdownUsesFactKeyActiveDomain(t *testing.T) {
 }
 
 func TestBoundPlanOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
-	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
+	mock := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	registerTable := func(tableID uint64, name string, columns ...string) *plan.TableDef {
 		defs := make([]*plan.ColDef, len(columns))
@@ -355,7 +356,7 @@ func TestEqualDimensionsAlwaysGetTheSamePlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			plans := map[string]int{}
 			for range 50 {
-				logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+				logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
 				require.NoError(t, err)
 				plans[logicPlan.GetQuery().String()]++
 			}
@@ -383,7 +384,7 @@ func makeJoinVertices(n int) []*joinVertex {
 }
 
 func TestOrderedJoinInstallsOnlyAvailableCrossingPredicates(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	typ := plan.Type{Id: int32(types.T_int64)}
 	for i := int32(0); i < 3; i++ {
@@ -432,7 +433,7 @@ func TestJoinOrderPrefersAvailablePredicates(t *testing.T) {
 		{"disconnected inputs", false, false, false, false, 2, []int32{2, 3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 			for i, rows := range []float64{1000, 10, 20} {
 				builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
@@ -561,7 +562,7 @@ func TestEquiJoinConditionChecksAllOperands(t *testing.T) {
 // A flattened scalar subquery joins on `col = f(subquery result)`. The one-row
 // input must still become a dimension of the table it filters.
 func TestJoinGraphOneRowExpressionDimension(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	builder.qry.Nodes = []*plan.Node{
 		{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{0},
@@ -610,7 +611,7 @@ func TestJoinGraphOneRowExpressionDimension(t *testing.T) {
 // The scalar subquery's single row must reach orders before orders is joined
 // with customer, so the primary key lookup filters orders first.
 func TestBoundPlanJoinsScalarSubqueryExpressionFirst(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
 		select o_orderkey, c_name from orders, customer
 		where o_custkey = c_custkey
 		  and o_orderkey = (select coalesce(min(l_orderkey), 5) from lineitem where l_partkey = 3)`)

@@ -57,7 +57,7 @@ func TestRetiredNativeCollationKeyRejectsBeforeFolding(t *testing.T) {
 		"select length(internal_collation_key(n_name, cast(4 as unsigned))) from nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -74,7 +74,7 @@ func TestNativeCollationMetadataRejectsFoldedProjection(t *testing.T) {
 		"select length(n_name) from nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			col := FindColumn(ctx.tables["nation"].Cols, "n_name")
 			require.NotNil(t, col)
 			col.Typ.Charset, col.Typ.CollationVersion = 4, 1
@@ -109,7 +109,7 @@ func TestCollationCatalogAdmissionPreservesAllowedDomainsAndReuse(t *testing.T) 
 	for _, contract := range contracts {
 		for _, sql := range []string{"select 1 from nation", "select * from nation limit 0"} {
 			t.Run(contract.name+"/"+sql, func(t *testing.T) {
-				ctx := &viewMetadataConsumerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+				ctx := &viewMetadataConsumerContext{MockCompilerContext: newTestCompiler(t, false)}
 				table := ctx.tables["nation"]
 				col := FindColumn(table.Cols, "n_name")
 				require.NotNil(t, col)
@@ -155,7 +155,7 @@ func TestCollationCatalogAdmissionPreservesSnapshotScopeErrors(t *testing.T) {
 	} {
 		t.Run(contract.name, func(t *testing.T) {
 			ctx := &namedSnapshotCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				snapshot: &Snapshot{
 					TS: &timestamp.Timestamp{PhysicalTime: 42},
 					ExtraInfo: &planpb.SnapshotExtraInfo{

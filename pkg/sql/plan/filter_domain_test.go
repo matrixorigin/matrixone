@@ -30,7 +30,7 @@ import (
 func setupInDomainRewriteTest(t *testing.T) (*MockCompilerContext, *QueryBuilder, int32, *planpb.Expr) {
 	t.Helper()
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.GenNewBindTag()
 	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, 0, "a")
@@ -147,7 +147,7 @@ func TestNormalizeStandaloneOrInKeepsDynamicArm(t *testing.T) {
 }
 
 func TestPlanOrOfPrimaryKeyInLists(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Cols[0].Typ = planpb.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -993,7 +993,7 @@ func TestRewriteInDomainNonScanNodeRecurses(t *testing.T) {
 func setupStringInDomainRewriteTest(t *testing.T) (*MockCompilerContext, *QueryBuilder, int32, *planpb.Expr) {
 	t.Helper()
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.GenNewBindTag()
 	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 16}, tag, 0, "a")
@@ -1271,7 +1271,7 @@ func TestNormalizeColumnDomainInListExpressionFixpoint(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			require.NoError(t, err)
 		})
 	}
@@ -1352,7 +1352,7 @@ func TestRewriteInDomainOuterInWithNullSkipsNotIn(t *testing.T) {
 func setupUint8InDomainRewriteTest(t *testing.T) (*MockCompilerContext, *QueryBuilder, int32, *planpb.Expr) {
 	t.Helper()
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.GenNewBindTag()
 	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_uint8)}, tag, 0, "u")

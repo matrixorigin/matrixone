@@ -48,7 +48,7 @@ func TestUnionDistinctChainKeepsFinalDedup(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := BuildPlan(mock.CurrentContext(), stmt, test.prepare, nil)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -172,7 +172,7 @@ func TestUnionSignedUnsignedIntegerCommonType(t *testing.T) {
 
 func TestUnionSignedUnsignedIntegerColumnCommonType(t *testing.T) {
 	const tableName = "union_signed_unsigned_columns"
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.dbs["test"] = true
 	ctx.objects[tableName] = &planpb.ObjectRef{DbName: "test", ObjName: tableName, Obj: 1}
 	ctx.tables[tableName] = &planpb.TableDef{
@@ -227,7 +227,7 @@ func TestUnionMediumIntColumnMetadata(t *testing.T) {
 			{"m", "m", 24},
 		} {
 			t.Run(oid.String()+"/"+tc.left+"_"+tc.right, func(t *testing.T) {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, true)
 				ctx.dbs["test"] = true
 				ctx.objects["union_medium"] = &planpb.ObjectRef{DbName: "test", ObjName: "union_medium", Obj: 1}
 				medium := types.New(oid, 24, -1).PlanType()
@@ -273,7 +273,7 @@ func TestCTASUnionSignedUnsignedIntegerMetadata(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 	require.NoError(t, err)
 
 	var visible []*planpb.ColDef
@@ -296,7 +296,7 @@ func TestCTASUnionDecimalLiteralMetadata(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 	require.NoError(t, err)
 
 	var visible []*planpb.ColDef
@@ -448,7 +448,7 @@ func TestNarrowUnsignedBigintConsumerCommonType(t *testing.T) {
 		{"empty ctas", "create table integer_common_type_ctas as select u16 as x from test.integer_common_type where false union all select s from test.integer_common_type where false", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			ctx.dbs["test"] = true
 			ctx.objects["integer_common_type"] = &planpb.ObjectRef{DbName: "test", ObjName: "integer_common_type", Obj: 1}
 			ctx.tables["integer_common_type"] = &planpb.TableDef{
@@ -493,7 +493,7 @@ func buildFirstQueryResultType(t *testing.T, sql string) planpb.Type {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)

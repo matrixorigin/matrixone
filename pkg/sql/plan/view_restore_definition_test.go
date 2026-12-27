@@ -124,7 +124,7 @@ func TestRestoredViewParserPolicyIsScoped(t *testing.T) {
 }
 
 func TestRestoredViewCreationContext(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	originalDatabase, originalMode := compiler.DefaultDatabase(), compiler.GetLowerCaseTableNames()
 	for _, tc := range []struct {
 		name, definition, wantDatabase string
@@ -198,7 +198,7 @@ func TestBuildCreateViewPreservesRestoredDefinition(t *testing.T) {
 		{"known no USE cannot inherit restore database", `{"DefaultDatabase":""}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.SetContext(WithRestoredViewDefinition(t.Context(), "tpch", "restored_v", tc.definition, "create view restored_v as select n_name from nation"))
 			statements, err := mysql.Parse(t.Context(), "create view restored_v as select n_name from nation", 1)
 			require.NoError(t, err)
@@ -242,7 +242,7 @@ func (c *viewPowerContextRecorder) SetContext(ctx context.Context) {
 }
 
 func TestStoredViewPowerBinding(t *testing.T) {
-	compiler := &viewPowerContextRecorder{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	compiler := &viewPowerContextRecorder{MockCompilerContext: newTestCompiler(t, false)}
 	compiler.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	compiler.tables["nation"].Cols[0].Typ.NotNullable = true
 	previous := t.Context()
