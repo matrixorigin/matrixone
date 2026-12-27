@@ -34,7 +34,9 @@ import (
 func mustResolveFunction(t testing.TB, ctx context.Context, name string, args []types.Type) FuncGetResult {
 	t.Helper()
 	fn, err := GetFunctionByName(ctx, name, args)
-	require.NoErrorf(t, err, "resolve %s(%v)", name, args)
+	if err != nil {
+		t.Fatalf("resolve %s(%v) failed with %v", name, args, err)
+	}
 	return fn
 }
 

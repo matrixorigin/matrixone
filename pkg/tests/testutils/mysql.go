@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
-	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 )
@@ -30,7 +29,9 @@ import (
 func RequireCN(t testing.TB, c embed.Cluster, index int) embed.ServiceOperator {
 	t.Helper()
 	cn, err := c.GetCNService(index)
-	require.NoErrorf(t, err, "CN %d", index)
+	if err != nil {
+		t.Fatalf("get CN %d failed with %v", index, err)
+	}
 	return cn
 }
 
@@ -46,7 +47,9 @@ func OpenCN(t testing.TB, cn embed.ServiceOperator) *sql.DB {
 func OpenMySQL(t testing.TB, dsn string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("mysql", dsn)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("open MySQL pool failed with %v", err)
+	}
 	return db
 }
 
@@ -54,7 +57,9 @@ func OpenMySQL(t testing.TB, dsn string) *sql.DB {
 func RequireConn(t testing.TB, ctx context.Context, db *sql.DB) *sql.Conn {
 	t.Helper()
 	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("get dedicated MySQL connection failed with %v", err)
+	}
 	return conn
 }
 
@@ -65,7 +70,9 @@ func RequireExec(t testing.TB, ctx context.Context, db interface {
 }, statement string, args ...any) {
 	t.Helper()
 	_, err := db.ExecContext(ctx, statement, args...)
-	require.NoErrorf(t, err, "exec %s", statement)
+	if err != nil {
+		t.Fatalf("exec %s failed with %v", statement, err)
+	}
 }
 
 // RequirePrepare returns a statement owned by the caller.
@@ -74,6 +81,8 @@ func RequirePrepare(t testing.TB, ctx context.Context, db interface {
 }, statement string) *sql.Stmt {
 	t.Helper()
 	stmt, err := db.PrepareContext(ctx, statement)
-	require.NoErrorf(t, err, "prepare %s", statement)
+	if err != nil {
+		t.Fatalf("prepare %s failed with %v", statement, err)
+	}
 	return stmt
 }

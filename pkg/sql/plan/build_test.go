@@ -10421,7 +10421,9 @@ func mustPlanWithContext(t testing.TB, parseCtx context.Context, compiler Compil
 func mustPlan(t testing.TB, opt Optimizer, sql string) *Plan {
 	t.Helper()
 	p, err := runOneStmt(opt, t, sql)
-	require.NoErrorf(t, err, "plan %s", sql)
+	if err != nil {
+		t.Fatalf("plan %s failed with %v", sql, err)
+	}
 	return p
 }
 
@@ -10433,7 +10435,9 @@ func mustPlanSQL(t testing.TB, sql string) *Plan {
 func mustBuildAndCopy(t *testing.T, opt Optimizer, sql string) *Plan {
 	t.Helper()
 	p, err := buildSingleStmt(opt, t, sql)
-	require.NoErrorf(t, err, "plan %s", sql)
+	if err != nil {
+		t.Fatalf("plan %s failed with %v", sql, err)
+	}
 	return p
 }
 
@@ -10441,21 +10445,27 @@ func mustBuildAndCopy(t *testing.T, opt Optimizer, sql string) *Plan {
 func mustParseStmt(t testing.TB, ctx context.Context, sql string) tree.Statement {
 	t.Helper()
 	stmt, err := mysql.ParseOne(ctx, sql, 1)
-	require.NoErrorf(t, err, "parse %s", sql)
+	if err != nil {
+		t.Fatalf("parse %s failed with %v", sql, err)
+	}
 	return stmt
 }
 
 func mustBuildPlan(t testing.TB, ctx CompilerContext, stmt tree.Statement) *Plan {
 	t.Helper()
 	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoErrorf(t, err, "build %T", stmt)
+	if err != nil {
+		t.Fatalf("build %T failed with %v", stmt, err)
+	}
 	return p
 }
 
 func mustBindFunction(t testing.TB, ctx context.Context, name string, args []*Expr) *Expr {
 	t.Helper()
 	expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-	require.NoErrorf(t, err, "bind %s", name)
+	if err != nil {
+		t.Fatalf("bind %s failed with %v", name, err)
+	}
 	return expr
 }
 

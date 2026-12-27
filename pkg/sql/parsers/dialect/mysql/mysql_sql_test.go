@@ -37,7 +37,9 @@ type sqlFormatCase struct {
 func mustParseStatement(t testing.TB, ctx context.Context, sql string) tree.Statement {
 	t.Helper()
 	stmt, err := ParseOne(ctx, sql, 1)
-	require.NoErrorf(t, err, "parse %s", sql)
+	if err != nil {
+		t.Fatalf("parse %s failed with %v", sql, err)
+	}
 	return stmt
 }
 
