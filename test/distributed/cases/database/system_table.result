@@ -10,8 +10,10 @@ SELECT * FROM `information_schema`.`columns` where TABLE_NAME = 'mo_tables' orde
 table_catalog    table_schema    table_name    column_name    ordinal_position    column_default    is_nullable    data_type    character_maximum_length    character_octet_length    numeric_precision    numeric_scale    datetime_precision    character_set_name    collation_name    column_type    column_key    extra    privileges    column_comment    generation_expression    srs_id
 def    mo_catalog    mo_tables    rel_id    1    null    YES    bigint    null    null    null    null    null    null    null    BIGINT UNSIGNED(0)            select,insert,update,references            null
 def    mo_catalog    mo_tables    relname    2    null    YES    varchar    5000    20000    null    null    null    utf8    utf8_bin    VARCHAR(5000)            select,insert,update,references            null
-SELECT * FROM `information_schema`.`key_column_usage` LIMIT 0,1000;
+SELECT * FROM information_schema.key_column_usage WHERE table_schema = 'mo_catalog' AND table_name = 'mo_account' ORDER BY ordinal_position,column_name,constraint_name;
 constraint_catalog    constraint_schema    constraint_name    table_catalog    table_schema    table_name    column_name    ordinal_position    position_in_unique_constraint    referenced_table_schema    referenced_table_name    referenced_column_name
+def    mo_catalog    PRIMARY    def    mo_catalog    mo_account    account_id    1    null    null    null    null
+def    mo_catalog    account_name    def    mo_catalog    mo_account    account_name    1    null    null    null    null
 SELECT * FROM `information_schema`.`profiling` LIMIT 0,1000;
 query_id    seq    state    duration    cpu_user    cpu_system    context_voluntary    context_involuntary    block_ops_in    block_ops_out    messages_sent    messages_received    page_faults_major    page_faults_minor    swaps    source_function    source_file    source_line
 SELECT * FROM `information_schema`.`schemata` where schema_name = 'information_schema';
@@ -129,17 +131,17 @@ views
 show columns from `KEY_COLUMN_USAGE`;
 Field    Type    Null    Key    Default    Extra    Comment
 constraint_catalog    VARCHAR(3)    NO        null        
-constraint_schema    VARCHAR(5000)    NO        null        
+constraint_schema    VARCHAR(5000)    YES        null        
 constraint_name    VARCHAR(5000)    NO        null        
 table_catalog    VARCHAR(3)    NO        null        
-table_schema    VARCHAR(5000)    NO        null        
-table_name    VARCHAR(5000)    NO        null        
+table_schema    VARCHAR(5000)    YES        null        
+table_name    VARCHAR(5000)    YES        null        
 column_name    VARCHAR(256)    NO        null        
 ordinal_position    BIGINT(0)    NO        null        
-position_in_unique_constraint    BIGINT(0)    NO        null        
-referenced_table_schema    VARCHAR(5000)    NO        null        
-referenced_table_name    VARCHAR(5000)    NO        null        
-referenced_column_name    VARCHAR(256)    NO        null        
+position_in_unique_constraint    BIGINT(0)    YES        null        
+referenced_table_schema    VARCHAR(5000)    YES        null        
+referenced_table_name    VARCHAR(5000)    YES        null        
+referenced_column_name    VARCHAR(256)    YES        null        
 show columns from `COLUMNS`;
 Field    Type    Null    Key    Default    Extra    Comment
 table_catalog    VARCHAR(3)    NO        null        

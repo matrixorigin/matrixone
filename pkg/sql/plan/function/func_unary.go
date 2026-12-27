@@ -435,7 +435,7 @@ func AsciiString(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 
 // OrdString calculates the ORD value for a string
 // For single-byte characters: returns the byte value (same as ASCII)
-// For multibyte characters: returns (byte1) + (byte2 * 256) + (byte3 * 256²) + ...
+// For multibyte characters, append the bytes of the first code point in network order.
 func OrdString(val []byte) int64 {
 	if len(val) == 0 {
 		return 0
@@ -452,20 +452,24 @@ func OrdString(val []byte) int64 {
 		return int64(val[0])
 	}
 
-	// For multibyte characters, calculate using the formula:
-	// (byte1) + (byte2 * 256) + (byte3 * 256²) + ...
 	var result int64
-	for i := 0; i < runeSize && i < len(val); i++ {
-		result += int64(val[i]) * int64(1<<(8*i)) // 256^i = 2^(8*i)
+	for _, b := range val[:runeSize] {
+		result = (result << 8) | int64(b)
 	}
 
 	return result
 }
 
 func Ord(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	return opUnaryBytesToFixed[int64](ivecs, result, proc, length, func(v []byte) int64 {
-		return OrdString(v)
-	}, selectList)
+	input := ivecs[0]
+	typ := input.GetType()
+	if types.CharsetType(typ.Oid) == types.CharsetBinary || typ.Charset == types.CharsetBinary ||
+		input.GetIsBin() || input.GetPrepareParamKind() == vector.PrepareParamBinaryString {
+		return opUnaryBytesToFixed[int64](ivecs, result, proc, length, func(v []byte) int64 {
+			return int64(StringSingle(v))
+		}, selectList)
+	}
+	return opUnaryBytesToFixed[int64](ivecs, result, proc, length, OrdString, selectList)
 }
 
 var (
