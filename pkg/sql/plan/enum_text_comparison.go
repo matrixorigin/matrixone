@@ -1132,6 +1132,47 @@ func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollatio
 	return selected, found
 }
 
+func coerceSingleWeakerBinaryExpr(
+	ctx context.Context,
+	expr *Expr,
+	candidate stringCollation,
+	selected stringCollation,
+) (*Expr, error) {
+	if !isCollatedTextIdentity(selected.identity) ||
+		candidate.identity != uint32(types.CharsetBinary) ||
+		candidate.rank <= selected.rank {
+		return expr, nil
+	}
+	source := expr
+	oid := types.T(expr.Typ.Id)
+	if oid != types.T_binary && oid != types.T_varbinary && oid != types.T_blob &&
+		!(expr.GetLit() != nil && expr.GetLit().IsBin) {
+		// A binary-charset VARCHAR value flowing through a join or derived
+		// projection can lose CharsetBinary/IsBin metadata across join
+		// output vectors. Materialize a binary OID before the UTF-8 cast so
+		// func_cast unconditionally validates UTF-8 bytes at execution time.
+		var err error
+		source, err = appendCastBeforeExpr(ctx, expr, Type{Id: int32(types.T_blob)})
+		if err != nil {
+			return nil, err
+		}
+	}
+	target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+	castIdentity := selected.identity
+	if isUCAPlannerCollation(castIdentity) {
+		// Use released CharsetUTF8 on the runtime cast target so func_cast
+		// enforces UTF-8 validation without emitting planner-only markers.
+		castIdentity = uint32(types.CharsetUTF8)
+	}
+	(stringCollation{identity: castIdentity, rank: candidate.rank}).apply(&target)
+	castExpr, err := appendCastBeforeExpr(ctx, source, target)
+	if err != nil {
+		return nil, err
+	}
+	(stringCollation{identity: selected.identity, rank: candidate.rank}).apply(&castExpr.Typ)
+	return castExpr, nil
+}
+
 // A binary value whose weaker derivation loses to a text collation must be
 // converted as text. The cast validates its bytes and preserves NULL/selection
 // semantics; simply clearing a binary flag would accept malformed UTF-8.
@@ -1155,37 +1196,10 @@ func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected strin
 			return &copy, nil
 		}
 		candidate, ok := expressionStringCollation(expr)
-		if !ok || candidate.identity != uint32(types.CharsetBinary) || candidate.rank <= selected.rank {
+		if !ok {
 			return expr, nil
 		}
-		source := expr
-		oid := types.T(expr.Typ.Id)
-		if oid != types.T_binary && oid != types.T_varbinary && oid != types.T_blob &&
-			!(expr.GetLit() != nil && expr.GetLit().IsBin) {
-			// A binary-charset VARCHAR value flowing through a join or derived
-			// projection can lose CharsetBinary/IsBin metadata across join
-			// output vectors. Materialize a binary OID before the UTF-8 cast so
-			// func_cast unconditionally validates UTF-8 bytes at execution time.
-			var err error
-			source, err = appendCastBeforeExpr(ctx, expr, Type{Id: int32(types.T_blob)})
-			if err != nil {
-				return nil, err
-			}
-		}
-		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
-		castIdentity := selected.identity
-		if isUCAPlannerCollation(castIdentity) {
-			// Use released CharsetUTF8 on the runtime cast target so func_cast
-			// enforces UTF-8 validation without emitting planner-only markers.
-			castIdentity = uint32(types.CharsetUTF8)
-		}
-		(stringCollation{identity: castIdentity, rank: candidate.rank}).apply(&target)
-		castExpr, err := appendCastBeforeExpr(ctx, source, target)
-		if err != nil {
-			return nil, err
-		}
-		(stringCollation{identity: selected.identity, rank: candidate.rank}).apply(&castExpr.Typ)
-		return castExpr, nil
+		return coerceSingleWeakerBinaryExpr(ctx, expr, candidate, selected)
 	}
 	result := make([]*Expr, len(args))
 	for i, expr := range args {
@@ -1196,6 +1210,53 @@ func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected strin
 		}
 	}
 	return result, nil
+}
+
+func coerceWeakerBinaryExprTree(
+	ctx context.Context,
+	expr *Expr,
+	selected stringCollation,
+	bindCtx *BindContext,
+	builder *QueryBuilder,
+	resolveVars bool,
+) (*Expr, error) {
+	if expr == nil || !isCollatedTextIdentity(selected.identity) {
+		return expr, nil
+	}
+	if list := expr.GetList(); list != nil {
+		var items []*Expr
+		for i, item := range list.List {
+			next, err := coerceWeakerBinaryExprTree(ctx, item, selected, bindCtx, builder, resolveVars)
+			if err != nil {
+				return nil, err
+			}
+			if next != item {
+				if items == nil {
+					items = append([]*Expr(nil), list.List...)
+				}
+				items[i] = next
+			}
+		}
+		if items == nil {
+			return expr, nil
+		}
+		copied := *expr
+		copied.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+		return &copied, nil
+	}
+	if builder == nil || builder.qry == nil {
+		converted, err := coerceWeakerBinaryStrings(ctx, []*Expr{expr}, selected)
+		if err != nil {
+			return nil, err
+		}
+		return converted[0], nil
+	}
+	walk := &likeCollationWalk{
+		ctx:         ctx,
+		builder:     builder,
+		resolveVars: resolveVars,
+	}
+	return walk.coerceWeakerBinaryExpr(expr, selected, bindCtx)
 }
 
 func enumTextOperand(expr *Expr) bool {
@@ -1446,7 +1507,7 @@ func hasExplicitRangeCollation(args []*Expr) bool {
 	return explicit
 }
 
-func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
+func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) (string, []*Expr, error) {
 	const name = "between"
 	if len(args) != 3 || !hasExplicitRangeCollation(args) {
 		return "between", args, nil
@@ -1463,9 +1524,13 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 		// longer value whose next character sorts below a space.
 		switch selected.identity {
 		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation, uca0900AICollation, uca0900ASCSCollation:
-			operands, err := coerceWeakerBinaryStrings(ctx, args, selected)
-			if err != nil {
-				return "", nil, err
+			operands := make([]*Expr, len(args))
+			for i, arg := range args {
+				var err error
+				operands[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, false)
+				if err != nil {
+					return "", nil, err
+				}
 			}
 			if selected.identity == types.EnumCollationGeneralCI {
 				return "_enum_general_ci_compare", operands, nil
@@ -1482,7 +1547,7 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 			return "_collation_utf8_bin_compare", operands, nil
 		}
 	}
-	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx)
+	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx, builder)
 	return name, operands, err
 }
 
@@ -1604,46 +1669,26 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		if len(args) == 3 && args[2].Typ.CollationCoercibilitySet && args[2].Typ.CollationCoercibility == 0 {
 			operands = args[:2]
 		}
-		var enriched []*Expr
-		for i, op := range operands {
-			if col, ok := effectiveLikeExprCollation(ctx, op, bindCtx, builder); ok {
-				if enriched == nil {
-					enriched = append([]*Expr(nil), operands...)
-				}
-				copied := *op
-				col.apply(&copied.Typ)
-				enriched[i] = &copied
-			}
-		}
-		if enriched != nil {
-			operands = enriched
-		}
-		selected, found := enumComparisonCollation(operands, bindCtx)
+		var cmpOperands []*Expr
+		var resolveVars bool
+		operands, cmpOperands, resolveVars = resolveLikeOperands(ctx, operands, bindCtx, builder)
+		selected, found := enumComparisonCollation(cmpOperands, bindCtx)
 		if found {
 			if err := selected.conflictError(ctx, name); err != nil {
 				return nil, err
 			}
 		}
 		if found && selected.identity != types.EnumCollationLegacy {
-			coerceArgs := args
-			for i := 0; i < len(operands) && i < len(args); i++ {
-				if operands[i].Typ.EnumEncoding == uint32(types.CharsetBinary) &&
-					operands[i].Typ.CollationCoercibilitySet &&
-					operands[i].Typ.CollationCoercibility > selected.rank {
-					argCol, argOK := expressionStringCollation(args[i])
-					if !argOK || argCol.identity != uint32(types.CharsetBinary) || argCol.rank <= selected.rank {
-						if coerceArgs == nil || &coerceArgs[0] == &args[0] {
-							coerceArgs = append([]*Expr(nil), args...)
-						}
-						copied := *args[i]
-						(stringCollation{identity: uint32(types.CharsetBinary), rank: operands[i].Typ.CollationCoercibility}).apply(&copied.Typ)
-						coerceArgs[i] = &copied
+			converted := args
+			if isCollatedTextIdentity(selected.identity) {
+				converted = make([]*Expr, len(args))
+				for i, arg := range args {
+					var err error
+					converted[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, resolveVars)
+					if err != nil {
+						return nil, err
 					}
 				}
-			}
-			converted, err := coerceWeakerBinaryStrings(ctx, coerceArgs, selected)
-			if err != nil {
-				return nil, err
 			}
 			return enumLikeWithCharset(ctx, converted, selected.identity)
 		}
@@ -1670,7 +1715,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	if !enumTextOperand(args[0]) || !enumTextOperand(args[1]) {
 		return args, nil
 	}
-	return rewriteCollatedOperands(ctx, name, args, bindCtx)
+	return rewriteCollatedOperands(ctx, name, args, bindCtx, builder)
 }
 
 func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stringCollation) ([]*Expr, error) {
@@ -1760,7 +1805,7 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 	return append(converted, args[2:]...), nil
 }
 
-func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
+func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
 	selected, found := enumComparisonCollation(args, bindCtx)
 	if !found {
 		return args, nil
@@ -1771,10 +1816,16 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 	if selected.identity == types.EnumCollationLegacy {
 		return args, nil
 	}
-	var err error
-	args, err = coerceWeakerBinaryStrings(ctx, args, selected)
-	if err != nil {
-		return nil, err
+	if isCollatedTextIdentity(selected.identity) {
+		converted := make([]*Expr, len(args))
+		for i, arg := range args {
+			var err error
+			converted[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, false)
+			if err != nil {
+				return nil, err
+			}
+		}
+		args = converted
 	}
 	identity := selected.identity
 	if !isUCAPlannerCollation(identity) && identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
@@ -1847,8 +1898,12 @@ func bindUsingEqExpr(bc *BindContext, leftEq, rightEq *Expr) (*Expr, error) {
 			(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1))
 	}
 	if hasUCAOrConflict(leftEq) || hasUCAOrConflict(rightEq) {
+		var builder *QueryBuilder
+		if g, ok := bc.binder.(interface{ getBuilder() *QueryBuilder }); ok {
+			builder = g.getBuilder()
+		}
 		var err error
-		eqArgs, err = rewriteCollatedOperands(bc.binder.GetContext(), "=", eqArgs, bc)
+		eqArgs, err = rewriteCollatedOperands(bc.binder.GetContext(), "=", eqArgs, bc, builder)
 		if err != nil {
 			return nil, err
 		}

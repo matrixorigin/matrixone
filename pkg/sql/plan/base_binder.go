@@ -564,29 +564,37 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 	return result, nil
 }
 
-func (b *baseBinder) connectionStringCollation() uint8 {
-	if b.builder == nil || b.builder.compCtx == nil {
+func (builder *QueryBuilder) connectionStringCollation() uint8 {
+	if builder == nil || builder.compCtx == nil {
 		return 0
 	}
-	if !b.builder.connectionCollationResolved {
-		if resolver, ok := b.builder.compCtx.(connectionCollationResolver); ok {
+	if !builder.connectionCollationResolved {
+		if resolver, ok := builder.compCtx.(connectionCollationResolver); ok {
 			identity, tracked, err := resolver.ResolveConnectionCollation()
 			if !tracked || err != nil {
-				b.builder.hasUntrackedSessionDependency = true
+				builder.hasUntrackedSessionDependency = true
 			}
 			if err == nil {
-				b.builder.connectionCollation = identity
+				builder.connectionCollation = identity
 			}
 		} else {
-			value, err := b.builder.compCtx.ResolveVariable("collation_connection", true, false)
+			value, err := builder.compCtx.ResolveVariable("collation_connection", true, false)
 			if name, ok := value.(string); err == nil && ok {
-				b.builder.connectionCollation = types.TextCollationForName(name)
+				builder.connectionCollation = types.TextCollationForName(name)
 			}
-			b.builder.hasUntrackedSessionDependency = true
+			builder.hasUntrackedSessionDependency = true
 		}
-		b.builder.connectionCollationResolved = true
+		builder.connectionCollationResolved = true
 	}
-	return b.builder.connectionCollation
+	return builder.connectionCollation
+}
+
+func (b *baseBinder) connectionStringCollation() uint8 {
+	return b.builder.connectionStringCollation()
+}
+
+func (b *baseBinder) getBuilder() *QueryBuilder {
+	return b.builder
 }
 
 func (b *baseBinder) bindSelectAlias(name string, idx, depth int32) (*plan.Expr, error) {
@@ -3806,7 +3814,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		}
 	}
 	if name == "between" {
-		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx)
+		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx, b.builder)
 	} else {
 		args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
 	}
@@ -3958,6 +3966,9 @@ func (b *baseBinder) bindFuncWithArgs(
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
 			applyLogicalRegexpResult(e)
+			if e, err = b.refineCollatedStringFunc(e); err != nil {
+				return nil, err
+			}
 			builtinResult = true
 			return e, nil
 		}

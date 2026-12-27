@@ -3902,7 +3902,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			var setCollation stringCollation
 			var hasSetCollation bool
 			if targetArgType.Oid.IsMySQLString() {
-				setLike := builder.resolveSetOpLikeCollation(subCtxList, columnIdx)
+				setLike, unionCol, hasUnionCol, setResolveVars := builder.resolveSetOpCollation(subCtxList, columnIdx)
 				if setLike.ok {
 					if setLikeCollations == nil {
 						setLikeCollations = make([]likeWalkResult, projectLength)
@@ -3914,17 +3914,47 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
-				if hasSetCollation && setCollation.hasConflict() && setLike.ok && !setLike.col.hasConflict() {
-					// A scalar-subquery tiebreaker (e.g. SELECT (SELECT b ...))
-					// defaults to rank 4 in raw stringComparisonCollation; use
-					// the resolved flat-group domain when it eliminates the tie.
-					setCollation = setLike.col
+				if hasUnionCol && !unionCol.hasConflict() {
+					// Keep physical set-operation deduplication, branch coercion,
+					// and consumer LIKE domain unified when resolved provenance
+					// refines raw branch types (e.g. derived weak binary literals
+					// or scalar-subquery tiebreakers).
+					setCollation = unionCol
+					hasSetCollation = true
 				}
 				if hasSetCollation {
 					if err := setCollation.conflictError(builder.GetContext(), "UNION"); err != nil {
 						return 0, err
 					}
+					if isCollatedTextIdentity(setCollation.identity) &&
+						(targetArgType.Oid == types.T_blob || targetArgType.Oid == types.T_varbinary || targetArgType.Oid == types.T_binary) {
+						targetArgType = types.T_varchar.ToType()
+						targetType = makePlan2Type(&targetArgType)
+					}
 					setCollation.apply(&targetType)
+					if isCollatedTextIdentity(setCollation.identity) {
+						for idx, tmpID := range nodes {
+							node := builder.qry.Nodes[tmpID]
+							orig := node.ProjectList[columnIdx]
+							converted, convertErr := coerceWeakerBinaryExprTree(
+								builder.GetContext(),
+								orig,
+								setCollation,
+								subCtxList[idx],
+								builder,
+								setResolveVars,
+							)
+							if convertErr != nil {
+								return 0, convertErr
+							}
+							if converted != orig {
+								node.ProjectList[columnIdx] = converted
+								if argsType[idx].Oid != types.T_any && !isNullLiteralExpr(converted) {
+									argsType[idx] = makeTypeByPlan2Type(converted.Typ)
+								}
+							}
+						}
+					}
 				}
 			}
 

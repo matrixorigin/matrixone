@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -2640,6 +2641,210 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 							require.Contains(t, nestedConcErr.Error(), "Illegal mix of collations")
 
 							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+						})
+
+						t.Run("R27_astra_compositional_wire", func(t *testing.T) {
+							queryInt := func(q string) int {
+								var v int
+								require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&v), q)
+								return v
+							}
+							queryIntTuple := func(q string, n int) []int {
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(t, qErr, q)
+								defer rows.Close()
+								require.True(t, rows.Next(), q)
+								vals := make([]int, n)
+								ptrs := make([]any, n)
+								for i := range vals {
+									ptrs[i] = &vals[i]
+								}
+								require.NoError(t, rows.Scan(ptrs...), q)
+								require.False(t, rows.Next(), q)
+								require.NoError(t, rows.Err(), q)
+								return vals
+							}
+							queryPairRows := func(q string) [][2]any {
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(t, qErr, q)
+								defer rows.Close()
+								var out [][2]any
+								for rows.Next() {
+									var s string
+									var m int
+									require.NoError(t, rows.Scan(&s, &m), q)
+									out = append(out, [2]any{s, m})
+								}
+								require.NoError(t, rows.Err(), q)
+								return out
+							}
+
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+							exec("CREATE TABLE r27_ai (" +
+								"id INT PRIMARY KEY, " +
+								"p VARCHAR(12), " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"b VARCHAR(12) COLLATE utf8mb4_bin, " +
+								"u VARCHAR(12) COLLATE utf8mb4_unicode_ci" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r27_ai VALUES (1, 'A', 'A', 'a', 'a')")
+							exec("CREATE TABLE r27_bytes (k VARBINARY(12))")
+							exec("INSERT INTO r27_bytes VALUES (0x61)")
+							exec("CREATE FUNCTION r27_id(x VARCHAR) RETURNS VARCHAR LANGUAGE SQL AS '$1'")
+							t.Cleanup(func() {
+								_, _ = conn.ExecContext(ctx, "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							})
+
+							// 1. Astra R27-H1: Unknown ? params through functions, scalar/derived projections, set-ops, and SQL UDFs.
+							t.Run("R27_H1_unknown_param_wrappers", func(t *testing.T) {
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+								exec("SET @r27_a = 'a', @r27_e = ''")
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+
+								exec("PREPARE r27_q1 FROM 'SELECT v LIKE CONCAT(?, ?), v LIKE (SELECT CONCAT(?, ?)), (SELECT CONCAT(?, ?)) LIKE v, v LIKE (SELECT LOWER(?)) FROM r27_ai'")
+								require.Equal(t, []int{1, 1, 1, 1}, queryIntTuple("EXECUTE r27_q1 USING @r27_a, @r27_e, @r27_a, @r27_e, @r27_a, @r27_e, @r27_a", 4))
+								exec("DEALLOCATE PREPARE r27_q1")
+
+								exec("PREPARE r27_q2 FROM 'SELECT v LIKE d.x, d.x LIKE v, p LIKE d.x FROM r27_ai CROSS JOIN (SELECT ? AS x) d'")
+								require.Equal(t, []int{1, 1, 1}, queryIntTuple("EXECUTE r27_q2 USING @r27_a", 3))
+								exec("DEALLOCATE PREPARE r27_q2")
+
+								exec("PREPARE r27_udf FROM 'SELECT v LIKE r27_id(?), r27_id(?) LIKE v FROM r27_ai'")
+								require.Equal(t, []int{1, 1}, queryIntTuple("EXECUTE r27_udf USING @r27_a, @r27_a", 2))
+								exec("DEALLOCATE PREPARE r27_udf")
+
+								exec("PREPARE r27_set FROM 'SELECT v LIKE d.s FROM r27_ai CROSS JOIN (SELECT ? AS s UNION ALL SELECT CONCAT(?, ?)) d'")
+								func() {
+									rows, qErr := conn.QueryContext(ctx, "EXECUTE r27_set USING @r27_a, @r27_a, @r27_e")
+									require.NoError(t, qErr)
+									defer rows.Close()
+									var setOut []int
+									for rows.Next() {
+										var m int
+										require.NoError(t, rows.Scan(&m))
+										setOut = append(setOut, m)
+									}
+									require.NoError(t, rows.Err())
+									require.Equal(t, []int{1, 1}, setOut)
+								}()
+								exec("DEALLOCATE PREPARE r27_set")
+
+								for _, badPrep := range []string{
+									"PREPARE r27_q3 FROM 'SELECT CONCAT(v, u, (SELECT CONCAT(?, ?))) LIKE ''aaa'' FROM r27_ai'",
+									"PREPARE r27_q3_der FROM 'SELECT CONCAT(v, u, d.x) LIKE ''aaa'' FROM r27_ai CROSS JOIN (SELECT ? AS x) d'",
+									"PREPARE r27_q3_udf FROM 'SELECT CONCAT(v, u, r27_id(?)) LIKE ''aaa'' FROM r27_ai'",
+								} {
+									_, pErr := conn.ExecContext(ctx, badPrep)
+									require.Error(t, pErr, badPrep)
+									require.Contains(t, pErr.Error(), "Illegal mix of collations", badPrep)
+								}
+							})
+
+							// 2. Astra R27-H2: Table-default UCA p & scalar-function user variable domain resolution.
+							t.Run("R27_H2_table_default_and_scalar_func_user_vars", func(t *testing.T) {
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+								exec("SET @r27_s = 'a'")
+								require.Equal(t, []int{0, 0, 0, 0}, queryIntTuple(
+									"SELECT v LIKE (SELECT @r27_s), p LIKE (SELECT @r27_s), (SELECT @r27_s) LIKE p, p LIKE (SELECT CONCAT(@r27_s, '')) FROM r27_ai", 4))
+
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+								exec("SET @r27_plain = 'a'")
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+								require.Equal(t, []int{1, 1, 1}, queryIntTuple(
+									"SELECT v LIKE (SELECT @r27_plain), p LIKE (SELECT @r27_plain), p LIKE (SELECT CONCAT(@r27_plain, '')) FROM r27_ai", 3))
+
+								exec("SET @r27_g = 'A' COLLATE utf8mb4_general_ci")
+								for _, q := range []string{
+									"SELECT v LIKE (SELECT @r27_g) FROM r27_ai",
+									"SELECT p LIKE (SELECT @r27_g) FROM r27_ai",
+									"SELECT (SELECT @r27_g) LIKE p FROM r27_ai",
+									"SELECT v LIKE CONCAT(@r27_g, '') FROM r27_ai",
+									"SELECT v LIKE (SELECT CONCAT(@r27_g, '')) FROM r27_ai",
+									"SELECT p LIKE (SELECT CONCAT(@r27_g, '')) FROM r27_ai",
+									"SELECT v LIKE d.s FROM r27_ai CROSS JOIN (SELECT @r27_g AS s UNION ALL SELECT '') d",
+								} {
+									err := queryExpectErr(t, q)
+									require.Contains(t, err.Error(), "Illegal mix of collations", q)
+								}
+								_, prepQ4Err := conn.ExecContext(ctx, "PREPARE r27_q4 FROM 'SELECT p LIKE (SELECT @r27_g) FROM r27_ai'")
+								require.Error(t, prepQ4Err)
+								require.Contains(t, prepQ4Err.Error(), "Illegal mix of collations")
+
+								require.Equal(t, 1, queryInt("SELECT p LIKE ((SELECT @r27_g) COLLATE utf8mb4_0900_ai_ci) FROM r27_ai"))
+							})
+
+							// 3. Astra R27-H3: _binary literals through derived tables & real VARBINARY tiebreaker in BLOB CONCAT.
+							t.Run("R27_H3_binary_oid_provenance_and_blob_concat", func(t *testing.T) {
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+								require.Equal(t, []int{1, 1, 1, 1}, queryIntTuple(
+									"SELECT v LIKE (SELECT _binary 0x61), "+
+										"v LIKE (SELECT x FROM (SELECT _binary 0x61 AS x) d), "+
+										"p LIKE (SELECT x FROM (SELECT _binary 0x61 AS x) d), "+
+										"(SELECT x FROM (SELECT _binary 0x61 AS x) d) LIKE v "+
+										"FROM r27_ai", 4))
+								badBinErr := queryExpectErr(t, "SELECT v LIKE (SELECT x FROM (SELECT _binary 0xff AS x) d) FROM r27_ai")
+								require.Contains(t, badBinErr.Error(), "Cannot convert string")
+
+								require.Equal(t, []int{0, 0, 0, 0}, queryIntTuple(
+									"SELECT v LIKE (SELECT k FROM r27_bytes), "+
+										"v LIKE (SELECT x FROM (SELECT k AS x FROM r27_bytes) d), "+
+										"CONCAT(v, u, k) LIKE 'aaa', "+
+										"CONCAT(v, u, (SELECT k FROM r27_bytes)) LIKE 'aaa' "+
+										"FROM r27_ai CROSS JOIN r27_bytes", 4))
+
+								for _, q := range []string{
+									"SELECT CONCAT(CONCAT(v, u), (SELECT k FROM r27_bytes)) LIKE 'aaa' FROM r27_ai",
+									"SELECT CONCAT(v, u, (SELECT _binary 0x61)) LIKE 'aaa' FROM r27_ai",
+								} {
+									err := queryExpectErr(t, q)
+									require.Contains(t, err.Error(), "Illegal mix of collations", q)
+								}
+							})
+
+							// 4. Astra R27-H4: Unified set-op physical dedup keys & weak binary coercion in set ops and mixed funcs.
+							t.Run("R27_H4_set_op_dedup_and_mixed_func_weak_binary", func(t *testing.T) {
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+								for _, q := range []string{
+									"SELECT d.s, d.s LIKE 'a' FROM (SELECT v AS s FROM r27_ai UNION SELECT 0x61) d",
+									"SELECT d.s, d.s LIKE 'a' FROM (SELECT v AS s FROM r27_ai UNION SELECT x FROM (SELECT 0x61 AS x) z) d",
+									"SELECT d.s, d.s LIKE 'a' FROM (SELECT v AS s FROM r27_ai UNION SELECT x FROM (SELECT _binary 0x61 AS x) z) d",
+									"SELECT d.s, d.s LIKE 'a' FROM (SELECT p AS s FROM r27_ai UNION SELECT x FROM (SELECT 0x61 AS x) z) d",
+								} {
+									got := queryPairRows(q)
+									require.Len(t, got, 1, q)
+									require.True(t, strings.EqualFold(got[0][0].(string), "a"), "%s returned %v", q, got)
+									require.Equal(t, 1, got[0][1], q)
+								}
+								inter := queryStringList(t,
+									"SELECT d.s FROM (SELECT v AS s FROM r27_ai INTERSECT SELECT x FROM (SELECT 0x61 AS x) z) d")
+								require.Len(t, inter, 1)
+								require.True(t, strings.EqualFold(inter[0], "a"), "got %v", inter)
+								require.Empty(t, queryStringList(t,
+									"SELECT d.s FROM (SELECT v AS s FROM r27_ai EXCEPT SELECT x FROM (SELECT 0x61 AS x) z) d"))
+
+								for _, badQ := range []string{
+									"SELECT d.s LIKE '_' FROM (SELECT v AS s FROM r27_ai UNION ALL SELECT x FROM (SELECT 0xff AS x) z) d",
+									"SELECT d.s LIKE '_' FROM (SELECT v AS s FROM r27_ai UNION ALL SELECT x FROM (SELECT _binary 0xff AS x) z) d",
+									"SELECT v LIKE CONCAT(v, d.x) FROM r27_ai CROSS JOIN (SELECT 0xff AS x) d",
+									"SELECT v LIKE CONCAT(v, d.x) FROM r27_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+									"SELECT d.s LIKE '_' FROM (SELECT CONCAT(p, z.x) AS s FROM r27_ai CROSS JOIN (SELECT 0xff AS x) z) d",
+									"SELECT v LIKE IF(id = 2, v, d.x) FROM r27_ai CROSS JOIN (SELECT 0xff AS x) d",
+								} {
+									err := queryExpectErr(t, badQ)
+									require.Contains(t, err.Error(), "Cannot convert string", badQ)
+								}
+
+								// Valid derived weak binary & unselected conditional 0xff branch preserve exact results and laziness.
+								require.Equal(t, []int{0, 1, 1, 1, 1}, queryIntTuple(
+									"SELECT v LIKE CONCAT(v, d.x), "+
+										"CONCAT(v, d.x) LIKE 'aa', "+
+										"CONCAT(v, d2.x) LIKE 'aa', "+
+										"v LIKE IF(id = 1, v, d_bad.x), "+
+										"COALESCE(v, d_bad.x) LIKE 'a' "+
+										"FROM r27_ai CROSS JOIN (SELECT 0x61 AS x) d "+
+										"CROSS JOIN (SELECT _binary 0x61 AS x) d2 "+
+										"CROSS JOIN (SELECT 0xff AS x) d_bad", 5))
+							})
 						})
 					})
 				})
