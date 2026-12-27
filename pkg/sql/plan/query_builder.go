@@ -2566,6 +2566,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		child := builder.qry.Nodes[node.Children[0]]
+		if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) > 0 {
+			// Refine physical grouping only after publishing the logical output
+			// types. Scan filters address the input slots, before projection.
+			for _, key := range node.GroupBy {
+				col := key.GetCol()
+				if col == nil || key.Typ.NotNullable || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(childProjList) {
+					continue
+				}
+				if scanRejectsNullKey(child, childProjList[col.ColPos].GetCol()) {
+					key.Typ.NotNullable = true
+				}
+			}
+		}
 		if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 && len(node.GroupBy) == 0 && child.Limit == nil && child.Offset == nil {
 			child.AggList = make([]*Expr, 0, len(node.AggList))
 			for _, agg := range node.AggList {

@@ -22,30 +22,82 @@ import (
 )
 
 func TestKeyedLookupAfterSum(t *testing.T) {
-	for _, ndv := range []float64{5, 10000} {
-		b, root := groupedSumTestBuilder(t)
-		fact, join, agg := b.qry.Nodes[0], b.qry.Nodes[2], b.qry.Nodes[3]
-		fk, pk := join.OnList[0].GetF().Args[0], join.OnList[0].GetF().Args[1]
-		b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
-		fk.Ndv = ndv
-		agg.GroupBy[0] = DeepCopyExpr(pk)
-		b.qry.Nodes[root].ProjectList[0].Typ = pk.Typ
-		join.Stats = &plan.Stats{Outcnt: fact.Stats.Outcnt}
-		agg.Stats = &plan.Stats{Outcnt: ndv}
-		b.pushDownGroupedMeasures(root)
-		if ndv == fact.Stats.Outcnt {
-			require.Same(t, fact, b.qry.Nodes[join.Children[0]], "no savings from a full-width unique key")
-			continue
-		}
-		project := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
-		require.Equal(t, plan.Node_PROJECT, project.NodeType)
-		require.Same(t, join, b.qry.Nodes[project.Children[0]], "the join still rejects orphans")
-		group := b.qry.Nodes[join.Children[0]]
-		require.Equal(t, plan.Node_AGG, group.NodeType)
-		require.Equal(t, fact.BindingTags[0], group.GroupBy[0].GetCol().RelPos)
-		require.Equal(t, group.BindingTags[1], project.ProjectList[1].GetCol().RelPos)
-		require.Equal(t, agg.AggList[0].Typ, project.ProjectList[1].Typ)
+	for _, tc := range []struct {
+		name                       string
+		ndv                        float64
+		nullable, shared, filtered bool
+	}{
+		{name: "non-null", ndv: 5},
+		{name: "nullable", ndv: 5, nullable: true},
+		{name: "already filtered", ndv: 5, nullable: true, filtered: true},
+		{name: "shared scan", ndv: 5, nullable: true, shared: true},
+		{name: "unique fact key", ndv: 10000, nullable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, root := groupedSumTestBuilder(t)
+			fact, join, agg := b.qry.Nodes[0], b.qry.Nodes[2], b.qry.Nodes[3]
+			fk, pk := join.OnList[0].GetF().Args[0], join.OnList[0].GetF().Args[1]
+			fact.ObjRef = &plan.ObjectRef{ObjName: "fact"}
+			fact.TableDef.Cols[0].Typ.NotNullable = !tc.nullable
+			fk.Typ.NotNullable = !tc.nullable
+			if tc.shared {
+				b.qry.Steps = []int32{root, fact.NodeId}
+			}
+			if tc.filtered {
+				pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(fk)})
+				require.NoError(t, err)
+				fact.FilterList = []*plan.Expr{pred}
+			}
+			b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
+			fk.Ndv = tc.ndv
+			agg.GroupBy[0] = DeepCopyExpr(pk)
+			b.qry.Nodes[root].ProjectList[0].Typ = pk.Typ
+			join.Stats = &plan.Stats{Outcnt: fact.Stats.Outcnt}
+			agg.Stats = &plan.Stats{Outcnt: tc.ndv}
+			b.pushDownGroupedMeasures(root)
+			if tc.ndv == fact.Stats.Outcnt {
+				require.Same(t, fact, b.qry.Nodes[join.Children[0]], "no savings from a full-width unique key")
+				require.Empty(t, fact.FilterList)
+				return
+			}
+			project := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
+			require.Equal(t, plan.Node_PROJECT, project.NodeType)
+			require.Same(t, join, b.qry.Nodes[project.Children[0]], "the join still rejects orphans")
+			group := b.qry.Nodes[join.Children[0]]
+			require.Equal(t, plan.Node_AGG, group.NodeType)
+			require.Equal(t, fact.BindingTags[0], group.GroupBy[0].GetCol().RelPos)
+			require.Equal(t, group.BindingTags[1], project.ProjectList[1].GetCol().RelPos)
+			require.Equal(t, agg.AggList[0].Typ, project.ProjectList[1].Typ)
+			if tc.nullable && !tc.shared {
+				require.Len(t, fact.FilterList, 1)
+			} else {
+				require.Empty(t, fact.FilterList)
+			}
+
+			tag := b.qry.Nodes[root].BindingTags[0]
+			_, err := b.remapAllColRefs(root, 0, map[[2]int32]int{{tag, 0}: 1, {tag, 1}: 1}, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, !tc.shared, group.GroupBy[0].Typ.NotNullable, "only a proven non-NULL input can omit the hash key's NULL tag")
+			require.Equal(t, !tc.nullable, group.ProjectList[0].Typ.NotNullable, "the exposed group key keeps the fact column's type")
+		})
 	}
+}
+
+func TestGroupedScanNullabilityAfterProjection(t *testing.T) {
+	// The scan needs ename only for filtering. Its input slot must not
+	// prove that the first projected grouping column (mgr) is non-NULL.
+	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		"select mgr, deptno, count(*) from constraint_test.emp "+
+			"where ename is not null and deptno is not null group by mgr, deptno")
+	require.NoError(t, err)
+	for _, n := range p.GetQuery().Nodes {
+		if n.NodeType == plan.Node_AGG && len(n.GroupBy) == 2 {
+			require.False(t, n.GroupBy[0].Typ.NotNullable)
+			require.True(t, n.GroupBy[1].Typ.NotNullable)
+			return
+		}
+	}
+	t.Fatal("missing grouped scan")
 }
 
 func TestKeyedLookupAfterCount(t *testing.T) {
