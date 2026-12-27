@@ -1,12 +1,21 @@
 DROP DATABASE IF EXISTS charset_test;
 SHOW CHARSET;
 Charset    Description    Default collation    Maxlen
+binary    Binary pseudo charset    binary    1
+utf8    UTF-8 Unicode    utf8_bin    4
+utf8mb4    UTF-8 Unicode    utf8mb4_0900_ai_ci    4
 SHOW CHARACTER SET;
 Charset    Description    Default collation    Maxlen
+binary    Binary pseudo charset    binary    1
+utf8    UTF-8 Unicode    utf8_bin    4
+utf8mb4    UTF-8 Unicode    utf8mb4_0900_ai_ci    4
 SHOW CHARSET LIKE 'utf8%';
 Charset    Description    Default collation    Maxlen
+utf8    UTF-8 Unicode    utf8_bin    4
+utf8mb4    UTF-8 Unicode    utf8mb4_0900_ai_ci    4
 SHOW CHARACTER SET WHERE Charset = 'utf8mb4';
 Charset    Description    Default collation    Maxlen
+utf8mb4    UTF-8 Unicode    utf8mb4_0900_ai_ci    4
 SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME, MAXLEN
 FROM information_schema.CHARACTER_SETS
 ORDER BY CHARACTER_SET_NAME;
