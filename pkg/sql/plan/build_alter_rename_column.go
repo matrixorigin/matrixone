@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -117,20 +116,31 @@ func updateRenameColumnInTableDef(
 		return nil, nil
 	}
 
-	// Renaming a referenced column would leave dependent generated expressions stale.
-	if err := checkColumnWithGeneratedDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
-		return nil, err
-	}
-
 	// Check if the new column name is valid and conflicts with internal hidden columns
 	if err := checkColumnNameValid(ctx.GetContext(), newColName); err != nil {
 		return nil, err
 	}
 
 	// check new name duplicate
-	if FindColumn(tableDef.Cols, newColName) != nil &&
-		!sqlcompat.EqualFold(newColName, oldColName) {
+	if target := FindColumn(tableDef.Cols, newColName); target != nil && target != oldCol {
 		return nil, moerr.NewErrDupFieldName(ctx.GetContext(), newColNameOrigin)
+	}
+
+	// LOWER is bound by relation and slot. Rewrite only the expression
+	// that refers to this column in the current working definition.
+	for _, col := range tableDef.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if fn := lowerIndexFunction(col); fn != nil {
+			ref := fn.Args[0].GetCol()
+			if ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(tableDef.Cols) && tableDef.Cols[ref.ColPos] == oldCol {
+				ref.Name = newColName
+				col.GeneratedCol.OriginString = "lower(" + sqlquote.Ident(newColNameOrigin) + ")"
+			}
+		} else if exprReferencesColumn(col.GeneratedCol.Expr, oldColName, tableDef.Cols) {
+			return nil, moerr.NewInvalidInputf(ctx.GetContext(), "Cannot modify column '%s': generated column '%s' depends on it", oldColName, col.Name)
+		}
 	}
 
 	// update index key
@@ -159,15 +169,13 @@ func updateRenameColumnInTableDef(
 		return nil, err
 	}
 	sqls = append(sqls, pluginAlterSQLs...)
-	updatedNames := make(map[string]bool, len(updatedIndexes))
+	// These statements run after all INPLACE actions. A logical name
+	// can have moved to another index by then. Each prefix belongs to
+	// the original physical member, even when its column was renamed.
 	for _, index := range updatedIndexes {
-		if updatedNames[index.IndexName] {
-			continue
-		}
-		updatedNames[index.IndexName] = true
 		sqls = append(sqls, fmt.Sprintf(
-			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and name = %s ; ",
-			sqlquote.String(index.IndexAlgoParams), tableDef.TblId, sqlquote.String(index.IndexName)))
+			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and index_table_name = %s ; ",
+			sqlquote.String(index.IndexAlgoParams), tableDef.TblId, sqlquote.String(index.IndexTableName)))
 	}
 
 	// update primary key
@@ -199,7 +207,7 @@ func updateRenameColumnInTableDef(
 
 	// update column name itself
 	for i, col := range tableDef.Cols {
-		if sqlcompat.EqualFold(col.Name, oldColName) {
+		if col == oldCol {
 			colDef := DeepCopyColDef(col)
 			colDef.Name = newColName
 			colDef.OriginName = newColNameOrigin
@@ -270,7 +278,7 @@ func alterColumn(
 	}
 
 	for i, col := range tableDef.Cols {
-		if sqlcompat.EqualFold(col.Name, originalCol.Name) {
+		if col == originalCol {
 			colDef := DeepCopyColDef(col)
 			if spec.OptionType == tree.AlterColumnOptionSetDefault {
 				if !colDef.Default.NullAbility && isNullAstExpr(unwrapParenExpr(spec.DefaultExpr.Expr)) {
