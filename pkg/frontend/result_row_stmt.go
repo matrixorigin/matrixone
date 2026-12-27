@@ -67,7 +67,7 @@ func getPreparedResultColumnsFromPlan(stmt tree.Statement, preparedPlan *plan2.P
 }
 
 func getPreparedResultColumnsFor(stmt tree.Statement, plan *plan.Plan, txnHaveDDL bool) []*plan2.ColDef {
-	if isPerformStatement(stmt) {
+	if sel, ok := stmt.(*tree.Select); ok && (sel.IsPerform || len(sel.IntoVariables()) != 0) {
 		return nil
 	}
 	if query := plan.GetQuery(); query != nil {
