@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/partitionprune"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -186,8 +187,8 @@ func (op *PartitionMultiUpdate) writeTable(
 	return input, nil
 }
 
-// Both local and S3 writes consume the same projected row images. Only
-// key-changing UPDATE has both an old projection and a new insert image.
+// REPLACE and key-changing UPDATE can delete and insert in different
+// partitions. Local and S3 writers consume the same projected images.
 func (op *PartitionMultiUpdate) writePartitions(proc *process.Process, input *batch.Batch) error {
 	main := op.raw.MultiUpdateCtx[0]
 	if len(main.InsertCols) == 0 {
@@ -218,7 +219,27 @@ func (op *PartitionMultiUpdate) writePartitions(proc *process.Process, input *ba
 }
 
 func (op *PartitionMultiUpdate) writeImage(proc *process.Process, input *batch.Batch, slots []int, action actionType) error {
-	res, err := partitionprune.PruneProjected(proc, input, op.meta, slots)
+	main := op.raw.MultiUpdateCtx[0]
+	var identity *vector.Vector
+	if action == actionDelete || main.SkipInsertOnNullPk {
+		var slot int
+		if action == actionDelete {
+			if len(main.DeleteCols) == 0 {
+				return moerr.NewInternalError(proc.Ctx, "missing partition delete row ID")
+			}
+			slot = main.DeleteCols[0]
+		} else {
+			var ok bool
+			if slot, ok = mainTableInsertPkInputIdx(main); !ok {
+				return moerr.NewInternalError(proc.Ctx, "missing partition insert primary key")
+			}
+		}
+		if slot < 0 || slot >= input.VectorCount() || input.Vecs[slot] == nil {
+			return moerr.NewInternalError(proc.Ctx, "invalid partition row identity")
+		}
+		identity = input.Vecs[slot]
+	}
+	res, err := partitionprune.PruneImage(proc, input, op.meta, slots, identity)
 	if err != nil {
 		return err
 	}

@@ -217,6 +217,7 @@ message PreInsert {
   reserved 13;
   reserved "preserve_auto_values";
   repeated string preserved_auto_cols = 14;
+  bool validate_partition = 15;
 }
 
 message PostDml {

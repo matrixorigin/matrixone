@@ -249,7 +249,8 @@ func (th *TxnHandler) startingCharacteristics(execCtx *ExecCtx, stmt tree.Statem
 	case *tree.SetVar:
 		return readOnly || pending == tree.ACCESS_MODE_READ_ONLY, true, tree.ISOLATION_LEVEL_NONE
 	case *tree.PrepareStmt, *tree.PrepareString, *tree.PrepareVar, *tree.Deallocate,
-		*tree.Reset, *tree.Use, *tree.ShowVariables, *tree.ShowWarnings, *tree.ShowErrors, *tree.ShowStatus:
+		*tree.Reset, *tree.Use, *tree.ShowCreateProcedure, *tree.ShowCreateUserStmt,
+		*tree.ShowVariables, *tree.ShowWarnings, *tree.ShowErrors, *tree.ShowStatus:
 		return readOnly, true, tree.ISOLATION_LEVEL_NONE
 	case *tree.Select:
 		sessionWorkspace = st.Ep == nil && th.hasPendingCharacteristicsUnsafe()

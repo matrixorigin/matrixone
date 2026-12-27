@@ -1956,13 +1956,16 @@ func (lockOp *LockOp) MarkForShare(index int) {
 	lockOp.targets[index].forShare = true
 }
 
-// RequireExactRows confines locks for this target to individual keys.
-func (lockOp *LockOp) RequireExactRows(tableID uint64) {
-	for i := range lockOp.targets {
-		if lockOp.targets[i].tableID == tableID {
-			lockOp.targets[i].requireExactRows = true
-		}
-	}
+// Several targets can lock the same table through different key projections.
+// Keep each lock policy on the target that supplied its key.
+func (lockOp *LockOp) MarkExactRows(index int) {
+	lockOp.targets[index].requireExactRows = true
+}
+
+func (lockOp *LockOp) MarkTableLock(index int, changeDef bool) {
+	target := &lockOp.targets[index]
+	target.lockTable = true
+	target.changeDef = changeDef
 }
 
 // AddLockTargetWithMode add lock target with lock mode
@@ -2021,33 +2024,6 @@ func (lockOp *LockOp) RewriteLockRowsExpressions(rewrite func(*plan.Expr) (*plan
 		lockOp.targets = targets
 	}
 	return folded, nil
-}
-
-// LockTable lock all table, used for delete, truncate and drop table
-func (lockOp *LockOp) LockTable(
-	tableID uint64,
-	changeDef bool) *LockOp {
-	return lockOp.LockTableWithMode(
-		tableID,
-		lock.LockMode_Exclusive,
-		changeDef)
-}
-
-// LockTableWithMode is similar to LockTable, but with specify
-// lock mode
-func (lockOp *LockOp) LockTableWithMode(
-	tableID uint64,
-	mode lock.LockMode,
-	changeDef bool) *LockOp {
-	for idx := range lockOp.targets {
-		if lockOp.targets[idx].tableID == tableID {
-			lockOp.targets[idx].lockTable = true
-			lockOp.targets[idx].changeDef = changeDef
-			lockOp.targets[idx].mode = mode
-			break
-		}
-	}
-	return lockOp
 }
 
 // AddLockTargetWithPartition add lock targets for partition tables. Our partitioned table implementation

@@ -75,6 +75,8 @@ func (client *testHAClient) GetBackupData(ctx context.Context) ([]byte, error) {
 	panic("implement me")
 }
 
+func (*testHAClient) UpdateGCReader(context.Context, pb.GCReaderUpdate) error { return nil }
+
 func (client *testHAClient) SendCNHeartbeat(ctx context.Context, hb pb.CNStoreHeartbeat) (pb.CommandBatch, error) {
 	//TODO implement me
 	panic("implement me")

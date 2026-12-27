@@ -1609,6 +1609,74 @@ func TestIntersectSortedSlices(t *testing.T) {
 	}
 }
 
+func boundListPartitions(t *testing.T, key string) partition.PartitionMetadata {
+	t.Helper()
+	stmt, err := mysql.ParseOne(t.Context(), "create table t(a int) partition by list("+key+") (partition p1 values in (1,2), partition p2 values in (3))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := plan2.BuildPlan(plan2.NewMockOptimizer(false).CurrentContext(), stmt, false)
+	require.NoError(t, err)
+	meta := partition.PartitionMetadata{Method: partition.PartitionMethod_List}
+	for i, def := range built.GetDdl().GetCreateTable().TableDef.Partition.PartitionDefs {
+		meta.Partitions = append(meta.Partitions, partition.Partition{Position: uint32(i), Expr: def.Def})
+	}
+	return meta
+}
+
+func TestListFilterBoundValues(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, mp.CurrNB()) })
+	meta := boundListPartitions(t, "a")
+	for _, tc := range []struct {
+		key       int32
+		partition int
+	}{{1, 0}, {3, 1}, {2, 0}} {
+		got, err := Filter(proc, []*plan.Expr{makeEqualExprInt32(0, tc.key)}, meta)
+		require.NoError(t, err)
+		require.Equal(t, []int{tc.partition}, got)
+	}
+	// The stored domains for abs(a) do not give a safe set of raw a values.
+	got, err := Filter(proc, []*plan.Expr{makeEqualExprInt32(0, 1)}, boundListPartitions(t, "abs(a)"))
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int{0, 1}, got)
+}
+
+func TestPartitionImageCoverage(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, mp.CurrNB()) })
+	meta := boundListPartitions(t, "a")
+	input := batch.NewWithSize(2)
+	defer input.Clean(mp)
+	input.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+	input.Vecs[1] = vector.NewVec(types.T_Rowid.ToType())
+	for i, key := range []int32{9, 1, 3} {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], key, false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[1], types.Rowid{byte(i)}, i == 0, mp))
+	}
+	input.SetRowCount(3)
+	require.ErrorContains(t, Validate(proc, input, meta.Partitions), "no partition")
+	result, err := PruneImage(proc, input, meta, []int{0}, input.Vecs[1])
+	require.NoError(t, err)
+	defer result.Close()
+	var keys []int32
+	result.Iter(func(pt partition.Partition, b *batch.Batch) bool {
+		keys = append(keys, vector.MustFixedColNoTypeCheck[int32](b.Vecs[0])...)
+		return true
+	})
+	require.Equal(t, []int32{1, 3}, keys)
+	absent := vector.NewConstNull(types.T_Rowid.ToType(), input.RowCount(), mp)
+	defer absent.Free(mp)
+	empty, err := PruneImage(proc, input, meta, []int{0}, absent)
+	require.NoError(t, err)
+	defer empty.Close()
+	require.True(t, empty.Empty())
+	// The duplicate match for 1 must not cancel the missing match for 9.
+	meta.Partitions = append(meta.Partitions, meta.Partitions[0])
+	require.ErrorContains(t, Validate(proc, input, meta.Partitions), "multiple partitions")
+}
+
 func TestProjectedCompoundPartitionRows(t *testing.T) {
 	for _, method := range []string{"hash", "linear hash"} {
 		t.Run(method, func(t *testing.T) {

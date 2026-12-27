@@ -376,58 +376,52 @@ func listFilter(
 	return res, nil
 }
 
-// extractListValues extracts the list of values from a list expression.
-// Returns the list of expressions if the input is a valid list expression, nil otherwise.
-func extractListValues(expr *plan.Expr) ([]*plan.Expr, error) {
-	f, ok := expr.Expr.(*plan.Expr_F)
-	if !ok {
-		return nil, nil
+// A singleton LIST can bind as col = value. Only a direct column and a
+// known constant domain let us test a scan predicate on the stored values.
+// For example, LIST(abs(c)) loses the sign of c.
+func matchListPartition(proc *process.Process, filter colexec.ExpressionExecutor, expr *plan.Expr) (bool, bool, error) {
+	fn := expr.GetF()
+	if len(fn.GetArgs()) != 2 || fn.Args[0].GetCol() == nil {
+		return false, false, nil
 	}
-	list, ok := f.F.Args[1].Expr.(*plan.Expr_List)
-	if !ok {
-		return nil, nil
-	}
-	return list.List.List, nil
-}
-
-// constructVectorFromList creates a vector from a list of expressions.
-// It evaluates each expression and combines the results into a single vector.
-func constructVectorFromList(proc *process.Process, list []*plan.Expr) (*vector.Vector, error) {
-	if len(list) == 0 {
-		return nil, nil
-	}
-
-	vec := vector.NewVec(types.T(list[0].Typ.Id).ToType())
-	if err := vec.PreExtend(len(list), proc.Mp()); err != nil {
-		return nil, err
-	}
-
-	for _, expr := range list {
-		exec, err := colexec.NewExpressionExecutor(proc, expr)
-		if err != nil {
-			exec.Free()
-			vec.Free(proc.Mp())
-			return nil, err
+	values := fn.Args[1]
+	switch fn.GetFunc().GetObjName() {
+	case "in":
+		if len(values.GetList().GetList()) == 0 && values.GetVec() == nil {
+			return false, false, nil
 		}
-
-		val, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
-		if err != nil {
-			exec.Free()
-			vec.Free(proc.Mp())
-			return nil, err
+	case "=":
+		if values.GetList() != nil || values.GetVec() != nil {
+			return false, false, nil
 		}
-
-		if err = vec.UnionOne(val, 0, proc.Mp()); err != nil {
-			exec.Free()
-			vec.Free(proc.Mp())
-			return nil, err
-		}
-		exec.Free()
+	default:
+		return false, false, nil
 	}
-
-	vec.SetLength(len(list))
-
-	return vec, nil
+	if !rule.IsConstant(values, false) {
+		return false, false, nil
+	}
+	domain, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, values)
+	if err != nil {
+		return false, false, err
+	}
+	defer free()
+	if domain.Length() == 0 || domain.GetType().Oid != types.T(fn.Args[0].Typ.Id) {
+		return false, false, nil
+	}
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = domain
+	bat.SetRowCount(domain.Length())
+	vec, err := filter.Eval(proc, []*batch.Batch{bat}, nil)
+	if err != nil {
+		return false, false, err
+	}
+	chosen := vector.GenerateFunctionFixedTypeParameter[bool](vec)
+	for i := range bat.RowCount() {
+		if match, null := chosen.GetValue(uint64(i)); match && !null {
+			return true, true, nil
+		}
+	}
+	return false, true, nil
 }
 
 // listFilterExpr evaluates a single filter expression against list partitions.
@@ -512,7 +506,6 @@ func listFilterExprNormalized(
 			}
 			left.Col.ColPos = 0
 
-			bat := batch.NewWithSize(1)
 			exec, err := colexec.NewExpressionExecutor(proc, expr)
 			if err != nil {
 				return nil, false, err
@@ -520,27 +513,13 @@ func listFilterExprNormalized(
 			defer exec.Free()
 			var targets []int
 
-			for _, t := range metadata.Partitions {
-				list, err := extractListValues(t.Expr)
-				if err != nil {
+			for _, pt := range metadata.Partitions {
+				match, supported, err := matchListPartition(proc, exec, pt.Expr)
+				if err != nil || !supported {
 					return nil, false, err
 				}
-
-				bat.Vecs[0], err = constructVectorFromList(proc, list)
-				if err != nil {
-					return nil, false, err
-				}
-				bat.SetRowCount(bat.Vecs[0].Length())
-				vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
-				if err != nil {
-					return nil, false, err
-				}
-				chosen := vector.MustFixedColNoTypeCheck[bool](vec)
-				for _, c := range chosen {
-					if c {
-						targets = append(targets, int(t.Position))
-						break
-					}
+				if match {
+					targets = append(targets, int(pt.Position))
 				}
 			}
 			return targets, true, nil
