@@ -307,6 +307,8 @@ type QueryBuilder struct {
 	odkuValidationParams map[int32]*plan.Expr
 	// Generated PK, UNIQUE and old-row lookups for a single VALUES row.
 	singleRowODKUProbes map[int32]bool
+	// Only these MARK consumers reduce UNKNOWN to false before MATCH SIMPLE.
+	nullableInsertFKMarks map[int32]bool
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool

@@ -1394,6 +1394,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		var markOperandNotNullable [][]bool
 		if node.JoinType == plan.Node_MARK && len(node.Children) == 2 {
+			if builder.nullableInsertFKMarks[nodeID] {
+				builder.selectInsertFKMarkKey(node)
+			}
 			leftTags := make(map[int32]bool)
 			for _, tag := range builder.enumerateTags(node.Children[0]) {
 				leftTags[tag] = true
