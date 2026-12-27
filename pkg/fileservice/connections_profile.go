@@ -77,8 +77,12 @@ func (c *connectionsProfileSample) Values() []int64 {
 
 type dialContextFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
 
-func wrapDialContext(upstream dialContextFunc) dialContextFunc {
+func wrapDialContext(upstream dialContextFunc, pool *httpConnPool) dialContextFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if lease, _ := ctx.Value(ctxKeyHTTPLease{}).(*httpConnLease); lease != nil {
+			lease.startSetup()
+			defer lease.finishSetup()
+		}
 		conn, err := upstream(ctx, network, addr)
 		if err != nil {
 			return conn, err
@@ -93,6 +97,7 @@ func wrapDialContext(upstream dialContextFunc) dialContextFunc {
 		return &profilerConn{
 			Conn:   conn,
 			sample: sample,
+			pool:   pool,
 		}, nil
 	}
 }
@@ -100,14 +105,25 @@ func wrapDialContext(upstream dialContextFunc) dialContextFunc {
 type profilerConn struct {
 	net.Conn
 	sample *connectionsProfileSample
+	pool   *httpConnPool
+	owner  *httpConnLease // protected by pool.mu
+	closed bool
 }
 
 func (p *profilerConn) Close() error {
-	p.sample.Alive.Add(-1)
+	p.pool.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		if p.owner != nil {
+			p.owner.releaseLocked()
+		}
+		p.sample.Alive.Add(-1)
+	}
+	p.pool.mu.Unlock()
 	return p.Conn.Close()
 }
 
-func wrapRoundTripper[T http.RoundTripper](upstream T) http.RoundTripper {
+func wrapRoundTripper[T http.RoundTripper](upstream T) *profilerRoundTripper[T] {
 	return &profilerRoundTripper[T]{
 		upstream: upstream,
 	}
@@ -115,24 +131,74 @@ func wrapRoundTripper[T http.RoundTripper](upstream T) http.RoundTripper {
 
 type profilerRoundTripper[T http.RoundTripper] struct {
 	upstream T
+	pool     *httpConnPool
 }
 
 type ctxKeyConnsProfileSample struct{}
 
 var CtxKeyConnsProfileSample ctxKeyConnsProfileSample
 
-func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Context().Value(httpTraceKey{}) != nil {
-		// Hooks may run concurrently and after RoundTrip returns. Each actual
-		// request owns its trace; callback/context references keep it alive.
-		req = req.WithContext(httptrace.WithClientTrace(req.Context(), newTraceInfo().trace))
+type ctxKeyHTTPLease struct{}
+
+// Keep the caller's cancellation, deadlines and values. The shared hook
+// context only contains private callbacks.
+type httpRequestContext struct {
+	context.Context
+	sample *connectionsProfileSample
+	lease  *httpConnLease
+	hooks  context.Context
+}
+
+func (c *httpRequestContext) Value(k any) any {
+	if k == CtxKeyConnsProfileSample {
+		return c.sample
 	}
-	req = req.WithContext(
-		context.WithValue(
-			req.Context(),
-			CtxKeyConnsProfileSample,
-			connectionsProfiler.Sample(1, 1),
-		),
-	)
-	return p.upstream.RoundTrip(req)
+	if k == (ctxKeyHTTPLease{}) {
+		return c.lease
+	}
+	if c.hooks != nil {
+		if v := c.hooks.Value(k); v != nil {
+			return v
+		}
+	}
+	return c.Context.Value(k)
+}
+
+func (p *profilerRoundTripper[T]) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := &httpRequestContext{Context: req.Context(), sample: connectionsProfiler.Sample(1, 1)}
+	marker := req.Context().Value(httpTraceKey{})
+	var plain *plainHTTPTrace
+	if marker != nil {
+		info := newTraceInfo()
+		ctx.lease = &info.lease
+		ctx.lease.pool = p.pool
+		ctx.Context = httptrace.WithClientTrace(ctx.Context, info.trace)
+	} else if p.pool != nil {
+		plain = p.pool.plain.Get().(*plainHTTPTrace)
+		ctx.lease = &plain.httpConnLease
+		ctx.hooks = plain.hooksFor(httptrace.ContextClientTrace(ctx.Context))
+	}
+
+	resp, err := p.upstream.RoundTrip(req.WithContext(ctx))
+	if p.pool == nil {
+		return resp, err
+	}
+	if err != nil {
+		// A cancelled request can leave a dial running in the transport.
+		ctx.lease.release()
+		return resp, err
+	}
+	resp.Request = req
+	if _, switched := resp.Body.(io.Writer); switched {
+		// net/http hands a writable upgraded socket to the caller and
+		// removes it from MaxConnsPerHost without closing it.
+		ctx.lease.release()
+	}
+	if stats, ok := marker.(*s3ReadStats); ok {
+		stats.httpFull.Store(ctx.lease.full())
+	}
+	if plain != nil {
+		plain.done()
+	}
+	return resp, nil
 }

@@ -36,16 +36,16 @@ func (i *IOVector) Release() {
 		// Snapshot the owned resources, not the entire IOEntry. In particular,
 		// none of the read/converter inputs are needed on this hot release path.
 		entry := &entries[idx]
-		data, releaseData, lease := entry.CachedData, entry.releaseData, entry.decodeLease
+		data, owner, lease := entry.CachedData, entry.resources, entry.decodeLease
 		// A subsequent read may install a different caller-owned destination.
 		entry.resolvedReadToEnd = false
 		entry.dataReset = keepData
-		entry.ownedReader = nil
+		entry.resources = nil
 		if data != nil {
 			data.Release()
 		}
-		if releaseData != nil {
-			releaseData()
+		if owner != nil && owner.buffer != nil {
+			owner.buffer.release()
 		}
 		lease.release()
 	}
@@ -56,8 +56,12 @@ func (i *IOVector) Release() {
 func (i *IOVector) ReleaseReadResultOnError() {
 	for idx := range i.Entries {
 		entry := &i.Entries[idx]
-		if reader := entry.ownedReader; reader != nil {
-			entry.ownedReader = nil
+		if owner := entry.resources; owner != nil && owner.reader != nil {
+			reader := owner.reader
+			entry.resources = nil
+			if owner.buffer != nil {
+				entry.resources = &owner.buffer.owner
+			}
 			if out := entry.ReadCloserForRead; out != nil && *out == reader {
 				*out = nil
 			}
@@ -71,11 +75,11 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.Size = -1
 			entry.resolvedReadToEnd = false
 		}
-		if release := entry.releaseData; entry.done && release != nil {
+		if owner := entry.resources; entry.done && owner != nil && owner.buffer != nil {
 			// A retry must not reuse aliases to the released buffer.
-			entry.releaseData = nil
+			entry.resources = nil
 			entry.Data = nil
-			release()
+			owner.buffer.release()
 		}
 		// Drop borrowed extents and never retry into a released buffer.
 		// A non-nil empty slice still requests raw bytes alongside CachedData.
