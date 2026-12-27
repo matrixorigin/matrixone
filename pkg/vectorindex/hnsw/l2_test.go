@@ -100,3 +100,17 @@ func TestFloat16L2Order(t *testing.T) {
 	clear(near[64:])
 	checkL2Order(t, usearch.F16, far, near, query, 1<<30, 1<<30+128)
 }
+
+func TestFloat16L2OrderTails(t *testing.T) {
+	// 4096 + 2^-12 rounds back to 4096 in float32. The squared
+	// distance must retain the difference in both vector and tail lanes.
+	for dim := 1; dim <= 9; dim++ {
+		far, query := make([]types.Float16, dim), make([]types.Float16, dim)
+		for _, pos := range []int{0, dim - 1} {
+			far[pos] = types.Float16FromFloat32(4096)
+			query[pos] = types.Float16FromFloat32(-1.0 / 4096)
+			checkL2Order(t, usearch.F16, far, query, query, 0, 1<<24+2)
+			far[pos], query[pos] = 0, 0
+		}
+	}
+}
