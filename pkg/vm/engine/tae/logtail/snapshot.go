@@ -1464,190 +1464,182 @@ func (sm *SnapshotMeta) SetTid(tid uint64) {
 	sm.snapshotTableIDs[tid] = struct{}{}
 }
 
-func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
-	// Replay picks the newest snapshot file. Write an empty snapshot too,
-	// otherwise an older file can resurrect already consumed catalog objects.
-	hasPending := len(sm.pendingCatalog.objects)+len(sm.pendingCatalog.tombstones) > 0
-	newObjectBatch := func() *containers.Batch {
-		b := containers.NewBatch()
-		for i, attr := range objectInfoSchemaAttr {
-			b.AddVector(attr, containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
+func appendSnapshotObjects(
+	bat *containers.Batch, tid uint64, objects map[objectio.Segmentid]*objectInfo, mp *mpool.MPool,
+) error {
+	stats := bat.GetVectorByName(catalog.ObjectAttr_ObjectStats).GetDownstreamVector()
+	created := bat.GetVectorByName(catalog.EntryNode_CreateAt).GetDownstreamVector()
+	deleted := bat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector()
+	tids := bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector()
+	for _, entry := range objects {
+		if err := vector.AppendBytes(stats, entry.stats[:], false, mp); err != nil {
+			return err
 		}
-		return b
-	}
-	bat, deltaBat := newObjectBatch(), newObjectBatch()
-	appendBatForMap := func(
-		bat *containers.Batch,
-		tid uint64,
-		objectMap map[objectio.Segmentid]*objectInfo) {
-		for _, entry := range objectMap {
-			vector.AppendBytes(
-				bat.GetVectorByName(catalog.ObjectAttr_ObjectStats).GetDownstreamVector(),
-				entry.stats[:], false, common.DebugAllocator)
-			vector.AppendFixed[types.TS](
-				bat.GetVectorByName(catalog.EntryNode_CreateAt).GetDownstreamVector(),
-				entry.createAt, false, common.DebugAllocator)
-			vector.AppendFixed[types.TS](
-				bat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector(),
-				entry.deleteAt, false, common.DebugAllocator)
-			vector.AppendFixed[uint64](
-				bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector(),
-				tid, false, common.DebugAllocator)
+		if err := vector.AppendFixed(created, entry.createAt, false, mp); err != nil {
+			return err
+		}
+		if err := vector.AppendFixed(deleted, entry.deleteAt, false, mp); err != nil {
+			return err
+		}
+		if err := vector.AppendFixed(tids, tid, false, mp); err != nil {
+			return err
 		}
 	}
-	appendBat := func(
-		bat *containers.Batch,
-		objects map[uint64]map[objectio.Segmentid]*objectInfo) {
-		for tid, objectMap := range objects {
-			appendBatForMap(bat, tid, objectMap)
-		}
-	}
-	appendSpecialObjects := func(
-		bat *containers.Batch,
-		pitrTid uint64, pitrObjects map[objectio.Segmentid]*objectInfo,
-		iscpTid uint64, iscpObjects map[objectio.Segmentid]*objectInfo) {
-		appendBatForMap(bat, pitrTid, pitrObjects)
-		appendBatForMap(bat, iscpTid, iscpObjects)
-	}
-	appendBat(bat, sm.objects)
-	appendSpecialObjects(bat, sm.pitr.tid, sm.pitr.objects, sm.iscp.tid, sm.iscp.objects)
-	appendBat(deltaBat, sm.tombstones)
-	appendSpecialObjects(deltaBat, sm.pitr.tid, sm.pitr.tombstones, sm.iscp.tid, sm.iscp.tombstones)
-	defer bat.Close()
-	defer deltaBat.Close()
+	return nil
+}
+
+// The caller owns the batches and finishes constructing all of them before
+// submitting the first block. A failed append can leave columns uneven.
+func writeSnapshotBatches(name string, fs fileservice.FileService, batches ...*containers.Batch) (uint32, error) {
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
 	if err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
-		return 0, err
-	}
-	if deltaBat.Length() > 0 || hasPending {
-		if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(deltaBat)); err != nil {
+	for _, bat := range batches {
+		if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
 			return 0, err
 		}
 	}
-	// Preserve the existing snapshot and delta blocks at positions 0 and 1.
-	// Legacy readers ignore the optional mo_tables data and tombstone pair.
-	if hasPending {
-		for _, objects := range []map[objectio.Segmentid]*objectInfo{sm.pendingCatalog.objects, sm.pendingCatalog.tombstones} {
-			pending := newObjectBatch()
-			appendBatForMap(pending, catalog2.MO_TABLES_ID, objects)
-			_, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(pending))
-			pending.Close()
-			if err != nil {
+	if _, err := writer.WriteEnd(context.Background()); err != nil {
+		return 0, err
+	}
+	stats := writer.GetObjectStats()
+	return stats.OriginSize(), nil
+}
+
+func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
+	return sm.saveMeta(name, fs, common.DebugAllocator)
+}
+
+func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
+	newObjectBatch := func() *containers.Batch {
+		return containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
+	}
+	fill := func(
+		bat *containers.Batch,
+		tables map[uint64]map[objectio.Segmentid]*objectInfo,
+		pitr, iscp map[objectio.Segmentid]*objectInfo,
+	) error {
+		for tid, objects := range tables {
+			if err := appendSnapshotObjects(bat, tid, objects, mp); err != nil {
+				return err
+			}
+		}
+		if err := appendSnapshotObjects(bat, sm.pitr.tid, pitr, mp); err != nil {
+			return err
+		}
+		return appendSnapshotObjects(bat, sm.iscp.tid, iscp, mp)
+	}
+
+	data := newObjectBatch()
+	defer data.Close()
+	if err := fill(data, sm.objects, sm.pitr.objects, sm.iscp.objects); err != nil {
+		return 0, err
+	}
+	delta := newObjectBatch()
+	defer delta.Close()
+	if err := fill(delta, sm.tombstones, sm.pitr.tombstones, sm.iscp.tombstones); err != nil {
+		return 0, err
+	}
+
+	// Replay picks the newest snapshot file. Even an empty snapshot must
+	// supersede older files that still reference retired catalog objects.
+	if len(sm.pendingCatalog.objects) == 0 && len(sm.pendingCatalog.tombstones) == 0 {
+		if delta.Length() == 0 {
+			return writeSnapshotBatches(name, fs, data)
+		}
+		return writeSnapshotBatches(name, fs, data, delta)
+	}
+
+	// Keep the legacy data and delta blocks at positions 0 and 1, including
+	// an empty delta when the optional mo_tables pair follows.
+	pending := newObjectBatch()
+	defer pending.Close()
+	if err := appendSnapshotObjects(pending, catalog2.MO_TABLES_ID, sm.pendingCatalog.objects, mp); err != nil {
+		return 0, err
+	}
+	pendingDelta := newObjectBatch()
+	defer pendingDelta.Close()
+	if err := appendSnapshotObjects(pendingDelta, catalog2.MO_TABLES_ID, sm.pendingCatalog.tombstones, mp); err != nil {
+		return 0, err
+	}
+	return writeSnapshotBatches(name, fs, data, delta, pending, pendingDelta)
+}
+
+func appendSnapshotTable(bat *containers.Batch, table *tableInfo, mp *mpool.MPool) error {
+	if err := vector.AppendFixed(bat.GetVectorByName(catalog2.SystemColAttr_AccID).GetDownstreamVector(),
+		table.accountID, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.GetVectorByName(catalog2.SystemRelAttr_DBID).GetDownstreamVector(),
+		table.dbID, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector(),
+		table.tid, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.GetVectorByName(catalog2.SystemRelAttr_CreateAt).GetDownstreamVector(),
+		table.createAt, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector(),
+		table.deleteAt, false, mp); err != nil {
+		return err
+	}
+	return vector.AppendBytes(bat.GetVectorByName(MoTablesPK).GetDownstreamVector(), []byte(table.pk), false, mp)
+}
+
+func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (uint32, error) {
+	return sm.saveTableInfo(name, fs, common.DebugAllocator)
+}
+
+func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
+	if len(sm.tables) == 0 {
+		return 0, nil
+	}
+	newTableBatch := func() *containers.Batch {
+		return containers.BuildBatch(tableInfoSchemaAttr, tableInfoSchemaTypes, containers.Options{Allocator: mp})
+	}
+	tables := newTableBatch()
+	defer tables.Close()
+	snapshots := newTableBatch()
+	defer snapshots.Close()
+	pitr := newTableBatch()
+	defer pitr.Close()
+	iscp := newTableBatch()
+	defer iscp.Close()
+	for _, entry := range sm.tables {
+		for _, table := range entry {
+			if err := appendSnapshotTable(tables, table, mp); err != nil {
+				return 0, err
+			}
+			var special *containers.Batch
+			switch table.tid {
+			case sm.pitr.tid:
+				special = pitr
+			case sm.iscp.tid:
+				special = iscp
+			default:
+				if _, ok := sm.snapshotTableIDs[table.tid]; !ok {
+					continue
+				}
+				special = snapshots
+			}
+			if err := appendSnapshotTable(special, table, mp); err != nil {
 				return 0, err
 			}
 		}
 	}
-
-	_, err = writer.WriteEnd(context.Background())
-	if err != nil {
-		return 0, err
-	}
-	stats := writer.GetObjectStats()
-	size := stats.OriginSize()
-	return size, err
-}
-
-func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (uint32, error) {
-	if len(sm.tables) == 0 {
-		return 0, nil
-	}
-	bat := containers.NewBatch()
-	snapTableBat := containers.NewBatch()
-	pitrTableBat := containers.NewBatch()
-	iscpTableBat := containers.NewBatch()
-	for i, attr := range tableInfoSchemaAttr {
-		bat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		snapTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		pitrTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		iscpTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-	}
-	appendBat := func(bat *containers.Batch, table *tableInfo) {
-		vector.AppendFixed[uint32](
-			bat.GetVectorByName(catalog2.SystemColAttr_AccID).GetDownstreamVector(),
-			table.accountID, false, common.DebugAllocator)
-		vector.AppendFixed[uint64](
-			bat.GetVectorByName(catalog2.SystemRelAttr_DBID).GetDownstreamVector(),
-			table.dbID, false, common.DebugAllocator)
-		vector.AppendFixed[uint64](
-			bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector(),
-			table.tid, false, common.DebugAllocator)
-		vector.AppendFixed[types.TS](
-			bat.GetVectorByName(catalog2.SystemRelAttr_CreateAt).GetDownstreamVector(),
-			table.createAt, false, common.DebugAllocator)
-		vector.AppendFixed[types.TS](
-			bat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector(),
-			table.deleteAt, false, common.DebugAllocator)
-		vector.AppendBytes(bat.GetVectorByName(MoTablesPK).GetDownstreamVector(),
-			[]byte(table.pk), false, common.DebugAllocator)
-	}
-	for _, entry := range sm.tables {
-		for _, table := range entry {
-			appendBat(bat, table)
-
-			if table.tid == sm.pitr.tid {
-				appendBat(pitrTableBat, table)
-				continue
-			}
-			if table.tid == sm.iscp.tid {
-				appendBat(iscpTableBat, table)
-				continue
-			}
-
-			if _, ok := sm.snapshotTableIDs[table.tid]; ok {
-				appendBat(snapTableBat, table)
-			}
+	deletes := containers.BuildBatch(aObjectDelSchemaAttr, aObjectDelSchemaTypes, containers.Options{Allocator: mp})
+	defer deletes.Close()
+	deleted := deletes.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector()
+	for ts := range sm.aobjDelTsMap {
+		if err := vector.AppendFixed(deleted, ts, false, mp); err != nil {
+			return 0, err
 		}
 	}
-	defer bat.Close()
-	defer snapTableBat.Close()
-	defer pitrTableBat.Close()
-	defer iscpTableBat.Close()
-
-	aObjDelTsBat := containers.NewBatch()
-	for i, attr := range aObjectDelSchemaAttr {
-		aObjDelTsBat.AddVector(attr, containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator))
-	}
-
-	for ts := range sm.aobjDelTsMap {
-		vector.AppendFixed[types.TS](
-			aObjDelTsBat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector(),
-			ts, false, common.DebugAllocator)
-	}
-	defer aObjDelTsBat.Close()
-
-	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
-	if err != nil {
-		return 0, err
-	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
-		return 0, err
-	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(snapTableBat)); err != nil {
-		return 0, err
-	}
-
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(aObjDelTsBat)); err != nil {
-		return 0, err
-	}
-
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(pitrTableBat)); err != nil {
-		return 0, err
-	}
-
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(iscpTableBat)); err != nil {
-		return 0, err
-	}
-
-	_, err = writer.WriteEnd(context.Background())
-	if err != nil {
-		return 0, err
-	}
-	stats := writer.GetObjectStats()
-	size := stats.OriginSize()
-	return size, err
+	return writeSnapshotBatches(name, fs, tables, snapshots, deletes, pitr, iscp)
 }
 
 // General special table rebuild functions

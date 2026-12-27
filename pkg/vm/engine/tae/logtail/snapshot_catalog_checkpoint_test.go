@@ -17,13 +17,16 @@ package logtail
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -62,6 +65,50 @@ func (r *catalogCheckpointReader) Read(_ context.Context, b *batch.Batch, mp *mp
 	}
 	b.SetRowCount(2)
 	return false, nil
+}
+
+func TestSnapshotMetaSaveAppendError(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+	const capacity = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+
+	sm := NewSnapshotMeta()
+	sm.pendingCatalog.objects[*objectio.NewSegmentid()] = &objectInfo{}
+	for i := 0; i < 512; i++ {
+		sm.pendingCatalog.tombstones[*objectio.NewSegmentid()] = &objectInfo{}
+	}
+	sm.tables[0] = map[uint64]*tableInfo{1: {tid: 1, pk: strings.Repeat("x", 64<<10)}}
+
+	// Leave room for the first columns, but not the last catalog block
+	// or the table's primary key. Neither failure may publish a file.
+	for _, tc := range []struct {
+		name string
+		save func(string, fileservice.FileService, *mpool.MPool) (uint32, error)
+	}{
+		{"snapshot", sm.saveMeta},
+		{"tables", sm.saveTableInfo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			held, err := mp.Alloc(capacity-(32<<10), true)
+			require.NoError(t, err)
+			size, err := tc.save(tc.name, fs, mp)
+			mp.Free(held)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), "%v", err)
+			require.Zero(t, size)
+			require.Zero(t, mp.CurrNB())
+			_, err = fs.StatFile(ctx, tc.name)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+
+			size, err = tc.save(tc.name, fs, mp)
+			require.NoError(t, err)
+			require.Positive(t, size)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
 }
 
 func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
