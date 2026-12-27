@@ -1,0 +1,8 @@
+show engines;
+➤ Engine[12,64,0]  ¦  Support[12,8,0]  ¦  Comment[12,80,0]  ¦  Transactions[12,3,0]  ¦  XA[12,3,0]  ¦  Savepoints[12,3,0]  𝄀
+InnoDB  ¦  DEFAULT  ¦  MySQL compatibility name for MatrixOne TAE  ¦  YES  ¦  NO  ¦  YES  𝄀
+TAE  ¦  YES  ¦  MatrixOne transactional storage engine  ¦  YES  ¦  NO  ¦  YES
+show storage engines;
+➤ Engine[12,64,0]  ¦  Support[12,8,0]  ¦  Comment[12,80,0]  ¦  Transactions[12,3,0]  ¦  XA[12,3,0]  ¦  Savepoints[12,3,0]  𝄀
+InnoDB  ¦  DEFAULT  ¦  MySQL compatibility name for MatrixOne TAE  ¦  YES  ¦  NO  ¦  YES  𝄀
+TAE  ¦  YES  ¦  MatrixOne transactional storage engine  ¦  YES  ¦  NO  ¦  YES

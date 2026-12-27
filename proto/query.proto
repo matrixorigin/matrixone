@@ -268,6 +268,7 @@ message Request {
   RefreshSessionAuthRequest RefreshSessionAuthRequest = 42;
   SetVectorIndexFreshnessIntervalRequest SetVectorIndexFreshnessInterval = 43 [ (gogoproto.nullable) = false ];
   CountCachedObjectFilesRequest CountCachedObjectFilesRequest = 49;
+  GCRemoteFence GCRemoteFence = 51;
 }
 
 // ShowProcessListResponse is the response of command ShowProcessList.
@@ -771,9 +772,18 @@ message WorkspaceThresholdResponse {
   uint64 WriteThreshold = 2;
 }
 
+// Only the final GC probe may fence late delivery to this process.
+message GCRemoteFence {
+  string CNID = 1;
+  string Generation = 2;
+  timestamp.Timestamp Cutoff = 3 [(gogoproto.nullable) = false];
+}
+
 message MinTimestampResponse {
-  // LatestCommitTS update latest commit ts.
   timestamp.Timestamp MinTimestamp = 1 [(gogoproto.nullable) = false];
+  string CNID = 2;
+  string GCGeneration = 4;
+  timestamp.Timestamp AppliedRemoteCutoff = 5;
 }
 
 message MongoDBClientRetireRequest {

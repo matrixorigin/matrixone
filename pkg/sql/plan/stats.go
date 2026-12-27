@@ -2434,6 +2434,11 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 			// Build on the incoming row even when the stored key has stale empty-table statistics.
 			node.IsRightJoin = true
 		}
+		// A probe cannot feed its own build. Its queue could fill before
+		// the shared producer delivers the build's end of input.
+		if node.IsRightJoin && builder.dependsOnSink(node.Children[0], rightChild) {
+			node.IsRightJoin = false
+		}
 
 	case plan.Node_DEDUP:
 		if node.OnDuplicateAction != plan.Node_FAIL || node.DedupJoinCtx != nil {
@@ -2557,11 +2562,57 @@ func (builder *QueryBuilder) estimatedLogicalDedupOutputRows(nodeID int32) (uint
 }
 
 func (builder *QueryBuilder) estimatedNodeRows(nodeID int32) (uint64, bool) {
+	rows, known := builder.estimatedNodeCardinality(nodeID)
+	return uint64(math.Ceil(rows)), known
+}
+
+// Memory sizing rounds up to whole rows. Cost comparisons must retain
+// fractional estimates, especially for short ranges on a large table.
+func (builder *QueryBuilder) estimatedNodeCardinality(nodeID int32) (float64, bool) {
 	stats := builder.qry.Nodes[nodeID].Stats
 	if stats == nil || IsDefaultStats(stats) || math.IsNaN(stats.Outcnt) || math.IsInf(stats.Outcnt, 0) || stats.Outcnt < 0 || stats.Outcnt >= float64(^uint64(0)) {
 		return 0, false
 	}
-	return uint64(math.Ceil(stats.Outcnt)), true
+	return stats.Outcnt, true
+}
+
+// selectInsertFKMarkKey runs after filter pushdown and the final sink stats
+// pass, before remapping the MARK operands. Binding sees the same estimate
+// for a point lookup and a wide range. Leave the qualified predicate intact
+// for small or unknown inputs. A bare equality lets the existing broadcast
+// hash MARK build global NULL/empty facts without changing probe order.
+func (builder *QueryBuilder) selectInsertFKMarkKey(node *Node) {
+	if len(node.OnList) != 1 {
+		return
+	}
+	wrapper := node.OnList[0].GetF()
+	if wrapper.GetFunc().GetObjName() != "istrue" || len(wrapper.Args) != 1 || !exactFKColumnEqualities(wrapper.Args) {
+		return
+	}
+
+	// Earlier parent checks preserve one row per probe but add their build
+	// cost to Stats, which can disguise a default input estimate.
+	probe := node.Children[0]
+	for {
+		input := builder.qry.Nodes[probe]
+		if input.NodeType != plan.Node_JOIN || input.JoinType != plan.Node_MARK || input.Limit != nil {
+			break
+		}
+		probe = input.Children[0]
+	}
+	probes, knownProbe := builder.estimatedNodeCardinality(probe)
+	parents, knownParent := builder.estimatedNodeCardinality(node.Children[1])
+	if !knownProbe || !knownParent {
+		return
+	}
+
+	// Compare pair evaluations with hash inserts + probes. Charging each
+	// hash operation 32 vectorized comparisons keeps point and short batches
+	// on the loop path even with a very large parent.
+	const comparisonsPerHashOp = 32
+	if probes*parents > comparisonsPerHashOp*(probes+parents) {
+		node.OnList[0] = wrapper.Args[0]
+	}
 }
 
 func rightDedupUsesIntHashMap(node *plan.Node) bool {
