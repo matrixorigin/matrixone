@@ -1,0 +1,242 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package loopjoin
+
+import (
+	"context"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+func markTerm(t *testing.T, pos int32, qualified bool) *plan.Expr {
+	t.Helper()
+	col := func(side int32) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: side, ColPos: pos}}}
+	}
+	call := func(name string, args ...*plan.Expr) *plan.Expr {
+		inputs := make([]types.Type, 0, len(args))
+		for _, a := range args {
+			inputs = append(inputs, types.T(a.Typ.Id).ToType())
+		}
+		fn, err := function.GetFunctionByName(context.Background(), name, inputs)
+		require.NoError(t, err)
+		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()}, Args: args}}}
+	}
+	eq := call("=", col(pos%2), col(1-pos%2))
+	if qualified {
+		return call("istrue", eq)
+	}
+	return eq
+}
+
+func markProbeFixture(t *testing.T, values []int32, qualified bool) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
+	t.Helper()
+	join, proc, account := newLoopJoinCancellationFixture(t, plan.Node_MARK, [][]int32{{7, 7, 0}, {-1, 9}})
+	join.NonEqCond = markTerm(t, 0, qualified)
+	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	probe.Vecs[0].Free(proc.Mp())
+	probe.Vecs[0] = testutil.MakeInt32Vector(values, nil, proc.Mp())
+	probe.SetRowCount(len(values))
+	return join, proc, account
+}
+
+func TestMarkProbeTupleWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		qualified bool
+		slack     int
+	}{
+		{"bare/exact", false, 0},
+		{"bare/one-byte-left", false, 1},
+		{"bare/four-bytes-left", false, 4},
+		{"is-true/exact", true, 0},
+		{"is-true/one-byte-left", true, 1},
+		{"is-true/four-bytes-left", true, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qualified := tc.qualified
+			const window = 300
+			n := window * 3
+			x, y, want := make([]int32, n), make([]int32, n), make([]bool, n)
+			for i := range x {
+				x[i] = []int32{7, -1, 0, 9, 7, -1}[i%6]
+				y[i] = []int32{8, 8, 0, 8, 0, 0}[i%6]
+				want[i] = i%6 < 4
+			}
+			join, proc, account := markProbeFixture(t, x, qualified)
+			join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{join.NonEqCond, markTerm(t, 1, qualified)})
+			join.LeftTypes = append(join.LeftTypes, types.T_int32.ToType())
+			join.RightTypes = append(join.RightTypes, types.T_int32.ToType())
+			probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+			probe.Vecs = append(probe.Vecs, testutil.MakeInt32Vector(y, nil, proc.Mp()))
+			build := join.ctr.mp.GetBatches()
+			build[0].Vecs = append(build[0].Vecs, testutil.MakeInt32Vector([]int32{8, 8, 0}, nil, proc.Mp()))
+			constant, err := vector.NewConstFixed(types.T_int32.ToType(), int32(8), 2, proc.Mp())
+			require.NoError(t, err)
+			build[1].Vecs = append(build[1].Vecs, constant)
+			if qualified {
+				// A NULL component must not match a zero with identical bytes.
+				probe.Vecs[1].GetNulls().Add(2)
+				build[1].Vecs[0].GetNulls().Add(1)
+				want[2] = false
+				for i := 3; i < n; i += 6 {
+					want[i] = false
+				}
+			}
+			// A row is an int32 plus a boolean. All limits admit the same window.
+			join.ctr.resultBatchByteLimit = window*5 + tc.slack
+			require.NoError(t, join.Prepare(proc))
+			counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+			join.ctr.expr = counter
+			for start := 0; start < n; start += window {
+				res, err := vm.Exec(join, proc)
+				require.NoError(t, err)
+				require.NotNil(t, res.Batch)
+				require.Equal(t, window, res.Batch.RowCount())
+				require.Equal(t, x[start:start+window], vector.MustFixedColNoTypeCheck[int32](res.Batch.Vecs[0]))
+				require.Equal(t, want[start:start+window], vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]))
+				require.False(t, res.Batch.Vecs[1].HasNull())
+			}
+			t.Logf("byte limit %d, condition evaluations %d", join.ctr.resultBatchByteLimit, counter.evals)
+			res, err := vm.Exec(join, proc)
+			require.NoError(t, err)
+			require.Nil(t, res.Batch)
+			join.Reset(proc, false, nil)
+			join.Free(proc, false, nil)
+			require.Zero(t, account.Snapshot().Used)
+			require.Zero(t, counter.evals, "an indexed window must yield before scanning the next row")
+		})
+	}
+}
+
+func TestMarkProbeFallback(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		n         int
+		qualified bool
+		eval      bool
+	}{
+		{"point", 1, true, true}, {"short", 32, true, true}, {"threshold", 33, true, false},
+		{"raw-late-null", 65, false, true}, {"raw-probe-null", 65, false, true},
+		{"oversize", colexec.DefaultBatchSize + 65, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			values := make([]int32, test.n)
+			values[0] = 8
+			join, proc, _ := markProbeFixture(t, values, test.qualified)
+			switch test.name {
+			case "raw-late-null":
+				join.ctr.mp.GetBatches()[1].Vecs[0].GetNulls().Add(1)
+			case "raw-probe-null":
+				join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0].Vecs[0].GetNulls().Add(0)
+			}
+			require.NoError(t, join.Prepare(proc))
+			counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+			join.ctr.expr = counter
+			count := 0
+			for {
+				res, err := vm.Exec(join, proc)
+				require.NoError(t, err)
+				if res.Batch == nil {
+					break
+				}
+				require.LessOrEqual(t, res.Batch.RowCount(), colexec.DefaultBatchSize)
+				for i, v := range vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]) {
+					require.Equal(t, !test.qualified && count == 0, res.Batch.Vecs[1].IsNull(uint64(i)))
+					if test.qualified || count != 0 {
+						require.Equal(t, count != 0, v)
+					}
+					count++
+				}
+			}
+			require.Equal(t, test.n, count)
+			require.Equal(t, test.eval, counter.evals > 0)
+		})
+	}
+}
+
+func TestMarkProbeTupleWitness(t *testing.T) {
+	join, _, _ := markProbeFixture(t, []int32{1, 7, 9, 8}, false)
+	ctr := &join.ctr
+	ctr.inBat = join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	ctr.probeIdx = 1
+	keys := markColumns(join.NonEqCond)
+	build := ctr.mp.GetBatches()[1].Vecs
+	// A hash group alone cannot establish a match.
+	require.False(t, ctr.sameMarkTuple(keys, 1, build, 1))
+	require.True(t, ctr.sameMarkTuple(keys, 2, build, 1))
+	require.False(t, ctr.sameMarkTuple(keys, 2, build, 0))
+}
+
+func TestMarkProbeScratch(t *testing.T) {
+	join, proc, account := markProbeFixture(t, make([]int32, 96), true)
+	require.NoError(t, join.Prepare(proc))
+	ctr := &join.ctr
+	ctr.inBat = join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	require.NoError(t, join.resetResultBat())
+	before := account.Snapshot().Used
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	old := proc.Ctx
+	proc.Ctx = ctx
+	cancel()
+	slots, err := ctr.indexMarkProbe(join, proc, ctr.mp.GetBatches())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, slots)
+	require.Equal(t, before, account.Snapshot().Used)
+	proc.Ctx = old
+	registry, err := mpool.NewAllocationAccountRegistry(1, 8)
+	require.NoError(t, err)
+	tiny, err := registry.Open(1)
+	require.NoError(t, err)
+	join.allocationAccount = tiny
+	slots, err = ctr.indexMarkProbe(join, proc, ctr.mp.GetBatches())
+	join.allocationAccount = account
+	require.NoError(t, err)
+	require.Nil(t, slots)
+	require.Zero(t, tiny.Snapshot().Used)
+	require.Zero(t, registry.LiveAllocationMetadata())
+}
+
+func TestMarkProbeKeyProof(t *testing.T) {
+	original := markTerm(t, 0, false)
+	require.Len(t, markColumns(original), 1)
+	for _, tc := range []struct {
+		name   string
+		modify func(left, right *plan.Expr)
+	}{
+		{"same side", func(l, r *plan.Expr) { r.GetCol().RelPos = l.GetCol().RelPos }},
+		{"mixed", func(l, r *plan.Expr) { r.Typ.Id = int32(types.T_uint32) }},
+		{"float", func(l, r *plan.Expr) { l.Typ.Id = int32(types.T_float32); r.Typ.Id = l.Typ.Id }},
+		{"computed", func(l, r *plan.Expr) { r.Expr = original.Expr }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := markTerm(t, 0, false)
+			args := term.GetF().Args
+			tc.modify(args[0], args[1])
+			require.Nil(t, markColumns(term))
+		})
+	}
+	require.Nil(t, markColumns(colexec.RewriteFilterExprList([]*plan.Expr{original, original, original})))
+}
