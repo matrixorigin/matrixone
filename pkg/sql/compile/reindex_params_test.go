@@ -46,7 +46,7 @@ func TestReindexSpecifiedParams(t *testing.T) {
 	}
 	at := &tree.AlterTable{Options: tree.AlterTableOptions{ro}}
 
-	got := reindexSpecifiedParams(at, "idx1")
+	got := reindexSpecifiedParams(at, "idx1", 0)
 	want := map[string]string{
 		catalog.IndexAlgoParamLists:              "8",
 		catalog.IndexAlgoParamOpType:             "vector_l2_ops",
@@ -76,7 +76,7 @@ func TestReindexSpecifiedParams_SkipsUnset(t *testing.T) {
 	}
 	at := &tree.AlterTable{Options: tree.AlterTableOptions{ro}}
 
-	got := reindexSpecifiedParams(at, "idx1")
+	got := reindexSpecifiedParams(at, "idx1", 0)
 	require.Equal(t, map[string]string{catalog.IndexAlgoParamLists: "4"}, got)
 }
 
@@ -84,9 +84,9 @@ func TestReindexSpecifiedParams_SkipsUnset(t *testing.T) {
 // that is not an ALTER TABLE, and an ALTER TABLE whose REINDEX option targets a
 // different index name, both yield nil.
 func TestReindexSpecifiedParams_NoMatch(t *testing.T) {
-	require.Nil(t, reindexSpecifiedParams(&tree.Select{}, "idx1"))
+	require.Nil(t, reindexSpecifiedParams(&tree.Select{}, "idx1", 0))
 
 	ro := &tree.AlterOptionAlterReIndex{Name: tree.Identifier("other"), AlgoParamList: 4}
 	at := &tree.AlterTable{Options: tree.AlterTableOptions{ro}}
-	require.Nil(t, reindexSpecifiedParams(at, "idx1"))
+	require.Nil(t, reindexSpecifiedParams(at, "idx1", 0))
 }
