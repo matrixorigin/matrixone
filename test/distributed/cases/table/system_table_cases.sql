@@ -38,10 +38,10 @@ SELECT COUNT(NULL) FROM (SELECT * FROM tables_priv LIMIT 10) AS temp;
 -- tables in information_schema
 USE information_schema;
 -- key_column_usage
-SELECT COUNT(*) FROM (SELECT * FROM key_column_usage LIMIT 10) AS temp;
-SELECT COUNT(0) FROM (SELECT * FROM key_column_usage LIMIT 10) AS temp;
-SELECT COUNT('') FROM (SELECT * FROM key_column_usage LIMIT 10) AS temp;
-SELECT COUNT(NULL) FROM (SELECT * FROM key_column_usage LIMIT 10) AS temp;
+SELECT COUNT(*) FROM (SELECT * FROM key_column_usage WHERE table_schema = 'mo_catalog' AND table_name = 'mo_account' ORDER BY ordinal_position,column_name,constraint_name LIMIT 10) AS temp;
+SELECT COUNT(0) FROM (SELECT * FROM key_column_usage WHERE table_schema = 'mo_catalog' AND table_name = 'mo_account' ORDER BY ordinal_position,column_name,constraint_name LIMIT 10) AS temp;
+SELECT COUNT('') FROM (SELECT * FROM key_column_usage WHERE table_schema = 'mo_catalog' AND table_name = 'mo_account' ORDER BY ordinal_position,column_name,constraint_name LIMIT 10) AS temp;
+SELECT COUNT(NULL) FROM (SELECT * FROM key_column_usage WHERE table_schema = 'mo_catalog' AND table_name = 'mo_account' ORDER BY ordinal_position,column_name,constraint_name LIMIT 10) AS temp;
 
 -- columns
 SELECT COUNT(*) FROM (SELECT * FROM columns LIMIT 10) AS temp;

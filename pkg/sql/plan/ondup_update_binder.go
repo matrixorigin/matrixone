@@ -159,12 +159,12 @@ func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableD
 
 // Only the destination table can qualify an assignment target or an old-row
 // reference. The incoming row alias is visible solely in RHS expressions.
-func (b *OndupUpdateBinder) checkTargetQualifier(ref *tree.UnresolvedName) error {
-	if db := ref.DbName(); db != "" && !sqlcompat.EqualFold(db, b.tableDef.DbName) {
-		return moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s.%s'", db, ref.TblName())
+func checkTargetQualifier(ctx context.Context, tableDef *plan.TableDef, ref *tree.UnresolvedName) error {
+	if db := ref.DbName(); db != "" && !sqlcompat.EqualFold(db, tableDef.DbName) {
+		return moerr.NewInvalidInputf(ctx, "unknown table '%s.%s'", db, ref.TblName())
 	}
-	if table := ref.TblName(); table != "" && !sqlcompat.EqualFold(table, b.tableDef.Name) {
-		return moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s'", table)
+	if table := ref.TblName(); table != "" && !sqlcompat.EqualFold(table, tableDef.Name) {
+		return moerr.NewInvalidInputf(ctx, "unknown table '%s'", table)
 	}
 	return nil
 }
@@ -190,7 +190,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 			tag = b.selectTag
 			colName = mapped
 		default:
-			if err := b.checkTargetQualifier(astExpr); err != nil {
+			if err := checkTargetQualifier(b.GetContext(), b.tableDef, astExpr); err != nil {
 				return nil, err
 			}
 		}

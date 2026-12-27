@@ -101,6 +101,20 @@ func TestBuildJSONTableLateralJoin(t *testing.T) {
 	}
 }
 
+func TestBuildJSONTableBitColumns(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false), t, `select * from json_table('[{}]', '$[*]' columns(
+        b bit exists path '$.v', v bit(2) path '$.v' default '3' on empty, w bit(64) path '$.w')) jt`)
+	require.NoError(t, err)
+	scans := findPlanNodes(p, plan.Node_FUNCTION_SCAN)
+	require.Len(t, scans, 1)
+	cols := scans[0].TableDef.Cols
+	require.Len(t, cols, 3)
+	for i, width := range []int32{1, 2, 64} {
+		require.Equal(t, types.T_bit, types.T(cols[i].Typ.Id))
+		require.Equal(t, width, cols[i].Typ.Width)
+	}
+}
+
 func TestBuildJSONTableErrors(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	tests := []struct {
@@ -108,6 +122,9 @@ func TestBuildJSONTableErrors(t *testing.T) {
 		code uint16
 	}{
 		{`select * from json_table('[1]', '$[*]' columns(a int path '$'))`, moerr.ER_TF_MUST_HAVE_ALIAS},
+		{`select * from json_table('[1]', '$[*]' columns(b bit(0) path '$')) jt`, moerr.ER_INVALID_FIELD_SIZE},
+		{`select * from json_table('[1]', '$[*]' columns(b bit(65) path '$')) jt`, moerr.ER_TOO_BIG_DISPLAYWIDTH},
+		{`select * from json_table('[1]', '$[*]' columns(b bit(2) path '$' default '4' on error)) jt`, moerr.ER_JT_VALUE_OUT_OF_RANGE},
 		{`select * from nation, json_table('[1]', '$[*]' columns(a int path '$'))`, moerr.ER_TF_MUST_HAVE_ALIAS},
 		{`select * from json_table('[1]', '$[*' columns(a int path '$')) jt`, moerr.ER_INVALID_JSON_PATH},
 		{`select * from json_table('[1]', '$[*]' columns(a int path 'bad')) jt`, moerr.ER_INVALID_JSON_PATH},
@@ -130,7 +147,6 @@ func TestBuildJSONTableErrors(t *testing.T) {
 
 	// Gaps that report not supported instead of a wrong result.
 	for _, sql := range []string{
-		`select * from json_table('[1]', '$[*]' columns(b bit(4) path '$')) jt`,
 		`select * from json_table('[1]', '$[*]' columns(a varchar(5) character set latin1 path '$')) jt`,
 		`select * from nation n left join json_table(n.n_comment, '$[*]' columns(v int path '$')) jt on jt.v > 1`,
 	} {

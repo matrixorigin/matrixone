@@ -976,6 +976,8 @@ type CreateTable struct {
 	// indexes that must retain pre-bytes_v1 legacy representation during
 	// physical CLONE / snapshot restore and in-place partition operations.
 	InheritedLegacyBinaryPrefixIndexes map[string]bool
+	// InheritedRawUniqueIndexes identifies surviving raw keys during ALTER COPY.
+	InheritedRawUniqueIndexes map[string]bool
 }
 
 // InheritedTableDefault carries table metadata lost when replaying CREATE SQL.
@@ -983,6 +985,7 @@ type InheritedTableDefault struct {
 	// CREATE folds identifiers. COPY, LIKE, CLONE and partition creation
 	// must use the same spelling for every member of a renamed index.
 	IndexNames             map[string]string
+	LegacyTextColumns      map[string]bool // ALTER COPY only
 	DefaultCharset         uint32
 	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
 }

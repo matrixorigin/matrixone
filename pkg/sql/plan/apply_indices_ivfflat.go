@@ -1637,7 +1637,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// serialized for entries (e.g. a PK equality) uses the regular PRE path.
 	var coveredBounds *plan.DistRange
 	var coveredScalar *vectorindex.CoveredScalar
-	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
+	// Explicit PRE uses scalar membership even when the index stores INCLUDE
+	// columns. Only an actual INCLUDE projection would need a payload from
+	// the entries search, which covered L2 does not return.
+	if pushdownFilterSQL == "" && len(includeAwareColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
 		coveredBounds = distRange
 		coveredScalar = coveredIvfScalar(scanNode, filtersWithoutRange[0])
 	}

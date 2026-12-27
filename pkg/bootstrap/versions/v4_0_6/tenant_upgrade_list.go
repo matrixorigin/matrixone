@@ -52,12 +52,14 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 // Previous versions installed KEY_COLUMN_USAGE as an empty catalog table.
 // The catalog owns this placeholder. Never replace a populated relation.
 func upgradeKeyColumnUsage() versions.UpgradeEntry {
-	entry := constraintView("key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL)
+	ddl := sysview.InformationSchemaKeyColumnUsageDDL
+	replaceDDL := strings.Replace(ddl, "CREATE VIEW", "CREATE OR REPLACE VIEW", 1)
+	entry := constraintView("key_column_usage", replaceDDL)
 	entry.PreSql = "DROP TABLE IF EXISTS information_schema.key_column_usage"
 	entry.CheckFunc = func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
-		exists, _, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "key_column_usage")
+		exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "key_column_usage")
 		if err != nil || exists {
-			return exists, err
+			return exists && (definition == ddl || definition == replaceDDL), err
 		}
 		present, err := versions.CheckTableDataExist(txn, accountID, "SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = 'information_schema' AND relname = 'key_column_usage' AND relkind = 'r' LIMIT 1")
 		if err != nil || !present {

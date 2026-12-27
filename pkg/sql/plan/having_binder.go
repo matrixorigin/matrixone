@@ -266,7 +266,7 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	}
 	if funcName == "count" && astExpr.Type == tree.FUNC_TYPE_DISTINCT {
 		for i, arg := range f.Args {
-			key, ok, keyErr := PhysicalEqualityKey(b.GetContext(), arg)
+			key, ok, keyErr := b.ctx.groupEqualityKey(b.GetContext(), arg)
 			if keyErr != nil {
 				b.insideAgg = false
 				return nil, keyErr

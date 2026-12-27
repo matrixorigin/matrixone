@@ -69,6 +69,8 @@ type TxnComputationWrapper struct {
 	runResult     *util2.RunResult
 	publishedView *publishedViewAttempt
 
+	jsonTablePolicyWarnings uint64
+
 	ifIsExeccute bool
 	// stmtBorrowed identifies ASTs owned by a prepared handle, plan cache, or
 	// ExecStmt caller. The zero value means the wrapper owns the AST.
@@ -488,10 +490,13 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 
 		// A text EXECUTE's original callback was chosen for the wrapper.
-		// Bind the assignment now that the actual SELECT is known, including
-		// when resetting the saved compile for another execution.
-		if isTextProtExecute && !cwft.ses.IsBackgroundSession() {
-			fill = owner.selectAssignmentOutputCallback(execCtx, cwft.stmt, fill)
+		// Bind the actual SELECT's variable target for this execution.
+		if !cwft.ses.IsBackgroundSession() {
+			if collect := owner.selectIntoOutputCallback(execCtx, cwft.stmt); collect != nil {
+				fill = collect
+			} else if isTextProtExecute {
+				fill = owner.selectAssignmentOutputCallback(execCtx, cwft.stmt, fill)
+			}
 		}
 
 		if retComp == nil {

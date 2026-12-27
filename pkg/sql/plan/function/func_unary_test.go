@@ -799,6 +799,22 @@ func TestOrd(t *testing.T) {
 	}
 }
 
+func TestOrdMultibyteUTF8(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	test := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"é", "茶", "🍵", "éx", "", "unused"}, []bool{false, false, false, false, false, true}),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0xC3A9, 0xE88CB6, 0xF09F8DB5, 0xC3A9, 0, 0}, []bool{false, false, false, false, false, true}), Ord)
+	ok, info := test.Run()
+	require.True(t, ok, info)
+	for _, typ := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
+		binary := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(typ.ToType(), []string{"é", "茶", "🍵", "", "unused"}, []bool{false, false, false, false, true}),
+		}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0xC3, 0xE8, 0xF0, 0, 0}, []bool{false, false, false, false, true}), Ord)
+		ok, info := binary.Run()
+		require.True(t, ok, info)
+	}
+}
+
 // QUOTE
 func initQuoteTestCase() []tcTemp {
 	return []tcTemp{

@@ -4583,7 +4583,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 		gn.GroupBy[i].Typ.NotNullable = false
 	}
 	var err error
-	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node.GroupByHashKey)
+	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node)
 	if err != nil {
 		return nil, err
 	}
@@ -4610,11 +4610,23 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 }
 
 // setEqualityKeys appends canonical keys without replacing output values.
-func (c *Compile) setEqualityKeys(exprs []*plan.Expr, indexes []int32) ([]*plan.Expr, []int32, error) {
+func (c *Compile) setEqualityKeys(exprs []*plan.Expr, node *plan.Node) ([]*plan.Expr, []int32, error) {
+	// Key positions address input columns, never the appended weight keys.
+	width := len(exprs)
+	if len(node.GroupBy) != 0 && len(node.GroupBy) != width {
+		return nil, nil, moerr.NewInternalError(c.proc.Ctx, "invalid set-operation group width")
+	}
+	keyAt := func(i int) (*plan.Expr, bool, error) {
+		if len(node.GroupBy) != 0 && node.GroupBy[i].GetF() != nil {
+			return plan2.DeepCopyExpr(node.GroupBy[i]), true, nil
+		}
+		return plan2.PhysicalEqualityKey(c.proc.Ctx, exprs[i])
+	}
+	indexes := node.GroupByHashKey
 	if len(indexes) == 0 {
 		var physical []*plan.Expr
 		for i, expr := range exprs {
-			key, ok, err := plan2.PhysicalEqualityKey(c.proc.Ctx, expr)
+			key, ok, err := keyAt(i)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -4629,11 +4641,11 @@ func (c *Compile) setEqualityKeys(exprs []*plan.Expr, indexes []int32) ([]*plan.
 	}
 	keys := slices.Clone(indexes)
 	for i, pos := range keys {
-		if pos < 0 || int(pos) >= len(exprs) {
+		if pos < 0 || int(pos) >= width {
 			return nil, nil, moerr.NewInternalError(c.proc.Ctx, "invalid set-operation equality key")
 		}
 		expr := exprs[pos]
-		key, ok, err := plan2.PhysicalEqualityKey(c.proc.Ctx, expr)
+		key, ok, err := keyAt(int(pos))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -4705,7 +4717,7 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
 		}
 		var err error
-		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node.GroupByHashKey)
+		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node)
 		if err != nil {
 			return nil, err
 		}

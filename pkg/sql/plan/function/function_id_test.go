@@ -766,7 +766,8 @@ var predefinedFunids = map[int]int{
 	INDEX_BINARY_PREFIX:         665,
 	JSON_SEARCH:                 669,
 	MO_DATABASE_COLLATION:       670,
-	FUNCTION_END_NUMBER:         671,
+	DECIMAL_DIV_SCALE:           671,
+	FUNCTION_END_NUMBER:         672,
 }
 
 func Test_funids(t *testing.T) {

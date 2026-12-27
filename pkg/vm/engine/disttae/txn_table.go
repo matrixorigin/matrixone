@@ -2111,6 +2111,18 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
 			bat,
 			tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
 	}
+	if bat.RowCount() > objectio.BlockMaxRows {
+		txn := tbl.getTxn()
+		if err := txn.writeMultiBlockInsert(ctx, Entry{
+			typ: INSERT, accountId: tbl.accountId, databaseId: tbl.db.databaseId,
+			tableId: tbl.tableId, databaseName: tbl.db.databaseName, tableName: tbl.tableName,
+			bat: bat, tnStore: txn.tnStores[0],
+			autoIncrEpoch: tbl.extraInfo.AutoIncrEpoch, autoIncrEpochKnown: true,
+		}); err != nil {
+			return err
+		}
+		return txn.dumpBatch(ctx, txn.GetSnapshotWriteOffset())
+	}
 	ibat, err := util.CopyBatch(bat, tbl.getTxn().proc)
 	if err != nil {
 		return err
