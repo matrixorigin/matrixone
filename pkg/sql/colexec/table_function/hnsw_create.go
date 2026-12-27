@@ -234,13 +234,11 @@ func (u *hnswCreateState) start(tf *TableFunction, proc *process.Process, nthRow
 		}
 	}
 
-	if len(u.param.M) > 0 {
-		val, err := strconv.Atoi(u.param.M)
-		if err != nil {
-			return err
-		}
-		u.idxcfg.Usearch.Connectivity = uint(val)
+	connectivity, err := hnswrt.ParseConnectivity(u.param.M)
+	if err != nil {
+		return err
 	}
+	u.idxcfg.Usearch.Connectivity = connectivity
 
 	metrictype, ok := metric.OpTypeToUsearchMetric[u.param.OpType]
 	if !ok {

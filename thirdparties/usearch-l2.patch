@@ -1,0 +1,76 @@
+--- a/include/usearch/index_plugins.hpp
++++ b/include/usearch/index_plugins.hpp
+@@ -12,3 +12,8 @@
+ #include <usearch/index.hpp> // `expected_gt` and macros
+-
++
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <cpuid.h>
++#include <immintrin.h>
++#endif
++
+ #if defined(USEARCH_DEFINED_LINUX)
+@@ -2356,3 +2361,39 @@
+ };
+-
++
++#if defined(__x86_64__) && defined(__GNUC__)
++// Select once per metric. AVX also requires OS support for saving YMM registers.
++struct metric_l2sq_f16c_t {
++    using scalar_t = f16_t;
++
++    static bool available() noexcept {
++        unsigned eax, ebx, ecx, edx;
++        return __builtin_cpu_supports("avx") && __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_F16C);
++    }
++
++    // F16 -> F32 is exact. Widen before subtraction, including in the scalar tail.
++    __attribute__((target("avx,f16c"))) static inline __m256d load4(f16_t const* p) noexcept {
++        __m128i bits = _mm_setzero_si128();
++        static_assert(sizeof(f16_t) == 2, "Expected packed half precision");
++        std::memcpy(&bits, p, 4 * sizeof(f16_t));
++        return _mm256_cvtps_pd(_mm_cvtph_ps(bits));
++    }
++
++    __attribute__((target("avx,f16c"))) inline f64_t operator()(f16_t const* a, f16_t const* b,
++                                                               std::size_t dim) const noexcept {
++        __m256d sums = _mm256_setzero_pd();
++        std::size_t i = 0;
++        for (; dim - i >= 4; i += 4) {
++            __m256d delta = _mm256_sub_pd(load4(a + i), load4(b + i));
++            sums = _mm256_add_pd(sums, _mm256_mul_pd(delta, delta));
++        }
++        f64_t lanes[4];
++        _mm256_storeu_pd(lanes, sums);
++        f64_t sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
++        for (; i < dim; ++i)
++            sum += square(static_cast<f64_t>(a[i]) - static_cast<f64_t>(b[i]));
++        return sum;
++    }
++};
++#endif
++
+ /**
+@@ -2594,3 +2635,3 @@
+     inline result_t operator()(i8_t const* a, i8_t const* b, std::size_t dim) const noexcept {
+-        std::int32_t ab_deltas_sq{};
++        std::uint32_t ab_deltas_sq{};
+ #if USEARCH_USE_OPENMP
+@@ -2650,3 +2691,3 @@
+     inline result_t operator()(u8_t const* a, u8_t const* b, std::size_t dim) const noexcept {
+-        std::int32_t ab_deltas_sq{};
++        std::uint32_t ab_deltas_sq{};
+ #if USEARCH_USE_OPENMP
+@@ -3184,3 +3225,11 @@
+             case scalar_kind_t::bf16_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<bf16_t, f32_t>>; break;
+-            case scalar_kind_t::f16_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<f16_t, f32_t>>; break;
++            case scalar_kind_t::f16_k:
++#if defined(__x86_64__) && defined(__GNUC__)
++                if (metric_l2sq_f16c_t::available()) {
++                    metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_f16c_t>;
++                    break;
++                }
++#endif
++                metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<f16_t, f64_t>>;
++                break;
+             case scalar_kind_t::e5m2_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_l2sq_gt<e5m2_t, f32_t>>; break;

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	hnswrt "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -62,13 +63,11 @@ func SearchIndexConfig(algoParams string) (vectorindex.IndexConfig, error) {
 			return idxcfg, err
 		}
 	}
-	if len(param.M) > 0 {
-		val, err := strconv.Atoi(param.M)
-		if err != nil {
-			return idxcfg, err
-		}
-		idxcfg.Usearch.Connectivity = uint(val)
+	connectivity, err := hnswrt.ParseConnectivity(param.M)
+	if err != nil {
+		return idxcfg, err
 	}
+	idxcfg.Usearch.Connectivity = connectivity
 	metrictype, ok := metric.OpTypeToUsearchMetric[param.OpType]
 	if !ok {
 		return idxcfg, moerr.NewInternalErrorNoCtx("Invalid op_type")

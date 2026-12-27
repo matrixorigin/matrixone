@@ -116,7 +116,7 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 # The compiler is not checked: CC and CXX can be any command, and CMake looks for
 # one in more places than PATH.
 # The prerequisites that make Make rebuild a library, for its rule and the check.
-USEARCH_DEPS=install/include/fp16.h install/include/stringzilla/stringzilla.h
+USEARCH_DEPS=$(USEARCH_TAR) usearch-l2.patch install/include/fp16.h install/include/stringzilla/stringzilla.h
 TINYCC_DEPS=$(TINYCC_TAR) tinycc-xcall.patch
 # $(call requested,names): not empty if this run was asked for one of the names.
 requested=$(filter all check-tools $(1),$(or $(MAKECMDGOALS),all))
@@ -133,7 +133,7 @@ check-tools:
 		for dep in "$$@"; do [ -e "$$dep" ] && [ ! "$$dep" -nt "$$lib" ] || return 0; done; \
 		return 1; \
 	}; \
-	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then need cmake; fi; \
+	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then need cmake; need patch; fi; \
 	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then \
 		case "$$(tar --version 2>/dev/null)" in bsdtar*) ;; *) need bzip2 ;; esac; \
 		need shasum perl; \
@@ -195,9 +195,15 @@ install/include/usearch.h: $(USEARCH_DEPS) | init
 	rm -rf $(USEARCH_DIR)
 	mkdir -p $(USEARCH_DIR)
 	tar zxf $(USEARCH_TAR) -C $(USEARCH_DIR) --strip-components=1
+# Accumulate F16 squared L2 in double before ranking. For I8/U8 the largest
+# sum is MaxArrayDimension * 255^2 = 4,261,413,375. Unsigned 32-bit lanes
+# cover it without halving SIMD width. The public score stays float32.
+	patch -d $(USEARCH_DIR) -p1 < usearch-l2.patch
+# On an incremental rebuild the header targets may already be up to date
+# and their temporary source directories have been removed.
 	mkdir -p $(USEARCH_DIR)/fp16 $(USEARCH_DIR)/stringzilla
-	cp -r $(FP16_DIR)/* $(USEARCH_DIR)/fp16
-	cp -r $(STRINGZILLA_DIR)/* $(USEARCH_DIR)/stringzilla
+	tar zxf $(FP16_TAR) -C $(USEARCH_DIR)/fp16 --strip-components=1
+	tar zxf $(STRINGZILLA_TAR) -C $(USEARCH_DIR)/stringzilla --strip-components=1
 # usearch compiles with -march=native, which tunes the artifact to the build
 # host's CPU. On a release/CI builder that is not the deployment target this
 # bakes in instructions the target may not implement. x86 is pinned to a haswell

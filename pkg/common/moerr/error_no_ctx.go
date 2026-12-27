@@ -561,3 +561,9 @@ func NewIndexInvalidJSONNoCtx(detail string) *Error {
 func NewIndexDatalinkNoCtx(detail string) *Error {
 	return newError(Context(), ErrIndexDatalink, detail)
 }
+
+// NewInvalidHNSWConnectivityNoCtx preserves the MySQL code and message formerly
+// returned by USearch when validation happens before graph construction.
+func NewInvalidHNSWConnectivityNoCtx() *Error {
+	return newError(Context(), ErrInvalidHNSWConnectivity)
+}
