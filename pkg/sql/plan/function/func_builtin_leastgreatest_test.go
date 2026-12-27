@@ -276,9 +276,7 @@ func TestLeastGreatestNativeCollationPreservesValue(t *testing.T) {
 			fn, err := GetFunctionById(t.Context(), EncodeOverloadID(tc.id, tc.overload))
 			require.NoError(t, err)
 			result := NewFunctionTestResult(typ, false, tc.want, []bool{false, false, false})
-			fc := NewFunctionTestCase(proc, inputs, result, fn.testEval(t))
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, fn.testEval(t), result, inputs...)
 		})
 	}
 }
@@ -289,9 +287,7 @@ func TestGreatest(t *testing.T) {
 	t.Cleanup(proc.Free)
 
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.greatest, greatestFn)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, greatestFn, tc.info, tc.greatest, tc.inputs...)
 	}
 }
 
@@ -1470,15 +1466,12 @@ func TestLeastGreatestMixedTemporalExecutorPreservesMaxScale(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					tc.first,
-					tc.second,
-					NewFunctionTestInput(varcharType, []string{tc.text}, nil),
-				},
-				NewFunctionTestResult(varcharType, false, []string{tc.expected}, nil), tc.fn)
-			ok, info := ftc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(varcharType, false, []string{tc.expected}, nil),
+				tc.first,
+				tc.second,
+				NewFunctionTestInput(varcharType, []string{tc.text}, nil),
+			)
 		})
 	}
 }
@@ -1498,29 +1491,19 @@ func TestLeastGreatestPackedDateFallsBackToLocalTimezone(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("stored timestamp", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, nil),
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil),
-			},
-			NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{timestamp.ToDatetime(time.Local)}, nil),
-			greatestTemporalFn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, greatestTemporalFn,
+			NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{timestamp.ToDatetime(time.Local)}, nil),
+			NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil),
+		)
 	})
 
 	t.Run("timestamp string peer", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"2020-01-03 00:00:00"}, nil),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"2020-01-03 00:00:00"}, nil),
-			greatestTemporalFn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, greatestTemporalFn,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"2020-01-03 00:00:00"}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"2020-01-03 00:00:00"}, nil),
+		)
 	})
 }
 
@@ -1538,16 +1521,12 @@ func TestLeastGreatestPackedDateUsesStatementStartForTime(t *testing.T) {
 	require.NoError(t, err)
 
 	resultType := types.T_datetime.ToType()
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, nil),
-			NewFunctionTestInput(types.T_time.ToType(), []types.Time{timeValue}, nil),
-		},
+	checkFunction(t, proc, greatestTemporalFn,
 		NewFunctionTestResult(resultType, false,
 			[]types.Datetime{types.DatetimeFromClock(2024, 5, 6, 12, 34, 56, 0)}, nil),
-		greatestTemporalFn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, nil),
+		NewFunctionTestInput(types.T_time.ToType(), []types.Time{timeValue}, nil),
+	)
 }
 
 func TestLeastGreatestNormalExecutorRestoresTemporalScale(t *testing.T) {

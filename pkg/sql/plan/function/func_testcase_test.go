@@ -141,6 +141,47 @@ func NewFunctionTestResult(typ types.Type, wantErr bool, wanted any, nullList []
 	}
 }
 
+type scalarCase struct {
+	typ    types.T
+	info   string
+	inputs []FunctionTestInput
+	expect FunctionTestResult
+}
+
+func namedCase(name string, want FunctionTestResult, inputs ...FunctionTestInput) scalarCase {
+	return scalarCase{info: name, inputs: inputs, expect: want}
+}
+
+func checkFunctionCases(t testing.TB, fn executeLogicOfOverload, cases []scalarCase) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	for _, tc := range cases {
+		checkNamedFunction(t, proc, fn, tc.info, tc.expect, tc.inputs...)
+	}
+}
+
+func wantFunctionError(typ types.Type) FunctionTestResult {
+	return FunctionTestResult{typ: typ, wantErr: true}
+}
+
+func checkFunction(t testing.TB, proc *process.Process, fn executeLogicOfOverload, want FunctionTestResult, inputs ...FunctionTestInput) {
+	t.Helper()
+	checkNamedFunction(t, proc, fn, "", want, inputs...)
+}
+
+// checkNamedFunction owns the vectors for one terminal assertion. Keep the
+// case alive explicitly when inspecting its error or borrowing its output.
+func checkNamedFunction(t testing.TB, proc *process.Process, fn executeLogicOfOverload, name string, want FunctionTestResult, inputs ...FunctionTestInput) {
+	t.Helper()
+	fc := NewFunctionTestCase(proc, inputs, want, fn)
+	if ok, reason := fc.RunAndFree(); !ok {
+		if name != "" {
+			t.Fatalf("%s: %s", name, reason)
+		}
+		t.Fatal(reason)
+	}
+}
+
 // NewFunctionTestCase generate a testcase for built-in function F.
 // fn is the evaluate method of F.
 func NewFunctionTestCase(

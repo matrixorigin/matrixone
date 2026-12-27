@@ -196,14 +196,11 @@ func TestBitwiseBinaryComplementAndShifts(t *testing.T) {
 	shiftInput := []string{string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02}), "", string([]byte{0xab})}
 	for _, test := range shiftCases {
 		t.Run(test.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(typ, shiftInput, nil),
-					NewFunctionTestInput(types.T_int64.ToType(), test.count, nil),
-				},
-				NewFunctionTestResult(typ, false, test.want, nil), test.fn)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, test.fn,
+				NewFunctionTestResult(typ, false, test.want, nil),
+				NewFunctionTestInput(typ, shiftInput, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), test.count, nil),
+			)
 		})
 	}
 }
@@ -213,18 +210,11 @@ func TestBitwiseBinaryNotHandlesNullMasksAndConstantResults(t *testing.T) {
 	typ := types.New(types.T_varbinary, 8, 0)
 
 	t.Run("null rows", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(typ,
-					[]string{string([]byte{0x00, 0xff}), "ignored", string([]byte{0x10, 0x20})},
-					[]bool{false, true, true}),
-			},
-			NewFunctionTestResult(typ, false,
-				[]string{string([]byte{0xff, 0x00}), "", ""},
-				[]bool{false, true, true}),
-			operatorOpBitwiseBinaryNotFn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, operatorOpBitwiseBinaryNotFn,
+			NewFunctionTestResult(typ, false, []string{string([]byte{0xff, 0x00}), "", ""}, []bool{false, true, true}),
+			NewFunctionTestInput(typ,
+				[]string{string([]byte{0x00, 0xff}), "ignored", string([]byte{0x10, 0x20})}, []bool{false, true, true}),
+		)
 	})
 
 	t.Run("constant result", func(t *testing.T) {
@@ -265,16 +255,11 @@ func TestBitwiseBinaryShiftHandlesLargeRowsAndCounts(t *testing.T) {
 		{name: "right", fn: operatorOpBitShiftRightBinaryUint64Fn, want: wantRightOne},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(typ, []string{string(src), string(src)}, nil),
-					NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, math.MaxUint64}, nil),
-				},
-				NewFunctionTestResult(typ, false,
-					[]string{string(test.want), string(make([]byte, len(src)))}, nil),
-				test.fn)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, test.fn,
+				NewFunctionTestResult(typ, false, []string{string(test.want), string(make([]byte, len(src)))}, nil),
+				NewFunctionTestInput(typ, []string{string(src), string(src)}, nil),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, math.MaxUint64}, nil),
+			)
 		})
 	}
 }
@@ -284,19 +269,13 @@ func TestBitwiseBinaryShiftHandlesNullsMasksAndConstants(t *testing.T) {
 	typ := types.New(types.T_varbinary, 8, 0)
 
 	t.Run("mixed nulls", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(typ,
-					[]string{string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02})},
-					[]bool{false, true, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1, 1}, []bool{false, false, true, true}),
-			},
+		checkFunction(t, proc, operatorOpBitShiftLeftBinaryInt64Fn,
 			NewFunctionTestResult(typ, false,
-				[]string{string([]byte{0x02, 0x04}), "", "", ""},
-				[]bool{false, true, true, true}),
-			operatorOpBitShiftLeftBinaryInt64Fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+				[]string{string([]byte{0x02, 0x04}), "", "", ""}, []bool{false, true, true, true}),
+			NewFunctionTestInput(typ,
+				[]string{string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02}), string([]byte{0x01, 0x02})}, []bool{false, true, false, false}),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1, 1}, []bool{false, false, true, true}),
+		)
 	})
 
 	t.Run("constant inputs", func(t *testing.T) {
@@ -343,19 +322,12 @@ func TestBitwiseBinaryShiftHandlesNullsMasksAndConstants(t *testing.T) {
 func TestBitwiseBinaryShiftPreservesUnmaskedNulls(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	typ := types.New(types.T_varbinary, 8, 0)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(typ,
-				[]string{string([]byte{0x01, 0x02}), "ignored", string([]byte{0x03, 0x04})},
-				[]bool{false, true, false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(typ, false,
-			[]string{string([]byte{0x02, 0x04}), "", ""},
-			[]bool{false, true, true}),
-		operatorOpBitShiftLeftBinaryInt64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitShiftLeftBinaryInt64Fn,
+		NewFunctionTestResult(typ, false, []string{string([]byte{0x02, 0x04}), "", ""}, []bool{false, true, true}),
+		NewFunctionTestInput(typ,
+			[]string{string([]byte{0x01, 0x02}), "ignored", string([]byte{0x03, 0x04})}, []bool{false, true, false}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1}, []bool{false, false, true}),
+	)
 }
 
 func TestBitwiseBinaryShiftMatchesFixedWidthOracle(t *testing.T) {

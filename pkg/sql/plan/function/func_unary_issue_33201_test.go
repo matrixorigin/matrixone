@@ -61,19 +61,17 @@ func TestStAsWKBEmptyMemberMultiPointKeepsEstablishedBytes(t *testing.T) {
 	want := string(issue33201decodeHex(t, issue33201PreviousWKBHex))
 	for _, inputType := range []types.T{types.T_geometry, types.T_geometry32} {
 		t.Run(inputType.String(), func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(inputType.ToType(), []string{issue33201MixedWKT}, []bool{false})},
-				NewFunctionTestResult(types.T_blob.ToType(), false, []string{want}, []bool{false}), StAsWKB)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, StAsWKB,
+				NewFunctionTestResult(types.T_blob.ToType(), false, []string{want}, nil),
+				NewFunctionTestInput(inputType.ToType(), []string{issue33201MixedWKT}, nil),
+			)
 		})
 	}
-	pointTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT EMPTY"}, []bool{false})},
+	checkFunction(t, proc, StAsWKB,
 		NewFunctionTestResult(types.T_blob.ToType(), false,
-			[]string{string(issue33201decodeHex(t, issue33201PointEmptyWKBHex))}, []bool{false}), StAsWKB)
-	ok, info := pointTC.RunAndFree()
-	require.True(t, ok, info)
+			[]string{string(issue33201decodeHex(t, issue33201PointEmptyWKBHex))}, nil),
+		NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT EMPTY"}, nil),
+	)
 }
 
 // TestStGeomFromWKBEmptyMemberMultiPoint pins the reader side of the contract:
@@ -100,22 +98,18 @@ func TestStGeomFromWKBEmptyMemberMultiPoint(t *testing.T) {
 			{"own aswkb bytes", ownWKB},
 		} {
 			t.Run(inputType.String()+" "+tc.name, func(t *testing.T) {
-				fc := NewFunctionTestCase(proc,
-					[]FunctionTestInput{NewFunctionTestInput(inputType.ToType(), []string{tc.wkb}, []bool{false})},
-					NewFunctionTestResult(types.T_geometry.ToType(), false, []string{issue33201MixedWKT}, []bool{false}), StGeomFromWKB)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, StGeomFromWKB,
+					NewFunctionTestResult(types.T_geometry.ToType(), false, []string{issue33201MixedWKT}, nil),
+					NewFunctionTestInput(inputType.ToType(), []string{tc.wkb}, nil),
+				)
 			})
 		}
 	}
-	sridTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{geosWKB}, []bool{false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{4326}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{issue33201MixedWKT}, []bool{false}), StGeomFromWKBWithSRID)
-	ok, info := sridTC.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, StGeomFromWKBWithSRID,
+		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{issue33201MixedWKT}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{geosWKB}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{4326}, nil),
+	)
 }
 
 // TestStGeomFromTextEmptyMemberMultiPoint pins the WKT entry path for the same
@@ -123,11 +117,10 @@ func TestStGeomFromWKBEmptyMemberMultiPoint(t *testing.T) {
 func TestStGeomFromTextEmptyMemberMultiPoint(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, wkt := range []string{"MULTIPOINT(EMPTY,1 2)", "multipoint(empty,1 2)"} {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{wkt}, []bool{false})},
-			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{issue33201MixedWKT}, []bool{false}), StGeomFromText)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, StGeomFromText,
+			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{issue33201MixedWKT}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{wkt}, nil),
+		)
 	}
 }
 
@@ -158,11 +151,10 @@ func TestStGeomFromWKBEmptyMemberMultiPointStillRejectsInvalidWKB(t *testing.T) 
 		{"single NaN ordinate", string(issue33201decodeHex(t, "0101000000000000000000f87f000000000000f03f"))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.wkb}, []bool{false})},
-				NewFunctionTestResult(types.T_geometry.ToType(), true, nil, nil), StGeomFromWKB)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, StGeomFromWKB,
+				wantFunctionError(types.T_geometry.ToType()),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.wkb}, nil),
+			)
 		})
 	}
 }
@@ -180,11 +172,10 @@ func TestStGeomFromWKBControlsRoundTrip(t *testing.T) {
 	} {
 		t.Run(wkt, func(t *testing.T) {
 			wkb := string(encodeGeometryPayload(wkt, 0, false))
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{wkb}, []bool{false})},
-				NewFunctionTestResult(types.T_geometry.ToType(), false, []string{wkt}, []bool{false}), StGeomFromWKB)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, StGeomFromWKB,
+				NewFunctionTestResult(types.T_geometry.ToType(), false, []string{wkt}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{wkb}, nil),
+			)
 		})
 	}
 }

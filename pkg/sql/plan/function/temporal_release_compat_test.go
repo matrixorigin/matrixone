@@ -51,9 +51,7 @@ func TestTemporalReleaseOverloadABI(t *testing.T) {
 			ov, err := GetFunctionById(proc.Ctx, EncodeOverloadID(EXTRACT, tc.id))
 			require.NoError(t, err)
 			inputs := []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{unit}, nil), tc.input}
-			fc := NewFunctionTestCase(proc, inputs, tc.want, ov.testEval(t))
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, ov.testEval(t), tc.want, inputs...)
 			argTypes := []types.Type{types.T_varchar.ToType(), ov.args[1].ToType()}
 			bound, err := GetFunctionByName(proc.Ctx, "extract", argTypes)
 			require.NoError(t, err)
@@ -84,9 +82,7 @@ func TestTemporalReleaseOverloadABI(t *testing.T) {
 					NewFunctionTestConstInput(sig[1].ToType(), []string{"00:00:01"}, nil),
 				}
 				want := NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, []types.Datetime{fn.want, 0, 0, 0}, []bool{false, true, true, true})
-				fc := NewFunctionTestCase(proc, inputs, want, ov.testEval(t))
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, ov.testEval(t), want, inputs...)
 				bound, err := GetFunctionByName(proc.Ctx, fn.name, []types.Type{typ.ToType(), sig[1].ToType()})
 				require.NoError(t, err)
 				require.Equal(t, EncodeOverloadID(fn.id, int32(6+len(signatures)+i)), bound.GetEncodedOverloadID())

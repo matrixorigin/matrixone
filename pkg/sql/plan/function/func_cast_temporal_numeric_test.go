@@ -260,86 +260,57 @@ func TestCastTemporalNumericUsesMysqlPackedValue(t *testing.T) {
 	yearDecimal64, err := types.ParseDecimal64("2024", 4, 0)
 	require.NoError(t, err)
 
-	testCases := []tcTemp{
-		{
-			info: "date to signed uses YYYYMMDD",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{dateValue}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20240102}, nil),
-		},
-		{
-			info: "date to decimal uses YYYYMMDD",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{dateValue}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal128, 20, 0), false, []types.Decimal128{dateDecimal}, nil),
-		},
-		{
-			info: "date to decimal64 preserves target scale",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{dateValue}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal64, 14, 6), []types.Decimal64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal64, 14, 6), false, []types.Decimal64{dateDecimal64}, nil),
-		},
-		{
-			info: "datetime to signed uses YYYYMMDDHHMMSS",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{datetimeValue}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20240102030405}, nil),
-		},
-		{
-			info: "datetime to decimal preserves fractional seconds",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{datetimeValue}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal128, 20, 6), []types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal128, 20, 6), false, []types.Decimal128{datetimeDecimal}, nil),
-		},
-		{
-			info: "timestamp to signed uses session time zone calendar value",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestampValue}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20240102030405}, nil),
-		},
-		{
-			info: "timestamp to decimal preserves fractional seconds in session time zone",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestampValue}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal128, 20, 6), []types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal128, 20, 6), false, []types.Decimal128{datetimeDecimal}, nil),
-		},
-		{
-			info: "year to decimal uses year value",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal128, 20, 0), false, []types.Decimal128{yearDecimal}, nil),
-		},
-		{
-			info: "year to decimal64 uses year value",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal64, 4, 0), []types.Decimal64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal64, 4, 0), false, []types.Decimal64{yearDecimal64}, nil),
-		},
+	testCases := []scalarCase{
+		namedCase("date to signed uses YYYYMMDD",
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20240102}, nil),
+			NewFunctionTestInput(types.T_date.ToType(), []types.Date{dateValue}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		),
+		namedCase("date to decimal uses YYYYMMDD",
+			NewFunctionTestResult(types.New(types.T_decimal128, 20, 0), false, []types.Decimal128{dateDecimal}, nil),
+			NewFunctionTestInput(types.T_date.ToType(), []types.Date{dateValue}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{}, nil),
+		),
+		namedCase("date to decimal64 preserves target scale",
+			NewFunctionTestResult(types.New(types.T_decimal64, 14, 6), false, []types.Decimal64{dateDecimal64}, nil),
+			NewFunctionTestInput(types.T_date.ToType(), []types.Date{dateValue}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal64, 14, 6), []types.Decimal64{}, nil),
+		),
+		namedCase("datetime to signed uses YYYYMMDDHHMMSS",
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20240102030405}, nil),
+			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{datetimeValue}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		),
+		namedCase("datetime to decimal preserves fractional seconds",
+			NewFunctionTestResult(types.New(types.T_decimal128, 20, 6), false, []types.Decimal128{datetimeDecimal}, nil),
+			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{datetimeValue}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal128, 20, 6), []types.Decimal128{}, nil),
+		),
+		namedCase("timestamp to signed uses session time zone calendar value",
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20240102030405}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestampValue}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		),
+		namedCase("timestamp to decimal preserves fractional seconds in session time zone",
+			NewFunctionTestResult(types.New(types.T_decimal128, 20, 6), false, []types.Decimal128{datetimeDecimal}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestampValue}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal128, 20, 6), []types.Decimal128{}, nil),
+		),
+		namedCase("year to decimal uses year value",
+			NewFunctionTestResult(types.New(types.T_decimal128, 20, 0), false, []types.Decimal128{yearDecimal}, nil),
+			NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{}, nil),
+		),
+		namedCase("year to decimal64 uses year value",
+			NewFunctionTestResult(types.New(types.T_decimal64, 4, 0), false, []types.Decimal64{yearDecimal64}, nil),
+			NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal64, 4, 0), []types.Decimal64{}, nil),
+		),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -347,12 +318,11 @@ func TestCastTemporalNumericUsesMysqlPackedValue(t *testing.T) {
 func TestCastYearToBitRejectsOverflow(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	bit10 := types.New(types.T_bit, 10, 0)
-	tc := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, NewCast,
+		wantFunctionError(bit10),
 		NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
 		NewFunctionTestInput(bit10, []uint64{}, nil),
-	}, NewFunctionTestResult(bit10, true, nil, nil), NewCast)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	)
 }
 
 func TestTimeNumericArithmeticPreservesFractionAndMetadata(t *testing.T) {
@@ -593,9 +563,7 @@ func TestCastDecimalPackedDatetimeToDatetime(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -636,9 +604,7 @@ func TestCastDecimalPackedDatetimeToTimestamp(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -653,16 +619,11 @@ func TestTimestampNumericCastUsesSessionTimeZone(t *testing.T) {
 	expected, err := types.ParseDecimal128("20240102110405.123456", 20, 6)
 	require.NoError(t, err)
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{timestampValue}, nil),
-			NewFunctionTestInput(types.New(types.T_decimal128, 20, 6), []types.Decimal128{}, nil),
-		},
+	checkFunction(t, proc, NewCast,
 		NewFunctionTestResult(types.New(types.T_decimal128, 20, 6), false, []types.Decimal128{expected}, nil),
-		NewCast,
+		NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{timestampValue}, nil),
+		NewFunctionTestInput(types.New(types.T_decimal128, 20, 6), []types.Decimal128{}, nil),
 	)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestTimestampToTimeCastUsesSessionTimeZone(t *testing.T) {
@@ -681,16 +642,12 @@ func TestTimestampToTimeCastUsesSessionTimeZone(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{timestampValue, 0}, []bool{false, true}),
-			NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{}, nil),
-		},
+	checkFunction(t, proc, NewCast,
 		NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false, []types.Time{expectedTime, 0}, []bool{false, true}),
-		NewCast,
+		NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6),
+			[]types.Timestamp{timestampValue, 0}, []bool{false, true}),
+		NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{}, nil),
 	)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestTimestampToTimeCastUsesTargetScale(t *testing.T) {
@@ -703,16 +660,11 @@ func TestTimestampToTimeCastUsesTargetScale(t *testing.T) {
 	expectedTime, err := types.ParseTime("03:04:05.654", 3)
 	require.NoError(t, err)
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{timestampValue}, nil),
-			NewFunctionTestInput(types.T_time.ToTypeWithScale(3), []types.Time{}, nil),
-		},
+	checkFunction(t, proc, NewCast,
 		NewFunctionTestResult(types.T_time.ToTypeWithScale(3), false, []types.Time{expectedTime}, nil),
-		NewCast,
+		NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{timestampValue}, nil),
+		NewFunctionTestInput(types.T_time.ToTypeWithScale(3), []types.Time{}, nil),
 	)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestTimestampToTimeCastUsesCivilClockForTomorrow(t *testing.T) {
@@ -753,16 +705,11 @@ func TestTimestampToTimeCastUsesCivilClockForTomorrow(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			proc.GetSessionInfo().TimeZone = tc.zone
 
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{tc.timestamp}, nil),
-					NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{}, nil),
-				},
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false, []types.Time{tc.want}, nil),
-				NewCast,
+				NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{tc.timestamp}, nil),
+				NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{}, nil),
 			)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -771,16 +718,11 @@ func TestTimestampToTimeCastZeroTimestamp(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{types.ZeroTimestamp}, nil),
-			NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{}, nil),
-		},
+	checkFunction(t, proc, NewCast,
 		NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false, []types.Time{0}, nil),
-		NewCast,
+		NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{types.ZeroTimestamp}, nil),
+		NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{}, nil),
 	)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestTemporalNumericCastRejectsPackedValueOutsideInt32(t *testing.T) {
@@ -805,16 +747,11 @@ func TestTemporalNumericCastRejectsPackedValueOutsideInt32(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					tc.input,
-					NewFunctionTestInput(types.T_int32.ToType(), []int32{}, nil),
-				},
-				NewFunctionTestResult(types.T_int32.ToType(), true, nil, nil),
-				NewCast,
+			checkFunction(t, proc, NewCast,
+				wantFunctionError(types.T_int32.ToType()),
+				tc.input,
+				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, nil),
 			)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -974,9 +911,7 @@ func TestTemporalNumericCastDecimalAndNulls(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, tc.expect, tc.inputs...)
 		})
 	}
 }

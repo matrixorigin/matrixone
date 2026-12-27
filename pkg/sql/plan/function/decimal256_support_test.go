@@ -119,22 +119,18 @@ func TestDecimal256CompareFns(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_bool.ToType(), false, tc.expect, tc.nulls), executeLogicOfOverload(tc.fn))
-			ok, info := ftc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, executeLogicOfOverload(tc.fn),
+				NewFunctionTestResult(types.T_bool.ToType(), false, tc.expect, tc.nulls),
+				inputs...,
+			)
 		})
 	}
 
-	nullSafe := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, true, true}),
-			NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false}),
-		nullSafeEqualFn,
+	checkFunction(t, proc, nullSafeEqualFn,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, nil),
+		NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, true, true}),
+		NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, false, true}),
 	)
-	ok, info := nullSafe.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestDecimal256CompareScaleOverflowReturnsError(t *testing.T) {
@@ -150,16 +146,11 @@ func TestDecimal256CompareScaleOverflowReturnsError(t *testing.T) {
 	}
 	right := mustParseDecimal256(t, "0.00", 2)
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(dec0, []types.Decimal256{left}, []bool{false}),
-			NewFunctionTestInput(dec2, []types.Decimal256{right}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), true, []bool{}, []bool{}),
-		equalFn,
+	checkFunction(t, proc, equalFn,
+		wantFunctionError(types.T_bool.ToType()),
+		NewFunctionTestInput(dec0, []types.Decimal256{left}, nil),
+		NewFunctionTestInput(dec2, []types.Decimal256{right}, nil),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestDecimal256RangeAndInOperators(t *testing.T) {

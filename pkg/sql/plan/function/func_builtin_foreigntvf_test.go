@@ -72,16 +72,10 @@ func TestForeignTvfDisconnectBuiltin(t *testing.T) {
 	ses.PutForeignConn(context.TODO(), "sql:abc", conn)
 
 	// existing handle -> true (and closed); unknown -> false; NULL -> NULL.
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(),
-			[]string{"sql:abc", "sql:missing", ""},
-			[]bool{false, false, true})},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false},
-			[]bool{false, false, true}),
-		builtInSqlTvfDisconnect)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, builtInSqlTvfDisconnect,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"sql:abc", "sql:missing", ""}, []bool{false, false, true}),
+	)
 	require.True(t, conn.closed)
 	_, found := ses.GetForeignConn("sql:abc")
 	require.False(t, found)
@@ -92,20 +86,16 @@ func TestForeignTvfBuiltinsRequireInteractiveSession(t *testing.T) {
 	proc.Session = nil // no interactive session
 
 	for _, fn := range []executeLogicOfOverload{builtInSqlTvfDisconnect, builtInEsqlTvfDisconnect} {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"h"}, nil)},
-			NewFunctionTestResult(types.T_bool.ToType(), true, nil, nil),
-			fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			wantFunctionError(types.T_bool.ToType()),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"h"}, nil),
+		)
 	}
 	for _, fn := range []executeLogicOfOverload{builtInSqlTvfConnect, builtInEsqlTvfConnect} {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"{}"}, nil)},
-			NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil),
-			fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			wantFunctionError(types.T_varchar.ToType()),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"{}"}, nil),
+		)
 	}
 }
 
