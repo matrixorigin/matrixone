@@ -1525,6 +1525,34 @@ type CallableOp interface {
 	Strict() bool
 }
 
+// scalarOverload declares a stateless slot. Keep its persisted ordinal and
+// argument types explicit, even when adjacent slots share an evaluator.
+func scalarOverload(id int, args []types.T, result func([]types.Type) types.Type, eval executeLogicOfOverload) overload {
+	return overload{overloadId: id, args: args, retType: result, eval: eval}
+}
+
+// These resolvers return the default type without capturing per-slot state.
+// Parameter-dependent metadata belongs in a dedicated resolver.
+func returnsBlob([]types.Type) types.Type      { return types.T_blob.ToType() }
+func returnsBool([]types.Type) types.Type      { return types.T_bool.ToType() }
+func returnsDate([]types.Type) types.Type      { return types.T_date.ToType() }
+func returnsEnum([]types.Type) types.Type      { return types.T_enum.ToType() }
+func returnsFloat32([]types.Type) types.Type   { return types.T_float32.ToType() }
+func returnsFloat64([]types.Type) types.Type   { return types.T_float64.ToType() }
+func returnsGeometry([]types.Type) types.Type  { return types.T_geometry.ToType() }
+func returnsInt32([]types.Type) types.Type     { return types.T_int32.ToType() }
+func returnsInt64([]types.Type) types.Type     { return types.T_int64.ToType() }
+func returnsJSON([]types.Type) types.Type      { return types.T_json.ToType() }
+func returnsText([]types.Type) types.Type      { return types.T_text.ToType() }
+func returnsTime([]types.Type) types.Type      { return types.T_time.ToType() }
+func returnsTimestamp([]types.Type) types.Type { return types.T_timestamp.ToType() }
+func returnsUUID([]types.Type) types.Type      { return types.T_uuid.ToType() }
+func returnsUint32([]types.Type) types.Type    { return types.T_uint32.ToType() }
+func returnsUint64([]types.Type) types.Type    { return types.T_uint64.ToType() }
+func returnsUint8([]types.Type) types.Type     { return types.T_uint8.ToType() }
+func returnsVarbinary([]types.Type) types.Type { return types.T_varbinary.ToType() }
+func returnsVarchar([]types.Type) types.Type   { return types.T_varchar.ToType() }
+
 // an overload of a function.
 // stores all information about execution logic.
 type overload struct {
