@@ -25,10 +25,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -379,12 +382,23 @@ func TestExclusivePublicationDatabaseEvolutionDoesNotScan(t *testing.T) {
 	require.Equal(t, []string{q}, bh.executedSQLs)
 }
 
+// A legacy catalog is confirmed by two successful probes with no rows.
+// An unspecified result in backgroundExecTest is a malformed result set.
+func newLegacyAdmissionExec() *backgroundExecTest {
+	bh := &backgroundExecTest{}
+	bh.init()
+	for _, name := range []string{"scope_kind", "query_definition"} {
+		sql := fmt.Sprintf("select 1 from mo_catalog.mo_columns where account_id = %d and att_database = '%s' and att_relname = '%s' and attname = '%s'", catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS, name)
+		bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"1"}, nil)
+	}
+	return bh
+}
+
 func TestFlushSchemaEvolutionDeferredBatch(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 7)
 
 	t.Run("empty batch skips A and view-only batch uses A-S", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newLegacyAdmissionExec()
 		lockCalls := 0
 		stubs := gostub.New()
 		defer stubs.Reset()
@@ -404,8 +418,7 @@ func TestFlushSchemaEvolutionDeferredBatch(t *testing.T) {
 	})
 
 	t.Run("evolved table covered by CDC task acquires exclusive A and rejects", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newLegacyAdmissionExec()
 		ptsJSON, err := cdc.JsonEncode(&cdc.PatternTuples{
 			Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "appdb", Table: "*"}}},
 		})
@@ -492,4 +505,129 @@ func TestSchemaEvolutionCatalogReader(t *testing.T) {
 	pubs, err = reader.QueryMoPubs(ctx, "pubs")
 	require.Error(t, err)
 	require.Nil(t, pubs, "never return partial publication coverage on a malformed scope")
+}
+
+type schemaEvolutionBatchExec struct {
+	*backgroundExecTest
+	op TxnOperator
+}
+
+func (b schemaEvolutionBatchExec) getTxn() TxnOperator { return b.op }
+
+func TestDeferredCatalogAdmission(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	stubs := gostub.Stub(&lockPublicationSchemaEvolution, func(ctx context.Context, _ BackgroundExec) error {
+		require.True(t, useExclusiveSchemaEvolutionAdmission(ctx))
+		return nil
+	})
+	defer stubs.Reset()
+	op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1}).AnyTimes()
+	_, batch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	for _, table := range []string{"first", "second"} {
+		batch.AddTable(compile.SchemaEvolutionTarget{AccountID: 7, DatabaseID: 42, Database: "app", Table: table})
+	}
+	bh := schemaEvolutionBatchExec{backgroundExecTest: newLegacyAdmissionExec(), op: op}
+	const metadata = "select 1 from mo_catalog.mo_columns"
+	injected := moerr.NewInternalErrorNoCtx("cannot read publication catalog")
+	bh.sqlPrefixErr[metadata] = injected
+	require.ErrorIs(t, flushSchemaEvolutionDeferredBatch(ctx, bh, batch, 0), injected)
+	require.Len(t, bh.executedSQLs, 1, "metadata failure must stop before publication or task SQL")
+	delete(bh.sqlPrefixErr, metadata)
+	bh.executedSQLs = nil
+	require.NoError(t, flushSchemaEvolutionDeferredBatch(ctx, bh, batch, 0))
+	require.Len(t, bh.executedSQLs, 4, "two column probes, one publication query and one CDC query")
+	require.Contains(t, bh.executedSQLs[2], "0, '' from mo_catalog.mo_pubs")
+	require.Contains(t, bh.executedSQLs[3], "mo_catalog.mo_cdc_task")
+	// Reuse the same deferred targets after replay. A new barrier must observe
+	// a changed catalog and a new publication, not the preceding empty result.
+	scope, definition := bh.executedSQLs[0], bh.executedSQLs[1]
+	present := newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{1}})
+	bh.sql2result[definition] = present
+	require.ErrorContains(t, flushSchemaEvolutionDeferredBatch(ctx, bh, batch, 0), "requires scope_kind")
+	bh.sql2result[scope] = present
+	full := strings.Replace(bh.executedSQLs[2], "0, '' from", "scope_kind, coalesce(query_definition, '') from", 1)
+	bh.sql2result[full] = newMrsForRestoreStringRows(
+		[]string{"pub_name", "database_name", "table_list", "scope_kind", "query_definition"},
+		[][]interface{}{{"added", "app", "second", 0, ""}})
+	// The first target is not explicitly listed. Resolve the point lookup
+	// for "second" as an ordinary table before considering the next target.
+	views := compile.BuildListedViewsPointQuerySQL(42, []string{"second"}, 0)
+	bh.sql2result[views] = newMrsForRestoreStringRows([]string{"relname"}, nil)
+	bh.executedSQLs = nil
+	require.ErrorContains(t, flushSchemaEvolutionDeferredBatch(ctx, bh, batch, 0), "publication 'added' lists table app.second")
+	require.Len(t, bh.executedSQLs, 5)
+	require.Equal(t, []string{scope, definition, full, views}, bh.executedSQLs[:4])
+	require.Contains(t, bh.executedSQLs[4], "mo_catalog.mo_cdc_task")
+}
+
+func TestDeferredCatalogAdmissionBorrowsLockedTransaction(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	ctrl := gomock.NewController(t)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 42}).Times(1)
+
+	// Use distinct readers to distinguish a child in the locked transaction
+	// from a new statement on the restore executor. Neither may finish op.
+	shared := mock_frontend.NewMockEngine(ctrl)
+	service := t.Name()
+	InitServerLevelVars(service)
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	setPu(service, &config.ParameterUnit{StorageEngine: shared})
+	owner := &backExec{backSes: &backSession{}}
+	owner.backSes.service = service
+	owner.backSes.txnHandler = InitTxnHandler(service, mock_frontend.NewMockEngine(ctrl), ctx, op)
+	defer owner.backSes.txnHandler.Close()
+
+	_, batch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	for _, table := range []string{"one", "two"} {
+		batch.AddTable(compile.SchemaEvolutionTarget{AccountID: 7, DatabaseID: 42, Database: "db", Table: table})
+	}
+	blocked := moerr.NewInternalErrorNoCtx("barrier unavailable")
+	var lockErr error = blocked
+	stubs := gostub.Stub(&lockPublicationSchemaEvolution, func(ctx context.Context, bh BackgroundExec) error {
+		require.Same(t, owner, bh)
+		require.True(t, useExclusiveSchemaEvolutionAdmission(ctx))
+		return lockErr
+	})
+	defer stubs.Reset()
+	require.ErrorIs(t, flushSchemaEvolutionDeferredBatch(ctx, owner, batch, 0), blocked)
+	lockErr = nil
+	failed := moerr.NewInternalErrorNoCtx("catalog unavailable")
+	shared.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, op).Return(nil, failed)
+	require.ErrorIs(t, flushSchemaEvolutionDeferredBatch(ctx, owner, batch, 0), failed)
+	require.Same(t, op, owner.getTxn())
+	require.False(t, owner.backSes.IsDerivedStmt())
+}
+
+func TestPublicationAdmissionMetadataFailure(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	current := mock_frontend.NewMockTxnOperator(ctrl)
+	historical := mock_frontend.NewMockTxnOperator(ctrl)
+	bh := &backExec{backSes: &backSession{}}
+	bh.backSes.txnHandler = &TxnHandler{storage: eng, txnOp: current}
+	failed := moerr.NewInternalErrorNoCtx("catalog unavailable")
+	eng.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, current).Return(nil, failed).Times(2)
+	reader := bgSchemaEvolutionCatalogReader{bh: bh}
+	_, err := reader.QueryMoPubsColumns(ctx)
+
+	// Existing projection consumers keep their sentinel on failure. A
+	// subsequent historical lookup must still read the requested snapshot.
+	scope, def := publicationCatalogColumns(ctx, bh, 0)
+	require.ErrorIs(t, err, failed)
+	require.Equal(t, "255", scope)
+	require.Equal(t, "null", def)
+	current.EXPECT().Txn().Return(txn.TxnMeta{SnapshotTS: timestamp.Timestamp{PhysicalTime: 9}})
+	current.EXPECT().CloneSnapshotOp(timestamp.Timestamp{PhysicalTime: 6}).Return(historical)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	eng.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, historical).Return(db, nil)
+	db.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(rel, nil)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Cols: []*plan.ColDef{{Name: "pub_name"}, {Name: "scope_kind"}}})
+	scope, def = publicationCatalogColumns(ctx, bh, 6)
+	require.Equal(t, "scope_kind", scope)
+	require.Equal(t, "null", def)
 }
