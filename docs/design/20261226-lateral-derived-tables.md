@@ -1,10 +1,10 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 6, 2026-12-27.
+Issues #25376 and #23099. Revision 7, 2026-12-27.
 Status: Approved by gemini_brain (Supervisor) on 2026-12-27 for 4.2-dev PR delivery.
 
 The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464,
-ca4d1010df, c91d50b79d and 12ee42ae75. The
+ca4d1010df, c91d50b79d, 12ee42ae75 and 98727e603c. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -175,6 +175,18 @@ left join lateral (
   aliases, and `ON` operands preserve table-reference/join context while real DML
   `RETURNING` clauses reset to expression mode; and preserve `lateralClauseJoinOn`
   for `VALUES(col)` expressions.
+
+## Revision 7 decisions
+
+* Track top-level DML `RETURNING` eligibility (`lateralAllowReturning`, reset on
+  `;`/EOF/`setScanner`) so standalone `SELECT`, `CREATE [OR REPLACE] VIEW`,
+  CTEs, and parenthesized subqueries treat unquoted `returning` unconditionally
+  as an identifier without disturbing table-reference or `ON` state.
+* In top-level DML `ON` clauses, distinguish a real `RETURNING` clause from an
+  operand identifier via the grammar's operand-expecting predecessor set
+  (`joinOnExpectsOperand`, including `COLLATE binary` vs unary `BINARY`),
+  eliminating lookahead confusion between `LEFT(...)`/`RIGHT(...)` calls in
+  `RETURNING` lists and `LEFT`/`RIGHT JOIN`.
 
 ## Cost and limits
 

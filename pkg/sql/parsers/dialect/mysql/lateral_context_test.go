@@ -78,8 +78,17 @@ func TestLateralContextExpressions(t *testing.T) {
 		"insert into t values (1, 'abcdef') on duplicate key update v = trim(values(v) from lateral((select 'abcdef')))",
 		"delete from returning returning 1, lateral((select 7))",
 		"delete p from p join q on p.k = returning returning 1, lateral((select 7))",
+		"delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
+		"delete p from p join q on p.k = q.k returning right('abc', 1), lateral((select 7))",
+		"delete p from p join q on p.k = returning returning left('abc', 1), lateral((select 7))",
+		"delete p from p join q on p.v = q.v collate binary returning left('abc', 1), lateral((select 7))",
+		"insert into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
+		"replace into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
+		"update t set k = 1 from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 returning 1, lateral((select 7))",
 		"merge into t using s on t.k = s.k when matched then delete returning 1, lateral((select 7))",
+		"merge into t using s on t.k = s.k when matched then delete returning left('abc', 1), lateral((select 7))",
+		"with c as (select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x) delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := ParseOne(t.Context(), sql, 1)
@@ -116,16 +125,52 @@ func TestLateralContextExpressions(t *testing.T) {
 		}
 	})
 
+	t.Run("multi_statement_dml_to_select_reset", func(t *testing.T) {
+		stmts, err := Parse(t.Context(), "delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7)); select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x", 1)
+		require.NoError(t, err)
+		require.Len(t, stmts, 2)
+		defer func() {
+			for _, stmt := range stmts {
+				stmt.Free()
+			}
+		}()
+		sc := stmts[1].(*tree.Select).Select.(*tree.SelectClause)
+		hasLat := false
+		for _, tbl := range sc.From.Tables {
+			if tableExprHasLateral(tbl) {
+				hasLat = true
+				break
+			}
+		}
+		require.True(t, hasLat)
+	})
+
 	t.Run("reused_parser_reset", func(t *testing.T) {
 		var p MySQLParser
-		s1, err := p.Parse(t.Context(), "select * from p", 1)
+		s1, err := p.Parse(t.Context(), "delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))", 1)
 		require.NoError(t, err)
 		for _, stmt := range s1 {
 			stmt.Free()
 		}
-		s2, err := p.Parse(t.Context(), "select 1, lateral((select 7))", 1)
+		s2, err := p.Parse(t.Context(), "select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x", 1)
 		require.NoError(t, err)
-		for _, stmt := range s2 {
+		defer func() {
+			for _, stmt := range s2 {
+				stmt.Free()
+			}
+		}()
+		sc := s2[0].(*tree.Select).Select.(*tree.SelectClause)
+		hasLat := false
+		for _, tbl := range sc.From.Tables {
+			if tableExprHasLateral(tbl) {
+				hasLat = true
+				break
+			}
+		}
+		require.True(t, hasLat)
+		s3, err := p.Parse(t.Context(), "select 1, lateral((select 7))", 1)
+		require.NoError(t, err)
+		for _, stmt := range s3 {
 			stmt.Free()
 		}
 	})
@@ -187,6 +232,13 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		"select * from p join q on q.k = returning straight_join lateral (select p.k) x on true",
 		"select * from p join q on q.k = returning, (lateral (select p.k) x)",
 		"select * from p join q on p.k between returning and 2, lateral (select p.k) x",
+		"select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+		"select x.z from p join q on case p.returning when 1 then true else false end, lateral (select 7 as z) x",
+		"select x.z from p join q on q.k between returning + 0 and 2 join lateral (select p.k as z) x on true",
+		"select x.z from p join q on q.k between p.returning + 0 and 2 join lateral (select p.k as z) x on true",
+		"select x.z from p join q on q.k = returning left join lateral (select 7 as z) x on true",
+		"select replace(p.s, 'a', 'b'), x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+		"select insert(p.s, 1, 1, 'b'), x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := ParseOne(t.Context(), sql, 1)
@@ -278,5 +330,152 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		require.NoError(t, err, s)
 		defer again.Free()
 		require.Equal(t, s, tree.String(again, dialect.MYSQL))
+	})
+
+	t.Run("create_or_replace_view_case_returning_lateral", func(t *testing.T) {
+		for _, sql := range []string{
+			"create view v_ret as select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+			"create or replace view v_ret as select x.z from p join q on q.k between returning + 0 and 2 join lateral (select p.k as z) x on true",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cv, ok := stmt.(*tree.CreateView)
+				require.True(t, ok)
+				sc := cv.AsSource.Select.(*tree.SelectClause)
+				hasLat := false
+				for _, tbl := range sc.From.Tables {
+					if tableExprHasLateral(tbl) {
+						hasLat = true
+						break
+					}
+				}
+				require.True(t, hasLat, "expected Lateral derived table in %s", sql)
+				s := tree.String(stmt, dialect.MYSQL)
+				again, err := ParseOne(t.Context(), s, 1)
+				require.NoError(t, err, s)
+				defer again.Free()
+				require.Equal(t, s, tree.String(again, dialect.MYSQL))
+			})
+		}
+	})
+
+	t.Run("dml_on_returning_operands_lateral", func(t *testing.T) {
+		for _, sql := range []string{
+			"delete p from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+			"delete p from p join q on q.k between returning + 0 and 2 join lateral (select p.k as z) x on true",
+			"delete p from p join q on q.k = returning left join lateral (select 7 as z) x on true",
+			"delete p from p join q on binary returning, lateral (select 7 as z) x",
+			"delete p from p join q on p.d = {d returning}, lateral (select 7 as z) x",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				del, ok := stmt.(*tree.Delete)
+				require.True(t, ok)
+				hasLat := false
+				for _, tbl := range del.TableRefs {
+					if tableExprHasLateral(tbl) {
+						hasLat = true
+						break
+					}
+				}
+				require.True(t, hasLat, "expected Lateral derived table in %s", sql)
+				s := tree.String(stmt, dialect.MYSQL)
+				again, err := ParseOne(t.Context(), s, 1)
+				require.NoError(t, err, s)
+				defer again.Free()
+				require.Equal(t, s, tree.String(again, dialect.MYSQL))
+			})
+		}
+		for _, sql := range []string{
+			"insert into r select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+			"insert into r select x.z from p join q on q.k between returning + 0 and 2 join lateral (select p.k as z) x on true",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				ins, ok := stmt.(*tree.Insert)
+				require.True(t, ok)
+				sc := ins.Rows.Select.(*tree.SelectClause)
+				hasLat := false
+				for _, tbl := range sc.From.Tables {
+					if tableExprHasLateral(tbl) {
+						hasLat = true
+						break
+					}
+				}
+				require.True(t, hasLat, "expected Lateral derived table in %s", sql)
+				s := tree.String(stmt, dialect.MYSQL)
+				again, err := ParseOne(t.Context(), s, 1)
+				require.NoError(t, err, s)
+				defer again.Free()
+				require.Equal(t, s, tree.String(again, dialect.MYSQL))
+			})
+		}
+	})
+
+	t.Run("with_cte_lateral_then_delete_returning_left_fn", func(t *testing.T) {
+		const sql = "with c as (select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x) delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))"
+		stmt, err := ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		del, ok := stmt.(*tree.Delete)
+		require.True(t, ok)
+		require.NotNil(t, del.With)
+		require.Len(t, del.With.CTEs, 1)
+		sc := del.With.CTEs[0].Stmt.(*tree.Select).Select.(*tree.SelectClause)
+		hasLat := false
+		for _, tbl := range sc.From.Tables {
+			if tableExprHasLateral(tbl) {
+				hasLat = true
+				break
+			}
+		}
+		require.True(t, hasLat, "expected Lateral derived table in CTE body")
+		require.Len(t, del.Returning, 2)
+		fn, ok := del.Returning[1].Expr.(*tree.FuncExpr)
+		require.True(t, ok)
+		require.Equal(t, "lateral", fn.FuncName.Compare())
+	})
+
+	t.Run("on_like_returning_escape_lateral", func(t *testing.T) {
+		for _, sql := range []string{
+			"select x.z from p join q on q.s like returning escape '!', lateral (select 7 as z) x",
+			"select x.z from p join q on q.s like p.returning escape '!', lateral (select 7 as z) x",
+			"create or replace view v_ret as select x.z from p join q on q.s like returning escape '!', lateral (select 7 as z) x",
+			"delete p from p join q on q.s like returning escape '!', lateral (select 7 as z) x",
+			"insert into r select x.z from p join q on q.s like returning escape '!', lateral (select 7 as z) x",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				var tables tree.TableExprs
+				switch st := stmt.(type) {
+				case *tree.Select:
+					tables = st.Select.(*tree.SelectClause).From.Tables
+				case *tree.CreateView:
+					tables = st.AsSource.Select.(*tree.SelectClause).From.Tables
+				case *tree.Delete:
+					tables = st.TableRefs
+				case *tree.Insert:
+					tables = st.Rows.Select.(*tree.SelectClause).From.Tables
+				default:
+					t.Fatalf("unexpected statement type %T", stmt)
+				}
+				hasLat := false
+				for _, tbl := range tables {
+					if tableExprHasLateral(tbl) {
+						hasLat = true
+						break
+					}
+				}
+				require.True(t, hasLat, "expected Lateral derived table in %s", sql)
+			})
+		}
 	})
 }

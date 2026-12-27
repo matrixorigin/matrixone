@@ -68,6 +68,12 @@ func TestLateralGuardMySQL(t *testing.T) {
 		exec("insert into pidx values(10),(20)")
 		exec("create table pret(k int primary key, returning varchar(20))")
 		exec("insert into pret values(1,'abcdef')")
+		exec("create table pret_n(k int primary key, returning int)")
+		exec("insert into pret_n values(1,1)")
+		exec("create table pret_s(k int primary key, returning varchar(20))")
+		exec("insert into pret_s values(1,'a!!%')")
+		exec("create table qret(k int primary key, s varchar(20))")
+		exec("insert into qret values(1,'a!b')")
 		exec("create table returning(k int primary key)")
 		exec("insert into returning values(1)")
 		exec("create function lateral(x int) returns int language sql as '$1'")
@@ -150,6 +156,10 @@ func TestLateralGuardMySQL(t *testing.T) {
 			{"returning_as_alias_comma_lateral", "select returning.k, x.z from pret as returning, lateral (select 1 z) x", []string{"1,1"}},
 			{"returning_table_join_lateral", "select returning.k, x.z from returning join lateral (select returning.k z) x on true", []string{"1,1"}},
 			{"substring_returning_col_udf", "select substring(returning from lateral((select 2))) from pret", []string{"bcdef"}},
+			{"on_case_returning_comma_lateral", "select x.z from pret_n join qret on case returning when 1 then true else false end, lateral (select 7 as z) x", []string{"7"}},
+			{"on_between_returning_arith_join_lateral", "select x.z from pret_n join qret on qret.k between returning + 0 and 2 join lateral (select pret_n.k as z) x on true", []string{"1"}},
+			{"on_like_returning_escape_comma_lateral", "select x.z from pret_s join qret on qret.s like returning escape '!', lateral (select 7 as z) x", []string{"7"}},
+			{"on_returning_left_join_lateral", "select x.z from pret_n join qret on qret.k = returning left join lateral (select 7 as z) x on true", []string{"7"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := query(t, tc.sql)
@@ -180,6 +190,14 @@ func TestLateralGuardMySQL(t *testing.T) {
 			got, err := query(t, "select s from vl_sub_ret")
 			require.NoError(t, err)
 			require.Equal(t, []string{"bcdef"}, got)
+		})
+
+		t.Run("view_on_case_returning_lateral", func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "create or replace view v_case_ret as select x.z from pret_n join qret on case returning when 1 then true else false end, lateral (select 7 as z) x")
+			require.NoError(t, err)
+			got, err := query(t, "select z from v_case_ret")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
 		})
 
 		t.Run("like_0900_prepared_param", func(t *testing.T) {
